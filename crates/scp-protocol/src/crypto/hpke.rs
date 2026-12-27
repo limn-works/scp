@@ -5,12 +5,17 @@
 //! invitations §5.12.3.1, PSK distribution §3.7.2). This module root holds
 //! the labeled KDF, `KeySchedule`, and AEAD layers that every suite shares.
 //!
-//! [`p256`] is the suite §9.5 mandates: `DHKEM(P-256, HKDF-SHA256)` (KEM
-//! `0x0010`), `HKDF-SHA256` (KDF `0x0001`), `AES-128-GCM` (AEAD `0x0001`),
-//! with a 65-byte uncompressed SEC1 `enc` and public key.
+//! Two suites share these layers, each an implementation of one private suite
+//! trait that names its HPKE suite id, its KDF and its AEAD:
 //!
-//! It is the only suite: every caller, the invitation seal and the PSK
-//! recovery wrap included, seals to a P-256 key.
+//! - [`p256`]: `DHKEM(P-256, HKDF-SHA256)` (KEM `0x0010`), `HKDF-SHA256` (KDF
+//!   `0x0001`), `AES-128-GCM` (AEAD `0x0001`), with a 65-byte uncompressed
+//!   SEC1 `enc` and public key. Every caller, the invitation seal and the PSK
+//!   recovery wrap included, still seals to a P-256 key.
+//! - [`mlkem1024p384`]: the suite §9.5 now mandates, MLKEM1024-P384 (KEM
+//!   `0x0051`), `HKDF-SHA384` (KDF `0x0002`), `AES-256-GCM` (AEAD `0x0002`),
+//!   Base mode only (ADR-073 decisions 3 and 6). No caller uses it yet: PQ-005
+//!   moves custody and PQ-007 moves each caller to it and deletes [`p256`].
 //!
 //! Only **single-shot** Base mode and Auth mode are implemented: each seal
 //! generates a fresh ephemeral keypair, the HPKE context performs exactly one
@@ -30,8 +35,10 @@
 //! wire). Re-implementing it here — over the RustCrypto-family `hkdf`/`sha2`/`aes-gcm`
 //! primitives already in this crate — keeps the wasm32 artifact free of extra
 //! transitive crates and makes the construction fully auditable. Correctness
-//! is pinned by the RFC 9180 Appendix A.3 (P-256) known-answer tests, including intermediate values, and cross-validated
-//! against the `hpke-rs` reference implementation as a dev-dependency oracle.
+//! is pinned by the RFC 9180 Appendix A.3 (P-256) and draft-ietf-hpke-pq-05
+//! Appendix A.6.1 (MLKEM1024-P384) known-answer tests, including intermediate
+//! values, and cross-validated against the `hpke-rs` reference implementation
+//! as a dev-dependency oracle.
 //!
 //! # Custody Decap
 //!
@@ -46,17 +53,19 @@
 //!
 //! All secret intermediates (`dh`, `eae_prk`, `shared_secret`, `secret`,
 //! `key`, `base_nonce`, and the seq-0 AEAD nonce derived from it) are wrapped
-//! in [`Zeroizing`] for their full memory lifetime. NOTE: `hkdf::Hkdf<Sha256>`
+//! in [`Zeroizing`] for their full memory lifetime. NOTE: `hkdf::Hkdf`
 //! does not zeroize its internal PRK/HMAC state on drop — a known, accepted,
 //! codebase-wide limitation of the RustCrypto-family `hkdf` crate; no custom
 //! wrapper is added.
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes128Gcm, Nonce};
+use aes_gcm::aead::consts::U12;
+use aes_gcm::aead::{Aead, AeadCore, KeyInit, Payload};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Sha256, Sha384};
 use zeroize::{Zeroize, Zeroizing};
 
+pub mod mlkem1024p384;
 pub mod p256;
 
 // ---------------------------------------------------------------------------
@@ -72,10 +81,7 @@ pub const HPKE_AEAD_ID: u16 = 0x0001;
 /// AEAD tag length: `ct.len() == pt.len() + HPKE_TAG_LEN`.
 pub const HPKE_TAG_LEN: usize = 16;
 
-/// AEAD key length (`Nk` for AES-128-GCM), bytes.
-const HPKE_AEAD_KEY_LEN: usize = 16;
-
-/// AEAD nonce length (`Nn` for AES-128-GCM), bytes.
+/// AEAD nonce length (`Nn` of both AES-GCM suites), bytes.
 const HPKE_AEAD_NONCE_LEN: usize = 12;
 
 /// DHKEM shared-secret length (`Nsecret`), bytes: 32 for
@@ -101,11 +107,169 @@ pub enum HpkeError {
     #[error("HPKE open failed: {0}")]
     OpenFailed(String),
 
-    /// AEAD seal failed (operationally unreachable for AES-128-GCM with a
-    /// valid key and nonce).
+    /// AEAD seal failed (operationally unreachable for AES-GCM with a valid
+    /// key and nonce).
     #[error("HPKE seal failed: {0}")]
     SealFailed(String),
+
+    /// An MLKEM1024-P384 public key or `enc` failed §9.5 validation, or the
+    /// KEM could not run (its random source failed, or a derived seed named no
+    /// key).
+    #[error("MLKEM1024-P384: {0}")]
+    Kem(#[from] scp_crypto::mlkem1024p384::KemError),
+
+    /// A public key received beside a key-event log has a `wrapping_key_id`
+    /// other than the one the log names (§9.5 "`wrapping_key_id`").
+    #[error("HPKE public key does not match the wrapping_key_id the log names")]
+    WrappingKeyIdMismatch,
 }
+
+// ---------------------------------------------------------------------------
+// Suites
+// ---------------------------------------------------------------------------
+
+/// One HPKE ciphersuite's KDF and AEAD, and its HPKE `suite_id`
+/// (RFC 9180 §5.1). Each suite module implements it once, so the key schedule
+/// and the AEAD below cannot pair one suite's id with another's algorithms.
+trait HpkeSuite {
+    /// `"HPKE" || I2OSP(kem_id, 2) || I2OSP(kdf_id, 2) || I2OSP(aead_id, 2)`.
+    const HPKE_SUITE_ID: [u8; 10];
+    /// The suite's KDF.
+    type Kdf: HpkeKdf;
+    /// The suite's AEAD key, whose type fixes the AEAD.
+    type AeadKey: AeadKey;
+}
+
+/// An HKDF instance (RFC 9180 §7.2).
+trait HpkeKdf {
+    /// `Extract(salt, ikm)`: the `Nh`-byte PRK, wiped on drop.
+    fn extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<Vec<u8>>;
+    /// `Expand(prk, info, L)` into `out`, `L = out.len()`.
+    fn expand(prk: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), HpkeError>;
+}
+
+/// `HKDF-SHA256`, KDF id `0x0001`.
+struct HkdfSha256;
+
+/// `HKDF-SHA384`, KDF id `0x0002`.
+struct HkdfSha384;
+
+/// Implements [`HpkeKdf`] over one `sha2` hash.
+///
+/// `extract` returns the PRK by value and also keeps it inside the returned
+/// `Hkdf` (as HMAC key state). The by-value copy is wiped once it sits in
+/// `Zeroizing`. Wiping the `Hkdf` copy is best effort only: `hmac` 0.12
+/// implements no `ZeroizeOnDrop`, so that state is left in memory when the
+/// `Hkdf` drops, as is the HMAC key state `from_prk` derives.
+macro_rules! hkdf_impl {
+    ($kdf:ty, $hash:ty) => {
+        impl HpkeKdf for $kdf {
+            fn extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<Vec<u8>> {
+                // Pass Some(salt) so an empty salt is the empty byte string per
+                // HKDF (RFC 5869 §2.2), as RFC 9180 requires.
+                let (mut prk, _hk) = Hkdf::<$hash>::extract(Some(salt), ikm);
+                let out = Zeroizing::new(prk.to_vec());
+                prk.as_mut_slice().zeroize();
+                out
+            }
+
+            fn expand(prk: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), HpkeError> {
+                let hk = Hkdf::<$hash>::from_prk(prk)
+                    .map_err(|e| HpkeError::SealFailed(format!("HKDF from_prk: {e}")))?;
+                hk.expand(info, out)
+                    .map_err(|e| HpkeError::SealFailed(format!("HKDF expand: {e}")))
+            }
+        }
+    };
+}
+
+hkdf_impl!(HkdfSha256, Sha256);
+hkdf_impl!(HkdfSha384, Sha384);
+
+/// An AES-GCM key (RFC 9180 §7.3), whose length fixes the cipher: 16 bytes is
+/// `AES-128-GCM`, 32 bytes is `AES-256-GCM`.
+trait AeadKey: Copy + Zeroize {
+    /// The all-zero key the key schedule writes into.
+    const ZERO: Self;
+    /// The key bytes, for the key schedule to fill.
+    fn as_mut_bytes(&mut self) -> &mut [u8];
+    /// Seals `pt` under `nonce` and `aad`.
+    fn seal(
+        &self,
+        nonce: &[u8; HPKE_AEAD_NONCE_LEN],
+        aad: &[u8],
+        pt: &[u8],
+    ) -> Result<Vec<u8>, HpkeError>;
+    /// Opens `ct` under `nonce` and `aad`.
+    fn open(
+        &self,
+        nonce: &[u8; HPKE_AEAD_NONCE_LEN],
+        aad: &[u8],
+        ct: &[u8],
+    ) -> Result<Vec<u8>, HpkeError>;
+}
+
+/// AES-GCM seal under the cipher `C`.
+fn gcm_seal<C: KeyInit + Aead + AeadCore<NonceSize = U12>>(
+    key: &[u8],
+    nonce: &[u8; HPKE_AEAD_NONCE_LEN],
+    aad: &[u8],
+    pt: &[u8],
+) -> Result<Vec<u8>, HpkeError> {
+    let cipher =
+        C::new_from_slice(key).map_err(|e| HpkeError::SealFailed(format!("AES-GCM key: {e}")))?;
+    cipher
+        .encrypt(Nonce::from_slice(nonce), Payload { msg: pt, aad })
+        .map_err(|e| HpkeError::SealFailed(e.to_string()))
+}
+
+/// AES-GCM open under the cipher `C`.
+fn gcm_open<C: KeyInit + Aead + AeadCore<NonceSize = U12>>(
+    key: &[u8],
+    nonce: &[u8; HPKE_AEAD_NONCE_LEN],
+    aad: &[u8],
+    ct: &[u8],
+) -> Result<Vec<u8>, HpkeError> {
+    let cipher =
+        C::new_from_slice(key).map_err(|e| HpkeError::OpenFailed(format!("AES-GCM key: {e}")))?;
+    cipher
+        .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad })
+        .map_err(|e| HpkeError::OpenFailed(e.to_string()))
+}
+
+/// Implements [`AeadKey`] for one key length and its cipher.
+macro_rules! aead_key_impl {
+    ($len:literal, $cipher:ty) => {
+        impl AeadKey for [u8; $len] {
+            const ZERO: Self = [0u8; $len];
+
+            fn as_mut_bytes(&mut self) -> &mut [u8] {
+                self
+            }
+
+            fn seal(
+                &self,
+                nonce: &[u8; HPKE_AEAD_NONCE_LEN],
+                aad: &[u8],
+                pt: &[u8],
+            ) -> Result<Vec<u8>, HpkeError> {
+                gcm_seal::<$cipher>(self, nonce, aad, pt)
+            }
+
+            fn open(
+                &self,
+                nonce: &[u8; HPKE_AEAD_NONCE_LEN],
+                aad: &[u8],
+                ct: &[u8],
+            ) -> Result<Vec<u8>, HpkeError> {
+                gcm_open::<$cipher>(self, nonce, aad, ct)
+            }
+        }
+    };
+}
+
+aead_key_impl!(16, Aes128Gcm);
+aead_key_impl!(32, Aes256Gcm);
 
 // ---------------------------------------------------------------------------
 // Labeled KDF (RFC 9180 §4)
@@ -128,11 +292,16 @@ const fn hpke_suite_id_for(kem_id: u16, kdf_id: u16, aead_id: u16) -> [u8; 10] {
 }
 
 /// `LabeledExtract(salt, label, ikm)` (RFC 9180 §4):
-/// `Extract(salt, "HPKE-v1" || suite_id || label || ikm)`.
+/// `Extract(salt, "HPKE-v1" || suite_id || label || ikm)` under the KDF `K`.
 ///
-/// Returns the HKDF PRK (32 bytes for HKDF-SHA256). `suite_id` is the caller's
-/// (KEM vs HPKE) suite identifier.
-fn labeled_extract(salt: &[u8], suite_id: &[u8], label: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 32]> {
+/// Returns the `Nh`-byte PRK. `suite_id` is the caller's (KEM vs HPKE) suite
+/// identifier.
+fn labeled_extract<K: HpkeKdf>(
+    salt: &[u8],
+    suite_id: &[u8],
+    label: &[u8],
+    ikm: &[u8],
+) -> Zeroizing<Vec<u8>> {
     // labeled_ikm = "HPKE-v1" || suite_id || label || ikm
     let mut labeled_ikm = Zeroizing::new(Vec::with_capacity(
         HPKE_VERSION_LABEL.len() + suite_id.len() + label.len() + ikm.len(),
@@ -141,30 +310,16 @@ fn labeled_extract(salt: &[u8], suite_id: &[u8], label: &[u8], ikm: &[u8]) -> Ze
     labeled_ikm.extend_from_slice(suite_id);
     labeled_ikm.extend_from_slice(label);
     labeled_ikm.extend_from_slice(ikm);
-
-    // HKDF-Extract(salt, IKM) = HMAC(salt, IKM); hkdf crate exposes this via
-    // Hkdf::extract (salt None == all-zero salt block, which is NOT what we
-    // want — RFC 9180 uses an explicit possibly-empty salt). Pass Some(salt)
-    // so an empty salt is the empty byte string per HKDF (RFC 5869 §2.2).
-    //
-    // `extract` returns the PRK by value and also keeps it inside the returned
-    // `Hkdf` (as HMAC key state). The by-value copy is wiped below once it
-    // sits in `Zeroizing`. Wiping the `Hkdf` copy is best effort only: `hmac`
-    // 0.12 implements no `ZeroizeOnDrop`, so that state is left in memory
-    // when `_hk` drops.
-    let (mut prk, _hk) = Hkdf::<Sha256>::extract(Some(salt), &labeled_ikm);
-    let mut out = Zeroizing::new([0u8; 32]);
-    out.copy_from_slice(&prk);
-    prk.as_mut_slice().zeroize();
-    out
+    K::extract(salt, &labeled_ikm)
 }
 
 /// `LabeledExpand(prk, label, info, L)` (RFC 9180 §4):
-/// `Expand(prk, I2OSP(L, 2) || "HPKE-v1" || suite_id || label || info, L)`.
+/// `Expand(prk, I2OSP(L, 2) || "HPKE-v1" || suite_id || label || info, L)`
+/// under the KDF `K`.
 ///
 /// Writes exactly `out.len()` bytes; `out.len()` is the RFC's `L`.
-fn labeled_expand(
-    prk: &[u8; 32],
+fn labeled_expand<K: HpkeKdf>(
+    prk: &[u8],
     suite_id: &[u8],
     label: &[u8],
     info: &[u8],
@@ -182,15 +337,7 @@ fn labeled_expand(
     labeled_info.extend_from_slice(suite_id);
     labeled_info.extend_from_slice(label);
     labeled_info.extend_from_slice(info);
-
-    // HKDF-Expand from an existing PRK: reconstruct the HKDF state from the PRK.
-    // Wiping that state is best effort only: `hmac` 0.12 implements no
-    // `ZeroizeOnDrop`, so the HMAC key state derived from `prk` is left in
-    // memory when `hk` drops.
-    let hk = Hkdf::<Sha256>::from_prk(prk)
-        .map_err(|e| HpkeError::SealFailed(format!("HKDF from_prk: {e}")))?;
-    hk.expand(&labeled_info, out)
-        .map_err(|e| HpkeError::SealFailed(format!("HKDF expand: {e}")))
+    K::expand(prk, &labeled_info, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -201,18 +348,20 @@ fn labeled_expand(
 /// `eae_prk = LabeledExtract("", "eae_prk", dh)`;
 /// `shared_secret = LabeledExpand(eae_prk, "shared_secret", kem_context, Nsecret)`.
 ///
-/// `kem_suite_id` is the suite's **KEM** suite id. `Nsecret` is 32 bytes for
-/// DHKEM(P-256, HKDF-SHA256). `dh` is one 32-byte P-256 x-coordinate in Base
-/// mode and the 64-byte `DH(skE, pkR) || DH(skS, pkR)` in Auth mode (RFC 9180
-/// §4.1 `AuthEncap`).
+/// `kem_suite_id` is the suite's **KEM** suite id. DHKEM(P-256, HKDF-SHA256)
+/// is the one DHKEM SCP runs, so the KDF is `HKDF-SHA256` and `Nsecret` is 32
+/// bytes. `dh` is one 32-byte P-256 x-coordinate in Base mode and the 64-byte
+/// `DH(skE, pkR) || DH(skS, pkR)` in Auth mode (RFC 9180 §4.1 `AuthEncap`).
+/// MLKEM1024-P384 is no DHKEM, and its shared secret enters the key schedule
+/// unchanged (§9.5).
 fn dhkem_extract_and_expand(
     kem_suite_id: [u8; 5],
     dh: &[u8],
     kem_context: &[u8],
 ) -> Result<Zeroizing<[u8; HPKE_NSECRET]>, HpkeError> {
-    let eae_prk = labeled_extract(b"", &kem_suite_id, b"eae_prk", dh);
+    let eae_prk = labeled_extract::<HkdfSha256>(b"", &kem_suite_id, b"eae_prk", dh);
     let mut shared_secret = Zeroizing::new([0u8; HPKE_NSECRET]);
-    labeled_expand(
+    labeled_expand::<HkdfSha256>(
         &eae_prk,
         &kem_suite_id,
         b"shared_secret",
@@ -233,7 +382,7 @@ fn dhkem_extract_and_expand(
 enum HpkeMode {
     /// `mode_base`, `0x00`.
     Base,
-    /// `mode_auth`, `0x02`.
+    /// `mode_auth`, `0x02`. Only the P-256 suite has it.
     Auth,
 }
 
@@ -247,61 +396,62 @@ impl HpkeMode {
     }
 }
 
-/// AEAD material derived from `KeySchedule_base`.
-struct KeyScheduleOutput {
-    key: Zeroizing<[u8; HPKE_AEAD_KEY_LEN]>,
+/// AEAD material derived from `KeySchedule`, under the AEAD whose key is `K`.
+struct KeyScheduleOutput<K: AeadKey> {
+    key: Zeroizing<K>,
     base_nonce: Zeroizing<[u8; HPKE_AEAD_NONCE_LEN]>,
 }
 
 /// `key_schedule_context = mode || psk_id_hash || info_hash`
-/// (RFC 9180 §5.1, `psk_id = ""`). `hpke_suite_id` is the suite's **HPKE**
-/// suite id.
-fn key_schedule_context(mode: HpkeMode, hpke_suite_id: &[u8; 10], info: &[u8]) -> Vec<u8> {
+/// (RFC 9180 §5.1, `psk_id = ""`) under the suite `S`.
+fn key_schedule_context<S: HpkeSuite>(mode: HpkeMode, info: &[u8]) -> Vec<u8> {
     // psk_id_hash = LabeledExtract("", "psk_id_hash", default_psk_id="")
-    let psk_id_hash = labeled_extract(b"", hpke_suite_id, b"psk_id_hash", b"");
+    let psk_id_hash = labeled_extract::<S::Kdf>(b"", &S::HPKE_SUITE_ID, b"psk_id_hash", b"");
     // info_hash = LabeledExtract("", "info_hash", info)
-    let info_hash = labeled_extract(b"", hpke_suite_id, b"info_hash", info);
+    let info_hash = labeled_extract::<S::Kdf>(b"", &S::HPKE_SUITE_ID, b"info_hash", info);
 
     let mut ks_context = Vec::with_capacity(1 + psk_id_hash.len() + info_hash.len());
     ks_context.push(mode.byte());
-    ks_context.extend_from_slice(psk_id_hash.as_ref());
-    ks_context.extend_from_slice(info_hash.as_ref());
+    ks_context.extend_from_slice(&psk_id_hash);
+    ks_context.extend_from_slice(&info_hash);
     ks_context
 }
 
 /// `secret = LabeledExtract(shared_secret, "secret", default_psk="")`
-/// (RFC 9180 §5.1). The PSK is empty in both Base and Auth mode, so the
-/// secret does not depend on the mode.
-fn key_schedule_secret(
-    hpke_suite_id: &[u8; 10],
-    shared_secret: &[u8; HPKE_NSECRET],
-) -> Zeroizing<[u8; 32]> {
-    labeled_extract(shared_secret, hpke_suite_id, b"secret", b"")
+/// (RFC 9180 §5.1) under the suite `S`. The PSK is empty in both Base and
+/// Auth mode, so the secret does not depend on the mode.
+fn key_schedule_secret<S: HpkeSuite>(shared_secret: &[u8]) -> Zeroizing<Vec<u8>> {
+    labeled_extract::<S::Kdf>(shared_secret, &S::HPKE_SUITE_ID, b"secret", b"")
 }
 
-/// RFC 9180 §5.1 `KeySchedule(mode, shared_secret, info, psk="", psk_id="")`.
+/// RFC 9180 §5.1 `KeySchedule(mode, shared_secret, info, psk="", psk_id="")`
+/// under the suite `S`.
 ///
-/// Derives the AEAD `key` and `base_nonce`. `hpke_suite_id` is the suite's
-/// **HPKE** suite id. The exporter secret is not derived (SCP never uses HPKE
-/// export).
-fn key_schedule(
+/// Derives the AEAD `key` and `base_nonce`. The exporter secret is not derived
+/// (SCP never uses HPKE export).
+fn key_schedule<S: HpkeSuite>(
     mode: HpkeMode,
-    hpke_suite_id: &[u8; 10],
-    shared_secret: &[u8; HPKE_NSECRET],
+    shared_secret: &[u8],
     info: &[u8],
-) -> Result<KeyScheduleOutput, HpkeError> {
-    let ks_context = key_schedule_context(mode, hpke_suite_id, info);
-    let secret = key_schedule_secret(hpke_suite_id, shared_secret);
+) -> Result<KeyScheduleOutput<S::AeadKey>, HpkeError> {
+    let ks_context = key_schedule_context::<S>(mode, info);
+    let secret = key_schedule_secret::<S>(shared_secret);
 
     // key = LabeledExpand(secret, "key", key_schedule_context, Nk)
-    let mut key = Zeroizing::new([0u8; HPKE_AEAD_KEY_LEN]);
-    labeled_expand(&secret, hpke_suite_id, b"key", &ks_context, key.as_mut())?;
+    let mut key = Zeroizing::new(S::AeadKey::ZERO);
+    labeled_expand::<S::Kdf>(
+        &secret,
+        &S::HPKE_SUITE_ID,
+        b"key",
+        &ks_context,
+        key.as_mut_bytes(),
+    )?;
 
     // base_nonce = LabeledExpand(secret, "base_nonce", key_schedule_context, Nn)
     let mut base_nonce = Zeroizing::new([0u8; HPKE_AEAD_NONCE_LEN]);
-    labeled_expand(
+    labeled_expand::<S::Kdf>(
         &secret,
-        hpke_suite_id,
+        &S::HPKE_SUITE_ID,
         b"base_nonce",
         &ks_context,
         base_nonce.as_mut(),
@@ -314,30 +464,24 @@ fn key_schedule(
 // AEAD (seq 0 only)
 // ---------------------------------------------------------------------------
 
-/// Seals `pt` with AES-128-GCM at sequence number 0 (`nonce == base_nonce`).
-fn aead_seal(ks: &KeyScheduleOutput, aad: &[u8], pt: &[u8]) -> Result<Vec<u8>, HpkeError> {
-    let cipher = Aes128Gcm::new_from_slice(ks.key.as_ref())
-        .map_err(|e| HpkeError::SealFailed(format!("AES-128-GCM key: {e}")))?;
+/// Seals `pt` at sequence number 0 (`nonce == base_nonce`).
+fn aead_seal<K: AeadKey>(
+    ks: &KeyScheduleOutput<K>,
+    aad: &[u8],
+    pt: &[u8],
+) -> Result<Vec<u8>, HpkeError> {
     // seq 0: nonce = base_nonce XOR 0 = base_nonce. Hold the nonce in a
     // Zeroizing copy so it is not a bare unzeroed stack value.
     let nonce_bytes: Zeroizing<[u8; HPKE_AEAD_NONCE_LEN]> = Zeroizing::new(*ks.base_nonce);
-    cipher
-        .encrypt(
-            Nonce::from_slice(nonce_bytes.as_ref()),
-            Payload { msg: pt, aad },
-        )
-        .map_err(|e| HpkeError::SealFailed(e.to_string()))
+    ks.key.seal(&nonce_bytes, aad, pt)
 }
 
-/// Opens `ct` with AES-128-GCM at sequence number 0 (`nonce == base_nonce`).
-fn aead_open(ks: &KeyScheduleOutput, aad: &[u8], ct: &[u8]) -> Result<Vec<u8>, HpkeError> {
-    let cipher = Aes128Gcm::new_from_slice(ks.key.as_ref())
-        .map_err(|e| HpkeError::OpenFailed(format!("AES-128-GCM key: {e}")))?;
+/// Opens `ct` at sequence number 0 (`nonce == base_nonce`).
+fn aead_open<K: AeadKey>(
+    ks: &KeyScheduleOutput<K>,
+    aad: &[u8],
+    ct: &[u8],
+) -> Result<Vec<u8>, HpkeError> {
     let nonce_bytes: Zeroizing<[u8; HPKE_AEAD_NONCE_LEN]> = Zeroizing::new(*ks.base_nonce);
-    cipher
-        .decrypt(
-            Nonce::from_slice(nonce_bytes.as_ref()),
-            Payload { msg: ct, aad },
-        )
-        .map_err(|e| HpkeError::OpenFailed(e.to_string()))
+    ks.key.open(&nonce_bytes, aad, ct)
 }

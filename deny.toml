@@ -59,8 +59,11 @@ ignore = [
     "RUSTSEC-2026-0374",
     # proc-macro-error2: unmaintained (fork of proc-macro-error, also
     # unmaintained). Build-time proc-macro support crate, transitive via
-    # hax-lib-macros <- hax-lib <- libcrux-sha3 <- hpke-rs <- openmls_rust_crypto:
-    # the hax/F* verification toolchain that libcrux's crates annotate themselves with.
+    # hax-lib-macros 0.3.7 <- hax-lib 0.3.7 <- core-models 0.0.7 <-
+    # libcrux-intrinsics 0.0.11 <- libcrux-ml-kem (scp-crypto), libcrux-sha3
+    # (scp-crypto, hpke-rs-libcrux) and libcrux-aes (hpke-rs-libcrux <- hpke-rs
+    # <- openmls_rust_crypto): the hax/F* verification toolchain that libcrux's
+    # crates annotate themselves with.
     # It runs at compile time and links into no binary. No upstream fix available;
     # awaiting hax-lib migration off proc-macro-error2.
     "RUSTSEC-2026-0173",
@@ -122,10 +125,14 @@ multiple-versions = "warn"
 wildcards = "allow"
 # P-256 arithmetic stays inside scp-crypto (`scp_crypto::p256`, including the
 # scalar multiplication behind `ecdh_p256`), and so does P-384 arithmetic
-# (`scp_crypto::p384`, the App Attest chain verification): no other workspace
-# crate may depend on the curve crates, normal or dev. `wrappers` lists every
-# crate allowed to depend on each one directly; the rest are the upstream crates
-# that need them.
+# (`scp_crypto::p384`: the App Attest chain verification, the ECDSA part of the
+# composite signature, and the ECDH part of the MLKEM1024-P384 KEM), ML-DSA
+# arithmetic (`scp_crypto::composite`) and ML-KEM arithmetic
+# (`scp_crypto::mlkem1024p384`): no other workspace crate may depend on these
+# crates, normal or dev. `wrappers` lists every crate allowed to depend on each
+# one directly; the rest are the upstream crates that need them. libcrux-kem and
+# libcrux-p384 reach the graph only through hpke-rs-libcrux, the backend of the
+# `crates/scp-protocol/tests/hpke_oracle.rs` cross-check, a dev-dependency.
 #
 # The lru ignore above holds an advisory ID for every lru version in the graph. This
 # ban keeps it scoped to the transitive copy it justifies: an lru below the patched
@@ -148,7 +155,15 @@ deny = [
         "hpke-rs-rust-crypto",
         "openmls_basic_credential",
         "openmls_rust_crypto",
-    ], reason = "P-384 verification of Apple's App Attest chain stays in scp-crypto" },
+    ], reason = "P-384 arithmetic stays in scp-crypto" },
+    { crate = "ml-dsa", wrappers = ["scp-crypto"], reason = "ML-DSA arithmetic stays in scp-crypto (09-security-model.md §9.5, Composite signature)" },
+    { crate = "libcrux-ml-kem", wrappers = [
+        "scp-crypto",
+        # libcrux-kem reaches it only as the hpke-rs-libcrux test oracle's KEM.
+        "libcrux-kem",
+    ], reason = "ML-KEM arithmetic stays in scp-crypto (09-security-model.md §9.5, HPKE)" },
+    { crate = "libcrux-kem", wrappers = ["hpke-rs-libcrux"], reason = "only the hpke-rs test oracle uses libcrux's KEM layer; SCP's KEM is scp_crypto::mlkem1024p384" },
+    { crate = "libcrux-p384", wrappers = ["hpke-rs-libcrux"], reason = "P-384 arithmetic stays in scp-crypto; libcrux-p384 is the hpke-rs test oracle's curve" },
     { crate = "elliptic-curve", wrappers = [
         "ecdsa",
         # hpke-rs-rust-crypto 0.8 depends on elliptic-curve directly, for the

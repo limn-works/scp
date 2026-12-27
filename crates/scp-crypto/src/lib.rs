@@ -7,7 +7,11 @@
 //!   rejects small-order points).
 //! - [`p256`]: the P-256 primitives (§9.5).
 //! - [`p384`]: P-384 verification of Apple's App Attest issuer signatures
-//!   (§9.3.1).
+//!   (§9.3.1), and the P-384 arithmetic of the two modules below.
+//! - [`composite`]: the composite signature `id-MLDSA87-ECDSA-P384-SHA512` of
+//!   RFC 10073 (§9.5 "Composite signature").
+//! - [`mlkem1024p384`]: the MLKEM1024-P384 KEM of draft-ietf-hpke-pq-05
+//!   (§9.5 "HPKE").
 //! - [`pseudonym`]: the software-custody pseudonym derivation (§9.10.4).
 //! - [`custody`]: the typed [`CustodyFailure`] a failed custody call carries.
 //! - [`signer`]: the curve-neutral [`ScpSigner`] trait and its object-safe
@@ -15,7 +19,9 @@
 //! - [`webpush`]: the RFC 8291 `WebPush` message encryption the relay's `WebPush`
 //!   sender seals every wake body with.
 
+pub mod composite;
 pub mod custody;
+pub mod mlkem1024p384;
 pub mod p256;
 pub mod p384;
 pub mod pseudonym;

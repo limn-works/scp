@@ -121,6 +121,38 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
         "Vector 58's pseudonym preimages, which spec 25 states no script generates",
         frozenset({"4d61919cc6c61257", "66d11a29cd90b328"}),
     ),
+    "crates/scp-crypto/src/mlkem1024p384.rs": (
+        "Vector 154, draft-ietf-hpke-pq-05 Appendix A.6.1 (its test-vectors.json)",
+        frozenset(
+            {
+                "0d434f7ff8a99b5f",
+                "17b4152cc7ea707a",
+                "5d6c5c2b1f655a5e",
+                "7723ae3630d934d5",
+                "cf8c51e9dfc28893",
+                "e5c6724bf704cc20",
+                "e66db3189fb9681a",
+                "f68e85d159b6fbcc",
+                "fbf74221cd974de1",
+            }
+        ),
+    ),
+    "crates/scp-crypto/tests/test_vectors.rs": (
+        "Vector 153, RFC 10073 Appendix E (lamps-wg/draft-composite-sigs f0627ab), "
+        "and its low-s forms",
+        frozenset(
+            {
+                "14cdded7d1514354",
+                "2b15b38b84751956",
+                "4033cba10e7d20b1",
+                "48d8be70545ede10",
+                "7758cfb50bf7258a",
+                "841757883308ed69",
+                "b14b86bb74590671",
+                "f2e72dc0dcf9166d",
+            }
+        ),
+    ),
     "crates/scp-platform/src/headless_backup/bip39.rs": (
         "the Trezor BIP39 reference vectors (python-mnemonic vectors.json)",
         frozenset(
