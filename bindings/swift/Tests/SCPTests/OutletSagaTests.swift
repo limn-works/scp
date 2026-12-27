@@ -13,8 +13,7 @@ import XCTest
 /// exercise:
 ///   - the public type surface (SagaResult faithful pass-through incl. nil;
 ///     the three typed ScpError.Saga* cases carrying their fields), and
-///   - the wrapper-layer guards that mirror the sibling
-///     `ctx.outlets.invokeCrossContext` (source-active + UTF-8 input), and
+///   - the wrapper-layer guards (source-active, UTF-8 input), and
 ///   - end-to-end argument forwarding through the real UniFFI bridge.
 ///
 /// The suite links the Rust binary built with `testing`, so
@@ -162,7 +161,7 @@ final class OutletSagaTests: XCTestCase {
         XCTAssertEqual(contendedContext, "ctx-shared-42")
     }
 
-    // MARK: - Wrapper guards (mirror the sibling ctx.outlets.invokeCrossContext)
+    // MARK: - Wrapper guards
 
     /// A non-active source context is rejected before any bridge call with
     /// `ScpError.Context` `SCP-CTX-2001`.

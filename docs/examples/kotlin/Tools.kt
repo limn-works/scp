@@ -1,9 +1,12 @@
 /**
- * Outlet registration, verification, and UCAN minting within a context.
+ * Outlet registration, listing, and invocation within a context.
  *
- * Demonstrates defining an outlet with JSON schemas and test vectors,
- * registering it in a context, verifying it against those vectors, and
- * minting the UCAN token a caller presents to invoke it.
+ * Demonstrates defining an outlet with JSON schemas and test vectors, the
+ * `scp.outlets(handle, identity).register` call, and invoking each outlet the
+ * context holds under a UCAN token scoped to it. No outlet Commit can be
+ * built until SCP-342, so `register` throws [ScpException.Outlet] with
+ * `SCP-OUTLET-6036` and the example prints that code; `list()` then lists the
+ * outlets the context does hold.
  *
  * The operator's identity comes from a caller-supplied [KeyCustodyProvider].
  * [works.limn.scp.CustodyType] states which identity creations a build
@@ -28,8 +31,10 @@ import uniffi.scp.MemoryScope
 import uniffi.scp.OutletDefinition
 import uniffi.scp.OutletKind
 import uniffi.scp.OutletRegistrationPolicy
+import uniffi.scp.ScpException
 import works.limn.scp.Capability
 import works.limn.scp.SCP
+import works.limn.scp.outlets
 import java.io.File
 import java.security.MessageDigest
 
@@ -116,25 +121,36 @@ fun toolsExample(
             messageCatalog = emptyList(),
         )
 
-    // 4. Register the outlet. The returned id names it in every later call.
-    val outletId = scp.outletRegister(handle, calculator)
-    println("\nOutlet registered: $outletId")
+    // 4. Register the outlet. The bridge validates the definition, then
+    //    refuses with SCP-OUTLET-6036: no outlet Commit can be built until
+    //    SCP-342.
+    val outlets = scp.outlets(handle, operator)
+    try {
+        val outletId = outlets.register(calculator)
+        println("\nOutlet registered: ${outletId.raw}")
+    } catch (e: ScpException.Outlet) {
+        println("\nRegistration refused: ${e.code}")
+    }
 
-    // 5. Verify the outlet against its test vectors.
-    val verification = scp.outletVerify(handle, outletId)
-    println("  Verification passed: ${verification.passed}")
-    verification.failures.forEach { println("    - $it") }
-
-    // 6. Mint a UCAN token that authorizes invoking this one Query outlet.
-    val token =
-        scp.ucanMint(
-            handle = handle,
-            memberDid = operator.did(),
-            capabilities = listOf(Capability.outletQuery(outletId)),
-            proofs = null,
-        )
-    println("\nUCAN minted: ${token.tokenId()}")
-    println("  Capabilities: ${token.capabilities()}")
+    // 5. Invoke each outlet the context holds, under a UCAN token scoped to
+    //    that one Query outlet, draining the stream to its aggregate.
+    for (outlet in outlets.list()) {
+        val token =
+            scp.ucanMint(
+                handle = handle,
+                memberDid = operator.did(),
+                capabilities = listOf(Capability.outletQuery(outlet.outletId.raw)),
+                proofs = null,
+            )
+        val aggregate =
+            outlets
+                .invoke(
+                    outletId = outlet.outletId,
+                    inputJson = """{"a":7,"b":3,"op":"mul"}""",
+                    ucanToken = token.encoded(),
+                ).aggregate()
+        println("  ${outlet.name}: ${aggregate.value}")
+    }
 
     // SCP.shutdown takes a CoroutineBridge, and the SDK ships no NativeBindings
     // implementation to build one with, so this example cannot shut the

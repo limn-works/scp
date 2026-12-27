@@ -23,6 +23,7 @@
 import { createRequire } from "node:module";
 
 import { ValidationError } from "../errors";
+import { toNapiOutletDefinition } from "../outlets";
 import { __getNativeScp, requireAddonExport, type SCP } from "../scp";
 import type {
   BroadcastAdmissionPolicy,
@@ -52,54 +53,6 @@ import type {
 } from "./bridge";
 import { toCapabilityValidation, wrapBridgeErrors } from "./bridge";
 import { safeJsonParse } from "./json-utils";
-
-/**
- * The `NapiOutletDefinition` object the addon's `outletRegister` takes for
- * `definition`: JSON-text schemas, `operatorDid`, the read areas as a sorted
- * list of names, and the implementation hash as a byte array.
- *
- * @internal
- */
-export function toNapiOutletDefinition(definition: OutletDefinition) {
-  return {
-    name: definition.name,
-    description: definition.description,
-    kind: definition.kind,
-    readsContext: [...definition.readsContext].sort(),
-    declaredCapabilities: [...definition.declaredCapabilities],
-    messageCatalog: definition.messageCatalog.map((entry) => ({
-      key: entry.key,
-      template: entry.template,
-    })),
-    inputSchemaJson: JSON.stringify(definition.inputSchema),
-    outputSchemaJson: JSON.stringify(definition.outputSchema),
-    aggregateSchemaJson:
-      definition.aggregateSchema === undefined
-        ? undefined
-        : JSON.stringify(definition.aggregateSchema),
-    operatorDid: definition.operator,
-    // A test vector crosses in the spec 05 §5.4.1 field names; the protocol
-    // type refuses any other field, so `expectedOutput` must not reach it.
-    testVectorsJson: definition.testVectors
-      ? JSON.stringify(
-          definition.testVectors.map((vector) => ({
-            input: vector.input,
-            expected_output: vector.expectedOutput,
-            description: vector.description,
-          })),
-        )
-      : undefined,
-    implementationHash: Array.from(definition.implementationHash),
-    cost: definition.cost
-      ? {
-          amount: definition.cost.amount,
-          currency: definition.cost.currency,
-          payee: definition.cost.payee,
-          costFormula: definition.cost.costFormula,
-        }
-      : undefined,
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Load-failure codes
@@ -907,6 +860,20 @@ export function createNativeBridge(scp: SCP): Bridge {
       return outletId;
     },
 
+    async outletUpdate(handle: BridgeContextHandle, definition: OutletDefinition): Promise<string> {
+      const napiDef = toNapiOutletDefinition(definition);
+      return await (
+        native.outletUpdate as (h: BridgeContextHandle, d: typeof napiDef) => Promise<string>
+      )(handle, napiDef);
+    },
+
+    async outletDeregister(handle: BridgeContextHandle, outletId: string): Promise<void> {
+      await (native.outletDeregister as (h: BridgeContextHandle, o: string) => Promise<void>)(
+        handle,
+        outletId,
+      );
+    },
+
     async outletInvoke(
       handle: BridgeContextHandle,
       outletId: string,
@@ -1002,7 +969,7 @@ export function createNativeBridge(scp: SCP): Bridge {
     // Cross-context outlet invocation (spec section 6.2)
     async outletInvokeCrossContext(
       sourceHandle: BridgeContextHandle,
-      targetHandle: BridgeContextHandle,
+      targetContextId: string,
       outletId: string,
       inputJson: string,
       invokerDid: string,
@@ -1013,7 +980,7 @@ export function createNativeBridge(scp: SCP): Bridge {
       return await (
         native.outletInvokeCrossContext as (
           s: BridgeContextHandle,
-          t: BridgeContextHandle,
+          t: string,
           outlet: string,
           input: string,
           did: string,
@@ -1023,7 +990,7 @@ export function createNativeBridge(scp: SCP): Bridge {
         ) => Promise<string>
       )(
         sourceHandle,
-        targetHandle,
+        targetContextId,
         outletId,
         inputJson,
         invokerDid,

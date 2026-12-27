@@ -80,11 +80,13 @@ suspend fun main() {
 
 ## Outlets
 
-The Kotlin SDK has no `Context` type, so `scp.outlets(handle, identity)` returns the `OutletNamespace` that the other SDKs reach as `ctx.outlets`. The namespace is bound to one context and to the identity that invokes through it. `ctx.outlets.invoke(...)` and `ctx.outlets.sessions.invoke(...)` are distinct verbs. `ctx.outlets.invoke(...)` opens a stream outside any session and returns an `InvocationHandle`. `ctx.outlets.sessions.invoke(...)` calls the outlet through a session that `sessions.open` opened (spec 06 §6.2.1) and returns the output JSON. A `SessionId` is its own type, so the compiler rejects an outlet id passed where a session id belongs.
+The Kotlin SDK has no `Context` type, so `scp.outlets(handle, identity)` returns the `OutletNamespace` that the other SDKs reach as `ctx.outlets`. The namespace is bound to one context and to the identity that invokes through it. `outlets.invoke(...)` opens a stream outside any session and returns an `InvocationHandle`. `outlets.sessions.invoke(...)` calls the outlet through a session that `sessions.open` opened (spec 06 §6.2.1) and returns the output JSON. `ContextId`, `OutletId` and `SessionId` are three distinct types, so the compiler rejects a context id passed where an outlet id belongs and an outlet id passed where a session id belongs. An outlet input is a JSON string named `inputJson`.
 
 ```kotlin
 import uniffi.scp.ContextHandle
 import uniffi.scp.Identity
+import works.limn.scp.ContextId
+import works.limn.scp.InvokeCrossContextOptions
 import works.limn.scp.SCP
 import works.limn.scp.outlets
 
@@ -92,23 +94,45 @@ suspend fun callWeather(
     scp: SCP,
     ctx: ContextHandle,
     identity: Identity,
+    sourceContextId: ContextId,
+    targetContextId: ContextId,
     ucanToken: String,
 ) {
     val outlets = scp.outlets(ctx, identity)
 
-    // ctx.outlets.invoke: one stream, drained to its End aggregate.
-    val aggregate = outlets.invoke(outletId = "weather", inputJson = """{"city":"Berlin"}""", ucanToken = ucanToken).aggregate()
+    // list and get read the context's registered outlets.
+    val weather = outlets.list().first { it.name == "weather" }
+    println("Registered at: ${outlets.get(weather.outletId).registeredAt}")
+
+    // invoke: one stream, drained to its End aggregate.
+    val aggregate =
+        outlets.invoke(outletId = weather.outletId, inputJson = """{"city":"Berlin"}""", ucanToken = ucanToken).aggregate()
     println("Aggregate: ${aggregate.value}")
 
-    // ctx.outlets.sessions.invoke: calls through an open session.
-    val sessionId = outlets.sessions.open(outletId = "weather", sourceContextId = "ctx-source-id")
-    val output = outlets.sessions.invoke(sessionId = sessionId, input = """{"city":"Paris"}""", ucanToken = ucanToken)
+    // sessions.open, sessions.invoke, sessions.close: calls through an open session.
+    val sessionId = outlets.sessions.open(outletId = weather.outletId, sourceContextId = sourceContextId)
+    val output = outlets.sessions.invoke(sessionId = sessionId, inputJson = """{"city":"Paris"}""", ucanToken = ucanToken)
     println("Session output: $output")
     outlets.sessions.close(sessionId)
+
+    // invokeCrossContext: an outlet of another context, from this one.
+    val crossOutput =
+        outlets.invokeCrossContext(
+            InvokeCrossContextOptions(
+                target = targetContextId,
+                outletId = weather.outletId,
+                inputJson = """{"city":"Rome"}""",
+                ucanToken = ucanToken,
+                chainDepth = 0u,
+            ),
+        )
+    println("Cross-context output: $crossOutput")
 }
 ```
 
-`register(definition)` takes an `OutletDefinition` whose `kind` (`OutletKind.QUERY` or `OutletKind.ACTION`) has no default. `get`, `list`, `verify`, `update` and `deregister` read and change the context's registered outlets. `offers` proposes, accepts, revokes and lists outlet interfaces with other contexts, and `invokeCrossContext(InvokeCrossContextOptions(...))` invokes an outlet of another context.
+Omit `ttlSeconds` and the session persists for the lifetime of the context; set it and the outlet's context garbage-collects the session once it expires (spec 06 §6.2.1).
+
+`register(definition)` takes an `OutletDefinition` whose `kind` (`OutletKind.QUERY` or `OutletKind.ACTION`) has no default; the bridge validates the definition and then refuses with `SCP-OUTLET-6036`, because no code builds the outlet Commit until SCP-342. `update(definition)` and `deregister(outletId)` refuse with `SCP-OUTLET-6036` for the same reason, after the bridge validates their argument and before any lookup. `verify(outletId)` refuses an outlet the context does not hold with `SCP-OUTLET-6002` and a registered one with `SCP-OUTLET-6037`, because no executor runs test vectors until SCP-026. `offers` proposes, accepts, revokes and lists outlet interfaces with other contexts. Every verb throws the `ScpException` variant and code the bridge raised.
 
 ## Requirements
 

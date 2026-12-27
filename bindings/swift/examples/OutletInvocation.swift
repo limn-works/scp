@@ -1,7 +1,8 @@
-// Outlet invocation: register an outlet and invoke it within a context.
+// Outlet registration: register an outlet in a context and list the outlets
+// the context holds.
 //
-// Demonstrates OutletDefinition construction and outlet invocation through
-// an explicit `SCP` instance (ADR-048).
+// Demonstrates OutletDefinition construction and the `ctx.outlets` namespace
+// on a context of an explicit `SCP` instance (ADR-048).
 
 import CryptoKit
 import Foundation
@@ -33,25 +34,26 @@ struct OutletInvocation {
             messageCatalog: []
         )
 
-        let handle = try await scp.contextCreate(identity: identity, params: contextParams())
+        let ctx = try await Context.create(scp: scp, identity: identity, params: contextParams())
 
-        // Today this throws ScpError.Outlet with SCP-OUTLET-6036: no outlet
-        // Commit can be built and no operator signature verified until SCP-342.
-        let outletId = try await scp.outletRegister(handle: handle, definition: weatherOutlet)
-        print("Registered outlet: \(outletId)")
+        // The bridge validates the definition, then refuses with
+        // ScpError.Outlet SCP-OUTLET-6036: no outlet Commit can be built and no
+        // operator signature verified until SCP-342.
+        do {
+            let outletId = try await ctx.outlets.register(definition: weatherOutlet)
+            print("Registered outlet: \(outletId.raw)")
+        } catch let ScpError.Outlet(msg, code) {
+            print("Registration refused (\(code)): \(msg)")
+        }
 
-        let resultJson = try await scp.outletInvoke(
-            handle: handle,
-            outletId: "weather",
-            inputJson: #"{"city":"Berlin"}"#,
-            identity: identity,
-            ucanToken: nil,
-            proofTokens: nil,
-            spendingUcanJwt: nil
-        )
-        print("Weather result: \(resultJson)")
+        // List what the context holds: nothing, until registration succeeds.
+        // The README's Outlets section shows invoke, sessions and
+        // invokeCrossContext on a registered outlet.
+        for outlet in try await ctx.outlets.list() {
+            print("\(outlet.name) (\(outlet.outletId.raw)) registered at \(outlet.registeredAt)")
+        }
 
-        try await scp.contextClose(handle: handle, identity: identity)
+        try await ctx.close()
     }
 
     /// An encrypted context whose ceiling lets its admin register and call outlets.

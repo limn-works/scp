@@ -185,7 +185,6 @@ from scp_sdk.outlets import (
     OutletStreamChunk,
     RegisteredOutlet,
     SagaResult,
-    SessionId,
     SessionsNamespace,
     StreamingSagaHandle,
     TestVector,
@@ -315,6 +314,7 @@ from scp_sdk.trust import (
 from scp_sdk.types import (
     Capability,
     CeilingPolicy,
+    ContextId,
     ContextMode,
     ContextNodeList,
     ContextNodeLists,
@@ -324,9 +324,11 @@ from scp_sdk.types import (
     MemberRole,
     MemoryScope,
     Message,
+    OutletId,
     PromotionPolicy,
     Provenance,
     ProvenanceQuality,
+    SessionId,
     SourceType,
 )
 from scp_sdk.ucan import UcanToken
@@ -406,6 +408,7 @@ __all__ = [
     "ContainsNone",
     "Context",
     "ContextError",
+    "ContextId",
     "ContextMode",
     "ContextNodeList",
     "ContextNodeLists",
@@ -469,6 +472,7 @@ __all__ = [
     "OutletDefinition",
     "OutletError",
     "OutletField",
+    "OutletId",
     "OutletKind",
     "OutletMessageTemplate",
     "OutletNamespace",

@@ -2,8 +2,9 @@
 //
 // The engine is a `uniffi.scp.Scp` built with UniFFI's `NoPointer` constructor
 // (the McpClientConnectSseTest pattern): each outlet method it overrides records
-// its arguments and answers from the fixture it was built with, so the tests
-// drive the real `SCP` forwarders and the real namespace with no native library.
+// its arguments and answers from the fixture it was built with, or throws the
+// failure it was built with, so the tests drive the real `SCP` forwarders and
+// the real namespace with no native library.
 
 package works.limn.scp
 
@@ -38,37 +39,67 @@ internal data class NativeCall(
  * An engine that records every outlet call. [registered] maps an outlet id to
  * the terms JSON `outletGet` returns; an id it lacks raises `SCP-OUTLET-6002`,
  * as the bridge does. [listed] and [interfaces] are what `outletList` and
- * `outletInterfaceList` return.
+ * `outletInterfaceList` return. [returnedId], when set, replaces the id
+ * `outletRegister` and `outletSessionCreate` return. [failure], when set, is
+ * thrown by every outlet call after the call is recorded, as a bridge refusal.
+ * `outletUpdate` and `outletDeregister` throw `SCP-OUTLET-6036` as the bridge
+ * stubs do (SCP-342).
  */
 internal class OutletRecordingNativeScp(
     private val registered: Map<String, String> = emptyMap(),
     private val listed: List<String> = emptyList(),
     private val interfaces: List<String> = emptyList(),
+    private val returnedId: String? = null,
+    private val failure: ScpException? = null,
 ) : NativeScp(NoPointer) {
     val calls = mutableListOf<NativeCall>()
 
     // `SCP`'s finalizer reads the instance id, which the `NoPointer` base cannot answer.
     override fun instanceId(): ULong = 0UL
 
+    private fun record(
+        op: String,
+        args: List<Any?>,
+    ) {
+        calls += NativeCall(op, args)
+        failure?.let { throw it }
+    }
+
     override suspend fun outletRegister(
         handle: ContextHandle,
         definition: OutletDefinition,
     ): String {
-        calls += NativeCall("outletRegister", listOf(handle, definition))
-        return REGISTERED_ID
+        record("outletRegister", listOf(handle, definition))
+        return returnedId ?: REGISTERED_ID
+    }
+
+    override suspend fun outletUpdate(
+        handle: ContextHandle,
+        definition: OutletDefinition,
+    ): String {
+        record("outletUpdate", listOf(handle, definition))
+        throw ScpException.Outlet(msg = "no outlet Commit can be built", code = NO_OUTLET_COMMIT_CODE)
+    }
+
+    override suspend fun outletDeregister(
+        handle: ContextHandle,
+        outletId: String,
+    ) {
+        record("outletDeregister", listOf(handle, outletId))
+        throw ScpException.Outlet(msg = "no outlet Commit can be built", code = NO_OUTLET_COMMIT_CODE)
     }
 
     override suspend fun outletGet(
         handle: ContextHandle,
         outletId: String,
     ): String {
-        calls += NativeCall("outletGet", listOf(handle, outletId))
+        record("outletGet", listOf(handle, outletId))
         return registered[outletId]
             ?: throw ScpException.Outlet(msg = "outlet '$outletId' not found", code = "SCP-OUTLET-6002")
     }
 
     override suspend fun outletList(handle: ContextHandle): List<String> {
-        calls += NativeCall("outletList", listOf(handle))
+        record("outletList", listOf(handle))
         return listed
     }
 
@@ -76,14 +107,14 @@ internal class OutletRecordingNativeScp(
         handle: ContextHandle,
         outletId: String,
     ): OutletVerificationResult {
-        calls += NativeCall("outletVerify", listOf(handle, outletId))
+        record("outletVerify", listOf(handle, outletId))
         return OutletVerificationResult(outletId = outletId, passed = true, failures = emptyList())
     }
 
     @Suppress("LongParameterList")
     override suspend fun outletInvokeCrossContext(
         sourceHandle: ContextHandle,
-        targetHandle: ContextHandle,
+        targetContextId: String,
         outletId: String,
         inputJson: String,
         identity: Identity,
@@ -91,11 +122,10 @@ internal class OutletRecordingNativeScp(
         chainDepth: UByte,
         proofTokens: List<String>?,
     ): String {
-        calls +=
-            NativeCall(
-                "outletInvokeCrossContext",
-                listOf(sourceHandle, targetHandle, outletId, inputJson, identity, ucanToken, chainDepth, proofTokens),
-            )
+        record(
+            "outletInvokeCrossContext",
+            listOf(sourceHandle, targetContextId, outletId, inputJson, identity, ucanToken, chainDepth, proofTokens),
+        )
         return CROSS_CONTEXT_OUTPUT
     }
 
@@ -105,8 +135,8 @@ internal class OutletRecordingNativeScp(
         sourceContextId: String,
         ttlSeconds: ULong?,
     ): String {
-        calls += NativeCall("outletSessionCreate", listOf(handle, outletId, sourceContextId, ttlSeconds))
-        return SESSION_ID
+        record("outletSessionCreate", listOf(handle, outletId, sourceContextId, ttlSeconds))
+        return returnedId ?: SESSION_ID
     }
 
     @Suppress("LongParameterList")
@@ -118,8 +148,7 @@ internal class OutletRecordingNativeScp(
         ucanToken: String,
         proofTokens: List<String>?,
     ): String {
-        calls +=
-            NativeCall("outletSessionInvoke", listOf(handle, sessionId, inputJson, identity, ucanToken, proofTokens))
+        record("outletSessionInvoke", listOf(handle, sessionId, inputJson, identity, ucanToken, proofTokens))
         return SESSION_OUTPUT
     }
 
@@ -127,7 +156,7 @@ internal class OutletRecordingNativeScp(
         handle: ContextHandle,
         sessionId: String,
     ) {
-        calls += NativeCall("outletSessionClose", listOf(handle, sessionId))
+        record("outletSessionClose", listOf(handle, sessionId))
     }
 
     override suspend fun outletInterfaceExpose(
@@ -136,7 +165,7 @@ internal class OutletRecordingNativeScp(
         targetContextId: String,
         rateLimitJson: String?,
     ): String {
-        calls += NativeCall("outletInterfaceExpose", listOf(handle, outletId, targetContextId, rateLimitJson))
+        record("outletInterfaceExpose", listOf(handle, outletId, targetContextId, rateLimitJson))
         return OFFER_JSON
     }
 
@@ -144,7 +173,7 @@ internal class OutletRecordingNativeScp(
         handle: ContextHandle,
         interfaceJson: String,
     ): String {
-        calls += NativeCall("outletInterfaceAccept", listOf(handle, interfaceJson))
+        record("outletInterfaceAccept", listOf(handle, interfaceJson))
         return INTERFACE_JSON
     }
 
@@ -152,12 +181,12 @@ internal class OutletRecordingNativeScp(
         handle: ContextHandle,
         interfaceIdHex: String,
     ): String {
-        calls += NativeCall("outletInterfaceRevoke", listOf(handle, interfaceIdHex))
+        record("outletInterfaceRevoke", listOf(handle, interfaceIdHex))
         return REVOKED_JSON
     }
 
     override suspend fun outletInterfaceList(handle: ContextHandle): List<String> {
-        calls += NativeCall("outletInterfaceList", listOf(handle))
+        record("outletInterfaceList", listOf(handle))
         return interfaces
     }
 
@@ -173,7 +202,20 @@ internal class OutletRecordingNativeScp(
         timeoutMs: UInt?,
         estimatedChunkCount: UInt?,
     ): String {
-        calls += NativeCall("outletStreamOpen", listOf(handle, outletId, inputJson, callerDid, ucanToken))
+        record(
+            "outletStreamOpen",
+            listOf(
+                handle,
+                outletId,
+                inputJson,
+                callerDid,
+                ucanToken,
+                proofTokens,
+                spendingUcan,
+                timeoutMs,
+                estimatedChunkCount,
+            ),
+        )
         return STREAM_ID
     }
 
@@ -182,7 +224,7 @@ internal class OutletRecordingNativeScp(
         callerDid: String,
         grant: UInt,
     ) {
-        calls += NativeCall("outletStreamGrantCredit", listOf(handleId, callerDid, grant))
+        record("outletStreamGrantCredit", listOf(handleId, callerDid, grant))
     }
 
     internal companion object {
@@ -194,6 +236,7 @@ internal class OutletRecordingNativeScp(
         const val OFFER_JSON = """{"offer":1}"""
         const val INTERFACE_JSON = """{"interface":1}"""
         const val REVOKED_JSON = """{"revoked":1}"""
+        const val NO_OUTLET_COMMIT_CODE = "SCP-OUTLET-6036"
     }
 }
 
@@ -221,7 +264,10 @@ internal fun outletDefinition(
         messageCatalog = emptyList(),
     )
 
-/** The serde form of one `OutletRegistrationTerms`, with [kind] written verbatim. */
+/**
+ * The bridge form of one `OutletRegistrationTerms`: its serde JSON with [kind]
+ * written verbatim and `registered_at` as a decimal string.
+ */
 internal fun termsObject(
     outletId: String,
     kind: String = "Query",
@@ -239,7 +285,7 @@ internal fun termsObject(
         putJsonArray("test_vectors") {}
         put("cost", null as String?)
         putJsonArray("message_catalog") {}
-        put("registered_at", 1_700_000_000_000L)
+        put("registered_at", "1700000000000")
     }
 
 /** A namespace bound to a fresh context handle and [OUTLET_CALLER_DID], over [engine]. */

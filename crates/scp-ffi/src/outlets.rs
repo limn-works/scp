@@ -32,6 +32,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use scp_clock::Clock;
 use scp_ffi_common::error_codes as codes;
+use scp_ffi_common::outlet_terms::RegistrationChange;
 
 use crate::error::ScpPyError;
 use crate::runtime::PyBridgeInstance;
@@ -217,33 +218,32 @@ pub(crate) fn active_outlet_role_state(
     .map_err(Into::into)
 }
 
-/// Refuses to register an outlet in an SCP context on the given bridge
-/// instance, after validating the registration.
+/// Refuses a registration change (`change`: `outlet_register` or
+/// `outlet_update`) in an SCP context on the given bridge instance, after
+/// validating the registration. Both exports share this one body, so an update
+/// validates exactly what a registration validates.
 ///
-/// An outlet is registered only by a Commit that carries its
+/// An outlet is registered or updated only by a Commit that carries its
 /// `OutletRegistered` leaf, and a member invokes it only once it holds a body
 /// whose operator signature verifies (`05-contexts.md` §5.4 "Registration and
 /// its policy"). No code builds that Commit or verifies that signature yet
 /// (SCP-342), so this converts and validates the registration, runs the
-/// lifecycle gate, and then refuses with `SCP-OUTLET-6036`, installing
-/// nothing. See ADR-013 §4.
+/// lifecycle gate and the registrant's capability check, and then refuses
+/// with `SCP-OUTLET-6036`, looking up no name and installing nothing. See
+/// ADR-013 §4.
 fn outlet_register_impl(
     py: Python<'_>,
     bi: &PyBridgeInstance,
     context_id: &str,
     registration: &Bound<'_, PyDict>,
+    change: RegistrationChange,
 ) -> PyResult<String> {
     validate::validate_context_id(context_id)?;
     let core_registration = registration_terms(registration)?;
 
     // The gate runs after the input validation above.
-    let role_state = active_outlet_role_state(
-        py,
-        bi,
-        context_id,
-        "register outlet in context",
-        codes::OUTLET_6003,
-    )?;
+    let role_state =
+        active_outlet_role_state(py, bi, context_id, change.verb(), change.gate_code())?;
     // The registrant's `outlet:register` capability and every check that
     // reads the registration alone, with the error registration reports for
     // each. The registrant is the context creator: this entry point receives
@@ -254,9 +254,31 @@ fn outlet_register_impl(
 
     // Stub — see SCP-342
     Err(ScpPyError::ContextError {
-        message: format!(
-            "outlet registration unavailable: no outlet Commit can be built and no operator signature verified in context '{context_id}'"
-        ),
+        message: change.unavailable(context_id),
+        code: codes::OUTLET_6036.to_owned(),
+    }
+    .into())
+}
+
+/// Refuses to deregister outlet `outlet_id`.
+///
+/// A deregistration is an outlet Commit too (`05-contexts.md` §5.4
+/// "Registration and its policy"), and no code builds one yet (SCP-342), so
+/// this validates both ids, runs the lifecycle gate, and then refuses with
+/// `SCP-OUTLET-6036`, looking up nothing and removing nothing.
+fn outlet_deregister_impl(
+    py: Python<'_>,
+    bi: &PyBridgeInstance,
+    context_id: &str,
+    outlet_id: &str,
+) -> PyResult<()> {
+    let change = RegistrationChange::Deregister;
+    validate::validate_context_id(context_id)?;
+    validate::validate_outlet_id(outlet_id)?;
+    active_outlet_role_state(py, bi, context_id, change.verb(), change.gate_code())?;
+    // Stub — see SCP-342
+    Err(ScpPyError::ContextError {
+        message: change.unavailable(context_id),
         code: codes::OUTLET_6036.to_owned(),
     }
     .into())
@@ -754,18 +776,21 @@ fn outlet_list_impl(
     let outlets =
         crate::actor_wait::block_on_released(py, supervisor.registered_outlets(context_id))?
             .map_err(ScpPyError::from)?;
-    outlets
-        .iter()
-        .map(|terms| {
-            serde_json::to_string(terms).map_err(|e| {
-                ScpPyError::ContextError {
-                    message: format!("failed to serialize outlet '{}': {e}", terms.outlet_id),
-                    code: codes::OUTLET_6001.to_owned(),
-                }
-                .into()
-            })
-        })
-        .collect()
+    outlets.iter().map(registry_json).collect()
+}
+
+/// The registry-read JSON of `terms`, the rendering every bridge shares
+/// (`scp_ffi_common::outlet_terms::outlet_terms_json`: `registered_at` as a
+/// decimal string), or `ContextError` with `SCP-OUTLET-6001` when it does not
+/// serialize.
+fn registry_json(terms: &scp_core::context::outlets::OutletRegistrationTerms) -> PyResult<String> {
+    scp_ffi_common::outlet_terms::outlet_terms_json(terms).map_err(|e| {
+        ScpPyError::ContextError {
+            message: e.message,
+            code: e.code.to_owned(),
+        }
+        .into()
+    })
 }
 
 /// The JSON of the `OutletRegistrationTerms` of outlet `outlet_id` in
@@ -795,13 +820,7 @@ fn outlet_get_impl(
             message: format!("outlet '{outlet_id}' not found in context '{context_id}'"),
             code: codes::OUTLET_6002.to_owned(),
         })?;
-    serde_json::to_string(terms).map_err(|e| {
-        ScpPyError::ContextError {
-            message: format!("failed to serialize outlet '{outlet_id}': {e}"),
-            code: codes::OUTLET_6001.to_owned(),
-        }
-        .into()
-    })
+    registry_json(terms)
 }
 
 /// The cross-context outlet interfaces `context_id` holds (`06-*.md`
@@ -2201,7 +2220,68 @@ impl crate::scp::PyScp {
         registration: &Bound<'_, PyDict>,
     ) -> PyResult<String> {
         let bi = &*self.inner;
-        outlet_register_impl(py, bi, context_id, registration)
+        outlet_register_impl(
+            py,
+            bi,
+            context_id,
+            registration,
+            RegistrationChange::Register,
+        )
+    }
+
+    /// Updates an outlet's registration within an SCP context.
+    ///
+    /// An update changes a registration, so it needs the outlet Commit and
+    /// the operator signature that `outlet_register` needs (`05-contexts.md`
+    /// §5.4 "Registration and its policy", SCP-342). This call validates
+    /// `registration` as `outlet_register` does, runs the lifecycle gate, and
+    /// refuses before any name lookup; it changes nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `context_id` — The ID of the context that holds the outlet.
+    /// * `registration` — The new registration, in `outlet_register`'s form.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValidationError` for a malformed registration.
+    /// Raises `ContextError` (`SCP-OUTLET-6003`) if the context is not `Active`.
+    /// Raises `ContextError` if the registration fails a schema or operator
+    /// check.
+    /// Otherwise raises `ContextError` (`SCP-OUTLET-6036`).
+    #[pyo3(name = "outlet_update")]
+    pub fn outlet_update(
+        &self,
+        py: Python<'_>,
+        context_id: &str,
+        registration: &Bound<'_, PyDict>,
+    ) -> PyResult<String> {
+        let bi = &*self.inner;
+        outlet_register_impl(py, bi, context_id, registration, RegistrationChange::Update)
+    }
+
+    /// Deregisters an outlet from an SCP context.
+    ///
+    /// A deregistration is an outlet Commit (`05-contexts.md` §5.4
+    /// "Registration and its policy", SCP-342), so this call validates
+    /// `outlet_id`, runs the lifecycle gate, and refuses before any lookup;
+    /// it removes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValidationError` for a malformed `context_id` or `outlet_id`.
+    /// Raises `ContextError` (`SCP-OUTLET-6015`) if the context is not
+    /// `Active`.
+    /// Otherwise raises `ContextError` (`SCP-OUTLET-6036`).
+    #[pyo3(name = "outlet_deregister")]
+    pub fn outlet_deregister(
+        &self,
+        py: Python<'_>,
+        context_id: &str,
+        outlet_id: &str,
+    ) -> PyResult<()> {
+        let bi = &*self.inner;
+        outlet_deregister_impl(py, bi, context_id, outlet_id)
     }
 
     /// Invokes an outlet within an SCP context, fully wired through the

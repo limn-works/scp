@@ -63,7 +63,6 @@ import {
   NATIVE_ADDON_LOAD_FAILED_CODE,
   type NativeNodeStart,
   type NativeAddon as RawNativeAddon,
-  toNapiOutletDefinition,
 } from "./internal/native";
 import { assertTestEnvironment } from "./internal/test-guard";
 import { McpClient, McpServer } from "./mcp";
@@ -96,7 +95,6 @@ import type {
   GradedChallenge,
   InviteMemberOutcome,
   MemberRole,
-  OutletDefinition,
   ParticipationProfile,
   RequireParticipation,
   SagaResult,
@@ -3320,129 +3318,6 @@ export class SCP {
   // ───────────────────────────────────────────────────────────────────────
 
   /**
-   * Validates `definition`, runs the lifecycle gate and the `outlet:register`
-   * check, then rejects with `SCP-OUTLET-6036` and installs nothing: no outlet
-   * Commit can be built and no operator signature verified until SCP-342.
-   */
-  async outletRegister(context: Context, definition: OutletDefinition): Promise<string> {
-    const handle = contextHandle("outletRegister", "context", context);
-    try {
-      // `#native` is the raw napi addon, whose `NapiOutletDefinition` uses
-      // different field names than the public `OutletDefinition`.
-      const napiDef = toNapiOutletDefinition(definition);
-      return await (
-        this.#native.outletRegister as (h: unknown, d: typeof napiDef) => Promise<string>
-      )(handle, napiDef);
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
-  async outletInvoke(
-    context: Context,
-    outletId: string,
-    inputJson: string,
-    identityDid: string,
-    ucanToken: string,
-    proofTokens?: readonly string[],
-    spendingUcanJwt?: string,
-  ): Promise<string> {
-    const handle = contextHandle("outletInvoke", "context", context);
-    const bridge = await getBridge(this);
-    return bridge.outletInvoke(
-      handle,
-      outletId,
-      inputJson,
-      identityDid,
-      ucanToken,
-      proofTokens,
-      spendingUcanJwt,
-    );
-  }
-
-  /**
-   * Runs the lifecycle gate, then rejects: with `SCP-OUTLET-6002` for an outlet
-   * the context does not hold, and with `SCP-OUTLET-6037` for a registered one,
-   * because no executor runs an outlet's test vectors until SCP-026.
-   */
-  async outletVerify(context: Context, outletId: string): Promise<unknown> {
-    const handle = contextHandle("outletVerify", "context", context);
-    try {
-      return await (this.#native.outletVerify as (h: unknown, t: string) => Promise<unknown>)(
-        handle,
-        outletId,
-      );
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
-  /**
-   * Returns the `OutletRegistrationTerms` JSON of the outlet `outletId`.
-   * Rejects with `SCP-OUTLET-6002` for an outlet the context does not hold.
-   */
-  async outletGet(context: Context, outletId: string): Promise<string> {
-    const handle = contextHandle("outletGet", "context", context);
-    try {
-      return await (this.#native.outletGet as (h: unknown, o: string) => Promise<string>)(
-        handle,
-        outletId,
-      );
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
-  /** Returns one `OutletRegistrationTerms` JSON object per outlet the context holds. */
-  async outletList(context: Context): Promise<string[]> {
-    const handle = contextHandle("outletList", "context", context);
-    try {
-      return await (this.#native.outletList as (h: unknown) => Promise<string[]>)(handle);
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
-  async outletInvokeCrossContext(
-    sourceContext: Context,
-    targetContext: Context,
-    outletId: string,
-    inputJson: string,
-    invokerDid: string,
-    ucanToken: string,
-    chainDepth: number,
-    proofTokens?: readonly string[],
-  ): Promise<string> {
-    const sourceHandle = contextHandle("outletInvokeCrossContext", "sourceContext", sourceContext);
-    const targetHandle = contextHandle("outletInvokeCrossContext", "targetContext", targetContext);
-    try {
-      return await (
-        this.#native.outletInvokeCrossContext as (
-          s: unknown,
-          t: unknown,
-          outlet: string,
-          input: string,
-          did: string,
-          ucan: string,
-          depth: number,
-          proofs: readonly string[] | undefined,
-        ) => Promise<string>
-      )(
-        sourceHandle,
-        targetHandle,
-        outletId,
-        inputJson,
-        invokerDid,
-        ucanToken,
-        chainDepth,
-        proofTokens,
-      );
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
-  /**
    * Runs the §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a).
    *
    * The saga either commits — resolving to a {@link SagaResult} carrying the
@@ -3651,97 +3526,6 @@ export class SCP {
       )(sagaId, callerDid);
     } catch (e) {
       throw mapSagaError(e);
-    }
-  }
-
-  async outletSessionCreate(
-    context: Context,
-    outletId: string,
-    sourceContextId: string,
-    ttlSeconds?: number,
-  ): Promise<string> {
-    const handle = contextHandle("outletSessionCreate", "context", context);
-    try {
-      return await (
-        this.#native.outletSessionCreate as (
-          h: unknown,
-          t: string,
-          s: string,
-          ttl: number | undefined,
-        ) => Promise<string>
-      )(handle, outletId, sourceContextId, ttlSeconds);
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
-  async outletSessionInvoke(
-    context: Context,
-    sessionId: string,
-    inputJson: string,
-    invokerDid: string,
-    ucanToken: string,
-    proofTokens?: readonly string[],
-  ): Promise<string> {
-    const handle = contextHandle("outletSessionInvoke", "context", context);
-    return await (
-      this.#native.outletSessionInvoke as (
-        h: unknown,
-        sid: string,
-        input: string,
-        did: string,
-        ucan: string,
-        proofs: readonly string[] | undefined,
-      ) => Promise<string>
-    )(handle, sessionId, inputJson, invokerDid, ucanToken, proofTokens);
-  }
-
-  async outletSessionClose(context: Context, sessionId: string): Promise<void> {
-    const handle = contextHandle("outletSessionClose", "context", context);
-    await (this.#native.outletSessionClose as (h: unknown, sid: string) => Promise<void>)(
-      handle,
-      sessionId,
-    );
-  }
-
-  async outletInterfaceExpose(
-    context: Context,
-    outletId: string,
-    targetContextId: string,
-    rateLimitJson?: string,
-  ): Promise<string> {
-    const handle = contextHandle("outletInterfaceExpose", "context", context);
-    return await (
-      this.#native.outletInterfaceExpose as (
-        h: unknown,
-        t: string,
-        tc: string,
-        rl: string | undefined,
-      ) => Promise<string>
-    )(handle, outletId, targetContextId, rateLimitJson);
-  }
-
-  async outletInterfaceAccept(context: Context, interfaceJson: string): Promise<string> {
-    const handle = contextHandle("outletInterfaceAccept", "context", context);
-    return await (
-      this.#native.outletInterfaceAccept as (h: unknown, ij: string) => Promise<string>
-    )(handle, interfaceJson);
-  }
-
-  async outletInterfaceRevoke(context: Context, interfaceIdHex: string): Promise<string> {
-    const handle = contextHandle("outletInterfaceRevoke", "context", context);
-    return await (
-      this.#native.outletInterfaceRevoke as (h: unknown, id: string) => Promise<string>
-    )(handle, interfaceIdHex);
-  }
-
-  /** Returns one `OutletInterface` JSON object per interface the context has established. */
-  async outletInterfaceList(context: Context): Promise<string[]> {
-    const handle = contextHandle("outletInterfaceList", "context", context);
-    try {
-      return await (this.#native.outletInterfaceList as (h: unknown) => Promise<string[]>)(handle);
-    } catch (err) {
-      throw mapBridgeError(err);
     }
   }
 

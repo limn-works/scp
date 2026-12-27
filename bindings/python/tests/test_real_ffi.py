@@ -42,6 +42,7 @@ from scp_sdk.errors import (
     ScpError,
     UcanPermissionError,
     ValidationError,
+    _coded_bridge_error,
 )
 from scp_sdk.governance import ChildContextOperator, ChildContextProposal, ChildParams
 from scp_sdk.outlets import OutletRegistrationPolicy
@@ -795,9 +796,11 @@ class TestOutlets:
             },
         )
         # No bridge builds the outlet Commit yet (SCP-342), so a valid
-        # registration refuses with SCP-OUTLET-6036 and installs nothing.
-        with pytest.raises(OutletError) as refused:
-            await scp.outlet_register(
+        # registration refuses with SCP-OUTLET-6036 and installs nothing. The
+        # raw registration dict goes to the PyO3 export itself, because the
+        # SDK's internal forwarder takes only an OutletDefinition.
+        with pytest.raises(Exception) as raised:
+            scp._native.outlet_register(
                 handle.context_id,
                 {
                     "name": "test_outlet",
@@ -826,10 +829,12 @@ class TestOutlets:
                     },
                 },
             )
-        assert refused.value.code == "SCP-OUTLET-6036"
+        refused = _coded_bridge_error(raised.value)
+        assert isinstance(refused, OutletError)
+        assert refused.code == "SCP-OUTLET-6036"
         # The refusal installed nothing, so verification finds no outlet.
         with pytest.raises(OutletError) as absent:
-            await scp.outlet_verify(handle.context_id, "outlet-test_outlet")
+            await scp._outlet_verify(handle.context_id, "outlet-test_outlet")
         assert absent.value.code == "SCP-OUTLET-6002"
 
     async def test_a_typed_definition_passes_validation_and_refuses_with_outlet_6036(
@@ -875,7 +880,7 @@ class TestOutlets:
         # validation code before its SCP-OUTLET-6036 refusal (SCP-342), so the
         # refusal code shows the SDK carried every term.
         with pytest.raises(OutletError) as refused:
-            await scp.outlet_register(handle.context_id, definition)
+            await scp._outlet_register(handle.context_id, definition)
         assert refused.value.code == "SCP-OUTLET-6036"
 
 

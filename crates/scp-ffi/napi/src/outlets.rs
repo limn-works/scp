@@ -11,6 +11,7 @@
 use napi_derive::napi;
 use scp_clock::Clock;
 use scp_ffi_common::error_codes as codes;
+use scp_ffi_common::outlet_terms::RegistrationChange;
 use scp_ffi_common::validate::{validate_did, validate_outlet_id, validate_ucan_token};
 
 use crate::context::NapiContextHandle;
@@ -372,18 +373,22 @@ fn outlet_definition_terms(
 // Bridge functions
 // ---------------------------------------------------------------------------
 
-/// Per-bridge-instance implementation of [`Scp::outlet_register`](crate::scp::Scp::outlet_register).
+/// Per-bridge-instance implementation of [`Scp::outlet_register`](crate::scp::Scp::outlet_register)
+/// and [`Scp::outlet_update`](crate::scp::Scp::outlet_update), named by
+/// `change`.
 ///
-/// An outlet enters the registry only through an outlet Commit whose operator
-/// signature verifies (`05-contexts.md` §5.4 "Registration and its policy").
-/// No code builds that Commit or verifies that signature yet (SCP-342), so this
-/// converts and validates the definition, runs the lifecycle gate, and then
-/// refuses with `SCP-OUTLET-6036`, installing nothing and building no UCAN
-/// state.
+/// An outlet enters or changes in the registry only through an outlet Commit
+/// whose operator signature verifies (`05-contexts.md` §5.4 "Registration and
+/// its policy"). No code builds that Commit or verifies that signature yet
+/// (SCP-342), so this converts and validates the definition, runs the
+/// lifecycle gate and the registrant's capability check, and then refuses
+/// with `SCP-OUTLET-6036`, looking up no name, installing nothing and building
+/// no UCAN state. An update validates exactly what a registration validates.
 pub(crate) async fn outlet_register_on(
     bi: &crate::runtime::NapiBridgeInstance,
     handle: &NapiContextHandle,
     definition: NapiOutletDefinition,
+    change: RegistrationChange,
 ) -> napi::Result<String> {
     crate::napi_check_handle!(&bi.core, handle);
 
@@ -397,8 +402,8 @@ pub(crate) async fn outlet_register_on(
     let role_state = crate::runtime::active_role_state_before_authz(
         bi,
         &context_id,
-        "register outlet in context",
-        outlet_refusal(codes::OUTLET_6003),
+        change.verb(),
+        outlet_refusal(change.gate_code()),
     )
     .await
     .map_err(napi::Error::from)?;
@@ -416,9 +421,44 @@ pub(crate) async fn outlet_register_on(
 
     // Stub — see SCP-342
     Err(ScpNapiError::Outlet {
-        message: format!(
-            "outlet registration unavailable: no outlet Commit can be built and no operator signature verified in context '{context_id}'"
-        ),
+        message: change.unavailable(&context_id),
+        code: codes::OUTLET_6036.to_owned(),
+    }
+    .into())
+}
+
+/// Per-bridge-instance implementation of [`Scp::outlet_deregister`](crate::scp::Scp::outlet_deregister).
+///
+/// A deregistration is an outlet Commit too (`05-contexts.md` §5.4
+/// "Registration and its policy"), and no code builds one yet (SCP-342), so
+/// this validates `outlet_id`, runs the lifecycle gate, and then refuses with
+/// `SCP-OUTLET-6036`, looking up nothing and removing nothing.
+///
+/// # Errors
+///
+/// `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-*` for a
+/// malformed `outlet_id`, `SCP-OUTLET-6015` when the supervisor does not
+/// report the context `Active`, and otherwise `SCP-OUTLET-6036`.
+pub(crate) async fn outlet_deregister_on(
+    bi: &crate::runtime::NapiBridgeInstance,
+    handle: &NapiContextHandle,
+    outlet_id: String,
+) -> napi::Result<()> {
+    crate::napi_check_handle!(&bi.core, handle);
+    let change = RegistrationChange::Deregister;
+    validate_outlet_id(&outlet_id).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
+    let context_id = handle.context_id();
+    crate::runtime::require_active_context_before_authz(
+        bi,
+        &context_id,
+        change.verb(),
+        outlet_refusal(change.gate_code()),
+    )
+    .await
+    .map_err(napi::Error::from)?;
+    // Stub — see SCP-342
+    Err(ScpNapiError::Outlet {
+        message: change.unavailable(&context_id),
         code: codes::OUTLET_6036.to_owned(),
     }
     .into())
@@ -710,11 +750,22 @@ pub(crate) async fn outlet_verify_on(
 // ---------------------------------------------------------------------------
 
 /// Per-bridge-instance implementation of [`Scp::outlet_invoke_cross_context`](crate::scp::Scp::outlet_invoke_cross_context).
+///
+/// The target is named by its context id (spec 06 §6.2 `target_context`),
+/// not by a handle: its lifecycle gate asks the target's supervisor actor by
+/// that id, and its UCAN state is built from the ceiling of the role state
+/// that actor returns.
+///
+/// # Errors
+///
+/// `SCP-VALID-*` for a malformed `target_context_id`, `SCP-OUTLET-6011` when
+/// the target's actor does not report it `Active`, and the errors of the
+/// source gate, the chain-depth check and the UCAN pipeline.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn outlet_invoke_cross_context_on(
     bi: &crate::runtime::NapiBridgeInstance,
     source_handle: &NapiContextHandle,
-    target_handle: &NapiContextHandle,
+    target_context_id: String,
     outlet_id: String,
     input_json: String,
     invoker_did: String,
@@ -722,7 +773,9 @@ pub(crate) async fn outlet_invoke_cross_context_on(
     chain_depth: u8,
     proof_tokens: Option<Vec<String>>,
 ) -> napi::Result<String> {
-    crate::napi_check_handle!(&bi.core, source_handle, target_handle);
+    crate::napi_check_handle!(&bi.core, source_handle);
+    scp_ffi_common::validate::validate_context_id(&target_context_id)
+        .map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
     // Validate both contexts are active; the target gate also reads the target
     // context's role state for the UCAN pipeline below.
     let target_refusal = |msg: String| ScpNapiError::Outlet {
@@ -743,7 +796,7 @@ pub(crate) async fn outlet_invoke_cross_context_on(
 
     let target_role_state = crate::runtime::active_role_state_before_authz(
         bi,
-        &target_handle.context_id(),
+        &target_context_id,
         "use target context",
         target_refusal,
     )
@@ -751,7 +804,6 @@ pub(crate) async fn outlet_invoke_cross_context_on(
     .map_err(napi::Error::from)?;
 
     let source_context_id = source_handle.context_id();
-    let target_context_id = target_handle.context_id();
 
     // Validate chain depth (context-configurable, default 8 per ADR-043).
     let max_chain_depth = {
@@ -772,8 +824,14 @@ pub(crate) async fn outlet_invoke_cross_context_on(
         .into());
     }
 
-    // Ensure target context UCAN state is registered.
-    crate::runtime::ensure_registered(bi, target_handle)?;
+    // Ensure target context UCAN state is registered, built from the ceiling
+    // of the role state the target's actor returned above.
+    let target_ceiling: Vec<String> = target_role_state
+        .ceiling()
+        .iter()
+        .map(|capability| capability.name().into_owned())
+        .collect();
+    crate::runtime::ensure_registered_id(bi, &target_context_id, &target_ceiling)?;
 
     // Primary authorization: UCAN token validation via the full 11-step
     // ADR-016 pipeline against the TARGET context's ceiling.
@@ -1589,27 +1647,26 @@ async fn registered_outlets_on(
         .map_err(|e| napi::Error::from(ScpNapiError::from(e)))
 }
 
-/// The JSON of `terms`, or `SCP-OUTLET-6001` when it does not serialize.
-fn outlet_terms_json(
-    terms: &scp_core::context::outlets::OutletRegistrationTerms,
-) -> napi::Result<String> {
-    serde_json::to_string(terms).map_err(|e| {
-        napi::Error::from(ScpNapiError::Outlet {
-            message: format!("failed to serialize outlet '{}': {e}", terms.outlet_id),
-            code: codes::OUTLET_6001.to_owned(),
-        })
-    })
+impl From<scp_ffi_common::outlet_terms::OutletTermsJsonError> for ScpNapiError {
+    /// A registry-read rendering failure, `SCP-OUTLET-6001`.
+    fn from(e: scp_ffi_common::outlet_terms::OutletTermsJsonError) -> Self {
+        Self::Outlet {
+            message: e.message,
+            code: e.code.to_owned(),
+        }
+    }
 }
 
-/// The outlets `handle`'s context holds, each as the JSON of its
-/// `OutletRegistrationTerms`.
+/// The outlets `handle`'s context holds, each as the registry-read JSON of its
+/// `OutletRegistrationTerms` (`scp_ffi_common::outlet_terms::outlet_terms_json`).
 ///
 /// # Errors
 ///
 /// `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000` when
 /// no supervisor is attached, the supervisor's context error (by
-/// `classify_context_error`) for a context it does not serve or could not
-/// reach, and `SCP-OUTLET-6001` when a registration does not serialize.
+/// `classify_context_error`) for a context it does not serve, could not
+/// reach, or that is not `Active` (`SCP-CTX-2001`), and `SCP-OUTLET-6001`
+/// when a registration does not serialize.
 pub(crate) async fn outlet_list_on(
     bi: &crate::runtime::NapiBridgeInstance,
     handle: &NapiContextHandle,
@@ -1617,7 +1674,10 @@ pub(crate) async fn outlet_list_on(
     registered_outlets_on(bi, handle)
         .await?
         .iter()
-        .map(outlet_terms_json)
+        .map(|terms| {
+            scp_ffi_common::outlet_terms::outlet_terms_json(terms)
+                .map_err(|e| napi::Error::from(ScpNapiError::from(e)))
+        })
         .collect()
 }
 
@@ -1647,7 +1707,8 @@ pub(crate) async fn outlet_get_on(
                 code: codes::OUTLET_6002.to_owned(),
             })
         })?;
-    outlet_terms_json(terms)
+    scp_ffi_common::outlet_terms::outlet_terms_json(terms)
+        .map_err(|e| napi::Error::from(ScpNapiError::from(e)))
 }
 
 /// The cross-context outlet interfaces `handle`'s context holds (`06-*.md`
@@ -1785,7 +1846,7 @@ mod tests {
         };
         let outlet_id = scp_ffi_common::outlet_id::generate_outlet_id("napi-refused-probe");
 
-        let err = outlet_register_on(&bi, &handle, definition())
+        let err = outlet_register_on(&bi, &handle, definition(), RegistrationChange::Register)
             .await
             .expect_err("registration must refuse while no outlet Commit can be built");
         assert!(
@@ -1836,6 +1897,89 @@ mod tests {
             "verify must refuse an installed outlet with SCP-OUTLET-6037, got: {unavailable}"
         );
 
+        crate::runtime::remove_context(&bi, &ctx_id);
+    }
+
+    /// `outlet_update` validates its definition as `outlet_register` does and
+    /// `outlet_deregister` validates its outlet id; each then refuses a valid
+    /// request with `SCP-OUTLET-6036` (SCP-342) and a malformed one with its
+    /// validation code, never 6036. Both run through the JS entry points'
+    /// `run_*` bodies.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outlet_update_and_deregister_validate_then_refuse_with_6036() {
+        use crate::context::NapiContextHandle;
+
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let bi = std::sync::Arc::clone(&scp.inner);
+        let ctx_id = format!("ctx-napi-update-refused-{}", uuid::Uuid::new_v4());
+        let creator_did = "did:dht:z6MkNapiUpdateRefused";
+        crate::runtime::create_supervisor_context_with_ceiling_for_test(
+            &bi,
+            &ctx_id,
+            creator_did,
+            &["messages:write", "outlet:register"],
+        )
+        .await
+        .expect("create supervisor context");
+        let handle = NapiContextHandle::test_active_on(&bi, ctx_id.clone(), creator_did.to_owned());
+        let definition = |implementation_hash: Vec<u8>| NapiOutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
+            name: "napi-update-probe".to_owned(),
+            description: "probes the update refusal".to_owned(),
+            kind: NapiOutletKind::Action,
+            input_schema_json:
+                r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}}}"#
+                    .to_owned(),
+            output_schema_json: r#"{"type":"object"}"#.to_owned(),
+            test_vectors_json: None,
+            implementation_hash,
+            operator_did: creator_did.to_owned(),
+            cost: None,
+        };
+
+        let update = scp
+            .run_outlet_update(&handle, definition(vec![0xAB; 32]))
+            .await
+            .expect_err("outlet_update refuses until SCP-342");
+        assert!(
+            update.to_string().contains(codes::OUTLET_6036)
+                && update.to_string().contains("outlet update unavailable"),
+            "a valid update must refuse with SCP-OUTLET-6036, got: {update}"
+        );
+        let malformed = scp
+            .run_outlet_update(&handle, definition(vec![0xAB; 3]))
+            .await
+            .expect_err("a malformed update is refused");
+        assert!(
+            malformed.to_string().contains(codes::VALID_7038)
+                && !malformed.to_string().contains(codes::OUTLET_6036),
+            "a malformed update must refuse with its validation code, got: {malformed}"
+        );
+
+        let deregister = scp
+            .run_outlet_deregister(&handle, "outlet-napi-update-probe".to_owned())
+            .await
+            .expect_err("outlet_deregister refuses until SCP-342");
+        assert!(
+            deregister.to_string().contains(codes::OUTLET_6036)
+                && deregister
+                    .to_string()
+                    .contains("outlet deregistration unavailable"),
+            "a valid deregistration must refuse with SCP-OUTLET-6036, got: {deregister}"
+        );
+        let bad_id = scp
+            .run_outlet_deregister(&handle, "Not An Outlet Id".to_owned())
+            .await
+            .expect_err("a malformed outlet id is refused");
+        assert!(
+            bad_id.to_string().contains("SCP-VALID-")
+                && !bad_id.to_string().contains(codes::OUTLET_6036),
+            "a malformed outlet id must refuse with its validation code, got: {bad_id}"
+        );
         crate::runtime::remove_context(&bi, &ctx_id);
     }
 
@@ -2564,9 +2708,10 @@ mod tests {
 
             let outlet_name = "registry_read_outlet";
             let outlet_id = scp_ffi_common::outlet_id::generate_outlet_id(outlet_name);
+            let installed = saga_outlet_terms(&outlet_id, outlet_name, &owner);
             crate::runtime::supervisor(&bi)
                 .expect("the bridge holds a supervisor")
-                .test_install_outlet(&ctx_b, saga_outlet_terms(&outlet_id, outlet_name, &owner))
+                .test_install_outlet(&ctx_b, installed.clone())
                 .await
                 .expect("the test installer installs the outlet");
 
@@ -2574,10 +2719,21 @@ mod tests {
                 .await
                 .expect("outlet_list after the install");
             assert_eq!(listed.len(), 1, "the actor holds one outlet");
-            let listed_terms: scp_core::context::outlets::OutletRegistrationTerms =
+            assert_eq!(
+                listed[0],
+                scp_ffi_common::outlet_terms::outlet_terms_json(&installed)
+                    .expect("the installed terms render"),
+                "outlet_list returns the registry-read JSON of the installed terms"
+            );
+            let listed_json: serde_json::Value =
                 serde_json::from_str(&listed[0]).expect("outlet_list returns terms JSON");
-            assert_eq!(listed_terms.outlet_id, outlet_id);
-            assert_eq!(listed_terms.name, outlet_name);
+            assert_eq!(listed_json["outlet_id"], outlet_id.as_str());
+            assert_eq!(listed_json["name"], outlet_name);
+            assert_eq!(
+                listed_json["registered_at"],
+                installed.registered_at.to_string().as_str(),
+                "registered_at crosses the bridge as a decimal string"
+            );
 
             let got = outlet_get_on(&bi, &handle_b, outlet_id.clone())
                 .await
@@ -2619,6 +2775,66 @@ mod tests {
             assert_eq!(interface.outlet_id, outlet_id);
             assert_eq!(interface.target_context, ctx_b);
             assert!(interface.approved_by_source && interface.approved_by_target);
+        }
+
+        /// A context the owner closed through `context_close_on` keeps its
+        /// actor, and that actor's governance state still holds what it held
+        /// while `Active`; `outlet_list_on`, `outlet_get_on` and
+        /// `outlet_interface_list_on` each refuse it with `SCP-CTX-2001`, the
+        /// code every bridge reports for `ContextError::ContextNotActive`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn outlet_reads_refuse_a_closed_context_with_ctx_2001() {
+            let scp = crate::scp::Scp::new_in_memory_for_test();
+            let bi = std::sync::Arc::clone(&scp.inner);
+            let resolver_dht = install_seedable_resolver(&bi);
+            let owner_identity = scp
+                .run_identity_create("in_memory".to_owned(), None)
+                .await
+                .expect("identity_create should succeed");
+            let owner = owner_identity.inner.did.clone();
+            seed_owner_document_into_resolver(&owner_identity, &resolver_dht).await;
+            let params = serde_json::json!({
+                "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
+                "ceiling": ["context:close", "messages:read", "messages:write"],
+                "memoryScope": "ephemeral",
+            })
+            .to_string();
+            let handle = crate::context::context_create_on(&bi, &owner_identity, params)
+                .await
+                .expect("context_create should succeed");
+            assert!(
+                outlet_list_on(&bi, &handle)
+                    .await
+                    .expect("an Active context answers its registry read")
+                    .is_empty()
+            );
+
+            crate::context::context_close_on(&bi, &handle, owner)
+                .await
+                .expect("the owner closes the context");
+
+            let reads = [
+                ("outlet_list", outlet_list_on(&bi, &handle).await.map(drop)),
+                (
+                    "outlet_get",
+                    outlet_get_on(&bi, &handle, "outlet-closed-probe".to_owned())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "outlet_interface_list",
+                    outlet_interface_list_on(&bi, &handle).await.map(drop),
+                ),
+            ];
+            for (read, result) in reads {
+                let err = result.expect_err("a registry read must refuse a closed context");
+                assert!(
+                    err.to_string().contains(codes::CTX_2001),
+                    "{read} of a closed context must refuse with SCP-CTX-2001, got: {err}"
+                );
+            }
         }
 
         /// Full `Committed` terminal through the NAPI bridge: an authenticated

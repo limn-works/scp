@@ -21,7 +21,7 @@
 
 import { ContextError, ValidationError } from "./errors";
 import type { BridgeContextHandle } from "./internal/bridge";
-import type { OutletStreamNative } from "./outlets";
+import type { OutletNative } from "./outlets";
 import { OutletNamespace } from "./outlets";
 import { __getNativeScp, type SCP } from "./scp";
 import type { PublicGovernanceModel } from "./types";
@@ -355,7 +355,7 @@ export class Context {
   /**
    * The outlet namespace for this context (SCP-OUT-006): register, invoke,
    * update, get, list, verify, deregister and `invokeCrossContext`, plus
-   * `sessions` and `offers`. `ctx.outlets.invoke(outletId, input, { ucanToken })`
+   * `sessions` and `offers`. `ctx.outlets.invoke(outletId, inputJson, { ucanToken })`
    * returns an {@link InvocationHandle} that is both `PromiseLike<Aggregate>`
    * (the aggregated result) and `AsyncIterable<OutletStreamChunk>` (per-chunk
    * streaming).
@@ -371,8 +371,8 @@ export class Context {
         "SCP-CTX-2000",
       );
     }
-    const native = __getNativeScp(this.#scp) as unknown as OutletStreamNative;
-    return new OutletNamespace(native, this.#scp, this);
+    const native = __getNativeScp(this.#scp) as unknown as OutletNative;
+    return new OutletNamespace(native, this);
   }
 }
 

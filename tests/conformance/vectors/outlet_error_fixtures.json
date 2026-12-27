@@ -178,22 +178,6 @@
       "registration_event_id": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
     },
     {
-      "name": "scp-outlet-6101--protocol.malformed-session-id",
-      "code": "SCP-OUTLET-6101",
-      "slug": "protocol.malformed-session-id",
-      "class": "protocol",
-      "message": "protocol.malformed-session-id",
-      "retry": {
-        "policy": "never"
-      },
-      "detail": {
-        "shape": "protocol",
-        "rule": "query-cost-floor"
-      },
-      "pad_nonce": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
-      "registration_event_id": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
-    },
-    {
       "name": "scp-outlet-6101--protocol.unknown-session",
       "code": "SCP-OUTLET-6101",
       "slug": "protocol.unknown-session",

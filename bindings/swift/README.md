@@ -139,29 +139,62 @@ func foundWithNodeList(scp: SCP, identity: Identity) async throws -> (ContextNod
 
 `ctx.outlets` holds a context's outlet verbs: `register`, `invoke`, `update`, `get`, `list`, `verify`, `deregister` and `invokeCrossContext`, with the sub-namespaces `sessions` (`open`, `invoke`, `close`) and `offers` (`propose`, `accept`, `revoke`, `list`).
 
-`ctx.outlets.invoke` and `ctx.outlets.sessions.invoke` are distinct verbs. `ctx.outlets.invoke(outletId:input:ucanToken:)` opens one stream with no session and returns an `InvocationHandle`, which you iterate chunk by chunk or drain with `aggregate()`. `ctx.outlets.sessions.invoke(sessionId:input:ucanToken:)` calls through a session that `ctx.outlets.sessions.open` returned. A session id is a `SessionId`, not a `String`, so the compiler rejects an outlet id passed where a session id belongs.
+`ctx.outlets.invoke` and `ctx.outlets.sessions.invoke` are distinct verbs. `ctx.outlets.invoke(outletId:inputJson:ucanToken:)` opens one stream with no session and returns an `InvocationHandle`, which you iterate chunk by chunk or drain with `aggregate()`. `ctx.outlets.sessions.invoke(sessionId:inputJson:ucanToken:)` calls through a session that `ctx.outlets.sessions.open` returned. A context id is a `ContextId`, an outlet id an `OutletId` and a session id a `SessionId`; none of the three is a `String` or another of them, so the compiler rejects one passed where another belongs.
 
 ```swift
 import Foundation
 import SCP
 
-/// Calls the `forecast` outlet twice: once as a stream, once through a session.
-func forecastTwice(ctx: Context, sourceContextId: String, ucanToken: String) async throws -> (Aggregate, String) {
-    let input = Data(#"{"city":"Berlin"}"#.utf8)
+/// Reads the context's outlets, then calls the `weather` outlet as a stream,
+/// through a session, and from another context.
+func callWeather(
+    ctx: Context,
+    sourceContextId: ContextId,
+    targetContextId: ContextId,
+    ucanToken: String
+) async throws {
+    // list and get read the context's registered outlets.
+    guard let weather = try await ctx.outlets.list().first(where: { $0.name == "weather" }) else {
+        return
+    }
+    let registration = try await ctx.outlets.get(outletId: weather.outletId)
+    print("Registered at: \(registration.registeredAt)")
 
-    // ctx.outlets.invoke opens one stream with no session; aggregate() drains it.
-    let stream = ctx.outlets.invoke(outletId: "forecast", input: input, ucanToken: ucanToken)
-    let aggregate = try await stream.aggregate()
+    // invoke: one stream, drained to its End aggregate.
+    let aggregate = try await ctx.outlets.invoke(
+        outletId: weather.outletId,
+        inputJson: #"{"city":"Berlin"}"#,
+        ucanToken: ucanToken
+    ).aggregate()
+    print("Aggregate: \(aggregate.value)")
 
-    // ctx.outlets.sessions.invoke calls through a session that open() returned.
-    let session = try await ctx.outlets.sessions.open(outletId: "forecast", sourceContextId: sourceContextId)
-    let output = try await ctx.outlets.sessions.invoke(sessionId: session, input: input, ucanToken: ucanToken)
-    try await ctx.outlets.sessions.close(sessionId: session)
-    return (aggregate, output)
+    // sessions.open, sessions.invoke, sessions.close: calls through an open session.
+    let sessionId = try await ctx.outlets.sessions.open(outletId: weather.outletId, sourceContextId: sourceContextId)
+    let output = try await ctx.outlets.sessions.invoke(
+        sessionId: sessionId,
+        inputJson: #"{"city":"Paris"}"#,
+        ucanToken: ucanToken
+    )
+    print("Session output: \(output)")
+    try await ctx.outlets.sessions.close(sessionId: sessionId)
+
+    // invokeCrossContext: an outlet of another context, from this one.
+    let crossOutput = try await ctx.outlets.invokeCrossContext(options: InvokeCrossContextOptions(
+        target: targetContextId,
+        outletId: weather.outletId,
+        inputJson: #"{"city":"Rome"}"#,
+        ucanToken: ucanToken,
+        chainDepth: 0
+    ))
+    print("Cross-context output: \(crossOutput)")
 }
 ```
 
-`Tests/SCPTests/ReadmeOutlets.swift` holds a compiled copy of this block, and `ReadmeQuickStartTests` checks it against this file. `register` takes an `OutletDefinition`, whose `kind` (`.query` or `.action`) has no default, and it refuses with `SCP-OUTLET-6036` until an outlet Commit can be built, so no outlet exists yet for this block to call.
+`Tests/SCPTests/ReadmeOutlets.swift` holds a compiled copy of this block, and `ReadmeQuickStartTests` checks it against this file.
+
+Omit `ttlSeconds` and the session persists for the lifetime of the context; set it and the outlet's context garbage-collects the session once it expires (spec 06 §6.2.1).
+
+`register(definition:)` takes an `OutletDefinition` whose `kind` (`.query` or `.action`) has no default; the bridge validates the definition and then refuses with `SCP-OUTLET-6036`, because no code builds the outlet Commit until SCP-342. `update(definition:)` and `deregister(outletId:)` refuse with `SCP-OUTLET-6036` for the same reason, after the bridge validates their argument and before any lookup. `verify(outletId:)` refuses an outlet the context does not hold with `SCP-OUTLET-6002` and a registered one with `SCP-OUTLET-6037`, because no executor runs test vectors until SCP-026. `offers` proposes, accepts, revokes and lists outlet interfaces with other contexts. Every verb throws the `ScpError` case and code the bridge raised.
 
 ## Platform Support
 

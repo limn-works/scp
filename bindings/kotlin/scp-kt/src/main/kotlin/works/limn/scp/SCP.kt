@@ -1911,7 +1911,7 @@ class SCP internal constructor(
     suspend fun tombstoneMigratedContext(handle: ContextHandle) = inner.tombstoneMigratedContext(handle = handle)
 
     /** Forwards to [NativeScp.outletInterfaceAccept] on [inner]. */
-    suspend fun outletInterfaceAccept(
+    internal suspend fun outletInterfaceAccept(
         handle: ContextHandle,
         interfaceJson: String,
     ): String =
@@ -1921,7 +1921,7 @@ class SCP internal constructor(
         )
 
     /** Forwards to [NativeScp.outletInterfaceExpose] on [inner]. */
-    suspend fun outletInterfaceExpose(
+    internal suspend fun outletInterfaceExpose(
         handle: ContextHandle,
         outletId: String,
         targetContextId: String,
@@ -1935,7 +1935,7 @@ class SCP internal constructor(
         )
 
     /** Forwards to [NativeScp.outletInterfaceRevoke] on [inner]. */
-    suspend fun outletInterfaceRevoke(
+    internal suspend fun outletInterfaceRevoke(
         handle: ContextHandle,
         interfaceIdHex: String,
     ): String =
@@ -1944,32 +1944,14 @@ class SCP internal constructor(
             interfaceIdHex = interfaceIdHex,
         )
 
-    /** Forwards to [NativeScp.outletInvoke] on [inner]. */
+    /**
+     * Forwards to [NativeScp.outletInvokeCrossContext] on [inner]; the target
+     * is its context id, whose lifecycle the bridge reads from the actor.
+     */
     @Suppress("LongParameterList")
-    suspend fun outletInvoke(
-        handle: ContextHandle,
-        outletId: String,
-        inputJson: String,
-        identity: Identity,
-        ucanToken: String?,
-        proofTokens: List<String>?,
-        spendingUcanJwt: String?,
-    ): String =
-        inner.outletInvoke(
-            handle = handle,
-            outletId = outletId,
-            inputJson = inputJson,
-            identity = identity,
-            ucanToken = ucanToken,
-            proofTokens = proofTokens,
-            spendingUcanJwt = spendingUcanJwt,
-        )
-
-    /** Forwards to [NativeScp.outletInvokeCrossContext] on [inner]. */
-    @Suppress("LongParameterList")
-    suspend fun outletInvokeCrossContext(
+    internal suspend fun outletInvokeCrossContext(
         sourceHandle: ContextHandle,
-        targetHandle: ContextHandle,
+        targetContextId: String,
         outletId: String,
         inputJson: String,
         identity: Identity,
@@ -1979,7 +1961,7 @@ class SCP internal constructor(
     ): String =
         inner.outletInvokeCrossContext(
             sourceHandle = sourceHandle,
-            targetHandle = targetHandle,
+            targetContextId = targetContextId,
             outletId = outletId,
             inputJson = inputJson,
             identity = identity,
@@ -2156,7 +2138,7 @@ class SCP internal constructor(
      * Forwards to [NativeScp.outletRegister] on [inner], which throws
      * `SCP-OUTLET-6036` after validating until SCP-342 builds the outlet Commit.
      */
-    suspend fun outletRegister(
+    internal suspend fun outletRegister(
         handle: ContextHandle,
         definition: OutletDefinition,
     ): String =
@@ -2166,7 +2148,7 @@ class SCP internal constructor(
         )
 
     /** Forwards to [NativeScp.outletSessionClose] on [inner]. */
-    suspend fun outletSessionClose(
+    internal suspend fun outletSessionClose(
         handle: ContextHandle,
         sessionId: String,
     ) = inner.outletSessionClose(
@@ -2175,7 +2157,7 @@ class SCP internal constructor(
     )
 
     /** Forwards to [NativeScp.outletSessionCreate] on [inner]. */
-    suspend fun outletSessionCreate(
+    internal suspend fun outletSessionCreate(
         handle: ContextHandle,
         outletId: String,
         sourceContextId: String,
@@ -2190,7 +2172,7 @@ class SCP internal constructor(
 
     /** Forwards to [NativeScp.outletSessionInvoke] on [inner]. */
     @Suppress("LongParameterList")
-    suspend fun outletSessionInvoke(
+    internal suspend fun outletSessionInvoke(
         handle: ContextHandle,
         sessionId: String,
         inputJson: String,
@@ -2208,7 +2190,7 @@ class SCP internal constructor(
         )
 
     /** Forwards to [NativeScp.outletVerify] on [inner]. */
-    suspend fun outletVerify(
+    internal suspend fun outletVerify(
         handle: ContextHandle,
         outletId: String,
     ): OutletVerificationResult =
@@ -2221,7 +2203,7 @@ class SCP internal constructor(
      * Forwards to [NativeScp.outletGet] on [inner]: one `OutletRegistrationTerms`
      * JSON object, or `SCP-OUTLET-6002` when the context holds no outlet [outletId].
      */
-    suspend fun outletGet(
+    internal suspend fun outletGet(
         handle: ContextHandle,
         outletId: String,
     ): String =
@@ -2231,10 +2213,32 @@ class SCP internal constructor(
         )
 
     /** Forwards to [NativeScp.outletList] on [inner]: one terms JSON object per registered outlet. */
-    suspend fun outletList(handle: ContextHandle): List<String> = inner.outletList(handle = handle)
+    internal suspend fun outletList(handle: ContextHandle): List<String> = inner.outletList(handle = handle)
 
     /** Forwards to [NativeScp.outletInterfaceList] on [inner]: one `OutletInterface` JSON object per interface. */
-    suspend fun outletInterfaceList(handle: ContextHandle): List<String> = inner.outletInterfaceList(handle = handle)
+    internal suspend fun outletInterfaceList(handle: ContextHandle): List<String> {
+        return inner.outletInterfaceList(handle = handle)
+    }
+
+    /**
+     * Forwards to [NativeScp.outletUpdate] on [inner], which validates
+     * [definition] and then throws `SCP-OUTLET-6036` before any name lookup
+     * until SCP-342 builds the outlet Commit.
+     */
+    internal suspend fun outletUpdate(
+        handle: ContextHandle,
+        definition: OutletDefinition,
+    ): String = inner.outletUpdate(handle = handle, definition = definition)
+
+    /**
+     * Forwards to [NativeScp.outletDeregister] on [inner], which validates
+     * [outletId] and then throws `SCP-OUTLET-6036` before any lookup until
+     * SCP-342 builds the outlet Commit.
+     */
+    internal suspend fun outletDeregister(
+        handle: ContextHandle,
+        outletId: String,
+    ) = inner.outletDeregister(handle = handle, outletId = outletId)
 
     /** Forwards to [NativeScp.transportConnect] on [inner]. */
     suspend fun transportConnect(relayUrl: String): TransportManager = inner.transportConnect(relayUrl = relayUrl)

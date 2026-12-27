@@ -28,6 +28,7 @@ use scp_ffi_common::custody_request::{
     CustodyRequest, CustodyRequestError, CustodyRequestInput, parse_custody_request,
 };
 use scp_ffi_common::error_codes as codes;
+use scp_ffi_common::outlet_terms::RegistrationChange;
 use std::fmt;
 use std::sync::Arc;
 
@@ -1670,14 +1671,14 @@ async fn registered_outlets_of(
         .map_err(ScpError::from)
 }
 
-/// The JSON of `terms`, or `SCP-OUTLET-6001` when it does not serialize.
-fn outlet_terms_json(
-    terms: &scp_core::context::outlets::OutletRegistrationTerms,
-) -> Result<String, ScpError> {
-    serde_json::to_string(terms).map_err(|e| ScpError::Outlet {
-        msg: format!("failed to serialize outlet '{}': {e}", terms.outlet_id),
-        code: codes::OUTLET_6001.to_owned(),
-    })
+impl From<scp_ffi_common::outlet_terms::OutletTermsJsonError> for ScpError {
+    /// A registry-read rendering failure, `SCP-OUTLET-6001`.
+    fn from(e: scp_ffi_common::outlet_terms::OutletTermsJsonError) -> Self {
+        Self::Outlet {
+            msg: e.message,
+            code: e.code.to_owned(),
+        }
+    }
 }
 
 impl From<scp_core::context::ContextError> for ScpError {
@@ -5283,23 +5284,20 @@ pub fn identity_verify_link_attestation(
 // See ADR-021 acceptance criterion 4.
 // ---------------------------------------------------------------------------
 
-/// A context handle and the role state that
+/// A context id and the role state that
 /// [`UniffiBridgeInstance::require_active_context_before_authz`](crate::runtime::UniffiBridgeInstance::require_active_context_before_authz)
-/// returned for that handle's own `context_id`.
+/// returned for that id.
 pub(crate) struct GatedHandle<'a> {
-    handle: &'a ContextHandle,
+    context_id: &'a str,
     role_state: scp_core::context::roles::ContextRoleState,
 }
 
 impl<'a> GatedHandle<'a> {
-    /// Runs
-    /// [`UniffiBridgeInstance::require_active_context_with_ucan_before_authz`](crate::runtime::UniffiBridgeInstance::require_active_context_with_ucan_before_authz)
-    /// on `handle.context_id` and pairs the role state it returns with
-    /// `handle`.
+    /// Runs [`Self::gate_id`] on `handle.context_id`.
     ///
     /// # Errors
     ///
-    /// Returns whatever that method returns.
+    /// Returns whatever [`Self::gate_id`] returns.
     pub(crate) async fn gate<F>(
         bi: &crate::runtime::UniffiBridgeInstance,
         handle: &'a ContextHandle,
@@ -5309,10 +5307,34 @@ impl<'a> GatedHandle<'a> {
     where
         F: FnOnce(String) -> ScpError,
     {
+        Self::gate_id(bi, &handle.context_id, verb, mk_err).await
+    }
+
+    /// Runs
+    /// [`UniffiBridgeInstance::require_active_context_with_ucan_before_authz`](crate::runtime::UniffiBridgeInstance::require_active_context_with_ucan_before_authz)
+    /// on `context_id` and pairs the role state the actor returns with the
+    /// id. The per-context UCAN state that method builds for an `Active`
+    /// context takes its ceiling from that role state, never from a handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever that method returns.
+    pub(crate) async fn gate_id<F>(
+        bi: &crate::runtime::UniffiBridgeInstance,
+        context_id: &'a str,
+        verb: &str,
+        mk_err: F,
+    ) -> Result<Self, ScpError>
+    where
+        F: FnOnce(String) -> ScpError,
+    {
         let role_state = bi
-            .require_active_context_with_ucan_before_authz(&handle.context_id, verb, mk_err)
+            .require_active_context_with_ucan_before_authz(context_id, verb, mk_err)
             .await?;
-        Ok(Self { handle, role_state })
+        Ok(Self {
+            context_id,
+            role_state,
+        })
     }
 }
 
@@ -5338,7 +5360,10 @@ pub(crate) fn validate_outlet_ucan_uniffi(
     use scp_core::crypto::ucan::validate::{
         DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, ValidationContext, parse_ucan,
     };
-    let GatedHandle { handle, role_state } = gated;
+    let GatedHandle {
+        context_id,
+        role_state,
+    } = gated;
 
     // Build proof resolver from optional proof tokens.
     let mut proofs = std::collections::HashMap::new();
@@ -5357,7 +5382,7 @@ pub(crate) fn validate_outlet_ucan_uniffi(
 
     let mut recorded = None;
     let validated = bi
-        .with_ucan_state(&handle.context_id, |ucan_state| {
+        .with_ucan_state(context_id, |ucan_state| {
             let production_resolver = bi.did_resolver();
             let did_resolver =
                 scp_ffi_common::DispatchDidResolver::new(production_resolver.as_deref());
@@ -5386,20 +5411,14 @@ pub(crate) fn validate_outlet_ucan_uniffi(
                 caveat_resolver: &scp_core::crypto::ucan::validate::TokenNbCaveatResolver,
             };
 
-            validate_outlet_invocation_ucan(
-                ucan_token,
-                &handle.context_id,
-                outlet_id,
-                kind,
-                &mut ctx,
-            )
-            .map_err(|e| ScpError::Permission {
-                msg: format!("UCAN authorization failed for outlet '{outlet_id}': {e}"),
-                code: codes::PERM_3002.to_owned(),
-            })
+            validate_outlet_invocation_ucan(ucan_token, context_id, outlet_id, kind, &mut ctx)
+                .map_err(|e| ScpError::Permission {
+                    msg: format!("UCAN authorization failed for outlet '{outlet_id}': {e}"),
+                    code: codes::PERM_3002.to_owned(),
+                })
         })
         .ok_or_else(|| ScpError::Permission {
-            msg: format!("context '{}' not found in UCAN registry", handle.context_id),
+            msg: format!("context '{context_id}' not found in UCAN registry"),
             code: codes::PERM_3002.to_owned(),
         });
 
@@ -5407,7 +5426,7 @@ pub(crate) fn validate_outlet_ucan_uniffi(
     // nonce entries to durable storage before returning. A rejected token keeps
     // its own error: the caller is already denied, so a durability failure on
     // that path grants nothing.
-    let persisted = bi.persist_ucan_nonces_blocking(&handle.context_id, recorded);
+    let persisted = bi.persist_ucan_nonces_blocking(context_id, recorded);
     validated??;
     persisted
 }
@@ -14456,15 +14475,14 @@ impl Scp {
                 // the lifecycle gate. The gate asks the supervisor actor, never
                 // the handle's cached state, and returns the role state the
                 // capability check below reads.
+                let change = RegistrationChange::Register;
                 let role_state = bi
-                    .require_active_context_before_authz(
-                        &handle.context_id,
-                        "register outlet in context",
-                        |msg| ScpError::Outlet {
+                    .require_active_context_before_authz(&handle.context_id, change.verb(), |msg| {
+                        ScpError::Outlet {
                             msg,
-                            code: codes::OUTLET_6003.to_owned(),
-                        },
-                    )
+                            code: change.gate_code().to_owned(),
+                        }
+                    })
                     .await?;
 
                 // The capability check reads the supervisor's role state: its
@@ -14481,10 +14499,7 @@ impl Scp {
 
                 // Stub — see SCP-342
                 Err(ScpError::Outlet {
-                    msg: format!(
-                        "outlet registration unavailable: no outlet Commit can be built and no operator signature verified in context '{}'",
-                        handle.context_id
-                    ),
+                    msg: change.unavailable(&handle.context_id),
                     code: codes::OUTLET_6036.to_owned(),
                 })
             })
@@ -14492,6 +14507,116 @@ impl Scp {
             .map_err(|e| ScpError::Outlet {
                 msg: format!("tokio task join error during outlet registration: {e}"),
                 code: codes::OUTLET_6004.to_owned(),
+            })?
+    }
+
+    /// Per-instance equivalent of the free-function `outlet_update`.
+    ///
+    /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
+    /// `instance_id` does not match this `SCP`'s.
+    ///
+    /// An update changes a registration, so it needs the outlet Commit and
+    /// the operator signature [`Self::outlet_register`] needs (`05-contexts.md`
+    /// §5.4 "Registration and its policy", SCP-342). This converts and
+    /// validates the definition as `outlet_register` does, runs the lifecycle
+    /// gate and the registrant's capability check, and then refuses with
+    /// `SCP-OUTLET-6036` before any name lookup, changing nothing.
+    ///
+    /// # Errors
+    ///
+    /// `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-*` for
+    /// a malformed definition, `SCP-OUTLET-6003` when the supervisor does not
+    /// report the context `Active`, `SCP-OUTLET-6001` when the registration
+    /// check refuses, and otherwise `SCP-OUTLET-6036`.
+    pub async fn outlet_update(
+        &self,
+        handle: Arc<ContextHandle>,
+        definition: OutletDefinition,
+    ) -> Result<String, ScpError> {
+        self.inner
+            .core
+            .check_handle(handle.instance_id())
+            .map_err(ScpError::from)?;
+        let bi = Arc::clone(&self.inner);
+        runtime()
+            .spawn(async move {
+                let change = RegistrationChange::Update;
+                let core_registration = outlet_definition_terms(definition)?;
+                let role_state = bi
+                    .require_active_context_before_authz(&handle.context_id, change.verb(), |msg| {
+                        ScpError::Outlet {
+                            msg,
+                            code: change.gate_code().to_owned(),
+                        }
+                    })
+                    .await?;
+                core_registration
+                    .validate_registration(&role_state, &role_state.creator_did)
+                    .map_err(|e| ScpError::Outlet {
+                        msg: format!("outlet registration failed: {e}"),
+                        code: codes::OUTLET_6001.to_owned(),
+                    })?;
+
+                // Stub — see SCP-342
+                Err(ScpError::Outlet {
+                    msg: change.unavailable(&handle.context_id),
+                    code: codes::OUTLET_6036.to_owned(),
+                })
+            })
+            .await
+            .map_err(|e| ScpError::Outlet {
+                msg: format!("tokio task join error during outlet update: {e}"),
+                code: codes::OUTLET_6004.to_owned(),
+            })?
+    }
+
+    /// Per-instance equivalent of the free-function `outlet_deregister`.
+    ///
+    /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
+    /// `instance_id` does not match this `SCP`'s.
+    ///
+    /// A deregistration is an outlet Commit (`05-contexts.md` §5.4
+    /// "Registration and its policy", SCP-342), so this validates
+    /// `outlet_id`, runs the lifecycle gate, and then refuses with
+    /// `SCP-OUTLET-6036` before any lookup, removing nothing.
+    ///
+    /// # Errors
+    ///
+    /// `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-*` for
+    /// a malformed `outlet_id`, `SCP-OUTLET-6015` when the supervisor does
+    /// not report the context `Active`, and otherwise `SCP-OUTLET-6036`.
+    pub async fn outlet_deregister(
+        &self,
+        handle: Arc<ContextHandle>,
+        outlet_id: String,
+    ) -> Result<(), ScpError> {
+        self.inner
+            .core
+            .check_handle(handle.instance_id())
+            .map_err(ScpError::from)?;
+        validate_outlet_id(&outlet_id)?;
+        let bi = Arc::clone(&self.inner);
+        runtime()
+            .spawn(async move {
+                let change = RegistrationChange::Deregister;
+                bi.require_active_context_before_authz(&handle.context_id, change.verb(), |msg| {
+                    ScpError::Outlet {
+                        msg,
+                        code: change.gate_code().to_owned(),
+                    }
+                })
+                .await?;
+
+                // Stub — see SCP-342
+                Err(ScpError::Outlet {
+                    msg: change.unavailable(&handle.context_id),
+                    code: codes::OUTLET_6036.to_owned(),
+                })
+            })
+            .await
+            .map_err(|e| ScpError::Outlet {
+                msg: format!("tokio task join error during outlet deregistration: {e}"),
+                code: codes::OUTLET_6015.to_owned(),
             })?
     }
 
@@ -14812,16 +14937,23 @@ impl Scp {
     ///
     /// `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000`
     /// when no supervisor is attached, the supervisor's context error (by
-    /// `classify_context_error`) for a context it does not serve or could not
-    /// reach, and [`ScpError::Outlet`] with `SCP-OUTLET-6001` when a
-    /// registration does not serialize.
+    /// `classify_context_error`) for a context it does not serve, could not
+    /// reach, or that is not `Active` (`SCP-CTX-2001`), and
+    /// [`ScpError::Outlet`] with `SCP-OUTLET-6001` when a registration does
+    /// not serialize. Each entry carries `registered_at` as a decimal string
+    /// (`scp_ffi_common::outlet_terms::outlet_terms_json`).
     pub async fn outlet_list(&self, handle: Arc<ContextHandle>) -> Result<Vec<String>, ScpError> {
         self.inner
             .core
             .check_handle(handle.instance_id())
             .map_err(ScpError::from)?;
         let outlets = registered_outlets_of(&self.inner, &handle.context_id).await?;
-        outlets.iter().map(outlet_terms_json).collect()
+        outlets
+            .iter()
+            .map(|terms| {
+                scp_ffi_common::outlet_terms::outlet_terms_json(terms).map_err(ScpError::from)
+            })
+            .collect()
     }
 
     /// The registration terms JSON of outlet `outlet_id` in the handle's
@@ -14853,7 +14985,7 @@ impl Scp {
                 ),
                 code: codes::OUTLET_6002.to_owned(),
             })?;
-        outlet_terms_json(terms)
+        scp_ffi_common::outlet_terms::outlet_terms_json(terms).map_err(ScpError::from)
     }
 
     /// The cross-context outlet interfaces the handle's context holds
@@ -14902,11 +15034,24 @@ impl Scp {
     ///
     /// Routes through `&*self.inner`. Rejects any `ContextHandle` or
     /// `Identity` whose `instance_id` does not match this `SCP`'s.
+    ///
+    /// The target is named by its context id (spec 06 §6.2 `target_context`),
+    /// not by a handle: the lifecycle gate asks the target's supervisor actor
+    /// by that id, and the target's UCAN state takes its ceiling from the role
+    /// state that actor returns. The target's outlet registry is the one this
+    /// instance holds for the id.
+    ///
+    /// # Errors
+    ///
+    /// `SCP-VALID-*` for a malformed `target_context_id`, `SCP-OUTLET-6011`
+    /// when the target's actor does not report it `Active` or this instance
+    /// holds no handle for it, `SCP-OUTLET-6002` for an outlet the target does
+    /// not hold, and the errors of the source gate and the UCAN pipeline.
     #[allow(clippy::too_many_arguments)] // FFI boundary: UniFFI requires explicit params
     pub async fn outlet_invoke_cross_context(
         &self,
         source_handle: Arc<ContextHandle>,
-        target_handle: Arc<ContextHandle>,
+        target_context_id: String,
         outlet_id: String,
         input_json: String,
         identity: Arc<Identity>,
@@ -14920,20 +15065,17 @@ impl Scp {
             .map_err(ScpError::from)?;
         self.inner
             .core
-            .check_handle(target_handle.instance_id())
-            .map_err(ScpError::from)?;
-        self.inner
-            .core
             .check_handle(identity.instance_id())
             .map_err(ScpError::from)?;
+        validate_context_id(&target_context_id)?;
         let bi = Arc::clone(&self.inner);
         runtime()
             .spawn(async move {
                 // Lifecycle gate on both axes, read from each context's
-                // supervisor actor, never the handles' cached state. The
+                // supervisor actor by id, never a handle's cached state. The
                 // source side reads no role state, so its gate's role state
                 // goes unused; the target side's role state feeds the UCAN
-                // check below.
+                // check below and the ceiling of the target's UCAN state.
                 bi.require_active_context_before_authz(
                     &source_handle.context_id,
                     "use source context",
@@ -14943,9 +15085,9 @@ impl Scp {
                     },
                 )
                 .await?;
-                let target_gated = GatedHandle::gate(
+                let target_gated = GatedHandle::gate_id(
                     &bi,
-                    &target_handle,
+                    &target_context_id,
                     "use target context",
                     |msg| ScpError::Outlet {
                         msg: format!("cannot invoke cross-context outlet: {msg}"),
@@ -14953,6 +15095,18 @@ impl Scp {
                     },
                 )
                 .await?;
+                // The target's outlet registry and handlers are the ones this
+                // instance holds for the id. The lookup runs after the gate,
+                // so it says nothing about a context the gate refused.
+                let target_handle = context_handle_registry(&bi)
+                    .get(&target_context_id)
+                    .map(|entry| Arc::clone(entry.value()))
+                    .ok_or_else(|| ScpError::Outlet {
+                        msg: format!(
+                            "cannot invoke cross-context outlet: this instance holds no outlet registry for target context '{target_context_id}'"
+                        ),
+                        code: codes::OUTLET_6011.to_owned(),
+                    })?;
 
                 // Validate chain depth (context-configurable, default 8 per ADR-043).
                 let max_chain_depth = {
@@ -23859,7 +24013,7 @@ mod tests {
             let unary_target = rt
                 .block_on(scp.outlet_invoke_cross_context(
                     Arc::clone(&live),
-                    Arc::clone(stopped),
+                    stopped.context_id(),
                     "probe-outlet".to_owned(),
                     "{}".to_owned(),
                     Arc::clone(&identity),
@@ -23877,7 +24031,7 @@ mod tests {
             let unary_source = rt
                 .block_on(scp.outlet_invoke_cross_context(
                     Arc::clone(stopped),
-                    Arc::clone(&live),
+                    live.context_id(),
                     "probe-outlet".to_owned(),
                     "{}".to_owned(),
                     Arc::clone(&identity),
@@ -34076,6 +34230,231 @@ mod tests {
             matches!(&unavailable, ScpError::Outlet { code, .. } if code == codes::OUTLET_6037),
             "verify must refuse an installed outlet with SCP-OUTLET-6037, got: {unavailable}"
         );
+    }
+
+    /// `outlet_update` validates its definition as `outlet_register` does and
+    /// `outlet_deregister` validates its outlet id; each then refuses a valid
+    /// request with `ScpError::Outlet` `SCP-OUTLET-6036` (SCP-342) and a
+    /// malformed one with `ScpError::Validation`, never 6036.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outlet_update_and_deregister_validate_then_refuse_with_6036() {
+        let scp = scp_test();
+        let (handle, _key) =
+            callback_context_handle(&scp, &["messages:write", "outlet:register"]).await;
+        let operator = handle.creator_did.clone();
+        let definition = |implementation_hash: Vec<u8>| OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
+            name: "uniffi-update-probe".to_owned(),
+            description: "probes the update refusal".to_owned(),
+            kind: OutletKind::Action,
+            input_schema_json:
+                r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}}}"#
+                    .to_owned(),
+            output_schema_json: r#"{"type":"object"}"#.to_owned(),
+            test_vectors_json: None,
+            implementation_hash,
+            operator_did: operator.clone(),
+            cost: None,
+        };
+
+        let update = scp
+            .outlet_update(Arc::clone(&handle), definition(vec![0xAB; 32]))
+            .await
+            .expect_err("outlet_update refuses until SCP-342");
+        assert!(
+            matches!(&update, ScpError::Outlet { code, msg }
+                if code == codes::OUTLET_6036 && msg.contains("outlet update unavailable")),
+            "a valid update must refuse with SCP-OUTLET-6036, got: {update}"
+        );
+        let malformed = scp
+            .outlet_update(Arc::clone(&handle), definition(vec![0xAB; 3]))
+            .await
+            .expect_err("a malformed update is refused");
+        assert!(
+            matches!(&malformed, ScpError::Validation { code, .. } if code == codes::VALID_7038),
+            "a malformed update must refuse with its validation code, got: {malformed}"
+        );
+
+        let deregister = scp
+            .outlet_deregister(Arc::clone(&handle), "outlet-uniffi-update-probe".to_owned())
+            .await
+            .expect_err("outlet_deregister refuses until SCP-342");
+        assert!(
+            matches!(&deregister, ScpError::Outlet { code, msg }
+                if code == codes::OUTLET_6036 && msg.contains("outlet deregistration unavailable")),
+            "a valid deregistration must refuse with SCP-OUTLET-6036, got: {deregister}"
+        );
+        let bad_id = scp
+            .outlet_deregister(Arc::clone(&handle), "Not An Outlet Id".to_owned())
+            .await
+            .expect_err("a malformed outlet id is refused");
+        assert!(
+            matches!(&bad_id, ScpError::Validation { .. }),
+            "a malformed outlet id must refuse with ScpError::Validation, got: {bad_id}"
+        );
+    }
+
+    /// The `OutletRegistrationTerms` the registry-read test installs into a
+    /// context's actor through `Supervisor::test_install_outlet`.
+    #[cfg(feature = "testing")]
+    fn installed_outlet_terms(
+        outlet_name: &str,
+        operator: &str,
+    ) -> scp_core::context::outlets::OutletRegistrationTerms {
+        let registration = serde_json::json!({
+            "outlet_id": scp_ffi_common::outlet_id::generate_outlet_id(outlet_name),
+            "name": outlet_name,
+            "description": format!("Outlet: {outlet_name}"),
+            "schema": {
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"a": {"type": "string"}, "b": {"type": "string"}}
+                },
+                "output_schema": {
+                    "type": "object",
+                    "properties": {"sum": {"type": "number"}, "ok": {"type": "number"}}
+                }
+            },
+            "implementation_hash": vec![0u8; 32],
+            "test_vectors": [],
+            "operator_did": operator,
+            "reads_context": 0,
+            "declared_capabilities": [],
+            "cost": null,
+            "message_catalog": [],
+            "registered_at": 1_700_000_000_u64
+        });
+        serde_json::from_value(registration).expect("the installed outlet terms deserialize")
+    }
+
+    /// `outlet_list`, `outlet_get` and `outlet_interface_list` read the
+    /// context actor's governance state. A new context lists no outlet; once
+    /// `Supervisor::test_install_outlet` puts one into the actor,
+    /// `outlet_list` returns exactly that outlet's registry-read JSON
+    /// (`registered_at` as a decimal string), `outlet_get` returns the same
+    /// JSON, and `outlet_get` of an id the actor does not hold refuses with
+    /// `SCP-OUTLET-6002`. A bridge read that returned a constant would fail
+    /// the non-empty half.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn outlet_registry_reads_return_what_the_context_actor_holds() {
+        let rt = runtime();
+        let scp = scp_test();
+        let identity = rt
+            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .expect("identity_create failed");
+        let handle = rt
+            .block_on(scp.context_create(Arc::clone(&identity), closable_test_params()))
+            .expect("context_create should succeed");
+        let context_id = handle.context_id();
+
+        assert!(
+            rt.block_on(scp.outlet_list(Arc::clone(&handle)))
+                .expect("outlet_list of a new context")
+                .is_empty(),
+            "a new context holds no outlet"
+        );
+        assert!(
+            rt.block_on(scp.outlet_interface_list(Arc::clone(&handle)))
+                .expect("outlet_interface_list of a new context")
+                .is_empty(),
+            "a new context holds no interface"
+        );
+
+        let installed = installed_outlet_terms("uniffi_registry_read_outlet", &identity.did());
+        rt.block_on(async {
+            scp.inner
+                .context_manager_or_error()
+                .expect("supervisor")
+                .test_install_outlet(&context_id, installed.clone())
+                .await
+        })
+        .expect("the test installer installs the outlet");
+
+        let listed = rt
+            .block_on(scp.outlet_list(Arc::clone(&handle)))
+            .expect("outlet_list after the install");
+        assert_eq!(listed.len(), 1, "the actor holds one outlet");
+        assert_eq!(
+            listed[0],
+            scp_ffi_common::outlet_terms::outlet_terms_json(&installed)
+                .expect("the installed terms render"),
+            "outlet_list returns the registry-read JSON of the installed terms"
+        );
+        let listed_json: serde_json::Value =
+            serde_json::from_str(&listed[0]).expect("outlet_list returns terms JSON");
+        assert_eq!(listed_json["outlet_id"], installed.outlet_id.as_str());
+        assert_eq!(listed_json["registered_at"], "1700000000");
+
+        let got = rt
+            .block_on(scp.outlet_get(Arc::clone(&handle), installed.outlet_id))
+            .expect("outlet_get of the installed outlet");
+        assert_eq!(
+            got, listed[0],
+            "outlet_get returns the terms outlet_list lists"
+        );
+
+        let absent = rt
+            .block_on(scp.outlet_get(Arc::clone(&handle), "absent-outlet".to_owned()))
+            .expect_err("outlet_get of an outlet the actor does not hold");
+        assert!(
+            matches!(&absent, ScpError::Outlet { code, .. } if code == codes::OUTLET_6002),
+            "an absent outlet refuses with SCP-OUTLET-6002, got: {absent}"
+        );
+    }
+
+    /// A context the creator closed through `context_close` keeps its actor,
+    /// and that actor's governance state still holds what it held while
+    /// `Active`; `outlet_list`, `outlet_get` and `outlet_interface_list` each
+    /// refuse it with `ScpError::Context` `SCP-CTX-2001`, the code every
+    /// bridge reports for `ContextError::ContextNotActive`.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn outlet_reads_refuse_a_closed_context_with_ctx_2001() {
+        let rt = runtime();
+        let scp = scp_test();
+        let identity = rt
+            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .expect("identity_create failed");
+        let handle = rt
+            .block_on(scp.context_create(Arc::clone(&identity), closable_test_params()))
+            .expect("context_create should succeed");
+        assert!(
+            rt.block_on(scp.outlet_list(Arc::clone(&handle)))
+                .expect("an Active context answers its registry read")
+                .is_empty()
+        );
+
+        rt.block_on(scp.context_close(Arc::clone(&handle), Arc::clone(&identity)))
+            .expect("the creator closes the context");
+
+        let reads = [
+            (
+                "outlet_list",
+                rt.block_on(scp.outlet_list(Arc::clone(&handle))).map(drop),
+            ),
+            (
+                "outlet_get",
+                rt.block_on(scp.outlet_get(Arc::clone(&handle), "outlet-closed-probe".to_owned()))
+                    .map(drop),
+            ),
+            (
+                "outlet_interface_list",
+                rt.block_on(scp.outlet_interface_list(Arc::clone(&handle)))
+                    .map(drop),
+            ),
+        ];
+        for (read, result) in reads {
+            let err = result.expect_err("a registry read must refuse a closed context");
+            assert!(
+                matches!(&err, ScpError::Context { code, .. } if code == codes::CTX_2001),
+                "{read} of a closed context must refuse with ScpError::Context SCP-CTX-2001, got: {err:?}"
+            );
+        }
     }
 
     /// The terms `outlet_register` stored under `outlet_id` on `handle`.

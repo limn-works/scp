@@ -1318,7 +1318,7 @@ class CoroutineBridge(
     val context = ContextBridge(nativeBindings, this)
 
     /** Outlet operations — FFI on IO. */
-    val outlets = OutletBridge(nativeBindings, this)
+    internal val outlets = OutletBridge(nativeBindings, this)
 
     /** UCAN operations — FFI on IO. */
     val ucan = UcanBridge(nativeBindings, this)
@@ -1753,7 +1753,7 @@ class ContextBridge internal constructor(
 /**
  * Outlet operations bridge. Wraps outlet-related FFI calls as suspend functions.
  */
-class OutletBridge internal constructor(
+internal class OutletBridge(
     private val bindings: OutletBindings,
     private val bridge: CoroutineBridge,
 ) {

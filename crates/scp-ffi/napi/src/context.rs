@@ -9830,6 +9830,7 @@ mod tests {
             &bi,
             &handle,
             outlet_fixture_definition("napi-no-actor-register-probe", creator),
+            scp_ffi_common::outlet_terms::RegistrationChange::Register,
         )
         .await
         .expect_err("registration must refuse a context no actor serves");
@@ -9845,9 +9846,14 @@ mod tests {
         let mut malformed_definition =
             outlet_fixture_definition("napi-no-actor-malformed-probe", creator);
         malformed_definition.input_schema_json = "not valid json{{{".to_owned();
-        let malformed = crate::outlets::outlet_register_on(&bi, &handle, malformed_definition)
-            .await
-            .expect_err("a malformed definition must be refused");
+        let malformed = crate::outlets::outlet_register_on(
+            &bi,
+            &handle,
+            malformed_definition,
+            scp_ffi_common::outlet_terms::RegistrationChange::Register,
+        )
+        .await
+        .expect_err("a malformed definition must be refused");
         assert!(
             malformed.to_string().contains(codes::VALID_7035)
                 && malformed.to_string().contains("invalid input_schema")
@@ -10036,6 +10042,7 @@ mod tests {
             &bi,
             &wide_ceiling_handle_for(&bi, &narrow, creator),
             outlet_fixture_definition("napi-narrow-ceiling-probe", creator),
+            scp_ffi_common::outlet_terms::RegistrationChange::Register,
         )
         .await
         .expect_err("a supervisor ceiling without outlet:register must refuse registration");
@@ -10059,6 +10066,7 @@ mod tests {
             &bi,
             &wide_ceiling_handle_for(&bi, &wide, creator),
             outlet_fixture_definition("napi-wide-ceiling-probe", creator),
+            scp_ffi_common::outlet_terms::RegistrationChange::Register,
         )
         .await
         .expect_err("registration refuses until the outlet Commit exists");
@@ -10153,7 +10161,7 @@ mod tests {
         crate::outlets::outlet_invoke_cross_context_on(
             &bi,
             &source,
-            &target,
+            target.context_id(),
             outlet_id.clone(),
             input.to_owned(),
             holder_did.clone(),
@@ -10249,6 +10257,7 @@ mod tests {
                     &bi,
                     &closing,
                     outlet_fixture_definition("napi-closing-register-probe", &owner_did),
+                    scp_ffi_common::outlet_terms::RegistrationChange::Register,
                 )
                 .await
                 .map(drop),
@@ -10348,7 +10357,7 @@ mod tests {
                 crate::outlets::outlet_invoke_cross_context_on(
                     &bi,
                     &closing,
-                    &active,
+                    active.context_id(),
                     outlet_id.clone(),
                     input.to_owned(),
                     owner_did.clone(),
@@ -10365,7 +10374,7 @@ mod tests {
                 crate::outlets::outlet_invoke_cross_context_on(
                     &bi,
                     &active,
-                    &closing,
+                    closing.context_id(),
                     outlet_id.clone(),
                     input.to_owned(),
                     owner_did.clone(),

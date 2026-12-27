@@ -76,20 +76,25 @@ export { Context } from "./context";
 
 export type {
   Aggregate,
+  ContextId,
   InvokeCrossContextOptions,
   InvokeOptions,
+  OutletId,
   RegisteredOutlet,
   SessionId,
+  SessionInvokeOptions,
   StreamingSagaNative,
   StreamingSagaOptions,
 } from "./outlets";
 export {
   Credit,
+  contextId,
   defineOutletDefinition,
   InvocationHandle,
   OffersNamespace,
   OutletNamespace,
   OutletStreamChunk,
+  outletId,
   SessionsNamespace,
   StreamingSagaHandle,
   sessionId,

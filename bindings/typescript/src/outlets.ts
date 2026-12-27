@@ -6,8 +6,8 @@
  * `ctx.outlets` namespace whose verbs register, invoke, update, get, list,
  * verify and deregister an outlet, invoke one across contexts, and reach
  * `ctx.outlets.sessions` ({@link SessionsNamespace}) and `ctx.outlets.offers`
- * ({@link OffersNamespace}). Each verb forwards to the matching `SCP.outlet*`
- * method, which forwards 1:1 to the native addon.
+ * ({@link OffersNamespace}). Each verb makes one call to the native addon and
+ * rejects with the typed SDK error that carries the bridge's code.
  *
  * See ADR-010 (Outlet Registry), ADR-022 in `.docs/adrs/phase-4.md`, and
  * spec sections 6.2 / 6.2.1 for cross-context invocation and stateful sessions.
@@ -24,7 +24,6 @@ import {
   StreamGap,
   ValidationError,
 } from "./errors";
-import type { SCP } from "./scp";
 import type {
   OutletCost,
   OutletDefinition,
@@ -359,8 +358,8 @@ export class OutletStreamChunk {
  */
 interface StreamOpenParams {
   readonly contextHandle: unknown;
-  readonly outletId: string;
-  readonly input: Readonly<Record<string, unknown>>;
+  readonly outletId: OutletId;
+  readonly inputJson: string;
   readonly callerDid: string;
   readonly ucanToken: string;
   readonly proofTokens: readonly string[] | undefined;
@@ -464,7 +463,7 @@ export class InvocationHandle implements PromiseLike<Aggregate>, AsyncIterable<O
       const handleId = await this.#native.outletStreamOpen(
         p.contextHandle,
         p.outletId,
-        JSON.stringify(p.input),
+        p.inputJson,
         p.callerDid,
         p.ucanToken,
         p.proofTokens,
@@ -701,13 +700,119 @@ export interface InvokeOptions {
   readonly proofTokens?: readonly string[];
   /** Optional spending-authorization UCAN for a paid (Action) outlet. */
   readonly spendingUcan?: string;
-  /** Optional per-stream timeout in milliseconds. */
+  /** Optional per-stream timeout in milliseconds, an integer in `0..2^32-1`. */
   readonly timeoutMs?: number;
   /**
    * Optional invoker-declared upper bound on billable chunks (feeds the
-   * §5.4.5 `caveats_binding`).
+   * §5.4.5 `caveats_binding`), an integer in `0..2^32-1`.
    */
   readonly estimatedChunkCount?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Identifiers (spec 06 §6.2, §6.2.1)
+// ---------------------------------------------------------------------------
+
+/**
+ * A context identifier (spec 06 §6.2 names the target `target_context:
+ * ContextId`). A branded `string`: the compiler refuses a raw string, an
+ * {@link OutletId} or a {@link SessionId} where a `ContextId` belongs. The SDK
+ * checks no format; build one with {@link contextId}.
+ */
+export type ContextId = string & { readonly __brand: "ContextId" };
+
+/**
+ * An outlet identifier within a context. A branded `string`: the compiler
+ * refuses a raw string, a {@link ContextId} or a {@link SessionId} where an
+ * `OutletId` belongs. Build one with {@link outletId}.
+ */
+export type OutletId = string & { readonly __brand: "OutletId" };
+
+/**
+ * An outlet session identifier (spec 06 §6.2.1: "an opaque session
+ * identifier"). A branded `string`: the compiler refuses a raw string, a
+ * {@link ContextId} or an {@link OutletId} where a `SessionId` belongs. The
+ * SDK checks no format. Build one with {@link sessionId}.
+ */
+export type SessionId = string & { readonly __brand: "SessionId" };
+
+/** Refuses a non-string or empty identifier with `SCP-VALID-7001`. */
+function requireIdText(kind: string, raw: unknown): string {
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new ValidationError(`${kind} must be a non-empty string`, "SCP-VALID-7001");
+  }
+  return raw;
+}
+
+/**
+ * Wraps `raw` as a {@link ContextId}. Accepts any non-empty string and checks
+ * no format.
+ *
+ * @throws {ValidationError} `SCP-VALID-7001` for `""` or a non-string.
+ */
+export function contextId(raw: string): ContextId {
+  return requireIdText("ContextId", raw) as ContextId;
+}
+
+/**
+ * Wraps `raw` as an {@link OutletId}. Accepts any non-empty string and checks
+ * no format.
+ *
+ * @throws {ValidationError} `SCP-VALID-7001` for `""` or a non-string.
+ */
+export function outletId(raw: string): OutletId {
+  return requireIdText("OutletId", raw) as OutletId;
+}
+
+/**
+ * Wraps `raw` as a {@link SessionId}. Accepts any non-empty string and checks
+ * no format (spec 06 §6.2.1; the spec's example id is `sched:abc123`).
+ *
+ * @throws {ValidationError} `SCP-VALID-7001` for `""` or a non-string.
+ */
+export function sessionId(raw: string): SessionId {
+  return requireIdText("SessionId", raw) as SessionId;
+}
+
+/** Refuses a bridge-returned id that is not a non-empty string with `SCP-OUTLET-6100`. */
+function bridgeIdText(kind: string, raw: unknown): string {
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new OutletError(
+      `malformed ${kind} from bridge: expected a non-empty string`,
+      "SCP-OUTLET-6100",
+    );
+  }
+  return raw;
+}
+
+// ---------------------------------------------------------------------------
+// Numeric options (bridge integer ranges)
+// ---------------------------------------------------------------------------
+
+/** The largest `u8`, the bridge type of `chainDepth`. */
+const U8_MAX = 255;
+
+/** The largest `u32`, the bridge type of `ttlSeconds`, `timeoutMs` and `estimatedChunkCount`. */
+const U32_MAX = U32_CEIL - 1;
+
+/**
+ * Refuses `value` with {@link ValidationError} `SCP-VALID-7002` unless it is
+ * an integer in `0..max`: a fraction, `NaN`, an infinity, a negative, an
+ * over-range value and a non-number all refuse. Runs before the bridge call.
+ */
+function requireBridgeUint(field: string, value: unknown, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > max) {
+    throw new ValidationError(
+      `${field} must be an integer in 0..${max}, got ${String(value)}`,
+      "SCP-VALID-7002",
+    );
+  }
+  return value;
+}
+
+/** {@link requireBridgeUint} for an optional option; `undefined` passes through. */
+function optionalBridgeUint(field: string, value: unknown, max: number): number | undefined {
+  return value === undefined ? undefined : requireBridgeUint(field, value, max);
 }
 
 // ---------------------------------------------------------------------------
@@ -715,15 +820,120 @@ export interface InvokeOptions {
 // ---------------------------------------------------------------------------
 
 /**
- * An outlet session identifier (spec 06 §6.2.1: "an opaque session
- * identifier"). A branded `string`, so the compiler refuses a raw string, or
- * an outlet id, where a session id belongs. The SDK checks no format.
+ * The napi `SCP` addon methods the outlet namespace dispatches to (see
+ * `crates/scp-ffi/napi/src/scp.rs`). Each takes the raw context handle first.
+ *
+ * @internal
  */
-export type SessionId = string & { readonly __brand: "SessionId" };
+export interface OutletNative extends OutletStreamNative {
+  outletRegister(handle: unknown, definition: NapiOutletDefinition): Promise<string>;
+  outletUpdate(handle: unknown, definition: NapiOutletDefinition): Promise<string>;
+  outletDeregister(handle: unknown, outletId: string): Promise<void>;
+  outletGet(handle: unknown, outletId: string): Promise<string>;
+  outletList(handle: unknown): Promise<string[]>;
+  outletVerify(handle: unknown, outletId: string): Promise<OutletVerificationResult>;
+  outletInvokeCrossContext(
+    sourceHandle: unknown,
+    targetContextId: string,
+    outletId: string,
+    inputJson: string,
+    invokerDid: string,
+    ucanToken: string,
+    chainDepth: number,
+    proofTokens: readonly string[] | undefined,
+  ): Promise<string>;
+  outletSessionCreate(
+    handle: unknown,
+    outletId: string,
+    sourceContextId: string,
+    ttlSeconds: number | undefined,
+  ): Promise<string>;
+  outletSessionInvoke(
+    handle: unknown,
+    sessionId: string,
+    inputJson: string,
+    invokerDid: string,
+    ucanToken: string,
+    proofTokens: readonly string[] | undefined,
+  ): Promise<string>;
+  outletSessionClose(handle: unknown, sessionId: string): Promise<void>;
+  outletInterfaceExpose(
+    handle: unknown,
+    outletId: string,
+    targetContextId: string,
+    rateLimitJson: string | undefined,
+  ): Promise<string>;
+  outletInterfaceAccept(handle: unknown, offerJson: string): Promise<string>;
+  outletInterfaceRevoke(handle: unknown, interfaceIdHex: string): Promise<string>;
+  outletInterfaceList(handle: unknown): Promise<string[]>;
+}
 
-/** Wraps a raw session id string as a {@link SessionId}, with no format check. */
-export function sessionId(raw: string): SessionId {
-  return raw as SessionId;
+/**
+ * The `NapiOutletDefinition` object the addon's `outletRegister` and
+ * `outletUpdate` take for `definition`.
+ *
+ * @internal
+ */
+export type NapiOutletDefinition = ReturnType<typeof toNapiOutletDefinition>;
+
+/**
+ * Converts `definition` to the `NapiOutletDefinition` the addon takes:
+ * JSON-text schemas, `operatorDid`, the read areas as a sorted list of names,
+ * and the implementation hash as a byte array.
+ *
+ * @internal
+ */
+export function toNapiOutletDefinition(definition: OutletDefinition) {
+  return {
+    name: definition.name,
+    description: definition.description,
+    kind: definition.kind,
+    readsContext: [...definition.readsContext].sort(),
+    declaredCapabilities: [...definition.declaredCapabilities],
+    messageCatalog: definition.messageCatalog.map((entry) => ({
+      key: entry.key,
+      template: entry.template,
+    })),
+    inputSchemaJson: JSON.stringify(definition.inputSchema),
+    outputSchemaJson: JSON.stringify(definition.outputSchema),
+    aggregateSchemaJson:
+      definition.aggregateSchema === undefined
+        ? undefined
+        : JSON.stringify(definition.aggregateSchema),
+    operatorDid: definition.operator,
+    // A test vector crosses in the spec 05 §5.4.1 field names; the protocol
+    // type refuses any other field, so `expectedOutput` must not reach it.
+    testVectorsJson: definition.testVectors
+      ? JSON.stringify(
+          definition.testVectors.map((vector) => ({
+            input: vector.input,
+            expected_output: vector.expectedOutput,
+            description: vector.description,
+          })),
+        )
+      : undefined,
+    implementationHash: Array.from(definition.implementationHash),
+    cost: definition.cost
+      ? {
+          amount: definition.cost.amount,
+          currency: definition.cost.currency,
+          payee: definition.cost.payee,
+          costFormula: definition.cost.costFormula,
+        }
+      : undefined,
+  };
+}
+
+/**
+ * Awaits one native call and rejects with the typed SDK error that carries
+ * the bridge's code ({@link mapBridgeError}).
+ */
+async function bridgeCall<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (err) {
+    throw mapBridgeError(err);
+  }
 }
 
 /**
@@ -732,7 +942,7 @@ export function sessionId(raw: string): SessionId {
  */
 export interface RegisteredOutlet {
   /** The outlet's id within the context. */
-  readonly outletId: string;
+  readonly outletId: OutletId;
   /** Query or Action (spec 05 §5.4.2). */
   readonly kind: OutletKind;
   /** Human-readable name. */
@@ -741,8 +951,8 @@ export interface RegisteredOutlet {
   readonly description: string;
   /** The identity accountable for the outlet. */
   readonly operatorDid: string;
-  /** Unix seconds of registration, operator-declared. */
-  readonly registeredAt: number;
+  /** Unix seconds of registration, operator-declared; a `u64`. */
+  readonly registeredAt: bigint;
   /** The whole decoded terms object, so no term is dropped. */
   readonly terms: Readonly<Record<string, unknown>>;
 }
@@ -762,6 +972,25 @@ function termsString(terms: Record<string, unknown>, field: string): string {
     throw malformedTerms(`'${field}' must be a string`);
   }
   return value;
+}
+
+/** The largest `u64`, the type of `registered_at`. */
+const U64_MAX = 2n ** 64n - 1n;
+
+/**
+ * Parses `registered_at`, which the bridge carries as a decimal string: ASCII
+ * digits only, no sign, no leading zero except `"0"`, at most `2^64 - 1`.
+ * Parsed with `BigInt`, never through `number`, so no value rounds.
+ */
+function parseRegisteredAt(value: unknown): bigint {
+  if (typeof value !== "string" || !/^(0|[1-9][0-9]*)$/.test(value)) {
+    throw malformedTerms("'registered_at' must be a decimal string of a u64");
+  }
+  const parsed = BigInt(value);
+  if (parsed > U64_MAX) {
+    throw malformedTerms("'registered_at' exceeds 2^64 - 1");
+  }
+  return parsed;
 }
 
 /**
@@ -786,17 +1015,13 @@ export function _parseRegisteredOutlet(json: string): RegisteredOutlet {
   if (kind !== "Query" && kind !== "Action") {
     throw malformedTerms('\'kind\' must be "Query" or "Action"');
   }
-  const registeredAt = terms.registered_at;
-  if (typeof registeredAt !== "number" || !Number.isInteger(registeredAt) || registeredAt < 0) {
-    throw malformedTerms("'registered_at' must be a non-negative integer");
-  }
   return {
-    outletId: termsString(terms, "outlet_id"),
+    outletId: bridgeIdText("outlet_id", termsString(terms, "outlet_id")) as OutletId,
     kind,
     name: termsString(terms, "name"),
     description: termsString(terms, "description"),
     operatorDid: termsString(terms, "operator_did"),
-    registeredAt,
+    registeredAt: parseRegisteredAt(terms.registered_at),
     terms,
   };
 }
@@ -808,17 +1033,25 @@ export function _parseRegisteredOutlet(json: string): RegisteredOutlet {
  * namespace's own context, and the invoker is the identity it is bound to.
  */
 export interface InvokeCrossContextOptions {
-  /** The context that hosts the outlet. */
-  readonly target: Context;
+  /** The context that hosts the outlet (spec 06 §6.2 `target_context`). */
+  readonly target: ContextId;
   /** The outlet's id in the target context. */
-  readonly outletId: string;
-  /** JSON-compatible outlet input. */
-  readonly input: Readonly<Record<string, unknown>>;
+  readonly outletId: OutletId;
+  /** The outlet input, a JSON text. */
+  readonly inputJson: string;
   /** The invocation UCAN. */
   readonly ucanToken: string;
   /** The caller-asserted inbound provenance depth, an integer in `0..255`. */
   readonly chainDepth: number;
   /** UCAN delegation-chain proof tokens. */
+  readonly proofTokens?: readonly string[];
+}
+
+/** Options for {@link SessionsNamespace.invoke}, the same form {@link InvokeOptions} takes. */
+export interface SessionInvokeOptions {
+  /** The invoker's authorizing UCAN (required). */
+  readonly ucanToken: string;
+  /** Optional UCAN delegation-chain proof tokens. */
   readonly proofTokens?: readonly string[];
 }
 
@@ -829,20 +1062,34 @@ export interface InvokeCrossContextOptions {
  * session.
  */
 export class SessionsNamespace {
-  readonly #scp: SCP;
+  readonly #native: OutletNative;
   readonly #context: Context;
 
   /** @internal Obtain via `ctx.outlets.sessions`, never directly. */
-  constructor(scp: SCP, context: Context) {
-    this.#scp = scp;
+  constructor(native: OutletNative, context: Context) {
+    this.#native = native;
     this.#context = context;
   }
 
-  /** Opens a session on `outletId` for `sourceContextId` (bridge `outlet_session_create`). */
-  async open(outletId: string, sourceContextId: string, ttlSeconds?: number): Promise<SessionId> {
-    return sessionId(
-      await this.#scp.outletSessionCreate(this.#context, outletId, sourceContextId, ttlSeconds),
+  /**
+   * Opens a session on `outletId` for `sourceContextId` (bridge
+   * `outlet_session_create`). Omit `ttlSeconds` and the session persists for
+   * the lifetime of the context; set it and the outlet's context
+   * garbage-collects the session once it expires (spec 06 §6.2.1).
+   *
+   * @throws {ValidationError} `SCP-VALID-7002` when `ttlSeconds` is not an
+   *   integer in `0..2^32-1`, before any bridge call.
+   */
+  async open(
+    outletId: OutletId,
+    sourceContextId: ContextId,
+    ttlSeconds?: number,
+  ): Promise<SessionId> {
+    const ttl = optionalBridgeUint("ttlSeconds", ttlSeconds, U32_MAX);
+    const raw = await bridgeCall(() =>
+      this.#native.outletSessionCreate(this.#context._rawHandle, outletId, sourceContextId, ttl),
     );
+    return bridgeIdText("session id", raw) as SessionId;
   }
 
   /**
@@ -851,23 +1098,24 @@ export class SessionsNamespace {
    */
   async invoke(
     sessionId: SessionId,
-    input: Readonly<Record<string, unknown>>,
-    ucanToken: string,
-    proofTokens?: readonly string[],
+    inputJson: string,
+    options: SessionInvokeOptions,
   ): Promise<string> {
-    return await this.#scp.outletSessionInvoke(
-      this.#context,
-      sessionId,
-      JSON.stringify(input),
-      this.#context.identityDid,
-      ucanToken,
-      proofTokens,
+    return await bridgeCall(() =>
+      this.#native.outletSessionInvoke(
+        this.#context._rawHandle,
+        sessionId,
+        inputJson,
+        this.#context.identityDid,
+        options.ucanToken,
+        options.proofTokens,
+      ),
     );
   }
 
   /** Closes the session (bridge `outlet_session_close`). */
   async close(sessionId: SessionId): Promise<void> {
-    await this.#scp.outletSessionClose(this.#context, sessionId);
+    await bridgeCall(() => this.#native.outletSessionClose(this.#context._rawHandle, sessionId));
   }
 }
 
@@ -876,12 +1124,12 @@ export class SessionsNamespace {
  * §6.2.0.1), reached as `ctx.outlets.offers`.
  */
 export class OffersNamespace {
-  readonly #scp: SCP;
+  readonly #native: OutletNative;
   readonly #context: Context;
 
   /** @internal Obtain via `ctx.outlets.offers`, never directly. */
-  constructor(scp: SCP, context: Context) {
-    this.#scp = scp;
+  constructor(native: OutletNative, context: Context) {
+    this.#native = native;
     this.#context = context;
   }
 
@@ -890,26 +1138,32 @@ export class OffersNamespace {
    * returning the offer JSON the target accepts.
    */
   async propose(
-    outletId: string,
-    targetContextId: string,
+    outletId: OutletId,
+    targetContextId: ContextId,
     rateLimitJson?: string,
   ): Promise<string> {
-    return await this.#scp.outletInterfaceExpose(
-      this.#context,
-      outletId,
-      targetContextId,
-      rateLimitJson,
+    return await bridgeCall(() =>
+      this.#native.outletInterfaceExpose(
+        this.#context._rawHandle,
+        outletId,
+        targetContextId,
+        rateLimitJson,
+      ),
     );
   }
 
   /** Accepts an offer (bridge `outlet_interface_accept`), returning the interface JSON. */
   async accept(offerJson: string): Promise<string> {
-    return await this.#scp.outletInterfaceAccept(this.#context, offerJson);
+    return await bridgeCall(() =>
+      this.#native.outletInterfaceAccept(this.#context._rawHandle, offerJson),
+    );
   }
 
   /** Revokes an established interface (bridge `outlet_interface_revoke`). */
   async revoke(interfaceIdHex: string): Promise<string> {
-    return await this.#scp.outletInterfaceRevoke(this.#context, interfaceIdHex);
+    return await bridgeCall(() =>
+      this.#native.outletInterfaceRevoke(this.#context._rawHandle, interfaceIdHex),
+    );
   }
 
   /**
@@ -917,7 +1171,7 @@ export class OffersNamespace {
    * `outlet_interface_list`), one `OutletInterface` JSON object each.
    */
   async list(): Promise<readonly string[]> {
-    return await this.#scp.outletInterfaceList(this.#context);
+    return await bridgeCall(() => this.#native.outletInterfaceList(this.#context._rawHandle));
   }
 }
 
@@ -927,12 +1181,12 @@ export class OffersNamespace {
  * {@link SessionsNamespace} and {@link OffersNamespace}.
  *
  * Bound to one {@link Context}: every verb acts on that context, and a verb
- * that needs the invoker uses the identity the context is bound to. Obtain it
+ * that needs the invoker uses the identity the context is bound to. Every
+ * verb rejects with the typed SDK error carrying the bridge's code. Obtain it
  * via `ctx.outlets`, never construct it directly.
  */
 export class OutletNamespace {
-  readonly #native: OutletStreamNative;
-  readonly #scp: SCP;
+  readonly #native: OutletNative;
   readonly #context: Context;
 
   /** Stateful outlet sessions (spec 06 §6.2.1). */
@@ -942,92 +1196,103 @@ export class OutletNamespace {
   readonly offers: OffersNamespace;
 
   /** @internal Obtain via `ctx.outlets`, never directly. */
-  constructor(native: OutletStreamNative, scp: SCP, context: Context) {
+  constructor(native: OutletNative, context: Context) {
     this.#native = native;
-    this.#scp = scp;
     this.#context = context;
-    this.sessions = new SessionsNamespace(scp, context);
-    this.offers = new OffersNamespace(scp, context);
+    this.sessions = new SessionsNamespace(native, context);
+    this.offers = new OffersNamespace(native, context);
   }
 
   /**
    * Registers `definition` (bridge `outlet_register`). The bridge validates
-   * the definition and then refuses with `SCP-OUTLET-6036`, because no outlet
-   * Commit can be built yet (SCP-342).
+   * the definition and then refuses with {@link OutletError}
+   * `SCP-OUTLET-6036`, because no outlet Commit can be built yet (SCP-342).
    */
-  async register(definition: OutletDefinition): Promise<string> {
-    return await this.#scp.outletRegister(this.#context, definition);
+  async register(definition: OutletDefinition): Promise<OutletId> {
+    const napiDef = toNapiOutletDefinition(definition);
+    const raw = await bridgeCall(() =>
+      this.#native.outletRegister(this.#context._rawHandle, napiDef),
+    );
+    return bridgeIdText("outlet id", raw) as OutletId;
   }
 
   /**
-   * Updates a registered outlet. Spec 05 §5.4 "Registration and its policy":
-   * one Commit kind registers a new outlet and updates a registered one. An
-   * outlet's id is not its name, so this finds the outlet by name in
-   * {@link list}, refuses with {@link OutletError} `SCP-OUTLET-6002` when the
-   * context holds no outlet of that name, and otherwise makes the same
-   * `outlet_register` call as {@link register}.
+   * Updates a registered outlet (bridge `outlet_update`). Spec 05 §5.4
+   * "Registration and its policy": one Commit kind registers a new outlet and
+   * updates a registered one. The bridge validates `definition` as
+   * {@link register} does and then refuses with {@link OutletError}
+   * `SCP-OUTLET-6036` before any name lookup, because no outlet Commit can be
+   * built yet (SCP-342).
    */
-  async update(definition: OutletDefinition): Promise<string> {
-    const registered = await this.list();
-    if (!registered.some((outlet) => outlet.name === definition.name)) {
-      throw new OutletError(
-        `cannot update outlet '${definition.name}': the context holds no outlet of that name`,
-        "SCP-OUTLET-6002",
-      );
-    }
-    return await this.#scp.outletRegister(this.#context, definition);
+  async update(definition: OutletDefinition): Promise<OutletId> {
+    const napiDef = toNapiOutletDefinition(definition);
+    const raw = await bridgeCall(() =>
+      this.#native.outletUpdate(this.#context._rawHandle, napiDef),
+    );
+    return bridgeIdText("outlet id", raw) as OutletId;
   }
 
   /**
    * Returns the outlet `outletId` (bridge `outlet_get`). Rejects with
-   * `SCP-OUTLET-6002` for an outlet the context does not hold, and with
-   * {@link OutletError} `SCP-OUTLET-6100` for malformed terms.
+   * {@link OutletError} `SCP-OUTLET-6002` for an outlet the context does not
+   * hold, and `SCP-OUTLET-6100` for malformed terms.
    */
-  async get(outletId: string): Promise<RegisteredOutlet> {
-    return _parseRegisteredOutlet(await this.#scp.outletGet(this.#context, outletId));
-  }
-
-  /** Returns every outlet the context holds (bridge `outlet_list`). */
-  async list(): Promise<readonly RegisteredOutlet[]> {
-    const raw = await this.#scp.outletList(this.#context);
-    return raw.map(_parseRegisteredOutlet);
-  }
-
-  /** Runs the outlet's test vectors (bridge `outlet_verify`). */
-  async verify(outletId: string): Promise<OutletVerificationResult> {
-    return (await this.#scp.outletVerify(this.#context, outletId)) as OutletVerificationResult;
+  async get(outletId: OutletId): Promise<RegisteredOutlet> {
+    const raw = await bridgeCall(() => this.#native.outletGet(this.#context._rawHandle, outletId));
+    return _parseRegisteredOutlet(raw);
   }
 
   /**
-   * Removes a registered outlet. After {@link get} confirms the outlet exists
-   * (`SCP-OUTLET-6002` when it does not), this refuses with
-   * `SCP-OUTLET-6036`: removal is an outlet Commit carrying `OutletRemoved`,
-   * and no code builds one yet.
+   * Returns every outlet the context holds (bridge `outlet_list`). Rejects
+   * with {@link OutletError} `SCP-OUTLET-6100` for malformed terms.
    */
-  async deregister(outletId: string): Promise<void> {
-    await this.get(outletId);
-    // Stub — see SCP-342
-    throw new OutletError(
-      `cannot deregister outlet '${outletId}': no outlet Commit can be built until SCP-342`,
-      "SCP-OUTLET-6036",
-    );
+  async list(): Promise<readonly RegisteredOutlet[]> {
+    const raw = await bridgeCall(() => this.#native.outletList(this.#context._rawHandle));
+    return raw.map(_parseRegisteredOutlet);
+  }
+
+  /**
+   * Verifies `outletId` against its test vectors (bridge `outlet_verify`).
+   * Rejects with {@link OutletError} `SCP-OUTLET-6002` for an outlet the
+   * context does not hold, and `SCP-OUTLET-6037` for a registered one: no
+   * executor runs an outlet's test vectors until SCP-026, so no result is
+   * returned today.
+   */
+  async verify(outletId: OutletId): Promise<OutletVerificationResult> {
+    return await bridgeCall(() => this.#native.outletVerify(this.#context._rawHandle, outletId));
+  }
+
+  /**
+   * Removes a registered outlet (bridge `outlet_deregister`). The bridge
+   * validates `outletId` and then refuses with {@link OutletError}
+   * `SCP-OUTLET-6036` before any lookup: removal is an outlet Commit carrying
+   * `OutletRemoved`, and no outlet Commit can be built yet (SCP-342).
+   */
+  async deregister(outletId: OutletId): Promise<void> {
+    await bridgeCall(() => this.#native.outletDeregister(this.#context._rawHandle, outletId));
   }
 
   /**
    * Invokes an outlet another context hosts (bridge
    * `outlet_invoke_cross_context`), from this context, as the identity this
    * context is bound to. Returns the bridge's result JSON.
+   *
+   * @throws {ValidationError} `SCP-VALID-7002` when `chainDepth` is not an
+   *   integer in `0..255`, before any bridge call.
    */
   async invokeCrossContext(options: InvokeCrossContextOptions): Promise<string> {
-    return await this.#scp.outletInvokeCrossContext(
-      this.#context,
-      options.target,
-      options.outletId,
-      JSON.stringify(options.input),
-      this.#context.identityDid,
-      options.ucanToken,
-      options.chainDepth,
-      options.proofTokens,
+    const chainDepth = requireBridgeUint("chainDepth", options.chainDepth, U8_MAX);
+    return await bridgeCall(() =>
+      this.#native.outletInvokeCrossContext(
+        this.#context._rawHandle,
+        options.target,
+        options.outletId,
+        options.inputJson,
+        this.#context.identityDid,
+        options.ucanToken,
+        chainDepth,
+        options.proofTokens,
+      ),
     );
   }
 
@@ -1038,30 +1303,32 @@ export class OutletNamespace {
    * is both `PromiseLike<Aggregate>` (`await handle`) and
    * `AsyncIterable<OutletStreamChunk>` (`for await (const chunk of handle)`);
    * the streaming NAPI ops are wrapped behind it. `invoke` itself performs no
-   * I/O and does not block or throw — the stream opens lazily on the first
-   * `await` / iteration / control-plane call, where open-time rejections
-   * surface as the matching typed SDK error.
+   * I/O and does not block — the stream opens lazily on the first `await` /
+   * iteration / control-plane call, where open-time rejections surface as the
+   * matching typed SDK error.
    *
    * @param outletId Registration id of the target outlet.
-   * @param input JSON-compatible input value (validated against the outlet's
-   *   `input_schema` at open).
+   * @param inputJson The outlet input, a JSON text (validated against the
+   *   outlet's `input_schema` at open).
    * @param options Named invocation options; `ucanToken` is required.
+   * @throws {ValidationError} `SCP-VALID-7002`, synchronously, when
+   *   `timeoutMs` or `estimatedChunkCount` is not an integer in `0..2^32-1`.
    */
-  invoke(
-    outletId: string,
-    input: Readonly<Record<string, unknown>>,
-    options: InvokeOptions,
-  ): InvocationHandle {
+  invoke(outletId: OutletId, inputJson: string, options: InvokeOptions): InvocationHandle {
     const params: StreamOpenParams = {
       contextHandle: this.#context._rawHandle,
       outletId,
-      input,
+      inputJson,
       callerDid: options.callerDid ?? this.#context.identityDid,
       ucanToken: options.ucanToken,
       proofTokens: options.proofTokens,
       spendingUcan: options.spendingUcan,
-      timeoutMs: options.timeoutMs,
-      estimatedChunkCount: options.estimatedChunkCount,
+      timeoutMs: optionalBridgeUint("timeoutMs", options.timeoutMs, U32_MAX),
+      estimatedChunkCount: optionalBridgeUint(
+        "estimatedChunkCount",
+        options.estimatedChunkCount,
+        U32_MAX,
+      ),
     };
     return new InvocationHandle(this.#native, params);
   }

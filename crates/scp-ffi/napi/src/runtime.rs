@@ -2038,9 +2038,32 @@ pub fn ensure_registered(
     bi: &NapiBridgeInstance,
     handle: &NapiContextHandle,
 ) -> Result<(), ScpNapiError> {
+    ensure_registered_id(bi, &handle.context_id(), &handle.ceiling())
+}
+
+/// Ensures UCAN validation state is registered for `context_id` on the given
+/// bridge instance.
+///
+/// It checks each entry of `ceiling` against the ceiling-entry grammar when it
+/// builds the state; [`ensure_registered`] names the id and the ceiling by a
+/// handle.
+///
+/// A caller that holds no handle for the context (the target of a
+/// cross-context invocation) passes the ceiling of the role state the
+/// context's supervisor actor returned, so the state is built from the
+/// actor's ceiling, never a bridge copy.
+///
+/// # Errors
+///
+/// The errors of [`ensure_registered`].
+pub fn ensure_registered_id(
+    bi: &NapiBridgeInstance,
+    context_id: &str,
+    ceiling: &[String],
+) -> Result<(), ScpNapiError> {
     use dashmap::mapref::entry::Entry;
 
-    let context_id = handle.context_id();
+    let context_id = context_id.to_owned();
     let released = || ScpNapiError::Context {
         // The refusal withholds the lifecycle state: this call authorizes no
         // one, so its answer must not say whether the context closed.
@@ -2061,7 +2084,7 @@ pub fn ensure_registered(
     // that shard. The released-id check and the insert below still run under
     // that guard; a concurrent registration that wins the race keeps its own
     // state and this one is discarded.
-    let state = build_ucan_context_state(bi, &context_id, &handle.ceiling())?;
+    let state = build_ucan_context_state(bi, &context_id, ceiling)?;
     if let Entry::Vacant(vacant) = ucan_registry(bi).entry(context_id) {
         if lock_release_marks(bi).contains_key(vacant.key()) {
             return Err(released());

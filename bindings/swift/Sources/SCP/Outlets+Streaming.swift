@@ -7,7 +7,7 @@ import Foundation
 // (`bindings/python/scp_sdk/outlets.py`) exactly — the agent-first tenet
 // requires an identical shape across all four bindings. The public surface is:
 //
-//   let handle = ctx.outlets.invoke(outletId:, input:, ucanToken:, …)
+//   let handle = ctx.outlets.invoke(outletId:, inputJson:, ucanToken:, …)
 //        -> InvocationHandle          (NON-throwing, NON-async — opens LAZILY)
 //   for try await chunk in handle { … }         // AsyncSequence of chunks
 //   let result = try await handle.aggregate()    // the PRIMARY drain verb
@@ -375,29 +375,45 @@ struct ContextStreamBridge: OutletStreamNative {
     }
 }
 
-/// The immutable `openStream` argument set, captured at ``OutletNamespace/invoke(outletId:input:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)`` and
-/// replayed on the (lazy) first open.
+/// The immutable `openStream` argument set, captured at ``OutletNamespace/invoke(outletId:inputJson:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)`` and
+/// replayed on the (lazy) first open. Its `description`, `debugDescription`
+/// and reflection mirror print `ucanToken`, `proofTokens` and `spendingUcan`
+/// as `<redacted>`.
 struct OutletStreamOpenParams {
     let outletId: String
-    let input: Data
+    let inputJson: String
     let callerDid: String
     let ucanToken: String
     let proofTokens: [String]?
     let spendingUcan: String?
     let timeoutMs: UInt32?
     let estimatedChunkCount: UInt32?
+}
 
-    /// Renders the captured `input` bytes as the UTF-8 JSON string the bridge
-    /// consumes — deferred to open so a bad-UTF-8 input surfaces on the first
-    /// await / iteration / grant, not from the non-throwing ``OutletNamespace/invoke(outletId:input:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)``.
-    func inputJson() throws -> String {
-        guard let json = String(data: input, encoding: .utf8) else {
-            throw ScpError.Outlet(
-                msg: "Outlet input is not valid UTF-8",
-                code: "SCP-OUTLET-6001"
-            )
-        }
-        return json
+extension OutletStreamOpenParams: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    var customMirror: Mirror {
+        Mirror(
+            self,
+            children: [
+                "outletId": outletId,
+                "inputJson": inputJson,
+                "callerDid": callerDid,
+                "ucanToken": redactedToken,
+                "proofTokens": redactedToken,
+                "spendingUcan": redactedToken,
+                "timeoutMs": timeoutMs as Any,
+                "estimatedChunkCount": estimatedChunkCount as Any
+            ],
+            displayStyle: .struct
+        )
+    }
+
+    var description: String {
+        redactedDescription(of: self)
+    }
+
+    var debugDescription: String {
+        redactedDescription(of: self)
     }
 }
 
@@ -433,7 +449,7 @@ struct OutletStreamOpenParams {
 /// silently splitting the chunk sequence between them. The handle is an `actor`,
 /// so the shared drain is serialized and the terminal cache is race-free.
 ///
-/// The stream opens LAZILY — ``OutletNamespace/invoke(outletId:input:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)`` returns immediately without
+/// The stream opens LAZILY — ``OutletNamespace/invoke(outletId:inputJson:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)`` returns immediately without
 /// blocking or throwing, and the `outletStreamOpen` FFI call happens on the
 /// first iteration, ``aggregate()``, or ``grantCredit(_:)`` (a grant needs a
 /// live stream). ``cancel()`` on a never-opened handle is a local no-op close —
@@ -488,10 +504,9 @@ public actor InvocationHandle {
         let bridge = self.bridge
         let params = self.params
         let task = Task<String, Error> {
-            let inputJson = try params.inputJson()
-            return try await bridge.openStream(
+            try await bridge.openStream(
                 outletId: params.outletId,
-                inputJson: inputJson,
+                inputJson: params.inputJson,
                 callerDid: params.callerDid,
                 ucanToken: params.ucanToken,
                 proofTokens: params.proofTokens,
@@ -707,7 +722,7 @@ extension InvocationHandle: AsyncSequence {
 ///
 /// Bound to one ``Context``: it carries the caller DID that context is scoped to
 /// and dispatches to the context's owning UniFFI bridge. Obtain via
-/// ``Context/outlets``, never construct directly. The streaming ``invoke(outletId:input:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)``
+/// ``Context/outlets``, never construct directly. The streaming ``invoke(outletId:inputJson:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)``
 /// is declared here; the other verbs are in `Outlets.swift`.
 public struct OutletNamespace: Sendable {
     /// The non-streaming bridge calls (``ContextOutletBridge`` in production).
@@ -728,9 +743,8 @@ public struct OutletNamespace: Sendable {
     ///
     /// - Parameters:
     ///   - outletId: Registration id of the target outlet.
-    ///   - input: JSON-serialized input bytes (validated against the outlet's
-    ///     `input_schema` at open; a non-UTF-8 input surfaces
-    ///     ``ScpError/Outlet(msg:code:)`` `SCP-OUTLET-6001` on the first drain).
+    ///   - inputJson: The outlet input as a JSON text (validated against the
+    ///     outlet's `input_schema` at open).
     ///   - ucanToken: The invoker's authorizing UCAN (required).
     ///   - callerDid: The invoking DID. Defaults to the context's identity DID
     ///     when omitted; must equal the DID pinned as the stream invoker for the
@@ -738,13 +752,15 @@ public struct OutletNamespace: Sendable {
     ///   - proofTokens: Optional UCAN delegation-chain proof tokens.
     ///   - spendingUcan: Optional spending-authorization UCAN for a paid
     ///     (Action) outlet.
-    ///   - timeoutMs: Optional per-stream timeout in milliseconds.
+    ///   - timeoutMs: Optional per-stream timeout in milliseconds. `UInt32` is
+    ///     the bridge's `u32`, so no out-of-range value can be written.
     ///   - estimatedChunkCount: Optional invoker-declared upper bound on
-    ///     billable chunks (feeds the §5.4.5 `caveats_binding`).
+    ///     billable chunks (feeds the §5.4.5 `caveats_binding`); `UInt32`, the
+    ///     bridge's `u32`.
     /// - Returns: The lazily-opening ``InvocationHandle``.
     public func invoke(
-        outletId: String,
-        input: Data,
+        outletId: OutletId,
+        inputJson: String,
         ucanToken: String,
         callerDid: String? = nil,
         proofTokens: [String]? = nil,
@@ -753,8 +769,8 @@ public struct OutletNamespace: Sendable {
         estimatedChunkCount: UInt32? = nil
     ) -> InvocationHandle {
         let params = OutletStreamOpenParams(
-            outletId: outletId,
-            input: input,
+            outletId: outletId.raw,
+            inputJson: inputJson,
             callerDid: callerDid ?? defaultCallerDid,
             ucanToken: ucanToken,
             proofTokens: proofTokens,
@@ -779,8 +795,8 @@ public extension Context {
     ///
     /// ```swift
     /// let handle = ctx.outlets.invoke(
-    ///     outletId: "recipe_search",
-    ///     input: Data(#"{"q":"pasta"}"#.utf8),
+    ///     outletId: try OutletId(raw: "recipe_search"),
+    ///     inputJson: #"{"q":"pasta"}"#,
     ///     ucanToken: token
     /// )
     /// for try await chunk in handle { … }
@@ -887,6 +903,8 @@ struct ContextSagaStreamBridge: StreamingSagaNative {
 /// The immutable `openSaga` argument set, captured at
 /// ``Context/invokeOutletCrossContextStreamingSaga(targetContext:callerDid:outletRegistrationId:input:assertedNonceHex:timestampMs:chainDepth:ucanToken:proofTokens:ucanProofId:timeoutMs:estimatedChunkCount:)``
 /// and replayed on the (lazy) first open. Mirrors the FFI open param order.
+/// Its `description`, `debugDescription` and reflection mirror print
+/// `ucanToken` and `proofTokens` as `<redacted>`.
 struct StreamingSagaOpenParams {
     let callerDid: String
     let outletRegistrationId: String
@@ -911,6 +929,36 @@ struct StreamingSagaOpenParams {
             )
         }
         return json
+    }
+}
+
+extension StreamingSagaOpenParams: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    var customMirror: Mirror {
+        Mirror(
+            self,
+            children: [
+                "callerDid": callerDid,
+                "outletRegistrationId": outletRegistrationId,
+                "input": input,
+                "assertedNonceHex": assertedNonceHex,
+                "timestampMs": timestampMs,
+                "chainDepth": chainDepth,
+                "ucanToken": redactedToken,
+                "proofTokens": redactedToken,
+                "ucanProofId": ucanProofId as Any,
+                "timeoutMs": timeoutMs as Any,
+                "estimatedChunkCount": estimatedChunkCount as Any
+            ],
+            displayStyle: .struct
+        )
+    }
+
+    var description: String {
+        redactedDescription(of: self)
+    }
+
+    var debugDescription: String {
+        redactedDescription(of: self)
     }
 }
 

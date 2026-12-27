@@ -586,7 +586,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "Until SCP-342 every bridge's outlet_register validates the definition and then refuses with SCP-OUTLET-6036, installing nothing, and the runtime refuses a RegisterOutlet governance action and an imported or restored outlet registry the same way."
+          "notes": "The SDK surface is ctx.outlets.register (OutletNamespace.register). Until SCP-342 every bridge's outlet_register validates the definition and then refuses with SCP-OUTLET-6036, installing nothing, and the runtime refuses a RegisterOutlet governance action and an imported or restored outlet registry the same way."
         },
         {
           "name": "invoke",
@@ -594,7 +594,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
+          "notes": "The SDK surface is ctx.outlets.invoke (OutletNamespace.invoke), which returns the InvocationHandle. No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "verify",
@@ -602,14 +602,15 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "Until SCP-026 no bridge holds an executor that runs an outlet's test vectors, so every bridge's outlet_verify refuses an outlet the context does not hold with SCP-OUTLET-6002 and a registered one with SCP-OUTLET-6037, reporting no pass and no fail; no outlet can be registered until SCP-342 (SCP-OUTLET-6036)."
+          "notes": "The SDK surface is ctx.outlets.verify (OutletNamespace.verify). Until SCP-026 no bridge holds an executor that runs an outlet's test vectors, so every bridge's outlet_verify refuses an outlet the context does not hold with SCP-OUTLET-6002 and a registered one with SCP-OUTLET-6037, reporting no pass and no fail; no outlet can be registered until SCP-342 (SCP-OUTLET-6036)."
         },
         {
           "name": "invoke_cross_context",
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "The SDK surface is ctx.outlets.invokeCrossContext (OutletNamespace.invokeCrossContext; Python invoke_cross_context), taking one InvokeCrossContextOptions whose target is a ContextId (06 \u00a76.2.0.1 target_context: ContextId). Every bridge's outlet_invoke_cross_context takes the target context id."
         },
         {
           "name": "invoke_cross_context_saga",
@@ -641,7 +642,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
+          "notes": "The SDK surface is ctx.outlets.sessions.open (SessionsNamespace.open), which returns a SessionId. No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "session_invoke",
@@ -649,7 +650,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
+          "notes": "The SDK surface is ctx.outlets.sessions.invoke (SessionsNamespace.invoke), which takes a SessionId. No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "session_close",
@@ -657,28 +658,31 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
+          "notes": "The SDK surface is ctx.outlets.sessions.close (SessionsNamespace.close), which takes a SessionId. No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "interface_expose",
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "The SDK surface is ctx.outlets.offers.propose (OffersNamespace.propose), taking an OutletId and the target ContextId."
         },
         {
           "name": "interface_accept",
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "The SDK surface is ctx.outlets.offers.accept (OffersNamespace.accept)."
         },
         {
           "name": "interface_revoke",
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "The SDK surface is ctx.outlets.offers.revoke (OffersNamespace.revoke)."
         },
         {
           "name": "interface_list",
@@ -686,7 +690,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "The cross-context outlet interfaces a context holds (06 \u00a76.2.0.1), each as the OutletInterface JSON interface_expose and interface_accept return. Every bridge's outlet_interface_list reads the context actor through Supervisor::outlet_interfaces (QueriesCommand::OutletInterfaces). The SDK surface is ctx.outlets.offers.list beside offers.propose, offers.accept and offers.revoke (SCP-OUT-006)."
+          "notes": "The cross-context outlet interfaces a context holds (06 \u00a76.2.0.1), each as the OutletInterface JSON interface_expose and interface_accept return. Every bridge's outlet_interface_list reads the context actor through Supervisor::outlet_interfaces (QueriesCommand::OutletInterfaces), which refuses a context that is not Active (SCP-CTX-2001). The SDK surface is ctx.outlets.offers.list (OffersNamespace.list)."
         },
         {
           "name": "get",
@@ -694,7 +698,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "One outlet a context holds, as its OutletRegistrationTerms JSON, parsed by every SDK into RegisteredOutlet. Every bridge's outlet_get reads the context actor through Supervisor::registered_outlets (QueriesCommand::RegisteredOutlets) and refuses an outlet the actor does not hold with SCP-OUTLET-6002. The SDK surface is ctx.outlets.get (SCP-OUT-006)."
+          "notes": "One outlet a context holds, as its OutletRegistrationTerms JSON with registered_at as a decimal string, parsed by every SDK into RegisteredOutlet. Every bridge's outlet_get reads the context actor through Supervisor::registered_outlets (QueriesCommand::RegisteredOutlets), which refuses a context that is not Active (SCP-CTX-2001), and refuses an outlet the actor does not hold with SCP-OUTLET-6002. The SDK surface is ctx.outlets.get (OutletNamespace.get)."
         },
         {
           "name": "list",
@@ -702,7 +706,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "The outlets a context holds, in the commit order of their OutletRegistered leaves (05 \u00a75.4 Registration and its policy), each parsed by every SDK into RegisteredOutlet. Every bridge's outlet_list reads the context actor through Supervisor::registered_outlets. The SDK surface is ctx.outlets.list (SCP-OUT-006)."
+          "notes": "The outlets a context holds, in the commit order of their OutletRegistered leaves (05 \u00a75.4 Registration and its policy), each parsed by every SDK into RegisteredOutlet. Every bridge's outlet_list reads the context actor through Supervisor::registered_outlets, which refuses a context that is not Active (SCP-CTX-2001). The SDK surface is ctx.outlets.list (OutletNamespace.list)."
         },
         {
           "name": "update",
@@ -710,7 +714,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "ctx.outlets.update finds the listed outlet whose name equals the definition's name, refusing SCP-OUTLET-6002 when none does, then makes the outlet_register call: one outlet Commit registers a new outlet_id and updates a registered one (05 \u00a75.4). Until SCP-342 that call refuses with SCP-OUTLET-6036."
+          "notes": "The SDK surface is ctx.outlets.update (OutletNamespace.update), which calls the bridge's outlet_update. One outlet Commit registers a new outlet_id and updates a registered one (05 \u00a75.4); until SCP-342 builds it, every bridge's outlet_update validates the definition and refuses with SCP-OUTLET-6036 before any name lookup, installing nothing."
         },
         {
           "name": "deregister",
@@ -718,7 +722,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "ctx.outlets.deregister reads the outlet through outlet_get (SCP-OUTLET-6002 when absent), then refuses with SCP-OUTLET-6036 in every SDK: removal is an outlet Commit carrying OutletRemoved (05 \u00a75.4), no code builds one (SCP-342), and no bridge exports a removal."
+          "notes": "The SDK surface is ctx.outlets.deregister (OutletNamespace.deregister), which calls the bridge's outlet_deregister. Removal is an outlet Commit carrying OutletRemoved (05 \u00a75.4); until SCP-342 builds it, every bridge's outlet_deregister validates the outlet id and refuses with SCP-OUTLET-6036 before any lookup, removing nothing."
         },
         {
           "name": "stream_grant_credit",

@@ -820,10 +820,28 @@ func opEventLogVerify(_ req: BridgeRequest) async throws -> [String: JSONValue] 
     ]
 }
 
+/// Renders a read's outcome in the `{"error": {"type", "code"}}` form: the
+/// thrown error's class and SCP code, or `none` / `NONE` when the read
+/// returned.
+func readOutcome(_ read: () async throws -> Void) async -> JSONValue {
+    let outcome: JSONValue
+    do {
+        try await read()
+        outcome = .object(["type": .string("none"), "code": .string("NONE")])
+    } catch {
+        outcome = .object([
+            "type": .string(String(describing: type(of: error))),
+            "code": .string(extractScpCode(String(describing: error)))
+        ])
+    }
+    return .object(["error": outcome])
+}
+
 /// Lists the outlets and outlet interfaces of a new context and reads an
 /// outlet it does not hold, through the UniFFI `outletList`,
-/// `outletInterfaceList` and `outletGet` exports. Mirrors
-/// `seed_operations.py::_py_outlet_registry_read`.
+/// `outletInterfaceList` and `outletGet` exports; then closes the context
+/// through `contextClose` and makes the same three reads again, each of which
+/// the bridge refuses. Mirrors `seed_operations.py::_py_outlet_registry_read`.
 func opOutletRegistryRead(_ req: BridgeRequest) async throws -> [String: JSONValue] {
     guard let outletId = req.args["outlet_id"]?.stringValue else {
         throw NSError(
@@ -839,20 +857,19 @@ func opOutletRegistryRead(_ req: BridgeRequest) async throws -> [String: JSONVal
     )
     let outlets = try await scp.outletList(handle: handle)
     let interfaces = try await scp.outletInterfaceList(handle: handle)
-    let absent: JSONValue
-    do {
-        _ = try await scp.outletGet(handle: handle, outletId: outletId)
-        absent = .object(["type": .string("none"), "code": .string("NONE")])
-    } catch {
-        absent = .object([
-            "type": .string(String(describing: type(of: error))),
-            "code": .string(extractScpCode(String(describing: error)))
-        ])
-    }
+    let absentGet = await readOutcome { _ = try await scp.outletGet(handle: handle, outletId: outletId) }
+
+    try await scp.contextClose(handle: handle, identity: identity)
+    let closedList = await readOutcome { _ = try await scp.outletList(handle: handle) }
+    let closedGet = await readOutcome { _ = try await scp.outletGet(handle: handle, outletId: outletId) }
+    let closedInterfaces = await readOutcome { _ = try await scp.outletInterfaceList(handle: handle) }
     return [
         "outlet_count": .integer(Int64(outlets.count)),
         "interface_count": .integer(Int64(interfaces.count)),
-        "absent_get": .object(["error": absent])
+        "absent_get": absentGet,
+        "closed_list": closedList,
+        "closed_get": closedGet,
+        "closed_interfaces": closedInterfaces
     ]
 }
 

@@ -7,15 +7,15 @@ outlet, and verifies the result.
 Phase 4 PR 5 (#1549) moved every operation onto :class:`SCP` — see
 :meth:`SCP.relay_start_in_memory`, :meth:`SCP.transport_connect`,
 :meth:`SCP.identity_create`, :meth:`SCP.context_create`,
-:meth:`SCP.ucan_mint`, :meth:`SCP.outlet_invoke`, and
-:meth:`SCP.context_close`.
+:meth:`SCP.ucan_mint`, and :meth:`SCP.context_close`. The invocation is
+``ctx.outlets.invoke``, the context's outlet namespace (SCP-OUT-006).
 
 Requires a built native extension (``maturin develop --release``).
 """
 
 import asyncio
 
-from scp_sdk import SCP
+from scp_sdk import SCP, OutletId
 from scp_sdk.outlets import OutletRegistrationPolicy
 from scp_sdk.types import Capability, CustodyType, MemoryScope
 
@@ -60,16 +60,16 @@ async def main() -> None:
             )
             print(f"UCAN minted: {ucan_token.token_id}")
 
-            # 5. Invoke the outlet (requires a UCAN token).
+            # 5. Invoke the outlet (requires a UCAN token) and await the
+            #    aggregate of its stream.
             try:
-                result = await scp.outlet_invoke(
-                    ctx.context_id,
-                    "weather",
-                    {"city": "Berlin"},
-                    identity.did,
-                    ucan_token.token_id,
+                handle = ctx.outlets.invoke(
+                    OutletId("weather"),
+                    '{"city": "Berlin"}',
+                    ucan_token=ucan_token.encoded,
                 )
-                print(f"Weather result: {result}")
+                result = await handle
+                print(f"Weather result: {result.value}")
             except Exception as exc:
                 # Outlet invocation may fail without a registered outlet handler.
                 print(f"Outlet invocation result: {exc}")

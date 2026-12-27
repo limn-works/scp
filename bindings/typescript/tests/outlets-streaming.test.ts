@@ -38,6 +38,7 @@ import {
   OutletNamespace,
   OutletStreamChunk,
   type OutletStreamNative,
+  outletId,
 } from "../src/outlets";
 import { __constructScpWithNativeForTests } from "../src/scp";
 
@@ -173,7 +174,10 @@ interface InvokeOverrides {
 
 function invoke(fake: FakeNative, overrides: InvokeOverrides = {}): InvocationHandle {
   const ctx = makeCtx(fake);
-  return ctx.outlets.invoke("outlet-1", { q: "x" }, { ucanToken: "ucan-abc", ...overrides });
+  return ctx.outlets.invoke(outletId("outlet-1"), JSON.stringify({ q: "x" }), {
+    ucanToken: "ucan-abc",
+    ...overrides,
+  });
 }
 
 async function collect(handle: InvocationHandle): Promise<OutletStreamChunk[]> {
@@ -353,8 +357,8 @@ describe("streaming iteration + aggregation", () => {
     const fake = new FakeNative([data(0, { n: 1 }), end(1, { n: 1 })]);
     await collect(invoke(fake));
     expect(fake.openCalls).toHaveLength(1);
-    const [, outletId, inputJson, callerDid, ucanToken] = fake.openCalls[0] as unknown[];
-    expect(outletId).toBe("outlet-1");
+    const [, openedOutletId, inputJson, callerDid, ucanToken] = fake.openCalls[0] as unknown[];
+    expect(openedOutletId).toBe("outlet-1");
     expect(inputJson).toBe(JSON.stringify({ q: "x" }));
     expect(callerDid).toBe("did:dht:caller");
     expect(ucanToken).toBe("ucan-abc");

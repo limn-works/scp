@@ -279,7 +279,12 @@ export interface Bridge {
   contextDrainEvents(handle: BridgeContextHandle): Promise<readonly string[]>;
 
   // Outlets
+  /** Validates `definition`, then refuses `SCP-OUTLET-6036` (SCP-342). */
   outletRegister(handle: BridgeContextHandle, definition: OutletDefinition): Promise<string>;
+  /** Validates `definition` as `outletRegister` does, then refuses `SCP-OUTLET-6036` before any name lookup (SCP-342). */
+  outletUpdate(handle: BridgeContextHandle, definition: OutletDefinition): Promise<string>;
+  /** Validates `outletId`, then refuses `SCP-OUTLET-6036` before any lookup (SCP-342). */
+  outletDeregister(handle: BridgeContextHandle, outletId: string): Promise<void>;
   outletInvoke(
     handle: BridgeContextHandle,
     outletId: string,
@@ -310,7 +315,7 @@ export interface Bridge {
   // Cross-context outlet invocation (spec section 6.2)
   outletInvokeCrossContext(
     sourceHandle: BridgeContextHandle,
-    targetHandle: BridgeContextHandle,
+    targetContextId: string,
     outletId: string,
     inputJson: string,
     invokerDid: string,

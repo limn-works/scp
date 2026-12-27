@@ -3,7 +3,8 @@
 Contains dataclasses and enums used across multiple SDK modules:
 ``Message``, ``Provenance``, ``Capability``, ``CustodyType``,
 ``ContextMode``, ``CeilingPolicy``, ``PromotionPolicy``, ``MemoryScope``,
-``SourceType``, ``DiscoveryMethod``, and ``ProvenanceQuality``.
+``SourceType``, ``DiscoveryMethod``, ``ProvenanceQuality``, and the opaque
+identifiers ``ContextId``, ``OutletId`` and ``SessionId``.
 
 All types mirror their Rust counterparts in ``scp-core`` and carry full
 PEP 484 type annotations.  See ``.docs/adrs/phase-3.md`` ADR-014 for
@@ -17,7 +18,7 @@ import enum
 import re
 from dataclasses import dataclass, field
 
-from scp_sdk.errors import UnknownGovernanceOutcomeError
+from scp_sdk.errors import UnknownGovernanceOutcomeError, ValidationError
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -455,9 +456,75 @@ class Message:
     provenance: Provenance | None = None
 
 
+# ---------------------------------------------------------------------------
+# Opaque identifiers
+# ---------------------------------------------------------------------------
+
+
+def _require_raw_id(type_name: str, raw: object) -> None:
+    """Refuse a ``raw`` that is not a non-empty ``str`` with ``SCP-VALID-7001``."""
+    if not isinstance(raw, str) or raw == "":
+        raise ValidationError(
+            f"{type_name}.raw must be a non-empty string, got {raw!r}",
+            code="SCP-VALID-7001",
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ContextId:
+    """The identifier of a context (spec 06 §6.2 types the cross-context
+    target ``target_context: ContextId``).
+
+    Opaque: the constructor checks no format and refuses only a ``raw`` that
+    is not a non-empty ``str`` (:class:`~scp_sdk.errors.ValidationError`,
+    ``SCP-VALID-7001``). A distinct type from :class:`OutletId`,
+    :class:`SessionId` and ``str``, so a type checker refuses one where
+    another is required.
+    """
+
+    raw: str
+
+    def __post_init__(self) -> None:
+        _require_raw_id("ContextId", self.raw)
+
+
+@dataclass(frozen=True, slots=True)
+class OutletId:
+    """The registration id of an outlet within its context (spec 05 §5.4.1).
+
+    Opaque: the constructor checks no format and refuses only a ``raw`` that
+    is not a non-empty ``str`` (:class:`~scp_sdk.errors.ValidationError`,
+    ``SCP-VALID-7001``). A distinct type from :class:`ContextId`,
+    :class:`SessionId` and ``str``.
+    """
+
+    raw: str
+
+    def __post_init__(self) -> None:
+        _require_raw_id("OutletId", self.raw)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionId:
+    """An outlet session identifier (spec 06 §6.2.1: "an opaque session
+    identifier"; the spec's example value is ``sched:abc123``).
+
+    Opaque: the constructor checks no format and refuses only a ``raw`` that
+    is not a non-empty ``str`` (:class:`~scp_sdk.errors.ValidationError`,
+    ``SCP-VALID-7001``). A distinct type from :class:`ContextId`,
+    :class:`OutletId` and ``str``.
+    """
+
+    raw: str
+
+    def __post_init__(self) -> None:
+        _require_raw_id("SessionId", self.raw)
+
+
 __all__ = [
     "Capability",
     "CeilingPolicy",
+    "ContextId",
     "ContextMode",
     "ContextNodeList",
     "ContextNodeLists",
@@ -467,8 +534,10 @@ __all__ = [
     "MemberRole",
     "MemoryScope",
     "Message",
+    "OutletId",
     "PromotionPolicy",
     "Provenance",
     "ProvenanceQuality",
+    "SessionId",
     "SourceType",
 ]

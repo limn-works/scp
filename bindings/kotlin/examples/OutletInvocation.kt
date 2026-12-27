@@ -2,7 +2,8 @@
  * Outlet invocation: register an outlet with test vectors and invoke it.
  *
  * Builds the UniFFI `OutletDefinition` record, registers it through
- * `SCP.outletRegister`, and invokes it through `SCP.outletInvoke`. Every
+ * `scp.outlets(handle, identity).register`, and invokes it through the
+ * namespace's `invoke`, draining the stream to its aggregate. Every
  * term of the signed registration (spec section 5.4.1) is a required field.
  *
  * Prerequisites:
@@ -26,6 +27,7 @@ import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.StorageConfig
 import works.limn.scp.CustodyType
 import works.limn.scp.SCP
+import works.limn.scp.outlets
 import java.io.File
 import java.security.MessageDigest
 
@@ -33,10 +35,12 @@ import java.security.MessageDigest
  * @param storage Where the instance keeps its state.
  * @param implementationArtifact The artifact that implements the outlet; its
  *   SHA-256 is the registration's implementation hash (spec section 5.4.1).
+ * @param ucanToken A UCAN granting the invoker `outlet_call:` on the outlet.
  */
 fun outletInvocationExample(
     storage: StorageConfig,
     implementationArtifact: File,
+    ucanToken: String,
 ) = runBlocking {
     val scp = SCP(storage)
     val operator = scp.identityCreate(CustodyType.ENCRYPTED_FILE)
@@ -89,20 +93,15 @@ fun outletInvocationExample(
 
     // Today this throws ScpException with SCP-OUTLET-6036: no outlet Commit
     // can be built and no operator signature verified until SCP-342.
-    val outletId = scp.outletRegister(handle = handle, definition = weatherOutlet)
-    println("Registered outlet: $outletId")
+    val outlets = scp.outlets(handle, operator)
+    val outletId = outlets.register(weatherOutlet)
+    println("Registered outlet: ${outletId.raw}")
 
-    val resultJson =
-        scp.outletInvoke(
-            handle = handle,
-            outletId = outletId,
-            inputJson = """{"city":"Berlin"}""",
-            identity = operator,
-            ucanToken = null,
-            proofTokens = null,
-            spendingUcanJwt = null,
-        )
-    println("Weather result: $resultJson")
+    val aggregate =
+        outlets
+            .invoke(outletId = outletId, inputJson = """{"city":"Berlin"}""", ucanToken = ucanToken)
+            .aggregate()
+    println("Weather result: ${aggregate.value}")
 
     scp.contextClose(handle = handle, identity = operator)
     println("Context closed.")

@@ -1,7 +1,7 @@
 // MCP integration: expose SCP outlets via MCP and consume external MCP servers.
 //
-// Demonstrates outlet registration against an explicit `SCP` instance
-// (ADR-048). MCP server/client methods are available as `SCP` instance
+// Demonstrates outlet registration through `ctx.outlets` on a context of an
+// explicit `SCP` instance (ADR-048). MCP server/client methods are available as `SCP` instance
 // methods once the bridge is wired.
 
 import CryptoKit
@@ -36,7 +36,7 @@ struct McpIntegration {
             capabilityRequirementsJson: nil,
             pseudonymRotation: nil
         )
-        let handle = try await scp.contextCreate(identity: identity, params: params)
+        let ctx = try await Context.create(scp: scp, identity: identity, params: params)
 
         let implementationSource = try Data(contentsOf: URL(fileURLWithPath: #filePath))
         let outlet = OutletDefinition(
@@ -55,15 +55,20 @@ struct McpIntegration {
             cost: nil,
             messageCatalog: []
         )
-        // Today this throws ScpError.Outlet with SCP-OUTLET-6036: no outlet
-        // Commit can be built and no operator signature verified until SCP-342.
-        _ = try await scp.outletRegister(handle: handle, definition: outlet)
+        // The bridge validates the definition, then refuses with
+        // ScpError.Outlet SCP-OUTLET-6036: no outlet Commit can be built and no
+        // operator signature verified until SCP-342.
+        do {
+            _ = try await ctx.outlets.register(definition: outlet)
+        } catch let ScpError.Outlet(msg, code) {
+            print("Registration refused (\(code)): \(msg)")
+        }
 
         // MCP server/client methods on SCP:
         //
         //   let serverConfig = McpServerConfig(
         //       identityDid: identity.did(),
-        //       contextIds: [handle.contextId()],
+        //       contextIds: [await ctx.contextId],
         //       transport: "stdio",
         //       ucanToken: nil,
         //       proofTokens: nil
@@ -110,6 +115,6 @@ struct McpIntegration {
         //
         print("(MCP server/client available via scp.mcpServerCreate / McpClient.connect)")
 
-        try await scp.contextClose(handle: handle, identity: identity)
+        try await ctx.close()
     }
 }

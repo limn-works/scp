@@ -2410,6 +2410,32 @@
       ]
     },
     {
+      "canonical": "outlet_update",
+      "category": "outlets",
+      "pyo3": [
+        "outlet_update"
+      ],
+      "uniffi": [
+        "outlet_update"
+      ],
+      "napi": [
+        "outlet_update"
+      ]
+    },
+    {
+      "canonical": "outlet_deregister",
+      "category": "outlets",
+      "pyo3": [
+        "outlet_deregister"
+      ],
+      "uniffi": [
+        "outlet_deregister"
+      ],
+      "napi": [
+        "outlet_deregister"
+      ]
+    },
+    {
       "canonical": "outlet_stream_open",
       "category": "outlets",
       "pyo3": [

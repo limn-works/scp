@@ -236,8 +236,7 @@ pub enum OutletErrorClass {
     /// `query-violation`, `query-misdeclaration`, `outlet-not-registered`,
     /// `kind-mismatch`, `amplification-violation`,
     /// `protocol.catalog-rotation-too-frequent`, `protocol.stream-already-open`,
-    /// `protocol.session-id-conflict`, `protocol.malformed-session-id`,
-    /// `protocol.unknown-session`.
+    /// `protocol.session-id-conflict`, `protocol.unknown-session`.
     Protocol,
     /// UCAN, caveat, role, capability, amplification denials
     /// (`SCP-OUTLET-6110..6119`). Examples: `authorization.denied`,

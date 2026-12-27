@@ -1,8 +1,10 @@
-"""Outlet registration, verification, and UCAN minting within a context.
+"""Outlet registration, listing, and invocation within a context.
 
-Demonstrates defining an outlet with JSON schemas and test vectors,
-registering it in a context, verifying it against those vectors, and
-minting the UCAN token a caller presents to invoke it.
+Demonstrates defining an outlet with JSON schemas and test vectors, the
+``ctx.outlets.register`` call, and invoking each outlet the context holds
+under a UCAN token scoped to it. No outlet Commit can be built until SCP-342,
+so ``register`` refuses with ``SCP-OUTLET-6036`` and the example prints that
+code; ``ctx.outlets.list()`` then lists the outlets the context does hold.
 
 Prerequisites:
     pip install scp-sdk
@@ -25,6 +27,7 @@ from scp_sdk import (
     CustodyType,
     MemoryScope,
     OutletDefinition,
+    OutletError,
     OutletKind,
     StorageConfig,
     TestVector,
@@ -112,22 +115,31 @@ async def main() -> None:
             ],
         )
 
-        # 4. Register the outlet. The returned id names it in every later call.
-        outlet_id = await scp.outlet_register(ctx.context_id, calculator)
-        print(f"\nOutlet registered: {outlet_id}")
+        # 4. Register the outlet. The bridge validates the definition, then
+        #    refuses with SCP-OUTLET-6036: no outlet Commit can be built until
+        #    SCP-342.
+        try:
+            outlet_id = await ctx.outlets.register(calculator)
+            print(f"\nOutlet registered: {outlet_id.raw}")
+        except OutletError as refused:
+            print(f"\nRegistration refused: {refused.code}")
 
-        # 5. Verify the outlet against its test vectors.
-        verification = await scp.outlet_verify(ctx.context_id, outlet_id)
-        print(f"  Verification passed: {verification.passed}")
-
-        # 6. Mint a UCAN token that authorizes invoking this one Query outlet.
-        token = await scp.ucan_mint(
-            ctx.context_id,
-            operator.did,
-            [Capability.outlet_query(outlet_id)],
-        )
-        print(f"\nUCAN minted: {token.token_id}")
-        print(f"  Capabilities: {token.capabilities}")
+        # 5. Invoke each outlet the context holds, under a UCAN token scoped
+        #    to that one Query outlet. Awaiting the handle drains the stream
+        #    to its aggregated result.
+        for outlet in await ctx.outlets.list():
+            token = await scp.ucan_mint(
+                ctx.context_id,
+                operator.did,
+                [Capability.outlet_query(outlet.outlet_id.raw)],
+            )
+            handle = ctx.outlets.invoke(
+                outlet.outlet_id,
+                '{"a": 7, "b": 3, "op": "mul"}',
+                ucan_token=token.encoded,
+            )
+            aggregate = await handle
+            print(f"  {outlet.name}: {aggregate.value}")
 
     print("\nOutlet operations complete.")
 

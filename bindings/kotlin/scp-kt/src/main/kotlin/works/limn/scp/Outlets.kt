@@ -1,17 +1,19 @@
-// Outlets.kt — the outlet namespace (SCP-OUT-006 criteria 23-25 and 33-35,
+// Outlets.kt — the outlet namespace (SCP-OUT-006 criteria 23-25 and 33-37,
 // SCP-OUT-017 criterion 5): `OutletNamespace` with its `sessions` and `offers`
-// sub-namespaces, the `RegisteredOutlet` record, the `SessionId` newtype, and
-// the `InvokeCrossContextOptions` flat named-field object (ADR-052).
+// sub-namespaces, the `RegisteredOutlet` record, the `ContextId`, `OutletId`
+// and `SessionId` newtypes, and the `InvokeCrossContextOptions` flat
+// named-field object (ADR-052).
 //
 // The Kotlin SDK has no `Context` type: a context is its opaque UniFFI
 // `ContextHandle`. `scp.outlets(handle, identity)` returns the namespace bound
 // to that context and to the identity that invokes through it, the analogue of
-// `ctx.outlets` in the other SDKs. Every verb forwards to one SCP-level bridge
-// forwarder in SCP.kt; `invoke(...)` returns the streaming [InvocationHandle]
-// of OutletsStreaming.kt.
+// `ctx.outlets` in the other SDKs. Every verb forwards to one internal
+// SCP-level bridge forwarder in SCP.kt; `invoke(...)` returns the streaming
+// [InvocationHandle] of OutletsStreaming.kt.
 //
 // Provenance: spec 05 §5.4 (registration and its policy), §5.4.5 (streaming),
-// spec 06 §6.2.1 (sessions), ADR-028 (Kotlin SDK), ADR-052 (construction).
+// spec 06 §6.2 (cross-context invocation, `target_context: ContextId`),
+// §6.2.1 (sessions), ADR-028 (Kotlin SDK), ADR-052 (construction).
 
 package works.limn.scp
 
@@ -26,48 +28,124 @@ import uniffi.scp.OutletVerificationResult
 import uniffi.scp.ScpException
 import uniffi.scp.Scp as NativeScp
 
-/** The code the SDK raises when the bridge returns outlet terms it cannot decode (§5.4.4 Protocol anchor). */
-private const val MALFORMED_TERMS_CODE = "SCP-OUTLET-6100"
+/** The code the SDK raises when the bridge returns an outlet value it cannot decode (§5.4.4 Protocol anchor). */
+private const val MALFORMED_BRIDGE_VALUE_CODE = "SCP-OUTLET-6100"
 
-/** The code for an outlet the context does not hold (the bridge's `outlet_get` refusal). */
-private const val OUTLET_NOT_FOUND_CODE = "SCP-OUTLET-6002"
+/** The code an identifier constructor raises for an empty string. */
+private const val EMPTY_IDENTIFIER_CODE = "SCP-VALID-7001"
 
-/** The code an outlet registry change raises while no outlet Commit can be built (SCP-342). */
-private const val NO_OUTLET_COMMIT_CODE = "SCP-OUTLET-6036"
+/** What a token field prints in a `toString` (design: no SDK type prints a UCAN or proof token). */
+internal const val REDACTED: String = "<redacted>"
+
+/** `registered_at` as the bridge renders it: a decimal string with no sign and no leading zero. */
+private val DECIMAL_U64 = Regex("0|[1-9][0-9]*")
+
+private fun requireIdentifier(
+    typeName: String,
+    raw: String,
+) {
+    if (raw.isEmpty()) {
+        throw ScpException.Validation(msg = "$typeName takes a non-empty identifier", code = EMPTY_IDENTIFIER_CODE)
+    }
+}
+
+/**
+ * A context identifier (spec 06 §6.2 `target_context: ContextId`). Opaque: the
+ * constructor accepts any non-empty string and checks no format. A distinct
+ * type from [OutletId], [SessionId] and [String], so the compiler rejects a
+ * context id passed where an outlet id belongs.
+ *
+ * @throws ScpException.Validation with `SCP-VALID-7001` when [raw] is empty.
+ */
+@JvmInline
+public value class ContextId(
+    /** The identifier exactly as given. */
+    public val raw: String,
+) {
+    init {
+        requireIdentifier("ContextId", raw)
+    }
+}
+
+/**
+ * An outlet registration identifier (spec 05 §5.4.1 `outlet_id`). Opaque: the
+ * constructor accepts any non-empty string and checks no format. A distinct
+ * type from [ContextId], [SessionId] and [String].
+ *
+ * @throws ScpException.Validation with `SCP-VALID-7001` when [raw] is empty.
+ */
+@JvmInline
+public value class OutletId(
+    /** The identifier exactly as given. */
+    public val raw: String,
+) {
+    init {
+        requireIdentifier("OutletId", raw)
+    }
+}
 
 /**
  * An outlet session identifier (spec 06 §6.2.1: "an opaque session
- * identifier"). A distinct type from a plain [String], so the compiler rejects
- * an outlet id passed to [SessionsNamespace.invoke] or [SessionsNamespace.close].
- * The SDK checks no format: the identifier is opaque.
+ * identifier", for example `sched:abc123`). The constructor accepts any
+ * non-empty string and checks no format. A distinct type from [ContextId],
+ * [OutletId] and [String], so the compiler rejects an outlet id passed to
+ * [SessionsNamespace.invoke] or [SessionsNamespace.close].
+ *
+ * @throws ScpException.Validation with `SCP-VALID-7001` when [raw] is empty.
  */
 @JvmInline
 public value class SessionId(
-    /** The identifier exactly as the bridge returned it. */
+    /** The identifier exactly as given. */
     public val raw: String,
-)
+) {
+    init {
+        requireIdentifier("SessionId", raw)
+    }
+}
+
+/**
+ * Wraps an identifier the bridge returned. An empty one is a malformed bridge
+ * value, so it raises [ScpException.Outlet] `SCP-OUTLET-6100`, not the
+ * caller-facing validation error.
+ */
+private inline fun <T> bridgeIdentifier(
+    field: String,
+    raw: String,
+    wrap: (String) -> T,
+): T {
+    if (raw.isEmpty()) {
+        throw ScpException.Outlet(msg = "the bridge returned an empty $field", code = MALFORMED_BRIDGE_VALUE_CODE)
+    }
+    return wrap(raw)
+}
 
 /**
  * The arguments of [OutletNamespace.invokeCrossContext] as one flat
  * named-field object (ADR-052), so a target context and an outlet id cannot be
  * swapped positionally. The source context is the namespace's own context.
+ * [toString] prints [ucanToken] and [proofTokens] as `<redacted>`.
  *
- * @property target The context holding the outlet to invoke.
+ * @property target The context holding the outlet to invoke (spec 06 §6.2).
  * @property outletId Registration id of the target outlet.
- * @property input JSON-encoded outlet input.
+ * @property inputJson JSON-encoded outlet input.
  * @property ucanToken The invoker's authorizing UCAN.
- * @property chainDepth Current cross-context chain depth (0 for the first hop).
+ * @property chainDepth Current cross-context chain depth (0 for the first hop);
+ *   [UByte] is the bridge's `u8`, so no value outside `0..255` is representable.
  * @property proofTokens UCAN delegation-chain proof tokens, `null` when the
  *   chain has none.
  */
 public data class InvokeCrossContextOptions(
-    public val target: ContextHandle,
-    public val outletId: String,
-    public val input: String,
+    public val target: ContextId,
+    public val outletId: OutletId,
+    public val inputJson: String,
     public val ucanToken: String,
     public val chainDepth: UByte,
     public val proofTokens: List<String>? = null,
-)
+) {
+    override fun toString(): String =
+        "InvokeCrossContextOptions(target=$target, outletId=$outletId, inputJson=$inputJson, " +
+            "ucanToken=$REDACTED, chainDepth=$chainDepth, proofTokens=${proofTokens?.let { REDACTED }})"
+}
 
 /**
  * A registered outlet, decoded from the `OutletRegistrationTerms` JSON the
@@ -82,7 +160,7 @@ public data class InvokeCrossContextOptions(
  * @property terms The whole decoded terms object, so no term is dropped.
  */
 public data class RegisteredOutlet(
-    public val outletId: String,
+    public val outletId: OutletId,
     public val kind: OutletKind,
     public val name: String,
     public val description: String,
@@ -92,8 +170,10 @@ public data class RegisteredOutlet(
 ) {
     internal companion object {
         /**
-         * Decodes one terms JSON object. A root that is not an object, or a
-         * field that is missing or of the wrong type, raises
+         * Decodes one terms JSON object. A root that is not an object, a field
+         * that is missing or of the wrong type, an empty `outlet_id`, or a
+         * `registered_at` that is not a decimal string of at most 2^64 - 1
+         * (ASCII digits, no sign, no leading zero except `"0"`) raises
          * [ScpException.Outlet] with code `SCP-OUTLET-6100`; no field is
          * defaulted.
          */
@@ -102,15 +182,20 @@ public data class RegisteredOutlet(
                 runCatching { Json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
                     ?: throw malformed("the terms are not a JSON object")
             return RegisteredOutlet(
-                outletId = terms.requireString("outlet_id"),
+                outletId = bridgeIdentifier("outlet_id", terms.requireString("outlet_id"), ::OutletId),
                 kind = parseKind(terms.requireString("kind")),
                 name = terms.requireString("name"),
                 description = terms.requireString("description"),
                 operatorDid = terms.requireString("operator_did"),
-                registeredAt = terms.requireUnsigned("registered_at"),
+                registeredAt = parseRegisteredAt(terms.requireString("registered_at")),
                 terms = terms,
             )
         }
+
+        /** The one `registered_at` parse rule of every SDK: a decimal string, nothing else. */
+        internal fun parseRegisteredAt(value: String): ULong =
+            value.takeIf { DECIMAL_U64.matches(it) }?.toULongOrNull()
+                ?: throw malformed("field `registered_at` is `$value`, not a decimal string of at most 2^64 - 1")
 
         private fun parseKind(value: String): OutletKind =
             when (value) {
@@ -127,16 +212,10 @@ public data class RegisteredOutlet(
             return value.content
         }
 
-        private fun JsonObject.requireUnsigned(key: String): ULong {
-            val value = this[key] as? JsonPrimitive
-            return value?.takeUnless { it.isString }?.content?.toULongOrNull()
-                ?: throw malformed("field `$key` is missing or not an unsigned integer")
-        }
-
         private fun malformed(reason: String): ScpException.Outlet =
             ScpException.Outlet(
                 msg = "malformed outlet registration terms from bridge: $reason",
-                code = MALFORMED_TERMS_CODE,
+                code = MALFORMED_BRIDGE_VALUE_CODE,
             )
     }
 }
@@ -150,12 +229,15 @@ public interface SessionsNamespace {
      * Opens a session on [outletId] for callers in [sourceContextId] and
      * returns its [SessionId]. Forwards to the bridge `outlet_session_create`.
      *
-     * @param ttlSeconds Session lifetime in seconds, `null` for the bridge's
-     *   protocol default.
+     * @param ttlSeconds Session lifetime in seconds. Omit `ttlSeconds` and the
+     *   session persists for the lifetime of the context; set it and the
+     *   outlet's context garbage-collects the session once it expires (spec 06
+     *   §6.2.1). [ULong] is the bridge's `u64`, so no negative or out-of-range
+     *   value is representable.
      */
     public suspend fun open(
-        outletId: String,
-        sourceContextId: String,
+        outletId: OutletId,
+        sourceContextId: ContextId,
         ttlSeconds: ULong? = null,
     ): SessionId
 
@@ -164,10 +246,14 @@ public interface SessionsNamespace {
      * namespace's bound identity and returns the output JSON. Distinct from
      * [OutletNamespace.invoke], which opens a stream outside any session.
      * Forwards to the bridge `outlet_session_invoke`.
+     *
+     * @param inputJson JSON-encoded outlet input.
+     * @param ucanToken The invoker's authorizing UCAN.
+     * @param proofTokens UCAN delegation-chain proof tokens, `null` for none.
      */
     public suspend fun invoke(
         sessionId: SessionId,
-        input: String,
+        inputJson: String,
         ucanToken: String,
         proofTokens: List<String>? = null,
     ): String
@@ -186,12 +272,12 @@ public interface OffersNamespace {
      * Proposes exposing [outletId] to [targetContextId] and returns the offer
      * JSON. Forwards to the bridge `outlet_interface_expose`.
      *
-     * @param rateLimit JSON-encoded rate limit, `null` for none.
+     * @param rateLimitJson JSON-encoded rate limit, `null` for none.
      */
     public suspend fun propose(
-        outletId: String,
-        targetContextId: String,
-        rateLimit: String? = null,
+        outletId: OutletId,
+        targetContextId: ContextId,
+        rateLimitJson: String? = null,
     ): String
 
     /** Accepts the offer [offerJson] and returns the interface JSON. Forwards to `outlet_interface_accept`. */
@@ -206,7 +292,8 @@ public interface OffersNamespace {
 
 /**
  * The outlets of one context, bound to the identity that invokes through it.
- * Obtain it from [SCP.outlets]; the Kotlin analogue of `ctx.outlets`.
+ * Obtain it from [SCP.outlets]; the Kotlin analogue of `ctx.outlets`. Every
+ * verb throws the [ScpException] variant and code the bridge raised.
  */
 public interface OutletNamespace {
     /** The context's outlet sessions. */
@@ -218,9 +305,10 @@ public interface OutletNamespace {
     /**
      * Registers [definition] and returns its outlet id. Forwards to the bridge
      * `outlet_register`, which validates the definition and then refuses with
-     * `SCP-OUTLET-6036` until SCP-342 builds the outlet Commit.
+     * [ScpException.Outlet] `SCP-OUTLET-6036`: no code builds the outlet
+     * Commit until SCP-342.
      */
-    public suspend fun register(definition: OutletDefinition): String
+    public suspend fun register(definition: OutletDefinition): OutletId
 
     /**
      * Invokes [outletId] and returns its [InvocationHandle]. The handle exposes
@@ -235,12 +323,14 @@ public interface OutletNamespace {
      * @param callerDid The invoking DID; the bound identity's DID when `null`.
      * @param proofTokens UCAN delegation-chain proof tokens, `null` for none.
      * @param spendingUcan Spending-authorization UCAN for a paid outlet, `null` for none.
-     * @param timeoutMs Per-stream timeout in milliseconds, `null` for none.
-     * @param estimatedChunkCount Invoker-declared upper bound on billable chunks, `null` for none.
+     * @param timeoutMs Per-stream timeout in milliseconds, `null` for none;
+     *   [UInt] is the bridge's `u32`.
+     * @param estimatedChunkCount Invoker-declared upper bound on billable
+     *   chunks, `null` for none; [UInt] is the bridge's `u32`.
      */
     @Suppress("LongParameterList") // Flat §5.4.5 invoke envelope — agent-first named params.
     public fun invoke(
-        outletId: String,
+        outletId: OutletId,
         inputJson: String,
         ucanToken: String,
         callerDid: String? = null,
@@ -252,34 +342,39 @@ public interface OutletNamespace {
 
     /**
      * Updates the registered outlet whose name is `definition.name` and
-     * returns its outlet id. One Commit kind registers a new outlet and
-     * updates a registered one (spec 05 §5.4), so this first looks the name up
-     * in [list] and refuses with [ScpException.Outlet] code `SCP-OUTLET-6002`
-     * when no registered outlet carries it, then makes the same
-     * `outlet_register` call as [register].
+     * returns its outlet id. Forwards to the bridge `outlet_update`, which
+     * validates the definition and then refuses with [ScpException.Outlet]
+     * `SCP-OUTLET-6036` before any name lookup: no code builds the outlet
+     * Commit until SCP-342.
      */
-    public suspend fun update(definition: OutletDefinition): String
+    public suspend fun update(definition: OutletDefinition): OutletId
 
     /**
      * Returns the registered outlet [outletId]. Forwards to the bridge
      * `outlet_get`, which refuses an outlet the context does not hold with
-     * `SCP-OUTLET-6002`.
+     * [ScpException.Outlet] `SCP-OUTLET-6002`.
      */
-    public suspend fun get(outletId: String): RegisteredOutlet
+    public suspend fun get(outletId: OutletId): RegisteredOutlet
 
     /** Returns every registered outlet of the context. Forwards to the bridge `outlet_list`. */
     public suspend fun list(): List<RegisteredOutlet>
 
-    /** Verifies [outletId] against its test vectors. Forwards to the bridge `outlet_verify`. */
-    public suspend fun verify(outletId: String): OutletVerificationResult
+    /**
+     * Verifies [outletId] against its test vectors. Forwards to the bridge
+     * `outlet_verify`, which refuses an outlet the context does not hold with
+     * [ScpException.Outlet] `SCP-OUTLET-6002` and a registered one with
+     * `SCP-OUTLET-6037`: no executor runs test vectors until SCP-026, so no
+     * result is returned today.
+     */
+    public suspend fun verify(outletId: OutletId): OutletVerificationResult
 
     /**
-     * Deregisters [outletId]. Reads the outlet through [get] first, which
-     * refuses an unregistered one with `SCP-OUTLET-6002`, then refuses with
-     * [ScpException.Outlet] code `SCP-OUTLET-6036`: removal is an outlet
-     * Commit carrying `OutletRemoved`, and no code builds one yet.
+     * Deregisters [outletId]. Forwards to the bridge `outlet_deregister`,
+     * which validates the id and then refuses with [ScpException.Outlet]
+     * `SCP-OUTLET-6036` before any lookup: removal is an outlet Commit
+     * carrying `OutletRemoved`, and no code builds one until SCP-342.
      */
-    public suspend fun deregister(outletId: String)
+    public suspend fun deregister(outletId: OutletId)
 
     /**
      * Invokes an outlet of [InvokeCrossContextOptions.target] from this
@@ -296,29 +391,30 @@ internal class ScpSessionsNamespace(
     private val identity: Identity,
 ) : SessionsNamespace {
     override suspend fun open(
-        outletId: String,
-        sourceContextId: String,
+        outletId: OutletId,
+        sourceContextId: ContextId,
         ttlSeconds: ULong?,
-    ): SessionId =
-        SessionId(
+    ): SessionId {
+        val raw =
             scp.outletSessionCreate(
                 handle = handle,
-                outletId = outletId,
-                sourceContextId = sourceContextId,
+                outletId = outletId.raw,
+                sourceContextId = sourceContextId.raw,
                 ttlSeconds = ttlSeconds,
-            ),
-        )
+            )
+        return bridgeIdentifier("session id", raw, ::SessionId)
+    }
 
     override suspend fun invoke(
         sessionId: SessionId,
-        input: String,
+        inputJson: String,
         ucanToken: String,
         proofTokens: List<String>?,
     ): String =
         scp.outletSessionInvoke(
             handle = handle,
             sessionId = sessionId.raw,
-            inputJson = input,
+            inputJson = inputJson,
             identity = identity,
             ucanToken = ucanToken,
             proofTokens = proofTokens,
@@ -335,15 +431,15 @@ internal class ScpOffersNamespace(
     private val handle: ContextHandle,
 ) : OffersNamespace {
     override suspend fun propose(
-        outletId: String,
-        targetContextId: String,
-        rateLimit: String?,
+        outletId: OutletId,
+        targetContextId: ContextId,
+        rateLimitJson: String?,
     ): String =
         scp.outletInterfaceExpose(
             handle = handle,
-            outletId = outletId,
-            targetContextId = targetContextId,
-            rateLimitJson = rateLimit,
+            outletId = outletId.raw,
+            targetContextId = targetContextId.raw,
+            rateLimitJson = rateLimitJson,
         )
 
     override suspend fun accept(offerJson: String): String {
@@ -373,12 +469,12 @@ internal class ScpOutletNamespace(
 
     override val offers: OffersNamespace = ScpOffersNamespace(scp, handle)
 
-    override suspend fun register(definition: OutletDefinition): String {
-        return scp.outletRegister(handle = handle, definition = definition)
+    override suspend fun register(definition: OutletDefinition): OutletId {
+        return bridgeIdentifier("outlet id", scp.outletRegister(handle = handle, definition = definition), ::OutletId)
     }
 
     override fun invoke(
-        outletId: String,
+        outletId: OutletId,
         inputJson: String,
         ucanToken: String,
         callerDid: String?,
@@ -390,7 +486,7 @@ internal class ScpOutletNamespace(
         InvocationHandle(
             stream,
             StreamOpenParams(
-                outletId = outletId,
+                outletId = outletId.raw,
                 inputJson = inputJson,
                 callerDid = callerDid ?: this.callerDid,
                 ucanToken = ucanToken,
@@ -401,42 +497,31 @@ internal class ScpOutletNamespace(
             ),
         )
 
-    override suspend fun update(definition: OutletDefinition): String {
-        if (list().none { it.name == definition.name }) {
-            throw ScpException.Outlet(
-                msg = "cannot update outlet `${definition.name}`: the context holds no outlet with that name",
-                code = OUTLET_NOT_FOUND_CODE,
-            )
-        }
-        return scp.outletRegister(handle = handle, definition = definition)
+    override suspend fun update(definition: OutletDefinition): OutletId {
+        return bridgeIdentifier("outlet id", scp.outletUpdate(handle = handle, definition = definition), ::OutletId)
     }
 
-    override suspend fun get(outletId: String): RegisteredOutlet =
-        RegisteredOutlet.fromTermsJson(scp.outletGet(handle = handle, outletId = outletId))
+    override suspend fun get(outletId: OutletId): RegisteredOutlet =
+        RegisteredOutlet.fromTermsJson(scp.outletGet(handle = handle, outletId = outletId.raw))
 
     override suspend fun list(): List<RegisteredOutlet> {
         return scp.outletList(handle = handle).map(RegisteredOutlet::fromTermsJson)
     }
 
-    override suspend fun verify(outletId: String): OutletVerificationResult {
-        return scp.outletVerify(handle = handle, outletId = outletId)
+    override suspend fun verify(outletId: OutletId): OutletVerificationResult {
+        return scp.outletVerify(handle = handle, outletId = outletId.raw)
     }
 
-    override suspend fun deregister(outletId: String) {
-        get(outletId)
-        // Stub — see SCP-342
-        throw ScpException.Outlet(
-            msg = "cannot deregister outlet `$outletId`: no outlet Commit carrying OutletRemoved can be built yet",
-            code = NO_OUTLET_COMMIT_CODE,
-        )
+    override suspend fun deregister(outletId: OutletId) {
+        scp.outletDeregister(handle = handle, outletId = outletId.raw)
     }
 
     override suspend fun invokeCrossContext(options: InvokeCrossContextOptions): String =
         scp.outletInvokeCrossContext(
             sourceHandle = handle,
-            targetHandle = options.target,
-            outletId = options.outletId,
-            inputJson = options.input,
+            targetContextId = options.target.raw,
+            outletId = options.outletId.raw,
+            inputJson = options.inputJson,
             identity = identity,
             ucanToken = options.ucanToken,
             chainDepth = options.chainDepth,

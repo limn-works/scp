@@ -2566,6 +2566,38 @@ impl Scp {
         })
     }
 
+    /// The JS entry point of [`Self::run_outlet_update`].
+    #[napi(js_name = "outletUpdate")]
+    pub fn outlet_update<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        definition: NapiOutletDefinition,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_outlet_update(&handle, definition).await
+        })
+    }
+
+    /// The JS entry point of [`Self::run_outlet_deregister`].
+    #[napi(js_name = "outletDeregister")]
+    pub fn outlet_deregister<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_outlet_deregister(&handle, outlet_id).await
+        })
+    }
+
     /// The JS entry point of [`Self::run_outlet_invoke`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "outletInvoke")]
@@ -2829,7 +2861,7 @@ impl Scp {
         &self,
         env: &'env napi::Env,
         source_handle: &NapiContextHandle,
-        target_handle: &NapiContextHandle,
+        target_context_id: String,
         outlet_id: String,
         input_json: String,
         invoker_did: String,
@@ -2839,13 +2871,12 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
         let source_handle = source_handle.clone();
-        let target_handle = target_handle.clone();
         env.spawn_future(async move {
-            crate::napi_check_handle!(&this.inner.core, &source_handle, &target_handle);
+            crate::napi_check_handle!(&this.inner.core, &source_handle);
 
             this.run_outlet_invoke_cross_context(
                 &source_handle,
-                &target_handle,
+                target_context_id,
                 outlet_id,
                 input_json,
                 invoker_did,
@@ -5467,7 +5498,44 @@ impl Scp {
         handle: &NapiContextHandle,
         definition: NapiOutletDefinition,
     ) -> napi::Result<String> {
-        crate::outlets::outlet_register_on(&self.inner, handle, definition).await
+        crate::outlets::outlet_register_on(
+            &self.inner,
+            handle,
+            definition,
+            scp_ffi_common::outlet_terms::RegistrationChange::Register,
+        )
+        .await
+    }
+
+    /// Per-instance equivalent of the free-function `outlet_update`. It
+    /// validates the new definition exactly as `outlet_register` does and runs
+    /// the lifecycle gate, then refuses with `SCP-OUTLET-6036` before any name
+    /// lookup and changes nothing until SCP-342 builds the outlet Commit
+    /// (`crate::outlets::outlet_register_on`).
+    pub async fn run_outlet_update(
+        &self,
+        handle: &NapiContextHandle,
+        definition: NapiOutletDefinition,
+    ) -> napi::Result<String> {
+        crate::outlets::outlet_register_on(
+            &self.inner,
+            handle,
+            definition,
+            scp_ffi_common::outlet_terms::RegistrationChange::Update,
+        )
+        .await
+    }
+
+    /// Per-instance equivalent of the free-function `outlet_deregister`. It
+    /// validates `outlet_id` and runs the lifecycle gate, then refuses with
+    /// `SCP-OUTLET-6036` before any lookup and removes nothing until SCP-342
+    /// builds the outlet Commit (`crate::outlets::outlet_deregister_on`).
+    pub async fn run_outlet_deregister(
+        &self,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+    ) -> napi::Result<()> {
+        crate::outlets::outlet_deregister_on(&self.inner, handle, outlet_id).await
     }
 
     /// Per-instance equivalent of the free-function `outlet_invoke`.
@@ -5723,7 +5791,7 @@ impl Scp {
     pub async fn run_outlet_invoke_cross_context(
         &self,
         source_handle: &NapiContextHandle,
-        target_handle: &NapiContextHandle,
+        target_context_id: String,
         outlet_id: String,
         input_json: String,
         invoker_did: String,
@@ -5734,7 +5802,7 @@ impl Scp {
         crate::outlets::outlet_invoke_cross_context_on(
             &self.inner,
             source_handle,
-            target_handle,
+            target_context_id,
             outlet_id,
             input_json,
             invoker_did,

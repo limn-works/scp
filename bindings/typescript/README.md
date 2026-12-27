@@ -104,48 +104,51 @@ await scp.shutdown(5);
 
 ## Outlets
 
-`ctx.outlets` is the outlet namespace of a context. It registers, invokes, updates, gets, lists, verifies and deregisters outlets, invokes an outlet another context hosts, and holds two sub-namespaces: `ctx.outlets.sessions` and `ctx.outlets.offers`. Until SCP-342, `register`, `update` and `deregister` refuse with `SCP-OUTLET-6036`, because no outlet Commit can be built yet.
-
-`ctx.outlets.invoke` and `ctx.outlets.sessions.invoke` are distinct calls. `ctx.outlets.invoke(outletId, input, options)` opens a stream with no session and returns an `InvocationHandle`. `ctx.outlets.sessions.invoke(sessionId, input, ucanToken)` routes a call through a session that `ctx.outlets.sessions.open` returned (spec `06` §6.2.1), and takes a `SessionId`, which the compiler does not accept a plain string for.
+`ctx.outlets` holds every outlet verb of a context, with the sub-namespaces `ctx.outlets.sessions` and `ctx.outlets.offers`. `ctx.outlets.invoke(...)` opens a stream outside any session and returns an `InvocationHandle`, which is awaitable, for the aggregate, and async-iterable, for each chunk. `ctx.outlets.sessions.invoke(...)` calls the outlet through a session that `ctx.outlets.sessions.open(...)` opened (spec 06 §6.2.1) and returns the output JSON. `ContextId`, `OutletId` and `SessionId` are three distinct branded types, built with `contextId()`, `outletId()` and `sessionId()`, so the compiler rejects a context id passed where an outlet id belongs, an outlet id passed where a session id belongs, and a plain string passed for any of them. An outlet input is a JSON text, named `inputJson`, and every JSON result is returned as text.
 
 ```typescript
-import { defineOutletDefinition } from "@limn-works/scp-ts";
+import { type Context, type ContextId, contextId } from "@limn-works/scp-ts";
 
-// `kind` is a required field: a definition without it does not compile.
-const definition = defineOutletDefinition({
-  name: "weather",
-  description: "Reports the weather for a city",
-  kind: "Query",
-  readsContext: new Set(),
-  declaredCapabilities: [],
-  messageCatalog: [],
-  inputSchema: { type: "object" },
-  outputSchema: { type: "object" },
-  operator: identity.did,
-  implementationHash: new Uint8Array(32),
-});
-await ctx.outlets.register(definition);
+async function callWeather(
+  ctx: Context,
+  sourceContextId: ContextId,
+  targetContextId: ContextId,
+  ucanToken: string,
+): Promise<void> {
+  // list and get read the context's registered outlets.
+  const weather = (await ctx.outlets.list()).find((outlet) => outlet.name === "weather");
+  if (weather === undefined) return;
+  console.log("Registered at:", (await ctx.outlets.get(weather.outletId)).registeredAt);
 
-// One invocation, no session: await the handle for the aggregate, or iterate it for chunks.
-const handle = ctx.outlets.invoke("weather", { city: "Oslo" }, { ucanToken });
-const aggregate = await handle;
-console.log(aggregate.value);
+  // invoke: one stream, drained to its End aggregate.
+  const handle = ctx.outlets.invoke(weather.outletId, '{"city": "Berlin"}', { ucanToken });
+  const aggregate = await handle;
+  console.log("Aggregate:", aggregate.value);
 
-// A stateful session: open it, invoke through it, close it.
-const sessionId = await ctx.outlets.sessions.open("weather", sourceContextId);
-const result = await ctx.outlets.sessions.invoke(sessionId, { city: "Bergen" }, ucanToken);
-console.log(result);
-await ctx.outlets.sessions.close(sessionId);
+  // sessions.open, sessions.invoke, sessions.close: calls through an open session.
+  const sessionId = await ctx.outlets.sessions.open(weather.outletId, sourceContextId);
+  const output = await ctx.outlets.sessions.invoke(sessionId, '{"city": "Paris"}', { ucanToken });
+  console.log("Session output:", output);
+  await ctx.outlets.sessions.close(sessionId);
 
-// An outlet another context hosts, from this context, as the identity it is bound to.
-await ctx.outlets.invokeCrossContext({
-  target: otherCtx,
-  outletId: "weather",
-  input: { city: "Tromsø" },
-  ucanToken,
-  chainDepth: 0,
-});
+  // invokeCrossContext: an outlet of another context, from this one.
+  const crossOutput = await ctx.outlets.invokeCrossContext({
+    target: targetContextId,
+    outletId: weather.outletId,
+    inputJson: '{"city": "Rome"}',
+    ucanToken,
+    chainDepth: 0,
+  });
+  console.log("Cross-context output:", crossOutput);
+}
+
+// A context id another party gave you, as a ContextId.
+console.log(contextId("ctx-from-elsewhere"));
 ```
+
+Omit `ttlSeconds` and the session persists for the lifetime of the context; set it and the outlet's context garbage-collects the session once it expires (spec 06 §6.2.1).
+
+`register(definition)` takes an `OutletDefinition` whose `kind` (`"Query"` or `"Action"`) has no default; the bridge validates the definition and then refuses with `SCP-OUTLET-6036`, because no code builds the outlet Commit until SCP-342. `update(definition)` and `deregister(outletId)` refuse with `SCP-OUTLET-6036` for the same reason, after the bridge validates their argument and before any lookup. `verify(outletId)` refuses an outlet the context does not hold with `SCP-OUTLET-6002` and a registered one with `SCP-OUTLET-6037`, because no executor runs test vectors until SCP-026. `offers` proposes, accepts, revokes and lists outlet interfaces with other contexts. Every verb rejects with the typed SDK error (`OutletError`, `ContextError`, `ValidationError`, ...) carrying the code the bridge or the SDK check raised; `chainDepth` outside `0..255`, and `ttlSeconds`, `timeoutMs` or `estimatedChunkCount` outside `0..2^32-1` or not an integer, refuse with `ValidationError` `SCP-VALID-7002` before any bridge call.
 
 ## Runtime Support
 

@@ -1,7 +1,7 @@
 /**
  * MCP integration: expose SCP outlets via MCP and consume external MCP servers.
  *
- * Registers an outlet through `SCP.outletRegister` with the UniFFI
+ * Registers an outlet through `scp.outlets(handle, identity).register` with the UniFFI
  * `OutletDefinition` record. MCP server/client functionality is not yet
  * wired through the FFI bridge -- this example shows the outlet registration
  * pattern and documents the planned MCP surface.
@@ -27,6 +27,7 @@ import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.StorageConfig
 import works.limn.scp.CustodyType
 import works.limn.scp.SCP
+import works.limn.scp.outlets
 import java.io.File
 import java.security.MessageDigest
 
@@ -89,8 +90,8 @@ fun mcpIntegrationExample(
 
     // Today this throws ScpException with SCP-OUTLET-6036: no outlet Commit
     // can be built and no operator signature verified until SCP-342.
-    val outletId = scp.outletRegister(handle = handle, definition = outlet)
-    println("Registered outlet: $outletId")
+    val outletId = scp.outlets(handle, operator).register(outlet)
+    println("Registered outlet: ${outletId.raw}")
 
     // MCP server/client operations are not yet wired through the FFI bridge.
     // When available, the pattern will be:

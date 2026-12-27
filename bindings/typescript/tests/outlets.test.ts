@@ -2,7 +2,7 @@
  * Tests for the outlets module.
  *
  * Covers outlet definition construction, cross-context invocation, and
- * stateful outlet sessions via the SCP class method surface.
+ * stateful outlet sessions through `ctx.outlets`.
  *
  * Phase 4 PR 4 (#1549, ADR-048) deleted the free-function shims
  * (`outletInvokeCrossContext`, `outletSessionCreate`, etc.) and the stateful
@@ -22,7 +22,13 @@ import {
   SagaNeedsRepairError,
   ValidationError,
 } from "../src/errors";
-import { defineOutletDefinition } from "../src/outlets";
+import {
+  contextId,
+  defineOutletDefinition,
+  type OutletId,
+  outletId,
+  sessionId,
+} from "../src/outlets";
 import type { SCP } from "../src/scp";
 import type { ContextParams, SagaResult } from "../src/types";
 import { createInMemoryIdentity } from "./harness-custody";
@@ -39,6 +45,16 @@ const MOCK_PARAMS: ContextParams = {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/** Returns the value `promise` rejects with; fails when it resolves. */
+async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (err) {
+    return err;
+  }
+  throw new Error("expected a rejection");
+}
 
 const IDENTITY_DID = "did:dht:z6MkTestIdentity";
 
@@ -73,22 +89,17 @@ function installOutletStubs(native: MockNativeScp): void {
 
   native.__stub(
     "outletInvokeCrossContext",
-    async (sourceArg, targetArg, outletIdArg, _inputJson, invokerDidArg, _ucan, depthArg) => {
+    async (sourceArg, targetIdArg, outletIdArg, _inputJson, invokerDidArg, _ucan, depthArg) => {
       const source = sourceArg as { contextId: string };
-      const target = targetArg as { contextId: string };
+      const targetId = targetIdArg as string;
       const outletId = outletIdArg as string;
       const invokerDid = invokerDidArg as string;
       const chainDepth = depthArg as number;
 
-      if (!Number.isInteger(chainDepth) || chainDepth < 0 || chainDepth > 255) {
-        throw new Error(
-          "[SCP-VALID-7002] chainDepth must be an integer in range 0-255 (u8 range per ADR-043)",
-        );
-      }
       if (closedContexts.has(source.contextId)) {
         throw new Error("[SCP-OUTLET-6010] source context is not active");
       }
-      if (closedContexts.has(target.contextId)) {
+      if (closedContexts.has(targetId)) {
         throw new Error("[SCP-OUTLET-6011] target context is not active");
       }
       return JSON.stringify({
@@ -103,14 +114,8 @@ function installOutletStubs(native: MockNativeScp): void {
   const sessions = new Map<string, { closed: boolean; callCount: number; outletId: string }>();
   let sessionCounter = 0;
 
-  native.__stub("outletSessionCreate", async (_handle, outletIdArg, _source, ttlArg) => {
+  native.__stub("outletSessionCreate", async (_handle, outletIdArg) => {
     const outletId = outletIdArg as string;
-    const ttl = ttlArg as number | undefined | null;
-    if (ttl !== undefined && ttl !== null) {
-      if (!Number.isInteger(ttl) || ttl < 0) {
-        throw new Error("[SCP-VALID-7003] ttlSeconds must be a non-negative integer");
-      }
-    }
     sessionCounter += 1;
     const sessionId = `session-${sessionCounter}`;
     sessions.set(sessionId, { closed: false, callCount: 0, outletId });
@@ -262,10 +267,26 @@ describe("defineOutletDefinition", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Cross-context outlet invocation (spec section 6.2) via scp.outletInvokeCrossContext
+// Cross-context outlet invocation (spec section 6.2) via ctx.outlets.invokeCrossContext
 // ---------------------------------------------------------------------------
 
-describe("scp.outletInvokeCrossContext", () => {
+/** Registers a mock outlet named `name` in `ctx` and returns its id. */
+async function registerOutlet(ctx: Context, name: string, operator: string): Promise<OutletId> {
+  return await ctx.outlets.register({
+    name,
+    description: `${name} outlet`,
+    kind: "Action",
+    readsContext: new Set(),
+    declaredCapabilities: [],
+    messageCatalog: [],
+    implementationHash: new Uint8Array(32).fill(0xab),
+    inputSchema: { type: "object" },
+    outputSchema: { type: "object" },
+    operator,
+  });
+}
+
+describe("ctx.outlets.invokeCrossContext", () => {
   let scp: SCP;
   let native: MockNativeScp;
 
@@ -280,161 +301,84 @@ describe("scp.outletInvokeCrossContext", () => {
     await scp.shutdown(1);
   });
 
+  /** Creates a source and a target context bound to one identity. */
+  async function contexts(): Promise<{ did: string; source: Context; target: Context }> {
+    const identity = await createInMemoryIdentity(scp);
+    const source = await scp.contextCreate(identity, MOCK_PARAMS);
+    const target = await scp.contextCreate(identity, MOCK_PARAMS);
+    return { did: identity.did, source, target };
+  }
+
   it("invokes an outlet across contexts and returns result", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const sourceHandle = await scp.contextCreate(identity, MOCK_PARAMS);
-    const targetHandle = await scp.contextCreate(identity, MOCK_PARAMS);
+    const { did, source, target } = await contexts();
+    const id = await registerOutlet(target, "calculator", did);
 
-    const outletId = await scp.outletRegister(targetHandle, {
-      name: "calculator",
-      description: "Adds numbers",
-      kind: "Action",
-      readsContext: new Set(),
-      declaredCapabilities: [],
-      messageCatalog: [],
-      implementationHash: new Uint8Array(32).fill(0xab),
-      inputSchema: { type: "object" },
-      outputSchema: { type: "object" },
-      operator: identity.did,
+    const outputJson = await source.outlets.invokeCrossContext({
+      target: contextId(target.contextId),
+      outletId: id,
+      inputJson: '{"a": 1}',
+      ucanToken: "mock-ucan-token",
+      chainDepth: 0,
     });
-
-    const outputJson = await scp.outletInvokeCrossContext(
-      sourceHandle,
-      targetHandle,
-      outletId,
-      '{"a": 1}',
-      identity.did,
-      "mock-ucan-token",
-      0,
-    );
-    const output = JSON.parse(outputJson) as { outlet: string; status: string };
-    expect(output.outlet).toBe(outletId);
+    const output = JSON.parse(outputJson) as { outlet: string; status: string; invoker: string };
+    expect(output.outlet).toBe(id);
     expect(output.status).toBe("validated");
-  });
-
-  it("rejects chainDepth > 255 (u8 range per ADR-043)", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const sourceHandle = await scp.contextCreate(identity, MOCK_PARAMS);
-    const targetHandle = await scp.contextCreate(identity, MOCK_PARAMS);
-
-    await expect(
-      scp.outletInvokeCrossContext(
-        sourceHandle,
-        targetHandle,
-        "outlet-test",
-        "{}",
-        identity.did,
-        "token",
-        256,
-      ),
-    ).rejects.toThrow(/SCP-VALID-7002/);
+    expect(output.invoker).toBe(did);
+    expect(native.__lastCall("outletInvokeCrossContext")?.args.slice(0, 4)).toEqual([
+      source._rawHandle,
+      target.contextId,
+      id,
+      '{"a": 1}',
+    ]);
   });
 
   it("accepts chainDepth at u8 max (255)", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const sourceHandle = await scp.contextCreate(identity, MOCK_PARAMS);
-    const targetHandle = await scp.contextCreate(identity, MOCK_PARAMS);
+    const { did, source, target } = await contexts();
+    const id = await registerOutlet(target, "deep-outlet", did);
 
-    const outletId = await scp.outletRegister(targetHandle, {
-      name: "deep-outlet",
-      description: "Deep chain outlet",
-      kind: "Action",
-      readsContext: new Set(),
-      declaredCapabilities: [],
-      messageCatalog: [],
-      implementationHash: new Uint8Array(32).fill(0xab),
-      inputSchema: { type: "object" },
-      outputSchema: { type: "object" },
-      operator: identity.did,
+    const outputJson = await source.outlets.invokeCrossContext({
+      target: contextId(target.contextId),
+      outletId: id,
+      inputJson: "{}",
+      ucanToken: "token",
+      chainDepth: 255,
     });
-
-    const outputJson = await scp.outletInvokeCrossContext(
-      sourceHandle,
-      targetHandle,
-      outletId,
-      "{}",
-      identity.did,
-      "token",
-      255,
-    );
     const output = JSON.parse(outputJson) as { chainDepth: number };
     expect(output.chainDepth).toBe(255);
   });
 
-  it("rejects negative chainDepth", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const sourceHandle = await scp.contextCreate(identity, MOCK_PARAMS);
-    const targetHandle = await scp.contextCreate(identity, MOCK_PARAMS);
-
-    await expect(
-      scp.outletInvokeCrossContext(
-        sourceHandle,
-        targetHandle,
-        "outlet-test",
-        "{}",
-        identity.did,
-        "token",
-        -1,
-      ),
-    ).rejects.toThrow(/SCP-VALID-7002/);
-  });
-
-  it("rejects non-integer chainDepth", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const sourceHandle = await scp.contextCreate(identity, MOCK_PARAMS);
-    const targetHandle = await scp.contextCreate(identity, MOCK_PARAMS);
-
-    await expect(
-      scp.outletInvokeCrossContext(
-        sourceHandle,
-        targetHandle,
-        "outlet-test",
-        "{}",
-        identity.did,
-        "token",
-        1.5,
-      ),
-    ).rejects.toThrow(/SCP-VALID-7002/);
-  });
-
   it("surfaces SCP-OUTLET-6010 when source context is not active", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const sourceHandle = await scp.contextCreate(identity, MOCK_PARAMS);
-    const targetHandle = await scp.contextCreate(identity, MOCK_PARAMS);
+    const { did, source, target } = await contexts();
+    await scp.contextClose(source, did);
 
-    await scp.contextClose(sourceHandle, identity.did);
-
-    await expect(
-      scp.outletInvokeCrossContext(
-        sourceHandle,
-        targetHandle,
-        "outlet-test",
-        "{}",
-        identity.did,
-        "token",
-        0,
-      ),
-    ).rejects.toThrow(/SCP-OUTLET-6010/);
+    const err = await rejectionOf(
+      source.outlets.invokeCrossContext({
+        target: contextId(target.contextId),
+        outletId: outletId("outlet-test"),
+        inputJson: "{}",
+        ucanToken: "token",
+        chainDepth: 0,
+      }),
+    );
+    expect(err).toBeInstanceOf(OutletError);
+    expect((err as OutletError).code).toBe("SCP-OUTLET-6010");
   });
 
   it("surfaces SCP-OUTLET-6011 when target context is not active", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const sourceHandle = await scp.contextCreate(identity, MOCK_PARAMS);
-    const targetHandle = await scp.contextCreate(identity, MOCK_PARAMS);
+    const { did, source, target } = await contexts();
+    await scp.contextClose(target, did);
 
-    await scp.contextClose(targetHandle, identity.did);
-
-    await expect(
-      scp.outletInvokeCrossContext(
-        sourceHandle,
-        targetHandle,
-        "outlet-test",
-        "{}",
-        identity.did,
-        "token",
-        0,
-      ),
-    ).rejects.toThrow(/SCP-OUTLET-6011/);
+    const err = await rejectionOf(
+      source.outlets.invokeCrossContext({
+        target: contextId(target.contextId),
+        outletId: outletId("outlet-test"),
+        inputJson: "{}",
+        ucanToken: "token",
+        chainDepth: 0,
+      }),
+    );
+    expect(err).toBeInstanceOf(OutletError);
+    expect((err as OutletError).code).toBe("SCP-OUTLET-6011");
   });
 });
 
@@ -665,10 +609,10 @@ describe("scp.outletInvokeCrossContextSaga", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Stateful outlet sessions (spec section 6.2.1) via scp.outletSession*
+// Stateful outlet sessions (spec section 6.2.1) via ctx.outlets.sessions
 // ---------------------------------------------------------------------------
 
-describe("scp.outletSessionCreate", () => {
+describe("ctx.outlets.sessions", () => {
   let scp: SCP;
   let native: MockNativeScp;
 
@@ -683,193 +627,82 @@ describe("scp.outletSessionCreate", () => {
     await scp.shutdown(1);
   });
 
-  it("creates a session and returns a session ID", async () => {
+  /** Creates a context and registers one outlet named `name` in it. */
+  async function withOutlet(name: string): Promise<{ ctx: Context; id: OutletId }> {
     const identity = await createInMemoryIdentity(scp);
-    const handle = await scp.contextCreate(identity, MOCK_PARAMS);
-    const outletId = await scp.outletRegister(handle, {
-      name: "stateful-outlet",
-      description: "A stateful outlet",
-      kind: "Action",
-      readsContext: new Set(),
-      declaredCapabilities: [],
-      messageCatalog: [],
-      implementationHash: new Uint8Array(32).fill(0xab),
-      inputSchema: { type: "object" },
-      outputSchema: { type: "object" },
-      operator: identity.did,
+    const ctx = await scp.contextCreate(identity, MOCK_PARAMS);
+    return { ctx, id: await registerOutlet(ctx, name, identity.did) };
+  }
+
+  const SOURCE = contextId("source-ctx-1");
+
+  it("open creates a session and returns a session ID", async () => {
+    const { ctx, id } = await withOutlet("stateful-outlet");
+
+    const session = await ctx.outlets.sessions.open(id, SOURCE);
+    expect(session).toBe(sessionId("session-1"));
+    expect(native.__lastCall("outletSessionCreate")?.args).toEqual([
+      ctx._rawHandle,
+      id,
+      SOURCE,
+      undefined,
+    ]);
+  });
+
+  it("open passes ttlSeconds to the bridge", async () => {
+    const { ctx, id } = await withOutlet("ttl-outlet");
+
+    await ctx.outlets.sessions.open(id, SOURCE, 300);
+    expect(native.__lastCall("outletSessionCreate")?.args[3]).toBe(300);
+  });
+
+  it("invoke returns the result with call-count provenance", async () => {
+    const { ctx, id } = await withOutlet("session-outlet");
+    const session = await ctx.outlets.sessions.open(id, SOURCE);
+
+    const outputJson = await ctx.outlets.sessions.invoke(session, '{"x": 42}', {
+      ucanToken: "mock-ucan-token",
     });
-
-    const sessionId = await scp.outletSessionCreate(handle, outletId, "source-ctx-1");
-    expect(typeof sessionId).toBe("string");
-    expect(sessionId.length).toBeGreaterThan(0);
-  });
-
-  it("creates a session with TTL", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const handle = await scp.contextCreate(identity, MOCK_PARAMS);
-    const outletId = await scp.outletRegister(handle, {
-      name: "ttl-outlet",
-      description: "TTL outlet",
-      kind: "Action",
-      readsContext: new Set(),
-      declaredCapabilities: [],
-      messageCatalog: [],
-      implementationHash: new Uint8Array(32).fill(0xab),
-      inputSchema: { type: "object" },
-      outputSchema: { type: "object" },
-      operator: identity.did,
-    });
-
-    const sessionId = await scp.outletSessionCreate(handle, outletId, "source-ctx-1", 300);
-    expect(typeof sessionId).toBe("string");
-  });
-
-  it("rejects negative ttlSeconds", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const handle = await scp.contextCreate(identity, MOCK_PARAMS);
-
-    await expect(
-      scp.outletSessionCreate(handle, "outlet-test", "source-ctx-1", -1),
-    ).rejects.toThrow(/SCP-VALID-7003/);
-  });
-
-  it("rejects non-integer ttlSeconds", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const handle = await scp.contextCreate(identity, MOCK_PARAMS);
-
-    await expect(
-      scp.outletSessionCreate(handle, "outlet-test", "source-ctx-1", 1.5),
-    ).rejects.toThrow(/SCP-VALID-7003/);
-  });
-});
-
-describe("scp.outletSessionInvoke", () => {
-  let scp: SCP;
-  let native: MockNativeScp;
-
-  beforeEach(() => {
-    const mount = mountMockScp();
-    scp = mount.scp;
-    native = mount.native;
-    installOutletStubs(native);
-  });
-
-  afterEach(async () => {
-    await scp.shutdown(1);
-  });
-
-  it("invokes an outlet within a session and returns result with call-count provenance", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const handle = await scp.contextCreate(identity, MOCK_PARAMS);
-    const outletId = await scp.outletRegister(handle, {
-      name: "session-outlet",
-      description: "A session outlet",
-      kind: "Action",
-      readsContext: new Set(),
-      declaredCapabilities: [],
-      messageCatalog: [],
-      implementationHash: new Uint8Array(32).fill(0xab),
-      inputSchema: { type: "object" },
-      outputSchema: { type: "object" },
-      operator: identity.did,
-    });
-
-    const sessionId = await scp.outletSessionCreate(handle, outletId, "source-ctx-1");
-    const outputJson = await scp.outletSessionInvoke(
-      handle,
-      sessionId,
-      '{"x": 42}',
-      identity.did,
-      "mock-ucan-token",
-    );
     const parsed = JSON.parse(outputJson) as {
       outlet: string;
       session_id: string;
       call_count: number;
       status: string;
     };
-    expect(parsed.outlet).toBe(outletId);
-    expect(parsed.session_id).toBe(sessionId);
+    expect(parsed.outlet).toBe(id);
+    expect(parsed.session_id).toBe(session);
     expect(parsed.call_count).toBe(1);
     expect(parsed.status).toBe("validated");
   });
 
-  it("increments call count across invocations", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const handle = await scp.contextCreate(identity, MOCK_PARAMS);
-    const outletId = await scp.outletRegister(handle, {
-      name: "counter-outlet",
-      description: "Counts calls",
-      kind: "Action",
-      readsContext: new Set(),
-      declaredCapabilities: [],
-      messageCatalog: [],
-      implementationHash: new Uint8Array(32).fill(0xab),
-      inputSchema: { type: "object" },
-      outputSchema: { type: "object" },
-      operator: identity.did,
-    });
+  it("invoke increments call count across invocations", async () => {
+    const { ctx, id } = await withOutlet("counter-outlet");
+    const session = await ctx.outlets.sessions.open(id, SOURCE);
 
-    const sessionId = await scp.outletSessionCreate(handle, outletId, "source-ctx-1");
-
-    await scp.outletSessionInvoke(handle, sessionId, "{}", identity.did, "token");
-    const outputJson = await scp.outletSessionInvoke(
-      handle,
-      sessionId,
-      "{}",
-      identity.did,
-      "token",
-    );
+    await ctx.outlets.sessions.invoke(session, "{}", { ucanToken: "token" });
+    const outputJson = await ctx.outlets.sessions.invoke(session, "{}", { ucanToken: "token" });
     const parsed = JSON.parse(outputJson) as { call_count: number };
     expect(parsed.call_count).toBe(2);
   });
-});
 
-describe("scp.outletSessionClose", () => {
-  let scp: SCP;
-  let native: MockNativeScp;
+  it("close closes a session, and a later invoke refuses with SCP-OUTLET-6018", async () => {
+    const { ctx, id } = await withOutlet("closable-outlet");
+    const session = await ctx.outlets.sessions.open(id, SOURCE);
+    await ctx.outlets.sessions.close(session);
 
-  beforeEach(() => {
-    const mount = mountMockScp();
-    scp = mount.scp;
-    native = mount.native;
-    installOutletStubs(native);
-  });
-
-  afterEach(async () => {
-    await scp.shutdown(1);
-  });
-
-  it("closes a session successfully", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const handle = await scp.contextCreate(identity, MOCK_PARAMS);
-    const outletId = await scp.outletRegister(handle, {
-      name: "closable-outlet",
-      description: "Can be closed",
-      kind: "Action",
-      readsContext: new Set(),
-      declaredCapabilities: [],
-      messageCatalog: [],
-      implementationHash: new Uint8Array(32).fill(0xab),
-      inputSchema: { type: "object" },
-      outputSchema: { type: "object" },
-      operator: identity.did,
-    });
-
-    const sessionId = await scp.outletSessionCreate(handle, outletId, "source-ctx-1");
-    await scp.outletSessionClose(handle, sessionId);
-
-    await expect(
-      scp.outletSessionInvoke(handle, sessionId, "{}", identity.did, "token"),
-    ).rejects.toThrow(/SCP-OUTLET-6018/);
-  });
-
-  it("rejects closing a non-existent session", async () => {
-    const identity = await createInMemoryIdentity(scp);
-    const handle = await scp.contextCreate(identity, MOCK_PARAMS);
-
-    await expect(scp.outletSessionClose(handle, "nonexistent-session")).rejects.toThrow(
-      /SCP-OUTLET-6021/,
+    const err = await rejectionOf(
+      ctx.outlets.sessions.invoke(session, "{}", { ucanToken: "token" }),
     );
+    expect(err).toBeInstanceOf(OutletError);
+    expect((err as OutletError).code).toBe("SCP-OUTLET-6018");
+  });
+
+  it("close refuses a non-existent session with SCP-OUTLET-6021", async () => {
+    const identity = await createInMemoryIdentity(scp);
+    const ctx = await scp.contextCreate(identity, MOCK_PARAMS);
+
+    const err = await rejectionOf(ctx.outlets.sessions.close(sessionId("nonexistent-session")));
+    expect(err).toBeInstanceOf(OutletError);
+    expect((err as OutletError).code).toBe("SCP-OUTLET-6021");
   });
 });

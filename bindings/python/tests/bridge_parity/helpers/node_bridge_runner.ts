@@ -937,8 +937,9 @@ async function opEventLogVerify(req: BridgeRequest): Promise<Record<string, unkn
 
 // Lists the outlets and outlet interfaces of a new context and reads an
 // outlet it does not hold, through the NAPI `outletList`,
-// `outletInterfaceList` and `outletGet` exports. Mirrors
-// `seed_operations.py::_py_outlet_registry_read`.
+// `outletInterfaceList` and `outletGet` exports; then closes the context
+// through `contextClose` and makes the three reads again, each of which must
+// refuse. Mirrors `seed_operations.py::_py_outlet_registry_read`.
 async function opOutletRegistryRead(req: BridgeRequest): Promise<Record<string, unknown>> {
   requireNapi(req.bridgeMode);
   const outletId = String(req.args.outlet_id);
@@ -948,21 +949,37 @@ async function opOutletRegistryRead(req: BridgeRequest): Promise<Record<string, 
   const handle = await scp.contextCreate(identity, JSON.stringify(params));
   const outlets = await scp.outletList(handle);
   const interfaces = await scp.outletInterfaceList(handle);
-  let absent: Record<string, unknown>;
+  const absent = await registryReadError(() => scp.outletGet(handle, outletId));
+  await scp.contextClose(handle, identity.did);
+  const closedList = await registryReadError(() => scp.outletList(handle));
+  const closedGet = await registryReadError(() => scp.outletGet(handle, outletId));
+  const closedInterfaces = await registryReadError(() => scp.outletInterfaceList(handle));
+  return {
+    outlet_count: outlets.length,
+    interface_count: interfaces.length,
+    absent_get: absent,
+    closed_list: closedList,
+    closed_get: closedGet,
+    closed_interfaces: closedInterfaces,
+  };
+}
+
+// Runs one registry read and reports its refusal as `{ error: { type, code } }`,
+// or `{ error: { type: "none", code: "NONE" } }` when the read succeeds.
+async function registryReadError(read: () => Promise<unknown>): Promise<Record<string, unknown>> {
   try {
-    await scp.outletGet(handle, outletId);
-    absent = { error: { type: "none", code: "NONE" } };
+    await read();
+    return { error: { type: "none", code: "NONE" } };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     const codeMatch = message.match(/SCP-[A-Z]+-\d+/);
-    absent = {
+    return {
       error: {
         type: err instanceof Error ? err.constructor.name : "unknown",
         code: codeMatch ? codeMatch[0] : "UNKNOWN",
       },
     };
   }
-  return { outlet_count: outlets.length, interface_count: interfaces.length, absent_get: absent };
 }
 
 async function opSignMessage(req: BridgeRequest): Promise<Record<string, unknown>> {

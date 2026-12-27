@@ -387,9 +387,9 @@ extension OutletStreamingTests {
 
     func testSecondConcurrentDriverThrowsProtocolError() async throws {
         let native = BlockingPollNative()
-        let handle = makeOutlets(native).invoke(
-            outletId: "outlet-1",
-            input: Data("{}".utf8),
+        let handle = try makeOutlets(native).invoke(
+            outletId: OutletId(raw: "outlet-1"),
+            inputJson: "{}",
             ucanToken: "ucan-abc"
         )
 
@@ -713,8 +713,8 @@ private extension OutletStreamingTests {
 
     func invoke(_ native: FakeNative, callerDid: String? = nil) -> InvocationHandle {
         makeOutlets(native).invoke(
-            outletId: "outlet-1",
-            input: Data(#"{"q":"x"}"#.utf8),
+            outletId: fixtureOutletId("outlet-1"),
+            inputJson: #"{"q":"x"}"#,
             ucanToken: "ucan-abc",
             callerDid: callerDid
         )
@@ -778,6 +778,7 @@ struct RecordedOpenCall {
     let outletId: String
     let callerDid: String
     let ucanToken: String
+    let timeoutMs: UInt32?
     let estimatedChunkCount: UInt32?
 }
 
@@ -833,13 +834,14 @@ actor FakeNative: OutletStreamNative {
         ucanToken: String,
         proofTokens _: [String]?,
         spendingUcan _: String?,
-        timeoutMs _: UInt32?,
+        timeoutMs: UInt32?,
         estimatedChunkCount: UInt32?
     ) async throws -> String {
         openCalls.append(RecordedOpenCall(
             outletId: outletId,
             callerDid: callerDid,
             ucanToken: ucanToken,
+            timeoutMs: timeoutMs,
             estimatedChunkCount: estimatedChunkCount
         ))
         if let openError {

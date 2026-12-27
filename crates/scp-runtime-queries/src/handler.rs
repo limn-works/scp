@@ -185,7 +185,7 @@ pub async fn dispatch(cell: &mut ClassSCell, deps: &ActorDeps, cmd: QueriesComma
             context_id: _,
             reply,
         } => {
-            let _ = reply.send(Ok(helpers::registered_outlets(state)));
+            let _ = reply.send(helpers::registered_outlets(state));
             Outcome::ok(())
         }
 
@@ -193,7 +193,7 @@ pub async fn dispatch(cell: &mut ClassSCell, deps: &ActorDeps, cmd: QueriesComma
             context_id: _,
             reply,
         } => {
-            let _ = reply.send(Ok(helpers::outlet_interfaces(state)));
+            let _ = reply.send(helpers::outlet_interfaces(state));
             Outcome::ok(())
         }
 

@@ -2,8 +2,11 @@
  * Outlet registration and invocation within a context.
  *
  * Demonstrates defining a query outlet with JSON schemas and test vectors,
- * registering it in a context, verifying it against its vectors, and
- * invoking it under a UCAN that grants the call.
+ * the `ctx.outlets.register` call, and invoking each outlet the context
+ * holds under a UCAN that grants the call. No outlet Commit can be built
+ * until SCP-342, so `register` refuses with `SCP-OUTLET-6036` and the
+ * example prints that code; `ctx.outlets.list()` then lists the outlets the
+ * context does hold.
  *
  * The caller passes a `KeyCustodyProvider`, which is how the `"os_keystore"`
  * custody request of spec `03-identity.md` §3.2.2 reaches a host key store.
@@ -22,6 +25,7 @@ import {
   defineOutletDefinition,
   type KeyCustodyProvider,
   type OutletDefinition,
+  OutletError,
   outletQuery,
   SCP,
 } from "@limn-works/scp-ts";
@@ -31,7 +35,7 @@ import { fileURLToPath } from "node:url";
 
 /**
  * Read a field the native result object exposes, rejecting any other shape.
- * `ucanMint` and `outletVerify` type their results as `unknown`.
+ * `ucanMint` types its result as `unknown`.
  */
 function field(value: unknown, name: string): unknown {
   if (typeof value !== "object" || value === null || !(name in value)) {
@@ -43,12 +47,6 @@ function field(value: unknown, name: string): unknown {
 function stringField(value: unknown, name: string): string {
   const v = field(value, name);
   if (typeof v !== "string") throw new TypeError(`${name} is not a string`);
-  return v;
-}
-
-function booleanField(value: unknown, name: string): boolean {
-  const v = field(value, name);
-  if (typeof v !== "boolean") throw new TypeError(`${name} is not a boolean`);
   return v;
 }
 
@@ -131,26 +129,30 @@ export async function toolsExample(
     console.log(`\nOutlet defined: ${calculator.name}`);
     console.log(`  Description: ${calculator.description}`);
 
-    // 4. Register the outlet in the context.
-    const outletId = await scp.outletRegister(ctx, calculator);
-    console.log(`  Registered with ID: ${outletId}`);
+    // 4. Register the outlet. The bridge validates the definition, then
+    //    refuses with SCP-OUTLET-6036: no outlet Commit can be built until
+    //    SCP-342.
+    try {
+      const outletId = await ctx.outlets.register(calculator);
+      console.log(`  Registered with ID: ${outletId}`);
+    } catch (err) {
+      if (!(err instanceof OutletError)) throw err;
+      console.log(`  Registration refused: ${err.code}`);
+    }
 
-    // 5. Verify the outlet against its test vectors.
-    const verification = await scp.outletVerify(ctx, outletId);
-    console.log(`  Verification passed: ${booleanField(verification, "passed")}`);
+    // 5. Invoke each outlet the context holds, under a UCAN that grants
+    //    calling that one query outlet. Awaiting the handle drains the
+    //    stream to its aggregated result.
+    for (const outlet of await ctx.outlets.list()) {
+      const ucan = await scp.ucanMint(ctx, operator.did, [outletQuery(outlet.outletId)]);
+      const ucanToken = stringField(ucan, "encoded");
+      const result = await ctx.outlets.invoke(outlet.outletId, '{"a": 7, "b": 3, "op": "mul"}', {
+        ucanToken,
+      });
+      console.log(`  ${outlet.name}: ${JSON.stringify(result.value)}`);
+    }
 
-    // 6. Mint a UCAN that grants calling this one query outlet.
-    const ucan = await scp.ucanMint(ctx, operator.did, [outletQuery(outletId)]);
-    const ucanToken = stringField(ucan, "encoded");
-    console.log("\nUCAN minted.");
-
-    // 7. Invoke the outlet. Awaiting the handle drains the stream to its
-    //    aggregated result.
-    const result = await ctx.outlets.invoke(outletId, { a: 7, b: 3, op: "mul" }, { ucanToken });
-    console.log("\nInvoked calculator: 7 * 3");
-    console.log(`  Result: ${JSON.stringify(result.value)}`);
-
-    // 8. Close the context.
+    // 6. Close the context.
     await scp.contextClose(ctx, operator.did);
     console.log("\nOutlet operations complete.");
   } finally {

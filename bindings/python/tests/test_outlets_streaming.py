@@ -43,6 +43,7 @@ from scp_sdk.outlets import (
     OutletNamespace,
     OutletStreamChunk,
 )
+from scp_sdk.types import OutletId
 from tests._native_doubles import native_context_handle
 
 # ---------------------------------------------------------------------------
@@ -202,7 +203,7 @@ def _invoke(native: _FakeNative, **kwargs: Any) -> InvocationHandle:
     ctx = _make_ctx(native)
     defaults: dict[str, Any] = {"ucan_token": "ucan-abc"}
     defaults.update(kwargs)
-    return ctx.outlets.invoke("outlet-1", {"q": "x"}, **defaults)
+    return ctx.outlets.invoke(OutletId("outlet-1"), '{"q": "x"}', **defaults)
 
 
 # ---------------------------------------------------------------------------

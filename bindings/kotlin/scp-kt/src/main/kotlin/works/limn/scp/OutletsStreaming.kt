@@ -339,7 +339,14 @@ internal data class StreamOpenParams(
     val spendingUcan: String?,
     val timeoutMs: UInt?,
     val estimatedChunkCount: UInt?,
-)
+) {
+    /** Prints [ucanToken], [proofTokens] and [spendingUcan] as `<redacted>`. */
+    override fun toString(): String =
+        "StreamOpenParams(outletId=$outletId, inputJson=$inputJson, callerDid=$callerDid, " +
+            "ucanToken=$REDACTED, proofTokens=${proofTokens?.let { REDACTED }}, " +
+            "spendingUcan=${spendingUcan?.let { REDACTED }}, timeoutMs=$timeoutMs, " +
+            "estimatedChunkCount=$estimatedChunkCount)"
+}
 
 // ---------------------------------------------------------------------------
 // InvocationHandle — the single object ctx.outlets.invoke(...) returns.
@@ -720,7 +727,14 @@ internal data class StreamingSagaOpenParams(
     val ucanProofId: String?,
     val timeoutMs: UInt?,
     val estimatedChunkCount: UInt?,
-)
+) {
+    /** Prints [ucanToken] and [proofTokens] as `<redacted>`. */
+    override fun toString(): String =
+        "StreamingSagaOpenParams(callerDid=$callerDid, outletRegistrationId=$outletRegistrationId, " +
+            "inputJson=$inputJson, assertedNonceHex=$assertedNonceHex, timestampMs=$timestampMs, " +
+            "chainDepth=$chainDepth, ucanToken=$REDACTED, proofTokens=${proofTokens?.let { REDACTED }}, " +
+            "ucanProofId=$ucanProofId, timeoutMs=$timeoutMs, estimatedChunkCount=$estimatedChunkCount)"
+}
 
 /**
  * The handle for a §6.2.4 cross-context STREAMING saga (SCP-OUT-047), returned by
