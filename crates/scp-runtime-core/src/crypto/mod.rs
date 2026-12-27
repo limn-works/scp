@@ -5,6 +5,8 @@
 
 pub mod broadcast;
 
+pub mod key_destruction;
+
 pub mod mls;
 
 pub mod sender_keys;

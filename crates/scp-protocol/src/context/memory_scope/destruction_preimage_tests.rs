@@ -1,0 +1,109 @@
+//! SCP-407: the `"SCP-KEY-DESTRUCTION-V1:"` signature covers the six fields
+//! of `09-security-model.md` §9.5.2 and verifies under the log-anchored arm.
+
+use scp_crypto::p256::sign_prehash_rfc6979;
+
+use super::{DestructionMethod, PlatformAttestation, PublishableKeyDestructionAttestation};
+use crate::crypto::anchored_key::AnchoredKeyError;
+use crate::crypto::class_arm::{ClassArmError, FirstSeen};
+use crate::test_kel::{Identity, TestResult, incept, key};
+
+fn proof(data: u8) -> PlatformAttestation {
+    PlatformAttestation {
+        attestation_data: vec![data; 16],
+        platform: "android-keystore".to_owned(),
+    }
+}
+
+/// Alice's record anchored at her inception, signed by key 2, her `#active`
+/// key there, and the rotated identity whose state verifies it.
+fn signed(
+    method: DestructionMethod,
+    platform: Option<PlatformAttestation>,
+) -> TestResult<(Identity, PublishableKeyDestructionAttestation)> {
+    let before = incept(1, 2, 3)?;
+    let inception = before.head;
+    let alice = before.rotate(4)?;
+    let mut record = PublishableKeyDestructionAttestation::new(
+        "ctx:destroyed".to_owned(),
+        alice.identifier.to_string(),
+        1_700_000_000,
+        inception,
+        platform,
+        method,
+        Vec::new(),
+    );
+    record.signature = sign_prehash_rfc6979(&key(2), record.signing_digest()?.as_bytes())?.to_vec();
+    Ok((alice, record))
+}
+
+#[test]
+fn a_signed_record_verifies_at_its_key_state_head() -> TestResult {
+    let (alice, record) = signed(DestructionMethod::HardwareBacked, Some(proof(0xCD)))?;
+    assert_eq!(
+        record.verify_log_anchored(
+            &alice.identifier,
+            &alice.resolved()?,
+            FirstSeen::NotRecorded
+        ),
+        Ok(())
+    );
+    Ok(())
+}
+
+#[test]
+fn altering_the_platform_attestation_fails_the_signature() -> TestResult {
+    let (alice, record) = signed(DestructionMethod::HardwareBacked, Some(proof(0xCD)))?;
+    let state = alice.resolved()?;
+    for altered in [None, Some(proof(0xCE))] {
+        let mut forged = record.clone();
+        forged.platform_attestation = altered;
+        assert_eq!(
+            forged.verify_log_anchored(&alice.identifier, &state, FirstSeen::NotRecorded),
+            Err(ClassArmError::SignatureInvalid)
+        );
+    }
+    let (_, bare) = signed(DestructionMethod::HardwareBacked, None)?;
+    let mut attached = bare;
+    attached.platform_attestation = Some(proof(0xCD));
+    assert_eq!(
+        attached.verify_log_anchored(&alice.identifier, &state, FirstSeen::NotRecorded),
+        Err(ClassArmError::SignatureInvalid)
+    );
+    Ok(())
+}
+
+#[test]
+fn altering_the_method_or_the_head_fails_the_signature() -> TestResult {
+    let (alice, record) = signed(DestructionMethod::SoftwareOnly, None)?;
+    let state = alice.resolved()?;
+    let mut method = record.clone();
+    method.method = DestructionMethod::HardwareBacked;
+    assert_eq!(
+        method.verify_log_anchored(&alice.identifier, &state, FirstSeen::NotRecorded),
+        Err(ClassArmError::SignatureInvalid)
+    );
+    // At the rotation's head key 4 is `#active`, so key 2's signature fails.
+    let mut head = record;
+    head.key_state_head = alice.head;
+    assert_eq!(
+        head.verify_log_anchored(&alice.identifier, &state, FirstSeen::NotRecorded),
+        Err(ClassArmError::SignatureInvalid)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_record_naming_another_member_is_refused() -> TestResult {
+    let (alice, mut record) = signed(DestructionMethod::SoftwareOnly, None)?;
+    record.member_did = incept(5, 6, 7)?.identifier.to_string();
+    assert_eq!(
+        record.verify_log_anchored(
+            &alice.identifier,
+            &alice.resolved()?,
+            FirstSeen::NotRecorded
+        ),
+        Err(ClassArmError::Key(AnchoredKeyError::IdentityMismatch))
+    );
+    Ok(())
+}

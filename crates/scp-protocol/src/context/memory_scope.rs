@@ -240,6 +240,10 @@ pub struct PublishableKeyDestructionAttestation {
     pub member_did: String,
     /// Unix timestamp (seconds) when keys were destroyed.
     pub destroyed_at: u64,
+    /// The §9.5.1 preimage digest of the member's key-state event the
+    /// signature is anchored at (`09-security-model.md` §9.7.1, log-anchored
+    /// class).
+    pub key_state_head: [u8; 32],
     /// Platform attestation proof accompanying the declaration. `None` for
     /// software-only destruction.
     ///
@@ -248,8 +252,8 @@ pub struct PublishableKeyDestructionAttestation {
     /// pass (§27.4.6 of `.docs/specs/27-attestations.md`, clause 1). No SCP
     /// implementation verifies this proof today, and open questions OQ-2 and
     /// OQ-29 of that spec own the verification procedure and what a pass would
-    /// establish. [`Self::signing_payload`] does not cover this field, which is
-    /// contradiction C34 of the same spec and open question OQ-8.
+    /// establish. [`Self::signing_digest`] covers this field, so a holder who
+    /// detaches or replaces the proof invalidates the signature.
     pub platform_attestation: Option<PlatformAttestation>,
     /// The destruction method the publisher declared.
     ///
@@ -258,9 +262,8 @@ pub struct PublishableKeyDestructionAttestation {
     /// is crate-private so that no consumer can read the declared value in
     /// place of the method those clauses produce.
     pub(crate) method: DestructionMethod,
-    /// Ed25519 signature over the attestation payload, signed by `#0`
-    /// (Identity Key) or `#active` (Active Signing Key). NOT `#agent`
-    /// per ADR-039 — agents cannot sign destruction attestations.
+    /// P-256 signature over [`Self::signing_digest`] under the member's
+    /// `#active` key at `key_state_head`.
     ///
     /// Stored as `Vec<u8>` (always 64 bytes) because `[u8; 64]` does not
     /// implement `Serialize`/`Deserialize` in serde without additional
@@ -279,6 +282,7 @@ impl PublishableKeyDestructionAttestation {
         context_id: ContextId,
         member_did: String,
         destroyed_at: u64,
+        key_state_head: [u8; 32],
         platform_attestation: Option<PlatformAttestation>,
         method: DestructionMethod,
         signature: Vec<u8>,
@@ -287,6 +291,7 @@ impl PublishableKeyDestructionAttestation {
             context_id,
             member_did,
             destroyed_at,
+            key_state_head,
             platform_attestation,
             method,
             signature,
@@ -301,15 +306,10 @@ impl PublishableKeyDestructionAttestation {
     /// [`DestructionMethod::SoftwareOnly`] unless a verification of the
     /// accompanying `platform_attestation` returns a pass.
     ///
-    /// Two answers stand between a declaration and a hardware reading, and this
-    /// function fails closed to [`DestructionMethod::SoftwareOnly`] until both
-    /// land. No SCP implementation verifies a `platform_attestation`, and no
-    /// artifact states the checks such a verification would run — open
-    /// questions OQ-2 and OQ-29. [`Self::signing_payload`] also leaves the proof
-    /// outside the signed bytes, so a holder detaches it from the signature that
-    /// binds `method`, and a verification of a detached proof establishes
-    /// nothing about the declaration beside it — contradiction C34 and open
-    /// question OQ-8, which a human decides.
+    /// This function fails closed to [`DestructionMethod::SoftwareOnly`]: no
+    /// SCP implementation verifies a `platform_attestation`, and no artifact
+    /// states the checks such a verification would run (open questions OQ-2
+    /// and OQ-29).
     #[must_use]
     pub const fn verified_method(&self) -> DestructionMethod {
         // Both declared variants map to `SoftwareOnly` today. The match names
@@ -329,37 +329,103 @@ impl PublishableKeyDestructionAttestation {
         self.signature.len() == 64
     }
 
-    /// Returns the signing payload for this attestation.
+    /// The `"SCP-KEY-DESTRUCTION-V1:"` preimage digest of
+    /// `09-security-model.md` §9.5.2 over its six fields: `context_id`,
+    /// `member_did`, `destroyed_at`, `key_state_head`, `method` (one byte,
+    /// `0x00` software-only, `0x01` hardware-backed), and
+    /// `platform_attestation` (`len(platform) || platform ||
+    /// attestation_data` under a length prefix; absent, the 32-byte
+    /// `SHA-256(0x00)` under a length prefix).
     ///
-    /// The payload is length-prefixed to prevent field-boundary ambiguity:
-    /// ```text
-    /// "SCP-KEY-DESTRUCTION-V1:"
-    ///   || len(context_id) (4 bytes BE) || context_id
-    ///   || len(member_did) (4 bytes BE) || member_did
-    ///   || destroyed_at (8 bytes BE)
-    ///   || len(method) (4 bytes BE) || method
-    /// ```
-    #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
-    pub fn signing_payload(&self) -> Vec<u8> {
-        let mut payload = Vec::new();
-        payload.extend_from_slice(b"SCP-KEY-DESTRUCTION-V1:");
+    /// # Errors
+    ///
+    /// [`crate::crypto::canonical::CanonicalError`] when a field exceeds the
+    /// length-prefix ceiling.
+    pub fn signing_digest(
+        &self,
+    ) -> Result<crate::crypto::canonical::PreimageDigest, crate::crypto::canonical::CanonicalError>
+    {
+        use crate::crypto::canonical::{CanonicalField, PreimageDigest};
+        use sha2::{Digest, Sha256};
 
-        let ctx_bytes = self.context_id.as_bytes();
-        payload.extend_from_slice(&(ctx_bytes.len() as u32).to_be_bytes());
-        payload.extend_from_slice(ctx_bytes);
+        let method = match self.method {
+            DestructionMethod::SoftwareOnly => 0x00,
+            DestructionMethod::HardwareBacked => 0x01,
+        };
+        let platform = match &self.platform_attestation {
+            Some(proof) => {
+                let name = proof.platform.as_bytes();
+                let length = u32::try_from(name.len()).map_err(|_| {
+                    crate::crypto::canonical::CanonicalError::FieldTooLarge {
+                        size: name.len(),
+                        max: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+                    }
+                })?;
+                let mut raw = Vec::with_capacity(4 + name.len() + proof.attestation_data.len());
+                raw.extend_from_slice(&length.to_be_bytes());
+                raw.extend_from_slice(name);
+                raw.extend_from_slice(&proof.attestation_data);
+                raw
+            }
+            None => Sha256::digest([0x00]).to_vec(),
+        };
+        PreimageDigest::canonical(
+            "SCP-KEY-DESTRUCTION-V1:",
+            &[
+                CanonicalField::VarBytes(self.context_id.as_bytes()),
+                CanonicalField::VarBytes(self.member_did.as_bytes()),
+                CanonicalField::U64(self.destroyed_at),
+                CanonicalField::Fixed32(&self.key_state_head),
+                CanonicalField::U8(method),
+                CanonicalField::VarBytes(&platform),
+            ],
+        )
+    }
 
-        let did_bytes = self.member_did.as_bytes();
-        payload.extend_from_slice(&(did_bytes.len() as u32).to_be_bytes());
-        payload.extend_from_slice(did_bytes);
+    /// Verifies the record's signature under the log-anchored arm: the
+    /// `#active` key of `member`'s chain at `key_state_head`, from `state`,
+    /// `member`'s resolved key state.
+    ///
+    /// # Errors
+    ///
+    /// [`ClassArmError::Key`] (`IdentityMismatch`) when `member_did` is not
+    /// `member`'s text form; [`ClassArmError::PreimageUnencodable`] when the
+    /// preimage cannot be built; [`ClassArmError::SignatureInvalid`] when the
+    /// signature is not 64 bytes or does not verify; otherwise
+    /// [`verify_log_anchored_arm`]'s errors.
+    ///
+    /// [`ClassArmError::Key`]: crate::crypto::class_arm::ClassArmError::Key
+    /// [`ClassArmError::PreimageUnencodable`]: crate::crypto::class_arm::ClassArmError::PreimageUnencodable
+    /// [`ClassArmError::SignatureInvalid`]: crate::crypto::class_arm::ClassArmError::SignatureInvalid
+    /// [`verify_log_anchored_arm`]: crate::crypto::class_arm::verify_log_anchored_arm
+    pub fn verify_log_anchored(
+        &self,
+        member: &scp_did::Identifier,
+        state: &scp_kel::ResolvedState,
+        first_seen: crate::crypto::class_arm::FirstSeen,
+    ) -> Result<(), crate::crypto::class_arm::ClassArmError> {
+        use crate::crypto::anchored_key::AnchoredKeyError;
+        use crate::crypto::class_arm::{ClassArmError, verify_log_anchored_arm};
 
-        payload.extend_from_slice(&self.destroyed_at.to_be_bytes());
-
-        let method_str = self.method.to_string();
-        let method_bytes = method_str.as_bytes();
-        payload.extend_from_slice(&(method_bytes.len() as u32).to_be_bytes());
-        payload.extend_from_slice(method_bytes);
-        payload
+        if self.member_did != member.to_string() {
+            return Err(ClassArmError::Key(AnchoredKeyError::IdentityMismatch));
+        }
+        let digest = self
+            .signing_digest()
+            .map_err(|_| ClassArmError::PreimageUnencodable)?;
+        let signature: &[u8; 64] = self
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| ClassArmError::SignatureInvalid)?;
+        verify_log_anchored_arm(
+            member,
+            state,
+            &self.key_state_head,
+            first_seen,
+            &digest,
+            signature,
+        )
     }
 }
 
@@ -1010,6 +1076,7 @@ mod tests {
             context_id: "ctx-42".to_owned(),
             member_did: "did:dht:alice".to_owned(),
             destroyed_at: 1_700_000_000,
+            key_state_head: [0x11; 32],
             platform_attestation: Some(PlatformAttestation {
                 attestation_data: vec![0x01, 0x02],
                 platform: "android-keystore".to_owned(),
@@ -1029,6 +1096,7 @@ mod tests {
             context_id: "ctx-1".to_owned(),
             member_did: "did:dht:bob".to_owned(),
             destroyed_at: 1_700_000_000,
+            key_state_head: [0x11; 32],
             platform_attestation: None,
             method: DestructionMethod::SoftwareOnly,
             signature: vec![0x00; 64],
@@ -1042,6 +1110,7 @@ mod tests {
             context_id: "ctx-1".to_owned(),
             member_did: "did:dht:bob".to_owned(),
             destroyed_at: 1_700_000_000,
+            key_state_head: [0x11; 32],
             platform_attestation: None,
             method: DestructionMethod::SoftwareOnly,
             signature: vec![0x00; 32], // Wrong length
@@ -1050,19 +1119,20 @@ mod tests {
     }
 
     #[test]
-    fn publishable_attestation_signing_payload_deterministic() {
+    fn publishable_attestation_signing_digest_deterministic() {
         let attestation = PublishableKeyDestructionAttestation {
             context_id: "ctx-1".to_owned(),
             member_did: "did:dht:alice".to_owned(),
             destroyed_at: 1_700_000_000,
+            key_state_head: [0x11; 32],
             platform_attestation: None,
             method: DestructionMethod::SoftwareOnly,
             signature: vec![0x00; 64],
         };
-        let payload1 = attestation.signing_payload();
-        let payload2 = attestation.signing_payload();
-        assert_eq!(payload1, payload2);
-        assert!(!payload1.is_empty());
+        assert_eq!(
+            attestation.signing_digest().unwrap(),
+            attestation.signing_digest().unwrap()
+        );
     }
 
     #[test]
@@ -1071,6 +1141,7 @@ mod tests {
             context_id: "ctx-1".to_owned(),
             member_did: "did:dht:carol".to_owned(),
             destroyed_at: 1_700_000_000,
+            key_state_head: [0x11; 32],
             platform_attestation: None,
             method: DestructionMethod::SoftwareOnly,
             signature: vec![0xFF; 64],
@@ -1131,14 +1202,16 @@ mod tests {
 }
 
 #[cfg(test)]
+mod destruction_preimage_tests;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod destruction_reading_rule_tests {
     //! §27.4.6 of `.docs/specs/27-attestations.md` quotes a human ruling of
     //! 2026-08-25 and states it in four clauses: a hardware-backed declaration
     //! reads as software-backed unless a verified platform attestation proof
-    //! accompanies it. No verification exists, and the signing preimage leaves
-    //! the proof outside the signed bytes, so every hardware declaration reads
-    //! as `SoftwareOnly`.
+    //! accompanies it. No verification exists, so every hardware declaration
+    //! reads as `SoftwareOnly`.
 
     use super::{DestructionMethod, PlatformAttestation, PublishableKeyDestructionAttestation};
 
@@ -1150,6 +1223,7 @@ mod destruction_reading_rule_tests {
             "ctx-ruling".to_owned(),
             "did:dht:alice".to_owned(),
             1_700_000_000,
+            [0x11; 32],
             proof,
             method,
             vec![0xAA; 64],
@@ -1178,26 +1252,6 @@ mod destruction_reading_rule_tests {
     fn a_software_declaration_reads_as_software_only_and_needs_no_proof() {
         let a = attestation(DestructionMethod::SoftwareOnly, None);
         assert_eq!(a.verified_method(), DestructionMethod::SoftwareOnly);
-    }
-
-    #[test]
-    fn the_signing_payload_still_covers_the_declared_method_and_not_the_proof() {
-        // Contradiction C34: the signature binds the declaration and leaves the
-        // proof detachable. This test pins the shipped scope so that a change to
-        // it is a deliberate answer to open question OQ-8, not a side effect.
-        let proof = PlatformAttestation {
-            attestation_data: vec![0xCD; 8],
-            platform: "android-keystore".to_owned(),
-        };
-        let with_proof = attestation(DestructionMethod::HardwareBacked, Some(proof));
-        let without_proof = attestation(DestructionMethod::HardwareBacked, None);
-        assert_eq!(
-            with_proof.signing_payload(),
-            without_proof.signing_payload()
-        );
-
-        let software = attestation(DestructionMethod::SoftwareOnly, None);
-        assert_ne!(without_proof.signing_payload(), software.signing_payload());
     }
 
     #[test]
