@@ -666,6 +666,9 @@ EOF
 # holds no prepublish script).
 # `publish-swift-package.sh` copies the Swift sources, a manifest and the license into a
 # limn-works/scp-swift checkout and pushes it with git; it compiles nothing.
+# `check-release-pointer.sh` builds and runs the `release_pointer_gate` binary of
+# scp-testing, which is `publish = false`, to judge NODE_LIST_POINTER; that
+# binary ships in no artifact.
 # git reads and writes the repository and its tags, and gh creates the release;
 # none of these passes an alias, a `-c` option or an exec option.
 # awk prints fields and the release notes, sed prints a version, tar and zip
@@ -707,6 +710,7 @@ Dockerfile	apt-get install -y --no-install-recommends ca-certificates libssl3
 .github/workflows/release.yml	cd bindings/kotlin
 .github/workflows/release.yml	cd mirror
 .github/workflows/release.yml	bash ../scripts/publish-swift-package.sh ../swift-sources/swift-sources.tar.gz
+.github/workflows/release.yml	bash scripts/check-release-pointer.sh
 .github/workflows/release.yml	cd xcframework-signed
 .github/workflows/release.yml	cd ..
 .github/workflows/release.yml	cd release-artifacts

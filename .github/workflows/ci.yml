@@ -861,12 +861,10 @@ jobs:
       # scripts/fixtures/release-pointer/ and gives each the verdict its
       # `expect` file names. The release workflow's conformance job runs the
       # gate itself over the constant. This job runs on every pull request, so
-      # a change to the script, a fixture or pointer.rs reaches it.
+      # a change to the script, a fixture or pointer.rs reaches it. It restores
+      # no rust-cache group: no cache writer builds scp-testing's binary in this
+      # feature set, so a restored entry would hold none of its units.
       - uses: ./.github/actions/rust-toolchain
-      - uses: ./.github/actions/rust-cache
-        with:
-          shared-key: workspace-debug
-          save-if: false
       - uses: ./.github/actions/cargo-fetch
       - name: Release pointer gate self-test
         run: bash scripts/check-release-pointer.sh --self-test

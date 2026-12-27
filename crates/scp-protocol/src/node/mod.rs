@@ -17,7 +17,7 @@
 //!   walks of every node it queries (`03-identity.md` §3.10.13).
 //! - [`chain_fetch`]: the keep rule a tree installer applies to the
 //!   key-event frames nodes serve it (`09-security-model.md` §9.7.1).
-//! - [`pointer`]: the release pointer `NODE_LIST_POINTER` and the
+//! - [`pointer`](mod@pointer): the release pointer `NODE_LIST_POINTER` and the
 //!   bootstrap rules its constructor applies (§9.6.3, §9.6.4).
 //! - [`address`]: the ADR-004 **Endpoint refusal** judgement of one
 //!   address, which every node dial and the `WebPush` endpoint check run

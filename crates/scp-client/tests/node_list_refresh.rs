@@ -1319,10 +1319,11 @@ fn list_queries(nodes: &Scripted, ctx: &Ctx) -> usize {
 /// The interval the cadence must sleep between refreshes (§9.18.17).
 const INTERVAL: Duration = Duration::from_secs(scp_kel::constants::SELF_OBSERVATION_INTERVAL);
 
-/// A client built under a pointer hands its timer one task, which sends a
-/// QUERY at the `scp:nls:` routing id on its first poll, before the timer
-/// fires, adopts the list, and then sleeps `SELF_OBSERVATION_INTERVAL`
-/// (`09-security-model.md` §9.6.3 "The fetch").
+/// A client built under a pointer hands its timer one task, which queries
+/// the `scp:nls:` routing id when first polled, before the timer fires,
+/// adopts the list, and then sleeps `SELF_OBSERVATION_INTERVAL`
+/// (`09-security-model.md` §9.6.3 "The fetch"). One refresh reads the
+/// node until it reports exhaustion, so it may send more than one QUERY.
 ///
 /// Mutants: `build` spawns no cadence; the cadence sleeps before its first
 /// refresh.
@@ -1337,7 +1338,7 @@ fn client_refreshes_at_launch() -> TestResult {
     assert_eq!(timer.spawned(), 1);
     assert_eq!(list_queries(&nodes, &ctx), 0);
     assert_eq!(settle(&timer, &client, &nodes)?, 1);
-    assert_eq!(list_queries(&nodes, &ctx), 1);
+    assert!(list_queries(&nodes, &ctx) >= 1);
     assert_eq!(timer.sleeps(), vec![INTERVAL]);
     assert_eq!(client.node_list().map(|list| list.sequence()), Some(1));
     assert!(timer.failures().is_empty());
@@ -1358,6 +1359,7 @@ fn client_refreshes_each_interval() -> TestResult {
     let timer = Rc::new(ManualTimer::default());
     let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
     settle(&timer, &client, &nodes)?;
+    let launch = list_queries(&nodes, &ctx);
     nodes.serve(
         NODE,
         node_list_routing_id(&ctx.genesis_hash()),
@@ -1366,12 +1368,12 @@ fn client_refreshes_each_interval() -> TestResult {
     settle(&timer, &client, &nodes)?;
     assert_eq!(
         list_queries(&nodes, &ctx),
-        1,
+        launch,
         "no refresh before the timer fires"
     );
     timer.fire();
     assert_eq!(settle(&timer, &client, &nodes)?, 1);
-    assert_eq!(list_queries(&nodes, &ctx), 2);
+    assert!(list_queries(&nodes, &ctx) > launch);
     assert_eq!(client.node_list().map(|list| list.sequence()), Some(2));
     assert_eq!(timer.sleeps(), vec![INTERVAL, INTERVAL]);
     Ok(())
