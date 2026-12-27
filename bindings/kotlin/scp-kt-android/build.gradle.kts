@@ -320,7 +320,7 @@ dependencies {
     }
 
     // Bouncy Castle — software Ed25519 fallback for API 26-32 (ADR-027)
-    implementation("org.bouncycastle:bcprov-jdk18on:1.80")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
 
     // Play Integrity — device attestation (ADR-027)
     implementation("com.google.android.play:integrity:1.4.0")
