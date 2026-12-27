@@ -22,7 +22,6 @@
 //! the TTL ended, and the bytes it fetched.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::str::FromStr;
 use std::sync::Arc;
 
 use scp_did::Identifier;
@@ -730,7 +729,8 @@ fn integer(value: &Value) -> Result<u64, InstallRefusal> {
 /// An identifier's text form (`03-identity.md` §3.1).
 fn decode_identifier(value: &Value) -> Result<Identifier, InstallRefusal> {
     let text = value.as_str().ok_or(InstallRefusal::Decode)?;
-    Identifier::from_str(text).map_err(|_| InstallRefusal::Decode)
+    text.parse::<Identifier>()
+        .map_err(|_| InstallRefusal::Decode)
 }
 
 /// A digest in lowercase hex.

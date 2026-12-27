@@ -217,8 +217,10 @@ fn a_valid_held_position_installs_with_the_chain_a_node_served() -> TestResult {
 #[test]
 fn an_unheld_position_needs_no_bytes() -> TestResult {
     let x = identity_x(2)?;
-    let mut receivers = holding(&x)?;
-    receivers.membership(&[], 3)?;
+    // Seated, so X's leaf is its only hold: staged and then unseated, X
+    // would stay pending, and so held, for `MAX_STAGED_EPOCHS`.
+    let mut receivers = super::held_by(&x)?;
+    receivers.membership(&[], 4)?;
     let installer = Installer::of(&receivers)?;
     let none = ContestedBranches::default();
     assert_eq!(

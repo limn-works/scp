@@ -36,7 +36,7 @@ const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/context/key_po
 
 /// The external items the verifier may name, each a whole-segment prefix of
 /// a path that names the item or one of its associated items.
-const ITEMS: [&str; 46] = [
+const ITEMS: [&str; 52] = [
     // The governance state that decides the committer's grant, and the
     // decoded block the class check reads.
     "crate::context::governance::state::GovernanceState",
@@ -92,6 +92,16 @@ const ITEMS: [&str; 46] = [
     "sha2::Sha256",
     // The lowercase hex of each digest in the hashed element.
     "hex::encode",
+    // A tree installer's inputs (§9.7.1, "a member that installs a tree it
+    // did not build"): the chains already fetched, which it reads as data
+    // and never fetches, and the RFC 8785 positions form and digest hex it
+    // decodes.
+    "crate::node::chain_fetch::FetchedChains",
+    "crate::node::chain_fetch::HeldTip",
+    "crate::node::chain_fetch::TipFetch",
+    "serde_json::Value",
+    "serde_json::from_slice",
+    "hex::decode_to_slice",
     // The roots of a path inside the file.
     "self",
     "Self",

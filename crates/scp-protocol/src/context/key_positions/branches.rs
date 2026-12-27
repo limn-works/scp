@@ -11,8 +11,6 @@
 //! ([`super::KeyPositions::install`]) decodes each frame and verifies it
 //! against the recorded heads.
 
-use std::str::FromStr;
-
 use scp_did::Identifier;
 
 /// The most branches one position carries: `MAX_RETAINED_SUFFIXES`, the most
@@ -130,10 +128,11 @@ impl ContestedBranches {
         let mut reader = Reader { bytes, offset: 0 };
         let mut entries: Vec<ContestedEntry> = Vec::new();
         while reader.offset < bytes.len() {
-            let text = std::str::from_utf8(reader.field()?)
+            let text = String::from_utf8(reader.field()?.to_vec())
                 .map_err(|_| ContestedBranchesError::Identifier)?;
-            let identifier =
-                Identifier::from_str(text).map_err(|_| ContestedBranchesError::Identifier)?;
+            let identifier = text
+                .parse::<Identifier>()
+                .map_err(|_| ContestedBranchesError::Identifier)?;
             if identifier.to_string() != text {
                 return Err(ContestedBranchesError::Identifier);
             }

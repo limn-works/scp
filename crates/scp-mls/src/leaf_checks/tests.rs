@@ -960,15 +960,24 @@ async fn group_with_forged_leaf(
     f: &Fixture,
     broken: Option<Break>,
 ) -> TestResult<crate::group::ScpMlsGroup> {
+    use crate::attested_mint::{ReplacementMint, commit_with_attested_path, merge_attested_commit};
     use crate::governance_leaf_block::GovernanceLeafBlockInput;
     let mut group = crate::group::ScpMlsGroup::deserialize_state(&f.x_group.serialize_state()?)?;
     let forged = f.forged_key_package(&f.y, broken).await?;
-    crate::group::add_member(
+    // The attested-path Commit runs no SCP admission, so the forged leaf
+    // reaches the tree as a dishonest committer would place it.
+    commit_with_attested_path(
         &mut group,
-        forged.into(),
         &GovernanceLeafBlockInput::empty("ctx:leaf-checks"),
-        &scp_clock::SystemClock,
-    )?;
+        ReplacementMint {
+            wrapping_key: None,
+            clock: &scp_clock::SystemClock,
+            signer: &f.x.port.signer,
+        },
+        |builder| builder.propose_adds([forged.clone()]),
+    )
+    .await?;
+    merge_attested_commit(&mut group)?;
     Ok(group)
 }
 
