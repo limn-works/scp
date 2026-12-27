@@ -180,7 +180,13 @@ def leg_commands(workflow: Path, name: str) -> tuple[str, list[Command]]:
                 # A value GitHub computes cannot be known here, and no compile command reads one.
                 environment = tuple((key, str(value)) for key, value in variables.items() if "${{" not in str(value))
                 for line in reader.join_continuations(str(step["run"])).splitlines():
-                    if words := compile_only(line):
+                    words = compile_only(line)
+                    if words and words[:2] == ["bun", "run"]:
+                        # Another package's `build` compiles no wasm and has no such script.
+                        package = workflow.resolve().parents[2] / step.get("working-directory", ".") / "package.json"
+                        if words[2] not in json.loads(package.read_text(encoding="utf-8"))["scripts"]:
+                            continue
+                    if words:
                         commands.append(Command(words, step.get("working-directory", "."), environment))
             found.append((job_id, commands))
     if len(found) != 1 or not found[0][1]:

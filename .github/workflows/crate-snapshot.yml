@@ -189,7 +189,9 @@ jobs:
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: python
-          version: "3.12"
+          version: |
+            3.10
+            3.12
       - uses: ./.github/actions/pinned-tool
         with:
           tool: maturin

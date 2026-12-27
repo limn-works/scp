@@ -388,6 +388,13 @@ class Workflows(unittest.TestCase):
             with self.subTest(name=row["name"]):
                 self.assertTrue(snapshot.leg_commands(CI, row["name"])[1])
 
+    def test_a_package_without_the_wasm_script_adds_no_command(self):
+        _, commands = snapshot.leg_commands(CI, "scaffold-typescript-web-check")
+        self.assertEqual(
+            [(command.argv, command.directory) for command in commands],
+            [(["bun", "run", "build:wasm"], "bindings/typescript-wasm")],
+        )
+
     def test_every_leg_runs_where_and_from_the_cache_its_snapshot_does(self):
         checker = sys.modules["check_workflow_compile_steps"]
         found = {}
