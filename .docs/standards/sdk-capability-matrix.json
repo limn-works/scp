@@ -215,7 +215,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "Reads what a context committed of its genesis ContextParams member node_list (spec 05 §5.12.3.5), the governance state's node_list in force (§5.13.3) and params_hash, through scp_ffi_common::node_list::read_context_node_lists. Each SDK's create params carry the optional member node_list (Python) / nodeList (TypeScript, Swift, Kotlin), a NodeList of entries and bootstrap; see .docs/standards/sdk-common.md §A node list in the create params. Exported by all three bridges; the browser client founds no context and has no such read."
+          "notes": "Reads what a context committed of its genesis ContextParams member node_list (spec 05 §5.12.3.5), the governance state's node_list in force (§5.13.3) and params_hash, through scp_ffi_common::node_list::read_context_node_lists. Each SDK's create params carry the optional member node_list (Python) / nodeList (TypeScript, Swift, Kotlin), a ContextNodeList of entries and bootstrap, bound by name only (UniFFI carries it as the JSON text node_list_json); see .docs/standards/sdk-common.md §A node list in the create params. Exported by all three bridges; the browser client founds no context and has no such read."
         },
         {
           "name": "join",
