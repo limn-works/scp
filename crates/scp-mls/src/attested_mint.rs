@@ -1,9 +1,13 @@
 //! Mints leaves that carry a ten-field [`LeafAttestation`] signed through a
 //! custody-signer port.
 //!
-//! The leaves are a `KeyPackage` (`09-security-model.md` §9.7.1 site 2)
-//! and the context leaf a running context founds its group with (site 1);
-//! §9.7.1 requires an attestation "at every leaf-creation site" (§9.5.2).
+//! The leaves are a `KeyPackage` (`09-security-model.md` §9.7.1 site 2),
+//! the context leaf a running context founds its group with (site 1), and,
+//! in `replacement.rs`, an Update-proposal leaf and an `UpdatePath` leaf (site
+//! 3); §9.7.1 requires an attestation "at every leaf-creation site"
+//! (§9.5.2). Every mint takes its attestation window from
+//! `attestation_lifetime`, which refuses a window longer than check 12
+//! allows.
 //!
 //! The attestation binds the leaf's own keys, so it is signed after those
 //! keys exist and before the leaf that carries it does. `openmls` takes no
@@ -64,11 +68,25 @@ use crate::group::{
     FOUNDING_REQUIRED_EXTENSION_TYPES, FOUNDING_REQUIRED_PROPOSAL_TYPES, SCP_CIPHERSUITE,
     SCP_MAX_PAST_EPOCHS, ScpMlsGroup,
 };
-use crate::keypackage_attestation::{leaf_encryption_key, leaf_public_key};
+use crate::keypackage_attestation::{
+    MAX_KEYPACKAGE_ATTESTATION_LIFETIME, leaf_encryption_key, leaf_public_key,
+};
 use crate::leaf_attestation::LeafAttestation;
-use crate::lifetime::key_package_lifetime;
+use crate::lifetime::{KEY_PACKAGE_LIFETIME_MAX_RANGE_SECS, key_package_lifetime};
 use crate::provider::{InMemoryMlsProvider, InMemoryMlsStorage};
 use crate::wrapping_extension::make_wrapping_key_extension;
+
+mod replacement;
+
+pub use replacement::{
+    AttestedCommit, AttestedUpdate, PendingLeafSigner, ReplacementMint, commit_with_attested_path,
+    merge_attested_commit, propose_attested_update,
+};
+
+// Every mint's window is a `KeyPackage` `Lifetime` the clock gives, so the
+// longest window a mint can sign is the longest such `Lifetime`, which check
+// 12 must admit (§9.18.7).
+const _: () = assert!(KEY_PACKAGE_LIFETIME_MAX_RANGE_SECS <= MAX_KEYPACKAGE_ATTESTATION_LIFETIME);
 
 /// The custody-signer port a mint signs a leaf attestation through.
 ///
@@ -301,7 +319,29 @@ fn leaf_inputs(
     .to_bytes()?;
     let leaf_signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())
         .map_err(|e| MlsError::KeyPackageGenerationFailed(format!("leaf signer: {e}")))?;
-    Ok((credential, leaf_signer, key_package_lifetime(clock)))
+    Ok((credential, leaf_signer, attestation_lifetime(clock)?))
+}
+
+/// The `Lifetime` `clock` gives a `KeyPackage` minted now, which every mint
+/// takes as its attestation window (§9.5.2 fields 9 and 10, §9.7.1 check 11),
+/// checked against check 12: non-empty and no longer than
+/// [`MAX_KEYPACKAGE_ATTESTATION_LIFETIME`].
+///
+/// # Errors
+///
+/// [`MlsError::KeyPackageLifetimeInvalid`] if the window is empty or longer
+/// than the cap.
+fn attestation_lifetime(clock: &dyn Clock) -> Result<Lifetime, MlsError> {
+    let lifetime = key_package_lifetime(clock);
+    let (not_before, not_after) = (lifetime.not_before(), lifetime.not_after());
+    match not_after.checked_sub(not_before) {
+        Some(range) if range > 0 && range <= MAX_KEYPACKAGE_ATTESTATION_LIFETIME => Ok(lifetime),
+        _ => Err(MlsError::KeyPackageLifetimeInvalid {
+            not_before,
+            not_after,
+            now: clock.now_secs(),
+        }),
+    }
 }
 
 /// The unsigned attestation over a built leaf's keys.

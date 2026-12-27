@@ -50,9 +50,10 @@
 //!   `0xFF03` attestation over the keys the leaf holds (§9.7.1).
 //! - [`leaf_attestation`] — The ten-field leaf attestation and its `0xFF03`
 //!   body (§9.5.2, ADR-066 decision 40), beside the eight-field type.
-//! - [`attested_mint`] — Mints a `KeyPackage` and founds a group whose leaf
-//!   carries a ten-field attestation signed through a custody-signer port
-//!   (§9.7.1 sites 1 and 2).
+//! - [`attested_mint`] — Mints a `KeyPackage`, founds a group, and replaces
+//!   a group's own leaf by Update proposal or `UpdatePath`, each leaf carrying
+//!   a ten-field attestation signed through a custody-signer port (§9.7.1
+//!   sites 1 to 3).
 //!
 //! See ADR-001 in `.docs/adrs/phase-1.md` for the MLS wrapper design and
 //! ADR-057 for the `scp-mls` extraction.
@@ -87,8 +88,10 @@ pub mod wrapping_extension;
 // Re-export primary public API types for convenience.
 pub use admission::{AdmittedLeaf, LeafAdmissionRejection, MAX_LEAVES_PER_DID, MemberLeaves};
 pub use attested_mint::{
-    AttestationSigner, ContextLeafFounding, KeyPackageMint, MintedKeyPackage, found_attested_group,
-    mint_attested_key_package,
+    AttestationSigner, AttestedCommit, AttestedUpdate, ContextLeafFounding, KeyPackageMint,
+    MintedKeyPackage, PendingLeafSigner, ReplacementMint, commit_with_attested_path,
+    found_attested_group, merge_attested_commit, mint_attested_key_package,
+    propose_attested_update,
 };
 pub use capabilities::scp_leaf_capabilities;
 pub use convergent_timestamp::{

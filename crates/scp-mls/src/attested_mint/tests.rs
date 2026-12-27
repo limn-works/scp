@@ -20,19 +20,19 @@ use tls_codec::Serialize as _;
 use super::*;
 use crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+pub(super) type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// The §25.1 fixture leaf attester.
 const IDENTIFIER: &str = "scp:gomjxlxjt4kesb5fghb6tpykrvhsxdduwwlo3uwgmvh2jhoqvjyq";
 
-const NOW: u64 = 1_700_000_000;
+pub(super) const NOW: u64 = 1_700_000_000;
 
 fn identifier() -> Result<Identifier, Box<dyn std::error::Error>> {
     Ok(IDENTIFIER.parse()?)
 }
 
 /// A fresh uncompressed P-256 wrapping key.
-fn wrapping_key() -> [u8; 65] {
+pub(super) fn wrapping_key() -> [u8; 65] {
     P256SecretKey::from_seed(SeedLabel::TestVectorKey, &rand::random())
         .public_key()
         .to_uncompressed()
@@ -40,7 +40,7 @@ fn wrapping_key() -> [u8; 65] {
 
 /// A custody signer over a P-256 key the in-memory custody generated, and
 /// the public key the custody reports for that key.
-async fn custody_signer()
+pub(super) async fn custody_signer()
 -> Result<(CustodySigner<InMemoryKeyCustody>, [u8; 33]), Box<dyn std::error::Error>> {
     let custody = Arc::new(InMemoryKeyCustody::new());
     let handle = custody.generate_keypair(KeyType::P256Signing).await?;
@@ -50,7 +50,7 @@ async fn custody_signer()
     Ok((signer, public_key))
 }
 
-fn context_extension() -> Result<ScpContextExtension, Box<dyn std::error::Error>> {
+pub(super) fn context_extension() -> Result<ScpContextExtension, Box<dyn std::error::Error>> {
     let governance = GovernanceModelConfig::Threshold {
         signers: vec![DID::from("did:dht:z6MkAlice".to_owned())],
         threshold: 1,
@@ -71,14 +71,14 @@ fn context_extension() -> Result<ScpContextExtension, Box<dyn std::error::Error>
 
 /// A port whose key is a P-256 key it holds, and whose signature is over
 /// `digest` XOR `tweak`.
-struct LocalPort {
-    key: P256SecretKey,
-    tweak: u8,
-    refuse: Option<SignError>,
+pub(super) struct LocalPort {
+    pub(super) key: P256SecretKey,
+    pub(super) tweak: u8,
+    pub(super) refuse: Option<SignError>,
 }
 
 impl LocalPort {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             key: P256SecretKey::from_seed(SeedLabel::TestVectorKey, &rand::random()),
             tweak: 0,
@@ -318,7 +318,7 @@ async fn founded_group_requires_ff01_ff02_f000() -> TestResult {
 
 /// Flips every recorded draw at its last byte, keeping each length, so
 /// pass 2 derives other leaf keys than the attestation names.
-fn perturb(draws: &mut RecordedDraws) -> TestResult {
+pub(super) fn perturb(draws: &mut RecordedDraws) -> TestResult {
     if draws.0.is_empty() {
         return Err("pass 1 recorded no draw".into());
     }
