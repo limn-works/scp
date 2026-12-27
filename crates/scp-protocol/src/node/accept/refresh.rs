@@ -160,7 +160,7 @@ struct Candidate {
 fn sources(pointer: &NodeListPointer, state: &NodeListState) -> Vec<NodeUrl> {
     let mut by_text: BTreeMap<String, NodeUrl> = BTreeMap::new();
     for url in pointer
-        .bootstrap
+        .bootstrap()
         .iter()
         .chain(state.adopted.iter().flat_map(AcceptedNodeList::urls))
     {
@@ -180,13 +180,13 @@ fn step_one(
     let genesis = CommittedGenesis::verify(
         record.operator_set(),
         record.rest_digest(),
-        &pointer.genesis_hash,
+        pointer.genesis_hash(),
     )
     .map_err(NodeListRejection::Commitment)?;
-    if record.sequence() < pointer.min_list_sequence {
+    if record.sequence() < pointer.min_list_sequence() {
         return Err(NodeListRejection::BelowReleaseFloor {
             sequence: record.sequence(),
-            min_list_sequence: pointer.min_list_sequence,
+            min_list_sequence: pointer.min_list_sequence(),
         });
     }
     Ok((record, genesis))
@@ -448,7 +448,7 @@ impl<E> RefreshRun<E> {
         loop {
             let routing_id = match self.phase {
                 Phase::Done => return,
-                Phase::List => node_list_routing_id(&self.pointer.genesis_hash),
+                Phase::List => node_list_routing_id(self.pointer.genesis_hash()),
                 Phase::Operator(index) => {
                     let Some(operator) = self
                         .operator_set
@@ -495,7 +495,7 @@ impl<E> RefreshRun<E> {
     /// such a source as a failed read with no event, so the classification
     /// counts it as a source that did not answer.
     fn mark_unread(&mut self) {
-        let list_routing_id = node_list_routing_id(&self.pointer.genesis_hash);
+        let list_routing_id = node_list_routing_id(self.pointer.genesis_hash());
         if self.phase == Phase::List {
             for url in self.urls.iter().skip(self.at + 1) {
                 self.report.unexhausted.push(ShortRead {
@@ -567,7 +567,7 @@ impl<E> RefreshRun<E> {
         match self.phase {
             Phase::Done => {}
             Phase::List => {
-                let list_routing_id = node_list_routing_id(&self.pointer.genesis_hash);
+                let list_routing_id = node_list_routing_id(self.pointer.genesis_hash());
                 self.report.unexhausted.extend(short_read(
                     walk.url,
                     list_routing_id,
@@ -647,9 +647,9 @@ impl<E> RefreshRun<E> {
         let held_sequence = state.adopted.as_ref().map(AcceptedNodeList::sequence);
         let floor = match (standing, held_sequence) {
             (Standing::Passes | Standing::Undecided, Some(sequence)) => {
-                sequence.max(self.pointer.min_list_sequence)
+                sequence.max(self.pointer.min_list_sequence())
             }
-            _ => self.pointer.min_list_sequence,
+            _ => self.pointer.min_list_sequence(),
         };
         let dropped = held_sequence.filter(|_| standing == Standing::Refused);
         let best = choose(passing, floor, &mut report, &mut refusals);

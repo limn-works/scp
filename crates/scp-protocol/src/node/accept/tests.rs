@@ -21,6 +21,7 @@ use crate::context::host_assignment::current_assignment;
 use crate::context::submission::HeldGenesis;
 use crate::node::key_events::encode_key_event_frame;
 use crate::node::list::{MAX_NODE_LIST_RECORDS_PER_SOURCE, NodeListConfig, NodeListRecord};
+use crate::node::pointer::NodeListPointerConfig;
 use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
 use scp_kel::MaybeSend;
 
@@ -695,16 +696,29 @@ fn read_source_stops_at_the_fetch_bound() -> TestResult {
 
 // --- refresh --------------------------------------------------------------
 
-/// A pointer at `ctx` with `bootstrap` and `min_list_sequence`.
+/// A pointer at `ctx` with `bootstrap`, sorted into ascending byte order,
+/// and `min_list_sequence`. The scripted nodes are named by host, so the
+/// pointer skips the two address rules.
 fn pointer(ctx: &Ctx, bootstrap: &[&str], min_list_sequence: u64) -> TestResult<NodeListPointer> {
-    Ok(NodeListPointer {
-        genesis_hash: ctx.genesis_hash(),
-        bootstrap: bootstrap
-            .iter()
-            .map(|url| NodeUrl::new(url))
-            .collect::<Result<_, _>>()?,
+    pointer_at(ctx.genesis_hash(), bootstrap, min_list_sequence)
+}
+
+/// A pointer at `genesis_hash`, as [`pointer`] builds one.
+fn pointer_at(
+    genesis_hash: [u8; 32],
+    bootstrap: &[&str],
+    min_list_sequence: u64,
+) -> TestResult<NodeListPointer> {
+    let mut bootstrap: Vec<NodeUrl> = bootstrap
+        .iter()
+        .map(|url| NodeUrl::new(url))
+        .collect::<Result<_, _>>()?;
+    bootstrap.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    Ok(NodeListPointer::with_any_address(NodeListPointerConfig {
+        genesis_hash,
+        bootstrap,
         min_list_sequence,
-    })
+    })?)
 }
 
 /// Serves each operator's whole log at its `scp:did:` routing id on `url`.
@@ -1068,10 +1082,7 @@ fn node_list_state_round_trips_and_rechecks_step_one() -> TestResult {
         operators: state.operators().clone(),
     };
     assert!(!floors_only.operators().is_empty());
-    let other = NodeListPointer {
-        genesis_hash: [0x11; 32],
-        ..pointer.clone()
-    };
+    let other = pointer_at([0x11; 32], &[NODE], 1)?;
     assert_eq!(
         NodeListState::decode(&bytes, &other)?,
         DecodedListState {
@@ -1079,10 +1090,7 @@ fn node_list_state_round_trips_and_rechecks_step_one() -> TestResult {
             dropped: Some(NodeListRejection::Commitment(CommitmentMismatch)),
         }
     );
-    let raised = NodeListPointer {
-        min_list_sequence: 2,
-        ..pointer.clone()
-    };
+    let raised = pointer_at(*pointer.genesis_hash(), &[NODE], 2)?;
     assert_eq!(
         NodeListState::decode(&bytes, &raised)?,
         DecodedListState {
@@ -1098,12 +1106,8 @@ fn node_list_state_round_trips_and_rechecks_step_one() -> TestResult {
 
 /// Each malformed persisted state is refused with its own error.
 #[test]
-fn node_list_state_refuses_each_malformed_field() {
-    let pointer = NodeListPointer {
-        genesis_hash: [0; 32],
-        bootstrap: Vec::new(),
-        min_list_sequence: 1,
-    };
+fn node_list_state_refuses_each_malformed_field() -> TestResult {
+    let pointer = pointer_at([0; 32], &[NODE], 1)?;
     let decode = |bytes: &[u8]| NodeListState::decode(bytes, &pointer);
     assert_eq!(decode(&[]), Err(PersistedListError::Truncated));
     assert_eq!(decode(&[2]), Err(PersistedListError::Version(2)));
@@ -1135,6 +1139,7 @@ fn node_list_state_refuses_each_malformed_field() {
     }
     presence.extend(bad);
     assert_eq!(decode(&presence), Err(PersistedListError::Presence(3)));
+    Ok(())
 }
 
 /// A persisted assignment of another operator than the entry's is refused.
@@ -1156,7 +1161,7 @@ fn node_list_state_refuses_an_assignment_of_another_operator() -> TestResult {
         operators,
     };
     assert_eq!(
-        NodeListState::decode(&state.encode(), &pointer(&ctx, &[], 1)?),
+        NodeListState::decode(&state.encode(), &pointer(&ctx, &[NODE], 1)?),
         Err(PersistedListError::Assignment(None))
     );
     Ok(())

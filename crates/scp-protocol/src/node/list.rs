@@ -61,6 +61,14 @@ pub const MAX_NODE_LIST_RECORDS_PER_SOURCE: usize = genesis::MAX_OPERATORS
     * (scp_kel::constants::MAX_RETAINED_SUFFIXES as usize + 1)
     * MAX_ADDRESS_BRANCHES_PER_OPERATOR;
 
+/// The most bootstrap URLs a node list or a release pointer names
+/// (`09-security-model.md` §9.6.3 "The record", §9.18.17).
+pub const MAX_BOOTSTRAP_NODES: usize = 15;
+
+/// The longest node-list entry or bootstrap URL, in bytes
+/// (`09-security-model.md` §9.6.3 "The record", §9.18.17).
+pub const MAX_NODE_URL_BYTES: usize = 128;
+
 /// The domain separator of `node_list_digest`.
 const NODE_LIST_TAG: &[u8] = b"SCP-NODE-LIST-V1:";
 
@@ -177,7 +185,7 @@ pub struct NodeListConfig {
     /// The current host assignments of the operators that sign, at most one
     /// per operator, each of an operator the set lists.
     pub assignments: Vec<HostAssignment>,
-    /// The bootstrap nodes' URLs, in strictly ascending byte order.
+    /// The list's entry URLs, in strictly ascending byte order.
     pub urls: Vec<NodeUrl>,
 }
 
@@ -548,7 +556,7 @@ impl ReceivedNodeListRecord {
         &self.fields.assignments
     }
 
-    /// The bootstrap nodes' URLs, in ascending byte order.
+    /// The list's entry URLs, in ascending byte order.
     #[must_use]
     pub fn urls(&self) -> &[NodeUrl] {
         &self.fields.urls

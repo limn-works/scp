@@ -21,8 +21,8 @@ use scp_protocol::context::genesis::{OperatorSet, ReaderGenesis, genesis_hash_fr
 use scp_protocol::context::host_assignment::{HostAssignment, current_assignment};
 use scp_protocol::context::submission::HeldGenesis;
 use scp_protocol::node::{
-    NodeListConfig, NodeListPointer, NodeListRecord, NodeListRejection, RefreshOutcome,
-    encode_key_event_frame,
+    NodeListConfig, NodeListPointer, NodeListPointerConfig, NodeListRecord, NodeListRejection,
+    RefreshOutcome, encode_key_event_frame,
 };
 use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key};
 use scp_relay_client::BlobLifetime;
@@ -71,12 +71,16 @@ impl Ctx {
         genesis_hash_from_commitment(&self.set, &self.rest)
     }
 
-    fn pointer(&self, bootstrap: Vec<NodeUrl>) -> NodeListPointer {
-        NodeListPointer {
+    /// The pointer at this context over `bootstrap`, sorted as §9.6.3
+    /// requires. The nodes listen on loopback, so it skips the two address
+    /// rules.
+    fn pointer(&self, mut bootstrap: Vec<NodeUrl>) -> TestResult<NodeListPointer> {
+        bootstrap.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        Ok(NodeListPointer::with_any_address(NodeListPointerConfig {
             genesis_hash: self.genesis_hash(),
             bootstrap,
             min_list_sequence: 1,
-        }
+        })?)
     }
 
     /// The record at `sequence` naming `urls`, carrying `log`'s assignment
@@ -203,11 +207,15 @@ async fn silent_source_does_not_block_refresh() -> TestResult {
         .await?;
     }
     let net = network(
-        ctx.pointer(vec![silent.url(), honest.url()]),
+        ctx.pointer(vec![silent.url(), honest.url()])?,
         &[&silent, &honest],
     )
     .await?;
-    let report = net.refresh_node_list().await?;
+    let report = net
+        .node_list_fetch()
+        .ok_or("no pointer")?
+        .refresh_node_list()
+        .await?;
     assert_eq!(
         report.outcome,
         RefreshOutcome::Adopted {
@@ -246,11 +254,15 @@ async fn corrupt_copy_refused_honest_copy_adopted() -> TestResult {
         .await?;
     }
     let net = network(
-        ctx.pointer(vec![corrupt.url(), honest.url()]),
+        ctx.pointer(vec![corrupt.url(), honest.url()])?,
         &[&corrupt, &honest],
     )
     .await?;
-    let report = net.refresh_node_list().await?;
+    let report = net
+        .node_list_fetch()
+        .ok_or("no pointer")?
+        .refresh_node_list()
+        .await?;
     assert_eq!(
         report.outcome,
         RefreshOutcome::Adopted {
@@ -298,11 +310,15 @@ async fn first_launch_residual_then_refresh_drops() -> TestResult {
         publish_events(serving, &rotated, signed_at).await?;
     }
     let net = network(
-        ctx.pointer(vec![withholding.url()]),
+        ctx.pointer(vec![withholding.url()])?,
         &[&withholding, &honest],
     )
     .await?;
-    let first = net.refresh_node_list().await?;
+    let first = net
+        .node_list_fetch()
+        .ok_or("no pointer")?
+        .refresh_node_list()
+        .await?;
     assert_eq!(
         first.outcome,
         RefreshOutcome::Adopted {
@@ -310,7 +326,11 @@ async fn first_launch_residual_then_refresh_drops() -> TestResult {
             dropped: None
         }
     );
-    let later = net.refresh_node_list().await?;
+    let later = net
+        .node_list_fetch()
+        .ok_or("no pointer")?
+        .refresh_node_list()
+        .await?;
     assert_eq!(
         later.outcome,
         RefreshOutcome::NoneAccepted { dropped: Some(1) }

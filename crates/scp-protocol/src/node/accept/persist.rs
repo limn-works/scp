@@ -205,13 +205,13 @@ fn adopted_list(
     let genesis = CommittedGenesis::verify(
         record.operator_set(),
         record.rest_digest(),
-        &pointer.genesis_hash,
+        pointer.genesis_hash(),
     )
     .map_err(NodeListRejection::Commitment)?;
-    if record.sequence() < pointer.min_list_sequence {
+    if record.sequence() < pointer.min_list_sequence() {
         return Err(NodeListRejection::BelowReleaseFloor {
             sequence: record.sequence(),
-            min_list_sequence: pointer.min_list_sequence,
+            min_list_sequence: pointer.min_list_sequence(),
         });
     }
     Ok(AcceptedNodeList { record, genesis })
