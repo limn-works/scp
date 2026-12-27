@@ -21,8 +21,8 @@
 # that runs longer than CI_RUSTC_THREADS_LIMIT seconds (default 180, over twice what our
 # slowest crate takes), or that ends in a crash and not in an ordinary error, runs once more
 # on one thread. The job log then says so. The second run keeps the other flags, because
-# `-Zallow-features=` is part of the crate's hash and cargo may already have compiled a
-# dependent against the first run's metadata. It also leaves out each notice of a finished
+# `-Zallow-features=` is part of the crate's hash, and a dependent may already have been
+# compiled against the first run's metadata. It also leaves out each notice of a finished
 # file that the first run sent, because cargo stops with a panic on a second one.
 #
 # It is Perl because a POSIX shell drops an environment variable whose name it could not
