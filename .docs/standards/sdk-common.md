@@ -783,6 +783,15 @@ channel.send("Are you available for the 3pm sync?")
 
 **Startup reconnection.** On SDK initialization, reconnect transport for all standing contexts. This is background work — the SDK reconnects to relays for all active persistent contexts and begins receiving queued messages. Standing contexts are available immediately after `sdk.init()` returns.
 
+### Child context proposals
+
+A parent proposes a child (spec 05 §5.13.3) through `governance_propose`. Every SDK has one child-proposal record with the fields `params` (the SDK's create `ContextParams`), `creator`, `operatorThreshold`, `operators` (each `{operator, role}`), `leafOperator` and `parents` (context identifiers), in its language's casing, and a propose call that takes it. Every bridge reads the same JSON through one `scp-ffi-common` function:
+
+- **Parameter form:** `{"CreateChildContext": {"params": P, "creator": C, "operator_threshold": N, "operators": [{"operator": O, "role": R}], "leaf_operator": L, "parents": [I]}}`. `P` is the create-params JSON of the napi bridge, under the member names the TypeScript `ContextParams` declares; `C`, `O` and `L` are identifiers in their 56-byte text form (`03-identity.md` §3.1); `I` is a parent's context identifier. A member the form does not name is refused, and so is a `context_metadata_key` in `P`: the core draws the key, as §5.13.3 step 1 has the initiator do. Operators arrive in any order; the core sorts them by identifier bytes, each with its role, and refuses a repeated identifier. Each parent takes the one configuration §5.12.3.5 admits at creation.
+- **Co-parent form:** `{"CreateChildContext": {"child_params": "<lowercase hex>"}}`, the bytes another parent's proposer handed this one (§5.13.3 step 1).
+
+For a child proposal the propose response adds `child_params` and `match_hash`, each the lowercase hexadecimal of its bytes; for every other action neither member is present. `child_params` holds the child's `context_metadata_key`, so an SDK documents that the field holds a key, and a caller passes it only as §5.13.3 step 1 states. No `Debug` output, log line or error text prints the key or the `child_params` bytes. A malformed input is refused with `SCP-CTX-2040`, `child_params` that §5.9.1 check 3 refuses with `SCP-CTX-2048`, and `params` that creation refuses with the code creation gives that refusal; PyO3 raises `ValidationError` for each.
+
 ## OpenSSL in Prebuilt Client Artifacts
 
 SQLCipher encrypts each SDK's local storage, and it takes its cipher from OpenSSL or, on an Apple target, from CommonCrypto. Every prebuilt client artifact obeys one rule:
