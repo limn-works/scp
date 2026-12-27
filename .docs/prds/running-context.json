@@ -1413,7 +1413,9 @@
         "crates/scp-runtime-lifecycle/src/handler.rs",
         "crates/scp-runtime-lifecycle/src/helpers.rs",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs",
-        "crates/scp-runtime/tests/test_vectors.rs"
+        "crates/scp-runtime/tests/test_vectors.rs",
+        "crates/scp-protocol/src/context/group_context_extension.rs",
+        "crates/scp-runtime-core/src/context/builder.rs"
       ],
       "description": "`05-contexts.md` §5.16.3 and §5.16.6 \"Founding region\": a `Found` start creates the MLS group under the derived group ID with the context leaf at index 0, attested under `\"#host\"`, and appends genesis, start record and founding Commit at positions 0, 1 and 2. The founding Commit Adds one leaf per genesis operator in ascending order and carries `MemberJoined` with the genesis roles; leaves 0 to F−1 carry `\"#ctx\"` author fields. The epoch-1 `0xFF02` extension takes the §5.16.6 value, and the join-time key is drawn and its hash committed. `09-security-model.md` §9.7.1 states the context-leaf attestation and spec 25 §25.37 the founding vectors, which this story generates from Rust. The founding step is internal to `context_start`, so no FFI, SDK or matrix item applies. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
@@ -1422,7 +1424,11 @@
         "The founding Commit Adds one leaf per genesis operator in ascending order and carries `MemberJoined` with the genesis roles.",
         "The epoch-1 extension equals the §5.16.6 value, and the join-time key is drawn and its hash committed.",
         "Rust generates the MLS messages, Welcome and GroupInfo for spec 25 Vectors 111 and 112, the founding item at position 2 replaces Vector 103's fixture, and a TTL-close notice vector comes from a real context-leaf Commit.",
-        "`pipeline_wiring.rs` asserts that the lifecycle domain's `found` step runs on a `Found` start."
+        "`pipeline_wiring.rs` asserts that the lifecycle domain's `found` step runs on a `Found` start.",
+        "The running context writes `ttl_secs` and `promotion_policy` at founding (§5.13.3 'TTL and promotion policy', §5.16.6 'Founding region'), through the functions SCP-338 gives the shipped creator: the epoch-1 extension of a context founded with a `ttl` of 3,600 s and `Promotable` carries `\"ttl_secs\":3600` and `\"promotion_policy\":1`, and one founded with no TTL and `NoPromotion` carries `\"ttl_secs\":null` and `\"promotion_policy\":0`.",
+        "Governance state hash (§5.13.3 'Governance state' and rule 13, ADR-066 decision 25): a created context carries a `0xFF02` extension whose `governance_state_hash` is the `governance_state_hash` (RCTX-062) of the governance state after the founding region, the SHA-256 of the RFC 8785 form of the nine-member value §5.13.3 'Governance state' defines; and a Welcome join and the §5.13.3 state check each reject an MLS group whose `0xFF02` extension omits `governance_state_hash`, one test each, before any authority is installed",
+        "Economic policy hash (§5.13.3 'Economic policy' and rule 1): a context created with an economic policy carries a `0xFF02` extension whose `economic_policy_hash` is the SHA-256 of that policy's RFC 8785 form, and one created with none carries the SHA-256 of the 4 bytes `null`; the value is unchanged after a later AddMember Commit; and a Welcome join and the §5.13.3 state check each reject an MLS group whose `0xFF02` extension omits `economic_policy_hash`",
+        "The running context writes the log head (§5.13.3 'Log head', ADR-066 decision 27): a created context carries a `0xFF02` extension whose `log_head_hash` is SHA-256(BE64(count) ‖ merkle_root ‖ head) of the log after the founding region's leaves; a Welcome join and the §5.13.3 state check each reject an MLS group whose `0xFF02` extension omits `log_head_hash`, one test each."
       ],
       "actionItems": [
         "Add the lifecycle domain's `found` step: group creation, context leaf, founding region and founding Commit.",
@@ -1435,7 +1441,8 @@
         "RCTX-014",
         "RCTX-016",
         "SCP-335",
-        "SCP-405"
+        "SCP-405",
+        "SCP-338"
       ],
       "sources": [
         {
@@ -2297,7 +2304,8 @@
         "A held-group Welcome installs only under the rule after check 11.",
         "A joiner grants no right in the context when a leaf of its bundle fails its RFC 6962 inclusion proof against the Welcome's `scp_event_log_head` root, when its bundle lacks a leaf from the latest `Checkpoint` leaf at or before `p_add` (or from sequence 0 when no such leaf exists) through `p_add`, or when its bundle's leaves show a `Checkpoint` leaf at or before `p_add` and its `checkpoint` is empty (`bundle_missing_leaf_grants_no_right`, `bundle_without_required_snapshot_grants_no_right`).",
         "`05-contexts.md` §5.12.3.1 step 2: the joiner rejects a bundle whose carried `metadata_snapshot.structural` differs from `StructuralMetadata::derive` over the bundle's verified genesis record and baseline, and installs nothing; one test per field class: a field fixed at genesis from `c`, a governed field from the baseline, the genesis operator set, and the current operator set (`carried_structural_snapshot_differing_from_derive_rejected`).",
-        "`05-contexts.md` §5.12.3.1 step 3: the joiner evaluates its auto-accept policy (§5.12.2) against the `StructuralMetadata` step 2 verified, and a policy that refuses that metadata leaves the joiner with nothing installed (`auto_accept_reads_verified_structural_metadata`)."
+        "`05-contexts.md` §5.12.3.1 step 3: the joiner evaluates its auto-accept policy (§5.12.2) against the `StructuralMetadata` step 2 verified, and a policy that refuses that metadata leaves the joiner with nothing installed (`auto_accept_reads_verified_structural_metadata`).",
+        "§5.13.3 rule 13: a Welcome joiner whose bundle, validly signed by an in-context member, lists a custom role definition that keeps the committed voters but adds `member:invite` to a role rejects the group before any authority is installed (`bundle_role_definition_adding_member_invite_rejected`)."
       ],
       "actionItems": [
         "Add join checks 1 to 8 and install from the baseline.",
