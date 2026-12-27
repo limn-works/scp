@@ -98,7 +98,7 @@ ws.onmessage = (evt) => client.handleRelayFrame(new Uint8Array(evt.data as Array
   storage. Do NOT rely on WebCrypto non-extractability for signing-key protection this
   release; that property arrives with the MLS-signing-key → WebCrypto move.
 - **Native↔browser invitation join / HPKE-open custody waits for the MLS-signing-key → WebCrypto move.** Opening an
-  `InvitationBundle` needs a DH against the invitee's on-device custody key, which the
+  `ActorInvitationBundle` needs a DH against the invitee's on-device custody key, which the
   browser does not hold before that move. `WebCryptoCustody`'s `sign` / `dhAgree` /
   `getPublicKey` / `generateKeypair` are typed custody **seams that fail closed** (no
   driver call site this slice) — an honest absence, never a stand-in. `did()` is the one

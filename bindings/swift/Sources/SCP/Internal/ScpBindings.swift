@@ -14318,7 +14318,7 @@ public func FfiConverterTypeSagaResult_lower(_ value: SagaResult) -> RustBuffer 
  * [`SealedInvitation`](scp_core::context::invitation_helpers::SealedInvitation):
  * `enc` is the RFC 9180 DHKEM(P-256) encapsulated key (65 bytes) and `ciphertext` is
  * the HPKE ciphertext (`ct = ciphertext || tag`) of the serialized, signed
- * `InvitationBundle`. Both are opaque bytes — the joiner does not interpret
+ * `ActorInvitationBundle`. Both are opaque bytes — the joiner does not interpret
  * them; the runtime opens the bundle and authenticates it.
  */
 public struct SealedInvitation {

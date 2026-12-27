@@ -1221,6 +1221,32 @@ pub(crate) fn validate_ceiling_entry(entry: &str) -> Result<(), CeilingEntryErro
     validate_custom_ceiling_entry(entry)
 }
 
+/// Reads a capability ceiling from its wire strings (§5.3.1, §5.3.1.1;
+/// `05-contexts.md` §5.12.3.5 rule 4), in their order: each string is the
+/// colon form of exactly the capability it parses to, and that capability
+/// passes [`Capability::validate_as_ceiling_entry`]. `c`'s `ceiling` and
+/// role capabilities, and a baseline's `capability_ceiling`, read through
+/// this one function.
+///
+/// # Errors
+///
+/// The position, from 0, of the first string that is not a well-formed
+/// ceiling entry's colon form.
+pub(crate) fn read_ceiling<'a>(
+    entries: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<Capability>, usize> {
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| {
+            Capability::new(text)
+                .filter(|capability| capability.name() == text)
+                .filter(|capability| capability.validate_as_ceiling_entry().is_ok())
+                .ok_or(index)
+        })
+        .collect()
+}
+
 /// Validates the CUSTOM `{resource}:{action}` portion of the ceiling-entry
 /// grammar (spec §5.3.1.1) — the rules shared by [`validate_ceiling_entry`]
 /// (colon form) and [`validate_ucan_ceiling_string`] (UCAN form) once the

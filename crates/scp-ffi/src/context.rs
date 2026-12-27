@@ -1361,7 +1361,7 @@ fn required_creation_members(
 /// [`SealedInvitation`](scp_core::context::invitation_helpers::SealedInvitation):
 /// `enc` is the RFC 9180 DHKEM(P-256) encapsulated key (65 bytes) and `ciphertext` is
 /// the HPKE ciphertext (`ct = ciphertext || tag`) of the serialized, signed
-/// `InvitationBundle`. Both are opaque bytes — the joiner does not interpret
+/// `ActorInvitationBundle`. Both are opaque bytes — the joiner does not interpret
 /// them; the runtime opens the bundle and authenticates it.
 #[pyclass]
 #[derive(Debug, Clone)]
@@ -2509,7 +2509,9 @@ pub fn py_metadata_record_to_json(
     operational_json: String,
     signature_hex: String,
 ) -> PyResult<String> {
-    use scp_core::context::metadata::{MetadataRecord, OperationalMetadata, StructuralMetadata};
+    use scp_core::context::metadata::{
+        ActorStructuralMetadata, MetadataRecord, OperationalMetadata,
+    };
 
     validate::validate_context_id(&context_id)?;
     validate::validate_did(&signer_did)?;
@@ -2521,9 +2523,10 @@ pub fn py_metadata_record_to_json(
         .into());
     }
 
-    let structural: StructuralMetadata = serde_json::from_str(&structural_json).map_err(|e| {
-        crate::error::ScpPyError::validation(format!("invalid structural metadata JSON: {e}"))
-    })?;
+    let structural: ActorStructuralMetadata =
+        serde_json::from_str(&structural_json).map_err(|e| {
+            crate::error::ScpPyError::validation(format!("invalid structural metadata JSON: {e}"))
+        })?;
 
     let operational: OperationalMetadata =
         serde_json::from_str(&operational_json).map_err(|e| {
@@ -3352,7 +3355,7 @@ impl crate::scp::PyScp {
 
         // NOTE: the joiner no longer supplies `params`/`welcome_bytes`. The
         // authoritative params + Welcome now travel INSIDE the signed, sealed
-        // `InvitationBundle` (`sealed.enc`/`sealed.ciphertext`), which the
+        // `ActorInvitationBundle` (`sealed.enc`/`sealed.ciphertext`), which the
         // runtime opens and authenticates. The old up-front broadcast-mode check
         // is gone: there are no caller params to inspect, and a broadcast bundle
         // (which carries no MLS Welcome, spec §5.14) is rejected INSIDE the

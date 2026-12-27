@@ -1,24 +1,24 @@
-//! Signed `InvitationBundle` / `JoinResponse` wire types (spec §5.12.3.1, §5.12.3.2).
+//! Signed `ActorInvitationBundle` / `JoinResponse` wire types (spec §5.12.3.1, §5.12.3.2).
 //!
 //! The invitation bundle is the single-delivery package that enables
 //! zero-roundtrip context joining: it carries the MLS Welcome, the invitee's
 //! context-specific key material, the **full genesis [`ContextParams`](super::params::ContextParams)** the
 //! joiner installs authority from, and a visibility-filtered
-//! [`MetadataSnapshot`] view — all under one creator signature.
+//! [`ActorMetadataSnapshot`] view — all under one creator signature.
 //!
 //! This module is the **pure protocol layer** for that flow, mirroring the
 //! §5.13.3 `0xFF02` extension precedent in
 //! [`group_context_extension`](super::group_context_extension):
 //!
-//! - the wire structs ([`InvitationBundle`], [`InvitationKeyMaterial`],
+//! - the wire structs ([`ActorInvitationBundle`], [`InvitationKeyMaterial`],
 //!   [`JoinResponse`]),
 //! - the canonical **signing-hash** construction
-//!   ([`InvitationBundle::invitation_bundle_signing_hash`] /
+//!   ([`ActorInvitationBundle::invitation_bundle_signing_hash`] /
 //!   [`JoinResponse::join_response_signing_hash`]),
-//!   Ed25519 [`sign`](InvitationBundle::sign) /
-//!   [`verify`](InvitationBundle::verify) over that hash, and
+//!   Ed25519 [`sign`](ActorInvitationBundle::sign) /
+//!   [`verify`](ActorInvitationBundle::verify) over that hash, and
 //! - the in-bundle **structural-consistency** predicate
-//!   ([`InvitationBundle::verify_structural_consistency`]).
+//!   ([`ActorInvitationBundle::verify_structural_consistency`]).
 //!
 //! The HPKE seal/open of the serialized bundle (§5.12.3.1 "HPKE encryption"),
 //! the DID `#active` key **resolution**, the routing-id derivation, and the
@@ -31,7 +31,7 @@
 //! The two encodings are deliberately independent and MUST NOT be conflated:
 //!
 //! - **Wire / transport envelope** — the whole struct is serialized with the
-//!   codebase `MessagePack` convention ([`to_wire_bytes`](InvitationBundle::to_wire_bytes),
+//!   codebase `MessagePack` convention ([`to_wire_bytes`](ActorInvitationBundle::to_wire_bytes),
 //!   `rmp_serde::to_vec_named`). `MessagePack` has no canonical form, so it never
 //!   enters the signature.
 //! - **Signature preimage** — built from **per-field RFC 8785 (JCS) hashes**:
@@ -54,12 +54,12 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use scp_did::DID;
 
-use super::metadata::{Ed25519Signature, MetadataSnapshot};
+use super::metadata::{ActorMetadataSnapshot, Ed25519Signature};
 use super::params::{ContextParams, GenesisParams, GovernedParams, PublicGovernanceModel};
 use super::roles::CapabilityCeiling;
 use crate::crypto::canonical::{CanonicalField, canonical_hash};
 
-/// Domain separator for the [`InvitationBundle`] signature preimage (§5.12.3.1).
+/// Domain separator for the [`ActorInvitationBundle`] signature preimage (§5.12.3.1).
 const INVITATION_BUNDLE_DOMAIN: &str = "SCP-INVITATION-BUNDLE-V1:";
 
 /// Domain separator for the [`JoinResponse`] signature preimage (§5.12.3.2).
@@ -69,7 +69,7 @@ const JOIN_RESPONSE_DOMAIN: &str = "SCP-JOIN-RESPONSE-V1:";
 // InvitationBundleError
 // ---------------------------------------------------------------------------
 
-/// Failure kinds for [`InvitationBundle`] / [`JoinResponse`] verification and
+/// Failure kinds for [`ActorInvitationBundle`] / [`JoinResponse`] verification and
 /// (de)serialization.
 ///
 /// [`SignatureInvalid`] is fail-closed: it covers both a well-formed signature
@@ -111,7 +111,7 @@ pub enum InvitationBundleError {
 // ---------------------------------------------------------------------------
 
 /// Context-specific key material handed to the invitee inside an
-/// [`InvitationBundle`] (spec §5.12.3.1).
+/// [`ActorInvitationBundle`] (spec §5.12.3.1).
 ///
 /// Both fields are **raw secret key material**, so this type zeroizes on drop
 /// ([`ZeroizeOnDrop`]) and its [`Debug`] impl redacts the bytes — mirroring the
@@ -187,7 +187,7 @@ impl fmt::Debug for InvitationKeyMaterial {
 }
 
 // ---------------------------------------------------------------------------
-// InvitationBundle
+// ActorInvitationBundle
 // ---------------------------------------------------------------------------
 
 /// The single-delivery package that enables zero-roundtrip context joining
@@ -202,8 +202,9 @@ impl fmt::Debug for InvitationKeyMaterial {
 /// `Debug` is derived: `key_material` self-redacts, `welcome_message` /
 /// `signature` are transport ciphertext / a public signature, so no raw secret
 /// is printed.
+// Stub — see RCTX-043: the shipped actor path's signed bundle; the §5.12.3.1 type is [`InvitationBundle`](super::join_bundle::InvitationBundle), and RCTX-043 deletes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InvitationBundle {
+pub struct ActorInvitationBundle {
     /// The context being invited to.
     pub context_id: String,
     /// The DID of the context creator / inviter.
@@ -227,14 +228,14 @@ pub struct InvitationBundle {
     pub governed: GovernedParams,
     /// Visibility-filtered VIEW for auto-accept policy evaluation and display.
     /// Its structural fields MUST agree with `context_params`.
-    pub metadata_snapshot: MetadataSnapshot,
+    pub metadata_snapshot: ActorMetadataSnapshot,
     /// Creator's Ed25519 signature over [`Self::invitation_bundle_signing_hash`],
     /// produced with the creator's Active Signing Key (`#active`).
     #[serde(with = "serde_bytes")]
     pub signature: Ed25519Signature,
 }
 
-impl InvitationBundle {
+impl ActorInvitationBundle {
     /// Computes the §5.12.3.1 signature preimage hash:
     ///
     /// ```text
@@ -474,7 +475,7 @@ impl InvitationBundle {
     /// # Errors
     ///
     /// Returns [`InvitationBundleError::Wire`] if the bytes are not a valid
-    /// `MessagePack` encoding of an [`InvitationBundle`].
+    /// `MessagePack` encoding of an [`ActorInvitationBundle`].
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, InvitationBundleError> {
         rmp_serde::from_slice(bytes).map_err(|e| InvitationBundleError::Wire(e.to_string()))
     }
@@ -526,7 +527,7 @@ impl JoinResponse {
     /// ```
     ///
     /// The per-field JCS hashing and length-prefix rules mirror
-    /// [`InvitationBundle::invitation_bundle_signing_hash`]; `timestamp` is
+    /// [`ActorInvitationBundle::invitation_bundle_signing_hash`]; `timestamp` is
     /// encoded as a fixed 8-byte big-endian `u64` per §9.5.1.
     ///
     /// # Errors
@@ -678,7 +679,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     use super::*;
-    use crate::context::metadata::{OperationalMetadata, StructuralMetadata};
+    use crate::context::metadata::{ActorStructuralMetadata, OperationalMetadata};
     use crate::context::params::ContextParams;
     use crate::context::params::{
         CeilingPolicy, ContextMode, MemoryScope, MetadataVisibilityPolicy, PromotionPolicy,
@@ -710,8 +711,8 @@ mod tests {
     }
 
     /// Structural view that agrees with [`fixture_params`].
-    fn fixture_structural() -> StructuralMetadata {
-        StructuralMetadata {
+    fn fixture_structural() -> ActorStructuralMetadata {
+        ActorStructuralMetadata {
             template_id: Some(TemplateId::BilateralEphemeral),
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
             ceiling_policy: CeilingPolicy::Immutable,
@@ -725,8 +726,8 @@ mod tests {
         }
     }
 
-    fn fixture_snapshot() -> MetadataSnapshot {
-        MetadataSnapshot {
+    fn fixture_snapshot() -> ActorMetadataSnapshot {
+        ActorMetadataSnapshot {
             structural: fixture_structural(),
             operational: OperationalMetadata {
                 member_count: Some(1),
@@ -738,8 +739,8 @@ mod tests {
         }
     }
 
-    fn fixture_bundle() -> InvitationBundle {
-        InvitationBundle {
+    fn fixture_bundle() -> ActorInvitationBundle {
+        ActorInvitationBundle {
             context_id: "ctx:invite".to_owned(),
             creator_did: DID::from("did:dht:z6MkCreator"),
             relay_urls: vec![
@@ -781,7 +782,8 @@ mod tests {
         assert_eq!(bundle.context_params.c(), c.as_slice());
         let expected: [u8; 32] = Sha256::digest(&c).into();
         assert_eq!(bundle.context_params.params_hash(), expected);
-        let back = InvitationBundle::from_wire_bytes(&bundle.to_wire_bytes().unwrap()).unwrap();
+        let back =
+            ActorInvitationBundle::from_wire_bytes(&bundle.to_wire_bytes().unwrap()).unwrap();
         assert_eq!(back.context_params.c(), c.as_slice());
         assert_eq!(
             back.invitation_bundle_signing_hash().unwrap(),
@@ -795,7 +797,7 @@ mod tests {
             .position(|w| w == c.as_slice())
             .unwrap();
         corrupted[at + 1] = b' ';
-        assert!(InvitationBundle::from_wire_bytes(&corrupted).is_err());
+        assert!(ActorInvitationBundle::from_wire_bytes(&corrupted).is_err());
     }
 
     /// A joiner reads the bundle's `c` with `GenesisParams::from_wire`, so a
@@ -830,7 +832,7 @@ mod tests {
                 .unwrap();
             let mut spliced = wire.clone();
             spliced[at..at + c.len()].copy_from_slice(bad_c.as_bytes());
-            let err = InvitationBundle::from_wire_bytes(&spliced).unwrap_err();
+            let err = ActorInvitationBundle::from_wire_bytes(&spliced).unwrap_err();
             assert!(err.to_string().contains(says), "{says}: {err}");
         }
     }
@@ -1158,7 +1160,7 @@ mod tests {
         let mut bundle = fixture_bundle();
         bundle.sign(&sk).unwrap();
         let bytes = bundle.to_wire_bytes().unwrap();
-        let decoded = InvitationBundle::from_wire_bytes(&bytes).unwrap();
+        let decoded = ActorInvitationBundle::from_wire_bytes(&bytes).unwrap();
         assert_eq!(decoded, bundle);
         // Decoded bundle still verifies (wire round-trip preserved the preimage).
         assert!(decoded.verify(&sk.verifying_key()).is_ok());
@@ -1178,7 +1180,7 @@ mod tests {
     #[test]
     fn from_wire_bytes_rejects_garbage() {
         assert!(matches!(
-            InvitationBundle::from_wire_bytes(b"not messagepack"),
+            ActorInvitationBundle::from_wire_bytes(b"not messagepack"),
             Err(InvitationBundleError::Wire(_))
         ));
     }
@@ -1204,7 +1206,10 @@ mod tests {
                 rmp_serde::to_vec_named(&bundle).unwrap().as_slice(),
                 "the counted encoding equals the library encoding"
             );
-            assert_eq!(InvitationBundle::from_wire_bytes(&bytes).unwrap(), bundle);
+            assert_eq!(
+                ActorInvitationBundle::from_wire_bytes(&bytes).unwrap(),
+                bundle
+            );
         }
     }
 

@@ -1281,7 +1281,7 @@ pub struct NapiKeyPackageReservation {
 /// [`SealedInvitation`](scp_core::context::invitation_helpers::SealedInvitation):
 /// `enc` is the RFC 9180 DHKEM(P-256) encapsulated key (65 bytes) and `ciphertext` is
 /// the HPKE ciphertext (`ct = ciphertext || tag`) of the serialized, signed
-/// `InvitationBundle`. Both are opaque bytes — the joiner does not interpret
+/// `ActorInvitationBundle`. Both are opaque bytes — the joiner does not interpret
 /// them; the runtime opens the bundle and authenticates it. `context_id` /
 /// `creator_did` are UNTRUSTED binding hints used only to rebuild the HPKE
 /// `info`/`aad`; authority derives from the signed bundle after the open.
@@ -1542,7 +1542,7 @@ pub(crate) async fn context_join_from_welcome_on(
 
     // NOTE: the joiner no longer supplies `params`/`welcome_bytes`. The
     // authoritative params + Welcome now travel INSIDE the signed, sealed
-    // `InvitationBundle` (`sealed.enc`/`sealed.ciphertext`), which the runtime
+    // `ActorInvitationBundle` (`sealed.enc`/`sealed.ciphertext`), which the runtime
     // opens and authenticates. The old up-front broadcast-mode check is gone:
     // there are no caller params to inspect, and a broadcast bundle (which
     // carries no MLS Welcome, spec §5.14) is rejected INSIDE the runtime at the
@@ -5287,7 +5287,9 @@ pub(crate) fn metadata_record_to_json_on(
     operational_json: String,
     signature_hex: String,
 ) -> napi::Result<String> {
-    use scp_core::context::metadata::{MetadataRecord, OperationalMetadata, StructuralMetadata};
+    use scp_core::context::metadata::{
+        ActorStructuralMetadata, MetadataRecord, OperationalMetadata,
+    };
     use scp_ffi_common::validate::{validate_context_id, validate_did};
 
     validate_context_id(&context_id).map_err(|e| {
@@ -5310,12 +5312,13 @@ pub(crate) fn metadata_record_to_json_on(
         }));
     }
 
-    let structural: StructuralMetadata = serde_json::from_str(&structural_json).map_err(|e| {
-        NapiError::from(ScpNapiError::Validation {
-            message: format!("invalid structural metadata JSON: {e}"),
-            code: codes::VALID_7001.to_owned(),
-        })
-    })?;
+    let structural: ActorStructuralMetadata =
+        serde_json::from_str(&structural_json).map_err(|e| {
+            NapiError::from(ScpNapiError::Validation {
+                message: format!("invalid structural metadata JSON: {e}"),
+                code: codes::VALID_7001.to_owned(),
+            })
+        })?;
 
     let operational: OperationalMetadata =
         serde_json::from_str(&operational_json).map_err(|e| {

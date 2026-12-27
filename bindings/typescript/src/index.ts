@@ -62,11 +62,11 @@ export { Identity, IdentityAttestation, RevocationStatus } from "./identity";
 // ---------------------------------------------------------------------------
 
 export type {
+  ActorStructuralMetadata,
   DeclarationValidationResult,
   InvitationEvaluationResult,
   MetadataRecord,
   OperationalMetadata,
-  StructuralMetadata,
 } from "./context";
 export { Context } from "./context";
 

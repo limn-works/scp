@@ -1418,15 +1418,22 @@ InvitationBundle {
                                           // chain_entry ‖ BE32(len(item)) ‖ item (§5.16.5).
   baseline:           Vec<u8>             // baseline_body ‖ BE32(k) ‖ k × record_sig (§5.16.6).
   join_key_seal:      Vec<u8>             // enc (65) ‖ ct (48): the join-time key sealed to the joiner (§5.16.7, "Join-time key").
+  founding_confirmations: Vec<u8>         // BE32(c) ‖ c × founding_confirmation (§5.16.7, "Founding confirmation"),
+                                          // in ascending byte order of operators, when p_add exceeds 2;
+                                          // BE32(0) otherwise (§5.16.6).
   checkpoint:         Vec<u8>             // serialize(ContextStateSnapshot) of the latest Checkpoint
                                           // leaf at or before p_add (ADR-030 §1), or empty when
                                           // no Checkpoint leaf lies at or before p_add (§5.16.6).
   checkpoint_leaves:  Vec<Vec<u8>>        // That Checkpoint leaf and every leaf after it through
                                           // p_add, or every leaf from sequence 0 when checkpoint is
-                                          // empty, each followed by its RFC 6962 inclusion proof
-                                          // against the Welcome's scp_event_log_head root (§5.16.6).
+                                          // empty, each element BE32(len(leaf)) ‖ leaf ‖ proof, where
+                                          // proof is BE64(leaf_index) ‖ BE64(tree_size) ‖ BE8(m) ‖
+                                          // m × hash (32), the RFC 6962 inclusion proof form of
+                                          // §5.16.5 "Submission", against the Merkle root of the
+                                          // Welcome's scp_event_log_head body (§5.16.6).
   checkpoint_read_bans: Vec<Identifier>   // In a broadcast context's authors group, the full read_bans
-                                          // set whose Merkle root and count the snapshot holds;
+                                          // set whose Merkle root and count the snapshot holds, in
+                                          // ascending byte order of identifiers, none twice;
                                           // empty otherwise (§5.16.6).
   metadata_snapshot:  MetadataSnapshot    // Visibility-filtered VIEW for auto-accept policy
                                           // evaluation (§5.12.2) and display. Its structural
@@ -1438,14 +1445,42 @@ InvitationBundle {
 }
 
 MetadataSnapshot {
-  structural:   StructuralMetadata       // Template ID, ceiling, roles, governance, TTL, etc.
+  structural:   StructuralMetadata       // §5.7 structural fields; block below.
   operational:  OperationalMetadata      // Member count, age, creator, name, description, etc.
                                          // Filtered by MetadataVisibilityPolicy — MemberOnly
                                          // fields are omitted for non-member invitees.
 }
+
+StructuralMetadata {
+  template_id:          Option<TemplateId>        // c's template_id (fixed at genesis).
+  ceiling:              Vec<Capability>           // The baseline's capability_ceiling, in its order.
+  ceiling_policy:       CeilingPolicy             // c's ceiling_policy (fixed at genesis).
+  roles:                Vec<RoleDefinition>       // c's roles, in its order (fixed at genesis).
+  governance:           PublicGovernanceModel     // The baseline's governance_policy without an admin:
+                                                  // SingleAdmin carries no admin_did (§5.7, "Creator
+                                                  // identity" is operational); every other model
+                                                  // carries its policy unchanged.
+  ttl_deadline:         Option<u64>               // The baseline's governance_state ttl_deadline.
+  promotion_policy:     PromotionPolicy           // c's promotion_policy (fixed at genesis).
+  memory_scope:         MemoryScope               // The baseline's governance_state memory_scope.
+  mode:                 ContextMode               // c's mode (fixed at genesis).
+  metadata_visibility:  MetadataVisibilityPolicy  // c's metadata_visibility.
+  economic_policy:      Option<EconomicPolicy>    // The baseline's economic_policy; null is absent.
+  genesis_operators:    Vec<Identifier>           // The genesis record's operators, in its order: ascending byte order of identifiers.
+  operator_threshold:   u32                       // The genesis record's operator_threshold.
+  leaf_operator:        Identifier                // The genesis record's leaf_operator.
+  current_operator_set: OperatorSet               // The baseline's operator_set.
+  consequence_rules:    Vec<ConsequenceRule>      // c's consequence_rules (fixed at genesis, §7.3.7).
+  allow_automatic_access_revocation: bool         // c's allow_automatic_access_revocation (fixed at
+                                                  // genesis, §7.3.7).
+}
 ```
 
+`StructuralMetadata` is serialized as MessagePack (§17.5) with its fields in this order, inside the bundle and as the `metadata_snapshot.structural` field of a first blob's `A` (§5.16.7, "Records larger than one blob"). Each struct is a map of its fields in the order its definition lists them; a unit enum variant is its name as a string; an enum variant with data is a one-entry map from its name to that data; an absent optional value is nil; and an integer takes its shortest MessagePack form. An `Identifier` in it, and in `creator_did` and `checkpoint_read_bans`, is its text form (`03-identity.md` §3.1). `current_operator_set` is the map `{operator_threshold, operators, leaf_operator}`. A reader rejects a `StructuralMetadata` whose `genesis_operators`, `operator_threshold` and `leaf_operator`, or whose `current_operator_set`, is not an operator set of §5.16.4: 1 to `MAX_OPERATORS` operators in strictly ascending byte order, a threshold from 1 to their count, and a leaf operator among them. Every field holds the value the record its comment names carries, so two parties that hold the same `context_params`, genesis record and baseline write the same bytes, and §5.12.3.1 step 2 compares the carried snapshot with the one the joiner computes.
+
 **Authentication.** The bundle carries no signature of its own. Each field a joiner installs authority from is authenticated by the record that carries it: every operator signs the genesis record, whose `params_hash` is SHA-256 of the `context_params` bytes; operators' record signatures sign the Add's chain entry, the baseline, and the address record (§5.16.5); and the context's `0xFF02` extension commits `creator_did`. `metadata_snapshot.operational` is display only, and no verdict and no auto-accept rule reads it.
+
+**Wire checks.** A reader rejects a bundle whose `context_id` is not the identifier of its `genesis_record`'s `genesis_hash`, whose `creator_did` is not that record's `creator`, any of whose fields fails its own codec, or whose `add_entry` item is longer than `MAX_ITEM_BYTES` (`09-security-model.md` §9.18.11), checked from its `BE32(len(item))` prefix before any byte of the item is read. It also rejects a bundle whose bytes are not the encoding that the serialization rules above give its decoded fields, such as a map with its fields in another order or an integer in a longer form, so a bundle has one encoding. It reads each `checkpoint_leaves` leaf with the leaf codec of `09-security-model.md` §9.5.2, "Event", and rejects a bundle in which any field the field comments above say is empty is not: `founding_confirmations` other than `BE32(0)` when the baseline's `p_add` is 2 or less, and `checkpoint_read_bans` holding an identifier when `context_params`' `mode` is not `Broadcast` or `checkpoint` is empty, because then no snapshot holds the root and count of a `read_bans` set. Every other cross-field check is a check of §5.16.6, "Checks before joining", which step 1 runs.
 
 **Validation.** The invitee verifies the bundle before processing:
 1. Run every check of §5.16.6, "Checks before joining", on `genesis_record`, `context_params`, `add_entry`, `baseline`, and `join_key_seal`. Process the Welcome that `add_entry`'s item carries in its `side` without installing anything, and run the installer check of `09-security-model.md` §9.7.1 ("a member that installs a tree it did not build"), which fetches the chain of every held key position from nodes by its recorded digests and reads nothing beyond a recorded `seq`.

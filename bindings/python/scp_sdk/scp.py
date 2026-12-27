@@ -403,7 +403,7 @@ class SealedInvitation:
             DHKEM(P-256) point (spec 05 §5.12.3.1). The join rejects any other
             form before it makes a custody call or consumes the KeyPackage.
         ciphertext: RFC 9180 HPKE ciphertext (``ct = ciphertext || tag``) of
-            the serialized, signed ``InvitationBundle``. Opaque bytes.
+            the serialized, signed ``ActorInvitationBundle``. Opaque bytes.
     """
 
     context_id: str

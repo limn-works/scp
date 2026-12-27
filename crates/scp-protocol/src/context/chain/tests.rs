@@ -1016,7 +1016,7 @@ fn every_record_sig_list_reads_through_read_record_sigs() {
     let chain = include_str!("../chain.rs");
     let list = include_str!("../../node/list.rs");
     let decode = "ReceivedRecordSig::decode(&";
-    assert!(chain.contains("let signatures = read_record_sigs(&mut reader)"));
+    assert!(chain.contains("let signatures = read_record_sigs(reader)"));
     assert!(list.contains("read_record_sigs(reader)"));
     assert_eq!(chain.matches(decode).count(), 1);
     let reader = chain

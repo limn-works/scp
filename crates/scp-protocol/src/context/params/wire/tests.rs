@@ -355,6 +355,25 @@ fn from_wire_rejects_consequence_rules_and_parent_powers() -> TestResult {
     Ok(())
 }
 
+/// `Capability::new` reads each of these as a custom capability, and the
+/// §5.3.1.1 ceiling grammar refuses it: a space, no colon, two colons.
+#[test]
+fn from_wire_rejects_a_ceiling_entry_the_grammar_refuses() -> TestResult {
+    for entry in ["no such", "payments", "a:b:c"] {
+        assert!(
+            matches!(
+                ContextParams::from_wire(&with_member("ceiling", json!([entry]))?),
+                Err(ContextParamsWireError::InvalidMember {
+                    name: "ceiling",
+                    ..
+                })
+            ),
+            "{entry}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn from_wire_rejects_a_capability_not_in_its_colon_form() -> TestResult {
     assert!(matches!(

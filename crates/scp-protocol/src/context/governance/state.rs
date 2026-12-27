@@ -1848,6 +1848,10 @@ pub fn governance_state_hash(state: &GovernanceState) -> [u8; 32] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GovernanceStateValue {
     bytes: Vec<u8>,
+    /// The value's `ttl_deadline`, read from `bytes`.
+    ttl_deadline: Option<u64>,
+    /// The value's `memory_scope`, read from `bytes`.
+    memory_scope: MemoryScope,
 }
 
 impl GovernanceStateValue {
@@ -1951,7 +1955,24 @@ impl GovernanceStateValue {
         }
         Ok(Self {
             bytes: bytes.to_vec(),
+            ttl_deadline: wire.ttl_deadline,
+            memory_scope: wire.memory_scope,
         })
+    }
+
+    /// The value's `ttl_deadline`: the context's TTL deadline in seconds,
+    /// `None` for a context without a TTL (`05-contexts.md` §5.13.3
+    /// "Governance state"; §5.12.3.5 `ttl` row).
+    #[must_use]
+    pub const fn ttl_deadline(&self) -> Option<u64> {
+        self.ttl_deadline
+    }
+
+    /// The value's `memory_scope` (`05-contexts.md` §5.13.3 "Governance
+    /// state"; §5.12.3.5 `memory_scope` row).
+    #[must_use]
+    pub const fn memory_scope(&self) -> MemoryScope {
+        self.memory_scope
     }
 
     /// The value's RFC 8785 bytes.

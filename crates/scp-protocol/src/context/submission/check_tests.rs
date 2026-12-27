@@ -14,6 +14,7 @@ use super::tests::{
     public_message,
 };
 use super::*;
+use crate::context::inclusion_path::InclusionPath;
 
 const SENDER: [u8; 32] = [0x33; 32];
 const RESUBMITTER: [u8; 32] = [0x55; 32];
@@ -528,12 +529,12 @@ fn side_decodes_each_field() -> Result<(), SideError> {
     assert_eq!(
         side.rejoin_proofs,
         vec![
-            RejoinProof {
+            InclusionPath {
                 leaf_index: 3,
                 tree_size: 8,
                 path: path.to_vec()
             },
-            RejoinProof {
+            InclusionPath {
                 leaf_index: 0,
                 tree_size: 1,
                 path: Vec::new()

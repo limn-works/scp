@@ -23,7 +23,7 @@ use crate::context::governance::GovernanceModelConfig;
 use crate::context::nesting::{OnSeverPolicy, ParentGovernanceConfig};
 use crate::context::outlets::OutletRegistrationHeader;
 use crate::context::roles::{
-    Capability, RoleDefinition, RoleError, check_threshold_counts, validate_role_name,
+    Capability, RoleDefinition, RoleError, check_threshold_counts, read_ceiling, validate_role_name,
 };
 use crate::jcs::{self, IntegerBound};
 
@@ -786,23 +786,27 @@ impl Members {
 }
 
 /// Decodes a capability list in the form of `ceiling`: each element a
-/// colon-form name that names exactly that capability, in ascending order.
+/// colon-form name that names exactly that capability and passes the
+/// ceiling-entry grammar ([`read_ceiling`]), in ascending order.
 fn decode_ceiling(name: &'static str, value: &Value) -> WireResult<Vec<Capability>> {
     let entries = value
         .as_array()
         .ok_or_else(|| invalid(name, "expected an array"))?;
     check_sorted(name, entries)?;
-    entries
+    let texts = entries
         .iter()
         .map(|entry| {
-            let text = entry
+            entry
                 .as_str()
-                .ok_or_else(|| invalid(name, "expected a string"))?;
-            Capability::new(text)
-                .filter(|cap| cap.name() == text)
-                .ok_or_else(|| invalid(name, &format!("{text:?} is not a capability's colon form")))
+                .ok_or_else(|| invalid(name, "expected a string"))
         })
-        .collect()
+        .collect::<WireResult<Vec<&str>>>()?;
+    read_ceiling(texts).map_err(|index| {
+        invalid(
+            name,
+            &format!("entry {index} is not a well-formed ceiling entry's colon form"),
+        )
+    })
 }
 
 fn decode_roles(members: &Members) -> WireResult<Vec<RoleDefinition>> {

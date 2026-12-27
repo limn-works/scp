@@ -405,7 +405,7 @@ pub enum GovernanceActionResult {
     /// A member was added to the context.
     ///
     /// Carries the MLS `Welcome` (for the newly added member, delivered
-    /// out-of-band inside a signed §5.12.3 `InvitationBundle`) and the MLS
+    /// out-of-band inside a signed §5.12.3 `ActorInvitationBundle`) and the MLS
     /// `Commit` (broadcast to the EXISTING members so they advance to the new
     /// epoch). `execute_add_member` broadcasts the Commit itself; the Welcome
     /// is surfaced here so the invitation-sealing caller
