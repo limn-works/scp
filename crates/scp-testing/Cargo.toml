@@ -353,6 +353,10 @@ name = "ffi_conformance"
 path = "tests/integration/ffi_conformance.rs"
 
 [[test]]
+name = "capability_nullifiers"
+path = "tests/integration/capability_nullifiers.rs"
+
+[[test]]
 name = "adversarial_node"
 path = "tests/integration/adversarial_node.rs"
 
