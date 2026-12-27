@@ -94,6 +94,9 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         // same codes.
         ClientError::Mls(MlsError::TreeKey(_)) => "SCP-CRYPTO-4072",
         ClientError::Mls(MlsError::LeafMap(_)) => "SCP-CRYPTO-4073",
+        // A signature a class arm that reads the signer's key state rejects
+        // (spec 09 §9.7.1); the native bridges report the same code.
+        ClientError::Mls(MlsError::ClassArm(_)) => "SCP-CRYPTO-4074",
         // Generic MLS group operation catch-all (create/add/join/encrypt/decrypt/
         // commit). A browser-owned crypto code, distinct from the native registry's
         // CRYPTO-4010 ("MLS group create error"), whose narrower meaning this
@@ -228,6 +231,7 @@ mod tests {
             ClientError::Mls(MlsError::OwnLeafNotAttested) => "SCP-CRYPTO-4071",
             ClientError::Mls(MlsError::TreeKey(_)) => "SCP-CRYPTO-4072",
             ClientError::Mls(MlsError::LeafMap(_)) => "SCP-CRYPTO-4073",
+            ClientError::Mls(MlsError::ClassArm(_)) => "SCP-CRYPTO-4074",
             ClientError::Mls(_) => "SCP-CRYPTO-4041",
             ClientError::SenderKey(_) => "SCP-CRYPTO-4020",
             ClientError::EventLog(_) => "SCP-CRYPTO-4030",
@@ -493,6 +497,40 @@ mod tests {
             assert_eq!(
                 error_code(&ClientError::Mls(MlsError::TreeKey(error))),
                 "SCP-CRYPTO-4072",
+                "{error}"
+            );
+        }
+    }
+
+    /// Every signature a class arm rejects, one value of each
+    /// `ClassArmError` variant, is `SCP-CRYPTO-4074`, the code the native
+    /// bridges report, and does not fall through to `SCP-CRYPTO-4041`.
+    #[test]
+    fn class_arm_error_maps_to_crypto_4074() {
+        use scp_protocol::crypto::anchored_key::AnchoredKeyError;
+        use scp_protocol::crypto::class_arm::ClassArmError;
+        let variants = [
+            ClassArmError::Key(AnchoredKeyError::HeadNotOnChain),
+            ClassArmError::KeyNotHeld,
+            ClassArmError::SignatureInvalid,
+            ClassArmError::CompromisedWithoutFirstSeen { from: 1 },
+            ClassArmError::AfterBoundary,
+            ClassArmError::PreimageUnencodable,
+        ];
+        for error in variants {
+            // A variant added to `ClassArmError` fails this match, so the
+            // list above names every one.
+            match &error {
+                ClassArmError::Key(_)
+                | ClassArmError::KeyNotHeld
+                | ClassArmError::SignatureInvalid
+                | ClassArmError::CompromisedWithoutFirstSeen { .. }
+                | ClassArmError::AfterBoundary
+                | ClassArmError::PreimageUnencodable => {}
+            }
+            assert_eq!(
+                error_code(&ClientError::Mls(MlsError::ClassArm(error))),
+                "SCP-CRYPTO-4074",
                 "{error}"
             );
         }

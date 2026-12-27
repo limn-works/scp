@@ -967,6 +967,20 @@ pub const CRYPTO_4072: &str = "SCP-CRYPTO-4072";
 /// recovers the epoch through Welcome-based fast-forward or a group state
 /// reset (spec 23 §23.4.1 source 3, §23.5). Maps from `MlsError::LeafMap`.
 pub const CRYPTO_4073: &str = "SCP-CRYPTO-4073";
+/// A signature was rejected under a class arm that reads the signer's key
+/// state (spec 09 §9.7.1).
+///
+/// The cause is one `ClassArmError` variant: the key could not be read
+/// (`Key`), a watched key
+/// is not the signer's `#active` key at its position (`KeyNotHeld`), the
+/// signature does not verify (`SignatureInvalid`), a compromised key has no
+/// first-seen record (`CompromisedWithoutFirstSeen`), content under a
+/// retired key reached the party at or after its boundary
+/// (`AfterBoundary`), or the preimage cannot be built
+/// (`PreimageUnencodable`).
+///
+/// Maps from `MlsError::ClassArm`.
+pub const CRYPTO_4074: &str = "SCP-CRYPTO-4074";
 
 // -------------------------------------------------------------------------
 // Transport (SCP-TRANS- 5000--5999)

@@ -644,6 +644,7 @@ impl From<scp_core::crypto::mls::error::MlsError> for ScpPyError {
             E::OwnLeafNotAttested => codes::CRYPTO_4071,
             E::TreeKey(_) => codes::CRYPTO_4072,
             E::LeafMap(_) => codes::CRYPTO_4073,
+            E::ClassArm(_) => codes::CRYPTO_4074,
             _ => codes::CRYPTO_4001,
         };
         Self::CryptoError {
@@ -1771,6 +1772,41 @@ mod tests {
                 other => panic!("expected CryptoError, got {other:?}"),
             };
             assert_eq!(code, "SCP-CRYPTO-4072", "{error}");
+        }
+    }
+
+    /// Every signature a class arm rejects, one value of each
+    /// `ClassArmError` variant, reports `SCP-CRYPTO-4074` (spec 09 §9.7.1),
+    /// not the generic `SCP-CRYPTO-4001`.
+    #[test]
+    fn class_arm_error_maps_to_crypto_4074() {
+        use scp_core::crypto::anchored_key::AnchoredKeyError;
+        use scp_core::crypto::class_arm::ClassArmError;
+        use scp_core::crypto::mls::error::MlsError;
+        let variants = [
+            ClassArmError::Key(AnchoredKeyError::HeadNotOnChain),
+            ClassArmError::KeyNotHeld,
+            ClassArmError::SignatureInvalid,
+            ClassArmError::CompromisedWithoutFirstSeen { from: 1 },
+            ClassArmError::AfterBoundary,
+            ClassArmError::PreimageUnencodable,
+        ];
+        for error in variants {
+            // A variant added to `ClassArmError` fails this match, so the
+            // list above names every one.
+            match &error {
+                ClassArmError::Key(_)
+                | ClassArmError::KeyNotHeld
+                | ClassArmError::SignatureInvalid
+                | ClassArmError::CompromisedWithoutFirstSeen { .. }
+                | ClassArmError::AfterBoundary
+                | ClassArmError::PreimageUnencodable => {}
+            }
+            let code = match ScpPyError::from(MlsError::ClassArm(error)) {
+                ScpPyError::CryptoError { code, .. } => code,
+                other => panic!("expected CryptoError, got {other:?}"),
+            };
+            assert_eq!(code, "SCP-CRYPTO-4074", "{error}");
         }
     }
 
