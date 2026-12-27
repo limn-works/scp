@@ -182,12 +182,12 @@ where
         &self,
         identifier: &Identifier,
         own: Vec<NodeUrl>,
-    ) -> Result<ResolutionOutcome, IdentityError> {
+    ) -> Result<Resolution, IdentityError> {
         let query = self.query(identifier, own);
         let mut walks = query.walks::<C::Error>();
         drive(&self.client, walks.sources_mut().collect()).await;
         let now = SystemTime::now();
-        let _one = self.records.lock().await;
+        let _one = self.records.lock(identifier).await;
         let mut record = verifier_store::load(&self.storage, identifier)
             .await?
             .unwrap_or_default();
@@ -211,7 +211,11 @@ where
                 identifier = %hex::encode(identifier.as_bytes()),
                 "no node answered; returning the cached key state, which is stale"
             );
-            return Ok(cached);
+            // No node answered, so no source served a chain at all.
+            return Ok(Resolution {
+                outcome: cached,
+                served_above_basis: false,
+            });
         }
         let outcome = settled.outcome;
         if let Some(set) = settled.retention {
@@ -242,7 +246,10 @@ where
             record.resolved_at = Some(now);
         }
         verifier_store::store(&self.storage, identifier, &record).await?;
-        Ok(outcome)
+        Ok(Resolution {
+            outcome,
+            served_above_basis: settled.served_above_basis,
+        })
     }
 
     /// The cached key state of `identifier`, read without a query, where its
@@ -291,7 +298,7 @@ where
         identifier: &Identifier,
         tier: ContactTier,
     ) -> Result<(), IdentityError> {
-        let _one = self.records.lock().await;
+        let _one = self.records.lock(identifier).await;
         let mut record = verifier_store::load(&self.storage, identifier)
             .await?
             .unwrap_or_default();
@@ -312,7 +319,7 @@ where
         &self,
         identifier: &Identifier,
     ) -> Result<Vec<IdentityForkObserved>, IdentityError> {
-        let _one = self.records.lock().await;
+        let _one = self.records.lock(identifier).await;
         let Some(mut record) = verifier_store::load(&self.storage, identifier).await? else {
             return Ok(Vec::new());
         };
@@ -336,10 +343,21 @@ where
     }
 }
 
+/// One resolution's outcome, with whether a source, exhausted or not,
+/// served a valid chain that R6 ranks above the held accepted basis or
+/// level with it, which the core's settlement reports and the
+/// service-record read reads before it settles under that basis
+/// (`03-identity.md` §3.10.13).
+#[derive(Debug, Clone)]
+pub(super) struct Resolution {
+    pub(super) outcome: ResolutionOutcome,
+    pub(super) served_above_basis: bool,
+}
+
 /// The cached key state at `now` where its age is below `bound` and the
 /// last verdict adopted it. A `now` before the resolution instant is no
 /// age, and returns nothing.
-fn cached_state(
+pub(super) fn cached_state(
     record: &VerifierRecord,
     held: Option<&RetentionSet>,
     now: SystemTime,

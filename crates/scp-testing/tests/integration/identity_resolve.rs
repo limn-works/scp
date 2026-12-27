@@ -642,7 +642,10 @@ async fn kel_read_reports_fork_from_two_nodes() -> TestResult {
 // --- criterion 20: another identity's record --------------------------------
 
 /// A node serves another identity's signature-valid record at the read
-/// identity's `scp:svc:` address: `Rejected{IdentifierMismatch}`.
+/// identity's `scp:svc:` address: `Rejected{IdentifierMismatch}`. The
+/// nodes hold the read identity's log as an unadmitted record too: a
+/// PUBLISH of it would make an honest store reselect the `scp:svc:` address
+/// and drop the foreign record, which no retained chain admits.
 ///
 /// Mutant: check the signature before the identifier.
 #[tokio::test]
@@ -652,15 +655,21 @@ async fn read_service_record_rejects_other_identity() -> TestResult {
     let foreign = service_frame(&other, 0x71, &[])?;
     let mut nodes = Vec::new();
     for _ in 0..3 {
-        let serving = node(NodePolicy::ServeUnadmitted {
-            records: vec![UnadmittedRecord {
-                routing_id: routing_id(RoutingKind::ServiceRecord, &log.identifier),
-                blob: foreign.clone(),
-            }],
-        })
-        .await?;
-        publish_log(&serving, &log, 0).await?;
-        nodes.push(serving);
+        nodes.push(
+            node(NodePolicy::ServeUnadmitted {
+                records: vec![
+                    UnadmittedRecord {
+                        routing_id: routing_id(RoutingKind::KeyEvents, &log.identifier),
+                        blob: frame_from(&log, 0)?,
+                    },
+                    UnadmittedRecord {
+                        routing_id: routing_id(RoutingKind::ServiceRecord, &log.identifier),
+                        blob: foreign.clone(),
+                    },
+                ],
+            })
+            .await?,
+        );
     }
     let refs: Vec<&AdversarialNode> = nodes.iter().collect();
     let setup = setup(&urls(&refs), &[]).await?;
@@ -959,6 +968,69 @@ async fn retained_log_reload_discards_own_a26() -> TestResult {
     assert_eq!(discarded.stage, CheckStep::Content);
     assert_eq!(discarded.class, OwnDiscardClass::Change);
     assert_eq!(discarded.sequence, 1);
+    Ok(())
+}
+
+/// R10's third exit and §17.3 of the persistence spec: a stored marker at
+/// the own A26, which the raised check order now discards, survives a pass
+/// that adopts nothing. The marker, its mode and the A26's unit stay
+/// stored, so a reload reports the discard again, and the signing rule
+/// still refuses with `SigningBaseStale` at the inception the pass's own
+/// chain ends at.
+///
+/// Mutant: move the marker to the own chain's head whatever that chain
+/// holds.
+#[tokio::test]
+async fn observe_keeps_marker_at_discarded_own_event() -> TestResult {
+    let log = subject()?;
+    let (own, own_digest) = a26(&log)?;
+    let nodes = honest_nodes(1, &log).await?;
+    let refs: Vec<&AdversarialNode> = nodes.iter().collect();
+    let setup = setup(&urls(&refs), &[]).await?;
+    let mut marker_bytes = log.identifier.as_bytes().to_vec();
+    marker_bytes.extend_from_slice(&1u64.to_be_bytes());
+    marker_bytes.extend_from_slice(&own_digest);
+    marker_bytes.push(0x00);
+    let marker =
+        scp_kel::HeldHeadMarker::from_bytes(&marker_bytes).map_err(|error| format!("{error:?}"))?;
+    // The value `17-persistence-and-storage.md` §17.3 defines: version 1,
+    // the marker, then each unit length-prefixed.
+    let mut value = vec![1];
+    value.extend_from_slice(&marker.to_bytes());
+    value.extend_from_slice(&2u32.to_be_bytes());
+    for unit in [&log.units()[0], &own] {
+        value.extend_from_slice(&u32::try_from(unit.len())?.to_be_bytes());
+        value.extend_from_slice(unit);
+    }
+    let key = format!(
+        "identity/{}/retained_log",
+        hex::encode(log.identifier.as_bytes())
+    );
+    scp_platform::Storage::store(&setup.store, &key, &value).await?;
+    let pass = setup.net.observe(&log.identifier, &[]).await?;
+    assert_eq!(pass.discarded_own.len(), 1);
+    let loaded = setup
+        .net
+        .retained_log(&log.identifier)
+        .await?
+        .ok_or("no retained log")?;
+    assert_eq!(loaded.marker, marker);
+    assert_eq!(loaded.units, vec![log.units()[0].clone()]);
+    assert_eq!(loaded.discarded.len(), 1);
+    assert_eq!(loaded.discarded[0].event_digest, Some(own_digest));
+    let scp_kel::EntryVerdict::Valid { chains } =
+        scp_kel::validate_entry(&log.identifier, &[loaded.units[0].as_slice()]).verdict
+    else {
+        return Err("the inception does not validate".into());
+    };
+    let chain = chains.single().ok_or("one chain")?;
+    assert_eq!(
+        scp_kel::HeldHead::from_marker(&loaded.marker).check_next(chain, &[]),
+        Err(scp_kel::SigningRefusal::Stale {
+            handed: log.head,
+            held: own_digest,
+        })
+    );
     Ok(())
 }
 

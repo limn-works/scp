@@ -8,14 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use scp_kel::{
-    ChainRelation, ExtendingAct, HeldHeadMarker, MarkerMode, ResolutionVerdict, RetentionSet,
-    TieClass,
+    ChainRelation, ExtendingAct, HeldHeadMarker, InconclusiveCause, MarkerMode, ResolutionVerdict,
+    RetentionSet, SequenceRange, TieClass,
 };
 use scp_platform::PlatformError;
-use scp_protocol::node::{HeadProvenance, ServiceRecordMark, ServiceRecordVerdict};
+use scp_protocol::node::{
+    HeadProvenance, ResolutionOutcome, ResolutionSources, ServiceRecordMark, ServiceRecordVerdict,
+};
 
 use super::super::observe::{EntryReach, decode_log, encode_log, log_key};
-use super::super::resolve::cached_return;
+use super::super::resolve::{Resolution, cached_return};
 use super::super::verifier_store::{self, ContactTier, HeldMark, VerifierRecord};
 use super::*;
 
@@ -733,6 +735,25 @@ async fn stored_units_take_no_count_bound() -> TestResult {
     Ok(())
 }
 
+/// §17.3: a verifier record past its stored-value bound does not encode, so
+/// no record that encodes fails the store write for its size; the bound
+/// is 999,000,000 bytes, a million under SQLite's default
+/// `SQLITE_MAX_LENGTH`.
+///
+/// Mutant: drop the whole-record check at the end of the encoding.
+#[tokio::test]
+async fn verifier_record_past_value_bound_does_not_encode() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let (net, _) = resolved_once(&source, &log).await?;
+    let record = record_of(&net, &log.identifier).await?;
+    let bytes = verifier_store::encode(&record).map_err(|_| "encode")?;
+    assert!(verifier_store::encode_within(&record, bytes.len()).is_ok());
+    assert!(verifier_store::encode_within(&record, bytes.len() - 1).is_err());
+    assert_eq!(verifier_store::MAX_RECORD_BYTES, 999_000_000);
+    Ok(())
+}
+
 // --- observe ---------------------------------------------------------------
 
 /// `log`'s inception as a validated chain.
@@ -1122,6 +1143,166 @@ async fn held_copy_routes_within_tier_bound_and_reads_past_it() -> TestResult {
         net.resolve(&log.identifier).await?;
         assert!(reads() > before, "{tier:?}: no read past the bound");
     }
+    Ok(())
+}
+
+/// §3.10.13 condition (a) and R12: a rotation only a source the walk did
+/// not read to exhaustion served, on a paused clock, leaves the first
+/// resolution `Inconclusive` with a chain above the held basis, and the read
+/// does not settle under that basis: `Inconclusive`, and no `scp:svc:`
+/// QUERY, so the record signed by the key the rotation retired is never
+/// read.
+///
+/// Mutant: settle under the held basis whatever the settlement reports.
+#[tokio::test(start_paused = true)]
+async fn read_refuses_held_basis_after_unread_rotation() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let (net, _) = resolved_once(&source, &log).await?;
+    let rotated = log.clone().rotate(0x5a)?;
+    source.clear();
+    serve_log(&source, LISTED_A, &log, 0)?;
+    serve_log(&source, LISTED_B, &log, 0)?;
+    for _ in 0..20 {
+        serve_log(&source, LISTED_C, &rotated, 0)?;
+    }
+    source.delay(LISTED_C, Duration::from_secs(29));
+    let record = service_frame(&log, 0x41, &[OTHER])?;
+    for url in LISTED {
+        source.serve(url, service_routing(&log), record.clone());
+    }
+    let before = source.queries_at(service_routing(&log));
+    let verdict = net.read_service_record(&log.identifier).await?;
+    assert!(
+        matches!(
+            verdict,
+            ServiceRecordVerdict::Inconclusive { exhausted: 0, .. }
+        ),
+        "{verdict:?}"
+    );
+    assert_eq!(source.queries_at(service_routing(&log)), before);
+    Ok(())
+}
+
+/// §3.10.13 condition (b): a held basis whose cached instant is past the
+/// contact tier's caching bound is not settled under, though no source
+/// served a chain above it: `Inconclusive`, and no `scp:svc:` QUERY. The
+/// lagging-fallback case within the bound is
+/// `resolve_reaches_own_nodes_under_held_basis`.
+///
+/// Mutant: settle under the held basis at any age.
+#[tokio::test]
+async fn read_refuses_held_basis_past_tier_bound() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let (net, _) = resolved_once(&source, &log).await?;
+    source.clear();
+    let record = service_frame(&log, 0x41, &[OTHER])?;
+    for url in LISTED {
+        source.serve(url, service_routing(&log), record.clone());
+    }
+    let mut stored = record_of(&net, &log.identifier).await?;
+    stored.resolved_at = Some(at(SystemTime::now(), DAY + SECOND, true)?);
+    verifier_store::store(&net.storage, &log.identifier, &stored).await?;
+    let before = source.queries_at(service_routing(&log));
+    let verdict = net.read_service_record(&log.identifier).await?;
+    assert!(
+        matches!(
+            verdict,
+            ServiceRecordVerdict::Inconclusive { exhausted: 0, .. }
+        ),
+        "{verdict:?}"
+    );
+    assert_eq!(source.queries_at(service_routing(&log)), before);
+    Ok(())
+}
+
+/// §3.10.13: an `Invalid` resolution reads no record, though the verifier
+/// holds an accepted basis within its bound: `Inconclusive` with the listed
+/// URLs reached, and no `scp:svc:` QUERY. The same resolution read as
+/// `Inconclusive` settles under the basis and adopts the held record.
+///
+/// Mutant: send `Invalid` to the held-basis read with `Discarded` and
+/// `Inconclusive`.
+#[tokio::test]
+async fn invalid_resolution_reads_no_record() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let net = with_record(&source, &log).await?;
+    let reached = LISTED
+        .iter()
+        .map(|url| NodeUrl::new(url))
+        .collect::<Result<Vec<_>, _>>()?;
+    let invalid = Resolution {
+        outcome: ResolutionOutcome {
+            verdict: ResolutionVerdict::Invalid,
+            key_state: None,
+            sources: ResolutionSources {
+                nodes_reached: reached,
+                exhausted: Vec::new(),
+                unexhausted: Vec::new(),
+                head_provenance: HeadProvenance::SingleNode,
+            },
+            residue: 0,
+            unadopted_heads: Vec::new(),
+        },
+        served_above_basis: false,
+    };
+    let before = source.queries_at(service_routing(&log));
+    assert_eq!(
+        net.settle_record(&log.identifier, &invalid).await?,
+        ServiceRecordVerdict::Inconclusive {
+            exhausted: 0,
+            reached: 3
+        }
+    );
+    assert_eq!(source.queries_at(service_routing(&log)), before);
+    let mut inconclusive = invalid;
+    inconclusive.outcome.verdict = ResolutionVerdict::Inconclusive {
+        cause: InconclusiveCause::MissingEvents {
+            range: SequenceRange {
+                from: None,
+                to: None,
+            },
+            failed_sources: Vec::new(),
+        },
+    };
+    let ServiceRecordVerdict::Adopted { record } =
+        net.settle_record(&log.identifier, &inconclusive).await?
+    else {
+        return Err("the held basis did not settle the read".into());
+    };
+    assert_eq!(record.node_urls(), vec![NodeUrl::new(LISTED_A)?]);
+    Ok(())
+}
+
+/// One identifier's record lock holds up no other identifier: while a task
+/// holds `log`'s lock, another identifier's tier write and fork-report read
+/// complete, a second take of `log`'s lock waits, and the table is empty
+/// once every guard has dropped.
+///
+/// Mutant: one lock for every identifier.
+#[tokio::test]
+async fn record_lock_is_per_identifier() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let other = incept(0x60, 0x61, 0x62)?;
+    let net = listed_network(&source, store()).await?;
+    let held = net.records.lock(&log.identifier).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        net.set_contact_tier(&other.identifier, ContactTier::Inactive)
+            .await?;
+        net.take_fork_reports(&other.identifier).await
+    })
+    .await
+    .map_err(|_| "another identifier waited on the held lock")??;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), net.records.lock(&log.identifier))
+            .await
+            .is_err()
+    );
+    drop(held);
+    assert_eq!(net.records.in_use(), 0);
     Ok(())
 }
 

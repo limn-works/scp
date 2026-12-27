@@ -44,6 +44,18 @@ const MAX_LIST: u32 = 65_536;
 /// `MAX_RETAINED_BYTES`. R9 sets no bound on the number of events.
 const MAX_HELD_UNIT_BYTES: u64 = 2 * MAX_RETAINED_BYTES as u64;
 
+/// The most bytes an encoded record takes (`17-persistence-and-storage.md`
+/// §17.3). The record is one value, because one write commits a
+/// resolution, and the SQLite backends (`SqliteStorage`, `AppleStorage`)
+/// store a value as one row's BLOB under SQLite's default
+/// `SQLITE_MAX_LENGTH` of 1,000,000,000 bytes, which bounds the row the
+/// AES-GCM seal (a 12-byte nonce and a 16-byte tag) and the key share with
+/// it. The million bytes left cover both, so a record that encodes never
+/// fails the write for its size.
+pub(super) const MAX_RECORD_BYTES: usize = 999_000_000;
+
+const _: () = assert!(MAX_RECORD_BYTES + 1_000_000 <= 1_000_000_000);
+
 /// The longest URL text the record holds.
 const MAX_URL_BYTES: u16 = 2048;
 
@@ -291,7 +303,7 @@ fn put_verdict(out: &mut Vec<u8>, verdict: &ResolutionVerdict) -> Result<(), Mal
     Ok(())
 }
 
-fn put_held(out: &mut Vec<u8>, held: &HeldSet) -> Result<(), Malformed> {
+fn put_held(out: &mut Vec<u8>, held: &HeldSet, bound: usize) -> Result<(), Malformed> {
     let (kind, adopted_head) = match held.adopted {
         AdoptedBasis::Accepted { head } => (BasisKind::Accepted, head),
         AdoptedBasis::ContestedPrefix { head } => (BasisKind::ContestedPrefix, head),
@@ -321,6 +333,9 @@ fn put_held(out: &mut Vec<u8>, held: &HeldSet) -> Result<(), Malformed> {
         total = total.saturating_add(u64::from(len));
         if total > MAX_HELD_UNIT_BYTES {
             return Err(Malformed("units past the held byte bound"));
+        }
+        if out.len().saturating_add(4).saturating_add(unit.len()) > bound {
+            return Err(Malformed("the record past the stored value bound"));
         }
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(unit);
@@ -370,7 +385,15 @@ fn put_mark(out: &mut Vec<u8>, held: &HeldMark) -> Result<(), Malformed> {
 /// ‖ u8 has_mark ‖ [mark]
 /// ‖ BE32 n_reports ‖ n × (branch head ‖ adopted head ‖ u8 taken)
 /// ```
+///
+/// A record past [`MAX_RECORD_BYTES`] does not encode.
 pub(super) fn encode(record: &VerifierRecord) -> Result<Vec<u8>, Malformed> {
+    encode_within(record, MAX_RECORD_BYTES)
+}
+
+/// [`encode`] under `bound` encoded bytes, checked before each unit is
+/// copied and once at the end.
+pub(super) fn encode_within(record: &VerifierRecord, bound: usize) -> Result<Vec<u8>, Malformed> {
     let mut out = vec![
         VERSION,
         match record.tier {
@@ -382,7 +405,7 @@ pub(super) fn encode(record: &VerifierRecord) -> Result<Vec<u8>, Malformed> {
         None => out.push(0),
         Some(held) => {
             out.push(1);
-            put_held(&mut out, held)?;
+            put_held(&mut out, held, bound)?;
         }
     }
     out.push(match record.provenance {
@@ -409,6 +432,9 @@ pub(super) fn encode(record: &VerifierRecord) -> Result<Vec<u8>, Malformed> {
         out.extend_from_slice(&report.branch_head);
         out.extend_from_slice(&report.adopted_head);
         out.push(u8::from(report.taken));
+    }
+    if out.len() > bound {
+        return Err(Malformed("the record past the stored value bound"));
     }
     Ok(out)
 }
@@ -605,6 +631,9 @@ impl<'a> Reader<'a> {
 
 /// The record `bytes` encode, under [`encode`]'s layout.
 pub(super) fn decode(bytes: &[u8]) -> Result<VerifierRecord, Malformed> {
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err(Malformed("the record past the stored value bound"));
+    }
     let mut reader = Reader { bytes };
     if reader.u8()? != VERSION {
         return Err(Malformed("an unknown version"));

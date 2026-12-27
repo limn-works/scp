@@ -18,7 +18,7 @@ use scp_protocol::node::{
 };
 
 use super::NodeNetwork;
-use super::resolve::{distinct, drive, fallback_excluding};
+use super::resolve::{Resolution, cached_state, distinct, drive, fallback_excluding};
 use super::verifier_store::{self, HeldMark, HeldSet};
 use crate::kel::IdentityError;
 
@@ -87,17 +87,20 @@ where
         identifier: &Identifier,
     ) -> Result<ResolutionOutcome, IdentityError> {
         if let Some(own) = self.fresh_own_nodes(identifier).await? {
-            return self.resolve_over(identifier, own).await;
+            return Ok(self.resolve_over(identifier, own).await?.outcome);
         }
         if let Some(verdict) = self.read_contested(identifier).await? {
-            return self.resolve_over(identifier, adopted_nodes(&verdict)).await;
+            return Ok(self
+                .resolve_over(identifier, adopted_nodes(&verdict))
+                .await?
+                .outcome);
         }
         let first = self.resolve_over(identifier, Vec::new()).await?;
         let own = adopted_nodes(&self.settle_record(identifier, &first).await?);
         if own.is_empty() {
-            return Ok(first);
+            return Ok(first.outcome);
         }
-        self.resolve_over(identifier, own).await
+        Ok(self.resolve_over(identifier, own).await?.outcome)
     }
 
     /// One service-record read of `identifier` (§3.10.13).
@@ -120,49 +123,77 @@ where
         if let Some(verdict) = self.read_contested(identifier).await? {
             return Ok(verdict);
         }
-        let outcome = self.resolve_over(identifier, Vec::new()).await?;
-        self.settle_record(identifier, &outcome).await
+        let first = self.resolve_over(identifier, Vec::new()).await?;
+        self.settle_record(identifier, &first).await
     }
 
-    /// The record read under `outcome`'s key state (§3.10.13, "How a
-    /// backend runs a read"). Where `outcome` is `Contested`, the read
-    /// settles as under a held contest. Where it carries no key state
-    /// otherwise, a `Discarded` or `Inconclusive` verdict, the read settles
+    /// The record read under `first`'s key state (§3.10.13, "How a backend
+    /// runs a read"). A `Confirmed` or `Adopted` resolution carries it.
+    /// Under `Contested`, the read settles as under a held contest, and a
+    /// contest another resolution ended meanwhile falls through to the
+    /// held-basis read. A `Discarded` or `Inconclusive` resolution settles
     /// under the key state the held accepted, uncontested basis replays to,
     /// which those verdicts keep (`09-security-model.md` §9.7.4.2 R11,
-    /// R14); where no such basis is held it reads no record and returns
-    /// `Inconclusive` with `exhausted` 0 and `reached` the listed URLs the
-    /// resolution reached. With a key state it reads the record's address
-    /// on the publication set, the held record's `SCPNode` URLs and the
-    /// fallback set over them, settles against the held mark, and writes
-    /// the mark it returns before the verdict returns.
-    async fn settle_record(
+    /// R14), only where no source served a chain R6 ranks above that basis
+    /// or level with it and the basis is within its tier's caching bound
+    /// ([`Self::held_basis_state`]). An `Invalid` resolution reads no
+    /// record. Where no key state results, the read returns `Inconclusive`
+    /// with `exhausted` 0 and `reached` the listed URLs the resolution
+    /// reached, and sends no query. With a key state it reads the record's
+    /// address on the publication set, the held record's `SCPNode` URLs and
+    /// the fallback set over them, settles against the held mark, and
+    /// writes the mark it returns before the verdict returns.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::PersistFailed`] where the record cannot be read,
+    /// rebuilt or written, or a `Confirmed` or `Adopted` resolution carries
+    /// no key state, which the classifier never returns.
+    pub(super) async fn settle_record(
         &self,
         identifier: &Identifier,
-        outcome: &ResolutionOutcome,
+        first: &Resolution,
     ) -> Result<ServiceRecordVerdict, IdentityError> {
+        let outcome = &first.outcome;
         let held_state;
-        let state = if let Some(state) = &outcome.key_state {
-            state
-        } else {
-            if matches!(outcome.verdict, ResolutionVerdict::Contested { .. })
-                && let Some(verdict) = self.read_contested(identifier).await?
-            {
-                return Ok(verdict);
+        let state = match &outcome.verdict {
+            ResolutionVerdict::Confirmed | ResolutionVerdict::Adopted { .. } => {
+                Some(outcome.key_state.as_ref().ok_or_else(|| {
+                    tracing::error!("a resolution that accepts a head carries no key state");
+                    IdentityError::PersistFailed
+                })?)
             }
-            held_state = self.held_basis_state(identifier).await?;
-            if let Some(state) = &held_state {
-                state
-            } else {
-                return Ok(self.unverifiable(outcome));
+            ResolutionVerdict::Contested { .. } => {
+                if let Some(verdict) = self.read_contested(identifier).await? {
+                    return Ok(verdict);
+                }
+                held_state = self
+                    .held_basis_state(identifier, first.served_above_basis)
+                    .await?;
+                held_state.as_ref()
             }
+            ResolutionVerdict::Discarded { .. } | ResolutionVerdict::Inconclusive { .. } => {
+                held_state = self
+                    .held_basis_state(identifier, first.served_above_basis)
+                    .await?;
+                held_state.as_ref()
+            }
+            ResolutionVerdict::Invalid => None,
+        };
+        let Some(state) = state else {
+            return Ok(self.unverifiable(outcome));
         };
         self.read_under(identifier, state).await
     }
 
     /// The key state the held accepted, uncontested basis replays to, at the
-    /// instant of the resolution that cached it; `None` where the verifier
-    /// holds no such basis.
+    /// instant of the resolution that cached it, where the read may settle
+    /// under it (§3.10.13): no source served a chain R6 ranks above the
+    /// basis or level with it (`served_above_basis` false), because such a
+    /// chain may be the suppressed newest head of `09-security-model.md`
+    /// §9.7.4.2 R12, and the instant is within the caching bound of the
+    /// identifier's contact tier, the bound [`Self::cached`] applies.
+    /// `None` otherwise, and where the verifier holds no such basis.
     ///
     /// # Errors
     ///
@@ -172,7 +203,14 @@ where
     async fn held_basis_state(
         &self,
         identifier: &Identifier,
+        served_above_basis: bool,
     ) -> Result<Option<ResolvedState>, IdentityError> {
+        if served_above_basis {
+            tracing::warn!(
+                "a source served a chain above the held basis; the read does not settle under it"
+            );
+            return Ok(None);
+        }
         let Some(record) = verifier_store::load(&self.storage, identifier).await? else {
             return Ok(None);
         };
@@ -180,15 +218,16 @@ where
             return Ok(None);
         };
         let set = held.restore(identifier)?;
-        let Some(resolved_at) = record.resolved_at else {
-            return if classify_cached(&set, SystemTime::UNIX_EPOCH).is_some() {
-                tracing::error!("a verifier record holds an accepted basis and no instant");
-                Err(IdentityError::PersistFailed)
-            } else {
-                Ok(None)
-            };
-        };
-        Ok(classify_cached(&set, resolved_at).and_then(|cached| cached.key_state))
+        if record.resolved_at.is_none() && classify_cached(&set, SystemTime::UNIX_EPOCH).is_some() {
+            tracing::error!("a verifier record holds an accepted basis and no instant");
+            return Err(IdentityError::PersistFailed);
+        }
+        Ok(cached_state(
+            &record,
+            Some(&set),
+            SystemTime::now(),
+            record.tier.bound(),
+        ))
     }
 
     /// The read's verdict where no key state verifies a record: no query,
@@ -234,7 +273,7 @@ where
         };
         let mut walks = read.walks::<C::Error>();
         drive(&self.client, walks.sources_mut().collect()).await;
-        let _one = self.records.lock().await;
+        let _one = self.records.lock(identifier).await;
         let mut current = verifier_store::load(&self.storage, identifier)
             .await?
             .unwrap_or_default();
@@ -266,7 +305,7 @@ where
         &self,
         identifier: &Identifier,
     ) -> Result<Option<ServiceRecordVerdict>, IdentityError> {
-        let _one = self.records.lock().await;
+        let _one = self.records.lock(identifier).await;
         let Some(record) = verifier_store::load(&self.storage, identifier).await? else {
             return Ok(None);
         };

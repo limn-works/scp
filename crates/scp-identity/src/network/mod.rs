@@ -37,6 +37,7 @@ use crate::backend::{IdentityBackend, sealed};
 use crate::kel::IdentityError;
 
 mod list;
+mod locks;
 mod observe;
 mod policy;
 mod resolve;
@@ -60,10 +61,11 @@ pub struct NodeNetwork<S, C> {
     pointer: NodeListPointer,
     state: Mutex<NodeListState>,
     refreshing: tokio::sync::Mutex<()>,
-    /// Serializes every read-modify-write of a verifier record or a
-    /// retained log, so two resolutions of one identifier never interleave
-    /// their load and their write.
-    records: tokio::sync::Mutex<()>,
+    /// Serializes every read-modify-write of one identifier's verifier
+    /// record or retained log, so two resolutions of one identifier never
+    /// interleave their load and their write, and no identifier waits on
+    /// another's.
+    records: locks::RecordLocks,
     load_refusal: Option<PersistedListError>,
     dropped_record: Option<NodeListRejection>,
 }
@@ -106,7 +108,7 @@ impl<S: EncryptedStorage, C> NodeNetwork<S, C> {
             pointer,
             state: Mutex::new(state),
             refreshing: tokio::sync::Mutex::new(()),
-            records: tokio::sync::Mutex::new(()),
+            records: locks::RecordLocks::default(),
             load_refusal,
             dropped_record,
         })

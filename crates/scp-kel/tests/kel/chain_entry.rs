@@ -437,6 +437,29 @@ fn a_truncated_chain_is_stale() -> TestResult {
     Ok(())
 }
 
+/// R10: a marker moves only along a chain that holds the marked event. It
+/// advances to the head of a chain extending it with its mode kept, and
+/// returns nothing for a prefix that stops below it or a chain that
+/// diverged at its height.
+///
+/// Mutant: advance to any chain's head, as `adopt` does.
+#[test]
+fn a_marker_advances_only_along_a_chain_holding_it() -> TestResult {
+    let units = Units::new()?;
+    let base = chain_of(&v41()?)?;
+    let extended = chain_of(&v41_v50()?)?;
+    let marker = HeldHeadMarker::adopt(&base, MarkerMode::RevealOnly);
+    assert_eq!(
+        marker.advance(&extended),
+        Some(HeldHeadMarker::adopt(&extended, MarkerMode::RevealOnly))
+    );
+    let at_v50 = HeldHeadMarker::adopt(&extended, MarkerMode::Any);
+    assert_eq!(at_v50.advance(&base), None);
+    let (diverged, _) = valid(&served()?, &[&units.v41, &units.other])?;
+    assert_eq!(at_v50.advance(&diverged), None);
+    Ok(())
+}
+
 #[test]
 fn the_held_head_refuses_an_illegal_event() -> TestResult {
     let units = Units::new()?;

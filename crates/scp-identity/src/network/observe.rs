@@ -12,6 +12,8 @@
 //! [`scp_kel::validate_entry`]; no stored value is read as a validated
 //! chain.
 
+use std::collections::HashSet;
+
 use scp_did::Identifier;
 use scp_kel::constants::{HELD_HEAD_MARKER_BYTES, MAX_RETAINED_BYTES};
 use scp_kel::{
@@ -324,16 +326,17 @@ fn own_chain(
     }
 }
 
-/// `stored` then each of `added` that `stored` does not hold byte for byte,
-/// so a pass reads every unit the stored log holds and the caller's besides.
-fn merged<'a>(stored: &'a [Vec<u8>], added: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
-    let mut units: Vec<&[u8]> = stored.iter().map(Vec::as_slice).collect();
-    for unit in added {
-        if !units.contains(&unit.as_slice()) {
-            units.push(unit);
-        }
-    }
-    units
+/// `first` then each of `then` that neither `first` nor an earlier unit of
+/// `then` holds byte for byte, in one hash-set pass, so a pass reads every
+/// unit the stored log holds and the caller's besides.
+fn merged<'a>(first: &[&'a [u8]], then: &[&'a [u8]]) -> Vec<&'a [u8]> {
+    let mut seen: HashSet<&[u8]> = HashSet::with_capacity(first.len() + then.len());
+    first
+        .iter()
+        .chain(then)
+        .copied()
+        .filter(|unit| seen.insert(unit))
+        .collect()
 }
 
 /// A chain's units, inception first.
@@ -343,51 +346,66 @@ fn units_of_chain(chain: &ValidatedChain) -> Vec<Vec<u8>> {
 
 /// The event units every key-event frame among `blobs` carries for
 /// `identifier`, in served order (§3.10.4 step 3(a)), borrowed from the
-/// walk's bytes.
-fn served_units<'a>(identifier: &Identifier, blobs: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
-    blobs
-        .iter()
-        .filter_map(|blob| decode_key_event_frame(blob).ok())
-        .filter(|frame| frame.identifier() == *identifier)
-        .flat_map(|frame| frame.events().map(FrameEvent::unit).collect::<Vec<_>>())
-        .collect()
+/// walk's bytes, and whether any blob does not decode as a key-event frame
+/// of `identifier`: the frame decoder refuses a whole frame for one unit
+/// that fails R3's framing or separator step, so such a blob is a served
+/// unit R3 discards (§3.10.10).
+fn served_units<'a>(identifier: &Identifier, blobs: &'a [Vec<u8>]) -> (Vec<&'a [u8]>, bool) {
+    let mut refused = false;
+    let mut units = Vec::new();
+    for blob in blobs {
+        match decode_key_event_frame(blob) {
+            Ok(frame) if frame.identifier() == *identifier => {
+                units.extend(frame.events().map(FrameEvent::unit));
+            }
+            Ok(_) | Err(_) => refused = true,
+        }
+    }
+    (units, refused)
 }
 
 /// What one walked entry of the publication set observed against `own`,
 /// moving `own` to the chain the entry's adoption names (R10, "One entry
-/// adopts at most one chain"). An observation is alerted where its
-/// relation is `Diverged` or `Extending(Withheld)`, where the chain it
-/// would adopt holds an event the controller did not author, where the
-/// entry served a unit R3 discards, and where it served units that chain
-/// to nothing.
+/// adopts at most one chain"), and whether it moved `own`. An observation
+/// is alerted where its relation is `Diverged` or `Extending(Withheld)`,
+/// where the chain it would adopt holds an event the controller did not
+/// author, where the entry served a unit R3 discards, a blob that does not
+/// decode as a key-event frame of the identity included, and where it
+/// served units that chain to nothing.
 fn observe_entry<E>(
     identifier: &Identifier,
     walk: &SourceWalk<E>,
     own: &mut ValidatedChain,
     authored: &[[u8; 32]],
-) -> Result<EntryObservation, IdentityError> {
+) -> Result<(EntryObservation, bool), IdentityError> {
     let entry = walk.url.as_str().to_owned();
     if !walk.answered {
         tracing::warn!(entry, "an entry of the publication set answered nothing");
-        return Ok(EntryObservation {
-            entry,
-            reach: EntryReach::Unreachable,
-        });
+        return Ok((
+            EntryObservation {
+                entry,
+                reach: EntryReach::Unreachable,
+            },
+            false,
+        ));
     }
     if walk.exhaustion != SourceExhaustion::Exhausted {
         tracing::warn!(
             entry,
             "an entry of the publication set was not read to exhaustion"
         );
-        return Ok(EntryObservation {
-            entry,
-            reach: EntryReach::Unexhausted,
-        });
+        return Ok((
+            EntryObservation {
+                entry,
+                reach: EntryReach::Unexhausted,
+            },
+            false,
+        ));
     }
-    let served = served_units(identifier, &walk.blobs);
+    let (served, refused) = served_units(identifier, &walk.blobs);
     let relations = scp_kel::classify_relation(own, &served, authored)
         .map_err(|error| relation_fault(&error))?;
-    let damaged = !relations.discarded().is_empty();
+    let damaged = refused || !relations.discarded().is_empty();
     let observations: Vec<ChainObservation> = relations
         .readings()
         .iter()
@@ -415,17 +433,54 @@ fn observe_entry<E>(
     if observations.iter().any(|observation| observation.alerted) {
         tracing::warn!(entry, "self-observation alert");
     }
-    match relations.adoption() {
-        EntryAdoption::Adopt(chain) => *own = chain.clone(),
+    let adopted = match relations.adoption() {
+        EntryAdoption::Adopt(chain) => {
+            *own = chain.clone();
+            true
+        }
         EntryAdoption::Contested { .. } => {
             tracing::warn!(entry, "the entry's chains tie the own log; adopting none");
+            false
         }
-        EntryAdoption::Keep => {}
+        EntryAdoption::Keep => false,
+    };
+    Ok((
+        EntryObservation {
+            entry,
+            reach: EntryReach::Answered(observations),
+        },
+        adopted,
+    ))
+}
+
+/// The marker a pass writes over `own`, its own chain after every entry,
+/// and whether it is the stored marker kept unchanged (§17.3 of the
+/// persistence spec; `09-security-model.md` §9.7.4.2 R10). The stored
+/// marker moves along `own` where `own` holds the marked event, and to
+/// `own`'s head where an entry of the pass adopted `own` (R10's extending
+/// arm, or the R6 case); otherwise it holds, because "The marker moves only
+/// to a head the device adopts" and the move R10's third exit makes belongs
+/// to a resolution, which a pass is not. Every move keeps the stored mode.
+/// With no marker stored, a marker with mode `Any` at `own`'s head.
+fn next_marker(
+    stored: Option<HeldHeadMarker>,
+    own: &ValidatedChain,
+    adopted: bool,
+) -> (HeldHeadMarker, bool) {
+    let Some(stored) = stored else {
+        return (HeldHeadMarker::adopt(own, MarkerMode::Any), false);
+    };
+    if let Some(moved) = stored.advance(own) {
+        return (moved, false);
     }
-    Ok(EntryObservation {
-        entry,
-        reach: EntryReach::Answered(observations),
-    })
+    if adopted {
+        return (HeldHeadMarker::adopt(own, stored.mode()), false);
+    }
+    tracing::warn!(
+        sequence = stored.sequence(),
+        "no valid chain holds the marked head; the marker holds until a resolution moves it"
+    );
+    (stored, true)
 }
 
 /// A relation fault, which valid chains of one identifier never reach,
@@ -519,9 +574,13 @@ where
     /// nothing.
     ///
     /// The pass then writes the own chain's units and the marker in one
-    /// store write: the stored marker moved to the own chain's head with
-    /// its mode kept ([`HeldHeadMarker::advance`]), or a marker with mode
-    /// `Any` at that head where none was stored.
+    /// store write: the stored marker moved along the own chain where that
+    /// chain holds the marked head ([`HeldHeadMarker::advance`]), or to the
+    /// own chain's head where an entry adopted it, with its mode kept in
+    /// both; a marker with mode `Any` at that head where none was stored;
+    /// and otherwise the stored marker unchanged, with every stored unit the
+    /// own chain does not hold written back after the chain's units, so
+    /// R10's third exit can run from them.
     ///
     /// # Errors
     ///
@@ -546,22 +605,22 @@ where
             .collect();
         drive(&self.client, walks.iter_mut().collect()).await;
 
-        let _one = self.records.lock().await;
+        let _one = self.records.lock(identifier).await;
         let (stored_marker, stored_units) = self
             .load_log(identifier)
             .await?
             .map_or((None, Vec::new()), |(marker, units)| (Some(marker), units));
-        let units = merged(&stored_units, retained);
+        let stored_refs: Vec<&[u8]> = stored_units.iter().map(Vec::as_slice).collect();
+        let retained_refs: Vec<&[u8]> = retained.iter().map(Vec::as_slice).collect();
+        let units = merged(&stored_refs, &retained_refs);
         let (mut own, discarded_own) = own_chain(identifier, &units, stored_marker.as_ref())?;
         let authored: Vec<[u8; 32]> = own.event_digests().collect();
         let mut entries = Vec::with_capacity(walks.len());
+        let mut adopted = false;
         for walk in walks {
-            entries.push(observe_entry(
-                identifier,
-                &walk.finish(),
-                &mut own,
-                &authored,
-            )?);
+            let (entry, moved) = observe_entry(identifier, &walk.finish(), &mut own, &authored)?;
+            entries.push(entry);
+            adopted |= moved;
         }
         for discarded in &discarded_own {
             tracing::warn!(
@@ -570,12 +629,18 @@ where
                 "an own event of the retained log is discarded"
             );
         }
-        let marker = stored_marker.map_or_else(
-            || HeldHeadMarker::adopt(&own, MarkerMode::Any),
-            |marker| marker.advance(&own),
-        );
-        let own_units: Vec<_> = own.units().map(|(_, unit)| unit).collect();
-        let bytes = encode_log(&marker, &own_units)?;
+        let own_held: Vec<_> = own.units().map(|(_, unit)| unit).collect();
+        let own_units: Vec<&[u8]> = own_held.iter().map(AsRef::as_ref).collect();
+        let (marker, kept) = next_marker(stored_marker, &own, adopted);
+        // A kept marker names an event its own chain lacks, and R10's third
+        // exit runs from the marked chain's units, so the stored units the
+        // chain does not hold stay in the log.
+        let log_units = if kept {
+            merged(&own_units, &stored_refs)
+        } else {
+            own_units
+        };
+        let bytes = encode_log(&marker, &log_units)?;
         self.storage
             .store(&log_key(identifier), &bytes)
             .await

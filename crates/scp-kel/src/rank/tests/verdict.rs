@@ -523,6 +523,45 @@ fn stale_chain_is_discarded_and_equal_chain_confirmed() -> TestResult {
     Ok(())
 }
 
+/// `served_above_basis` (`03-identity.md` §3.10.13; R12): an extension of
+/// the basis that only an unexhausted source served leaves the verdict
+/// `Inconclusive` and sets it; a stale prefix, the basis itself, and no
+/// held basis leave it false.
+///
+/// Mutants (each run, then restored): read only exhausted sources; count a
+/// proper prefix of the basis as above it.
+#[test]
+fn served_above_basis_reports_an_unread_extension() -> TestResult {
+    let mut keys = Keys::new()?;
+    let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
+    let mut o2 = o.clone();
+    o2.push(&mut keys, Kind::KeyState, 0)?;
+    let held = accepted(&o);
+    let unread = run(
+        Some(&held),
+        &[
+            exhausted("a", &[&o])?,
+            source("b", &[&o2], SourceExhaustion::StoppedAtFetchBound)?,
+        ],
+    )?;
+    assert!(
+        matches!(unread.verdict, ResolutionVerdict::Inconclusive { .. }),
+        "{:?}",
+        unread.verdict
+    );
+    assert!(unread.served_above_basis);
+
+    let longer = accepted(&o2);
+    let stale = run(Some(&longer), &[exhausted("a", &[&o])?])?;
+    assert!(matches!(stale.verdict, ResolutionVerdict::Discarded { .. }));
+    assert!(!stale.served_above_basis);
+    let equal = run(Some(&held), &[exhausted("a", &[&o])?])?;
+    assert!(!equal.served_above_basis);
+    let first = run(None, &floor_sources(&[&o2])?)?;
+    assert!(!first.served_above_basis);
+    Ok(())
+}
+
 /// R12: with an accepted baseline, one source suffices; an extension is
 /// adopted with `baseline_decreased` false, and a divergent winner at a lower
 /// sequence is adopted with it true, the replaced chain retained.

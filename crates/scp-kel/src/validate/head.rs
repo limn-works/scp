@@ -45,8 +45,8 @@ impl MarkerMode {
 /// [`adopt`](Self::adopt) takes the mode as a required argument and builds
 /// the marker from a [`ValidatedChain`]'s head, so a marker a device writes
 /// names a head a valid chain ended at. [`advance`](Self::advance) moves a
-/// held marker to a chain's head and keeps its mode, for every move that is
-/// not a resolution's. [`from_bytes`](Self::from_bytes)
+/// held marker to the head of a chain that holds the marked event and keeps
+/// its mode, and returns nothing for a chain that lacks it. [`from_bytes`](Self::from_bytes)
 /// decodes a persisted marker and checks only its length and its mode byte:
 /// it cannot tell whether a valid chain ended at the head the bytes name,
 /// so that holds for a decoded marker only as far as the device's own store
@@ -104,15 +104,23 @@ impl HeldHeadMarker {
         }
     }
 
-    /// This marker moved to `chain`'s head with its mode unchanged.
+    /// This marker moved to `chain`'s head with its mode unchanged, or
+    /// `None` where `chain` holds no event at the marked digest.
     ///
-    /// R10: a `RevealOnly` mode holds "across restarts, until a resolution
-    /// returns `Confirmed` or `Adopted` and the move it makes writes `Any`",
-    /// so a move that no such resolution makes, a self-observation pass's
-    /// included, goes through here and never drops a `RevealOnly`.
+    /// R10: the device "moves the marker to the log's head where the log's
+    /// chain contains the marked head", and "The marker moves only to a
+    /// head the device adopts", so no move along a chain that lacks the
+    /// marked head goes through here. A `RevealOnly` mode holds "across
+    /// restarts, until a resolution returns `Confirmed` or `Adopted` and
+    /// the move it makes writes `Any`", so a move that no such resolution
+    /// makes, a self-observation pass's included, never drops one.
     #[must_use]
-    pub fn advance(&self, chain: &ValidatedChain) -> Self {
-        Self::adopt(chain, self.mode)
+    pub fn advance(&self, chain: &ValidatedChain) -> Option<Self> {
+        (chain.identifier() == self.identifier
+            && chain
+                .event_digests()
+                .any(|digest| digest == self.event_digest))
+        .then(|| Self::adopt(chain, self.mode))
     }
 
     /// The identifier.
