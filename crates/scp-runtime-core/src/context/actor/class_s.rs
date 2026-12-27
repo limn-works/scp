@@ -302,8 +302,7 @@ use crate::context::snapshot::persist_state_best_effort;
 use crate::context::snapshot::persist_state_fail_closed;
 use crate::context::state::{
     AccessControlState, CommitFaultMarker, EpochState, GovernanceClassS, GovernanceState,
-    MigrationState, PendingCeilingModification, PendingCommit, PendingEconomicPolicyChange,
-    TtlState,
+    MigrationState, PendingCommit, TtlState,
 };
 use scp_did::DID;
 use scp_event_log::checkpoint::ConsistencyCheckpoint;
@@ -932,10 +931,6 @@ pub struct GovernanceClassCMut<'a> {
     freeze: &'a mut Option<(ProposalId, ProposalId, u64)>,
     /// `&mut` to the per-context deadlock detection state (ADR-031 §10).
     deadlock: &'a mut DeadlockDetectionState,
-    /// `&mut` to the pending ceiling modification (M7, §5.3.2).
-    pending_ceiling_modification: &'a mut Option<PendingCeilingModification>,
-    /// `&mut` to the pending economic policy change (§19.3).
-    pending_economic_policy_change: &'a mut Option<PendingEconomicPolicyChange>,
     /// `&mut` to the dynamically registered outlets list (§5.9).
     registered_outlets: &'a mut Vec<OutletRegistrationTerms>,
     /// `&mut` to the cross-context outlet interfaces list (§6.2).
@@ -960,7 +955,7 @@ pub struct GovernanceClassCMut<'a> {
 
 #[allow(
     dead_code,
-    reason = "ADR-049 §9 scaffolding: the field-granular Class-C governance accessors (`velocity_tracker_mut`, `budget_tracker_mut`, `cooldown_until_mut`, `economic_policy_mut`, `next_proposal_seq`, `next_proposal_seq_mut`, `engine_mut`, `approved_proposals_mut`, `freeze_mut`, `deadlock_mut`, `pending_ceiling_modification_mut`, `pending_economic_policy_change_mut`, `registered_outlets_mut`, `outlet_interfaces_mut`, `pruning_policy_mut`, `last_known_members_mut`, `pending_epoch_resets_mut`, `consequence_rules_mut`, `participation_cache_mut`, `message_pricing_mut`, `hard_rate_limit_mut`, `proposal_timestamps_mut`, `evict_stale_entries`, `detection_borrows`) get their first PRODUCTION callers when the best-effort handlers + `ConsequenceStateSplit` / economy-compensation paths migrate onto the combinators. Exercised by this module's unit tests now."
+    reason = "ADR-049 §9 scaffolding: the field-granular Class-C governance accessors (`velocity_tracker_mut`, `budget_tracker_mut`, `cooldown_until_mut`, `economic_policy_mut`, `next_proposal_seq`, `next_proposal_seq_mut`, `engine_mut`, `approved_proposals_mut`, `freeze_mut`, `deadlock_mut`, `registered_outlets_mut`, `outlet_interfaces_mut`, `pruning_policy_mut`, `last_known_members_mut`, `pending_epoch_resets_mut`, `consequence_rules_mut`, `participation_cache_mut`, `message_pricing_mut`, `hard_rate_limit_mut`, `proposal_timestamps_mut`, `evict_stale_entries`, `detection_borrows`) get their first PRODUCTION callers when the best-effort handlers + `ConsequenceStateSplit` / economy-compensation paths migrate onto the combinators. Exercised by this module's unit tests now."
 )]
 impl<'a> GovernanceClassCMut<'a> {
     /// Wrap a borrowed [`GovernanceState`] by DESTRUCTURING it into the
@@ -994,8 +989,6 @@ impl<'a> GovernanceClassCMut<'a> {
             next_proposal_seq,
             freeze,
             deadlock,
-            pending_ceiling_modification,
-            pending_economic_policy_change,
             registered_outlets,
             outlet_interfaces,
             pruning_policy,
@@ -1023,8 +1016,6 @@ impl<'a> GovernanceClassCMut<'a> {
             next_proposal_seq,
             freeze,
             deadlock,
-            pending_ceiling_modification,
-            pending_economic_policy_change,
             registered_outlets,
             outlet_interfaces,
             pruning_policy,
@@ -1106,22 +1097,6 @@ impl<'a> GovernanceClassCMut<'a> {
     /// Class-C structural liveness state.
     pub const fn deadlock_mut(&mut self) -> &mut DeadlockDetectionState {
         self.deadlock
-    }
-
-    /// `&mut` access to the pending ceiling modification (M7, §5.3.2). Class-C
-    /// governance configuration awaiting its notification period.
-    pub(crate) const fn pending_ceiling_modification_mut(
-        &mut self,
-    ) -> &mut Option<PendingCeilingModification> {
-        self.pending_ceiling_modification
-    }
-
-    /// `&mut` access to the pending economic policy change (§19.3). Class-C
-    /// governance configuration awaiting its notification period.
-    pub const fn pending_economic_policy_change_mut(
-        &mut self,
-    ) -> &mut Option<PendingEconomicPolicyChange> {
-        self.pending_economic_policy_change
     }
 
     /// `&mut` access to the dynamically registered outlets list (§5.9). Class-C
@@ -1257,8 +1232,6 @@ impl<'a> GovernanceClassCMut<'a> {
             next_proposal_seq: &mut *self.next_proposal_seq,
             freeze: &mut *self.freeze,
             deadlock: &mut *self.deadlock,
-            pending_ceiling_modification: &mut *self.pending_ceiling_modification,
-            pending_economic_policy_change: &mut *self.pending_economic_policy_change,
             registered_outlets: &mut *self.registered_outlets,
             outlet_interfaces: &mut *self.outlet_interfaces,
             pruning_policy: &mut *self.pruning_policy,
@@ -1285,8 +1258,8 @@ impl<'a> GovernanceClassCMut<'a> {
 /// state that MUST be mutated only through a fail-closed-persisting combinator:
 ///
 /// - `ceiling` — the capability ceiling in effect. A ceiling MODIFICATION is a
-///   downward-authorization governance leaf (`PendingCeilingModification`,
-///   §5.3.2) that must be fail-closed: a coalesce-window rollback of a ceiling
+///   downward-authorization governance leaf (the Commit that executes a
+///   `ModifyCeiling`, §5.3.2) that must be fail-closed: a coalesce-window rollback of a ceiling
 ///   tightening would silently re-widen the authorization envelope a caller
 ///   already observed as narrowed. Read-only through the seam.
 /// - `suspended_capabilities` — the per-member capability suspension set. A

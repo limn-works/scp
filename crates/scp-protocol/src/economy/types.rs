@@ -737,9 +737,9 @@ pub struct CostSchedule {
 ///
 /// Economic policy is a context setting governed through the context's
 /// governance model (spec section 5.9). Mutable by default -- changes go
-/// through governance, are logged in the event log, and take effect after a
-/// notification period. The creator may lock economic policy at creation to
-/// make it immutable.
+/// through governance, are logged in the event log, and take effect at the
+/// Commit that executes them (spec 19 §19.3). The creator may lock economic
+/// policy at creation to make it immutable.
 ///
 /// See spec section 19.3 and ADR-033.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

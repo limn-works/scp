@@ -130,34 +130,6 @@ async fn dispatch_state(
             )
             .await
         }
-        GovernanceCommand::ApplyPendingCeilingModification {
-            context_id,
-            current_timestamp,
-            reply,
-        } => {
-            handle_apply_pending_ceiling_modification_actor(
-                cell,
-                deps,
-                &context_id,
-                current_timestamp,
-                reply,
-            )
-            .await
-        }
-        GovernanceCommand::ApplyPendingEconomicPolicyChange {
-            context_id,
-            current_timestamp,
-            reply,
-        } => {
-            handle_apply_pending_economic_policy_change_actor(
-                cell,
-                deps,
-                &context_id,
-                current_timestamp,
-                reply,
-            )
-            .await
-        }
         GovernanceCommand::ExecuteGovernanceAction { payload, reply } => {
             // The Class-S cell is threaded into the execute-governance path so the
             // downstream `execute_*` leaves it reaches can later migrate onto the
@@ -322,45 +294,6 @@ async fn handle_withdraw_governance_vote_actor(
             ));
             let sketch = outcome_error_sketch(&err);
             (Outcome::err_mutated(sketch), Err(err))
-        }
-    };
-    let _ = reply.send(reply_result);
-    outcome
-}
-
-/// Handle [`GovernanceCommand::ApplyPendingCeilingModification`] (actor-shape).
-async fn handle_apply_pending_ceiling_modification_actor(
-    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
-    deps: &ActorDeps,
-    context_id: &str,
-    current_timestamp: u64,
-    reply: oneshot::Sender<Result<bool, ContextError>>,
-) -> Outcome<()> {
-    let apply_fut = crate::helpers::apply_pending_ceiling_modification(
-        cell,
-        deps,
-        context_id,
-        current_timestamp,
-    );
-    let (outcome, reply_result) = match tokio::time::timeout(HANDLER_TIMEOUT, apply_fut).await {
-        Ok(Ok(applied)) => {
-            let outcome = if applied {
-                Outcome::ok_mutated(())
-            } else {
-                Outcome::ok(())
-            };
-            (outcome, Ok(applied))
-        }
-        Ok(Err(e)) => {
-            let sketch = outcome_error_sketch(&e);
-            (Outcome::err(sketch), Err(e))
-        }
-        Err(_elapsed) => {
-            let err = ContextError::TransportTimeout(format!(
-                "apply_pending_ceiling_modification exceeded {HANDLER_TIMEOUT:?} budget for context {context_id}"
-            ));
-            let sketch = outcome_error_sketch(&err);
-            (Outcome::err(sketch), Err(err))
         }
     };
     let _ = reply.send(reply_result);
@@ -693,45 +626,6 @@ async fn handle_execute_governance_action_actor(
         }
     };
 
-    let _ = reply.send(reply_result);
-    outcome
-}
-
-/// Handle [`GovernanceCommand::ApplyPendingEconomicPolicyChange`] (actor-shape).
-async fn handle_apply_pending_economic_policy_change_actor(
-    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
-    deps: &ActorDeps,
-    context_id: &str,
-    current_timestamp: u64,
-    reply: oneshot::Sender<Result<bool, ContextError>>,
-) -> Outcome<()> {
-    let apply_fut = crate::helpers::apply_pending_economic_policy_change(
-        cell,
-        deps,
-        context_id,
-        current_timestamp,
-    );
-    let (outcome, reply_result) = match tokio::time::timeout(HANDLER_TIMEOUT, apply_fut).await {
-        Ok(Ok(applied)) => {
-            let outcome = if applied {
-                Outcome::ok_mutated(())
-            } else {
-                Outcome::ok(())
-            };
-            (outcome, Ok(applied))
-        }
-        Ok(Err(e)) => {
-            let sketch = outcome_error_sketch(&e);
-            (Outcome::err(sketch), Err(e))
-        }
-        Err(_elapsed) => {
-            let err = ContextError::TransportTimeout(format!(
-                "apply_pending_economic_policy_change exceeded {HANDLER_TIMEOUT:?} budget for context {context_id}"
-            ));
-            let sketch = outcome_error_sketch(&err);
-            (Outcome::err(sketch), Err(err))
-        }
-    };
     let _ = reply.send(reply_result);
     outcome
 }

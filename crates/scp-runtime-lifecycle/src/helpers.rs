@@ -2395,47 +2395,6 @@ pub async fn import_context(
         "import",
     );
 
-    // SECURITY (§5.3.2, §19.3): re-pin the non-backdatable notification-window
-    // floor on the UNTRUSTED import path. `observed_at` is the local
-    // commit-processing clock that anchors the mandatory notification window's
-    // lower bound (`is_effective` gates on `effective_at.max(observed_at +
-    // PERIOD)`). It rides verbatim in the signed export snapshot, so a malicious
-    // exporter could backdate BOTH `effective_at` (proposer-controlled) and
-    // `observed_at` to collapse the window to zero on import. We therefore
-    // re-pin `observed_at` to THIS importing member's local clock, restarting
-    // the window from import time (conservative/safe). This is the same
-    // re-pinning policy applied to the `cooldown_until` sanitization above.
-    //
-    // Note `observed_at` does NOT track `creation_timestamp_secs`, which is
-    // consumed VERBATIM from the signed snapshot below
-    // (`creation_timestamp_secs: export.snapshot.creation_timestamp_secs`): the
-    // two have opposite trust models. `creation_timestamp_secs` is the
-    // convergent creator-assigned value, authenticated by the snapshot
-    // signature and bounded above by the TTL (`creation + ttl`), so backdating
-    // only shortens the lifetime — verbatim is the convergent/fail-safe choice.
-    // `observed_at`, by contrast, is the LOWER bound of the notification window
-    // (`effective_at.max(observed_at + PERIOD)`), where a backdated value would
-    // COLLAPSE the window — so it must be re-pinned to a local,
-    // non-backdatable clock reading on the untrusted import path. The RESTORE
-    // path (trusted self-respawn) keeps `observed_at` verbatim — re-pinning
-    // there would let a crash-loop re-arm the window forever.
-    let sanitized_pending_ceiling_modification = export
-        .snapshot
-        .pending_ceiling_modification
-        .clone()
-        .map(|mut p| {
-            p.observed_at = now_for_validation;
-            p
-        });
-    let sanitized_pending_economic_policy_change = export
-        .snapshot
-        .pending_economic_policy_change
-        .clone()
-        .map(|mut p| {
-            p.observed_at = now_for_validation;
-            p
-        });
-
     // ADR-049 Phase 2A finalization keystone: import path is encrypted-only
     // (`broadcast_context: None` below). Derive the actor's `members` set
     // from the imported membership snapshot — `members()` enumerates the
@@ -2494,11 +2453,6 @@ pub async fn import_context(
             approved_proposals: HashMap::new(),
             freeze: export.snapshot.governance_freeze,
             deadlock: DeadlockDetectionState::default(),
-            // SECURITY: `observed_at` re-pinned to local import time (see the
-            // sanitization above) so a backdated signed export cannot collapse
-            // the §5.3.2 / §19.3 notification window on import.
-            pending_ceiling_modification: sanitized_pending_ceiling_modification,
-            pending_economic_policy_change: sanitized_pending_economic_policy_change,
             registered_outlets: export.snapshot.registered_outlets,
             outlet_interfaces: export.snapshot.outlet_interfaces,
             pruning_policy: export.snapshot.pruning_policy,
@@ -3216,8 +3170,6 @@ pub async fn restore_context(
                 approved_proposals: ctx_snapshot.approved_proposals,
                 freeze: ctx_snapshot.governance_freeze,
                 deadlock: DeadlockDetectionState::default(),
-                pending_ceiling_modification: ctx_snapshot.pending_ceiling_modification,
-                pending_economic_policy_change: ctx_snapshot.pending_economic_policy_change,
                 registered_outlets: ctx_snapshot.registered_outlets,
                 outlet_interfaces: ctx_snapshot.outlet_interfaces,
                 pruning_policy: ctx_snapshot.pruning_policy,

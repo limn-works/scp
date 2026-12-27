@@ -1576,4 +1576,239 @@ mod tests {
         assert!(policy.pricing_formula.is_none());
         assert!(validate_economic_policy_metrics(Some(&policy)).is_ok());
     }
+
+    // =======================================================================
+    // Formula evaluation acceptance criteria (SCP-157)
+    // =======================================================================
+
+    #[test]
+    fn base_cost_only_returns_base_cost() {
+        let formula = PricingFormula {
+            base_cost: Amount(42),
+            variables: vec![],
+            cap: None,
+            floor: None,
+        };
+        let metrics = ObservableMetrics::default();
+        assert_eq!(evaluate_formula(&formula, &metrics), Some(Amount(42)));
+    }
+
+    #[test]
+    fn linear_variable_coefficient_1_500_000_metric_100_adds_150() {
+        let formula = PricingFormula {
+            base_cost: Amount(0),
+            variables: vec![PricingVariable::Linear {
+                metric: PricingMetric::MemberCount,
+                coefficient: Coefficient(1_500_000),
+            }],
+            cap: None,
+            floor: None,
+        };
+        let metrics = ObservableMetrics {
+            member_count: 100,
+            ..ObservableMetrics::default()
+        };
+        assert_eq!(evaluate_formula(&formula, &metrics), Some(Amount(150)));
+    }
+
+    #[test]
+    fn step_variable_metric_75_adds_11() {
+        let formula = PricingFormula {
+            base_cost: Amount(0),
+            variables: vec![PricingVariable::Step {
+                metric: PricingMetric::SenderVelocity,
+                thresholds: vec![(10, Amount(1)), (50, Amount(10)), (200, Amount(100))],
+            }],
+            cap: None,
+            floor: None,
+        };
+        let metrics = ObservableMetrics {
+            sender_velocity: 75,
+            ..ObservableMetrics::default()
+        };
+        assert_eq!(evaluate_formula(&formula, &metrics), Some(Amount(11)));
+    }
+
+    #[test]
+    fn cap_enforcement_clamps_result() {
+        let formula = PricingFormula {
+            base_cost: Amount(500),
+            variables: vec![PricingVariable::Linear {
+                metric: PricingMetric::MemberCount,
+                coefficient: Coefficient(1_000_000),
+            }],
+            cap: Some(Amount(600)),
+            floor: None,
+        };
+        let metrics = ObservableMetrics {
+            member_count: 500,
+            ..ObservableMetrics::default()
+        };
+        assert_eq!(evaluate_formula(&formula, &metrics), Some(Amount(600)));
+    }
+
+    #[test]
+    fn floor_enforcement_raises_result() {
+        let formula = PricingFormula {
+            base_cost: Amount(1),
+            variables: vec![],
+            cap: None,
+            floor: Some(Amount(100)),
+        };
+        let metrics = ObservableMetrics::default();
+        assert_eq!(evaluate_formula(&formula, &metrics), Some(Amount(100)));
+    }
+
+    #[test]
+    fn multiple_variables_are_additive() {
+        let formula = PricingFormula {
+            base_cost: Amount(10),
+            variables: vec![
+                PricingVariable::Linear {
+                    metric: PricingMetric::ContextMessageRate,
+                    coefficient: Coefficient(1_000_000),
+                },
+                PricingVariable::Linear {
+                    metric: PricingMetric::MemberCount,
+                    coefficient: Coefficient(500_000),
+                },
+                PricingVariable::Step {
+                    metric: PricingMetric::SenderVelocity,
+                    thresholds: vec![(5, Amount(20))],
+                },
+            ],
+            cap: None,
+            floor: None,
+        };
+        let metrics = ObservableMetrics {
+            context_message_rate: 30,
+            member_count: 40,
+            sender_velocity: 10,
+            ..ObservableMetrics::default()
+        };
+        assert_eq!(evaluate_formula(&formula, &metrics), Some(Amount(80)));
+    }
+
+    #[test]
+    fn negative_coefficient_reduces_cost_without_underflow() {
+        let formula = PricingFormula {
+            base_cost: Amount(50),
+            variables: vec![PricingVariable::Linear {
+                metric: PricingMetric::MemberCount,
+                coefficient: Coefficient(-2_000_000),
+            }],
+            cap: None,
+            floor: None,
+        };
+        let metrics = ObservableMetrics {
+            member_count: 100,
+            ..ObservableMetrics::default()
+        };
+        assert_eq!(evaluate_formula(&formula, &metrics), Some(Amount(0)));
+    }
+
+    #[test]
+    fn cross_party_determinism_same_inputs_produce_identical_amount() {
+        let formula = PricingFormula {
+            base_cost: Amount(100),
+            variables: vec![
+                PricingVariable::Linear {
+                    metric: PricingMetric::ContextMessageRate,
+                    coefficient: Coefficient(1_500_000),
+                },
+                PricingVariable::Step {
+                    metric: PricingMetric::SenderVelocity,
+                    thresholds: vec![(10, Amount(5)), (50, Amount(50)), (200, Amount(500))],
+                },
+                PricingVariable::Linear {
+                    metric: PricingMetric::StorageUsage,
+                    coefficient: Coefficient(-100_000),
+                },
+            ],
+            cap: Some(Amount(10_000)),
+            floor: Some(Amount(50)),
+        };
+
+        let metrics = ObservableMetrics {
+            context_message_rate: 42,
+            member_count: 100,
+            relay_queue_depth: 500,
+            time_of_day: 14,
+            sender_velocity: 75,
+            storage_usage: 1_000,
+        };
+
+        let payer_result = evaluate_formula(&formula, &metrics);
+        let receiver_result = evaluate_formula(&formula, &metrics);
+
+        assert_eq!(payer_result, receiver_result);
+
+        let payer_amount = payer_result.unwrap();
+        let receiver_amount = receiver_result.unwrap();
+        assert_eq!(payer_amount.0, receiver_amount.0);
+        assert_eq!(
+            payer_amount.0.to_le_bytes(),
+            receiver_amount.0.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn cap_takes_precedence_over_floor_in_degenerate_config() {
+        let formula = PricingFormula {
+            base_cost: Amount(50),
+            variables: vec![],
+            cap: Some(Amount(10)),
+            floor: Some(Amount(100)),
+        };
+        let metrics = ObservableMetrics::default();
+        assert_eq!(evaluate_formula(&formula, &metrics), Some(Amount(10)));
+    }
+
+    #[test]
+    fn linear_evaluation_uses_integer_division_only() {
+        let formula = PricingFormula {
+            base_cost: Amount(0),
+            variables: vec![PricingVariable::Linear {
+                metric: PricingMetric::MemberCount,
+                coefficient: Coefficient(999_999),
+            }],
+            cap: None,
+            floor: None,
+        };
+        let metrics = ObservableMetrics {
+            member_count: 1,
+            ..ObservableMetrics::default()
+        };
+        assert_eq!(evaluate_formula(&formula, &metrics), Some(Amount(0)));
+    }
+
+    #[test]
+    fn step_thresholds_are_cumulative() {
+        let formula = PricingFormula {
+            base_cost: Amount(0),
+            variables: vec![PricingVariable::Step {
+                metric: PricingMetric::SenderVelocity,
+                thresholds: vec![
+                    (10, Amount(1)),
+                    (50, Amount(10)),
+                    (100, Amount(100)),
+                    (200, Amount(1000)),
+                ],
+            }],
+            cap: None,
+            floor: None,
+        };
+
+        let metrics = ObservableMetrics {
+            sender_velocity: 100,
+            ..ObservableMetrics::default()
+        };
+        assert_eq!(evaluate_formula(&formula, &metrics), Some(Amount(111)));
+
+        let metrics = ObservableMetrics {
+            sender_velocity: 200,
+            ..ObservableMetrics::default()
+        };
+        assert_eq!(evaluate_formula(&formula, &metrics), Some(Amount(1111)));
+    }
 }

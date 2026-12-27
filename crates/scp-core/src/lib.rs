@@ -390,7 +390,6 @@ pub mod economy {
     pub use scp_protocol::economy::budget::*;
     pub use scp_protocol::economy::estimate::*;
     pub use scp_protocol::economy::policy::*;
-    pub use scp_protocol::economy::pricing::*;
     pub use scp_protocol::economy::types::*;
     // Async modules from scp-runtime.
     pub use scp_runtime_types::economy::adapter;

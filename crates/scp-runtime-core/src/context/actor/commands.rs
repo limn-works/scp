@@ -1444,33 +1444,6 @@ pub enum GovernanceCommand {
         >,
     },
 
-    /// Applies a pending ceiling modification whose notification period
-    /// has expired. Mirrors
-    /// `governance_helpers::apply_pending_ceiling_modification`.
-    /// Returns `true` iff a pending modification was applied.
-    ApplyPendingCeilingModification {
-        /// Context identifier string.
-        context_id: String,
-        /// Current timestamp (seconds). Caller supplies to keep the
-        /// handler pure / deterministic across clock sources.
-        current_timestamp: u64,
-        /// Oneshot reply channel.
-        reply: oneshot::Sender<Result<bool, ContextError>>,
-    },
-
-    /// Applies a pending economic-policy change whose notification
-    /// period has expired. Mirrors
-    /// `governance_helpers::apply_pending_economic_policy_change`.
-    /// Returns `true` iff a pending change was applied.
-    ApplyPendingEconomicPolicyChange {
-        /// Context identifier string.
-        context_id: String,
-        /// Current timestamp (seconds).
-        current_timestamp: u64,
-        /// Oneshot reply channel.
-        reply: oneshot::Sender<Result<bool, ContextError>>,
-    },
-
     /// Tombstones a migrated context after the grace period expires.
     /// Mirrors
     /// `governance_helpers::tombstone_migrated_context`.

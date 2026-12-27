@@ -122,22 +122,22 @@ fn ctx_hex(byte: u8) -> String {
 }
 
 // ------------------------------------------------------------------
-// execute_modify_ceiling — propose-time ceiling-entry grammar gate
-// (spec §5.3.1.1 / §5.3.2). A malformed proposed ceiling is rejected
-// at PROPOSE/STAGE time (before the 72h notification window), and no
-// pending modification is staged. A well-formed proposal stages.
+// execute_modify_ceiling and execute_set_economic_policy — the
+// `ProposalNotRecorded` refusal (spec 05 §5.3.2 item 4, spec 19 §19.3).
+// No code records a proposal yet (stub, SCP-329), so each executor runs
+// its own checks and then refuses, changing no state.
 // ------------------------------------------------------------------
 
-/// Build an ACTIVE, `Governed`-ceiling-policy cell so `execute_modify_ceiling`
-/// reaches its staging logic. The default `ContextParams` ceiling policy is
-/// `Immutable`; ceiling modification requires `Governed`.
-fn active_governed_cell(ctx_byte: u8) -> ClassSCell {
+/// Build an ACTIVE state whose genesis declares `ceiling_policy`.
+fn active_state(
+    ctx_byte: u8,
+    ceiling_policy: scp_protocol::context::params::CeilingPolicy,
+) -> PerContextState {
     let mut state = fresh_state(ctx_byte);
     let params = scp_protocol::context::params::ContextParams {
-        ceiling_policy: scp_protocol::context::params::CeilingPolicy::Governed,
+        ceiling_policy,
         ..scp_protocol::context::params::ContextParams::for_test()
     };
-    // Replace the handle with one carrying the Governed policy, then activate.
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_hex(ctx_byte),
         scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
@@ -146,7 +146,15 @@ fn active_governed_cell(ctx_byte: u8) -> ClassSCell {
         .handle
         .transition_to(&scp_protocol::context::ContextState::Active)
         .expect("transition to Active");
-    ClassSCell::new_for_test(state)
+    state
+}
+
+/// Build an ACTIVE cell whose genesis declares `ceiling_policy`.
+fn active_cell(
+    ctx_byte: u8,
+    ceiling_policy: scp_protocol::context::params::CeilingPolicy,
+) -> ClassSCell {
+    ClassSCell::new_for_test(active_state(ctx_byte, ceiling_policy))
 }
 
 fn ceiling_commit_meta() -> scp_runtime_core::context::shared::governance::CommitMeta<'static> {
@@ -155,6 +163,266 @@ fn ceiling_commit_meta() -> scp_runtime_core::context::shared::governance::Commi
         actor_did: "did:example:admin",
         timestamp_secs: 1_700_000_000,
     }
+}
+
+/// An event-log provider that counts every append it receives.
+struct CountingEventLog(Arc<std::sync::atomic::AtomicUsize>);
+#[async_trait::async_trait]
+impl scp_runtime_core::context::builder::ContextEventLogProvider for CountingEventLog {
+    fn event_log_entries(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<Option<Vec<scp_event_log::Event>>, ContextError> {
+        Ok(None)
+    }
+
+    async fn init_event_log(
+        &self,
+        _id: &[u8; 32],
+    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+        Ok(())
+    }
+    async fn append_event(
+        &self,
+        _id: &[u8; 32],
+        _event_type: scp_event_log::EventType,
+        _actor: &str,
+        _payload: scp_event_log::EventPayload,
+        _timestamp_secs: u64,
+    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    async fn destroy_event_log(
+        &self,
+        _id: &[u8; 32],
+    ) -> Result<(), scp_protocol::context::builder::ContextCreationError> {
+        Ok(())
+    }
+}
+
+/// Deps whose event log counts appends, with the counter.
+async fn counting_deps() -> (ActorDeps, Arc<std::sync::atomic::AtomicUsize>) {
+    let appends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let deps = build_deps_with_event_log(
+        Box::new(OkPersistence),
+        Box::new(CountingEventLog(Arc::clone(&appends))),
+    )
+    .await;
+    (deps, appends)
+}
+
+/// Dispatch an approved `action` through the production executor path, as
+/// `every_governance_action_leaves_the_three_fields_unchanged` does.
+async fn dispatch_approved(
+    cell: &mut ClassSCell,
+    deps: &ActorDeps,
+    ctx_byte: u8,
+    action: scp_protocol::context::governance::GovernanceAction,
+) -> Result<scp_runtime_core::context::state::GovernanceActionResult, ContextError> {
+    use scp_protocol::context::governance::{GovernanceProposal, ProposalStatus};
+    let context_id = ctx_hex(ctx_byte);
+    let proposer = DID("did:example:admin".to_owned());
+    let created_at = 1_700_000_000;
+    let action_bytes = scp_protocol::jcs::to_vec(&action, scp_protocol::jcs::IntegerBound::Exact)
+        .expect("action encodes");
+    let proposal = GovernanceProposal {
+        proposal_id: scp_protocol::context::governance::compute_proposal_id(
+            &context_id,
+            &proposer,
+            &action_bytes,
+            created_at,
+        ),
+        context_id: context_id.clone(),
+        proposer_did: proposer.clone(),
+        action,
+        status: ProposalStatus::Approved,
+        created_at,
+        voting_deadline: created_at + 3_600,
+        approvals: Vec::new(),
+        rejections: Vec::new(),
+        created_at_epoch: None,
+    };
+    let executed = crate::helpers::ExecutedProposal::new(&proposal, &proposer)
+        .expect("the action hashes to its proposal id");
+    crate::helpers::dispatch_governance_action(cell, deps, &context_id, &executed, None, None).await
+}
+
+/// What a refused execution must leave unchanged: the ceiling and the
+/// economic policy in effect, the appends, and the mutation epoch.
+fn observed(
+    cell: &ClassSCell,
+    appends: &std::sync::atomic::AtomicUsize,
+) -> (
+    scp_protocol::context::roles::CapabilityCeiling,
+    Option<scp_protocol::economy::types::EconomicPolicy>,
+    usize,
+    u64,
+) {
+    (
+        cell.role_state.ceiling().clone(),
+        cell.governance().economic_policy.clone(),
+        appends.load(std::sync::atomic::Ordering::SeqCst),
+        cell.mutation_epoch(),
+    )
+}
+
+/// A policy that reads only observable metrics, `locked` as given.
+fn economic_policy(locked: bool) -> scp_protocol::economy::types::EconomicPolicy {
+    use scp_protocol::economy::types::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
+    EconomicPolicy {
+        locked,
+        cost_schedule: CostSchedule {
+            currency: CurrencyCode::from_code("USD").expect("USD is a currency code"),
+            per_message: Some(Amount::new(3)),
+            per_outlet_call: None,
+            per_join: None,
+            per_period: None,
+            per_byte_stored: None,
+        },
+        payment_adapters: Vec::new(),
+        pricing_formula: None,
+        payee: DID("did:example:admin".to_owned()),
+    }
+}
+
+/// Spec 05 §5.3.2 item 4: a well-formed `ModifyCeiling` under a `Governed`
+/// ceiling policy whose proposal no Commit recorded is refused with
+/// `ProposalNotRecorded`, and the ceiling, the event log and the mutation
+/// epoch are as they were.
+#[tokio::test]
+async fn modify_ceiling_without_a_recorded_proposal_is_refused_and_changes_nothing() {
+    use scp_protocol::context::governance::GovernanceAction;
+    use scp_protocol::context::roles::Capability;
+
+    let (deps, appends) = counting_deps().await;
+    let mut cell = active_cell(0xC2, scp_protocol::context::params::CeilingPolicy::Governed);
+    let new_ceiling = vec![
+        Capability::MessagesRead,
+        Capability::Custom("payments:approve".to_owned()),
+        Capability::Custom("billing:*".to_owned()),
+    ];
+    assert_ne!(
+        cell.role_state.ceiling(),
+        &scp_protocol::context::roles::CapabilityCeiling::new(new_ceiling.clone()),
+        "non-vacuity: the proposed ceiling differs from the one in effect"
+    );
+    let before = observed(&cell, &appends);
+    let res = dispatch_approved(
+        &mut cell,
+        &deps,
+        0xC2,
+        GovernanceAction::ModifyCeiling {
+            new_ceiling: new_ceiling.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&res, Err(ContextError::ProposalNotRecorded { proposal_id }) if proposal_id.len() == 64),
+        "{res:?}"
+    );
+    assert_eq!(observed(&cell, &appends), before);
+}
+
+/// A malformed proposed ceiling entry keeps its `InvalidState` refusal, which
+/// comes before the `ProposalNotRecorded` refusal and before the
+/// `Governed` check.
+#[tokio::test]
+async fn modify_ceiling_with_a_malformed_entry_is_refused_before_the_unrecorded_check() {
+    use scp_protocol::context::params::CeilingPolicy;
+    use scp_protocol::context::roles::Capability;
+
+    for policy in [CeilingPolicy::Governed, CeilingPolicy::Immutable] {
+        for malformed in [
+            Capability::Custom("payments".to_owned()), // no colon
+            Capability::Custom("*:*".to_owned()),      // stray wildcard resource
+            Capability::Custom("a:b:c".to_owned()),    // multi-colon (3 segments)
+        ] {
+            let cell = active_cell(0xC1, policy);
+            let res = crate::helpers::execute_modify_ceiling(
+                &cell,
+                &[Capability::MessagesRead, malformed.clone()],
+                &ceiling_commit_meta().pid,
+            );
+            assert!(
+                matches!(&res, Err(ContextError::InvalidState(m)) if m.contains("malformed")),
+                "{malformed:?} under {policy:?}: {res:?}"
+            );
+        }
+    }
+}
+
+/// A well-formed `ModifyCeiling` under a ceiling policy that is not
+/// `Governed` keeps its `PermissionDenied` refusal, which comes before the
+/// `ProposalNotRecorded` refusal.
+#[tokio::test]
+async fn modify_ceiling_under_an_immutable_policy_is_refused_before_the_unrecorded_check() {
+    use scp_protocol::context::roles::Capability;
+
+    let cell = active_cell(
+        0xC3,
+        scp_protocol::context::params::CeilingPolicy::Immutable,
+    );
+    let res = crate::helpers::execute_modify_ceiling(
+        &cell,
+        &[Capability::MessagesRead],
+        &ceiling_commit_meta().pid,
+    );
+    assert!(
+        matches!(&res, Err(ContextError::PermissionDenied(m)) if m == "ceiling_policy is not Governed"),
+        "{res:?}"
+    );
+}
+
+/// Spec 19 §19.3: a `SetEconomicPolicy` whose proposal no Commit recorded is
+/// refused with `ProposalNotRecorded`, and the policy in effect, the event
+/// log and the mutation epoch are as they were.
+#[tokio::test]
+async fn set_economic_policy_without_a_recorded_proposal_is_refused_and_changes_nothing() {
+    use scp_protocol::context::governance::GovernanceAction;
+
+    let (deps, appends) = counting_deps().await;
+    let mut cell = active_cell(
+        0xC4,
+        scp_protocol::context::params::CeilingPolicy::Immutable,
+    );
+    let before = observed(&cell, &appends);
+    assert_eq!(before.1, None, "non-vacuity: no policy is in effect yet");
+    let res = dispatch_approved(
+        &mut cell,
+        &deps,
+        0xC4,
+        GovernanceAction::SetEconomicPolicy {
+            policy: economic_policy(false),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&res, Err(ContextError::ProposalNotRecorded { proposal_id }) if proposal_id.len() == 64),
+        "{res:?}"
+    );
+    assert_eq!(observed(&cell, &appends), before);
+}
+
+/// A locked policy in effect keeps its `PermissionDenied` refusal, which
+/// comes before the `ProposalNotRecorded` refusal.
+#[tokio::test]
+async fn set_economic_policy_over_a_locked_policy_is_refused_before_the_unrecorded_check() {
+    let mut state = active_state(
+        0xC6,
+        scp_protocol::context::params::CeilingPolicy::Immutable,
+    );
+    state.governance_mut().economic_policy = Some(economic_policy(true));
+    let cell = ClassSCell::new_for_test(state);
+    let res = crate::helpers::execute_set_economic_policy(
+        &cell,
+        &economic_policy(false),
+        &ceiling_commit_meta().pid,
+    );
+    assert!(
+        matches!(&res, Err(ContextError::PermissionDenied(m)) if m == "economic policy is locked and cannot be changed"),
+        "{res:?}"
+    );
 }
 
 /// A suspension of a DID in the membership but not in the role state (a
@@ -225,79 +493,6 @@ async fn suspending_a_membership_only_did_is_refused() {
         cell.role_state
             .suspended_for(member.as_ref())
             .is_some_and(|s| s.contains(&Capability::MessagesRead))
-    );
-}
-
-#[tokio::test]
-async fn execute_modify_ceiling_rejects_malformed_proposal_at_propose_time() {
-    use scp_protocol::context::roles::Capability;
-
-    let deps = build_deps(Box::new(OkPersistence)).await;
-    let ctx_id = ctx_hex(0xC1);
-
-    // Each malformed entry must be rejected BEFORE staging.
-    for malformed in [
-        Capability::Custom("payments".to_owned()), // no colon
-        Capability::Custom("*:*".to_owned()),      // stray wildcard resource
-        Capability::Custom("a:b:c".to_owned()),    // multi-colon (3 segments)
-    ] {
-        let mut cell = active_governed_cell(0xC1);
-        let new_ceiling = vec![Capability::MessagesRead, malformed.clone()];
-        let res = crate::helpers::execute_modify_ceiling(
-            &mut cell,
-            &deps,
-            &ctx_id,
-            &new_ceiling,
-            ceiling_commit_meta(),
-        )
-        .await;
-        assert!(
-            matches!(res, Err(ContextError::InvalidState(_))),
-            "malformed proposed ceiling entry {malformed:?} must be rejected at \
-                 propose time: {res:?}"
-        );
-        // Fail-closed: nothing was staged.
-        assert!(
-            cell.governance().pending_ceiling_modification.is_none(),
-            "a rejected malformed ceiling proposal must NOT stage a pending \
-                 modification (entry {malformed:?})"
-        );
-    }
-}
-
-#[tokio::test]
-async fn execute_modify_ceiling_stages_wellformed_proposal() {
-    use scp_protocol::context::roles::Capability;
-
-    let deps = build_deps(Box::new(OkPersistence)).await;
-    let ctx_id = ctx_hex(0xC2);
-    let mut cell = active_governed_cell(0xC2);
-
-    let new_ceiling = vec![
-        Capability::MessagesRead,
-        Capability::Custom("payments:approve".to_owned()),
-        Capability::Custom("billing:*".to_owned()),
-    ];
-    let res = crate::helpers::execute_modify_ceiling(
-        &mut cell,
-        &deps,
-        &ctx_id,
-        &new_ceiling,
-        ceiling_commit_meta(),
-    )
-    .await;
-    assert!(
-        res.is_ok(),
-        "well-formed ceiling proposal must stage: {res:?}"
-    );
-    let pending = cell
-        .governance()
-        .pending_ceiling_modification
-        .as_ref()
-        .expect("well-formed proposal stages a pending modification");
-    assert_eq!(
-        pending.new_capabilities, new_ceiling,
-        "staged pending modification carries the proposed capabilities verbatim"
     );
 }
 
@@ -882,8 +1077,10 @@ async fn three_field_cell(
 /// `capability_requirements`, `metadata_visibility` and `projection_policy`
 /// as they were. Each action gets the fixture its executor needs (the
 /// ceiling, the roster, the MLS group, the governance model and the state it
-/// acts on, see [`three_field_cell`]), so every one of the 31 runs its
-/// executor to success: no variant is left that only a refusal exercised.
+/// acts on, see [`three_field_cell`]), so each of the 31 but two runs its
+/// executor to success. `ModifyCeiling` and `SetEconomicPolicy` run their
+/// executor to the `ProposalNotRecorded` refusal, because no code records a
+/// proposal yet (stub, SCP-329).
 #[tokio::test]
 async fn every_governance_action_leaves_the_three_fields_unchanged() {
     use scp_protocol::context::governance::{GovernanceAction, GovernanceProposal, ProposalStatus};
@@ -900,6 +1097,7 @@ async fn every_governance_action_leaves_the_three_fields_unchanged() {
     let deps = build_deps(Box::new(OkPersistence)).await;
     let proposer = DID("did:example:admin".to_owned());
     let mut applied = std::collections::BTreeSet::new();
+    let mut unrecorded = std::collections::BTreeSet::new();
     for (byte, action) in (0x40_u8..).zip(actions) {
         let name = action.variant_name();
         let mut cell = three_field_cell(byte, &deps, &action).await;
@@ -958,16 +1156,28 @@ async fn every_governance_action_leaves_the_three_fields_unchanged() {
             }),
         )
         .await;
-        if outcome.is_ok() {
-            applied.insert(name);
+        match outcome {
+            Ok(_) => {
+                applied.insert(name);
+            }
+            Err(ContextError::ProposalNotRecorded { .. }) => {
+                unrecorded.insert(name);
+            }
+            Err(_) => {}
         }
         assert_eq!(three_fields(&cell), before, "{name} changed a field");
     }
-    // Non-vacuity: every variant reached its executor and applied, so the
-    // comparison saw each executor's writes.
+    // Non-vacuity: every variant reached its executor, and every one but the
+    // two the stub refuses applied, so the comparison saw each executor's
+    // writes.
+    assert_eq!(
+        unrecorded,
+        std::collections::BTreeSet::from(["ModifyCeiling", "SetEconomicPolicy"]),
+        "only the two actions SCP-329 records are refused as unrecorded"
+    );
     assert_eq!(
         applied.len(),
-        actions_count,
-        "every variant applied; the ones that did: {applied:?}"
+        actions_count - unrecorded.len(),
+        "every other variant applied; the ones that did: {applied:?}"
     );
 }

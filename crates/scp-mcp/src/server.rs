@@ -2297,7 +2297,6 @@ pub(crate) const fn affected_resources(event: &ContextEvent) -> AffectedResource
         | ContextEvent::WriteAccessRestored { .. }
         | ContextEvent::CapabilitiesSuspended { .. }
         | ContextEvent::GovernanceActionExecuted { .. }
-        | ContextEvent::CeilingChangeNotification { .. }
         | ContextEvent::ConsequenceTriggered { .. }
         | ContextEvent::ConsequenceEnforced { .. }
         | ContextEvent::ContextMigrationStarted { .. }
@@ -2317,7 +2316,6 @@ pub(crate) const fn affected_resources(event: &ContextEvent) -> AffectedResource
         ContextEvent::MessageSent { .. }
         | ContextEvent::MessageReceived { .. }
         | ContextEvent::ContentKeysRotated { .. }
-        | ContextEvent::EconomicPolicyChangeNotification { .. }
         | ContextEvent::VoteWithdrawn { .. }
         | ContextEvent::ProposalTimedOut { .. }
         | ContextEvent::DeadlockDetected { .. }
