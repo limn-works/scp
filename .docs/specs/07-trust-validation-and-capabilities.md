@@ -512,8 +512,8 @@ Response 200 OK:
       "attestation_count":           5,
       "updated_at":                  1709654400,
       "event_log_root":             "<32 bytes, hex-encoded>",
-      "signer_public_key":          "<2,689 bytes, hex-encoded>",
-      "signature":                  "<4,732 bytes, hex-encoded>"
+      "signer_public_key":          "<2,689 bytes, unpadded base64url>",
+      "signature":                  "<4,732 bytes, unpadded base64url>"
     }
   ],
   "total": 7,
@@ -567,7 +567,7 @@ All checks are mechanical — no judgment, no discretion, no governance vote. Th
 
 - The admitting context fetches from the agent's service endpoint — bounded by one fetch per admission attempt. No amplification vector.
 - Source contexts only produce statements for opted-in members. No unauthenticated statement generation.
-- Statement size is bounded: a statement takes about 7,600 bytes, its key and its signature being 7,421 of them, and about 15 KB in the hexadecimal JSON the endpoint serves. 100 contexts take about 1.5 MB, one default page of the endpoint (served from the endpoint the entry names, not carried inline in the service record).
+- Statement size is bounded: a statement takes about 7,600 bytes, its key and its signature being 7,421 of them, and about 10.5 KB in the JSON the endpoint serves, which writes both in base64url (9,896 characters). 100 contexts take about 1.05 MB, one default page of the endpoint (served from the endpoint the entry names, not carried inline in the service record).
 
 **Example admission policy:**
 

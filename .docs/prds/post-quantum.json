@@ -164,7 +164,7 @@
       "description": "`09-security-model.md` §9.5 \"Composite signature\": key generation, signing and verification for `id-MLDSA87-ECDSA-P384-SHA512` of RFC 10073. The arithmetic stays in `scp-crypto`, as P-256's does. `deny.toml` admits the ML-DSA library only as a dependency of `scp-crypto`; a human approves that change to `deny.toml` before it merges. The function takes a message and a context string, so MLS and SCP callers share it. File locations and type names are indicators.",
       "acceptanceCriteria": [
         "A public key encodes in 2,689 bytes and a signature in at most 4,730 bytes, asserted over 1,000 generated signatures",
-        "Verification passes on the RFC 10073 test vector for `id-MLDSA87-ECDSA-P384-SHA512`",
+        "Verification passes on the RFC 10073 test vector, and the signed representative equals the `M'` bytes §9.5 prints, for `id-MLDSA87-ECDSA-P384-SHA512`",
         "Verification fails, one test each, when the ML-DSA-87 part alone is wrong, when the P-384 part alone is wrong, when `s` is in the high half, when the DER is not the one DER encoding, when a byte follows the DER, and when the context string differs",
         "Every signature the signer returns has `s` at most n/2",
         "Decoding a public key refuses any length but 2,689 bytes, and refuses a P-384 point whose leading byte is not `0x04`, that is off the curve, or that is the point at infinity: one test each",
@@ -562,7 +562,7 @@
         "`sign` under a `CompositeSigning` handle returns a 4,732-byte field that verifies over the message and context string given, on each shipped custody",
         "`sign` refuses a `CompositeKeyEvent` handle, and `sign_change` refuses a `CompositeSigning` handle, each with the wrong-key-type error",
         "The encrypted key file writes `0x07` and `0x08` and refuses `0x02` to `0x05`, and the custody record writes `6` and `7` and refuses `2`, `3` and `4` (`17-persistence-and-storage.md` §17.8 and §17.3)",
-        "`derive_pseudonym` keys the HMAC from the `#active` key's seed, matches the vectors `25-test-vectors.md` prints for it, and refuses a `CompositeKeyEvent` handle (`09-security-model.md` §9.10.4.A)",
+        "`generate_identity_keypair` mints a `CompositeSigning` key with role `0x01`; `derive_pseudonym` keys the HMAC from that key's seed, matches the vectors `25-test-vectors.md` prints for it, and refuses a `CompositeKeyEvent` handle (`09-security-model.md` §9.10.4.A)",
         "The Swift and Kotlin adapters store each seed encrypted as `17-persistence-and-storage.md` §17.8 states, and the browser client under a non-extractable AES-256-GCM key: a unit test per adapter reads the stored bytes and finds no seed",
         "PyO3, napi and UniFFI each expose the callback under the method name their naming rule gives, and a test per bridge drives it through a host fake",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
@@ -574,7 +574,7 @@
       ],
       "blockedBy": [
         "PQ-005",
-        "PQ-010"
+        "PQ-013"
       ],
       "sources": [
         {
@@ -612,12 +612,14 @@
       "acceptanceCriteria": [
         "An envelope encodes in 95 bytes and a vector in `25-test-vectors.md` fixes one for a given seed, unlock secret and nonce",
         "Opening refuses, one test each: another version byte, another length, a changed `key_algorithm`, `unlock_method` or `key_id`, a wrong unlock secret, and a seed whose derived `key_id` differs from the envelope's",
-        "`Identity::create` and `Recovery::begin` return `IdentityError::SecondUnlockRequired` (SCP-IDENT-1137) and sign nothing when a root member has one envelope, when the second method depends on the first passkey, or when a reachability test did not run: one test each",
+        "`Identity::create` and `Recovery::begin` return `IdentityError::SecondUnlockRequired` (SCP-IDENT-1137) and sign nothing when a root member has one envelope, when the second method is a credential whose backup-eligible flag is set, when a `Headless` root member's first method is not an `Hsm`, or when a reachability test did not run: one test each",
         "`PaperBackup` shows 24 BIP39 words for a random 32-byte secret, and the words alone derive no key: a test opens the envelope with them and shows that the secret differs from the seed",
         "The adapter refuses a PRF output whose authenticator data has the user-verification flag clear, and one whose length is not 32 bytes: one test each",
         "Two members of one identity receive credentials whose `user.id` values differ and equal `identifier ‖ key_id`",
         "The service record carries at most one `ScpSeedEnvelopes` entry in the form `03-identity.md` §3.10.13 fixes, holds no envelope whose unlock method is `EncryptedOfflineBackup`, and a reader that meets a malformed one keeps the record",
         "A next-set custody seals an SLH-DSA seed, reveals a 48-byte public key and signs `sign_change` and `sign_probe` under `SCP-RECOVERY-SIGNATURE-V1`; `next_set_custody_conformance!()` passes on it",
+        "A credential that reports no PRF support during `Identity::create` makes the SDK compose the inception again with another method and create every credential again under the new identifier: a test asserts that each surviving credential's `user.id` carries the published identifier",
+        "A generated passphrase of the encrypted offline backup is 24 BIP39 words of 32 random bytes",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
@@ -668,7 +670,7 @@
         "The preimage holds the 13 fields of §9.7.4.2 in order, and vectors in `25-test-vectors.md` fix an inception, a `KeyState`, a `CommitmentRollover` and a `RootRecovery`",
         "`grep -rnw 'SignatureForm\\|WebAuthnAssertion\\|key_event_challenge' crates/ bindings/` returns 0",
         "Validation refuses, one test each: a composite signature with either part wrong, a root signature that names `SlhDsaSha2_192s`, a reveal signature that names the composite, an algorithm list shorter than its index list, an installed key whose `key_id` differs from its snapshot entry, a key entry no event on the chain installed, and a signature made under another context string",
-        "`MAX_ROOT_SET_SIZE` is 12, `MAX_NEXT_SET_SIZE` 5, `MAX_EVENT_BYTES` 245,760, `MAX_EVENTS_PER_SUFFIX_RETAINED` 256 and `MAX_EVENTS_PER_FRAME` 16, and a test encodes the largest `RootRecovery` those set sizes admit and shows that it fits `MAX_EVENT_BYTES`",
+        "`MAX_ROOT_SET_SIZE` is 9, `MAX_NEXT_SET_SIZE` 5, `MAX_EVENT_BYTES` 245,760, `MAX_EVENTS_PER_SUFFIX_RETAINED` 256 and `MAX_EVENTS_PER_FRAME` 16, and a test encodes the largest `RootRecovery` those set sizes admit and shows that it fits `MAX_EVENT_BYTES`",
         "A `Device` entry names a wrapping key by `wrapping_key_id`, and a `Host` entry names a host key and its host wrapping key by id: a test decodes one of each",
         "`KeyEventSigner` hands a signer the preimage and a context string, never a digest, and `HostKeyFingerprint` hashes `host_key_id ‖ host_wrap_key_id`",
         "The crate builds for `wasm32-unknown-unknown`",
@@ -715,9 +717,9 @@
         "crates/scp-crypto/src/p256.rs",
         ".docs/specs/25-test-vectors.md"
       ],
-      "description": "ADR-073 decisions 12 and 13. SCP-407 builds a P-256 signer and a verifier for each family of artifact the `#active` key signs. This story moves each to the composite over the full §9.5.1 preimage with the context string §9.5 names, and widens each wire field to the 4,732-byte signature field. It covers the inner envelope, the service record, attestations, participation profiles, UCANs, key requests, push registrations, bridge registrations, handle requests and DID-auth responses. RCTX-061 defines its own attestation; PQ-013 owns key events, PQ-015 host-key records and PQ-008 governance records. File locations and type names are indicators.",
+      "description": "ADR-073 decisions 12 and 13. SCP-407 builds a P-256 signer and a verifier for each family of artifact the `#active` key signs. This story moves each to the composite over the full §9.5.1 preimage with the context string §9.5 names, and widens each wire field to the 4,732-byte signature field. The families are every separator in the tables of SCP-407's pull requests, and these, which SCP-407 does not build: the service record, KeyPackage sets, push registrations and deregistrations, bridge registrations, hole-punch messages, handle requests, DID-auth responses, the context metadata record, subscriber registrations, broadcast epoch advances, ephemeral-deletion requests, list approvals, genesis signatures and consents, outlet registration headers and the Play Integrity verdict record. RCTX-061 defines its own attestation; PQ-013 owns key events, PQ-015 the records a host key signs, head records, founding confirmations and block lists among them, and PQ-008 governance records. File locations and type names are indicators.",
       "acceptanceCriteria": [
-        "Each family the description names signs and verifies under the composite, and its verifier refuses a signature over the SHA-256 of the preimage, one made under another context string, and one whose P-384 part alone verifies: three tests per family",
+        "Each family the description names or refers to signs and verifies under the composite, and its verifier refuses a signature over the SHA-256 of the preimage, one made under another context string, and one whose P-384 part alone verifies: three tests per family",
         "A UCAN's header carries `alg` `SCP-MLDSA87-ES384`, and a token with `ES256` or `EdDSA` is refused before its signature is read",
         "A UCAN's identifier does not cover its signature: two valid signatures over one token give one identifier",
         "The participation signer derives a composite key from the 32-byte `signer_seed` of `07-trust-validation-and-capabilities.md` §7.3.2.1, and a vector fixes it",
@@ -733,7 +735,6 @@
       ],
       "blockedBy": [
         "PQ-011",
-        "PQ-013",
         "SCP-407"
       ],
       "sources": [
@@ -778,7 +779,7 @@
         "Verifying a record signature under a public key whose `key_id` differs from the assignment's `host_key_id`, or that the operator's key state does not list in the `Host` role, is refused: one test each",
         "The address record signs under `SCP-CONTEXT-ADDRESS-V4:` and carries the 1,665-byte `host_wrap_key`, whose `wrapping_key_id` a reader compares with the assignment before it uses the key",
         "An operator set of 9 is refused at genesis and at an operator change",
-        "The evidence bounds of `09-security-model.md` §9.18.12 hold for the largest proof of each kind, asserted by encoding one",
+        "The evidence bounds of `09-security-model.md` §9.18.11 hold for the largest proof of each kind, asserted by encoding one",
         "`context_leaf_key` is a 32-byte key id in every record that carries it",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],

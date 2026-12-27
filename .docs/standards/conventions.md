@@ -51,7 +51,7 @@ See `.docs/scaffold/shared.md` for the full cross-language casing table. Summary
 | Kotlin | the spec's spelling, verbatim: PascalCase | `HeadProvenance.FloorRead` |
 | Every other language | the spec's spelling, verbatim: PascalCase | `HeadProvenance.FloorRead` |
 
-**No binding recases a variant, and no rule splits one on word boundaries**, so a fixture comparing a variant across languages compares one string. The rule overrides a language's own enum convention wherever the two differ, Python's `SCREAMING_SNAKE_CASE` and Swift's `lowerCamelCase` included: a split-and-recase rule spells `Fido2Token`, `EcdsaP256Sha256`, `Rank1Terminal`, `Rank2Terminal` and `Rank3Pending` two or three defensible ways each, which is the choice a binding author must not be left to make. The rule reaches every language, so a language this table does not name needs no row of its own
+**No binding recases a variant, and no rule splits one on word boundaries**, so a fixture comparing a variant across languages compares one string. The rule overrides a language's own enum convention wherever the two differ, Python's `SCREAMING_SNAKE_CASE` and Swift's `lowerCamelCase` included: a split-and-recase rule spells `Fido2Token`, `MlDsa87EcdsaP384Sha512`, `Rank1Terminal`, `Rank2Terminal` and `Rank3Pending` two or three defensible ways each, which is the choice a binding author must not be left to make. The rule reaches every language, so a language this table does not name needs no row of its own
 
 ## Git Commits
 

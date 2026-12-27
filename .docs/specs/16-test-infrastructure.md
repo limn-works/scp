@@ -1223,7 +1223,7 @@ macro_rules! key_custody_conformance {
             #[tokio::test]
             async fn identity_mint_never_key_event() {
                 // The custody record of a `generate_identity_keypair` handle has
-                // type `Ed25519`.
+                // type `CompositeSigning`.
             }
 
             #[tokio::test]

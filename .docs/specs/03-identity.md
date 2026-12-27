@@ -210,7 +210,7 @@ Identity attestations use the attestation envelope defined in §7.4.1, with iden
     verifier_did:   Option<Identifier>, // the verifier's identifier, where a third party verified (challenge_response only)
   },
   revocation_status: RevocationStatus, // Active or Revoked (§7.4.1). MUST be in signed scope.
-  signature:    ScpSignature,      // the 4,732-byte signature field; signs the §9.5.1 canonical hash (see Signature scope below), using issuer's #active key
+  signature:    ScpSignature,      // the 4,732-byte signature field; signs the §9.5.1 preimage (see Signature scope below), using issuer's #active key
 }
 ```
 
@@ -581,7 +581,7 @@ For non-commutative events (same key/target modified from multiple devices), con
 
 ### 3.7.2 Multi-Device Private State Key Distribution
 
-Identity private state is encrypted with a single PSK shared across all of the identity owner's devices. The challenge: each device has its own hardware-backed keys that cannot be exported (§9.7.2), so the PSK must be distributed TO each device rather than derived FROM a shared secret.
+Identity private state is encrypted with a single PSK shared across all of the identity owner's devices. The challenge: each device has its own keys, which its store never exports (§9.7.2), so the PSK must be distributed TO each device rather than derived FROM a shared secret.
 
 **Device enrollment model.** Each device generates a device-specific MLKEM1024-P384 keypair via `KeyCustody::generate_keypair(KeyType::HpkeMlKem1024P384)` at device enrollment time. This keypair is used exclusively for receiving HPKE-wrapped key material (PSK distribution, PSK rotation). The HPKE public key is published in the identity's device registry — an encrypted list within identity private state itself (bootstrapped during identity creation, see below).
 

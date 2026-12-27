@@ -2969,7 +2969,7 @@
       "acceptanceCriteria": [
         "struct IkmCommitment { pub ikm: [u8; 32], pub context_a_id: ContextId, pub context_b_id: ContextId, pub epoch: u64 } in crates/scp-runtime/src/context/interface/ikm_commitment.rs",
         "Constructor: IkmCommitment::derive_accept_time(mls: &Mls, local_id: &ContextId, peer_id: &ContextId, epoch: u64) -> Self computes MLS_EXPORTER('scp-context-hop-salt-v1:' || peer_id.as_bytes(), b'', 32) on the current MLS epoch and returns the IkmCommitment with canonical-ordered (context_a_id, context_b_id) \u2014 byte-for-byte matching \u00a76.2.0.1 Step 1",
-        "Method: IkmCommitment::sign(&self, custody: &impl KeyCustody, key: &KeyHandle) -> ScpSignature computes SHA-256('SCP-OUTLET-IKM-COMMITMENT-V1:' || len_be32(context_a_id) || context_a_id || len_be32(context_b_id) || context_b_id || epoch_be || ikm) and signs it under the admin's #active key, returning the 4,732-byte signature field \u00a79.5 fixes",
+        "Method: IkmCommitment::sign(&self, custody: &impl KeyCustody, key: &KeyHandle) -> ScpSignature builds the preimage 'SCP-OUTLET-IKM-COMMITMENT-V1:' || len_be32(context_a_id) || context_a_id || len_be32(context_b_id) || context_b_id || epoch_be || ikm and signs it under the admin's #active key, returning the 4,732-byte signature field \u00a79.5 fixes",
         "Method: IkmCommitment::verify(&self, verifying_key: &SigningPublicKey, sig: &ScpSignature) -> Result<(), IkmSignatureError>, which rejects a high-s signature (\u00a79.5)",
         "Function derive_hop_salt_from_committed_ikms(ikm_a: &[u8; 32], ikm_b: &[u8; 32], context_a_id: &ContextId, context_b_id: &ContextId) -> [u8; 32] implements \u00a76.2.0.1 Step 2 \u2014 canonical ordering + HKDF-SHA-256 with info = 'SCP-CONTEXT-HOP-SALT-V1:' || canonical_context_pair",
         "Cross-SDK byte-equality conformance test: derive_hop_salt_from_committed_ikms produces identical output across all three bridges (PyO3, UniFFI, NAPI) for identical inputs",
@@ -2989,7 +2989,8 @@
         "Verify both SCP-OUTLET-IKM-COMMITMENT-V1: and SCP-OUTLET-IKM-ROTATE-V1: are registered in \u00a79.18.2 (the spec commit already did this \u2014 this story ensures the runtime uses the correct separators)"
       ],
       "blockedBy": [
-        "SCP-OUT-042a"
+        "SCP-OUT-042a",
+        "PQ-011"
       ],
       "sources": [
         {
@@ -3027,7 +3028,7 @@
       "description": "Every signature below is the 4,732-byte composite signature field `09-security-model.md` \u00a79.5 fixes; the protocol negotiates nothing. A signature that an event leaf names travels beside the governance block, and the leaf holds its digest (`07-trust-validation-and-capabilities.md` \u00a77.3.1.1). Implement the atomic admin-removal + InterfaceSaltRotated emission per \u00a76.2.0.1 round-6 with the three-state hop_salt invariant (PreRotation / Frozen / PostRotation), the SCP-OUTLET-IKM-ROTATE-V1: signature preimage, the removal_event_id binding, and the peer-side Frozen response. Adds a pipeline_wiring.rs assertion forbidding a RemoveMember-admin handler from terminating without emitting the induced rotations. Registers the new slug authorization.salt-rotation-unjustified (SCP-OUTLET-6115).",
       "acceptanceCriteria": [
         "struct InterfaceSaltRotated has fields interface_id: [u8; 32], new_ikm_local: [u8; 32], new_ikm_local_sig: ScpSignature, epoch_local: u64, trigger_removal_identifier: Identifier, removal_event_id: [u8; 32] \u2014 all six fields persisted in the event log; trigger_removal_identifier carries the removed admin's 32 raw identifier digest bytes and never its text form",
-        "Function sign_interface_rotation(custody: &impl KeyCustody, key: &KeyHandle, interface_id: &[u8; 32], context_local_id: &ContextId, context_peer_id: &ContextId, epoch_local: u64, new_ikm_local: &[u8; 32], trigger_removal_identifier: &Identifier, removal_event_id: &[u8; 32]) -> ScpSignature computes SHA-256('SCP-OUTLET-IKM-ROTATE-V1:' || len_be32(interface_id) || interface_id || len_be32(context_local_id) || context_local_id || len_be32(context_peer_id) || context_peer_id || epoch_local_be || new_ikm_local || trigger_removal_identifier || len_be32(removal_event_id) || removal_event_id) and signs it with the composite, writing trigger_removal_identifier raw as a fixed-length 32-byte field under \u00a79.5.1",
+        "Function sign_interface_rotation(custody: &impl KeyCustody, key: &KeyHandle, interface_id: &[u8; 32], context_local_id: &ContextId, context_peer_id: &ContextId, epoch_local: u64, new_ikm_local: &[u8; 32], trigger_removal_identifier: &Identifier, removal_event_id: &[u8; 32]) -> ScpSignature builds the preimage 'SCP-OUTLET-IKM-ROTATE-V1:' || len_be32(interface_id) || interface_id || len_be32(context_local_id) || context_local_id || len_be32(context_peer_id) || context_peer_id || epoch_local_be || new_ikm_local || trigger_removal_identifier || len_be32(removal_event_id) || removal_event_id and signs it with the composite, writing trigger_removal_identifier raw as a fixed-length 32-byte field under \u00a79.5.1",
         "Atomic admin-removal: RemoveMember governance action carries a required induced_rotations: Vec<InterfaceSaltRotated> field. On admin-role RemoveMember proposal, the governance engine MUST populate induced_rotations with one entry per active interface the context holds. A RemoveMember-admin proposal whose induced_rotations field is empty when active interfaces exist is a governance-action validation failure",
         "Commit atomicity: RemoveMember and every InterfaceSaltRotated in induced_rotations are appended as sibling entries within the same MLS commit batch. The rotations cite the RemoveMember's assigned event_id as their removal_event_id and share the commit's MLS epoch counter",
         "hop_salt state machine: per-interface state is one of {PreRotation, Frozen, PostRotation}. The state transitions from PreRotation \u2192 Frozen on RemoveMember proposal, Frozen \u2192 PostRotation on InterfaceSaltRotated commit. No OutletError envelope is emitted on affected interfaces while the state is Frozen",
@@ -3056,7 +3057,8 @@
       ],
       "blockedBy": [
         "SCP-OUT-042a",
-        "SCP-OUT-042b"
+        "SCP-OUT-042b",
+        "PQ-011"
       ],
       "sources": [
         {
