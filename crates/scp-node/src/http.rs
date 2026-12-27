@@ -1178,7 +1178,7 @@ pub(crate) fn build_merged_router(
 ///
 /// **Caller note:** whatever `app_router` is passed IS exposed on the public
 /// self-host bind. The self-host serve path
-/// ([`serve_background_with_surface_tls`](crate::ApplicationNode::serve_background_with_surface_tls))
+/// (`ApplicationNode::serve_self_host_on_listener`)
 /// passes an EMPTY app router (`axum::Router::new()`), so the self-host surface
 /// exposes NO app routes — in particular it does NOT expose `/metrics`. This is
 /// deliberate: the self-host bind is a public, unauthenticated surface, and

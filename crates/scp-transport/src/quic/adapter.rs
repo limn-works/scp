@@ -157,9 +157,9 @@ impl QuicAdapter {
     /// This is the URL-based counterpart to [`connect`](Self::connect): it
     /// performs DNS resolution of the relay's host:port, constructs a
     /// non-permissive `rustls::ClientConfig` (see security note below), wires
-    /// the lifecycle's [`SessionTicketStore`] for 1-RTT resumption, applies
+    /// the lifecycle's [`SessionTicketStore`](super::lifecycle::SessionTicketStore) for 1-RTT resumption, applies
     /// the lifecycle keepalive, and then delegates to the same connection
-    /// path as [`connect`].
+    /// path as [`connect`](Self::connect).
     ///
     /// The accepted URL schemes mirror the WebSocket adapter's relay URLs:
     /// `wss://` / `https://` (TLS, Web PKI roots) connect over QUIC normally.
@@ -175,7 +175,7 @@ impl QuicAdapter {
     /// `Connecting::into_0rtt`. No application data is sent as 0-RTT early
     /// data, so non-idempotent operations (PUBLISH, DELETE, UNSUBSCRIBE) are
     /// inherently safe from 0-RTT replay — every operation runs only after the
-    /// handshake completes. The wired [`SessionTicketStore`] accelerates the
+    /// handshake completes. The wired [`SessionTicketStore`](super::lifecycle::SessionTicketStore) accelerates the
     /// *handshake* (session resumption) but does not enable early data.
     ///
     /// # Security
