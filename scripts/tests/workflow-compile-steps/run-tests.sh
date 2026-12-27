@@ -56,10 +56,11 @@
 #     writer needs, a writer that runs tests (`cargo nextest run` without `--no-run`,
 #     `wasm-pack test` without `-- --list`, a Gradle `test` task), one that lints with
 #     `-- -D warnings`, one that runs a repository gate script, one that uses an action
-#     outside setup, cache, upload and build, and a companion job whose `if:` differs
-#     from the job it accompanies. It passes a push that runs only a producer, the job
-#     it needs, check-draft beside `changes`, and a cache-warm workflow that compiles
-#     every reader's command.
+#     outside setup, cache, upload and build (a remote one, and a local one the check
+#     does not know), and a companion job whose `if:` differs from the job it
+#     accompanies. It passes a push that runs only a producer, the job it needs,
+#     check-draft beside `changes`, and a cache-warm workflow that compiles every
+#     reader's command, and the same push with a `./.github/actions/pull-image` step.
 #
 # Each case is a directory under ./fixtures/ that the check reads through
 # `--workflows-dir`, and through `--repo-root` from the case's `repo/` directory when it
@@ -126,6 +127,8 @@ FIXTURES=(
     "bad-bindgen-script-env-target"
     "bad-cache-script-target-dir-uncached"
     "good-script-target-dir-cached"
+    "good-push-runs-pull-image"
+    "bad-push-runs-unknown-local-action"
 )
 EXPECTED_EXITS=(
     "0"
@@ -172,6 +175,8 @@ EXPECTED_EXITS=(
     "1"
     "1"
     "0"
+    "0"
+    "1"
 )
 EXPECTED_SUBSTRINGS=(
     "OK: 6 rust-cache step(s) in 3 group(s)"
@@ -218,6 +223,8 @@ EXPECTED_SUBSTRINGS=(
     "\`cargo build -p scp-ffi-uniffi\` runs under CARGO_BUILD_TARGET"
     "ci.yml: reader runs scripts/uniffi-bindgen.sh, which builds into tools/uniffi-bindgen/target, and its rust-cache \`workspaces\` ('. -> target') names no such target directory"
     "OK: 1 cache-group reader(s)"
+    "OK: 5 job(s) a push to refs/heads/main can run"
+    "uses ./.github/actions/unknown-setup on a push, an action this check does not know as setup, cache, upload or build"
 )
 
 passed=0

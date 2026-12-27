@@ -479,6 +479,10 @@ jobs:
               - 'Dockerfile'
               - '.dockerignore'
               - '.github/actions/cargo-fetch/fetch.sh'
+              # Jobs docker-image, native-c-manylinux-aarch64 and the transport-blob leg
+              # of rust-test-optional-features pull every image they start through this
+              # action, so a change to it decides whether each job gets its images.
+              - '.github/actions/pull-image/**'
               # `rust-clippy` reads `.clippy.toml` and `rust-fmt` reads `rustfmt.toml`,
               # and this filter guards both. A pull request that lowers a threshold in
               # either file and changes nothing else would otherwise skip the job that
@@ -2366,6 +2370,19 @@ jobs:
           # Selects only the assertion that compiles out under `testing`, so a
           # build that turned `testing` on selects zero tests and fails.
           cargo nextest run --no-tests=fail -p scp-transport --features push-store --lib store_without_testing_has_only_the_sqlite_arm
+      # The two images the blob-backend step starts, pulled with retries before it: a
+      # `docker run` that finds its image absent pulls it once, and one reset connection
+      # to the registry then fails the leg.
+      - name: Pull the PostgreSQL image
+        if: matrix.group == 'transport-blob'
+        uses: ./.github/actions/pull-image
+        with:
+          image: postgres:16.4@sha256:e62fbf9d3e2b49816a32c400ed2dba83e3b361e6833e624024309c35d334b412
+      - name: Pull the S3 mock image
+        if: matrix.group == 'transport-blob'
+        uses: ./.github/actions/pull-image
+        with:
+          image: adobe/s3mock:4.7.0@sha256:468ba0b0e87f20ad54fbb6085e98c143f5bd1e384a844fa12a58535b4e39d4aa
       - name: Run the blob-backend tests
         if: matrix.group == 'transport-blob'
         run: |
@@ -2389,7 +2406,9 @@ jobs:
           # §17.7; `BlobStorage::store(retain)` and purge for each backend,
           # SCP-366) need live servers. GitHub's `services:` cannot pass a
           # container its command, and this leg alone needs
-          # the servers, so this step starts them. Each image is pinned by its
+          # the servers, so this step starts them from the images the two
+          # pull-image steps before it pulled, and `docker run` finds each
+          # present and fetches nothing. Each image is pinned by its
           # index digest (the tag names the version the digest was read
           # from), and each port binds to loopback only, so the runner's
           # network never reaches the throwaway credentials. Every test
@@ -3587,6 +3606,14 @@ jobs:
             df -h /
           fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # setup-buildx-action's docker-container driver pulls the buildkit image once and,
+      # when that pull fails, starts buildkit from the copy already in the runner's image
+      # store (driver/docker-container/driver.go in docker/buildx). This step puts that
+      # copy there with retries.
+      - name: Pull the buildkit image
+        uses: ./.github/actions/pull-image
+        with:
+          image: mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       # The `docker-container` driver starts buildkit from an image, which
       # setup-buildx-action pulls from Docker Hub as `moby/buildkit:buildx-stable-1`
       # unless told otherwise; on 2026-10-09 that pull timed out at auth.docker.io and
@@ -3647,6 +3674,11 @@ jobs:
             df -h /
           fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # Job `docker-image`'s copy of this step says why the pull comes first.
+      - name: Pull the buildkit image
+        uses: ./.github/actions/pull-image
+        with:
+          image: mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       # Job `docker-image`'s copy of this step says why buildkit comes from the mirror.
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
@@ -5774,16 +5806,9 @@ jobs:
         id: cargo-fetch
         uses: ./.github/actions/cargo-fetch
       - name: Pull the manylinux image
-        env:
-          IMAGE: quay.io/pypa/manylinux_2_28_aarch64:2026.10.31-1@sha256:724b504247662e1cf122590957c857211ec2d16b113ec134f92c570a2d01250f
-        run: |
-          for attempt in 1 2 3 4; do
-            if docker pull "$IMAGE"; then exit 0; fi
-            echo "pulling $IMAGE failed (attempt $attempt of 4)"
-            [ "$attempt" = 4 ] || sleep $((attempt * 10))
-          done
-          echo "::error::$IMAGE: every pull attempt failed"
-          exit 1
+        uses: ./.github/actions/pull-image
+        with:
+          image: quay.io/pypa/manylinux_2_28_aarch64:2026.10.31-1@sha256:724b504247662e1cf122590957c857211ec2d16b113ec134f92c570a2d01250f
       # build-matrix.yml's command with less optimization. The cc crate hands each C
       # compiler its crate's opt-level, so OpenSSL and SQLCipher, whose compile alone
       # held this build for 91 s, are compiled at level 1 and Rust code at level 0. The

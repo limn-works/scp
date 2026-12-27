@@ -369,16 +369,9 @@ jobs:
 
       # A pull that fails, a digest mismatch among them, is retried three times.
       - name: Pull the manylinux image
-        env:
-          IMAGE: ${{ matrix.image }}
-        run: |
-          for attempt in 1 2 3 4; do
-            if docker pull "$IMAGE"; then exit 0; fi
-            echo "pulling $IMAGE failed (attempt $attempt of 4)"
-            [ "$attempt" = 4 ] || sleep $((attempt * 10))
-          done
-          echo "::error::$IMAGE: every pull attempt failed"
-          exit 1
+        uses: ./.github/actions/pull-image
+        with:
+          image: ${{ matrix.image }}
 
       # IN_CONTAINER is the script the image runs; `docker run -e IN_CONTAINER` passes
       # it in, and bash inside the image expands its variables. The container gets
