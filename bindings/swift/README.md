@@ -137,9 +137,9 @@ func foundWithNodeList(scp: SCP, identity: Identity) async throws -> (ContextNod
 
 ## Outlets
 
-`ctx.outlets` holds a context's outlet verbs: `register`, `invoke`, `update`, `get`, `list`, `verify`, `deregister` and `invokeCrossContext`, with the sub-namespaces `sessions` (`open`, `invoke`, `close`) and `offers` (`propose`, `accept`, `revoke`, `list`).
+`ctx.outlets` holds a context's outlet verbs: `register`, `invoke`, `update`, `get`, `list`, `verify`, `deregister`, `invokeCrossContextSaga` and `invokeCrossContextStreamingSaga`, with the sub-namespaces `sessions` (`open`, `invoke`, `close`) and `offers` (`propose`, `accept`, `revoke`, `list`).
 
-`ctx.outlets.invoke` and `ctx.outlets.sessions.invoke` are distinct verbs. `ctx.outlets.invoke(outletId:inputJson:ucanToken:)` opens one stream with no session and returns an `InvocationHandle`, which you iterate chunk by chunk or drain with `aggregate()`. `ctx.outlets.sessions.invoke(sessionId:inputJson:ucanToken:)` calls through a session that `ctx.outlets.sessions.open` returned. A context id is a `ContextId`, an outlet id an `OutletId` and a session id a `SessionId`; none of the three is a `String` or another of them, so the compiler rejects one passed where another belongs.
+`ctx.outlets.invoke` and `ctx.outlets.sessions.invoke` are distinct verbs. `ctx.outlets.invoke(outletId:inputJson:ucanToken:)` opens one stream with no session and returns an `InvocationHandle`, which you iterate chunk by chunk or drain with `aggregate()`. `ctx.outlets.sessions.invoke(sessionId:inputJson:ucanToken:)` calls through a session that `ctx.outlets.sessions.open` returned. A context id is a `ContextId`, an outlet id an `OutletId` and a session id a `SessionId`; none of the three is a `String` or another of them, so the compiler rejects one passed where another belongs. `try ctx.id` is the context's own `ContextId`, so no caller wraps `ctx.contextId` by hand.
 
 ```swift
 import Foundation
@@ -178,15 +178,36 @@ func callWeather(
     print("Session output: \(output)")
     try await ctx.outlets.sessions.close(sessionId: sessionId)
 
-    // invokeCrossContext: an outlet of another context, from this one.
-    let crossOutput = try await ctx.outlets.invokeCrossContext(options: InvokeCrossContextOptions(
+    // invokeCrossContextSaga: an outlet of another context, from this one,
+    // as a saga that blocks until it commits. The caller is the identity ctx
+    // is bound to, and the source is ctx itself.
+    let saga = try await ctx.outlets.invokeCrossContextSaga(options: InvokeCrossContextSagaOptions(
         target: targetContextId,
         outletId: weather.outletId,
         inputJson: #"{"city":"Rome"}"#,
-        ucanToken: ucanToken,
+        assertedNonceHex: freshNonceHex(),
+        timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
         chainDepth: 0
     ))
-    print("Cross-context output: \(crossOutput)")
+    print("Saga \(saga.sagaId) committed")
+
+    // invokeCrossContextStreamingSaga: the same call as a stream of chunks.
+    let streamed = try await ctx.outlets.invokeCrossContextStreamingSaga(options: InvokeCrossContextStreamingSagaOptions(
+        target: targetContextId,
+        outletId: weather.outletId,
+        inputJson: #"{"city":"Oslo"}"#,
+        assertedNonceHex: freshNonceHex(),
+        timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+        chainDepth: 0,
+        ucanToken: ucanToken,
+        estimatedChunkCount: 8
+    )).aggregate()
+    print("Streamed aggregate: \(streamed.value)")
+}
+
+/// 16 random bytes as 32 hex characters, the saga's freshness nonce.
+func freshNonceHex() -> String {
+    (0 ..< 16).map { _ in String(format: "%02x", UInt8.random(in: 0 ... 255)) }.joined()
 }
 ```
 

@@ -128,6 +128,17 @@ public actor Context {
     /// The unique identifier of this context.
     public let contextId: String
 
+    /// This context's identifier as a ``ContextId``, the type the outlet
+    /// verbs take, so a caller never wraps ``contextId`` by hand.
+    ///
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` (`SCP-OUTLET-6100`) when the
+    ///   identifier is empty, which the bridge never returns.
+    public nonisolated var id: ContextId {
+        get throws {
+            try ContextId(bridge: contextId)
+        }
+    }
+
     /// The DID of the context creator, cached from the handle at init time.
     public let creatorDid: String
 

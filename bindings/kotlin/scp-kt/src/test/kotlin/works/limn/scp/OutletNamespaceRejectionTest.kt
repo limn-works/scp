@@ -20,13 +20,25 @@ class OutletNamespaceRejectionTest {
         return BoundNamespace(OutletRecordingNativeScp(failure = failure))
     }
 
-    private fun options(): InvokeCrossContextOptions =
-        InvokeCrossContextOptions(
+    private fun sagaOptions(): InvokeCrossContextSagaOptions =
+        InvokeCrossContextSagaOptions(
             target = ContextId("ctx-target"),
             outletId = outletId,
             inputJson = "{}",
-            ucanToken = "ucan-1",
+            assertedNonceHex = "00",
+            timestampMs = 1UL,
             chainDepth = 0u,
+        )
+
+    private fun streamingSagaOptions(): InvokeCrossContextStreamingSagaOptions =
+        InvokeCrossContextStreamingSagaOptions(
+            target = ContextId("ctx-target"),
+            outletId = outletId,
+            inputJson = "{}",
+            assertedNonceHex = "00",
+            timestampMs = 1UL,
+            chainDepth = 0u,
+            ucanToken = "ucan-1",
         )
 
     @Test
@@ -107,12 +119,25 @@ class OutletNamespaceRejectionTest {
     }
 
     @Test
-    fun `invokeCrossContext rejects with the bridge's error`() {
+    fun `invokeCrossContextSaga rejects with the bridge's error`() {
+        runTest {
+            val busy =
+                ScpException.SagaBusy(msg = "contended", code = "SCP-SAGA-13066", contendedContext = "ctx-target")
+            val bound = rejecting(busy)
+            val error = assertFailsWith<ScpException.SagaBusy> { bound.outlets.invokeCrossContextSaga(sagaOptions()) }
+            assertEquals("SCP-SAGA-13066", error.code)
+            assertEquals(listOf("outletInvokeCrossContextSaga"), bound.engine.calls.map { it.op })
+        }
+    }
+
+    @Test
+    fun `invokeCrossContextStreamingSaga rejects with the bridge's error on the first drain`() {
         runTest {
             val bound = rejecting(ScpException.Permission(msg = "ucan refused", code = "SCP-PERM-3001"))
-            val error = assertFailsWith<ScpException.Permission> { bound.outlets.invokeCrossContext(options()) }
+            val handle = bound.outlets.invokeCrossContextStreamingSaga(streamingSagaOptions())
+            val error = assertFailsWith<ScpException.Permission> { handle.aggregate() }
             assertEquals("SCP-PERM-3001", error.code)
-            assertEquals(listOf("outletInvokeCrossContext"), bound.engine.calls.map { it.op })
+            assertEquals(listOf("outletStreamingSagaOpen"), bound.engine.calls.map { it.op })
         }
     }
 

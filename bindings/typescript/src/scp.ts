@@ -66,8 +66,6 @@ import {
 } from "./internal/native";
 import { assertTestEnvironment } from "./internal/test-guard";
 import { McpClient, McpServer } from "./mcp";
-import type { StreamingSagaNative, StreamingSagaOptions } from "./outlets";
-import { StreamingSagaHandle } from "./outlets";
 import { decodeProvenanceRecord, type ProvenanceRecord } from "./provenance";
 import type { Node, NodeStartConfig, Relay } from "./server";
 import { TransportManager } from "./transport";
@@ -97,7 +95,6 @@ import type {
   MemberRole,
   ParticipationProfile,
   RequireParticipation,
-  SagaResult,
   SealedInvitation,
   TestOutput,
   ThresholdRequirement,
@@ -3316,173 +3313,6 @@ export class SCP {
   // ───────────────────────────────────────────────────────────────────────
   // Domain: Outlet
   // ───────────────────────────────────────────────────────────────────────
-
-  /**
-   * Runs the §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a).
-   *
-   * The saga either commits — resolving to a {@link SagaResult} carrying the
-   * supervisor-minted `sagaId` plus the target's signed receipt and captured
-   * output bytes — or reaches a typed terminal, which rejects as one of the
-   * saga errors:
-   *
-   * - {@link SagaAbortedError} — the code tells its causes apart; carries
-   *   `retryAfterMs` (`null`, never `0`, when no precise back-off exists).
-   * - {@link SagaNeedsRepairError} — Commit retries exhausted; carries the
-   *   durable `sagaId` repair handle.
-   * - {@link SagaBusyError} — the participant context set overlapped an
-   *   in-flight saga; carries `contendedContext`.
-   *
-   * `timestampMs` is a JS `bigint` (the bridge's `u64` freshness field) and
-   * must be non-negative. `chainDepth` is the caller-asserted inbound
-   * provenance depth and must be an integer in the closed range `0..255` (the
-   * bridge's `u8`). Both are validated before the native dispatch (fail-fast).
-   *
-   * See spec §6.2.4 and ADR-049 §3a.
-   */
-  async outletInvokeCrossContextSaga(
-    sourceContext: Context,
-    targetContext: Context,
-    callerDid: string,
-    outletRegistrationId: string,
-    inputJson: string,
-    assertedNonceHex: string,
-    timestampMs: bigint,
-    chainDepth: number,
-    ucanProofId?: string,
-  ): Promise<SagaResult> {
-    const sourceHandle = contextHandle(
-      "outletInvokeCrossContextSaga",
-      "sourceContext",
-      sourceContext,
-    );
-    const targetHandle = contextHandle(
-      "outletInvokeCrossContextSaga",
-      "targetContext",
-      targetContext,
-    );
-    if (typeof timestampMs !== "bigint" || timestampMs < 0n) {
-      throw new ValidationError(
-        `timestampMs must be a non-negative bigint, got ${String(timestampMs)}`,
-        "SCP-VALID-7002",
-      );
-    }
-    if (!Number.isInteger(chainDepth) || chainDepth < 0 || chainDepth > 255) {
-      throw new ValidationError(
-        `chainDepth must be an integer in range 0-255, got ${String(chainDepth)}`,
-        "SCP-VALID-7002",
-      );
-    }
-
-    let raw: { sagaId: string; receipt?: Uint8Array; output?: Uint8Array };
-    try {
-      raw = await (
-        this.#native.outletInvokeCrossContextSaga as (
-          s: unknown,
-          t: unknown,
-          caller: string,
-          outlet: string,
-          input: string,
-          nonce: string,
-          ts: bigint,
-          depth: number,
-          proof: string | undefined,
-        ) => Promise<{ sagaId: string; receipt?: Uint8Array; output?: Uint8Array }>
-      )(
-        sourceHandle,
-        targetHandle,
-        callerDid,
-        outletRegistrationId,
-        inputJson,
-        assertedNonceHex,
-        timestampMs,
-        chainDepth,
-        ucanProofId,
-      );
-    } catch (e) {
-      throw mapSagaError(e);
-    }
-    return {
-      sagaId: raw.sagaId,
-      receipt: raw.receipt ?? null,
-      output: raw.output ?? null,
-    };
-  }
-
-  /**
-   * Opens the §5.4.5 / §6.2.4 cross-context STREAMING outlet-invocation saga
-   * (SCP-OUT-047) and returns its {@link StreamingSagaHandle}.
-   *
-   * The STREAMING sibling of {@link outletInvokeCrossContextSaga}. Where the
-   * unary saga BLOCKS until `Committed` (≤~95s) and returns the result inline,
-   * the streaming saga returns its chunk receiver PROMPTLY at the
-   * Commit-transition and reaches `Committed` ASYNCHRONOUSLY at seal-close (the
-   * ADR-049 §3a streaming wait-model amendment) — an LLM stream can exceed the
-   * unary bound, so the credit ceiling bounds chunk COUNT, not wall-clock.
-   *
-   * The returned handle is both `AsyncIterable<OutletStreamChunk>`
-   * (`for await (const chunk of handle)`) and `PromiseLike<Aggregate>`
-   * (`await handle`); its FIRST pull opens the saga
-   * (`outletStreamingSagaOpen` mints the durable `sagaId` at the
-   * Commit-transition) and its iteration drains chunks via
-   * `outletStreamingSagaPollNext`. This method performs NO I/O and does not block
-   * — the saga opens lazily on the first `await` / iteration, matching the
-   * same-context `ctx.outlets.invoke(...)`.
-   *
-   * There is NO live control plane (grantCredit / cancel) for the cross-context
-   * saga stream — per §6.2.5 / SCP-OUT-046 the credit window is fixed at open via
-   * `estimatedChunkCount` (cancel_ack_ceiling = u64::MAX). An open rejection — the
-   * §6.2.4 caller-principal binding (a `callerDid` this instance does not host /
-   * not a member of the source context), a Prepare/Commit saga terminal, or an
-   * input/UCAN rejection — surfaces on the first `await` / iteration as the
-   * matching typed SDK error ({@link "./errors".SagaAbortedError} /
-   * {@link "./errors".SagaBusyError} / {@link "./errors".SagaNeedsRepairError} /
-   * {@link ValidationError} / {@link "./errors".UcanPermissionError}), and the
-   * receiver is never handed out.
-   *
-   * `options.timestampMs` is a `bigint` (the bridge's `u64` freshness field) and
-   * must be non-negative. `options.chainDepth` must be an integer in the closed
-   * range `0..255` (the bridge's `u8`). Both are validated synchronously before
-   * the handle is returned (fail-fast).
-   *
-   * See spec §6.2.4, §5.4.5, and ADR-049 §3a.
-   *
-   * @param options Named invocation options (a flat config object — the two
-   *   leading `sourceHandle` / `targetHandle` fields are NAMED to prevent a
-   *   silent caller/target handle-swap).
-   */
-  outletInvokeCrossContextStreamingSaga(options: StreamingSagaOptions): StreamingSagaHandle {
-    if (typeof options.timestampMs !== "bigint" || options.timestampMs < 0n) {
-      throw new ValidationError(
-        `timestampMs must be a non-negative bigint, got ${String(options.timestampMs)}`,
-        "SCP-VALID-7002",
-      );
-    }
-    if (
-      !Number.isInteger(options.chainDepth) ||
-      options.chainDepth < 0 ||
-      options.chainDepth > 255
-    ) {
-      throw new ValidationError(
-        `chainDepth must be an integer in range 0-255, got ${String(options.chainDepth)}`,
-        "SCP-VALID-7002",
-      );
-    }
-    return new StreamingSagaHandle(this.#native as unknown as StreamingSagaNative, {
-      sourceHandle: options.sourceHandle,
-      targetHandle: options.targetHandle,
-      callerDid: options.callerDid,
-      outletRegistrationId: options.outletRegistrationId,
-      input: options.input,
-      assertedNonceHex: options.assertedNonceHex,
-      timestampMs: options.timestampMs,
-      chainDepth: options.chainDepth,
-      ucanToken: options.ucanToken,
-      proofTokens: options.proofTokens,
-      ucanProofId: options.ucanProofId,
-      timeoutMs: options.timeoutMs,
-      estimatedChunkCount: options.estimatedChunkCount,
-    });
-  }
 
   /**
    * Drives the key-bearing in-session reconnect/repair truncated-close for a

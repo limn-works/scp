@@ -312,22 +312,12 @@ export interface Bridge {
   /** One `OutletInterface` JSON object per interface the context has established. */
   outletInterfaceList(handle: BridgeContextHandle): Promise<string[]>;
 
-  // Cross-context outlet invocation (spec section 6.2)
-  outletInvokeCrossContext(
-    sourceHandle: BridgeContextHandle,
-    targetContextId: string,
-    outletId: string,
-    inputJson: string,
-    invokerDid: string,
-    ucanToken: string,
-    chainDepth: number,
-    proofTokens?: readonly string[],
-  ): Promise<string>;
-
-  // The §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a)
+  // The §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a). The
+  // target is a context id the bridge resolves on the instance holding the
+  // source handle.
   outletInvokeCrossContextSaga(
     sourceHandle: BridgeContextHandle,
-    targetHandle: BridgeContextHandle,
+    targetContextId: string,
     callerDid: string,
     outletRegistrationId: string,
     inputJson: string,
@@ -342,7 +332,7 @@ export interface Bridge {
     handle: BridgeContextHandle,
     outletId: string,
     sourceContextId: string,
-    ttlSeconds?: number,
+    ttlSeconds: bigint | null,
   ): Promise<string>;
   outletSessionInvoke(
     handle: BridgeContextHandle,

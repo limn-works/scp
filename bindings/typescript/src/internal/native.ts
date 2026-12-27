@@ -966,44 +966,10 @@ export function createNativeBridge(scp: SCP): Bridge {
       );
     },
 
-    // Cross-context outlet invocation (spec section 6.2)
-    async outletInvokeCrossContext(
-      sourceHandle: BridgeContextHandle,
-      targetContextId: string,
-      outletId: string,
-      inputJson: string,
-      invokerDid: string,
-      ucanToken: string,
-      chainDepth: number,
-      proofTokens?: readonly string[],
-    ): Promise<string> {
-      return await (
-        native.outletInvokeCrossContext as (
-          s: BridgeContextHandle,
-          t: string,
-          outlet: string,
-          input: string,
-          did: string,
-          ucan: string,
-          depth: number,
-          proofs: readonly string[] | undefined,
-        ) => Promise<string>
-      )(
-        sourceHandle,
-        targetContextId,
-        outletId,
-        inputJson,
-        invokerDid,
-        ucanToken,
-        chainDepth,
-        proofTokens,
-      );
-    },
-
     // The §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a)
     async outletInvokeCrossContextSaga(
       sourceHandle: BridgeContextHandle,
-      targetHandle: BridgeContextHandle,
+      targetContextId: string,
       callerDid: string,
       outletRegistrationId: string,
       inputJson: string,
@@ -1018,7 +984,7 @@ export function createNativeBridge(scp: SCP): Bridge {
       const raw = await (
         native.outletInvokeCrossContextSaga as (
           s: BridgeContextHandle,
-          t: BridgeContextHandle,
+          t: string,
           caller: string,
           outlet: string,
           input: string,
@@ -1029,7 +995,7 @@ export function createNativeBridge(scp: SCP): Bridge {
         ) => Promise<{ sagaId: string; receipt?: Uint8Array; output?: Uint8Array }>
       )(
         sourceHandle,
-        targetHandle,
+        targetContextId,
         callerDid,
         outletRegistrationId,
         inputJson,
@@ -1050,14 +1016,14 @@ export function createNativeBridge(scp: SCP): Bridge {
       handle: BridgeContextHandle,
       outletId: string,
       sourceContextId: string,
-      ttlSeconds?: number,
+      ttlSeconds: bigint | null,
     ): Promise<string> {
       return await (
         native.outletSessionCreate as (
           h: BridgeContextHandle,
           t: string,
           s: string,
-          ttl: number | undefined,
+          ttl: bigint | null,
         ) => Promise<string>
       )(handle, outletId, sourceContextId, ttlSeconds);
     },

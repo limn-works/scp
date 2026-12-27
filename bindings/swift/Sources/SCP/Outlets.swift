@@ -14,109 +14,6 @@ import Foundation
 // instance stored on the owning ``Context`` actor (see ``Context/scp``),
 // which matches the Kotlin SDK shape.
 
-// MARK: - Context Outlet Extensions
-
-/// The cross-context saga entry point on ``Context``. Registration, reads,
-/// verification, invocation, the single cross-context call, sessions and
-/// offers live on ``OutletNamespace`` (``Context/outlets``).
-public extension Context {
-    /// Runs the §6.2.4 atomic cross-context outlet-invocation saga.
-    ///
-    /// Delegates to the UniFFI ``outletInvokeCrossContextSaga`` bridge function.
-    /// Unlike ``OutletNamespace/invokeCrossContext(options:)``
-    /// (a single synchronous cross-context call), this drives the durable
-    /// two-phase saga to a terminal: the call blocks until the saga either
-    /// commits — resolving to a ``SagaResult`` carrying the supervisor-minted
-    /// ``SagaResult/sagaId`` plus the target's signed receipt and captured
-    /// output bytes — or reaches a typed terminal, surfaced directly as one of
-    /// the generated ``ScpError`` saga cases:
-    ///
-    /// - ``ScpError/SagaAborted(msg:code:retryAfterMs:)`` — `retryAfterMs` is the limiter's computed back-off, or `nil`
-    ///   (never `0`) when no precise back-off instant exists.
-    /// - ``ScpError/SagaNeedsRepair(msg:code:sagaId:)`` — Commit retries
-    ///   exhausted (a possible divergence); carries the durable `sagaId`
-    ///   operator-repair handle.
-    /// - ``ScpError/SagaBusy(msg:code:contendedContext:)`` — the participant
-    ///   context set overlapped an in-flight saga; carries the contended
-    ///   context id (retry with back-off).
-    ///
-    /// The `chainDepth` (`UInt8`) and `timestampMs` (`UInt64`) parameters
-    /// cannot encode an out-of-range or negative value, so no manual range
-    /// validation is performed — Swift's type system enforces the bridge's
-    /// `u8` / `u64` boundaries by construction.
-    ///
-    /// - Parameters:
-    ///   - targetContext: The ``Context`` hosting the target outlet.
-    ///   - callerDid: The DID of the invoking principal (bound to the
-    ///     authenticated FFI identity by the bridge).
-    ///   - outletRegistrationId: The target outlet's registration id.
-    ///   - input: The outlet input as serialized JSON data.
-    ///   - assertedNonceHex: The caller-asserted freshness nonce, as 32 hex
-    ///     characters (16 bytes); the bridge rejects other lengths with a
-    ///     `Validation` error.
-    ///   - timestampMs: The caller-asserted freshness timestamp
-    ///     (milliseconds since epoch).
-    ///   - chainDepth: The caller-asserted inbound chain depth (0 for a
-    ///     direct invocation).
-    ///   - ucanProofId: Optional UCAN proof id authorizing the invocation.
-    /// - Returns: A ``SagaResult`` on a committed terminal — a faithful
-    ///   pass-through of the bridge result (`receipt` / `output` are surfaced
-    ///   exactly as returned, `nil` when absent, never synthesized).
-    /// - Throws: ``ScpError/SagaAborted(msg:code:retryAfterMs:)``,
-    ///   ``ScpError/SagaNeedsRepair(msg:code:sagaId:)``, or
-    ///   ``ScpError/SagaBusy(msg:code:contendedContext:)`` on a non-committed
-    ///   terminal; ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`) if the
-    ///   source context is not active; ``ScpError/Outlet(msg:code:)``
-    ///   (`SCP-OUTLET-6001`) if the input is not valid UTF-8;
-    ///   ``ScpError/Outlet(msg:code:)`` (`SCP-OUTLET-6002`, propagated from the
-    ///   bridge) if `input` is valid UTF-8 but not valid JSON;
-    ///   ``ScpError/Validation(msg:code:)`` (propagated from the bridge) if
-    ///   `assertedNonceHex` is not 16-byte hex, or `callerDid` /
-    ///   `outletRegistrationId` is malformed; ``ScpError/Permission(msg:code:)``
-    ///   (`SCP-PERM-3030`, propagated from the bridge) if `targetContext` is a
-    ///   foreign / cross-instance handle.
-    ///
-    /// ## Provenance
-    ///
-    /// - Spec section 6.2.4 (Cross-Context Outlet Invocation Saga)
-    /// - ADR-049 §3a (per-participant-context-set saga gating)
-    func invokeOutletCrossContextSaga(
-        targetContext: Context,
-        callerDid: String,
-        outletRegistrationId: String,
-        input: Data,
-        assertedNonceHex: String,
-        timestampMs: UInt64,
-        chainDepth: UInt8,
-        ucanProofId: String? = nil
-    ) async throws -> SagaResult {
-        guard state == .active else {
-            throw ScpError.Context(
-                msg: "Source context is not active",
-                code: "SCP-CTX-2001"
-            )
-        }
-        guard let inputJson = String(data: input, encoding: .utf8) else {
-            throw ScpError.Outlet(
-                msg: "Outlet input is not valid UTF-8",
-                code: "SCP-OUTLET-6001"
-            )
-        }
-        let targetHandle = targetContext.handle
-        return try await scp.outletInvokeCrossContextSaga(
-            sourceHandle: handle,
-            targetHandle: targetHandle,
-            callerDid: callerDid,
-            outletRegistrationId: outletRegistrationId,
-            inputJson: inputJson,
-            assertedNonceHex: assertedNonceHex,
-            timestampMs: timestampMs,
-            chainDepth: chainDepth,
-            ucanProofId: ucanProofId
-        )
-    }
-}
-
 // MARK: - Identifier types
 
 /// Returns `raw` when it is non-empty, the one check an opaque identifier
@@ -157,6 +54,13 @@ public nonisolated struct ContextId: Sendable, Hashable {
     /// - Throws: ``ScpError/Validation(msg:code:)`` (`SCP-VALID-7001`) for `""`.
     public init(raw: String) throws {
         self.raw = try callerIdentifier(raw, type: "ContextId")
+    }
+
+    /// Wraps a context identifier the bridge returned.
+    ///
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` (`SCP-OUTLET-6100`) for `""`.
+    init(bridge raw: String) throws {
+        self.raw = try bridgeIdentifier(raw, type: "ContextId")
     }
 }
 
@@ -221,48 +125,115 @@ func redactedDescription(of value: some CustomReflectable) -> String {
     return "\(type(of: value))(\(fields.joined(separator: ", ")))"
 }
 
-// MARK: - InvokeCrossContextOptions
+// MARK: - Cross-context saga options
 
-/// The arguments of ``OutletNamespace/invokeCrossContext(options:)``.
+/// The arguments of ``OutletNamespace/invokeCrossContextSaga(options:)``.
 ///
-/// A named-field options object, so the target context and the outlet cannot
-/// trade places: they are distinct types. `description`, `debugDescription`
-/// and the reflection mirror print `ucanToken` and `proofTokens` as
-/// `<redacted>`.
-public nonisolated struct InvokeCrossContextOptions: Sendable {
+/// A named-field options object: the target context and the outlet are
+/// distinct types, so they cannot trade places. The source context is the
+/// namespace's own context and the caller is the namespace's bound identity,
+/// so neither is a member. No member holds a token.
+public nonisolated struct InvokeCrossContextSagaOptions: Sendable, Equatable {
     /// The context holding the outlet.
     public let target: ContextId
     /// The outlet's identifier in `target`.
     public let outletId: OutletId
     /// The outlet input as a JSON text.
     public let inputJson: String
-    /// The UCAN authorizing the call.
-    public let ucanToken: String
+    /// The caller-asserted freshness nonce, as 32 hex characters (16 bytes);
+    /// the bridge refuses other lengths with ``ScpError/Validation(msg:code:)``.
+    public let assertedNonceHex: String
+    /// The caller-asserted freshness timestamp, in milliseconds since the
+    /// epoch. `UInt64` is the bridge's `u64`.
+    public let timestampMs: UInt64
     /// The inbound chain depth (0 for a direct call). `UInt8` is the bridge's
     /// `u8`, so a value outside `0...255` cannot be written.
     public let chainDepth: UInt8
-    /// UCAN delegation-chain proof tokens, if any.
-    public let proofTokens: [String]?
+    /// The id of the UCAN proof authorizing the call, if any.
+    public let ucanProofId: String?
 
     /// Sets every field.
     public init(
         target: ContextId,
         outletId: OutletId,
         inputJson: String,
-        ucanToken: String,
+        assertedNonceHex: String,
+        timestampMs: UInt64,
         chainDepth: UInt8,
-        proofTokens: [String]? = nil
+        ucanProofId: String? = nil
     ) {
         self.target = target
         self.outletId = outletId
         self.inputJson = inputJson
-        self.ucanToken = ucanToken
+        self.assertedNonceHex = assertedNonceHex
+        self.timestampMs = timestampMs
         self.chainDepth = chainDepth
-        self.proofTokens = proofTokens
+        self.ucanProofId = ucanProofId
     }
 }
 
-extension InvokeCrossContextOptions: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+/// The arguments of ``OutletNamespace/invokeCrossContextStreamingSaga(options:)``.
+///
+/// The members of ``InvokeCrossContextSagaOptions`` plus the stream's UCAN,
+/// its proof tokens, its timeout and its credit window. `description`,
+/// `debugDescription` and the reflection mirror print `ucanToken` and
+/// `proofTokens` as `<redacted>`.
+public nonisolated struct InvokeCrossContextStreamingSagaOptions: Sendable, Equatable {
+    /// The context holding the outlet.
+    public let target: ContextId
+    /// The outlet's identifier in `target`.
+    public let outletId: OutletId
+    /// The outlet input as a JSON text.
+    public let inputJson: String
+    /// The caller-asserted freshness nonce, as 32 hex characters (16 bytes).
+    public let assertedNonceHex: String
+    /// The caller-asserted freshness timestamp, in milliseconds since the
+    /// epoch. `UInt64` is the bridge's `u64`.
+    public let timestampMs: UInt64
+    /// The inbound chain depth (0 for a direct call); `UInt8`, the bridge's `u8`.
+    public let chainDepth: UInt8
+    /// The UCAN authorizing the outlet call.
+    public let ucanToken: String
+    /// UCAN delegation-chain proof tokens, if any.
+    public let proofTokens: [String]?
+    /// The id of the spending UCAN proof, if any.
+    public let ucanProofId: String?
+    /// The per-stream timeout in milliseconds, if any; `UInt32`, the bridge's
+    /// `u32`.
+    public let timeoutMs: UInt32?
+    /// The invoker-declared upper bound on billable chunks, the stream's fixed
+    /// credit window (spec section 6.2.5), if any; `UInt32`, the bridge's `u32`.
+    public let estimatedChunkCount: UInt32?
+
+    /// Sets every field.
+    public init(
+        target: ContextId,
+        outletId: OutletId,
+        inputJson: String,
+        assertedNonceHex: String,
+        timestampMs: UInt64,
+        chainDepth: UInt8,
+        ucanToken: String,
+        proofTokens: [String]? = nil,
+        ucanProofId: String? = nil,
+        timeoutMs: UInt32? = nil,
+        estimatedChunkCount: UInt32? = nil
+    ) {
+        self.target = target
+        self.outletId = outletId
+        self.inputJson = inputJson
+        self.assertedNonceHex = assertedNonceHex
+        self.timestampMs = timestampMs
+        self.chainDepth = chainDepth
+        self.ucanToken = ucanToken
+        self.proofTokens = proofTokens
+        self.ucanProofId = ucanProofId
+        self.timeoutMs = timeoutMs
+        self.estimatedChunkCount = estimatedChunkCount
+    }
+}
+
+extension InvokeCrossContextStreamingSagaOptions: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var customMirror: Mirror {
         Mirror(
             self,
@@ -270,9 +241,14 @@ extension InvokeCrossContextOptions: CustomStringConvertible, CustomDebugStringC
                 "target": target.raw,
                 "outletId": outletId.raw,
                 "inputJson": inputJson,
-                "ucanToken": redactedToken,
+                "assertedNonceHex": assertedNonceHex,
+                "timestampMs": timestampMs,
                 "chainDepth": chainDepth,
-                "proofTokens": redactedToken
+                "ucanToken": redactedToken,
+                "proofTokens": redactedToken,
+                "ucanProofId": ucanProofId as Any,
+                "timeoutMs": timeoutMs as Any,
+                "estimatedChunkCount": estimatedChunkCount as Any
             ],
             displayStyle: .struct
         )
@@ -308,7 +284,9 @@ public nonisolated struct RegisteredOutlet: Sendable, Equatable {
     public let operatorDid: String
     /// When the outlet was registered (`registered_at`).
     public let registeredAt: UInt64
-    /// Every term of the registration, as decoded JSON.
+    /// Every term of the registration, as decoded JSON. Its `registered_at`
+    /// is ``JSONValue/unsignedInteger(_:)`` of ``registeredAt``, the same
+    /// parsed `UInt64`, not the bridge's decimal string.
     public let terms: [String: JSONValue]
 
     /// Parses the terms JSON the bridge returns.
@@ -327,9 +305,11 @@ public nonisolated struct RegisteredOutlet: Sendable, Equatable {
         } catch {
             throw malformed("not JSON: \(error)")
         }
-        guard case let .object(terms) = decoded else {
+        guard case var .object(terms) = decoded else {
             throw malformed("not a JSON object")
         }
+        let registeredAt = try parseRegisteredAt(string(terms, "registered_at"))
+        terms["registered_at"] = .unsignedInteger(registeredAt)
         let kind: OutletKind
         switch try string(terms, "kind") {
         case "Query": kind = .query
@@ -342,7 +322,7 @@ public nonisolated struct RegisteredOutlet: Sendable, Equatable {
             name: string(terms, "name"),
             description: string(terms, "description"),
             operatorDid: string(terms, "operator_did"),
-            registeredAt: parseRegisteredAt(string(terms, "registered_at")),
+            registeredAt: registeredAt,
             terms: terms
         )
     }
@@ -390,14 +370,7 @@ protocol OutletNamespaceNative: Sendable {
     func get(outletId: String) async throws -> String
     func list() async throws -> [String]
     func verify(outletId: String) async throws -> OutletVerificationResult
-    func invokeCrossContext(
-        targetContextId: String,
-        outletId: String,
-        inputJson: String,
-        ucanToken: String,
-        chainDepth: UInt8,
-        proofTokens: [String]?
-    ) async throws -> String
+    func invokeCrossContextSaga(options: InvokeCrossContextSagaOptions, callerDid: String) async throws -> SagaResult
     func sessionCreate(outletId: String, sourceContextId: String, ttlSeconds: UInt64?) async throws -> String
     func sessionInvoke(sessionId: String, inputJson: String, ucanToken: String, proofTokens: [String]?) async throws -> String
     func sessionClose(sessionId: String) async throws
@@ -452,24 +425,18 @@ struct ContextOutletBridge: OutletNamespaceNative {
         return try await context.scp.outletVerify(handle: context.handle, outletId: outletId)
     }
 
-    func invokeCrossContext(
-        targetContextId: String,
-        outletId: String,
-        inputJson: String,
-        ucanToken: String,
-        chainDepth: UInt8,
-        proofTokens: [String]?
-    ) async throws -> String {
+    func invokeCrossContextSaga(options: InvokeCrossContextSagaOptions, callerDid: String) async throws -> SagaResult {
         try await requireActive()
-        return try await context.scp.outletInvokeCrossContext(
+        return try await context.scp.outletInvokeCrossContextSaga(
             sourceHandle: context.handle,
-            targetContextId: targetContextId,
-            outletId: outletId,
-            inputJson: inputJson,
-            identity: context.identity,
-            ucanToken: ucanToken,
-            chainDepth: chainDepth,
-            proofTokens: proofTokens
+            targetContextId: options.target.raw,
+            callerDid: callerDid,
+            outletRegistrationId: options.outletId.raw,
+            inputJson: options.inputJson,
+            assertedNonceHex: options.assertedNonceHex,
+            timestampMs: options.timestampMs,
+            chainDepth: options.chainDepth,
+            ucanProofId: options.ucanProofId
         )
     }
 
@@ -620,29 +587,59 @@ public extension OutletNamespace {
         try await native.deregister(outletId: outletId.raw)
     }
 
-    /// Invokes an outlet another context holds, from this context (spec
-    /// section 6.2).
+    /// Runs the spec section 6.2.4 cross-context outlet-invocation saga from
+    /// this context and blocks until it reaches a terminal.
     ///
-    /// Calls the UniFFI `outletInvokeCrossContext` with this context as the
-    /// source and the context's bound identity as the invoker. Both contexts
-    /// must consent: the source allows outbound outlet calls and the target
-    /// allows inbound ones. The bridge enforces the chain-depth limit.
+    /// Calls the UniFFI `outletInvokeCrossContextSaga` once, with this context
+    /// as the source and the namespace's bound identity as the caller. The saga
+    /// either commits, returning a ``SagaResult`` that carries the
+    /// supervisor-minted ``SagaResult/sagaId``, the target's signed receipt and
+    /// the captured output bytes exactly as the bridge returned them (`nil`
+    /// when absent), or throws its typed terminal.
     ///
-    /// - Parameter options: The target context, the outlet, the input JSON, the
-    ///   UCAN, the chain depth and any proof tokens.
-    /// - Returns: The outlet's output JSON.
-    /// - Throws: the bridge's ``ScpError/Outlet(msg:code:)`` for an unknown
-    ///   outlet, an exceeded chain depth or a refused consent;
-    ///   ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`) when this context is
-    ///   not active.
-    func invokeCrossContext(options: InvokeCrossContextOptions) async throws -> String {
-        try await native.invokeCrossContext(
-            targetContextId: options.target.raw,
-            outletId: options.outletId.raw,
-            inputJson: options.inputJson,
-            ucanToken: options.ucanToken,
-            chainDepth: options.chainDepth,
-            proofTokens: options.proofTokens
+    /// - Parameter options: The target context, the outlet, the input JSON,
+    ///   the freshness nonce and timestamp, the chain depth and any UCAN proof
+    ///   id.
+    /// - Returns: The committed saga's ``SagaResult``.
+    /// - Throws: ``ScpError/SagaAborted(msg:code:retryAfterMs:)`` (its
+    ///   `retryAfterMs` is the limiter's back-off, or `nil`, never `0`),
+    ///   ``ScpError/SagaNeedsRepair(msg:code:sagaId:)`` or
+    ///   ``ScpError/SagaBusy(msg:code:contendedContext:)`` for a terminal that
+    ///   did not commit; ``ScpError/Validation(msg:code:)`` for a nonce that is
+    ///   not 16-byte hex or a malformed identifier; the bridge's typed error for
+    ///   a target this instance does not hold; ``ScpError/Context(msg:code:)``
+    ///   (`SCP-CTX-2001`) when this context is not active.
+    ///
+    /// ## Provenance
+    ///
+    /// - Spec section 6.2.4 (Cross-Context Outlet Invocation Saga)
+    /// - ADR-049 §3a (per-participant-context-set saga gating)
+    func invokeCrossContextSaga(options: InvokeCrossContextSagaOptions) async throws -> SagaResult {
+        try await native.invokeCrossContextSaga(options: options, callerDid: defaultCallerDid)
+    }
+
+    /// Opens the spec section 6.2.4 cross-context streaming saga from this
+    /// context and returns its ``StreamingSagaHandle``.
+    ///
+    /// Performs no I/O. The handle calls the UniFFI `outletStreamingSagaOpen`
+    /// once, on its first drain, with this context as the source and the
+    /// namespace's bound identity as the caller; an open refusal (the caller
+    /// binding, a saga terminal, an input or UCAN refusal) surfaces there.
+    /// The saga returns its chunks as they are produced and commits at
+    /// seal-close (ADR-049 §3a). There is no grant or cancel: the credit window
+    /// is fixed at open by `estimatedChunkCount` (spec section 6.2.5).
+    ///
+    /// - Parameter options: The members of ``InvokeCrossContextSagaOptions``
+    ///   plus the UCAN, any proof tokens, the timeout and the credit window.
+    /// - Returns: The lazily opening ``StreamingSagaHandle``.
+    ///
+    /// ## Provenance
+    ///
+    /// - Spec sections 6.2.4 and 5.4.5, ADR-049 §3a (SCP-OUT-047)
+    func invokeCrossContextStreamingSaga(options: InvokeCrossContextStreamingSagaOptions) -> StreamingSagaHandle {
+        StreamingSagaHandle(
+            bridge: saga,
+            params: StreamingSagaOpenParams(callerDid: defaultCallerDid, options: options)
         )
     }
 }

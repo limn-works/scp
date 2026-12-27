@@ -360,6 +360,9 @@ public nonisolated enum JSONValue: Codable, Sendable, Equatable {
     case null
     case bool(Bool)
     case integer(Int64)
+    /// A non-negative integer above `Int64.max`, which `integer` cannot hold,
+    /// or a `u64` field the SDK parsed (a ``RegisteredOutlet`` `registered_at`).
+    case unsignedInteger(UInt64)
     case double(Double)
     case string(String)
     case array([JSONValue])
@@ -373,6 +376,8 @@ public nonisolated enum JSONValue: Codable, Sendable, Equatable {
             self = .bool(value)
         } else if let value = try? container.decode(Int64.self) {
             self = .integer(value)
+        } else if let value = try? container.decode(UInt64.self) {
+            self = .unsignedInteger(value)
         } else if let value = try? container.decode(Double.self) {
             self = .double(value)
         } else if let value = try? container.decode(String.self) {
@@ -397,6 +402,8 @@ public nonisolated enum JSONValue: Codable, Sendable, Equatable {
         case let .bool(value):
             try container.encode(value)
         case let .integer(value):
+            try container.encode(value)
+        case let .unsignedInteger(value):
             try container.encode(value)
         case let .double(value):
             try container.encode(value)

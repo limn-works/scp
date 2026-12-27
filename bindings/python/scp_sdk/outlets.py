@@ -13,13 +13,17 @@ SINGLE public verb ``ctx.outlets.invoke(...)`` and the objects it returns:
 
 - :class:`OutletNamespace` -- the ``ctx.outlets`` accessor holding
   :meth:`OutletNamespace.invoke` and the register / update / get / list /
-  verify / deregister / invoke_cross_context verbs, with
+  verify / deregister verbs and the two cross-context sagas
+  (:meth:`OutletNamespace.invoke_cross_context_saga`,
+  :meth:`OutletNamespace.invoke_cross_context_streaming_saga`), with
   :class:`SessionsNamespace` (``ctx.outlets.sessions``) and
   :class:`OffersNamespace` (``ctx.outlets.offers``).
 - :class:`RegisteredOutlet` -- an outlet the context holds.
 - :class:`~scp_sdk.types.ContextId`, :class:`~scp_sdk.types.OutletId` and
   :class:`~scp_sdk.types.SessionId` -- the opaque ids the namespace takes.
-- :class:`InvokeCrossContextOptions` -- the options of a cross-context invocation.
+- :class:`InvokeCrossContextSagaOptions` and
+  :class:`InvokeCrossContextStreamingSagaOptions` -- the options of the two
+  cross-context sagas.
 - :class:`InvocationHandle` -- awaitable (aggregated ``End`` result) + async-iterable
   (per-chunk) handle with :meth:`~InvocationHandle.grant_credit` /
   :meth:`~InvocationHandle.cancel` control-plane methods.
@@ -207,8 +211,9 @@ class OutletField(enum.Enum):
     Catalog = "Catalog"
 
 
-#: The largest ``u64``, the largest amount a price floor carries.
-_U64_MAX = 2**64 - 1
+#: The largest ``u64``: the largest amount a price floor carries, and the
+#: bound of every ``u64`` bridge parameter a namespace option crosses as.
+_U64_MAX: Final = 2**64 - 1
 
 
 @dataclass(frozen=True)
@@ -574,7 +579,7 @@ class OutletDefinition:
 class SagaResult:
     """The committed terminal of a §6.2.4 cross-context outlet-invocation saga.
 
-    Returned by :meth:`scp_sdk.SCP.outlet_invoke_cross_context_saga` only on a
+    Returned by :meth:`OutletNamespace.invoke_cross_context_saga` only on a
     ``Committed`` terminal — every non-committed terminal raises a typed saga
     exception (:class:`~scp_sdk.errors.SagaAbortedError`,
     :class:`~scp_sdk.errors.SagaNeedsRepairError`, or
@@ -1120,10 +1125,10 @@ _INVALID_ARGUMENT_CODE: Final = "SCP-VALID-7002"
 
 #: The largest value of each unsigned bridge parameter type a namespace
 #: option crosses as: ``chain_depth`` is a ``u8``, ``timeout_ms`` and
-#: ``estimated_chunk_count`` are ``u32``, ``ttl_seconds`` is a ``u64``.
+#: ``estimated_chunk_count`` are ``u32``; ``ttl_seconds`` and
+#: ``timestamp_ms`` are ``u64`` (:data:`_U64_MAX`).
 _U8_MAX: Final = 2**8 - 1
 _U32_MAX: Final = 2**32 - 1
-_U64_MAX: Final = 2**64 - 1
 
 #: The one ``registered_at`` form every SDK accepts from the bridge: a
 #: decimal string of ASCII digits with no sign and no leading zero except
@@ -1236,7 +1241,9 @@ class RegisteredOutlet:
 
     Returned by :meth:`OutletNamespace.get` and :meth:`OutletNamespace.list`.
     ``terms`` is the whole decoded terms object, so no term is dropped; the
-    named fields are read from it. A field missing or mistyped in the JSON
+    named fields are read from it. ``terms["registered_at"]`` holds the same
+    parsed ``int`` as :attr:`registered_at`, not the bridge's decimal string.
+    A field missing or mistyped in the JSON
     raises :class:`~scp_sdk.errors.ProtocolError` (``SCP-OUTLET-6100``),
     never a default.
     """
@@ -1260,7 +1267,8 @@ class RegisteredOutlet:
     #: as a decimal string so no 64-bit value loses precision.
     registered_at: int
 
-    #: The whole decoded ``OutletRegistrationTerms`` JSON object.
+    #: The whole decoded ``OutletRegistrationTerms`` JSON object, with
+    #: ``registered_at`` as the parsed ``int``.
     terms: dict[str, Any]
 
     @classmethod
@@ -1278,31 +1286,29 @@ class RegisteredOutlet:
         outlet_id = _terms_str(terms, "outlet_id")
         if outlet_id == "":
             raise _malformed_terms("'outlet_id' is empty")
+        registered_at = _parse_registered_at(terms.get("registered_at"))
+        terms["registered_at"] = registered_at
         return cls(
             outlet_id=OutletId(outlet_id),
             kind=OutletKind(kind),
             name=_terms_str(terms, "name"),
             description=_terms_str(terms, "description"),
             operator_did=_terms_str(terms, "operator_did"),
-            registered_at=_parse_registered_at(terms.get("registered_at")),
+            registered_at=registered_at,
             terms=terms,
         )
 
 
-#: The fields of :class:`InvokeCrossContextOptions` its ``repr`` redacts.
-_CROSS_CONTEXT_SECRET_FIELDS: Final = frozenset({"ucan_token", "proof_tokens"})
+@dataclass(frozen=True, kw_only=True)
+class InvokeCrossContextSagaOptions:
+    """The options of :meth:`OutletNamespace.invoke_cross_context_saga`, the
+    §6.2.4 atomic cross-context outlet-invocation saga; one flat named-field
+    object per ADR-052.
 
-
-@dataclass(frozen=True, kw_only=True, repr=False)
-class InvokeCrossContextOptions:
-    """The options of :meth:`OutletNamespace.invoke_cross_context` (spec 06
-    §6.2), one flat named-field object per ADR-052.
-
-    Keyword-only, so ``target`` and ``outlet_id`` cannot be swapped by
-    position, and the two are distinct types. The source context is the
-    namespace's own context, and the invoker is the identity that context is
-    bound to. ``repr`` prints ``ucan_token`` and ``proof_tokens`` as
-    ``<redacted>``.
+    Keyword-only, and ``target`` and ``outlet_id`` are distinct types, so
+    neither can stand for the other. No member names the source context or
+    the caller: the source is the namespace's own context and the caller is
+    the identity that context is bound to.
     """
 
     #: The target context that holds the outlet (spec 06 §6.2
@@ -1315,17 +1321,78 @@ class InvokeCrossContextOptions:
     #: The input, a JSON object as text.
     input_json: str
 
-    #: The invoker's authorizing UCAN.
-    ucan_token: str
+    #: The caller-asserted freshness nonce, hex.
+    asserted_nonce_hex: str
+
+    #: The caller-asserted timestamp in Unix milliseconds, an integer in
+    #: ``0..2**64 - 1``.
+    timestamp_ms: int
 
     #: The cross-context chain depth, an integer in ``0..255``. Required.
     chain_depth: int
 
+    #: Optional id of the UCAN proof the saga presents.
+    ucan_proof_id: str | None = None
+
+
+#: The fields of :class:`InvokeCrossContextStreamingSagaOptions` its
+#: ``repr`` redacts.
+_STREAMING_SAGA_SECRET_FIELDS: Final = frozenset({"ucan_token", "proof_tokens"})
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class InvokeCrossContextStreamingSagaOptions:
+    """The options of
+    :meth:`OutletNamespace.invoke_cross_context_streaming_saga`, the §5.4.5 /
+    §6.2.4 cross-context streaming saga; one flat named-field object per
+    ADR-052.
+
+    The members of :class:`InvokeCrossContextSagaOptions` plus the stream
+    members. Keyword-only, and ``target`` and ``outlet_id`` are distinct
+    types. No member names the source context or the caller: the source is
+    the namespace's own context and the caller is the identity that context
+    is bound to. ``repr`` prints ``ucan_token`` and ``proof_tokens`` as
+    ``<redacted>``.
+    """
+
+    #: The target context that holds the outlet.
+    target: ContextId
+
+    #: Registration id of the outlet in ``target``.
+    outlet_id: OutletId
+
+    #: The input, a JSON object as text.
+    input_json: str
+
+    #: The caller-asserted freshness nonce, hex.
+    asserted_nonce_hex: str
+
+    #: The caller-asserted timestamp in Unix milliseconds, an integer in
+    #: ``0..2**64 - 1``.
+    timestamp_ms: int
+
+    #: The cross-context chain depth, an integer in ``0..255``. Required.
+    chain_depth: int
+
+    #: The invoker's authorizing UCAN. Required.
+    ucan_token: str
+
+    #: Optional id of the UCAN proof the saga presents.
+    ucan_proof_id: str | None = None
+
     #: Optional UCAN delegation-chain proof tokens.
     proof_tokens: list[str] | None = None
 
+    #: Optional per-stream timeout in milliseconds, an integer in
+    #: ``0..2**32 - 1``.
+    timeout_ms: int | None = None
+
+    #: Optional invoker-declared upper bound on billable chunks (the credit
+    #: ceiling, §6.2.5), an integer in ``0..2**32 - 1``.
+    estimated_chunk_count: int | None = None
+
     def __repr__(self) -> str:
-        return _redacted_repr(self, _CROSS_CONTEXT_SECRET_FIELDS)
+        return _redacted_repr(self, _STREAMING_SAGA_SECRET_FIELDS)
 
 
 class _BoundContext:
@@ -1400,11 +1467,12 @@ class SessionsNamespace(_BoundContext):
 
         ``input_json`` is a JSON object as text; anything else raises
         :class:`~scp_sdk.errors.ValidationError` ``SCP-VALID-7002`` before
-        the bridge call.
+        the bridge call. The result is the bridge's JSON text unchanged, as
+        every SDK returns it.
         """
         _require_type(session_id, SessionId, "SessionsNamespace.invoke(): session_id")
         payload = _parse_input_json(input_json, "SessionsNamespace.invoke()")
-        result = await self._scp._outlet_session_invoke(
+        return await self._scp._outlet_session_invoke(
             self._context_id,
             session_id.raw,
             payload,
@@ -1412,7 +1480,6 @@ class SessionsNamespace(_BoundContext):
             ucan_token,
             proof_tokens,
         )
-        return json.dumps(result)
 
     async def close(self, session_id: SessionId) -> None:
         """Close the session (bridge ``outlet_session_close``)."""
@@ -1547,36 +1614,105 @@ class OutletNamespace(_BoundContext):
         _require_type(outlet_id, OutletId, "OutletNamespace.verify(): outlet_id")
         return await self._scp._outlet_verify(self._context_id, outlet_id.raw)
 
-    async def invoke_cross_context(self, options: InvokeCrossContextOptions) -> str:
-        """Invoke an outlet another context holds (spec 06 §6.2; bridge
-        ``outlet_invoke_cross_context``); returns the output JSON text.
+    async def invoke_cross_context_saga(self, options: InvokeCrossContextSagaOptions) -> SagaResult:
+        """Run the §6.2.4 atomic cross-context outlet-invocation saga from
+        this context against ``options.target`` (bridge
+        ``outlet_invoke_cross_context_saga``).
 
-        The source context is this namespace's context, and the invoker is
-        the identity it is bound to. ``options.chain_depth`` must be an
-        integer in ``0..255`` and ``options.input_json`` a JSON object as
-        text; anything else raises :class:`~scp_sdk.errors.ValidationError`
-        ``SCP-VALID-7002`` before the bridge call.
+        The source context is this namespace's context and the caller is the
+        identity it is bound to. Returns the :class:`SagaResult` of a
+        ``Committed`` terminal; every other terminal raises
+        :class:`~scp_sdk.errors.SagaAbortedError`,
+        :class:`~scp_sdk.errors.SagaNeedsRepairError` or
+        :class:`~scp_sdk.errors.SagaBusyError`, and any other bridge refusal
+        raises the typed SDK error carrying the bridge's code.
+
+        Raises :class:`~scp_sdk.errors.ValidationError` ``SCP-VALID-7002``,
+        before the bridge call, for a ``chain_depth`` outside ``0..255``, a
+        ``timestamp_ms`` outside ``0..2**64 - 1`` (``bool`` and ``float``
+        included), and an ``input_json`` that is not a JSON object as text.
+        See spec §6.2.4 and ADR-049 §3a.
         """
-        if not isinstance(options, InvokeCrossContextOptions):
+        if not isinstance(options, InvokeCrossContextSagaOptions):
             raise TypeError(
-                "invoke_cross_context takes an InvokeCrossContextOptions, got "
+                "invoke_cross_context_saga takes an InvokeCrossContextSagaOptions, got "
                 f"{type(options).__name__}",
             )
-        _require_type(options.target, ContextId, "InvokeCrossContextOptions.target")
-        _require_type(options.outlet_id, OutletId, "InvokeCrossContextOptions.outlet_id")
+        _require_type(options.target, ContextId, "InvokeCrossContextSagaOptions.target")
+        _require_type(options.outlet_id, OutletId, "InvokeCrossContextSagaOptions.outlet_id")
+        timestamp_ms = _require_uint(options.timestamp_ms, "timestamp_ms", _U64_MAX)
         chain_depth = _require_uint(options.chain_depth, "chain_depth", _U8_MAX)
-        payload = _parse_input_json(options.input_json, "OutletNamespace.invoke_cross_context()")
-        result = await self._scp._outlet_invoke_cross_context(
+        payload = _parse_input_json(
+            options.input_json, "OutletNamespace.invoke_cross_context_saga()"
+        )
+        return await self._scp._outlet_invoke_cross_context_saga(
             self._context_id,
             options.target.raw,
+            self._invoker_did(),
             options.outlet_id.raw,
             payload,
-            self._invoker_did(),
-            options.ucan_token,
+            options.asserted_nonce_hex,
+            timestamp_ms,
             chain_depth,
-            options.proof_tokens,
+            options.ucan_proof_id,
         )
-        return json.dumps(result)
+
+    def invoke_cross_context_streaming_saga(
+        self, options: InvokeCrossContextStreamingSagaOptions
+    ) -> StreamingSagaHandle:
+        """Open the §5.4.5 / §6.2.4 cross-context streaming saga from this
+        context against ``options.target`` and return its
+        :class:`StreamingSagaHandle`.
+
+        The source context is this namespace's context and the caller is the
+        identity it is bound to. This method performs no I/O: the handle's
+        first ``await`` or iteration calls the bridge
+        ``outlet_streaming_saga_open``, and an open refusal raises there as
+        the matching SDK type (a saga terminal, or the typed error carrying
+        the bridge's code). There is no live control plane (§6.2.5): the
+        credit window is fixed at open by ``estimated_chunk_count``.
+
+        Raises :class:`~scp_sdk.errors.ValidationError` ``SCP-VALID-7002``,
+        before any bridge call, for a ``chain_depth`` outside ``0..255``, a
+        ``timestamp_ms`` outside ``0..2**64 - 1``, a ``timeout_ms`` or
+        ``estimated_chunk_count`` outside ``0..2**32 - 1`` (``bool`` and
+        ``float`` included), and an ``input_json`` that is not a JSON object
+        as text. See spec §6.2.4, §5.4.5 and ADR-049 §3a.
+        """
+        if not isinstance(options, InvokeCrossContextStreamingSagaOptions):
+            raise TypeError(
+                "invoke_cross_context_streaming_saga takes an "
+                f"InvokeCrossContextStreamingSagaOptions, got {type(options).__name__}",
+            )
+        _require_type(options.target, ContextId, "InvokeCrossContextStreamingSagaOptions.target")
+        _require_type(
+            options.outlet_id, OutletId, "InvokeCrossContextStreamingSagaOptions.outlet_id"
+        )
+        timestamp_ms = _require_uint(options.timestamp_ms, "timestamp_ms", _U64_MAX)
+        chain_depth = _require_uint(options.chain_depth, "chain_depth", _U8_MAX)
+        if options.timeout_ms is not None:
+            _require_uint(options.timeout_ms, "timeout_ms", _U32_MAX)
+        if options.estimated_chunk_count is not None:
+            _require_uint(options.estimated_chunk_count, "estimated_chunk_count", _U32_MAX)
+        payload = _parse_input_json(
+            options.input_json, "OutletNamespace.invoke_cross_context_streaming_saga()"
+        )
+        params = _StreamingSagaOpenParams(
+            caller_context_id=self._context_id,
+            target_context_id=options.target.raw,
+            caller_did=self._invoker_did(),
+            outlet_registration_id=options.outlet_id.raw,
+            input=payload,
+            asserted_nonce_hex=options.asserted_nonce_hex,
+            timestamp_ms=timestamp_ms,
+            chain_depth=chain_depth,
+            ucan_token=options.ucan_token,
+            proof_tokens=options.proof_tokens,
+            ucan_proof_id=options.ucan_proof_id,
+            timeout_ms=options.timeout_ms,
+            estimated_chunk_count=options.estimated_chunk_count,
+        )
+        return StreamingSagaHandle(self._scp._native, params)
 
     def invoke(
         self,
@@ -1649,7 +1785,7 @@ class OutletNamespace(_BoundContext):
 # ---------------------------------------------------------------------------
 #
 # The STREAMING sibling of the unary block-until-terminal
-# :meth:`scp_sdk.SCP.outlet_invoke_cross_context_saga`. Per the ADR-049 §3a
+# :meth:`OutletNamespace.invoke_cross_context_saga`. Per the ADR-049 §3a
 # streaming wait-model amendment, the streaming saga returns its chunk receiver
 # PROMPTLY at the Commit-transition (the caller consumes chunks as produced) and
 # reaches ``Committed`` ASYNCHRONOUSLY at seal-close — it MUST NOT block until
@@ -1688,7 +1824,7 @@ def _translate_saga_open_error(exc: Exception) -> Exception:
 @dataclass(repr=False)
 class _StreamingSagaOpenParams:
     """The immutable ``outlet_streaming_saga_open`` argument set, captured at
-    :meth:`scp_sdk.SCP.outlet_invoke_cross_context_streaming_saga` and replayed
+    :meth:`OutletNamespace.invoke_cross_context_streaming_saga` and replayed
     on the (lazy) first open. Mirrors the FFI open param order exactly.
     ``repr`` prints every token field as ``<redacted>``."""
 
@@ -1715,7 +1851,7 @@ class StreamingSagaHandle:
     STREAMING saga (SCP-OUT-047).
 
     Returned by
-    :meth:`scp_sdk.SCP.outlet_invoke_cross_context_streaming_saga`. Modelled on
+    :meth:`OutletNamespace.invoke_cross_context_streaming_saga`. Modelled on
     the same-context :class:`InvocationHandle`, minus the live control plane
     (there is no cross-context grant_credit / cancel — §6.2.5 / SCP-OUT-046).
     It is simultaneously:
@@ -1732,7 +1868,7 @@ class StreamingSagaHandle:
       the :class:`Aggregate` from the ``End`` chunk; a terminal ``Error`` chunk
       raises the typed :class:`~scp_sdk.errors.OutletError` it carried.
 
-    The saga is opened LAZILY — the ``outlet_invoke_cross_context_streaming_saga``
+    The saga is opened LAZILY — the ``invoke_cross_context_streaming_saga``
     call returns immediately without starting the saga; the open (which drives
     the saga to the Commit-transition and reserves escrow) happens on first
     iteration / ``await``. The blocking PyO3 calls (``open`` runs the saga to the
@@ -1926,7 +2062,8 @@ __all__ = [
     "Aggregate",
     "Credit",
     "InvocationHandle",
-    "InvokeCrossContextOptions",
+    "InvokeCrossContextSagaOptions",
+    "InvokeCrossContextStreamingSagaOptions",
     "OffersNamespace",
     "OutletCost",
     "OutletDefinition",

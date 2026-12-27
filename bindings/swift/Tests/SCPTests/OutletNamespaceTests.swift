@@ -242,30 +242,6 @@ final class OutletNamespaceTests: XCTestCase {
         XCTAssertEqual(calls, [.verify(outletId: "summarizer")])
     }
 
-    // MARK: - invokeCrossContext
-
-    func testInvokeCrossContextForwardsEveryOption() async throws {
-        let native = RecordingOutletNative(invokeResult: #"{"ok":true}"#)
-        let output = try await namespace(native).invokeCrossContext(options: InvokeCrossContextOptions(
-            target: ContextId(raw: "ctx-target"),
-            outletId: OutletId(raw: "weather"),
-            inputJson: #"{"city":"Berlin"}"#,
-            ucanToken: "ucan-1",
-            chainDepth: 2,
-            proofTokens: ["proof-1"]
-        ))
-        XCTAssertEqual(output, #"{"ok":true}"#)
-        let calls = await native.calls
-        XCTAssertEqual(calls, [.invokeCrossContext(
-            targetContextId: "ctx-target",
-            outletId: "weather",
-            inputJson: #"{"city":"Berlin"}"#,
-            ucanToken: "ucan-1",
-            chainDepth: 2,
-            proofTokens: ["proof-1"]
-        )])
-    }
-
     // MARK: - sessions
 
     /// `open` returns a ``SessionId``, and `invoke` and `close` take that
@@ -337,12 +313,33 @@ final class OutletNamespaceTests: XCTestCase {
 
     // MARK: - Helpers
 
+    /// A well-formed §6.2.4 asserted nonce: 32 hex characters.
+    var nonce: String {
+        String(repeating: "ab", count: 16)
+    }
+
     func namespace(_ native: RecordingOutletNative) -> OutletNamespace {
-        OutletNamespace(native: native, bridge: FakeNative(), defaultCallerDid: "did:dht:caller")
+        OutletNamespace(native: native, bridge: FakeNative(), saga: FakeSagaNative(), defaultCallerDid: "did:dht:caller")
     }
 
     func streamNamespace(_ stream: FakeNative) -> OutletNamespace {
-        OutletNamespace(native: RecordingOutletNative(), bridge: stream, defaultCallerDid: "did:dht:caller")
+        OutletNamespace(native: RecordingOutletNative(), bridge: stream, saga: FakeSagaNative(), defaultCallerDid: "did:dht:caller")
+    }
+
+    func sagaNamespace(_ saga: FakeSagaNative) -> OutletNamespace {
+        OutletNamespace(native: RecordingOutletNative(), bridge: FakeNative(), saga: saga, defaultCallerDid: "did:dht:caller")
+    }
+
+    func sagaOptions(chainDepth: UInt8 = 0, ucanProofId: String? = nil) throws -> InvokeCrossContextSagaOptions {
+        try InvokeCrossContextSagaOptions(
+            target: ContextId(raw: "ctx-target"),
+            outletId: OutletId(raw: "weather"),
+            inputJson: #"{"city":"Berlin"}"#,
+            assertedNonceHex: nonce,
+            timestampMs: 1_700_000_000_000,
+            chainDepth: chainDepth,
+            ucanProofId: ucanProofId
+        )
     }
 
     /// Runs `verb` against a bridge that refuses every call with
@@ -365,6 +362,133 @@ final class OutletNamespaceTests: XCTestCase {
         }
         let calls = await native.calls
         XCTAssertEqual(calls, [expectedCall], file: file, line: line)
+    }
+}
+
+// MARK: - Cross-context sagas, Context.id and terms
+
+extension OutletNamespaceTests {
+    /// Each initializer names its exact parameter types, so options that took
+    /// a `String` for the target or the outlet, took the two identifiers in
+    /// swappable slots, or took a source context or a caller DID fail to
+    /// compile; the stored members carry no source either.
+    func testSagaOptionsTakeTypedIdsAndNoSourceMember() throws {
+        let unary: (ContextId, OutletId, String, String, UInt64, UInt8, String?) -> InvokeCrossContextSagaOptions =
+            InvokeCrossContextSagaOptions.init(target:outletId:inputJson:assertedNonceHex:timestampMs:chainDepth:ucanProofId:)
+        let streaming: (ContextId, OutletId, String, String, UInt64, UInt8, String, [String]?, String?, UInt32?, UInt32?)
+            -> InvokeCrossContextStreamingSagaOptions =
+            InvokeCrossContextStreamingSagaOptions.init(
+                target:outletId:inputJson:assertedNonceHex:timestampMs:chainDepth:ucanToken:proofTokens:ucanProofId:timeoutMs:estimatedChunkCount:
+            )
+        let unaryTarget: KeyPath<InvokeCrossContextSagaOptions, ContextId> = \.target
+        let unaryOutlet: KeyPath<InvokeCrossContextSagaOptions, OutletId> = \.outletId
+        let streamingTarget: KeyPath<InvokeCrossContextStreamingSagaOptions, ContextId> = \.target
+        let streamingOutlet: KeyPath<InvokeCrossContextStreamingSagaOptions, OutletId> = \.outletId
+
+        let options = try unary(ContextId(raw: "ctx-target"), OutletId(raw: "weather"), "{}", nonce, 1, 0, nil)
+        let streamOptions = try streaming(ContextId(raw: "ctx-target"), OutletId(raw: "weather"), "{}", nonce, 1, 0, "ucan-1", nil, nil, nil, nil)
+        XCTAssertEqual(options[keyPath: unaryTarget].raw, "ctx-target")
+        XCTAssertEqual(options[keyPath: unaryOutlet].raw, "weather")
+        XCTAssertEqual(streamOptions[keyPath: streamingTarget].raw, "ctx-target")
+        XCTAssertEqual(streamOptions[keyPath: streamingOutlet].raw, "weather")
+        XCTAssertEqual(
+            Mirror(reflecting: options).children.compactMap(\.label),
+            ["target", "outletId", "inputJson", "assertedNonceHex", "timestampMs", "chainDepth", "ucanProofId"]
+        )
+        XCTAssertEqual(
+            Mirror(reflecting: streamOptions).children.compactMap(\.label),
+            [
+                "target", "outletId", "inputJson", "assertedNonceHex", "timestampMs", "chainDepth",
+                "ucanToken", "proofTokens", "ucanProofId", "timeoutMs", "estimatedChunkCount"
+            ]
+        )
+    }
+
+    /// `invokeCrossContextSaga` makes one bridge call with the options as
+    /// given and the namespace's bound DID as the caller, and returns the
+    /// bridge's result unchanged.
+    func testInvokeCrossContextSagaMakesOneCallWithTheTargetAndTheBoundDid() async throws {
+        let committed = SagaResult(sagaId: "saga-1", receipt: Data([1]), output: Data([2]))
+        let native = RecordingOutletNative(sagaResult: committed)
+        let options = try sagaOptions(chainDepth: 2, ucanProofId: "proof-id-1")
+
+        let result = try await namespace(native).invokeCrossContextSaga(options: options)
+
+        XCTAssertEqual(result, committed)
+        let calls = await native.calls
+        XCTAssertEqual(calls, [.invokeCrossContextSaga(options: options, callerDid: "did:dht:caller")])
+    }
+
+    /// `invokeCrossContextStreamingSaga` opens nothing until the first drain,
+    /// then opens once with the target's id, the bound DID and every option.
+    func testInvokeCrossContextStreamingSagaOpensOnceOnFirstDrain() async throws {
+        let saga = FakeSagaNative()
+        let options = try InvokeCrossContextStreamingSagaOptions(
+            target: ContextId(raw: "ctx-target"),
+            outletId: OutletId(raw: "weather"),
+            inputJson: #"{"city":"Berlin"}"#,
+            assertedNonceHex: nonce,
+            timestampMs: UInt64.max,
+            chainDepth: UInt8.max,
+            ucanToken: "ucan-1",
+            proofTokens: ["proof-1"],
+            ucanProofId: "proof-id-1",
+            timeoutMs: UInt32.max,
+            estimatedChunkCount: 8
+        )
+        let handle = sagaNamespace(saga).invokeCrossContextStreamingSaga(options: options)
+        let before = await saga.openCalls
+        XCTAssertEqual(before, 0)
+
+        _ = try await handle.makeAsyncIterator().next()
+
+        let opened = await saga.openedParams
+        XCTAssertEqual(opened, [StreamingSagaOpenParams(callerDid: "did:dht:caller", options: options)])
+        XCTAssertEqual(opened.first?.targetContextId, "ctx-target")
+        XCTAssertEqual(opened.first?.outletId, "weather")
+        XCTAssertEqual(opened.first?.callerDid, "did:dht:caller")
+        XCTAssertEqual(opened.first?.timeoutMs, UInt32.max)
+    }
+
+    /// The bridge's typed open refusal surfaces on the first drain.
+    func testInvokeCrossContextStreamingSagaRejectsAtOpenWithTheBridgeError() async throws {
+        let saga = FakeSagaNative(openError: Self.bridgeRefusal)
+        let handle = try sagaNamespace(saga).invokeCrossContextStreamingSaga(options: InvokeCrossContextStreamingSagaOptions(
+            target: ContextId(raw: "ctx-target"),
+            outletId: OutletId(raw: "weather"),
+            inputJson: "{}",
+            assertedNonceHex: nonce,
+            timestampMs: 1,
+            chainDepth: 0,
+            ucanToken: "ucan-1"
+        ))
+        do {
+            _ = try await handle.aggregate()
+            XCTFail("the streaming saga must surface the bridge's open refusal")
+        } catch let ScpError.Permission(_, code) {
+            XCTAssertEqual(code, "SCP-PERM-3030")
+        }
+        let opens = await saga.openCalls
+        XCTAssertEqual(opens, 1)
+    }
+
+    // MARK: - Context.id and terms
+
+    /// `ctx.id` is the context's identifier as a `ContextId`.
+    func testContextIdIsTheContextsIdentifierAsAContextId() throws {
+        let context = makeUnbackedContext(contextId: "ctx-source")
+        XCTAssertEqual(try context.id, try ContextId(raw: "ctx-source"))
+    }
+
+    /// `terms["registered_at"]` is the parsed `UInt64` `registeredAt` holds,
+    /// across the whole `u64` range, never the bridge's decimal string.
+    func testTermsCarryRegisteredAtAsTheParsedUInt64() async throws {
+        for (text, value) in [(#""0""#, UInt64.min), (#""18446744073709551615""#, UInt64.max)] {
+            let native = RecordingOutletNative(getResult: .success(termsJson(id: "summarizer", kind: "Query", registeredAt: text)))
+            let outlet = try await namespace(native).get(outletId: OutletId(raw: "summarizer"))
+            XCTAssertEqual(outlet.terms["registered_at"], .unsignedInteger(value), text)
+            XCTAssertEqual(outlet.terms["registered_at"], .unsignedInteger(outlet.registeredAt), text)
+        }
     }
 }
 
@@ -409,23 +533,10 @@ extension OutletNamespaceTests {
         }
     }
 
-    func testInvokeCrossContextRejectsWithTheBridgeError() async {
-        let expected = RecordingOutletNative.Call.invokeCrossContext(
-            targetContextId: "ctx-target",
-            outletId: "weather",
-            inputJson: "{}",
-            ucanToken: "ucan-1",
-            chainDepth: 0,
-            proofTokens: nil
-        )
-        await assertRejectsWithTheBridgeError(expected) {
-            _ = try await $0.invokeCrossContext(options: InvokeCrossContextOptions(
-                target: ContextId(raw: "ctx-target"),
-                outletId: OutletId(raw: "weather"),
-                inputJson: "{}",
-                ucanToken: "ucan-1",
-                chainDepth: 0
-            ))
+    func testInvokeCrossContextSagaRejectsWithTheBridgeError() async throws {
+        let options = try sagaOptions()
+        await assertRejectsWithTheBridgeError(.invokeCrossContextSaga(options: options, callerDid: "did:dht:caller")) {
+            _ = try await $0.invokeCrossContextSaga(options: options)
         }
     }
 
@@ -498,27 +609,14 @@ extension OutletNamespaceTests {
     // both ends of its range reach the bridge unchanged.
 
     func testChainDepthIsTheBridgeU8AndForwardsBothEndsOfItsRange() async throws {
-        let field: KeyPath<InvokeCrossContextOptions, UInt8> = \.chainDepth
+        let field: KeyPath<InvokeCrossContextSagaOptions, UInt8> = \.chainDepth
         for depth in [UInt8.min, UInt8.max] {
             let native = RecordingOutletNative()
-            let options = try InvokeCrossContextOptions(
-                target: ContextId(raw: "ctx-target"),
-                outletId: OutletId(raw: "weather"),
-                inputJson: "{}",
-                ucanToken: "ucan-1",
-                chainDepth: depth
-            )
+            let options = try sagaOptions(chainDepth: depth)
             XCTAssertEqual(options[keyPath: field], depth)
-            _ = try await namespace(native).invokeCrossContext(options: options)
+            _ = try await namespace(native).invokeCrossContextSaga(options: options)
             let calls = await native.calls
-            XCTAssertEqual(calls, [.invokeCrossContext(
-                targetContextId: "ctx-target",
-                outletId: "weather",
-                inputJson: "{}",
-                ucanToken: "ucan-1",
-                chainDepth: depth,
-                proofTokens: nil
-            )])
+            XCTAssertEqual(calls, [.invokeCrossContextSaga(options: options, callerDid: "did:dht:caller")])
         }
     }
 
@@ -570,12 +668,14 @@ extension OutletNamespaceTests {
     func testTokenHoldingTypesPrintNoToken() throws {
         let secrets = ["ucan-secret", "proof-secret", "spend-secret"]
         let values: [Any] = try [
-            InvokeCrossContextOptions(
+            InvokeCrossContextStreamingSagaOptions(
                 target: ContextId(raw: "ctx-target"),
                 outletId: OutletId(raw: "weather"),
                 inputJson: "{}",
-                ucanToken: "ucan-secret",
+                assertedNonceHex: String(repeating: "ab", count: 16),
+                timestampMs: 1,
                 chainDepth: 1,
+                ucanToken: "ucan-secret",
                 proofTokens: ["proof-secret"]
             ),
             OutletStreamOpenParams(
@@ -590,16 +690,16 @@ extension OutletNamespaceTests {
             ),
             StreamingSagaOpenParams(
                 callerDid: "did:dht:caller",
-                outletRegistrationId: "weather",
-                input: Data("{}".utf8),
-                assertedNonceHex: String(repeating: "ab", count: 16),
-                timestampMs: 1,
-                chainDepth: 0,
-                ucanToken: "ucan-secret",
-                proofTokens: ["proof-secret"],
-                ucanProofId: nil,
-                timeoutMs: nil,
-                estimatedChunkCount: nil
+                options: InvokeCrossContextStreamingSagaOptions(
+                    target: ContextId(raw: "ctx-target"),
+                    outletId: OutletId(raw: "weather"),
+                    inputJson: "{}",
+                    assertedNonceHex: String(repeating: "ab", count: 16),
+                    timestampMs: 1,
+                    chainDepth: 0,
+                    ucanToken: "ucan-secret",
+                    proofTokens: ["proof-secret"]
+                )
             )
         ]
         for value in values {
@@ -638,23 +738,87 @@ final class ContextOutletBridgeTests: XCTestCase {
         await assertEveryHandleIsTheContexts(scp, context, count: 3)
     }
 
-    func testCrossContextCallPassesTheSourceHandleTheTargetIdAndTheBoundIdentity() async throws {
+    /// The unary saga reaches `outletInvokeCrossContextSaga` once, with the
+    /// context's handle as the source, the target's id, the caller DID and
+    /// every option in its slot.
+    func testCrossContextSagaPassesTheSourceHandleTheTargetIdAndTheCallerDid() async throws {
         let scp = RecordingScp(noPointer: Scp.NoPointer())
         let source = makeUnbackedContext(contextId: "ctx-source", scp: scp)
-
-        let output = try await ContextOutletBridge(context: source).invokeCrossContext(
-            targetContextId: "ctx-target",
-            outletId: "weather",
+        let options = try InvokeCrossContextSagaOptions(
+            target: ContextId(raw: "ctx-target"),
+            outletId: OutletId(raw: "weather"),
             inputJson: #"{"city":"Berlin"}"#,
-            ucanToken: "ucan-1",
+            assertedNonceHex: "nonce-hex",
+            timestampMs: 7,
             chainDepth: 1,
-            proofTokens: ["proof-1"]
+            ucanProofId: "proof-id-1"
         )
 
-        XCTAssertEqual(output, "cross:weather")
-        XCTAssertEqual(scp.calls, [#"outletInvokeCrossContext:ctx-target:weather:{"city":"Berlin"}:ucan-1:1:["proof-1"]"#])
+        let result = try await ContextOutletBridge(context: source).invokeCrossContextSaga(options: options, callerDid: "did:dht:caller")
+
+        XCTAssertEqual(result.sagaId, "saga:weather")
+        XCTAssertEqual(
+            scp.calls,
+            [#"outletInvokeCrossContextSaga:ctx-target:did:dht:caller:weather:{"city":"Berlin"}:nonce-hex:7:1:Optional("proof-id-1")"#]
+        )
         await assertEveryHandleIsTheContexts(scp, source, count: 1)
-        await assertEveryIdentityIsTheContexts(scp, source, count: 1)
+    }
+
+    func testCrossContextSagaOnAnInactiveContextRefusesBeforeTheBridge() async throws {
+        let scp = RecordingScp(noPointer: Scp.NoPointer())
+        let source = makeUnbackedContext(contextId: "ctx-source", scp: scp, state: .closed)
+        do {
+            _ = try await ContextOutletBridge(context: source).invokeCrossContextSaga(
+                options: InvokeCrossContextSagaOptions(
+                    target: ContextId(raw: "ctx-target"),
+                    outletId: OutletId(raw: "weather"),
+                    inputJson: "{}",
+                    assertedNonceHex: "nonce-hex",
+                    timestampMs: 7,
+                    chainDepth: 0
+                ),
+                callerDid: "did:dht:caller"
+            )
+            XCTFail("the saga must refuse on an inactive context")
+        } catch let ScpError.Context(_, code) {
+            XCTAssertEqual(code, "SCP-CTX-2001")
+        }
+        XCTAssertEqual(scp.calls, [])
+    }
+
+    /// The streaming saga's open reaches `outletStreamingSagaOpen` once, with
+    /// the source handle, the target's id, the caller DID, and the UCAN, proof
+    /// tokens and proof id in one `OutletStreamAuthority`.
+    func testStreamingSagaOpenPassesTheSourceHandleTheTargetIdAndTheCallerDid() async throws {
+        let scp = RecordingScp(noPointer: Scp.NoPointer())
+        let source = makeUnbackedContext(contextId: "ctx-source", scp: scp)
+        let bridge = await ContextSagaStreamBridge(scp: source.scp, sourceHandle: source.handle)
+        let params = try StreamingSagaOpenParams(
+            callerDid: "did:dht:caller",
+            options: InvokeCrossContextStreamingSagaOptions(
+                target: ContextId(raw: "ctx-target"),
+                outletId: OutletId(raw: "weather"),
+                inputJson: "{}",
+                assertedNonceHex: "nonce-hex",
+                timestampMs: 7,
+                chainDepth: 1,
+                ucanToken: "ucan-1",
+                proofTokens: ["proof-1"],
+                ucanProofId: "proof-id-1",
+                timeoutMs: 5,
+                estimatedChunkCount: 3
+            )
+        )
+
+        let sagaId = try await bridge.openSaga(params)
+
+        XCTAssertEqual(sagaId, "stream-saga:weather")
+        XCTAssertEqual(
+            scp.calls,
+            [#"outletStreamingSagaOpen:ctx-target:did:dht:caller:weather:{}:nonce-hex:7:1:Optional(5):Optional(3)"#]
+        )
+        XCTAssertEqual(scp.authorities, [OutletStreamAuthority(ucanToken: "ucan-1", proofTokens: ["proof-1"], ucanProofId: "proof-id-1")])
+        await assertEveryHandleIsTheContexts(scp, source, count: 1)
     }
 
     func testSessionCreateForwardsEveryArgument() async throws {
@@ -828,6 +992,14 @@ func fixtureOutletId(_ raw: String) -> OutletId {
     return id
 }
 
+/// A ``ContextId`` for a non-empty literal, for a call site that cannot throw.
+func fixtureContextId(_ raw: String) -> ContextId {
+    guard let id = try? ContextId(raw: raw) else {
+        preconditionFailure("a fixture context id is a non-empty literal")
+    }
+    return id
+}
+
 /// An outlet definition with every term set; `kind` is the one the test picks.
 func definition(kind: OutletKind) -> OutletDefinition {
     OutletDefinition(
@@ -910,14 +1082,7 @@ actor RecordingOutletNative: OutletNamespaceNative {
         case get(outletId: String)
         case list
         case verify(outletId: String)
-        case invokeCrossContext(
-            targetContextId: String,
-            outletId: String,
-            inputJson: String,
-            ucanToken: String,
-            chainDepth: UInt8,
-            proofTokens: [String]?
-        )
+        case invokeCrossContextSaga(options: InvokeCrossContextSagaOptions, callerDid: String)
         case sessionCreate(outletId: String, sourceContextId: String, ttlSeconds: UInt64?)
         case sessionInvoke(sessionId: String, inputJson: String, ucanToken: String, proofTokens: [String]?)
         case sessionClose(sessionId: String)
@@ -933,6 +1098,7 @@ actor RecordingOutletNative: OutletNamespaceNative {
     private let registerResult: String
     private let updateResult: String
     private let invokeResult: String
+    private let sagaResult: SagaResult
     private let sessionId: String
     private let interfaceListResult: [String]
     private let failure: ScpError?
@@ -945,6 +1111,7 @@ actor RecordingOutletNative: OutletNamespaceNative {
         registerResult: String = "registered",
         updateResult: String = "updated",
         invokeResult: String = "",
+        sagaResult: SagaResult = SagaResult(sagaId: "saga", receipt: nil, output: nil),
         sessionId: String = "session",
         interfaceListResult: [String] = [],
         failure: ScpError? = nil
@@ -954,6 +1121,7 @@ actor RecordingOutletNative: OutletNamespaceNative {
         self.registerResult = registerResult
         self.updateResult = updateResult
         self.invokeResult = invokeResult
+        self.sagaResult = sagaResult
         self.sessionId = sessionId
         self.interfaceListResult = interfaceListResult
         self.failure = failure
@@ -995,23 +1163,9 @@ actor RecordingOutletNative: OutletNamespaceNative {
         return OutletVerificationResult(outletId: outletId, passed: false, failures: [])
     }
 
-    func invokeCrossContext(
-        targetContextId: String,
-        outletId: String,
-        inputJson: String,
-        ucanToken: String,
-        chainDepth: UInt8,
-        proofTokens: [String]?
-    ) async throws -> String {
-        try record(.invokeCrossContext(
-            targetContextId: targetContextId,
-            outletId: outletId,
-            inputJson: inputJson,
-            ucanToken: ucanToken,
-            chainDepth: chainDepth,
-            proofTokens: proofTokens
-        ))
-        return invokeResult
+    func invokeCrossContextSaga(options: InvokeCrossContextSagaOptions, callerDid: String) async throws -> SagaResult {
+        try record(.invokeCrossContextSaga(options: options, callerDid: callerDid))
+        return sagaResult
     }
 
     func sessionCreate(outletId: String, sourceContextId: String, ttlSeconds: UInt64?) async throws -> String {
@@ -1058,6 +1212,7 @@ final class RecordingScp: Scp {
     var calls: [String] = []
     var handles: [ContextHandle] = []
     var identities: [Identity] = []
+    var authorities: [OutletStreamAuthority] = []
 
     override func contextClose(handle _: ContextHandle, identity _: Identity) async throws {}
 
@@ -1102,20 +1257,46 @@ final class RecordingScp: Scp {
         return OutletVerificationResult(outletId: "verified:\(outletId)", passed: false, failures: ["no executor"])
     }
 
-    override func outletInvokeCrossContext(
+    override func outletInvokeCrossContextSaga(
         sourceHandle: ContextHandle,
         targetContextId: String,
-        outletId: String,
+        callerDid: String,
+        outletRegistrationId: String,
         inputJson: String,
-        identity: Identity,
-        ucanToken: String,
+        assertedNonceHex: String,
+        timestampMs: UInt64,
         chainDepth: UInt8,
-        proofTokens: [String]?
-    ) async throws -> String {
-        calls.append("outletInvokeCrossContext:\(targetContextId):\(outletId):\(inputJson):\(ucanToken):\(chainDepth):\(proofTokens ?? [])")
+        ucanProofId: String?
+    ) async throws -> SagaResult {
+        calls.append(
+            "outletInvokeCrossContextSaga:\(targetContextId):\(callerDid):\(outletRegistrationId):\(inputJson):"
+                + "\(assertedNonceHex):\(timestampMs):\(chainDepth):\(String(describing: ucanProofId))"
+        )
         handles.append(sourceHandle)
-        identities.append(identity)
-        return "cross:\(outletId)"
+        return SagaResult(sagaId: "saga:\(outletRegistrationId)", receipt: nil, output: nil)
+    }
+
+    override func outletStreamingSagaOpen(
+        sourceHandle: ContextHandle,
+        targetContextId: String,
+        callerDid: String,
+        outletRegistrationId: String,
+        inputJson: String,
+        assertedNonceHex: String,
+        timestampMs: UInt64,
+        chainDepth: UInt8,
+        authority: OutletStreamAuthority,
+        timeoutMs: UInt32?,
+        estimatedChunkCount: UInt32?
+    ) async throws -> String {
+        calls.append(
+            "outletStreamingSagaOpen:\(targetContextId):\(callerDid):\(outletRegistrationId):\(inputJson):"
+                + "\(assertedNonceHex):\(timestampMs):\(chainDepth):\(String(describing: timeoutMs)):"
+                + "\(String(describing: estimatedChunkCount))"
+        )
+        handles.append(sourceHandle)
+        authorities.append(authority)
+        return "stream-saga:\(outletRegistrationId)"
     }
 
     override func outletSessionCreate(

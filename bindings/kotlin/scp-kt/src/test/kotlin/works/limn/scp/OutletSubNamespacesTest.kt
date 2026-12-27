@@ -1,10 +1,11 @@
-// OutletSubNamespacesTest.kt — `sessions`, `offers` and `invokeCrossContext` of
+// OutletSubNamespacesTest.kt — `sessions`, `offers` and `invoke` of
 // `scp.outlets(handle, identity)` (SCP-OUT-006 criteria 23, 24, 34 and 35):
 // each verb reaches its bridge call with the real arguments, sessions carry a
 // `SessionId`, ids cross the bridge as their raw strings, the largest value of
 // each unsigned numeric option reaches the bridge unchanged, and the invoker of
-// a session or cross-context call is the identity the namespace is bound to. The engine is OutletRecordingNativeScp,
-// so the real SCP forwarders run and no native library is loaded.
+// a session call or a stream is the identity the namespace is bound to. The
+// engine is OutletRecordingNativeScp, so the real SCP forwarders run and no
+// native library is loaded. OutletNamespaceSagaTest covers the two sagas.
 
 package works.limn.scp
 
@@ -137,42 +138,6 @@ class OutletSubNamespacesTest {
     }
 
     @Test
-    fun `invokeCrossContext sends the options from the namespace context as the bound identity`() {
-        runTest {
-            val bound = BoundNamespace(OutletRecordingNativeScp())
-
-            val output =
-                bound.outlets.invokeCrossContext(
-                    InvokeCrossContextOptions(
-                        target = ContextId("ctx-target"),
-                        outletId = OutletId("outlet-1"),
-                        inputJson = """{"q":2}""",
-                        ucanToken = "ucan-2",
-                        chainDepth = 1u,
-                        proofTokens = listOf("proof-2"),
-                    ),
-                )
-
-            assertEquals(OutletRecordingNativeScp.CROSS_CONTEXT_OUTPUT, output)
-            val expected =
-                NativeCall(
-                    "outletInvokeCrossContext",
-                    listOf(
-                        bound.handle,
-                        "ctx-target",
-                        "outlet-1",
-                        """{"q":2}""",
-                        bound.identity,
-                        "ucan-2",
-                        1.toUByte(),
-                        listOf("proof-2"),
-                    ),
-                )
-            assertEquals(listOf(expected), bound.engine.calls)
-        }
-    }
-
-    @Test
     fun `invoke opens the stream lazily on the namespace context with the bound identity DID as invoker`() {
         runTest {
             val bound = BoundNamespace(OutletRecordingNativeScp())
@@ -231,25 +196,6 @@ class OutletSubNamespacesTest {
                 ),
                 bound.engine.calls.first(),
             )
-        }
-    }
-
-    @Test
-    fun `invokeCrossContext passes the largest chainDepth unchanged`() {
-        runTest {
-            val bound = BoundNamespace(OutletRecordingNativeScp())
-
-            bound.outlets.invokeCrossContext(
-                InvokeCrossContextOptions(
-                    target = ContextId("ctx-target"),
-                    outletId = OutletId("outlet-1"),
-                    inputJson = "{}",
-                    ucanToken = "ucan-5",
-                    chainDepth = UByte.MAX_VALUE,
-                ),
-            )
-
-            assertEquals(UByte.MAX_VALUE, bound.engine.calls.single().args[6])
         }
     }
 }

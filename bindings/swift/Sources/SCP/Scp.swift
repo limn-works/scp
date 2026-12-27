@@ -1317,66 +1317,6 @@ public extension SCP {
         try await inner.tombstoneMigratedContext(handle: handle)
     }
 
-    // swiftlint:disable function_parameter_count
-    /// Forwards to ``Scp/outletInvokeCrossContextSaga`` on ``inner``.
-    func outletInvokeCrossContextSaga(sourceHandle: ContextHandle, targetHandle: ContextHandle, callerDid: String, outletRegistrationId: String, inputJson: String, assertedNonceHex: String, timestampMs: UInt64, chainDepth: UInt8, ucanProofId: String?) async throws -> SagaResult {
-        try await inner.outletInvokeCrossContextSaga(sourceHandle: sourceHandle, targetHandle: targetHandle, callerDid: callerDid, outletRegistrationId: outletRegistrationId, inputJson: inputJson, assertedNonceHex: assertedNonceHex, timestampMs: timestampMs, chainDepth: chainDepth, ucanProofId: ucanProofId)
-    }
-
-    // swiftlint:enable function_parameter_count
-
-    // swiftlint:disable function_parameter_count
-    /// Forwards to ``Scp/outletStreamingSagaOpen`` on ``inner`` (§6.2.4 / §5.4.5
-    /// cross-context streaming saga, SCP-OUT-047). Returns the durable `sagaId`
-    /// promptly at the Commit-transition.
-    func outletStreamingSagaOpen(
-        sourceHandle: ContextHandle,
-        targetHandle: ContextHandle,
-        callerDid: String,
-        outletRegistrationId: String,
-        inputJson: String,
-        assertedNonceHex: String,
-        timestampMs: UInt64,
-        chainDepth: UInt8,
-        ucanToken: String,
-        proofTokens: [String]?,
-        ucanProofId: String?,
-        timeoutMs: UInt32?,
-        estimatedChunkCount: UInt32?
-    ) async throws -> String {
-        try await inner.outletStreamingSagaOpen(
-            sourceHandle: sourceHandle,
-            targetHandle: targetHandle,
-            callerDid: callerDid,
-            outletRegistrationId: outletRegistrationId,
-            inputJson: inputJson,
-            assertedNonceHex: assertedNonceHex,
-            timestampMs: timestampMs,
-            chainDepth: chainDepth,
-            authority: OutletStreamAuthority(
-                ucanToken: ucanToken,
-                proofTokens: proofTokens,
-                ucanProofId: ucanProofId
-            ),
-            timeoutMs: timeoutMs,
-            estimatedChunkCount: estimatedChunkCount
-        )
-    }
-
-    // swiftlint:enable function_parameter_count
-
-    /// Forwards to ``Scp/outletStreamingSagaPollNext`` on ``inner``. Returns the
-    /// JSON-serialized `OutletStreamChunk` bytes, or `nil` at the terminal.
-    func outletStreamingSagaPollNext(sagaId: String) async throws -> Data? {
-        try await inner.outletStreamingSagaPollNext(sagaId: sagaId)
-    }
-
-    /// Forwards to ``Scp/outletStreamingSagaRecoverTruncatedClose`` on ``inner``.
-    /// Seals a witness-absent durable prefix and resolves the saga `Committed`.
-    func outletStreamingSagaRecoverTruncatedClose(sagaId: String, callerDid: String) async throws {
-        try await inner.outletStreamingSagaRecoverTruncatedClose(sagaId: sagaId, callerDid: callerDid)
-    }
-
     /// Forwards to ``Scp/transportConnect`` on ``inner``.
     func transportConnect(relayUrl: String) async throws -> TransportManager {
         try await inner.transportConnect(relayUrl: relayUrl)
@@ -1486,9 +1426,10 @@ public extension SCP {
 }
 
 /// The forwarders behind `ctx.outlets` (``OutletNamespace``,
-/// ``SessionsNamespace``, ``OffersNamespace``). They are internal: the
-/// namespace is each operation's one public shape, and
-/// ``ContextOutletBridge`` is their one caller.
+/// ``SessionsNamespace``, ``OffersNamespace``, ``StreamingSagaHandle``) and
+/// behind ``Context/recoverStreamingSagaTruncatedClose(sagaId:callerDid:)``.
+/// They are internal: the namespace method, or that `Context` method, is each
+/// operation's one public shape.
 extension SCP {
     /// Forwards to ``Scp/outletRegister`` on ``inner``, which throws
     /// `SCP-OUTLET-6036` after validating until SCP-342 builds the outlet Commit.
@@ -1527,9 +1468,82 @@ extension SCP {
         try await inner.outletVerify(handle: handle, outletId: outletId)
     }
 
-    /// Forwards to ``Scp/outletInvokeCrossContext`` on ``inner``.
-    func outletInvokeCrossContext(sourceHandle: ContextHandle, targetContextId: String, outletId: String, inputJson: String, identity: Identity, ucanToken: String, chainDepth: UInt8, proofTokens: [String]?) async throws -> String {
-        try await inner.outletInvokeCrossContext(sourceHandle: sourceHandle, targetContextId: targetContextId, outletId: outletId, inputJson: inputJson, identity: identity, ucanToken: ucanToken, chainDepth: chainDepth, proofTokens: proofTokens)
+    // swiftlint:disable function_parameter_count
+    /// Forwards to ``Scp/outletInvokeCrossContextSaga`` on ``inner``.
+    func outletInvokeCrossContextSaga(
+        sourceHandle: ContextHandle,
+        targetContextId: String,
+        callerDid: String,
+        outletRegistrationId: String,
+        inputJson: String,
+        assertedNonceHex: String,
+        timestampMs: UInt64,
+        chainDepth: UInt8,
+        ucanProofId: String?
+    ) async throws -> SagaResult {
+        try await inner.outletInvokeCrossContextSaga(
+            sourceHandle: sourceHandle,
+            targetContextId: targetContextId,
+            callerDid: callerDid,
+            outletRegistrationId: outletRegistrationId,
+            inputJson: inputJson,
+            assertedNonceHex: assertedNonceHex,
+            timestampMs: timestampMs,
+            chainDepth: chainDepth,
+            ucanProofId: ucanProofId
+        )
+    }
+
+    /// Forwards to ``Scp/outletStreamingSagaOpen`` on ``inner`` (§6.2.4 / §5.4.5
+    /// cross-context streaming saga, SCP-OUT-047). Returns the durable `sagaId`
+    /// promptly at the Commit-transition.
+    func outletStreamingSagaOpen(
+        sourceHandle: ContextHandle,
+        targetContextId: String,
+        callerDid: String,
+        outletRegistrationId: String,
+        inputJson: String,
+        assertedNonceHex: String,
+        timestampMs: UInt64,
+        chainDepth: UInt8,
+        ucanToken: String,
+        proofTokens: [String]?,
+        ucanProofId: String?,
+        timeoutMs: UInt32?,
+        estimatedChunkCount: UInt32?
+    ) async throws -> String {
+        try await inner.outletStreamingSagaOpen(
+            sourceHandle: sourceHandle,
+            targetContextId: targetContextId,
+            callerDid: callerDid,
+            outletRegistrationId: outletRegistrationId,
+            inputJson: inputJson,
+            assertedNonceHex: assertedNonceHex,
+            timestampMs: timestampMs,
+            chainDepth: chainDepth,
+            authority: OutletStreamAuthority(
+                ucanToken: ucanToken,
+                proofTokens: proofTokens,
+                ucanProofId: ucanProofId
+            ),
+            timeoutMs: timeoutMs,
+            estimatedChunkCount: estimatedChunkCount
+        )
+    }
+
+    // swiftlint:enable function_parameter_count
+
+    /// Forwards to ``Scp/outletStreamingSagaPollNext`` on ``inner``. Returns the
+    /// JSON-serialized `OutletStreamChunk` bytes, or `nil` at the terminal.
+    func outletStreamingSagaPollNext(sagaId: String) async throws -> Data? {
+        try await inner.outletStreamingSagaPollNext(sagaId: sagaId)
+    }
+
+    /// Forwards to ``Scp/outletStreamingSagaRecoverTruncatedClose`` on
+    /// ``inner``. ``Context/recoverStreamingSagaTruncatedClose(sagaId:callerDid:)``
+    /// is the operation's one public shape.
+    func outletStreamingSagaRecoverTruncatedClose(sagaId: String, callerDid: String) async throws {
+        try await inner.outletStreamingSagaRecoverTruncatedClose(sagaId: sagaId, callerDid: callerDid)
     }
 
     /// Forwards to ``Scp/outletSessionCreate`` on ``inner``.

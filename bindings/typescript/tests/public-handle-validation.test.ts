@@ -96,36 +96,6 @@ describe("public SCP handle parameters reject what the SDK did not return", () =
         "evaluateTrust",
         "context",
       );
-      await expectValid7005(
-        () =>
-          scp.outletInvokeCrossContextSaga(
-            asContext(value),
-            f.context,
-            "did:a",
-            "o",
-            "{}",
-            "00",
-            0n,
-            0,
-          ),
-        "outletInvokeCrossContextSaga",
-        "sourceContext",
-      );
-      await expectValid7005(
-        () =>
-          scp.outletInvokeCrossContextSaga(
-            f.context,
-            asContext(value),
-            "did:a",
-            "o",
-            "{}",
-            "00",
-            0n,
-            0,
-          ),
-        "outletInvokeCrossContextSaga",
-        "targetContext",
-      );
     }
   });
 

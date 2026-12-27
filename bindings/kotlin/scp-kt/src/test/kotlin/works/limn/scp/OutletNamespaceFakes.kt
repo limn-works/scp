@@ -18,7 +18,9 @@ import uniffi.scp.Identity
 import uniffi.scp.NoPointer
 import uniffi.scp.OutletDefinition
 import uniffi.scp.OutletKind
+import uniffi.scp.OutletStreamAuthority
 import uniffi.scp.OutletVerificationResult
+import uniffi.scp.SagaResult
 import uniffi.scp.ScpException
 import uniffi.scp.Scp as NativeScp
 
@@ -112,21 +114,71 @@ internal class OutletRecordingNativeScp(
     }
 
     @Suppress("LongParameterList")
-    override suspend fun outletInvokeCrossContext(
+    override suspend fun outletInvokeCrossContextSaga(
         sourceHandle: ContextHandle,
         targetContextId: String,
-        outletId: String,
+        callerDid: String,
+        outletRegistrationId: String,
         inputJson: String,
-        identity: Identity,
-        ucanToken: String,
+        assertedNonceHex: String,
+        timestampMs: ULong,
         chainDepth: UByte,
-        proofTokens: List<String>?,
+        ucanProofId: String?,
+    ): SagaResult {
+        record(
+            "outletInvokeCrossContextSaga",
+            listOf(
+                sourceHandle,
+                targetContextId,
+                callerDid,
+                outletRegistrationId,
+                inputJson,
+                assertedNonceHex,
+                timestampMs,
+                chainDepth,
+                ucanProofId,
+            ),
+        )
+        return SagaResult(sagaId = SAGA_ID, receipt = null, output = null)
+    }
+
+    @Suppress("LongParameterList")
+    override suspend fun outletStreamingSagaOpen(
+        sourceHandle: ContextHandle,
+        targetContextId: String,
+        callerDid: String,
+        outletRegistrationId: String,
+        inputJson: String,
+        assertedNonceHex: String,
+        timestampMs: ULong,
+        chainDepth: UByte,
+        authority: OutletStreamAuthority,
+        timeoutMs: UInt?,
+        estimatedChunkCount: UInt?,
     ): String {
         record(
-            "outletInvokeCrossContext",
-            listOf(sourceHandle, targetContextId, outletId, inputJson, identity, ucanToken, chainDepth, proofTokens),
+            "outletStreamingSagaOpen",
+            listOf(
+                sourceHandle,
+                targetContextId,
+                callerDid,
+                outletRegistrationId,
+                inputJson,
+                assertedNonceHex,
+                timestampMs,
+                chainDepth,
+                authority,
+                timeoutMs,
+                estimatedChunkCount,
+            ),
         )
-        return CROSS_CONTEXT_OUTPUT
+        return SAGA_ID
+    }
+
+    /** Answers the terminal sentinel at once, so a drain ends with no `End` chunk. */
+    override suspend fun outletStreamingSagaPollNext(sagaId: String): ByteArray? {
+        record("outletStreamingSagaPollNext", listOf(sagaId))
+        return null
     }
 
     override suspend fun outletSessionCreate(
@@ -230,7 +282,7 @@ internal class OutletRecordingNativeScp(
     internal companion object {
         const val STREAM_ID = "stream-9"
         const val REGISTERED_ID = "outlet-registered"
-        const val CROSS_CONTEXT_OUTPUT = """{"cross":true}"""
+        const val SAGA_ID = "saga-5"
         const val SESSION_ID = "session-7"
         const val SESSION_OUTPUT = """{"session":true}"""
         const val OFFER_JSON = """{"offer":1}"""

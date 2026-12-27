@@ -77,14 +77,14 @@ export { Context } from "./context";
 export type {
   Aggregate,
   ContextId,
-  InvokeCrossContextOptions,
+  InvokeCrossContextSagaOptions,
+  InvokeCrossContextStreamingSagaOptions,
   InvokeOptions,
   OutletId,
   RegisteredOutlet,
   SessionId,
   SessionInvokeOptions,
   StreamingSagaNative,
-  StreamingSagaOptions,
 } from "./outlets";
 export {
   Credit,

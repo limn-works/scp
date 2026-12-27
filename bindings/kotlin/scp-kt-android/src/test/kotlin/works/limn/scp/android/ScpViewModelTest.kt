@@ -722,20 +722,9 @@ internal class TestNativeBindings : NativeBindings {
         spendingUcan: String?,
     ): String = ""
     @Suppress("LongParameterList")
-    override fun outletInvokeCrossContext(
-        sourceContextHandle: Long,
-        targetContextHandle: Long,
-        outletId: String,
-        inputJson: String,
-        identityHandle: Long,
-        ucanToken: String,
-        chainDepth: Int,
-        proofTokens: List<String>?,
-    ): String = ""
-    @Suppress("LongParameterList")
     override fun outletInvokeCrossContextSaga(
         sourceContextHandle: Long,
-        targetContextHandle: Long,
+        targetContextId: String,
         callerDid: String,
         outletRegistrationId: String,
         inputJson: String,

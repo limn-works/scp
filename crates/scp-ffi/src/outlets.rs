@@ -1796,7 +1796,9 @@ fn outlet_session_create_impl(
 ///
 /// # Returns
 ///
-/// A Python object (dict) containing the outlet's JSON-compatible output.
+/// The outlet's output as JSON text, the same text the napi and `UniFFI`
+/// bridges return. A serialization failure raises `ContextError`
+/// (`SCP-OUTLET-6020`).
 ///
 /// # Errors
 ///
@@ -1815,7 +1817,7 @@ fn outlet_session_invoke_impl(
     invoker_did: &str,
     ucan_token: &str,
     proof_tokens: Option<Vec<String>>,
-) -> PyResult<PyObject> {
+) -> PyResult<String> {
     validate::validate_context_id(context_id)?;
     validate::validate_did(invoker_did)?;
     validate::validate_ucan_token(ucan_token)?;
@@ -1935,7 +1937,15 @@ fn outlet_session_invoke_impl(
         Ok(output)
     })?;
 
-    json_to_py_dict(py, &output_json)
+    // The same JSON text the napi and UniFFI bridges return, so every SDK
+    // decodes one result form.
+    serde_json::to_string(&output_json).map_err(|e| {
+        ScpPyError::ContextError {
+            message: format!("failed to serialize session invoke output: {e}"),
+            code: codes::OUTLET_6020.to_owned(),
+        }
+        .into()
+    })
 }
 
 /// Closes a stateful outlet session.
@@ -2636,7 +2646,7 @@ impl crate::scp::PyScp {
         invoker_did: &str,
         ucan_token: &str,
         proof_tokens: Option<Vec<String>>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<String> {
         let bi = &*self.inner;
         outlet_session_invoke_impl(
             bi,
@@ -3948,5 +3958,71 @@ mod tests {
         });
         crate::runtime::remove_context(&scp.inner, &source_id);
         crate::runtime::remove_context(&scp.inner, &target_id);
+    }
+
+    /// Both saga exports read the target id on this instance's supervisor: an
+    /// id only another instance holds, and an id no instance holds, raise
+    /// `ContextError` `SCP-OUTLET-6011`, the class and code the napi and
+    /// `UniFFI` bridges raise.
+    #[test]
+    fn cross_context_sagas_refuse_a_target_id_this_instance_does_not_hold() {
+        let creator = "did:dht:z6MkXctxSagaUnheldTarget";
+        let (scp, source_id) = live_scp("xctx-saga-source-live", creator, &["messages:write"]);
+        let (other, other_id) = live_scp("xctx-saga-other-instance", creator, &["messages:write"]);
+        let unheld_id = format!("xctx-saga-unheld-{}", uuid::Uuid::new_v4());
+
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let input = PyDict::new(py);
+            for target in [other_id.as_str(), unheld_id.as_str()] {
+                let unary = scp
+                    .outlet_invoke_cross_context_saga(
+                        py,
+                        &source_id,
+                        target,
+                        creator,
+                        "probe-outlet",
+                        &input,
+                        "000102030405060708090a0b0c0d0e0f",
+                        1,
+                        1,
+                        None,
+                    )
+                    .map(drop);
+                let streaming = scp
+                    .outlet_streaming_saga_open(
+                        py,
+                        &source_id,
+                        target,
+                        creator,
+                        "probe-outlet",
+                        &input,
+                        "000102030405060708090a0b0c0d0e0f",
+                        1,
+                        1,
+                        "not-a-real-token",
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .map(drop);
+                for (call, result) in [("unary saga", unary), ("streaming saga", streaming)] {
+                    let Err(err) = result else {
+                        panic!("the {call} must refuse target '{target}'");
+                    };
+                    assert!(
+                        err.is_instance_of::<crate::error::ContextError>(py),
+                        "the {call} must raise ContextError for target '{target}': {err}"
+                    );
+                    assert!(
+                        format!("{err}").contains(codes::OUTLET_6011),
+                        "the {call} must carry SCP-OUTLET-6011 for target '{target}': {err}"
+                    );
+                }
+            }
+        });
+        crate::runtime::remove_context(&scp.inner, &source_id);
+        crate::runtime::remove_context(&other.inner, &other_id);
     }
 }

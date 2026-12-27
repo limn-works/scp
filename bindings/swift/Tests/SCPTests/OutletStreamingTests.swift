@@ -708,7 +708,7 @@ private extension OutletStreamingTests {
     }
 
     func makeOutlets(_ native: OutletStreamNative, callerDid: String = "did:dht:caller") -> OutletNamespace {
-        OutletNamespace(native: RecordingOutletNative(), bridge: native, defaultCallerDid: callerDid)
+        OutletNamespace(native: RecordingOutletNative(), bridge: native, saga: FakeSagaNative(), defaultCallerDid: callerDid)
     }
 
     func invoke(_ native: FakeNative, callerDid: String? = nil) -> InvocationHandle {

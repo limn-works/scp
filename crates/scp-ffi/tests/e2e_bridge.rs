@@ -4513,6 +4513,8 @@ fn supervisor_only_member_context(
 
 /// `outlet_session_invoke` admits an invoker whose capability exists ONLY in the
 /// supervisor's role state, so the session capability gate reads the supervisor.
+/// The bridge returns the outlet output as JSON text, the result form the napi
+/// and `UniFFI` bridges return.
 #[cfg(all(feature = "testing", feature = "outlet-capability-test-grant"))]
 #[test]
 fn session_invoke_admits_a_supervisor_only_capability_holder() {
@@ -4535,16 +4537,31 @@ fn session_invoke_admits_a_supervisor_only_capability_holder() {
         let input = PyDict::new(py);
         input.set_item("a", "x").unwrap();
         input.set_item("b", "y").unwrap();
-        scp.outlet_session_invoke(
-            py,
-            &ctx_id,
-            &session_id,
-            &input.as_borrowed(),
-            &invoker,
-            &ucan,
-            None,
-        )
-        .expect("the supervisor grants the capability, so the session invocation proceeds");
+        let output_json = scp
+            .outlet_session_invoke(
+                py,
+                &ctx_id,
+                &session_id,
+                &input.as_borrowed(),
+                &invoker,
+                &ucan,
+                None,
+            )
+            .expect("the supervisor grants the capability, so the session invocation proceeds");
+        let output: serde_json::Value =
+            serde_json::from_str(&output_json).expect("the result is JSON text");
+        assert_eq!(
+            output,
+            serde_json::json!({
+                "outlet": outlet_id,
+                "session_id": session_id,
+                "status": "validated",
+                "call_count": 1,
+                "session_state": null,
+                "validated_input": {"a": "x", "b": "y"},
+            }),
+            "the JSON text carries the echo-mode output unchanged"
+        );
     });
 }
 

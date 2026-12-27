@@ -1506,7 +1506,7 @@ export interface CrossContextInvocationResult {
  * The committed terminal of a §6.2.4 cross-context outlet-invocation saga
  * (ADR-049 §3a).
  *
- * Returned by `SCP.outletInvokeCrossContextSaga` only on a `Committed` terminal —
+ * Returned by `ctx.outlets.invokeCrossContextSaga` only on a `Committed` terminal —
  * every non-committed terminal rejects with a typed saga error
  * (`SagaAbortedError`, `SagaNeedsRepairError`, or `SagaBusyError`) instead.
  *

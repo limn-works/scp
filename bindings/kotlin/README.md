@@ -80,13 +80,13 @@ suspend fun main() {
 
 ## Outlets
 
-The Kotlin SDK has no `Context` type, so `scp.outlets(handle, identity)` returns the `OutletNamespace` that the other SDKs reach as `ctx.outlets`. The namespace is bound to one context and to the identity that invokes through it. `outlets.invoke(...)` opens a stream outside any session and returns an `InvocationHandle`. `outlets.sessions.invoke(...)` calls the outlet through a session that `sessions.open` opened (spec 06 §6.2.1) and returns the output JSON. `ContextId`, `OutletId` and `SessionId` are three distinct types, so the compiler rejects a context id passed where an outlet id belongs and an outlet id passed where a session id belongs. An outlet input is a JSON string named `inputJson`.
+The Kotlin SDK has no `Context` type, so `scp.outlets(handle, identity)` returns the `OutletNamespace` that the other SDKs reach as `ctx.outlets`. The namespace is bound to one context and to the identity that invokes through it. `outlets.invoke(...)` opens a stream outside any session and returns an `InvocationHandle`. `outlets.sessions.invoke(...)` calls the outlet through a session that `sessions.open` opened (spec 06 §6.2.1) and returns the output JSON. `ContextId`, `OutletId` and `SessionId` are three distinct types, so the compiler rejects a context id passed where an outlet id belongs and an outlet id passed where a session id belongs. `handle.id` is a context's own id as a `ContextId`. An outlet input is a JSON string named `inputJson`. `invokeCrossContextSaga` and `invokeCrossContextStreamingSaga` run the spec 06 §6.2.4 cross-context sagas from the namespace's context, as its identity, into `options.target`; neither options type has a source or caller member.
 
 ```kotlin
 import uniffi.scp.ContextHandle
 import uniffi.scp.Identity
 import works.limn.scp.ContextId
-import works.limn.scp.InvokeCrossContextOptions
+import works.limn.scp.InvokeCrossContextSagaOptions
 import works.limn.scp.SCP
 import works.limn.scp.outlets
 
@@ -97,6 +97,7 @@ suspend fun callWeather(
     sourceContextId: ContextId,
     targetContextId: ContextId,
     ucanToken: String,
+    nonceHex: String,
 ) {
     val outlets = scp.outlets(ctx, identity)
 
@@ -115,18 +116,19 @@ suspend fun callWeather(
     println("Session output: $output")
     outlets.sessions.close(sessionId)
 
-    // invokeCrossContext: an outlet of another context, from this one.
-    val crossOutput =
-        outlets.invokeCrossContext(
-            InvokeCrossContextOptions(
+    // invokeCrossContextSaga: an outlet of another context, from this one.
+    val saga =
+        outlets.invokeCrossContextSaga(
+            InvokeCrossContextSagaOptions(
                 target = targetContextId,
                 outletId = weather.outletId,
                 inputJson = """{"city":"Rome"}""",
-                ucanToken = ucanToken,
+                assertedNonceHex = nonceHex,
+                timestampMs = System.currentTimeMillis().toULong(),
                 chainDepth = 0u,
             ),
         )
-    println("Cross-context output: $crossOutput")
+    println("Cross-context saga ${saga.sagaId} output: ${saga.output?.decodeToString()}")
 }
 ```
 

@@ -1,22 +1,26 @@
 // Outlets.kt — the outlet namespace (SCP-OUT-006 criteria 23-25 and 33-37,
 // SCP-OUT-017 criterion 5): `OutletNamespace` with its `sessions` and `offers`
 // sub-namespaces, the `RegisteredOutlet` record, the `ContextId`, `OutletId`
-// and `SessionId` newtypes, and the `InvokeCrossContextOptions` flat
-// named-field object (ADR-052).
+// and `SessionId` newtypes, the `ContextHandle.id` extension, and the
+// `InvokeCrossContextSagaOptions` and `InvokeCrossContextStreamingSagaOptions`
+// flat named-field objects (ADR-052).
 //
 // The Kotlin SDK has no `Context` type: a context is its opaque UniFFI
 // `ContextHandle`. `scp.outlets(handle, identity)` returns the namespace bound
 // to that context and to the identity that invokes through it, the analogue of
 // `ctx.outlets` in the other SDKs. Every verb forwards to one internal
-// SCP-level bridge forwarder in SCP.kt; `invoke(...)` returns the streaming
-// [InvocationHandle] of OutletsStreaming.kt.
+// SCP-level bridge forwarder in SCP.kt, except the two cross-context sagas,
+// which call the UniFFI saga exports directly; `invoke(...)` returns the
+// streaming [InvocationHandle] of OutletsStreaming.kt.
 //
 // Provenance: spec 05 §5.4 (registration and its policy), §5.4.5 (streaming),
 // spec 06 §6.2 (cross-context invocation, `target_context: ContextId`),
-// §6.2.1 (sessions), ADR-028 (Kotlin SDK), ADR-052 (construction).
+// §6.2.1 (sessions), §6.2.4 (the cross-context sagas), ADR-028 (Kotlin SDK),
+// ADR-052 (construction).
 
 package works.limn.scp
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -25,6 +29,7 @@ import uniffi.scp.Identity
 import uniffi.scp.OutletDefinition
 import uniffi.scp.OutletKind
 import uniffi.scp.OutletVerificationResult
+import uniffi.scp.SagaResult
 import uniffi.scp.ScpException
 import uniffi.scp.Scp as NativeScp
 
@@ -66,6 +71,17 @@ public value class ContextId(
         requireIdentifier("ContextId", raw)
     }
 }
+
+/**
+ * This context's own identifier as a [ContextId], so a caller never wraps
+ * `contextId()` by hand. The Kotlin SDK has no `Context` type, so the id is an
+ * extension of the context's [ContextHandle].
+ *
+ * @throws ScpException.Outlet with `SCP-OUTLET-6100` when the bridge returns an
+ *   empty id.
+ */
+public val ContextHandle.id: ContextId
+    get() = bridgeIdentifier("context id", contextId(), ::ContextId)
 
 /**
  * An outlet registration identifier (spec 05 §5.4.1 `outlet_id`). Opaque: the
@@ -120,31 +136,73 @@ private inline fun <T> bridgeIdentifier(
 }
 
 /**
- * The arguments of [OutletNamespace.invokeCrossContext] as one flat
+ * The arguments of [OutletNamespace.invokeCrossContextSaga] as one flat
  * named-field object (ADR-052), so a target context and an outlet id cannot be
- * swapped positionally. The source context is the namespace's own context.
+ * swapped. The source context is the namespace's own context and the caller is
+ * the namespace's bound identity; neither is a member.
+ *
+ * @property target The context holding the outlet to invoke (spec 06 §6.2).
+ * @property outletId Registration id of the target outlet.
+ * @property inputJson JSON-encoded outlet input.
+ * @property assertedNonceHex The asserted replay-protection nonce as hex.
+ * @property timestampMs The invocation timestamp in milliseconds; [ULong] is
+ *   the bridge's `u64`.
+ * @property chainDepth Current cross-context chain depth (0 for the first hop);
+ *   [UByte] is the bridge's `u8`, so no value outside `0..255` is representable.
+ * @property ucanProofId UCAN proof id for delegation-chain traversal, `null`
+ *   for none.
+ */
+public data class InvokeCrossContextSagaOptions(
+    public val target: ContextId,
+    public val outletId: OutletId,
+    public val inputJson: String,
+    public val assertedNonceHex: String,
+    public val timestampMs: ULong,
+    public val chainDepth: UByte,
+    public val ucanProofId: String? = null,
+)
+
+/**
+ * The arguments of [OutletNamespace.invokeCrossContextStreamingSaga] as one
+ * flat named-field object (ADR-052): the members of
+ * [InvokeCrossContextSagaOptions] plus the stream's authority and bounds.
  * [toString] prints [ucanToken] and [proofTokens] as `<redacted>`.
  *
  * @property target The context holding the outlet to invoke (spec 06 §6.2).
  * @property outletId Registration id of the target outlet.
  * @property inputJson JSON-encoded outlet input.
- * @property ucanToken The invoker's authorizing UCAN.
+ * @property assertedNonceHex The asserted replay-protection nonce as hex.
+ * @property timestampMs The invocation timestamp in milliseconds; [ULong] is
+ *   the bridge's `u64`.
  * @property chainDepth Current cross-context chain depth (0 for the first hop);
- *   [UByte] is the bridge's `u8`, so no value outside `0..255` is representable.
- * @property proofTokens UCAN delegation-chain proof tokens, `null` when the
- *   chain has none.
+ *   [UByte] is the bridge's `u8`.
+ * @property ucanToken The invocation UCAN authorizing the outlet call.
+ * @property proofTokens UCAN delegation-chain proof tokens, `null` for none.
+ * @property ucanProofId Id of the spending UCAN proof, `null` for none.
+ * @property timeoutMs Per-stream timeout in milliseconds, `null` for none;
+ *   [UInt] is the bridge's `u32`.
+ * @property estimatedChunkCount Invoker-declared billable-chunk ceiling, which
+ *   fixes the stream's credit window at open (§6.2.5), `null` for none; [UInt]
+ *   is the bridge's `u32`.
  */
-public data class InvokeCrossContextOptions(
+public data class InvokeCrossContextStreamingSagaOptions(
     public val target: ContextId,
     public val outletId: OutletId,
     public val inputJson: String,
-    public val ucanToken: String,
+    public val assertedNonceHex: String,
+    public val timestampMs: ULong,
     public val chainDepth: UByte,
+    public val ucanToken: String,
     public val proofTokens: List<String>? = null,
+    public val ucanProofId: String? = null,
+    public val timeoutMs: UInt? = null,
+    public val estimatedChunkCount: UInt? = null,
 ) {
     override fun toString(): String =
-        "InvokeCrossContextOptions(target=$target, outletId=$outletId, inputJson=$inputJson, " +
-            "ucanToken=$TOKEN_REDACTED, chainDepth=$chainDepth, proofTokens=${proofTokens?.let { TOKEN_REDACTED }})"
+        "InvokeCrossContextStreamingSagaOptions(target=$target, outletId=$outletId, inputJson=$inputJson, " +
+            "assertedNonceHex=$assertedNonceHex, timestampMs=$timestampMs, chainDepth=$chainDepth, " +
+            "ucanToken=$TOKEN_REDACTED, proofTokens=${proofTokens?.let { TOKEN_REDACTED }}, " +
+            "ucanProofId=$ucanProofId, timeoutMs=$timeoutMs, estimatedChunkCount=$estimatedChunkCount)"
 }
 
 /**
@@ -157,7 +215,9 @@ public data class InvokeCrossContextOptions(
  * @property description Outlet description.
  * @property operatorDid DID of the outlet operator.
  * @property registeredAt The registration time, in the terms' `registered_at` unit.
- * @property terms The whole decoded terms object, so no term is dropped.
+ * @property terms The whole decoded terms object, so no term is dropped. Its
+ *   `registered_at` is a [JsonPrimitive] of the same parsed [ULong] as
+ *   [registeredAt], not the bridge's decimal string.
  */
 public data class RegisteredOutlet(
     public val outletId: OutletId,
@@ -175,20 +235,23 @@ public data class RegisteredOutlet(
          * `registered_at` that is not a decimal string of at most 2^64 - 1
          * (ASCII digits, no sign, no leading zero except `"0"`) raises
          * [ScpException.Outlet] with code `SCP-OUTLET-6100`; no field is
-         * defaulted.
+         * defaulted. The returned [terms] carry `registered_at` as the parsed
+         * [ULong], the unquoted JSON number `JsonPrimitive(ULong)` writes.
          */
+        @OptIn(ExperimentalSerializationApi::class) // JsonPrimitive(ULong): the one exact u64 JSON number.
         fun fromTermsJson(raw: String): RegisteredOutlet {
             val terms =
                 runCatching { Json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
                     ?: throw malformed("the terms are not a JSON object")
+            val registeredAt = parseRegisteredAt(terms.requireString("registered_at"))
             return RegisteredOutlet(
                 outletId = bridgeIdentifier("outlet_id", terms.requireString("outlet_id"), ::OutletId),
                 kind = parseKind(terms.requireString("kind")),
                 name = terms.requireString("name"),
                 description = terms.requireString("description"),
                 operatorDid = terms.requireString("operator_did"),
-                registeredAt = parseRegisteredAt(terms.requireString("registered_at")),
-                terms = terms,
+                registeredAt = registeredAt,
+                terms = JsonObject(terms + ("registered_at" to JsonPrimitive(registeredAt))),
             )
         }
 
@@ -377,11 +440,32 @@ public interface OutletNamespace {
     public suspend fun deregister(outletId: OutletId)
 
     /**
-     * Invokes an outlet of [InvokeCrossContextOptions.target] from this
-     * context as the bound identity and returns the output JSON. Forwards to
-     * the bridge `outlet_invoke_cross_context`.
+     * Runs the spec 06 §6.2.4 atomic cross-context outlet-invocation saga
+     * (ADR-049 §3a) from this context into [InvokeCrossContextSagaOptions.target]
+     * as the bound identity. Forwards to the bridge
+     * `outlet_invoke_cross_context_saga` with this context as source and the
+     * bound identity's DID as caller. Blocks until the saga reaches a terminal
+     * state and returns its [SagaResult] on commit (the supervisor-minted
+     * `sagaId`, the target's signed receipt and captured output, each `null`
+     * when absent). A non-committed terminal throws `ScpException.SagaAborted`,
+     * `ScpException.SagaNeedsRepair` or `ScpException.SagaBusy`; a bridge
+     * refusal throws its [ScpException] variant and code, including a target
+     * this SCP instance does not hold.
      */
-    public suspend fun invokeCrossContext(options: InvokeCrossContextOptions): String
+    public suspend fun invokeCrossContextSaga(options: InvokeCrossContextSagaOptions): SagaResult
+
+    /**
+     * Opens the spec 06 §6.2.4 cross-context streaming saga (SCP-OUT-047) from
+     * this context into [InvokeCrossContextStreamingSagaOptions.target] as the
+     * bound identity and returns its [StreamingSagaHandle]. Performs no I/O:
+     * the handle calls the bridge `outlet_streaming_saga_open` (this context
+     * as source, the bound identity's DID as caller) on its first
+     * [StreamingSagaHandle.aggregate] or [StreamingSagaHandle.asFlow]
+     * collection, where an open rejection surfaces as its [ScpException]
+     * variant. The stream has no live control plane: the credit window is
+     * fixed at open by `estimatedChunkCount` (§6.2.5).
+     */
+    public fun invokeCrossContextStreamingSaga(options: InvokeCrossContextStreamingSagaOptions): StreamingSagaHandle
 }
 
 /** The production [SessionsNamespace]: forwards to the SCP-level session forwarders for one context. */
@@ -460,7 +544,7 @@ internal class ScpOffersNamespace(
 internal class ScpOutletNamespace(
     private val scp: SCP,
     private val handle: ContextHandle,
-    private val identity: Identity,
+    identity: Identity,
     private val stream: OutletStreamNative,
 ) : OutletNamespace {
     private val callerDid: String = identity.did()
@@ -516,16 +600,36 @@ internal class ScpOutletNamespace(
         scp.outletDeregister(handle = handle, outletId = outletId.raw)
     }
 
-    override suspend fun invokeCrossContext(options: InvokeCrossContextOptions): String =
-        scp.outletInvokeCrossContext(
+    override suspend fun invokeCrossContextSaga(options: InvokeCrossContextSagaOptions): SagaResult =
+        scp.inner.outletInvokeCrossContextSaga(
             sourceHandle = handle,
             targetContextId = options.target.raw,
-            outletId = options.outletId.raw,
+            callerDid = callerDid,
+            outletRegistrationId = options.outletId.raw,
             inputJson = options.inputJson,
-            identity = identity,
-            ucanToken = options.ucanToken,
+            assertedNonceHex = options.assertedNonceHex,
+            timestampMs = options.timestampMs,
             chainDepth = options.chainDepth,
-            proofTokens = options.proofTokens,
+            ucanProofId = options.ucanProofId,
+        )
+
+    override fun invokeCrossContextStreamingSaga(options: InvokeCrossContextStreamingSagaOptions): StreamingSagaHandle =
+        StreamingSagaHandle(
+            native = ScpStreamingSagaNative(scp.inner, handle, options.target.raw),
+            params =
+                StreamingSagaOpenParams(
+                    callerDid = callerDid,
+                    outletRegistrationId = options.outletId.raw,
+                    inputJson = options.inputJson,
+                    assertedNonceHex = options.assertedNonceHex,
+                    timestampMs = options.timestampMs,
+                    chainDepth = options.chainDepth,
+                    ucanToken = options.ucanToken,
+                    proofTokens = options.proofTokens,
+                    ucanProofId = options.ucanProofId,
+                    timeoutMs = options.timeoutMs,
+                    estimatedChunkCount = options.estimatedChunkCount,
+                ),
         )
 }
 

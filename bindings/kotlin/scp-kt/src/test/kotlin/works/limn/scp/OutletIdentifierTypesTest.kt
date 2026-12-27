@@ -27,6 +27,11 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class OutletIdentifierTypesTest {
+    /** The names of [type]'s own fields, without the synthetic ones a coverage agent adds. */
+    private fun fieldNames(type: Class<*>): Set<String> {
+        return type.declaredFields.filterNot { it.isSynthetic }.map { it.name }.toSet()
+    }
+
     @Test
     fun `each identifier round-trips an opaque value through raw`() {
         assertEquals("sched:abc123", ContextId("sched:abc123").raw)
@@ -97,8 +102,6 @@ class OutletIdentifierTypesTest {
             val verify: suspend OutletNamespace.(OutletId) -> OutletVerificationResult = OutletNamespace::verify
             val deregister: suspend OutletNamespace.(OutletId) -> Unit = OutletNamespace::deregister
             val register: suspend OutletNamespace.(OutletDefinition) -> OutletId = OutletNamespace::register
-            val options: (ContextId, OutletId, String, String, UByte, List<String>?) -> InvokeCrossContextOptions =
-                ::InvokeCrossContextOptions
             val registered = mapOf("outlet-1" to termsObject(outletId = "outlet-1").toString())
             val bound = BoundNamespace(OutletRecordingNativeScp(registered = registered))
 
@@ -108,7 +111,6 @@ class OutletIdentifierTypesTest {
             verify(outlets, OutletId("outlet-1"))
             register(outlets, outletDefinition(name = "weather", kind = OutletKind.QUERY))
             assertFailsWith<ScpException.Outlet> { deregister(outlets, OutletId("outlet-1")) }
-            outlets.invokeCrossContext(options(ContextId("ctx-target"), OutletId("outlet-1"), "{}", "u", 3u, null))
 
             assertEquals(
                 listOf(
@@ -118,7 +120,6 @@ class OutletIdentifierTypesTest {
                     "outletVerify",
                     "outletRegister",
                     "outletDeregister",
-                    "outletInvokeCrossContext",
                 ),
                 bound.engine.calls.map { it.op },
             )
@@ -126,15 +127,85 @@ class OutletIdentifierTypesTest {
     }
 
     @Test
+    fun `the saga options take a ContextId target and an OutletId outlet`() {
+        runTest {
+            val saga: (ContextId, OutletId, String, String, ULong, UByte, String?) -> InvokeCrossContextSagaOptions =
+                ::InvokeCrossContextSagaOptions
+            val streaming: (
+                ContextId,
+                OutletId,
+                String,
+                String,
+                ULong,
+                UByte,
+                String,
+                List<String>?,
+                String?,
+                UInt?,
+                UInt?,
+            ) -> InvokeCrossContextStreamingSagaOptions = ::InvokeCrossContextStreamingSagaOptions
+            val unary: suspend OutletNamespace.(InvokeCrossContextSagaOptions) -> uniffi.scp.SagaResult =
+                OutletNamespace::invokeCrossContextSaga
+            val open: OutletNamespace.(InvokeCrossContextStreamingSagaOptions) -> StreamingSagaHandle =
+                OutletNamespace::invokeCrossContextStreamingSaga
+            val bound = BoundNamespace(OutletRecordingNativeScp())
+
+            unary(bound.outlets, saga(ContextId("ctx-target"), OutletId("outlet-1"), "{}", "00", 1UL, 2u, null))
+            val options =
+                streaming(ContextId("ctx-target"), OutletId("outlet-1"), "{}", "00", 1UL, 2u, "u", null, null, 3u, 4u)
+            runCatching { open(bound.outlets, options).aggregate() }
+
+            assertEquals(
+                listOf("outletInvokeCrossContextSaga", "outletStreamingSagaOpen", "outletStreamingSagaPollNext"),
+                bound.engine.calls.map { it.op },
+            )
+        }
+    }
+
+    @Test
+    fun `neither saga options type has a source or caller member`() {
+        assertEquals(
+            setOf(
+                "target",
+                "outletId",
+                "inputJson",
+                "assertedNonceHex",
+                "timestampMs",
+                "chainDepth",
+                "ucanProofId",
+            ),
+            fieldNames(InvokeCrossContextSagaOptions::class.java),
+        )
+        assertEquals(
+            setOf(
+                "target",
+                "outletId",
+                "inputJson",
+                "assertedNonceHex",
+                "timestampMs",
+                "chainDepth",
+                "ucanToken",
+                "proofTokens",
+                "ucanProofId",
+                "timeoutMs",
+                "estimatedChunkCount",
+            ),
+            fieldNames(InvokeCrossContextStreamingSagaOptions::class.java),
+        )
+    }
+
+    @Test
     fun `no type that holds a UCAN or proof token prints it`() {
         val printed =
             listOf(
-                InvokeCrossContextOptions(
+                InvokeCrossContextStreamingSagaOptions(
                     target = ContextId("ctx-target"),
                     outletId = OutletId("outlet-1"),
                     inputJson = "{}",
-                    ucanToken = "ucan-secret",
+                    assertedNonceHex = "00",
+                    timestampMs = 0UL,
                     chainDepth = 0u,
+                    ucanToken = "ucan-secret",
                     proofTokens = listOf("proof-secret"),
                 ).toString(),
                 StreamOpenParams(

@@ -613,7 +613,7 @@ public class InvocationHandle internal constructor(
 // ---------------------------------------------------------------------------
 //
 // The STREAMING sibling of the unary block-until-terminal
-// [SCP.outletInvokeCrossContextSaga]. Per the ADR-049 §3a streaming wait-model
+// [OutletNamespace.invokeCrossContextSaga]. Per the ADR-049 §3a streaming wait-model
 // amendment, the streaming saga returns its chunk receiver PROMPTLY at the
 // Commit-transition (the caller consumes chunks as produced) and reaches
 // `Committed` ASYNCHRONOUSLY at seal-close — it MUST NOT block until the stream
@@ -635,13 +635,13 @@ public class InvocationHandle internal constructor(
  *
  * The production implementation ([ScpStreamingSagaNative]) forwards to the
  * UniFFI-generated `Scp.outletStreamingSaga*` suspend methods on the owned
- * opaque native object, capturing the source + target context handles at
- * construction. Abstracting the seam here mirrors Python's duck-typed `_native`
+ * opaque native object, capturing the source context handle and the target
+ * context id at construction. Abstracting the seam here mirrors Python's duck-typed `_native`
  * bridge: it lets the handle's iteration / aggregation / lifecycle logic be
  * exercised against a scripted playback of §5.4.5 wire chunks without a built
  * Rust cdylib (the LIVE wire path is covered by the Rust bridge's own test).
  */
-public interface StreamingSagaNative {
+internal interface StreamingSagaNative {
     /** Opens the saga, returning the durable `sagaId`. Rejections throw a typed [ScpException]. */
     @Suppress("LongParameterList") // Flat §6.2.4 open envelope — agent-first named params.
     public suspend fun outletStreamingSagaOpen(
@@ -665,12 +665,14 @@ public interface StreamingSagaNative {
 /**
  * The production [StreamingSagaNative] — forwards to the UniFFI-generated
  * `Scp.outletStreamingSaga*` suspend methods on the owned opaque native object,
- * capturing the co-resident source + target [ContextHandle] at construction.
+ * capturing the source [ContextHandle] and the target context id at
+ * construction. The bridge resolves the id on this SCP instance and refuses one
+ * the instance does not hold.
  */
 internal class ScpStreamingSagaNative(
     private val inner: NativeScp,
     private val sourceHandle: ContextHandle,
-    private val targetHandle: ContextHandle,
+    private val targetContextId: String,
 ) : StreamingSagaNative {
     @Suppress("LongParameterList")
     override suspend fun outletStreamingSagaOpen(
@@ -688,7 +690,7 @@ internal class ScpStreamingSagaNative(
     ): String =
         inner.outletStreamingSagaOpen(
             sourceHandle = sourceHandle,
-            targetHandle = targetHandle,
+            targetContextId = targetContextId,
             callerDid = callerDid,
             outletRegistrationId = outletRegistrationId,
             inputJson = inputJson,
@@ -712,7 +714,7 @@ internal class ScpStreamingSagaNative(
 
 /**
  * The immutable `outletStreamingSagaOpen` argument set, captured at
- * [SCP.outletInvokeCrossContextStreamingSaga] and replayed on the (lazy) first
+ * [OutletNamespace.invokeCrossContextStreamingSaga] and replayed on the (lazy) first
  * open. Mirrors the FFI open param order.
  */
 internal data class StreamingSagaOpenParams(
@@ -738,7 +740,7 @@ internal data class StreamingSagaOpenParams(
 
 /**
  * The handle for a §6.2.4 cross-context STREAMING saga (SCP-OUT-047), returned by
- * [SCP.outletInvokeCrossContextStreamingSaga].
+ * [OutletNamespace.invokeCrossContextStreamingSaga].
  *
  * Modelled on the same-context [InvocationHandle], minus the live control plane
  * (there is no cross-context grantCredit / cancel — §6.2.5 / SCP-OUT-046). Two
@@ -754,7 +756,7 @@ internal data class StreamingSagaOpenParams(
  *   each [OutletStreamChunk] up to and including the terminal. It does NOT re-open
  *   or re-drive the saga on each `collect`.
  *
- * The saga is opened LAZILY — [SCP.outletInvokeCrossContextStreamingSaga] returns
+ * The saga is opened LAZILY — [OutletNamespace.invokeCrossContextStreamingSaga] returns
  * immediately without starting the saga; the open happens on the first
  * [aggregate] / [asFlow] collection. An open rejection — the §6.2.4
  * caller-principal binding, a Prepare/Commit saga terminal (a typed

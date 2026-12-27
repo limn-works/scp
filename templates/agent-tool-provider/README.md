@@ -137,11 +137,9 @@ aggregate = await ctx.outlets.invoke(
 For multi-turn outlet workflows, use stateful sessions:
 
 ```python
-from scp_sdk import ContextId
-
 session_id = await ctx.outlets.sessions.open(
     outlet_id,
-    ContextId(ctx.context_id),  # source context
+    ctx.id,  # source context, a ContextId
     ttl_seconds=300,  # 5-minute session
 )
 

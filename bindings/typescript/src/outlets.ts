@@ -4,8 +4,8 @@
  * Provides {@link defineOutletDefinition}, a pure helper that builds a
  * validated {@link OutletDefinition}, and {@link OutletNamespace}, the
  * `ctx.outlets` namespace whose verbs register, invoke, update, get, list,
- * verify and deregister an outlet, invoke one across contexts, and reach
- * `ctx.outlets.sessions` ({@link SessionsNamespace}) and `ctx.outlets.offers`
+ * verify and deregister an outlet, invoke one in another context through the
+ * §6.2.4 sagas, and reach `ctx.outlets.sessions` ({@link SessionsNamespace}) and `ctx.outlets.offers`
  * ({@link OffersNamespace}). Each verb makes one call to the native addon and
  * rejects with the typed SDK error that carries the bridge's code.
  *
@@ -31,6 +31,7 @@ import type {
   OutletMessageTemplate,
   OutletReadArea,
   OutletVerificationResult,
+  SagaResult,
   TestVector,
 } from "./types";
 
@@ -688,7 +689,10 @@ export class InvocationHandle implements PromiseLike<Aggregate>, AsyncIterable<O
  * API: no positional soup, no builder).
  */
 export interface InvokeOptions {
-  /** The invoker's authorizing UCAN (required). */
+  /**
+   * The invoker's authorizing UCAN (required). The SDK never prints it, but
+   * this object is the caller's own, so it holds the token in clear.
+   */
   readonly ucanToken: string;
   /**
    * The invoking DID. Defaults to the context's `identityDid` when omitted;
@@ -696,9 +700,15 @@ export interface InvokeOptions {
    * methods to authorize.
    */
   readonly callerDid?: string;
-  /** Optional UCAN delegation-chain proof tokens. */
+  /**
+   * Optional UCAN delegation-chain proof tokens. This object is the caller's
+   * own, so it holds them in clear.
+   */
   readonly proofTokens?: readonly string[];
-  /** Optional spending-authorization UCAN for a paid (Action) outlet. */
+  /**
+   * Optional spending-authorization UCAN for a paid (Action) outlet. This
+   * object is the caller's own, so it holds the token in clear.
+   */
   readonly spendingUcan?: string;
   /** Optional per-stream timeout in milliseconds, an integer in `0..2^32-1`. */
   readonly timeoutMs?: number;
@@ -792,8 +802,34 @@ function bridgeIdText(kind: string, raw: unknown): string {
 /** The largest `u8`, the bridge type of `chainDepth`. */
 const U8_MAX = 255;
 
-/** The largest `u32`, the bridge type of `ttlSeconds`, `timeoutMs` and `estimatedChunkCount`. */
+/** The largest `u32`, the bridge type of `timeoutMs` and `estimatedChunkCount`. */
 const U32_MAX = U32_CEIL - 1;
+
+/** The largest `u64`, the type of `ttlSeconds`, `timestampMs` and `registered_at`. */
+const U64_MAX = 2n ** 64n - 1n;
+
+/**
+ * Refuses `value` with {@link ValidationError} `SCP-VALID-7002` unless it is
+ * an integer in `0..2^64-1`: a `bigint` in range, or a `number` that is a safe
+ * integer in range. A fraction, `NaN`, an infinity, a negative, an unsafe or
+ * over-range value and any other type refuse. Returns the value as a `bigint`,
+ * the type napi `BigInt` takes. Runs before the bridge call.
+ */
+function requireBridgeU64(field: string, value: unknown): bigint {
+  const asBigint =
+    typeof value === "bigint"
+      ? value
+      : typeof value === "number" && Number.isSafeInteger(value)
+        ? BigInt(value)
+        : null;
+  if (asBigint === null || asBigint < 0n || asBigint > U64_MAX) {
+    throw new ValidationError(
+      `${field} must be an integer in 0..2^64-1, got ${String(value)}`,
+      "SCP-VALID-7002",
+    );
+  }
+  return asBigint;
+}
 
 /**
  * Refuses `value` with {@link ValidationError} `SCP-VALID-7002` unless it is
@@ -825,28 +861,34 @@ function optionalBridgeUint(field: string, value: unknown, max: number): number 
  *
  * @internal
  */
-export interface OutletNative extends OutletStreamNative {
+export interface OutletNative extends OutletStreamNative, StreamingSagaNative {
   outletRegister(handle: unknown, definition: NapiOutletDefinition): Promise<string>;
   outletUpdate(handle: unknown, definition: NapiOutletDefinition): Promise<string>;
   outletDeregister(handle: unknown, outletId: string): Promise<void>;
   outletGet(handle: unknown, outletId: string): Promise<string>;
   outletList(handle: unknown): Promise<string[]>;
   outletVerify(handle: unknown, outletId: string): Promise<OutletVerificationResult>;
-  outletInvokeCrossContext(
+  /**
+   * The §6.2.4 unary saga. The source is a context handle; the target is a
+   * context id the bridge resolves on the instance holding the source.
+   */
+  outletInvokeCrossContextSaga(
     sourceHandle: unknown,
     targetContextId: string,
-    outletId: string,
+    callerDid: string,
+    outletRegistrationId: string,
     inputJson: string,
-    invokerDid: string,
-    ucanToken: string,
+    assertedNonceHex: string,
+    timestampMs: bigint,
     chainDepth: number,
-    proofTokens: readonly string[] | undefined,
-  ): Promise<string>;
+    ucanProofId: string | undefined,
+  ): Promise<{ sagaId: string; receipt?: Uint8Array; output?: Uint8Array }>;
+  /** `ttlSeconds` crosses as a `BigInt` (napi `Option<BigInt>`); `null` means no TTL. */
   outletSessionCreate(
     handle: unknown,
     outletId: string,
     sourceContextId: string,
-    ttlSeconds: number | undefined,
+    ttlSeconds: bigint | null,
   ): Promise<string>;
   outletSessionInvoke(
     handle: unknown,
@@ -953,8 +995,12 @@ export interface RegisteredOutlet {
   readonly operatorDid: string;
   /** Unix seconds of registration, operator-declared; a `u64`. */
   readonly registeredAt: bigint;
-  /** The whole decoded terms object, so no term is dropped. */
-  readonly terms: Readonly<Record<string, unknown>>;
+  /**
+   * The whole decoded terms object, so no term is dropped. Its
+   * `registered_at` is the same parsed `bigint` as {@link registeredAt}, not
+   * the bridge's decimal string.
+   */
+  readonly terms: Readonly<Record<string, unknown>> & { readonly registered_at: bigint };
 }
 
 /** Builds the error a malformed terms object from the bridge raises. */
@@ -973,9 +1019,6 @@ function termsString(terms: Record<string, unknown>, field: string): string {
   }
   return value;
 }
-
-/** The largest `u64`, the type of `registered_at`. */
-const U64_MAX = 2n ** 64n - 1n;
 
 /**
  * Parses `registered_at`, which the bridge carries as a decimal string: ASCII
@@ -1015,43 +1058,83 @@ export function _parseRegisteredOutlet(json: string): RegisteredOutlet {
   if (kind !== "Query" && kind !== "Action") {
     throw malformedTerms('\'kind\' must be "Query" or "Action"');
   }
+  const registeredAt = parseRegisteredAt(terms.registered_at);
   return {
     outletId: bridgeIdText("outlet_id", termsString(terms, "outlet_id")) as OutletId,
     kind,
     name: termsString(terms, "name"),
     description: termsString(terms, "description"),
     operatorDid: termsString(terms, "operator_did"),
-    registeredAt: parseRegisteredAt(terms.registered_at),
-    terms,
+    registeredAt,
+    terms: { ...terms, registered_at: registeredAt },
   };
 }
 
 /**
- * Options for {@link OutletNamespace.invokeCrossContext}: one flat named-field
- * object (ADR-052, `.docs/standards/construction.md`), so a target and an
- * outlet id cannot swap positions silently. The source context is the
- * namespace's own context, and the invoker is the identity it is bound to.
+ * Options for {@link OutletNamespace.invokeCrossContextSaga}, the §6.2.4
+ * cross-context outlet-invocation saga (ADR-049 §3a): one flat named-field
+ * object (ADR-052, `.docs/standards/construction.md`). The target is a
+ * {@link ContextId} and the outlet an {@link OutletId}, so the compiler
+ * refuses one in the other's place. No member names the source or the caller:
+ * the source is the namespace's own context, and the caller is the identity it
+ * is bound to.
  */
-export interface InvokeCrossContextOptions {
+export interface InvokeCrossContextSagaOptions {
   /** The context that hosts the outlet (spec 06 §6.2 `target_context`). */
   readonly target: ContextId;
   /** The outlet's id in the target context. */
   readonly outletId: OutletId;
-  /** The outlet input, a JSON text. */
+  /** The outlet input, a JSON text (schema-checked by the target). */
   readonly inputJson: string;
-  /** The invocation UCAN. */
-  readonly ucanToken: string;
+  /** The 16-byte §6.2.4 envelope nonce as 32 lowercase hex characters. */
+  readonly assertedNonceHex: string;
+  /** Caller-asserted send time in Unix milliseconds, a `bigint` in `0..2^64-1`. */
+  readonly timestampMs: bigint;
   /** The caller-asserted inbound provenance depth, an integer in `0..255`. */
   readonly chainDepth: number;
-  /** UCAN delegation-chain proof tokens. */
+  /** Optional id of the spending UCAN proof, resolved target-side at Prepare-B. */
+  readonly ucanProofId?: string;
+}
+
+/**
+ * Options for {@link OutletNamespace.invokeCrossContextStreamingSaga}, the
+ * §6.2.5 streaming cross-context saga (SCP-OUT-047): every
+ * {@link InvokeCrossContextSagaOptions} member plus the stream's token,
+ * proofs and limits.
+ */
+export interface InvokeCrossContextStreamingSagaOptions extends InvokeCrossContextSagaOptions {
+  /**
+   * The invocation UCAN authorizing the outlet call (required). The SDK never
+   * prints it, but this object is the caller's own, so it holds the token in
+   * clear and prints it under `console.log` or `JSON.stringify`.
+   */
+  readonly ucanToken: string;
+  /**
+   * Optional UCAN delegation-chain proof tokens. This object is the caller's
+   * own, so it holds them in clear.
+   */
   readonly proofTokens?: readonly string[];
+  /** Optional per-stream timeout in milliseconds, an integer in `0..2^32-1`. */
+  readonly timeoutMs?: number;
+  /**
+   * Optional invoker-declared upper bound on billable chunks, the fixed credit
+   * window (§6.2.5 has no live grant plane for a cross-context stream), an
+   * integer in `0..2^32-1`.
+   */
+  readonly estimatedChunkCount?: number;
 }
 
 /** Options for {@link SessionsNamespace.invoke}, the same form {@link InvokeOptions} takes. */
 export interface SessionInvokeOptions {
-  /** The invoker's authorizing UCAN (required). */
+  /**
+   * The invoker's authorizing UCAN (required). The SDK never prints it, but
+   * this object is the caller's own, so it holds the token in clear.
+   */
   readonly ucanToken: string;
-  /** Optional UCAN delegation-chain proof tokens. */
+  /**
+   * Optional UCAN delegation-chain proof tokens. This object is the caller's
+   * own, so it holds them in clear.
+   */
   readonly proofTokens?: readonly string[];
 }
 
@@ -1075,17 +1158,20 @@ export class SessionsNamespace {
    * Opens a session on `outletId` for `sourceContextId` (bridge
    * `outlet_session_create`). Omit `ttlSeconds` and the session persists for
    * the lifetime of the context; set it and the outlet's context
-   * garbage-collects the session once it expires (spec 06 §6.2.1).
+   * garbage-collects the session once it expires (spec 06 §6.2.1, which sets
+   * no bound; the bridge takes a `u64` of seconds).
    *
+   * @param ttlSeconds A `bigint` in `0..2^64-1`, or a `number` that is a safe
+   *   integer in that range; it crosses to the bridge as a `bigint`.
    * @throws {ValidationError} `SCP-VALID-7002` when `ttlSeconds` is not an
-   *   integer in `0..2^32-1`, before any bridge call.
+   *   integer in `0..2^64-1`, before any bridge call.
    */
   async open(
     outletId: OutletId,
     sourceContextId: ContextId,
-    ttlSeconds?: number,
+    ttlSeconds?: bigint | number,
   ): Promise<SessionId> {
-    const ttl = optionalBridgeUint("ttlSeconds", ttlSeconds, U32_MAX);
+    const ttl = ttlSeconds === undefined ? null : requireBridgeU64("ttlSeconds", ttlSeconds);
     const raw = await bridgeCall(() =>
       this.#native.outletSessionCreate(this.#context._rawHandle, outletId, sourceContextId, ttl),
     );
@@ -1177,7 +1263,8 @@ export class OffersNamespace {
 
 /**
  * The `ctx.outlets` namespace: register, invoke, update, get, list, verify
- * and deregister an outlet, invoke one across contexts, and reach the
+ * and deregister an outlet, invoke one in another context through the §6.2.4
+ * request-response saga or the §6.2.5 streaming saga, and reach the
  * {@link SessionsNamespace} and {@link OffersNamespace}.
  *
  * Bound to one {@link Context}: every verb acts on that context, and a verb
@@ -1273,27 +1360,92 @@ export class OutletNamespace {
   }
 
   /**
-   * Invokes an outlet another context hosts (bridge
-   * `outlet_invoke_cross_context`), from this context, as the identity this
-   * context is bound to. Returns the bridge's result JSON.
+   * Runs the §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a,
+   * bridge `outlet_invoke_cross_context_saga`) from this context, as the
+   * identity this context is bound to, on the outlet `options.outletId` of the
+   * context `options.target`. The bridge resolves the target id on the SCP
+   * instance holding this context.
    *
-   * @throws {ValidationError} `SCP-VALID-7002` when `chainDepth` is not an
-   *   integer in `0..255`, before any bridge call.
+   * Resolves to a {@link SagaResult} (the supervisor-minted `sagaId`, the
+   * target's signed receipt and the captured output bytes) when the saga
+   * commits. A typed terminal rejects as {@link SagaAbortedError} (with
+   * `retryAfterMs`, `null` when no precise back-off exists),
+   * {@link SagaNeedsRepairError} (with the durable `sagaId`) or
+   * {@link SagaBusyError} (with `contendedContext`); any other bridge refusal,
+   * such as a target the instance does not hold, rejects as the typed SDK
+   * error carrying the bridge's code.
+   *
+   * @throws {ValidationError} `SCP-VALID-7002` when `timestampMs` is not an
+   *   integer in `0..2^64-1` or `chainDepth` not one in `0..255`, before any
+   *   bridge call.
    */
-  async invokeCrossContext(options: InvokeCrossContextOptions): Promise<string> {
+  async invokeCrossContextSaga(options: InvokeCrossContextSagaOptions): Promise<SagaResult> {
+    const timestampMs = requireBridgeU64("timestampMs", options.timestampMs);
     const chainDepth = requireBridgeUint("chainDepth", options.chainDepth, U8_MAX);
-    return await bridgeCall(() =>
-      this.#native.outletInvokeCrossContext(
+    let raw: { sagaId: string; receipt?: Uint8Array; output?: Uint8Array };
+    try {
+      raw = await this.#native.outletInvokeCrossContextSaga(
         this.#context._rawHandle,
         options.target,
+        this.#context.identityDid,
         options.outletId,
         options.inputJson,
-        this.#context.identityDid,
-        options.ucanToken,
+        options.assertedNonceHex,
+        timestampMs,
         chainDepth,
-        options.proofTokens,
+        options.ucanProofId,
+      );
+    } catch (err) {
+      throw mapSagaError(err);
+    }
+    return {
+      sagaId: raw.sagaId,
+      receipt: raw.receipt ?? null,
+      output: raw.output ?? null,
+    };
+  }
+
+  /**
+   * Opens the §5.4.5 / §6.2.4 cross-context STREAMING outlet-invocation saga
+   * (SCP-OUT-047, bridge `outlet_streaming_saga_open`) from this context, as
+   * the identity this context is bound to, and returns its
+   * {@link StreamingSagaHandle}.
+   *
+   * This method makes no bridge call: the saga opens on the handle's first
+   * `await` or iteration, where an open rejection (the §6.2.4 caller-principal
+   * binding, a Prepare or Commit saga terminal, an input or UCAN refusal, a
+   * target the instance does not hold) rejects as the matching typed SDK
+   * error. The saga reaches `Committed` at seal-close, not at open (the
+   * ADR-049 §3a streaming wait-model amendment).
+   *
+   * @throws {ValidationError} `SCP-VALID-7002`, synchronously, when
+   *   `timestampMs` is not an integer in `0..2^64-1`, `chainDepth` not one in
+   *   `0..255`, or `timeoutMs` or `estimatedChunkCount` not one in
+   *   `0..2^32-1`.
+   */
+  invokeCrossContextStreamingSaga(
+    options: InvokeCrossContextStreamingSagaOptions,
+  ): StreamingSagaHandle {
+    const params: StreamingSagaOpenParams = {
+      sourceHandle: this.#context._rawHandle,
+      targetContextId: options.target,
+      callerDid: this.#context.identityDid,
+      outletRegistrationId: options.outletId,
+      inputJson: options.inputJson,
+      assertedNonceHex: options.assertedNonceHex,
+      timestampMs: requireBridgeU64("timestampMs", options.timestampMs),
+      chainDepth: requireBridgeUint("chainDepth", options.chainDepth, U8_MAX),
+      ucanToken: options.ucanToken,
+      proofTokens: options.proofTokens,
+      ucanProofId: options.ucanProofId,
+      timeoutMs: optionalBridgeUint("timeoutMs", options.timeoutMs, U32_MAX),
+      estimatedChunkCount: optionalBridgeUint(
+        "estimatedChunkCount",
+        options.estimatedChunkCount,
+        U32_MAX,
       ),
-    );
+    };
+    return new StreamingSagaHandle(this.#native, params);
   }
 
   /**
@@ -1339,7 +1491,7 @@ export class OutletNamespace {
 // ---------------------------------------------------------------------------
 //
 // The STREAMING sibling of the unary block-until-terminal
-// `scp.outletInvokeCrossContextSaga`. Per the ADR-049 §3a streaming wait-model
+// `ctx.outlets.invokeCrossContextSaga`. Per the ADR-049 §3a streaming wait-model
 // amendment, the streaming saga returns its chunk receiver PROMPTLY at the
 // Commit-transition (the caller consumes chunks as produced) and reaches
 // `Committed` ASYNCHRONOUSLY at seal-close — it MUST NOT block until the stream
@@ -1360,16 +1512,17 @@ export class OutletNamespace {
  * The minimal native cross-context streaming-saga surface the
  * {@link StreamingSagaHandle} dispatches through — the `outletStreamingSaga*`
  * methods on the NAPI `SCP` addon (see `crates/scp-ffi/napi/src/scp.rs`).
- * `outletStreamingSagaOpen` takes the two raw context handle objects plus the
- * §6.2.4 saga argument set; `outletStreamingSagaPollNext` / `…RecoverTruncatedClose`
- * take the durable bridge-minted `sagaId` string.
+ * `outletStreamingSagaOpen` takes the source context handle, the target
+ * context id (the bridge resolves it on the instance holding the source) and
+ * the §6.2.4 saga argument set; `outletStreamingSagaPollNext` /
+ * `…RecoverTruncatedClose` take the durable bridge-minted `sagaId` string.
  *
  * @internal
  */
 export interface StreamingSagaNative {
   outletStreamingSagaOpen(
     sourceHandle: unknown,
-    targetHandle: unknown,
+    targetContextId: string,
     callerDid: string,
     outletRegistrationId: string,
     inputJson: string,
@@ -1387,62 +1540,18 @@ export interface StreamingSagaNative {
 }
 
 /**
- * Named options for {@link SCP.outletInvokeCrossContextStreamingSaga}.
- *
- * A single flat config object (agent-first API: no positional soup). TypeScript
- * is positional-prone with TWO leading opaque handle arguments — an options
- * object with distinct `sourceHandle` / `targetHandle` fields makes a silent
- * caller/target handle-swap a NAMED-field mistake the reader can catch, not an
- * invisible positional transposition (api-design directive, SCP-OUT-047).
- */
-export interface StreamingSagaOptions {
-  /** The initiating (caller) context's raw bridge handle. */
-  readonly sourceHandle: unknown;
-  /** The executing (target) context's raw bridge handle hosting the outlet. */
-  readonly targetHandle: unknown;
-  /**
-   * The initiator DID, bound to this bridge instance's channel-authenticated
-   * principal (§6.2.4); must be a member of the `sourceHandle` context.
-   */
-  readonly callerDid: string;
-  /** The registration id of the outlet to invoke across the interface. */
-  readonly outletRegistrationId: string;
-  /** JSON-compatible outlet input (schema-checked target-side at open). */
-  readonly input: Readonly<Record<string, unknown>>;
-  /** The 16-byte §6.2.4 envelope nonce as 32 lowercase hex characters. */
-  readonly assertedNonceHex: string;
-  /** Caller-asserted send time (Unix ms) as a non-negative `bigint`. */
-  readonly timestampMs: bigint;
-  /** Caller-asserted inbound provenance depth; an integer in `0..255`. */
-  readonly chainDepth: number;
-  /** The invocation UCAN authorizing the outlet call (required). */
-  readonly ucanToken: string;
-  /** Optional UCAN delegation-chain proof tokens. */
-  readonly proofTokens?: readonly string[];
-  /** Optional id of the spending UCAN proof, resolved target-side at Prepare-B. */
-  readonly ucanProofId?: string;
-  /** Optional per-stream timeout in milliseconds. */
-  readonly timeoutMs?: number;
-  /**
-   * Optional invoker-declared upper bound on billable chunks — the fixed credit
-   * window (§6.2.5: there is no live grant plane for the cross-context stream).
-   */
-  readonly estimatedChunkCount?: number;
-}
-
-/**
  * The immutable `outletStreamingSagaOpen` argument set, captured at
- * {@link SCP.outletInvokeCrossContextStreamingSaga} and replayed on the (lazy)
- * first open. Mirrors the NAPI open param order exactly.
+ * {@link OutletNamespace.invokeCrossContextStreamingSaga} and replayed on the
+ * (lazy) first open. Mirrors the NAPI open param order exactly.
  *
  * @internal
  */
 interface StreamingSagaOpenParams {
   readonly sourceHandle: unknown;
-  readonly targetHandle: unknown;
+  readonly targetContextId: ContextId;
   readonly callerDid: string;
-  readonly outletRegistrationId: string;
-  readonly input: Readonly<Record<string, unknown>>;
+  readonly outletRegistrationId: OutletId;
+  readonly inputJson: string;
   readonly assertedNonceHex: string;
   readonly timestampMs: bigint;
   readonly chainDepth: number;
@@ -1456,7 +1565,7 @@ interface StreamingSagaOpenParams {
 /**
  * The async-iterable + awaitable handle for a §6.2.4 cross-context STREAMING
  * saga (SCP-OUT-047), returned by
- * {@link SCP.outletInvokeCrossContextStreamingSaga}.
+ * {@link OutletNamespace.invokeCrossContextStreamingSaga}.
  *
  * Modelled on the same-context {@link InvocationHandle}, minus the live control
  * plane (there is no cross-context grantCredit / cancel — §6.2.5 / SCP-OUT-046).
@@ -1474,7 +1583,7 @@ interface StreamingSagaOpenParams {
  *   {@link Aggregate} from the `End` chunk; a terminal `Error` chunk rejects with
  *   the typed {@link OutletError} it carried.
  *
- * The saga is opened LAZILY — `outletInvokeCrossContextStreamingSaga` returns
+ * The saga is opened LAZILY — `invokeCrossContextStreamingSaga` returns
  * immediately without starting the saga; the open (which drives the saga to the
  * Commit-transition and reserves escrow) happens on first iteration / `await`.
  * An open rejection — the §6.2.4 caller-principal binding, a Prepare/Commit saga
@@ -1519,7 +1628,7 @@ export class StreamingSagaHandle
    */
   #expectedSequence = 0;
 
-  /** @internal Construct via {@link SCP.outletInvokeCrossContextStreamingSaga}, never directly. */
+  /** @internal Construct via {@link OutletNamespace.invokeCrossContextStreamingSaga}, never directly. */
   constructor(native: StreamingSagaNative, params: StreamingSagaOpenParams) {
     this.#native = native;
     this.#params = params;
@@ -1546,10 +1655,10 @@ export class StreamingSagaHandle
     try {
       const sagaId = await this.#native.outletStreamingSagaOpen(
         p.sourceHandle,
-        p.targetHandle,
+        p.targetContextId,
         p.callerDid,
         p.outletRegistrationId,
-        JSON.stringify(p.input),
+        p.inputJson,
         p.assertedNonceHex,
         p.timestampMs,
         p.chainDepth,

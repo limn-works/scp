@@ -617,8 +617,9 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
     # Outlets -- each operation ctx.outlets covers has one public shape, the
     # namespace method, named by its class-qualified name (OutletNamespace,
     # SessionsNamespace, OffersNamespace) so no unrelated bare method can
-    # satisfy the cell (SCP-OUT-006). The sagas keep their SCP-level names:
-    # no namespace method covers them.
+    # satisfy the cell (SCP-OUT-006). The two cross-context sagas are
+    # namespace methods too; the non-saga invoke_cross_context is false in
+    # every SDK (it ran outside the invocation guard, SCP-OUT-022).
     ("Outlets", "register"): {
         "python": ["OutletNamespace.register"],
         "typescript": ["OutletNamespace.register"],
@@ -637,26 +638,19 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
         "kotlin": ["OutletNamespace.verify"],
         "swift": ["OutletNamespace.verify"],
     },
-    ("Outlets", "invoke_cross_context"): {
-        "python": ["OutletNamespace.invoke_cross_context"],
-        "typescript": ["OutletNamespace.invokeCrossContext"],
-        "kotlin": ["OutletNamespace.invokeCrossContext"],
-        "swift": ["OutletNamespace.invokeCrossContext"],
-    },
     ("Outlets", "invoke_cross_context_saga"): {
-        "python": ["outlet_invoke_cross_context_saga"],
-        "typescript": ["outletInvokeCrossContextSaga"],
-        "kotlin": ["outletInvokeCrossContextSaga"],
-        "swift": ["outletInvokeCrossContextSaga"],
+        "python": ["OutletNamespace.invoke_cross_context_saga"],
+        "typescript": ["OutletNamespace.invokeCrossContextSaga"],
+        "kotlin": ["OutletNamespace.invokeCrossContextSaga"],
+        "swift": ["OutletNamespace.invokeCrossContextSaga"],
     },
-    # Streaming cross-context saga (SCP-OUT-047): the open verb wraps the
-    # bridge outlet_streaming_saga_open behind a StreamingSagaHandle. Swift
-    # exposes it as a Context extension method (invokeOutletCrossContextStreamingSaga).
+    # Streaming cross-context saga (SCP-OUT-047): the namespace verb wraps the
+    # bridge outlet_streaming_saga_open behind a StreamingSagaHandle.
     ("Outlets", "invoke_cross_context_streaming_saga"): {
-        "python": ["outlet_invoke_cross_context_streaming_saga"],
-        "typescript": ["outletInvokeCrossContextStreamingSaga"],
-        "kotlin": ["outletInvokeCrossContextStreamingSaga"],
-        "swift": ["invokeOutletCrossContextStreamingSaga"],
+        "python": ["OutletNamespace.invoke_cross_context_streaming_saga"],
+        "typescript": ["OutletNamespace.invokeCrossContextStreamingSaga"],
+        "kotlin": ["OutletNamespace.invokeCrossContextStreamingSaga"],
+        "swift": ["OutletNamespace.invokeCrossContextStreamingSaga"],
     },
     # Streaming cross-context saga FFI-reconnect key-bearing recovery driver
     # (SCP-OUT-047): all four SDKs expose the bare recover verb name.

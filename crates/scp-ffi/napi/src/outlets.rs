@@ -1081,8 +1081,9 @@ pub(crate) async fn enforce_caller_principal_binding(
 /// See [`Scp::outlet_invoke_cross_context_saga`](crate::scp::Scp) for the full
 /// contract. The flow is, in order:
 ///
-/// 1. **Validate inputs** (active handles; well-formed ids/dids/outlet-id; the
-///    nonce decodes to `[u8; 16]`, fail-closed on a wrong length).
+/// 1. **Validate inputs** (an active source handle and an active target id
+///    this instance holds; well-formed ids/dids/outlet-id; the nonce decodes
+///    to `[u8; 16]`, fail-closed on a wrong length).
 /// 2. **Caller-principal binding (§6.2.4 *Caller authentication*, normative).**
 ///    `caller_did` MUST be an identity THIS bridge instance hosts AND a member
 ///    of `caller_context_id`. A mismatch ⇒ a typed `Rejected`-flavored
@@ -1102,7 +1103,7 @@ pub(crate) async fn enforce_caller_principal_binding(
 pub(crate) async fn outlet_invoke_cross_context_saga_on(
     bi: &crate::runtime::NapiBridgeInstance,
     source_handle: &NapiContextHandle,
-    target_handle: &NapiContextHandle,
+    target_context_id: String,
     caller_did: String,
     outlet_registration_id: String,
     input_json: String,
@@ -1113,14 +1114,17 @@ pub(crate) async fn outlet_invoke_cross_context_saga_on(
 ) -> napi::Result<NapiSagaResult> {
     use scp_core::context::supervisor::{CrossContextOutletInvocationRequest, SagaSigners};
 
-    crate::napi_check_handle!(&bi.core, source_handle, target_handle);
+    crate::napi_check_handle!(&bi.core, source_handle);
 
-    // Each side's gate also reads the creator that side signs as.
+    // Each side's gate also reads the creator that side signs as. The target
+    // crosses as an id and its gate reads it on this instance's supervisor, so
+    // an id this instance does not hold refuses with the context-class
+    // `SCP-OUTLET-6011` the other two bridges raise.
     let caller_refusal = |msg: String| ScpNapiError::Outlet {
         message: format!("cannot start cross-context saga: {msg}"),
         code: codes::OUTLET_6010.to_owned(),
     };
-    let target_refusal = |msg: String| ScpNapiError::Outlet {
+    let target_refusal = |msg: String| ScpNapiError::Context {
         message: format!("cannot start cross-context saga: {msg}"),
         code: codes::OUTLET_6011.to_owned(),
     };
@@ -1135,7 +1139,7 @@ pub(crate) async fn outlet_invoke_cross_context_saga_on(
     .creator_did;
     let target_creator_did = crate::runtime::active_role_state_before_authz(
         bi,
-        &target_handle.context_id(),
+        &target_context_id,
         "use target context",
         target_refusal,
     )
@@ -1144,7 +1148,6 @@ pub(crate) async fn outlet_invoke_cross_context_saga_on(
     .creator_did;
 
     let caller_context_id = source_handle.context_id();
-    let target_context_id = target_handle.context_id();
 
     scp_ffi_common::validate::validate_context_id(&caller_context_id)
         .map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
@@ -1264,13 +1267,37 @@ pub(crate) async fn outlet_invoke_cross_context_saga_on(
 // Stateful outlet sessions (spec section 6.2.1)
 // ---------------------------------------------------------------------------
 
+/// Converts the JS `bigint` session TTL to an exact `u64` of seconds.
+///
+/// Spec 06 §6.2.1 sets no bound on a session TTL and core holds it as a
+/// `Duration` of seconds, so the whole `u64` range crosses the boundary as a
+/// `BigInt`; a JS `number` would lose precision above 2^53. A negative value or
+/// one that does not fit losslessly in `u64` refuses with `SCP-VALID-7002`.
+pub(crate) fn session_ttl_seconds_from_bigint(
+    ttl_seconds: Option<&napi::bindgen_prelude::BigInt>,
+) -> napi::Result<Option<u64>> {
+    let Some(ttl) = ttl_seconds else {
+        return Ok(None);
+    };
+    let (signed, value, lossless) = ttl.get_u64();
+    if signed || !lossless {
+        return Err(napi::Error::from(ScpNapiError::Validation {
+            message: "ttlSeconds must be a non-negative integer that fits in an unsigned \
+                      64-bit integer"
+                .to_owned(),
+            code: codes::VALID_7002.to_owned(),
+        }));
+    }
+    Ok(Some(value))
+}
+
 /// Per-bridge-instance implementation of [`Scp::outlet_session_create`](crate::scp::Scp::outlet_session_create).
 pub(crate) async fn outlet_session_create_on(
     bi: &crate::runtime::NapiBridgeInstance,
     handle: &NapiContextHandle,
     outlet_id: String,
     source_context_id: String,
-    ttl_seconds: Option<u32>,
+    ttl_seconds: Option<u64>,
 ) -> napi::Result<String> {
     crate::napi_check_handle!(&bi.core, handle);
     // The supervisor actor answers the lifecycle question, never the
@@ -1318,7 +1345,7 @@ pub(crate) async fn outlet_session_create_on(
             source_context: source_context_id,
             state: serde_json::Value::Null,
             created_at: now_ms,
-            ttl: ttl_seconds.map(|s| std::time::Duration::from_secs(u64::from(s))),
+            ttl: ttl_seconds.map(std::time::Duration::from_secs),
             call_count: 0,
         };
 
@@ -2985,7 +3012,7 @@ mod tests {
             let result = Box::pin(outlet_invoke_cross_context_saga_on(
                 &bi,
                 &handle_a,
-                &handle_b,
+                handle_b.context_id(),
                 owner.clone(),
                 outlet_id.clone(),
                 r#"{"a":"x","b":"y"}"#.to_owned(),
@@ -3099,7 +3126,7 @@ mod tests {
             let Err(err) = Box::pin(outlet_invoke_cross_context_saga_on(
                 &bi,
                 &handle_a,
-                &handle_b,
+                handle_b.context_id(),
                 unhosted_caller,
                 outlet_id,
                 r#"{"a":"x","b":"y"}"#.to_owned(),
@@ -3168,7 +3195,7 @@ mod tests {
             let Err(err) = Box::pin(outlet_invoke_cross_context_saga_on(
                 &bi,
                 &handle_a,
-                &handle_b,
+                handle_b.context_id(),
                 stranger, // hosted, but not a member of caller context A
                 outlet_id,
                 r#"{"a":"x","b":"y"}"#.to_owned(),
@@ -3277,7 +3304,7 @@ mod tests {
             let Err(err) = Box::pin(outlet_invoke_cross_context_saga_on(
                 &bi,
                 &handle_a,
-                &handle_b,
+                handle_b.context_id(),
                 member_but_unhosted_caller, // member of caller_ctx, but NOT hosted
                 outlet_id,
                 r#"{"a":"x","b":"y"}"#.to_owned(),

@@ -63,16 +63,16 @@ final class OutletStreamingSagaTests: XCTestCase {
             bridge: native,
             params: StreamingSagaOpenParams(
                 callerDid: "did:dht:caller",
-                outletRegistrationId: "outlet-reg-1",
-                input: Data(#"{"a":1}"#.utf8),
-                assertedNonceHex: String(repeating: "00", count: 16),
-                timestampMs: 1_700_000_000_000,
-                chainDepth: 0,
-                ucanToken: "ucan-abc",
-                proofTokens: nil,
-                ucanProofId: nil,
-                timeoutMs: nil,
-                estimatedChunkCount: 8
+                options: InvokeCrossContextStreamingSagaOptions(
+                    target: fixtureContextId("ctx-target"),
+                    outletId: fixtureOutletId("outlet-reg-1"),
+                    inputJson: #"{"a":1}"#,
+                    assertedNonceHex: String(repeating: "00", count: 16),
+                    timestampMs: 1_700_000_000_000,
+                    chainDepth: 0,
+                    ucanToken: "ucan-abc",
+                    estimatedChunkCount: 8
+                )
             )
         )
     }
@@ -258,6 +258,8 @@ actor FakeSagaNative: StreamingSagaNative {
     private let sagaId: String
     private let openError: Error?
     private(set) var openCalls = 0
+    /// The arguments of each `openSaga` call, in order.
+    private(set) var openedParams: [StreamingSagaOpenParams] = []
 
     init(chunks: [Data] = [], sagaId: String = "saga-1", openError: Error? = nil) {
         self.chunks = chunks
@@ -265,21 +267,9 @@ actor FakeSagaNative: StreamingSagaNative {
         self.openError = openError
     }
 
-    // swiftlint:disable:next function_parameter_count
-    func openSaga(
-        callerDid _: String,
-        outletRegistrationId _: String,
-        inputJson _: String,
-        assertedNonceHex _: String,
-        timestampMs _: UInt64,
-        chainDepth _: UInt8,
-        ucanToken _: String,
-        proofTokens _: [String]?,
-        ucanProofId _: String?,
-        timeoutMs _: UInt32?,
-        estimatedChunkCount _: UInt32?
-    ) async throws -> String {
+    func openSaga(_ params: StreamingSagaOpenParams) async throws -> String {
         openCalls += 1
+        openedParams.append(params)
         if let openError {
             throw openError
         }
@@ -347,20 +337,7 @@ actor GatedSagaNative: StreamingSagaNative {
         self.gate = gate
     }
 
-    // swiftlint:disable:next function_parameter_count
-    func openSaga(
-        callerDid _: String,
-        outletRegistrationId _: String,
-        inputJson _: String,
-        assertedNonceHex _: String,
-        timestampMs _: UInt64,
-        chainDepth _: UInt8,
-        ucanToken _: String,
-        proofTokens _: [String]?,
-        ucanProofId _: String?,
-        timeoutMs _: UInt32?,
-        estimatedChunkCount _: UInt32?
-    ) async throws -> String {
+    func openSaga(_: StreamingSagaOpenParams) async throws -> String {
         "saga-gated"
     }
 

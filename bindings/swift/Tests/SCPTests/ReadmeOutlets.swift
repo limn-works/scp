@@ -39,13 +39,34 @@ func callWeather(
     print("Session output: \(output)")
     try await ctx.outlets.sessions.close(sessionId: sessionId)
 
-    // invokeCrossContext: an outlet of another context, from this one.
-    let crossOutput = try await ctx.outlets.invokeCrossContext(options: InvokeCrossContextOptions(
+    // invokeCrossContextSaga: an outlet of another context, from this one,
+    // as a saga that blocks until it commits. The caller is the identity ctx
+    // is bound to, and the source is ctx itself.
+    let saga = try await ctx.outlets.invokeCrossContextSaga(options: InvokeCrossContextSagaOptions(
         target: targetContextId,
         outletId: weather.outletId,
         inputJson: #"{"city":"Rome"}"#,
-        ucanToken: ucanToken,
+        assertedNonceHex: freshNonceHex(),
+        timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
         chainDepth: 0
     ))
-    print("Cross-context output: \(crossOutput)")
+    print("Saga \(saga.sagaId) committed")
+
+    // invokeCrossContextStreamingSaga: the same call as a stream of chunks.
+    let streamed = try await ctx.outlets.invokeCrossContextStreamingSaga(options: InvokeCrossContextStreamingSagaOptions(
+        target: targetContextId,
+        outletId: weather.outletId,
+        inputJson: #"{"city":"Oslo"}"#,
+        assertedNonceHex: freshNonceHex(),
+        timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+        chainDepth: 0,
+        ucanToken: ucanToken,
+        estimatedChunkCount: 8
+    )).aggregate()
+    print("Streamed aggregate: \(streamed.value)")
+}
+
+/// 16 random bytes as 32 hex characters, the saga's freshness nonce.
+func freshNonceHex() -> String {
+    (0 ..< 16).map { _ in String(format: "%02x", UInt8.random(in: 0 ... 255)) }.joined()
 }

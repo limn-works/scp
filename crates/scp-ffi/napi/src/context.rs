@@ -10077,6 +10077,67 @@ mod tests {
         );
     }
 
+    /// `run_outlet_session_create` takes the TTL as a JS `bigint` over the whole
+    /// `u64` range (spec 06 §6.2.1 sets no bound): `u64::MAX` seconds reaches
+    /// the stored session unchanged, and a negative value or one past `u64`
+    /// refuses with `SCP-VALID-7002` and stores no session.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outlet_session_create_takes_a_bigint_ttl_over_the_whole_u64_range() {
+        use napi::bindgen_prelude::BigInt;
+
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let (bi, handle, _token, _cap, _owner_did, _holder_did) =
+            active_context_with_token(&scp, &["messages:write"]).await;
+        let context_id = handle.context_id();
+        let source_id = format!("napi-session-ttl-source-{}", uuid::Uuid::new_v4());
+
+        let session_id = scp
+            .run_outlet_session_create(
+                &handle,
+                "napi-session-ttl-outlet".to_owned(),
+                source_id.clone(),
+                Some(BigInt::from(u64::MAX)),
+            )
+            .await
+            .expect("a u64::MAX TTL creates the session");
+        let stored_ttl = crate::runtime::with_context(&bi, &context_id, |rt| {
+            Ok(rt.session_store.get(&session_id).map(|s| s.ttl))
+        })
+        .expect("the context is registered");
+        assert_eq!(
+            stored_ttl,
+            Some(Some(std::time::Duration::from_secs(u64::MAX))),
+            "the session must hold the full u64 TTL"
+        );
+
+        let negative = BigInt::from(-1_i64);
+        let past_u64 = BigInt {
+            sign_bit: false,
+            words: vec![0, 1],
+        };
+        for (label, ttl) in [("negative", negative), ("past u64", past_u64)] {
+            let err = scp
+                .run_outlet_session_create(
+                    &handle,
+                    "napi-session-ttl-outlet".to_owned(),
+                    source_id.clone(),
+                    Some(ttl),
+                )
+                .await
+                .expect_err("an out-of-range TTL must refuse");
+            assert!(
+                err.to_string().contains(codes::VALID_7002),
+                "a {label} TTL must refuse with SCP-VALID-7002: {err}"
+            );
+        }
+        let stored = crate::runtime::with_context(&bi, &context_id, |rt| {
+            Ok(rt.session_store.count_by_source(&source_id))
+        })
+        .expect("the context is registered");
+        assert_eq!(stored, 1, "a refused TTL must store no session");
+    }
+
     /// Outlet invocation, cross-context invocation, session invocation,
     /// exposure and acceptance pass with the ceiling, roles and creator the
     /// supervisor holds. Both handles name
@@ -10391,7 +10452,7 @@ mod tests {
                 crate::outlets::outlet_invoke_cross_context_saga_on(
                     &bi,
                     &closing,
-                    &active,
+                    active.context_id(),
                     owner_did.clone(),
                     outlet_id.clone(),
                     input.to_owned(),
@@ -10409,7 +10470,7 @@ mod tests {
                 crate::outlets::outlet_invoke_cross_context_saga_on(
                     &bi,
                     &active,
-                    &closing,
+                    closing.context_id(),
                     owner_did.clone(),
                     outlet_id.clone(),
                     input.to_owned(),
@@ -10436,6 +10497,84 @@ mod tests {
                 "{call} must name neither the lifecycle state nor the context id: {text}"
             );
         }
+    }
+
+    /// Both saga exports take the target as a context id and resolve it on the
+    /// instance that holds the source handle: an id only another instance
+    /// holds, and an id no instance holds, refuse with a context error
+    /// `SCP-OUTLET-6011`, the class and code the `PyO3` and `UniFFI` bridges
+    /// raise.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_context_sagas_refuse_a_target_id_this_instance_does_not_hold() {
+        let creator = "did:dht:z6MkNapiSagaUnheldTarget";
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let bi = Arc::clone(&scp.inner);
+        let source_id = format!("napi-saga-source-{}", uuid::Uuid::new_v4());
+        crate::runtime::create_supervisor_context_for_test(&bi, &source_id, creator)
+            .await
+            .expect("test supervisor context creation must succeed");
+        let source = active_handle_for(&bi, &source_id, creator);
+
+        let other = crate::scp::Scp::new_in_memory_for_test();
+        let other_id = format!("napi-saga-other-instance-{}", uuid::Uuid::new_v4());
+        crate::runtime::create_supervisor_context_for_test(&other.inner, &other_id, creator)
+            .await
+            .expect("test supervisor context creation must succeed");
+        let unheld_id = format!("napi-saga-unheld-{}", uuid::Uuid::new_v4());
+
+        let outlet_id = scp_ffi_common::outlet_id::generate_outlet_id("napi-saga-unheld-probe");
+        let input = r#"{"a":"x","b":1}"#;
+        let nonce = "0123456789abcdef0123456789abcdef";
+        for target in [other_id, unheld_id] {
+            let unary = crate::outlets::outlet_invoke_cross_context_saga_on(
+                &bi,
+                &source,
+                target.clone(),
+                creator.to_owned(),
+                outlet_id.clone(),
+                input.to_owned(),
+                nonce.to_owned(),
+                1,
+                1,
+                None,
+            )
+            .await
+            .map(drop);
+            let streaming = Box::pin(crate::outlet_stream::outlet_streaming_saga_open_on(
+                &bi,
+                &source,
+                target.clone(),
+                creator.to_owned(),
+                outlet_id.clone(),
+                input.to_owned(),
+                nonce.to_owned(),
+                1,
+                1,
+                "eyJhbGciOiJFZERTQSJ9.eyJ0ZXN0Ijp0cnVlfQ.placeholder-not-validated".to_owned(),
+                None,
+                None,
+                None,
+                None,
+            ))
+            .await
+            .map(drop);
+            for (call, result) in [("unary saga", unary), ("streaming saga", streaming)] {
+                let Err(err) = result else {
+                    panic!("the {call} must refuse target '{target}'");
+                };
+                let text = err.to_string();
+                assert!(
+                    text.contains(&format!("[{}] context error", codes::OUTLET_6011)),
+                    "the {call} must refuse target '{target}' with a context error \
+                     SCP-OUTLET-6011: {text}"
+                );
+            }
+        }
+        assert!(
+            bi.outlet_streaming_saga_registry.is_empty(),
+            "a refused open must hand out no receiver"
+        );
     }
 
     /// `outlet_session_close_on` on a context with no `UcanContextState` on this

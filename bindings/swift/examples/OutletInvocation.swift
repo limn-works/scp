@@ -47,8 +47,8 @@ struct OutletInvocation {
         }
 
         // List what the context holds: nothing, until registration succeeds.
-        // The README's Outlets section shows invoke, sessions and
-        // invokeCrossContext on a registered outlet.
+        // The README's Outlets section shows invoke, sessions and the two
+        // cross-context sagas on a registered outlet.
         for outlet in try await ctx.outlets.list() {
             print("\(outlet.name) (\(outlet.outletId.raw)) registered at \(outlet.registeredAt)")
         }

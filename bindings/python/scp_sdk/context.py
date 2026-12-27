@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 
 from scp_sdk._extension import native_module
 from scp_sdk.errors import ContextError, ValidationError
+from scp_sdk.types import ContextId
 
 if TYPE_CHECKING:
     from scp_sdk._scp_core import PyContextHandle
@@ -569,6 +570,13 @@ class Context:
         return self._raw_handle.context_id
 
     @property
+    def id(self) -> ContextId:
+        """This context's id as a :class:`~scp_sdk.types.ContextId`, the type
+        every outlet verb takes for a context, so a caller never wraps
+        :attr:`context_id` by hand."""
+        return ContextId(self._raw_handle.context_id)
+
+    @property
     def state(self) -> str:
         """Current lifecycle state of the context."""
         return self._raw_handle.state
@@ -578,7 +586,8 @@ class Context:
         """The outlet namespace of this context (spec 05 §5.4, SCP-OUT-006).
 
         Holds ``register`` / ``update`` / ``get`` / ``list`` / ``verify`` /
-        ``deregister`` / ``invoke_cross_context`` and the single streaming
+        ``deregister`` / ``invoke_cross_context_saga`` /
+        ``invoke_cross_context_streaming_saga`` and the single streaming
         verb ``ctx.outlets.invoke(outlet_id, input, ucan_token=...)``, which
         returns an :class:`~scp_sdk.outlets.InvocationHandle` that is both
         awaitable (the aggregated result) and async-iterable (per-chunk

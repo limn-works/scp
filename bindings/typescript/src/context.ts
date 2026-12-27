@@ -21,8 +21,8 @@
 
 import { ContextError, ValidationError } from "./errors";
 import type { BridgeContextHandle } from "./internal/bridge";
-import type { OutletNative } from "./outlets";
-import { OutletNamespace } from "./outlets";
+import type { ContextId, OutletNative } from "./outlets";
+import { contextId, OutletNamespace } from "./outlets";
 import { __getNativeScp, type SCP } from "./scp";
 import type { PublicGovernanceModel } from "./types";
 
@@ -320,6 +320,15 @@ export class Context {
     this.#scp = scp;
   }
 
+  /**
+   * This context's id as a {@link ContextId}, the type the outlet verbs take
+   * (for example the `target` of `ctx.outlets.invokeCrossContextSaga`), so a
+   * caller never wraps the id string by hand.
+   */
+  get id(): ContextId {
+    return contextId(this.contextId);
+  }
+
   /** @internal Opaque bridge handle — not part of the public API. */
   get _rawHandle(): BridgeContextHandle {
     return this.#rawHandle;
@@ -354,8 +363,8 @@ export class Context {
 
   /**
    * The outlet namespace for this context (SCP-OUT-006): register, invoke,
-   * update, get, list, verify, deregister and `invokeCrossContext`, plus
-   * `sessions` and `offers`. `ctx.outlets.invoke(outletId, inputJson, { ucanToken })`
+   * update, get, list, verify, deregister, `invokeCrossContextSaga` and
+   * `invokeCrossContextStreamingSaga`, plus `sessions` and `offers`. `ctx.outlets.invoke(outletId, inputJson, { ucanToken })`
    * returns an {@link InvocationHandle} that is both `PromiseLike<Aggregate>`
    * (the aggregated result) and `AsyncIterable<OutletStreamChunk>` (per-chunk
    * streaming).

@@ -2,7 +2,7 @@
 // (SCP-OUT-006 criterion 23, SCP-OUT-017 criteria 5 and 8): each reaches its
 // bridge call with the real arguments, `get` and `list` decode the terms JSON
 // into `RegisteredOutlet` and refuse a malformed one, `registered_at` follows
-// the one decimal-string rule, and `update` and `deregister` make exactly one
+// the one decimal-string rule and reaches `terms` as the parsed integer, and `update` and `deregister` make exactly one
 // bridge call, the stub export that refuses with `SCP-OUTLET-6036`. The engine
 // is OutletRecordingNativeScp, so the real SCP forwarders run and no native
 // library is loaded.
@@ -17,6 +17,7 @@ import uniffi.scp.ScpException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 
 class OutletNamespaceTest {
     @Test
@@ -61,7 +62,7 @@ class OutletNamespaceTest {
             assertEquals("Weather for a city", outlet.description)
             assertEquals("did:dht:operator", outlet.operatorDid)
             assertEquals(1_700_000_000_000UL, outlet.registeredAt)
-            assertEquals(terms, outlet.terms)
+            assertEquals(JsonObject(terms + ("registered_at" to JsonPrimitive(1_700_000_000_000L))), outlet.terms)
             assertEquals(listOf(NativeCall("outletGet", listOf(bound.handle, "outlet-1"))), bound.engine.calls)
         }
     }
@@ -101,6 +102,22 @@ class OutletNamespaceTest {
     }
 
     @Test
+    fun `terms carry registered_at as the same parsed integer as registeredAt, up to 2^64 - 1`() {
+        runTest {
+            val maxTime = "registered_at" to JsonPrimitive("18446744073709551615")
+            val terms = JsonObject(termsObject(outletId = "outlet-max") + maxTime)
+            val bound = BoundNamespace(OutletRecordingNativeScp(registered = mapOf("outlet-max" to terms.toString())))
+
+            val outlet = bound.outlets.get(OutletId("outlet-max"))
+            val inTerms = outlet.terms["registered_at"] as JsonPrimitive
+
+            assertEquals(ULong.MAX_VALUE, outlet.registeredAt)
+            assertFalse(inTerms.isString)
+            assertEquals(outlet.registeredAt.toString(), inTerms.content)
+        }
+    }
+
+    @Test
     fun `list decodes every terms object the bridge returns`() {
         runTest {
             val first = termsObject(outletId = "outlet-1")
@@ -111,7 +128,11 @@ class OutletNamespaceTest {
 
             assertEquals(listOf(OutletId("outlet-1"), OutletId("outlet-2")), outlets.map { it.outletId })
             assertEquals(listOf(OutletKind.QUERY, OutletKind.ACTION), outlets.map { it.kind })
-            assertEquals(listOf(first, second), outlets.map { it.terms })
+            val decodedTime = "registered_at" to JsonPrimitive(1_700_000_000_000L)
+            assertEquals(
+                listOf(JsonObject(first + decodedTime), JsonObject(second + decodedTime)),
+                outlets.map { it.terms },
+            )
             assertEquals(listOf(NativeCall("outletList", listOf(bound.handle))), bound.engine.calls)
         }
     }

@@ -1,10 +1,12 @@
 """Tests for SCP Python SDK outlet types, the bridge-error translator, and the
-cross-context saga forwarder :meth:`SCP.outlet_invoke_cross_context_saga`.
+cross-context saga verb :meth:`OutletNamespace.invoke_cross_context_saga`.
 
-The ``ctx.outlets`` namespace, including its ``chain_depth`` and
-``ttl_seconds`` range checks, is tested in ``test_outlet_namespace.py``.
+The rest of the ``ctx.outlets`` namespace, including its ``ttl_seconds``
+range check, is tested in ``test_outlet_namespace.py``.
 
-Tests mock the PyO3 ``_native`` bridge; no Rust extension required.
+Tests mock the PyO3 ``_native`` bridge; the saga tests build their
+:class:`~scp_sdk.context.Context` on a ``PyContextHandle`` double, which reads
+the extension's class.
 """
 
 from __future__ import annotations
@@ -13,6 +15,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from scp_sdk import ContextId, InvokeCrossContextSagaOptions, OutletId, SagaResult
+from scp_sdk.context import Context
 from scp_sdk.errors import (
     ContextError,
     CryptoError,
@@ -24,6 +28,8 @@ from scp_sdk.errors import (
     ValidationError,
     _coded_bridge_error,
 )
+from scp_sdk.scp import SCP
+from tests._native_doubles import native_context_handle
 
 # ---------------------------------------------------------------------------
 # _coded_bridge_error tests (centralized in scp_sdk.errors; used by outlets)
@@ -124,9 +130,9 @@ _DUMMY_CTX_TGT = "ctx-target-002"
 _DUMMY_DID = "did:dht:z6MkAlice"
 
 
-def _make_scp(native: MagicMock | None = None) -> MagicMock:
-    """Build a mock SCP wrapper whose ``_native`` stands in for the bridge."""
-    scp = MagicMock()
+def _make_scp(native: MagicMock | None = None) -> SCP:
+    """Build a real SCP wrapper whose ``_native`` is a mock bridge."""
+    scp = SCP.__new__(SCP)
     scp._native = native if native is not None else MagicMock()
     return scp
 
@@ -170,7 +176,7 @@ class TestOutletsExports:
 
 # ---------------------------------------------------------------------------
 # Cross-context outlet-invocation saga (§6.2.4 / ADR-049 §3a)
-# SCP.outlet_invoke_cross_context_saga
+# ctx.outlets.invoke_cross_context_saga
 # ---------------------------------------------------------------------------
 
 _DUMMY_CTX_CALLER = "ctx-caller-001"
@@ -200,25 +206,27 @@ def _committed_native(
 
 
 async def _invoke_saga(
-    scp: MagicMock,
+    scp: SCP,
     *,
     chain_depth: int = 0,
     timestamp_ms: int = _DUMMY_TS_MS,
     ucan_proof_id: str | None = None,
-):
-    from scp_sdk.scp import SCP
-
-    return await SCP.outlet_invoke_cross_context_saga(
-        scp,
-        _DUMMY_CTX_CALLER,
-        _DUMMY_CTX_TGT,
-        _DUMMY_DID,
-        _DUMMY_REG_ID,
-        {"a": 1},
-        _DUMMY_NONCE_HEX,
-        timestamp_ms,
-        chain_depth,
-        ucan_proof_id,
+) -> SagaResult:
+    """Run the saga from the context ``_DUMMY_CTX_CALLER`` bound to
+    ``_DUMMY_DID`` against ``_DUMMY_CTX_TGT``."""
+    ctx = Context(
+        native_context_handle(context_id=_DUMMY_CTX_CALLER), identity_did=_DUMMY_DID, scp=scp
+    )
+    return await ctx.outlets.invoke_cross_context_saga(
+        InvokeCrossContextSagaOptions(
+            target=ContextId(_DUMMY_CTX_TGT),
+            outlet_id=OutletId(_DUMMY_REG_ID),
+            input_json='{"a": 1}',
+            asserted_nonce_hex=_DUMMY_NONCE_HEX,
+            timestamp_ms=timestamp_ms,
+            chain_depth=chain_depth,
+            ucan_proof_id=ucan_proof_id,
+        )
     )
 
 
@@ -501,17 +509,28 @@ class TestSagaBusyTranslation:
         assert exc_info.value.message == "busy"
 
 
-class TestSagaNonSagaErrorPassthrough:
-    """A non-saga bridge exception is re-raised unchanged (not swallowed)."""
+class TestSagaNonSagaErrorTranslation:
+    """A non-saga bridge exception surfaces as the coded SDK error, chained to
+    the bridge exception."""
 
-    async def test_unrelated_exception_reraised(self) -> None:
+    async def test_a_coded_bridge_refusal_surfaces_as_its_typed_error(self) -> None:
+        bridge_exc = type("OutletError", (Exception,), {})("[SCP-OUTLET-6002] outlet absent")
+        scp = _make_scp(_native_raising(bridge_exc))
+
+        with pytest.raises(OutletError) as exc_info:
+            await _invoke_saga(scp)
+
+        assert exc_info.value.code == "SCP-OUTLET-6002"
+        assert exc_info.value.__cause__ is bridge_exc
+
+    async def test_an_uncoded_exception_surfaces_as_scp_error(self) -> None:
         sentinel = RuntimeError("unrelated boom")
         scp = _make_scp(_native_raising(sentinel))
 
-        with pytest.raises(RuntimeError, match="unrelated boom") as exc_info:
+        with pytest.raises(ScpError, match="unrelated boom") as exc_info:
             await _invoke_saga(scp)
 
-        assert exc_info.value is sentinel
+        assert exc_info.value.__cause__ is sentinel
 
 
 class TestSagaChainDepthValidation:

@@ -10,7 +10,7 @@
  * fails that check.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import type { Context } from "../src/context";
 import { ContextError, OutletError, ScpError, ValidationError } from "../src/errors";
 import {
@@ -18,6 +18,8 @@ import {
   type ContextId,
   contextId,
   defineOutletDefinition,
+  type InvokeCrossContextSagaOptions,
+  type InvokeCrossContextStreamingSagaOptions,
   OffersNamespace,
   type OutletId,
   OutletNamespace,
@@ -162,6 +164,8 @@ describe("ctx.outlets", () => {
       "outletGet",
       "outletList",
       "outletInvokeCrossContext",
+      "outletInvokeCrossContextSaga",
+      "outletInvokeCrossContextStreamingSaga",
       "outletSessionCreate",
       "outletSessionInvoke",
       "outletSessionClose",
@@ -362,52 +366,143 @@ describe("ctx.outlets", () => {
   });
 
   // -------------------------------------------------------------------------
-  // invokeCrossContext
+  // invokeCrossContextSaga / invokeCrossContextStreamingSaga
   // -------------------------------------------------------------------------
 
-  it("invokeCrossContext passes source, target id and the bound identity to the native addon", async () => {
-    native.__stub("outletInvokeCrossContext", async () => '{"ok":true}');
+  const NONCE_HEX = "ab".repeat(16);
+  const TS_MS = 1_700_000_000_000n;
 
-    const result = await ctx.outlets.invokeCrossContext({
+  /** Valid saga options with the target `OTHER_CONTEXT` and the outlet `WEATHER`. */
+  function sagaOptions(): InvokeCrossContextSagaOptions {
+    return {
       target: OTHER_CONTEXT,
       outletId: WEATHER,
       inputJson: '{"city":"Oslo"}',
-      ucanToken: "ucan-xyz",
+      assertedNonceHex: NONCE_HEX,
+      timestampMs: TS_MS,
       chainDepth: 3,
-      proofTokens: ["proof-1"],
-    });
+      ucanProofId: "proof-id-1",
+    };
+  }
 
-    expect(result).toBe('{"ok":true}');
-    expect(native.__lastCall("outletInvokeCrossContext")?.args).toEqual([
+  /** Valid streaming saga options: {@link sagaOptions} plus the stream's token and limits. */
+  function streamingOptions(): InvokeCrossContextStreamingSagaOptions {
+    return {
+      ...sagaOptions(),
+      ucanToken: "ucan-xyz",
+      proofTokens: ["proof-1"],
+      timeoutMs: 1000,
+      estimatedChunkCount: 4,
+    };
+  }
+
+  it("has no non-saga cross-context method", () => {
+    expect("invokeCrossContext" in ctx.outlets).toBe(false);
+  });
+
+  it("invokeCrossContextSaga makes one bridge call with the source handle, target id and bound DID", async () => {
+    native.__stub("outletInvokeCrossContextSaga", async () => ({ sagaId: "saga-1" }));
+
+    const result = await ctx.outlets.invokeCrossContextSaga(sagaOptions());
+
+    expect(result).toEqual({ sagaId: "saga-1", receipt: null, output: null });
+    expect(native.__calls()).toHaveLength(1);
+    expect(native.__lastCall("outletInvokeCrossContextSaga")?.args).toEqual([
       ctx._rawHandle,
       "ctx-other",
+      IDENTITY_DID,
       "weather",
       '{"city":"Oslo"}',
-      IDENTITY_DID,
-      "ucan-xyz",
+      NONCE_HEX,
+      TS_MS,
       3,
-      ["proof-1"],
+      "proof-id-1",
     ]);
   });
 
-  it("invokeCrossContext takes only the options form, with a ContextId target", () => {
-    const target = mockContext(scp, "ctx-target");
+  it("invokeCrossContextStreamingSaga opens with one bridge call on first drain, with the source handle, target id and bound DID", async () => {
+    native.__stub("outletStreamingSagaOpen", async () => "saga-2");
+    native.__stub("outletStreamingSagaPollNext", async () => null);
+
+    const handle = ctx.outlets.invokeCrossContextStreamingSaga(streamingOptions());
+    expect(native.__calls()).toHaveLength(0);
+    const first = await handle.next();
+
+    expect(first.done).toBe(true);
+    expect(handle.sagaId).toBe("saga-2");
+    expect(native.__calls("outletStreamingSagaOpen")).toHaveLength(1);
+    expect(native.__lastCall("outletStreamingSagaOpen")?.args).toEqual([
+      ctx._rawHandle,
+      "ctx-other",
+      IDENTITY_DID,
+      "weather",
+      '{"city":"Oslo"}',
+      NONCE_HEX,
+      TS_MS,
+      3,
+      "ucan-xyz",
+      ["proof-1"],
+      "proof-id-1",
+      1000,
+      4,
+    ]);
+  });
+
+  it("the saga options have no source or caller member and refuse swapped ids at compile time", () => {
     const outlets = ctx.outlets;
-    expect(outlets.invokeCrossContext.length).toBe(1);
     const misuses = [
-      // @ts-expect-error positional arguments are not an InvokeCrossContextOptions
-      () => outlets.invokeCrossContext(target, WEATHER, "{}", "ucan-xyz", 0),
       () =>
-        outlets.invokeCrossContext({
-          // @ts-expect-error a Context is not a ContextId
-          target,
-          outletId: WEATHER,
-          inputJson: "{}",
-          ucanToken: "u",
-          chainDepth: 0,
+        outlets.invokeCrossContextSaga({
+          ...sagaOptions(),
+          // @ts-expect-error a ContextId is not an OutletId
+          outletId: OTHER_CONTEXT,
         }),
+      () =>
+        outlets.invokeCrossContextSaga({
+          ...sagaOptions(),
+          // @ts-expect-error an OutletId is not a ContextId
+          target: WEATHER,
+        }),
+      () =>
+        outlets.invokeCrossContextSaga({
+          ...sagaOptions(),
+          // @ts-expect-error a Context is not a ContextId
+          target: ctx,
+        }),
+      () =>
+        outlets.invokeCrossContextSaga({
+          ...sagaOptions(),
+          // @ts-expect-error the source is the namespace's own context, not an option
+          source: OTHER_CONTEXT,
+        }),
+      () =>
+        outlets.invokeCrossContextSaga({
+          ...sagaOptions(),
+          // @ts-expect-error the caller is the namespace's bound identity, not an option
+          callerDid: IDENTITY_DID,
+        }),
+      () =>
+        outlets.invokeCrossContextStreamingSaga({
+          ...streamingOptions(),
+          // @ts-expect-error a ContextId is not an OutletId
+          outletId: OTHER_CONTEXT,
+        }),
+      () =>
+        outlets.invokeCrossContextStreamingSaga({
+          ...streamingOptions(),
+          // @ts-expect-error an OutletId is not a ContextId
+          target: WEATHER,
+        }),
+      () =>
+        outlets.invokeCrossContextStreamingSaga({
+          ...streamingOptions(),
+          // @ts-expect-error the source is the namespace's own context, not an option
+          sourceHandle: ctx._rawHandle,
+        }),
+      // @ts-expect-error the streaming saga requires ucanToken
+      () => outlets.invokeCrossContextStreamingSaga(sagaOptions()),
     ];
-    expect(misuses).toHaveLength(2);
+    expect(misuses).toHaveLength(9);
   });
 
   // -------------------------------------------------------------------------
@@ -424,8 +519,16 @@ describe("ctx.outlets", () => {
       ctx._rawHandle,
       "weather",
       "ctx-other",
-      300,
+      300n,
     ]);
+  });
+
+  it("sessions.open passes an omitted ttlSeconds to the bridge as null", async () => {
+    native.__stub("outletSessionCreate", async () => "sched:abc123");
+
+    await ctx.outlets.sessions.open(WEATHER, OTHER_CONTEXT);
+
+    expect(native.__lastCall("outletSessionCreate")?.args[3]).toBeNull();
   });
 
   it("sessions.open refuses an empty bridge session id with SCP-OUTLET-6100", async () => {
@@ -564,18 +667,37 @@ describe("ctx.outlets", () => {
       call: (c) => c.outlets.invoke(WEATHER, "{}", { ucanToken: "u" }).aggregate(),
     },
     {
-      verb: "invokeCrossContext",
-      method: "outletInvokeCrossContext",
+      verb: "invokeCrossContextSaga",
+      method: "outletInvokeCrossContextSaga",
       code: "SCP-OUTLET-6011",
       type: OutletError,
       call: (c) =>
-        c.outlets.invokeCrossContext({
+        c.outlets.invokeCrossContextSaga({
           target: OTHER_CONTEXT,
           outletId: WEATHER,
           inputJson: "{}",
-          ucanToken: "u",
+          assertedNonceHex: "00".repeat(16),
+          timestampMs: 0n,
           chainDepth: 0,
         }),
+    },
+    {
+      verb: "invokeCrossContextStreamingSaga (at open)",
+      method: "outletStreamingSagaOpen",
+      code: "SCP-OUTLET-6011",
+      type: OutletError,
+      call: (c) =>
+        c.outlets
+          .invokeCrossContextStreamingSaga({
+            target: OTHER_CONTEXT,
+            outletId: WEATHER,
+            inputJson: "{}",
+            assertedNonceHex: "00".repeat(16),
+            timestampMs: 0n,
+            chainDepth: 0,
+            ucanToken: "u",
+          })
+          .aggregate(),
     },
     {
       verb: "sessions.open",
@@ -655,24 +777,49 @@ describe("ctx.outlets", () => {
   const U32_OVER = 2 ** 32;
   const BAD_U32 = [1.5, -1, U32_OVER, Number.NaN, Number.POSITIVE_INFINITY];
 
-  it("invokeCrossContext refuses a fraction, a negative and an over-range chainDepth", async () => {
-    for (const chainDepth of [1.5, -1, 256, Number.NaN, Number.NEGATIVE_INFINITY]) {
+  it("invokeCrossContextSaga refuses a bad chainDepth or timestampMs before any bridge call", async () => {
+    const bad: Partial<InvokeCrossContextSagaOptions>[] = [
+      ...[1.5, -1, 256, Number.NaN, Number.NEGATIVE_INFINITY].map((chainDepth) => ({ chainDepth })),
+      { timestampMs: -1n },
+      { timestampMs: 2n ** 64n },
+    ];
+    for (const overrides of bad) {
       native.__resetCalls();
       const err = await rejection(
-        ctx.outlets.invokeCrossContext({
-          target: OTHER_CONTEXT,
-          outletId: WEATHER,
-          inputJson: "{}",
-          ucanToken: "u",
-          chainDepth,
-        }),
+        ctx.outlets.invokeCrossContextSaga({ ...sagaOptions(), ...overrides }),
       );
       expectRefusedBeforeBridge(err);
     }
   });
 
-  it("sessions.open refuses a fraction, a negative and an over-range ttlSeconds", async () => {
-    for (const ttlSeconds of BAD_U32) {
+  it("invokeCrossContextStreamingSaga refuses a timeoutMs or estimatedChunkCount of 1.5 or -1 before any bridge call", () => {
+    const bad: Partial<InvokeCrossContextStreamingSagaOptions>[] = [
+      ...BAD_U32.map((timeoutMs) => ({ timeoutMs })),
+      ...BAD_U32.map((estimatedChunkCount) => ({ estimatedChunkCount })),
+      { chainDepth: 256 },
+      { timestampMs: 2n ** 64n },
+    ];
+    for (const overrides of bad) {
+      native.__resetCalls();
+      const err = thrown(() =>
+        ctx.outlets.invokeCrossContextStreamingSaga({ ...streamingOptions(), ...overrides }),
+      );
+      expectRefusedBeforeBridge(err);
+    }
+  });
+
+  it("sessions.open refuses a fraction, a negative, an unsafe and an over-range ttlSeconds", async () => {
+    const bad: (bigint | number)[] = [
+      1.5,
+      -1,
+      -1n,
+      2n ** 64n,
+      2 ** 64,
+      Number.MAX_SAFE_INTEGER + 1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ];
+    for (const ttlSeconds of bad) {
       native.__resetCalls();
       const err = await rejection(ctx.outlets.sessions.open(WEATHER, OTHER_CONTEXT, ttlSeconds));
       expectRefusedBeforeBridge(err);
@@ -697,62 +844,163 @@ describe("ctx.outlets", () => {
     }
   });
 
-  it("passes the range bounds 255 and 2^32 - 1 through to the bridge", async () => {
-    native.__stub("outletInvokeCrossContext", async () => "{}");
+  it("passes the range bounds 255, 2^32 and 2^64 - 1 through to the bridge", async () => {
+    native.__stub("outletInvokeCrossContextSaga", async () => ({ sagaId: "s" }));
     native.__stub("outletSessionCreate", async () => "s-1");
-    await ctx.outlets.invokeCrossContext({
-      target: OTHER_CONTEXT,
-      outletId: WEATHER,
-      inputJson: "{}",
-      ucanToken: "u",
+    await ctx.outlets.invokeCrossContextSaga({
+      ...sagaOptions(),
       chainDepth: 255,
+      timestampMs: 2n ** 64n - 1n,
     });
-    await ctx.outlets.sessions.open(WEATHER, OTHER_CONTEXT, U32_OVER - 1);
-    expect(native.__lastCall("outletInvokeCrossContext")?.args[6]).toBe(255);
-    expect(native.__lastCall("outletSessionCreate")?.args[3]).toBe(U32_OVER - 1);
+    expect(native.__lastCall("outletInvokeCrossContextSaga")?.args[6]).toBe(2n ** 64n - 1n);
+    expect(native.__lastCall("outletInvokeCrossContextSaga")?.args[7]).toBe(255);
+
+    await ctx.outlets.sessions.open(WEATHER, OTHER_CONTEXT, U32_OVER);
+    expect(native.__lastCall("outletSessionCreate")?.args[3]).toBe(BigInt(U32_OVER));
+    await ctx.outlets.sessions.open(WEATHER, OTHER_CONTEXT, 2n ** 64n - 1n);
+    expect(native.__lastCall("outletSessionCreate")?.args[3]).toBe(2n ** 64n - 1n);
+    await ctx.outlets.sessions.open(WEATHER, OTHER_CONTEXT, 0);
+    expect(native.__lastCall("outletSessionCreate")?.args[3]).toBe(0n);
   });
 
   // -------------------------------------------------------------------------
-  // Redaction
+  // Redaction: no value the SDK produces prints a token
   // -------------------------------------------------------------------------
 
-  it("a rejected call's error never contains the UCAN or proof tokens", async () => {
-    const ucanToken = "ucan-SECRET-7f3a";
-    const proofToken = "proof-SECRET-91c2";
+  const UCAN_SECRET = "ucan-SECRET-7f3a";
+  const PROOF_SECRET = "proof-SECRET-91c2";
+  const SPEND_SECRET = "spend-SECRET-4b8e";
+
+  /**
+   * Drives every token-carrying verb with the secret tokens and returns what
+   * the SDK produced: the errors of refused calls (validation and bridge
+   * refusals), the results of accepted ones, and the namespace, session and
+   * handle objects before and after their open.
+   */
+  async function producedValues(): Promise<{ errors: unknown[]; values: unknown[] }> {
     native.__stub("outletSessionInvoke", async () => {
       throw bridgeError("SCP-PERM-3001", "permission denied");
     });
+    native.__stub("outletStreamingSagaOpen", async () => {
+      throw bridgeError("SCP-PERM-3001", "permission denied");
+    });
+    native.__stub("outletStreamOpen", async () => {
+      throw bridgeError("SCP-PERM-3001", "permission denied");
+    });
+    const tokens = { ucanToken: UCAN_SECRET, proofTokens: [PROOF_SECRET] };
+
+    const sagaHandle = ctx.outlets.invokeCrossContextStreamingSaga({
+      ...streamingOptions(),
+      ...tokens,
+    });
+    const invocationHandle = ctx.outlets.invoke(WEATHER, "{}", {
+      ...tokens,
+      spendingUcan: SPEND_SECRET,
+    });
+    const handlesBeforeOpen = [Bun.inspect(sagaHandle), Bun.inspect(invocationHandle)];
 
     const errors = [
-      await rejection(
-        ctx.outlets.invokeCrossContext({
-          target: OTHER_CONTEXT,
-          outletId: WEATHER,
-          inputJson: "{}",
-          ucanToken,
-          chainDepth: 256,
-          proofTokens: [proofToken],
-        }),
-      ),
-      await rejection(
-        ctx.outlets.sessions.invoke(SESSION, "{}", { ucanToken, proofTokens: [proofToken] }),
-      ),
+      await rejection(sagaHandle.aggregate()),
+      await rejection(invocationHandle.aggregate()),
+      await rejection(ctx.outlets.sessions.invoke(SESSION, "{}", tokens)),
       thrown(() =>
-        ctx.outlets.invoke(WEATHER, "{}", {
-          ucanToken,
-          proofTokens: [proofToken],
+        ctx.outlets.invokeCrossContextStreamingSaga({
+          ...streamingOptions(),
+          ...tokens,
           timeoutMs: -1,
         }),
       ),
+      thrown(() =>
+        ctx.outlets.invoke(WEATHER, "{}", { ...tokens, spendingUcan: SPEND_SECRET, timeoutMs: -1 }),
+      ),
     ];
 
+    native.__stub("outletSessionInvoke", async () => '{"call_count":1}');
+    const sessionResult = await ctx.outlets.sessions.invoke(SESSION, "{}", tokens);
+
+    return {
+      errors,
+      values: [
+        ...errors,
+        sessionResult,
+        ctx.outlets,
+        ctx.outlets.sessions,
+        ctx.outlets.offers,
+        sagaHandle,
+        invocationHandle,
+        ...handlesBeforeOpen,
+      ],
+    };
+  }
+
+  function expectNoToken(text: string): void {
+    expect(text).not.toContain(UCAN_SECRET);
+    expect(text).not.toContain(PROOF_SECRET);
+    expect(text).not.toContain(SPEND_SECRET);
+  }
+
+  it("every refused call rejects with a typed ScpError", async () => {
+    const { errors } = await producedValues();
+    expect(errors).toHaveLength(5);
     for (const err of errors) {
       expect(err).toBeInstanceOf(ScpError);
-      for (const text of [(err as Error).message, String(err)]) {
-        expect(text).not.toContain(ucanToken);
-        expect(text).not.toContain(proofToken);
+    }
+  });
+
+  it("no error message contains a token", async () => {
+    const { errors } = await producedValues();
+    for (const err of errors) {
+      expectNoToken((err as Error).message);
+    }
+  });
+
+  it("String() of no produced value contains a token", async () => {
+    const { values } = await producedValues();
+    for (const value of values) {
+      expectNoToken(String(value));
+    }
+  });
+
+  it("JSON.stringify of no produced value contains a token", async () => {
+    const { values } = await producedValues();
+    for (const value of values) {
+      expectNoToken(JSON.stringify(value) ?? "");
+    }
+  });
+
+  it("Bun.inspect of no produced value contains a token", async () => {
+    const { values } = await producedValues();
+    for (const value of values) {
+      expectNoToken(Bun.inspect(value));
+    }
+  });
+
+  it("the SDK writes no log line that contains a token", async () => {
+    const methods = ["log", "info", "warn", "error", "debug", "trace"] as const;
+    const spies = methods.map((method) => spyOn(console, method));
+    try {
+      await producedValues();
+      for (const spy of spies) {
+        for (const args of spy.mock.calls) {
+          expectNoToken(args.map((arg: unknown) => Bun.inspect(arg)).join(" "));
+        }
+      }
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
       }
     }
+  });
+});
+
+describe("Context.id", () => {
+  it("equals contextId(<the context's id string>)", async () => {
+    const { scp } = mountMockScp();
+    const ctx = mockContext(scp, "sched:ctx-42");
+    const id: ContextId = ctx.id;
+    expect(id).toBe(contextId("sched:ctx-42"));
+    expect(id).toBe(contextId(ctx.contextId));
+    await scp.shutdown(1);
   });
 });
 
@@ -761,5 +1009,14 @@ describe("_parseRegisteredOutlet", () => {
     const outlet = _parseRegisteredOutlet(termsJson({ cost: { amount: 5 } }));
     expect(outlet.terms.cost).toEqual({ amount: 5 });
     expect(outlet.terms.implementation_hash).toEqual(new Array(32).fill(0xab));
+  });
+
+  it("carries terms.registered_at as the same bigint as registeredAt", () => {
+    for (const raw of ["0", "1700000000", "18446744073709551615"]) {
+      const outlet = _parseRegisteredOutlet(termsJson({ registered_at: raw }));
+      expect(outlet.registeredAt).toBe(BigInt(raw));
+      expect(outlet.terms.registered_at).toBe(outlet.registeredAt);
+      expect(typeof outlet.terms.registered_at).toBe("bigint");
+    }
   });
 });

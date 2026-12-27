@@ -10,8 +10,10 @@ reach the bridge and the value or typed error that comes back.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, call
 
@@ -19,17 +21,26 @@ import pytest
 
 from scp_sdk import (
     ContextId,
-    InvokeCrossContextOptions,
+    InvokeCrossContextSagaOptions,
+    InvokeCrossContextStreamingSagaOptions,
     OutletDefinition,
     OutletId,
     OutletKind,
     OutletMessageTemplate,
     OutletReadArea,
     RegisteredOutlet,
+    SagaResult,
     SessionId,
+    StreamingSagaHandle,
 )
 from scp_sdk.context import Context
-from scp_sdk.errors import ContextError, OutletError, ProtocolError, ValidationError
+from scp_sdk.errors import (
+    ContextError,
+    OutletError,
+    ProtocolError,
+    SagaAbortedError,
+    ValidationError,
+)
 from scp_sdk.outlets import _StreamingSagaOpenParams, _StreamOpenParams
 from scp_sdk.scp import SCP
 from tests._native_doubles import native_context_handle
@@ -43,6 +54,10 @@ _PROOFS = ["proof-1", "proof-2"]
 _OUTLET = OutletId("recipe_search")
 _TARGET = ContextId(_TARGET_CTX_ID)
 _SESSION = SessionId("sched:abc123")
+_NONCE_HEX = "00" * 16
+_TIMESTAMP_MS = 1_700_000_123_000
+_UCAN_PROOF_ID = "proof-id-1"
+_SAGA_ID = "saga-0001"
 
 
 def _bridge_error(code: str, message: str) -> Exception:
@@ -98,17 +113,55 @@ def _ctx(scp: SCP, context_id: str = _CTX_ID, identity_did: str = _IDENTITY_DID)
     return Context(native_context_handle(context_id=context_id), identity_did=identity_did, scp=scp)
 
 
-def _cross_options(**overrides: Any) -> InvokeCrossContextOptions:
+def _saga_options(**overrides: Any) -> InvokeCrossContextSagaOptions:
     fields: dict[str, Any] = {
         "target": _TARGET,
         "outlet_id": _OUTLET,
         "input_json": '{"query": "basil"}',
-        "ucan_token": _UCAN,
+        "asserted_nonce_hex": _NONCE_HEX,
+        "timestamp_ms": _TIMESTAMP_MS,
         "chain_depth": 3,
-        "proof_tokens": _PROOFS,
+        "ucan_proof_id": _UCAN_PROOF_ID,
     }
     fields.update(overrides)
-    return InvokeCrossContextOptions(**fields)
+    return InvokeCrossContextSagaOptions(**fields)
+
+
+def _streaming_options(**overrides: Any) -> InvokeCrossContextStreamingSagaOptions:
+    fields: dict[str, Any] = {
+        "target": _TARGET,
+        "outlet_id": _OUTLET,
+        "input_json": '{"query": "basil"}',
+        "asserted_nonce_hex": _NONCE_HEX,
+        "timestamp_ms": _TIMESTAMP_MS,
+        "chain_depth": 3,
+        "ucan_token": _UCAN,
+        "ucan_proof_id": _UCAN_PROOF_ID,
+        "proof_tokens": _PROOFS,
+        "timeout_ms": 5_000,
+        "estimated_chunk_count": 8,
+    }
+    fields.update(overrides)
+    return InvokeCrossContextStreamingSagaOptions(**fields)
+
+
+async def _drain_streaming_saga(ctx: Context, **overrides: Any) -> Any:
+    """Open the streaming saga and drain it, so its bridge open runs."""
+    return await ctx.outlets.invoke_cross_context_streaming_saga(_streaming_options(**overrides))
+
+
+# ---------------------------------------------------------------------------
+# Context.id
+# ---------------------------------------------------------------------------
+
+
+class TestContextId:
+    def test_context_id_property_equals_the_context_id_of_its_id_string(self) -> None:
+        scp, _ = _scp_and_native()
+        ctx = _ctx(scp)
+
+        assert ctx.id == ContextId(_CTX_ID)
+        assert type(ctx.id) is ContextId
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +316,7 @@ class TestGetAndList:
             description="Search recipes by ingredient",
             operator_did=_OPERATOR_DID,
             registered_at=1_700_000_123,
-            terms=terms,
+            terms={**terms, "registered_at": 1_700_000_123},
         )
 
     @pytest.mark.parametrize(
@@ -280,6 +333,17 @@ class TestGetAndList:
         outlet = await _ctx(scp).outlets.get(_OUTLET)
 
         assert outlet.registered_at == expected
+
+    @pytest.mark.parametrize("raw", ["0", "1700000123", "18446744073709551615"])
+    async def test_terms_carry_registered_at_as_the_parsed_int(self, raw: str) -> None:
+        scp, native = _scp_and_native()
+        native.outlet_get.return_value = json.dumps(_terms(registered_at=raw))
+
+        outlet = await _ctx(scp).outlets.get(_OUTLET)
+
+        assert outlet.terms["registered_at"] == int(raw)
+        assert type(outlet.terms["registered_at"]) is int
+        assert outlet.terms["registered_at"] == outlet.registered_at
 
     @pytest.mark.parametrize(
         "raw",
@@ -344,8 +408,18 @@ class TestGetAndList:
 
         native.outlet_list.assert_called_once_with(_CTX_ID)
         assert [(o.outlet_id, o.kind, o.registered_at, o.terms) for o in outlets] == [
-            (OutletId("recipe_search"), OutletKind.Query, 1_700_000_123, first),
-            (OutletId("pantry_update"), OutletKind.Action, 1_700_000_456, second),
+            (
+                OutletId("recipe_search"),
+                OutletKind.Query,
+                1_700_000_123,
+                {**first, "registered_at": 1_700_000_123},
+            ),
+            (
+                OutletId("pantry_update"),
+                OutletKind.Action,
+                1_700_000_456,
+                {**second, "registered_at": 1_700_000_456},
+            ),
         ]
 
     async def test_list_refuses_when_one_terms_object_is_malformed(self) -> None:
@@ -449,9 +523,13 @@ class TestSessions:
         assert refused.value.code == "SCP-VALID-7005"
         assert native.mock_calls == []
 
-    async def test_invoke_sends_the_session_id_and_returns_the_output_json(self) -> None:
+    async def test_invoke_sends_the_session_id_and_returns_the_bridge_text_unchanged(
+        self,
+    ) -> None:
         scp, native = _scp_and_native()
-        native.outlet_session_invoke.return_value = {"answer": 3}
+        # Spacing and key order a re-encode would change.
+        bridge_text = '{"zeta":1,  "answer": 3}'
+        native.outlet_session_invoke.return_value = bridge_text
 
         result = await _ctx(scp).outlets.sessions.invoke(
             _SESSION, '{"query": "basil"}', ucan_token=_UCAN, proof_tokens=_PROOFS
@@ -460,7 +538,7 @@ class TestSessions:
         native.outlet_session_invoke.assert_called_once_with(
             _CTX_ID, "sched:abc123", {"query": "basil"}, _IDENTITY_DID, _UCAN, _PROOFS
         )
-        assert json.loads(result) == {"answer": 3}
+        assert result == bridge_text
 
     async def test_invoke_refuses_an_outlet_id_where_a_session_id_goes(self) -> None:
         scp, native = _scp_and_native()
@@ -551,70 +629,197 @@ class TestOffers:
 
 
 # ---------------------------------------------------------------------------
-# invoke_cross_context
+# invoke_cross_context_saga / invoke_cross_context_streaming_saga
 # ---------------------------------------------------------------------------
 
+#: Every member either saga's options may hold: no source context and no
+#: caller, because the namespace's own context and bound identity supply them.
+_SAGA_FIELDS = {
+    "target",
+    "outlet_id",
+    "input_json",
+    "asserted_nonce_hex",
+    "timestamp_ms",
+    "chain_depth",
+    "ucan_proof_id",
+}
+_STREAMING_SAGA_FIELDS = _SAGA_FIELDS | {
+    "ucan_token",
+    "proof_tokens",
+    "timeout_ms",
+    "estimated_chunk_count",
+}
 
-class TestInvokeCrossContext:
-    async def test_options_reach_outlet_invoke_cross_context_from_the_own_context(self) -> None:
+#: The ``outlet_invoke_cross_context_saga`` arguments ``_saga_options()``
+#: produces from the context ``_CTX_ID`` bound to ``_IDENTITY_DID``.
+_SAGA_BRIDGE_ARGS = (
+    _CTX_ID,
+    _TARGET_CTX_ID,
+    _IDENTITY_DID,
+    "recipe_search",
+    {"query": "basil"},
+    _NONCE_HEX,
+    _TIMESTAMP_MS,
+    3,
+    _UCAN_PROOF_ID,
+)
+
+#: The ``outlet_streaming_saga_open`` arguments ``_streaming_options()``
+#: produces from the same context.
+_STREAMING_SAGA_BRIDGE_ARGS = (
+    _CTX_ID,
+    _TARGET_CTX_ID,
+    _IDENTITY_DID,
+    "recipe_search",
+    {"query": "basil"},
+    _NONCE_HEX,
+    _TIMESTAMP_MS,
+    3,
+    _UCAN,
+    _PROOFS,
+    _UCAN_PROOF_ID,
+    5_000,
+    8,
+)
+
+_MISTYPED_IDS = [
+    pytest.param({"target": _TARGET_CTX_ID}, id="string-target"),
+    pytest.param({"target": _OUTLET}, id="outlet-id-target"),
+    pytest.param({"outlet_id": "recipe_search"}, id="string-outlet-id"),
+    pytest.param({"outlet_id": _TARGET}, id="context-id-outlet-id"),
+]
+
+
+class TestInvokeCrossContextSaga:
+    def test_options_have_no_source_or_caller_member(self) -> None:
+        names = {f.name for f in dataclasses.fields(InvokeCrossContextSagaOptions)}
+
+        assert names == _SAGA_FIELDS
+
+    async def test_one_bridge_call_from_the_own_context_as_the_bound_identity(self) -> None:
         scp, native = _scp_and_native()
-        native.outlet_invoke_cross_context.return_value = {"result": "ok"}
-
-        result = await _ctx(scp).outlets.invoke_cross_context(_cross_options())
-
-        native.outlet_invoke_cross_context.assert_called_once_with(
-            _CTX_ID,
-            _TARGET_CTX_ID,
-            "recipe_search",
-            {"query": "basil"},
-            _IDENTITY_DID,
-            _UCAN,
-            3,
-            _PROOFS,
+        native.outlet_invoke_cross_context_saga.return_value = SimpleNamespace(
+            saga_id=_SAGA_ID, receipt=b"receipt", output=b'{"result":"ok"}'
         )
-        assert json.loads(result) == {"result": "ok"}
+
+        result = await _ctx(scp).outlets.invoke_cross_context_saga(_saga_options())
+
+        assert native.mock_calls == [call.outlet_invoke_cross_context_saga(*_SAGA_BRIDGE_ARGS)]
+        assert result == SagaResult(saga_id=_SAGA_ID, receipt=b"receipt", output=b'{"result":"ok"}')
+
+    async def test_a_saga_terminal_surfaces_as_its_saga_error(self) -> None:
+        scp, native = _scp_and_native()
+        native.outlet_invoke_cross_context_saga.side_effect = type(
+            "SagaAbortedError", (Exception,), {}
+        )("[SCP-SAGA-13050] aborted", "SCP-SAGA-13050", 250)
+
+        with pytest.raises(SagaAbortedError) as refused:
+            await _ctx(scp).outlets.invoke_cross_context_saga(_saga_options())
+
+        assert refused.value.code == "SCP-SAGA-13050"
+        assert refused.value.retry_after_ms == 250
 
     async def test_keyword_form_without_options_raises_type_error(self) -> None:
         scp, native = _scp_and_native()
 
         with pytest.raises(TypeError):
-            await _ctx(scp).outlets.invoke_cross_context(
+            await _ctx(scp).outlets.invoke_cross_context_saga(
                 target=_TARGET,
                 outlet_id=_OUTLET,
-                input_json="{}",
-                ucan_token=_UCAN,
-                chain_depth=0,
             )
 
         assert native.mock_calls == []
 
     def test_options_reject_positional_construction(self) -> None:
         with pytest.raises(TypeError):
-            InvokeCrossContextOptions(_TARGET, _OUTLET, "{}", _UCAN, 0)
+            InvokeCrossContextSagaOptions(_TARGET, _OUTLET, "{}", _NONCE_HEX, 0, 0)
 
     def test_options_require_chain_depth(self) -> None:
         with pytest.raises(TypeError, match="chain_depth"):
-            InvokeCrossContextOptions(
-                target=_TARGET, outlet_id=_OUTLET, input_json="{}", ucan_token=_UCAN
+            InvokeCrossContextSagaOptions(
+                target=_TARGET,
+                outlet_id=_OUTLET,
+                input_json="{}",
+                asserted_nonce_hex=_NONCE_HEX,
+                timestamp_ms=0,
             )
 
-    @pytest.mark.parametrize(
-        "overrides",
-        [
-            pytest.param({"target": _TARGET_CTX_ID}, id="string-target"),
-            pytest.param({"target": _OUTLET}, id="outlet-id-target"),
-            pytest.param({"outlet_id": "recipe_search"}, id="string-outlet-id"),
-            pytest.param({"outlet_id": _TARGET}, id="context-id-outlet-id"),
-        ],
-    )
+    @pytest.mark.parametrize("overrides", _MISTYPED_IDS)
     async def test_a_mistyped_id_refuses_before_the_bridge(self, overrides: dict[str, Any]) -> None:
         scp, native = _scp_and_native()
 
         with pytest.raises(ValidationError) as refused:
-            await _ctx(scp).outlets.invoke_cross_context(_cross_options(**overrides))
+            await _ctx(scp).outlets.invoke_cross_context_saga(_saga_options(**overrides))
 
         assert refused.value.code == "SCP-VALID-7005"
         assert native.mock_calls == []
+
+    async def test_a_context_bound_to_no_identity_refuses_before_the_bridge(self) -> None:
+        scp, native = _scp_and_native()
+
+        with pytest.raises(ContextError) as refused:
+            await _ctx(scp, identity_did="").outlets.invoke_cross_context_saga(_saga_options())
+
+        assert refused.value.code == "SCP-CTX-2000"
+        assert native.mock_calls == []
+
+
+class TestInvokeCrossContextStreamingSaga:
+    def test_options_have_no_source_or_caller_member(self) -> None:
+        names = {f.name for f in dataclasses.fields(InvokeCrossContextStreamingSagaOptions)}
+
+        assert names == _STREAMING_SAGA_FIELDS
+
+    async def test_the_first_drain_makes_one_open_call_from_the_own_context(self) -> None:
+        scp, native = _scp_and_native()
+        native.outlet_streaming_saga_open.return_value = _SAGA_ID
+        native.outlet_streaming_saga_poll_next.return_value = None
+
+        handle = _ctx(scp).outlets.invoke_cross_context_streaming_saga(_streaming_options())
+
+        assert isinstance(handle, StreamingSagaHandle)
+        assert native.mock_calls == []
+        chunks = [chunk async for chunk in handle]
+
+        assert chunks == []
+        assert native.mock_calls == [
+            call.outlet_streaming_saga_open(*_STREAMING_SAGA_BRIDGE_ARGS),
+            call.outlet_streaming_saga_poll_next(_SAGA_ID),
+        ]
+        assert handle.saga_id == _SAGA_ID
+
+    def test_options_require_ucan_token(self) -> None:
+        with pytest.raises(TypeError, match="ucan_token"):
+            InvokeCrossContextStreamingSagaOptions(
+                target=_TARGET,
+                outlet_id=_OUTLET,
+                input_json="{}",
+                asserted_nonce_hex=_NONCE_HEX,
+                timestamp_ms=0,
+                chain_depth=0,
+            )
+
+    @pytest.mark.parametrize("overrides", _MISTYPED_IDS)
+    async def test_a_mistyped_id_refuses_before_the_bridge(self, overrides: dict[str, Any]) -> None:
+        scp, native = _scp_and_native()
+
+        with pytest.raises(ValidationError) as refused:
+            _ctx(scp).outlets.invoke_cross_context_streaming_saga(_streaming_options(**overrides))
+
+        assert refused.value.code == "SCP-VALID-7005"
+        assert native.mock_calls == []
+
+    async def test_a_saga_terminal_on_open_surfaces_as_its_saga_error(self) -> None:
+        scp, native = _scp_and_native()
+        native.outlet_streaming_saga_open.side_effect = type("SagaAbortedError", (Exception,), {})(
+            "[SCP-SAGA-13050] aborted", "SCP-SAGA-13050", None
+        )
+
+        with pytest.raises(SagaAbortedError) as refused:
+            await _drain_streaming_saga(_ctx(scp))
+
+        assert refused.value.code == "SCP-SAGA-13050"
+        native.outlet_streaming_saga_poll_next.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -635,9 +840,14 @@ _VERBS: list[tuple[str, str, Callable[[Context], Awaitable[Any]]]] = [
     ("verify", "outlet_verify", lambda ctx: ctx.outlets.verify(_OUTLET)),
     ("invoke", "outlet_stream_open", _await_invocation),
     (
-        "invoke_cross_context",
-        "outlet_invoke_cross_context",
-        lambda ctx: ctx.outlets.invoke_cross_context(_cross_options()),
+        "invoke_cross_context_saga",
+        "outlet_invoke_cross_context_saga",
+        lambda ctx: ctx.outlets.invoke_cross_context_saga(_saga_options()),
+    ),
+    (
+        "invoke_cross_context_streaming_saga",
+        "outlet_streaming_saga_open",
+        _drain_streaming_saga,
     ),
     (
         "sessions.open",
@@ -703,8 +913,14 @@ def _ttl_call(value: object) -> Callable[[Context], Awaitable[Any]]:
     return lambda ctx: ctx.outlets.sessions.open(_OUTLET, _TARGET, value)
 
 
-def _chain_depth_call(value: object) -> Callable[[Context], Awaitable[Any]]:
-    return lambda ctx: ctx.outlets.invoke_cross_context(_cross_options(chain_depth=value))
+def _saga_call(field: str) -> Callable[[object], Callable[[Context], Awaitable[Any]]]:
+    return lambda value: (
+        lambda ctx: ctx.outlets.invoke_cross_context_saga(_saga_options(**{field: value}))
+    )
+
+
+def _streaming_saga_call(field: str) -> Callable[[object], Callable[[Context], Awaitable[Any]]]:
+    return lambda value: lambda ctx: _drain_streaming_saga(ctx, **{field: value})
 
 
 async def _invoke_with(ctx: Context, **options: Any) -> Any:
@@ -722,7 +938,54 @@ def _chunk_count_call(value: object) -> Callable[[Context], Awaitable[Any]]:
 #: (field, largest bridge value, call, bridge export, the field's positional
 #: index in that export's arguments).
 _NUMERIC_FIELDS = [
-    pytest.param("chain_depth", 2**8 - 1, _chain_depth_call, "outlet_invoke_cross_context", 6),
+    pytest.param(
+        "chain_depth",
+        2**8 - 1,
+        _saga_call("chain_depth"),
+        "outlet_invoke_cross_context_saga",
+        7,
+        id="saga-chain_depth",
+    ),
+    pytest.param(
+        "timestamp_ms",
+        2**64 - 1,
+        _saga_call("timestamp_ms"),
+        "outlet_invoke_cross_context_saga",
+        6,
+        id="saga-timestamp_ms",
+    ),
+    pytest.param(
+        "chain_depth",
+        2**8 - 1,
+        _streaming_saga_call("chain_depth"),
+        "outlet_streaming_saga_open",
+        7,
+        id="streaming-saga-chain_depth",
+    ),
+    pytest.param(
+        "timestamp_ms",
+        2**64 - 1,
+        _streaming_saga_call("timestamp_ms"),
+        "outlet_streaming_saga_open",
+        6,
+        id="streaming-saga-timestamp_ms",
+    ),
+    pytest.param(
+        "timeout_ms",
+        2**32 - 1,
+        _streaming_saga_call("timeout_ms"),
+        "outlet_streaming_saga_open",
+        11,
+        id="streaming-saga-timeout_ms",
+    ),
+    pytest.param(
+        "estimated_chunk_count",
+        2**32 - 1,
+        _streaming_saga_call("estimated_chunk_count"),
+        "outlet_streaming_saga_open",
+        12,
+        id="streaming-saga-estimated_chunk_count",
+    ),
     pytest.param("ttl_seconds", 2**64 - 1, _ttl_call, "outlet_session_create", 3),
     pytest.param("timeout_ms", 2**32 - 1, _timeout_call, "outlet_stream_open", 7),
     pytest.param("estimated_chunk_count", 2**32 - 1, _chunk_count_call, "outlet_stream_open", 8),
@@ -794,8 +1057,8 @@ class TestTokenRedaction:
         "holder",
         [
             pytest.param(
-                lambda: _cross_options(ucan_token="SECRET-UCAN", proof_tokens=["SECRET-PROOF"]),
-                id="InvokeCrossContextOptions",
+                lambda: _streaming_options(ucan_token="SECRET-UCAN", proof_tokens=["SECRET-PROOF"]),
+                id="InvokeCrossContextStreamingSagaOptions",
             ),
             pytest.param(
                 lambda: _StreamOpenParams(
