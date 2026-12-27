@@ -22,13 +22,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use std::error::Error;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
 
-use scp_clock::{SystemMonotonicClock, TestClock};
+use scp_clock::TestClock;
 use scp_platform::KeyType;
 use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::testing::InMemoryKeyCustody;
@@ -154,7 +154,7 @@ async fn registrar(
     publisher: Arc<dyn PushRelayPublisher>,
     clock: Arc<dyn Clock>,
 ) -> Result<PushRegistrar<InMemoryKeyCustody, InMemoryStorage>, Box<dyn Error>> {
-    registrar_on(publisher, clock, system_monotonic(), ledger()).await
+    registrar_on(publisher, clock, tokio_clock(), ledger()).await
 }
 
 /// A registrar whose wall clock and monotonic clock are both `clock`.
@@ -190,12 +190,41 @@ async fn registrar_on<S: Storage>(
     .await?)
 }
 
-fn system_clock() -> Arc<dyn Clock> {
-    Arc::new(scp_clock::SystemClock)
+/// A wall clock and a monotonic clock that both read tokio's time, which these
+/// tests pause: a backoff or a wait for the clock's next second then takes no
+/// real time, and a deadline passes only once every task is idle.
+struct TokioClock {
+    start: Instant,
 }
 
-fn system_monotonic() -> Arc<dyn MonotonicClock> {
-    Arc::new(SystemMonotonicClock::new())
+/// Where [`TokioClock`]'s wall clock starts: 400 ms into a second.
+const TOKIO_CLOCK_BASE_MILLIS: u64 = 1_700_000_000_400;
+
+impl Clock for TokioClock {
+    fn now_secs(&self) -> u64 {
+        self.now_millis() / 1000
+    }
+    fn now_millis(&self) -> u64 {
+        TOKIO_CLOCK_BASE_MILLIS.saturating_add(self.monotonic_millis())
+    }
+}
+
+impl MonotonicClock for TokioClock {
+    fn monotonic_millis(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+thread_local! {
+    /// When this test's first [`TokioClock`] was made. A test runs on one
+    /// thread, so every clock it makes reads the same time.
+    static CLOCK_START: Instant = Instant::now();
+}
+
+fn tokio_clock() -> Arc<TokioClock> {
+    Arc::new(TokioClock {
+        start: CLOCK_START.with(|start| *start),
+    })
 }
 
 /// An event log that stores nothing; these tests read push routes only.
@@ -239,7 +268,7 @@ fn supervisor() -> Arc<Supervisor> {
     let crypto = Arc::new(
         scp_runtime_core::crypto::mls::provider::NodeMlsFactory::new(
             "did:dht:z6MkPushRegistrarNode".to_owned(),
-            system_clock(),
+            Arc::new(scp_clock::SystemClock),
         ),
     );
     let mls_storage: Arc<
@@ -386,13 +415,13 @@ fn drain(rx: &mut mpsc::UnboundedReceiver<Published>) -> Vec<Published> {
 /// A join that sets this device's pseudonym in a context on relay A changes
 /// relay A's routing IDs only: the trigger task sends relay A one
 /// registration with the new pseudonym and sends relay B nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn join_triggers_exactly_one_reregistration_on_affected_relay() -> TestResult {
     let sup = supervisor();
     let handle_a = create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
     create_context(&sup, CTX_B, PSEUDONYM_B, &[RELAY_B]).await?;
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
@@ -424,13 +453,13 @@ async fn join_triggers_exactly_one_reregistration_on_affected_relay() -> TestRes
 
 /// Another member joining leaves this device's routing IDs unchanged, so the
 /// trigger task publishes nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn foreign_member_join_triggers_no_publish() -> TestResult {
     let sup = supervisor();
     let handle_a = create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
     create_context(&sup, CTX_B, PSEUDONYM_B, &[RELAY_B]).await?;
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let registrar = registrar(sink, tokio_clock()).await?;
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
     expect_publishes(&mut rx, 2).await?;
@@ -452,12 +481,12 @@ async fn foreign_member_join_triggers_no_publish() -> TestResult {
 /// A context created after the task started reaches the registrar through
 /// the route watch alone: its relay gets exactly one registration, holding
 /// the context's pseudonym, and the other relay nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn context_created_after_start_registers_once() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
@@ -476,13 +505,13 @@ async fn context_created_after_start_registers_once() -> TestResult {
 
 /// `discard_joined_context` after the task started removes the device's
 /// last context on relay A, and relay A gets a deregistration.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn discard_joined_context_after_start_deregisters() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
     create_context(&sup, CTX_B, PSEUDONYM_B, &[RELAY_B]).await?;
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
@@ -505,12 +534,12 @@ async fn discard_joined_context_after_start_deregisters() -> TestResult {
 
 /// The registration and its preimage carry the context's routing ID and the
 /// device's pseudonym, never the context ID in raw or hex form.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn preimage_contains_no_context_id() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let mut registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let mut registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
 
     let results = registrar.reconcile_for_test(&sup, StaleBound::Keep).await?;
@@ -549,10 +578,10 @@ async fn preimage_contains_no_context_id() -> TestResult {
 
 /// A relay that is not a tier 3 entry signs `bridge_target` = SHA-256(0x00),
 /// for both message kinds.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn non_tier3_preimage_ends_with_absent_bridge_target() -> TestResult {
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let mut registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let mut registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     let absent: [u8; 32] = Sha256::digest([0x00u8]).into();
     let relay = PushRelay::direct(RELAY_A)?;
@@ -572,10 +601,10 @@ async fn non_tier3_preimage_ends_with_absent_bridge_target() -> TestResult {
 
 /// A tier 3 entry is refused with `Tier3Unsupported` and nothing reaches it,
 /// while the other relay in the same call registers.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tier3_relay_is_refused_without_publish() -> TestResult {
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let mut registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let mut registrar = registrar(sink, tokio_clock()).await?;
     let tier3 = PushRelay::from(&scp_did::RelayService::bridge(
         scp_did::BridgeEndpoint::new("wss://bridge.example.com/scp/v1")?,
         scp_did::BridgeTarget::new([0x42; 32])?,
@@ -620,10 +649,10 @@ async fn tier3_relay_is_refused_without_publish() -> TestResult {
 
 /// `deregister` sends each relay a deregistration signed over that relay's
 /// URL, for the registration key `register` used, and forgets the relay.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn deregister_mirrors_register() -> TestResult {
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let mut registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let mut registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     registrar
         .register(&[target(RELAY_A, &[[1; 32]])?, target(RELAY_B, &[[2; 32]])?])
@@ -658,13 +687,13 @@ async fn deregister_mirrors_register() -> TestResult {
 
 /// When the device's last context on relay A goes away, the trigger task
 /// sends relay A a deregistration and no registration, and relay B nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn leaving_last_context_on_relay_deregisters() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
     create_context(&sup, CTX_B, PSEUDONYM_B, &[RELAY_B]).await?;
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
@@ -683,11 +712,11 @@ async fn leaving_last_context_on_relay_deregisters() -> TestResult {
 
 /// A token refresh sends each registered relay a deregistration of the old
 /// token and then a registration of the same routing IDs for the new one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn token_refresh_deregisters_old_then_registers_new() -> TestResult {
     let sup = supervisor();
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let mut registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let mut registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     registrar
         .register(&[target(RELAY_A, &[[1; 32]])?, target(RELAY_B, &[[2; 32]])?])
@@ -738,10 +767,10 @@ async fn token_refresh_deregisters_old_then_registers_new() -> TestResult {
 
 /// Two targets naming one relay, in any spelling, are refused before any
 /// publish.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn duplicate_relay_is_refused_before_publish() -> TestResult {
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let mut registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let mut registrar = registrar(sink, tokio_clock()).await?;
     let result = registrar
         .register(&[
             target(RELAY_A, &[[1; 32]])?,
@@ -763,7 +792,7 @@ async fn duplicate_relay_is_refused_before_publish() -> TestResult {
 /// Each relay code maps to its own variant; 4062, 5003, 5004, other 5xxx
 /// codes and an unreachable relay are retryable, and 4060, 4061, 4063 and
 /// 4064 are not.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn wire_codes_map_to_typed_errors() -> TestResult {
     let codes: [u16; 10] = [4060, 4061, 4062, 4063, 4064, 5003, 5004, 5000, 4001, 0];
     let urls: Vec<String> = codes
@@ -787,8 +816,8 @@ async fn wire_codes_map_to_typed_errors() -> TestResult {
             msg: "refused\nsecond line".to_owned(),
         })
     });
-    let (sink, _rx) = publisher(system_clock(), answer);
-    let mut registrar = registrar(sink, system_clock()).await?;
+    let (sink, _rx) = publisher(tokio_clock(), answer);
+    let mut registrar = registrar(sink, tokio_clock()).await?;
     let targets = urls
         .iter()
         .map(|url| target(url, &[[1; 32]]))
@@ -857,31 +886,12 @@ async fn wire_codes_map_to_typed_errors() -> TestResult {
 // Criterion 9: clock-bounded timestamps
 // ---------------------------------------------------------------------------
 
-/// A clock that reads tokio's (pausable) time, starting mid-second.
-struct TokioClock {
-    start: tokio::time::Instant,
-    base_millis: u64,
-}
-
-impl Clock for TokioClock {
-    fn now_secs(&self) -> u64 {
-        self.now_millis() / 1000
-    }
-    fn now_millis(&self) -> u64 {
-        let elapsed = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.base_millis.saturating_add(elapsed)
-    }
-}
-
 /// Five messages to one relay within one second of each other each carry the
 /// clock's second at signing: strictly increasing, and never ahead of the
 /// clock when the relay receives them.
 #[tokio::test(start_paused = true)]
 async fn timestamps_strictly_increase_and_never_exceed_clock() -> TestResult {
-    let clock: Arc<dyn Clock> = Arc::new(TokioClock {
-        start: tokio::time::Instant::now(),
-        base_millis: 1_700_000_000_400,
-    });
+    let clock: Arc<dyn Clock> = tokio_clock();
     let (sink, mut rx) = publisher(Arc::clone(&clock), accept_all());
     let mut registrar = registrar(sink, Arc::clone(&clock)).await?;
     let relay = PushRelay::direct(RELAY_A)?;
@@ -930,7 +940,7 @@ impl Clock for StepClock {
 
 /// A clock that stands before the last timestamp sent fails with
 /// `ClockBehind`, a retryable error, and publishes nothing.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn clock_behind_last_timestamp_is_refused() -> TestResult {
     let seconds = Arc::new(AtomicU64::new(1_700_000_100));
     let clock: Arc<dyn Clock> = Arc::new(StepClock(Arc::clone(&seconds)));
@@ -953,7 +963,7 @@ async fn clock_behind_last_timestamp_is_refused() -> TestResult {
 /// prunes the map: after the clock steps back 5 s, a message to the first
 /// relay is refused with `ClockBehind` rather than sent with a timestamp at
 /// or below one the relay holds.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn clock_step_back_within_skew_window_is_refused() -> TestResult {
     const T: u64 = 1_700_000_100;
     let seconds = Arc::new(AtomicU64::new(T));
@@ -982,14 +992,14 @@ async fn clock_step_back_within_skew_window_is_refused() -> TestResult {
 
 /// A poisoned context fails the routing-ID query; `reconcile` returns the
 /// error and publishes nothing, not even for the healthy context's relay.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn routes_failure_publishes_nothing() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
     create_context(&sup, CTX_B, PSEUDONYM_B, &[RELAY_B]).await?;
     sup.test_poison_context(&hex::encode(CTX_B)).await;
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let mut registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let mut registrar = registrar(sink, tokio_clock()).await?;
 
     let result = registrar.reconcile_for_test(&sup, StaleBound::Keep).await;
     assert!(
@@ -1004,12 +1014,12 @@ async fn routes_failure_publishes_nothing() -> TestResult {
 /// A token refresh whose routing-ID query fails returns
 /// [`PushError::Routes`], publishes nothing to the relays that accepted the
 /// old token, and keeps the old token and the accepted sets.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn refresh_token_routes_failure_publishes_nothing() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let mut registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let mut registrar = registrar(sink, tokio_clock()).await?;
     registrar
         .register(&[target(RELAY_A, &[[1; 32]])?, target(RELAY_B, &[[2; 32]])?])
         .await?;
@@ -1043,7 +1053,7 @@ async fn refresh_token_routes_failure_publishes_nothing() -> TestResult {
 // ---------------------------------------------------------------------------
 
 /// An Ed25519 handle and a P-256 key-agreement handle are both refused.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn non_p256_handle_refused() -> TestResult {
     let custody = Arc::new(InMemoryKeyCustody::new());
     for key_type in [KeyType::Ed25519, KeyType::HpkeP256] {
@@ -1072,7 +1082,7 @@ fn backoff_follows_adr_004() {
 
 /// A relay answering 5003 twice is retried after 1 s and then 2 s, and the
 /// third attempt's success ends the retries.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn trigger_retries_retryable_failure_with_backoff() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -1086,8 +1096,8 @@ async fn trigger_retries_retryable_failure_with_backoff() -> TestResult {
             Ok(())
         }
     });
-    let (sink, mut rx) = publisher(system_clock(), answer);
-    let registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), answer);
+    let registrar = registrar(sink, tokio_clock()).await?;
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
 
@@ -1109,7 +1119,7 @@ async fn trigger_retries_retryable_failure_with_backoff() -> TestResult {
 }
 
 /// A 4060 is never retried, and a stopped task refuses commands.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn trigger_does_not_retry_4xxx_and_stops_on_shutdown() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -1119,8 +1129,8 @@ async fn trigger_does_not_retry_4xxx_and_stops_on_shutdown() -> TestResult {
             msg: String::new(),
         })
     });
-    let (sink, mut rx) = publisher(system_clock(), answer);
-    let registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), answer);
+    let registrar = registrar(sink, tokio_clock()).await?;
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
 
@@ -1148,12 +1158,12 @@ async fn trigger_does_not_retry_4xxx_and_stops_on_shutdown() -> TestResult {
 }
 
 /// The task runs a token refresh between reconciles.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn trigger_task_runs_token_refresh() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let registrar = registrar(sink, tokio_clock()).await?;
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
     expect_publishes(&mut rx, 1).await?;
@@ -1172,7 +1182,7 @@ async fn trigger_task_runs_token_refresh() -> TestResult {
 
 /// A token refresh whose new-token registration fails once with 5003 is
 /// retried by the task after the backoff, with no other trigger.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn refresh_retries_a_retryable_registration_failure() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -1188,8 +1198,8 @@ async fn refresh_retries_a_retryable_registration_failure() -> TestResult {
             Ok(())
         }
     });
-    let (sink, mut rx) = publisher(system_clock(), answer);
-    let registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), answer);
+    let registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
@@ -1229,7 +1239,7 @@ async fn refresh_retries_a_retryable_registration_failure() -> TestResult {
 
 /// Relay A answers 4063 and relay B 5003. The task's backoff retries reach
 /// relay B only; relay A receives exactly one message.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn refused_relay_is_not_retried_with_a_retryable_one() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -1245,14 +1255,14 @@ async fn refused_relay_is_not_retried_with_a_retryable_one() -> TestResult {
             msg: String::new(),
         })
     });
-    let (sink, mut rx) = publisher(system_clock(), answer);
-    let registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), answer);
+    let registrar = registrar(sink, tokio_clock()).await?;
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
 
     // Retries come after 1 s and 3 s; watch past the second one.
     let mut seen = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(3_800);
+    let deadline = Instant::now() + Duration::from_millis(3_800);
     while let Ok(Some(next)) = tokio::time::timeout_at(deadline, rx.recv()).await {
         seen.push(next.relay_url);
     }
@@ -1273,7 +1283,7 @@ async fn refused_relay_is_not_retried_with_a_retryable_one() -> TestResult {
 /// backoff, signed with a larger `timestamp`, and accepts it. The retry is a
 /// new request, so ADR-004's rule against resending a `4xxx` request as-is
 /// does not stop it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn stale_registration_is_retried_with_a_newer_timestamp() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -1287,8 +1297,8 @@ async fn stale_registration_is_retried_with_a_newer_timestamp() -> TestResult {
             Ok(())
         }
     });
-    let (sink, mut rx) = publisher(system_clock(), answer);
-    let registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), answer);
+    let registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
@@ -1419,7 +1429,7 @@ async fn reconcile_until_bound<S: Storage>(
 /// terminal `StaleBeyondSkew`, and later reconciles send relay A nothing. A
 /// `register` command clears the refusal and relay A is sent the
 /// registration again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn always_stale_relay_stops_getting_registrations_after_skew_bound() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -1457,7 +1467,7 @@ async fn always_stale_relay_stops_getting_registrations_after_skew_bound() -> Te
 /// Relay A accepted the registration, the device then leaves its context
 /// there, and relay A answers `4062` to every deregistration. The
 /// deregistrations stop at the same bound.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn always_stale_relay_stops_getting_deregistrations_after_skew_bound() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -1540,7 +1550,7 @@ async fn register_past_floor(ahead_secs: u64) -> Result<u64, Box<dyn Error>> {
 }
 
 /// A floor 100 s ahead clears after four `4062` answers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn stale_floor_that_clears_inside_the_bound_registers() -> TestResult {
     assert_eq!(
         register_past_floor(100).await?,
@@ -1554,7 +1564,7 @@ async fn stale_floor_that_clears_inside_the_bound_registers() -> TestResult {
 /// ahead of the device's can hold, clears after more than the skew window of
 /// the device clock: twelve `4062` answers, at T0 to T0 + 330, then the
 /// registration at T0 + 360 is accepted.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn stale_floor_beyond_one_skew_window_still_registers() -> TestResult {
     assert_eq!(register_past_floor(350).await?, 12);
     Ok(())
@@ -1594,7 +1604,7 @@ async fn clocked_registrar(
 /// `4062` again past the bound. The unreachable attempt gave no answer, so
 /// it neither ends nor restarts the run, and the last `4062` is the terminal
 /// `StaleBeyondSkew` over the whole span.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn unreachable_relay_neither_ends_nor_restarts_a_stale_run() -> TestResult {
     let answer: Answer = Box::new(|_, attempt| {
         if attempt == 1 {
@@ -1643,7 +1653,7 @@ async fn unreachable_relay_neither_ends_nor_restarts_a_stale_run() -> TestResult
 /// Relay A answers `4062` at T0, `5003` at T0 + 200 and `4062` again past
 /// the bound measured from T0. The `5003` answered the request, so it ended
 /// the run, and the last `4062` starts a new run and is retried.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn other_relay_answer_ends_a_stale_run() -> TestResult {
     let answer: Answer = Box::new(|_, attempt| {
         if attempt == 1 {
@@ -1706,7 +1716,7 @@ async fn other_relay_answer_ends_a_stale_run() -> TestResult {
 /// Relay A refuses the registration with `4060`. A `register` command clears
 /// only the refusals the skew bound recorded, so relay A is not sent the
 /// refused registration again (ADR-004).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn register_command_keeps_a_code_refusal() -> TestResult {
     let answer: Answer = Box::new(|_, attempt| {
         if attempt == 0 {
@@ -1745,7 +1755,7 @@ async fn register_command_keeps_a_code_refusal() -> TestResult {
 /// Relay A answers `4062` from T0. A `register` command at T0 + 200 sends the
 /// registration again in a new run, so a `4062` past the bound measured from
 /// T0 is still retried: the run now starts at T0 + 200.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn register_command_restarts_an_open_stale_run() -> TestResult {
     let (sup, clock, mut registrar, mut rx) =
         clocked_registrar(Box::new(|_, _| stale_answer())).await?;
@@ -1795,7 +1805,7 @@ async fn register_command_restarts_an_open_stale_run() -> TestResult {
 /// bound. A token refresh does not send that deregistration again, nor does
 /// a later reconcile, and the refusal stays; a `deregister_all` command
 /// clears it and sends relay A the deregistration of the first token.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn deregistration_skew_refusal_survives_refresh_until_deregister_all() -> TestResult {
     let answer: Answer = Box::new(|_, attempt| if attempt == 0 { Ok(()) } else { stale_answer() });
     let (sup, clock, mut registrar, mut rx) = clocked_registrar(answer).await?;
@@ -1864,7 +1874,7 @@ async fn deregistration_skew_refusal_survives_refresh_until_deregister_all() -> 
 /// A answers `4062` again. The step is not elapsed time, so the run goes on
 /// from its first answer and the `4062` is retried; the run still ends once
 /// it spans more than the bound of elapsed time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn wall_clock_step_does_not_count_toward_a_stale_run() -> TestResult {
     let (sup, clock, mut registrar, mut rx) =
         clocked_registrar(Box::new(|_, _| stale_answer())).await?;
@@ -1926,7 +1936,7 @@ async fn wall_clock_step_does_not_count_toward_a_stale_run() -> TestResult {
 /// refusal. A token refresh that runs before any reconcile prunes the
 /// refusals against the current routes first, so relay A is sent the first
 /// token's deregistration.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn refresh_prunes_a_refusal_the_routes_cleared() -> TestResult {
     let answer: Answer = Box::new(|_, attempt| if attempt == 0 { Ok(()) } else { stale_answer() });
     let (sup, clock, mut registrar, mut rx) = clocked_registrar(answer).await?;
@@ -1971,7 +1981,7 @@ async fn refresh_prunes_a_refusal_the_routes_cleared() -> TestResult {
 
 /// A registration whose OK was lost leaves the relay in the ledger, so
 /// leaving the last context on it still sends the deregistration.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn lost_ok_then_leaving_last_context_still_deregisters() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -1985,8 +1995,8 @@ async fn lost_ok_then_leaving_last_context_still_deregisters() -> TestResult {
             Ok(())
         }
     });
-    let (sink, mut rx) = publisher(system_clock(), answer);
-    let mut registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), answer);
+    let mut registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     let first = registrar.reconcile_for_test(&sup, StaleBound::Keep).await?;
     assert!(
@@ -2023,7 +2033,7 @@ async fn lost_ok_then_leaving_last_context_still_deregisters() -> TestResult {
 /// unchanged, and relay A accepts the registration. Both commands run
 /// through the registrar's command handler without the task, so no backoff
 /// retry of the failed deregistration can come between them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn lost_deregistration_ok_then_register_reregisters() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -2038,8 +2048,8 @@ async fn lost_deregistration_ok_then_register_reregisters() -> TestResult {
             Ok(())
         }
     });
-    let (sink, mut rx) = publisher(system_clock(), answer);
-    let mut registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), answer);
+    let mut registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     let first = registrar.reconcile_for_test(&sup, StaleBound::Keep).await?;
     assert!(
@@ -2082,7 +2092,7 @@ async fn lost_deregistration_ok_then_register_reregisters() -> TestResult {
 /// Relay A leaves the wanted set, its deregistration's OK is lost, and the
 /// same routing-ID set comes back. `reconcile` registers relay A again
 /// rather than skipping it as unchanged.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn lost_deregistration_ok_then_same_set_returns_reregisters() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -2095,8 +2105,8 @@ async fn lost_deregistration_ok_then_same_set_returns_reregisters() -> TestResul
             Ok(())
         }
     });
-    let (sink, mut rx) = publisher(system_clock(), answer);
-    let mut registrar = registrar(sink, system_clock()).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), answer);
+    let mut registrar = registrar(sink, tokio_clock()).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     let first = registrar.reconcile_for_test(&sup, StaleBound::Keep).await?;
     assert!(
@@ -2132,14 +2142,14 @@ async fn lost_deregistration_ok_then_same_set_returns_reregisters() -> TestResul
 
 /// A new registrar over the same storage, whose supervisor has no context
 /// on relay A, deregisters at relay A.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn restarted_registrar_deregisters_a_recorded_relay() -> TestResult {
     let storage = ledger();
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
     let mut first = registrar_on(
         Arc::clone(&sink),
-        system_clock(),
-        system_monotonic(),
+        tokio_clock(),
+        tokio_clock(),
         Arc::clone(&storage),
     )
     .await?;
@@ -2149,13 +2159,7 @@ async fn restarted_registrar_deregisters_a_recorded_relay() -> TestResult {
 
     let sup = supervisor();
     create_context(&sup, CTX_B, PSEUDONYM_B, &[RELAY_B]).await?;
-    let mut second = registrar_on(
-        sink,
-        system_clock(),
-        system_monotonic(),
-        Arc::clone(&storage),
-    )
-    .await?;
+    let mut second = registrar_on(sink, tokio_clock(), tokio_clock(), Arc::clone(&storage)).await?;
     let public_key = *second.signing_key_for_test().public_key();
     let outcome = second.reconcile_for_test(&sup, StaleBound::Keep).await?;
     assert!(
@@ -2184,13 +2188,13 @@ async fn restarted_registrar_deregisters_a_recorded_relay() -> TestResult {
 
 /// A relay whose ledger write fails is not published to: the record comes
 /// before the first publish.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ledger_write_failure_publishes_nothing() -> TestResult {
     let faulty = FaultyStorage::new(Arc::new(InMemoryStorage::new()));
     faulty.fail_store_prefix("push_relay/");
     let storage = Arc::new(ProtocolRepository::new_for_testing(faulty));
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let mut registrar = registrar_on(sink, system_clock(), system_monotonic(), storage).await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let mut registrar = registrar_on(sink, tokio_clock(), tokio_clock(), storage).await?;
     let results = registrar.register(&[target(RELAY_A, &[[1; 32]])?]).await?;
     let outcome = results.get(RELAY_A).ok_or("no result")?;
     assert!(
@@ -2207,20 +2211,14 @@ async fn ledger_write_failure_publishes_nothing() -> TestResult {
 
 /// `deregister_all` deregisters every relay and clears the ledger, a route
 /// change then publishes nothing, and `register` registers again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn deregister_all_stops_registering_until_register() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
     create_context(&sup, CTX_B, PSEUDONYM_B, &[RELAY_B]).await?;
     let storage = ledger();
-    let (sink, mut rx) = publisher(system_clock(), accept_all());
-    let registrar = registrar_on(
-        sink,
-        system_clock(),
-        system_monotonic(),
-        Arc::clone(&storage),
-    )
-    .await?;
+    let (sink, mut rx) = publisher(tokio_clock(), accept_all());
+    let registrar = registrar_on(sink, tokio_clock(), tokio_clock(), Arc::clone(&storage)).await?;
     let public_key = *registrar.signing_key_for_test().public_key();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
@@ -2270,14 +2268,14 @@ async fn deregister_all_stops_registering_until_register() -> TestResult {
 // ---------------------------------------------------------------------------
 
 /// `WebPush` is refused at construction with a typed error.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn webpush_platform_is_refused() -> TestResult {
-    let (sink, _rx) = publisher(system_clock(), accept_all());
+    let (sink, _rx) = publisher(tokio_clock(), accept_all());
     let refused = PushRegistrar::new(PushRegistrarConfig {
         signing_key: signing_key().await?,
         publisher: sink,
-        clock: system_clock(),
-        monotonic_clock: system_monotonic(),
+        clock: tokio_clock(),
+        monotonic_clock: tokio_clock(),
         platform: PushPlatform::WebPush,
         token: PushToken::new(TOKEN.to_vec()),
         storage: ledger(),
@@ -2321,7 +2319,7 @@ impl PushRelayPublisher for StallingPublisher {
 
 /// Cancelling the shutdown token while a command's publish never completes
 /// ends the task, and the command's caller gets `RegistrarStopped`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn shutdown_during_stalled_command_ends_task() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
@@ -2330,7 +2328,7 @@ async fn shutdown_during_stalled_command_ends_task() -> TestResult {
         tx,
         attempts: AtomicUsize::new(0),
     });
-    let registrar = registrar(sink, system_clock()).await?;
+    let registrar = registrar(sink, tokio_clock()).await?;
     let shutdown = CancellationToken::new();
     let task = Arc::new(registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone()));
     tokio::time::timeout(ARRIVAL, rx.recv())

@@ -1399,8 +1399,8 @@ mod tests {
     /// would reject the IPv6 destination at `endpoint.connect()` with an
     /// "invalid remote address" / family-mismatch error before any handshake —
     /// proving the bug. A clean timeout/connection error proves the socket is
-    /// IPv6-capable.
-    #[tokio::test]
+    /// IPv6-capable. The paused clock skips the wait for that timeout.
+    #[tokio::test(start_paused = true)]
     async fn connect_binds_ipv6_for_ipv6_relay() {
         use std::net::{Ipv6Addr, SocketAddr};
 

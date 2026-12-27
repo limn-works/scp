@@ -725,7 +725,7 @@ pub async fn serve_tls(
 
     loop {
         // Wait for a new TCP connection or shutdown signal.
-        let (tcp_stream, peer_addr) = tokio::select! {
+        let (mut tcp_stream, peer_addr) = tokio::select! {
             biased;
             () = shutdown_token.cancelled() => {
                 tracing::info!("TLS server shutting down, draining in-flight connections");
@@ -764,6 +764,8 @@ pub async fn serve_tls(
                 }
             }
         };
+
+        crate::http::disable_nagle(&mut tcp_stream);
 
         let tls_acceptor = tls_acceptor.clone();
         let tower_service = app.clone();

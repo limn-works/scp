@@ -20597,7 +20597,9 @@ async fn supervisor_repair_record_survives_restart() {
 /// successfully (no `ActorBusy`). Confirms the concurrency slot is released
 /// while the (separate) escrow path is unaffected (spec §6.2.4 "`NeedsRepair`
 /// reservation semantics" — the two release differently).
-#[tokio::test]
+///
+/// The paused clock skips the commit retries' backoff.
+#[tokio::test(start_paused = true)]
 async fn xctx_needs_repair_releases_concurrency_slot() {
     let supervisor = Arc::new(Supervisor::for_query_shim(scp_runtime::domain_handlers()));
     let ctx_id = [0x77u8; 32];

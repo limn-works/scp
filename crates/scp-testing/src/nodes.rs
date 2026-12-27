@@ -820,7 +820,7 @@ async fn dial(node: SocketAddr) -> Result<NodeStream, AdversarialNodeError> {
     let (stream, _) = tokio_tungstenite::connect_async_with_config(
         format!("ws://{node}/scp/v1"),
         Some(ws_config()),
-        false,
+        true,
     )
     .await?;
     Ok(stream)
@@ -830,6 +830,8 @@ async fn dial(node: SocketAddr) -> Result<NodeStream, AdversarialNodeError> {
 /// side ends the connection with `Ok`; a failure on the node's side is the
 /// error, which the client also receives as the reason of a Close frame.
 async fn serve(stream: TcpStream, shared: Arc<Shared>) -> Result<(), AdversarialNodeError> {
+    // A client already gone fails its handshake next.
+    let _ = stream.set_nodelay(true);
     let Ok(client) = tokio_tungstenite::accept_async_with_config(stream, Some(ws_config())).await
     else {
         return Ok(());
