@@ -14604,7 +14604,16 @@
         "crates/scp-identity/src/network/resolve.rs",
         "crates/scp-identity/src/network/service_read.rs",
         "crates/scp-identity/src/network/observe.rs",
-        "crates/scp-identity/src/network/verifier_store.rs"
+        "crates/scp-identity/src/network/verifier_store.rs",
+        "crates/scp-kel/src/validate/chain.rs",
+        "crates/scp-identity/Cargo.toml",
+        "crates/scp-identity/src/network/mod.rs",
+        "crates/scp-identity/src/network/tests.rs",
+        "crates/scp-identity/src/network/tests/resolution.rs",
+        "crates/scp-transport/src/native/node_client.rs",
+        "crates/scp-testing/Cargo.toml",
+        "crates/scp-testing/tests/integration/identity_resolve.rs",
+        "crates/scp-node/tests/public_records.rs"
       ],
       "description": "`IdentityBackend::resolve` queries the publication set, walks each node's pages to exhaustion, and returns a `ResolutionOutcome` whose `ResolutionSources` separates the nodes reached, the listed URLs read to exhaustion, and the sources left unexhausted (`03-identity.md` §3.10.4, §3.10.10). The resolution criteria SCP-007 carried move here, reworded for nodes, together with SCP-006's W2 and the page-walk criteria SCP-RELAYRES-009 carried before its withdrawal. The decision logic sits in the `node` module of `scp-protocol`, so it compiles for `wasm32-unknown-unknown`, and `scp-identity` holds the trait methods, the driver and the store. The signature-class criteria moved to SCP-407 (sign and verify every `#active` artifact under P-256 and the tree key), and the deletion of the DHT resolution path moved to SCP-406 (flip runtime identities to key-event identifiers and delete did:dht). Node backend execution plan code PR C8. The page walk and the `NodeListSource` port are SCP-368's; `resolve` reuses them, and criterion 10 tests that reuse.",
       "acceptanceCriteria": [
