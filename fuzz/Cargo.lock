@@ -2597,6 +2597,7 @@ dependencies = [
  "scp-clock",
  "scp-crypto",
  "scp-did",
+ "scp-event-log",
  "scp-kel",
  "scp-protocol",
  "serde",
