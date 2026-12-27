@@ -37,6 +37,13 @@ scp-mls = { path = "../scp-mls", version = "=0.1.0-beta.2" }
 # NO scp-runtime, so the wasm fence holds.
 scp-crypto = { path = "../scp-crypto", version = "=0.1.0-beta.2" }
 scp-relay-client = { path = "../scp-relay-client", version = "=0.1.0-beta.2" }
+# The node-list refresh over the browser's node sockets (09-security-model.md
+# §9.6.3): `MaybeSend`, the bound `NodeListSource`'s futures carry, which the
+# browser port names on its impl. A wasm-safe leaf inside the ADR-057 fence.
+scp-kel = { path = "../scp-kel", version = "=0.1.0-beta.2" }
+# SHA-256 of each BLOB a node serves on a node-list page, checked against its
+# `blob_id` (ADR-004 operation 4).
+sha2 = { workspace = true }
 
 # openmls is needed directly for the wire (de)serialization of KeyPackages and
 # MLS messages at the driver boundary (decoding goes through `scp_mls::wire`);

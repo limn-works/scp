@@ -30,7 +30,6 @@
 
 #![forbid(unsafe_code)]
 
-pub mod address;
 pub mod backoff;
 #[cfg(feature = "coap")]
 pub mod coap;

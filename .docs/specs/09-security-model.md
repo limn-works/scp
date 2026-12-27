@@ -3538,7 +3538,7 @@ All domain separators are UTF-8 strings used as prefixes (or, where a row says s
 2. Every byte after `://` MUST be printable ASCII, `0x21` to `0x7E`. A space, a control byte and any non-ASCII byte reject the URL.
 3. The text after `://` MUST hold no `?` and no `#`, so a URL carrying a query or a fragment is rejected rather than truncated.
 4. The authority is the text after `://` up to the first `/`, or all of that text when it holds no `/`; the path is the rest, starting with that `/`. The authority MUST hold no `@`, so a URL carrying user information is rejected.
-5. The host is either a bracketed IPv6 literal, `[` then one or more hexadecimal digits, `:` and `.`, then `]`, or a name made of one or more ASCII letters, digits, `-`, `.` and `_`. The host MUST NOT be empty. The canonical URL writes the host with its ASCII letters lowercased and every other byte as written; it does not rewrite an IPv6 literal into another form.
+5. The host is either a bracketed IPv6 literal, `[` then one or more hexadecimal digits, `:` and `.`, then `]`, or a name made of one or more ASCII letters, digits, `-`, `.` and `_`. The host MUST NOT be empty. A name that is not an IPv4 dotted quad (four decimal octets from 0 to 255, each written without a leading zero) is rejected when its last label, after one trailing `.` is removed, is one or more ASCII decimal digits or begins with `0x` in either case. A browser's URL parser reads such a name as an IPv4 address (the WHATWG URL Standard's "ends in a number" rule), so `wss://127.1` and `wss://0x7f.1` dial `127.0.0.1` with no name lookup, and no DNS name has an all-numeric top-level label. The canonical URL writes the host with its ASCII letters lowercased and every other byte as written; it does not rewrite an IPv6 literal into another form.
 6. The authority MUST be the host alone, or the host, `:` and a port. The port MUST be one to five ASCII decimal digits whose value is between 1 and 65535. The canonical URL omits the port when its value is the default port, and otherwise writes its value in decimal without leading zeros, so `:08443` becomes `:8443` and `:00443` under `wss` is omitted.
 7. When the path ends with `/`, remove that one `/`. The remaining path MUST NOT end with `/`, which rejects a path such as `//`, because the result would otherwise change when it is canonicalized again. The canonical URL keeps the remaining path byte for byte.
 8. The canonical URL is the lowercase scheme, `://`, the host, `:` and the port when step 6 keeps one, and the path.
@@ -3559,6 +3559,7 @@ Implementations reproduce these vectors:
 | `wss://node.example/?k=v` | rejected by step 3 |
 | `wss://u@node.example` | rejected by step 4 |
 | `wss://no*de` | rejected by step 5 |
+| `wss://127.1` | rejected by step 5 |
 | `wss://node.example:0` | rejected by step 6 |
 | `wss://node.example//` | rejected by step 7 |
 

@@ -8,12 +8,16 @@
 //!   (§9.6.3).
 //! - [`accept`]: a party's acceptance of that record under §9.6.3's three
 //!   steps, over a port to the nodes it reads.
+//! - [`address`]: the ADR-004 **Endpoint refusal** judgement of one
+//!   address, which every node dial and the `WebPush` endpoint check run
+//!   (§9.13).
 //!
 //! These are pure types and codecs. A node holds no key and signs nothing
 //! (§9.7.4.2 definitions), so no type here carries a node key or a node
 //! signature.
 
 pub mod accept;
+pub mod address;
 pub mod frame;
 pub mod key_events;
 pub mod kind;

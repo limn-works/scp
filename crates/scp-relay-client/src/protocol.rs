@@ -1042,10 +1042,10 @@ impl ClientMessage {
                 max: MAX_MESSAGE_SIZE,
             });
         }
-        rmp_serde::from_slice(bytes).map_err(|e| {
+        rmp_serde::from_slice(bytes).map_err(|_| {
             lifetime_refusal(bytes)
                 .or_else(|| delete_refusal(bytes))
-                .unwrap_or_else(|| RelayProtocolError::DeserializationFailed(e.to_string()))
+                .unwrap_or(RelayProtocolError::DeserializationFailed)
         })
     }
 
@@ -1283,8 +1283,7 @@ impl RelayMessage {
                 max: MAX_MESSAGE_SIZE,
             });
         }
-        rmp_serde::from_slice(bytes)
-            .map_err(|e| RelayProtocolError::DeserializationFailed(e.to_string()))
+        rmp_serde::from_slice(bytes).map_err(|_| RelayProtocolError::DeserializationFailed)
     }
 }
 
@@ -1879,6 +1878,26 @@ mod tests {
         }
     }
 
+    /// A decode failure carries no text from the frame: an unknown tag that
+    /// holds a newline and a terminal escape reaches no error text, from
+    /// either decoder.
+    #[test]
+    fn a_decode_failure_quotes_no_byte_of_the_frame() {
+        let tag = "EVIL\nLINE\u{1b}[31m";
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("op".to_string(), rmpv::Value::String(tag.into()));
+        let bytes = rmp_serde::to_vec_named(&map).unwrap();
+        for text in [
+            RelayMessage::from_bytes(&bytes).unwrap_err().to_string(),
+            ClientMessage::from_bytes(&bytes).unwrap_err().to_string(),
+            format!("{:?}", RelayMessage::from_bytes(&bytes).unwrap_err()),
+        ] {
+            assert!(!text.contains("EVIL"), "{text}");
+            assert!(!text.contains('\n'), "{text}");
+            assert!(!text.contains('\u{1b}'), "{text}");
+        }
+    }
+
     #[test]
     fn a_malformed_frame_of_any_other_cause_stays_invalid_message() {
         let mut map = std::collections::BTreeMap::new();
@@ -1886,7 +1905,7 @@ mod tests {
         map.insert("blob_ttl".to_string(), rmpv::Value::Integer(60.into()));
         let bytes = rmp_serde::to_vec_named(&map).unwrap();
         let err = ClientMessage::from_bytes(&bytes).unwrap_err();
-        assert!(matches!(err, RelayProtocolError::DeserializationFailed(_)));
+        assert!(matches!(err, RelayProtocolError::DeserializationFailed));
         assert_eq!(err.code(), code::INVALID_MESSAGE);
         assert_eq!(err.ref_id(), None);
     }
@@ -2435,7 +2454,7 @@ mod tests {
         let at_limit = vec![0xFFu8; MAX_MESSAGE_SIZE];
         let result = ClientMessage::from_bytes(&at_limit);
         assert!(
-            matches!(result, Err(RelayProtocolError::DeserializationFailed(_))),
+            matches!(result, Err(RelayProtocolError::DeserializationFailed)),
             "expected DeserializationFailed at limit (not MessageTooLarge), got: {result:?}"
         );
     }
@@ -2445,7 +2464,7 @@ mod tests {
         let at_limit = vec![0xFFu8; MAX_MESSAGE_SIZE];
         let result = RelayMessage::from_bytes(&at_limit);
         assert!(
-            matches!(result, Err(RelayProtocolError::DeserializationFailed(_))),
+            matches!(result, Err(RelayProtocolError::DeserializationFailed)),
             "expected DeserializationFailed at limit (not MessageTooLarge), got: {result:?}"
         );
     }
@@ -2951,7 +2970,7 @@ mod tests {
         ] {
             assert!(matches!(
                 RelayMessage::from_bytes(&spec_frame("EVENT", &fields)),
-                Err(RelayProtocolError::DeserializationFailed(_))
+                Err(RelayProtocolError::DeserializationFailed)
             ));
         }
     }

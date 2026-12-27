@@ -91,8 +91,8 @@ use super::push::{
 use super::push_endpoint::{
     CheckedResolver, EndpointError, OwnAddresses, ParsedEndpoint, parse_endpoint,
 };
-use crate::address::Nat64Prefixes;
 use crate::backoff::ReconnectBackoff;
+use scp_protocol::node::address::Nat64Prefixes;
 
 /// The plaintext of every `WebPush` wake (§10.7.1 step 5).
 pub(super) const WEBPUSH_WAKE_PLAINTEXT: &[u8] = br#"{"scp":"1"}"#;

@@ -1062,7 +1062,7 @@ pub enum PushStartupError {
         /// The item as listed.
         prefix: String,
         /// Why the prefix is refused.
-        error: crate::address::Nat64PrefixError,
+        error: scp_protocol::node::address::Nat64PrefixError,
     },
     /// The file `SCP_RELAY_WEBPUSH_VAPID_KEY_PATH` names is not a P-256
     /// private key in PKCS#8 PEM form.
@@ -1690,8 +1690,10 @@ fn webpush_sender_from(
 /// otherwise comma-separated `address/length` items, each an RFC 6052 §2.2
 /// prefix.
 #[cfg(any(test, feature = "webpush"))]
-fn parse_nat64_prefixes(value: &str) -> Result<crate::address::Nat64Prefixes, PushStartupError> {
-    use crate::address::{Nat64Prefix, Nat64Prefixes};
+fn parse_nat64_prefixes(
+    value: &str,
+) -> Result<scp_protocol::node::address::Nat64Prefixes, PushStartupError> {
+    use scp_protocol::node::address::{Nat64Prefix, Nat64Prefixes};
 
     if value.trim().eq_ignore_ascii_case("none") {
         return Ok(Nat64Prefixes::new([]));
@@ -3444,8 +3446,8 @@ mod push_tests {
     /// passes when the prefix is not configured.
     #[test]
     fn nat64_prefixes_parse_and_reach_the_sender() {
-        use crate::address::Nat64PrefixError;
         use crate::relay::push_endpoint::{EndpointError, OwnAddressSet};
+        use scp_protocol::node::address::Nat64PrefixError;
 
         let dir = tempfile::tempdir().unwrap();
         let mut env = Env::full(dir.path());

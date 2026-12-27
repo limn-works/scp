@@ -1,6 +1,10 @@
-//! The one address judgement of ADR-004 **Endpoint refusal**, shared by the
-//! `WebPush` endpoint check and every node dial (`09-security-model.md`
-//! §9.13, **Dial-time address rule**).
+//! The one address judgement of ADR-004 **Endpoint refusal**.
+//!
+//! The `WebPush` endpoint check, every native node dial and the browser
+//! client's judgement of an address-literal host share it
+//! (`09-security-model.md` §9.13, **Dial-time address rule**). It is pure
+//! and compiles for `wasm32-unknown-unknown`, so the browser client calls
+//! the function the native node client calls.
 //!
 //! [`check_global`] refuses each address the IANA IPv4 and IPv6
 //! Special-Purpose Address Registries (both as last updated 2025-10-09) mark
@@ -11,8 +15,8 @@
 //! address it embeds ([`judged_address`]). A node client passes an empty
 //! [`Nat64Prefixes`], so it judges an address under a network-specific prefix
 //! as the IPv6 address it is (`18-addressability-and-deployment.md`
-//! §18.2.1). The relay's own-address refusal lives in
-//! [`crate::relay::push_endpoint::check_address`], which calls this module.
+//! §18.2.1). The relay's own-address refusal lives in `scp-transport`'s
+//! `relay::push_endpoint::check_address`, which calls this module.
 //!
 //! No error in this module carries an address.
 

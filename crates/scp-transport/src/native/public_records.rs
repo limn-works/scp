@@ -333,7 +333,7 @@ pub fn decode_refusal(error: &RelayProtocolError) -> RelayMessage {
         RelayProtocolError::Lifetime { .. } => "PUBLISH",
         RelayProtocolError::DeleteProof { .. } => "DELETE",
         RelayProtocolError::SerializationFailed(_)
-        | RelayProtocolError::DeserializationFailed(_)
+        | RelayProtocolError::DeserializationFailed
         | RelayProtocolError::ValidationFailed(_)
         | RelayProtocolError::MessageTooLarge { .. } => "malformed request",
     };

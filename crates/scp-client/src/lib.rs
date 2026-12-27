@@ -52,6 +52,15 @@
 //!   `JsSocket` over the tab's WebSocket ([`MemoryStorage`] has no transport
 //!   analogue — a no-persistence client still needs a real socket to reach peers).
 //!
+//! # Node-list refresh (§9.6.3, "The fetch")
+//!
+//! [`NodeListReader`] reads the node list over the browser's node sockets:
+//! [`NodeSocketSource`] is `scp_protocol`'s `NodeListSource` port over an
+//! injected [`NodeSocketPort`] and the frames [`ScpClient::handle_node_frame`]
+//! takes with each node socket's [`NodeSocketId`], and the reader runs the one acceptance procedure of
+//! `scp_protocol::node::accept`. The source judges an address-literal host
+//! before the port sees the URL (§9.13, **Dial-time address rule**).
+//!
 //! # In-tab sender-key distribution (§9.16.1/§9.16.2, ADR-057)
 //!
 //! Members share their §9.16 sender keys **in-tab**, over the MLS
@@ -83,6 +92,7 @@ mod client;
 mod context;
 mod crypto_state;
 mod error;
+mod node_list;
 mod relay_sink;
 mod signer;
 mod snapshot;
@@ -94,6 +104,10 @@ pub use crypto_state::{
     ContextCryptoState, INITIAL_SENDER_KEY_EPOCH, Inbound, RecvChannel, SenderKeyDistribution,
 };
 pub use error::ClientError;
+pub use node_list::{
+    NodeInbox, NodeListReadError, NodeListReader, NodeListReaderConfig, NodePageError,
+    NodeSocketEnd, NodeSocketId, NodeSocketPort, NodeSocketSource, NodeSocketSourceConfig,
+};
 pub use relay_sink::RelaySink;
 pub use signer::{LocalSigner, Signer};
 // `ContextSnapshot` / `SNAPSHOT_FORMAT_VERSION` are intentionally NOT re-exported:

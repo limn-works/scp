@@ -4200,8 +4200,8 @@ mod tests {
     /// A push slot whose only sender is a `WebPush` sender with an unresolved
     /// own-address set, over a SQLite store at `dir/push.sqlite`.
     async fn webpush_slot(dir: &std::path::Path) -> crate::config::PushSlot {
+        use scp_protocol::node::address::Nat64Prefixes;
         use scp_sqlite_pools::AtRest;
-        use scp_transport::address::Nat64Prefixes;
         use scp_transport::relay::push::{VapidSubject, WebPushConfig, WebPushSender};
         use scp_transport::relay::push_endpoint::OwnAddresses;
         use scp_transport::relay::push_gate::PushSenders;

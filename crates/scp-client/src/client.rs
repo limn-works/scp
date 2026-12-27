@@ -53,6 +53,7 @@ use zeroize::Zeroizing;
 use crate::context::PerContextState;
 use crate::crypto_state::{ContextCryptoState, Inbound, RecvChannel, SenderKeyDistribution};
 use crate::error::ClientError;
+use crate::node_list::{NodeInbox, NodeSocketEnd, NodeSocketId};
 use crate::relay_sink::RelaySink;
 use crate::signer::Signer;
 use crate::snapshot::ContextSnapshot;
@@ -274,6 +275,12 @@ pub struct ScpClient {
     /// MLS-decrypts to garbage. A persistent rise signals a hostile/broken relay
     /// (error-spam). In-memory only; read via [`Self::dropped_frame_counts`].
     dropped_undecryptable: u64,
+    /// The inbound half of the browser's node socket: the node-list QUERY
+    /// page in flight, which takes the frames that answer it before the
+    /// participant path sees them (`09-security-model.md` §9.6.3, "The
+    /// fetch"). It holds no page until a [`crate::NodeSocketSource`] built
+    /// over [`Self::node_inbox`] sends one.
+    node_inbox: NodeInbox,
 }
 
 impl ScpClient {
@@ -317,6 +324,7 @@ impl ScpClient {
             routing_index: HashMap::new(),
             dropped_self_echo: 0,
             dropped_undecryptable: 0,
+            node_inbox: NodeInbox::new(),
         };
         client.restore_from_storage()?;
         Ok(client)
@@ -334,6 +342,47 @@ impl ScpClient {
     #[must_use]
     pub const fn dropped_frame_counts(&self) -> (u64, u64) {
         (self.dropped_self_echo, self.dropped_undecryptable)
+    }
+
+    /// A handle to this client's node inbox, for the
+    /// [`crate::NodeSocketSource`] that reads the node list over the
+    /// browser's node sockets: the frames the embedder hands to
+    /// [`Self::handle_node_frame`] reach the page that source has in flight.
+    #[must_use]
+    pub fn node_inbox(&self) -> NodeInbox {
+        self.node_inbox.clone()
+    }
+
+    /// Hands the client one frame the node socket opened under `socket`
+    /// received (`09-security-model.md` §9.6.3, "The fetch"). The node-list
+    /// page in flight takes it only when the page was sent on that socket
+    /// and the frame answers it; every other frame is dropped, since a
+    /// node-list source is not the participant's node and its frames never
+    /// reach the participant path. The embedder calls it for every binary
+    /// frame a socket that [`crate::NodeSocketPort::open`] opened receives,
+    /// with the id it opened the socket under, and never hands such a frame
+    /// to [`Self::handle_relay_frame`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Codec`] when the frame is not a node frame.
+    pub fn handle_node_frame(&self, socket: NodeSocketId, frame: &[u8]) -> Result<(), ClientError> {
+        let message = RelayMessage::from_bytes(frame)
+            .map_err(|_| ClientError::Codec("a node frame did not decode".to_owned()))?;
+        // An untaken frame is dropped here, never passed on.
+        self.node_inbox.take(socket, message);
+        Ok(())
+    }
+
+    /// Reports that the node socket opened under `socket` ended: the
+    /// node-list page in flight on it fails with
+    /// [`crate::NodePageError::Closed`] or [`crate::NodePageError::Timeout`],
+    /// and the next page to its URL opens a socket again. The embedder calls
+    /// it when the socket closes or fails, and when a page passes the
+    /// embedder's deadline. An end for a socket the client already closed
+    /// matches nothing.
+    pub fn node_socket_ended(&self, socket: NodeSocketId, end: NodeSocketEnd) {
+        self.node_inbox.socket_ended(socket, end);
     }
 
     /// This participant's DID.
@@ -1186,7 +1235,7 @@ impl ScpClient {
     /// error.
     pub fn handle_relay_frame(&mut self, frame: &[u8]) -> Result<(), ClientError> {
         let message = RelayMessage::from_bytes(frame)
-            .map_err(|e| ClientError::Codec(format!("deserializing relay frame: {e}")))?;
+            .map_err(|_| ClientError::Codec("a relay frame did not decode".to_owned()))?;
         match message {
             RelayMessage::Blob {
                 routing_id, blob, ..
