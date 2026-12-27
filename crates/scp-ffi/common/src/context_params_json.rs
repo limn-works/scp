@@ -554,7 +554,6 @@ fn parse_pseudonym_rotation(
 }
 
 #[cfg(test)]
-#[allow(clippy::panic)]
 mod tests {
     use super::*;
 
@@ -633,7 +632,7 @@ mod tests {
             let mut params = base();
             params[*member] = value.clone();
             let Err(refused) = parse_context_params_value(&params, &creator()) else {
-                panic!("{member} = {value}: accepted");
+                return Err(format!("{member} = {value}: accepted").into());
             };
             assert_eq!(
                 refused.code(),
