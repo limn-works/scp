@@ -916,7 +916,8 @@
       ],
       "blockedBy": [
         "SCP-007",
-        "SCP-345"
+        "SCP-345",
+        "PQ-001"
       ],
       "sources": [
         {
@@ -9738,7 +9739,8 @@
       ],
       "blockedBy": [
         "SCP-110",
-        "SCP-093"
+        "SCP-093",
+        "PQ-005"
       ],
       "tools": [],
       "sources": [
@@ -10543,7 +10545,9 @@
       "priority": "P1",
       "severity": "major",
       "status": "pending",
-      "blockedBy": [],
+      "blockedBy": [
+        "PQ-001"
+      ],
       "files": [
         "crates/scp-protocol/src/trust/attestation.rs",
         "crates/scp-protocol/src/trust/aggregate.rs",

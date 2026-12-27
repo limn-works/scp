@@ -784,7 +784,8 @@
         "Add the vectors and tests the criteria name."
       ],
       "blockedBy": [
-        "SCP-328"
+        "SCP-328",
+        "PQ-008"
       ],
       "sources": [
         {
@@ -1160,7 +1161,7 @@
         "fuzz/corpus/fuzz_record_carrier/",
         ".github/workflows/fuzz.yml"
       ],
-      "description": "`05-contexts.md` §5.16.7 \"Records larger than one blob\": a record `R` that fits one blob is posted as `0x00 ‖ R`; a larger one as a `0x01` first blob holding a manifest (`\"SCP-RECORD-MANIFEST-V1:\"`) and sealed chunks (`\"SCP-RECORD-CHUNK-V1:\"`). A reader checks the form and the bounds before it fetches any chunk, runs the record kind's check on the head before fetching, hashes each sealed blob against the manifest before opening it, and fails unless the reassembled record equals `R`. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.7 \"Records larger than one blob\": a record `R` that fits one blob is posted as `0x00 ‖ R`; a larger one as a `0x01` first blob holding a manifest (`\"SCP-RECORD-MANIFEST-V1:\"`) and sealed chunks (`\"SCP-RECORD-CHUNK-V1:\"`). A reader checks the form and the bounds before it fetches any chunk, runs the record kind's check on the head before fetching, hashes each sealed blob against the manifest before opening it, and fails unless the reassembled record equals `R`. Module and file locations named here are indicators. PQ-007, the story that moves every HPKE seal to MLKEM1024-P384, changes `MAX_RECORD_CHUNK_BYTES` in code from 261,120 to 260,096 bytes in its pull request, so this story starts from the 260,096-byte constant.",
       "acceptanceCriteria": [
         "A record `R` of at most `MAX_RECORD_CHUNK_BYTES` posts as `0x00 ‖ R` and a longer one as the `0x01` first blob with manifest (`\"SCP-RECORD-MANIFEST-V1:\"`) and chunks (`\"SCP-RECORD-CHUNK-V1:\"`), so a chunked record has at least 2 chunks; the writer and the reader decide the form by one predicate, and a post-then-read test round-trips `len(R)` of `MAX_RECORD_CHUNK_BYTES` − 1, `MAX_RECORD_CHUNK_BYTES`, `MAX_RECORD_CHUNK_BYTES` + 1, 2 × `MAX_RECORD_CHUNK_BYTES` and 2 × `MAX_RECORD_CHUNK_BYTES` + 1.",
         "The reader checks the form and the bounds `MAX_RECORD_HEAD_BYTES`, `MAX_EVIDENCE_CHUNKS`, `MAX_BUNDLE_CHUNKS` and `MAX_RECORD_CHUNK_BYTES` before it fetches any chunk.",
@@ -1169,7 +1170,7 @@
         "`A` equals `R` after reassembly, or the read fails.",
         "Each chunk of founding evidence is sealed under the join-time key with label `SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`, and a chunk presented to the reader as a post is refused.",
         "An invitation bundle posts and reads under HPKE Base per blob to the invitee's `scp_wrapping_key` with §5.12.3.1's `info` and `aad`, each blob `enc (1,665) ‖ ct`, and each chunk under the `\"scp-invitation-chunk-v1\"` `info`, so no chunk opens as a bundle or a first blob; a bundle longer than `MAX_RECORD_CHUNK_BYTES` round-trips under that seal. Until that seal exists, the reader refuses a bundle's first blob before it names any chunk route.",
-        "Drop evidence (tag 0x02) and observation evidence (tag 0x03) travel through the carrier with `A` = `tag`, `r`, `e` and `A` = `tag`, `e`, each row's `A` beginning with its own `tag`, and the reader runs the row's check on `A` before any chunk (`drop_evidence_chunked_round_trips`, `observation_evidence_chunked_round_trips`, `drop_head_check_runs_before_any_chunk`, `observation_head_check_refuses_unheld_position`, `first_blob_tag_mismatch_rejected`, and a boundary table per tag at `len(R)` = 261,119, 261,120 and 261,121). The founding row's `tag` is RCTX-014's."
+        "Drop evidence (tag 0x02) and observation evidence (tag 0x03) travel through the carrier with `A` = `tag`, `r`, `e` and `A` = `tag`, `e`, each row's `A` beginning with its own `tag`, and the reader runs the row's check on `A` before any chunk (`drop_evidence_chunked_round_trips`, `observation_evidence_chunked_round_trips`, `drop_head_check_runs_before_any_chunk`, `observation_head_check_refuses_unheld_position`, `first_blob_tag_mismatch_rejected`, and a boundary table per tag at `len(R)` = 260,095, 260,096 and 260,097, which are `MAX_RECORD_CHUNK_BYTES` − 1, `MAX_RECORD_CHUNK_BYTES` and `MAX_RECORD_CHUNK_BYTES` + 1 at the 260,096 bytes `09-security-model.md` §9.18.11 states). The founding row's `tag` is RCTX-014's."
       ],
       "actionItems": [
         "Add the chunked record carrier and its reader.",
