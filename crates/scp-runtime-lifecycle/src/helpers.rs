@@ -2213,8 +2213,7 @@ pub async fn import_context(
             deps.clock.now_secs(),
             export.snapshot.creation_timestamp_secs,
             "context import",
-        )
-        .map_err(|reason| ContextError::ImportRejected { reason })?;
+        )?;
     let committed_t0 = match imported_crypto.binding() {
         scp_runtime_core::context::restored_crypto::RestoredBinding::Committed { t0 } => Some(t0),
         scp_runtime_core::context::restored_crypto::RestoredBinding::Keyless => None,
@@ -2963,8 +2962,7 @@ pub async fn restore_context(
             deps.clock.now_secs(),
             ctx_snapshot.creation_timestamp_secs,
             "context restore",
-        )
-        .map_err(ContextError::PersistenceFailed)?;
+        )?;
     let restore_committed_t0 = match restored_crypto.binding() {
         scp_runtime_core::context::restored_crypto::RestoredBinding::Committed { t0 } => Some(t0),
         scp_runtime_core::context::restored_crypto::RestoredBinding::Keyless => None,

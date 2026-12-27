@@ -1794,6 +1794,23 @@ pub fn hostile_group_context_extensions_commit(
                 .ok_or_else(|| MlsError::ExtensionError("the group holds no 0xFF02".to_owned()))?;
         }
     }
+    hostile_extensions_commit(group, extensions, block)
+}
+
+/// Test fixture: a hostile committer's `GroupContextExtensions` Commit whose
+/// proposal is `extensions` whole, built, merged and returned as
+/// [`hostile_group_context_extensions_commit`] does.
+///
+/// # Errors
+///
+/// [`MlsError::GroupDestroyed`], [`MlsError::CommitProcessingFailed`] when
+/// openmls refuses the Commit, or any error of sealing the block or merging.
+#[cfg(any(test, feature = "testing"))]
+pub fn hostile_extensions_commit(
+    group: &mut ScpMlsGroup,
+    extensions: Extensions<GroupContext>,
+    block: &GovernanceLeafBlockInput<'_>,
+) -> Result<Vec<u8>, MlsError> {
     let aad = seal_block(group, block)?;
     let failed = |e: String| MlsError::CommitProcessingFailed(e);
     let bundle = build_own_commit(group, aad, |g, provider, signer| {

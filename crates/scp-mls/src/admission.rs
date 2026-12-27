@@ -400,6 +400,10 @@ pub(crate) fn admit_staged_commit(
         group.extensions(),
         staged_commit.group_context().extensions(),
     )?;
+    check_changed_group_context(
+        group.extensions(),
+        staged_commit.group_context().extensions(),
+    )?;
     let tree = tree_leaves(group)?;
     let mut after = tree.clone();
     let mut admission = CommitAdmission::default();
@@ -497,7 +501,8 @@ pub(crate) fn admit_staged_commit(
 /// # Errors
 ///
 /// [`MlsError::ContextExtensionRemoved`] when `proposed` drops the extension,
-/// [`MlsError::ExtensionError`] when either extension fails to decode, or
+/// [`MlsError::ContextExtensionUndecodable`] when either extension fails to
+/// decode, or
 /// [`MlsError::GenesisExtensionChanged`] naming the first changed field.
 pub(crate) fn check_genesis_extension(
     current: &Extensions<GroupContext>,
@@ -514,6 +519,28 @@ pub(crate) fn check_genesis_extension(
     current
         .verify_genesis_fields_unchanged(&proposed)
         .map_err(MlsError::GenesisExtensionChanged)
+}
+
+/// Rule 11's `RequiredCapabilities` and rule-set sentence (`05-contexts.md`
+/// §5.13.3): a Commit that changes the group context keeps the group's
+/// `RequiredCapabilities` and a context extension type of a known rule set
+/// ([`crate::capability_checks::check_group_context_extensions`]). A Commit
+/// whose group context is unchanged passes.
+///
+/// # Errors
+///
+/// [`MlsError::GroupContextExtensionsRefused`] with the capability check's
+/// error.
+pub(crate) fn check_changed_group_context(
+    current: &Extensions<GroupContext>,
+    proposed: &Extensions<GroupContext>,
+) -> Result<(), MlsError> {
+    if current == proposed {
+        return Ok(());
+    }
+    crate::capability_checks::check_group_context_extensions(current, proposed)
+        .map(|_| ())
+        .map_err(MlsError::GroupContextExtensionsRefused)
 }
 
 #[cfg(test)]

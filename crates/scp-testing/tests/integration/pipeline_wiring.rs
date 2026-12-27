@@ -1986,6 +1986,46 @@ fn ttl_promotion_and_genesis_fields_are_written_and_checked() {
     );
 }
 
+// Spec 05 §5.13.3 rule 11: every Commit a member admits, and the
+// committer's own attested Commit before it merges, keeps the group's
+// `RequiredCapabilities` and a known rule set, and the attested merge also
+// keeps every genesis field.
+#[test]
+fn every_commit_path_runs_the_rule_11_checks() {
+    const ADMISSION_SRC: &str = include_str!("../../../../crates/scp-mls/src/admission.rs");
+    const REPLACEMENT_SRC: &str =
+        include_str!("../../../../crates/scp-mls/src/attested_mint/replacement.rs");
+    let admit = compact_body(ADMISSION_SRC, "admit_staged_commit");
+    assert!(
+        has_arg(
+            call_args(&admit, "check_changed_group_context"),
+            "staged_commit.group_context().extensions()"
+        ),
+        "admit_staged_commit must apply rule 11's RequiredCapabilities and rule-set sentence"
+    );
+    assert!(
+        fn_body_contains(
+            ADMISSION_SRC,
+            "check_changed_group_context",
+            "crate::capability_checks::check_group_context_extensions("
+        ),
+        "check_changed_group_context must run the group-context capability check"
+    );
+    let merge = compact_body(REPLACEMENT_SRC, "merge_attested_commit");
+    let merge_at = merge
+        .find("crate::leaf_signer::merge_own_pending(group)")
+        .expect("merge_attested_commit merges the pending Commit");
+    for check in [
+        "crate::admission::check_genesis_extension(",
+        "crate::admission::check_changed_group_context(",
+    ] {
+        assert!(
+            merge.find(check).is_some_and(|at| at < merge_at),
+            "merge_attested_commit must run {check} before it merges"
+        );
+    }
+}
+
 // Spec 17 §17.3 "Merkle event log entries": `restore_context` returns the
 // event-log restore's error; a failed load never continues over an empty log.
 #[test]

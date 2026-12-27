@@ -113,17 +113,16 @@ pub fn group_context_extensions(
 ///
 /// # Errors
 ///
-/// Returns [`MlsError::ExtensionError`] if the `0xFF02` extension is present but
-/// its payload fails canonical decoding.
+/// Returns [`MlsError::ContextExtensionUndecodable`] if the `0xFF02` extension
+/// is present but its payload fails canonical decoding.
 pub fn extract_context_params(
     exts: &Extensions<GroupContext>,
 ) -> Result<Option<ScpContextExtension>, MlsError> {
     match exts.unknown(SCP_CONTEXT_EXTENSION_TYPE_ID) {
         None => Ok(None),
         Some(unknown) => {
-            let ext = ScpContextExtension::from_canonical_bytes(&unknown.0).map_err(|e| {
-                MlsError::ExtensionError(format!("decoding scp_context_params extension: {e}"))
-            })?;
+            let ext = ScpContextExtension::from_canonical_bytes(&unknown.0)
+                .map_err(MlsError::ContextExtensionUndecodable)?;
             Ok(Some(ext))
         }
     }
@@ -147,8 +146,8 @@ impl ScpMlsGroup {
     /// # Errors
     ///
     /// Returns [`MlsError::GroupDestroyed`] if the group has been destroyed.
-    /// Returns [`MlsError::ExtensionError`] if the `0xFF02` extension is present
-    /// but its payload fails canonical decoding.
+    /// Returns [`MlsError::ContextExtensionUndecodable`] if the `0xFF02`
+    /// extension is present but its payload fails canonical decoding.
     pub fn group_context_extension(&self) -> Result<Option<ScpContextExtension>, MlsError> {
         let exts = self.inner()?.extensions();
         extract_context_params(exts)
@@ -249,8 +248,13 @@ mod tests {
         let exts = Extensions::<GroupContext>::single(extension).unwrap();
         let result = extract_context_params(&exts);
         assert!(
-            matches!(result, Err(MlsError::ExtensionError(_))),
-            "malformed 0xFF02 payload must yield ExtensionError, got {result:?}"
+            matches!(
+                result,
+                Err(MlsError::ContextExtensionUndecodable(
+                    scp_protocol::context::ScpContextBindingError::DeserializationFailed(_)
+                ))
+            ),
+            "malformed 0xFF02 payload must yield ContextExtensionUndecodable, got {result:?}"
         );
     }
 
@@ -552,7 +556,12 @@ mod tests {
         .unwrap();
         let read = group.group_context_extension();
         assert!(
-            matches!(&read, Err(MlsError::ExtensionError(reason)) if reason.contains("creation_timestamp_secs")),
+            matches!(
+                &read,
+                Err(MlsError::ContextExtensionUndecodable(
+                    scp_protocol::context::ScpContextBindingError::DeserializationFailed(reason)
+                )) if reason.contains("creation_timestamp_secs")
+            ),
             "{read:?}"
         );
     }
@@ -575,7 +584,14 @@ mod tests {
         .unwrap();
         let read = group.group_context_extension();
         assert!(
-            matches!(&read, Err(MlsError::ExtensionError(reason)) if reason.contains("exceeds 2^53 - 1")),
+            matches!(
+                &read,
+                Err(MlsError::ContextExtensionUndecodable(
+                    scp_protocol::context::ScpContextBindingError::CreationTimestampOutOfRange {
+                        value
+                    }
+                )) if *value == over
+            ),
             "{read:?}"
         );
     }
@@ -742,6 +758,51 @@ mod tests {
             None,
             &MlsError::ContextExtensionRemoved.to_string(),
         );
+    }
+
+    /// Rule 11's `RequiredCapabilities` sentence: a `GroupContextExtensions`
+    /// proposal that keeps `0xFF02` and adds `0xFF03`, a type every leaf
+    /// supports, to `RequiredCapabilities` is refused before merge, and Bob
+    /// keeps his epoch and his group context.
+    #[test]
+    fn a_receiver_refuses_a_commit_that_adds_a_type_to_required_capabilities() {
+        use openmls::prelude::{Extension, ExtensionType, RequiredCapabilitiesExtension};
+        let (mut alice, mut bob) = rule_11_pair("ctx:r11-required");
+        let before = bob.inner().unwrap().extensions().clone();
+        let mut extensions = before.clone();
+        let mut required: Vec<ExtensionType> =
+            crate::group::FOUNDING_REQUIRED_EXTENSION_TYPES.to_vec();
+        required.push(ExtensionType::Unknown(
+            crate::keypackage_attestation::SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE,
+        ));
+        extensions
+            .add_or_replace(Extension::RequiredCapabilities(
+                RequiredCapabilitiesExtension::new(
+                    &required,
+                    &crate::group::FOUNDING_REQUIRED_PROPOSAL_TYPES,
+                    &[],
+                ),
+            ))
+            .unwrap();
+        assert_ne!(
+            extensions.required_capabilities(),
+            before.required_capabilities()
+        );
+        let commit =
+            crate::group::hostile_extensions_commit(&mut alice, extensions, &EMPTY_BLOCK).unwrap();
+        let refused = crate::encrypt::decrypt_with_sender_did(&mut bob, &commit)
+            .expect_err("Bob refuses the Commit");
+        assert!(
+            matches!(
+                refused,
+                MlsError::GroupContextExtensionsRefused(
+                    crate::capability_checks::CapabilityError::RequiredCapabilitiesChanged
+                )
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(bob.epoch().unwrap(), 1, "Bob's epoch is unchanged");
+        assert_eq!(bob.inner().unwrap().extensions(), &before);
     }
 
     /// Positive control: a `GroupContextExtensions` proposal that changes only

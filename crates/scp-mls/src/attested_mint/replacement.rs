@@ -205,12 +205,19 @@ where
 ///   Commit, or the pending Commit has no `UpdatePath`.
 /// - [`MlsError::InvalidSigner`] with [`SignerDefect::LeafKeyMismatch`] if
 ///   the group holds no key pair for the `UpdatePath` leaf's key.
+/// - [`MlsError::ContextExtensionRemoved`],
+///   [`MlsError::ContextExtensionUndecodable`],
+///   [`MlsError::GenesisExtensionChanged`] or
+///   [`MlsError::GroupContextExtensionsRefused`] if the pending Commit's
+///   group context breaks `05-contexts.md` §5.13.3 rule 11; the group keeps
+///   its epoch.
 /// - [`MlsError::MergePendingCommitFailed`] if `openmls` fails the merge.
 pub fn merge_attested_commit(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
     if group.signer.is_none() {
         return Err(MlsError::GroupDestroyed);
     }
-    let staged = group.inner()?.pending_commit().ok_or_else(|| {
+    let inner = group.inner()?;
+    let staged = inner.pending_commit().ok_or_else(|| {
         MlsError::CommitProcessingFailed("the group holds no pending commit".to_owned())
     })?;
     if staged.update_path_leaf_node().is_none() {
@@ -218,6 +225,14 @@ pub fn merge_attested_commit(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
             "the pending commit has no UpdatePath".to_owned(),
         ));
     }
+    crate::admission::check_genesis_extension(
+        inner.extensions(),
+        staged.group_context().extensions(),
+    )?;
+    crate::admission::check_changed_group_context(
+        inner.extensions(),
+        staged.group_context().extensions(),
+    )?;
     crate::leaf_signer::merge_own_pending(group)
 }
 

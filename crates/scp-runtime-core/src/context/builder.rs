@@ -1744,34 +1744,15 @@ mod tests {
         (result, provider, id_bytes)
     }
 
-    /// A fresh TLS-serialized `KeyPackage` for `did`.
-    fn key_package(did: &str) -> Vec<u8> {
-        use openmls::prelude::tls_codec::Serialize as _;
-        let credential =
-            scp_mls::ScpCredential::new(did.to_owned(), None, scp_did::SigningKeyId::Active)
-                .expect("credential");
-        let (bundle, _signer, _provider) =
-            scp_mls::group::generate_key_package_with_context_params(
-                &credential,
-                &scp_crypto::p256::testing::uncompressed_point_for(did),
-                &scp_clock::SystemClock,
-            )
-            .expect("key package");
-        bundle
-            .key_package()
-            .tls_serialize_detached()
-            .expect("serialize key package")
-    }
-
     /// Spec §5.13.3 "TTL and promotion policy" and "Context mode": the
     /// creator's `0xFF02` extension commits the `ttl` in whole seconds, or
     /// null, the promotion policy as 1 or 0, and `context_mode` 0 for an
-    /// encrypted context, and an `AddMember` Commit leaves the TTL and the
-    /// promotion policy as they were.
+    /// encrypted context, and a Commit whose `GroupContextExtensions`
+    /// proposal changes only `key_positions_hash`, a field Commits update,
+    /// leaves the TTL and the promotion policy as they were.
     #[tokio::test]
     async fn created_context_commits_ttl_and_promotion() {
         use scp_protocol::context::PromotionPolicy;
-        const JOINER: &str = "did:dht:z6MkTtlPromotionJoiner";
         let cases = [
             (
                 0x3e,
@@ -1794,8 +1775,8 @@ mod tests {
                 promotion_policy,
                 ..ceilinged_params()
             };
-            let (result, _provider, id_bytes) = create_with(seed, params, 1_700_000_123).await;
-            let owned = result
+            let (result, _provider, _id_bytes) = create_with(seed, params, 1_700_000_123).await;
+            let mut owned = result
                 .expect("create_context succeeds")
                 .expect("an encrypted context births an MLS group");
             let before = owned
@@ -1809,27 +1790,31 @@ mod tests {
             assert!(json.contains(policy_member), "{json}");
             assert!(json.contains("\"context_mode\":0"), "{json}");
 
-            let mut state = crate::context::actor::state::PerContextState::new_for_test_encrypted(
-                id_bytes,
-                0,
-                scp_did::DID::from(TEST_DID),
-            );
-            state.seed_encrypted_crypto_from_owned(owned);
-            state
-                .add_member_for_test(JOINER, Some(&key_package(JOINER)), &scp_clock::SystemClock)
-                .expect("the creator adds a member");
-            let after = state
+            let proposed = scp_protocol::context::ScpContextExtension {
+                key_positions_hash: [0x42; 32],
+                ..before.clone()
+            };
+            assert_ne!(proposed.key_positions_hash, before.key_positions_hash);
+            scp_mls::group::hostile_group_context_extensions_commit(
+                &mut owned.mls_group,
+                Some(proposed.to_canonical_bytes().expect("JCS")),
+                &scp_mls::GovernanceLeafBlockInput::empty("ctx:ttl-promotion"),
+            )
+            .expect("the creator commits the GroupContextExtensions proposal");
+            let after = owned
+                .mls_group
                 .group_context_extension()
                 .expect("the extension reads")
                 .expect("the group still carries the 0xFF02 extension");
-            let epoch = state
-                .mode
-                .crypto_for_test()
-                .and_then(|c| c.mls_group.as_ref())
-                .expect("an encrypted group")
-                .epoch()
-                .expect("epoch");
-            assert_eq!(epoch, 1, "the AddMember Commit merged");
+            assert_eq!(
+                owned.mls_group.epoch().expect("epoch"),
+                1,
+                "the Commit merged"
+            );
+            assert_eq!(
+                after.key_positions_hash, proposed.key_positions_hash,
+                "the GroupContextExtensions proposal took effect"
+            );
             assert_eq!(after.ttl_secs, before.ttl_secs);
             assert_eq!(after.promotion_policy, before.promotion_policy);
         }

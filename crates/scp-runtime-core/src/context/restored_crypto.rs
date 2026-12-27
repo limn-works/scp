@@ -201,26 +201,23 @@ impl VerifiedRestoredCrypto {
     ///
     /// # Errors
     ///
-    /// Returns the binding check's refusal, prefixed with `site`, when the
-    /// group carries no `0xFF02` extension, the extension is unreadable, or any
-    /// binding rule fails. The owned material is dropped on refusal (the
-    /// `SenderKey` and the group's signer zeroize on drop).
+    /// Returns the binding check's refusal (see [`verify_scp_context_binding`])
+    /// when the group carries no `0xFF02` extension, the extension is
+    /// unreadable, or any binding rule fails. The owned material is dropped
+    /// on refusal (the `SenderKey` and the group's signer zeroize on drop).
     pub fn verify_scp_context_binding(
         restored: RestoredCrypto,
         presented: PresentedContext<'_>,
         now_secs: u64,
         snapshot_creation_timestamp_secs: u64,
-        site: &str,
-    ) -> Result<Self, String> {
+        site: &'static str,
+    ) -> Result<Self, ContextError> {
         let RestoredCrypto { owned, floors } = restored;
         let binding = match owned.as_ref() {
             None => RestoredBinding::Keyless,
             Some(group) => RestoredBinding::Committed {
                 t0: verify_scp_context_binding(
-                    group
-                        .mls_group
-                        .group_context_extension()
-                        .map_err(|e| e.to_string()),
+                    group.mls_group.group_context_extension(),
                     presented,
                     now_secs,
                     Some(snapshot_creation_timestamp_secs),
@@ -452,60 +449,57 @@ pub fn restore_crypto_state_with_floor_guard(
 ///
 /// `read` is the group-context-extension read outcome: `Ok(Some(ext))` =
 /// present, `Ok(None)` = absent (a rule-1 violation — not an SCP context),
-/// `Err(msg)` = the group is unreadable / the `0xFF02` payload is malformed.
-/// On rejection the returned reason is prefixed with `site` so each caller can
-/// wrap it in its site-idiomatic [`ContextError`] variant while sharing this
-/// one check. Returns the committed `T0`, which the caller installs as the
+/// `Err(e)` = the group is unreadable or the `0xFF02` payload is malformed.
+/// Returns the committed `T0`, which the caller installs as the
 /// pseudonym-rotation base and the TTL base, only when the extension is
 /// present AND every binding rule holds.
 ///
 /// # Errors
 ///
-/// Returns the `site`-prefixed rejection reason when the extension is absent
-/// or unreadable, or when any binding rule fails.
+/// [`ContextError::ContextBindingRefused`] naming `site` and the
+/// [`ScpContextBindingError`](scp_protocol::context::ScpContextBindingError)
+/// of the first rule the group breaks: `ExtensionAbsent` for rule 1, the
+/// decoding error of an undecodable extension, the error of rules 2-6, 8
+/// and 10, of rule 9, or `RecordedCreationTimestampMismatch`; or
+/// [`ContextError::CryptoFailed`] when the group itself cannot be read.
 pub(in crate::context) fn verify_scp_context_binding(
-    read: Result<Option<scp_protocol::context::ScpContextExtension>, String>,
+    read: Result<Option<scp_protocol::context::ScpContextExtension>, scp_mls::MlsError>,
     presented: PresentedContext<'_>,
     now_secs: u64,
     snapshot_creation_timestamp_secs: Option<u64>,
-    site: &str,
-) -> Result<u64, String> {
-    match read {
-        Ok(Some(ext)) => {
-            ext.verify_against(
-                &presented.context_id.to_owned(),
-                &scp_did::DID::from(presented.creator_did.to_owned()),
-                presented.params,
-            )
-            .and_then(|()| ext.verify_governed_ttl(presented.governed_ttl))
-            .map_err(|e| {
-                format!(
-                    "{site} refused: scp_context_params (0xFF02) binding mismatch \
-                     (§5.13.3 rules 2-6, 8, 10): {e}"
-                )
-            })?;
-            let t0 = ext.committed_creation_timestamp(now_secs).map_err(|e| {
-                format!(
-                    "{site} refused: scp_context_params (0xFF02) creation timestamp \
-                     rejected (§5.13.3 rule 9): {e}"
-                )
-            })?;
-            match snapshot_creation_timestamp_secs {
-                Some(recorded) if recorded != t0 => Err(format!(
-                    "{site} refused: the snapshot records creation timestamp {recorded}, \
-                     the scp_context_params (0xFF02) extension commits {t0} \
-                     (§5.13.3 rules 7, 9)"
-                )),
-                _ => Ok(t0),
-            }
+    site: &'static str,
+) -> Result<u64, ContextError> {
+    use scp_protocol::context::ScpContextBindingError as Binding;
+    let refused = |reason: Binding| ContextError::ContextBindingRefused { site, reason };
+    let ext = match read {
+        Ok(Some(ext)) => ext,
+        Ok(None) => return Err(refused(Binding::ExtensionAbsent)),
+        Err(scp_mls::MlsError::ContextExtensionUndecodable(reason)) => {
+            return Err(refused(reason));
         }
-        Ok(None) => Err(format!(
-            "{site} refused: the MLS group carries no scp_context_params (0xFF02) \
-             group-context extension — not an SCP context (§5.13.3 rule 1)"
-        )),
-        Err(e) => Err(format!(
-            "{site} refused: scp_context_params (0xFF02) group-context extension \
-             unreadable (§5.13.3): {e}"
-        )),
+        Err(e) => {
+            return Err(ContextError::CryptoFailed(format!(
+                "{site} refused: the MLS group's context extensions are unreadable: {e}"
+            )));
+        }
+    };
+    ext.verify_against(
+        &presented.context_id.to_owned(),
+        &scp_did::DID::from(presented.creator_did.to_owned()),
+        presented.params,
+    )
+    .and_then(|()| ext.verify_governed_ttl(presented.governed_ttl))
+    .map_err(refused)?;
+    let t0 = ext
+        .committed_creation_timestamp(now_secs)
+        .map_err(refused)?;
+    match snapshot_creation_timestamp_secs {
+        Some(recorded) if recorded != t0 => {
+            Err(refused(Binding::RecordedCreationTimestampMismatch {
+                recorded,
+                committed: t0,
+            }))
+        }
+        _ => Ok(t0),
     }
 }

@@ -96,6 +96,9 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         ContextError::GenesisOutletsUnsupported { .. } => K::Context(codes::CTX_2148),
         ContextError::OutletRegistrationUnavailable => K::Outlet(codes::OUTLET_6036),
         ContextError::GenesisParamsRefused(_) => K::Context(codes::CTX_2149),
+        ContextError::ContextBindingRefused { .. } => K::Context(codes::CTX_2152),
+        ContextError::GenesisExtensionChanged(_) => K::Context(codes::CTX_2153),
+        ContextError::ContextExtensionRemoved => K::Context(codes::CTX_2154),
         ContextError::PermissionDenied(msg) => K::PermissionDenied(msg),
         ContextError::Outlet(surface) => K::Outlet(&surface.code),
         // The reserve-gate carrier renders no lifecycle state (it runs before
@@ -231,6 +234,42 @@ mod tests {
 
     /// Each refusal of the ADR-031 §6 amendment, and a rejected role state,
     /// carries its own code.
+    /// The `0xFF02` binding refusal and the two rule 11 refusals of spec 05
+    /// §5.13.3 carry their own codes.
+    #[test]
+    fn context_extension_refusals_carry_their_codes() {
+        for (binding, expected) in [
+            (
+                ContextError::ContextBindingRefused {
+                    site: "spawn-from-Welcome",
+                    reason: scp_protocol::context::ScpContextBindingError::TtlMismatch {
+                        extension: Some(3_600),
+                        params: Some(7_200),
+                    },
+                },
+                codes::CTX_2152,
+            ),
+            (
+                ContextError::GenesisExtensionChanged(
+                    scp_protocol::context::ScpContextBindingError::GenesisFieldChanged {
+                        field: "ttl_secs",
+                    },
+                ),
+                codes::CTX_2153,
+            ),
+            (ContextError::ContextExtensionRemoved, codes::CTX_2154),
+        ] {
+            assert!(
+                matches!(
+                    classify_context_error(&binding),
+                    ContextErrorClass::Context(code) if code == expected
+                ),
+                "{binding:?}"
+            );
+            assert!(has_dedicated_code(&binding), "{binding:?}");
+        }
+    }
+
     #[test]
     fn signer_model_and_role_state_refusals_carry_their_codes() {
         let ceiling = ContextError::CeilingExcludesSignerCapability;

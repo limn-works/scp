@@ -145,6 +145,12 @@ pub enum MlsError {
         reason: crate::admission::LeafAdmissionRejection,
     },
 
+    /// The group context's `0xFF02` extension does not decode as an
+    /// [`scp_protocol::context::ScpContextExtension`] (`05-contexts.md`
+    /// §5.13.3 rule 1 and "Serialization").
+    #[error("the 0xFF02 extension does not decode: {0}")]
+    ContextExtensionUndecodable(scp_protocol::context::ScpContextBindingError),
+
     /// A Commit's `GroupContextExtensions` proposal changes a genesis field of
     /// the `0xFF02` extension, so the receiver does not merge it
     /// (`05-contexts.md` §5.13.3 rule 11).
@@ -156,6 +162,12 @@ pub enum MlsError {
     /// 11).
     #[error("the Commit removes the 0xFF02 extension from the group context")]
     ContextExtensionRemoved,
+
+    /// A Commit's `GroupContextExtensions` proposal changes the group's
+    /// `RequiredCapabilities` or leaves no context extension type of a known
+    /// rule set (`05-contexts.md` §5.13.3 rule 11).
+    #[error("the Commit's group context extensions are refused: {0}")]
+    GroupContextExtensionsRefused(crate::capability_checks::CapabilityError),
 
     /// A member with the given leaf index was not found in the group.
     #[error("member not found at leaf index {0}")]

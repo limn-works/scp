@@ -225,6 +225,37 @@ pub enum ScpContextBindingError {
     #[error("the held context_params bytes are refused: {0}")]
     GenesisParamsRefused(ContextParamsWireError),
 
+    /// Rule 10: a bundle or snapshot carries no governed `ttl` in a context
+    /// whose committed `ttl_secs` is present and whose `promotion_policy`
+    /// is 1. The context may have been promoted, but no member checks the
+    /// promotion record of rule 13 yet, so the member refuses it.
+    // Stub — see RCTX-017
+    #[error(
+        "the governed ttl is absent while the extension commits ttl_secs {ttl_secs}, \
+         and no committed governance state records the promotion"
+    )]
+    PromotionUnverified {
+        /// The committed `ttl_secs`.
+        ttl_secs: u64,
+    },
+
+    /// Rule 1: the MLS group carries no `0xFF02` extension, so it is not an
+    /// SCP context.
+    #[error("the MLS group carries no scp_context_params (0xFF02) extension")]
+    ExtensionAbsent,
+
+    /// Rule 9: the snapshot records a creation timestamp other than the
+    /// committed `creation_timestamp_secs`.
+    #[error(
+        "the snapshot records creation timestamp {recorded}, the extension commits {committed}"
+    )]
+    RecordedCreationTimestampMismatch {
+        /// The creation timestamp the snapshot records.
+        recorded: u64,
+        /// The committed `creation_timestamp_secs`.
+        committed: u64,
+    },
+
     /// Rule 11: a `GroupContextExtensions` proposal changes this genesis field
     /// of the `0xFF02` extension.
     #[error("the proposal changes the genesis field {field}")]
@@ -783,25 +814,38 @@ impl ScpContextExtension {
     }
 
     /// Rule 10 for a governed `ttl` a bundle or a snapshot carries beside
-    /// `c`: the `ttl` in effect is the genesis `ttl` or none (§5.10), so a
-    /// present value equals `ttl_secs` and an absent one passes.
+    /// `c`: a present value equals `ttl_secs`, and an absent one while
+    /// `ttl_secs` is present is refused, so every `ttl` a member installs is
+    /// `ttl_secs`. An absent governed `ttl` is the state a promotion leaves
+    /// (§5.10), which no context whose `promotion_policy` is 0 reaches.
     ///
     /// # Errors
     ///
     /// [`ScpContextBindingError::TtlMismatch`] when `governed_ttl` is present
-    /// and differs from `ttl_secs`, or the error of [`Self::ttl_secs_of`].
+    /// and differs from `ttl_secs`, or is absent while `ttl_secs` is present
+    /// and `promotion_policy` is 0;
+    /// [`ScpContextBindingError::PromotionUnverified`] when it is absent while
+    /// `ttl_secs` is present and `promotion_policy` is 1; or the error of
+    /// [`Self::ttl_secs_of`].
     pub fn verify_governed_ttl(
         &self,
         governed_ttl: Option<Duration>,
     ) -> Result<(), ScpContextBindingError> {
         let governed = Self::ttl_secs_of(governed_ttl)?;
-        if governed.is_some() && governed != self.ttl_secs {
-            return Err(ScpContextBindingError::TtlMismatch {
-                extension: self.ttl_secs,
-                params: governed,
-            });
+        match (governed, self.ttl_secs) {
+            (None, Some(ttl_secs)) if self.promotion_policy == 1 => {
+                // Stub — see RCTX-017: a promoted context is accepted on the
+                // promotion record rule 13's `governance_state_hash` commits.
+                Err(ScpContextBindingError::PromotionUnverified { ttl_secs })
+            }
+            (governed, committed) if governed != committed => {
+                Err(ScpContextBindingError::TtlMismatch {
+                    extension: committed,
+                    params: governed,
+                })
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Rule 11, genesis half: checks that `proposed`, the `0xFF02` extension
@@ -900,6 +944,9 @@ pub struct LoadedContextState<'a> {
     /// The capability ceiling in effect, which a `ModifyCeiling` Commit may
     /// have changed since genesis (rule 4).
     pub capability_ceiling: &'a CapabilityCeiling,
+    /// The governed `ttl` the state carries beside its genesis parameters
+    /// (rule 10).
+    pub governed_ttl: Option<Duration>,
 }
 
 /// The spec §5.13.3 state check of a running context in `Import` or `Resume`
@@ -949,6 +996,7 @@ pub fn verify_state(
         });
     }
     extension.verify_genesis_facts(genesis.params())?;
+    extension.verify_governed_ttl(loaded.governed_ttl)?;
     extension.verify_policy_hashes(loaded.governance, loaded.capability_ceiling)?;
     Ok(extension)
 }
@@ -2276,10 +2324,24 @@ mod tests {
             &ttl_params(Some(3600), PromotionPolicy::Promotable),
             "ctx:r",
         );
-        assert_eq!(ext.verify_governed_ttl(None), Ok(()));
+        assert_eq!(
+            ext.verify_governed_ttl(None),
+            Err(ScpContextBindingError::PromotionUnverified { ttl_secs: 3600 })
+        );
         assert_eq!(
             ext.verify_governed_ttl(Some(Duration::from_secs(3600))),
             Ok(())
+        );
+        let unpromotable = extension_for(
+            &ttl_params(Some(3600), PromotionPolicy::NoPromotion),
+            "ctx:r",
+        );
+        assert_eq!(
+            unpromotable.verify_governed_ttl(None),
+            Err(ScpContextBindingError::TtlMismatch {
+                extension: Some(3600),
+                params: None
+            })
         );
         assert_eq!(
             ext.verify_governed_ttl(Some(Duration::from_secs(7200))),
@@ -2289,6 +2351,7 @@ mod tests {
             })
         );
         let no_ttl = extension_for(&ttl_params(None, PromotionPolicy::NoPromotion), "ctx:r");
+        assert_eq!(no_ttl.verify_governed_ttl(None), Ok(()));
         assert_eq!(
             no_ttl.verify_governed_ttl(Some(Duration::from_secs(3600))),
             Err(ScpContextBindingError::TtlMismatch {
@@ -2444,6 +2507,25 @@ mod tests {
         governance: &GovernanceModelConfig,
         ceiling: &CapabilityCeiling,
     ) -> Result<ScpContextExtension, ScpContextBindingError> {
+        check_state_governed(
+            genesis,
+            recorded,
+            extension_data,
+            governance,
+            ceiling,
+            genesis.ttl,
+        )
+    }
+
+    /// [`check_state`] with a loaded governed `ttl` of `governed_ttl`.
+    fn check_state_governed(
+        genesis: &ContextParams,
+        recorded: &ContextParams,
+        extension_data: &[u8],
+        governance: &GovernanceModelConfig,
+        ceiling: &CapabilityCeiling,
+        governed_ttl: Option<Duration>,
+    ) -> Result<ScpContextExtension, ScpContextBindingError> {
         let held = GenesisParams::encode(genesis).unwrap();
         let record_hash = GenesisParams::encode(recorded).unwrap().params_hash();
         verify_state(
@@ -2455,8 +2537,55 @@ mod tests {
                 creator_did: &creator(),
                 governance,
                 capability_ceiling: ceiling,
+                governed_ttl,
             },
         )
+    }
+
+    /// Rule 10 in the state check: the loaded governed `ttl` equals the
+    /// committed `ttl_secs`; one that differs, and an absent one while
+    /// `ttl_secs` is present, are refused, with `TtlMismatch` under
+    /// `NoPromotion` and `PromotionUnverified` under `Promotable`.
+    #[test]
+    fn verify_state_compares_the_loaded_governed_ttl() {
+        let governance = current_governance();
+        let ceiling = current_ceiling();
+        for policy in [PromotionPolicy::NoPromotion, PromotionPolicy::Promotable] {
+            let genesis = ContextParams {
+                promotion_policy: policy,
+                ..state_genesis_params()
+            };
+            let data = state_extension_data(&genesis, &governance, &ceiling);
+            let check = |governed_ttl| {
+                check_state_governed(
+                    &genesis,
+                    &genesis,
+                    &data,
+                    &governance,
+                    &ceiling,
+                    governed_ttl,
+                )
+            };
+            assert!(check(Some(Duration::from_secs(3600))).is_ok(), "{policy:?}");
+            assert_eq!(
+                check(Some(Duration::from_secs(7200))).err(),
+                Some(ScpContextBindingError::TtlMismatch {
+                    extension: Some(3600),
+                    params: Some(7200),
+                }),
+                "{policy:?}"
+            );
+            let absent = match policy {
+                PromotionPolicy::NoPromotion => ScpContextBindingError::TtlMismatch {
+                    extension: Some(3600),
+                    params: None,
+                },
+                PromotionPolicy::Promotable => {
+                    ScpContextBindingError::PromotionUnverified { ttl_secs: 3600 }
+                }
+            };
+            assert_eq!(check(None).err(), Some(absent), "{policy:?}");
+        }
     }
 
     /// Rule 4: loaded state whose governance and ceiling are the ones later

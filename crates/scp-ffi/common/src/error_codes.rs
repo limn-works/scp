@@ -787,6 +787,20 @@ pub const CTX_2150: &str = scp_protocol::error_codes::CTX_2150;
 /// Defined once in [`scp_protocol::error_codes`], which the browser client
 /// also reads.
 pub const CTX_2151: &str = scp_protocol::error_codes::CTX_2151;
+/// The `0xFF02` binding check refused the MLS group a Welcome join, an
+/// import or a restore would install (spec 05 §5.13.3 rules 1-10).
+///
+/// Maps from `ContextError::ContextBindingRefused`.
+pub const CTX_2152: &str = "SCP-CTX-2152";
+/// A received Commit changes a genesis field of the `0xFF02` extension
+/// (spec 05 §5.13.3 rule 11).
+///
+/// Maps from `ContextError::GenesisExtensionChanged`.
+pub const CTX_2153: &str = "SCP-CTX-2153";
+/// A received Commit drops the `0xFF02` extension (spec 05 §5.13.3 rule 11).
+///
+/// Maps from `ContextError::ContextExtensionRemoved`.
+pub const CTX_2154: &str = "SCP-CTX-2154";
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.

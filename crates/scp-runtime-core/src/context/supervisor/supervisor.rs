@@ -17422,9 +17422,7 @@ impl Supervisor {
                     //     future bound (rule 9). The returned committed `T0` is the
                     //     joiner's pseudonym-rotation base and TTL base (rule 9).
                     let committed_t0 = crate::context::restored_crypto::verify_scp_context_binding(
-                        joined_group
-                            .group_context_extension()
-                            .map_err(|e| e.to_string()),
+                        joined_group.group_context_extension(),
                         crate::context::restored_crypto::PresentedContext {
                             context_id: &context_id,
                             creator_did: creator_did.as_ref(),
@@ -17440,8 +17438,7 @@ impl Supervisor {
                         deps.clock.now_secs(),
                         None,
                         "spawn-from-Welcome",
-                    )
-                    .map_err(ContextError::CryptoFailed)?;
+                    )?;
 
                     // 2. #2148 (ADR-049 birth-into-actor) WELCOME seam: BIRTH the
                     //    joiner's crypto as OWNED material — the joined group (moved in

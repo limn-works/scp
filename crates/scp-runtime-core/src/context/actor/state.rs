@@ -2189,6 +2189,20 @@ pub struct RotationPreimage {
     pending_distributions: Vec<PendingDistribution>,
 }
 
+/// A received MLS message's refusal as a [`ContextError`]: the two rule 11
+/// refusals of a Commit that rewrites the `0xFF02` genesis facts (spec 05
+/// §5.13.3) keep their type, and every other MLS failure is
+/// [`ContextError::CryptoFailed`].
+fn received_mls_refusal(e: scp_mls::MlsError) -> ContextError {
+    match e {
+        scp_mls::MlsError::GenesisExtensionChanged(reason) => {
+            ContextError::GenesisExtensionChanged(reason)
+        }
+        scp_mls::MlsError::ContextExtensionRemoved => ContextError::ContextExtensionRemoved,
+        other => ContextError::CryptoFailed(other.to_string()),
+    }
+}
+
 impl ContextCryptoState {
     /// Test-only reach into [`Self::enqueue_distribution`] for tests outside this crate.
     /// Compiled only under `testing`, so no production or bridge build
@@ -2411,8 +2425,11 @@ impl ContextCryptoState {
     ///
     /// # Errors
     ///
-    /// [`ContextError::CryptoFailed`] on a `context_id_str` resolution mismatch,
-    /// or any MLS / sender-key / decode failure.
+    /// [`ContextError::GenesisExtensionChanged`] or
+    /// [`ContextError::ContextExtensionRemoved`] for a Commit that rewrites
+    /// the `0xFF02` genesis facts (spec 05 §5.13.3 rule 11);
+    /// [`ContextError::CryptoFailed`] on a `context_id_str` resolution
+    /// mismatch, or any other MLS / sender-key / decode failure.
     pub fn open(
         &mut self,
         context_id: &[u8; 32],
@@ -2435,7 +2452,7 @@ impl ContextCryptoState {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
         let content = scp_mls::encrypt::decrypt_with_sender_did(mls_group, mls_message)
-            .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+            .map_err(received_mls_refusal)?;
 
         match content {
             scp_mls::encrypt::DecryptedContent::Application {

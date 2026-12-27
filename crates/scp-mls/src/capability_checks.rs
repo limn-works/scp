@@ -16,8 +16,10 @@
 //! never reaches these functions, and with one known type the only count
 //! that fails is zero.
 //!
-//! No production path calls these functions; SCP-406 wires them and maps
-//! [`CapabilityError`] in every binding.
+//! The leaf rules call [`check_leaf_capabilities`], and every Commit a
+//! member admits or merges calls [`check_group_context_extensions`] when it
+//! changes the group context; SCP-406 maps [`CapabilityError`] in every
+//! binding.
 
 use openmls::prelude::{Capabilities, ExtensionType, Extensions, GroupContext, ProposalType};
 use scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID;

@@ -476,6 +476,30 @@ pub enum ContextError {
     #[error("genesis parameters are refused: {0}")]
     GenesisParamsRefused(#[from] params::ContextParamsWireError),
 
+    /// The MLS group a Welcome join, an import or a restore would install
+    /// fails the `0xFF02` binding check against the context the caller
+    /// presents (spec 05 §5.13.3 rules 1-10), so nothing is installed.
+    #[error("{site} refused: the scp_context_params (0xFF02) binding check fails: {reason}")]
+    ContextBindingRefused {
+        /// The entry point that refused: `"spawn-from-Welcome"`,
+        /// `"context import"` or `"context restore"`.
+        site: &'static str,
+        /// The binding rule the group breaks.
+        reason: group_context_extension::ScpContextBindingError,
+    },
+
+    /// A Commit's `GroupContextExtensions` proposal changes a genesis field
+    /// of the `0xFF02` extension, so the member does not merge it (spec 05
+    /// §5.13.3 rule 11).
+    #[error("the Commit changes the 0xFF02 genesis facts: {0}")]
+    GenesisExtensionChanged(group_context_extension::ScpContextBindingError),
+
+    /// A Commit's `GroupContextExtensions` proposal drops the `0xFF02`
+    /// extension, so the member does not merge it (spec 05 §5.13.3 rule
+    /// 11).
+    #[error("the Commit removes the 0xFF02 extension from the group context")]
+    ContextExtensionRemoved,
+
     /// An operation was attempted that requires the context to be in the
     /// `Active` state, but the context is in a different state.
     #[error("context is not in Active state")]
