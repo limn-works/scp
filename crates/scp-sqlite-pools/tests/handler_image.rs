@@ -25,16 +25,24 @@ const CASE_VAR: &str = "SCP_HANDLER_IMAGE_CASE";
 /// The line prefix the child reports its result with.
 const REPORT: &str = "handler-image: loaded after dlclose = ";
 
-/// The fixture library, from the `examples` directory beside this test
-/// binary's own directory. Cargo builds it there when it builds every target
+/// The fixture library, from the `examples` directory of the profile this test
+/// binary was built in. Cargo builds it there when it builds every target
 /// of this crate; a run that selected this test alone did not, so the test
 /// builds it with the cargo that built the test.
 fn fixture() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    // The shipping Cargo builds a test binary into `<profile>/deps/`. The nightly
+    // `.github/ci-nightly/` names builds it into `<profile>/build/<package>/<hash>/out/`.
     let profile_dir = exe
-        .parent()
+        .ancestors()
+        .find(|dir| dir.ends_with("deps") || dir.ends_with("build"))
         .and_then(Path::parent)
-        .ok_or_else(|| format!("{} does not sit in <profile>/deps", exe.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "{} does not sit in <profile>/deps or <profile>/build",
+                exe.display()
+            )
+        })?;
     let path = profile_dir.join("examples").join(format!(
         "{}handler_image_fixture{}",
         std::env::consts::DLL_PREFIX,
