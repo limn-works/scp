@@ -1241,7 +1241,7 @@ mod tests {
             group: Some(group),
             provider,
             signer: Some(signer),
-            pending_signers: crate::leaf_signer::PendingSigners::none(),
+            pending_signers: crate::group::PendingSigners::none(),
             destroyed: false,
         }
     }

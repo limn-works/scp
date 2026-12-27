@@ -868,6 +868,7 @@ fn crypto_snapshot_encodes_like_plain_fields() {
         send_sequence: u64,
         member_wrapping_keys: Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)>,
         signer_bytes: Vec<u8>,
+        pending_signer_bytes: Vec<Vec<u8>>,
         group_id: Vec<u8>,
         recv_sequence_tracker: Vec<(String, u64, u64)>,
         pending_distributions: Vec<PlainDistribution>,
@@ -913,6 +914,10 @@ fn crypto_snapshot_encodes_like_plain_fields() {
 
     let wiping: MlsCryptoSnapshot = rmp_serde::from_slice(&plain_bytes).unwrap();
     assert_eq!(**wiping.signer_bytes_for_test(), plain.signer_bytes);
+    assert_eq!(
+        **wiping.pending_signer_bytes_for_test(),
+        plain.pending_signer_bytes
+    );
     assert_eq!(
         **wiping.mls_storage_entries_for_test(),
         plain.mls_storage_entries

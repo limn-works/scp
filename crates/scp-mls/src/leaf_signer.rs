@@ -17,46 +17,11 @@
 //! as before: its signer already is its own leaf's key.
 
 use openmls::prelude::{LeafNode, MlsGroup, Proposal, Sender, StagedCommit};
-use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 
 use crate::error::{MlsError, SignerDefect};
 use crate::group::ScpMlsGroup;
 use crate::provider::InMemoryMlsStorageError;
-
-/// The signers a replacement mint drew that the group does not sign with
-/// yet.
-///
-/// Each holds a private key, so the type has no `Debug` and no `Clone`, and
-/// each key zeroizes when it drops.
-pub struct PendingSigners(Vec<SignatureKeyPair>);
-
-impl PendingSigners {
-    /// No pending signer.
-    pub const fn none() -> Self {
-        Self(Vec::new())
-    }
-
-    /// The pending signers a snapshot restored.
-    pub const fn from_restored(signers: Vec<SignatureKeyPair>) -> Self {
-        Self(signers)
-    }
-
-    /// The pending signers, for the snapshot.
-    pub fn as_slice(&self) -> &[SignatureKeyPair] {
-        &self.0
-    }
-
-    /// Holds `signer` until a merge selects or drops it.
-    pub fn hold(&mut self, signer: SignatureKeyPair) {
-        self.0.push(signer);
-    }
-
-    /// Drops every pending signer, zeroizing its key.
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-}
 
 /// A leaf's `signature_key` bytes.
 fn signature_key(leaf: &LeafNode) -> Vec<u8> {

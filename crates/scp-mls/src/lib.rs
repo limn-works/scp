@@ -130,7 +130,7 @@ pub use context_extension::{
     extract_context_params, group_context_extensions, make_context_params_extension,
 };
 pub use group::{
-    AddMemberResult, RemoveMemberResult, SCP_CIPHERSUITE, ScpMlsGroup, add_member,
+    AddMemberResult, PendingSigners, RemoveMemberResult, SCP_CIPHERSUITE, ScpMlsGroup, add_member,
     add_member_with_convergent_timestamp, check_p256_signer, create_group,
     create_group_with_context, destroy_group, generate_key_package,
     generate_key_package_with_context_params, join_group, key_package_in_did, remove_member,

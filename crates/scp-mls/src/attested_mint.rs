@@ -659,6 +659,7 @@ fn finish_context_leaf(
         group,
         InMemoryMlsProvider::from_storage(storage),
         leaf.leaf_signer,
+        crate::group::PendingSigners::none(),
     )
 }
 

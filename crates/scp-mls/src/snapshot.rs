@@ -59,7 +59,7 @@ use zeroize::Zeroizing;
 
 use crate::InMemoryMlsProvider;
 use crate::error::MlsError;
-use crate::group::ScpMlsGroup;
+use crate::group::{PendingSigners, ScpMlsGroup};
 use crate::provider::is_signer_storage_key;
 
 /// The shared secret-bearing core of both snapshot types: the `OpenMLS`
@@ -94,11 +94,11 @@ struct ProviderSignerDump {
     /// when there are none, so a dump without pending signers encodes as
     /// one written before the field existed; a pending-join dump has none.
     #[serde(default, skip_serializing_if = "no_pending_signers")]
-    pending_signer_bytes: Zeroizing<Vec<Vec<u8>>>,
+    pending_signer_bytes: PendingSignerBytes,
 }
 
 /// Whether a dump holds no pending leaf signer.
-fn no_pending_signers(pending: &Zeroizing<Vec<Vec<u8>>>) -> bool {
+fn no_pending_signers(pending: &PendingSignerBytes) -> bool {
     pending.is_empty()
 }
 
@@ -123,30 +123,40 @@ impl std::fmt::Debug for ProviderSignerDump {
 }
 
 impl ProviderSignerDump {
-    /// Captures a `(provider, signer)` pair into a serializable dump.
+    /// Captures `group`'s provider, signer and pending leaf signers into a
+    /// serializable dump.
     ///
     /// # Errors
     ///
-    /// Returns [`MlsError::SignerStorageForbidden`] if a provider storage key
-    /// carries openmls's signature-key-pair label (§17.9.1), and
-    /// [`MlsError::Snapshot`] if the provider-storage lock is poisoned or the
-    /// signer cannot be serialized.
-    fn capture(
-        provider: &InMemoryMlsProvider,
-        signer: &SignatureKeyPair,
-        pending: &[SignatureKeyPair],
-    ) -> Result<Self, MlsError> {
-        let (signer_bytes, mls_storage_entries) = capture_signer_and_storage(provider, signer)?;
-        let mut pending_signer_bytes = Zeroizing::new(Vec::with_capacity(pending.len()));
-        for pending_signer in pending {
-            let bytes = rmp_serde::to_vec_named(pending_signer)
-                .map_err(|e| MlsError::Snapshot(format!("pending signer serialization: {e}")))?;
-            pending_signer_bytes.push(bytes);
-        }
+    /// The errors of [`ScpMlsGroup::capture_signers_and_storage`].
+    fn of_group(group: &ScpMlsGroup) -> Result<Self, MlsError> {
+        let CapturedGroupSigners {
+            signer_bytes,
+            pending_signer_bytes,
+            mls_storage_entries,
+        } = group.capture_signers_and_storage()?;
         Ok(Self {
             mls_storage_entries,
             signer_bytes,
             pending_signer_bytes,
+        })
+    }
+
+    /// Captures a pending join's `(provider, signer)` pair, which has no
+    /// group and so no pending leaf signer, into a serializable dump.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`capture_signer_and_storage`].
+    fn pre_join(
+        provider: &InMemoryMlsProvider,
+        signer: &SignatureKeyPair,
+    ) -> Result<Self, MlsError> {
+        let (signer_bytes, mls_storage_entries) = capture_signer_and_storage(provider, signer)?;
+        Ok(Self {
+            mls_storage_entries,
+            signer_bytes,
+            pending_signer_bytes: Zeroizing::default(),
         })
     }
 
@@ -167,21 +177,77 @@ impl ProviderSignerDump {
     /// reconstructed.
     fn rebuild(mut self) -> Result<RebuiltDump, MlsError> {
         let provider = InMemoryMlsProvider::from_storage_entries(&mut self.mls_storage_entries)?;
-        let signer: SignatureKeyPair = rmp_serde::from_slice(&self.signer_bytes)
-            .map_err(|e| MlsError::Snapshot(format!("signer deserialization: {e}")))?;
-        let mut pending = Vec::with_capacity(self.pending_signer_bytes.len());
-        for bytes in self.pending_signer_bytes.iter() {
-            let pending_signer: SignatureKeyPair = rmp_serde::from_slice(bytes)
-                .map_err(|e| MlsError::Snapshot(format!("pending signer deserialization: {e}")))?;
-            crate::group::check_p256_signer(&pending_signer)?;
-            pending.push(pending_signer);
-        }
+        let (signer, pending) = decode_signers(&self.signer_bytes, &self.pending_signer_bytes)?;
         Ok((provider, signer, pending))
     }
 }
 
 /// A rebuilt dump: the provider, the signer and the pending leaf signers.
-type RebuiltDump = (InMemoryMlsProvider, SignatureKeyPair, Vec<SignatureKeyPair>);
+type RebuiltDump = (InMemoryMlsProvider, SignatureKeyPair, PendingSigners);
+
+/// The pending leaf signers' encodings, each the named `MessagePack`
+/// encoding of one `SignatureKeyPair`, as the signer's is. Wiped on drop;
+/// encodes as the plain `Vec` it wraps.
+pub type PendingSignerBytes = Zeroizing<Vec<Vec<u8>>>;
+
+/// A group's signer and pending leaf signers, encoded for a snapshot, with
+/// its provider's storage entries.
+///
+/// Each field has a type that wipes on drop (`17-persistence-and-storage.md`
+/// §17.9.1).
+///
+/// [`ScpMlsGroup::capture_signers_and_storage`] is the only way to read a
+/// group's signer for storage, and it returns the pending leaf signers with
+/// it, so no stored form of a group can leave them out.
+/// [`decode_signers`] is its inverse for the two signer fields.
+pub struct CapturedGroupSigners {
+    /// The signer's named `MessagePack` encoding.
+    pub signer_bytes: Zeroizing<Vec<u8>>,
+    /// The pending leaf signers' encodings.
+    pub pending_signer_bytes: PendingSignerBytes,
+    /// The provider's storage entries.
+    pub mls_storage_entries: ProviderStorageEntries,
+}
+
+// SECURITY: manual `Debug` redacts every field; `Clone` is not derived.
+impl std::fmt::Debug for CapturedGroupSigners {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapturedGroupSigners")
+            .field("signer_bytes", &"[REDACTED]")
+            .field(
+                "pending_signer_bytes",
+                &format_args!("[{} signers, REDACTED]", self.pending_signer_bytes.len()),
+            )
+            .field(
+                "mls_storage_entries",
+                &format_args!("[{} entries, REDACTED]", self.mls_storage_entries.len()),
+            )
+            .finish()
+    }
+}
+
+/// Decodes the signer and the pending leaf signers that
+/// [`ScpMlsGroup::capture_signers_and_storage`] encoded, for
+/// [`ScpMlsGroup::from_parts`], which checks each one.
+///
+/// # Errors
+///
+/// [`MlsError::Snapshot`] if an encoding does not decode to a
+/// `SignatureKeyPair`.
+pub fn decode_signers(
+    signer_bytes: &[u8],
+    pending_signer_bytes: &[Vec<u8>],
+) -> Result<(SignatureKeyPair, PendingSigners), MlsError> {
+    let signer: SignatureKeyPair = rmp_serde::from_slice(signer_bytes)
+        .map_err(|e| MlsError::Snapshot(format!("signer deserialization: {e}")))?;
+    let mut pending = Vec::with_capacity(pending_signer_bytes.len());
+    for bytes in pending_signer_bytes {
+        let pending_signer: SignatureKeyPair = rmp_serde::from_slice(bytes)
+            .map_err(|e| MlsError::Snapshot(format!("pending signer deserialization: {e}")))?;
+        pending.push(pending_signer);
+    }
+    Ok((signer, PendingSigners::from_restored(pending)))
+}
 
 /// The `(key, value)` pairs of an in-memory provider's storage, the form
 /// [`capture_signer_and_storage`] returns them in. Wiped on drop, keys and
@@ -259,6 +325,34 @@ impl std::fmt::Debug for MlsGroupSnapshot {
 }
 
 impl ScpMlsGroup {
+    /// Captures this group's signer and pending leaf signers, each in the
+    /// encoding a snapshot stores, and a clone of its provider's storage
+    /// entries (§17.9.1). Both snapshots of a group read the signer only
+    /// here: [`Self::serialize_state`] and the native runtime's MLS crypto
+    /// snapshot.
+    ///
+    /// # Errors
+    ///
+    /// [`MlsError::GroupDestroyed`] if the group has been destroyed, and the
+    /// errors of [`capture_signer_and_storage`]; [`MlsError::Snapshot`] if a
+    /// pending signer cannot be encoded.
+    pub fn capture_signers_and_storage(&self) -> Result<CapturedGroupSigners, MlsError> {
+        let (signer_bytes, mls_storage_entries) =
+            capture_signer_and_storage(self.provider(), self.signer_key_pair()?)?;
+        let mut pending_signer_bytes =
+            Zeroizing::new(Vec::with_capacity(self.pending_signers.as_slice().len()));
+        for pending_signer in self.pending_signers.as_slice() {
+            let bytes = rmp_serde::to_vec_named(pending_signer)
+                .map_err(|e| MlsError::Snapshot(format!("pending signer serialization: {e}")))?;
+            pending_signer_bytes.push(bytes);
+        }
+        Ok(CapturedGroupSigners {
+            signer_bytes,
+            pending_signer_bytes,
+            mls_storage_entries,
+        })
+    }
+
     /// Serializes this group's full in-memory state into an opaque `MessagePack`
     /// blob for out-of-band persistence (§17.9.1, ADR-057 component 3).
     ///
@@ -278,10 +372,7 @@ impl ScpMlsGroup {
     /// returned in a buffer wiped on drop (security model spec §9.15).
     pub fn serialize_state(&self) -> Result<Zeroizing<Vec<u8>>, MlsError> {
         let group_id = self.group_id()?.to_vec();
-        let signer = self.signer_key_pair()?;
-
-        let provider_signer =
-            ProviderSignerDump::capture(self.provider(), signer, self.pending_signers.as_slice())?;
+        let provider_signer = ProviderSignerDump::of_group(self)?;
 
         let snapshot = MlsGroupSnapshot {
             provider_signer,
@@ -336,13 +427,10 @@ impl ScpMlsGroup {
             })?;
 
         // Restore order: load, then `from_parts` checks the ciphersuite, the
-        // signer, and that the signer is the own leaf's key. The pending leaf
-        // signers then return to the group, which drops any that no pending
-        // own Commit or Update proposal carries.
-        let mut group = Self::from_parts(mls_group, provider, signer)?;
-        group.pending_signers = crate::leaf_signer::PendingSigners::from_restored(pending);
-        crate::leaf_signer::select_signer(&mut group)?;
-        Ok(group)
+        // signer and each pending leaf signer, and that the signer is the own
+        // leaf's key, and drops any pending signer that no pending own Commit
+        // or Update proposal carries.
+        Self::from_parts(mls_group, provider, signer, pending)
     }
 }
 
@@ -422,7 +510,7 @@ pub fn serialize_pending_join(
     owner_did: &str,
     context_id: &str,
 ) -> Result<Zeroizing<Vec<u8>>, MlsError> {
-    let provider_signer = ProviderSignerDump::capture(provider, signer, &[])?;
+    let provider_signer = ProviderSignerDump::pre_join(provider, signer)?;
 
     let snapshot = PendingJoinSnapshot {
         provider_signer,
@@ -603,7 +691,7 @@ mod tests {
             &SystemClock,
         )
         .unwrap();
-        let dump = ProviderSignerDump::capture(&provider, &signer, &[]).unwrap();
+        let dump = ProviderSignerDump::pre_join(&provider, &signer).unwrap();
         let plain = Plain {
             mls_storage_entries: dump.mls_storage_entries.to_vec(),
             signer_bytes: dump.signer_bytes.to_vec(),
