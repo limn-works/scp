@@ -1,0 +1,23 @@
+name: Restore the workspace crates main already compiled
+description: >-
+  Unpacks the library units crate-snapshot.yml built from `main` with this leg's own cargo
+  commands, and dates the checkout's files so that cargo rebuilds each crate this change
+  touches and each crate above it. scripts/ci-crate-snapshot.py states what a snapshot
+  holds and why a stale unit cannot survive. When nothing can be restored the job compiles
+  every crate, as it does with no snapshot. Place it after ./.github/actions/rust-cache,
+  which writes the target directory first. The job needs `actions: read`. The snapshot is
+  the one named after the calling job and its matrix values, joined by `-`.
+inputs:
+  artifacts:
+    description: The crate-snapshots job's `found` output, which maps a snapshot to its artifact.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Restore the compiled crates of main
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SNAPSHOT_LEG: ${{ join(matrix.*, '-') }}
+        SNAPSHOT_ARTIFACTS: ${{ inputs.artifacts }}
+      run: python3 scripts/ci-crate-snapshot.py restore --name "$GITHUB_JOB${SNAPSHOT_LEG:+-$SNAPSHOT_LEG}" --artifacts "$SNAPSHOT_ARTIFACTS"

@@ -1,0 +1,100 @@
+name: Crate snapshot
+
+# Compiles the workspace's own crates on each push to `main`, once per ci.yml job leg named
+# below, and uploads the library units each leg uses. rust-cache keeps third-party crates
+# only, so without a snapshot every job of every run compiles all of ours again.
+# ./.github/actions/crate-snapshot restores one, and scripts/ci-crate-snapshot.py states
+# what it holds and why cargo still rebuilds everything a change reaches.
+#
+# The legs listed are the slowest of ci.yml. A leg absent here compiles every crate, and
+# each restore costs one of the 1,000 API requests an hour GitHub allows this repository's
+# workflows. The commands come from ci.yml itself, so this file names only the legs.
+# scripts/tests/ci-crate-snapshot/ fails when a name matches no leg of ci.yml, or when a
+# leg's runner or cache group differs from the one here.
+#
+# This is a separate workflow and not part of cache-warm.yml because a cache-warm.yml job
+# compiles nothing when its entry exists, and saves its entry only when the job ends.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push waits for the running snapshot, so a steady stream of merges still
+# completes one.
+concurrency:
+  group: crate-snapshot-${{ github.ref }}
+  cancel-in-progress: false
+
+# Identical to ci.yml's `env:`, because cargo rebuilds a unit whose profile settings differ.
+# ci.yml says why each value is set.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUSTUP_AUTO_INSTALL: "0"
+  PYO3_PYTHON: python3.12
+
+jobs:
+  snapshot:
+    name: Snapshot ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      # Leaves runners free for the merge queue.
+      max-parallel: 9
+      matrix:
+        include:
+          - { name: rust-test-testing, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-runtime, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-protocol, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-bridge-pyo3, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-bridge-napi, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-prose, group: workspace-debug, os: ubuntu-latest }
+          - { name: uniffi-cdylib-linux, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-clippy-workspace, group: workspace-check, os: ubuntu-latest }
+          - { name: rust-clippy-packages-network, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-clippy-packages-push, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-clippy-packages-node-lib, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-test-optional-features-transport-network, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-optional-features-transport-push, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-optional-features-node-relay, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-macos-transport-local, group: apple-transport-platform, os: macos-latest }
+          - { name: rust-test-macos-transport-backends, group: apple-transport-platform, os: macos-latest }
+          - { name: rust-test-macos-transport-network, group: apple-transport-platform, os: macos-latest }
+          - { name: rust-test-macos-platform, group: apple-transport-platform, os: macos-latest }
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          components: clippy
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: ${{ matrix.group }}
+          save-if: false
+      - uses: ./.github/actions/cargo-fetch
+      - run: python3 -m pip install --quiet --require-hashes -r .github/requirements/pyyaml.txt
+      - name: Compile the leg's crates and archive their libraries
+        env:
+          SNAPSHOT_NAME: ${{ matrix.name }}
+        run: |
+          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          python3 scripts/ci-crate-snapshot.py save --name "$SNAPSHOT_NAME" --archive "$RUNNER_TEMP/$SNAPSHOT_NAME.tar.zst"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crate-snapshot-${{ matrix.name }}
+          path: ${{ runner.temp }}/${{ matrix.name }}.tar.zst
+          compression-level: 0
+          # Outlasts a quiet week; the next push uploads a new set.
+          retention-days: 14
+          if-no-files-found: error

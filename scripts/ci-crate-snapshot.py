@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Carry the workspace's own compiled crates from a build of `main` into a later CI job.
+
+rust-cache keeps third-party dependencies and drops every workspace crate, so each CI job
+compiled all of them again, whatever its change touched. Compiling scp-testing's tests on
+four cores took 93 s that way and 21 s with the other crates' libraries already built.
+
+  save     Each job of .github/workflows/crate-snapshot.yml runs it for one ci.yml job leg.
+           It compiles that leg's own cargo commands and writes the library units they use,
+           with the git blob of every tracked file those were built from, to an archive.
+  locate   ci.yml's crate-snapshots job runs it once per run. It prints the artifact id of every
+           archive the newest successful crate-snapshot.yml run on `main` uploaded, as JSON.
+  restore  ./.github/actions/crate-snapshot runs it. It unpacks the leg's archive into the
+           target directory and dates the checkout's files so that cargo rebuilds what
+           changed. Any failure prints a warning and leaves the job to compile everything.
+
+Cargo rebuilds a workspace crate when a source file is newer than the crate's last build.
+A checkout dates every file now, so `restore` moves a file into the past only when the
+file cannot have changed:
+  - a file of a package moves only when every tracked file of that package has the blob
+    the archive records, and none was added or removed;
+  - any other tracked file moves when its own blob is the recorded one.
+Every other file keeps a date later than the archive's build, so its crate and each crate
+above it compile again. Cargo itself still compares features, profile, compiler, flags and
+dependency versions, and rebuilds a unit whose inputs differ in any of them.
+
+`save` leaves out every package with a build script, because what a script reads is not
+always declared, and every test, example and binary unit, which are large and are the
+units a job links itself. It takes each leg's commands from ci.yml, so an edited command
+changes the archive without a second edit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path, PurePosixPath
+
+ACTION = "./.github/actions/crate-snapshot"
+ARTIFACT_PREFIX = "crate-snapshot-"
+MANIFEST = "ci-crate-snapshot.json"
+# Any date before the archive's build serves; this one is recognizable in a listing.
+PAST = 978307200
+# Cargo 1.98 writes a library to `<profile>/deps/` and its fingerprint to
+# `<profile>/.fingerprint/<package>-<hash>/`; 1.100 writes both under one directory,
+# `<profile>/build/<package>/<hash>/`.
+SHARED_LAYOUT = re.compile(r"^(?P<profile>.+)/deps/lib(?P<library>\w+)-(?P<hash>[0-9a-f]{16})\.rmeta$")
+UNIT_LAYOUT = re.compile(r"^(?P<unit>.+/build/[^/]+/[0-9a-f]{16})/out/lib\w+-[0-9a-f]{16}\.rmeta$")
+LIBRARY_KINDS = {"lib", "rlib"}
+
+
+def run(*command: str, cwd: Path) -> str:
+    return subprocess.run(command, cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+def tracked_blobs(root: Path) -> dict[str, str]:
+    """Each tracked path whose file matches the index, with its blob; others map to ''."""
+    blobs = {}
+    for entry in run("git", "ls-files", "-s", "-z", cwd=root).split("\0"):
+        if entry:
+            meta, path = entry.split("\t", 1)
+            blobs[path] = meta.split()[1]
+    for path in run("git", "diff", "--name-only", "-z", cwd=root).split("\0"):
+        if path:
+            blobs[path] = ""
+    return blobs
+
+
+def package_directories(root: Path) -> list[str]:
+    """Every directory that holds a tracked Cargo.toml, deepest first."""
+    listing = run("git", "ls-files", "-z", "--", "Cargo.toml", "**/Cargo.toml", cwd=root)
+    parents = {PurePosixPath(path).parent.as_posix() for path in listing.split("\0") if path}
+    return sorted(parents, key=lambda parent: -len(PurePosixPath(parent).parts))
+
+
+def compile_only(line: str) -> list[str] | None:
+    """The cargo arguments that compile what one ci.yml command line compiles.
+
+    None for a line that is no cargo compile. `cargo nextest run` compiles through
+    `cargo test --no-run`, so that is what stands in for it here.
+    """
+    if not re.match(r"\s*cargo\s", line):
+        return None
+    words = shlex.split(line, comments=True)[1:]
+    if words[:2] == ["nextest", "run"]:
+        kept = ["test"]
+        rest = iter(words[2:])
+        for word in rest:
+            if word in ("-E", "--filterset"):
+                next(rest, None)
+            elif not word.startswith("--no-tests"):
+                kept.append(word)
+        words = kept
+    if not words or words[0] not in ("build", "check", "clippy", "test"):
+        return None
+    split = words.index("--") if "--" in words else len(words)
+    before, after = words[:split], words[split:]
+    if before[0] == "test":
+        # `cargo test --doc` refuses `--no-run`; listing its tests runs none.
+        if "--doc" in before:
+            after = ["--", "--list"]
+        else:
+            before, after = [*before, "--no-run"], []
+    if any("$" in word for word in before):
+        raise SystemExit(f"::error::cannot resolve the shell variable in `{line.strip()}`")
+    return [*before, "--message-format=json", *after]
+
+
+def leg_commands(workflow: Path, name: str) -> list[list[str]]:
+    """The compile commands of the one ci.yml leg that restores the snapshot `name`."""
+    checker = Path(__file__).with_name("check-workflow-compile-steps.py")
+    spec = importlib.util.spec_from_file_location("check_workflow_compile_steps", checker)
+    assert spec is not None and spec.loader is not None
+    reader = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = reader
+    spec.loader.exec_module(reader)
+
+    found = []
+    with workflow.open(encoding="utf-8") as handle:
+        jobs = reader.load_yaml(handle)["jobs"]
+    for job_id, job in jobs.items():
+        if all(step.get("uses") != ACTION for step in job.get("steps", ())):
+            continue
+        legs, problem = reader.matrix_legs(job)
+        if problem:
+            raise SystemExit(f"::error::job {job_id}: {problem}")
+        for leg in legs:
+            # ./.github/actions/crate-snapshot names a leg the same way.
+            if name != "-".join([job_id, *map(str, leg.values())]):
+                continue
+            context = {f"matrix.{axis}": value for axis, value in leg.items()}
+            scripts = [
+                str(step["run"]) for step in job["steps"] if "run" in step and reader.may_run(step.get("if"), context)
+            ]
+            lines = reader.join_continuations("\n".join(scripts)).splitlines()
+            found.append([words for line in lines if (words := compile_only(line))])
+    if len(found) != 1 or not found[0]:
+        raise SystemExit(
+            f"::error::{len(found)} leg(s) of {workflow} restore snapshot {name}, and `save` needs one that "
+            "compiles through plain cargo lines"
+        )
+    return found[0]
+
+
+def library_metadata(messages: str, members: set[str]) -> set[str]:
+    """The `.rmeta` path of each member library cargo reported, built or already fresh."""
+    found = set()
+    for line in messages.splitlines():
+        if not line.startswith("{"):
+            continue
+        message = json.loads(line)
+        if (
+            message.get("reason") == "compiler-artifact"
+            and message["package_id"] in members
+            and not message["profile"]["test"]
+            and LIBRARY_KINDS & set(message["target"]["kind"])
+        ):
+            found |= {name for name in message["filenames"] if name.endswith(".rmeta")}
+    return found
+
+
+def unit_files(metadata: str) -> list[Path]:
+    """Every file of the library unit that wrote `metadata`: its fingerprint and outputs."""
+    if match := UNIT_LAYOUT.match(metadata):
+        return sorted(path for path in Path(match["unit"]).rglob("*") if path.is_file())
+    match = SHARED_LAYOUT.match(metadata)
+    if not match:
+        raise SystemExit(f"::error::cargo wrote {metadata}, a layout this script does not know")
+    profile, library, digest = Path(match["profile"]), match["library"], match["hash"]
+    fingerprints = list((profile / ".fingerprint").glob(f"*-{digest}"))
+    if len(fingerprints) != 1:
+        raise SystemExit(f"::error::{len(fingerprints)} fingerprints name unit {library}-{digest}, not 1")
+    outputs = [f"lib{library}-{digest}.rlib", f"lib{library}-{digest}.rmeta", f"{library}-{digest}.d"]
+    files = [*sorted(fingerprints[0].iterdir()), *(profile / "deps" / output for output in outputs)]
+    return [path for path in files if path.is_file()]
+
+
+def write_archive(archive: Path, manifest: bytes, target: Path, files: list[Path]) -> None:
+    pack = ["zstd", "-q", "-T0", "-3", "-f", "-o", str(archive)]
+    with subprocess.Popen(pack, stdin=subprocess.PIPE) as packer, tarfile.open(fileobj=packer.stdin, mode="w|") as out:
+        info = tarfile.TarInfo(MANIFEST)
+        info.size = len(manifest)
+        out.addfile(info, io.BytesIO(manifest))
+        for path in files:
+            out.add(path, arcname=path.relative_to(target).as_posix(), recursive=False)
+    if packer.returncode:
+        raise SystemExit(f"::error::zstd exited {packer.returncode} writing {archive}")
+
+
+def save(root: Path, workflow: Path, name: str, archive: Path) -> int:
+    commands = leg_commands(workflow, name)
+    target = root.resolve() / "target"
+    metadata = json.loads(run("cargo", "metadata", "--no-deps", "--format-version", "1", cwd=root))
+    members = {
+        package["id"]
+        for package in metadata["packages"]
+        if not any("custom-build" in built["kind"] for built in package["targets"])
+    }
+    manifest = json.dumps({"files": tracked_blobs(root)}).encode()
+    units: set[str] = set()
+    for arguments in commands:
+        print("+ cargo", shlex.join(arguments), flush=True)
+        built = subprocess.run(["cargo", *arguments], cwd=root, stdout=subprocess.PIPE, text=True, check=False)
+        if built.returncode:
+            print(f"::error::cargo exited {built.returncode}")
+            return 1
+        units |= library_metadata(built.stdout, members)
+    if not units:
+        print(f"::error::the commands of {name} build no library of a workspace crate")
+        return 1
+    write_archive(archive, manifest, target, [path for unit in sorted(units) for path in unit_files(unit)])
+    print(f"{name}: {len(units)} units, {archive.stat().st_size / 1e6:.0f} MB")
+    return 0
+
+
+def api_request(path: str) -> urllib.request.Request:
+    base = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    return urllib.request.Request(
+        f"{base}/repos/{os.environ['GITHUB_REPOSITORY']}{path}",
+        headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {os.environ['GH_TOKEN']}"},
+    )
+
+
+def locate() -> dict[str, int]:
+    """Each archive's artifact from the newest successful push run of crate-snapshot.yml.
+
+    `event=push` with `branch=main` admits only a run on this repository's own `main`: a
+    fork's branch of that name reaches this repository as a pull_request event.
+    """
+
+    def get(path: str) -> dict:
+        with urllib.request.urlopen(api_request(path), timeout=15) as response:
+            return json.load(response)
+
+    runs = get("/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&status=success&per_page=1")
+    if not runs["workflow_runs"]:
+        return {}
+    listing = get(f"/actions/runs/{runs['workflow_runs'][0]['id']}/artifacts?per_page=100")
+    return {
+        artifact["name"].removeprefix(ARTIFACT_PREFIX): artifact["id"]
+        for artifact in listing["artifacts"]
+        if artifact["name"].startswith(ARTIFACT_PREFIX) and not artifact["expired"]
+    }
+
+
+def unchanged_files(
+    recorded: dict[str, str], current: dict[str, str], directories: list[str]
+) -> tuple[list[str], set[str]]:
+    """The tracked files that cannot have changed, and the package directories that did."""
+
+    def owner(path: str) -> str | None:
+        parents = {parent.as_posix() for parent in PurePosixPath(path).parents}
+        return next((d for d in directories if d in parents and d != "."), None)
+
+    differing = {path for path in recorded.keys() | current.keys() if recorded.get(path) != current.get(path)}
+    differing |= {path for path, blob in current.items() if not blob}
+    changed = {directory for path in differing if (directory := owner(path)) is not None}
+    same = [path for path in current if path not in differing and owner(path) not in changed]
+    return same, changed
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None
+
+
+def download(artifact: int, into: Path) -> Path:
+    """Fetch an artifact and extract the one archive it holds.
+
+    GitHub redirects to a storage URL that needs no token, so the token stays with GitHub.
+    zipfile compares the extracted bytes with the checksum the artifact records and raises
+    on a mismatch, so a cut transfer never reaches the target directory.
+    """
+    try:
+        urllib.request.build_opener(NoRedirect).open(api_request(f"/actions/artifacts/{artifact}/zip"), timeout=30)
+        raise OSError("GitHub answered an artifact download without a redirect")
+    except urllib.error.HTTPError as answer:
+        if answer.code != 302:
+            raise
+        location = answer.headers["Location"]
+    packed = into / "artifact.zip"
+    with urllib.request.urlopen(location, timeout=30) as response, packed.open("wb") as out:
+        shutil.copyfileobj(response, out, 1024 * 1024)
+    with zipfile.ZipFile(packed) as listing:
+        (entry,) = listing.namelist()
+        return Path(listing.extract(entry, into))
+
+
+def unpack(archive: Path, target: Path) -> dict[str, str]:
+    """Extract an archive into the target directory, and return the blobs it records."""
+    target.mkdir(parents=True, exist_ok=True)
+    unpack_command = ["zstd", "-q", "-d", "-c", str(archive)]
+    with (
+        subprocess.Popen(unpack_command, stdout=subprocess.PIPE) as unpacker,
+        tarfile.open(fileobj=unpacker.stdout, mode="r|") as source,
+    ):
+        first = source.next()
+        reader = source.extractfile(first) if first is not None and first.name == MANIFEST else None
+        if reader is None:
+            raise ValueError(f"{archive.name} does not start with {MANIFEST}")
+        recorded = json.load(reader)["files"]
+        # `data` refuses a member that would land outside the target directory.
+        while member := source.next():
+            source.extract(member, target, filter="data")
+    if unpacker.returncode:
+        raise OSError(f"zstd exited {unpacker.returncode} reading {archive.name}")
+    return recorded
+
+
+def date_files(root: Path, recorded: dict[str, str]) -> set[str]:
+    """Date the checkout's files against the recorded blobs; the package directories that differ."""
+    current = tracked_blobs(root)
+    same, changed = unchanged_files(recorded, current, package_directories(root))
+    now = time.time()
+    dates = dict.fromkeys(current, now) | dict.fromkeys(same, PAST)
+    for path, date in dates.items():
+        if (root / path).is_file() and not (root / path).is_symlink():
+            os.utime(root / path, (date, date))
+    return changed
+
+
+def restore(root: Path, artifacts: str, name: str) -> int:
+    started = time.monotonic()
+    try:
+        artifact = json.loads(artifacts or "{}").get(name)
+        if artifact is None:
+            print(f"main holds no snapshot named {name}")
+            return 0
+        with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as scratch:
+            archive = download(int(artifact), Path(scratch))
+            downloaded = time.monotonic()
+            changed = date_files(root, unpack(archive, root / "target"))
+    # Every file keeps its checkout date until `date_files`, so a failure at any point
+    # before it leaves cargo to rebuild each crate, and the job is only slower.
+    except Exception as error:  # noqa: BLE001
+        print(f"::warning::no compiled crates restored for {name}: {type(error).__name__}: {error}")
+        return 0
+    print(
+        f"downloaded in {downloaded - started:.1f} s, unpacked in {time.monotonic() - downloaded:.1f} s; "
+        f"{len(changed)} package(s) differ from main's build: {', '.join(sorted(changed)) or 'none'}"
+    )
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
+    parser.add_argument("--root", type=Path, default=Path("."))
+    commands = parser.add_subparsers(dest="command", required=True)
+    saver = commands.add_parser("save")
+    saver.add_argument("--name", required=True)
+    saver.add_argument("--archive", type=Path, required=True)
+    saver.add_argument("--workflow", type=Path, default=Path(".github/workflows/ci.yml"))
+    commands.add_parser("locate")
+    restorer = commands.add_parser("restore")
+    restorer.add_argument("--artifacts", required=True, help="the JSON `locate` printed")
+    restorer.add_argument("--name", required=True)
+    args = parser.parse_args()
+    if args.command == "save":
+        return save(args.root, args.workflow, args.name, args.archive)
+    if args.command == "restore":
+        return restore(args.root, args.artifacts, args.name)
+    try:
+        found = locate()
+    except (OSError, ValueError, KeyError) as error:
+        print(f"::warning::cannot list main's compiled crates: {error}", file=sys.stderr)
+        found = {}
+    print(json.dumps(found))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

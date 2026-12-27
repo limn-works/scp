@@ -1,0 +1,29 @@
+name: Bad
+on: push
+jobs:
+  writer:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { name: a, group: transport }
+          - { name: b, group: node }
+    steps:
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: ${{ matrix.group }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+  reader:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { name: a, group: transport }
+          - { name: b, group: node }
+          - { name: c }
+    steps:
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: ${{ matrix.group }}
+          save-if: false
