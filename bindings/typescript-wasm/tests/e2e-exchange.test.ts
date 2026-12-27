@@ -26,7 +26,7 @@ import {
   WebSocketRelaySocket,
 } from "../src/index";
 import { loadRealWasm } from "./support/load-wasm";
-import { stubCustody } from "./support/stubs";
+import { stubCustody, stubNodeSockets } from "./support/stubs";
 import { MockWebSocket, TestRelay } from "./support/test-relay";
 
 const CTX = "ctx-adr057-slice3-ts-e2e";
@@ -179,6 +179,7 @@ test("create() rejects the managed WebSocketRelaySocket with a loud pointer to c
       custody: stubCustody(ALICE),
       storage: new InMemoryStorage(),
       socket,
+      nodeSockets: stubNodeSockets(),
     });
   } catch (e) {
     caught = e;

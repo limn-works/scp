@@ -10,7 +10,14 @@
  * full-capability NAPI tier (`@limn-works/scp-ts`), never in-browser.
  */
 
-import type { JsKeyCustody, JsSocket, JsStorage } from "./adapters/types";
+import type {
+  JsKeyCustody,
+  JsNodeSocketPort,
+  JsSocket,
+  JsStorage,
+  NodeSocketEnd,
+} from "./adapters/types";
+import { WebSocketNodeSocketPort } from "./adapters/websocket-node-socket-port";
 import {
   WebSocketRelaySocket,
   type WebSocketRelaySocketOptions,
@@ -19,6 +26,8 @@ import { InvalidGrant, mapBridgeError, type ScpError, ValidationError } from "./
 import type {
   AddMemberOutput,
   ContextStatus,
+  NodeList,
+  NodeListRefresh,
   ReceivedEvent,
   ReceiveOutput,
   SenderKeyDistribution,
@@ -28,12 +37,14 @@ import wasmInit, {
   scp_init,
   scp_version,
   type WasmAddMemberOutput,
+  type WasmNodeListRefresh,
   type WasmReceivedEvent,
   type WasmReceiveOutput,
   WasmScpClient,
   type WasmSenderKeyDistribution,
   outletStreamComputeCaveatsBinding as wasmComputeCaveatsBinding,
   outletStreamComputeCreditPreimage as wasmComputeCreditPreimage,
+  nodePageDeadlineMs as wasmNodePageDeadlineMs,
   outletStreamSignCredit as wasmSignCredit,
   outletStreamVerifyChunkSignature as wasmVerifyChunkSignature,
 } from "./wasm/scp_client_wasm.js";
@@ -102,6 +113,16 @@ export function scpVersion(): string {
   return scp_version();
 }
 
+/**
+ * How long a node socket may take to answer one node-list page, in
+ * milliseconds (`RESOLUTION_SOURCE_DEADLINE_SECS`, `09-security-model.md`
+ * §9.18.17): the deadline a {@link WebSocketNodeSocketPort} takes.
+ */
+export function nodePageDeadlineMs(): number {
+  assertInitialized();
+  return wasmNodePageDeadlineMs();
+}
+
 function assertInitialized(): void {
   if (!initialized) {
     throw new ValidationError(
@@ -168,6 +189,22 @@ function marshalEvent(e: WasmReceivedEvent): ReceivedEvent {
   }
 }
 
+function marshalNodeListRefresh(report: WasmNodeListRefresh): NodeListRefresh {
+  try {
+    const { sequence, dropped } = report;
+    return {
+      outcome: report.outcome as NodeListRefresh["outcome"],
+      ...(sequence === undefined ? {} : { sequence }),
+      ...(dropped === undefined ? {} : { dropped }),
+      rejected: report.rejected,
+      unexhausted: report.unexhausted,
+      unresolved: report.unresolved,
+    };
+  } finally {
+    report.free();
+  }
+}
+
 /** Runs a wasm call, re-throwing any thrown exception as a typed {@link ScpError}. */
 function call<T>(fn: () => T): T {
   try {
@@ -197,6 +234,14 @@ export interface ScpBrowserClientCreateOptions extends ScpBrowserClientCommonOpt
    * {@link ScpBrowserClient.resubscribeAll} on every socket (re)open.
    */
   readonly socket: JsSocket;
+  /**
+   * The node-socket port the node-list refresh opens (`09-security-model.md`
+   * §9.6.3). The embedder hands each node socket's frames to
+   * {@link ScpBrowserClient.handleNodeFrame} and its end to
+   * {@link ScpBrowserClient.nodeSocketEnded}. {@link WebSocketNodeSocketPort}
+   * is the browser default; {@link ScpBrowserClient.connect} builds one itself.
+   */
+  readonly nodeSockets: JsNodeSocketPort;
 }
 
 /** Options for {@link ScpBrowserClient.connect} (managed WebSocket transport). */
@@ -260,7 +305,12 @@ export class ScpBrowserClient {
         "SCP-VALID-7026",
       );
     }
-    const inner = new WasmScpClient(options.custody, options.storage, options.socket);
+    const inner = new WasmScpClient(
+      options.custody,
+      options.storage,
+      options.socket,
+      options.nodeSockets,
+    );
     return new ScpBrowserClient(inner);
   }
 
@@ -281,9 +331,26 @@ export class ScpBrowserClient {
     await initScp(options.wasmModule);
     // Phase 1: the socket (its `send` needs only the WebSocket, not the client).
     const socket = new WebSocketRelaySocket(options);
+    // The node-socket port, attached to the client before the client exists
+    // would call it: the client's first refresh runs on the task queue, after
+    // this function returns.
+    const nodeSockets = new WebSocketNodeSocketPort({
+      deadlineMs: wasmNodePageDeadlineMs(),
+      ...(options.createWebSocket ? { createWebSocket: options.createWebSocket } : {}),
+    });
     // Phase 2: the wasm client over the socket-as-JsSocket.
-    const inner = new WasmScpClient(options.custody, options.storage, socket);
+    const inner = new WasmScpClient(options.custody, options.storage, socket, nodeSockets);
     const client = new ScpBrowserClient(inner, socket);
+    nodeSockets.attach({
+      onFrame: (id, frame) => {
+        try {
+          client.handleNodeFrame(id, frame);
+        } catch (e) {
+          options.onError?.(mapBridgeError(e));
+        }
+      },
+      onEnded: (id, end) => client.nodeSocketEnded(id, end),
+    });
     // Phase 3: attach the pump now that the client exists. `onError` is spread
     // conditionally so an absent handler stays absent (exactOptionalPropertyTypes).
     socket.attach({
@@ -362,6 +429,62 @@ export class ScpBrowserClient {
    */
   handleRelayFrame(frame: Uint8Array): void {
     call(() => this.#inner.handleRelayFrame(frame));
+  }
+
+  /**
+   * Runs one node-list refresh now (`09-security-model.md` §9.6.3, "The
+   * fetch"), beside the refresh the client runs at launch and once per
+   * `SELF_OBSERVATION_INTERVAL`. Resolves to `null` in a build that carries no
+   * `NODE_LIST_POINTER`, which fetches nothing (§9.6.4).
+   *
+   * @throws {ContextError} `SCP-CTX-2152` while another refresh runs.
+   * @throws {StorageError} `SCP-STORAGE-8010` when the list cannot be persisted.
+   */
+  async refreshNodeList(): Promise<NodeListRefresh | null> {
+    let report: WasmNodeListRefresh | null;
+    try {
+      report = (await this.#inner.refreshNodeList()) as WasmNodeListRefresh | null;
+    } catch (e) {
+      throw mapBridgeError(e);
+    }
+    return report === null ? null : marshalNodeListRefresh(report);
+  }
+
+  /**
+   * The node list this client holds, or `undefined` where it holds none or the
+   * build carries no pointer.
+   */
+  get nodeList(): NodeList | undefined {
+    const list = this.#inner.nodeList;
+    if (list === undefined) {
+      return undefined;
+    }
+    try {
+      return { sequence: list.sequence, urls: list.urls };
+    } finally {
+      list.free();
+    }
+  }
+
+  /**
+   * Feeds one frame the node socket opened under `socket` received into the
+   * client. Only the node-list page in flight on that socket takes it; it never
+   * reaches the participant path. {@link connect} calls this for you.
+   *
+   * @throws {ValidationError} `SCP-VALID-7028` when the frame is not a node frame.
+   */
+  handleNodeFrame(socket: bigint, frame: Uint8Array): void {
+    call(() => this.#inner.handleNodeFrame(socket, frame));
+  }
+
+  /**
+   * Reports that the node socket opened under `socket` ended. {@link connect}
+   * calls this for you.
+   *
+   * @throws {ValidationError} `SCP-VALID-7028` for an end other than `"closed"` or `"timeout"`.
+   */
+  nodeSocketEnded(socket: bigint, end: NodeSocketEnd): void {
+    call(() => this.#inner.nodeSocketEnded(socket, end));
   }
 
   /**

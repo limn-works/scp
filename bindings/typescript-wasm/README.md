@@ -64,7 +64,7 @@ the first-class `JsSocket` / `JsKeyCustody` / `JsStorage` interfaces:
 
 ### Bring your own socket (`create`)
 
-`ScpBrowserClient.create({ custody, storage, socket })` is the bring-your-own-`JsSocket`
+`ScpBrowserClient.create({ custody, storage, socket, nodeSockets })` is the bring-your-own-`JsSocket`
 path — for a Deno / Workers / `ws` embedder. You own the inbound pump. Do NOT pass the
 managed `WebSocketRelaySocket` here (it would never get attached — `create()` throws
 `SCP-VALID-7026` telling you to use `connect()`); instead wire your own socket's
@@ -83,7 +83,15 @@ const socket = {
   },
 };
 
-const client = ScpBrowserClient.create({ custody, storage, socket });
+// The node-list refresh opens its own sockets through this port; the browser
+// default needs the page deadline the wasm exports.
+const nodeSockets = new WebSocketNodeSocketPort({ deadlineMs: nodePageDeadlineMs() });
+
+const client = ScpBrowserClient.create({ custody, storage, socket, nodeSockets });
+nodeSockets.attach({
+  onFrame: (id, frame) => client.handleNodeFrame(id, frame),
+  onEnded: (id, end) => client.nodeSocketEnded(id, end),
+});
 
 // You own the pump:
 ws.onopen = () => client.resubscribeAll();                  // on EVERY (re)open
