@@ -81,6 +81,7 @@ class CompileOnly(unittest.TestCase):
             "cargo test -p a --doc": ["cargo", "test", "-p", "a", "--doc", "--", "--list"],
             "cargo clippy -p a -- -D warnings": ["cargo", "clippy", "-p", "a", "--", "-D", "warnings"],
             "cargo build -p a": ["cargo", "build", "-p", "a"],
+            "cargo doc --workspace --no-deps": ["cargo", "doc", "--workspace", "--no-deps"],
             "cargo metadata": None,
             "maturin build --release": ["maturin", "build", "--release"],
             "maturin develop --features a": ["maturin", "develop", "--features", "a"],
@@ -206,11 +207,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             legs = {"21": {"test-app": 211, "slow": 212}, "22": {"test-app": 221}, "23": {"test-app": 231}, "24": {"mac": 241}}[match[1]]
             uploaded = [{"name": f"crate-snapshot-{leg}", "id": id_, "expired": False} for leg, id_ in legs.items()]
             self.answer(200, json.dumps({"artifacts": uploaded}).encode())
-        elif self.path.startswith("/repos/o/r/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&"):
+        elif self.path.startswith("/repos/o/r/actions/workflows/crate-snapshot.yml/runs?event=merge_group&"):
             runs = [
                 {"id": 5, "head_sha": "def", "conclusion": "cancelled"},
                 {"id": 4, "head_sha": "abc", "conclusion": None},
-                {"id": 3, "head_sha": "abc", "conclusion": "success", "event": "push"},
+                {"id": 3, "head_sha": "abc", "conclusion": "success", "event": "merge_group"},
                 {"id": 2, "head_sha": "old", "conclusion": "success"},
             ]
             self.answer(200, json.dumps({"workflow_runs": runs}).encode())
@@ -249,8 +250,7 @@ class Locate(unittest.TestCase):
         answer = run_script(server, ROOT, "locate")
         self.assertEqual(json.loads(answer.stdout), {"main": {"test-app": 5, "slow": 9}, "pull request": {}})
         self.assertFalse([path for path in server.requests if "/runs/2/" in path])
-        for filter_ in ("branch=main", "event=push"):
-            self.assertIn(filter_, server.requests[0])
+        self.assertIn("event=merge_group", server.requests[0])
 
     def test_a_run_of_a_commit_outside_main_is_refused(self):
         server = GitHub(None)
@@ -620,7 +620,8 @@ class ScriptedLeg(unittest.TestCase):
             for name, content in {
                 ".gitignore": "target\n",
                 "Cargo.toml": package.format("app"),
-                "src/lib.rs": "",
+                # `save` compiles the library and runs no doctest, so this one cannot fail it.
+                "src/lib.rs": "/// ```\n/// panic!();\n/// ```\npub fn documented() {}\n",
                 "src/main.rs": 'fn main() { println!("printed by the program"); }\n',
                 "tools/uniffi-bindgen/Cargo.toml": package.format("generator"),
                 "tools/uniffi-bindgen/src/lib.rs": "",
@@ -631,7 +632,7 @@ class ScriptedLeg(unittest.TestCase):
                 "wasm-opt version -o copied -O3\n",
                 "scripts/uniffi-bindgen.sh": "#!/bin/sh\nset -e\ncd tools/uniffi-bindgen\ncargo build --offline --quiet\n",
                 "ci.yml": WORKFLOW.replace("crate-snapshot\n", 'crate-snapshot\n        with: {background: "true"}\n').replace(
-                    "echo ready", "bash scripts/check-examples-compile.sh\n          ./scripts/uniffi-bindgen.sh --version"
+                    "echo ready", "cargo test --doc --offline\n          bash scripts/check-examples-compile.sh\n          ./scripts/uniffi-bindgen.sh --version"
                 ),
             }.items():
                 path = base / "origin" / name

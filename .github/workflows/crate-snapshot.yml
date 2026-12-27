@@ -1,14 +1,20 @@
 name: Crate snapshot
 
-# Compiles the workspace's own crates on each push to `main`, once per ci.yml job leg named
-# below, and uploads the units each leg compiles. rust-cache keeps third-party crates
-# only, so without a snapshot every job of every run compiles all of ours again.
+# Compiles the workspace's own crates on each merge queue commit, once per ci.yml job leg named
+# below, and uploads the units each leg compiles. The queue's commit becomes `main` itself when
+# it merges, and most legs end by then, so the next run finds the archives of the newest `main`.
+# Built on the push instead, they came 2 to 7 minutes after it. The queue waits only for
+# check `ci`, never for this workflow, and archives of a commit that did not merge are unused.
+#
+# rust-cache keeps third-party crates only, so without a snapshot every job of every run
+# compiles all of ours again.
 # ./.github/actions/crate-snapshot restores one, and scripts/ci-crate-snapshot.py states
 # what it holds and why cargo still rebuilds everything a change reaches.
 #
 # The legs listed are the slowest of ci.yml. A leg absent here compiles every crate. Each
 # restore costs an API request per archive, and ci.yml's crate-snapshots job logs how many
-# this repository's workflows have left in the hour. The commands come from ci.yml itself, so this file names only the legs.
+# this repository's workflows have left in the hour. The commands come from ci.yml itself,
+# so this file names only the legs.
 # scripts/tests/ci-crate-snapshot/ fails when a name matches no leg of ci.yml, or when a
 # leg's runner or cache group differs from the one here.
 #
@@ -18,15 +24,13 @@ name: Crate snapshot
 #
 # This is a separate workflow and not part of cache-warm.yml because a cache-warm.yml job
 # compiles nothing when its entry exists, and saves its entry only when the job ends.
-
 #
 # On a pull request only job `pull-request` runs. ci.yml builds the macOS bridge libraries for
 # a Rust change in the merge queue alone, so no pull request run left the queue anything to
 # start from. This job compiles them beforehand, and nothing waits for it.
 
 on:
-  push:
-    branches: [main]
+  merge_group:
   pull_request:
     paths:
       - "crates/**"
@@ -51,19 +55,16 @@ env:
 jobs:
   snapshot:
     name: Snapshot ${{ matrix.name }}
-    if: github.event_name == 'push'
+    if: github.event_name == 'merge_group'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
-    # A newer push waits for the leg that is running, so a steady stream of merges still
-    # completes one. Per leg, because native-c-windows takes over ten minutes, and as one group
-    # for the workflow it held back every other leg of the next push.
+    # GitHub runs 50 macOS jobs at once for the organization, and up to five queue entries
+    # build together, so one entry at a time takes a macOS runner per leg. Linux has room.
     concurrency:
-      group: crate-snapshot-${{ matrix.name }}-${{ github.ref }}
+      group: crate-snapshot-${{ matrix.name }}-${{ matrix.os == 'macos-latest' && 'queue' || github.run_id }}
       cancel-in-progress: false
     strategy:
       fail-fast: false
-      # Leaves runners free for the merge queue.
-      max-parallel: 20
       matrix:
         include:
           - { name: rust-test-testing, group: workspace-debug, os: ubuntu-latest }
@@ -109,6 +110,16 @@ jobs:
           - { name: pyo3-module, group: workspace-ci-bridge, os: ubuntu-latest }
           - { name: typescript-wasm-check, group: wasm32, os: ubuntu-latest }
           - { name: scaffold-typescript-web-check, group: wasm32, os: ubuntu-latest }
+          - { name: fail-closed-pre-rotation, group: workspace-debug, os: ubuntu-latest }
+          - { name: wasm-protocol, group: wasm32, os: ubuntu-latest }
+          - { name: rust-test-napi-production-bridge, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-napi-production-common, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-napi-production-common-server, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-build-pyo3-production, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-pyo3-production, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-build-uniffi-library, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-doc, group: workspace-check, os: ubuntu-latest }
+          - { name: napi-addon, group: workspace-ci-bridge, os: ubuntu-latest }
           - { name: uniffi-cdylib-android, group: android-x86_64-testing, os: ubuntu-latest }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -182,19 +193,16 @@ jobs:
           name: crate-snapshot-${{ matrix.name }}
           path: ${{ runner.temp }}/${{ matrix.name }}.tar.zst
           compression-level: 0
-          # Outlasts a quiet week; the next push uploads a new set.
+          # Outlasts a quiet week; the next merge queue commit uploads a new set.
           retention-days: 14
           if-no-files-found: error
 
   # Apart from `snapshot` because its cache key holds RUSTFLAGS, which only a job's `env:` may set.
   python-wheel-build:
     name: Snapshot ${{ matrix.name }}
-    if: github.event_name == 'push'
+    if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    concurrency:
-      group: crate-snapshot-${{ matrix.name }}-${{ github.ref }}
-      cancel-in-progress: false
     strategy:
       matrix:
         include:
@@ -236,12 +244,9 @@ jobs:
 
   standalone-crates:
     name: Snapshot ${{ matrix.name }}
-    if: github.event_name == 'push'
+    if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    concurrency:
-      group: crate-snapshot-${{ matrix.name }}-${{ github.ref }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -274,11 +279,12 @@ jobs:
 
   native-c-windows:
     name: Snapshot native-c-windows
-    if: github.event_name == 'push'
+    if: github.event_name == 'merge_group'
     runs-on: windows-latest
     timeout-minutes: 45
+    # Takes over ten minutes, so a newer queue commit waits for the one that is running.
     concurrency:
-      group: crate-snapshot-native-c-windows-${{ github.ref }}
+      group: crate-snapshot-native-c-windows
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -311,11 +317,12 @@ jobs:
 
   native-c-universal2:
     name: Snapshot native-c-universal2
-    if: github.event_name == 'push'
+    if: github.event_name == 'merge_group'
     runs-on: macos-latest
     timeout-minutes: 45
+    # Takes over ten minutes, so a newer queue commit waits for the one that is running.
     concurrency:
-      group: crate-snapshot-native-c-universal2-${{ github.ref }}
+      group: crate-snapshot-native-c-universal2
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
