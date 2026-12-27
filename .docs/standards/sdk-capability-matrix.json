@@ -922,7 +922,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "The typed child-proposal record (spec 05 §5.13.3; .docs/standards/sdk-common.md §Child context proposals): Python governance_propose_child, TypeScript governanceProposeChild, Kotlin SCP.governanceProposeChild, Swift SCP.governanceProposeChild each take a ChildContextProposal, write its parameter form and call the bridge's governance_propose (PyO3 governance_propose, NAPI context_governance_propose, UniFFI governance_propose). The response adds child_params, which holds the child's context_metadata_key, and match_hash."
+          "notes": "The typed child-proposal record (spec 05 §5.13.3; .docs/standards/sdk-common.md §Child context proposals): Python governance_propose_child (scp_sdk.ChildContextProposal), TypeScript contextGovernanceProposeChild (ChildContextProposal), Kotlin SCP.governanceProposeChild and Swift SCP.governanceProposeChild (the UniFFI ChildContextProposal record) each call the bridge's governance_propose_child export (PyO3 governance_propose_child, NAPI context_governance_propose_child, UniFFI governance_propose_child), which lowers params with the function that lowers root-creation params. Each returns a ChildProposalResponse whose child_params is the opaque, redacted ChildParams, which holds the child's context_metadata_key, and whose match_hash is hex. The generic governance_propose refuses a top-level CreateChildContext with SCP-CTX-2040."
         },
         {
           "name": "co_propose_child",
@@ -930,7 +930,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "The co-parent form of a child proposal (spec 05 §5.13.3 step 1): Python governance_co_propose_child, TypeScript governanceCoProposeChild, Kotlin SCP.governanceCoProposeChild, Swift SCP.governanceCoProposeChild each send {\"CreateChildContext\": {\"child_params\": hex}} through the bridge's governance_propose."
+          "notes": "A co-parent proposes the child another parent's proposer handed over (spec 05 §5.13.3 step 1): Python governance_co_propose_child, TypeScript contextGovernanceCoProposeChild, Kotlin SCP.governanceCoProposeChild and Swift SCP.governanceCoProposeChild each take the ChildParams of a propose-child response and pass its hex to the bridge's governance_co_propose_child export (PyO3 governance_co_propose_child, NAPI context_governance_co_propose_child, UniFFI governance_co_propose_child)."
         },
         {
           "name": "approve_proposal",

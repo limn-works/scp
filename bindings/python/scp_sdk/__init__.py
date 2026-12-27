@@ -113,8 +113,9 @@ from scp_sdk.errors import (
 from scp_sdk.event_log import Checkpoint, Event, Proof, SignedCheckpoint
 from scp_sdk.fullstack import FullStackNode
 from scp_sdk.governance import (
+    ChildContextOperator,
     ChildContextProposal,
-    ChildOperator,
+    ChildParams,
     ChildProposalResponse,
     GovernanceActionResult,
     ProposalStatus,
@@ -390,8 +391,9 @@ __all__ = [
     "ChallengeVerification",
     "ChallengeVerified",
     "Checkpoint",
+    "ChildContextOperator",
     "ChildContextProposal",
-    "ChildOperator",
+    "ChildParams",
     "ChildProposalResponse",
     "ContainsAll",
     "ContainsNone",

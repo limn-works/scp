@@ -1,25 +1,29 @@
-"""The child proposal record and its parameter form (spec 05 §5.13.3).
+"""The child proposal record and the response it returns (spec 05 §5.13.3).
 
-``.docs/standards/sdk-common.md`` §Child context proposals fixes the JSON the
-bridge reads: the outer members in snake_case and ``params`` under the member
-names the TypeScript ``ContextParams`` declares. These tests need no native
-extension: they read the JSON the SDK writes and the response it checks.
+``.docs/standards/sdk-common.md`` §Child context proposals: the SDK hands the
+bridge's ``governance_propose_child`` a dict whose ``params`` is the dict
+``context_create`` sends, which the bridge lowers with root creation's
+lowering, and returns ``child_params`` as an opaque :class:`ChildParams` that
+prints redacted. These tests need no native extension: they read the dict the
+SDK writes and the response it checks.
 """
 
 from __future__ import annotations
 
 import json
+from typing import Any, cast
 
 import pytest
 
 from scp_sdk.errors import UnknownGovernanceOutcomeError, ValidationError
 from scp_sdk.governance import (
+    ChildContextOperator,
     ChildContextProposal,
-    ChildOperator,
-    check_child_proposal_response,
+    ChildParams,
+    _check_child_proposal_response,
 )
 from scp_sdk.outlets import OutletRegistrationPolicy
-from scp_sdk.scp import _child_params_wire, _encode_child_proposal
+from scp_sdk.scp import _child_proposal_dict
 
 ADMIN = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"
 
@@ -39,33 +43,30 @@ def _proposal(params: dict[str, object]) -> ChildContextProposal:
         params=params,
         creator=ADMIN,
         operator_threshold=1,
-        operators=[ChildOperator(operator=ADMIN, role="admin")],
+        operators=[ChildContextOperator(operator=ADMIN, role="admin")],
         leaf_operator=ADMIN,
         parents=["ab" * 32],
     )
 
 
-def test_parameter_form_names_every_member_as_the_bridge_reads_it() -> None:
-    wire = json.loads(
-        _encode_child_proposal(
-            _proposal(
-                _params(
-                    governance={
-                        "model": "majority",
-                        "voting_window_secs": 600,
-                        "min_participation_bps": 5000,
-                    },
-                    pseudonym_rotation={"interval_secs": 900, "on_membership_change": True},
-                    ttl=3600.0,
-                    memory_scope="full",
-                    min_protocol_version=(1, 0),
-                    ceiling_policy="governed",
-                )
-            )
-        )
+def _response(**members: object) -> str:
+    return json.dumps(
+        {
+            "proposal_id": "01" * 32,
+            "status": "Approved",
+            "execution_result": "ChildContextCreated",
+            "child_params": "a1b2",
+            "match_hash": "cd" * 32,
+            **members,
+        }
     )
-    child = wire["CreateChildContext"]
-    assert sorted(child) == [
+
+
+def test_the_record_reaches_the_bridge_with_context_create_params() -> None:
+    """``params`` is the dict ``context_create`` sends; no key is translated."""
+    params = _params(ttl=0.5, memory_scope="full", min_protocol_version=(1, 0))
+    sent = _child_proposal_dict(_proposal(params))
+    assert sorted(sent) == [
         "creator",
         "leaf_operator",
         "operator_threshold",
@@ -73,98 +74,60 @@ def test_parameter_form_names_every_member_as_the_bridge_reads_it() -> None:
         "params",
         "parents",
     ]
-    assert child["operators"] == [{"operator": ADMIN, "role": "admin"}]
-    assert child["parents"] == ["ab" * 32]
-    assert child["params"] == {
-        "ceiling": ["messages:read"],
-        "governance": {
-            "model": "majority",
-            "votingWindowSecs": 600,
-            "minParticipationBps": 5000,
-        },
-        "epochRetention": 8,
-        "outletRegistrationPolicy": {"rules": []},
-        "pseudonymRotation": {"intervalSecs": 900, "onMembershipChange": True},
-        "ttlSeconds": 3600,
-        "memoryScope": "full",
-        "minProtocolVersion": [1, 0],
-        "ceilingPolicy": "governed",
+    assert sent["operators"] == [{"operator": ADMIN, "role": "admin"}]
+    assert sent["parents"] == ["ab" * 32]
+    assert sent["params"] == {
+        **params,
+        "outlet_registration_policy": OutletRegistrationPolicy(rules=[]).to_wire(),
     }
-    assert "context_metadata_key" not in json.dumps(wire)
-
-
-@pytest.mark.parametrize(
-    "params",
-    [
-        _params(template_id="Coordination"),
-        _params(context_metadata_key="5c" * 32),
-        _params(ttl=1.5),
-        _params(ttl=True),
-        _params(mode="Encrypted"),
-        _params(governance={"model": "majority", "votingWindowSecs": 600}),
-        _params(pseudonym_rotation={"onMembershipChange": True}),
-    ],
-)
-def test_params_the_sdk_cannot_translate_are_refused(params: dict[str, object]) -> None:
-    with pytest.raises(ValidationError) as refused:
-        _child_params_wire(params)
-    assert refused.value.code == "SCP-VALID-7000"
+    assert "context_metadata_key" not in json.dumps(sent)
 
 
 def test_a_record_of_another_type_is_refused_with_the_input_code() -> None:
     with pytest.raises(ValidationError) as refused:
-        _encode_child_proposal({"params": _params()})  # type: ignore[arg-type]
+        _child_proposal_dict(cast("Any", {"params": _params()}))
     assert refused.value.code == "SCP-CTX-2040"
     proposal = ChildContextProposal(
         params=_params(),
         creator=ADMIN,
         operator_threshold=1,
-        operators=[{"operator": ADMIN, "role": "admin"}],  # type: ignore[list-item]
+        operators=cast("Any", [{"operator": ADMIN, "role": "admin"}]),
         leaf_operator=ADMIN,
         parents=[],
     )
     with pytest.raises(ValidationError) as refused_operator:
-        _encode_child_proposal(proposal)
+        _child_proposal_dict(proposal)
     assert refused_operator.value.code == "SCP-CTX-2040"
 
 
-def test_child_response_exposes_its_bytes_and_keeps_them_out_of_repr() -> None:
-    raw = json.dumps(
-        {
-            "proposal_id": "01" * 32,
-            "status": "Approved",
-            "execution_result": "ChildContextCreated",
-            "child_params": "a1b2",
-            "match_hash": "cd" * 32,
-        }
-    )
-    response = check_child_proposal_response(raw)
+def test_child_params_are_opaque_and_every_printed_form_is_redacted() -> None:
+    response = _check_child_proposal_response(_response())
     assert response.proposal_id == "01" * 32
-    assert response.child_params == "a1b2"
     assert response.match_hash == "cd" * 32
-    assert response.response == raw
-    assert "a1b2" not in repr(response)
+    assert isinstance(response.child_params, ChildParams)
+    assert response.child_params.hex == "a1b2"
+    assert "child_params" not in json.loads(response.response)
+    assert json.loads(response.response)["execution_result"] == "ChildContextCreated"
+    for printed in (repr(response), str(response), repr(response.child_params), response.response):
+        assert "a1b2" not in printed
+    assert response.child_params == _check_child_proposal_response(_response()).child_params
+    with pytest.raises(TypeError):
+        ChildParams("a1b2", _mint=object())
 
 
 @pytest.mark.parametrize(
-    "body",
+    "raw",
     [
-        {"proposal_id": "01" * 32, "status": "Approved", "match_hash": "cd" * 32},
-        {
-            "proposal_id": "01" * 32,
-            "status": "Approved",
-            "child_params": "A1B2",
-            "match_hash": "cd" * 32,
-        },
-        {
-            "proposal_id": "01" * 32,
-            "status": "Approved",
-            "child_params": "a1b2",
-            "match_hash": "cd" * 31,
-        },
+        json.dumps({"proposal_id": "01" * 32, "status": "Approved", "match_hash": "cd" * 32}),
+        _response(child_params="A1B2"),
+        _response(match_hash="cd" * 31),
+        _response(status="SomethingNew"),
+        "not json",
     ],
 )
-def test_child_response_without_readable_bytes_is_refused(body: dict[str, str]) -> None:
+def test_child_response_without_readable_members_is_refused_without_the_bytes(raw: str) -> None:
     with pytest.raises(UnknownGovernanceOutcomeError) as refused:
-        check_child_proposal_response(json.dumps(body))
+        _check_child_proposal_response(raw)
     assert refused.value.code == "SCP-GOV-11040"
+    assert "a1b2" not in str(refused.value)
+    assert "a1b2" not in refused.value.raw_outcome

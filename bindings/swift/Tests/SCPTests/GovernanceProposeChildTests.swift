@@ -1,28 +1,30 @@
 @testable import SCP
 import XCTest
 
-/// A child context proposed through the SDK's typed child record (spec 05
-/// section 5.13.3), and the parameter form the SDK writes for it
+/// A child context proposed through the bridge's child record (spec 05
+/// section 5.13.3), whose `params` the bridge lowers as it lowers
+/// `contextCreate`'s, and the opaque `ChildParams` the response carries
 /// (`.docs/standards/sdk-common.md` section Child context proposals).
 final class GovernanceProposeChildTests: XCTestCase {
     /// The child's creator, single admin and one operator, an `scp:`
     /// identifier.
     private let childAdmin = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"
 
-    // Implicitly unwrapped because XCTest `setUp` initializes it before any
-    // test method runs — the XCTest lifecycle guarantees non-nil.
-    // swiftlint:disable:next implicitly_unwrapped_optional
-    var scp: SCP!
+    private var instance: SCP?
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        scp = try SCP(storage: .inMemory)
+        instance = try SCP(storage: .inMemory)
     }
 
     override func tearDown() async throws {
-        try await scp.shutdown(timeoutMillis: 1000)
-        scp = nil
+        try await instance?.shutdown(timeoutMillis: 1000)
+        instance = nil
         try await super.tearDown()
+    }
+
+    private func scp() throws -> SCP {
+        try XCTUnwrap(instance)
     }
 
     private func params(ceiling: [String]) -> ContextParams {
@@ -48,19 +50,23 @@ final class GovernanceProposeChildTests: XCTestCase {
         )
     }
 
-    private func child(parents: [String], ceiling: [String] = ["messages:read"]) -> ChildContextProposal {
+    private func child(
+        parents: [String],
+        ceiling: [String] = ["messages:read"],
+        operatorThreshold: UInt32 = 1
+    ) -> ChildContextProposal {
         ChildContextProposal(
             params: params(ceiling: ceiling),
             creator: childAdmin,
-            operatorThreshold: 1,
-            operators: [ChildOperator(operator: childAdmin, role: "admin")],
+            operatorThreshold: operatorThreshold,
+            operators: [ChildContextOperator(operator: childAdmin, role: "admin")],
             leafOperator: childAdmin,
             parents: parents
         )
     }
 
     private func parent(_ admin: Identity) async throws -> ContextHandle {
-        try await scp.contextCreate(
+        try await scp().contextCreate(
             identity: admin,
             params: params(ceiling: ["messages:read", "governance:propose", "context:child:create"])
         )
@@ -74,14 +80,16 @@ final class GovernanceProposeChildTests: XCTestCase {
         } catch let ScpError.Context(_, code), let ScpError.Validation(_, code) {
             return code
         } catch {
-            return "\(error)"
+            return "\(type(of: error))"
         }
     }
 
     /// A one-admin parent executes the child at proposal and returns its
-    /// `child_params` and `match_hash`; a second parent re-proposes those
-    /// bytes and gets the same `match_hash`.
+    /// `ChildParams` and `match_hash`; a second parent re-proposes those
+    /// bytes and gets the same `match_hash`. No printed form of the response
+    /// carries the bytes.
     func testAChildProposedThroughTheRecordExecutesAndACoParentMatchesIt() async throws {
+        let scp = try scp()
         let admin = try await createInMemoryIdentity(scp)
         let first = try await parent(admin)
         let second = try await parent(admin)
@@ -94,9 +102,17 @@ final class GovernanceProposeChildTests: XCTestCase {
         let body = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(proposed.response.utf8)) as? [String: Any]
         )
-        XCTAssertEqual(body["execution_result"] as? String, "ChildContextCreated", proposed.response)
+        XCTAssertEqual(body["execution_result"] as? String, "ChildContextCreated")
+        XCTAssertNil(body["child_params"])
         XCTAssertEqual(proposed.matchHash.utf8.count, 64)
-        XCTAssertFalse(proposed.description.contains(proposed.childParams))
+        var dumped = ""
+        dump(proposed, to: &dumped)
+        for printed in [
+            proposed.description, proposed.debugDescription, "\(proposed.childParams)",
+            String(reflecting: proposed.childParams), dumped, proposed.response
+        ] {
+            XCTAssertFalse(printed.contains(proposed.childParams.hex))
+        }
 
         let coProposed = try await scp.governanceCoProposeChild(
             handle: second,
@@ -107,66 +123,59 @@ final class GovernanceProposeChildTests: XCTestCase {
         XCTAssertEqual(coProposed.childParams, proposed.childParams)
     }
 
-    /// A parent refuses a child whose parents omit it (`SCP-CTX-2047`) and
-    /// one whose ceiling its own does not cover (`SCP-CTX-2029`); the
-    /// co-parent form refuses bytes that are not hexadecimal
-    /// (`SCP-CTX-2040`) or that fail section 5.9.1 check 3 (`SCP-CTX-2048`).
+    /// A parent refuses a child whose parents omit it (`SCP-CTX-2047`), one
+    /// whose ceiling its own does not cover (`SCP-CTX-2029`), and a threshold
+    /// of 0 (`SCP-CTX-2048`). The bridge's co-propose refuses text that is
+    /// not hexadecimal (`SCP-CTX-2040`) and bytes that fail section 5.9.1
+    /// check 3 (`SCP-CTX-2048`), and the generic propose refuses a
+    /// `CreateChildContext` in any form (`SCP-CTX-2040`).
     func testEachRefusalCarriesItsCode() async throws {
+        let scp = try scp()
         let admin = try await createInMemoryIdentity(scp)
         let context = try await parent(admin)
+        let contextId = context.contextId()
         let did = admin.did()
 
         let unlisted = await refusalCode {
-            try await self.scp.governanceProposeChild(
+            try await scp.governanceProposeChild(
                 handle: context, proposerDid: did, proposal: self.child(parents: [String(repeating: "0", count: 64)])
             )
         }
         XCTAssertEqual(unlisted, "SCP-CTX-2047")
         let wider = await refusalCode {
-            try await self.scp.governanceProposeChild(
+            try await scp.governanceProposeChild(
                 handle: context,
                 proposerDid: did,
-                proposal: self.child(parents: [context.contextId()], ceiling: ["messages:read", "outlet:register"])
+                proposal: self.child(parents: [contextId], ceiling: ["messages:read", "outlet:register"])
             )
         }
         XCTAssertEqual(wider, "SCP-CTX-2029")
+        let noThreshold = await refusalCode {
+            try await scp.governanceProposeChild(
+                handle: context, proposerDid: did, proposal: self.child(parents: [contextId], operatorThreshold: 0)
+            )
+        }
+        XCTAssertEqual(noThreshold, "SCP-CTX-2048")
         let notHex = await refusalCode {
-            try await self.scp.governanceCoProposeChild(handle: context, proposerDid: did, childParams: "not hex")
+            try await scp.inner.governanceCoProposeChild(handle: context, proposerDid: did, childParamsHex: "not hex")
         }
         XCTAssertEqual(notHex, "SCP-CTX-2040")
         let checkThree = await refusalCode {
-            try await self.scp.governanceCoProposeChild(handle: context, proposerDid: did, childParams: "00")
+            try await scp.inner.governanceCoProposeChild(handle: context, proposerDid: did, childParamsHex: "00")
         }
         XCTAssertEqual(checkThree, "SCP-CTX-2048")
-    }
 
-    /// The parameter form names `params` as the TypeScript `ContextParams`
-    /// does, draws no key, and writes each outlet field under its Rust
-    /// variant name.
-    func testTheParameterFormNamesEveryMemberAsTheBridgeReadsIt() throws {
-        let form = try encodeChildProposal(child(parents: ["ab"]))
-        XCTAssertFalse(form.contains("context_metadata_key"))
-        let decoded = try XCTUnwrap(
-            JSONSerialization.jsonObject(with: Data(form.utf8)) as? [String: [String: Any]]
+        let proposed = try await scp.governanceProposeChild(
+            handle: context, proposerDid: did, proposal: child(parents: [contextId])
         )
-        let input = try XCTUnwrap(decoded["CreateChildContext"])
-        XCTAssertEqual(
-            Set(input.keys),
-            ["params", "creator", "operator_threshold", "operators", "leaf_operator", "parents"]
-        )
-        let wire = try XCTUnwrap(input["params"] as? [String: Any])
-        XCTAssertEqual(wire["epochRetention"] as? Int, 8)
-        XCTAssertEqual(wire["promotionPolicy"] as? String, "no_promotion")
-        XCTAssertNil(wire["ttlSeconds"])
-        XCTAssertEqual((wire["governance"] as? [String: Any])?["model"] as? String, "single_admin")
-
-        let fields: [OutletField] = [
-            .kind, .readsContext, .declaredCapabilities, .name, .description, .operator,
-            .schema, .implementation, .testVectors, .cost, .catalog
-        ]
-        XCTAssertEqual(fields.map(outletFieldName), [
-            "Kind", "ReadsContext", "DeclaredCapabilities", "Name", "Description", "Operator",
-            "Schema", "Implementation", "TestVectors", "Cost", "Catalog"
-        ])
+        for action in [
+            "{\"CreateChildContext\":{\"child_params\":\"\(proposed.childParams.hex)\"}}",
+            "{\"CreateChildContext\":{\"match_hash\":\"\(String(repeating: "00", count: 32))\"}}"
+        ] {
+            let generic = await refusalCode {
+                try await scp.governancePropose(handle: context, proposerDid: did, actionJson: action)
+            }
+            XCTAssertEqual(generic, "SCP-CTX-2040")
+        }
     }
 }

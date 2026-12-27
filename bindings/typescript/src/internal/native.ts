@@ -44,6 +44,7 @@ import type {
 import { memberRoleFromBridge } from "../types";
 import type {
   Bridge,
+  BridgeChildContextProposal,
   BridgeContextHandle,
   BridgeIdentityHandle,
   BridgeTransportHandle,
@@ -752,6 +753,32 @@ export function createNativeBridge(scp: SCP): Bridge {
           p: string,
         ) => Promise<string>
       )(handle, actionJson, proposerDid);
+    },
+    async contextGovernanceProposeChild(
+      handle: BridgeContextHandle,
+      proposal: BridgeChildContextProposal,
+      proposerDid: string,
+    ): Promise<string> {
+      return await (
+        native.contextGovernanceProposeChild as (
+          h: BridgeContextHandle,
+          c: BridgeChildContextProposal,
+          p: string,
+        ) => Promise<string>
+      )(handle, proposal, proposerDid);
+    },
+    async contextGovernanceCoProposeChild(
+      handle: BridgeContextHandle,
+      childParamsHex: string,
+      proposerDid: string,
+    ): Promise<string> {
+      return await (
+        native.contextGovernanceCoProposeChild as (
+          h: BridgeContextHandle,
+          c: string,
+          p: string,
+        ) => Promise<string>
+      )(handle, childParamsHex, proposerDid);
     },
     async contextGovernanceApprove(
       handle: BridgeContextHandle,

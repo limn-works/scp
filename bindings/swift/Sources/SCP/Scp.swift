@@ -737,6 +737,13 @@ public extension SCP {
 
     /// Forwards to ``Scp/governancePropose`` on ``inner``.
     ///
+    /// `actionJson` is the JSON of a governance action other than a child
+    /// context's creation: a child is proposed only through
+    /// ``governanceProposeChild(handle:proposerDid:proposal:)`` or, by another
+    /// parent, ``governanceCoProposeChild(handle:proposerDid:childParams:)``,
+    /// and the bridge refuses a top-level `CreateChildContext`, in any form,
+    /// with ``ScpError/Validation(msg:code:)`` code `SCP-CTX-2040`.
+    ///
     /// Returns the bridge's JSON after ``checkProposalResponse(_:)`` checks
     /// every name in it, and throws ``ScpError/Context(msg:code:)`` with code
     /// `SCP-GOV-11040` for a status, reason, or outcome this SDK version does
@@ -747,23 +754,26 @@ public extension SCP {
         )
     }
 
-    /// Proposes creating the child context `proposal` describes (spec 05
-    /// section 5.13.3), with `handle`'s context one of its parents.
+    /// Forwards to ``Scp/governanceProposeChild(handle:proposerDid:proposal:)``
+    /// on ``inner``: proposes creating the child context `proposal` describes
+    /// (spec 05 section 5.13.3), with `handle`'s context one of its parents.
     ///
-    /// Forwards the parameter form of `proposal` to ``Scp/governancePropose``
-    /// on ``inner``. The core builds the child's `child_params` from it,
-    /// drawing the child's `context_metadata_key` itself, and derives the
-    /// action's `match_hash` (section 5.9.1 item 7). Hand the response's
-    /// `childParams` to each other parent's proposer, which passes it to
+    /// `proposal` is the bridge's own ``ChildContextProposal`` record, whose
+    /// `params` the bridge lowers with the function that lowers
+    /// ``contextCreate(identity:params:)``'s. The core builds the child's
+    /// `child_params` from it, drawing the child's `context_metadata_key`
+    /// itself, and derives the action's `match_hash` (section 5.9.1 item 7).
+    /// Hand the response's `childParams` to each other parent's proposer,
+    /// which passes it to
     /// ``governanceCoProposeChild(handle:proposerDid:childParams:)``.
     ///
-    /// - Returns: The response's `proposalId`, `childParams` and `matchHash`
-    ///   after ``checkChildProposalResponse(_:)`` checks it. `childParams`
-    ///   holds the child's `context_metadata_key`.
-    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-CTX-2040` when
-    ///   the bridge refuses the form or an identifier, `SCP-CTX-2048` when the
-    ///   child's operators or threshold fail section 5.9.1 check 3, and the
-    ///   code ``contextCreate(identity:params:)`` gives a refused `params`;
+    /// - Returns: The response's `proposalId`, `childParams` and `matchHash`.
+    ///   `childParams` holds the child's `context_metadata_key` and prints
+    ///   redacted.
+    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-CTX-2040` when an
+    ///   identifier is not in its text form, `SCP-CTX-2048` when the child's
+    ///   operators, threshold or leaf operator fail section 5.9.1 check 3, and
+    ///   the code ``contextCreate(identity:params:)`` gives a refused `params`;
     ///   ``ScpError/Context(msg:code:)`` with `SCP-CTX-2047` when the child's
     ///   parents omit this context, `SCP-CTX-2029` when the child's ceiling
     ///   holds a capability this context's ceiling does not cover, and
@@ -774,24 +784,23 @@ public extension SCP {
         proposal: ChildContextProposal
     ) async throws -> ChildProposalResponse {
         try await checkChildProposalResponse(
-            inner.governancePropose(
-                handle: handle, proposerDid: proposerDid, actionJson: encodeChildProposal(proposal)
-            )
+            inner.governanceProposeChild(handle: handle, proposerDid: proposerDid, proposal: proposal)
         )
     }
 
-    /// Proposes creating the child whose `child_params` another parent's
-    /// proposer handed over (spec 05 section 5.13.3 step 1), with `handle`'s
-    /// context one more of its parents.
+    /// Forwards to
+    /// ``Scp/governanceCoProposeChild(handle:proposerDid:childParamsHex:)`` on
+    /// ``inner``: proposes creating the child whose `child_params` another
+    /// parent's proposer handed over (spec 05 section 5.13.3 step 1), with
+    /// `handle`'s context one more of its parents.
     ///
     /// - Parameter childParams: The `childParams` of the other parent's
-    ///   ``governanceProposeChild(handle:proposerDid:proposal:)`` response,
-    ///   lowercase hexadecimal. It holds the child's `context_metadata_key`.
-    /// - Returns: The response's `proposalId`, `childParams` and `matchHash`
-    ///   after ``checkChildProposalResponse(_:)`` checks it.
-    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-CTX-2040` when
-    ///   `childParams` is not hexadecimal and `SCP-CTX-2048` when its bytes
-    ///   fail section 5.9.1 check 3; ``ScpError/Context(msg:code:)`` with
+    ///   ``governanceProposeChild(handle:proposerDid:proposal:)`` response. It
+    ///   holds the child's `context_metadata_key`.
+    /// - Returns: The response's `proposalId`, `childParams` and `matchHash`;
+    ///   the `matchHash` equals the first proposer's.
+    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-CTX-2048` when the
+    ///   bytes fail section 5.9.1 check 3; ``ScpError/Context(msg:code:)`` with
     ///   `SCP-CTX-2047` when the child's parents omit this context,
     ///   `SCP-CTX-2029` when the child's ceiling holds a capability this
     ///   context's ceiling does not cover, and `SCP-GOV-11040` for a response
@@ -799,11 +808,11 @@ public extension SCP {
     func governanceCoProposeChild(
         handle: ContextHandle,
         proposerDid: String,
-        childParams: String
+        childParams: ChildParams
     ) async throws -> ChildProposalResponse {
         try await checkChildProposalResponse(
-            inner.governancePropose(
-                handle: handle, proposerDid: proposerDid, actionJson: encodeCoParentChild(childParams)
+            inner.governanceCoProposeChild(
+                handle: handle, proposerDid: proposerDid, childParamsHex: childParams.hex
             )
         )
     }

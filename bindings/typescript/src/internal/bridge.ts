@@ -225,6 +225,16 @@ export interface Bridge {
     actionJson: string,
     proposerDid: string,
   ): Promise<string>;
+  contextGovernanceProposeChild(
+    handle: BridgeContextHandle,
+    proposal: BridgeChildContextProposal,
+    proposerDid: string,
+  ): Promise<string>;
+  contextGovernanceCoProposeChild(
+    handle: BridgeContextHandle,
+    childParamsHex: string,
+    proposerDid: string,
+  ): Promise<string>;
   contextGovernanceApprove(
     handle: BridgeContextHandle,
     proposalIdHex: string,
@@ -715,6 +725,21 @@ export interface BridgeContextHandle {
   readonly contextId: string;
   readonly state: string;
   readonly creatorDid: string;
+}
+
+/**
+ * The napi bridge's `NapiChildContextProposal`, the record its
+ * `contextGovernanceProposeChild` takes: `paramsJson` is the JSON
+ * `contextCreate` takes, which the bridge parses with the same function
+ * (`.docs/standards/sdk-common.md` §Child context proposals).
+ */
+export interface BridgeChildContextProposal {
+  readonly paramsJson: string;
+  readonly creator: string;
+  readonly operatorThreshold: number;
+  readonly operators: readonly { readonly operator: string; readonly role: string }[];
+  readonly leafOperator: string;
+  readonly parents: readonly string[];
 }
 
 /** Opaque handle to a transport manager in the bridge layer. */

@@ -223,6 +223,18 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
         "kotlin": ["governancePropose"],
         "swift": ["proposeGovernanceAction"],
     },
+    ("Governance", "propose_child"): {
+        "python": ["governance_propose_child"],
+        "typescript": ["contextGovernanceProposeChild"],
+        "kotlin": ["governanceProposeChild"],
+        "swift": ["governanceProposeChild"],
+    },
+    ("Governance", "co_propose_child"): {
+        "python": ["governance_co_propose_child"],
+        "typescript": ["contextGovernanceCoProposeChild"],
+        "kotlin": ["governanceCoProposeChild"],
+        "swift": ["governanceCoProposeChild"],
+    },
     ("Governance", "approve_proposal"): {
         "python": ["approve_governance_proposal", "governance_approve"],
         "typescript": ["approveGovernanceProposal", "contextGovernanceApprove"],

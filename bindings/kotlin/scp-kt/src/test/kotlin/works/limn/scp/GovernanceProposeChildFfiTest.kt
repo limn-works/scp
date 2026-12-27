@@ -1,7 +1,7 @@
 // GovernanceProposeChildFfiTest.kt — Real-FFI test of a child context proposed
-// through the SDK's typed child record (spec 05 §5.13.3), and of the parameter
-// form the SDK writes for it (`.docs/standards/sdk-common.md` §Child context
-// proposals).
+// through the bridge's child record (spec 05 §5.13.3), whose `params` the bridge
+// lowers as it lowers `contextCreate`'s, and of the opaque `ChildParams` the
+// response carries (`.docs/standards/sdk-common.md` §Child context proposals).
 //
 // Requires the compiled UniFFI cdylib. A cdylib that is absent or fails to load
 // throws `UnsatisfiedLinkError` from the first native call and fails the test.
@@ -17,13 +17,14 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import uniffi.scp.CeilingPolicy
+import uniffi.scp.ChildContextOperator
+import uniffi.scp.ChildContextProposal
 import uniffi.scp.ContextHandle
 import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
 import uniffi.scp.GovernancePolicy
 import uniffi.scp.Identity
 import uniffi.scp.MemoryScope
-import uniffi.scp.OutletField
 import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.ScpException
 import uniffi.scp.StorageConfig
@@ -36,6 +37,9 @@ import kotlin.time.Duration.Companion.seconds
 
 class GovernanceProposeChildFfiTest {
     private lateinit var scp: SCP
+
+    /** The child's creator, single admin and one operator, an `scp:` identifier. */
+    private val childAdmin = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"
 
     private fun bridge(): CoroutineBridge =
         CoroutineBridge(
@@ -80,13 +84,14 @@ class GovernanceProposeChildFfiTest {
     private fun child(
         parents: List<String>,
         ceiling: List<String> = listOf("messages:read"),
+        operatorThreshold: UInt = 1u,
     ): ChildContextProposal =
         ChildContextProposal(
             params = params(ceiling),
-            creator = CHILD_ADMIN,
-            operatorThreshold = 1u,
-            operators = listOf(ChildOperator(operator = CHILD_ADMIN, role = "admin")),
-            leafOperator = CHILD_ADMIN,
+            creator = childAdmin,
+            operatorThreshold = operatorThreshold,
+            operators = listOf(ChildContextOperator(operator = childAdmin, role = "admin")),
+            leafOperator = childAdmin,
             parents = parents,
         )
 
@@ -109,8 +114,9 @@ class GovernanceProposeChildFfiTest {
 
     /**
      * A one-admin parent executes the child at proposal and returns its
-     * `child_params` and `match_hash`; a second parent re-proposes those
-     * bytes and gets the same `match_hash`.
+     * [ChildParams] and `match_hash`; a second parent re-proposes those bytes
+     * and gets the same `match_hash`. No printed form of the response carries
+     * the bytes.
      */
     @Test
     fun `a child proposed through the record executes and a co-parent matches it`() {
@@ -127,8 +133,11 @@ class GovernanceProposeChildFfiTest {
                 )
             val body = Json.parseToJsonElement(proposed.response).jsonObject
             assertEquals("ChildContextCreated", body["execution_result"]?.jsonPrimitive?.content)
+            assertNull(body["child_params"])
             assertEquals(64, proposed.matchHash.length)
-            assertFalse(proposed.toString().contains(proposed.childParams))
+            for (printed in listOf(proposed.toString(), proposed.childParams.toString(), proposed.response)) {
+                assertFalse(printed.contains(proposed.childParams.hex))
+            }
 
             val coProposed = scp.governanceCoProposeChild(second, admin.did(), proposed.childParams)
             assertEquals(proposed.matchHash, coProposed.matchHash)
@@ -137,16 +146,19 @@ class GovernanceProposeChildFfiTest {
     }
 
     /**
-     * A parent refuses a child whose parents omit it (`SCP-CTX-2047`) and one
-     * whose ceiling its own does not cover (`SCP-CTX-2029`); the co-parent
-     * form refuses bytes that are not hexadecimal (`SCP-CTX-2040`) or that
-     * fail §5.9.1 check 3 (`SCP-CTX-2048`).
+     * A parent refuses a child whose parents omit it (`SCP-CTX-2047`), one
+     * whose ceiling its own does not cover (`SCP-CTX-2029`), and a threshold
+     * of 0 (`SCP-CTX-2048`). The bridge's co-propose refuses text that is not
+     * hexadecimal (`SCP-CTX-2040`) and bytes that fail §5.9.1 check 3
+     * (`SCP-CTX-2048`), and the generic propose refuses a `CreateChildContext`
+     * in any form (`SCP-CTX-2040`).
      */
     @Test
     fun `each refusal carries its code`() {
         runBlocking {
             val admin = scp.identityCreateInMemory()
             val context = parent(admin)
+            val contextId = context.contextId()
             val did = admin.did()
 
             assertEquals(
@@ -159,54 +171,29 @@ class GovernanceProposeChildFfiTest {
                     scp.governanceProposeChild(
                         context,
                         did,
-                        child(listOf(context.contextId()), listOf("messages:read", "outlet:register")),
+                        child(listOf(contextId), listOf("messages:read", "outlet:register")),
                     )
                 },
             )
-            assertEquals("SCP-CTX-2040", refusalCode { scp.governanceCoProposeChild(context, did, "not hex") })
-            assertEquals("SCP-CTX-2048", refusalCode { scp.governanceCoProposeChild(context, did, "00") })
+            assertEquals(
+                "SCP-CTX-2048",
+                refusalCode {
+                    scp.governanceProposeChild(context, did, child(listOf(contextId), operatorThreshold = 0u))
+                },
+            )
+            assertEquals(
+                "SCP-CTX-2040",
+                refusalCode { scp.inner.governanceCoProposeChild(context, did, "not hex") },
+            )
+            assertEquals("SCP-CTX-2048", refusalCode { scp.inner.governanceCoProposeChild(context, did, "00") })
+
+            val proposed = scp.governanceProposeChild(context, did, child(listOf(contextId)))
+            for (action in listOf(
+                """{"CreateChildContext":{"child_params":"${proposed.childParams.hex}"}}""",
+                """{"CreateChildContext":{"match_hash":"${"00".repeat(32)}"}}""",
+            )) {
+                assertEquals("SCP-CTX-2040", refusalCode { scp.governancePropose(context, did, action) })
+            }
         }
-    }
-
-    /**
-     * The parameter form names `params` as the TypeScript `ContextParams`
-     * does, draws no key, and writes each outlet field under its Rust variant
-     * name.
-     */
-    @Test
-    fun `the parameter form names every member as the bridge reads it`() {
-        val form = encodeChildProposal(child(listOf("ab")))
-        assertFalse(form.contains("context_metadata_key"))
-        val input = Json.parseToJsonElement(form).jsonObject.getValue("CreateChildContext").jsonObject
-        assertEquals(
-            setOf("params", "creator", "operator_threshold", "operators", "leaf_operator", "parents"),
-            input.keys,
-        )
-        val wire = input.getValue("params").jsonObject
-        assertEquals("8", wire["epochRetention"]?.jsonPrimitive?.content)
-        assertEquals("no_promotion", wire["promotionPolicy"]?.jsonPrimitive?.content)
-        assertNull(wire["ttlSeconds"])
-        assertEquals("single_admin", wire.getValue("governance").jsonObject["model"]?.jsonPrimitive?.content)
-        assertEquals(
-            listOf(
-                "Kind",
-                "ReadsContext",
-                "DeclaredCapabilities",
-                "Name",
-                "Description",
-                "Operator",
-                "Schema",
-                "Implementation",
-                "TestVectors",
-                "Cost",
-                "Catalog",
-            ),
-            OutletField.entries.map(::outletFieldName),
-        )
-    }
-
-    private companion object {
-        /** The child's creator, single admin and one operator, an `scp:` identifier. */
-        const val CHILD_ADMIN = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"
     }
 }

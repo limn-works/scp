@@ -138,8 +138,9 @@ public extension RejectionReason {
 ///
 /// Propose, approve, reject, and withdraw each return a JSON object
 /// `{status, reason?, rejector?}`; propose adds `proposal_id` and
-/// `execution_result`, and for a child proposal `child_params` and
-/// `match_hash`, which ``checkChildProposalResponse(_:)`` reads. This function parses `status`, the `reason` of a
+/// `execution_result`, and a child call's response `child_params` and
+/// `match_hash`, which `checkChildProposalResponse(_:)` reads. This function
+/// parses `status`, the `reason` of a
 /// `Rejected` status, and a non-null `execution_result`. An `Invalidated`
 /// status carries free-text `reason`, which must be a string.
 ///
@@ -178,84 +179,85 @@ public func checkProposalResponse(_ raw: String) throws -> String {
 
 // MARK: - Child context proposals
 
-/// One founding operator of a child context and its role (spec 05 section
-/// 5.13.3).
-public struct ChildOperator: Sendable, Equatable {
-    /// The operator's `scp:` identifier in its 56-byte text form (spec 03
-    /// section 3.1).
-    public let `operator`: String
-    /// The role the operator holds in the child.
-    public let role: String
+// A child is proposed through the bridge's own `ChildContextProposal` and
+// `ChildContextOperator` records (`ScpBindings.swift`), which
+// `SCP/governanceProposeChild(handle:proposerDid:proposal:)` takes as they
+// are: the bridge lowers their `params` with the function that lowers
+// `SCP/contextCreate(identity:params:)`'s, so a field `ContextParams` gains
+// reaches a child with no SDK edit (`.docs/standards/sdk-common.md` section
+// Child context proposals).
 
-    public init(operator: String, role: String) {
-        self.operator = `operator`
-        self.role = role
-    }
-}
+/// The text every printed form of a key-bearing value shows.
+private let redacted = "<redacted>"
 
-/// A child context a parent proposes to create (spec 05 section 5.13.3), the
-/// record ``SCP/governanceProposeChild(handle:proposerDid:proposal:)`` takes.
+/// A child's `child_params` (spec 05 section 5.13.3), opaque: only a child
+/// proposal's response produces one, and
+/// ``SCP/governanceCoProposeChild(handle:proposerDid:childParams:)`` takes it.
 ///
-/// The core builds the child's `child_params` from these fields and draws the
-/// child's `context_metadata_key` itself, as a root creation does, so no field
-/// carries a key. Each parent in `parents` takes the one configuration spec 05
-/// section 5.12.3.5 admits at creation. Operators may come in any order: the
-/// core sorts them by identifier bytes, each with its role, and refuses a
-/// repeated identifier.
-public struct ChildContextProposal: Sendable {
-    /// The child's parameters, as ``SCP/contextCreate(identity:params:)``
-    /// takes them.
-    public let params: ContextParams
-    /// The child's creator, an `scp:` identifier in its 56-byte text form.
-    public let creator: String
-    /// How many operators must sign for the child.
-    public let operatorThreshold: UInt32
-    /// The child's founding operators.
-    public let operators: [ChildOperator]
-    /// The operator that signs the child's first leaf, an `scp:` identifier.
-    public let leafOperator: String
-    /// The context identifier of every parent, the proposing context among
-    /// them.
-    public let parents: [String]
+/// The bytes hold the child's `context_metadata_key`, so its text, debug and
+/// reflected forms are redacted; read the lowercase hexadecimal through
+/// ``hex`` only to hand it to another parent's proposer (section 5.13.3 step
+/// 1). A `matchHash` string is not a `ChildParams`, so passing one where a
+/// co-propose wants it does not compile.
+public struct ChildParams: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible,
+    CustomReflectable {
+    /// The `child_params` bytes in lowercase hexadecimal; they hold a key.
+    public let hex: String
 
-    public init(
-        params: ContextParams,
-        creator: String,
-        operatorThreshold: UInt32,
-        operators: [ChildOperator],
-        leafOperator: String,
-        parents: [String]
-    ) {
-        self.params = params
-        self.creator = creator
-        self.operatorThreshold = operatorThreshold
-        self.operators = operators
-        self.leafOperator = leafOperator
-        self.parents = parents
+    fileprivate init(hex: String) {
+        self.hex = hex
+    }
+
+    public var description: String {
+        "ChildParams(\(redacted))"
+    }
+
+    public var debugDescription: String {
+        description
+    }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [])
     }
 }
 
-/// What a child proposal returned: the checked propose response and the
-/// `child_params` and `match_hash` it carries.
-public struct ChildProposalResponse: Sendable, CustomStringConvertible {
+/// What a child proposal returned: its identifier, the `child_params` and the
+/// `match_hash` the core derived from them (spec 05 section 5.9.1 item 7).
+///
+/// ``response`` is the bridge's JSON without its `child_params` member, so no
+/// printed form of the response carries the key.
+public struct ChildProposalResponse: Sendable, CustomStringConvertible, CustomDebugStringConvertible,
+    CustomReflectable {
     /// The proposal's identifier, lowercase hexadecimal.
     public let proposalId: String
-    /// The child's `child_params`, lowercase hexadecimal. It holds the child's
+    /// The child's `child_params`. It holds the child's
     /// `context_metadata_key`: hand it only to another parent's proposer,
     /// which passes it to
     /// ``SCP/governanceCoProposeChild(handle:proposerDid:childParams:)``
     /// (spec 05 section 5.13.3 step 1).
-    public let childParams: String
+    public let childParams: ChildParams
     /// The `match_hash` of `childParams`, 64 lowercase hexadecimal characters.
     public let matchHash: String
-    /// The bridge's JSON response after ``checkProposalResponse(_:)`` checked
-    /// it.
+    /// The bridge's JSON response without `child_params`, after
+    /// ``checkProposalResponse(_:)`` checked it.
     public let response: String
 
     /// Names the proposal and its `match_hash`, never the `child_params`
     /// bytes, which hold a key.
     public var description: String {
-        "ChildProposalResponse(proposalId: \(proposalId), matchHash: \(matchHash))"
+        "ChildProposalResponse(proposalId: \(proposalId), childParams: \(childParams), matchHash: \(matchHash))"
+    }
+
+    public var debugDescription: String {
+        description
+    }
+
+    public var customMirror: Mirror {
+        Mirror(
+            self,
+            children: ["proposalId": proposalId, "childParams": childParams, "matchHash": matchHash],
+            displayStyle: .struct
+        )
     }
 }
 
@@ -265,202 +267,48 @@ private func isLowerHex(_ value: String) -> Bool {
         && value.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
 }
 
-/// Checks a child proposal's response as ``checkProposalResponse(_:)`` does
-/// and reads its `proposal_id`, `child_params` and `match_hash`.
+/// The ``ScpError/Context(msg:code:)`` with code `SCP-GOV-11040` for a child
+/// proposal response this SDK cannot read.
+private func unreadableChildResponse(_ why: String) -> ScpError {
+    ScpError.Context(msg: "child proposal response \(why)", code: unknownGovernanceOutcomeCode)
+}
+
+/// Reads a child proposal's response: takes `child_params` out of it, checks
+/// the rest as ``checkProposalResponse(_:)`` does, and reads `proposal_id`,
+/// `child_params` and `match_hash`. Only the two child calls of ``SCP`` call
+/// it, so only a child proposal's response produces a ``ChildParams``; no
+/// error it throws carries the `child_params` bytes.
 ///
 /// - Throws: ``ScpError/Context(msg:code:)`` with code `SCP-GOV-11040` when
-///   ``checkProposalResponse(_:)`` refuses `raw`, or when `proposal_id`,
-///   `child_params` or `match_hash` is absent or not lowercase hexadecimal, or
-///   `match_hash` is not 32 bytes.
-public func checkChildProposalResponse(_ raw: String) throws -> ChildProposalResponse {
-    _ = try checkProposalResponse(raw)
-    let body = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] ?? [:]
-    func hexMember(_ name: String) throws -> String {
-        guard let value = body[name] as? String, isLowerHex(value) else {
-            throw ScpError.Context(
-                msg: "child proposal response carries no lowercase hexadecimal \(name)",
-                code: unknownGovernanceOutcomeCode
-            )
-        }
-        return value
+///   `raw` is not a JSON object, ``checkProposalResponse(_:)`` refuses it, or
+///   `proposal_id`, `child_params` or `match_hash` is absent or not lowercase
+///   hexadecimal, or `match_hash` is not 32 bytes.
+func checkChildProposalResponse(_ raw: String) throws -> ChildProposalResponse {
+    guard var body = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else {
+        throw unreadableChildResponse("is not a JSON object")
     }
-    let proposalId = try hexMember("proposal_id")
-    let childParams = try hexMember("child_params")
-    let matchHash = try hexMember("match_hash")
+    let childParamsHex = body.removeValue(forKey: "child_params")
+    guard let data = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]),
+          let response = String(data: data, encoding: .utf8)
+    else {
+        throw unreadableChildResponse("does not serialize without child_params")
+    }
+    _ = try checkProposalResponse(response)
+    func hexMember(_ name: String, _ value: Any?) throws -> String {
+        guard let text = value as? String, isLowerHex(text) else {
+            throw unreadableChildResponse("carries no lowercase hexadecimal \(name)")
+        }
+        return text
+    }
+    let proposalId = try hexMember("proposal_id", body["proposal_id"])
+    let childParams = try ChildParams(hex: hexMember("child_params", childParamsHex))
+    let matchHash = try hexMember("match_hash", body["match_hash"])
     guard matchHash.utf8.count == 64 else {
-        throw ScpError.Context(
-            msg: "child proposal response carries a match_hash that is not 32 bytes",
-            code: unknownGovernanceOutcomeCode
-        )
+        throw unreadableChildResponse("carries a match_hash that is not 32 bytes")
     }
     return ChildProposalResponse(
-        proposalId: proposalId, childParams: childParams, matchHash: matchHash, response: raw
+        proposalId: proposalId, childParams: childParams, matchHash: matchHash, response: response
     )
-}
-
-/// The parameter form of `proposal`, the JSON every bridge's propose reads
-/// (`.docs/standards/sdk-common.md` section Child context proposals): the
-/// outer members in snake_case and `params` under the member names the
-/// TypeScript `ContextParams` declares.
-///
-/// - Throws: ``ScpError/Validation(msg:code:)`` with code `SCP-CTX-2040` when
-///   the form does not serialize.
-func encodeChildProposal(_ proposal: ChildContextProposal) throws -> String {
-    let form: [String: Any] = [
-        "CreateChildContext": [
-            "params": contextParamsWire(proposal.params),
-            "creator": proposal.creator,
-            "operator_threshold": proposal.operatorThreshold,
-            "operators": proposal.operators.map { ["operator": $0.operator, "role": $0.role] },
-            "leaf_operator": proposal.leafOperator,
-            "parents": proposal.parents
-        ] as [String: Any]
-    ]
-    return try jsonText(form)
-}
-
-/// The co-parent form of `childParams`, the bytes another parent's proposer
-/// handed over (spec 05 section 5.13.3 step 1).
-func encodeCoParentChild(_ childParams: String) throws -> String {
-    try jsonText(["CreateChildContext": ["child_params": childParams]])
-}
-
-private func jsonText(_ object: [String: Any]) throws -> String {
-    guard JSONSerialization.isValidJSONObject(object),
-          let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
-          let text = String(data: data, encoding: .utf8)
-    else {
-        throw ScpError.Validation(msg: "child proposal input does not serialize to JSON", code: "SCP-CTX-2040")
-    }
-    return text
-}
-
-/// `params` under the member names the TypeScript `ContextParams` declares,
-/// each value in the form the bridge's context parameters parse reads. A
-/// field whose value means "none" (`ttlSeconds` 0, `minProtocolVersion` 0, a
-/// `nil` optional) is omitted, as `bridge_params_to_core` reads it.
-func contextParamsWire(_ params: ContextParams) -> [String: Any] {
-    var wire: [String: Any] = [
-        "mode": params.mode == .broadcast ? "Broadcast" : "Encrypted",
-        "ceiling": params.ceiling,
-        "ceilingPolicy": params.ceilingPolicy == .governed ? "governed" : "immutable",
-        "governance": governanceWire(params.governance),
-        "epochRetention": params.epochRetention,
-        "outletRegistrationPolicy": outletRegistrationPolicyWire(params.outletRegistrationPolicy),
-        "memoryScope": memoryScopeWire(params.memoryScope),
-        "promotionPolicy": params.promotable ? "promotable" : "no_promotion",
-        "allowAutomaticAccessRevocation": params.allowAutomaticAccessRevocation
-    ]
-    if params.ttlSeconds > 0 {
-        wire["ttlSeconds"] = params.ttlSeconds
-    }
-    if params.minProtocolVersion != 0 {
-        wire["minProtocolVersion"] = [params.minProtocolVersion >> 8, params.minProtocolVersion & 0xFF]
-    }
-    if let depth = params.maxChainDepth {
-        wire["maxChainDepth"] = depth
-    }
-    if let depth = params.maxNestingDepth {
-        wire["maxNestingDepth"] = depth
-    }
-    if let cap = params.sessionCap {
-        wire["sessionCap"] = cap
-    }
-    if let policy = params.economicPolicy {
-        wire["economicPolicy"] = policy
-    }
-    if let rules = params.consequenceRulesJson {
-        wire["consequenceRules"] = rules
-    }
-    if let requirements = params.capabilityRequirementsJson {
-        wire["capabilityRequirements"] = requirements
-    }
-    if let rotation = params.pseudonymRotation {
-        var policy: [String: Any] = ["onMembershipChange": rotation.onMembershipChange]
-        if let interval = rotation.intervalSecs {
-            policy["intervalSecs"] = interval
-        }
-        wire["pseudonymRotation"] = policy
-    }
-    return wire
-}
-
-private func memoryScopeWire(_ scope: MemoryScope) -> String {
-    switch scope {
-    case .ephemeral: "ephemeral"
-    case .summary: "summary"
-    case .full: "full"
-    }
-}
-
-private func governanceWire(_ policy: GovernancePolicy) -> [String: Any] {
-    switch policy {
-    case .singleAdmin:
-        ["model": "single_admin"]
-    case let .threshold(signers, threshold, votingWindowSecs):
-        ["model": "threshold", "signers": signers, "threshold": threshold, "votingWindowSecs": votingWindowSecs]
-    case let .majority(votingWindowSecs, minParticipationBps):
-        ["model": "majority", "votingWindowSecs": votingWindowSecs, "minParticipationBps": minParticipationBps]
-    case let .unanimity(votingWindowSecs):
-        ["model": "unanimity", "votingWindowSecs": votingWindowSecs]
-    }
-}
-
-/// The policy's wire form `{"rules": [...]}` (spec 05 section 5.4), as the
-/// UniFFI bridge's `OutletRegistrationPolicy::to_wire` writes it.
-func outletRegistrationPolicyWire(_ policy: OutletRegistrationPolicy) -> [String: Any] {
-    ["rules": policy.rules.map(outletRegistrationRuleWire)]
-}
-
-private func outletRegistrationRuleWire(_ rule: OutletRegistrationRule) -> [String: Any] {
-    let readsAny = rule.readsAny.reduce(UInt8(0)) { bits, area in
-        switch area {
-        case .messages: bits | 0x01
-        case .eventLog: bits | 0x02
-        case .membership: bits | 0x04
-        case .outletRegistry: bits | 0x08
-        }
-    }
-    let requires: Any = switch rule.requires {
-    case .vote: "Vote"
-    case let .role(roles): ["Role": roles]
-    }
-    var priceAbove: Any = NSNull()
-    if let floor = rule.priceAbove {
-        priceAbove = ["currency": floor.currency, "amount": String(floor.amount)] as [String: Any]
-    }
-    var operatorNotIn: Any = NSNull()
-    if let operators = rule.operatorNotIn {
-        operatorNotIn = operators
-    }
-    return [
-        "changes": rule.changes.map(outletChangeName),
-        "updated_fields": rule.updatedFields.map(outletFieldName),
-        "kinds": rule.kinds.map { $0 == .action ? "Action" : "Query" },
-        "reads_any": readsAny,
-        "capabilities_any": rule.capabilitiesAny,
-        "price_above": priceAbove,
-        "payee_differs": rule.payeeDiffers,
-        "dynamic_price": rule.dynamicPrice,
-        "operator_not_in": operatorNotIn,
-        "requires": requires
-    ]
-}
-
-private func outletChangeName(_ change: OutletChange) -> String {
-    switch change {
-    case .add: "Add"
-    case .update: "Update"
-    case .remove: "Remove"
-    }
-}
-
-/// The Rust variant name of `field`, the name the UniFFI bridge's `to_wire`
-/// writes (`format!("{f:?}")`): UniFFI names each Swift case by lowering the
-/// first letter of its Rust variant, so raising it gives the variant back.
-func outletFieldName(_ field: OutletField) -> String {
-    let caseName = String(describing: field)
-    return caseName.prefix(1).uppercased() + caseName.dropFirst()
 }
 
 // MARK: - MemberRole
@@ -790,15 +638,15 @@ public extension Context {
     /// immediately. For multi-admin models (Threshold, Majority, Unanimity),
     /// the proposal enters `Pending` status and must accumulate votes.
     ///
-    /// A child context is proposed through
+    /// A child context is proposed only through
     /// ``SCP/governanceProposeChild(handle:proposerDid:proposal:)`` or, by
     /// another parent,
     /// ``SCP/governanceCoProposeChild(handle:proposerDid:childParams:)``.
     ///
     /// - Parameters:
     ///   - actionJson: JSON-serialized ``GovernanceAction`` other than a child
-    ///     context's creation; the bridge refuses a `CreateChildContext` with
-    ///     a bare `match_hash` with `SCP-CTX-2040`.
+    ///     context's creation; the bridge refuses a top-level
+    ///     `CreateChildContext`, in any form, with `SCP-CTX-2040`.
     ///   - proposerDid: DID of the proposer.
     /// - Returns: JSON string with `proposal_id`, `status`, and `execution_result`.
     /// - Throws: ``ScpError/Context(msg:code:)`` with `SCP-CTX-2001` if the
