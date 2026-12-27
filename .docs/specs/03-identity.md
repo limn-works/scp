@@ -1638,8 +1638,12 @@ pub struct ResolutionOutcome {
     /// `Contested`'s `residue` where the verdict is `Contested`, and it
     /// carries the count beside every other verdict.
     pub residue: u32,
-    /// The head digest of each valid branch the resolver collected and did
-    /// not adopt, in ascending byte order (`09-security-model.md` §9.7.4.3).
+    /// The head digest of each valid branch the resolver retains under R9
+    /// and did not adopt, in ascending byte order (`09-security-model.md`
+    /// §9.7.4.3). Outside the tied chains of a `Contested` verdict, a branch
+    /// that only an unexhausted source served has no head here, because R9
+    /// retains no such chain (`09-security-model.md` §9.7.4.2 R9), and
+    /// `sources.unexhausted` names that source.
     pub unadopted_heads: Vec<[u8; 32]>,
 }
 
