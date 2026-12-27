@@ -1,0 +1,12 @@
+name: Wait for a background restore of main's compiled crates
+description: >-
+  Waits for the restore ./.github/actions/crate-snapshot started with `background` and prints
+  its log. When the archive also held the leg's third-party crates and the registry files,
+  sets CRATE_SNAPSHOT_COMPLETE=true for the steps after it, and ./.github/actions/rust-cache
+  then restores no cache group.
+runs:
+  using: composite
+  steps:
+    - name: Wait for the compiled crates of main
+      shell: bash
+      run: python3 scripts/ci-crate-snapshot.py finish

@@ -7,11 +7,13 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import zipfile
 
 import yaml
@@ -145,6 +147,7 @@ class GitHub(http.server.ThreadingHTTPServer):
         self.tokens_at_storage = []
         self.requests = []
         self.position = "ahead"
+        self.unreadable = "/none"
         if archive:
             buffer = io.BytesIO()
             with zipfile.ZipFile(buffer, "w") as out:
@@ -168,22 +171,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append(self.path)
-        if self.path == "/storage":
+        if self.path.startswith(self.server.unreadable):
+            self.answer(500)
+        elif self.path == "/storage":
             self.server.tokens_at_storage.append(self.headers.get("Authorization"))
             self.answer(200, self.server.zip)
         elif self.path == "/repos/o/r/actions/artifacts/5/zip":
             self.answer(302, Location=f"{self.server.url}/storage")
         elif self.path.startswith("/repos/o/r/actions/workflows/crate-snapshot.yml/runs?"):
             runs = [
-                {"id": 4, "head_sha": "def", "conclusion": "cancelled"},
-                {"id": 3, "head_sha": "abc", "conclusion": "failure"},
+                {"id": 5, "head_sha": "def", "conclusion": "cancelled"},
+                {"id": 4, "head_sha": "abc", "conclusion": None},
+                {"id": 3, "head_sha": "abc", "conclusion": "success"},
+                {"id": 2, "head_sha": "old", "conclusion": "success"},
             ]
             self.answer(200, json.dumps({"workflow_runs": runs}).encode())
         elif self.path.startswith("/repos/o/r/compare/abc...refs/heads/main?"):
             self.answer(200, json.dumps({"status": self.server.position}).encode())
+        elif self.path.startswith("/repos/o/r/actions/runs/5/artifacts?"):
+            self.answer(200, json.dumps({"artifacts": []}).encode())
+        elif self.path.startswith("/repos/o/r/actions/runs/4/artifacts?"):
+            uploaded = {"name": "crate-snapshot-test-app", "id": 5, "expired": False}
+            self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/3/artifacts?"):
             artifacts = [
-                {"name": "crate-snapshot-test-app", "id": 5, "expired": False},
+                {"name": "crate-snapshot-test-app", "id": 8, "expired": False},
+                {"name": "crate-snapshot-slow", "id": 9, "expired": False},
                 {"name": "crate-snapshot-old", "id": 6, "expired": True},
                 {"name": "other", "id": 7, "expired": False},
             ]
@@ -200,11 +213,12 @@ def run_script(server: GitHub, root: pathlib.Path, *arguments: str) -> subproces
 
 
 class Locate(unittest.TestCase):
-    def test_it_maps_each_live_snapshot_of_the_newest_run_not_cancelled(self):
+    def test_it_maps_each_leg_to_its_newest_live_archive(self):
         server = GitHub(None)
         answer = run_script(server, ROOT, "locate")
-        self.assertEqual(json.loads(answer.stdout), {"test-app": 5})
-        for filter_ in ("branch=main", "event=push", "status=completed"):
+        self.assertEqual(json.loads(answer.stdout), {"test-app": 5, "slow": 9})
+        self.assertFalse([path for path in server.requests if "/runs/2/" in path])
+        for filter_ in ("branch=main", "event=push"):
             self.assertIn(filter_, server.requests[0])
 
     def test_a_run_of_a_commit_outside_main_is_refused(self):
@@ -221,6 +235,12 @@ class Locate(unittest.TestCase):
         answer = run_script(server, ROOT, "locate")
         self.assertEqual((answer.returncode, json.loads(answer.stdout)), (0, {}))
         self.assertIn("::warning::", answer.stderr)
+
+    def test_a_run_that_cannot_be_read_costs_only_its_own_legs(self):
+        server = GitHub(None)
+        server.unreadable = "/repos/o/r/actions/runs/3/artifacts?"
+        answer = run_script(server, ROOT, "locate")
+        self.assertEqual(json.loads(answer.stdout), {"test-app": 5})
 
 
 class SaveAndRestore(unittest.TestCase):
@@ -367,6 +387,107 @@ class SaveAndRestore(unittest.TestCase):
                 snapshot.leg_commands(self.checkout / "ci.yml", name)
 
 
+class CompleteArchive(unittest.TestCase):
+    """An archive of a leg whose commands are all cargo's also carries its third-party crates."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.scratch.cleanup)
+        base = pathlib.Path(cls.scratch.name)
+        cls.home, cls.checkout = base / "home", base / "checkout"
+        for repository, files in {
+            "outside": {
+                "Cargo.toml": '[package]\nname = "outside"\nversion = "0.1.0"\nedition = "2021"\n',
+                "build.rs": 'fn main() { std::fs::write(std::env::var("OUT_DIR").unwrap() + "/n", "1").unwrap(); }\n',
+                "src/lib.rs": 'pub fn text() -> &\'static str { include_str!(concat!(env!("OUT_DIR"), "/n")) }\n',
+            },
+            "origin": {
+                "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["app"]\n',
+                ".gitignore": "/target\n",
+                "ci.yml": WORKFLOW.replace("crate-snapshot\n", 'crate-snapshot\n        with: {background: "true"}\n'),
+                "app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n'
+                f'[dependencies]\noutside = {{ git = "{(base / "outside").as_uri()}" }}\n',
+                "app/src/lib.rs": '#[test]\nfn one() { assert_eq!(outside::text(), "1"); }\n',
+            },
+        }.items():
+            for name, content in files.items():
+                path = base / repository / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            if repository == "origin":
+                cls.cargo("generate-lockfile", cwd=base / "origin")
+            git(base / repository, "init", "-q")
+            git(base / repository, "add", "-A")
+            git(base / repository, "commit", "-qm", "one")
+        shutil.copytree(base / "origin", cls.checkout)
+        # Another leg's third-party unit, which a shared cache group restores too.
+        stray = cls.checkout / "target/debug/deps/libstray-0123456789abcdef.rlib"
+        stray.parent.mkdir(parents=True)
+        stray.touch()
+        archive = base / "test-app.tar.zst"
+        command = [sys.executable, SCRIPT, "save", "--workflow", "ci.yml", "--name", "test-app", "--archive", archive]
+        environment = os.environ | {"CARGO_HOME": str(cls.home)}
+        subprocess.run(command, cwd=cls.checkout, env=environment, check=True, capture_output=True)
+        cls.listing = subprocess.run(["tar", "--zstd", "-tf", archive], check=True, capture_output=True, text=True).stdout
+        cls.server = GitHub(archive)
+        # Only the archive can supply `outside` from here on.
+        shutil.rmtree(base / "outside")
+
+    @classmethod
+    def cargo(cls, *arguments, cwd):
+        environment = os.environ | {"CARGO_HOME": str(cls.home)}
+        return subprocess.run(["cargo", *arguments], cwd=cwd, env=environment, check=True, capture_output=True, text=True)
+
+    def setUp(self):
+        shutil.rmtree(self.checkout)
+        shutil.rmtree(self.home, ignore_errors=True)
+        subprocess.run(["git", "clone", "-q", self.checkout.with_name("origin"), self.checkout], check=True)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.variables = pathlib.Path(temporary.name) / "variables"
+        for name, value in {
+            "RUNNER_TEMP": temporary.name,
+            "GITHUB_ENV": str(self.variables),
+            "CARGO_HOME": str(self.home),
+        }.items():
+            patched = unittest.mock.patch.dict(os.environ, {name: value})
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def script(self, *arguments, server=None):
+        answer = run_script(server or self.server, self.checkout, *arguments)
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        return answer.stdout
+
+    def test_a_background_restore_leaves_no_third_party_crate_to_compile(self):
+        self.script("restore", "--background", "--name", "test-app", "--artifacts", '{"test-app": 5}')
+        self.assertIn("0 package(s) differ", self.script("finish"))
+        self.assertEqual(self.variables.read_text(), "CRATE_SNAPSHOT_COMPLETE=true\n")
+        messages = self.cargo("test", "--offline", "-p", "app", "--message-format=json", cwd=self.checkout).stdout
+        artifacts = [json.loads(line) for line in messages.splitlines() if '"compiler-artifact"' in line]
+        self.assertEqual({a["target"]["name"] for a in artifacts if not a["fresh"]}, {"app"})
+        self.assertIn("outside", {a["target"]["name"] for a in artifacts})
+
+    def test_only_this_legs_third_party_units_are_archived(self):
+        self.assertIn("liboutside-", self.listing)
+        self.assertNotIn("stray", self.listing)
+
+    def test_an_absent_snapshot_is_not_complete(self):
+        self.script("restore", "--background", "--name", "test-app", "--artifacts", "{}")
+        self.assertIn("main holds no snapshot", self.script("finish"))
+        self.assertFalse(self.variables.exists())
+
+    def test_a_restore_that_never_ends_is_stopped(self):
+        sleeper = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        temporary = pathlib.Path(os.environ["RUNNER_TEMP"])
+        (temporary / "ci-crate-snapshot.pid").write_text(str(sleeper.pid))
+        (temporary / "ci-crate-snapshot.log").write_text("")
+        self.assertIn("::warning::", self.script("finish", "--limit", "0.2"))
+        self.assertFalse(self.variables.exists())
+        self.assertEqual(sleeper.wait(timeout=10), -signal.SIGKILL)
+
+
 class Workflows(unittest.TestCase):
     """crate-snapshot.yml names legs that ci.yml has, on the runner and cache group each uses."""
 
@@ -386,10 +507,10 @@ class Workflows(unittest.TestCase):
     def test_every_leg_exists_and_compiles_through_plain_cargo_lines(self):
         for row in self.rows:
             with self.subTest(name=row["name"]):
-                self.assertTrue(snapshot.leg_commands(CI, row["name"])[1])
+                self.assertTrue(snapshot.leg_commands(CI, row["name"]).commands)
 
     def test_a_package_without_the_wasm_script_adds_no_command(self):
-        _, commands = snapshot.leg_commands(CI, "scaffold-typescript-web-check")
+        commands = snapshot.leg_commands(CI, "scaffold-typescript-web-check").commands
         self.assertEqual(
             [(command.argv, command.directory) for command in commands],
             [(["bun", "run", "build:wasm"], "bindings/typescript-wasm")],
@@ -412,6 +533,18 @@ class Workflows(unittest.TestCase):
         for row in self.rows:
             with self.subTest(name=row["name"]):
                 self.assertEqual(found[row["name"]], (row["os"], [row["group"]] if row["group"] else []))
+
+    def test_a_background_restore_comes_before_the_fetch_and_any_other_after(self):
+        for job_id, job in self.ci["jobs"].items():
+            uses = [step.get("uses") for step in job.get("steps", ())]
+            if snapshot.ACTION not in uses:
+                continue
+            with self.subTest(job=job_id):
+                restorer = job["steps"][uses.index(snapshot.ACTION)]
+                order = [use for use in uses if use and use.startswith("./.github/actions/")]
+                before = order.index(snapshot.ACTION) < order.index("./.github/actions/cargo-fetch")
+                self.assertEqual(before, restorer["with"].get("background") == "true")
+                self.assertEqual(before, f"{snapshot.ACTION}-finish" in order)
 
     def test_every_restoring_job_may_download_and_gets_the_map(self):
         for job_id, job in self.ci["jobs"].items():

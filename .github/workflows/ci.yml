@@ -1892,9 +1892,14 @@ jobs:
         with:
           tool: python
           version: "3.12"
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         with:
           components: clippy
+      - uses: ./.github/actions/crate-snapshot-finish
       # Writes the `workspace-check` group. The `--workspace` sweep compiles every
       # dependency in check mode, to an `.rmeta` under a metadata hash that includes
       # the mode, so the `workspace-debug` entry rust-test writes under build mode
@@ -1925,9 +1930,6 @@ jobs:
           shared-key: clippy-packages
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: ./.github/actions/crate-snapshot
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Run clippy over the workspace
         if: matrix.leg == 'workspace'
         run: |
@@ -2166,15 +2168,17 @@ jobs:
         with:
           tool: python
           version: "3.12"
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
         with:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: ./.github/actions/crate-snapshot
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
         with:
           tool: nextest
@@ -2260,28 +2264,35 @@ jobs:
     if: >-
       github.event_name != 'push' && needs.changes.outputs.rust-prose == 'true' &&
       (needs.changes.outputs.rust != 'true' || needs.changes.outputs.toolchain == 'true')
-    name: Rust / test (prose readers)
+    name: Rust / test (prose readers, ${{ matrix.leg }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
       actions: read
+    # Two legs, because one job compiled and ran both sets in 200 s.
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ["testing", "protocol"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: python
           version: "3.12"
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
         with:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: ./.github/actions/crate-snapshot
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
         with:
           tool: nextest
@@ -2290,9 +2301,13 @@ jobs:
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           echo "LD_LIBRARY_PATH=${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-      - name: Run the test targets that read prose
+      - name: Run the conformance and trust targets
+        if: matrix.leg == 'testing'
         run: |
           cargo nextest run --no-tests=fail -p scp-testing --features openmls_basic_credential/test-utils,serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --test ffi_conformance --test trust
+      - name: Run the protocol and event-log targets
+        if: matrix.leg == 'protocol'
+        run: |
           cargo nextest run --no-tests=fail -p scp-event-log -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth --lib
           cargo nextest run --no-tests=fail -p scp-event-log --features scp-event-log/testing,serde_json/unbounded_depth --test test_vectors
 
@@ -2404,7 +2419,12 @@ jobs:
         with:
           tool: python
           version: "3.12"
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/crate-snapshot-finish
       # The key is literal: every leg shares one entry, which a
       # `${{ matrix.group }}` key cannot name.
       - uses: ./.github/actions/rust-cache
@@ -2412,9 +2432,6 @@ jobs:
           shared-key: optional-features
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: ./.github/actions/crate-snapshot
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
         with:
           tool: nextest
@@ -2718,15 +2735,17 @@ jobs:
         with:
           tool: python
           version: "3.12"
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
         with:
           shared-key: apple-transport-platform
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: ./.github/actions/crate-snapshot
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
         with:
           tool: nextest
@@ -3316,17 +3335,19 @@ jobs:
         with:
           tool: nextest
           fallback: none
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         with:
           components: clippy
+      - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
         with:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: ./.github/actions/crate-snapshot
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Lint every uniffi target in production config
         if: matrix.leg == 'lint'
         run: |
@@ -3511,7 +3532,12 @@ jobs:
         with:
           tool: python
           version: "3.12"
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/crate-snapshot-finish
       # Restores the build-mode artifacts rust-test writes to the `workspace-debug`
       # group, and writes nothing.
       - uses: ./.github/actions/rust-cache
@@ -3519,9 +3545,6 @@ jobs:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: ./.github/actions/crate-snapshot
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Run doc tests
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"

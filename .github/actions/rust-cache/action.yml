@@ -88,6 +88,7 @@ runs:
         fi
         # Each target is one line of the input, so none holds a newline, and each
         # holds a `/`, so none equals the delimiter.
+        touch "${RUNNER_TEMP:-/tmp}/rust-cache-start"
         {
           echo "digest=${key}"
           echo "targets<<rust_cache_targets"
@@ -95,7 +96,13 @@ runs:
           echo "rust_cache_targets"
           echo "group-prefix=v0-rust-${CACHE_GROUP}-${RUNNER_OS:-}-${RUNNER_ARCH:-}-"
         } >> "$GITHUB_OUTPUT"
+    # ./.github/actions/crate-snapshot-finish sets CRATE_SNAPSHOT_COMPLETE when it unpacked
+    # an archive that holds every dependency unit the job's commands use and the registry
+    # files, so the group's entry would add only the units of other jobs. The step below
+    # that drops a pyo3 build configuration still runs, because the archive can hold one
+    # written on another runner image. A step that saves ignores the variable.
     - id: cache
+      if: env.CRATE_SNAPSHOT_COMPLETE != 'true' || inputs.save-if == 'true'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         prefix-key: ${{ steps.manifest.outputs.group-prefix }}${{ steps.manifest.outputs.digest }}
@@ -128,11 +135,16 @@ runs:
         CACHE_TARGETS: ${{ steps.manifest.outputs.targets }}
       run: |
         set -euo pipefail
+        if [[ ${CRATE_SNAPSHOT_COMPLETE:-} == true ]]; then
+          echo "a complete crate snapshot made a cache entry unnecessary"
+          exit 0
+        fi
         native() { printf '%s\n' "$1"; }
         if [[ ${RUNNER_OS:-} == Windows ]]; then
           native() { cygpath -w "$1"; }
         fi
         cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+        marker="${RUNNER_TEMP:-/tmp}/rust-cache-start"
         paths=()
         for entry in bin .crates.toml .crates2.json registry git; do
           paths+=("$(native "$cargo_home/$entry")")
@@ -140,8 +152,10 @@ runs:
         while IFS= read -r target; do
           [[ -n $target ]] || continue
           target="${target#./}"
-          if [[ -e $GITHUB_WORKSPACE/$target ]]; then
-            echo "$target exists, so rust-cache restored an entry"
+          # A crate snapshot can have written the directory before rust-cache ran.
+          if [[ -e $GITHUB_WORKSPACE/$target ]] &&
+            { [[ ! -e $marker ]] || [[ -n "$(find "$GITHUB_WORKSPACE/$target" -maxdepth 1 -cnewer "$marker")" ]]; }; then
+            echo "$target changed, so rust-cache restored an entry"
             exit 0
           fi
           paths+=("$(native "$GITHUB_WORKSPACE/$target")")

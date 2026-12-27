@@ -26,12 +26,6 @@ on:
 permissions:
   contents: read
 
-# A newer push waits for the running snapshot, so a steady stream of merges still
-# completes one.
-concurrency:
-  group: crate-snapshot-${{ github.ref }}
-  cancel-in-progress: false
-
 # Identical to ci.yml's `env:`, because cargo rebuilds a unit whose profile settings differ.
 # ci.yml says why each value is set.
 env:
@@ -47,6 +41,12 @@ jobs:
     name: Snapshot ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    # A newer push waits for the leg that is running, so a steady stream of merges still
+    # completes one. Per leg, because native-c-windows takes over ten minutes, and as one group
+    # for the workflow it held back every other leg of the next push.
+    concurrency:
+      group: crate-snapshot-${{ matrix.name }}-${{ github.ref }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       # Leaves runners free for the merge queue.
@@ -62,7 +62,8 @@ jobs:
           - { name: rust-test-platform, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-identity, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-network, group: workspace-debug, os: ubuntu-latest }
-          - { name: rust-test-prose, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-prose-testing, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-prose-protocol, group: workspace-debug, os: ubuntu-latest }
           - { name: uniffi-cdylib-linux, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-uniffi-production-lint, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-uniffi-production-test, group: workspace-debug, os: ubuntu-latest }
@@ -175,6 +176,9 @@ jobs:
     name: Snapshot ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    concurrency:
+      group: crate-snapshot-${{ matrix.name }}-${{ github.ref }}
+      cancel-in-progress: false
     strategy:
       matrix:
         include:
@@ -218,6 +222,9 @@ jobs:
     name: Snapshot ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    concurrency:
+      group: crate-snapshot-${{ matrix.name }}-${{ github.ref }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -252,6 +259,9 @@ jobs:
     name: Snapshot native-c-windows
     runs-on: windows-latest
     timeout-minutes: 45
+    concurrency:
+      group: crate-snapshot-native-c-windows-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -285,6 +295,9 @@ jobs:
     name: Snapshot native-c-universal2
     runs-on: macos-latest
     timeout-minutes: 45
+    concurrency:
+      group: crate-snapshot-native-c-universal2-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
