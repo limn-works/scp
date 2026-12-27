@@ -180,6 +180,10 @@ impl ActiveKeyExchange for ActiveX25519MlKem768 {
 
 /// ring's cipher suites, signature algorithms and randomness, with no
 /// groups chosen yet.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place a node TLS policy is built (security model spec §9.13)"
+)]
 fn ring_provider() -> CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
@@ -203,6 +207,10 @@ fn website_groups() -> Vec<&'static dyn SupportedKxGroup> {
 }
 
 /// A `ServerConfig` builder on `provider`, limited to `versions`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place a node TLS policy is built (security model spec §9.13)"
+)]
 fn server_builder(
     provider: Arc<CryptoProvider>,
     versions: &[&'static SupportedProtocolVersion],
@@ -211,6 +219,10 @@ fn server_builder(
 }
 
 /// A `ClientConfig` builder on `provider`, limited to `versions`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place a node TLS policy is built (security model spec §9.13)"
+)]
 fn client_builder(
     provider: Arc<CryptoProvider>,
     versions: &[&'static SupportedProtocolVersion],
