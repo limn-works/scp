@@ -2300,18 +2300,18 @@ mod tests {
             matches!(end, ConnectionEnd::Leaked(PoolsError::Close(_))),
             "{end:?}"
         );
-        let second = open_file(&fence, &path).and_then(|c| {
-            c.lock()?
-                .query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
-                .map_err(PoolsError::Open)
-        });
-        let busy = match &second {
-            Err(PoolsError::Open(e) | PoolsError::Key(e)) => {
-                e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
-            }
-            _ => false,
-        };
-        assert!(busy, "the leaked connection keeps the lock: {second:?}");
+        // A zero busy timeout: the lock is never released, so waiting out
+        // `rusqlite`'s five-second default would only delay the refusal.
+        let second = Connection::open(&path)?;
+        second.busy_timeout(Duration::ZERO)?;
+        let read = second.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0));
+        assert_eq!(
+            read.as_ref()
+                .err()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseBusy),
+            "the leaked connection keeps the lock: {read:?}"
+        );
         Ok(())
     }
 }

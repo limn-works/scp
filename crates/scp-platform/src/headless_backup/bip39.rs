@@ -307,22 +307,45 @@ mod tests {
     }
 
     /// A generated passphrase is 12 words of the list whose last four bits
-    /// are the checksum of the first 128, and 1,000 draws are pairwise
-    /// distinct (`09-security-model.md` §9.7.4.1 item 4: at least 128 bits).
+    /// are the checksum of the first 128, and 128 draws are pairwise
+    /// distinct and give each of the 128 bits both values
+    /// (`09-security-model.md` §9.7.4.1 item 4: at least 128 bits). A sound
+    /// generator leaves some bit constant with probability 2^-120.
     #[test]
     fn generated_passphrase_carries_128_bits() -> TestResult {
+        let index_of: std::collections::HashMap<&str, usize> = ENGLISH.lines().zip(0..).collect();
+        let (mut ever_set, mut always_set) = (0u128, u128::MAX);
         let mut seen = std::collections::HashSet::new();
-        for _ in 0..1000 {
+        for _ in 0..128 {
             let passphrase = crate::headless_backup::encrypted::generate_passphrase()?;
             let words: Vec<&str> = passphrase.split(' ').collect();
             assert_eq!(words.len(), 12);
             let mut bits: super::Bits = zeroize::Zeroizing::new([0u8; 35]);
             for (position, word) in words.iter().enumerate() {
-                let index = super::index_of(word).ok_or("a word outside the list")?;
+                let index = *index_of.get(word).ok_or("a word outside the list")?;
                 super::write_index(&mut bits, position * super::WORD_BITS, index);
             }
             assert_eq!(Sha256::digest(&bits[..16])[0] >> 4, bits[16] >> 4);
-            assert!(seen.insert(passphrase.to_string()), "a repeated draw");
+            let entropy = u128::from_be_bytes(bits[..16].try_into()?);
+            assert!(seen.insert(entropy), "a repeated draw");
+            ever_set |= entropy;
+            always_set &= entropy;
+        }
+        assert_eq!(ever_set, u128::MAX, "a bit no draw set");
+        assert_eq!(always_set, 0, "a bit every draw set");
+        Ok(())
+    }
+
+    /// 20,000 draws of the bytes a generated passphrase encodes are pairwise
+    /// distinct, so a source of about 25 bits of randomness or fewer repeats.
+    /// Encoding is what makes a passphrase slow to draw, so this test draws
+    /// the bytes alone.
+    #[test]
+    fn passphrase_entropy_does_not_repeat() -> TestResult {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..20_000 {
+            let entropy = crate::headless_backup::encrypted::passphrase_entropy()?;
+            assert!(seen.insert(*entropy), "a repeated draw");
         }
         Ok(())
     }

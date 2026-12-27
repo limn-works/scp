@@ -169,7 +169,7 @@ base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }
 zeroize = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tokio-util = { workspace = true }
 futures = "0.3"
 # tracing: the push-wake integration test counts the runtime's saga-replay
