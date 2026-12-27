@@ -3,8 +3,10 @@
 //! source (row F36), a corrupting source (F37), and a first-launch source
 //! that withholds an operator's newest events (F38).
 
+use scp_protocol::crypto::anchored_key::FreshState;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::SystemTime;
 
 use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::{Identifier, NodeUrl};
@@ -105,13 +107,17 @@ impl Ctx {
         let state = log.resolved()?;
         let current = current_assignment(
             ReaderGenesis::Held(&held),
-            &[assignment.accept_current(ReaderGenesis::Held(&held), &state)?],
+            &[assignment.accept_current(
+                ReaderGenesis::Held(&held),
+                &FreshState::check(&state, SystemTime::now())?,
+            )?],
             &state,
         )?;
         let request = RecordSigRequest::new(RecordSigRequestConfig {
             record: &record,
             assignment: SigningAssignment::Current(&current),
             operator_state: &state,
+            now: SystemTime::now(),
         })?;
         let signature = sign_prehash_rfc6979(&key(HOST.0), &request.digest())?;
         record.push_signature(request.signed(signature)?)?;

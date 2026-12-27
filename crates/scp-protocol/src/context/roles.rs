@@ -727,16 +727,24 @@ impl CapabilityCeiling {
     ///
     /// [`CeilingFormError::CustomNamesBuiltIn`] for a `Custom` entry whose
     /// string names a built-in in any spelling (§5.3.1.1);
+    /// [`CeilingFormError::CustomParsesToNothing`] for a `Custom` entry
+    /// whose string the capability parser refuses;
     /// [`CeilingFormError::RepeatedName`] when two entries share a colon
     /// form; [`CeilingFormError::NoRfc8785Form`] when the canonicalizer
     /// refuses the array.
     pub fn rfc8785_form(&self) -> Result<Vec<u8>, CeilingFormError> {
         let mut names: Vec<String> = Vec::with_capacity(self.capabilities.len());
         for capability in &self.capabilities {
-            if let Capability::Custom(name) = capability
-                && !matches!(Capability::new(name), Some(Capability::Custom(_)))
-            {
-                return Err(CeilingFormError::CustomNamesBuiltIn { name: name.clone() });
+            if let Capability::Custom(name) = capability {
+                match Capability::new(name) {
+                    Some(Capability::Custom(_)) => {}
+                    Some(_) => {
+                        return Err(CeilingFormError::CustomNamesBuiltIn { name: name.clone() });
+                    }
+                    None => {
+                        return Err(CeilingFormError::CustomParsesToNothing { name: name.clone() });
+                    }
+                }
             }
             names.push(capability.name().into_owned());
         }
@@ -961,6 +969,13 @@ pub enum CeilingFormError {
     /// (§5.3.1.1), so its colon form would be the built-in's.
     #[error("custom ceiling entry {name:?} names a built-in capability")]
     CustomNamesBuiltIn {
+        /// The entry's string.
+        name: String,
+    },
+    /// A `Custom` entry's string is one the capability parser refuses (a
+    /// retired or malformed stem), so no member's reader admits the entry.
+    #[error("custom ceiling entry {name:?} is no capability the parser admits")]
+    CustomParsesToNothing {
         /// The entry's string.
         name: String,
     },
@@ -3851,6 +3866,19 @@ mod tests {
         assert_eq!(
             CapabilityCeiling::new([Capability::MessagesRead]).rfc8785_form(),
             Ok(br#"["messages:read"]"#.to_vec())
+        );
+    }
+
+    /// A `Custom` whose string the parser refuses is refused under its own
+    /// label, not as one that names a built-in.
+    #[test]
+    fn rfc8785_form_refuses_custom_the_parser_refuses() {
+        assert_eq!(Capability::new("tool:register"), None);
+        assert_eq!(
+            CapabilityCeiling::new([Capability::Custom("tool:register".to_owned())]).rfc8785_form(),
+            Err(CeilingFormError::CustomParsesToNothing {
+                name: "tool:register".to_owned(),
+            })
         );
     }
 

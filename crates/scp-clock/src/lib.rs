@@ -6,17 +6,20 @@
 //!
 //! The public API is the [`Clock`] trait with two implementations:
 //! - [`SystemClock`] — production clock backed by [`SystemTime`].
-//! - [`TestClock`] — deterministic clock with manual time control.
+//! - `TestClock` — deterministic clock with manual time control, compiled only
+//!   under `cfg(test)` or the `testing` feature, because a reading set by hand
+//!   answers every expiry and freshness check a shipped build makes.
 //!
 //! The [`MonotonicClock`] trait measures elapsed time that a step of the
 //! wall clock does not move: [`SystemMonotonicClock`] in production, and
-//! [`TestClock`] in tests.
+//! `TestClock` in tests.
 //!
 //! The free functions `now_secs()` / `now_millis()` and `ClockError` are
 //! private implementation details of `SystemClock`. All production code
 //! should use `&dyn Clock` or `SystemClock` directly.
 
 use std::sync::Arc;
+#[cfg(any(test, feature = "testing"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -150,7 +153,8 @@ impl MonotonicClock for SystemMonotonicClock {
     }
 }
 
-/// Test clock with manual time control.
+/// Test clock with manual time control. Only `cfg(test)` and the `testing`
+/// feature compile it, and no shipped artifact enables that feature.
 ///
 /// Time is stored internally in milliseconds. The [`advance`](TestClock::advance)
 /// and [`set`](TestClock::set) methods operate in seconds for convenience;
@@ -161,11 +165,13 @@ impl MonotonicClock for SystemMonotonicClock {
 /// and [`advance_millis`](TestClock::advance_millis) are elapsed time and move
 /// both readings, while [`set`](TestClock::set) is a step of the wall clock
 /// and leaves the monotonic reading where it is.
+#[cfg(any(test, feature = "testing"))]
 pub struct TestClock {
     current_millis: AtomicU64,
     monotonic_millis: AtomicU64,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl TestClock {
     /// Create a new test clock starting at the given seconds.
     #[must_use]
@@ -197,6 +203,7 @@ impl TestClock {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl Clock for TestClock {
     fn now_secs(&self) -> u64 {
         self.current_millis.load(Ordering::Acquire) / 1000
@@ -207,6 +214,7 @@ impl Clock for TestClock {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl MonotonicClock for TestClock {
     fn monotonic_millis(&self) -> u64 {
         self.monotonic_millis.load(Ordering::Acquire)

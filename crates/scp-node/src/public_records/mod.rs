@@ -51,7 +51,7 @@
 //! The positive control: the one public route compiles.
 //!
 //! ```
-//! let _ = scp_protocol::node::SignerCheck::<scp_kel::RetainedChain>::begin;
+//! let _ = scp_protocol::node::SignerCheck::<scp_protocol::crypto::anchored_key::ReadChain>::begin;
 //! ```
 
 mod admission;

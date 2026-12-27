@@ -6,6 +6,7 @@
 use scp_crypto::p256::{P256SecretKey, SeedLabel, verify_prehash_strict};
 use scp_did::Identifier;
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::test_fixtures::{
@@ -225,6 +226,7 @@ fn subscriber_digest_matches_vector_116() -> TestResult {
         submission.check(CheckInput {
             genesis: &held()?,
             sender_role: SenderRole::Subscriber {
+                now: SystemTime::now(),
                 key_state: &other,
                 first_seen: FirstSeen::Unrecorded,
             },

@@ -2,9 +2,11 @@
 //! reader runs (rows F1 to F21), adoption across a restart (F39), a
 //! tampered store (F40), `node_list`, `fallback_set` and `read_policy`.
 
+use scp_protocol::crypto::anchored_key::FreshState;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::{Identifier, KeyCondition, NodeUrl};
@@ -356,13 +358,17 @@ impl Ctx {
                 .ok_or("no carried assignment")?;
             let current = current_assignment(
                 ReaderGenesis::Held(&held),
-                &[carried.accept_current(ReaderGenesis::Held(&held), &state)?],
+                &[carried.accept_current(
+                    ReaderGenesis::Held(&held),
+                    &FreshState::check(&state, SystemTime::now())?,
+                )?],
                 &state,
             )?;
             let request = RecordSigRequest::new(RecordSigRequestConfig {
                 record: &record,
                 assignment: SigningAssignment::Current(&current),
                 operator_state: &state,
+                now: SystemTime::now(),
             })?;
             let host = signer
                 .hosts

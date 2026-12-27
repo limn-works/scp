@@ -32,14 +32,15 @@
 //! `Compromised`, so no input reaches the first-seen refusal.
 
 use std::cell::Cell;
+use std::time::SystemTime;
 
 use libfuzzer_sys::fuzz_target;
 use scp_kel::ResolvedState;
 use scp_protocol::context::{
     CheckInput, CheckedKind, CommitSide, ContextCommitItem, ContextLeafCommitAad, FirstSeen,
-    GOVERNANCE_LEAF_BLOCK_LEN, HeldGenesis, ItemBytes, MEMBER_COMMIT_AAD_LEN, MemberCommitAad, MessageAad,
-    MlsMessageHeader, ReceiptSubject, ReseatRequest, SUBMIT_AD_LEN, SenderRole, Submission,
-    SubmissionError, SubmitAd, SubscriberEnvelope, SubscriberSignatureError,
+    GOVERNANCE_LEAF_BLOCK_LEN, HeldGenesis, ItemBytes, MEMBER_COMMIT_AAD_LEN, MemberCommitAad,
+    MessageAad, MlsMessageHeader, ReceiptSubject, ReseatRequest, SUBMIT_AD_LEN, SenderRole,
+    Submission, SubmissionError, SubmitAd, SubscriberEnvelope, SubscriberSignatureError,
 };
 use scp_protocol::test_kel::incept;
 use sha2::{Digest, Sha256};
@@ -51,9 +52,13 @@ const GENESIS_HASH: [u8; 32] = [
 ];
 
 thread_local! {
-    /// A test identity's resolved key state, for the subscriber role.
-    static KEY_STATE: Option<ResolvedState> =
-        incept(0x01, 0x02, 0x03).ok().and_then(|identity| identity.resolved().ok());
+    /// A test identity's resolved key state, for the subscriber role, and
+    /// the instant just after its resolution, the time every check reads,
+    /// so the state stays fresh however long the run lasts.
+    static KEY_STATE: Option<(ResolvedState, SystemTime)> = incept(0x01, 0x02, 0x03)
+        .ok()
+        .and_then(|identity| identity.resolved().ok())
+        .map(|state| (state, SystemTime::now()));
     /// Subscriber checks refused at the key lookup.
     static SUBSCRIBER_KEY: Cell<u64> = const { Cell::new(0) };
     /// Subscriber checks refused at the signature verification.
@@ -85,7 +90,10 @@ fn check_submission(data: &[u8], submission: &Submission) {
         assert_eq!(checked.submission(), submission);
         assert_eq!(checked.submission_hash(), &own);
         if let CheckedKind::Resubmission { inner } = checked.kind() {
-            assert_eq!(inner.submission().encode().unwrap().as_slice(), submission.side);
+            assert_eq!(
+                inner.submission().encode().unwrap().as_slice(),
+                submission.side
+            );
             assert_eq!(
                 checked.receipt_subject(),
                 ReceiptSubject::Hash(Sha256::digest(&submission.side).into())
@@ -94,13 +102,14 @@ fn check_submission(data: &[u8], submission: &Submission) {
         }
     }
     KEY_STATE.with(|key_state| {
-        let Some(key_state) = key_state else {
+        let Some((key_state, now)) = key_state else {
             return;
         };
         let checked = submission.clone().check(CheckInput {
             genesis: &held,
             sender_role: SenderRole::Subscriber {
                 key_state,
+                now: *now,
                 first_seen: FirstSeen::Unrecorded,
             },
         });

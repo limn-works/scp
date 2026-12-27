@@ -74,6 +74,7 @@ getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] 
 uuid = { version = "1", features = ["v4", "js"] }
 
 [dev-dependencies]
+scp-clock = { workspace = true, features = ["testing"] }
 scp-did = { path = "../scp-did", features = ["testing"] }
 # Deterministic valid P-256 wrapping keys for test groups and KeyPackages.
 scp-crypto = { path = "../scp-crypto", features = ["testing"] }

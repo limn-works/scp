@@ -46,6 +46,13 @@ units of every other leg that shares it: 1.2 GB where one leg needs a fraction o
 complete archive downloads and unpacks in the background while the job installs its
 compiler (`restore --background`, then `finish`).
 
+  save-toolchain, finish-toolchain
+           rustup spends 8 to 10 s of each job on the pinned toolchain, nearly all of it
+           unpacking xz on one core. crate-snapshot.yml archives the installed toolchain with
+           zstd, which unpacks in a second. `restore --background` fetches that archive too,
+           and ./.github/actions/rust-toolchain waits for it before it runs rustup, which then
+           finds the toolchain in place and adds only what it lacks.
+
 With `--tree`, `save` keeps every library under one target directory, third-party ones
 and their build scripts' output included. That is for a leg that restores no rust-cache
 group, whose entry would not fit under the 10 GB GitHub allows the repository's caches.
@@ -91,6 +98,8 @@ MANIFEST = "ci-crate-snapshot.json"
 # Up to five queue entries build at once, and each failure starts the later ones again.
 RUNS_SEARCHED = 25
 PULL_REQUEST_RUNS_SEARCHED = 4
+DOWNLOAD_CONNECTIONS = 8
+DOWNLOAD_PART = 8 * 1024 * 1024
 # The two sources of an archive, as `locate` names them.
 MAIN = "main"
 PULL_REQUEST = "pull request"
@@ -102,6 +111,8 @@ REPOSITORY = "repository"
 TOOL_TARGET = "tools/uniffi-bindgen/target"
 # Starts the last line a restore prints; what follows says whether the archive was complete.
 RESTORED = "restored-complete="
+# The line that ends the log of a toolchain restore.
+TOOLCHAIN_ENDED = "toolchain restore ended"
 # A restore prints this line when no package differs from main's build, so a pull request's job
 # compiles nothing that is worth keeping for its next run.
 CURRENT = "main compiled every crate of this checkout"
@@ -627,6 +638,37 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def ranged(location: str, first: int, last: int) -> urllib.request.Request:
+    return urllib.request.Request(location, headers={"Range": f"bytes={first}-{last}"})
+
+
+def transfer(location: str, packed: Path) -> None:
+    """Write what a storage URL holds to `packed`, over DOWNLOAD_CONNECTIONS connections at once.
+
+    One connection carried 11 to 100 MB/s in the merge queue, and a leg waited up to 36 s for
+    its archives while the runner's network was mostly idle. A server that ignores the range
+    answers 200 with the whole file, and the first connection then writes it all.
+    """
+    with urllib.request.urlopen(ranged(location, 0, DOWNLOAD_PART - 1), timeout=30) as response, packed.open("wb") as out:
+        shutil.copyfileobj(response, out, 1024 * 1024)
+        if response.status != 206:
+            return
+        size = int(response.headers["Content-Range"].rpartition("/")[2])
+        out.truncate(size)
+
+    def part(first: int) -> None:
+        last = min(first + DOWNLOAD_PART, size) - 1
+        with urllib.request.urlopen(ranged(location, first, last), timeout=30) as response, packed.open("r+b") as out:
+            if response.status != 206:
+                raise OSError("the storage server answered a range with the whole file")
+            out.seek(first)
+            shutil.copyfileobj(response, out, 1024 * 1024)
+
+    with concurrent.futures.ThreadPoolExecutor(DOWNLOAD_CONNECTIONS) as pool:
+        # Reading the results raises what a part raised.
+        list(pool.map(part, range(DOWNLOAD_PART, size, DOWNLOAD_PART)))
+
+
 def download(artifact: int, into: Path) -> Path:
     """Fetch an artifact and extract the one archive it holds.
 
@@ -642,8 +684,7 @@ def download(artifact: int, into: Path) -> Path:
             raise
         location = answer.headers["Location"]
     packed = into / "artifact.zip"
-    with urllib.request.urlopen(location, timeout=30) as response, packed.open("wb") as out:
-        shutil.copyfileobj(response, out, 1024 * 1024)
+    transfer(location, packed)
     with zipfile.ZipFile(packed) as listing:
         (entry,) = listing.namelist()
         return Path(listing.extract(entry, into))
@@ -839,18 +880,108 @@ def restore(root: Path, artifacts: str, name: str) -> bool:
     return bool(complete)
 
 
-def background_log() -> Path:
-    return Path(os.environ["RUNNER_TEMP"]) / "ci-crate-snapshot.log"
+def toolchain_name(root: Path) -> str:
+    """The archive of the toolchain rust-toolchain.toml pins, for this runner's system."""
+    pin = tomllib.loads((root / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+    return f"toolchain-{pin}-{os.environ['RUNNER_OS']}-{os.environ['RUNNER_ARCH']}"
+
+
+def save_toolchain(root: Path, archive: Path) -> int:
+    """Archive the directory rustup installed the pinned toolchain into."""
+    installed = Path(run("rustc", "--print", "sysroot", cwd=root).strip())
+    with archive.open("wb") as out:
+        tar = subprocess.Popen(["tar", "-C", installed.parent, "-cf", "-", installed.name], stdout=subprocess.PIPE)
+        subprocess.run(["zstd", "-q", "-T0", "-12", "-c"], stdin=tar.stdout, stdout=out, check=True)
+        if tar.wait():
+            raise OSError(f"tar exited {tar.returncode} reading {installed}")
+    return 0
+
+
+def restore_toolchain(root: Path, artifacts: str) -> None:
+    """Put main's archive of the pinned toolchain where rustup looks for it.
+
+    rustup installs whatever is missing afterwards, so any failure here costs only time. The
+    directory is renamed into place whole, because rustup takes one cut short for installed.
+    """
+    started = time.monotonic()
+    try:
+        artifact = json.loads(artifacts or "{}").get(MAIN, {}).get(toolchain_name(root))
+        if artifact is None:
+            print(f"no archive named {toolchain_name(root)} exists")
+            return
+        home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
+        (home / "toolchains").mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=home) as scratch:
+            archive = download(int(artifact), Path(scratch))
+            downloaded = time.monotonic()
+            unpacked = Path(scratch, "unpacked")
+            unpacked.mkdir()
+            with subprocess.Popen(["zstd", "-q", "-d", "-c", archive], stdout=subprocess.PIPE) as reader:
+                subprocess.run(["tar", "-C", unpacked, "-xf", "-"], stdin=reader.stdout, check=True)
+            if reader.returncode:
+                raise OSError(f"zstd exited {reader.returncode}")
+            (toolchain,) = unpacked.iterdir()
+            place = home / "toolchains" / toolchain.name
+            if place.exists():
+                print(f"{toolchain.name} is already installed")
+                return
+            toolchain.rename(place)
+    except Exception as error:  # noqa: BLE001
+        print(f"::warning::rustup installs the toolchain itself: {type(error).__name__}: {error}")
+        return
+    print(
+        f"{toolchain.name}: downloaded in {downloaded - started:.1f} s, unpacked in {time.monotonic() - downloaded:.1f} s"
+    )
+
+
+def background_log(task: str = "") -> Path:
+    return Path(os.environ["RUNNER_TEMP"]) / f"ci-crate-snapshot{task}.log"
+
+
+def detach(log: Path, *arguments: str) -> None:
+    """Run this script in a process that outlives the step; `wait_for` waits for it."""
+    with log.open("w") as out:
+        process = subprocess.Popen(
+            [sys.executable, __file__, *arguments],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    log.with_suffix(".pid").write_text(str(process.pid))
 
 
 def start(root: Path, artifacts: str, name: str) -> int:
-    """Run `restore` in a process that outlives this step; `finish` waits for it."""
-    command = [sys.executable, __file__, "--root", str(root), "restore", "--name", name, "--artifacts", artifacts]
-    with background_log().open("w") as log:
-        process = subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
-        )
-    background_log().with_suffix(".pid").write_text(str(process.pid))
+    """Restore the leg's archive and the toolchain in the background, each in its own process."""
+    detach(background_log(), "--root", str(root), "restore", "--name", name, "--artifacts", artifacts)
+    detach(background_log("-toolchain"), "--root", str(root), "restore-toolchain", "--artifacts", artifacts)
+    with Path(os.environ["GITHUB_ENV"]).open("a") as variables:
+        variables.write("TOOLCHAIN_RESTORE_STARTED=true\n")
+    return 0
+
+
+def wait_for(log: Path, marker: str, limit: float) -> tuple[str, bool]:
+    """What a background process printed, and whether it got as far as `marker`; stops one that did not."""
+    pid = int(log.with_suffix(".pid").read_text())
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline and marker not in log.read_text():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    text = log.read_text()
+    ended = marker in text
+    if not ended:
+        print(f"::warning::the background restore did not finish within {limit:.0f} s, or died")
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+    return text, ended
+
+
+def finish_toolchain(limit: float) -> int:
+    text, _ = wait_for(background_log("-toolchain"), TOOLCHAIN_ENDED, limit)
+    print(text, end="")
     return 0
 
 
@@ -860,20 +991,7 @@ def finish(limit: float) -> int:
     A restore that runs past the limit is stopped before anything compiles, because a file
     it dated or unpacked later could belong to a crate cargo already looked at.
     """
-    pid = int(background_log().with_suffix(".pid").read_text())
-    deadline = time.monotonic() + limit
-    while time.monotonic() < deadline and RESTORED not in background_log().read_text():
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.1)
-    text = background_log().read_text()
-    ended = RESTORED in text
-    if not ended:
-        print(f"::warning::the background restore did not finish within {limit:.0f} s, or died")
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(pid, signal.SIGKILL)
+    text, ended = wait_for(background_log(), RESTORED, limit)
     print(text.replace(RESTORED, "complete archive: "), end="")
     for name, holds in {"COMPLETE": f"{RESTORED}True" in text, "CURRENT": ended and CURRENT in text}.items():
         if holds:
@@ -903,7 +1021,26 @@ def main() -> int:
     restorer.add_argument("--background", action="store_true", help="return at once; `finish` waits")
     finisher = commands.add_parser("finish")
     finisher.add_argument("--limit", type=float, default=90, help="seconds to wait for a background restore")
+    toolchain_saver = commands.add_parser("save-toolchain")
+    toolchain_saver.add_argument("--archive", type=Path, required=True)
+    commands.add_parser("toolchain-name")
+    toolchain_restorer = commands.add_parser("restore-toolchain")
+    toolchain_restorer.add_argument("--artifacts", required=True)
+    # rustup's own install takes about 10 s, so a slower restore is not worth waiting for.
+    toolchain_finisher = commands.add_parser("finish-toolchain")
+    toolchain_finisher.add_argument("--limit", type=float, default=15)
     args = parser.parse_args()
+    if args.command == "save-toolchain":
+        return save_toolchain(args.root, args.archive)
+    if args.command == "toolchain-name":
+        print(toolchain_name(args.root))
+        return 0
+    if args.command == "restore-toolchain":
+        restore_toolchain(args.root, args.artifacts)
+        print(TOOLCHAIN_ENDED)
+        return 0
+    if args.command == "finish-toolchain":
+        return finish_toolchain(args.limit)
     if args.command == "save":
         return save(args.root, args.workflow, args.name, args.archive, args.tree, ours_only=args.ours_only)
     if args.command == "restore":

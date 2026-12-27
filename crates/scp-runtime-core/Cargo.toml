@@ -26,7 +26,7 @@ ignored = ["polyval"]
 # It reaches `scp-dht/testing` through `scp-runtime-types/testing`. No shipped artifact
 # resolves `scp-runtime-core/testing`, so `scripts/check-shipped-feature-graph.sh` keeps
 # proving `InMemoryDhtClient` absent from every shipped feature graph.
-testing = ["allow_unencrypted_storage", "scp-runtime-types/testing", "scp-crypto/testing", "scp-protocol/testing", "scp-platform/testing", "scp-mls/testing", "scp-sqlite-pools?/testing"]
+testing = ["allow_unencrypted_storage", "scp-runtime-types/testing", "scp-crypto/testing", "scp-protocol/testing", "scp-platform/testing", "scp-mls/testing", "scp-sqlite-pools?/testing", "scp-clock/testing"]
 # Gates `ProtocolRepository::new_for_testing()` — accepts any `Storage` backend
 # without the `EncryptedStorage` bound. Production `ProtocolRepository::new()`
 # requires `EncryptedStorage`. Follows the test-harness feature-gating pattern
@@ -136,6 +136,7 @@ hmac-zeroize = { package = "hmac", version = "0.13", features = ["zeroize"], opt
 sha2-zeroize = { package = "sha2", version = "0.11", default-features = false, features = ["zeroize"], optional = true }
 
 [dev-dependencies]
+scp-clock = { workspace = true, features = ["testing"] }
 # The shared valid-P-256-point test fixture (`scp_crypto::p256::testing`).
 scp-crypto = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

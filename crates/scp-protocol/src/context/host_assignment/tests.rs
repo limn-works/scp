@@ -1,7 +1,9 @@
 //! Host assignment tests (`05-contexts.md` §5.16.5 "Host assignment").
 
+use crate::crypto::anchored_key::FreshState;
 use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::KeyCondition;
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::test_fixtures::{
@@ -178,13 +180,19 @@ fn assignment_digest_writes_assign_seq_big_endian() -> TestResult {
 fn assignment_rejected_after_active_rotation() -> TestResult {
     let id = operator()?;
     let assignment = at_head(&id, 3, HOST_A)?;
-    let accepted = assignment.accept_current(ReaderGenesis::Held(&genesis()), &id.resolved()?)?;
+    let accepted = assignment.accept_current(
+        ReaderGenesis::Held(&genesis()),
+        &FreshState::check(&id.resolved()?, SystemTime::now())?,
+    )?;
     assert_eq!(accepted.order(), (1, 3));
     assert_eq!(accepted.host_key(), &point(HOST_A.0));
     assert_eq!(accepted.host_wrap_key(), &point(HOST_A.1));
     let rotated = id.rotate(ROTATED)?;
     assert_eq!(
-        assignment.accept_current(ReaderGenesis::Held(&genesis()), &rotated.resolved()?),
+        assignment.accept_current(
+            ReaderGenesis::Held(&genesis()),
+            &FreshState::check(&rotated.resolved()?, SystemTime::now())?
+        ),
         Err(HostAssignmentError::Void(VoidCause::ActiveKeyDropped {
             at: 2
         }))
@@ -199,8 +207,10 @@ fn assignment_rejected_for_other_operator() -> TestResult {
     let id = operator()?;
     let other = incept(0x41, 0x42, 0x43)?.install_hosts(&[HOST_A])?;
     assert_eq!(
-        at_head(&id, 0, HOST_A)?
-            .accept_current(ReaderGenesis::Held(&genesis()), &other.resolved()?),
+        at_head(&id, 0, HOST_A)?.accept_current(
+            ReaderGenesis::Held(&genesis()),
+            &FreshState::check(&other.resolved()?, SystemTime::now())?
+        ),
         Err(HostAssignmentError::Key(AnchoredKeyError::IdentityMismatch))
     );
     Ok(())
@@ -212,8 +222,10 @@ fn assignment_rejected_for_other_operator() -> TestResult {
 fn assignment_rejected_with_head_off_chain() -> TestResult {
     let id = operator()?;
     assert_eq!(
-        signed(&id, ACTIVE, [0x22; 32], 0, HOST_A)?
-            .accept_current(ReaderGenesis::Held(&genesis()), &id.resolved()?),
+        signed(&id, ACTIVE, [0x22; 32], 0, HOST_A)?.accept_current(
+            ReaderGenesis::Held(&genesis()),
+            &FreshState::check(&id.resolved()?, SystemTime::now())?
+        ),
         Err(HostAssignmentError::Void(VoidCause::HeadNotOnChain))
     );
     Ok(())
@@ -229,7 +241,10 @@ fn assignment_rejected_high_s() -> TestResult {
     let mut assignment = at_head(&id, 0, HOST_A)?;
     assignment.signature = high_s(&assignment.signature);
     assert_eq!(
-        assignment.accept_current(ReaderGenesis::Held(&genesis()), &id.resolved()?),
+        assignment.accept_current(
+            ReaderGenesis::Held(&genesis()),
+            &FreshState::check(&id.resolved()?, SystemTime::now())?
+        ),
         Err(HostAssignmentError::Signature(P256Error::HighS))
     );
     Ok(())
@@ -240,8 +255,10 @@ fn assignment_rejected_high_s() -> TestResult {
 fn assignment_rejects_active_key_as_host_key() -> TestResult {
     let id = operator()?;
     assert_eq!(
-        at_head(&id, 0, (ACTIVE, HOST_A.1))?
-            .accept_current(ReaderGenesis::Held(&genesis()), &id.resolved()?),
+        at_head(&id, 0, (ACTIVE, HOST_A.1))?.accept_current(
+            ReaderGenesis::Held(&genesis()),
+            &FreshState::check(&id.resolved()?, SystemTime::now())?
+        ),
         Err(HostAssignmentError::Key(
             AnchoredKeyError::HostKeyNotCurrent
         ))
@@ -257,8 +274,10 @@ fn assignment_rejects_active_key_as_host_key() -> TestResult {
 fn assignment_rejects_wrap_key_of_other_host_entry() -> TestResult {
     let id = operator()?;
     assert_eq!(
-        at_head(&id, 0, (HOST_A.0, HOST_B.1))?
-            .accept_current(ReaderGenesis::Held(&genesis()), &id.resolved()?),
+        at_head(&id, 0, (HOST_A.0, HOST_B.1))?.accept_current(
+            ReaderGenesis::Held(&genesis()),
+            &FreshState::check(&id.resolved()?, SystemTime::now())?
+        ),
         Err(HostAssignmentError::HostPairNotListed)
     );
     Ok(())
@@ -272,7 +291,10 @@ fn assignment_rejects_host_key_absent_at_head() -> TestResult {
     let assignment = at_head(&incepted, 0, HOST_A)?;
     let installed = incepted.install_hosts(&[HOST_A])?;
     assert_eq!(
-        assignment.accept_current(ReaderGenesis::Held(&genesis()), &installed.resolved()?),
+        assignment.accept_current(
+            ReaderGenesis::Held(&genesis()),
+            &FreshState::check(&installed.resolved()?, SystemTime::now())?
+        ),
         Err(HostAssignmentError::Key(
             AnchoredKeyError::HostKeyNotCurrent
         ))
@@ -292,19 +314,25 @@ fn assignment_host_key_read_in_operators_log_only() -> TestResult {
     let b = incept(0x41, 0x42, 0x43)?.install_hosts(&[HOST_A])?;
     let assignment = at_head(&v, 0, HOST_A)?;
     assert_eq!(
-        assignment.accept_current(ReaderGenesis::Held(&genesis()), &v.resolved()?),
+        assignment.accept_current(
+            ReaderGenesis::Held(&genesis()),
+            &FreshState::check(&v.resolved()?, SystemTime::now())?
+        ),
         Err(HostAssignmentError::Key(
             AnchoredKeyError::HostKeyNotCurrent
         ))
     );
     assert_eq!(
-        assignment.verify_anchored(&genesis(), &v.resolved()?),
+        assignment.verify_anchored(&genesis(), &v.resolved()?, SystemTime::now()),
         Err(HostAssignmentError::Key(
             AnchoredKeyError::HostKeyNotCurrent
         ))
     );
     assert_eq!(
-        assignment.accept_current(ReaderGenesis::Held(&genesis()), &b.resolved()?),
+        assignment.accept_current(
+            ReaderGenesis::Held(&genesis()),
+            &FreshState::check(&b.resolved()?, SystemTime::now())?
+        ),
         Err(HostAssignmentError::Key(AnchoredKeyError::IdentityMismatch))
     );
     Ok(())
@@ -385,7 +413,10 @@ fn current(
 
 /// Accepts `assignment` at `id`'s state.
 fn accept(assignment: &HostAssignment, id: &Identity) -> TestResult<VerifiedAssignment> {
-    Ok(assignment.accept_current(ReaderGenesis::Held(&genesis()), &id.resolved()?)?)
+    Ok(assignment.accept_current(
+        ReaderGenesis::Held(&genesis()),
+        &FreshState::check(&id.resolved()?, SystemTime::now())?,
+    )?)
 }
 
 /// An assignment at a later key-state head outranks one at an earlier head
@@ -554,7 +585,10 @@ fn root_recovery_keeping_active_voids() -> TestResult {
         Some(VoidCause::RootRecovered { at: 2 })
     );
     assert_eq!(
-        assignment.accept_current(ReaderGenesis::Held(&genesis()), &recovered.resolved()?),
+        assignment.accept_current(
+            ReaderGenesis::Held(&genesis()),
+            &FreshState::check(&recovered.resolved()?, SystemTime::now())?
+        ),
         Err(HostAssignmentError::Void(VoidCause::RootRecovered {
             at: 2
         }))
@@ -642,7 +676,7 @@ fn honest_pre_rotation_host_change_record_accepted_from_backlog() -> TestResult 
     let assignment = at_head(&id, 0, HOST_A)?;
     let rotated = id.rotate(ROTATED)?;
     let state = rotated.resolved()?;
-    let anchored = assignment.verify_anchored(&genesis(), &state)?;
+    let anchored = assignment.verify_anchored(&genesis(), &state, SystemTime::now())?;
     assert_eq!(anchored.assignment(), &assignment);
     assert_eq!(anchored.host_key(), &point(HOST_A.0));
     assert_eq!(anchored.host_wrap_key(), &point(HOST_A.1));
@@ -653,7 +687,7 @@ fn honest_pre_rotation_host_change_record_accepted_from_backlog() -> TestResult 
     let mut forged = assignment;
     forged.assign_seq = 1;
     assert_eq!(
-        forged.verify_anchored(&genesis(), &state),
+        forged.verify_anchored(&genesis(), &state, SystemTime::now()),
         Err(HostAssignmentError::Signature(
             P256Error::VerificationFailed
         ))
@@ -718,7 +752,7 @@ fn current_assignment_refuses_mixed_contexts() -> TestResult {
         sign_prehash_rfc6979(&key(ACTIVE), &elsewhere.assignment_digest(&other_genesis))?;
     let there = elsewhere.accept_current(
         ReaderGenesis::Held(&HeldGenesis::for_testing(other_genesis)),
-        &id.resolved()?,
+        &FreshState::check(&id.resolved()?, SystemTime::now())?,
     )?;
     assert_eq!(
         current(&[here, there], &id)?,
@@ -740,7 +774,7 @@ fn accepted_elsewhere(
         sign_prehash_rfc6979(&key(ACTIVE), &elsewhere.assignment_digest(&other_genesis))?;
     Ok(elsewhere.accept_current(
         ReaderGenesis::Held(&HeldGenesis::for_testing(other_genesis)),
-        &id.resolved()?,
+        &FreshState::check(&id.resolved()?, SystemTime::now())?,
     )?)
 }
 
@@ -768,7 +802,8 @@ fn current_assignment_refuses_other_context() -> TestResult {
 #[test]
 fn anchored_assignment_names_its_context() -> TestResult {
     let id = operator()?;
-    let anchored = at_head(&id, 0, HOST_A)?.verify_anchored(&genesis(), &id.resolved()?)?;
+    let anchored =
+        at_head(&id, 0, HOST_A)?.verify_anchored(&genesis(), &id.resolved()?, SystemTime::now())?;
     assert_eq!(anchored.genesis_hash(), &GENESIS);
     Ok(())
 }
@@ -786,7 +821,7 @@ fn anchored_assignment_after_active_key_compromised() -> TestResult {
     let assignment = at_head(&id, 0, HOST_A)?;
     let compromised = id.rotate_dropping(ROTATED, KeyCondition::Compromised)?;
     let state = compromised.resolved()?;
-    let anchored = assignment.verify_anchored(&genesis(), &state)?;
+    let anchored = assignment.verify_anchored(&genesis(), &state, SystemTime::now())?;
     assert_eq!(anchored.assignment(), &assignment);
     assert_eq!(anchored.genesis_hash(), &GENESIS);
     assert_eq!(
@@ -877,7 +912,7 @@ fn in_force(
         .collect();
     let set = in_force_set(operators).map_err(|_| InForceError::NoStartRecord)?;
     let states = in_force_states(operators).map_err(|_| InForceError::MissingState)?;
-    assignments_in_force_at(&genesis(), &set, &at, position, &states)
+    assignments_in_force_at(&genesis(), &set, &at, position, &states, SystemTime::now())
 }
 
 /// The assignments of `result`, each checked to be for `position`.
@@ -987,9 +1022,14 @@ fn address_record_higher_assignment_not_returned() -> TestResult {
     let current = current_assignment(
         ReaderGenesis::Held(&genesis()),
         &[
-            assignment_of(&operators[0], 0, 0)?
-                .accept_current(ReaderGenesis::Held(&genesis()), state)?,
-            from_address_record.accept_current(ReaderGenesis::Held(&genesis()), state)?,
+            assignment_of(&operators[0], 0, 0)?.accept_current(
+                ReaderGenesis::Held(&genesis()),
+                &FreshState::check(state, SystemTime::now())?,
+            )?,
+            from_address_record.accept_current(
+                ReaderGenesis::Held(&genesis()),
+                &FreshState::check(state, SystemTime::now())?,
+            )?,
         ],
         state,
     )?;
@@ -1166,6 +1206,62 @@ fn host_change_of_non_operator_refused() -> TestResult {
     assert_eq!(
         in_force(&operators, &[(1, &start), (3, &change)], 3).err(),
         Some(InForceError::NotGenesisOperator)
+    );
+    Ok(())
+}
+
+/// `09-security-model.md` §9.7.1, log-anchored class: an assignment read as
+/// log-anchored evidence verifies under an operator state fresh at the
+/// reader's time, at the last instant inside
+/// `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`, and is refused at the bound
+/// itself.
+#[test]
+fn anchored_assignment_refused_under_stale_operator_state() -> TestResult {
+    let id = operator()?;
+    let assignment = at_head(&id, 0, HOST_A)?;
+    let at = SystemTime::now();
+    let state = id.resolved_at(at)?;
+    let (inside, past) = crate::test_kel::freshness_edges(at);
+    assert_eq!(
+        assignment
+            .verify_anchored(&genesis(), &state, inside)?
+            .assignment(),
+        &assignment
+    );
+    assert_eq!(
+        assignment.verify_anchored(&genesis(), &state, past),
+        Err(HostAssignmentError::Key(AnchoredKeyError::StaleKeyState))
+    );
+    Ok(())
+}
+
+/// `09-security-model.md` §9.7.1, attestation class: a reader accepts an
+/// assignment as current only over an operator state the freshness check
+/// passed, so a state exactly `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`
+/// old yields no `FreshState` and no current assignment, and the same state
+/// at the last instant inside the bound does.
+#[test]
+fn current_assignment_needs_a_fresh_operator_state() -> TestResult {
+    let id = operator()?;
+    let assignment = at_head(&id, 0, HOST_A)?;
+    let at = SystemTime::now();
+    let state = id.resolved_at(at)?;
+    let (inside, past) = crate::test_kel::freshness_edges(at);
+    assert_eq!(
+        assignment
+            .accept_current(
+                ReaderGenesis::Held(&genesis()),
+                &FreshState::check(&state, inside)?
+            )?
+            .assignment(),
+        &assignment
+    );
+    assert_eq!(
+        FreshState::check(&state, past)
+            .map_err(HostAssignmentError::Key)
+            .and_then(|fresh| assignment.accept_current(ReaderGenesis::Held(&genesis()), &fresh))
+            .err(),
+        Some(HostAssignmentError::Key(AnchoredKeyError::StaleKeyState))
     );
     Ok(())
 }

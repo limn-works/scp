@@ -22,6 +22,8 @@
 //! [`select_address_record`], and publishes to and queries the nodes
 //! [`address_record_nodes`] names.
 
+use std::time::SystemTime;
+
 use scp_did::{Identifier, NodeUrl};
 use sha2::{Digest, Sha256};
 
@@ -42,7 +44,7 @@ use super::host_assignment::{
 use super::node_address::{NodeAddress, NodeAddressError};
 use super::submission::HeldGenesis;
 use crate::bytes::Reader;
-use crate::crypto::anchored_key::current_host;
+use crate::crypto::anchored_key::{FreshState, current_host};
 use crate::node::service::VerifiedServiceRecord;
 
 /// The domain separator of `address_digest`.
@@ -552,6 +554,9 @@ pub struct AddressAcceptanceInput<'a> {
     pub accepted: &'a [AcceptedAddressRecord],
     /// The reader's latest adopted key state of each operator.
     pub operator_states: &'a OperatorStates,
+    /// The reader's current time, at which each operator state must be
+    /// fresh (`09-security-model.md` §9.7.1).
+    pub now: SystemTime,
     /// The key-state head of the last record the reader accepted from each
     /// operator.
     pub last_accepted_heads: &'a [LastAcceptedHead],
@@ -656,8 +661,10 @@ pub fn accept_address_record(
             .operator_states
             .get(&assignment.operator)
             .ok_or(AddressRecordError::NoStateForOperator)?;
+        let fresh = FreshState::check(state, input.now)
+            .map_err(|stale| AddressRecordError::Assignment(HostAssignmentError::Key(stale)))?;
         let accepted = assignment
-            .accept_current(ReaderGenesis::Held(input.genesis), state)
+            .accept_current(ReaderGenesis::Held(input.genesis), &fresh)
             .map_err(AddressRecordError::Assignment)?;
         let pool = pool_for(
             &assignment.operator,
@@ -667,7 +674,7 @@ pub fn accept_address_record(
         );
         let current = current_over(input.genesis, assignment, &pool, state)
             .ok_or(AddressRecordError::NotCurrent)?;
-        current_host(state, &assignment.operator, &assignment.host_key)
+        current_host(&fresh, &assignment.operator, &assignment.host_key)
             .map_err(|_| AddressRecordError::HostKeyNotCurrent)?;
         verified.push(accepted);
         currents.push(current);
@@ -680,6 +687,7 @@ pub fn accept_address_record(
             operator_set: input.operator_set,
             signers: SignerAssignments::Current(&currents),
             operator_states: input.operator_states,
+            now: input.now,
             last_accepted_heads: input.last_accepted_heads,
         },
     )
@@ -726,6 +734,10 @@ pub struct AddressSelectionInput<'a> {
     pub held: &'a [VerifiedAssignment],
     /// The reader's latest adopted key state of each operator.
     pub operator_states: &'a OperatorStates,
+    /// The reader's current time, at which each operator state must be
+    /// fresh (`09-security-model.md` §9.7.1): a host key read from a state
+    /// that is not stays `Current` for no selection.
+    pub now: SystemTime,
 }
 
 /// Whether `candidate` names exactly `input.operator_set`, and every assignment of `candidate` is its operator's current
@@ -743,7 +755,9 @@ fn is_current(
             };
             let pool = pool_for(&assignment.operator, input.held, accepted, None);
             current_over(input.genesis, assignment, &pool, state).is_some()
-                && current_host(state, &assignment.operator, &assignment.host_key).is_ok()
+                && FreshState::check(state, input.now).is_ok_and(|fresh| {
+                    current_host(&fresh, &assignment.operator, &assignment.host_key).is_ok()
+                })
         })
 }
 

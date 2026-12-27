@@ -19,6 +19,8 @@
 //! ascending byte order of operators, one per operator
 //! (`09-security-model.md` §9.9.3, §9.18.11).
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
@@ -30,7 +32,9 @@ use super::host_assignment::{
 };
 use super::submission::{CheckedSubmission, ItemBytes, ItemKind, ReceiptSubject};
 use crate::bytes::Reader;
-use crate::crypto::anchored_key::{AnchoredHost, AnchoredKeyError, current_host, host_entry_at};
+use crate::crypto::anchored_key::{
+    AnchoredHost, AnchoredKeyError, FreshState, current_host, host_entry_at,
+};
 
 /// The `previous_hash` of the entry at position 0: SHA-256 of the one byte
 /// 0x00.
@@ -651,6 +655,10 @@ pub struct RecordSigRequestConfig<'a> {
     /// The adopted key-event log of the assigning operator; the request is
     /// made at its head.
     pub operator_state: &'a ResolvedState,
+    /// The signer's current time, at which `operator_state` must be fresh
+    /// (`09-security-model.md` §9.7.1): a host key an older state lists
+    /// `Current` may be one a later event dropped.
+    pub now: SystemTime,
 }
 
 /// Why the operator's key state at its head no longer supports an
@@ -665,6 +673,11 @@ pub enum StaleCause {
     /// (§5.16.5 "Acceptance" condition 2).
     #[error("the host key is not Current in a host role")]
     HostKeyNotCurrent,
+    /// The operator's key state is not fresh at the signer's current time
+    /// (`09-security-model.md` §9.7.1, §9.18.7), so its head reads no key
+    /// `Current`.
+    #[error("the operator's key state is not fresh")]
+    KeyStateNotFresh,
 }
 
 /// Why no record signature can be requested under an assignment.
@@ -719,8 +732,8 @@ impl RecordSigRequest {
     /// record's signer rule takes; `operator_state` is the assignment's
     /// operator's; the record's context is the assignment's; the assignment
     /// is in force at the record's position, or the record carries it; the
-    /// assignment is not void at the head; and the host key is `Current` in
-    /// a host role there.
+    /// assignment is not void at the head; `operator_state` is fresh at
+    /// `now`; and the host key is `Current` in a host role there.
     ///
     /// # Errors
     ///
@@ -729,13 +742,14 @@ impl RecordSigRequest {
     /// [`RecordSigRequestError::ContextMismatch`],
     /// [`RecordSigRequestError::PositionMismatch`],
     /// [`RecordSigRequestError::NotCarried`], and
-    /// [`RecordSigRequestError::Stale`] with [`StaleCause::Void`] or
-    /// [`StaleCause::HostKeyNotCurrent`].
+    /// [`RecordSigRequestError::Stale`] with [`StaleCause::Void`],
+    /// [`StaleCause::KeyStateNotFresh`] or [`StaleCause::HostKeyNotCurrent`].
     pub fn new(config: RecordSigRequestConfig<'_>) -> Result<Self, RecordSigRequestError> {
         let RecordSigRequestConfig {
             record,
             assignment,
             operator_state,
+            now,
         } = config;
         // The pairing is checked before anything is read, so no caller signs
         // a node-list record under an assignment in force or a chain entry
@@ -777,9 +791,11 @@ impl RecordSigRequest {
         if let Some(cause) = void {
             return Err(RecordSigRequestError::Stale(StaleCause::Void(cause)));
         }
+        let fresh = FreshState::check(operator_state, now)
+            .map_err(|_| RecordSigRequestError::Stale(StaleCause::KeyStateNotFresh))?;
         // `current_host` fails on another identity, which `void_cause`
         // excluded, and on a host key not `Current` in a host role.
-        let entry = current_host(operator_state, &held.operator, &held.host_key)
+        let entry = current_host(&fresh, &held.operator, &held.host_key)
             .map_err(|_| RecordSigRequestError::Stale(StaleCause::HostKeyNotCurrent))?;
         Ok(Self {
             operator: held.operator,
@@ -1203,18 +1219,17 @@ impl ReceivedRecordSig {
         &self,
         record: &dyn SignedRecord,
         operator_state: &ResolvedState,
+        now: SystemTime,
     ) -> Result<CountedRecordSig, RecordSigError> {
         let record_digest = record.record_digest();
         if operator_state.identifier() != &self.operator {
             return Err(RecordSigError::OperatorMismatch);
         }
-        let (entry, standing) = match host_entry_at(
-            operator_state,
-            &self.operator,
-            &self.key_state_head,
-            &self.host_key,
-        )
-        .map_err(RecordSigError::Key)?
+        let (entry, standing) = match FreshState::check(operator_state, now)
+            .and_then(|fresh| {
+                host_entry_at(&fresh, &self.operator, &self.key_state_head, &self.host_key)
+            })
+            .map_err(RecordSigError::Key)?
         {
             AnchoredHost::Uncompromised(entry) => (entry, HostKeyStanding::Uncompromised),
             AnchoredHost::Compromised { entry, from } => {

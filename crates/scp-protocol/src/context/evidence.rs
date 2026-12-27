@@ -974,7 +974,7 @@ const fn finish(reader: &Reader<'_>) -> Result<(), EvidenceError> {
 
 mod verify;
 
-pub use verify::{EvidenceCheck, EvidenceRecord, EvidenceVerifyError, VerifiedEvidence};
+pub use verify::{ActId, EvidenceCheck, EvidenceRecord, EvidenceVerifyError, VerifiedEvidence};
 
 #[cfg(test)]
 mod tests;

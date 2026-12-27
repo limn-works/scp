@@ -1,5 +1,7 @@
-//! Cross-validation of `scp_protocol::crypto::hpke::p256` against the
-//! `hpke-rs` RFC 9180 reference implementation.
+//! Cross-validation of `scp_protocol::crypto::hpke::p256` and
+//! `scp_protocol::crypto::hpke::mlkem1024p384` against the `hpke-rs` RFC 9180
+//! reference implementation: its `RustCrypto` backend for the P-256 suite, and
+//! its libcrux backend with `draft-ietf-hpke-pq` for MLKEM1024-P384.
 //!
 //! These tests are the independent backstop for the hand-implemented HPKE
 //! core: any transcription or composition error that the Appendix A.3 KATs
@@ -9,9 +11,11 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use hpke_rs::hpke_types::{AeadAlgorithm, KdfAlgorithm, KemAlgorithm};
+use hpke_rs::libcrux::HpkeLibcrux;
 use hpke_rs::{Hpke, HpkePrivateKey, HpkePublicKey, Mode};
 use hpke_rs_rust_crypto::HpkeRustCrypto;
 use rand::rngs::OsRng;
+use scp_crypto::mlkem1024p384::{MlKem1024P384Enc, MlKem1024P384PrivateKey, decapsulate};
 use scp_protocol::crypto::hpke;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -24,6 +28,84 @@ fn ref_hpke_p256() -> Hpke<HpkeRustCrypto> {
         KdfAlgorithm::HkdfSha256,
         AeadAlgorithm::Aes128Gcm,
     )
+}
+
+/// The §9.5 post-quantum suite under the `hpke-rs` reference implementation:
+/// MLKEM1024-P384, HKDF-SHA384, AES-256-GCM, Base mode.
+fn ref_hpke_mlkem1024p384() -> Hpke<HpkeLibcrux> {
+    Hpke::<HpkeLibcrux>::new(
+        Mode::Base,
+        KemAlgorithm::MlKem1024P384,
+        KdfAlgorithm::HkdfSha384,
+        AeadAlgorithm::Aes256Gcm,
+    )
+}
+
+/// PQ-004 criterion 2, cross-checked: our MLKEM1024-P384 `seal` opens under
+/// the reference, and the reference's seal opens under our software and
+/// custody open paths, where the reference's private key is our 32-byte seed.
+/// The reference's `DeriveKeyPair` gives the public key ours does for the same
+/// `ikm`.
+#[test]
+fn mlkem1024p384_round_trips_against_reference() -> TestResult {
+    let cases: &[(&[u8], &[u8], &[u8])] = &[
+        (b"", b"", b"x"),
+        (b"scp-sender-key-v1", b"aad", &[0x5A; 32]),
+        (b"info", b"", &[0xAB; 257]),
+    ];
+    for (idx, (info, aad, pt)) in cases.iter().enumerate() {
+        let key = MlKem1024P384PrivateKey::generate()?;
+        let public = key.public_key();
+
+        // Ours → reference.
+        let (enc, ct) = hpke::mlkem1024p384::seal(&public, info, aad, pt)?;
+        assert_eq!(enc.as_bytes().len(), hpke::mlkem1024p384::ENC_LEN);
+        assert_eq!(ct.len(), pt.len() + hpke::mlkem1024p384::TAG_LEN);
+        let recovered = ref_hpke_mlkem1024p384()
+            .open(
+                enc.as_bytes(),
+                &HpkePrivateKey::new(key.seed().to_vec()),
+                info,
+                aad,
+                &ct,
+                None,
+                None,
+                None,
+            )
+            .map_err(|e| format!("case {idx}: reference open: {e:?}"))?;
+        assert_eq!(recovered.as_slice(), *pt, "case {idx}: ours → reference");
+
+        // Reference → ours, software and custody paths.
+        let (ref_enc, ref_ct) = ref_hpke_mlkem1024p384()
+            .seal(
+                &HpkePublicKey::new(public.as_bytes().to_vec()),
+                info,
+                aad,
+                pt,
+                None,
+                None,
+                None,
+            )
+            .map_err(|e| format!("case {idx}: reference seal: {e:?}"))?;
+        let got = hpke::mlkem1024p384::open(&key, &ref_enc, info, aad, &ref_ct)?;
+        assert_eq!(got.as_slice(), *pt, "case {idx}: reference → ours");
+        let shared = decapsulate(&key, &MlKem1024P384Enc::from_bytes(&ref_enc)?);
+        let got =
+            hpke::mlkem1024p384::custody::open_with_shared_secret(&shared, info, aad, &ref_ct)?;
+        assert_eq!(got.as_slice(), *pt, "case {idx}: reference → custody");
+    }
+
+    let ikm = [0x42u8; 48];
+    let reference = ref_hpke_mlkem1024p384()
+        .derive_key_pair(&ikm)
+        .map_err(|e| format!("reference DeriveKeyPair: {e:?}"))?;
+    let ours = scp_crypto::mlkem1024p384::derive_key_pair(&ikm)?;
+    assert_eq!(
+        reference.public_key().as_slice(),
+        ours.public_key().as_bytes().as_slice(),
+        "DeriveKeyPair public key"
+    );
+    Ok(())
 }
 
 /// A fresh recipient: a uniformly random scalar in [1, n − 1]. The

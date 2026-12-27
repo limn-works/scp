@@ -60,6 +60,7 @@ getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] 
 uuid = { version = "1", features = ["v4", "js"] }
 
 [dev-dependencies]
+scp-clock = { workspace = true, features = ["testing"] }
 # The shared valid-P-256-point test fixture (`scp_crypto::p256::testing`).
 scp-crypto = { path = "../scp-crypto", features = ["testing"] }
 serde_json = { workspace = true }
@@ -71,8 +72,11 @@ scp-event-log = { path = "../scp-event-log", features = ["testing"] }
 # for the hand-implemented `crypto::hpke` core. Already present in Cargo.lock
 # via openmls; dev-deps never ship in production or wasm32 builds. MPL-2.0
 # (allowed in deny.toml). Gated #[cfg(not(target_arch = "wasm32"))] in the
-# oracle test so `cargo check --target wasm32` is unaffected.
-hpke-rs = "0.8"
+# oracle test so `cargo check --target wasm32` is unaffected. The `libcrux`
+# backend with `draft-ietf-hpke-pq` is the oracle for the MLKEM1024-P384 suite
+# (KEM 0x0051, draft-ietf-hpke-pq-05); the RustCrypto backend below stays the
+# P-256 suite's oracle.
+hpke-rs = { version = "0.8.3", features = ["libcrux", "draft-ietf-hpke-pq"] }
 hpke-rs-rust-crypto = "0.8"
 # Parses the `context::key_positions` sources in the structural test that
 # the verifier reads no outside source.

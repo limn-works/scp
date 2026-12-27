@@ -344,6 +344,18 @@ impl ResolvedState {
     }
 }
 
+/// Whether a chain read at `resolved_at`, with no resolution of its own, is
+/// fresh at `now` (`09-security-model.md` §9.18.7): the comparison
+/// [`ResolvedState::is_fresh`] makes for a resolution.
+///
+/// Less than [`MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`] has passed, and
+/// `now` does not precede `resolved_at`, because a clock stepped backward
+/// would otherwise extend that bound.
+#[must_use]
+pub fn is_fresh_at(resolved_at: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(resolved_at).is_ok_and(|d| d < STALENESS)
+}
+
 /// Three facts about the resolved chain that `05-contexts.md` §5.16.5 "Host
 /// assignment" composes into its void rule: the position of a key-state
 /// head, the latest `RootRecovery`, and the first event after a position

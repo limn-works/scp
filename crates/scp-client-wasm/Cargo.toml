@@ -90,6 +90,7 @@ getrandom = { version = "0.2", features = ["js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 
 [dev-dependencies]
+scp-clock = { workspace = true, features = ["testing"] }
 # The host-surface integration test drives did:key fixtures through the exposed
 # WasmScpClient, so it needs the testing DID formats enabled.
 scp-client = { path = "../scp-client", features = ["testing"] }

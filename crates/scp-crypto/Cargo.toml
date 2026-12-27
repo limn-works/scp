@@ -1,7 +1,7 @@
 [package]
 name = "scp-crypto"
 version = "0.1.0-beta.2"
-description = "Low-level cryptographic anchor (Ed25519 verification, P-256 primitives, P-384 verification) for SCP (Shared Context Protocol)"
+description = "Low-level cryptographic anchor (Ed25519 verification, P-256 primitives, P-384, the ML-DSA-87 and P-384 composite signature, and the MLKEM1024-P384 KEM) for SCP (Shared Context Protocol)"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -32,9 +32,21 @@ zeroize = { workspace = true }
 # P-256 primitives (§9.5, §9.10.4): signing, strict/lenient verification, ECDH,
 # SEC1 point validation, and the FIPS 186-5 A.2.1 seed-to-scalar step.
 p256 = { workspace = true }
-# P-384 verification (§9.3.1 App Attest check 3): the App Attestation Root CA
-# and its intermediate hold P-384 keys. SCP signs nothing with P-384.
+# P-384 (§9.3.1 App Attest check 3, §9.5): verification of the App Attestation
+# Root CA and its intermediate, the ECDSA part of the composite signature
+# (`composite`), and the ECDH part of the MLKEM1024-P384 KEM (`mlkem1024p384`).
 p384 = { workspace = true }
+# ML-DSA-87, the post-quantum part of the composite signature (§9.5, `composite`).
+ml-dsa = { workspace = true }
+# ML-KEM-1024, the post-quantum part of the MLKEM1024-P384 KEM (§9.5,
+# `mlkem1024p384`).
+libcrux-ml-kem = { workspace = true }
+# SHA3-256 and SHAKE256 of the MLKEM1024-P384 KEM (`mlkem1024p384`).
+libcrux-sha3 = { workspace = true }
+# The rand_core 0.10 `TryCryptoRng` (`getrandom::SysRng`) that ml-dsa's hedged
+# `sign_randomized` draws its 32 random bytes from (§9.5: "from the operating
+# system's random source"). Already in the graph through openmls_rust_crypto.
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
 # The RNG trait `P256SecretKey::random` takes. p256 0.14 re-exports rand_core 0.10,
 # which `rand` 0.8 (`rand::rngs::OsRng`, the workspace RNG) does not implement, so
 # the key draw names the 0.6 trait directly. The `getrandom` feature gives
@@ -59,8 +71,10 @@ aes = { workspace = true, features = ["zeroize"] }
 # this crate's own `rand_core` dependency enables, as rand 0.8 and aes-gcm 0.10
 # (via crypto-common 0.1) do elsewhere in the graph. Select the JS backend here,
 # as scp-protocol and scp-client do.
+# getrandom 0.4 (ml-dsa's randomness, above) needs its `wasm_js` backend there too.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 rand = { workspace = true }

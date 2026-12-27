@@ -11,7 +11,11 @@
 # `CARGO_NET_RETRY` and `CARGO_NET_OFFLINE` it saw. The stub sleep records the seconds it
 # was asked to wait.
 #
-# WHAT EACH CASE PROVES. An offline `cargo fetch --locked` runs first, and when it succeeds
+# WHAT EACH CASE PROVES. When the cargo home holds an archive of every registry package the
+# Cargo.lock names and `cargo update --workspace --locked` resolves it offline, the step ends without a
+# fetch or a metadata call, unless `CARGO_FETCH_UNPACK=all` asks for every package unpacked;
+# an absent or empty archive or a failed resolve leads to the fetch below.
+# An offline `cargo fetch --locked` runs first, and when it succeeds
 # no online one does. Otherwise the fetch runs `cargo fetch --locked` with `CARGO_NET_RETRY=10`,
 # stops an attempt that outlives its time limit,
 # retries a failed attempt and stops at the first success, waiting 10, 20 and 40 seconds
@@ -106,6 +110,13 @@ ERR
         fi
         exit 0
         ;;
+    update)
+        if [[ ${CARGO_NET_OFFLINE:-} != true || -n ${STUB_UPDATE_FAILS:-} ]]; then
+            echo "error: failed to load source for dependency \`openmls\` (offline)" >&2
+            exit 101
+        fi
+        exit 0
+        ;;
     metadata)
         if [[ -n ${STUB_METADATA_FAILS:-} ]]; then
             echo "error: no matching package named \`wasm-bindgen\` found (offline)" >&2
@@ -138,7 +149,8 @@ case_number=0
 # in WORKDIR (default `.`). Sets OUT, RC, STATE, CHECKOUT and ENVFILE. The first argument is
 # the directory argument passed to fetch.sh, the second the toolchain argument; the rest
 # are VAR=value pairs for the environment of that one run. `GITHUB_ENV=<absent>` runs with
-# no GITHUB_ENV, `GITHUB_OUTPUT=<absent>` with no GITHUB_OUTPUT. HOME is the checkout and
+# no GITHUB_ENV, `GITHUB_OUTPUT=<absent>` with no GITHUB_OUTPUT, and `STUB_LOCK=<text>` is
+# the checkout's Cargo.lock. HOME is the checkout and
 # CARGO_HOME is unset unless a pair sets it. Sets OUTFILE to the GITHUB_OUTPUT file.
 run_fetch() {
     local directory=$1 toolchain=$2
@@ -161,13 +173,15 @@ run_fetch() {
             with_env=0
         elif [[ $pair == "GITHUB_OUTPUT=<absent>" ]]; then
             with_output=0
+        elif [[ $pair == STUB_LOCK=* ]]; then
+            printf '%s\n' "${pair#STUB_LOCK=}" > "$CHECKOUT/Cargo.lock"
         else
             env_args+=("$pair")
         fi
     done
     if (( with_env )); then env_args+=(GITHUB_ENV="$ENVFILE"); fi
     if (( with_output )); then env_args+=(GITHUB_OUTPUT="$OUTFILE"); fi
-    OUT=$(cd "$CHECKOUT" && env -u CARGO_NET_OFFLINE -u GITHUB_ENV -u GITHUB_OUTPUT -u CARGO_HOME -u CARGO_FETCH_RETRY_DELAY_SECONDS -u CARGO_FETCH_ATTEMPT_SECONDS \
+    OUT=$(cd "$CHECKOUT" && env -u CARGO_NET_OFFLINE -u GITHUB_ENV -u GITHUB_OUTPUT -u CARGO_HOME -u CARGO_FETCH_RETRY_DELAY_SECONDS -u CARGO_FETCH_ATTEMPT_SECONDS -u CARGO_FETCH_UNPACK \
         PATH="$STUB_BIN:$PATH" STUB_STATE="$STATE" ${env_args[@]+"${env_args[@]}"} \
         bash "$FETCH" "$directory" "$toolchain" 2>&1)
     RC=$?
@@ -309,7 +323,95 @@ rc=1
 report "an attempt that hangs is stopped after its limit and retried" $rc \
     "rc=$RC fetches=$(fetch_calls) sleeps=$(sleeps) out=$OUT"
 
-# 20. A git dependency's locked commit is fetched alone, into the database directory cargo
+# 20-25. A cargo home with an archive for each package, in $TMP_PARENT/home, against a
+#        lockfile naming two registry packages, a git dependency and a workspace member.
+LOCK='version = 4
+
+[[package]]
+name = "aes"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "openmls"
+version = "0.7.0"
+source = "git+https://github.com/openmls/openmls?rev=be248d4b#be248d4b"
+
+[[package]]
+name = "scp-core"
+version = "0.1.0"
+
+[[package]]
+name = "tokio"
+version = "1.48.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"'
+ARCHIVES="$TMP_PARENT/home/registry/cache/index.crates.io-1949cf8c6b5b557f"
+mkdir -p "$ARCHIVES"
+printf 'x' > "$ARCHIVES/aes-0.8.4.crate"
+printf 'x' > "$ARCHIVES/tokio-1.48.0.crate"
+run_locked() { run_fetch . "" STUB_CACHED=1 CARGO_HOME="$TMP_PARENT/home" STUB_LOCK="$LOCK" "$@"; }
+unpacks() { command grep -qx '|true|fetch --locked' "$STATE/calls" && command grep -q '|true|metadata --locked' "$STATE/calls"; }
+
+run_locked
+rc=1
+if [[ $RC -eq 0 ]] && ! any_fetch && ! command grep -q metadata "$STATE/calls" && env_written &&
+    output_is "$TMP_PARENT/home" &&
+    command grep -qx '|true|update --workspace --locked' "$STATE/calls" &&
+    command grep -q 'nothing unpacked yet' <<<"$OUT"; then
+    rc=0
+fi
+report "a cargo home with every archive is proven offline without unpacking a package" $rc \
+    "rc=$RC calls=$(tr '\n' ';' < "$STATE/calls") out=$OUT"
+
+run_locked CARGO_FETCH_UNPACK=all
+rc=1
+[[ $RC -eq 0 ]] && unpacks && env_written && rc=0
+report "CARGO_FETCH_UNPACK=all unpacks a cargo home that is complete" $rc "rc=$RC calls=$(tr '\n' ';' < "$STATE/calls")"
+
+run_locked STUB_UPDATE_FAILS=1
+rc=1
+[[ $RC -eq 0 ]] && unpacks && env_written && rc=0
+report "a lockfile that does not resolve offline leads to a fetch" $rc "rc=$RC calls=$(tr '\n' ';' < "$STATE/calls")"
+
+: > "$ARCHIVES/tokio-1.48.0.crate"
+run_locked
+rc=1
+[[ $RC -eq 0 ]] && unpacks && rc=0
+report "an empty archive leads to a fetch" $rc "rc=$RC calls=$(tr '\n' ';' < "$STATE/calls")"
+
+rm "$ARCHIVES/tokio-1.48.0.crate"
+run_locked
+rc=1
+[[ $RC -eq 0 ]] && unpacks && rc=0
+report "an absent archive leads to a fetch" $rc "rc=$RC calls=$(tr '\n' ';' < "$STATE/calls")"
+
+run_fetch . "" CARGO_FETCH_UNPACK=some
+refusal "an unknown CARGO_FETCH_UNPACK is refused" "is neither empty nor 'all'"
+
+# 26. The stub cannot show what cargo itself does with a lockfile that no longer matches its
+#     manifests, so this case runs the installed one on a workspace that names no registry.
+STALE="$TMP_PARENT/stale"
+mkdir -p "$STALE/src" "$STALE/home/registry/cache/none"
+printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n' > "$STALE/Cargo.toml"
+: > "$STALE/src/lib.rs"
+real_fetch() {
+    : > "$STALE/env"
+    OUT=$(cd "$STALE" && env -u CARGO_NET_OFFLINE -u CARGO_FETCH_UNPACK CARGO_HOME="$STALE/home" \
+        CARGO_FETCH_RETRY_DELAY_SECONDS=0 GITHUB_ENV="$STALE/env" GITHUB_OUTPUT="$STALE/env" bash "$FETCH" . "" 2>&1)
+    RC=$?
+}
+(cd "$STALE" && CARGO_HOME="$STALE/home" cargo generate-lockfile --offline 2>/dev/null)
+real_fetch
+rc=1
+[[ $RC -eq 0 ]] && command grep -q 'nothing unpacked yet' <<<"$OUT" && rc=0
+report "the installed cargo accepts a lockfile that matches" $rc "rc=$RC out=$OUT"
+sed -i.bak 's/0\.1\.0/0.2.0/' "$STALE/Cargo.toml"
+real_fetch
+rc=1
+[[ $RC -ne 0 && ! -s $STALE/env ]] && command grep -q 'version = "0.1.0"' "$STALE/Cargo.lock" && rc=0
+report "the installed cargo refuses a stale lockfile and leaves it as it was" $rc "rc=$RC out=$OUT"
+
+# 27. A git dependency's locked commit is fetched alone, into the database directory cargo
 #     named, before the first attempt.
 COMMIT=be248d4b1306d87a641ce24ed0ffcab2b27967f6
 LOCK_SOURCE="source = \"git+https://example.com/org/dep?rev=$COMMIT#$COMMIT\""
@@ -320,7 +422,7 @@ rc=1
 report "a git dependency's one commit is fetched before cargo's own fetch" $rc \
     "rc=$RC calls=$(tr '\n' ';' < "$STATE/calls") git=$(cat "$STATE/git") out=$OUT"
 
-# 21. When that fails, cargo's own fetch still runs and the step succeeds.
+# 28. When that fails, cargo's own fetch still runs and the step succeeds.
 run_fetch . "" STUB_GIT_STATUS=128
 rc=1
 [[ $RC -eq 0 ]] && env_written && command grep -qx '10||fetch --locked' "$STATE/calls" &&

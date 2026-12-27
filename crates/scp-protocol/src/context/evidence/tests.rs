@@ -11,6 +11,7 @@ use crate::context::submission::MAX_ITEM_BYTES;
 use crate::context::test_fixtures::{VECTOR_101_GENESIS_HASH, fixture};
 use crate::test_kel::{TestResult, host_point, point};
 use scp_did::Identifier;
+use std::time::SystemTime;
 
 /// A chain entry of Vector 109's header: Vector 101's genesis hash,
 /// position 7, the fixture item hash and previous hash, followed by
@@ -1013,6 +1014,7 @@ fn verify_without_states(evidence: &Evidence) -> TestResult<EvidenceVerifyError>
     let states = OperatorStates::new(Vec::new())?;
     let held = HeldGenesis::for_testing(crate::context::test_fixtures::vector_101_genesis_hash()?);
     match evidence.verify(EvidenceCheck {
+        now: SystemTime::now(),
         genesis: &held,
         operator_set: &set,
         operator_states: &states,

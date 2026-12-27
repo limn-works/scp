@@ -160,7 +160,7 @@ jobs:
     if: needs.changes.outputs.docs == 'true'
     name: "Rust API docs (rustdoc)"
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # Every crate Cargo.lock names, downloaded once with retries; `cargo doc` below
@@ -211,7 +211,7 @@ jobs:
     if: needs.changes.outputs.docs == 'true'
     name: "Python API docs (sphinx)"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -241,7 +241,7 @@ jobs:
     if: needs.changes.outputs.docs == 'true'
     name: "TypeScript API docs (typedoc)"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/pinned-tool
@@ -266,7 +266,7 @@ jobs:
     if: needs.changes.outputs.docs == 'true'
     name: "Kotlin API docs (Dokka)"
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # gradlew runs the wrapper jar committed under bindings/kotlin/gradle/wrapper;

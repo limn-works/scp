@@ -58,8 +58,10 @@ const CTX_C: [u8; 32] = [0xC0; 32];
 const PSEUDONYM_C: [u8; 32] = [0xC1; 32];
 /// How long a test waits for a publish that must come.
 const ARRIVAL: Duration = Duration::from_secs(20);
-/// How long a test watches for a publish that must not come.
-const QUIET: Duration = Duration::from_millis(700);
+/// How long a test watches for a publish that must not come. Longer than one
+/// second, because the registrar holds a second message to one relay until its
+/// clock's next second.
+const QUIET: Duration = Duration::from_millis(1_100);
 
 // ---------------------------------------------------------------------------
 // Fixtures

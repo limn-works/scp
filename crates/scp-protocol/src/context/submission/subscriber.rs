@@ -16,6 +16,8 @@
 //! also needs the key `Current` at that context's latest adopted state for
 //! the subscriber, is RCTX-023's.
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
@@ -26,7 +28,9 @@ use super::{
     SubmissionKind, SubmitAd, SubmitAdFields, read_var,
 };
 use crate::bytes::{Reader, put_var};
-use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at, current_active};
+use crate::crypto::anchored_key::{
+    AnchoredKey, AnchoredKeyError, FreshState, active_at, current_active,
+};
 
 /// The domain separator of `subscriber_digest`.
 pub const SUBSCRIBER_SUBMIT_TAG: &[u8; 25] = b"SCP-SUBSCRIBER-SUBMIT-V1:";
@@ -196,6 +200,10 @@ pub struct SubscriberEnvelopeFields<'a> {
     /// identifier as `sender` and its head as `key_state_head`, and the
     /// head's `#active` key signs.
     pub key_state: &'a ResolvedState,
+    /// The subscriber's current time, at which `key_state` must be fresh
+    /// (`09-security-model.md` §9.7.1): an older state can list as `Current`
+    /// an `#active` key a later event dropped.
+    pub now: SystemTime,
     /// The subscriber's sequence number for this submission.
     pub sender_seq: u64,
     /// The position of the last chain entry the subscriber verified.
@@ -236,8 +244,9 @@ impl UnsignedSubscriberEnvelope {
     /// # Errors
     ///
     /// [`SubmissionError::SubscriberSignature`] with
-    /// [`AnchoredKeyError::ActiveKey`] when the head lists no single
-    /// `Current` `#active` key on P-256. No `ResolvedState` produces it:
+    /// [`AnchoredKeyError::StaleKeyState`] when `key_state` is not fresh at
+    /// `now`, and with [`AnchoredKeyError::ActiveKey`] when the head lists no
+    /// single `Current` `#active` key on P-256. No `ResolvedState` produces it:
     /// resolution refuses a snapshot without exactly one `Current`
     /// `#active` key (`09-security-model.md` §9.7.4.2 R3) and a key that is
     /// no P-256 point (`scp-kel`'s `InvalidPoint` defect). The `Result`
@@ -246,8 +255,9 @@ impl UnsignedSubscriberEnvelope {
     /// `scp-kel`.
     pub fn new(fields: SubscriberEnvelopeFields<'_>) -> Result<Self, SubmissionError> {
         let sender = *fields.key_state.identifier();
-        let key =
-            current_active(fields.key_state, &sender).map_err(SubscriberSignatureError::from)?;
+        let key = FreshState::check(fields.key_state, fields.now)
+            .and_then(|fresh| current_active(&fresh, &sender))
+            .map_err(SubscriberSignatureError::from)?;
         let ad = SubmitAd::new(SubmitAdFields {
             kind: AdKind::APPLICATION_MESSAGE,
             head_position: fields.head_position,
@@ -346,6 +356,7 @@ impl Submission {
         &self,
         genesis: &HeldGenesis,
         key_state: &ResolvedState,
+        now: SystemTime,
         first_seen: FirstSeen,
     ) -> Result<SubscriberEnvelope, SubmissionError> {
         if self.kind != SubmissionKind::ApplicationMessage {
@@ -357,7 +368,8 @@ impl Submission {
         let envelope = SubscriberEnvelope::decode(&self.mls)?;
         self.compare_ad(&envelope.ad)?;
         let key = match (
-            active_at(key_state, &self.sender, &envelope.key_state_head)
+            FreshState::check(key_state, now)
+                .and_then(|fresh| active_at(&fresh, &self.sender, &envelope.key_state_head))
                 .map_err(SubscriberSignatureError::from)?,
             first_seen,
         ) {

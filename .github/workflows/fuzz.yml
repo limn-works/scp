@@ -159,6 +159,10 @@ jobs:
             dict: context_evidence.dict
             max_len: 262144
             time: 900
+          - target: fuzz_misconduct_attestation
+            dict: misconduct_attestation.dict
+            max_len: 4096
+            time: 900
           - target: fuzz_context_submission
             dict: fuzz_context_submission.dict
             max_len: 131072
