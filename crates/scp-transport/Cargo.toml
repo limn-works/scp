@@ -225,7 +225,7 @@ scp-clock = { workspace = true, features = ["testing"] }
 scp-core = { path = "../scp-core", features = ["testing"] }
 ed25519-dalek = { workspace = true }
 scp-platform = { path = "../scp-platform", features = ["testing"] }
-scp-testing = { path = "../scp-testing" }
+scp-testing = { path = "../scp-testing", default-features = false, features = ["relay-conformance"] }
 # `testing` compiles `scp_sqlite_pools::fence_for_testing`, which the
 # post-fence tests use to reach a store whose fence has fenced (spec §17.6,
 # Connections at Process Exit). Dev-only, so no shipped build contains it.

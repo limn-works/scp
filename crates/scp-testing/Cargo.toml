@@ -9,6 +9,32 @@ publish = false
 autotests = false
 
 [features]
+# A build that takes this crate for a conformance suite alone sets
+# `default-features = false`. The storage, key-custody, push and attestation suites need
+# only scp-platform and what is below it, so scp-platform's own tests compile neither
+# scp-protocol nor the runtime. With `harness` in every build, those tests waited about
+# 55 s on a 4-core runner for crates they never call.
+default = ["harness"]
+# The blob-store and transport suites, which scp-transport's tests run.
+relay-conformance = ["dep:scp-transport", "dep:bytes", "dep:futures"]
+# Every other module: the simulator, the full-stack harness, the assertions.
+harness = [
+    "relay-conformance",
+    "dep:scp-core",
+    "dep:scp-event-log",
+    "dep:scp-protocol",
+    "dep:async-trait",
+    "dep:openmls",
+    "dep:openmls_basic_credential",
+    "dep:openmls_rust_crypto",
+    "dep:rand",
+    "dep:rmp-serde",
+    "dep:rmpv",
+    "dep:serde",
+    "dep:subtle",
+    "dep:tls_codec",
+    "dep:tokio-stream",
+]
 ci-tier2 = []
 ci-tier3 = ["ci-tier2"]
 sqlite = ["scp-platform/sqlite"]
@@ -27,6 +53,7 @@ combined = ["scp-transport/combined"]
 # feature: its own `[dev-dependencies]` entry on this crate turns it on for this crate's test
 # build, and a build that takes this crate as a normal dependency leaves it off.
 testing = [
+    "harness",
     "dep:scp-identity",
     "scp-identity/testing",
     "dep:scp-dht",
@@ -38,8 +65,8 @@ testing = [
 ]
 
 [dependencies]
-async-trait = { workspace = true }
-scp-core = { path = "../scp-core", features = ["allow_unencrypted_storage", "testing"] }
+async-trait = { workspace = true, optional = true }
+scp-core = { path = "../scp-core", features = ["allow_unencrypted_storage", "testing"], optional = true }
 # Optional, no default features, because scp-node's default `node-bin` serves only
 # its binary. `helpers.rs` is the only module here that names
 # `scp_identity`, so this crate's `testing` feature turns the edge on together with
@@ -70,7 +97,7 @@ scp-kel = { path = "../scp-kel" }
 # library names — `tests/integration/node.rs` and `tests/integration/sdk_usability.rs` are
 # the only consumers, so the feature rides on the `[dev-dependencies]` entry below.
 scp-node = { path = "../scp-node", default-features = false, optional = true }
-scp-transport = { path = "../scp-transport" }
+scp-transport = { path = "../scp-transport", optional = true }
 # Optional. `nodes.rs` is the only module here that speaks the node wire protocol: its
 # proxy decodes and encodes `ClientMessage` and `RelayMessage` over a WebSocket on each
 # side, so this crate's `testing` feature turns both edges on.
@@ -79,26 +106,26 @@ tokio-tungstenite = { version = "0.24", features = ["connect"], optional = true 
 # Optional. `nodes.rs` stops its proxy and severs its node links through a
 # `CancellationToken`, so this crate's `testing` feature turns the edge on.
 tokio-util = { workspace = true, optional = true }
-scp-event-log = { path = "../scp-event-log" }
-scp-protocol = { path = "../scp-protocol" }
+scp-event-log = { path = "../scp-event-log", optional = true }
+scp-protocol = { path = "../scp-protocol", optional = true }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
-openmls = { workspace = true }
-openmls_basic_credential = { workspace = true }
-openmls_rust_crypto = { workspace = true }
+openmls = { workspace = true, optional = true }
+openmls_basic_credential = { workspace = true, optional = true }
+openmls_rust_crypto = { workspace = true, optional = true }
 sha2 = { workspace = true }
-subtle = { workspace = true }
-rand = { workspace = true }
+subtle = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
 thiserror = { workspace = true }
 serde_json = { workspace = true }
-bytes = "1"
-futures = "0.3"
-rmp-serde = { workspace = true }
-rmpv = { workspace = true }
-tls_codec = "0.5"
+bytes = { version = "1", optional = true }
+futures = { version = "0.3", optional = true }
+rmp-serde = { workspace = true, optional = true }
+rmpv = { workspace = true, optional = true }
+tls_codec = { version = "0.5", optional = true }
 tokio = { workspace = true }
-tokio-stream = { workspace = true }
-serde = { workspace = true }
+tokio-stream = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
