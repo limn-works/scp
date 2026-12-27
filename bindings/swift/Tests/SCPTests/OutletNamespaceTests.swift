@@ -201,7 +201,7 @@ final class OutletNamespaceTests: XCTestCase {
     /// `open` returns a ``SessionId``, and `invoke` and `close` take that
     /// value (a raw `String` does not compile there) and pass its `raw`.
     func testSessionsOpenInvokeAndCloseCarryTheSessionId() async throws {
-        let native = RecordingOutletNative(sessionId: "sess-1", invokeResult: #"{"n":1}"#)
+        let native = RecordingOutletNative(invokeResult: #"{"n":1}"#, sessionId: "sess-1")
         let sessions = namespace(native).sessions
 
         let session = try await sessions.open(outletId: "counter", sourceContextId: "ctx-source", ttlSeconds: 60)
