@@ -1620,11 +1620,17 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
 
       // evaluateTrust (handle-resolved contextId) RECEIVES the SAME record the
       // direct op returns — no client-side recomputation, no divergence.
+      // The two calls compute the record twice, so `computedAt` (the Unix
+      // second of each computation) may advance between them; every other
+      // field must be equal.
       const evaluated = await scpInstance.evaluateTrust(
         Context._fromHandle(scpInstance, ctx, admin.did),
         admin.did,
       );
-      expect(evaluated.behavioralRecord).toEqual(adminRecord);
+      const { computedAt: evaluatedAt, ...evaluatedFacts } = evaluated.behavioralRecord;
+      const { computedAt: directAt, ...directFacts } = adminRecord;
+      expect(evaluatedFacts).toEqual(directFacts);
+      expect(evaluatedAt).toBeGreaterThanOrEqual(directAt);
     });
 
     // CROSS-SDK PARITY (the divergence-killer). Because both SDKs now RECEIVE
