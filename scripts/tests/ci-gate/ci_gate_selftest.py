@@ -869,6 +869,8 @@ class Scenario(NamedTuple):
 # until someone records that job's answer.
 RUST_ONLY = {
     "rust": "true",
+    # The `rust` output before `changes` clears it for files a green run already tested.
+    "rust-changed": "true",
     "python": "false",
     "typescript": "false",
     "typescript-wasm": "false",
@@ -877,7 +879,8 @@ RUST_ONLY = {
     "swift": "false",
     "fuzz": "false",
     "code": "true",
-    "rust-prose": "false",
+    "rust-prose-testing": "false",
+    "rust-prose-protocol": "false",
     "native-c": "false",
     "sqlite-exit": "false",
     "toolchain": "false",
@@ -1008,7 +1011,8 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "rust-test-macos",
     "rust-test-napi-production",
     "rust-test-optional-features",
-    "rust-test-prose",
+    "rust-test-prose-protocol",
+    "rust-test-prose-testing",
     "scaffold-typescript-web-check",
     "shipped-feature-graph",
     "sqlite-exit-windows",
@@ -1071,8 +1075,10 @@ RUST_ONLY_RUNS = {
     "rust-fmt": True,
     "rust-test": True,
     # rust-test runs its targets on every change `rust` selects, so it runs on a
-    # `rust-prose` change `rust` leaves out, and on a `toolchain` change.
-    "rust-test-prose": False,
+    # `rust-prose-testing` or `rust-prose-protocol` change `rust` leaves out, and on a
+    # `toolchain` change.
+    "rust-test-prose-protocol": False,
+    "rust-test-prose-testing": False,
     "rust-test-optional-features": True,
     "rust-test-macos": True,
     "rust-shipped-napi-addon": True,
@@ -1164,16 +1170,22 @@ FUZZ_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys
     ("fuzz-build", "rust-deny-fuzz"), True
 )
 # A change confined to prose that only Rust test code reads, such as an ADR edit:
-# no filter but `rust-prose` lists it, and it is prose, so `code` is false too.
-RUST_PROSE_ONLY = DOCS_ONLY | {"rust-prose": "true"}
-RUST_PROSE_ONLY_RUNS = DOCS_ONLY_RUNS | {"rust-test-prose": True}
-# A change to Rust code and to prose its tests read: rust-test runs every target
-# rust-test-prose would, so dropping the `rust` clause from that job's `if:` changes
-# this scenario's answer.
-RUST_AND_PROSE = RUST_ONLY | {"rust-prose": "true"}
+# no filter but one `rust-prose-*` lists it, and it is prose, so `code` is false too.
+# Each output starts its own job and not the other.
+RUST_PROSE_ONLY = {kind: DOCS_ONLY | {f"rust-prose-{kind}": "true"} for kind in ("testing", "protocol")}
+RUST_PROSE_ONLY_RUNS = {kind: DOCS_ONLY_RUNS | {f"rust-test-prose-{kind}": True} for kind in RUST_PROSE_ONLY}
+# A merge-queue run whose pull request's own green run tested the same Rust files: `rust`
+# is false and `rust-changed` true. Only the jobs that skip on a Rust-only pull request
+# run, because that run left them out.
+RUST_TESTED = DOCS_ONLY | {"rust-changed": "true"}
+RUST_TESTED_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(MACOS_BRIDGE_JOBS, True)
+# A change to Rust code and to prose its tests read: rust-test runs every target the
+# rust-test-prose jobs would, so dropping the `rust` clause from either job's `if:`
+# changes this scenario's answer.
+RUST_AND_PROSE = RUST_ONLY | {"rust-prose-testing": "true", "rust-prose-protocol": "true"}
 # A change to a file that decides how every lane compiles, such as ci.yml: `changes`
-# ORs the `toolchain` filter into every output, so every job runs, rust-test-prose
-# included, and dropping that job's `toolchain` clause changes this scenario's answer.
+# ORs the `toolchain` filter into every output, so every job runs, both rust-test-prose
+# jobs included, and dropping either job's `toolchain` clause changes this scenario's answer.
 TOOLCHAIN = dict.fromkeys(RUST_ONLY, "true")
 TOOLCHAIN_RUNS = dict.fromkeys(RUST_ONLY_RUNS, True)
 # A change whose only effect on the filters is the `native-c` output, so dropping
@@ -1253,13 +1265,21 @@ SCENARIOS = {
     )
     for event in ("pull_request", "merge_group", "push")
 } | {
-    f"rust-prose-only, {event}": Scenario(
-        name=f"rust-prose-only, {event}",
-        filters=RUST_PROSE_ONLY,
+    f"rust-prose-{kind}-only, {event}": Scenario(
+        name=f"rust-prose-{kind}-only, {event}",
+        filters=RUST_PROSE_ONLY[kind],
         event=event,
-        runs=on_event(RUST_PROSE_ONLY_RUNS, event),
+        runs=on_event(RUST_PROSE_ONLY_RUNS[kind], event),
     )
+    for kind in RUST_PROSE_ONLY
     for event in ("pull_request", "merge_group", "push")
+} | {
+    "rust-tested, merge_group": Scenario(
+        name="rust-tested, merge_group",
+        filters=RUST_TESTED,
+        event="merge_group",
+        runs=on_event(RUST_TESTED_RUNS, "merge_group"),
+    )
 } | {
     f"rust-and-prose, {event}": Scenario(
         name=f"rust-and-prose, {event}",
@@ -1662,7 +1682,8 @@ def filter_key_disagreements(
     """
     defined = set(filters)
     undefined = sorted(referenced - defined - PATHS_FILTER_BUILTIN_OUTPUTS)
-    unread = sorted(defined - referenced)
+    # `changes` lists every key that matched, so an expression that reads it reads each key.
+    unread = [] if "changes" in referenced else sorted(defined - referenced)
     return undefined, unread
 
 
@@ -4843,13 +4864,19 @@ def evaluate_condition(
     return value(parse_condition(expression))
 
 
-def condition_assignments(doc: dict) -> list[tuple[dict[str, str], str]]:
-    """Every (filter-output assignment, event) pair a run of one workflow can present."""
-    keys = sorted((doc["jobs"].get("changes") or {}).get("outputs") or {})
+def condition_assignments(doc: dict, *conditions: str) -> list[tuple[dict[str, str], str]]:
+    """Every (filter-output assignment, event) pair that can tell some `if:` expressions apart.
+
+    An output none of the conditions reads changes no answer, so it stays "false".
+    """
+    published = sorted((doc["jobs"].get("changes") or {}).get("outputs") or {})
+    read = {key for condition in conditions for key in condition_outputs(condition)}
+    keys = [key for key in published if key in read]
+    unread = {key: "false" for key in published if key not in read}
     events = ("pull_request", "push", "merge_group")
     assignments = []
     for mask in range(2 ** len(keys)):
-        outputs = {
+        outputs = unread | {
             key: "true" if mask >> index & 1 else "false"
             for index, key in enumerate(keys)
         }
@@ -5026,7 +5053,7 @@ def dependency_condition_gaps(doc: dict) -> list[str]:
             try:
                 pairs = [
                     (outputs, event)
-                    for outputs, event in condition_assignments(doc)
+                    for outputs, event in condition_assignments(doc, condition, upstream)
                     if selects(condition, outputs, event)
                     and not selects(upstream, outputs, event)
                 ]
@@ -9796,7 +9823,6 @@ def push_writer_gaps(doc: dict, warm: dict | None = None) -> list[str]:
     whose dependency skipped and that check enumerates the push event.
     """
     gaps: list[str] = []
-    assignments = condition_assignments(doc)
     holders = cache_writers(doc)
     if warm is None:
         warm = load_yaml(CACHE_WARM_WORKFLOW.read_text())
@@ -9808,7 +9834,7 @@ def push_writer_gaps(doc: dict, warm: dict | None = None) -> list[str]:
             try:
                 pushed = pushed or any(
                     selects(condition, outputs, event)
-                    for outputs, event in assignments
+                    for outputs, event in condition_assignments(doc, condition)
                     if event == "push"
                 )
             except ValueError as unreadable:
@@ -9826,12 +9852,12 @@ def push_writer_gaps(doc: dict, warm: dict | None = None) -> list[str]:
         try:
             pushes = [
                 outputs
-                for outputs, event in assignments
+                for outputs, event in condition_assignments(doc, condition)
                 if event == "push" and selects(condition, outputs, event)
             ]
             dropped = [
                 outputs
-                for outputs, event in assignments
+                for outputs, event in condition_assignments(doc, condition)
                 if event == "merge_group"
                 and selects(condition, outputs, event)
                 and not selects(condition, outputs, "push")
@@ -11439,9 +11465,90 @@ def check_macos_bridges_follow_their_paths(doc: dict) -> None:
     )
 
 
+# CRITERION for untested_gaps: a merge-queue run skips a job because the pull request's
+# green run tested the same files only when that run ran the job and no file any filter
+# selects has changed since. A job reads files its own filters leave out: python-test runs
+# on a `python` change against whatever `crates/` holds. So a difference in one filter
+# keeps every output, which TESTED_FORM spells, and (1) every output is in that form
+# or listed in UNCLEARED_OUTPUTS, whose jobs no green run excuses, (2) the two paths-filter
+# steps read one set of filters, `untested` against the tested commit and `filter` against
+# the queue entry's base, and (3) a job that runs on a merge_group event and skips on a
+# pull_request event, whatever the outputs, still runs when every cleared output is false.
+# INDICATOR for (3): the assignments tried are each output alone and each pair, which holds
+# every clause shape the jobs' conditions use, two alternatives of one output each.
+TESTED_FORM = (
+    "${{{{ (steps.filter.outputs.{key} == 'true' || steps.filter.outputs.toolchain == 'true') && "
+    "steps.untested.outputs.changes != '[]' }}}}"
+)
+TESTED_EXCEPTIONS = {
+    "fuzz": "${{ steps.filter.outputs.fuzz == 'true' && steps.untested.outputs.changes != '[]' }}",
+}
+UNCLEARED_OUTPUTS = {
+    "rust-changed": "${{ steps.filter.outputs.rust == 'true' || steps.filter.outputs.toolchain == 'true' }}",
+    "toolchain": "${{ steps.filter.outputs.toolchain }}",
+    "native-c": "${{ steps.native-c.outputs.changed == 'true' || steps.filter.outputs.toolchain == 'true' }}",
+}
+FILTER_BASES = {
+    "filter": "${{ github.event.merge_group.base_sha }}",
+    "untested": "${{ steps.tested.outputs.commit || github.event.merge_group.base_sha }}",
+}
+
+
+def untested_gaps(doc: dict) -> list[str]:
+    """Return each way a merge-queue run could skip a job no run ran on the same files."""
+    changes = doc["jobs"]["changes"]
+    gaps = []
+    for name, expression in changes["outputs"].items():
+        want = UNCLEARED_OUTPUTS.get(name) or TESTED_EXCEPTIONS.get(name) or TESTED_FORM.format(key=name)
+        if expression != want:
+            gaps.append(f"output {name} is {expression!r}, want {want!r}")
+    steps = {
+        step.get("id"): step["with"]
+        for step in changes["steps"]
+        if str(step.get("uses") or "").startswith("dorny/paths-filter")
+    }
+    if {name: given.get("base") for name, given in steps.items()} != FILTER_BASES:
+        gaps.append(f"the paths-filter steps compare with {[given.get('base') for given in steps.values()]}")
+    if len({given["filters"] for given in steps.values()}) != 1:
+        gaps.append("the paths-filter steps read different filters")
+    outputs = list(changes["outputs"])
+    for chosen in [(name,) for name in outputs] + list(itertools.combinations(outputs, 2)):
+        true = set(chosen) | ({"rust-changed"} if "rust" in chosen else set())
+        selected = {name: "true" if name in true else "false" for name in outputs}
+        cleared = {
+            name: value if name in UNCLEARED_OUTPUTS else "false" for name, value in selected.items()
+        }
+        for job_id, job in doc["jobs"].items():
+            condition = job.get("if")
+            if condition is None or "always()" in condition:
+                continue
+            if (
+                selects(condition, selected, "merge_group")
+                and not selects(condition, selected, "pull_request")
+                and not selects(condition, cleared, "merge_group")
+            ):
+                gaps.append(f"{job_id} runs in the queue alone on {sorted(true)}, and a green run clears it")
+    return gaps
+
+
+def check_untested_outputs(doc: dict) -> None:
+    gaps = untested_gaps(doc)
+    check("ci.yml: the queue skips only what a green run of the same files ran", not gaps, f"{gaps[:5]}")
+    # Must fail: an output cleared when its own filter alone matches the tested commit, a
+    # second filter set, and a second base.
+    mutant = copy.deepcopy(doc)
+    outputs = mutant["jobs"]["changes"]["outputs"]
+    outputs["rust"] = outputs["rust"].replace("untested.outputs.changes != '[]'", "untested.outputs.rust == 'true'")
+    check("an output cleared while another filter's files differ is reported", any("output rust is" in gap for gap in untested_gaps(mutant)))
+    for key, value in (("filters", "rust: ['x']"), ("base", "main")):
+        mutant = copy.deepcopy(doc)
+        next(step for step in mutant["jobs"]["changes"]["steps"] if step.get("id") == "untested")["with"][key] = value
+        check(f"an `untested` step with its own `{key}` is reported", bool(untested_gaps(mutant)))
+
+
 def check_macos_bridge_mutants(doc: dict) -> None:
     """Each way of breaking the macOS bridge rule is reported."""
-    guard = "(github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true')"
+    guard = "(github.event_name != 'pull_request' && needs.changes.outputs.rust-changed == 'true')"
     crates_only = "crates-only (crates/scp-runtime/src/lib.rs)"
 
     def with_condition(job_id: str, old: str, new: str) -> dict:
@@ -11457,7 +11564,7 @@ def check_macos_bridge_mutants(doc: dict) -> None:
 
     for job_id in MACOS_BRIDGE_JOBS:
         # The `rust` clause read on pull requests too, as it was before this rule.
-        mutant = with_condition(job_id, guard, "needs.changes.outputs.rust == 'true'")
+        mutant = with_condition(job_id, guard, "needs.changes.outputs.rust-changed == 'true'")
         found, detail = reported(mutant, f"{crates_only}, pull_request")
         check(f"{job_id} running on a crates-only pull request is reported", found, detail)
         check(
@@ -11470,7 +11577,7 @@ def check_macos_bridge_mutants(doc: dict) -> None:
         )
         # The `rust` clause dropped from the merge queue as well.
         mutant = with_condition(
-            job_id, guard, "(github.event_name == 'push' && needs.changes.outputs.rust == 'true')"
+            job_id, guard, "(github.event_name == 'push' && needs.changes.outputs.rust-changed == 'true')"
         )
         found, detail = reported(mutant, f"{crates_only}, merge_group")
         check(f"{job_id} skipping a crates-only merge_group run is reported", found, detail)
@@ -11480,7 +11587,7 @@ def check_macos_bridge_mutants(doc: dict) -> None:
         mutant = with_condition(
             job_id,
             guard,
-            "(github.event_name == 'merge_group' && needs.changes.outputs.rust == 'true')",
+            "(github.event_name == 'merge_group' && needs.changes.outputs.rust-changed == 'true')",
         )
         found, detail = reported(mutant, f"{crates_only}, push")
         check(f"{job_id} skipping a crates-only push is reported", found, detail)
@@ -11489,6 +11596,13 @@ def check_macos_bridge_mutants(doc: dict) -> None:
             any(gap.startswith(f"{job_id} writes") for gap in push_writer_gaps(mutant)),
             f"{push_writer_gaps(mutant)}",
         )
+
+    # The `rust` clause read as `changes` clears it, so a merge-queue run whose pull
+    # request already tested the Rust files would skip a job that run never ran.
+    for job_id in MACOS_BRIDGE_JOBS:
+        mutant = with_condition(job_id, "outputs.rust-changed ==", "outputs.rust ==")
+        found = [gap for gap in untested_gaps(mutant) if gap.startswith(f"{job_id} ")]
+        check(f"{job_id} reading `rust` in the queue alone is reported", bool(found), f"{untested_gaps(mutant)}")
 
     # Each path group, dropped from the clause that routes it.
     python_pr = "python (bindings/python/pyproject.toml), pull_request"
@@ -11754,17 +11868,20 @@ def crate_sources(paths: list[str]) -> dict[str, str]:
 
 
 def rust_test_inputs_unselected(doc: dict, paths: list[str], reads: set[str]) -> list[str]:
-    """Return each tracked rust-test input neither `rust` nor `rust-prose` selects and no step mirrors.
+    """Return each tracked rust-test input neither `rust` nor a `rust-prose-*` output selects and no step mirrors.
 
-    A read only `rust-prose` selects is routed to job rust-test-prose, and
+    A read only a `rust-prose-*` output selects is routed to that output's job, and
     check_rust_prose_readers requires that job to run every test target that reads it.
     """
     patterns = output_patterns(doc, "rust")
     if isinstance(patterns, str):
         return [patterns]
-    prose = output_patterns(doc, RUST_PROSE_OUTPUT)
-    if isinstance(prose, str):
-        return [prose]
+    prose: set[str] = set()
+    for output in RUST_PROSE_JOBS:
+        listed = output_patterns(doc, output)
+        if isinstance(listed, str):
+            return [listed]
+        prose |= listed
     under = tuple(entry for entry in reads if entry.endswith("/"))
     inputs = [path for path in paths if path in reads or path.startswith(under)]
     return [
@@ -11774,22 +11891,24 @@ def rust_test_inputs_unselected(doc: dict, paths: list[str], reads: set[str]) ->
     ]
 
 
-# CRITERION for check_rust_prose_readers: a pull request that edits only files the
-# `rust-prose` output selects and `rust` does not runs job rust-test-prose and none of
-# the `rust` lanes, so every test that reads such a file must be one rust-test-prose
-# runs, and the file must change no shipped code. A `crates/` source that reads one
+# CRITERION for check_rust_prose_readers, applied to each RUST_PROSE_JOBS pair: a pull
+# request that edits only files the output selects and `rust` does not runs the output's
+# job and none of the `rust` lanes, so every test that reads such a file must be one that
+# job runs, and the file must change no shipped code. A `crates/` source that reads one
 # (rust_test_reads, per source) is therefore either a test target's root, named by a
 # `[[test]]` path or auto-discovered as `tests/<name>.rs` or `tests/<name>/main.rs`,
 # or a library source under `src/` whose every such read sits inside a
 # `#[cfg(test)] mod` block that opens and closes at column 0, which rustfmt guarantees
 # for a top-level module. Any other reader, a submodule of a test target among them,
 # is reported. The (package, target) pairs these sources compile into must equal the
-# pairs rust-test-prose's commands select, so the job runs no target that reads none
+# pairs the job's commands select, so the job runs no target that reads none
 # of them. Non-Rust readers need no rule here: check_binding_test_reads and
 # check_script_reads require each reading job's outputs to select what it reads, and
-# no output but `rust-prose` selects these files.
-RUST_PROSE_OUTPUT = "rust-prose"
-RUST_PROSE_JOB = "rust-test-prose"
+# no output but the `rust-prose-*` ones selects these files.
+RUST_PROSE_JOBS = {
+    "rust-prose-testing": "rust-test-prose-testing",
+    "rust-prose-protocol": "rust-test-prose-protocol",
+}
 RUST_CFG_TEST_MOD = re.compile(r"(?m)^#\[cfg\(test\)\]\n(?:#\[[^\n]*\]\n)*(?:pub(?:\([^)]*\))? )?mod \w+ \{\n")
 
 
@@ -11870,10 +11989,10 @@ def rust_prose_reader_targets(
     return targets, found
 
 
-def rust_prose_job_targets(doc: dict) -> set[tuple[str, str]]:
-    """The (package, target) pairs the `cargo nextest run` commands of job rust-test-prose select."""
+def rust_prose_job_targets(doc: dict, job: str) -> set[tuple[str, str]]:
+    """The (package, target) pairs the `cargo nextest run` commands of `job` select."""
     selected: set[tuple[str, str]] = set()
-    for step in (doc["jobs"].get(RUST_PROSE_JOB) or {}).get("steps") or []:
+    for step in (doc["jobs"].get(job) or {}).get("steps") or []:
         for line in str(step.get("run") or "").splitlines():
             tokens = shlex.split(line.strip())
             if tokens[:3] != ["cargo", "nextest", "run"]:
@@ -11886,10 +12005,10 @@ def rust_prose_job_targets(doc: dict) -> set[tuple[str, str]]:
     return selected
 
 
-def rust_prose_routed(doc: dict, paths: list[str]) -> set[str] | str:
-    """Each tracked path the `rust-prose` output selects and `rust` does not."""
+def rust_prose_routed(doc: dict, paths: list[str], output: str) -> set[str] | str:
+    """Each tracked path the `rust-prose-*` output `output` selects and `rust` does not."""
     rust = output_patterns(doc, "rust")
-    prose = output_patterns(doc, RUST_PROSE_OUTPUT)
+    prose = output_patterns(doc, output)
     for patterns in (rust, prose):
         if isinstance(patterns, str):
             return patterns
@@ -11897,30 +12016,45 @@ def rust_prose_routed(doc: dict, paths: list[str]) -> set[str] | str:
 
 
 def check_rust_prose_readers(doc: dict, paths: list[str], sources: dict[str, str]) -> None:
-    routed = rust_prose_routed(doc, paths)
-    check("ci.yml: `changes` publishes the `rust-prose` output", not isinstance(routed, str), f"{routed}")
-    if isinstance(routed, str):
-        return
+    expected = {
+        "rust-prose-testing": {("scp-testing", "test:ffi_conformance"), ("scp-testing", "test:trust")},
+        "rust-prose-protocol": {
+            ("scp-protocol", "lib"),
+            ("scp-event-log", "lib"),
+            ("scp-event-log", "test:test_vectors"),
+        },
+    }
+    files: dict[str, set[str]] = {}
+    for output, name in RUST_PROSE_JOBS.items():
+        listed = rust_prose_routed(doc, paths, output)
+        check(f"ci.yml: `changes` publishes the `{output}` output", not isinstance(listed, str), f"{listed}")
+        if isinstance(listed, str):
+            return
+        files[output] = listed
+        check(
+            f"the `{output}` output selects only prose",
+            listed and all(is_prose(path) for path in listed),
+            f"{sorted(p for p in listed if not is_prose(p))[:10]}",
+        )
+        derived, found = rust_prose_reader_targets(sources, paths, listed)
+        check(f"every Rust reader of `{output}` files is test code", not found, f"{found[:10]}")
+        runs = rust_prose_job_targets(doc, name)
+        check(
+            f"job {name} runs exactly the test targets that read `{output}` files",
+            bool(derived) and derived == runs,
+            f"derived {sorted(derived)}, job {sorted(runs)}",
+        )
+        for target in sorted(expected[output]):
+            check(f"the reader scan derives {target[0]} {target[1]} from `{output}`", target in derived)
+    # Must fail: a file listed under the output whose job does not run its readers.
+    moved, _ = rust_prose_reader_targets(sources, paths, files["rust-prose-testing"] | files["rust-prose-protocol"])
     check(
-        "the `rust-prose` output selects only prose",
-        routed and all(is_prose(path) for path in routed),
-        f"{sorted(p for p in routed if not is_prose(p))[:10]}",
+        "a `rust-prose-testing` filter that also lists the protocol prose derives targets its job does not run",
+        moved - rust_prose_job_targets(doc, "rust-test-prose-testing") == expected["rust-prose-protocol"],
+        f"{sorted(moved)}",
     )
-    derived, found = rust_prose_reader_targets(sources, paths, routed)
-    check("every Rust reader of `rust-prose` files is test code", not found, f"{found[:10]}")
-    job = rust_prose_job_targets(doc)
-    check(
-        "job rust-test-prose runs exactly the test targets that read `rust-prose` files",
-        bool(derived) and derived == job,
-        f"derived {sorted(derived)}, job {sorted(job)}",
-    )
-    for expected in (
-        ("scp-testing", "test:ffi_conformance"),
-        ("scp-testing", "test:trust"),
-        ("scp-protocol", "lib"),
-        ("scp-event-log", "lib"),
-    ):
-        check(f"the reader scan derives {expected[0]} {expected[1]}", expected in derived)
+    routed = files["rust-prose-testing"]
+    job = rust_prose_job_targets(doc, "rust-test-prose-testing")
     # Must fail: a library source that reads routed prose outside a test module, a
     # test-target submodule that reads it, and a new test root whose target the job
     # does not run. Must pass: the read inside a #[cfg(test)] module.
@@ -11955,12 +12089,12 @@ def check_rust_prose_readers(doc: dict, paths: list[str], sources: dict[str, str
         f"{targets}",
     )
     mutant = copy.deepcopy(doc)
-    for step in mutant["jobs"][RUST_PROSE_JOB]["steps"]:
+    for step in mutant["jobs"]["rust-test-prose-testing"]["steps"]:
         if "--test trust" in str(step.get("run") or ""):
             step["run"] = str(step["run"]).replace(" --test trust", "")
     check(
-        "a rust-test-prose job that drops `--test trust` no longer matches the derived targets",
-        rust_prose_job_targets(mutant) == job - {("scp-testing", "test:trust")},
+        "a rust-test-prose-testing job that drops `--test trust` no longer matches the derived targets",
+        rust_prose_job_targets(mutant, "rust-test-prose-testing") == job - {("scp-testing", "test:trust")},
     )
 
 
@@ -12121,10 +12255,10 @@ def check_every_path_routed(doc: dict) -> None:
     filters = load_yaml(step["with"]["filters"])
     dropped = (".docs/adrs/**", "bindings/python/scp_sdk/**")
     check(
-        f"filters rust-prose and rust list {dropped} for the mutant",
-        dropped[0] in filters[RUST_PROSE_OUTPUT] and dropped[1] in filters["rust"],
+        f"filters rust-prose-testing and rust list {dropped} for the mutant",
+        dropped[0] in filters["rust-prose-testing"] and dropped[1] in filters["rust"],
     )
-    filters[RUST_PROSE_OUTPUT] = [entry for entry in filters[RUST_PROSE_OUTPUT] if entry != dropped[0]]
+    filters["rust-prose-testing"] = [entry for entry in filters["rust-prose-testing"] if entry != dropped[0]]
     filters["rust"] = [entry for entry in filters["rust"] if entry != dropped[1]]
     step["with"]["filters"] = yaml.safe_dump(filters)
     unselected = rust_test_inputs_unselected(mutant, paths, reads)
@@ -17135,6 +17269,7 @@ def run_main_only_writers(inputs: Inputs) -> None:
 def run_macos_bridges(inputs: Inputs) -> None:
     workflow = inputs.workflow
     print("macos-bridges — a pull request runs the macOS bridge jobs only on their paths")
+    check_untested_outputs(workflow)
     check_macos_bridges_follow_their_paths(workflow)
     check_macos_bridge_mutants(workflow)
 
