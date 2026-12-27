@@ -22,6 +22,7 @@
 //! the TTL ended, and the bytes it fetched.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use scp_did::Identifier;
@@ -140,8 +141,9 @@ pub enum InstallRefusal {
         /// The identity.
         identifier: Identifier,
     },
-    /// A branch of a Contested position ends at no recorded head, two end at
-    /// one head, or a recorded head has no branch.
+    /// A branch of a Contested position ends at no recorded head or at a
+    /// head other than the one at its place in the heads' order (branches
+    /// out of order, or two at one head), or a recorded head has no branch.
     #[error("a branch of {identifier} ends at no recorded head")]
     BranchEndsAtNoHead {
         /// The identity.
@@ -593,14 +595,17 @@ fn contested_chains(
         .ok_or(InstallRefusal::ContestedFramesMissing { identifier })?;
     let prefix = fetched(input, fork_point(&identifier, branches)?)?;
     let mut by_head: Vec<Option<Arc<ValidatedChain>>> = vec![None; heads.len()];
-    for branch in branches {
+    for (at, branch) in branches.iter().enumerate() {
         let chain = extend_branch(&identifier, ValidatedChain::clone(&prefix), branch)?;
         let reached = heads.iter().position(|head| {
             head.seq == chain.head_sequence() && head.event_digest == chain.head_digest()
         });
+        // The field carries a position's branches in its heads' order
+        // (§5.12.3.1), so branch `i` reaches head `i`; a branch that reaches
+        // another head is out of order, whoever built the field.
         let slot = reached
+            .filter(|index| *index == at)
             .and_then(|index| by_head.get_mut(index))
-            .filter(|slot| slot.is_none())
             .ok_or(InstallRefusal::BranchEndsAtNoHead { identifier })?;
         *slot = Some(Arc::new(chain));
     }
@@ -729,8 +734,7 @@ fn integer(value: &Value) -> Result<u64, InstallRefusal> {
 /// An identifier's text form (`03-identity.md` §3.1).
 fn decode_identifier(value: &Value) -> Result<Identifier, InstallRefusal> {
     let text = value.as_str().ok_or(InstallRefusal::Decode)?;
-    text.parse::<Identifier>()
-        .map_err(|_| InstallRefusal::Decode)
+    Identifier::from_str(text).map_err(|_| InstallRefusal::Decode)
 }
 
 /// A digest in lowercase hex.

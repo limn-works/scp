@@ -174,6 +174,29 @@ fn identity_x(rotations: u8) -> TestResult<Identity> {
     })
 }
 
+/// `count` one-event key-event frames, each the head event of a distinct
+/// branch of X after event 5, in ascending byte order of their head
+/// digests: the order a `contested_branches` field gives one position's
+/// branches (`05-contexts.md` §5.12.3.1).
+pub(in crate::context) fn ascending_heads(count: u8) -> TestResult<Vec<Vec<u8>>> {
+    let prefix = identity_x(5)?;
+    let mut heads = (0..count)
+        .map(|seed| {
+            let branch = prefix.clone().rotate(seed.wrapping_add(40))?;
+            let last = branch.units().len().saturating_sub(1);
+            let unit = branch.units().get(last).ok_or("an empty log")?;
+            let frame = encode_key_event_frame(
+                &branch.identifier,
+                u64::try_from(last)?,
+                &[unit.as_slice()],
+            )?;
+            Ok((branch.head, frame))
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    heads.sort();
+    Ok(heads.into_iter().map(|(_, frame)| frame).collect())
+}
+
 /// The body of an advance carrying `identity`'s events `from..to`.
 fn body(identity: &Identity, from: usize, to: usize) -> TestResult<Vec<u8>> {
     let units: Vec<&[u8]> = identity

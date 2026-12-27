@@ -7,11 +7,16 @@
 //! ‖ f × (BE32(len(frame)) ‖ frame))` per Contested position, in ascending
 //! byte order of identifiers' text forms, and empty when no position is
 //! Contested. This module reads and writes that encoding and checks its
-//! shape; it decodes no frame. The tree installer
+//! shape; the reader decodes each branch's last frame only for its head
+//! digest, the order of a position's branches. The tree installer
 //! ([`super::KeyPositions::install`]) decodes each frame and verifies it
 //! against the recorded heads.
 
+use std::str::FromStr;
+
 use scp_did::Identifier;
+
+use crate::node::key_events::decode_key_event_frame;
 
 /// The most branches one position carries: `MAX_RETAINED_SUFFIXES`, the most
 /// heads a position holds (`09-security-model.md` §9.7.1, "Ranking, for
@@ -50,6 +55,14 @@ pub enum ContestedBranchesError {
     /// A branch carries no frame, or an empty frame.
     #[error("contested_branches gives {identifier} a branch with no frame or an empty frame")]
     EmptyBranch {
+        /// The identity.
+        identifier: Identifier,
+    },
+    /// The branches of one position do not ascend in byte order of their
+    /// head digests, the digest of the last event of a branch's last frame,
+    /// or a branch's last frame does not decode as a key-event frame.
+    #[error("contested_branches gives {identifier} branches out of head-digest order")]
+    BranchOrder {
         /// The identity.
         identifier: Identifier,
     },
@@ -123,16 +136,16 @@ impl ContestedBranches {
     /// prefix or a value (trailing bytes are read as a truncated next
     /// entry); [`ContestedBranchesError::Identifier`] for a name that is
     /// not an identifier's text form, written as `Identifier` writes it;
-    /// and every error of [`Self::new`].
+    /// [`ContestedBranchesError::BranchOrder`] when a position's branches
+    /// do not ascend by head digest; and every error of [`Self::new`].
     pub fn decode(bytes: &[u8]) -> Result<Self, ContestedBranchesError> {
         let mut reader = Reader { bytes, offset: 0 };
         let mut entries: Vec<ContestedEntry> = Vec::new();
         while reader.offset < bytes.len() {
-            let text = String::from_utf8(reader.field()?.to_vec())
+            let text = std::str::from_utf8(reader.field()?)
                 .map_err(|_| ContestedBranchesError::Identifier)?;
-            let identifier = text
-                .parse::<Identifier>()
-                .map_err(|_| ContestedBranchesError::Identifier)?;
+            let identifier =
+                Identifier::from_str(text).map_err(|_| ContestedBranchesError::Identifier)?;
             if identifier.to_string() != text {
                 return Err(ContestedBranchesError::Identifier);
             }
@@ -160,6 +173,7 @@ impl ContestedBranches {
                 branches.push(branch);
             }
             check_entry(entries.last(), &identifier, &branches)?;
+            check_branch_order(&identifier, &branches)?;
             entries.push(ContestedEntry {
                 identifier,
                 branches,
@@ -236,6 +250,35 @@ fn check_entry(
         return Err(ContestedBranchesError::TooLong {
             identifier: *identifier,
         });
+    }
+    Ok(())
+}
+
+/// The reader's check that one position's branches ascend in byte order of
+/// their head digests, the order of the position's `heads`, so the field
+/// has one encoding (`05-contexts.md` §5.12.3.1, "Wire checks"). A branch's
+/// head digest is the digest of the last event of its last frame;
+/// [`check_entry`] has already refused a branch with no frame.
+fn check_branch_order(
+    identifier: &Identifier,
+    branches: &[Vec<Vec<u8>>],
+) -> Result<(), ContestedBranchesError> {
+    let out_of_order = ContestedBranchesError::BranchOrder {
+        identifier: *identifier,
+    };
+    let mut previous: Option<[u8; 32]> = None;
+    for branch in branches {
+        let last = branch.last().ok_or_else(|| out_of_order.clone())?;
+        let frame = decode_key_event_frame(last).map_err(|_| out_of_order.clone())?;
+        let head = frame
+            .events()
+            .last()
+            .ok_or_else(|| out_of_order.clone())?
+            .digest();
+        if previous.is_some_and(|previous| previous >= head) {
+            return Err(out_of_order);
+        }
+        previous = Some(head);
     }
     Ok(())
 }

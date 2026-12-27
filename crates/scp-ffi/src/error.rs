@@ -642,9 +642,9 @@ impl From<scp_core::crypto::mls::error::MlsError> for ScpPyError {
             }
             E::AttestationSign(_) => codes::CRYPTO_4070,
             E::OwnLeafNotAttested => codes::CRYPTO_4071,
-            E::TreeKey(_) => codes::CRYPTO_4072,
+            E::TreeKey(error) => scp_core::error_codes::tree_key_error_code(error),
             E::LeafMap(_) => codes::CRYPTO_4073,
-            E::TreeInstall(_) => codes::CRYPTO_4075,
+            E::TreeInstall(error) => error.code(),
             _ => codes::CRYPTO_4001,
         };
         Self::CryptoError {

@@ -4,7 +4,7 @@
 use scp_did::Identifier;
 
 use super::super::{ContestedBranches, ContestedBranchesError, MAX_CONTESTED_BRANCHES};
-use super::{TestResult, member};
+use super::{TestResult, ascending_heads, member};
 
 /// Two identifiers in ascending order of their text forms.
 fn ordered() -> (Identifier, Identifier) {
@@ -33,22 +33,25 @@ fn the_field_round_trips_and_is_written_as_the_spec_states() -> TestResult {
     );
     assert!(ContestedBranches::default().encode().is_empty());
     let (a, b) = ordered();
+    let heads = ascending_heads(4)?;
+    let [f0, f1, f2, f3] = <[Vec<u8>; 4]>::try_from(heads).map_err(|_| "four frames")?;
+    // a's second branch carries two frames; its head is its last frame's.
     let field_value = ContestedBranches::new(vec![
-        (a, vec![vec![vec![1, 2]], vec![vec![3], vec![4, 5, 6]]]),
-        (b, vec![vec![vec![7]], vec![vec![8]]]),
+        (a, vec![vec![f0.clone()], vec![f3.clone(), f1.clone()]]),
+        (b, vec![vec![f2.clone()], vec![f3.clone()]]),
     ])?;
     let mut expected = field(a.to_string().as_bytes())?;
     expected.extend_from_slice(&2u32.to_be_bytes());
     expected.extend_from_slice(&1u32.to_be_bytes());
-    expected.extend(field(&[1, 2])?);
+    expected.extend(field(&f0)?);
     expected.extend_from_slice(&2u32.to_be_bytes());
-    expected.extend(field(&[3])?);
-    expected.extend(field(&[4, 5, 6])?);
+    expected.extend(field(&f3)?);
+    expected.extend(field(&f1)?);
     expected.extend(field(b.to_string().as_bytes())?);
     expected.extend_from_slice(&2u32.to_be_bytes());
-    for frame in [[7u8], [8u8]] {
+    for frame in [&f2, &f3] {
         expected.extend_from_slice(&1u32.to_be_bytes());
-        expected.extend(field(&frame)?);
+        expected.extend(field(frame)?);
     }
     assert_eq!(field_value.encode(), expected);
     assert_eq!(ContestedBranches::decode(&expected)?, field_value);
@@ -63,7 +66,8 @@ fn the_field_round_trips_and_is_written_as_the_spec_states() -> TestResult {
 #[test]
 fn every_wire_check_refuses() -> TestResult {
     let (a, b) = ordered();
-    let one = || vec![vec![vec![1u8]]];
+    let head = ascending_heads(1)?;
+    let one = || vec![head.clone()];
     assert_eq!(
         ContestedBranches::new(vec![(b, one()), (a, one())]),
         Err(ContestedBranchesError::Order { identifier: a })
@@ -98,7 +102,10 @@ fn every_wire_check_refuses() -> TestResult {
 
     let valid = ContestedBranches::new(vec![(a, one())])?.encode();
     let mut not_an_identifier = field(b"scp:not-a-text-form")?;
-    not_an_identifier.extend_from_slice(&valid[valid.len() - 13..]);
+    let after_name = valid
+        .get(4 + a.to_string().len()..)
+        .ok_or("the field holds its identifier")?;
+    not_an_identifier.extend_from_slice(after_name);
     assert_eq!(
         ContestedBranches::decode(&not_an_identifier),
         Err(ContestedBranchesError::Identifier)
@@ -131,5 +138,31 @@ fn every_wire_check_refuses() -> TestResult {
             count: 0
         })
     );
+    Ok(())
+}
+
+/// The reader refuses a position whose branches do not ascend by head
+/// digest, the digest of the last event of a branch's last frame: two
+/// branches swapped, two at one head, and a last frame that is no key-event
+/// frame. The writer's shape checks pass each, so only the reader's order
+/// check refuses (`05-contexts.md` §5.12.3.1, "Wire checks").
+#[test]
+fn the_reader_refuses_branches_out_of_head_order() -> TestResult {
+    let (a, _) = ordered();
+    let heads = ascending_heads(2)?;
+    let [f0, f1] = <[Vec<u8>; 2]>::try_from(heads).map_err(|_| "two frames")?;
+    let out_of_order = Err(ContestedBranchesError::BranchOrder { identifier: a });
+    for branches in [
+        vec![vec![f1.clone()], vec![f0.clone()]],
+        vec![vec![f0.clone()], vec![f0.clone()]],
+        vec![vec![f0.clone()], vec![f1.clone(), vec![1]]],
+    ] {
+        let written = ContestedBranches::new(vec![(a, branches)])?.encode();
+        assert_eq!(ContestedBranches::decode(&written), out_of_order);
+    }
+    // The ascending pair reads back, and its head is its last frame's: a
+    // first frame that is no key-event frame is not read for the order.
+    let ascending = ContestedBranches::new(vec![(a, vec![vec![f0], vec![vec![1], f1]])])?;
+    assert_eq!(ContestedBranches::decode(&ascending.encode())?, ascending);
     Ok(())
 }

@@ -21,8 +21,11 @@ use super::resolve::{SOURCE_DEADLINE, distinct, drive};
 /// as every tip is complete.
 ///
 /// Each node is asked at the routing id of every identity with an open tip,
-/// all at once, and its answer goes to the core, which keeps no event past
-/// a recorded `seq` and completes a tip only from one node's events. A node
+/// one identity at a time: one walk's answer goes to the core, which keeps
+/// no event past a recorded `seq` and completes a tip only from one node's
+/// events, and is dropped before the next walk starts, so the fetch holds
+/// at most one walk's bound, `MAX_RETAINED_BYTES`, whatever the number of
+/// identities (`09-security-model.md` §9.7.4.2 R9, "The fetch bound"). A node
 /// that serves a forged event under a recorded digest costs only its own
 /// answer: the next node is asked. Once every node was asked and a tip is
 /// still open, the round repeats after the source deadline, so a node that
@@ -76,21 +79,20 @@ where
     }
 }
 
-/// One node's answer at every routing id `fetch` still needs.
+/// One node's answer at every routing id `fetch` still needs, one routing
+/// id at a time: each walk's blobs are fed to `fetch` and dropped before the
+/// next walk starts.
 async fn ask<C>(client: &C, url: &NodeUrl, fetch: &mut ChainFetch)
 where
     C: NodeListSource + Sync,
     C::Error: Send,
 {
-    let open = fetch.routing_ids();
-    let mut walks: Vec<PageWalk<C::Error>> = open
-        .iter()
-        .map(|(_, routing_id)| PageWalk::new(url.clone(), *routing_id))
-        .collect();
-    drive(client, walks.iter_mut().collect()).await;
-    for ((identifier, _), walk) in open.iter().zip(walks) {
+    for (identifier, routing_id) in fetch.routing_ids() {
+        let mut walk = PageWalk::new(url.clone(), routing_id);
+        drive(client, vec![&mut walk]).await;
         let read = walk.finish();
-        if fetch.feed(identifier, &read.blobs) == FeedVerdict::DigestMismatch {
+        fetch.hold(&read.blobs);
+        if fetch.feed(&identifier, &read.blobs) == FeedVerdict::DigestMismatch {
             tracing::warn!(
                 url = url.as_str(),
                 identifier = %identifier,

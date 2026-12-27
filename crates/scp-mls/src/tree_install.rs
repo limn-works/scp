@@ -19,6 +19,7 @@
 //! Remove proposal for its own leaf, built before the group is dropped.
 
 use openmls::prelude::{LeafNode, LeafNodeIndex, MlsMessageOut};
+use scp_event_log::payload::KeyPositionRecordedPayload;
 use scp_protocol::context::key_positions::{
     ContestedBranches, EpochTree, InstallOutcome, InstallRefusal, KeyPositions, PositionBasis,
     PositionInstall, RecordedPositions,
@@ -31,42 +32,183 @@ use crate::group::ScpMlsGroup;
 use crate::leaf_checks::{LeafCheckError, check_leaf_key_state_free};
 use crate::leaf_map_store::{LeafMapError, attested_leaves, epoch_tree, install_leaf_map};
 
-/// How the installer came to hold the group, which decides what its
-/// refusal sends (§9.7.1, "A refusing installer").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JoinerKind {
+/// The inputs of [`install_tree`] other than the group, one variant per way
+/// the installer came to hold the group.
+///
+/// The variant decides what the positions are compared with and what a
+/// refusal sends (§9.7.1 item 1, and "A refusing installer"). Every Welcome variant carries `rebuilt`, the positions the joiner rebuilt
+/// from its join bundle's log, so no Welcome install skips the comparison
+/// against the log. Only [`Self::Loaded`], whose installer already held the
+/// positions, carries none. A Welcome install without them does not build:
+///
+/// ```compile_fail,E0063
+/// use scp_mls::tree_install::TreeInstall;
+/// use scp_protocol::context::key_positions::{ContestedBranches, RecordedPositions};
+/// use scp_protocol::node::chain_fetch::FetchedChains;
+///
+/// fn welcome<'a>(
+///     recorded: &'a RecordedPositions,
+///     fetched: &'a FetchedChains,
+///     contested: &'a ContestedBranches,
+/// ) -> TreeInstall<'a> {
+///     TreeInstall::FirstTime {
+///         recorded,
+///         fetched,
+///         contested,
+///         ttl_ended: false,
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub enum TreeInstall<'a> {
     /// A first-time joiner, whose Add finalized: its refusal submits one
     /// Remove proposal for its own leaf.
-    FirstTime,
+    FirstTime {
+        /// The baseline's recorded positions, decoded.
+        recorded: &'a RecordedPositions,
+        /// The positions rebuilt from the join bundle's checkpoint snapshot
+        /// and the leaves after it ([`PositionBasis::Rebuilt`]).
+        rebuilt: &'a [KeyPositionRecordedPayload],
+        /// The chains fetched from nodes through the tips [`held_tips`]
+        /// named.
+        fetched: &'a FetchedChains,
+        /// The join bundle's `contested_branches` (`05-contexts.md`
+        /// §5.12.3.1).
+        contested: &'a ContestedBranches,
+        /// Whether the Welcome's blob TTL has ended, after which an
+        /// unfetched held chain refuses the install.
+        ttl_ended: bool,
+    },
     /// A member re-added after a group state reset: its refusal discards the
     /// Welcome and sends nothing.
-    ResetReAdd,
+    ResetReAdd {
+        /// The baseline's recorded positions, decoded.
+        recorded: &'a RecordedPositions,
+        /// The positions rebuilt from the join bundle's log.
+        rebuilt: &'a [KeyPositionRecordedPayload],
+        /// The chains fetched from nodes.
+        fetched: &'a FetchedChains,
+        /// The join bundle's `contested_branches`.
+        contested: &'a ContestedBranches,
+        /// Whether the Welcome's blob TTL has ended.
+        ttl_ended: bool,
+    },
     /// A member fast-forwarding through a Welcome: its refusal discards the
     /// Welcome and sends nothing.
-    FastForward,
+    FastForward {
+        /// The baseline's recorded positions, decoded.
+        recorded: &'a RecordedPositions,
+        /// The positions rebuilt from the join bundle's log.
+        rebuilt: &'a [KeyPositionRecordedPayload],
+        /// The chains fetched from nodes.
+        fetched: &'a FetchedChains,
+        /// The join bundle's `contested_branches`.
+        contested: &'a ContestedBranches,
+        /// Whether the Welcome's blob TTL has ended.
+        ttl_ended: bool,
+    },
     /// A re-seated device: its refusal discards the Welcome and sends
     /// nothing.
-    ReSeated,
+    ReSeated {
+        /// The baseline's recorded positions, decoded.
+        recorded: &'a RecordedPositions,
+        /// The positions rebuilt from the join bundle's log.
+        rebuilt: &'a [KeyPositionRecordedPayload],
+        /// The chains fetched from nodes.
+        fetched: &'a FetchedChains,
+        /// The join bundle's `contested_branches`.
+        contested: &'a ContestedBranches,
+        /// Whether the Welcome's blob TTL has ended.
+        ttl_ended: bool,
+    },
+    /// A running context in `Import` mode or a restarted member client,
+    /// which takes `key_positions` from the state it loads
+    /// ([`PositionBasis::Loaded`]): its refusal installs nothing, starts
+    /// nothing and sends nothing.
+    Loaded {
+        /// The recorded positions of the state it loads, decoded.
+        recorded: &'a RecordedPositions,
+        /// The chains fetched from nodes.
+        fetched: &'a FetchedChains,
+        /// The Contested branch frames of the state it loads.
+        contested: &'a ContestedBranches,
+        /// Whether the blob TTL has ended.
+        ttl_ended: bool,
+    },
 }
 
-/// The inputs of [`install_tree`] other than the group.
-#[derive(Debug, Clone, Copy)]
-pub struct TreeInstall<'a> {
-    /// The baseline's recorded positions, decoded.
-    pub recorded: &'a RecordedPositions,
-    /// What the recorded positions are compared with before they install.
-    pub basis: PositionBasis<'a>,
-    /// The chains the installer fetched from nodes through the tips
-    /// [`held_tips`] named.
-    pub fetched: &'a FetchedChains,
-    /// The group state's branch frames of each Contested position: the
-    /// join bundle's `contested_branches` (`05-contexts.md` §5.12.3.1).
-    pub contested: &'a ContestedBranches,
-    /// Whether the Welcome's blob TTL has ended, after which an unfetched
-    /// held chain refuses the install.
-    pub ttl_ended: bool,
-    /// How the installer came to hold the group.
-    pub joiner_kind: JoinerKind,
+/// The fields every [`TreeInstall`] variant shares, with what the variant
+/// decides: the comparison basis and whether a refusal sends a self-Remove.
+struct Parts<'a> {
+    recorded: &'a RecordedPositions,
+    basis: PositionBasis<'a>,
+    fetched: &'a FetchedChains,
+    contested: &'a ContestedBranches,
+    ttl_ended: bool,
+    removes_self: bool,
+}
+
+impl<'a> TreeInstall<'a> {
+    /// The shared fields, the basis and the refusal's message.
+    const fn parts(&self) -> Parts<'a> {
+        match *self {
+            Self::FirstTime {
+                recorded,
+                rebuilt,
+                fetched,
+                contested,
+                ttl_ended,
+            } => Parts {
+                recorded,
+                basis: PositionBasis::Rebuilt(rebuilt),
+                fetched,
+                contested,
+                ttl_ended,
+                removes_self: true,
+            },
+            Self::ResetReAdd {
+                recorded,
+                rebuilt,
+                fetched,
+                contested,
+                ttl_ended,
+            }
+            | Self::FastForward {
+                recorded,
+                rebuilt,
+                fetched,
+                contested,
+                ttl_ended,
+            }
+            | Self::ReSeated {
+                recorded,
+                rebuilt,
+                fetched,
+                contested,
+                ttl_ended,
+            } => Parts {
+                recorded,
+                basis: PositionBasis::Rebuilt(rebuilt),
+                fetched,
+                contested,
+                ttl_ended,
+                removes_self: false,
+            },
+            Self::Loaded {
+                recorded,
+                fetched,
+                contested,
+                ttl_ended,
+            } => Parts {
+                recorded,
+                basis: PositionBasis::Loaded,
+                fetched,
+                contested,
+                ttl_ended,
+                removes_self: false,
+            },
+        }
+    }
 }
 
 /// What [`install_tree`] did with a group it did not refuse.
@@ -126,6 +268,20 @@ pub enum TreeInstallError {
     LeafMap(LeafMapError),
 }
 
+impl TreeInstallError {
+    /// The bridge error code every binding and the browser client report:
+    /// `SCP-CRYPTO-4075` for every variant, read from
+    /// [`scp_protocol::error_codes`]. The match is exhaustive with no
+    /// wildcard arm, so a new variant does not compile until it gets a code.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Positions(refusal) => scp_protocol::error_codes::install_refusal_code(refusal),
+            Self::LeafCheck { .. } | Self::LeafMap(_) => scp_protocol::error_codes::CRYPTO_4075,
+        }
+    }
+}
+
 /// A refused install: the error, and for a first-time joiner its one
 /// message, the Remove proposal for its own leaf, or why that proposal was
 /// not built. The group is dropped.
@@ -134,7 +290,7 @@ pub struct TreeInstallRefusal {
     /// Why the install was refused.
     pub error: TreeInstallError,
     /// The first-time joiner's self-Remove proposal; `None` for every other
-    /// joiner kind.
+    /// [`TreeInstall`] variant.
     pub self_remove: Option<Result<MlsMessageOut, MlsError>>,
 }
 
@@ -179,7 +335,8 @@ pub fn install_tree(
     mut group: ScpMlsGroup,
     input: TreeInstall<'_>,
 ) -> Result<TreeInstallOutcome, Box<TreeInstallRefusal>> {
-    match install(&mut group, &input) {
+    let parts = input.parts();
+    match install(&mut group, &parts) {
         Ok(InstallOutcome::Installed(positions)) => {
             Ok(TreeInstallOutcome::Installed { group, positions })
         }
@@ -187,8 +344,7 @@ pub fn install_tree(
             Ok(TreeInstallOutcome::Waiting { group, identifiers })
         }
         Err(error) => {
-            let self_remove =
-                (input.joiner_kind == JoinerKind::FirstTime).then(|| self_remove(&mut group));
+            let self_remove = parts.removes_self.then(|| self_remove(&mut group));
             drop(group);
             Err(Box::new(TreeInstallRefusal { error, self_remove }))
         }
@@ -197,10 +353,7 @@ pub fn install_tree(
 
 /// The install itself; the leaf map is written only for installed
 /// positions.
-fn install(
-    group: &mut ScpMlsGroup,
-    input: &TreeInstall<'_>,
-) -> Result<InstallOutcome, TreeInstallError> {
+fn install(group: &mut ScpMlsGroup, input: &Parts<'_>) -> Result<InstallOutcome, TreeInstallError> {
     check_leaves(group)?;
     let tree = tree_of(group)?;
     let inner = group.inner().map_err(leaf_map)?;

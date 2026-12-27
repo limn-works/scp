@@ -445,4 +445,4 @@ fn held(position: &KeyPosition, tree: &EpochTree, epoch: u64) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::context) mod tests;

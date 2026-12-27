@@ -74,6 +74,7 @@ pub enum FeedVerdict {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FetchedChains {
     tips: BTreeMap<HeldTip, TipFetch>,
+    peak_held_bytes: u64,
 }
 
 impl FetchedChains {
@@ -91,6 +92,23 @@ impl FetchedChains {
             .values()
             .all(|fetch| matches!(fetch, TipFetch::Complete(_)))
     }
+
+    /// The most node-served bytes the fetch held at once: the sum, at its
+    /// peak, of every answer [`ChainFetch::hold`] counted that
+    /// [`ChainFetch::feed`] had not yet taken. One install holds at most
+    /// one walk's fetch bound, `MAX_RETAINED_BYTES` (`09-security-model.md`
+    /// §9.7.4.2 R9, "The fetch bound").
+    #[must_use]
+    pub const fn peak_held_bytes(&self) -> u64 {
+        self.peak_held_bytes
+    }
+}
+
+/// The bytes of `blobs`, as a node served them.
+fn served_bytes(blobs: &[Vec<u8>]) -> u64 {
+    blobs.iter().fold(0_u64, |total, blob| {
+        total.saturating_add(u64::try_from(blob.len()).unwrap_or(u64::MAX))
+    })
 }
 
 /// The fetch in progress: each held tip, its state, and the identities
@@ -98,6 +116,10 @@ impl FetchedChains {
 #[derive(Debug, Clone)]
 pub struct ChainFetch {
     tips: BTreeMap<HeldTip, TipFetch>,
+    /// The bytes of the answers counted by [`Self::hold`] and not yet taken
+    /// by [`Self::feed`].
+    held_bytes: u64,
+    peak_held_bytes: u64,
 }
 
 impl ChainFetch {
@@ -107,6 +129,8 @@ impl ChainFetch {
     pub fn new(tips: &[HeldTip]) -> Self {
         Self {
             tips: tips.iter().map(|tip| (*tip, TipFetch::Missing)).collect(),
+            held_bytes: 0,
+            peak_held_bytes: 0,
         }
     }
 
@@ -133,10 +157,21 @@ impl ChainFetch {
             .all(|fetch| matches!(fetch, TipFetch::Complete(_)))
     }
 
+    /// Counts one node's answer at one routing id as held, from the moment
+    /// its walk ends until [`Self::feed`] takes it. A driver calls it with
+    /// every answer it holds, so [`FetchedChains::peak_held_bytes`] reads
+    /// what the driver held at once.
+    pub fn hold(&mut self, blobs: &[Vec<u8>]) {
+        self.held_bytes = self.held_bytes.saturating_add(served_bytes(blobs));
+        self.peak_held_bytes = self.peak_held_bytes.max(self.held_bytes);
+    }
+
     /// Takes the blobs one node served at `identifier`'s routing id, and
     /// completes each open tip of `identifier` whose chain those blobs alone
     /// hold. A blob that is no key-event frame of `identifier` is ignored.
+    /// The answer stops counting as held (see [`Self::hold`]).
     pub fn feed(&mut self, identifier: &Identifier, blobs: &[Vec<u8>]) -> FeedVerdict {
+        self.held_bytes = self.held_bytes.saturating_sub(served_bytes(blobs));
         let open: Vec<HeldTip> = self
             .tips
             .iter()
@@ -175,7 +210,10 @@ impl ChainFetch {
     /// The chains fetched, each tip's state as the last node left it.
     #[must_use]
     pub fn finish(self) -> FetchedChains {
-        FetchedChains { tips: self.tips }
+        FetchedChains {
+            tips: self.tips,
+            peak_held_bytes: self.peak_held_bytes,
+        }
     }
 }
 

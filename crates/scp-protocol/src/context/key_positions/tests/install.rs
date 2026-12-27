@@ -454,6 +454,40 @@ fn branch_ending_at_no_head_refuses() -> TestResult {
     Ok(())
 }
 
+/// Branches in the other order than the heads' refuse: each branch is
+/// valid and reaches a recorded head, but branch `i` reaches `heads[i + 1]`
+/// and branch `i + 1` reaches `heads[i]` (`05-contexts.md` §5.12.3.1). The
+/// writer's shape checks pass the field, so only the installer's order
+/// check refuses.
+#[test]
+fn branches_out_of_head_order_refuse() -> TestResult {
+    let x = prefix()?;
+    let (a, b) = (branch_k(&x, 40)?, branch_k(&x, 41)?);
+    let installer = Installer::of(&contested(&a, &b)?)?;
+    let fetched = installer.served(&branch_frames(&[&a, &b])?, &[&x])?;
+    let mut sorted = [&a, &b];
+    sorted.sort_by_key(|branch| branch.head);
+    let [low, high] = sorted;
+    let swapped = ContestedBranches::new(vec![(
+        x.identifier,
+        vec![frames_from(high, 6)?, frames_from(low, 6)?],
+    )])?;
+    assert_eq!(
+        refused(installer.install(&fetched, &swapped, true)?)?,
+        InstallRefusal::BranchEndsAtNoHead {
+            identifier: x.identifier
+        }
+    );
+    // The same branches in the heads' order install: the refusal is the
+    // order's alone.
+    assert!(
+        installer
+            .install(&fetched, &branch_frames(&[&a, &b])?, true)?
+            .is_ok()
+    );
+    Ok(())
+}
+
 /// A branch whose event carries no valid signature refuses: the frames are
 /// verified from their bytes alone, whoever recorded them.
 #[test]

@@ -163,8 +163,7 @@ pub use openmls_basic_credential::SignatureKeyPair;
 // not need `pub`). Only the round-trip entry points are public API.
 pub use snapshot::{restore_pending_join, serialize_pending_join};
 pub use tree_install::{
-    JoinerKind, TreeInstall, TreeInstallError, TreeInstallOutcome, TreeInstallRefusal, held_tips,
-    install_tree,
+    TreeInstall, TreeInstallError, TreeInstallOutcome, TreeInstallRefusal, held_tips, install_tree,
 };
 pub use wrapping_extension::{
     SCP_WRAPPING_KEY_EXTENSION_TYPE, extract_member_wrapping_key, extract_own_wrapping_key,

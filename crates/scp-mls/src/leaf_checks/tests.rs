@@ -981,42 +981,80 @@ async fn group_with_forged_leaf(
     Ok(group)
 }
 
-/// Installs `group` as `joiner_kind` under the empty positions X's group
-/// commits, with no chain fetched and the TTL ended.
+/// Each way an installer comes to hold a group, one per
+/// [`crate::tree_install::TreeInstall`] variant.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    FirstTime,
+    ResetReAdd,
+    FastForward,
+    ReSeated,
+    Loaded,
+}
+
+/// Installs `group` as `kind` under the empty positions X's group commits,
+/// with no chain fetched and the TTL ended. Each Welcome kind compares them
+/// with no rebuilt position, which is what the empty positions record.
 fn install_empty(
     group: crate::group::ScpMlsGroup,
-    joiner_kind: crate::tree_install::JoinerKind,
+    kind: Kind,
 ) -> TestResult<
     Result<crate::tree_install::TreeInstallOutcome, Box<crate::tree_install::TreeInstallRefusal>>,
 > {
-    use scp_protocol::context::key_positions::{
-        ContestedBranches, PositionBasis, RecordedPositions,
-    };
+    use crate::tree_install::TreeInstall;
+    use scp_protocol::context::key_positions::{ContestedBranches, RecordedPositions};
     use scp_protocol::node::chain_fetch::ChainFetch;
     let recorded = RecordedPositions::decode(b"[]").map_err(|e| format!("{e:?}"))?;
     let fetched = ChainFetch::new(&[]).finish();
     let contested = ContestedBranches::default();
-    Ok(crate::tree_install::install_tree(
-        group,
-        crate::tree_install::TreeInstall {
-            recorded: &recorded,
-            basis: PositionBasis::Loaded,
-            fetched: &fetched,
-            contested: &contested,
+    let (recorded, fetched, contested, rebuilt) = (&recorded, &fetched, &contested, &[][..]);
+    let input = match kind {
+        Kind::FirstTime => TreeInstall::FirstTime {
+            recorded,
+            rebuilt,
+            fetched,
+            contested,
             ttl_ended: true,
-            joiner_kind,
         },
-    ))
+        Kind::ResetReAdd => TreeInstall::ResetReAdd {
+            recorded,
+            rebuilt,
+            fetched,
+            contested,
+            ttl_ended: true,
+        },
+        Kind::FastForward => TreeInstall::FastForward {
+            recorded,
+            rebuilt,
+            fetched,
+            contested,
+            ttl_ended: true,
+        },
+        Kind::ReSeated => TreeInstall::ReSeated {
+            recorded,
+            rebuilt,
+            fetched,
+            contested,
+            ttl_ended: true,
+        },
+        Kind::Loaded => TreeInstall::Loaded {
+            recorded,
+            fetched,
+            contested,
+            ttl_ended: true,
+        },
+    };
+    Ok(crate::tree_install::install_tree(group, input))
 }
 
 /// A tree whose leaves all pass installs and writes the epoch's leaf map.
 #[tokio::test]
 async fn a_valid_tree_installs_with_its_leaf_map() -> TestResult {
-    use crate::tree_install::{JoinerKind, TreeInstallOutcome};
+    use crate::tree_install::TreeInstallOutcome;
     let f = Fixture::new().await?;
     let group = group_with_forged_leaf(&f, None).await?;
     let epoch = group.epoch()?;
-    let outcome = install_empty(group, JoinerKind::FirstTime)?;
+    let outcome = install_empty(group, Kind::FirstTime)?;
     let Ok(TreeInstallOutcome::Installed { group, positions }) = outcome else {
         return Err(format!("not installed: {outcome:?}").into());
     };
@@ -1032,7 +1070,7 @@ async fn a_valid_tree_installs_with_its_leaf_map() -> TestResult {
 /// refusal carries exactly one message, its self-Remove proposal.
 #[tokio::test]
 async fn a_first_time_refusal_carries_one_self_remove() -> TestResult {
-    use crate::tree_install::{JoinerKind, TreeInstallError};
+    use crate::tree_install::TreeInstallError;
     let f = Fixture::new().await?;
     let group = group_with_forged_leaf(&f, Some(Break::OtherSigner)).await?;
     let own = group.own_leaf_index()?.u32();
@@ -1042,7 +1080,7 @@ async fn a_first_time_refusal_carries_one_self_remove() -> TestResult {
         .map(|member| member.index.u32())
         .find(|index| *index != own && *index != CONTEXT_LEAF_INDEX)
         .ok_or("no forged leaf")?;
-    let Err(refusal) = install_empty(group, JoinerKind::FirstTime)? else {
+    let Err(refusal) = install_empty(group, Kind::FirstTime)? else {
         return Err("the forged tree installed".into());
     };
     assert!(
@@ -1071,15 +1109,16 @@ async fn a_first_time_refusal_carries_one_self_remove() -> TestResult {
     Ok(())
 }
 
-/// A re-add, fast-forward or re-seated joiner's refusal sends nothing.
+/// A re-add, fast-forward, re-seated or loaded installer's refusal sends
+/// nothing.
 #[tokio::test]
 async fn a_reseated_refusal_carries_none() -> TestResult {
-    use crate::tree_install::JoinerKind;
     let f = Fixture::new().await?;
     for kind in [
-        JoinerKind::ReSeated,
-        JoinerKind::ResetReAdd,
-        JoinerKind::FastForward,
+        Kind::ReSeated,
+        Kind::ResetReAdd,
+        Kind::FastForward,
+        Kind::Loaded,
     ] {
         let group = group_with_forged_leaf(&f, Some(Break::OtherSigner)).await?;
         let Err(refusal) = install_empty(group, kind)? else {

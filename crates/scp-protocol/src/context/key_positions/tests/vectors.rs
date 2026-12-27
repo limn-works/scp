@@ -740,9 +740,19 @@ fn vector_150_contested_branches() -> TestResult {
     let recovery = frame_hex("Key-event frame of the recovery")?;
     let field = super::super::ContestedBranches::new(vec![(
         identifier,
-        vec![vec![recovery], vec![rollover]],
+        vec![vec![recovery.clone()], vec![rollover.clone()]],
     )])?;
     assert_eq!(field.encode(), printed);
     assert_eq!(super::super::ContestedBranches::decode(&printed)?, field);
+    // The same branches swapped are the field in another order: the reader
+    // refuses them, so the vector's bytes are the one encoding.
+    let swapped = super::super::ContestedBranches::new(vec![(
+        identifier,
+        vec![vec![rollover], vec![recovery]],
+    )])?;
+    assert_eq!(
+        super::super::ContestedBranches::decode(&swapped.encode()),
+        Err(super::super::ContestedBranchesError::BranchOrder { identifier })
+    );
     Ok(())
 }

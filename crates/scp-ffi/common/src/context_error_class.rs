@@ -75,7 +75,9 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         // §9.7.1: a KeyPackage that fails validation or attestation, whatever
         // the reason, is one code in every binding.
         ContextError::InvalidKeyPackage(_) => K::Crypto(codes::CRYPTO_4067),
-        ContextError::ClassArm(_) => K::Crypto(codes::CRYPTO_4074),
+        ContextError::ClassArm(error) => {
+            K::Crypto(scp_protocol::error_codes::class_arm_error_code(error))
+        }
         ContextError::ActorBusy(_) => K::Context(codes::CTX_2130),
         ContextError::ContextPoisoned(_) => K::Context(codes::CTX_2134),
         ContextError::ActorCrashed(_) => K::Context(codes::CTX_2135),

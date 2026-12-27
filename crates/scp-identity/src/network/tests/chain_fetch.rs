@@ -1,8 +1,10 @@
 //! The tree installer's fetch of held chains over a scripted node set
 //! (`09-security-model.md` §9.7.1, "Where chain bytes come from"; SCP-403).
 
+use std::sync::Mutex;
 use std::time::Duration;
 
+use scp_kel::constants::MAX_RETAINED_BYTES;
 use scp_protocol::node::chain_fetch::{ChainFetch, HeldTip, TipFetch};
 use tokio::time::Instant;
 
@@ -69,6 +71,15 @@ async fn a_forged_chain_at_one_node_completes_from_the_next() -> TestResult {
         matches!(fetched.get(&tip), TipFetch::Complete(chain) if chain.head_digest() == x.head)
     );
     assert!(Instant::now() < deadline, "the fetch ran to its deadline");
+    // A, the forging node, sorts first and is asked first; B is asked after
+    // it, so the tip completed from B only because A's answer cost A alone.
+    let asked = source.asked_urls();
+    let first_b = asked.iter().position(|at| at == NODE_B);
+    assert_eq!(asked.first().map(String::as_str), Some(NODE_A), "{asked:?}");
+    assert!(
+        first_b.is_some(),
+        "the honest node was never asked: {asked:?}"
+    );
     Ok(())
 }
 
@@ -143,6 +154,84 @@ async fn a_fetch_with_no_tip_asks_no_node() -> TestResult {
     assert_eq!(
         source.queries_at(routing_id(RoutingKind::KeyEvents, &x.identifier)),
         0
+    );
+    Ok(())
+}
+
+/// Each page a [`Flood`] serves: one blob of this many zero bytes.
+const FLOOD_BLOB: usize = 8 * 1024 * 1024;
+
+/// A node that answers every QUERY at every routing id with one blob of
+/// [`FLOOD_BLOB`] zero bytes under a cursor past the query's, so each walk
+/// runs until it stops at the fetch bound, `MAX_RETAINED_BYTES`. Its blobs
+/// are no key-event frame, so no tip completes.
+#[derive(Default)]
+struct Flood {
+    /// The routing id of every QUERY, in order.
+    queried: Mutex<Vec<[u8; 32]>>,
+}
+
+impl NodeListSource for Flood {
+    type Error = &'static str;
+
+    fn query_page(
+        &self,
+        _url: &NodeUrl,
+        query: PageQuery,
+    ) -> impl Future<Output = Result<Vec<PageBlob>, &'static str>> + Send {
+        self.queried
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(query.routing_id);
+        let stored_at = query.after.map_or(0, |(at, _)| at.saturating_add(1));
+        let page = vec![PageBlob {
+            blob_id: [0; 32],
+            stored_at,
+            blob: vec![0; FLOOD_BLOB],
+        }];
+        async move { Ok(page) }
+    }
+}
+
+/// One node that answers two identities each with a walk at the fetch
+/// bound: the fetch walks them one at a time and drops each walk's bytes
+/// before the next, so its own accounting peaks at one walk's bytes, never
+/// two (`09-security-model.md` §9.7.4.2 R9, "The fetch bound").
+#[tokio::test(start_paused = true)]
+async fn an_install_holds_one_walks_bound_whatever_the_identities() -> TestResult {
+    let x = log()?;
+    let y = incept(4, 5, 6)?.rotate(13)?;
+    let flood = Flood::default();
+    let fetched = fetch_held_chains(
+        &flood,
+        &[url(NODE_A)?],
+        ChainFetch::new(&[head(&x)?, head(&y)?]),
+        Instant::now() + Duration::from_secs(1),
+    )
+    .await;
+    assert!(!fetched.is_complete());
+    let queried = flood
+        .queried
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    for identity in [&x, &y] {
+        let routing = routing_id(RoutingKind::KeyEvents, &identity.identifier);
+        assert!(
+            queried.contains(&routing),
+            "{} was never walked",
+            identity.identifier
+        );
+    }
+    let bound = u64::from(MAX_RETAINED_BYTES);
+    let blob = u64::try_from(FLOOD_BLOB)?;
+    let peak = fetched.peak_held_bytes();
+    // One walk read to the bound: it keeps every blob but the one that
+    // crossed it.
+    assert!(peak >= bound - blob, "no walk reached the bound: {peak}");
+    assert!(
+        peak <= bound,
+        "the fetch held more than one walk's bound: {peak}"
     );
     Ok(())
 }

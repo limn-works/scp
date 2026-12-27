@@ -22,7 +22,7 @@
 
 use scp_client::ClientError;
 use scp_mls::MlsError;
-use scp_protocol::error_codes::classify_event_log_error;
+use scp_protocol::error_codes::{self, classify_event_log_error};
 use wasm_bindgen::JsValue;
 
 /// The code emitted for a browser-participant wire/input (de)serialization or
@@ -97,14 +97,14 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         // An in-group signature the tree-key arm rejects, and a leaf map
         // store failure (spec 09 §9.7.1); the native bridges report the
         // same codes.
-        ClientError::Mls(MlsError::TreeKey(_)) => "SCP-CRYPTO-4072",
-        ClientError::Mls(MlsError::LeafMap(_)) => "SCP-CRYPTO-4073",
+        ClientError::Mls(MlsError::TreeKey(error)) => error_codes::tree_key_error_code(error),
+        ClientError::Mls(MlsError::LeafMap(_)) => error_codes::CRYPTO_4073,
         // A refused tree install (spec 09 §9.7.1, "a member that installs a
         // tree it did not build"); the native bridges report the same code.
-        ClientError::Mls(MlsError::TreeInstall(_)) => "SCP-CRYPTO-4075",
+        ClientError::Mls(MlsError::TreeInstall(error)) => error.code(),
         // A signature a class arm that reads the signer's key state rejects
         // (spec 09 §9.7.1); the native bridges report the same code.
-        ClientError::ClassArm(_) => "SCP-CRYPTO-4074",
+        ClientError::ClassArm(error) => error_codes::class_arm_error_code(error),
         // Generic MLS group operation catch-all (create/add/join/encrypt/decrypt/
         // commit). A browser-owned crypto code, distinct from the native registry's
         // CRYPTO-4010 ("MLS group create error"), whose narrower meaning this

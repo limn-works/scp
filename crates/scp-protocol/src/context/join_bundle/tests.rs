@@ -753,11 +753,14 @@ fn accessors_return_built_fields() -> TestResult {
 // `contested_branches` (§5.12.3.1, "Contested branches"; SCP-403)
 // ---------------------------------------------------------------------------
 
-/// Two branches of one identifier, each one short frame.
+/// Two branches of one identifier, in ascending order of their heads, the
+/// second carrying two frames.
 fn branches() -> TestResult<ContestedBranches> {
+    let heads = crate::context::key_positions::tests::ascending_heads(3)?;
+    let [f0, f1, f2] = <[Vec<u8>; 3]>::try_from(heads).map_err(|_| "three frames")?;
     Ok(ContestedBranches::new(vec![(
         Identifier::from_bytes([0x31; 32]),
-        vec![vec![vec![1, 2, 3]], vec![vec![4], vec![5, 6]]],
+        vec![vec![f0], vec![f2, f1]],
     )])?)
 }
 

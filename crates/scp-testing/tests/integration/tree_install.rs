@@ -33,7 +33,7 @@ use scp_mls::attested_mint::{
 use scp_mls::governance_leaf_block::GovernanceLeafBlockInput;
 use scp_mls::group::{ScpMlsGroup, join_group_from_bytes};
 use scp_mls::leaf_map_store::{install_leaf_map, read_leaf_maps};
-use scp_mls::tree_install::{JoinerKind, TreeInstall, TreeInstallOutcome, held_tips, install_tree};
+use scp_mls::tree_install::{TreeInstall, TreeInstallOutcome, held_tips, install_tree};
 use scp_mls::{AttestedCommit, ReplacementMint, commit_with_attested_path, merge_attested_commit};
 use scp_node::public_records::PublicRecordTerms;
 use scp_protocol::context::governance::GovernanceModelConfig;
@@ -130,10 +130,13 @@ async fn serving(logs: &[&Identity]) -> TestResult<AdversarialNode> {
 type Queries = Arc<Mutex<Vec<(String, [u8; 32])>>>;
 
 /// A port over `NodeReader` that records every QUERY it sends, so a test
-/// counts what an installer asked each node for.
+/// counts what an installer asked each node for. A port with a forging URL
+/// flips the last byte of every blob that node serves: the last event's
+/// signature field, so its digest still matches the recorded one.
 struct Counted {
     reader: NodeReader,
     queries: Queries,
+    forging: Option<String>,
 }
 
 impl Counted {
@@ -141,7 +144,20 @@ impl Counted {
         Self {
             reader: NodeReader::new(client(nodes.iter().map(|node| node.url()).collect())),
             queries: Arc::default(),
+            forging: None,
         }
+    }
+
+    /// A port over `nodes` that forges every answer of the node whose URL
+    /// sorts first, the node the installer asks first, whatever ports the
+    /// nodes took. Returns the port, the forging URL and the others.
+    fn forging_first(nodes: &[&AdversarialNode]) -> TestResult<(Self, NodeUrl, Vec<NodeUrl>)> {
+        let mut urls: Vec<NodeUrl> = nodes.iter().map(|node| node.url()).collect();
+        urls.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        let forging = urls.first().cloned().ok_or("no node")?;
+        let mut port = Self::over(nodes);
+        port.forging = Some(forging.as_str().to_owned());
+        Ok((port, forging, urls.split_off(1)))
     }
 
     fn asked(&self, url: &NodeUrl, routing: [u8; 32]) -> usize {
@@ -175,7 +191,19 @@ impl NodeListSource for Counted {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((url.as_str().to_owned(), query.routing_id));
-        self.reader.query_page(url, query)
+        let forging = self.forging.as_deref() == Some(url.as_str());
+        let page = self.reader.query_page(url, query);
+        async move {
+            let mut blobs = page.await?;
+            if forging {
+                for served in &mut blobs {
+                    if let Some(last) = served.blob.last_mut() {
+                        *last ^= 0x01;
+                    }
+                }
+            }
+            Ok(blobs)
+        }
     }
 }
 
@@ -243,6 +271,7 @@ fn governance() -> TestResult<GovernanceState> {
         memory_scope: MemoryScope::Ephemeral,
         ttl_deadline: None,
         outlet_policy: OutletRegistrationPolicy::try_new(Vec::new())?,
+        node_list: None,
     };
     let joined = leaf(
         EventType::MemberJoined,
@@ -524,26 +553,14 @@ async fn a_forged_event_costs_one_fetch() -> TestResult {
     let x = x_log(3)?;
     let mut ledger = Ledger::new(&[x.identifier])?;
     ledger.advance(&[tail(&x, 0)?])?;
-    // The forging node must sort before the honest one, so it is asked
-    // first. Loopback ports rise, so the forging node starts first; a pair
-    // whose URLs sort the other way (a port rolling to fewer digits) is kept
-    // open and another pair started.
-    let mut passed = Vec::new();
-    let (corrupt, honest) = loop {
-        let corrupt = node(NodePolicy::CorruptRecords).await?;
-        publish_log(&corrupt, &x).await?;
-        let honest = serving(&[&x]).await?;
-        if corrupt.url().as_str() < honest.url().as_str() {
-            break (corrupt, honest);
-        }
-        passed.push((corrupt, honest));
-        if passed.len() > 8 {
-            return Err("no forging node sorts before the honest one".into());
-        }
-    };
-    let reader = Counted::over(&[&corrupt, &honest]);
+    // Both nodes serve X's log; the port forges the answers of the node
+    // whose URL sorts first, which the installer asks first, so the test
+    // reads the same whichever ports the nodes took.
+    let (first, second) = (serving(&[&x]).await?, serving(&[&x]).await?);
+    let (reader, corrupt, rest) = Counted::forging_first(&[&first, &second])?;
+    let honest = rest.first().cloned().ok_or("no honest node")?;
     let none = ContestedBranches::default();
-    let fetched = fetch(&reader, &[&honest, &corrupt], &ledger.tips(&none)?).await;
+    let fetched = fetch(&reader, &[&second, &first], &ledger.tips(&none)?).await;
     assert!(fetched.is_complete());
     assert_eq!(
         installed(ledger.install(&fetched, &none)?)?,
@@ -551,11 +568,11 @@ async fn a_forged_event_costs_one_fetch() -> TestResult {
     );
     let routing = routing_id(RoutingKind::KeyEvents, &x.identifier);
     assert!(
-        reader.asked(&corrupt.url(), routing) > 0,
+        reader.asked(&corrupt, routing) > 0,
         "the forging node was not asked"
     );
     assert!(
-        reader.asked(&honest.url(), routing) > 0,
+        reader.asked(&honest, routing) > 0,
         "the honest node was not asked"
     );
     Ok(())
@@ -1039,13 +1056,12 @@ async fn each_leaf_standing_matches_the_existing_members() -> TestResult {
     let rebuilt = ledger.rebuilt()?;
     let outcome = install_tree(
         group,
-        TreeInstall {
+        TreeInstall::FirstTime {
             recorded: &recorded,
-            basis: PositionBasis::Rebuilt(&rebuilt),
+            rebuilt: &rebuilt,
             fetched: &fetched,
             contested: &frames,
             ttl_ended: !fetched.is_complete(),
-            joiner_kind: JoinerKind::FirstTime,
         },
     );
     let (group, installed) = match outcome {
