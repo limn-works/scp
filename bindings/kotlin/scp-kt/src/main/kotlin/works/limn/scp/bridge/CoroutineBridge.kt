@@ -409,7 +409,11 @@ interface GovernanceBindings {
      *
      * @param contextHandle Opaque handle from context create.
      * @param proposerDid DID of the member submitting the proposal.
-     * @param actionJson JSON-serialized governance action to propose.
+     * @param actionJson JSON-serialized governance action to propose, or
+     *   for a child context `{"CreateChildContext": {params, creator,
+     *   operator_threshold, operators, leaf_operator}}`, the child's
+     *   parameters and founding operators, from which the core derives the
+     *   action's `match_hash` (spec 05 §5.9.1 item 7).
      * @return JSON string with `proposal_id`, `status`, and
      *   `execution_result` (if auto-approved).
      * @throws BridgeException if the proposer lacks permission or

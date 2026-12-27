@@ -975,6 +975,92 @@ async fn create_child_context_executes_through_the_supervisor() {
 }
 
 // =========================================================================
+// A parent's `governance:*` grants a child no `governance:vote`. The parent
+// cannot hold the entry: creation validates its ceiling (spec 05 §5.3.1.1
+// "No built-in-resource wildcard shadow"). A parent without
+// `governance:vote` refuses, through `propose`, a child that asks for it.
+// =========================================================================
+#[tokio::test]
+async fn create_child_context_parent_governance_wildcard_admits_no_vote() {
+    let manager = new_manager_with_real_event_log();
+    let base = vec![
+        Capability::new("messages:read").expect("known capability"),
+        Capability::new("governance:propose").expect("known capability"),
+        Capability::ChildContextCreate,
+    ];
+    let wildcard_id = "ctx-single-admin-governance-wildcard";
+    let mut wildcard = base.clone();
+    wildcard.push(Capability::Custom("governance:*".to_owned()));
+    let refused = manager
+        .create_context(
+            wildcard_id.into(),
+            ContextParams {
+                ceiling: wildcard,
+                governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+                ..ContextParams::for_test_by(&alice())
+            },
+            alice(),
+            None,
+            Vec::new(),
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "a parent ceiling holding governance:* is refused at creation: {refused:?}"
+    );
+
+    let ctx_id = "ctx-single-admin-child-asks-vote";
+    manager
+        .create_context(
+            ctx_id.into(),
+            ContextParams {
+                ceiling: base,
+                governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+                ..ContextParams::for_test_by(&alice())
+            },
+            alice(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let child = scp_protocol::context::ChildParams::for_test_child_of(
+        ctx_id,
+        vec![Capability::GovernanceVote],
+    )
+    .expect("child params");
+    let result = manager
+        .propose_governance_action_checked(
+            ctx_id,
+            &alice(),
+            scp_protocol::context::governance::ProposalInput::create_child_context(child),
+            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(signing_key_for_did(
+                &alice(),
+            )),
+        )
+        .await;
+    assert!(
+        matches!(
+            &result,
+            Err(scp_protocol::context::ContextError::ChildCeilingExceedsParent { capabilities })
+                if *capabilities == ["governance:vote"]
+        ),
+        "{result:?}"
+    );
+    let created = manager
+        .event_log_entries(&scp_protocol::context::context_id_bytes(ctx_id))
+        .unwrap()
+        .expect("event log must exist for an active context")
+        .iter()
+        .filter(|e| e.event_type == scp_event_log::EventType::ChildContextCreated)
+        .count();
+    assert_eq!(
+        created, 0,
+        "a refused child writes no ChildContextCreated leaf"
+    );
+}
+
+// =========================================================================
 // §9.9.3 REJECT-decision behavior for `EstablishOutletInterface`.
 // Gated on `Capability::OutletInterface` in
 // `execute_establish_outlet_interface` (`governance_helpers.rs`). With the

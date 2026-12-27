@@ -1041,22 +1041,40 @@ fn proposal_record_encode_refuses_match_hash_mismatch() -> TestResult {
     Ok(())
 }
 
-/// Item 7 bytes that `ChildParams::decode` refuses fail the record with its
-/// error (`05-contexts.md` §5.9.1 check 3): a trailing byte, a `c_child`
-/// that is not `c`'s one RFC 8785 form (§5.12.3.5), and a creator not listed
-/// among the operators (§5.16.6 check 3).
+/// The child record with item 7 replaced by `bytes`, which
+/// `ChildParams::decode` refuses, fails `ProposalRecord::decode` with that
+/// error (`05-contexts.md` §5.9.1 check 3).
+fn assert_record_refuses_child_params(bytes: &[u8]) -> TestResult {
+    let record = child_record(fx()?)?;
+    let mut items = proposal_items(&record);
+    items.pop();
+    items.push(bin(bytes));
+    let expected = ChildParams::decode(bytes).err().ok_or("decode accepted")?;
+    assert_eq!(
+        ProposalRecord::decode(&mp(&Value::Array(items))?),
+        Err(GovernanceWireError::ChildParams(expected))
+    );
+    Ok(())
+}
+
+/// Item 7 with a byte after `leaf_operator` does not decode canonically.
 #[test]
-fn proposal_record_rejects_child_params_that_fail_check_3() -> TestResult {
-    let f = fx()?;
-    let record = child_record(f)?;
-    let good = child_params()?;
-    let mut trailing = good.as_bytes().to_vec();
+fn proposal_record_rejects_child_params_with_a_trailing_byte() -> TestResult {
+    let mut trailing = child_params()?.as_bytes().to_vec();
     trailing.push(0);
-    let mut stranger = good.as_bytes().to_vec();
-    let creator_at = 4 + good.c_child().c().len();
-    stranger[creator_at..creator_at + 32].copy_from_slice(f.new_member.as_bytes());
-    // A space after `c_child`'s opening brace, with its length prefix
-    // raised by one.
+    assert_eq!(
+        ChildParams::decode(&trailing),
+        Err(crate::context::governance::child_params::ChildParamsError::TrailingBytes(1))
+    );
+    assert_record_refuses_child_params(&trailing)
+}
+
+/// Item 7 whose `c_child` is not `c`'s one RFC 8785 form fails §5.12.3.5's
+/// acceptance rule: a space after the opening brace, with the length prefix
+/// raised by one.
+#[test]
+fn proposal_record_rejects_child_params_whose_c_child_is_not_canonical() -> TestResult {
+    let good = child_params()?;
     let c = good.c_child().c();
     let mut spaced = u32::try_from(c.len() + 1)?.to_be_bytes().to_vec();
     spaced.push(b'{');
@@ -1067,22 +1085,22 @@ fn proposal_record_rejects_child_params_that_fail_check_3() -> TestResult {
         ChildParams::decode(&spaced),
         Err(crate::context::governance::child_params::ChildParamsError::Params(_))
     ));
-    for (bytes, case) in [
-        (trailing, "trailing byte"),
-        (spaced, "non-canonical c_child"),
-        (stranger, "creator not listed"),
-    ] {
-        let mut items = proposal_items(&record);
-        items.pop();
-        items.push(bin(&bytes));
-        let expected = ChildParams::decode(&bytes).err().ok_or("decode accepted")?;
-        assert_eq!(
-            ProposalRecord::decode(&mp(&Value::Array(items))?),
-            Err(GovernanceWireError::ChildParams(expected)),
-            "{case}"
-        );
-    }
-    Ok(())
+    assert_record_refuses_child_params(&spaced)
+}
+
+/// Item 7 whose creator is not among the operators fails §5.16.6 check 3.
+#[test]
+fn proposal_record_rejects_child_params_that_fail_check_3() -> TestResult {
+    let f = fx()?;
+    let good = child_params()?;
+    let mut stranger = good.as_bytes().to_vec();
+    let creator_at = 4 + good.c_child().c().len();
+    stranger[creator_at..creator_at + 32].copy_from_slice(f.new_member.as_bytes());
+    assert!(matches!(
+        ChildParams::decode(&stranger),
+        Err(crate::context::governance::child_params::ChildParamsError::Operators(_))
+    ));
+    assert_record_refuses_child_params(&stranger)
 }
 
 /// `match_hash` in `action_bytes` is the JSON string of its lowercase
