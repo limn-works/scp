@@ -294,6 +294,7 @@ impl RelayServer {
     #[must_use]
     pub fn new(config: RelayConfig, storage: impl Into<Arc<BlobStorageBackend>>) -> Self {
         let publish_rate_limiter = PublishRateLimiter::new(config.rate_limit_publishes_per_second);
+        let bridge_registry = Arc::new(BridgeRegistry::new(config.relay_url.clone()));
         Self {
             config,
             storage: storage.into(),
@@ -301,7 +302,7 @@ impl RelayServer {
             connection_tracker: rate_limit::new_connection_tracker(),
             publish_rate_limiter,
             persistence: None,
-            bridge_registry: Arc::new(BridgeRegistry::new()),
+            bridge_registry,
         }
     }
 
@@ -319,6 +320,7 @@ impl RelayServer {
         persistence: Arc<dyn RelayPersistence>,
     ) -> Self {
         let publish_rate_limiter = PublishRateLimiter::new(config.rate_limit_publishes_per_second);
+        let bridge_registry = Arc::new(BridgeRegistry::new(config.relay_url.clone()));
         Self {
             config,
             storage: storage.into(),
@@ -326,7 +328,7 @@ impl RelayServer {
             connection_tracker: rate_limit::new_connection_tracker(),
             publish_rate_limiter,
             persistence: Some(persistence),
-            bridge_registry: Arc::new(BridgeRegistry::new()),
+            bridge_registry,
         }
     }
 
@@ -372,6 +374,7 @@ impl RelayServer {
         publish_rate_limiter: PublishRateLimiter,
         connection_tracker: ConnectionTracker,
     ) -> Self {
+        let bridge_registry = Arc::new(BridgeRegistry::new(config.relay_url.clone()));
         Self {
             config,
             storage: storage.into(),
@@ -379,7 +382,7 @@ impl RelayServer {
             connection_tracker,
             publish_rate_limiter,
             persistence: None,
-            bridge_registry: Arc::new(BridgeRegistry::new()),
+            bridge_registry,
         }
     }
 
@@ -3797,6 +3800,219 @@ mod tests {
         (queried, backfilled)
     }
 
+    // -----------------------------------------------------------------------
+    // Misdirected registrations at a bridge node (§10.7.1, PUSH-034)
+    // -----------------------------------------------------------------------
+
+    /// Starts a node that brokers tier 3 connections (`BridgeRole::Enabled`),
+    /// with `push` and the reserved entries `live`.
+    async fn start_brokering_server(push: PushRole, live: LiveRelayUrl) -> SocketAddr {
+        let config = RelayConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            delivery_jitter_ms: 0,
+            bridge: BridgeRole::Enabled,
+            push,
+            ..RelayConfig::defaults(live)
+        };
+        let server = RelayServer::new(config, Arc::new(BlobStorageBackend::in_memory()));
+        let (_handle, addr) = server.start().await.unwrap();
+        addr
+    }
+
+    /// A handle that reserves [`PUSH_RELAY_URL`] alone, the bridge node's own
+    /// URL in these tests.
+    fn own_url() -> LiveRelayUrl {
+        LiveRelayUrl::new(PushReservation::new(PUSH_RELAY_URL).unwrap())
+    }
+
+    /// `SHA-256("scp-push-bridge:" || canonical url || target)`, built here
+    /// from the §9.18.2 preimage rather than through the derivation the node
+    /// calls.
+    fn tier3_id(url: &str, target: [u8; 32]) -> [u8; 32] {
+        let canonical = PushReservation::new(url).unwrap();
+        Sha256::new()
+            .chain_update(b"scp-push-bridge:")
+            .chain_update(canonical.canonical().as_bytes())
+            .chain_update(target)
+            .finalize()
+            .into()
+    }
+
+    /// Registers the routing ID of `key` with the bridge node at `addr` over a
+    /// new connection, asserts `OK`, and returns that connection, which holds
+    /// the registration until it is dropped, with the registered routing ID.
+    async fn hold(
+        addr: SocketAddr,
+        key: &ed25519_dalek::SigningKey,
+    ) -> (impl Sized + use<>, [u8; 32]) {
+        let (mut sink, mut stream) = connect_client(addr).await;
+        let (register, target) = make_bridge_registration(key);
+        send_msg(&mut sink, &register).await;
+        let reply = recv_msg(&mut stream).await;
+        assert!(
+            matches!(reply, RelayMessage::Ok { .. }),
+            "BRIDGE_REGISTER: {reply:?}"
+        );
+        ((sink, stream), target)
+    }
+
+    /// Publishes at `id` over one connection, again every 20 ms while the
+    /// bridge node answers `4060`, which it does only while it still holds the
+    /// target `id` was built from, and returns the first other answer. A
+    /// target's registration ends when the node's cleanup of the closed
+    /// connection runs, which no frame on another connection waits for.
+    async fn publish_once_released(addr: SocketAddr, id: [u8; 32]) -> RelayMessage {
+        let (mut sink, mut stream) = connect_client(addr).await;
+        for _ in 0..100 {
+            send_msg(
+                &mut sink,
+                &ClientMessage::Publish {
+                    ref_id: Some("released?".to_string()),
+                    routing_id: id,
+                    recipient_hint: None,
+                    lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
+                    blob: vec![2],
+                    delete_token_hash: None,
+                    write_key: None,
+                },
+            )
+            .await;
+            let reply = recv_msg(&mut stream).await;
+            if !matches!(&reply, RelayMessage::Err { code: c, .. } if *c == code::PUSH_REGISTRATION_REJECTED)
+            {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the bridge node still refuses the tier 3 ID after its registrant disconnected");
+    }
+
+    fn stored(reply: &RelayMessage) -> bool {
+        matches!(
+            reply,
+            RelayMessage::Ok {
+                blob_id: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Criterion 1: a node that holds a registration for T refuses a PUBLISH at
+    /// `SHA-256("scp-push-bridge:" || its own URL || T)` with `4060`, and a
+    /// QUERY and a SUBSCRIBE's backfill there return no blob, one stored
+    /// before the registration began included. The node offers no push
+    /// service, so the ID is not one it reserves.
+    #[tokio::test]
+    async fn a_bridge_node_rejects_a_publish_at_the_tier3_id_of_a_held_target_with_4060() {
+        let addr = start_brokering_server(PushRole::Disabled, own_url()).await;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+        let (_, target) = make_bridge_registration(&key);
+        let id = tier3_id(PUSH_RELAY_URL, target);
+        assert!(stored(&publish_to(addr, id, vec![1]).await));
+        assert_eq!(read_blob_counts(addr, id).await, (1, 1));
+
+        let (held, _) = hold(addr, &key).await;
+        let reply = publish_to(addr, id, vec![2]).await;
+        assert_eq!(err_code(&reply), code::PUSH_REGISTRATION_REJECTED);
+        assert_eq!(read_blob_counts(addr, id).await, (0, 0));
+        drop(held);
+    }
+
+    /// Criterion 2: once the registration for T ends because its connection
+    /// closed, a PUBLISH at the same ID is stored as an ordinary blob, and a
+    /// QUERY returns it.
+    #[tokio::test]
+    async fn a_bridge_node_stores_a_publish_at_the_tier3_id_once_the_registration_ends() {
+        let addr = start_brokering_server(PushRole::Disabled, own_url()).await;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+        let (held, target) = hold(addr, &key).await;
+        let id = tier3_id(PUSH_RELAY_URL, target);
+        assert_eq!(
+            err_code(&publish_to(addr, id, vec![1]).await),
+            code::PUSH_REGISTRATION_REJECTED
+        );
+
+        drop(held);
+        let reply = publish_once_released(addr, id).await;
+        assert!(stored(&reply), "{reply:?}");
+        assert_eq!(read_blob_counts(addr, id).await, (1, 1));
+    }
+
+    /// Criterion 3: the tier 3 ID built from another URL with T, and the one
+    /// built from the node's own URL with a target it holds no registration
+    /// for, are ordinary routing IDs.
+    #[tokio::test]
+    async fn a_bridge_node_stores_a_publish_at_a_tier3_id_it_does_not_broker() {
+        let addr = start_brokering_server(PushRole::Disabled, own_url()).await;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+        let (held, target) = hold(addr, &key).await;
+        let unheld = ed25519_dalek::SigningKey::from_bytes(&[43u8; 32]);
+        let (_, unheld_target) = make_bridge_registration(&unheld);
+
+        for (label, id) in [
+            ("another URL", tier3_id("wss://other.push.test", target)),
+            ("an unheld target", tier3_id(PUSH_RELAY_URL, unheld_target)),
+        ] {
+            let reply = publish_to(addr, id, vec![1]).await;
+            assert!(stored(&reply), "{label}: {reply:?}");
+            assert_eq!(read_blob_counts(addr, id).await, (1, 1), "{label}");
+        }
+        drop(held);
+    }
+
+    /// Criterion 4: a node holding registrations for two targets refuses a
+    /// PUBLISH at the tier 3 ID of each.
+    #[tokio::test]
+    async fn a_bridge_node_rejects_the_tier3_id_of_each_of_two_held_targets() {
+        let addr = start_brokering_server(PushRole::Disabled, own_url()).await;
+        let (held_a, target_a) =
+            hold(addr, &ed25519_dalek::SigningKey::from_bytes(&[42u8; 32])).await;
+        let (held_b, target_b) =
+            hold(addr, &ed25519_dalek::SigningKey::from_bytes(&[43u8; 32])).await;
+        assert_ne!(target_a, target_b);
+
+        for target in [target_a, target_b] {
+            let id = tier3_id(PUSH_RELAY_URL, target);
+            let reply = publish_to(addr, id, vec![1]).await;
+            assert_eq!(err_code(&reply), code::PUSH_REGISTRATION_REJECTED);
+            assert_eq!(read_blob_counts(addr, id).await, (0, 0));
+        }
+        drop((held_a, held_b));
+    }
+
+    /// The refused IDs follow the URLs the push gate reserves: after the
+    /// handle moves to another URL, the ID built from the new URL with T is
+    /// refused, and so is the one built from the former URL, which the handle
+    /// still reserves; a QUERY and a backfill at either return nothing.
+    #[tokio::test]
+    async fn a_bridge_node_refuses_the_tier3_ids_behind_its_current_and_former_url() {
+        let live = own_url();
+        let addr = start_brokering_server(PushRole::Disabled, live.clone()).await;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
+        let (held, target) = hold(addr, &key).await;
+        let old_id = tier3_id(PUSH_RELAY_URL, target);
+        assert_eq!(
+            err_code(&publish_to(addr, old_id, vec![1]).await),
+            code::PUSH_REGISTRATION_REJECTED
+        );
+
+        let moved = "wss://moved.push.test";
+        live.set(PushReservation::new(moved).unwrap());
+        let new_id = tier3_id(moved, target);
+        assert_eq!(
+            err_code(&publish_to(addr, new_id, vec![2]).await),
+            code::PUSH_REGISTRATION_REJECTED
+        );
+        assert_eq!(
+            err_code(&publish_to(addr, old_id, vec![3]).await),
+            code::PUSH_REGISTRATION_REJECTED,
+            "the former URL is still reserved"
+        );
+        assert_eq!(read_blob_counts(addr, old_id).await, (0, 0));
+        assert_eq!(read_blob_counts(addr, new_id).await, (0, 0));
+        drop(held);
+    }
+
     /// §10.7.1 "No blob storage" at the WebSocket listener: a blob stored at a
     /// routing ID while the relay did not reserve it is returned by neither a
     /// QUERY nor a SUBSCRIBE backfill once the handle reserves that ID as a
@@ -4034,6 +4250,39 @@ mod tests {
                 .unwrap(),
             );
             (start_push_server(push).await, store, dir)
+        }
+
+        /// Criterion 1 under a push service: a bridge node that offers push
+        /// refuses a PUBLISH at the tier 3 ID of a held target with `4060`
+        /// before the push gate reads it, and stores nothing there.
+        #[tokio::test]
+        async fn a_push_enabled_bridge_node_rejects_the_tier3_id_of_a_held_target_with_4060() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = PushRegistrationStore::open_sqlite(
+                &scp_sqlite_pools::ConnectionFence::new()
+                    .expect("the connection fence should construct"),
+                &dir.path().join("push.db"),
+                scp_sqlite_pools::AtRest::Unkeyed,
+            )
+            .await
+            .unwrap();
+            let push = PushRole::Enabled(
+                PushService::start(PushServiceConfig {
+                    store,
+                    verifier: test_verifier(),
+                    senders: Arc::from(vec![apns_sender()]),
+                })
+                .unwrap(),
+            );
+            let addr = start_brokering_server(push, own_url()).await;
+            let (held, target) =
+                hold(addr, &ed25519_dalek::SigningKey::from_bytes(&[42u8; 32])).await;
+            let id = tier3_id(PUSH_RELAY_URL, target);
+
+            let reply = publish_to(addr, id, vec![1]).await;
+            assert_eq!(err_code(&reply), code::PUSH_REGISTRATION_REJECTED);
+            assert_eq!(read_blob_counts(addr, id).await, (0, 0));
+            drop(held);
         }
 
         /// A relay shutdown stops the push service's lookup and drain while

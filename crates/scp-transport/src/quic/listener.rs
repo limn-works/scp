@@ -2241,6 +2241,193 @@ mod tests {
         handle.shutdown();
     }
 
+    /// Reads the next relay message on a WebSocket stream within `wait`, or
+    /// `None` when none arrives.
+    async fn ws_next(
+        stream: &mut futures::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        >,
+        wait: Duration,
+    ) -> Option<RelayMessage> {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        match tokio::time::timeout(wait, stream.next()).await {
+            Ok(Some(Ok(Message::Binary(data)))) => Some(RelayMessage::from_bytes(&data).unwrap()),
+            Ok(other) => panic!("expected a binary frame, got {other:?}"),
+            Err(_) => None,
+        }
+    }
+
+    /// A PUBLISH over QUIC of `blob` at `routing_id`, and the one reply.
+    async fn quic_publish(
+        connection: &quinn::Connection,
+        routing_id: [u8; 32],
+        blob: Vec<u8>,
+    ) -> RelayMessage {
+        let replies = send_and_recv(
+            connection,
+            &ClientMessage::Publish {
+                ref_id: Some("p".into()),
+                routing_id,
+                recipient_hint: None,
+                lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
+                blob,
+                delete_token_hash: None,
+                write_key: None,
+            },
+        )
+        .await;
+        match replies.as_slice() {
+            [reply] => reply.clone(),
+            other => panic!("expected one reply, got {other:?}"),
+        }
+    }
+
+    /// §10.7.1 "Misdirected registrations" over QUIC: the WebSocket listener
+    /// and the QUIC listener of one bridge node share the URL handle, the blob
+    /// store and the subscription registry. While the node holds a
+    /// `BRIDGE_REGISTER` registration for T, taken over WebSocket, a PUBLISH
+    /// over QUIC at `SHA-256("scp-push-bridge:" || own URL || T)` gets `4060`
+    /// and reaches no WebSocket subscriber, and a QUIC QUERY and backfill
+    /// there return no blob, one stored before the registration included. A
+    /// PUBLISH over QUIC at an ordinary ID still reaches the same subscriber.
+    #[tokio::test]
+    async fn quic_listener_refuses_a_publish_at_the_tier3_id_of_a_target_the_node_brokers() {
+        use crate::native::server::{BridgeRole, RelayConfig, RelayServer};
+        use crate::native::storage::BlobStorageBackend;
+        use crate::relay::push_gate::PushReservation;
+        use ed25519_dalek::Signer;
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        const OWN: &str = "wss://bridge.quic.test";
+        let live = LiveRelayUrl::new(PushReservation::new(OWN).unwrap());
+        let storage = Arc::new(BlobStorageBackend::in_memory());
+        let subscriptions = subscription::new_registry();
+        let ws = RelayServer::new_shared(
+            RelayConfig {
+                bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                delivery_jitter_ms: 0,
+                bridge: BridgeRole::Enabled,
+                ..RelayConfig::defaults(live.clone())
+            },
+            Arc::clone(&storage),
+            Arc::clone(&subscriptions),
+            PublishRateLimiter::new(100),
+            rate_limit::new_connection_tracker(),
+        );
+        let (_ws_handle, ws_addr) = ws.start().await.unwrap();
+        let (server_config, certs) = test_server_config();
+        let (handle, addr) = QuicListener::new(
+            QuicListenerConfig {
+                bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                delivery_jitter_ms: 0,
+                ..QuicListenerConfig::defaults(live.clone())
+            },
+            Arc::clone(&storage),
+            Arc::clone(&subscriptions),
+            PublishRateLimiter::new(100),
+            rate_limit::new_connection_tracker(),
+        )
+        .start(server_config)
+        .unwrap();
+        let connection = connect_client(addr, &certs).await;
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+        let public_key = key.verifying_key().to_bytes();
+        let target =
+            scp_identity::did_routing_id(&scp_identity::did_from_ed25519_public_key(&public_key));
+        let id: [u8; 32] = Sha256::new()
+            .chain_update(b"scp-push-bridge:")
+            .chain_update(PushReservation::new(OWN).unwrap().canonical().as_bytes())
+            .chain_update(target)
+            .finalize()
+            .into();
+        assert!(matches!(
+            quic_publish(&connection, id, vec![1]).await,
+            RelayMessage::Ok {
+                blob_id: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(read_blob_counts(addr, &certs, id).await, (1, 1));
+
+        let ws_url = format!("ws://{ws_addr}/scp/v1");
+        let (holder, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let (mut holder_tx, mut holder_rx) = holder.split();
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let signature = key.sign(&crate::relay::bridge::bridge_register_signable(
+            &target, timestamp,
+        ));
+        let register = ClientMessage::BridgeRegister {
+            ref_id: Some("br".into()),
+            routing_id: target,
+            public_key,
+            signature: signature.to_bytes(),
+            timestamp,
+            target_relay_hint: None,
+        };
+        holder_tx
+            .send(Message::Binary(register.to_bytes().unwrap()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            ws_next(&mut holder_rx, Duration::from_secs(5)).await,
+            Some(RelayMessage::Ok { .. })
+        ));
+
+        let ordinary = [0x5A; 32];
+        let (subscriber, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+        let (mut sub_tx, mut sub_rx) = subscriber.split();
+        for routing_id in [id, ordinary] {
+            sub_tx
+                .send(Message::Binary(
+                    ClientMessage::Subscribe {
+                        ref_id: None,
+                        routing_id,
+                        since: None,
+                    }
+                    .to_bytes()
+                    .unwrap(),
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(
+                ws_next(&mut sub_rx, Duration::from_secs(5)).await,
+                Some(RelayMessage::Ok { .. })
+            ));
+        }
+
+        match quic_publish(&connection, id, vec![2]).await {
+            RelayMessage::Err { code: c, .. } => assert_eq!(c, code::PUSH_REGISTRATION_REJECTED),
+            other => panic!("expected ERR 4060, got {other:?}"),
+        }
+        assert_eq!(read_blob_counts(addr, &certs, id).await, (0, 0));
+        assert!(matches!(
+            quic_publish(&connection, ordinary, vec![3]).await,
+            RelayMessage::Ok {
+                blob_id: Some(_),
+                ..
+            }
+        ));
+        match ws_next(&mut sub_rx, Duration::from_secs(5)).await {
+            Some(RelayMessage::Blob { routing_id, .. }) => assert_eq!(
+                routing_id, ordinary,
+                "the refused PUBLISH reached the WebSocket subscriber"
+            ),
+            other => panic!("expected the ordinary BLOB, got {other:?}"),
+        }
+
+        drop((holder_tx, holder_rx, sub_tx, sub_rx));
+        connection.close(0u32.into(), b"done");
+        handle.shutdown();
+    }
+
     /// §10.7.1 "Tier 3 relays" at the QUIC listener: with the handle
     /// reserving two bridge entries, a PUBLISH at either entry's tier 3 push
     /// routing ID is answered with 4063 and stores nothing, and a PUBLISH at

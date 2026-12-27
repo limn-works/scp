@@ -378,6 +378,19 @@ impl PushRelay {
         )
     }
 
+    /// The tier 3 push routing ID of `target` behind this URL (§9.18.2
+    /// **Tier 3 push routing ID**), `SHA-256("scp-push-bridge:" || canonical
+    /// URL || target)`, whatever target this value itself holds.
+    ///
+    /// A bridge node calls it on each of its own URLs for each target it
+    /// holds a `BRIDGE_REGISTER` registration for, so it can refuse a PUBLISH
+    /// a client sent it directly at that ID (`10-infrastructure-and-self-hosting.md`
+    /// §10.7.1 **Misdirected registrations**).
+    #[must_use]
+    pub fn brokered_push_routing_id(&self, target: BridgeTarget) -> [u8; 32] {
+        tier3_routing_id_of_canonical(&self.canonical, target)
+    }
+
     /// The 32 `bridge_target` bytes that end a push preimage: the target, or
     /// [`ABSENT_BRIDGE_TARGET`] when there is none (§9.5.2). A
     /// [`BridgeTarget`] never holds those bytes, so only a value with no
@@ -1407,6 +1420,27 @@ mod tests {
         assert_eq!(
             relay_service_push_routing_id(&direct),
             push_registration_routing_id(BRIDGE_URL).unwrap()
+        );
+    }
+
+    /// A bridge node's own direct URL and a target it brokers yield the tier 3
+    /// ID that the entry naming that URL and target reserves, the §9.18.2
+    /// vector, and the target a bridge entry holds itself plays no part.
+    #[test]
+    fn brokered_push_routing_id_of_the_bridge_url_is_the_tier3_vector() {
+        let own = PushRelay::direct(BRIDGE_URL).unwrap();
+        assert_eq!(
+            hex::encode(own.brokered_push_routing_id(vector_target())),
+            "c2dfbc3abb9778b00d92a9af594818575c37dc177f497877c955c3f0af3de703"
+        );
+        let other_target = BridgeTarget::new([0x11; 32]).unwrap();
+        assert_eq!(
+            bridge(BRIDGE_URL, other_target).brokered_push_routing_id(vector_target()),
+            own.brokered_push_routing_id(vector_target())
+        );
+        assert_ne!(
+            own.brokered_push_routing_id(other_target),
+            own.brokered_push_routing_id(vector_target())
         );
     }
 

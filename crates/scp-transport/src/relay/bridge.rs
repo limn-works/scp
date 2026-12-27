@@ -62,6 +62,7 @@ use ed25519_dalek::VerifyingKey;
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, info, warn};
 
+use super::push_gate::LiveRelayUrl;
 use crate::error::TransportError;
 
 // ---------------------------------------------------------------------------
@@ -268,6 +269,96 @@ struct BridgeRegistryEntry {
     forward_tx: BridgeForwardSender,
 }
 
+/// The held-target index, in its own module so that only its methods reach
+/// its map.
+mod held {
+    use std::collections::HashMap;
+
+    use super::BridgeRegistryEntry;
+    use crate::relay::push_gate::LiveRelayUrl;
+
+    /// The targets a bridge node holds registrations for, and the node's
+    /// shared URL handle, which keeps the tier 3 push routing ID of each held
+    /// target behind each own URL (`10-infrastructure-and-self-hosting.md`
+    /// §10.7.1 **Misdirected registrations**). Every listener's write and
+    /// read gates read that handle.
+    ///
+    /// [`insert`](Self::insert) and [`remove`](Self::remove) are the only
+    /// functions that change `entries`, and each tells the handle in the same
+    /// call, so no path registers or deregisters a target without changing the
+    /// IDs every listener refuses. Dropping the registry releases every target
+    /// it still holds.
+    #[derive(Debug)]
+    pub(super) struct HeldTargets {
+        /// Map from routing ID to the registered self-hosted node's forwarding channel.
+        entries: HashMap<[u8; 32], BridgeRegistryEntry>,
+        /// The node's URL handle, shared with every listener.
+        own: LiveRelayUrl,
+    }
+
+    impl HeldTargets {
+        pub(super) fn new(own: LiveRelayUrl) -> Self {
+            Self {
+                entries: HashMap::new(),
+                own,
+            }
+        }
+
+        pub(super) fn get(&self, target: &[u8; 32]) -> Option<&BridgeRegistryEntry> {
+            self.entries.get(target)
+        }
+
+        pub(super) fn contains_key(&self, target: &[u8; 32]) -> bool {
+            self.entries.contains_key(target)
+        }
+
+        pub(super) fn len(&self) -> usize {
+            self.entries.len()
+        }
+
+        /// Holds `entry` for `target`, replacing any earlier entry. A target
+        /// held for the first time is held in the URL handle too; a
+        /// replacement keeps the one hold it already has.
+        pub(super) fn insert(
+            &mut self,
+            target: [u8; 32],
+            entry: BridgeRegistryEntry,
+        ) -> Option<BridgeRegistryEntry> {
+            let replaced = self.entries.insert(target, entry);
+            if replaced.is_none() {
+                self.own.hold_target(target);
+            }
+            replaced
+        }
+
+        /// Stops holding `target`, in the URL handle too.
+        pub(super) fn remove(&mut self, target: &[u8; 32]) -> Option<BridgeRegistryEntry> {
+            let removed = self.entries.remove(target)?;
+            self.own.release_target(target);
+            Some(removed)
+        }
+
+        /// The held targets registered on `connection_id`.
+        pub(super) fn targets_of(&self, connection_id: u64) -> Vec<[u8; 32]> {
+            self.entries
+                .iter()
+                .filter(|(_, e)| e.connection_id == connection_id)
+                .map(|(id, _)| *id)
+                .collect()
+        }
+    }
+
+    impl Drop for HeldTargets {
+        fn drop(&mut self) {
+            for target in self.entries.keys() {
+                self.own.release_target(target);
+            }
+        }
+    }
+}
+
+use held::HeldTargets;
+
 /// Server-side registry tracking which routing IDs are bridged to which
 /// self-hosted relay connections.
 ///
@@ -275,8 +366,8 @@ struct BridgeRegistryEntry {
 /// concurrent, writes (registrations/deregistrations) are infrequent.
 #[derive(Debug)]
 pub struct BridgeRegistry {
-    /// Map from routing ID to the registered self-hosted relay's forwarding channel.
-    entries: RwLock<HashMap<[u8; 32], BridgeRegistryEntry>>,
+    /// The held targets and their tier 3 push routing IDs.
+    entries: RwLock<HeldTargets>,
 
     /// Track how many registrations each connection has (for limits).
     connection_counts: RwLock<HashMap<u64, usize>>,
@@ -286,21 +377,24 @@ pub struct BridgeRegistry {
 }
 
 impl BridgeRegistry {
-    /// Creates a new, empty bridge registry with a default limit of 1000 registrations.
+    /// Creates a new, empty bridge registry with a default limit of 1000
+    /// registrations, which holds its targets in `own`, the node's URL handle
+    /// every listener reads.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(own: LiveRelayUrl) -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
+            entries: RwLock::new(HeldTargets::new(own)),
             connection_counts: RwLock::new(HashMap::new()),
             max_registrations: 1000,
         }
     }
 
-    /// Creates a new bridge registry with the given maximum registration limit.
+    /// Creates a new bridge registry with the given maximum registration
+    /// limit, which holds its targets in `own`.
     #[must_use]
-    pub fn with_max_registrations(max_registrations: usize) -> Self {
+    pub fn with_max_registrations(own: LiveRelayUrl, max_registrations: usize) -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
+            entries: RwLock::new(HeldTargets::new(own)),
             connection_counts: RwLock::new(HashMap::new()),
             max_registrations,
         }
@@ -466,11 +560,7 @@ impl BridgeRegistry {
         let mut entries = self.entries.write().await;
         let mut counts = self.connection_counts.write().await;
 
-        let routing_ids: Vec<[u8; 32]> = entries
-            .iter()
-            .filter(|(_, e)| e.connection_id == connection_id)
-            .map(|(id, _)| *id)
-            .collect();
+        let routing_ids = entries.targets_of(connection_id);
 
         for id in &routing_ids {
             entries.remove(id);
@@ -504,13 +594,7 @@ impl BridgeRegistry {
 
     /// Returns `true` if the registry has no entries.
     pub async fn is_empty(&self) -> bool {
-        self.entries.read().await.is_empty()
-    }
-}
-
-impl Default for BridgeRegistry {
-    fn default() -> Self {
-        Self::new()
+        self.entries.read().await.len() == 0
     }
 }
 
@@ -545,6 +629,166 @@ mod tests {
             signature: signature.to_bytes(),
             timestamp,
         }
+    }
+
+    /// `SHA-256("scp-push-bridge:" || canonical url || target)`, recomposed
+    /// from the §9.18.2 preimage rather than through the derivation the
+    /// registry calls.
+    fn tier3_id(url: &str, target: [u8; 32]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let canonical = crate::relay::push_gate::PushReservation::new(url).unwrap();
+        Sha256::new()
+            .chain_update(b"scp-push-bridge:")
+            .chain_update(canonical.canonical().as_bytes())
+            .chain_update(target)
+            .finalize()
+            .into()
+    }
+
+    /// The node URL every registry test holds its targets behind.
+    const OWN: &str = "wss://bridge.push.test";
+
+    /// A URL handle that reserves [`OWN`] alone.
+    fn own() -> crate::relay::push_gate::LiveRelayUrl {
+        crate::relay::push_gate::LiveRelayUrl::new(
+            crate::relay::push_gate::PushReservation::new(OWN).unwrap(),
+        )
+    }
+
+    /// Whether every listener holding `live` refuses a PUBLISH at the tier 3
+    /// push routing ID of `target` behind `url`: the write gate answers `4060`
+    /// with push disabled, which it answers there for no other reason.
+    async fn refused(
+        live: &crate::relay::push_gate::LiveRelayUrl,
+        url: &str,
+        target: [u8; 32],
+    ) -> bool {
+        use crate::relay::push_gate::{PushPublishGate, PushRole, gate_publish};
+        let id = tier3_id(url, target);
+        match gate_publish(live, &PushRole::Disabled, &id, b"x", 0).await {
+            PushPublishGate::Rejected { code, .. } => {
+                assert_eq!(code, scp_relay_client::code::PUSH_REGISTRATION_REJECTED);
+                assert!(
+                    live.withholds(&id),
+                    "the read gate withholds what the write gate refuses"
+                );
+                true
+            }
+            PushPublishGate::NotPush => {
+                assert!(!live.withholds(&id));
+                false
+            }
+            PushPublishGate::Accepted => panic!("a push-disabled gate accepted a PUBLISH"),
+        }
+    }
+
+    /// Every path that ends a registration drops the target's tier 3 push
+    /// routing ID from the shared handle with it: a per-ID deregistration, a
+    /// connection close, and dropping the registry. A URL change derives the
+    /// IDs again from the held targets, and the IDs behind a URL the handle
+    /// released stay refused while the handle still reserves that URL.
+    #[tokio::test]
+    async fn the_brokered_push_ids_follow_every_register_and_deregister_path() {
+        use crate::relay::push_gate::PushReservation;
+        const MOVED: &str = "wss://moved.push.test";
+        let live = own();
+        let registry = BridgeRegistry::new(live.clone());
+        let a = make_registration(&SigningKey::from_bytes(&[1; 32]), current_timestamp());
+        let b = make_registration(&SigningKey::from_bytes(&[2; 32]), current_timestamp());
+
+        assert!(!refused(&live, OWN, a.routing_id).await);
+        let _rx_a = registry.register(&a, 1).await.unwrap();
+        let _rx_b = registry.register(&b, 2).await.unwrap();
+        assert!(refused(&live, OWN, a.routing_id).await);
+        assert!(refused(&live, OWN, b.routing_id).await);
+        assert!(!refused(&live, "wss://other.push.test", a.routing_id).await);
+
+        assert!(registry.deregister(&a.routing_id, 1).await);
+        assert!(!refused(&live, OWN, a.routing_id).await);
+        assert!(refused(&live, OWN, b.routing_id).await);
+
+        live.set(PushReservation::new(MOVED).unwrap());
+        assert!(refused(&live, MOVED, b.routing_id).await);
+        assert!(
+            refused(&live, OWN, b.routing_id).await,
+            "the handle still reserves the released URL, so its tier 3 ID stays refused"
+        );
+
+        registry.deregister_connection(2).await;
+        assert!(!refused(&live, MOVED, b.routing_id).await);
+        assert!(!refused(&live, OWN, b.routing_id).await);
+
+        let _rx_b = registry.register(&b, 3).await.unwrap();
+        assert!(refused(&live, MOVED, b.routing_id).await);
+        drop(registry);
+        assert!(
+            !refused(&live, MOVED, b.routing_id).await,
+            "a dropped registry holds nothing"
+        );
+    }
+
+    /// A released URL's tier 3 IDs stop being refused when the handle forgets
+    /// the URL, after the bound on released URLs.
+    #[tokio::test]
+    async fn a_released_url_stops_brokering_once_the_handle_forgets_it() {
+        use crate::relay::push_gate::{MAX_RETIRED_PUSH_ROUTING_IDS, PushReservation};
+        let live = own();
+        let registry = BridgeRegistry::new(live.clone());
+        let a = make_registration(&SigningKey::from_bytes(&[1; 32]), current_timestamp());
+        let _rx = registry.register(&a, 1).await.unwrap();
+        let url = |n: usize| format!("ws://198.51.100.7:{}/scp/v1", 1000 + n);
+        for n in 1..=MAX_RETIRED_PUSH_ROUTING_IDS {
+            live.set(PushReservation::new(&url(n)).unwrap());
+        }
+        assert!(
+            refused(&live, OWN, a.routing_id).await,
+            "the oldest released URL"
+        );
+        live.set(PushReservation::new(&url(MAX_RETIRED_PUSH_ROUTING_IDS + 1)).unwrap());
+        assert!(!refused(&live, OWN, a.routing_id).await, "a forgotten URL");
+        assert!(refused(&live, &url(1), a.routing_id).await);
+    }
+
+    /// A target that a second connection registers again stays held when the
+    /// first connection closes, because the registry's replacement rule moves
+    /// the entry to the second connection, and is released when the second
+    /// connection closes.
+    #[tokio::test]
+    async fn a_target_registered_again_stays_refused_until_its_last_holder_closes() {
+        let live = own();
+        let registry = BridgeRegistry::new(live.clone());
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let first = make_registration(&key, current_timestamp());
+        let _rx_1 = registry.register(&first, 1).await.unwrap();
+        let again = make_registration(&key, current_timestamp());
+        let _rx_2 = registry.register(&again, 2).await.unwrap();
+        assert!(refused(&live, OWN, first.routing_id).await);
+
+        registry.deregister_connection(1).await;
+        assert!(
+            refused(&live, OWN, first.routing_id).await,
+            "connection 2 still holds the target"
+        );
+        assert!(registry.lookup(&first.routing_id).await.is_some());
+
+        registry.deregister_connection(2).await;
+        assert!(!refused(&live, OWN, first.routing_id).await);
+    }
+
+    /// Two registries over one handle each hold the target; it stays refused
+    /// until both release it.
+    #[tokio::test]
+    async fn a_target_two_registries_hold_stays_refused_until_both_release_it() {
+        let live = own();
+        let one = BridgeRegistry::new(live.clone());
+        let two = BridgeRegistry::new(live.clone());
+        let a = make_registration(&SigningKey::from_bytes(&[1; 32]), current_timestamp());
+        let _rx_1 = one.register(&a, 1).await.unwrap();
+        let _rx_2 = two.register(&a, 1).await.unwrap();
+        one.deregister_connection(1).await;
+        assert!(refused(&live, OWN, a.routing_id).await);
+        two.deregister_connection(1).await;
+        assert!(!refused(&live, OWN, a.routing_id).await);
     }
 
     /// Returns the current unix timestamp in seconds.
@@ -742,7 +986,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_register_valid_signature_succeeds() {
-        let registry = BridgeRegistry::new();
+        let registry = BridgeRegistry::new(own());
         let signing_key = SigningKey::from_bytes(&[42u8; 32]);
         let reg = make_registration(&signing_key, current_timestamp());
 
@@ -755,7 +999,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_register_invalid_signature_fails() {
-        let registry = BridgeRegistry::new();
+        let registry = BridgeRegistry::new(own());
         let signing_key = SigningKey::from_bytes(&[42u8; 32]);
         let mut reg = make_registration(&signing_key, current_timestamp());
 
@@ -776,7 +1020,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_register_expired_timestamp_fails() {
-        let registry = BridgeRegistry::new();
+        let registry = BridgeRegistry::new(own());
         let signing_key = SigningKey::from_bytes(&[42u8; 32]);
 
         // Use a timestamp far in the past.
@@ -796,7 +1040,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_register_routing_id_mismatch_fails() {
-        let registry = BridgeRegistry::new();
+        let registry = BridgeRegistry::new(own());
         let signing_key = SigningKey::from_bytes(&[42u8; 32]);
         let now = current_timestamp();
 
@@ -824,14 +1068,14 @@ mod tests {
 
     #[tokio::test]
     async fn registry_lookup_unregistered_returns_none() {
-        let registry = BridgeRegistry::new();
+        let registry = BridgeRegistry::new(own());
         let result = registry.lookup(&[0xFF; 32]).await;
         assert!(result.is_none());
     }
 
     #[tokio::test]
     async fn registry_deregister_removes_entry() {
-        let registry = BridgeRegistry::new();
+        let registry = BridgeRegistry::new(own());
         let signing_key = SigningKey::from_bytes(&[42u8; 32]);
         let reg = make_registration(&signing_key, current_timestamp());
         let routing_id = reg.routing_id;
@@ -846,7 +1090,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_deregister_connection_removes_all() {
-        let registry = BridgeRegistry::new();
+        let registry = BridgeRegistry::new(own());
         let conn_id = 42;
 
         let key1 = SigningKey::from_bytes(&[1u8; 32]);
@@ -878,7 +1122,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_re_register_replaces_entry() {
-        let registry = BridgeRegistry::new();
+        let registry = BridgeRegistry::new(own());
         let signing_key = SigningKey::from_bytes(&[42u8; 32]);
         let now = current_timestamp();
 
@@ -902,7 +1146,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_per_connection_limit() {
-        let registry = BridgeRegistry::new();
+        let registry = BridgeRegistry::new(own());
         let conn_id = 1;
         let now = current_timestamp();
 
@@ -931,7 +1175,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_forward_blob_through_channel() {
-        let registry = BridgeRegistry::new();
+        let registry = BridgeRegistry::new(own());
         let signing_key = SigningKey::from_bytes(&[42u8; 32]);
         let reg = make_registration(&signing_key, current_timestamp());
         let routing_id = reg.routing_id;
@@ -949,7 +1193,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_global_limit_enforced() {
-        let registry = BridgeRegistry::with_max_registrations(2);
+        let registry = BridgeRegistry::with_max_registrations(own(), 2);
 
         let key1 = SigningKey::from_bytes(&[1u8; 32]);
         let key2 = SigningKey::from_bytes(&[2u8; 32]);
@@ -976,7 +1220,7 @@ mod tests {
 
     #[tokio::test]
     async fn registry_per_connection_limit_atomic() {
-        let registry = BridgeRegistry::new();
+        let registry = BridgeRegistry::new(own());
         let conn_id = 1;
         let now = current_timestamp();
 
