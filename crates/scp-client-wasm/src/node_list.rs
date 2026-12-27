@@ -9,7 +9,7 @@
 //! is. The two report types are pure, so the native host tests read them.
 //!
 //! The port holds no timer: the client's reader owns each page's deadline
-//! and each source's walk bound, and sleeps for them on [`WasmTimer`]
+//! and each source's walk bound, and sleeps for them on `WasmTimer`
 //! (`09-security-model.md` §9.18.17).
 
 use scp_client::NodePageError;

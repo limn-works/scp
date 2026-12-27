@@ -434,8 +434,8 @@ export class ScpBrowserClient implements Disposable {
    * `SELF_OBSERVATION_INTERVAL`. Resolves to `null` in a build that carries no
    * release pointer, which fetches nothing (§9.6.4).
    *
-   * @throws {ContextError} `SCP-CTX-2157` while another refresh runs.
-   * @throws {ContextError} `SCP-CTX-2158` once the client is closed.
+   * @throws {ContextError} `SCP-CTX-2158` while another refresh runs.
+   * @throws {ContextError} `SCP-CTX-2159` once the client is closed.
    * @throws {StorageError} `SCP-STORAGE-8010` when the list cannot be persisted.
    */
   async refreshNodeList(): Promise<NodeListRefresh | null> {
@@ -587,9 +587,9 @@ export class ScpBrowserClient implements Disposable {
 
   /**
    * Closes the client (`09-security-model.md` §9.6.3, "The fetch"): the
-   * node-list cadence ends, a refresh in flight rejects with `SCP-CTX-2158`,
+   * node-list cadence ends, a refresh in flight rejects with `SCP-CTX-2159`,
    * every node socket is closed through the port, and every later refresh
-   * rejects with `SCP-CTX-2158`. A client built by {@link connect} also
+   * rejects with `SCP-CTX-2159`. A client built by {@link connect} also
    * detaches its node-socket port's handlers and closes its managed relay
    * transport. Does not destroy context state — use {@link closeContext} for
    * that. Closing twice does nothing more; `using` calls it on scope exit.

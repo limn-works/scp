@@ -100,7 +100,7 @@ ws.onopen = () => client.resubscribeAll();                  // on EVERY (re)open
 ws.onmessage = (evt) => client.handleRelayFrame(new Uint8Array(evt.data as ArrayBuffer));
 
 // When you are done: the node-list cadence ends, a refresh in flight rejects
-// with SCP-CTX-2158, and the client's node sockets close. Then close the port
+// with SCP-CTX-2159, and the client's node sockets close. Then close the port
 // and your own socket.
 client.close();
 nodeSockets.closeAll();

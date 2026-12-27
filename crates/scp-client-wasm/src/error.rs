@@ -181,10 +181,10 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         ClientError::ReleasePointerRefused(_) => "SCP-IDENT-1138",
         // A node-list refresh over this client's node inbox is already
         // running. Browser-owned, free across all five surfaces.
-        ClientError::NodeListRefreshInFlight => "SCP-CTX-2157",
+        ClientError::NodeListRefreshInFlight => "SCP-CTX-2158",
         // The client was closed (`close`); a node-list refresh in flight
         // then, and every later one, fails. Browser-owned.
-        ClientError::ClientClosed => "SCP-CTX-2158",
+        ClientError::ClientClosed => "SCP-CTX-2159",
     }
 }
 
@@ -272,8 +272,8 @@ mod tests {
             ClientError::StorageIdentityMismatch(_) => "SCP-STORAGE-8012",
             ClientError::ContextPoisoned { .. } => "SCP-STORAGE-8013",
             ClientError::ReleasePointerRefused(_) => "SCP-IDENT-1138",
-            ClientError::NodeListRefreshInFlight => "SCP-CTX-2157",
-            ClientError::ClientClosed => "SCP-CTX-2158",
+            ClientError::NodeListRefreshInFlight => "SCP-CTX-2158",
+            ClientError::ClientClosed => "SCP-CTX-2159",
         }
     }
 

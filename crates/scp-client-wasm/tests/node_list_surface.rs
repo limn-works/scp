@@ -104,7 +104,7 @@ fn the_node_socket_inputs_take_well_formed_values() -> TestResult {
 }
 
 /// `close` on the surface client: the refresh the export runs afterwards
-/// fails with `ClientClosed` (`[SCP-CTX-2158]`) and opens no socket.
+/// fails with `ClientClosed` (`[SCP-CTX-2159]`) and opens no socket.
 ///
 /// Mutant: the export's `close` does not reach `ScpClient::close`.
 #[test]

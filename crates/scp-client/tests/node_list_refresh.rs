@@ -1469,7 +1469,7 @@ fn dropped_client_ends_the_cadence() -> TestResult {
 /// to the timer's `refresh_failed`: with a caller's refresh in flight the
 /// cadence's is refused `RefreshInFlight`, and the cadence still sleeps
 /// the interval. A caller's second refresh meanwhile is refused with
-/// `NodeListRefreshInFlight` (SCP-CTX-2157).
+/// `NodeListRefreshInFlight` (SCP-CTX-2158).
 ///
 /// Mutant: the cadence drops the error.
 #[test]

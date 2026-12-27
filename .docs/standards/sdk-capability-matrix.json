@@ -2565,7 +2565,7 @@
           "typescript-wasm": true,
           "kotlin": false,
           "swift": false,
-          "notes": "Close the browser client (09-security-model.md §9.6.3, \"The fetch\"): the node-list cadence ends, a refresh in flight and every later refresh reject with SCP-CTX-2158, and the node sockets close; also `[Symbol.dispose]` for `using`.",
+          "notes": "Close the browser client (09-security-model.md §9.6.3, \"The fetch\"): the node-list cadence ends, a refresh in flight and every later refresh reject with SCP-CTX-2159, and the node sockets close; also `[Symbol.dispose]` for `using`.",
           "exemptions": {
             "python": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",
             "typescript": "The native tiers read the node list through the bridge instance's `IdentityRegistry` (`03-identity.md` §3.10.10 entry-point row `node_list()`), which SCP-371 builds; this row is the in-tab browser reader.",

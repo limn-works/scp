@@ -3,7 +3,7 @@
  * (`09-security-model.md` §9.6.3, §9.6.4): one test per wrapper. A build
  * that carries no release pointer resolves the refresh to `null` and holds
  * no list; on one that carries a pointer the launch cadence may hold the
- * refresh, which then rejects with `SCP-CTX-2157`.
+ * refresh, which then rejects with `SCP-CTX-2158`.
  */
 
 import { beforeAll, expect, test } from "bun:test";
@@ -40,7 +40,7 @@ test("refreshNodeList resolves to null on a build with no pointer", async () => 
   } catch (e) {
     // A pointer build's launch cadence holds the refresh; nothing else rejects.
     expect(e).toBeInstanceOf(ContextError);
-    expect((e as ContextError).code).toBe("SCP-CTX-2157");
+    expect((e as ContextError).code).toBe("SCP-CTX-2158");
     return;
   }
   // A pointer build reports; only a build with none resolves to null.
@@ -118,7 +118,7 @@ test("close ends the node-list reading and closes the client's sockets", async (
     caught = e;
   }
   expect(caught).toBeInstanceOf(ContextError);
-  expect((caught as ContextError).code).toBe("SCP-CTX-2158");
+  expect((caught as ContextError).code).toBe("SCP-CTX-2159");
   // No socket opened and no query sent after the close.
   expect(sockets.length).toBe(opened);
   expect(sockets.every((ws) => ws.sent.length === 0)).toBe(true);
@@ -136,11 +136,11 @@ test("a client closed during a refresh rejects that refresh", async () => {
     outcome = e;
   }
   // A build with no pointer resolves at once; one with a pointer rejects the
-  // refresh in flight with SCP-CTX-2158, or SCP-CTX-2157 when the launch
+  // refresh in flight with SCP-CTX-2159, or SCP-CTX-2158 when the launch
   // cadence held it.
   if (outcome !== null) {
     expect(outcome).toBeInstanceOf(ContextError);
-    expect(["SCP-CTX-2157", "SCP-CTX-2158"]).toContain((outcome as ContextError).code);
+    expect(["SCP-CTX-2158", "SCP-CTX-2159"]).toContain((outcome as ContextError).code);
   }
   let after: unknown;
   try {
@@ -148,7 +148,7 @@ test("a client closed during a refresh rejects that refresh", async () => {
   } catch (e) {
     after = e;
   }
-  expect((after as ContextError).code).toBe("SCP-CTX-2158");
+  expect((after as ContextError).code).toBe("SCP-CTX-2159");
 });
 
 test("using closes the client on scope exit", async () => {
@@ -163,5 +163,5 @@ test("using closes the client on scope exit", async () => {
   } catch (e) {
     caught = e;
   }
-  expect((caught as ContextError).code).toBe("SCP-CTX-2158");
+  expect((caught as ContextError).code).toBe("SCP-CTX-2159");
 });

@@ -398,8 +398,8 @@ impl WasmScpClient {
     ///
     /// # Errors
     ///
-    /// Rejects with `[SCP-CTX-2157]` while another refresh runs, with
-    /// `[SCP-CTX-2158]` once the client is closed, and with
+    /// Rejects with `[SCP-CTX-2158]` while another refresh runs, with
+    /// `[SCP-CTX-2159]` once the client is closed, and with
     /// `[SCP-STORAGE-8010]` when the state cannot be written.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = "refreshNodeList")]
@@ -447,9 +447,9 @@ impl WasmScpClient {
     }
 
     /// Closes the client's node-list reading: the refresh cadence ends, a
-    /// refresh in flight rejects with `[SCP-CTX-2158]`, every node socket
+    /// refresh in flight rejects with `[SCP-CTX-2159]`, every node socket
     /// the reader opened is closed through the port, and each later
-    /// refresh rejects with `[SCP-CTX-2158]`. Closing twice does nothing
+    /// refresh rejects with `[SCP-CTX-2159]`. Closing twice does nothing
     /// more.
     #[wasm_bindgen(js_name = "close")]
     pub fn close(&self) {
@@ -2092,7 +2092,7 @@ mod node_list_wasm_tests {
     /// `refreshNodeList` resolves to `null` on a build with no pointer. On
     /// one that carries a pointer the cadence the client spawned at launch
     /// may hold the refresh, so the call either resolves to a report or
-    /// rejects with `[SCP-CTX-2157]`, and never resolves to `null`.
+    /// rejects with `[SCP-CTX-2158]`, and never resolves to `null`.
     #[wasm_bindgen_test]
     async fn refresh_node_list_resolves_per_the_build() {
         let resolved = JsFuture::from(client().refresh_node_list()).await;
@@ -2106,13 +2106,13 @@ mod node_list_wasm_tests {
                 error
                     .as_string()
                     .unwrap_or_default()
-                    .contains("[SCP-CTX-2157]"),
+                    .contains("[SCP-CTX-2158]"),
                 "a pointer build rejects only while the cadence refreshes"
             ),
         }
     }
 
-    /// After `close`, `refreshNodeList` rejects with `[SCP-CTX-2158]`
+    /// After `close`, `refreshNodeList` rejects with `[SCP-CTX-2159]`
     /// whatever the build carries.
     #[wasm_bindgen_test]
     async fn a_closed_client_rejects_its_refresh() {
@@ -2125,7 +2125,7 @@ mod node_list_wasm_tests {
             error
                 .as_string()
                 .unwrap_or_default()
-                .contains("[SCP-CTX-2158]"),
+                .contains("[SCP-CTX-2159]"),
             "the close is reported"
         );
     }

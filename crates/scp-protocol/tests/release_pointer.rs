@@ -354,16 +354,18 @@ fn test_file(relative: &str) -> bool {
 /// config struct. Each one fails the scan.
 #[test]
 fn one_pointer_constant_and_no_caller_supplied_pointer() -> TestResult {
-    let root = workspace_root()?;
+    let crates = workspace_root()?.join("crates");
     let mut files = Vec::new();
-    rust_files(&root.join("crates"), &mut files)?;
+    rust_files(&crates, &mut files)?;
     assert!(files.len() > 100, "the scan read {} files", files.len());
     let mut scan = Scan::default();
     for path in &files {
-        let relative = path
-            .strip_prefix(&root)?
-            .to_string_lossy()
-            .replace('\\', "/");
+        let relative = format!(
+            "crates/{}",
+            path.strip_prefix(&crates)?
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
         let parsed = syn::parse_file(&std::fs::read_to_string(path)?)
             .map_err(|error| format!("{relative}: {error}"))?;
         let production = !test_file(&relative) && !relative.starts_with(POINTER_DOMAIN);
