@@ -14,8 +14,8 @@ use scp_did::Identifier;
 use scp_event_log::payload::KeyPositionRecordedPayload;
 
 use super::super::{
-    ContestedBranches, InstallOutcome, InstallRefusal, PositionBasis, PositionField,
-    PositionInstall, RecordedPositions,
+    ContestedBranches, ContestedBranchesError, InstallOutcome, InstallRefusal, PositionBasis,
+    PositionField, PositionInstall, RecordedPositions,
 };
 use super::{
     Commit, EpochTree, Identity, KeyPosition, KeyPositions, Receivers, TestResult, committer,
@@ -419,9 +419,15 @@ fn fork_points_differ_refuses() -> TestResult {
     let (a, b) = (branch_k(&x, 40)?, branch_k(&x, 41)?);
     let installer = Installer::of(&contested(&a, &b)?)?;
     let earlier = identity_x(4)?.rotate(50)?;
+    // In ascending order of their heads, so only the fork points differ.
+    let mut branches = [
+        (a.head, frames_from(&a, 6)?),
+        (earlier.head, frames_from(&earlier, 5)?),
+    ];
+    branches.sort_by_key(|(head, _)| *head);
     let frames = ContestedBranches::new(vec![(
         x.identifier,
-        vec![frames_from(&a, 6)?, frames_from(&earlier, 5)?],
+        branches.into_iter().map(|(_, frames)| frames).collect(),
     )])?;
     let fetched = installer.served(&branch_frames(&[&a, &b])?, &[&x])?;
     assert_eq!(
@@ -454,11 +460,11 @@ fn branch_ending_at_no_head_refuses() -> TestResult {
     Ok(())
 }
 
-/// Branches in the other order than the heads' refuse: each branch is
-/// valid and reaches a recorded head, but branch `i` reaches `heads[i + 1]`
-/// and branch `i + 1` reaches `heads[i]` (`05-contexts.md` §5.12.3.1). The
-/// writer's shape checks pass the field, so only the installer's order
-/// check refuses.
+/// Branches in the other order than the heads' cannot reach the installer:
+/// each branch is valid and reaches a recorded head, but the field that
+/// would carry them swapped is refused when it is built
+/// (`05-contexts.md` §5.12.3.1), so a builder cannot make a bundle a joiner
+/// refuses.
 #[test]
 fn branches_out_of_head_order_refuse() -> TestResult {
     let x = prefix()?;
@@ -468,15 +474,14 @@ fn branches_out_of_head_order_refuse() -> TestResult {
     let mut sorted = [&a, &b];
     sorted.sort_by_key(|branch| branch.head);
     let [low, high] = sorted;
-    let swapped = ContestedBranches::new(vec![(
-        x.identifier,
-        vec![frames_from(high, 6)?, frames_from(low, 6)?],
-    )])?;
     assert_eq!(
-        refused(installer.install(&fetched, &swapped, true)?)?,
-        InstallRefusal::BranchEndsAtNoHead {
+        ContestedBranches::new(vec![(
+            x.identifier,
+            vec![frames_from(high, 6)?, frames_from(low, 6)?],
+        )]),
+        Err(ContestedBranchesError::BranchOrder {
             identifier: x.identifier
-        }
+        })
     );
     // The same branches in the heads' order install: the refusal is the
     // order's alone.

@@ -745,14 +745,24 @@ fn vector_150_contested_branches() -> TestResult {
     assert_eq!(field.encode(), printed);
     assert_eq!(super::super::ContestedBranches::decode(&printed)?, field);
     // The same branches swapped are the field in another order: the reader
-    // refuses them, so the vector's bytes are the one encoding.
-    let swapped = super::super::ContestedBranches::new(vec![(
-        identifier,
-        vec![vec![rollover], vec![recovery]],
-    )])?;
+    // and the writer refuse them, so the vector's bytes are the one encoding.
+    let text = identifier.to_string();
+    let mut swapped = u32::try_from(text.len())?.to_be_bytes().to_vec();
+    swapped.extend_from_slice(text.as_bytes());
+    swapped.extend_from_slice(&2u32.to_be_bytes());
+    for frame in [&rollover, &recovery] {
+        swapped.extend_from_slice(&1u32.to_be_bytes());
+        swapped.extend_from_slice(&u32::try_from(frame.len())?.to_be_bytes());
+        swapped.extend_from_slice(frame);
+    }
+    let refused = Err(super::super::ContestedBranchesError::BranchOrder { identifier });
+    assert_eq!(super::super::ContestedBranches::decode(&swapped), refused);
     assert_eq!(
-        super::super::ContestedBranches::decode(&swapped.encode()),
-        Err(super::super::ContestedBranchesError::BranchOrder { identifier })
+        super::super::ContestedBranches::new(vec![(
+            identifier,
+            vec![vec![rollover], vec![recovery]],
+        )]),
+        refused
     );
     Ok(())
 }

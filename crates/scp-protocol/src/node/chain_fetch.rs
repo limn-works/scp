@@ -27,9 +27,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use scp_did::Identifier;
+use scp_did::{Identifier, NodeUrl};
 use scp_kel::{EntryVerdict, RoutingKind, ValidatedChain, routing_id, validate_entry};
 
+use super::PageWalk;
 use super::key_events::decode_key_event_frame;
 
 /// One digest whose chain an installer fetches back to inception: a
@@ -74,7 +75,8 @@ pub enum FeedVerdict {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FetchedChains {
     tips: BTreeMap<HeldTip, TipFetch>,
-    peak_held_bytes: u64,
+    peak_open_walks: usize,
+    largest_walk_bytes: u64,
 }
 
 impl FetchedChains {
@@ -93,14 +95,44 @@ impl FetchedChains {
             .all(|fetch| matches!(fetch, TipFetch::Complete(_)))
     }
 
-    /// The most node-served bytes the fetch held at once: the sum, at its
-    /// peak, of every answer [`ChainFetch::hold`] counted that
-    /// [`ChainFetch::feed`] had not yet taken. One install holds at most
-    /// one walk's fetch bound, `MAX_RETAINED_BYTES` (`09-security-model.md`
-    /// §9.7.4.2 R9, "The fetch bound").
+    /// The most walks the fetch had open at once: every walk
+    /// [`ChainFetch::walk`] opened that [`ChainFetch::take`] had not yet
+    /// closed. A walk holds every blob it read until it is taken, so the
+    /// fetched bytes held at once are at most this many walks' bytes; one
+    /// install holds one walk (`09-security-model.md` §9.7.4.2 R9, "The
+    /// fetch bound").
     #[must_use]
-    pub const fn peak_held_bytes(&self) -> u64 {
-        self.peak_held_bytes
+    pub const fn peak_open_walks(&self) -> usize {
+        self.peak_open_walks
+    }
+
+    /// The most bytes one taken walk held, its blobs' lengths summed, at
+    /// most `MAX_RETAINED_BYTES` by the walk's own fetch bound.
+    #[must_use]
+    pub const fn largest_walk_bytes(&self) -> u64 {
+        self.largest_walk_bytes
+    }
+}
+
+/// One identity's walk of one node's key-event routing id. Only
+/// [`ChainFetch::walk`] opens one and only [`ChainFetch::take`] reads its
+/// blobs, so the fetch sees every walk a driver holds open.
+#[derive(Debug)]
+pub struct ChainWalk<E> {
+    identifier: Identifier,
+    walk: PageWalk<E>,
+}
+
+impl<E> ChainWalk<E> {
+    /// The identity walked.
+    #[must_use]
+    pub const fn identifier(&self) -> &Identifier {
+        &self.identifier
+    }
+
+    /// The page walk, for a driver to send its queries and feed its pages.
+    pub const fn pages(&mut self) -> &mut PageWalk<E> {
+        &mut self.walk
     }
 }
 
@@ -116,10 +148,10 @@ fn served_bytes(blobs: &[Vec<u8>]) -> u64 {
 #[derive(Debug, Clone)]
 pub struct ChainFetch {
     tips: BTreeMap<HeldTip, TipFetch>,
-    /// The bytes of the answers counted by [`Self::hold`] and not yet taken
-    /// by [`Self::feed`].
-    held_bytes: u64,
-    peak_held_bytes: u64,
+    /// The walks [`Self::walk`] opened that [`Self::take`] has not closed.
+    open_walks: usize,
+    peak_open_walks: usize,
+    largest_walk_bytes: u64,
 }
 
 impl ChainFetch {
@@ -129,8 +161,9 @@ impl ChainFetch {
     pub fn new(tips: &[HeldTip]) -> Self {
         Self {
             tips: tips.iter().map(|tip| (*tip, TipFetch::Missing)).collect(),
-            held_bytes: 0,
-            peak_held_bytes: 0,
+            open_walks: 0,
+            peak_open_walks: 0,
+            largest_walk_bytes: 0,
         }
     }
 
@@ -157,21 +190,31 @@ impl ChainFetch {
             .all(|fetch| matches!(fetch, TipFetch::Complete(_)))
     }
 
-    /// Counts one node's answer at one routing id as held, from the moment
-    /// its walk ends until [`Self::feed`] takes it. A driver calls it with
-    /// every answer it holds, so [`FetchedChains::peak_held_bytes`] reads
-    /// what the driver held at once.
-    pub fn hold(&mut self, blobs: &[Vec<u8>]) {
-        self.held_bytes = self.held_bytes.saturating_add(served_bytes(blobs));
-        self.peak_held_bytes = self.peak_held_bytes.max(self.held_bytes);
+    /// Opens the walk of `identifier`'s key-event routing id at `url`,
+    /// under the fetch bound `MAX_RETAINED_BYTES`. The walk counts as open,
+    /// holding what it reads, until [`Self::take`] closes it.
+    pub fn walk<E>(&mut self, url: NodeUrl, identifier: Identifier) -> ChainWalk<E> {
+        self.open_walks = self.open_walks.saturating_add(1);
+        self.peak_open_walks = self.peak_open_walks.max(self.open_walks);
+        ChainWalk {
+            identifier,
+            walk: PageWalk::new(url, routing_id(RoutingKind::KeyEvents, &identifier)),
+        }
+    }
+
+    /// Closes `walk`: completes each open tip of its identity whose chain
+    /// the blobs it read alone hold, then drops those blobs.
+    pub fn take<E>(&mut self, walk: ChainWalk<E>) -> FeedVerdict {
+        self.open_walks = self.open_walks.saturating_sub(1);
+        let read = walk.walk.finish();
+        self.largest_walk_bytes = self.largest_walk_bytes.max(served_bytes(&read.blobs));
+        self.feed(&walk.identifier, &read.blobs)
     }
 
     /// Takes the blobs one node served at `identifier`'s routing id, and
     /// completes each open tip of `identifier` whose chain those blobs alone
     /// hold. A blob that is no key-event frame of `identifier` is ignored.
-    /// The answer stops counting as held (see [`Self::hold`]).
-    pub fn feed(&mut self, identifier: &Identifier, blobs: &[Vec<u8>]) -> FeedVerdict {
-        self.held_bytes = self.held_bytes.saturating_sub(served_bytes(blobs));
+    pub(crate) fn feed(&mut self, identifier: &Identifier, blobs: &[Vec<u8>]) -> FeedVerdict {
         let open: Vec<HeldTip> = self
             .tips
             .iter()
@@ -212,7 +255,8 @@ impl ChainFetch {
     pub fn finish(self) -> FetchedChains {
         FetchedChains {
             tips: self.tips,
-            peak_held_bytes: self.peak_held_bytes,
+            peak_open_walks: self.peak_open_walks,
+            largest_walk_bytes: self.largest_walk_bytes,
         }
     }
 }

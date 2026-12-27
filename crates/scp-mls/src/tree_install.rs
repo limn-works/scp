@@ -336,7 +336,7 @@ pub fn install_tree(
     input: TreeInstall<'_>,
 ) -> Result<TreeInstallOutcome, Box<TreeInstallRefusal>> {
     let parts = input.parts();
-    match install(&mut group, &parts) {
+    match install(&group, &parts) {
         Ok(InstallOutcome::Installed(positions)) => {
             Ok(TreeInstallOutcome::Installed { group, positions })
         }
@@ -353,7 +353,7 @@ pub fn install_tree(
 
 /// The install itself; the leaf map is written only for installed
 /// positions.
-fn install(group: &mut ScpMlsGroup, input: &Parts<'_>) -> Result<InstallOutcome, TreeInstallError> {
+fn install(group: &ScpMlsGroup, input: &Parts<'_>) -> Result<InstallOutcome, TreeInstallError> {
     check_leaves(group)?;
     let tree = tree_of(group)?;
     let inner = group.inner().map_err(leaf_map)?;

@@ -170,7 +170,7 @@ impl Pair {
         let host_port = Port::new();
         let host_identifier = Identifier::from_bytes(rand::random());
         let ext = context_extension()?;
-        let mut group = found_attested_group(ContextLeafFounding {
+        let group = found_attested_group(ContextLeafFounding {
             leaf_operator: &host_identifier,
             wrapping_key: &wrapping_key(),
             context_extension: &ext,
@@ -178,7 +178,7 @@ impl Pair {
             host_signer: &host_port,
         })
         .await?;
-        install_leaf_map(&mut group, &KeyPositions::default())?;
+        install_leaf_map(&group, &KeyPositions::default())?;
         let mut host = Member {
             group,
             identifier: host_identifier,
@@ -321,13 +321,13 @@ async fn add_commit(
     )
     .await?;
     merge_own_pending_with_leaf_map(&mut host.group, &merged(logs)?)?;
-    let mut group = join_group_from_bytes(
+    let group = join_group_from_bytes(
         &welcome.ok_or("the Add made no Welcome")?,
         minted.provider,
         minted.leaf_signer,
         &SystemClock,
     )?;
-    install_leaf_map(&mut group, &merged(logs)?.install_epoch())?;
+    install_leaf_map(&group, &merged(logs)?.install_epoch())?;
     Ok((
         Member {
             group,
@@ -867,8 +867,8 @@ async fn lookup_without_entry_rejects() -> TestResult {
 /// state that carries it.
 #[tokio::test]
 async fn store_refuses_a_second_map_and_a_corrupt_map() -> TestResult {
-    let mut pair = Pair::new().await?;
-    let again = install_leaf_map(&mut pair.host.group, &merged(&pair.logs)?.install_epoch());
+    let pair = Pair::new().await?;
+    let again = install_leaf_map(&pair.host.group, &merged(&pair.logs)?.install_epoch());
     assert!(
         matches!(
             &again,
@@ -1187,11 +1187,11 @@ async fn a_commit_committing_other_positions_is_refused_unmerged() -> TestResult
 /// does not commit, and nothing is written.
 #[tokio::test]
 async fn install_under_other_positions_is_refused() -> TestResult {
-    let mut pair = Pair::new().await?;
+    let pair = Pair::new().await?;
     let mut rotated = pair.logs.clone();
     rotate(&mut rotated, pair.bob.identifier)?;
     let before = stored(&pair.bob.group, 1)?;
-    let refused = install_leaf_map(&mut pair.bob.group, &merged(&rotated)?.install_epoch());
+    let refused = install_leaf_map(&pair.bob.group, &merged(&rotated)?.install_epoch());
     assert!(
         matches!(&refused, Err(LeafMapError::KeyPositionsMismatch)),
         "{refused:?}"
@@ -1239,8 +1239,8 @@ async fn install_without_context_params_is_refused() -> TestResult {
         None,
         SigningKeyId::Active,
     )?;
-    let mut group = crate::create_group(&credential, &wrapping_key(), &SystemClock)?;
-    let refused = install_leaf_map(&mut group, &KeyPositions::default());
+    let group = crate::create_group(&credential, &wrapping_key(), &SystemClock)?;
+    let refused = install_leaf_map(&group, &KeyPositions::default());
     assert!(
         matches!(&refused, Err(LeafMapError::NoContextParams)),
         "{refused:?}"

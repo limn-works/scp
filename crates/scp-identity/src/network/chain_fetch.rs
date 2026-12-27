@@ -9,12 +9,12 @@
 //! it. It reads no service record and resolves no identity.
 
 use scp_did::NodeUrl;
+use scp_protocol::node::NodeListSource;
 use scp_protocol::node::chain_fetch::{ChainFetch, FeedVerdict, FetchedChains};
-use scp_protocol::node::{NodeListSource, PageWalk};
 use tokio::time::Instant;
 
 use super::NodeNetwork;
-use super::resolve::{SOURCE_DEADLINE, distinct, drive};
+use super::resolve::{SOURCE_DEADLINE, WALK_DEADLINE, distinct, drive};
 
 /// Fetches the chains `fetch` holds open from `urls`, each once in ascending
 /// byte order of its canonical text, and returns at `deadline` or as soon
@@ -24,8 +24,11 @@ use super::resolve::{SOURCE_DEADLINE, distinct, drive};
 /// one identity at a time: one walk's answer goes to the core, which keeps
 /// no event past a recorded `seq` and completes a tip only from one node's
 /// events, and is dropped before the next walk starts, so the fetch holds
-/// at most one walk's bound, `MAX_RETAINED_BYTES`, whatever the number of
-/// identities (`09-security-model.md` §9.7.4.2 R9, "The fetch bound"). A node
+/// at most one walk's bound, `MAX_RETAINED_BYTES`, beyond the verified
+/// chains it keeps, whatever the number of identities. Each node has one
+/// walk deadline per round across all its walks, so a slow or silent node
+/// costs one budget per round (`09-security-model.md` §9.7.4.2 R9, "The
+/// fetch bound"). A node
 /// that serves a forged event under a recorded digest costs only its own
 /// answer: the next node is asked. Once every node was asked and a tip is
 /// still open, the round repeats after the source deadline, so a node that
@@ -81,23 +84,37 @@ where
 
 /// One node's answer at every routing id `fetch` still needs, one routing
 /// id at a time: each walk's blobs are fed to `fetch` and dropped before the
-/// next walk starts.
+/// next walk starts. The node has one [`WALK_DEADLINE`] budget for the
+/// round, from its first QUERY, spent across every identity's walk; the
+/// identities it has not completed when the budget ends stay open for the
+/// next node (`09-security-model.md` §9.7.4.2 R9, "The fetch bound").
 async fn ask<C>(client: &C, url: &NodeUrl, fetch: &mut ChainFetch)
 where
     C: NodeListSource + Sync,
     C::Error: Send,
 {
-    for (identifier, routing_id) in fetch.routing_ids() {
-        let mut walk = PageWalk::new(url.clone(), routing_id);
-        drive(client, vec![&mut walk]).await;
-        let read = walk.finish();
-        fetch.hold(&read.blobs);
-        if fetch.feed(&identifier, &read.blobs) == FeedVerdict::DigestMismatch {
+    let budget_end = Instant::now() + WALK_DEADLINE;
+    for (identifier, _) in fetch.routing_ids() {
+        let mut walk = fetch.walk::<C::Error>(url.clone(), identifier);
+        let spent = tokio::time::timeout_at(budget_end, drive(client, vec![walk.pages()]))
+            .await
+            .is_err();
+        if spent {
+            walk.pages().stop_at_walk_deadline();
+        }
+        if fetch.take(walk) == FeedVerdict::DigestMismatch {
             tracing::warn!(
                 url = url.as_str(),
                 identifier = %identifier,
                 "a node served a chain under a recorded digest that fails the check order"
             );
+        }
+        if spent {
+            tracing::warn!(
+                url = url.as_str(),
+                "a node spent its walk budget for the round; its open identities go to the next node"
+            );
+            return;
         }
     }
 }

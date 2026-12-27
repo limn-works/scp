@@ -113,13 +113,17 @@ impl ContestedBranches {
     /// when an identity carries no branch or more than
     /// [`MAX_CONTESTED_BRANCHES`]; [`ContestedBranchesError::EmptyBranch`]
     /// when a branch carries no frame or an empty frame;
-    /// [`ContestedBranchesError::TooLong`] when a count passes `u32::MAX`.
+    /// [`ContestedBranchesError::TooLong`] when a count passes `u32::MAX`;
+    /// [`ContestedBranchesError::BranchOrder`] when a position's branches do
+    /// not ascend by head digest, so the writer builds no field the reader
+    /// refuses.
     pub fn new(
         entries: Vec<(Identifier, Vec<Vec<Vec<u8>>>)>,
     ) -> Result<Self, ContestedBranchesError> {
         let mut checked: Vec<ContestedEntry> = Vec::with_capacity(entries.len());
         for (identifier, branches) in entries {
             check_entry(checked.last(), &identifier, &branches)?;
+            check_branch_order(&identifier, &branches)?;
             checked.push(ContestedEntry {
                 identifier,
                 branches,
@@ -136,8 +140,7 @@ impl ContestedBranches {
     /// prefix or a value (trailing bytes are read as a truncated next
     /// entry); [`ContestedBranchesError::Identifier`] for a name that is
     /// not an identifier's text form, written as `Identifier` writes it;
-    /// [`ContestedBranchesError::BranchOrder`] when a position's branches
-    /// do not ascend by head digest; and every error of [`Self::new`].
+    /// and every error of [`Self::new`].
     pub fn decode(bytes: &[u8]) -> Result<Self, ContestedBranchesError> {
         let mut reader = Reader { bytes, offset: 0 };
         let mut entries: Vec<ContestedEntry> = Vec::new();
@@ -254,7 +257,7 @@ fn check_entry(
     Ok(())
 }
 
-/// The reader's check that one position's branches ascend in byte order of
+/// The writer's and the reader's check that one position's branches ascend in byte order of
 /// their head digests, the order of the position's `heads`, so the field
 /// has one encoding (`05-contexts.md` §5.12.3.1, "Wire checks"). A branch's
 /// head digest is the digest of the last event of its last frame;

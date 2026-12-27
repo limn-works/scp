@@ -32,7 +32,7 @@ use scp_mls::attested_mint::{
 };
 use scp_mls::governance_leaf_block::GovernanceLeafBlockInput;
 use scp_mls::group::{ScpMlsGroup, join_group_from_bytes};
-use scp_mls::leaf_map_store::{install_leaf_map, read_leaf_maps};
+use scp_mls::leaf_map_store::read_leaf_maps;
 use scp_mls::tree_install::{TreeInstall, TreeInstallOutcome, held_tips, install_tree};
 use scp_mls::{AttestedCommit, ReplacementMint, commit_with_attested_path, merge_attested_commit};
 use scp_node::public_records::PublicRecordTerms;
@@ -926,6 +926,37 @@ fn context_extension(positions: &KeyPositions) -> TestResult<ScpContextExtension
     })?)
 }
 
+/// Installs the epoch's leaf map in the host's `group` through the one
+/// public entry, as a member that loaded the positions it recorded, and
+/// checks it installs exactly `positions`.
+fn install_as_loaded(
+    group: ScpMlsGroup,
+    recorded: &RecordedPositions,
+    fetched: &FetchedChains,
+    contested: &ContestedBranches,
+    positions: &KeyPositions,
+) -> TestResult<ScpMlsGroup> {
+    match install_tree(
+        group,
+        TreeInstall::Loaded {
+            recorded,
+            fetched,
+            contested,
+            ttl_ended: !fetched.is_complete(),
+        },
+    ) {
+        Ok(TreeInstallOutcome::Installed {
+            group,
+            positions: mapped,
+        }) => {
+            assert_eq!(&mapped, positions);
+            Ok(group)
+        }
+        Ok(other) => Err(format!("the host did not install: {other:?}").into()),
+        Err(refusal) => Err(format!("the host refused: {:?}", refusal.error).into()),
+    }
+}
+
 /// The host adds a `KeyPackage` minted for `identifier` under `port`,
 /// merges, and returns the Add's Welcome and the minted package's provider
 /// and signer.
@@ -1047,7 +1078,6 @@ async fn each_leaf_standing_matches_the_existing_members() -> TestResult {
     )
     .await?;
     let epoch = host.epoch()?;
-    install_leaf_map(&mut host, &positions)?;
 
     let frames = branch_frames(&[&k_a, &k_b], 2)?;
     let honest = serving(&[&creator, &s, &k, &r, &joiner]).await?;
@@ -1056,6 +1086,7 @@ async fn each_leaf_standing_matches_the_existing_members() -> TestResult {
     let tips = held_tips(&group, &recorded, &frames).map_err(|e| format!("{e:?}"))?;
     let fetched = fetch(&reader, &[&honest], &tips).await;
     let rebuilt = ledger.rebuilt()?;
+    let host = install_as_loaded(host, &recorded, &fetched, &frames, &positions)?;
     let outcome = install_tree(
         group,
         TreeInstall::FirstTime {

@@ -357,8 +357,17 @@ fn check_positions_hash(
 /// for an occupied leaf whose attestation is absent, undecodable or not
 /// under P-256; [`LeafMapError::ContextLeafCount`] when the tree does not
 /// hold exactly one `#host` leaf. Nothing is then written.
-pub fn install_leaf_map(
-    group: &mut ScpMlsGroup,
+///
+/// Crate-private: outside this crate a tree is installed only through
+/// [`crate::tree_install::install_tree`], whose Welcome variants compare
+/// the recorded positions with the log before this map is written. A call
+/// from outside does not compile:
+///
+/// ```compile_fail,E0603
+/// use scp_mls::leaf_map_store::install_leaf_map;
+/// ```
+pub(crate) fn install_leaf_map(
+    group: &ScpMlsGroup,
     positions: &KeyPositions,
 ) -> Result<(), LeafMapError> {
     check_positions_hash(group.inner()?.extensions(), positions.hash())?;

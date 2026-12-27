@@ -141,24 +141,44 @@ fn every_wire_check_refuses() -> TestResult {
     Ok(())
 }
 
-/// The reader refuses a position whose branches do not ascend by head
-/// digest, the digest of the last event of a branch's last frame: two
-/// branches swapped, two at one head, and a last frame that is no key-event
-/// frame. The writer's shape checks pass each, so only the reader's order
-/// check refuses (`05-contexts.md` §5.12.3.1, "Wire checks").
+/// The bytes of one entry, `identifier` and its `branches`, written by hand
+/// as "Contested branches" lays them out, whatever their order.
+fn written(identifier: &Identifier, branches: &[Vec<Vec<u8>>]) -> TestResult<Vec<u8>> {
+    let mut out = field(identifier.to_string().as_bytes())?;
+    out.extend_from_slice(&u32::try_from(branches.len())?.to_be_bytes());
+    for branch in branches {
+        out.extend_from_slice(&u32::try_from(branch.len())?.to_be_bytes());
+        for frame in branch {
+            out.extend(field(frame)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The writer and the reader refuse a position whose branches do not
+/// ascend by head digest, the digest of the last event of a branch's last
+/// frame, with one error: two branches swapped, two at one head, and a last
+/// frame that is no key-event frame. So a builder cannot make a field a
+/// joiner refuses (`05-contexts.md` §5.12.3.1, "Wire checks").
 #[test]
 fn the_reader_refuses_branches_out_of_head_order() -> TestResult {
     let (a, _) = ordered();
     let heads = ascending_heads(2)?;
     let [f0, f1] = <[Vec<u8>; 2]>::try_from(heads).map_err(|_| "two frames")?;
-    let out_of_order = Err(ContestedBranchesError::BranchOrder { identifier: a });
+    let out_of_order = ContestedBranchesError::BranchOrder { identifier: a };
     for branches in [
         vec![vec![f1.clone()], vec![f0.clone()]],
         vec![vec![f0.clone()], vec![f0.clone()]],
         vec![vec![f0.clone()], vec![f1.clone(), vec![1]]],
     ] {
-        let written = ContestedBranches::new(vec![(a, branches)])?.encode();
-        assert_eq!(ContestedBranches::decode(&written), out_of_order);
+        assert_eq!(
+            ContestedBranches::decode(&written(&a, &branches)?),
+            Err(out_of_order.clone())
+        );
+        assert_eq!(
+            ContestedBranches::new(vec![(a, branches)]),
+            Err(out_of_order.clone())
+        );
     }
     // The ascending pair reads back, and its head is its last frame's: a
     // first frame that is no key-event frame is not read for the order.

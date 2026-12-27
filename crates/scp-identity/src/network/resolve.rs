@@ -45,7 +45,7 @@ pub(super) const SOURCE_DEADLINE: Duration = Duration::from_secs(RESOLUTION_SOUR
 
 /// How long one source's walk may run from its first QUERY before it ends
 /// unexhausted (`09-security-model.md` §9.7.4.2 R9, §9.18.17).
-const WALK_DEADLINE: Duration = Duration::from_secs(SOURCE_WALK_DEADLINE_SECS);
+pub(super) const WALK_DEADLINE: Duration = Duration::from_secs(SOURCE_WALK_DEADLINE_SECS);
 
 /// Drives every walk at once through `client`, each page by page until its
 /// walk ends (§3.10.4 step 4). A walk whose page goes unanswered past

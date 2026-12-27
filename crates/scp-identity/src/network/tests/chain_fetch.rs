@@ -5,11 +5,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use scp_kel::constants::MAX_RETAINED_BYTES;
-use scp_protocol::node::chain_fetch::{ChainFetch, HeldTip, TipFetch};
+use scp_protocol::node::chain_fetch::{ChainFetch, FetchedChains, HeldTip, TipFetch};
 use tokio::time::Instant;
 
 use super::super::chain_fetch::fetch_held_chains;
-use super::super::resolve::SOURCE_DEADLINE;
+use super::super::resolve::{SOURCE_DEADLINE, WALK_DEADLINE};
 use super::*;
 
 const NODE_A: &str = "wss://a.example.com/scp/v1";
@@ -195,8 +195,11 @@ impl NodeListSource for Flood {
 
 /// One node that answers two identities each with a walk at the fetch
 /// bound: the fetch walks them one at a time and drops each walk's bytes
-/// before the next, so its own accounting peaks at one walk's bytes, never
-/// two (`09-security-model.md` §9.7.4.2 R9, "The fetch bound").
+/// before the next (`09-security-model.md` §9.7.4.2 R9, "The fetch
+/// bound"). The fetch counts every walk it opened and has not taken, and a
+/// driver reaches a walk's blobs only through that count, so a driver that
+/// held both walks at once reads two open walks whatever order it reports
+/// them in; the node's own log of queries shows the walks never interleave.
 #[tokio::test(start_paused = true)]
 async fn an_install_holds_one_walks_bound_whatever_the_identities() -> TestResult {
     let x = log()?;
@@ -223,15 +226,102 @@ async fn an_install_holds_one_walks_bound_whatever_the_identities() -> TestResul
             identity.identifier
         );
     }
+    // Each routing id's queries form one run: the second walk starts only
+    // after the first ended.
+    let mut runs = queried;
+    runs.dedup();
+    assert_eq!(runs.len(), 2, "the walks interleaved");
+    assert_eq!(fetched.peak_open_walks(), 1, "two walks were open at once");
     let bound = u64::from(MAX_RETAINED_BYTES);
     let blob = u64::try_from(FLOOD_BLOB)?;
-    let peak = fetched.peak_held_bytes();
+    let walk = fetched.largest_walk_bytes();
     // One walk read to the bound: it keeps every blob but the one that
     // crossed it.
-    assert!(peak >= bound - blob, "no walk reached the bound: {peak}");
+    assert!(walk >= bound - blob, "no walk reached the bound: {walk}");
+    assert!(walk <= bound, "a walk held more than its bound: {walk}");
+    Ok(())
+}
+
+/// Held identities, each with its whole log served by both nodes.
+fn many(count: u8) -> TestResult<Vec<Identity>> {
+    (0..count)
+        .map(|seed| incept(seed.wrapping_mul(3).wrapping_add(20), 7, 8)?.rotate(9))
+        .collect()
+}
+
+/// A source where A answers each page after `delay` and B at once, both
+/// serving every one of `identities`.
+fn both_serve(identities: &[Identity], delay: Duration) -> TestResult<Source> {
+    let source = Source::default();
+    for identity in identities {
+        let routing = routing_id(RoutingKind::KeyEvents, &identity.identifier);
+        source.serve(NODE_A, routing, whole(identity, false)?);
+        source.serve(NODE_B, routing, whole(identity, false)?);
+    }
+    source.delay(NODE_A, delay);
+    Ok(source)
+}
+
+/// Fetches every identity's head from A then B, on tokio's paused clock,
+/// and returns the fetch with the time it took.
+async fn fetch_all(
+    source: &Source,
+    identities: &[Identity],
+) -> TestResult<(FetchedChains, Duration)> {
+    let tips = identities
+        .iter()
+        .map(head)
+        .collect::<TestResult<Vec<_>>>()?;
+    let urls = [url(NODE_A)?, url(NODE_B)?];
+    let started = Instant::now();
+    let fetched = fetch_held_chains(
+        source,
+        &urls,
+        ChainFetch::new(&tips),
+        started + Duration::from_hours(24),
+    )
+    .await;
+    Ok((fetched, started.elapsed()))
+}
+
+/// A node that answers every page just inside the page deadline costs one
+/// walk budget for the round, however many identities the round holds:
+/// those it has not completed when the budget ends are read from the next
+/// node, and the install completes in the first round. A per-walk deadline
+/// would cost ten identities' walks, about ten minutes.
+#[tokio::test(start_paused = true)]
+async fn a_slow_node_costs_one_budget_for_many_identities() -> TestResult {
+    let identities = many(10)?;
+    let source = both_serve(
+        &identities,
+        SOURCE_DEADLINE
+            .checked_sub(Duration::from_secs(1))
+            .ok_or("a page deadline under a second")?,
+    )?;
+    let (fetched, took) = fetch_all(&source, &identities).await?;
+    assert!(fetched.is_complete());
     assert!(
-        peak <= bound,
-        "the fetch held more than one walk's bound: {peak}"
+        took < WALK_DEADLINE + Duration::from_secs(1),
+        "the slow node held the round for {took:?}"
+    );
+    let asked = source.asked_urls();
+    assert!(asked.iter().any(|at| at == NODE_A), "{asked:?}");
+    assert!(asked.iter().any(|at| at == NODE_B), "{asked:?}");
+    Ok(())
+}
+
+/// A node that never answers a page costs one walk budget for the round,
+/// not one page deadline per identity: the install completes from the next
+/// node within that budget.
+#[tokio::test(start_paused = true)]
+async fn a_silent_node_costs_one_budget_for_many_identities() -> TestResult {
+    let identities = many(10)?;
+    let source = both_serve(&identities, Duration::from_hours(24))?;
+    let (fetched, took) = fetch_all(&source, &identities).await?;
+    assert!(fetched.is_complete());
+    assert!(
+        took < WALK_DEADLINE + Duration::from_secs(1),
+        "the silent node held the round for {took:?}"
     );
     Ok(())
 }
