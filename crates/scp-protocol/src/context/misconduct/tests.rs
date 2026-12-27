@@ -11,27 +11,35 @@ use crate::context::evidence::{Evidence, EvidenceCheck};
 use crate::context::genesis::{OperatorSet, PairCheck};
 use crate::context::submission::HeldGenesis;
 use crate::context::test_fixtures::{
-    SECONDARY_SCALAR, TestOperator, fixture, high_s, scalar_key, spec_bytes, two_operators,
+    SECONDARY_SCALAR, TestOperator, fixture, high_s, scalar_key, spec_bytes,
     vector_101_genesis_hash, vector_111_signers,
 };
 use crate::test_kel::{TestResult, key};
 
-/// A context of two operators at threshold 2, an equivocation both signed
-/// at position 9, and a third identity that issues attestations.
+/// A context of operators in ascending byte order at a threshold, an
+/// equivocation at position 9, and an identity outside the operator set
+/// that issues attestations.
 struct Case {
-    ops: [TestOperator; 2],
+    ops: Vec<TestOperator>,
     issuer: TestOperator,
     genesis_hash: [u8; 32],
     set: OperatorSet,
 }
 
+/// Two operators at threshold 2.
 fn case() -> TestResult<Case> {
-    let ops = two_operators(0x10, 0x20)?;
-    let set = OperatorSet::new(
-        2,
-        &[ops[0].operator(), ops[1].operator()],
-        ops[0].operator(),
-    )?;
+    case_of(&[0x10, 0x20], 2)
+}
+
+/// Operators from `seeds` at `threshold`.
+fn case_of(seeds: &[u8], threshold: u32) -> TestResult<Case> {
+    let mut ops = seeds
+        .iter()
+        .map(|seed| TestOperator::new(*seed))
+        .collect::<TestResult<Vec<_>>>()?;
+    ops.sort_by(|a, b| a.operator().as_bytes().cmp(b.operator().as_bytes()));
+    let ids: Vec<Identifier> = ops.iter().map(TestOperator::operator).collect();
+    let set = OperatorSet::new(threshold, &ids, ids[0])?;
     Ok(Case {
         ops,
         issuer: TestOperator::new(0x60)?,
@@ -41,16 +49,16 @@ fn case() -> TestResult<Case> {
 }
 
 impl Case {
-    /// A chain entry at position 9 over the fixture `label`, signed by both
-    /// operators under their host keys at their heads.
-    fn entry(&self, label: &str) -> TestResult<Vec<u8>> {
+    /// A chain entry at position 9 over the fixture `label`, signed by each
+    /// of `signers` under its host key at its head.
+    fn entry_by(&self, label: &str, signers: &[&TestOperator]) -> TestResult<Vec<u8>> {
         let mut entry = ChainEntry::new(ChainEntryFields {
             genesis_hash: self.genesis_hash,
             position: 9,
             item_hash: fixture(label),
             previous_hash: fixture("misconduct previous"),
         })?;
-        for op in &self.ops {
+        for op in signers {
             let sig =
                 RecordSig::sign_for_testing(&entry, op.operator(), &key(op.host.0), op.id.head)?;
             entry.push_signature(sig)?;
@@ -58,22 +66,39 @@ impl Case {
         Ok(entry.encode())
     }
 
-    fn equivocation(&self) -> TestResult<Evidence> {
+    /// Every operator.
+    fn all(&self) -> Vec<&TestOperator> {
+        self.ops.iter().collect()
+    }
+
+    /// An equivocation whose two entries `a` and `b` signs, carrying the
+    /// assignment of each operator among them.
+    fn equivocation_by(&self, a: &[&TestOperator], b: &[&TestOperator]) -> TestResult<Evidence> {
         Ok(Evidence::equivocation(
-            self.entry("misconduct item a")?,
-            self.entry("misconduct item b")?,
+            self.entry_by("misconduct item a", a)?,
+            self.entry_by("misconduct item b", b)?,
             self.ops
                 .iter()
+                .filter(|op| {
+                    let id = op.operator();
+                    a.iter().chain(b).any(|signer| signer.operator() == id)
+                })
                 .map(|op| op.assignment(&self.genesis_hash, 0))
                 .collect::<TestResult<Vec<_>>>()?,
         )?)
     }
 
+    fn equivocation(&self) -> TestResult<Evidence> {
+        self.equivocation_by(&self.all(), &self.all())
+    }
+
     fn states(&self) -> TestResult<OperatorStates> {
-        Ok(OperatorStates::new(vec![
-            self.ops[0].state()?,
-            self.ops[1].state()?,
-        ])?)
+        Ok(OperatorStates::new(
+            self.ops
+                .iter()
+                .map(TestOperator::state)
+                .collect::<TestResult<Vec<_>>>()?,
+        )?)
     }
 
     /// `evidence` verified by the evidence verifier under `states`, with no
@@ -319,7 +344,10 @@ fn attestation_rejects_other_claim() -> TestResult {
     let naming = c
         .signed(c.fields(c.ops[1].operator(), *verified.evidence_hash()))?
         .verify(&issuer, &none)?;
-    assert_eq!(naming.names_evidence(&verified), Ok(c.ops[1].operator()));
+    assert_eq!(
+        naming.names_evidence(&verified).map(|key| *key.operator()),
+        Ok(c.ops[1].operator())
+    );
     let other = c
         .signed(c.fields(c.ops[1].operator(), fixture("misconduct other claim")))?
         .verify(&issuer, &none)?;
@@ -369,24 +397,115 @@ fn attestation_rejects_unnamed_operator() -> TestResult {
     let named = c
         .signed(c.fields(c.ops[1].operator(), *verified.evidence_hash()))?
         .verify(&issuer, &none)?;
-    assert_eq!(named.names_evidence(&verified), Ok(c.ops[1].operator()));
+    assert_eq!(
+        named.names_evidence(&verified).map(|key| *key.operator()),
+        Ok(c.ops[1].operator())
+    );
     Ok(())
 }
 
-/// The module imports nothing from the credential-layer attestation module
-/// and names no Ed25519 type, read from its own source.
+/// Evidence of one act whose entry carries a signature the verifier skips,
+/// or one valid signature fewer above the threshold, has another
+/// `evidence_hash` and the same act identity, so an issuer's attestations
+/// over the three share one count key; another act has another identity.
 #[test]
-fn misconduct_module_uses_no_trust_attestation_path() {
+fn malleated_evidence_keeps_its_act_identity_and_count_key() -> TestResult {
+    let c = case_of(&[0x10, 0x20, 0x30], 2)?;
+    let states = c.states()?;
+    let all = c.all();
+    let original = c.verified(&c.equivocation()?, &states)?;
+    let mut appended = all.clone();
+    appended.push(&c.issuer);
+    let skipped = c.verified(&c.equivocation_by(&appended, &all)?, &states)?;
+    let fewer = c.verified(&c.equivocation_by(&all[..2], &all)?, &states)?;
+    let none = FirstSeenSet::new();
+    let issuer = c.issuer.state()?;
+    let operator = c.ops[0].operator();
+    let key_over = |evidence: &VerifiedEvidence| -> TestResult<MisconductCountKey> {
+        Ok(c.signed(c.fields(operator, *evidence.evidence_hash()))?
+            .verify(&issuer, &none)?
+            .names_evidence(evidence)?)
+    };
+    let original_key = key_over(&original)?;
+    for variant in [&skipped, &fewer] {
+        assert_ne!(variant.evidence_hash(), original.evidence_hash());
+        assert_eq!(variant.act_id(), original.act_id());
+        assert_eq!(key_over(variant)?, original_key);
+    }
+    assert_eq!(original_key.act_id(), original.act_id());
+    assert_eq!(original_key.issuer(), &c.issuer.operator());
+    assert_eq!(original_key.genesis_hash(), &c.genesis_hash);
+    let other = Evidence::equivocation(
+        c.entry_by("misconduct item a", &all)?,
+        c.entry_by("misconduct item c", &all)?,
+        c.ops
+            .iter()
+            .map(|op| op.assignment(&c.genesis_hash, 0))
+            .collect::<TestResult<Vec<_>>>()?,
+    )?;
+    let other = c.verified(&other, &states)?;
+    assert_ne!(other.act_id(), original.act_id());
+    assert_ne!(key_over(&other)?, original_key);
+    Ok(())
+}
+
+/// Every path of every `use` tree in `source`, its segments joined by
+/// `::`, a glob as `*`, a rename as its original name.
+fn use_paths(source: &str) -> TestResult<Vec<String>> {
+    fn walk(tree: &syn::UseTree, prefix: &str, out: &mut Vec<String>) {
+        let join = |name: String| {
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}::{name}")
+            }
+        };
+        match tree {
+            syn::UseTree::Path(path) => walk(&path.tree, &join(path.ident.to_string()), out),
+            syn::UseTree::Name(name) => out.push(join(name.ident.to_string())),
+            syn::UseTree::Rename(rename) => out.push(join(rename.ident.to_string())),
+            syn::UseTree::Glob(_) => out.push(join("*".to_owned())),
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    walk(item, prefix, out);
+                }
+            }
+        }
+    }
+    struct Uses(Vec<String>);
+    impl<'ast> syn::visit::Visit<'ast> for Uses {
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            walk(&item.tree, "", &mut self.0);
+        }
+    }
+    let mut uses = Uses(Vec::new());
+    syn::visit::Visit::visit_file(&mut uses, &syn::parse_file(source)?);
+    Ok(uses.0)
+}
+
+/// Whether any `use` path of `source` names a `trust` segment.
+fn imports_trust(source: &str) -> TestResult<bool> {
+    Ok(use_paths(source)?
+        .iter()
+        .any(|path| path.split("::").any(|segment| segment == "trust")))
+}
+
+/// The module imports nothing from the credential-layer attestation module
+/// and names no Ed25519 type: every `use` tree of its source, parsed, holds
+/// no `trust` segment. A nested import of `trust` is caught, and a clean
+/// module passes.
+#[test]
+fn misconduct_module_uses_no_trust_attestation_path() -> TestResult {
     let source = include_str!("../misconduct.rs");
-    for line in source
-        .lines()
-        .filter(|line| line.trim_start().starts_with("use "))
-    {
-        assert!(!line.contains("trust"), "{line}");
-    }
-    for path in ["crate::trust", "super::trust", "super::super::trust"] {
-        assert!(!source.contains(path), "{path}");
-    }
+    assert!(!imports_trust(source)?);
+    assert!(use_paths(source)?.contains(&"scp_crypto::p256::verify_prehash_strict".to_owned()));
     assert!(!source.to_ascii_lowercase().contains("ed25519"));
-    assert!(source.contains("verify_prehash_strict"));
+    assert!(imports_trust(
+        "use crate::{\n    context::first_seen,\n    trust::Attestation,\n};\n"
+    )?);
+    assert!(imports_trust("use crate::trust as credentials;\n")?);
+    assert!(!imports_trust(
+        "use crate::context::first_seen::FirstSeenSet;\n"
+    )?);
+    Ok(())
 }

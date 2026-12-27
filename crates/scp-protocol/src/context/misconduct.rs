@@ -15,7 +15,7 @@ use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
-use super::evidence::VerifiedEvidence;
+use super::evidence::{ActId, VerifiedEvidence};
 use super::first_seen::{FirstSeenMark, FirstSeenSet};
 use super::submission::FirstSeen;
 use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
@@ -268,13 +268,15 @@ impl VerifiedMisconductAttestation {
         self.mark
     }
 
-    /// The operator the attestation names, when it stands beside `evidence`
-    /// (§7.4.2): `claim` is the evidence's `evidence_hash`, `subject`'s
+    /// The count key of the attestation, which names its operator, when it
+    /// stands beside `evidence` (§7.4.2): `claim` is the evidence's `evidence_hash`, `subject`'s
     /// `genesis_hash` is the evidence's, and the evidence attributes
     /// misconduct to `subject`'s operator, which
     /// [`VerifiedEvidence::named`] lists only for record signatures under a
     /// host key outside a `Compromised` mark or inside the verifier's own
-    /// first-seen record.
+    /// first-seen record. The key holds the evidence's act identity, not its
+    /// `evidence_hash`, so attestations of one act over evidence carrying
+    /// other signatures share it.
     ///
     /// # Errors
     ///
@@ -284,7 +286,7 @@ impl VerifiedMisconductAttestation {
     pub fn names_evidence(
         &self,
         evidence: &VerifiedEvidence,
-    ) -> Result<Identifier, NamesEvidenceError> {
+    ) -> Result<MisconductCountKey, NamesEvidenceError> {
         let fields = &self.attestation.fields;
         if fields.evidence_hash != *evidence.evidence_hash() {
             return Err(NamesEvidenceError::ClaimMismatch);
@@ -295,7 +297,53 @@ impl VerifiedMisconductAttestation {
         if !evidence.named().contains(&fields.operator) {
             return Err(NamesEvidenceError::OperatorNotNamed);
         }
-        Ok(fields.operator)
+        Ok(MisconductCountKey {
+            issuer: fields.issuer,
+            genesis_hash: fields.genesis_hash,
+            operator: fields.operator,
+            act_id: *evidence.act_id(),
+        })
+    }
+}
+
+/// What a verifier counts one attestation per (§7.4.2): the issuer, the
+/// context, the operator and the act identity of the evidence beside it.
+///
+/// Only [`VerifiedMisconductAttestation::names_evidence`] builds one, so a
+/// counter keyed by it counts only named operators and one attestation per
+/// issuer of one act, whatever `issued_at`, `key_state_head` or evidence
+/// signatures the attestations carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MisconductCountKey {
+    issuer: Identifier,
+    genesis_hash: [u8; 32],
+    operator: Identifier,
+    act_id: ActId,
+}
+
+impl MisconductCountKey {
+    /// The attestation's issuer.
+    #[must_use]
+    pub const fn issuer(&self) -> &Identifier {
+        &self.issuer
+    }
+
+    /// The old context's `genesis_hash`.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> &[u8; 32] {
+        &self.genesis_hash
+    }
+
+    /// The operator the evidence names.
+    #[must_use]
+    pub const fn operator(&self) -> &Identifier {
+        &self.operator
+    }
+
+    /// The evidence's act identity.
+    #[must_use]
+    pub const fn act_id(&self) -> &ActId {
+        &self.act_id
     }
 }
 

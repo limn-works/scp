@@ -11,24 +11,57 @@
 //! refused.
 //!
 //! I2: no decoded attestation panics the verifier under a fixed key state
-//! of a test identity, with no first-seen record and with the input's own
-//! mark recorded where one is earned. One that verifies earns its
-//! `misconduct_digest` as its mark, and an input whose issuer is not that
-//! identity never verifies.
+//! of a test identity, and an input whose issuer is not that identity never
+//! verifies.
+//!
+//! I3: the decoded attestation's subject, claim and `issued_at`, issued
+//! again by that identity at its head and signed by its `#active` key,
+//! verifies and earns its `misconduct_digest` as its mark; with one
+//! signature byte changed it is refused. After the identity's log marks
+//! that key `Compromised`, it is refused with no first-seen record and
+//! admitted, earning no new mark, under the mark it earned.
 
 use libfuzzer_sys::fuzz_target;
+use scp_did::{Identifier, KeyCondition};
 use scp_kel::ResolvedState;
 use scp_protocol::context::first_seen::FirstSeenSet;
 use scp_protocol::context::misconduct::{
-    ContextMisconductAttestation, MISCONDUCT_ATTESTATION_LEN, MisconductDecodeError,
+    ContextMisconductAttestation, MISCONDUCT_ATTESTATION_LEN, MisconductAttestationFields,
+    MisconductDecodeError, MisconductVerifyError,
 };
-use scp_protocol::test_kel::incept;
+use scp_protocol::test_kel::{incept, key};
+
+/// The issuing identity: its identifier, its head, and its resolved key
+/// state before and after its log marks its `#active` key `Compromised`.
+struct Issuer {
+    identifier: Identifier,
+    head: [u8; 32],
+    clean: ResolvedState,
+    compromised: ResolvedState,
+}
+
+/// The seed of the identity's `#active` key.
+const ACTIVE: u8 = 0x61;
+
+fn issuer() -> Option<Issuer> {
+    let identity = incept(0x60, ACTIVE, 0x62).ok()?;
+    let clean = identity.resolved().ok()?;
+    let compromised = identity
+        .clone()
+        .rotate_dropping(0x6a, KeyCondition::Compromised)
+        .ok()?
+        .resolved()
+        .ok()?;
+    Some(Issuer {
+        identifier: identity.identifier,
+        head: identity.head,
+        clean,
+        compromised,
+    })
+}
 
 thread_local! {
-    /// One test identity's resolved key state.
-    static ISSUER: Option<ResolvedState> = incept(0x60, 0x61, 0x62)
-        .ok()
-        .and_then(|issuer| issuer.resolved().ok());
+    static ISSUER: Option<Issuer> = issuer();
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -42,20 +75,37 @@ fuzz_target!(|data: &[u8]| {
     };
     assert_eq!(attestation.encode(), data);
     ISSUER.with(|issuer| {
-        let Some(state) = issuer else {
+        let Some(issuer) = issuer else {
             return;
         };
-        let Ok(verified) = attestation.verify(state, &FirstSeenSet::new()) else {
-            return;
+        if attestation.fields().issuer != issuer.identifier {
+            assert!(attestation.verify(&issuer.clean, &FirstSeenSet::new()).is_err());
+        }
+        let fields = MisconductAttestationFields {
+            issuer: issuer.identifier,
+            key_state_head: issuer.head,
+            ..*attestation.fields()
         };
-        assert_eq!(&attestation.fields().issuer, state.identifier());
+        let digest = fields.misconduct_digest();
+        let signature = scp_crypto::p256::sign_prehash_rfc6979(&key(ACTIVE), &digest).unwrap();
+        let signed = ContextMisconductAttestation::from_parts(fields, signature);
+        let verified = signed.verify(&issuer.clean, &FirstSeenSet::new()).unwrap();
         let mark = verified.first_seen_mark().unwrap();
-        assert_eq!(
-            mark.as_bytes(),
-            &attestation.fields().misconduct_digest()
+        assert_eq!(mark.as_bytes(), &digest);
+        let mut altered = signature;
+        altered[usize::from(data[0] % 64)] ^= 0x01;
+        assert!(
+            ContextMisconductAttestation::from_parts(fields, altered)
+                .verify(&issuer.clean, &FirstSeenSet::new())
+                .is_err()
         );
+        assert!(matches!(
+            signed.verify(&issuer.compromised, &FirstSeenSet::new()),
+            Err(MisconductVerifyError::CompromisedUnrecorded { .. })
+        ));
         let mut seen = FirstSeenSet::new();
         seen.record(mark);
-        assert_eq!(attestation.verify(state, &seen).unwrap(), verified);
+        let admitted = signed.verify(&issuer.compromised, &seen).unwrap();
+        assert_eq!(admitted.first_seen_mark(), None);
     });
 });

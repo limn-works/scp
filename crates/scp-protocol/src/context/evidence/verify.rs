@@ -53,10 +53,42 @@ pub struct EvidenceCheck<'a> {
     pub pair: PairCheck<'a>,
 }
 
+/// Domain separator of `act_id`.
+const ACT_SEPARATOR: &[u8] = b"SCP-CONTEXT-ACT-V1:";
+
+/// The identity of the act evidence proves (`09-security-model.md` §9.9.3
+/// step 1, "The act").
+///
+/// It is `SHA-256("SCP-CONTEXT-ACT-V1:" ‖ act)` over the
+/// act's position and record digests, with no record signature and no
+/// assignment, so evidence of one act that carries other signatures has
+/// one `ActId`. Only the evidence verifier builds one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ActId([u8; 32]);
+
+impl ActId {
+    /// `act_id`'s 32 bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// `act_id` over `act`'s parts in order.
+    fn over(parts: &[&[u8]]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(ACT_SEPARATOR);
+        for part in parts {
+            hasher.update(part);
+        }
+        Self(hasher.finalize().into())
+    }
+}
+
 /// Evidence that verified, with the operators it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedEvidence {
     tag: EvidenceTag,
+    act_id: ActId,
     evidence_hash: [u8; 32],
     genesis_hash: [u8; 32],
     named: Vec<Identifier>,
@@ -68,6 +100,13 @@ impl VerifiedEvidence {
     #[must_use]
     pub const fn tag(&self) -> EvidenceTag {
         self.tag
+    }
+
+    /// The identity of the act the evidence proves, the same for every
+    /// signature set its records carry.
+    #[must_use]
+    pub const fn act_id(&self) -> &ActId {
+        &self.act_id
     }
 
     /// `evidence_hash`, over `evidence_core`.
@@ -262,10 +301,57 @@ impl Evidence {
         };
         Ok(VerifiedEvidence {
             tag: self.tag(),
+            act_id: self.act_id(check.genesis.genesis_hash())?,
             evidence_hash: self.hash()?,
             genesis_hash: *check.genesis.genesis_hash(),
             named,
             marks,
+        })
+    }
+}
+
+impl Evidence {
+    /// `act_id` (`09-security-model.md` §9.9.3 step 1, "The act"). The
+    /// records are read again through their decoders, which the verifier
+    /// already ran on them.
+    fn act_id(&self, genesis_hash: &[u8; 32]) -> Result<ActId, EvidenceError> {
+        let tag = [self.tag() as u8];
+        Ok(match self {
+            Self::Equivocation(equivocation) => {
+                let (e1, e2) = (
+                    read_chain_entry(equivocation.e1())?,
+                    read_chain_entry(equivocation.e2())?,
+                );
+                ActId::over(&[
+                    &tag,
+                    &e1.fields().position.to_be_bytes(),
+                    &e1.entry_digest(),
+                    &e2.entry_digest(),
+                ])
+            }
+            Self::Drop(drop) => {
+                let entry = read_chain_entry(drop.e())?;
+                let receipt = read_receipt(entry.fields().genesis_hash, drop.r())?;
+                ActId::over(&[
+                    &tag,
+                    &receipt.fields().position.to_be_bytes(),
+                    &receipt.fields().submission_hash,
+                    &entry.entry_digest(),
+                ])
+            }
+            Self::Observation(observation) => {
+                let entry = read_chain_entry(observation.e())?;
+                ActId::over(&[
+                    &tag,
+                    &entry.fields().position.to_be_bytes(),
+                    &entry.entry_digest(),
+                ])
+            }
+            Self::Founding(founding) => ActId::over(&[
+                &tag,
+                genesis_hash,
+                &read_baseline_hash(founding.bh())?.baseline_digest(genesis_hash),
+            ]),
         })
     }
 }
