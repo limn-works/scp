@@ -2,6 +2,7 @@
 //! [`accept_signers`], the page walk, the persisted state, and a refresh
 //! over a source the test serves.
 
+use crate::crypto::anchored_key::{AnchoredKeyError, FreshState, ReadChain};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -135,13 +136,17 @@ impl Ctx {
                 .ok_or("the signer's assignment is not carried")?;
             let current = current_assignment(
                 ReaderGenesis::Held(&held),
-                &[carried.accept_current(ReaderGenesis::Held(&held), &state)?],
+                &[carried.accept_current(
+                    ReaderGenesis::Held(&held),
+                    &FreshState::check(&state, SystemTime::now())?,
+                )?],
                 &state,
             )?;
             let request = RecordSigRequest::new(RecordSigRequestConfig {
                 record: &record,
                 assignment: SigningAssignment::Current(&current),
                 operator_state: &state,
+                now: SystemTime::now(),
             })?;
             let signature = sign_prehash_rfc6979(&key(signer.host.0), &request.digest())?;
             sigs.push(request.signed(signature)?);
@@ -204,7 +209,7 @@ fn accept_signers(
     let mut check = SignerCheck::begin(record, genesis, held)?;
     while let Some(pending) = check.next_operator() {
         let chains = port.chains(pending.operator());
-        check.offer(&pending, chains)?;
+        check.offer(&pending, chains, SystemTime::now())?;
     }
     check.finish()
 }
@@ -239,13 +244,22 @@ fn accept_current_reads_either_genesis() -> TestResult {
     let state = a.log.resolved()?;
     let held = HeldGenesis::for_testing(ctx.genesis_hash());
     let committed = ctx.committed()?;
-    let by_held = assignment.accept_current(ReaderGenesis::Held(&held), &state)?;
-    let by_committed = assignment.accept_current(ReaderGenesis::Committed(&committed), &state)?;
+    let by_held = assignment.accept_current(
+        ReaderGenesis::Held(&held),
+        &FreshState::check(&state, SystemTime::now())?,
+    )?;
+    let by_committed = assignment.accept_current(
+        ReaderGenesis::Committed(&committed),
+        &FreshState::check(&state, SystemTime::now())?,
+    )?;
     assert_eq!(by_held, by_committed);
     let other = Ctx::with_rest(1, &[&a], [0x5e; 32])?.committed()?;
     assert!(
         assignment
-            .accept_current(ReaderGenesis::Committed(&other), &state)
+            .accept_current(
+                ReaderGenesis::Committed(&other),
+                &FreshState::check(&state, SystemTime::now())?
+            )
             .is_err()
     );
     Ok(())
@@ -1177,9 +1191,9 @@ fn signer_check_takes_chains_only_for_the_operator_it_names() -> TestResult {
         return Err("step 2 named no operator".into());
     };
     let operator = *first.operator();
-    check.offer(&first, port.chains(&operator))?;
+    check.offer(&first, port.chains(&operator), SystemTime::now())?;
     assert_eq!(
-        check.offer(&stale, port.chains(&operator)),
+        check.offer(&stale, port.chains(&operator), SystemTime::now()),
         Err(NodeListRejection::OperatorUnresolved { operator })
     );
     let Some(pending) = check.next_operator() else {
@@ -1917,5 +1931,53 @@ fn walk_deadline_ends_the_walk_unexhausted() -> TestResult {
     ended.feed(Ok(Vec::new()));
     ended.stop_at_walk_deadline();
     assert_eq!(ended.finish().exhaustion, SourceExhaustion::Exhausted);
+    Ok(())
+}
+
+/// `09-security-model.md` §9.7.1 and §9.6.3 "What a node keeps": step 2
+/// reads every chain only through the freshness check, a reader's resolved
+/// state from its resolution instant and a node's retained chain from the
+/// instant the node read it from its store. At exactly
+/// `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` past that instant the chain
+/// passes no assignment, so the record is refused with the stale-state
+/// refusal; at the last instant inside the bound it passes.
+#[test]
+fn signer_check_refuses_a_stale_chain() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let record = ctx.signed_by_all(1, NODE, &[&a])?;
+    let genesis = ctx.committed()?;
+    let at = SystemTime::now();
+    let (inside, past) = crate::test_kel::freshness_edges(at);
+    let stale = NodeListRejection::Assignment {
+        operator: a.id(),
+        cause: HostAssignmentError::Key(AnchoredKeyError::StaleKeyState),
+    };
+
+    let states = AdoptedStates::new(vec![a.log.resolved_at(at)?]);
+    assert!(matches!(
+        accept_adopted(&record, &genesis, &[], &states, inside),
+        StepTwo::Passes(_)
+    ));
+    assert!(matches!(
+        accept_adopted(&record, &genesis, &[], &states, past),
+        StepTwo::Refused(refusal) if refusal == stale
+    ));
+
+    let node_reads = |now| -> TestResult<Result<AcceptedSigners<ReadChain>, NodeListRejection>> {
+        let mut check = SignerCheck::begin(&record, &genesis, &[])?;
+        let Some(pending) = check.next_operator() else {
+            return Err("step 2 named no operator".into());
+        };
+        let read = vec![ReadChain::new(a.log.retained()?, at)];
+        Ok(check
+            .offer(&pending, read, now)
+            .and_then(|()| check.finish()))
+    };
+    assert_eq!(
+        node_reads(inside)?.map(|accepted| accepted.counted().len()),
+        Ok(1)
+    );
+    assert_eq!(node_reads(past)?.err(), Some(stale));
     Ok(())
 }

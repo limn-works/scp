@@ -48,6 +48,7 @@ pub mod host_assignment;
 pub mod inclusion_path;
 pub mod join_bundle;
 pub mod join_key;
+pub mod misconduct;
 pub mod reattestation;
 pub mod record_carrier;
 #[cfg(test)]

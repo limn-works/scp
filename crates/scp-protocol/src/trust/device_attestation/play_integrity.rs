@@ -37,7 +37,7 @@ use super::{
     DeviceAttestationPlatform, DeviceAttestationRejection, DeviceAttestationUnverifiable,
     VerifiedDeviceAttestation,
 };
-use crate::crypto::anchored_key::current_active;
+use crate::crypto::anchored_key::{FreshState, current_active};
 use crate::trust::sybil::ValidatedSybilPolicy;
 
 /// The clock skew §9.3.1 allows when it compares a platform time with the
@@ -363,23 +363,24 @@ impl PreimageFields {
 /// Check 6's verification: `signature` over `digest` under the one key
 /// `resolved` lists `Current` in the `Active` role at its head, read by
 /// [`current_active`], by [`verify_prehash_strict`] (raw `r ‖ s`, low `s`).
-/// A key state that is not `verifier`'s, that lists no such key or more than
-/// one, or whose key is not a valid point, fails.
+/// `resolved` passed check 5's freshness check, which only a [`FreshState`]
+/// records. A key state that is not `verifier`'s, that lists no such key or
+/// more than one, or whose key is not a valid point, fails.
 pub(super) fn verify_under_current_active(
-    resolved: &ResolvedState,
+    resolved: FreshState<'_, ResolvedState>,
     verifier: &Identifier,
     digest: &[u8; 32],
     signature: &[u8; 64],
 ) -> bool {
-    current_active(resolved, verifier)
+    current_active(&resolved, verifier)
         .is_ok_and(|key| verify_prehash_strict(&key, digest, signature).is_ok())
 }
 
 /// The parts of one read the checks decode, each decoded once.
 pub(super) struct State<'a> {
     read: PlayIntegrityRead<'a>,
-    /// Check 5's selection.
-    key_state: Option<&'a ResolvedState>,
+    /// Check 5's selection, checked fresh.
+    key_state: Option<FreshState<'a, ResolvedState>>,
 }
 
 impl<'a> State<'a> {
@@ -401,15 +402,12 @@ impl<'a> State<'a> {
             .find(|resolved| *resolved.identifier() == verifier))
     }
 
-    /// Check 5's key state, or, when check 5 did not run, the first supplied
-    /// key state of the verdict's `verifier` whatever its age.
-    fn key_state(&self) -> Result<&'a ResolvedState, Stop> {
-        match self.key_state {
-            Some(resolved) => Ok(resolved),
-            None => self
-                .verifier_key_state()?
-                .ok_or(Stop::Prerequisite(PlayIntegrityCheck::VerifierKeyState)),
-        }
+    /// Check 5's key state. No key is read from a state no freshness check
+    /// passed (§9.7.1), so when check 5 did not run there is none to read
+    /// leniently.
+    fn key_state(&self) -> Result<FreshState<'a, ResolvedState>, Stop> {
+        self.key_state
+            .ok_or(Stop::Prerequisite(PlayIntegrityCheck::VerifierKeyState))
     }
 
     /// The elements of `accepted_android_packages` whose package name hashes
@@ -550,10 +548,8 @@ fn check_verifier_key_state(state: &mut State<'_>) -> Result<(), Stop> {
     let now = SystemTime::UNIX_EPOCH
         .checked_add(state.read.now)
         .ok_or(unresolved)?;
-    if !resolved.is_fresh(now) {
-        return Err(unresolved);
-    }
-    state.key_state = Some(resolved);
+    let fresh = FreshState::check(resolved, now).map_err(|_| unresolved)?;
+    state.key_state = Some(fresh);
     Ok(())
 }
 

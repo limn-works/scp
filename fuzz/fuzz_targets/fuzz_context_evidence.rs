@@ -20,19 +20,28 @@
 //! first-seen record: a first-seen record is a mark the member's own
 //! verifier returned, which no input bytes stand for. Evidence that
 //! verifies keeps its tag and its `evidence_hash`, and names operators of
-//! the operator set only, in ascending byte order, each once.
+//! the operator set only, in ascending byte order, each once. For a proof,
+//! under the same identities after each marks its host key `Compromised`, the
+//! first-seen marks that verification returned admit exactly the operators
+//! it named, and with no first-seen record the evidence names no one. For
+//! founding evidence, under the same identities after each marks its
+//! `#active` key `Compromised`, those marks admit `g` and the evidence names
+//! the operators it named with its act identity unchanged, and with no
+//! first-seen record it is refused.
 //!
 //! I3: the input read as a member's stored first-seen set either is refused
 //! or re-encodes to exactly the input (the marks are in strictly ascending
 //! order, so the form is canonical).
 
 use libfuzzer_sys::fuzz_target;
+use scp_did::KeyCondition;
 use scp_protocol::context::evidence::{Evidence, EvidenceCheck};
 use scp_protocol::context::first_seen::FirstSeenSet;
 use scp_protocol::context::genesis::{OperatorSet, PairCheck};
 use scp_protocol::context::{HeldGenesis, OperatorStates};
 use scp_protocol::test_kel::incept;
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 
 /// Vector 101's `genesis_hash`, which every seed names.
 const GENESIS_HASH: [u8; 32] = [
@@ -40,13 +49,24 @@ const GENESIS_HASH: [u8; 32] = [
     0xcb, 0x6e, 0x4c, 0x45, 0xcd, 0x2a, 0xc3, 0x66, 0x67, 0x9d, 0xa2, 0x44, 0x03, 0x10, 0x5e, 0x12,
 ];
 
-thread_local! {
-    /// Two test identities' resolved key states, each with one host pair
-    /// installed, and their operator set at threshold 2.
-    static KEY_STATES: Option<(OperatorStates, OperatorSet)> = key_states();
+/// Two test identities' resolved key states, their operator set at
+/// threshold 2, and the same identities after each marks its one host key
+/// `Compromised`.
+struct KeyStates {
+    clean: OperatorStates,
+    set: OperatorSet,
+    compromised: OperatorStates,
+    active_compromised: OperatorStates,
+    /// The instant just after the resolutions, the time every check reads,
+    /// so the states stay fresh however long the run lasts.
+    now: SystemTime,
 }
 
-fn key_states() -> Option<(OperatorStates, OperatorSet)> {
+thread_local! {
+    static KEY_STATES: Option<KeyStates> = key_states();
+}
+
+fn key_states() -> Option<KeyStates> {
     let a = incept(0x10, 0x11, 0x12)
         .ok()?
         .install_hosts(&[(0x13, 0x14)])
@@ -58,24 +78,53 @@ fn key_states() -> Option<(OperatorStates, OperatorSet)> {
     let mut ids = [a.identifier, b.identifier];
     ids.sort_by(|x, y| x.as_bytes().cmp(y.as_bytes()));
     let set = OperatorSet::new(2, &ids, ids[0]).ok()?;
-    let states = OperatorStates::new(vec![a.resolved().ok()?, b.resolved().ok()?]).ok()?;
-    Some((states, set))
+    let clean = OperatorStates::new(vec![a.resolved().ok()?, b.resolved().ok()?]).ok()?;
+    let (a_active, b_active) = (
+        a.clone()
+            .rotate_dropping(0x15, KeyCondition::Compromised)
+            .ok()?,
+        b.clone()
+            .rotate_dropping(0x25, KeyCondition::Compromised)
+            .ok()?,
+    );
+    let active_compromised =
+        OperatorStates::new(vec![a_active.resolved().ok()?, b_active.resolved().ok()?]).ok()?;
+    let a = a.drop_host(0x13, KeyCondition::Compromised).ok()?;
+    let b = b.drop_host(0x23, KeyCondition::Compromised).ok()?;
+    let compromised = OperatorStates::new(vec![a.resolved().ok()?, b.resolved().ok()?]).ok()?;
+    Some(KeyStates {
+        clean,
+        set,
+        compromised,
+        active_compromised,
+        now: SystemTime::now(),
+    })
 }
 
 fn verify(evidence: &Evidence) {
     KEY_STATES.with(|key_states| {
-        let Some((states, set)) = key_states else {
+        let Some(KeyStates {
+            clean,
+            set,
+            compromised,
+            active_compromised,
+            now,
+        }) = key_states
+        else {
             return;
         };
         let held = HeldGenesis::for_testing(GENESIS_HASH);
-        let first_seen = FirstSeenSet::new();
-        let Ok(verified) = evidence.verify(EvidenceCheck {
-            genesis: &held,
-            operator_set: set,
-            operator_states: states,
-            first_seen: &first_seen,
-            pair: PairCheck::NotAPair,
-        }) else {
+        let check = |states: &OperatorStates, first_seen: &FirstSeenSet| {
+            evidence.verify(EvidenceCheck {
+                now: *now,
+                genesis: &held,
+                operator_set: set,
+                operator_states: states,
+                first_seen,
+                pair: PairCheck::NotAPair,
+            })
+        };
+        let Ok(verified) = check(clean, &FirstSeenSet::new()) else {
             return;
         };
         assert_eq!(verified.tag(), evidence.tag());
@@ -84,6 +133,33 @@ fn verify(evidence: &Evidence) {
         let named = verified.named();
         assert!(named.windows(2).all(|w| w[0].as_bytes() < w[1].as_bytes()));
         assert!(named.iter().all(|id| set.operators().contains(id)));
+        let mut recorded = FirstSeenSet::new();
+        for mark in verified.first_seen_marks() {
+            recorded.record(*mark);
+        }
+        // Founding evidence: after both `#active` keys are marked
+        // `Compromised`, host keys untouched, the marks the verifier returned
+        // admit `g`'s signatures and the evidence names the operators it named
+        // before; with no record, `g` fails check 4.
+        if matches!(evidence, Evidence::Founding(_)) {
+            let after = check(active_compromised, &recorded).unwrap();
+            assert_eq!(after.named(), named);
+            assert_eq!(after.act_id(), verified.act_id());
+            assert!(check(active_compromised, &FirstSeenSet::new()).is_err());
+            return;
+        }
+        // A proof: the marks admit, after both host keys are marked
+        // `Compromised`, exactly the operators it named before; with no
+        // record, a signature under a compromised host key names no one.
+        let after = check(compromised, &recorded).unwrap();
+        assert_eq!(after.named(), named);
+        assert_eq!(after.evidence_hash(), verified.evidence_hash());
+        assert!(
+            check(compromised, &FirstSeenSet::new())
+                .unwrap()
+                .named()
+                .is_empty()
+        );
     });
 }
 

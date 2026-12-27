@@ -6,8 +6,10 @@
 //! cut from Vector 49's printed frame, never produced by the encoder under
 //! test.
 
+use crate::crypto::anchored_key::FreshState;
 use scp_crypto::p256::{P256Error, P256SecretKey, sign_prehash_rfc6979};
 use scp_did::Identifier;
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::chain::{
@@ -776,13 +778,17 @@ fn record_sig_request_signs_a_node_list_record_under_a_carried_assignment() -> T
     let state = id.resolved()?;
     let current = current_assignment(
         ReaderGenesis::Held(&genesis),
-        &[assignment.accept_current(ReaderGenesis::Held(&genesis), &state)?],
+        &[assignment.accept_current(
+            ReaderGenesis::Held(&genesis),
+            &FreshState::check(&state, SystemTime::now())?,
+        )?],
         &state,
     )?;
     let request = RecordSigRequest::new(RecordSigRequestConfig {
         record: &record,
         assignment: SigningAssignment::Current(&current),
         operator_state: &state,
+        now: SystemTime::now(),
     })?;
     let signature = sign_prehash_rfc6979(&key(HOST.0), &request.digest())?;
     let sig = request.signed(signature)?;
@@ -791,7 +797,10 @@ fn record_sig_request_signs_a_node_list_record_under_a_carried_assignment() -> T
     let received = decode(&record.encode_frame())?;
     assert_eq!(received.encode_frame(), record.encode_frame());
     received.record_sigs()[0].verify_own_key(&received)?;
-    received.assignments()[0].accept_current(ReaderGenesis::Held(&genesis), &state)?;
+    received.assignments()[0].accept_current(
+        ReaderGenesis::Held(&genesis),
+        &FreshState::check(&state, SystemTime::now())?,
+    )?;
     Ok(())
 }
 
@@ -809,14 +818,18 @@ fn record_sig_request_refuses_an_assignment_in_force_for_a_node_list_record() ->
         urls: Vec::new(),
     })?;
     let state = id.resolved()?;
-    let anchored =
-        assignment.verify_anchored(&HeldGenesis::for_testing(*record.genesis_hash()), &state)?;
+    let anchored = assignment.verify_anchored(
+        &HeldGenesis::for_testing(*record.genesis_hash()),
+        &state,
+        SystemTime::now(),
+    )?;
     let in_force = AssignmentInForce::for_testing(anchored, 1);
     assert_eq!(
         RecordSigRequest::new(RecordSigRequestConfig {
             record: &record,
             assignment: SigningAssignment::InForce(&in_force),
             operator_state: &state,
+            now: SystemTime::now(),
         }),
         Err(RecordSigRequestError::RuleMismatch)
     );
