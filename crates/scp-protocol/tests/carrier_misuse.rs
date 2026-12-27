@@ -98,16 +98,16 @@ fn equivocation_refuses_one_entry_twice_and_non_entries() {
         entry
     };
     assert_eq!(
-        Evidence::equivocation(entry.clone(), entry.clone()),
+        Evidence::equivocation(entry.clone(), entry.clone(), vec![]),
         Err(EvidenceError::EquivocationOutOfOrder)
     );
     assert_eq!(
-        Evidence::equivocation(entry.clone(), b"no chain entry".to_vec()),
+        Evidence::equivocation(entry.clone(), b"no chain entry".to_vec(), vec![]),
         Err(EvidenceError::MalformedChainEntry)
     );
     let mut other = entry.clone();
     other[50] = 0x02;
-    assert!(Evidence::equivocation(entry, other).is_ok());
+    assert!(Evidence::equivocation(entry, other, vec![]).is_ok());
 }
 
 /// Drop and observation evidence over bytes that are no chain entry is
@@ -121,15 +121,17 @@ fn drop_and_observation_refuse_non_entries() {
         entry
     };
     let non_entry = b"no chain entry".to_vec();
+    // A Receipt frame body at position 0 with no record signature.
+    let receipt = vec![0u8; 8 + 32 + 4];
     assert_eq!(
-        DropEvidence::new(b"r".to_vec(), non_entry.clone(), b"s".to_vec()),
+        DropEvidence::new(receipt.clone(), non_entry.clone(), b"s".to_vec(), vec![]),
         Err(EvidenceError::MalformedChainEntry)
     );
     assert_eq!(
         ObservationEvidence::new(non_entry, b"i".to_vec()),
         Err(EvidenceError::MalformedChainEntry)
     );
-    assert!(DropEvidence::new(b"r".to_vec(), entry.clone(), b"s".to_vec()).is_ok());
+    assert!(DropEvidence::new(receipt, entry.clone(), b"s".to_vec(), vec![]).is_ok());
     assert!(ObservationEvidence::new(entry, b"i".to_vec()).is_ok());
 }
 
@@ -151,6 +153,7 @@ fn consent_check_is_implementable_outside_the_crate() {
 /// `testing` feature compiles.
 #[cfg(feature = "testing")]
 mod with_doubles {
+    use scp_protocol::context::BASELINE_HASH_FORM_HEAD_LEN;
     use scp_protocol::context::evidence::{
         EvidenceError, FoundingCondition, FoundingEvidence, FoundingEvidenceFields,
     };
@@ -170,19 +173,22 @@ mod with_doubles {
     /// Founding evidence one byte past one chunk, so it posts as a first blob
     /// and two chunks.
     fn chunked_evidence() -> Result<FoundingEvidence, EvidenceError> {
-        // 53 bytes of framing around an `operator_set` of `MAX - 52` bytes:
-        // `MAX_RECORD_CHUNK_BYTES` + 1 in all, with an `A` of the tag and
-        // five empty fields.
+        // 53 bytes of framing and a 336-byte `bh` with no record signature
+        // around an `operator_set` of `MAX - 388` bytes:
+        // `MAX_RECORD_CHUNK_BYTES` + 1 in all, with an `A` of the tag, four
+        // empty fields and `bh`.
+        let mut bh = vec![0u8; BASELINE_HASH_FORM_HEAD_LEN + 4];
+        bh[40..44].copy_from_slice(&9u32.to_be_bytes());
         FoundingEvidence::new(FoundingEvidenceFields {
             g: vec![],
             c: vec![],
             si: vec![],
             se: vec![],
-            bh: vec![],
+            bh,
             condition: FoundingCondition::OperatorSet {
                 governance_state: vec![],
                 host_assignments: vec![],
-                operator_set: vec![0x6f; MAX_RECORD_CHUNK_BYTES - 52],
+                operator_set: vec![0x6f; MAX_RECORD_CHUNK_BYTES - 388],
             },
         })
     }

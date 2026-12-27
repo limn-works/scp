@@ -13,13 +13,14 @@
 
 use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::DID;
+use scp_protocol::context::HeldGenesis;
+use scp_protocol::context::first_seen::FirstSeenSet;
 use scp_protocol::context::genesis::{
     GenesisCheck, GenesisOperator, GenesisRecord, OperatorSet, PairCheck, UnsignedGenesis,
     UnsignedGenesisFields, VerifiedGenesis, context_id,
 };
 use scp_protocol::context::outlets::{HeldGenesisOutletTerm, OutletContext};
 use scp_protocol::context::params::{ContextParams, GenesisParams};
-use scp_protocol::context::{FirstSeen, HeldGenesis};
 use scp_protocol::test_kel;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -54,9 +55,10 @@ fn outside_code_verifies_a_record_and_holds_its_values() -> TestResult {
     let record = GenesisRecord::decode(&bytes, params)?;
     let hash = record.genesis_hash();
     let states = [operator.resolved()?];
+    let none = FirstSeenSet::new();
     let verified = record.verify(GenesisCheck {
         operator_states: &states,
-        first_seen: FirstSeen::Unrecorded,
+        first_seen: &none,
         pair: PairCheck::NotAPair,
     })?;
     assert_eq!(verified.genesis_hash(), hash);

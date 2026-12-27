@@ -375,6 +375,25 @@ impl ResolvedState {
             .map(|recovery| recovery.sequence)
     }
 
+    /// The sequence and preimage digest of the last `RootRecovery` event at
+    /// or below `sequence` on the resolved chain, or `None` when none is:
+    /// what a founding key position's `recovered_at` names for an
+    /// operator's genesis `key_state_head` (`05-contexts.md` §5.16.6,
+    /// "Founding region"), whatever recovery follows that head.
+    #[must_use]
+    pub fn root_recovery_at_or_below(&self, sequence: u64) -> Option<crate::RootRecoveryAt> {
+        self.chain
+            .events()
+            .filter(|event| {
+                event.kind == crate::EventKind::RootRecovery && event.sequence <= sequence
+            })
+            .last()
+            .map(|event| crate::RootRecoveryAt {
+                sequence: event.sequence,
+                digest: event.digest,
+            })
+    }
+
     /// The smallest sequence above `after` of an event of the resolved
     /// chain that lists `key`, a SEC1 compressed point, in a condition other
     /// than `Current`, or `None` when none does, `after` at or past the head

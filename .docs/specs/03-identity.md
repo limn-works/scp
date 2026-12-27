@@ -51,7 +51,7 @@ An identity handle's custody accessor MUST return the request value the identity
 
 **`in_memory` is a testing-build affordance and never a peer of the two request values.** `InMemoryKeyCustody` holds plaintext keys, so `17-persistence-and-storage.md` §17.8 classifies it as a security nullifier that a shipped artifact must not contain. A bridge built with the `testing` feature accepts the string `in_memory`. A bridge built without the `testing` feature answers `in_memory` with `SCP-IDENT-1008`. An SDK's custody type MUST carry `encrypted_file` and `os_keystore` and no other member, so a test harness that needs in-memory custody reaches it outside the SDK's custody type.
 
-**`os_keystore` promises that the keys sit in the host's store and that every use of them goes through the provider. It promises no hardware backing.** Which keys a host store holds in hardware depends on the host, the key's algorithm and the provider: ADR-025 records that the Apple Secure Enclave performs P-256 operations and no others, and the platform table of `17-persistence-and-storage.md` §17.8 records that an HPKE keypair the enclave cannot agree on sits software-backed in the Keychain. No reader may infer hardware backing from a request value.
+**`os_keystore` promises that the keys sit in the host's store and that every use of them goes through the provider. It promises no hardware backing.** Which keys a host store holds in hardware depends on the host, the key's algorithm and the provider: ADR-025 records that the Apple Secure Enclave performs P-256 operations and no others, and the platform table of `17-persistence-and-storage.md` §17.8 records that an HPKE keypair sits software-backed in the Keychain, because the enclave holds no MLKEM1024-P384 key. No reader may infer hardware backing from a request value.
 
 **Every request outside the vocabulary fails closed with a typed error, and no bridge falls back to another backend.** A bridge MUST check the `testing_seed` argument before it reads the request value, so one input yields one code on every bridge.
 
@@ -342,7 +342,7 @@ Identity
 │   ├── Key-event log (`09-security-model.md` §9.7.4.2 definitions)
 │   │   ├── the root set — up to MAX_ROOT_SET_SIZE P-256 keys with a threshold
 │   │   ├── #active — the one role that signs content and attestations (P-256)
-│   │   ├── host keys — any number, each with its host wrapping key (P-256)
+│   │   ├── host keys — any number, each with its host wrapping key's id (P-256 signing key)
 │   │   └── the designation of the key that signs the service record
 │   ├── Service record (§3.10.13) — SCPNode entries, private-state nodes,
 │   │   broadcast advertisements, self-asserted capability URIs, pointers

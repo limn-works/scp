@@ -3181,7 +3181,9 @@ entry_digest e2:
   0xb60d900643ec77bd96a45021f457065787d9797d8d8aceb83fd8c70a07716a2e
 chain_entry e2: 430 bytes, SHA-256
   0x48b3bce8fb3277c9c8bd786081a6f800f6ee9f055f053a753b7b0f88798919de
-evidence (tag 0x01): 869 bytes, SHA-256
+evidence (tag 0x01): 1277 bytes, SHA-256
+  0xba59a1ac3d679f9b79f8260c931242d39ab0ef02a10537405f0b8f83e4e3c955
+evidence_core: 869 bytes, SHA-256
   0xd6793c488a94053820e894aae7f27f4494ade5d3d6cd29dc0a1cb4be7d3abf68
 evidence_hash:
   0x0b0af48a1e16cfc7ce8d377b1ed6f272b73e26c9d67cd3f20501ae084379ee3f
@@ -3189,7 +3191,7 @@ evidence_hash:
 
 The proof names both operators, because each signed both entries.
 
-Pending re-derivation: an equivocation proof's `evidence` ends with the assignments of `09-security-model.md` §9.9.3, which this vector's `evidence` bytes predate; `evidence_hash` excludes that tail and is computed over `evidence_core`.
+`evidence` ends with `BE32(2)` and Vector 111's two host assignments; `evidence_hash` is computed over `evidence_core`, the first 869 bytes.
 
 ### Vector 110: `context_update_run`
 
@@ -3523,7 +3525,7 @@ join_key_seal (113 bytes):
 
 ### Vector 120: founding evidence one byte past one chunk
 
-The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si` and `bh` are the fixtures "carrier start item" and "carrier baseline hash form", and `se` is empty, which the second condition allows; a non-empty `se` is a `chain_entry` that a reader decodes. `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 258241 bytes of 0x6f. `A` is BE32-length-prefixed `tag` (the one byte 0x04), `g`, `c`, `si`, `se` and `bh`, 2788 bytes (`05-contexts.md` §5.16.7, "Records larger than one blob"). `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
+The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si` is the fixture "carrier start item", and `bh` is a baseline hash form (`09-security-model.md` §9.9.3 step 1) at `p_add` 2 whose entry digest is the fixture "carrier baseline entry", whose nine field hashes are the fixtures "carrier baseline field 0" to "carrier baseline field 8", and which carries no record signature, 336 bytes: a reader parses `bh`, and counting its signatures against a threshold is the verifier's. `se` is empty, which the second condition allows; a non-empty `se` is a `chain_entry` that a reader decodes. `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 257937 bytes of 0x6f. `A` is BE32-length-prefixed `tag` (the one byte 0x04), `g`, `c`, `si`, `se` and `bh`, 3092 bytes (`05-contexts.md` §5.16.7, "Records larger than one blob"). `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
 
 ```
 genesis record (g, 446 bytes):
@@ -3535,24 +3537,24 @@ genesis record (g, 446 bytes):
   7035ee32def5f8cb32cd705dfc55c1fbc60343748df011711a98625e4abb45c4c1427eb72768c916d37f64eb0bfb11795fddb42ac96752aca89974637f095d7a
   af81083b42a84cdd6cd67e313964bdff3d5f0d3b2d25f0ee097e83471b6d4980f0f2f46b78530ff00d0b732ed78938d331f3e1a820332a03d6143a5e6af5
 evidence_hash of R:
-  0x37b919aefb7d26cb5aa90d803d0a8a67ff17bb5fa623134e1afce7d02a9fb2f4
+  0x3f79c339299475f8222f1e19b088eeed0fe5ca99a157849f185dac88418b97d1
 manifest (76 bytes):
-  000000000003fc0100000002a3725f533e826ae474b25ea2eb857d62c5e1cf64882be93a1056c0eb62b9ac1120578162ed575b928071a0600de4a91220d2df42
+  000000000003fc0100000002cd415c501939964f01f0ac8ee3a7aac1fddaef3974a517acad754fde2bee6b5d20578162ed575b928071a0600de4a91220d2df42
   058d97bffb1e91a865e4ef34
 manifest_hash:
-  0xb5d9e3cd6b87f66e0091365aea0a3141f1b3e2121916a334c90083727556d55f
+  0x30139e1e4f6640aaceb0f298980603df14f1f3be3fce0e121f3c82e02b28154b
 chunk_route_0:
-  0x46bf3fe154737e93ae0eff2aec187c809fb1629ada4993faeea2fe26dd0d5baf
+  0x92b6aff49679f58d5c7d7c3538393f5a36fc7f9d1a29785f440756d13f8f6dc3
 chunk_route_1:
-  0xdeab8cdae151d2e2f65886fb780bdad604858223a5953983c036223ad19db378
+  0xd4bb913576a6d7bae7e96e61eb0972eacd35700841856800cccb41e714679714
 sealed chunk 0: 261168 bytes, SHA-256
-  0xa3725f533e826ae474b25ea2eb857d62c5e1cf64882be93a1056c0eb62b9ac11
+  0xcd415c501939964f01f0ac8ee3a7aac1fddaef3974a517acad754fde2bee6b5d
 sealed chunk 1: 49 bytes, SHA-256
   0x20578162ed575b928071a0600de4a91220d2df42058d97bffb1e91a865e4ef34
-first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 2869 bytes, SHA-256
-  0x8077cfb48b4f5c7dd31b4f698d7f06223f8007de11411642fe42b7b713aebf40
-sealed first blob: 2917 bytes, SHA-256
-  0x43011c96daa9b581a7ca73922ccc777cbaf7ddd54d8a74d70e03dc286ec88ffd
+first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 3173 bytes, SHA-256
+  0xa9d072ea442268bffbf45b2f087c6ccd551c8825b5929a3b6d2e3237e1f78207
+sealed first blob: 3221 bytes, SHA-256
+  0x9999e0ac68fba5d1c6f64cbc48152ea1c18b752d5a47b77ae485d48c8ee5161e
 ```
 
 ### Vector 121: a head record and a divergence post
@@ -3779,6 +3781,56 @@ checkpoint leaf (356 bytes):
   000000000000000000000000a423637478c420000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
   00000201583aebd711de898ae01d98571de3fcf1aa11987737bd53b0531e860f9b007887
 ```
+
+### Vector 123: a head re-attestation and a drop proof
+
+(a) A head re-attestation (`05-contexts.md` §5.16.5, "Head re-attestation") of a host-change entry of Vector 101's context. The item is `0x02 ‖` the admin's host assignment at `assign_seq` 1, whose host key and host wrapping key HKDF derives from the §25.2 tertiary seed under the labels `SCP test vector host key admin 2` and `SCP test vector host wrap key admin 2`, at the admin's genesis key-state head, signed by the admin's `#active` key. Its chain entry is at position 3, with `previous_hash` Vector 113's `entry_digest_2`, the fixture "founding entry digest 2". Each genesis operator signs `reattest_digest` at its genesis key-state head with its `#active` key, and the `head_reattestation` lists both, in ascending byte order of operators.
+
+```
+host key, admin 2:
+  0x025e8bbe95768b0ded98723d81bb3ace36eee698c10cf595cabed6d9c9d333da50
+host wrapping key, admin 2:
+  0x02fd5cb68fafa195ca78abd7e3a26b080d2b9fa71e9c7133931c1298ce3bb6de3d
+assignment_digest:
+  0xf1584242c9fa53f24fe4d2603583e20081a46d928aabdb4e92f62ccf488ef4f5
+host-change item (203 bytes):
+  02441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d23910000000000000001025e8bbe95768b0ded98723d81bb3ace36eee698c10cf5
+  95cabed6d9c9d333da5002fd5cb68fafa195ca78abd7e3a26b080d2b9fa71e9c7133931c1298ce3bb6de3d9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd
+  3bb550d50418c4012d6db16d12e255b5dabd95ae49f3f43b87105746a7a1d5b675661602fc7ee84b0abb1456dbdedf430f4476b018497dba78afa25016c9e528
+  560155ec81550e2ae31592
+entry_digest_3:
+  0xdea04bda9724ec48de8d3f66baf27c34cd06293d9bb535dd48b6d631aa37302d
+reattest_digest, member:
+  0x05a5f5b30a2348308dfd7383d32594e7c239b0a249e6c2733bc54bc331a2c3c8
+signature, member:
+  0x802fab345d0a4b69755ba0fc727487aa2645165b82814853efa27be483b289676f2a4401e3b1a3132baae1b0a4cff376cdbdab7ec89f901831ff98712cb80cb3
+reattest_digest, admin:
+  0x8941c903af191c604729a4370880085b44461a8678ead311e6f7003398929b5c
+signature, admin:
+  0x76ce79c5b091a791f796c565346802038f113818da97647276961e6411a59b5b438779a45f2dba6e8e58c91a0065549abef4477eda78a612d68430c97b37a52a
+head_reattestation (300 bytes):
+  0000000000000003dea04bda9724ec48de8d3f66baf27c34cd06293d9bb535dd48b6d631aa37302d00000002142516f4db11b332ec8b26c5c241726e66993f9e
+  473589bcd0bfff073143cd407baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08802fab345d0a4b69755ba0fc727487aa2645165b
+  82814853efa27be483b289676f2a4401e3b1a3132baae1b0a4cff376cdbdab7ec89f901831ff98712cb80cb3441ce1330047569fe7460b348820a07bdd40aadd
+  97f543c5a99b00e9f65d23919ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db176ce79c5b091a791f796c565346802038f113818
+  da97647276961e6411a59b5b438779a45f2dba6e8e58c91a0065549abef4477eda78a612d68430c97b37a52a
+```
+
+(b) A drop proof (`09-security-model.md` §9.9.3, tag 0x02). `r` is Vector 117's receipt at position 10 of Vector 115's application message, which both operators signed; `s` is that submission. `e` is a chain entry at position 10 with `item_hash` the fixture "drop item" and `previous_hash` the fixture "drop previous entry", signed by both operators under Vector 109's host keys at their genesis key-state heads. The tail is `BE32(2)` and Vector 111's two host assignments.
+
+```
+entry_digest of e:
+  0x9ad18ee9f19d3c32816520dc65fea181a68d3daa0c67c7bc08572f3238201b3c
+e: 430 bytes, SHA-256
+  0xebf443d7232da5b1f5e85186922875aad8e6e4d8797ff3da79f131f908385eab
+evidence (tag 0x02): 1550 bytes, SHA-256
+  0xa1e2cb426db34400511631bd90f9bdc387cc5578914e19a97c7c107da8eb57da
+evidence_core: the first 1142 bytes
+evidence_hash:
+  0xc7666879a78d6a2e486adf8742c25889a6dbe1317787570cb25f8e56c6d53970
+```
+
+The proof names both operators.
 
 ## 25.38 Submissions, Record Signatures, Answers and Address Records (`05-contexts.md` §5.16.5, §5.16.7)
 

@@ -776,6 +776,18 @@ pub const CTX_2148: &str = "SCP-CTX-2148";
 ///
 /// Maps from `ContextError::GenesisParamsRefused`.
 pub const CTX_2149: &str = "SCP-CTX-2149";
+/// Absence claim refused: the context's event log holds a leaf whose hash is
+/// the claimed event hash, so no absence proof exists.
+///
+/// Maps from `EventLogError::AbsenceProofForPresentEvent`
+/// (`crate::event_log::classify_event_log_error`).
+pub const CTX_2150: &str = "SCP-CTX-2150";
+/// Event-log proof or checkpoint refused: the context's event log holds no
+/// leaf, so no proof or checkpoint covers it.
+///
+/// Maps from `EventLogError::EmptyLog`
+/// (`crate::event_log::classify_event_log_error`).
+pub const CTX_2151: &str = "SCP-CTX-2151";
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.

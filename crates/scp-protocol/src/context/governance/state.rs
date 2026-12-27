@@ -565,11 +565,7 @@ impl PolicyInEffect {
 /// is none.
 #[must_use]
 pub fn economic_policy_hash(state: &GovernanceState) -> [u8; 32] {
-    let form: &[u8] = state
-        .economic_policy
-        .as_ref()
-        .map_or(b"null", |held| held.form.as_slice());
-    Sha256::digest(form).into()
+    Sha256::digest(state.economic_policy_value()).into()
 }
 
 /// The RFC 8785 bytes of `policy` under the general rules of
@@ -1061,6 +1057,16 @@ impl GovernanceState {
     #[must_use]
     pub fn governance_state_value(&self) -> &[u8] {
         &self.value_form
+    }
+
+    /// The economic policy in effect in its RFC 8785 form, or the 4 bytes
+    /// `null` when there is none: the bytes [`economic_policy_hash`]
+    /// hashes, and a baseline's `economic_policy` field (§5.16.6).
+    #[must_use]
+    pub fn economic_policy_value(&self) -> &[u8] {
+        self.economic_policy
+            .as_ref()
+            .map_or(b"null", |held| held.form.as_slice())
     }
 
     /// The outlet registration policy in effect (`05-contexts.md` §5.4).
@@ -1852,6 +1858,8 @@ pub struct GovernanceStateValue {
     ttl_deadline: Option<u64>,
     /// The value's `memory_scope`, read from `bytes`.
     memory_scope: MemoryScope,
+    /// The identifiers `members` lists, in their text form.
+    members: BTreeSet<String>,
 }
 
 impl GovernanceStateValue {
@@ -1957,6 +1965,7 @@ impl GovernanceStateValue {
             bytes: bytes.to_vec(),
             ttl_deadline: wire.ttl_deadline,
             memory_scope: wire.memory_scope,
+            members: wire.members.into_iter().map(|(member, _)| member).collect(),
         })
     }
 
@@ -1979,6 +1988,12 @@ impl GovernanceStateValue {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Whether the value's `members` lists `identifier`.
+    #[must_use]
+    pub fn is_member(&self, identifier: &Identifier) -> bool {
+        self.members.contains(&identifier.to_string())
     }
 
     /// The value's `governance_state_hash`.

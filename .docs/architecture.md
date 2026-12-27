@@ -532,7 +532,7 @@ State:
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │  Crypto Layer                                                    │
-│  Ciphersuite: MLS_128_DHKEMP256_AES128GCM_SHA256_P256          │
+│  Suite: SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384      │
 │  Single ciphersuite for v1 — no negotiation (§9.5)              │
 │                                                                  │
 │  ┌──────────────────────┐  ┌──────────────────────┐            │
@@ -774,7 +774,7 @@ Each replaceable trait imposes invariants that every implementation must uphold.
 **`KeyCustody`** (scp-platform) — `Send + Sync`, async methods.
 - Private key material never leaves the custody boundary. Callers receive opaque `KeyHandle` values.
 - `generate_keypair` returns a new handle; implementations may back this with hardware (Secure Enclave, Keystore) or software.
-- `sign` and `dh_agree` enforce `KeyType` correctness (P-256 signing keys for signing, P-256 agreement keys for agreement). Wrong type returns `PlatformError::WrongKeyType`.
+- `sign` and `decapsulate` enforce `KeyType` correctness (P-256 signing keys for signing, MLKEM1024-P384 keys for decapsulation). Wrong type returns `PlatformError::WrongKeyType`.
 - `derive_pseudonym` keys the HMAC with a private-derived `pseudonym_secret` (never the public key — that would be a membership-enumeration oracle): `HMAC-SHA256(pseudonym_secret, context_id || "scp-pseudonym")` fed through the seed-to-scalar step of spec §9.10.4 into a P-256 keygen. Software custody derives `pseudonym_secret` via HKDF-SHA256 over the P-256 private scalar and is cross-platform deterministic; hardware custody uses a device-local secret and is device-local by design. See spec §9.10.4.A (and ADR-006).
 - `destroy_key` irrevocably removes material. Subsequent operations on the handle return `PlatformError::KeyNotFound`.
 
@@ -820,7 +820,7 @@ Each replaceable trait imposes invariants that every implementation must uphold.
 - Orchestration (seal/open envelopes, rotate_sender_key, execute_revoke, etc.) lives in handler functions on `&mut PerContextState`, NOT in the trait.
 
 **HPKE primitives (direct call, no trait)** — `scp_protocol::crypto::hpke::p256`. HPKE is not injected through a trait: an `HpkeBackend` trait had one implementation and no method callers and was deleted (ADR-049 §6). The direct call carries these requirements:
-- **RFC 9180 conformance required**, with the SCP HPKE suite (§9.5): KEM `DHKEM(P-256, HKDF-SHA256)` (0x0010), KDF `HKDF-SHA256` (0x0001), AEAD `AES-128-GCM` (0x0001).
+- **RFC 9180 conformance required**, with the SCP HPKE suite (§9.5): KEM MLKEM1024-P384 (0x0051), KDF `HKDF-SHA384` (0x0002), AEAD `AES-256-GCM` (0x0002).
 - **AAD discipline.** Callers pass `info` bytes that act as the HPKE context-binding / AAD. The call MUST pass `info` through to RFC 9180 unchanged — no implicit prefixing, no truncation.
 - **Randomness.** Sealing is randomized per RFC 9180 (nonce managed internally). Wrapping-keypair generation MUST use a cryptographically secure random source (OsRng or equivalent); deterministic key generation is not permitted.
 - Used by sender-key distribution, access-key distribution, and invitation sealing.

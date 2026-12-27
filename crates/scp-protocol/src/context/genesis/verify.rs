@@ -18,6 +18,7 @@ use super::{
     ConsentTail, GenesisRecord, GenesisRecordError, context_id, mls_group_id, pair_digest,
     standing_consent_digest,
 };
+use crate::context::first_seen::{FirstSeenMark, FirstSeenSet, genesis_sig_key};
 use crate::context::params::{GenesisParams, STANDING_PAIR_EPOCH_RETENTION};
 use crate::context::submission::FirstSeen;
 use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
@@ -28,10 +29,10 @@ pub struct GenesisCheck<'a> {
     /// One resolved key state per operator, in operator order: the state a
     /// resolution of that operator's key-event log accepted.
     pub operator_states: &'a [ResolvedState],
-    /// Whether the verifier holds `09-security-model.md` §9.7.1's
-    /// first-seen record for this record, read once for its operator
-    /// signatures and its consent.
-    pub first_seen: FirstSeen,
+    /// The verifier's first-seen records (`09-security-model.md` §9.7.1),
+    /// read for each operator signature and for the consent by that
+    /// signature's own mark.
+    pub first_seen: &'a FirstSeenSet,
     /// Whether the verifier checks a standing pair, and which.
     pub pair: PairCheck<'a>,
 }
@@ -76,6 +77,9 @@ pub enum PairCheck<'a> {
 pub struct VerifiedGenesis {
     record: GenesisRecord,
     genesis_hash: [u8; 32],
+    /// The first-seen mark of each signature that verified under a key
+    /// its signer's log does not list `Compromised`.
+    marks: Vec<FirstSeenMark>,
 }
 
 impl VerifiedGenesis {
@@ -89,7 +93,20 @@ impl VerifiedGenesis {
         Self {
             record,
             genesis_hash,
+            marks: Vec::new(),
         }
+    }
+
+    /// The first-seen mark of each signature this verification checked
+    /// under a key its signer's log does not list `Compromised`
+    /// (`09-security-model.md` §9.7.1): an operator signature's binds
+    /// `genesis_hash`, the operator and its `key_state_head`, and a
+    /// consent's is its `standing_consent_digest`. A member that verifies
+    /// the record at first sight records these in its
+    /// [`FirstSeenSet`](crate::context::first_seen::FirstSeenSet).
+    #[must_use]
+    pub fn first_seen_marks(&self) -> &[FirstSeenMark] {
+        &self.marks
     }
 
     /// The record's `genesis_hash`, the value each operator signed.
@@ -143,7 +160,7 @@ impl GenesisRecord {
     /// A signature verifies under the `#active` key that operator's resolved
     /// state lists `Current` at the operator's `key_state_head`, so a later
     /// rotation leaves it valid. A key the chain lists `Compromised`
-    /// verifies only when `check.first_seen` is [`FirstSeen::Recorded`]
+    /// verifies only when `check.first_seen` holds that signature's mark
     /// (`09-security-model.md` §9.7.1).
     ///
     /// # Errors
@@ -176,6 +193,7 @@ impl GenesisRecord {
         }
         let consent = check_pair(&self, check.pair)?;
         let genesis_hash = self.genesis_hash();
+        let mut marks = Vec::with_capacity(operators.len() + 1);
         for (index, ((operator, state), (entry, signature))) in operators
             .iter()
             .zip(check.operator_states)
@@ -185,31 +203,49 @@ impl GenesisRecord {
             if state.identifier() != operator {
                 return Err(GenesisRecordError::OperatorStateMismatch { index });
             }
-            let key = anchored_key(state, operator, &entry.key_state_head, check.first_seen)
-                .map_err(|refusal| match refusal {
-                    KeyRefusal::Key(error) => GenesisRecordError::OperatorKey { index, error },
-                    KeyRefusal::CompromisedUnrecorded { from } => {
-                        GenesisRecordError::CompromisedUnrecorded { index, from }
-                    }
-                })?;
+            let mark = genesis_sig_key(&genesis_hash, operator, &entry.key_state_head);
+            let (key, uncompromised) = anchored_key(
+                state,
+                operator,
+                &entry.key_state_head,
+                check.first_seen.standing(&mark),
+            )
+            .map_err(|refusal| match refusal {
+                KeyRefusal::Key(error) => GenesisRecordError::OperatorKey { index, error },
+                KeyRefusal::CompromisedUnrecorded { from } => {
+                    GenesisRecordError::CompromisedUnrecorded { index, from }
+                }
+            })?;
             verify_prehash_strict(&key, &genesis_hash, signature)
                 .map_err(|_| GenesisRecordError::OperatorSignature { index })?;
+            if uncompromised {
+                marks.push(FirstSeenMark::verified(mark));
+            }
         }
         if let Some((id_lo, id_lo_state, tail)) = consent {
-            let key = anchored_key(id_lo_state, &id_lo, &tail.key_state_head, check.first_seen)
-                .map_err(|refusal| match refusal {
-                    KeyRefusal::Key(error) => GenesisRecordError::ConsentKey(error),
-                    KeyRefusal::CompromisedUnrecorded { from } => {
-                        GenesisRecordError::ConsentCompromisedUnrecorded { from }
-                    }
-                })?;
             let digest = standing_consent_digest(&genesis_hash, &id_lo, &tail.key_state_head);
+            let (key, uncompromised) = anchored_key(
+                id_lo_state,
+                &id_lo,
+                &tail.key_state_head,
+                check.first_seen.standing(&digest),
+            )
+            .map_err(|refusal| match refusal {
+                KeyRefusal::Key(error) => GenesisRecordError::ConsentKey(error),
+                KeyRefusal::CompromisedUnrecorded { from } => {
+                    GenesisRecordError::ConsentCompromisedUnrecorded { from }
+                }
+            })?;
             verify_prehash_strict(&key, &digest, &tail.consent)
                 .map_err(|_| GenesisRecordError::ConsentSignature)?;
+            if uncompromised {
+                marks.push(FirstSeenMark::verified(digest));
+            }
         }
         Ok(VerifiedGenesis {
             record: self,
             genesis_hash,
+            marks,
         })
     }
 }
@@ -222,23 +258,21 @@ enum KeyRefusal {
 }
 
 /// The `#active` key `signer`'s resolved `state` lists `Current` at
-/// `key_state_head`, refused when the chain lists it `Compromised` and the
-/// verifier holds no first-seen record (§9.7.1).
+/// `key_state_head`, with whether the chain leaves it uncompromised;
+/// refused when the chain lists it `Compromised` and the verifier holds no
+/// first-seen record of the signature (§9.7.1).
 fn anchored_key(
     state: &ResolvedState,
     signer: &Identifier,
     key_state_head: &[u8; 32],
     first_seen: FirstSeen,
-) -> Result<P256PublicKey, KeyRefusal> {
+) -> Result<(P256PublicKey, bool), KeyRefusal> {
     match (
         active_at(state, signer, key_state_head).map_err(KeyRefusal::Key)?,
         first_seen,
     ) {
-        (
-            AnchoredKey::Uncompromised(key) | AnchoredKey::Compromised { key, .. },
-            FirstSeen::Recorded,
-        )
-        | (AnchoredKey::Uncompromised(key), FirstSeen::Unrecorded) => Ok(key),
+        (AnchoredKey::Uncompromised(key), _) => Ok((key, true)),
+        (AnchoredKey::Compromised { key, .. }, FirstSeen::Recorded) => Ok((key, false)),
         (AnchoredKey::Compromised { from, .. }, FirstSeen::Unrecorded) => {
             Err(KeyRefusal::CompromisedUnrecorded { from })
         }

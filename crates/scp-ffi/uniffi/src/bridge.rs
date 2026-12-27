@@ -1860,15 +1860,7 @@ impl From<scp_core::envelope::EnvelopeError> for ScpError {
 
 impl From<scp_event_log::EventLogError> for ScpError {
     fn from(e: scp_event_log::EventLogError) -> Self {
-        if let scp_event_log::EventLogError::Custody(failure) = &e {
-            return Self::custody_failure(format!("event log operation failed: {e}"), failure);
-        }
-        Self::Context {
-            msg: format!(
-                "event log operation failed: {e} — verify log integrity and sequence numbers"
-            ),
-            code: codes::CTX_2007.to_owned(),
-        }
+        Self::event_log_failure(format!("event log operation failed: {e}"), &e)
     }
 }
 
@@ -1949,16 +1941,26 @@ impl ScpError {
 }
 
 impl ScpError {
-    /// A failed checkpoint generation: a custody failure keeps its custody code
-    /// ([`Self::custody_failure`]), and any other event-log failure is
-    /// `SCP-CTX-2027`.
+    /// A failed checkpoint generation, coded as [`Self::event_log_failure`]
+    /// codes it.
     pub(crate) fn checkpoint_error(e: &scp_event_log::EventLogError) -> Self {
-        let msg = format!("checkpoint generation failed: {e}");
-        match e {
-            scp_event_log::EventLogError::Custody(failure) => Self::custody_failure(msg, failure),
-            _ => Self::Context {
+        Self::event_log_failure(format!("checkpoint generation failed: {e}"), e)
+    }
+
+    /// A failed event-log call: the class and code
+    /// `scp_ffi_common::event_log::classify_event_log_error` gives `e`, and a
+    /// custody failure keeps its custody class ([`Self::custody_failure`]).
+    pub(crate) fn event_log_failure(msg: String, e: &scp_event_log::EventLogError) -> Self {
+        use scp_ffi_common::event_log::{EventLogErrorClass as K, classify_event_log_error};
+        match classify_event_log_error(e) {
+            K::Custody(failure) => Self::custody_failure(msg, failure),
+            K::Context(code) => Self::Context {
                 msg,
-                code: codes::CTX_2027.to_owned(),
+                code: code.to_owned(),
+            },
+            K::Validation(code) => Self::Validation {
+                msg,
+                code: code.to_owned(),
             },
         }
     }
@@ -8949,9 +8951,8 @@ fn uniffi_append_provenance_event_on(
 
         scp_event_log::tree::append_unsigned_event(&mut state.event_log, &event)
             .map(|_| ())
-            .map_err(|e| ScpError::Context {
-                msg: format!("failed to append provenance event: {e}"),
-                code: codes::CTX_2060.to_owned(),
+            .map_err(|e| {
+                ScpError::event_log_failure(format!("failed to append provenance event: {e}"), &e)
             })
     })
     .unwrap_or_else(|| {
@@ -9309,9 +9310,11 @@ fn uniffi_append_media_session_event(
 
         scp_event_log::tree::append_unsigned_event(&mut state.event_log, &event)
             .map(|_| ())
-            .map_err(|e| ScpError::Context {
-                msg: format!("failed to append media session event: {e}"),
-                code: codes::CTX_2500.to_owned(),
+            .map_err(|e| {
+                ScpError::event_log_failure(
+                    format!("failed to append media session event: {e}"),
+                    &e,
+                )
             })
     })
     .unwrap_or_else(|| {
@@ -15893,10 +15896,10 @@ impl Scp {
                         let mut manager_events: Vec<Event> = Vec::with_capacity(filtered.len());
                         for (seq, entry) in filtered {
                             let leaf_hash = scp_event_log::tree::leaf_hash(entry).map_err(|e| {
-                                ScpError::Context {
-                                    msg: format!("event leaf hash failed: {e}"),
-                                    code: codes::CTX_2000.to_owned(),
-                                }
+                                ScpError::event_log_failure(
+                                    format!("event leaf hash failed: {e}"),
+                                    &e,
+                                )
                             })?;
                             // Project the typed payload's bridge-facing fields
                             // (e.g. `target_did` for governance/access-revocation
@@ -16077,16 +16080,16 @@ impl Scp {
             .spawn(async move {
                 // Parse the claim JSON.
                 let claim: serde_json::Value =
-                    serde_json::from_str(&claim_json).map_err(|e| ScpError::Context {
+                    serde_json::from_str(&claim_json).map_err(|e| ScpError::Validation {
                         msg: format!("invalid claim JSON: {e}"),
-                        code: codes::CTX_2025.to_owned(),
+                        code: codes::VALID_7022.to_owned(),
                     })?;
 
                 let claim_type = claim.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
-                    ScpError::Context {
+                    ScpError::Validation {
                         msg: "claim must include 'type' field ('inclusion' or 'absence')"
                             .to_owned(),
-                        code: codes::CTX_2025.to_owned(),
+                        code: codes::VALID_7022.to_owned(),
                     }
                 })?;
 
@@ -16127,11 +16130,10 @@ impl Scp {
                                 "context '{}' not found in UCAN registry",
                                 handle.context_id
                             ),
-                            code: codes::CTX_2025.to_owned(),
+                            code: codes::CTX_2002.to_owned(),
                         })?
-                        .map_err(|e| ScpError::Context {
-                            msg: format!("event leaf hash failed: {e}"),
-                            code: codes::CTX_2000.to_owned(),
+                        .map_err(|e| {
+                            ScpError::event_log_failure(format!("event leaf hash failed: {e}"), &e)
                         })?;
                     }
                 }
@@ -16141,10 +16143,10 @@ impl Scp {
                         let leaf_index = claim
                             .get("leaf_index")
                             .and_then(serde_json::Value::as_u64)
-                            .ok_or_else(|| ScpError::Context {
+                            .ok_or_else(|| ScpError::Validation {
                                 msg: "inclusion claim must include 'leaf_index' (integer)"
                                     .to_owned(),
-                                code: codes::CTX_2025.to_owned(),
+                                code: codes::VALID_7022.to_owned(),
                             })?;
 
                         bi.with_ucan_state(&handle.context_id, |ucan_state| {
@@ -16152,9 +16154,11 @@ impl Scp {
                                 &ucan_state.event_log,
                                 leaf_index,
                             )
-                            .map_err(|e| ScpError::Context {
-                                msg: format!("inclusion proof failed: {e}"),
-                                code: codes::CTX_2025.to_owned(),
+                            .map_err(|e| {
+                                ScpError::event_log_failure(
+                                    format!("inclusion proof failed: {e}"),
+                                    &e,
+                                )
                             })?;
                             let verified = scp_event_log::proof::verify_inclusion(&proof);
 
@@ -16192,29 +16196,29 @@ impl Scp {
                                 "context '{}' not found in UCAN registry",
                                 handle.context_id
                             ),
-                            code: codes::CTX_2025.to_owned(),
+                            code: codes::CTX_2002.to_owned(),
                         })?
                     }
                     "absence" => {
                         let event_hash_hex = claim
                             .get("event_hash")
                             .and_then(|v| v.as_str())
-                            .ok_or_else(|| ScpError::Context {
+                            .ok_or_else(|| ScpError::Validation {
                                 msg: "absence claim must include 'event_hash' (hex string)"
                                     .to_owned(),
-                                code: codes::CTX_2025.to_owned(),
+                                code: codes::VALID_7022.to_owned(),
                             })?;
 
                         let event_hash_bytes =
-                            hex::decode(event_hash_hex).map_err(|e| ScpError::Context {
+                            hex::decode(event_hash_hex).map_err(|e| ScpError::Validation {
                                 msg: format!("invalid event_hash hex: {e}"),
-                                code: codes::CTX_2025.to_owned(),
+                                code: codes::VALID_7022.to_owned(),
                             })?;
                         let event_hash: [u8; 32] =
                             event_hash_bytes.try_into().map_err(|v: Vec<u8>| {
-                                ScpError::Context {
+                                ScpError::Validation {
                                     msg: format!("event_hash must be 32 bytes, got {}", v.len()),
-                                    code: codes::CTX_2025.to_owned(),
+                                    code: codes::VALID_7022.to_owned(),
                                 }
                             })?;
 
@@ -16223,9 +16227,11 @@ impl Scp {
                                 &ucan_state.event_log,
                                 &event_hash,
                             )
-                            .map_err(|e| ScpError::Context {
-                                msg: format!("absence proof failed: {e}"),
-                                code: codes::CTX_2025.to_owned(),
+                            .map_err(|e| {
+                                ScpError::event_log_failure(
+                                    format!("absence proof failed: {e}"),
+                                    &e,
+                                )
                             })?;
 
                             let lower = proof.lower.as_ref().map(|lwp| {
@@ -16268,14 +16274,14 @@ impl Scp {
                                 "context '{}' not found in UCAN registry",
                                 handle.context_id
                             ),
-                            code: codes::CTX_2025.to_owned(),
+                            code: codes::CTX_2002.to_owned(),
                         })?
                     }
-                    other => Err(ScpError::Context {
+                    other => Err(ScpError::Validation {
                         msg: format!(
                             "unsupported claim type '{other}': expected 'inclusion' or 'absence'"
                         ),
-                        code: codes::CTX_2025.to_owned(),
+                        code: codes::VALID_7022.to_owned(),
                     }),
                 }
             })
@@ -18812,9 +18818,11 @@ impl Scp {
                 started_at: session.started_at,
             },
         )
-        .map_err(|e| ScpError::Context {
-            msg: format!("failed to encode MediaSessionStarted payload: {e}"),
-            code: codes::CTX_2500.to_owned(),
+        .map_err(|e| {
+            ScpError::event_log_failure(
+                format!("failed to encode MediaSessionStarted payload: {e}"),
+                &e,
+            )
         })?;
 
         let actor_did = session.participants.first().map_or("", |d| d.as_ref());
@@ -18881,9 +18889,11 @@ impl Scp {
                 ended_at: metadata.ended_at,
             },
         )
-        .map_err(|e| ScpError::Context {
-            msg: format!("failed to encode MediaSessionEnded payload: {e}"),
-            code: codes::CTX_2500.to_owned(),
+        .map_err(|e| {
+            ScpError::event_log_failure(
+                format!("failed to encode MediaSessionEnded payload: {e}"),
+                &e,
+            )
         })?;
 
         let actor_did = metadata.participants.first().map_or("", |d| d.as_ref());

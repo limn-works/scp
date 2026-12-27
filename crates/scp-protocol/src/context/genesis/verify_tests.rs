@@ -18,11 +18,11 @@ use sha2::{Digest, Sha256};
 
 use super::record_tests::{vector_101_record, vector_111_params};
 use super::*;
+use crate::context::first_seen::FirstSeenSet;
 use crate::context::outlets::{HeldGenesisOutletTerm, OutletContext, OutletRegistrationHeader};
 use crate::context::params::{ContextMetadataKey, ContextParams, GenesisParams, VECTOR_111_C};
 use crate::context::submission::{
-    CheckInput, FirstSeen, HeaderField, HeldGenesis, SenderRole, Submission, SubmissionError,
-    SubmissionKind,
+    CheckInput, HeaderField, HeldGenesis, SenderRole, Submission, SubmissionError, SubmissionKind,
 };
 use crate::context::test_fixtures::{
     REFERENCE_SCALAR, SECONDARY_SCALAR, TestOperator, high_s, scalar_key, two_operators,
@@ -147,11 +147,23 @@ fn consent_by(
     })
 }
 
+/// A verifier's first-seen set that holds no record.
+const NO_RECORDS: &FirstSeenSet = &FirstSeenSet::new();
+
+/// A set holding the first-seen marks `verified` returned.
+fn recorded(verified: &VerifiedGenesis) -> FirstSeenSet {
+    let mut set = FirstSeenSet::new();
+    for mark in verified.first_seen_marks() {
+        set.record(*mark);
+    }
+    set
+}
+
 /// A check against `states` with no pair and no first-seen record.
 fn not_a_pair(states: &[ResolvedState]) -> GenesisCheck<'_> {
     GenesisCheck {
         operator_states: states,
-        first_seen: FirstSeen::Unrecorded,
+        first_seen: NO_RECORDS,
         pair: PairCheck::NotAPair,
     }
 }
@@ -166,7 +178,7 @@ fn as_pair<'a>(
 ) -> GenesisCheck<'a> {
     GenesisCheck {
         operator_states: states,
-        first_seen: FirstSeen::Unrecorded,
+        first_seen: NO_RECORDS,
         pair: PairCheck::Pair {
             members: [hi.operator(), lo.operator()],
             id_lo_state: lo_state,
@@ -341,23 +353,39 @@ fn signature_after_rotation_verifies_at_key_state_head() -> TestResult {
 }
 
 /// A signature under a key the operator's chain later lists `Compromised`
-/// verifies only for a verifier that holds a first-seen record
-/// (`09-security-model.md` §9.7.1).
+/// verifies only for a verifier that holds a first-seen record of that
+/// signature, one its own verification before the mark returned
+/// (`09-security-model.md` §9.7.1). The marks of one record's signatures
+/// admit no signature of another record under the same key.
 #[test]
 fn compromised_key_needs_first_seen() -> TestResult {
     let ([a, b], _) = three()?;
     let record = signed(unsigned(&[&a, &b], a.operator(), [0; 32])?, &[&a, &b], None)?;
-    let dropped = a.id.rotate_dropping(0x16, KeyCondition::Compromised)?;
+    let before = [a.state()?, b.state()?];
+    let seen = recorded(&record.clone().verify(not_a_pair(&before))?);
+    assert_eq!(seen.len(), 2);
+    let dropped =
+        a.id.clone()
+            .rotate_dropping(0x16, KeyCondition::Compromised)?;
     let states = [dropped.resolved()?, b.state()?];
     assert_eq!(
         record.clone().verify(not_a_pair(&states)),
         Err(GenesisRecordError::CompromisedUnrecorded { index: 0, from: 2 })
     );
-    let recorded = GenesisCheck {
-        first_seen: FirstSeen::Recorded,
+    let check = GenesisCheck {
+        first_seen: &seen,
         ..not_a_pair(&states)
     };
-    assert_eq!(record.clone().verify(recorded)?.record(), &record);
+    let verified = record.clone().verify(check)?;
+    assert_eq!(verified.record(), &record);
+    // Only b's signature verified under a key its log leaves uncompromised.
+    assert_eq!(verified.first_seen_marks().len(), 1);
+    let other = signed(unsigned(&[&a, &b], b.operator(), [0; 32])?, &[&a, &b], None)?;
+    assert_ne!(other.genesis_hash(), record.genesis_hash());
+    assert_eq!(
+        other.verify(check),
+        Err(GenesisRecordError::CompromisedUnrecorded { index: 0, from: 2 })
+    );
     Ok(())
 }
 
@@ -578,6 +606,12 @@ fn consent_key_is_read_log_anchored() -> TestResult {
     let unsigned_hi = unsigned(&[&hi], hi.operator(), digest)?;
     let tail = consent_by(&lo, &lo, &unsigned_hi)?;
     let record = signed(unsigned_hi, &[&hi], Some(tail))?;
+    let seen = recorded(
+        &record
+            .clone()
+            .verify(as_pair(&states, &lo, &hi, &lo_state))?,
+    );
+    assert_eq!(seen.len(), 2);
     let dropped = lo
         .id
         .clone()
@@ -587,11 +621,11 @@ fn consent_key_is_read_log_anchored() -> TestResult {
         record.clone().verify(as_pair(&states, &lo, &hi, &dropped)),
         Err(GenesisRecordError::ConsentCompromisedUnrecorded { from: 2 })
     );
-    let recorded = GenesisCheck {
-        first_seen: FirstSeen::Recorded,
+    let check = GenesisCheck {
+        first_seen: &seen,
         ..as_pair(&states, &lo, &hi, &dropped)
     };
-    record.verify(recorded)?;
+    record.verify(check)?;
     Ok(())
 }
 

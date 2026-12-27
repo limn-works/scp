@@ -25,7 +25,7 @@ and emit identical canonical output. See `OpContext.attached_scp` for the
 full rationale. Non-context ops (identity_create, scpid_sign error paths,
 transport_status) need no supervisor and keep the bare `SCP({"type": "in_memory"})` constructor.
 
-Current op library: 14 ops (`SEED_OPS` below). The first 5 are the MVP per ADR-046;
+Current op library: 15 ops (`SEED_OPS` below). The first 5 are the MVP per ADR-046;
 ops 6-10 cover outlet registration, UCAN mint/validate-error, transport
 status, and filtered event-log query; op 11 pins the
 unregistered-DID rejection code (SCP-IDENT-1001) across every bridge;
@@ -33,7 +33,9 @@ the structured `ucan_evaluate` op pins the six-boolean
 `CapabilityValidation` return (no-throw partial-false path) across
 every bridge; `outlet_capability_parse` replays the §5.4.2.1 parse
 fixture `tests/conformance/vectors/outlet_capability_parse.json` through
-every bridge's scoped-capability check.
+every bridge's scoped-capability check; `event_log_verify_parity_real_lifecycle_event`
+pins the event-log verify answer for an inclusion claim and for an
+absence claim on a present leaf.
 Crypto outputs compare byte-exactly: `identity_create_deterministic`
 pins DID + identity-key verifying bytes under a fixed seed, and
 `sign_message` pins the SCPID signature byte-exactly under the
@@ -1285,6 +1287,95 @@ OP_OUTLET_CAPABILITY_PARSE = OpSpec(
 
 
 # ---------------------------------------------------------------------------
+# op 13: event_log_verify_parity_real_lifecycle_event
+#
+# Every bridge creates a context, which appends a `ContextCreated` leaf to
+# the context's event log (07-trust-validation-and-capabilities.md §7.3.1),
+# and answers two claims about that leaf through its `event_log_verify`
+# export: PyO3 `SCP.event_log_verify`, NAPI `eventLogVerify`, UniFFI
+# `eventLogVerify` from Kotlin and Swift.
+#
+# 1. Inclusion at the leaf index of the `ContextCreated` event, read from
+#    the bridge's own event-log query. Every bridge must report a verified
+#    inclusion proof of the same shape: the same leaf index and path length
+#    and a 32-byte leaf hash and root. Hashes are not compared, because each
+#    run creates a different context.
+# 2. Absence of the leaf hash that the inclusion proof names, a leaf the
+#    log holds. Every bridge must refuse the claim with SCP-CTX-2150, the
+#    code the native registry (`CTX_2150`) defines as an absence claim
+#    refused because the event log holds the claimed hash. Every bridge takes
+#    it from `scp_ffi_common::event_log::classify_event_log_error`.
+# ---------------------------------------------------------------------------
+
+
+EXPECTED_ABSENCE_OF_PRESENT_LEAF_CODE = "SCP-CTX-2150"
+
+
+def _py_event_log_verify(ctx: OpContext) -> dict[str, Any]:
+    scp, identity = ctx.attached_scp()
+    handle = scp.context_create(
+        identity.did,
+        {
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
+            "mode": "encrypted",
+            "ceiling": _PARITY_CEILING,
+        },
+    )
+    created = scp.event_log_query(handle.context_id, {"event_type": "ContextCreated"})
+    if len(created) != 1:
+        raise AssertionError(f"expected one ContextCreated event, got {len(created)}")
+    leaf_index = int(created[0].sequence)
+    proof = scp.event_log_verify(handle.context_id, {"type": "inclusion", "leaf_index": leaf_index})
+    details = dict(proof.details)
+    leaf_hash = str(details["leaf_hash"])
+    inclusion = {
+        "proof_type": str(proof.proof_type),
+        "verified": bool(proof.verified),
+        "leaf_index": int(details["leaf_index"]),
+        "path_length": int(details["path_length"]),
+        "leaf_hash_hex_length": len(leaf_hash),
+        "root_hex_length": len(str(details["root"])),
+    }
+    try:
+        scp.event_log_verify(handle.context_id, {"type": "absence", "event_hash": leaf_hash})
+    except Exception as err:
+        code = getattr(err, "code", None) or _extract_code(str(err))
+        absence = {"error": {"type": type(err).__name__, "code": code or "UNKNOWN"}}
+    else:
+        absence = {"error": {"type": "none", "code": "NONE"}}
+    return {"leaf_index_claimed": leaf_index, "inclusion": inclusion, "absence": absence}
+
+
+OP_EVENT_LOG_VERIFY = OpSpec(
+    name="event_log_verify_parity_real_lifecycle_event",
+    py_call=_py_event_log_verify,
+    node_call={"op": "event_log_verify", "args": {}},
+    schema=OpSchema(
+        fields=(
+            FieldSpec("leaf_index_claimed", "exact"),
+            FieldSpec("inclusion.proof_type", "exact"),
+            FieldSpec("inclusion.verified", "exact"),
+            FieldSpec("inclusion.leaf_index", "exact"),
+            FieldSpec("inclusion.path_length", "exact"),
+            FieldSpec("inclusion.leaf_hash_hex_length", "exact"),
+            FieldSpec("inclusion.root_hex_length", "exact"),
+            FieldSpec("absence.error.type", "ignore"),
+            FieldSpec("absence.error.code", "exact"),
+        )
+    ),
+    expected_values=(
+        ("inclusion.proof_type", "inclusion"),
+        ("inclusion.verified", True),
+        ("inclusion.leaf_hash_hex_length", 64),
+        ("inclusion.root_hex_length", 64),
+        ("absence.error.code", EXPECTED_ABSENCE_OF_PRESENT_LEAF_CODE),
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
 # Why there is NO missing-signing-custody parity op here.
 #
 # The missing-signing-custody condition (a sign operation invoked for an
@@ -1321,4 +1412,5 @@ SEED_OPS: tuple[OpSpec, ...] = (
     OP_EVENT_LOG_FILTERED,
     OP_UNREGISTERED_DID_REJECTED,
     OP_OUTLET_CAPABILITY_PARSE,
+    OP_EVENT_LOG_VERIFY,
 )

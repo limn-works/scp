@@ -1212,7 +1212,7 @@ impl FfiBridgeProvider {
                 .map_err(|e| ScpPyError::context(format!("event serialization failed: {e}")))?;
 
             scp_event_log::tree::append_unsigned_event(&mut rt.event_log, &event)
-                .map_err(|e| ScpPyError::context(e.to_string()))?;
+                .map_err(|e| ScpPyError::event_log_failure(e.to_string(), &e))?;
 
             // Return the leaf hash (last appended leaf) for ProtocolRepository.
             let leaf_hash: [u8; 32] = rt.event_log.leaves()[rt.event_log.leaves().len() - 1];

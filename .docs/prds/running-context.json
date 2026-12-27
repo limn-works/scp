@@ -1033,30 +1033,43 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-protocol/src/context/acceptance.rs",
+        "crates/scp-protocol/src/context/reattestation.rs",
+        "crates/scp-protocol/src/context/founding_region.rs",
         "crates/scp-protocol/src/context/evidence.rs",
+        "crates/scp-protocol/src/context/host_assignment.rs",
+        "crates/scp-protocol/src/context/head_route.rs",
+        "crates/scp-protocol/src/context/record_carrier.rs",
+        "crates/scp-protocol/src/context/baseline.rs",
+        "crates/scp-protocol/src/context/governance/state.rs",
+        "crates/scp-protocol/src/context/key_positions/mod.rs",
+        "crates/scp-kel/src/verdict.rs",
         "fuzz/fuzz_targets/fuzz_context_evidence.rs",
         "fuzz/dicts/context_evidence.dict",
         "fuzz/corpus/fuzz_context_evidence/",
-        "crates/scp-protocol/src/context/host_assignment.rs"
+        ".docs/specs/05-contexts.md",
+        ".docs/specs/09-security-model.md",
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py"
       ],
       "description": "`05-contexts.md` §5.16.5 \"Acceptance\", \"Head re-attestation\" and \"Attribution\", and `09-security-model.md` §9.9.3: a chain entry is accepted live or log-anchored under the §5.16.5 rules; a head is re-attested under `\"SCP-CONTEXT-HEAD-REATTEST-V1:\"`; an equivocation proof (two entries for one position, each with `operator_threshold` signers) and a drop proof (a receipt plus a different entry) verify from their bytes, the assignments they carry and the signers' key-event logs and name each operator that signed both. Founding evidence in hash form is verified by recomputing `baseline_digest`. The founding-evidence tag 0x04 vector waits on the `ContextParams` form (plan section 2.3); this story covers the form. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "Log-anchored acceptance accepts and rejects as §5.16.5 states, one test per rule, and every live check calls RCTX-009's live-acceptance function.",
         "`head_reattest_digest(genesis_hash, position, entry_digest, operator, key_state_head)` under `\"SCP-CONTEXT-HEAD-REATTEST-V1:\"` matches Vector 123. `HeadReattestation::verify` rejects entries out of ascending byte order of `operator` or naming one operator twice, drops each entry whose signature does not verify under the `#active` key its operator's log lists `Current` at its `key_state_head` or whose key is marked `Compromised` outside first-seen, and counts the re-attestation when the remaining entries name at least `operator_threshold` distinct operators of the set in force at the re-attested entry. `covers` accepts each entry at or below the re-attested position whose previous-entry digests link it to the re-attested entry. One test each: a re-attestation of a host-change record by a threshold of `#active` keys (counted); one with `operator_threshold − 1` signatures (refused); one with two signatures from one operator (refused); one in which one entry fails and the rest reach the threshold (counted); one under an `#active` key later marked `Compromised` (refused outside first-seen); one under a host key in place of `#active` (refused); `covered_entry_under_later_compromised_key_accepted`; `uncovered_entry_under_compromised_key_refused`.",
-        "A member client signs a re-attestation only of an `entry_digest` its verified chain holds at that position, and of a move record only when that record links to its verified chain's last entry, carries its own operator's newest assignment, and carries every other assignment verified under `#active` and ordered above the one in force: a test per refusal; and posts a new post before its previous post expires, until its running context serves a re-attestation that counts and covers that entry: a test with an injected clock.",
-        "A member client whose operator drops, as `Compromised`, the `#active` key that signed one of its `reattest_post`s signs and posts a new `reattest_post` at its new `key_state_head` for the latest head re-attestation its running context served it, and a collector replaces that operator's entry with it: a test marks the signing `#active` key `Compromised` after the running context served a re-attestation that counts, and asserts the new post and the replaced entry (`05-contexts.md` §5.16.5, \"Head re-attestation\").",
+        "`reattestation_signable` accepts an `entry_digest` that the member's verified chain holds at that position, and a move record only when that record links to the verified chain's last entry, is signed under host keys its operators' logs mark `Compromised`, carries the member's own operator's newest assignment, and carries every other assignment as its operator's current assignment ordered above the one in force: a test per refusal. RCTX-034 signs and posts through it.",
+        "`HeadReattestation::assemble` keeps one post per operator for one (`position`, `entry_digest`), the one whose `key_state_head` is later on that operator's log, and drops a post whose signature does not verify: a test marks a counted re-attestation's signing `#active` key `Compromised`, shows `verify` refuses it, and shows that the operator's new post at its new `key_state_head` replaces its entry and the re-attestation counts again (`05-contexts.md` §5.16.5, \"Head re-attestation\").",
         "An equivocation proof (two entries for one position, each with `operator_threshold` signers) and a drop proof (a receipt plus a different entry), each ending with `BE32(m) ‖ m × assignment`, one assignment per counted (operator, host key) pair, which `evidence_hash` excludes, verify from their bytes and the signers' key-event logs, and name each operator that signed both (`09-security-model.md` §9.9.3).",
         "A proof's record signature counts only under the assignment the proof carries for its (operator, host key) pair; one refusal test per condition: no assignment for the signing pair; an assignment that does not verify under that operator's `#active` key at its `key_state_head`; an assignment naming another host key than the one that signed; an assignment for a pair none of whose signatures the proof counts; the same pair's assignment twice; assignments out of ascending order of operators and then of `host_key`; and a proof whose assignment was signed over another context's `genesis_hash` (`09-security-model.md` §9.9.3). A further test builds a proof in which one operator signed its two records under two different host keys, carries both pairs' assignments, and verifies with that operator counted on each record.",
-        "A proof's assignment verifies under the `#active` key its operator's log lists `Current` at the assignment's `key_state_head`, whether or not a later event marks that `#active` key `Compromised`, and the `Compromised` test applies to the host key that signed: a test shows a proof whose assignment's `#active` key is later marked `Compromised` still verifies, and one whose signing host key is marked `Compromised` outside first-seen does not (`09-security-model.md` §9.9.3, §9.7.1).",
+        "A proof's assignment verifies under the `#active` key its operator's log lists `Current` at the assignment's `key_state_head`, whether or not a later event marks that `#active` key `Compromised`, and the `Compromised` test applies to the host key that signed: a test shows a proof whose assignment's `#active` key is later marked `Compromised` still verifies, and one whose signing host key is marked `Compromised` outside first-seen names no operator for that signature and still counts toward the threshold (`09-security-model.md` §9.9.3, §9.7.1).",
         "The change regenerates Vector 109 through the test-vector generator with the assignment tail of `09-security-model.md` §9.9.3, removes Vector 109's \"Pending re-derivation\" line, and the verifier reproduces the vector's `evidence_hash` over `evidence_core`: a test, and a test that two proofs of one act carrying different valid assignments for one pair have one `evidence_hash`.",
         "A proof with fewer than `operator_threshold` signatures on any record is rejected.",
         "For founding evidence in hash form, the verifier recomputes `baseline_digest` from `bh` and checks each `v` field.",
-        "A proof still verifies after a later compromise mark of a signer.",
+        "A proof still verifies and still counts toward re-founding after a later compromise mark of a signer's host key, and names no operator whose signing host key that operator's log marks `Compromised` (`proof_survives_later_compromise_mark`).",
         "The evidence codec applies `09-security-model.md` §9.9.3 step 1's reader rules that need no signature: it rejects a tag other than 0x01 to 0x04, bytes that end early, a byte after the last field of each tag, an equivocation whose entries are not chain entries or are not in ascending order of `entry_digest`, and a founding `v` whose indices are neither none nor exactly 1, 7 and 8 in ascending order; a test per rule, the trailing-byte rule once per tag, and every evidence it accepts re-encodes to its input bytes.",
-        "`assignments_in_force_at(genesis, records, position)` returns, for each operator, an `AssignmentInForce`: the assignment that the last start, host-change or move record at or before `position` carries for that operator, verified with `verify_anchored`; at positions 0 and 1 the start record at position 1's assignments, and in a host-change record the changing operator's carried assignment and each other operator's assignment in force before it (`05-contexts.md` §5.16.4, §5.16.5 \"Acceptance\"): one test per record kind, one for position 0, and one in which an address record holds a higher-ordered assignment that the result does not return.",
+        "`assignments_in_force_at(genesis, operator_set, records, position, operator_states)` returns, for each operator, an `AssignmentInForce`: the assignment that the last start, host-change or move record at or before `position` carries for that operator, verified with `verify_anchored`; at positions 0 and 1 the start record at position 1's assignments, in a host-change record the changing operator's carried assignment and each other operator's assignment in force before it, and in a move record the assignments in force before it (`05-contexts.md` §5.16.4, §5.16.5 \"Acceptance\"): one test per record kind, one for position 0, one for a move record's own position, and one in which an address record holds a higher-ordered assignment that the result does not return.",
         "The evidence decoder refuses a `bh` carrying more than `MAX_OPERATORS` record signatures, a drop's `s` or an observation's `i` longer than `MAX_ITEM_BYTES`, and a first blob of tag 0x01; equivocation evidence of two entries with `MAX_OPERATORS` signatures each and 32 assignments is 11,845 bytes and posts in the single form (`equivocation_at_max_operators_is_11845_bytes_and_posts_single`, `record_sigs_over_max_operators_rejected` at 15, 16 and 17 signatures, `equivocation_first_blob_rejected`)."
       ],
       "actionItems": [
@@ -1064,6 +1077,8 @@
         "Add the tests the criteria name."
       ],
       "blockedBy": [
+        "RCTX-004",
+        "RCTX-007",
         "RCTX-010"
       ],
       "sources": [
@@ -1240,7 +1255,7 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "in-progress",
       "files": [
         "crates/scp-node/src/host/mod.rs",
         "crates/scp-node/src/host/start.rs",
@@ -1312,7 +1327,7 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "in-progress",
       "files": [
         "crates/scp-protocol/src/crypto/hpke.rs",
         "crates/scp-protocol/src/crypto/hpke/p256.rs",
@@ -1569,9 +1584,10 @@
         "Hello, Accept and Prove follow §5.16.7 for modes 0x01 member, 0x02 re-seat, 0x03 subscriber and 0x04 peer, with labels `\"SCP-CONTEXT-CONN-V1:\"`, `\"SCP-CONTEXT-CONN-RESEAT-V1:\"`, `\"SCP-CONTEXT-CONN-SUBSCRIBER-V1:\"` and `\"SCP-CONTEXT-CONN-PEER-V1:\"` and HKDF `\"SCP-CONTEXT-LINK-V1\"`.",
         "`handshake_rejects_wrong_host_key` and `handshake_rejects_superseded_assignment` pass.",
         "A re-seat link accepts only a re-seat request (`reseat_link_accepts_only_reseat`).",
-        "Frames 0x01 to 0x06 and 0x0A to 0x0D decode, and any other frame closes the link.",
+        "Frames 0x01 to 0x07 and 0x0A to 0x0D decode, and any other frame closes the link.",
         "A link closes on host-key rotation or move, and `pipeline_wiring.rs` asserts that link dispatch reaches the actor.",
-        "A reader counts an assignment toward an operator's current assignment only from its verified chain or a record it accepted: after an address record carrying a higher-ordered assignment fails acceptance, the member client still accepts the running context's `Accept` record under the honest current assignments (`accept_still_accepted_after_rejected_address_record`, with the `Accept` record type itself) (`05-contexts.md` §5.16.5, \"Host assignment\"; §5.16.7 step 2)."
+        "A reader counts an assignment toward an operator's current assignment only from its verified chain or a record it accepted: after an address record carrying a higher-ordered assignment fails acceptance, the member client still accepts the running context's `Accept` record under the honest current assignments (`accept_still_accepted_after_rejected_address_record`, with the `Accept` record type itself) (`05-contexts.md` §5.16.5, \"Host assignment\"; §5.16.7 step 2).",
+        "A running context that sends a member entries at or below a stored head re-attestation's position sends frame 0x07 carrying that `head_reattestation` before the first Entry frame it covers (`backlog_served_with_head_reattestation`)."
       ],
       "actionItems": [
         "Add the context side of the link handshake and frames in the context host.",
@@ -2208,7 +2224,9 @@
         "`create_context` with one operator on a computer builds, signs and calls `context_start` in one call.",
         "`create_context` naming more than one operator returns a typed error.",
         "On a phone or browser build, `create_context` returns a typed error naming the missing host.",
-        "`genesis_build`, `genesis_sign`, `operator_claim_sign` and `host_assignment_sign` are exported on every bridge, wrapped in every SDK and listed in the capability matrix."
+        "`genesis_build`, `genesis_sign`, `operator_claim_sign` and `host_assignment_sign` are exported on every bridge, wrapped in every SDK and listed in the capability matrix.",
+        "An operator's member client signs a head re-attestation with its `#active` key only after `reattestation_signable` (RCTX-011) accepts the entry against its own verified chain, posts `reattest_post = BE64(position) ‖ entry_digest ‖ operator ‖ key_state_head ‖ signature` (168 bytes) at its head route, sealed under its join-time key with label `SCP-CONTEXT-REATTEST-SEAL-V1`, with a `blob_ttl` of `MAX_BLOB_TTL`, and posts it again before that post's `blob_ttl` ends until its running context serves a head re-attestation that counts (`operator_signs_reattestation_only_of_own_verified_entry`, `reattestation_signature_posted_at_head_route`, `reattest_post_repeated_until_counted`).",
+        "A member client whose operator drops, as `Compromised`, the `#active` key that signed one of its `reattest_post`s signs and posts, at its new `key_state_head`, a new `reattest_post` for the latest head re-attestation its running context served it (`reattest_post_resigned_after_active_compromise`)."
       ],
       "actionItems": [
         "Add the genesis build and sign operations, operator claims and host-assignment signing.",
@@ -2219,7 +2237,8 @@
       "blockedBy": [
         "RCTX-004",
         "RCTX-006",
-        "RCTX-030"
+        "RCTX-030",
+        "RCTX-011"
       ],
       "sources": [
         {
@@ -2289,7 +2308,7 @@
       ],
       "description": "`05-contexts.md` §5.16.6 \"Checks before joining\" and \"Founding region\", and §5.16.7 \"Founding confirmation\" and \"Close notice\": check 9 verifies the founding region for a genesis operator at `p_add` 2; a passing operator posts its founding confirmation and a failing one posts founding evidence (tag 0x04) at its head route. Check 10 verifies leaves 0 to F−1 by inclusion and counts confirmations from `operator_threshold` operators. Check 11 rejects a join below a valid close notice, and a close notice found after install stops submissions and raises `CloseNoticeAfterInstall` without deleting. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "Check 9 passes for a genesis operator at `p_add` 2 and fails, one test each, on every condition it lists.",
+        "Check 9 passes for a genesis operator at `p_add` 2 and fails, one test each, on every condition it lists, comparing each baseline field with the value `founding_region_fields` (RCTX-011) derives.",
         "A passing genesis operator posts its founding confirmation, and a failing one posts founding evidence (tag 0x04) at its head route, sealed under its join-time key with label `SCP-CONTEXT-EVIDENCE-SEAL-V1`.",
         "Check 10 verifies leaves 0 to F−1 by inclusion and counts confirmations from `operator_threshold` operators.",
         "Check 11 rejects a join below a valid close notice. A close notice read from a blob, in one blob or in chunks, is a `ReceivedCloseNotice`, whose fields no caller outside `scp-protocol` can read; check 11 counts its signers only through `CloseNoticeCheck::check`, the one function that turns it into a `CloseNotice`, so a caller cannot read a notice's fields without that check.",

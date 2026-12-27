@@ -41,11 +41,14 @@ pub mod baseline;
 pub mod chain;
 pub mod context_record;
 pub mod evidence;
+pub mod first_seen;
+pub mod founding_region;
 pub mod head_route;
 pub mod host_assignment;
 pub mod inclusion_path;
 pub mod join_bundle;
 pub mod join_key;
+pub mod reattestation;
 pub mod record_carrier;
 #[cfg(test)]
 pub mod test_fixtures;
@@ -64,8 +67,8 @@ const _: () = assert!(
 
 // Re-exports for backward compatibility — downstream code uses `crate::context::X`.
 pub use acceptance::{
-    AcceptanceError, AcceptedRecord, LastAcceptedHead, LiveAcceptanceInput, OperatorStates,
-    SignerAssignments, accept_live,
+    Acceptance, AcceptanceError, AcceptedRecord, AnchoredAcceptanceInput, LastAcceptedHead,
+    LiveAcceptanceInput, OperatorStates, SignerAssignments, accept_live, accept_record,
 };
 pub use address_record::{
     ADDRESS_TAG, AcceptedAddressRecord, AddressAcceptanceInput, AddressField, AddressNodesError,
@@ -77,8 +80,9 @@ pub use answer::{
     ReceivedRefusal, Refusal, RefusalDetail, RefusalFields,
 };
 pub use baseline::{
-    BASELINE_FIELD_COUNT, BASELINE_TAG, BaselineBody, BaselineBodyConfig, BaselineError,
-    BaselineField, BaselineFields, BaselineFrame, ReceivedBaselineFrame, baseline_digest,
+    BASELINE_FIELD_COUNT, BASELINE_HASH_FORM_HEAD_LEN, BASELINE_TAG, BaselineBody,
+    BaselineBodyConfig, BaselineError, BaselineField, BaselineFields, BaselineFrame,
+    BaselineHashForm, HashFormRecord, ReceivedBaselineFrame, baseline_digest,
 };
 pub use broadcast::{
     AuthorState, BroadcastAdmission, BroadcastContext, BroadcastContextSnapshot, KeyRequestDecision,
@@ -95,6 +99,7 @@ pub use context_record::{
     PhaseBody, PhasePayload, RecordType, SAGA_PHASE_TAG, SagaPhase, move_record_digest,
 };
 pub use export::{EXPORT_SCOPE_TAG_FULL, EXPORT_SCOPE_TAG_PUBLIC};
+pub use founding_region::{FoundingRegionError, FoundingRegionInput, founding_region_fields};
 pub use governance::child_params::{
     CHILD_MATCH_TAG, ChildOperator, ChildParams, ChildParamsConfig, ChildParamsError,
     ChildParamsField,
@@ -115,9 +120,10 @@ pub use group_context_extension::{
 };
 pub use host_assignment::{
     AnchoredAssignment, AssignmentInForce, AssignmentKeyField, AssignmentList, AssignmentListError,
-    AssignmentListField, CompressedPoint, CurrentAssignment, HOST_ASSIGN_TAG, HOST_ASSIGNMENT_LEN,
-    HostAssignment, HostAssignmentError, NoCurrentAssignment, NotACompressedPoint,
-    VerifiedAssignment, VoidCause, current_assignment, void_cause,
+    AssignmentListField, ChainRecordAt, CompressedPoint, CurrentAssignment, HOST_ASSIGN_TAG,
+    HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError, InForceError, NoCurrentAssignment,
+    NotACompressedPoint, VerifiedAssignment, VoidCause, assignments_in_force_at,
+    current_assignment, void_cause,
 };
 pub use inclusion_path::InclusionPath;
 pub use invitation_bundle::{
@@ -145,6 +151,11 @@ pub use params::{
     ProjectionOverride, ProjectionPolicy, ProjectionRule, PromotionPolicy, PseudonymRotationPolicy,
     PseudonymRotationPolicyError, PublicGovernanceModel, PublicMetadata, RoleDefinition,
     RuntimeMetadata, TemplateId, decode_protocol_version, encode_protocol_version,
+};
+pub use reattestation::{
+    CountedReattestation, CoveredEntries, HEAD_REATTEST_TAG, HeadReattestation, ReattestCheck,
+    ReattestError, ReattestSig, ReattestTarget, SignRefusal, SignableInput, head_reattest_digest,
+    reattestation_signable,
 };
 pub use refusal_reason::{RefusalReason, UnknownRefusalReason};
 pub use roles::{

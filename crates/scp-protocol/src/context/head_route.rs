@@ -926,7 +926,7 @@ impl HeadCheck<CloseNoticeKind> for CloseNoticeCheck<'_> {}
 ///
 /// It carries the operator's signature over the head re-attestation of the
 /// entry `entry_digest` at `position`. Its fields are public because every
-/// value of them is well formed; RCTX-011 signs and assembles it.
+/// value of them is well formed; RCTX-011 assembles it; RCTX-034 signs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReattestPost {
     /// The re-attested entry's position.

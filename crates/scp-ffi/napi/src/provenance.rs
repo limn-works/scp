@@ -360,9 +360,11 @@ fn append_provenance_event(
         };
 
         scp_event_log::tree::append_unsigned_event(&mut state.core.event_log, &event).map_err(
-            |e| ScpNapiError::Context {
-                message: format!("failed to append provenance event: {e}"),
-                code: codes::CTX_2060.to_owned(),
+            |e| {
+                ScpNapiError::event_log_failure(
+                    format!("failed to append provenance event: {e}"),
+                    &e,
+                )
             },
         )?;
 

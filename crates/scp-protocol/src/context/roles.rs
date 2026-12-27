@@ -713,6 +713,43 @@ impl TryFrom<CapabilityCeilingRaw> for CapabilityCeiling {
 }
 
 impl CapabilityCeiling {
+    /// `capability_ceiling`'s RFC 8785 form (`05-contexts.md` §5.13.3 rule
+    /// 4): a JSON array holding each entry once as the JSON string of its
+    /// colon form, in ascending order of the strings' UTF-8 bytes. A
+    /// baseline's `capability_ceiling` field and `ceiling_hash` hash these
+    /// bytes; the serde form of this type is not that form.
+    ///
+    /// Entries are never merged: a member rejects a ceiling that repeats an
+    /// entry (rule 4), so a ceiling in which two entries share a colon form
+    /// has no form, and two different ceilings never share one.
+    ///
+    /// # Errors
+    ///
+    /// [`CeilingFormError::CustomNamesBuiltIn`] for a `Custom` entry whose
+    /// string names a built-in in any spelling (§5.3.1.1);
+    /// [`CeilingFormError::RepeatedName`] when two entries share a colon
+    /// form; [`CeilingFormError::NoRfc8785Form`] when the canonicalizer
+    /// refuses the array.
+    pub fn rfc8785_form(&self) -> Result<Vec<u8>, CeilingFormError> {
+        let mut names: Vec<String> = Vec::with_capacity(self.capabilities.len());
+        for capability in &self.capabilities {
+            if let Capability::Custom(name) = capability
+                && !matches!(Capability::new(name), Some(Capability::Custom(_)))
+            {
+                return Err(CeilingFormError::CustomNamesBuiltIn { name: name.clone() });
+            }
+            names.push(capability.name().into_owned());
+        }
+        names.sort_unstable();
+        if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(CeilingFormError::RepeatedName {
+                name: pair[0].clone(),
+            });
+        }
+        crate::jcs::to_vec(&names, crate::jcs::IntegerBound::Safe)
+            .map_err(|_| CeilingFormError::NoRfc8785Form)
+    }
+
     /// Creates a new capability ceiling from an iterator of capabilities.
     #[must_use]
     pub fn new(capabilities: impl IntoIterator<Item = Capability>) -> Self {
@@ -916,6 +953,28 @@ const BUILTIN_CEILING_CATEGORIES: &[&str] = &[
     "context:close",
     "metadata:edit",
 ];
+
+/// Why [`CapabilityCeiling::rfc8785_form`] refused a ceiling.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CeilingFormError {
+    /// A `Custom` entry names a built-in capability in some spelling
+    /// (§5.3.1.1), so its colon form would be the built-in's.
+    #[error("custom ceiling entry {name:?} names a built-in capability")]
+    CustomNamesBuiltIn {
+        /// The entry's string.
+        name: String,
+    },
+    /// Two entries share one colon form (§5.13.3 rule 4: a member rejects
+    /// a ceiling that repeats an entry).
+    #[error("two ceiling entries share the colon form {name:?}")]
+    RepeatedName {
+        /// The shared colon form.
+        name: String,
+    },
+    /// The canonicalizer refused the array of colon forms.
+    #[error("capability ceiling has no RFC 8785 form")]
+    NoRfc8785Form,
+}
 
 /// Error produced when a ceiling entry is not well-formed per the
 /// ceiling-entry grammar (spec §5.3.1.1).
@@ -3771,6 +3830,29 @@ fn mint_role_tokens<'c>(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// `rfc8785_form` never merges two entries into one name (§5.13.3 rule
+    /// 4): a `Custom` spelled as a built-in, beside that built-in or alone,
+    /// is refused, so neither ceiling shares the built-in-only ceiling's
+    /// form; the built-in alone has its form.
+    #[test]
+    fn rfc8785_form_refuses_custom_sharing_a_built_in_name() {
+        let refusal = Err(CeilingFormError::CustomNamesBuiltIn {
+            name: "messages:read".to_owned(),
+        });
+        let beside = CapabilityCeiling::new([
+            Capability::MessagesRead,
+            Capability::Custom("messages:read".to_owned()),
+        ]);
+        assert_eq!(beside.len(), 2);
+        assert_eq!(beside.rfc8785_form(), refusal);
+        let alone = CapabilityCeiling::new([Capability::Custom("messages:read".to_owned())]);
+        assert_eq!(alone.rfc8785_form(), refusal);
+        assert_eq!(
+            CapabilityCeiling::new([Capability::MessagesRead]).rfc8785_form(),
+            Ok(br#"["messages:read"]"#.to_vec())
+        );
+    }
 
     // -----------------------------------------------------------------------
     // Helpers

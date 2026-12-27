@@ -441,7 +441,7 @@ Subscribers register with `#active`-signed requests. Open broadcasts grant acces
 SCP.Broadcast.subscribe(
   context: contextID,
   as: Identity,
-  wrappingPubkey: HpkeP256PublicKey,          // for HPKE-sealed key delivery
+  wrappingPubkey: HpkePublicKey,          // for HPKE-sealed key delivery
   ucan: UcanToken?                          // required for gated contexts
 ) → Subscription {
   contextID,

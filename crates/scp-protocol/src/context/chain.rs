@@ -1095,6 +1095,29 @@ impl CountedRecordSig {
     pub const fn standing(&self) -> HostKeyStanding {
         self.standing
     }
+
+    /// The member's first-seen mark of this verified signature, its
+    /// `signer_digest`, which binds the record's `record_digest`, the
+    /// operator, the host key and the `key_state_head`
+    /// (`09-security-model.md` §9.7.1). `None` when the operator's log
+    /// marks the host key `Compromised`: a signature verified against a
+    /// chain that lists the mark earns no first-seen record.
+    #[must_use]
+    pub fn first_seen_mark(&self) -> Option<super::first_seen::FirstSeenMark> {
+        (self.standing == HostKeyStanding::Uncompromised)
+            .then(|| super::first_seen::FirstSeenMark::verified(self.first_seen_key()))
+    }
+
+    /// The key the member's first-seen set holds this signature's standing
+    /// under.
+    pub(crate) fn first_seen_key(&self) -> [u8; 32] {
+        signer_digest(
+            &self.record_digest,
+            &self.sig.operator,
+            &self.sig.host_key,
+            &self.sig.key_state_head,
+        )
+    }
 }
 
 impl ReceivedRecordSig {

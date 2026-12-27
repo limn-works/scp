@@ -401,3 +401,48 @@ pub(crate) fn two_operators(first: u8, second: u8) -> TestResult<[TestOperator; 
         [b, a]
     })
 }
+
+/// A genesis record of `ops`, given in ascending byte order, each at its
+/// log's head and signed by its `#active` key, under
+/// [`ContextParams::for_test_by`](super::params::ContextParams::for_test_by)
+/// of the first, its admin and leaf operator, with `edit` applied; every
+/// other operator a member; `threshold` its `operator_threshold`.
+pub(crate) fn signed_genesis(
+    ops: &[TestOperator],
+    threshold: u32,
+    edit: impl FnOnce(&mut super::params::ContextParams),
+) -> TestResult<super::genesis::GenesisRecord> {
+    use super::genesis::{GenesisOperator, OperatorSet, UnsignedGenesis, UnsignedGenesisFields};
+    let creator = ops.first().ok_or("a genesis has an operator")?.operator();
+    let mut params =
+        super::params::ContextParams::for_test_by(&scp_did::DID::from(creator.to_string()));
+    edit(&mut params);
+    let identifiers: Vec<scp_did::Identifier> = ops.iter().map(TestOperator::operator).collect();
+    let unsigned = UnsignedGenesis::new(UnsignedGenesisFields {
+        operator_set: OperatorSet::new(threshold, &identifiers, creator)?,
+        params: super::params::GenesisParams::encode(&params)?,
+        operators: ops
+            .iter()
+            .map(|op| GenesisOperator {
+                key_state_head: op.id.head,
+                role: if op.operator() == creator {
+                    "admin"
+                } else {
+                    "member"
+                }
+                .to_owned(),
+            })
+            .collect(),
+        creator,
+        pair_digest: [0; 32],
+        predecessor: None,
+        created_at_secs: 1_700_000_000,
+        nonce: [0x4e; 32],
+    })?;
+    let hash = unsigned.genesis_hash();
+    let signatures = ops
+        .iter()
+        .map(|op| scp_crypto::p256::sign_prehash_rfc6979(&crate::test_kel::key(op.active), &hash))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(unsigned.into_record(signatures, None)?)
+}
