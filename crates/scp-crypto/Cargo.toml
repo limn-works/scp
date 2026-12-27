@@ -1,13 +1,13 @@
 [package]
 name = "scp-crypto"
 version = "0.1.0-beta.2"
-description = "Low-level cryptographic anchor (Ed25519 verification, P-256 primitives, P-384, the ML-DSA-87 and P-384 composite signature, and the MLKEM1024-P384 KEM) for SCP (Shared Context Protocol)"
+description = "Low-level cryptographic anchor (Ed25519 verification, P-256 primitives, P-384, the ML-DSA-87 and P-384 composite signature, the MLKEM1024-P384 KEM, and ML-KEM-768) for SCP (Shared Context Protocol)"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
 homepage.workspace = true
 readme = "README.md"
-keywords = ["protocol", "cryptography", "ed25519", "p256"]
+keywords = ["protocol", "cryptography", "ed25519", "p256", "ml-kem"]
 categories = ["cryptography"]
 
 [features]
@@ -39,7 +39,8 @@ p384 = { workspace = true }
 # ML-DSA-87, the post-quantum part of the composite signature (§9.5, `composite`).
 ml-dsa = { workspace = true }
 # ML-KEM-1024, the post-quantum part of the MLKEM1024-P384 KEM (§9.5,
-# `mlkem1024p384`).
+# `mlkem1024p384`), and ML-KEM-768, the post-quantum half of the TLS key
+# exchange X25519MLKEM768 (`mlkem768`, 09-security-model.md §9.13).
 libcrux-ml-kem = { workspace = true }
 # SHA3-256 and SHAKE256 of the MLKEM1024-P384 KEM (`mlkem1024p384`).
 libcrux-sha3 = { workspace = true }
