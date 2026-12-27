@@ -22,6 +22,8 @@ use scp_did::{Identifier, SigningKeyId};
 
 use crate::context::key_positions::{AttestedKey, LeafStanding, StaleCause};
 
+pub mod event_leaf;
+
 pub use error::{EpochAlreadyMapped, LeafMapDecodeError, TreeKeyError};
 
 /// A leaf's status in one epoch (§9.7.1, "The leaf map").
