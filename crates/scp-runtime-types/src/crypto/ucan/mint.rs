@@ -451,6 +451,95 @@ pub async fn mint_ucan(
     custody: &impl KeyCustody,
     clock: &dyn Clock,
 ) -> Result<UcanToken, UcanError> {
+    // Build header — include kid when signing_key_id or key_scope is present
+    // (ADR-039). signing_key_id takes precedence over key_scope for the kid
+    // header value.
+    let header = params.signing_key_id.as_ref().map_or_else(
+        || {
+            params
+                .key_scope
+                .as_ref()
+                .map_or_else(UcanHeader::new, |scope| UcanHeader::with_kid(scope.clone()))
+        },
+        |signing_key_id| UcanHeader::with_kid(signing_key_id.as_fragment().to_owned()),
+    );
+    let unsigned = build_unsigned(params, header, clock)?;
+
+    // Sign with Ed25519 via KeyCustody.
+    let sig = custody
+        .sign(params.issuer_key, unsigned.signing_input.as_bytes())
+        .await
+        .map_err(|e| UcanError::Custody(e.into()))?;
+    Ok(unsigned.signed(sig.as_bytes()))
+}
+
+/// A UCAN built, checked and encoded, waiting for its signature over
+/// [`UnsignedUcan::signing_input`].
+#[derive(Debug, Clone)]
+pub struct UnsignedUcan {
+    header: UcanHeader,
+    payload: UcanPayload,
+    signing_input: String,
+}
+
+impl UnsignedUcan {
+    /// `base64url(header) "." base64url(payload)`, the JWS signing input.
+    #[must_use]
+    pub fn signing_input(&self) -> &str {
+        &self.signing_input
+    }
+
+    /// The token carrying `signature` over the signing input.
+    #[must_use]
+    pub fn signed(self, signature: &[u8]) -> UcanToken {
+        let encoded = format!(
+            "{}.{}",
+            self.signing_input,
+            URL_SAFE_NO_PAD.encode(signature)
+        );
+        UcanToken {
+            header: self.header,
+            payload: self.payload,
+            signature: signature.to_vec(),
+            encoded,
+        }
+    }
+}
+
+/// Builds the UCAN [`mint_ucan`] builds, with the ES256 header, for a P-256
+/// signer to sign.
+///
+/// The header is [`UcanHeader::es256`] (`09-security-model.md` §9.5, "UCAN
+/// signing"; SCP-407 criterion 6). `params.issuer_key` is not read: the
+/// signer holds the key.
+///
+/// # Errors
+///
+/// [`mint_ucan`]'s validation errors, and
+/// [`UcanError::KeyScopeMismatch`] when `params.signing_key_id` names a key
+/// other than `#active`, because an ES256 UCAN is signed under `#active`
+/// only.
+pub fn unsigned_ucan_es256(
+    params: &MintParams<'_>,
+    clock: &dyn Clock,
+) -> Result<UnsignedUcan, UcanError> {
+    if let Some(signing_key_id) = params.signing_key_id.as_ref()
+        && *signing_key_id != SigningKeyId::Active
+    {
+        return Err(UcanError::KeyScopeMismatch {
+            expected_scope: scp_protocol::crypto::ucan::ES256_KID.to_owned(),
+            actual_kid: signing_key_id.as_fragment().to_owned(),
+        });
+    }
+    build_unsigned(params, UcanHeader::es256(), clock)
+}
+
+/// Every check and encoding step of [`mint_ucan`] except the signature.
+fn build_unsigned(
+    params: &MintParams<'_>,
+    header: UcanHeader,
+    clock: &dyn Clock,
+) -> Result<UnsignedUcan, UcanError> {
     validate_key_scope(params.key_scope.as_ref())?;
     reject_self_delegation_without_scope(
         params.issuer_did,
@@ -525,19 +614,6 @@ pub async fn mint_ucan(
         })
         .collect();
 
-    // Build header — include kid when signing_key_id or key_scope is present
-    // (ADR-039). signing_key_id takes precedence over key_scope for the kid
-    // header value.
-    let header = params.signing_key_id.as_ref().map_or_else(
-        || {
-            params
-                .key_scope
-                .as_ref()
-                .map_or_else(UcanHeader::new, |scope| UcanHeader::with_kid(scope.clone()))
-        },
-        |signing_key_id| UcanHeader::with_kid(signing_key_id.as_fragment().to_owned()),
-    );
-
     // Build facts — merge scp_key_scope into existing facts when key_scope
     // is present (ADR-039 acceptance criterion 6).
     let fct = build_facts_with_key_scope(params.facts.as_ref(), params.key_scope.as_ref())?;
@@ -569,22 +645,10 @@ pub async fn mint_ucan(
     let payload_b64 = URL_SAFE_NO_PAD.encode(&payload_json);
 
     // The signing input is `base64url(header).base64url(payload)`.
-    let signing_input = format!("{header_b64}.{payload_b64}");
-
-    // Sign with Ed25519 via KeyCustody.
-    let sig = custody
-        .sign(params.issuer_key, signing_input.as_bytes())
-        .await
-        .map_err(|e| UcanError::Custody(e.into()))?;
-
-    let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_bytes());
-    let encoded = format!("{signing_input}.{sig_b64}");
-
-    Ok(UcanToken {
+    Ok(UnsignedUcan {
         header,
         payload,
-        signature: sig.into_bytes(),
-        encoded,
+        signing_input: format!("{header_b64}.{payload_b64}"),
     })
 }
 

@@ -619,8 +619,7 @@ impl IdentityLinkAttestation {
                 CanonicalField::VarBytes((*self.issuer).as_bytes()),
                 CanonicalField::VarBytes((*self.subject).as_bytes()),
                 CanonicalField::U64(self.issued_at),
-                self.expires_at
-                    .map_or(CanonicalField::Absent, CanonicalField::U64),
+                CanonicalField::optional_u64(self.expires_at),
                 CanonicalField::VarBytes(&claim_bytes),
                 CanonicalField::VarBytes(&evidence_bytes),
                 CanonicalField::VarBytes(&revocation_status_bytes),

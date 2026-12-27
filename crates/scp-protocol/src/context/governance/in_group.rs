@@ -13,8 +13,10 @@
 use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
 use scp_did::DID;
 
-use super::wire::{ProposalRecord, VoteChoice, VoteRecord, leaf_key_hash};
-use super::{GovernanceContext, GovernanceError, ProposalId, SignedVote, VoteType};
+use crate::context::governance::wire::{ProposalRecord, VoteChoice, VoteRecord, leaf_key_hash};
+use crate::context::governance::{
+    GovernanceContext, GovernanceError, ProposalId, SignedVote, VoteType,
+};
 use crate::context::tree_key::{HeldRef, LeafMaps, TreeKeyError, current_leaf_in_group};
 
 /// A vote whose signature verified under its sender leaf's key on a

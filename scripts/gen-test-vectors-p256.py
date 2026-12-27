@@ -785,6 +785,7 @@ def emit_canonical_encoding() -> None:
     emit_hex("vector_2.var_field", var_field("#active"))
     emit_hex("vector_3.u64", u64(1_700_000_000))
     emit_hex("vector_4.absent_sentinel", ABSENT_SENTINEL)
+    emit_hex("vector_4.absent_var", absent_var())
 
 
 # ---------------------------------------------------------------------------
@@ -1343,7 +1344,7 @@ def emit_trust_attestation() -> None:
             var_field(ID_ISSUER),
             var_field(ID_SUBJECT),
             var_field(jcs_claim),
-            absent_fixed(),
+            absent_var(),
             u64(1_700_000_000),
             absent_fixed(),
             var_field(revocation),

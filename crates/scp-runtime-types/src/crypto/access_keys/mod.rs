@@ -5,3 +5,4 @@
 
 pub mod lifecycle;
 pub mod wire;
+pub mod wire_p256;

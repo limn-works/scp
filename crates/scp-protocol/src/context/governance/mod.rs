@@ -46,6 +46,7 @@
 
 pub mod child_params;
 pub use child_params::{ProposalInput, ProposalInputError};
+pub mod event_leaf;
 pub mod every_member;
 pub mod in_group;
 pub mod majority;

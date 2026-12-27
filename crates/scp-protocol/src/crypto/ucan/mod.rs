@@ -40,6 +40,7 @@
 //! See ADR-016 in `.docs/adrs/phase-3.md` for the full specification.
 
 pub mod capability;
+pub mod es256;
 pub mod nonce;
 pub mod revoke;
 pub mod spending;
@@ -252,6 +253,9 @@ pub enum UcanError {
 // UcanHeader
 // ---------------------------------------------------------------------------
 
+/// The `kid` of every ES256 UCAN header, the issuer's `#active` key.
+pub const ES256_KID: &str = "#active";
+
 /// JWT header for a UCAN token.
 ///
 /// SCP UCAN tokens use `EdDSA` (Ed25519) signatures and conform to UCAN
@@ -309,6 +313,20 @@ impl UcanHeader {
             typ: "JWT".to_owned(),
             ucv: "0.10.0".to_owned(),
             kid: Some(kid.into()),
+        }
+    }
+
+    /// Creates the header of a UCAN signed under ES256 by the issuer's
+    /// `#active` key (`09-security-model.md` §9.5, "UCAN signing"):
+    /// `alg` `"ES256"`, `kid` `"#active"`. Under ADR-063 an identity has no
+    /// agent key, so no other `kid` is signed under ES256.
+    #[must_use]
+    pub fn es256() -> Self {
+        Self {
+            alg: scp_crypto::p256::jose::ES256_ALG.to_owned(),
+            typ: "JWT".to_owned(),
+            ucv: "0.10.0".to_owned(),
+            kid: Some(ES256_KID.to_owned()),
         }
     }
 

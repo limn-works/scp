@@ -1335,13 +1335,9 @@ pub fn canonical_attestation_bytes(attestation: &Attestation) -> Result<Vec<u8>,
             CanonicalField::VarBytes(attestation.issuer.as_bytes()),
             CanonicalField::VarBytes(attestation.subject.as_bytes()),
             CanonicalField::VarBytes(&claim_bytes),
-            evidence_bytes
-                .as_deref()
-                .map_or(CanonicalField::Absent, CanonicalField::VarBytes),
+            CanonicalField::optional_var(evidence_bytes.as_deref()),
             CanonicalField::U64(attestation.issued_at),
-            attestation
-                .expires_at
-                .map_or(CanonicalField::Absent, CanonicalField::U64),
+            CanonicalField::optional_u64(attestation.expires_at),
             CanonicalField::VarBytes(&revocation_bytes),
         ],
     )
@@ -2679,9 +2675,9 @@ mod tests {
                 CanonicalField::VarBytes(att.issuer.as_bytes()),
                 CanonicalField::VarBytes(att.subject.as_bytes()),
                 CanonicalField::VarBytes(claim_json),
-                CanonicalField::Absent,
+                CanonicalField::optional_var(None),
                 CanonicalField::U64(att.issued_at),
-                CanonicalField::Absent,
+                CanonicalField::optional_u64(None),
                 CanonicalField::VarBytes(&revocation_bytes),
             ],
         )

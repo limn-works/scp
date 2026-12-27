@@ -36,6 +36,9 @@ scp-protocol = { workspace = true }
 scp-mls = { workspace = true }
 scp-platform = { workspace = true }
 scp-identity = { workspace = true }
+# `ResolvedState`, the key state the SCP-407 class-arm verifiers of this
+# crate's families take as an input.
+scp-kel = { workspace = true }
 scp-dht = { workspace = true }
 scp-event-log = { workspace = true }
 async-trait = { workspace = true }

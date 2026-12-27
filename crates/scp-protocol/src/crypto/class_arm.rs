@@ -19,7 +19,7 @@
 //! - Content outside the group (§9.7.1, "Content outside the group" and
 //!   "No boundary here"): [`verify_content_arm`].
 
-use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+use scp_crypto::p256::{P256PublicKey, verify_prehash_lenient, verify_prehash_strict};
 use std::time::SystemTime;
 
 use scp_did::{EntryRole, Identifier, KeyCondition, KeyEntry};
@@ -195,6 +195,28 @@ pub fn verify_attestation_arm(
     }
 }
 
+/// The attestation arm for a JOSE ES256 signature (`09-security-model.md`
+/// §9.5, "UCAN signing"): the signature verifies under the `Current`
+/// `#active` key at the head of `state` over `digest`, the SHA-256 of the
+/// JWS signing input. The low-`s` rule binds no JOSE ES256 signature on a
+/// UCAN an outside party issued (§9.5), so a high `s` verifies.
+///
+/// # Errors
+///
+/// As [`verify_attestation_arm`].
+pub(crate) fn verify_attestation_arm_es256(
+    signer: &Identifier,
+    state: &ResolvedState,
+    now: SystemTime,
+    digest: &PreimageDigest,
+    signature: &[u8],
+) -> Result<(), ClassArmError> {
+    let key = current_active(state, signer)?;
+    fresh(state, now)?;
+    verify_prehash_lenient(&key, digest.as_bytes(), signature)
+        .map_err(|_| ClassArmError::SignatureInvalid)
+}
+
 /// The log-anchored arm: the signature verifies under the `#active` key
 /// `Current` at the event of `signer`'s chain that `key_state_head` names.
 ///
@@ -367,6 +389,53 @@ pub fn verify_content_arm(
             ..
         }) if reached_epoch < *boundary => Ok(ContentVerdict::Valid),
         Some(_) => Err(ClassArmError::AfterBoundary),
+    }
+}
+
+/// What the content arm reads for one signer.
+///
+/// The signer, its resolved key state, the verification instant, the keys
+/// the context's Commit history watches for it, and the epoch under which
+/// the content reached the party.
+///
+/// A family verifier for content outside the group takes one, so each such
+/// verifier passes the same five inputs to [`verify_content_arm`].
+#[derive(Clone, Copy)]
+pub struct ContentKeyState<'a> {
+    /// The identity the content names as its signer.
+    pub signer: &'a Identifier,
+    /// The signer's resolved key state.
+    pub state: &'a ResolvedState,
+    /// The verification instant, against which `state`'s freshness is read.
+    pub now: SystemTime,
+    /// The keys the context's Commit history shows `signer` attesting a leaf
+    /// under, with their boundaries.
+    pub watched: &'a [WatchedKey],
+    /// The epoch under which the content reached the party, read from the
+    /// party's own evidence.
+    pub reached_epoch: u64,
+}
+
+impl ContentKeyState<'_> {
+    /// [`verify_content_arm`] over these inputs.
+    ///
+    /// # Errors
+    ///
+    /// As [`verify_content_arm`].
+    pub fn verify(
+        &self,
+        digest: &PreimageDigest,
+        signature: &[u8; 64],
+    ) -> Result<ContentVerdict, ClassArmError> {
+        verify_content_arm(
+            self.signer,
+            self.state,
+            self.now,
+            self.watched,
+            self.reached_epoch,
+            digest,
+            signature,
+        )
     }
 }
 

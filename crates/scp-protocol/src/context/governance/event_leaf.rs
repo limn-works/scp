@@ -4,14 +4,14 @@
 //!
 //! Which leaf the signature verifies under (the committer's, or the
 //! `UpdatePath` leaf of a key-position Commit) is the caller's, as
-//! [`in_group_arm`](super::in_group_arm) documents.
+//! `crate::context::tree_key::in_group_arm` documents.
 
 use scp_did::SigningKeyId;
 use scp_event_log::leaf::{
     Event, LeafError, MemberLeafError, MemberLeafInputs, ReceivedLeaf, member_leaf_digest,
 };
 
-use super::{HeldRef, LeafMaps, TreeKeyError, verify_in_group};
+use crate::context::tree_key::{HeldRef, LeafMaps, TreeKeyError, verify_in_group};
 use crate::crypto::canonical::PreimageDigest;
 
 /// The digest a member's `#active` key signs for the leaf `inputs`

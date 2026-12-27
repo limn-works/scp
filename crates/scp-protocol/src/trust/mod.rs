@@ -15,6 +15,7 @@ pub mod caveats;
 pub mod challenge;
 #[cfg(test)]
 mod challenge_fixtures;
+pub mod challenge_p256;
 pub mod consequence;
 pub mod device_attestation;
 pub mod identifier;

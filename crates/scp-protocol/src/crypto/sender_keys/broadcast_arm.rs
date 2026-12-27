@@ -10,11 +10,19 @@
 //! the chunk. [`verify_broadcast_epoch_advance`] verifies an advance under
 //! the attestation arm and yields the [`BroadcastStep`] it records, and
 //! [`verify_broadcast_envelope`] orders a chunk under a retired key against
-//! that step.
+//! the step of the advance at that key's rotation.
+//!
+//! An author publishes advances on blocks and content-key rotations as well,
+//! so a step alone names no retired key. The advance at an identity-key
+//! rotation carries `drop_event`, the digest of the author's key event that
+//! dropped the retired `#active` key (`05-contexts.md` §5.14.8), and the arm
+//! pairs a retired key only with a step whose `drop_event` the author's
+//! resolved chain shows dropping that key. No caller pairs a key with a
+//! step.
 
 use std::time::SystemTime;
 
-use scp_did::Identifier;
+use scp_did::{EntryRole, Identifier, KeyCondition};
 use scp_kel::{ChainView, ResolvedState};
 
 use super::broadcast::{BroadcastEnvelope, SigningPayloadFields, broadcast_envelope_digest};
@@ -43,6 +51,11 @@ pub struct BroadcastEpochAdvanceFields<'a> {
     pub bound_epoch: u64,
     /// The author's highest chunk sequence under the previous key.
     pub last_sequence: u64,
+    /// The §9.5.1 preimage digest of the author's key event that dropped the
+    /// retired `#active` key this advance records, or `None` on an advance
+    /// that records no identity-key rotation (a block's, a content-key
+    /// rotation's).
+    pub drop_event: Option<&'a [u8; 32]>,
 }
 
 /// The digest the author's `#active` P-256 key signs over an advance
@@ -50,7 +63,8 @@ pub struct BroadcastEpochAdvanceFields<'a> {
 ///
 /// `SHA-256("SCP-BROADCAST-EPOCH-ADVANCE-V1:" ‖ BE32(len(context_id)) ‖
 /// context_id ‖ BE32(len(author_did)) ‖ author_did ‖ BE64(epoch) ‖
-/// BE64(bound_epoch) ‖ BE64(last_sequence))`.
+/// BE64(bound_epoch) ‖ BE64(last_sequence) ‖ drop_event)`, where an absent
+/// `drop_event` is the 32 bytes `SHA-256(0x00)` bare (§9.5.1).
 ///
 /// # Errors
 ///
@@ -67,13 +81,17 @@ pub fn broadcast_epoch_advance_digest(
             CanonicalField::U64(fields.epoch),
             CanonicalField::U64(fields.bound_epoch),
             CanonicalField::U64(fields.last_sequence),
+            CanonicalField::optional_fixed32(fields.drop_event),
         ],
     )
 }
 
 /// The step a verified `BroadcastEpochAdvance` records for one author in one
-/// context: the new key epoch and the author's highest chunk sequence under
-/// the previous key.
+/// context.
+///
+/// The new key epoch, the author's highest chunk sequence under the previous
+/// key, and the key event that dropped the retired `#active` key when the
+/// advance records an identity-key rotation.
 ///
 /// Only [`verify_broadcast_epoch_advance`] constructs one, so a step is
 /// always one the author signed.
@@ -83,6 +101,7 @@ pub struct BroadcastStep {
     author_did: String,
     epoch: u64,
     last_sequence: u64,
+    drop_event: Option<[u8; 32]>,
 }
 
 impl BroadcastStep {
@@ -108,6 +127,23 @@ impl BroadcastStep {
 
     fn covers(&self, envelope: &BroadcastEnvelope) -> bool {
         self.context_id == envelope.context_id && self.author_did == envelope.author_did
+    }
+
+    /// Whether this step is the one at `key`'s rotation: it names a drop
+    /// event, and `state`'s chain lists `key` as an `#active` key in a
+    /// condition other than `Current` at that event. A key list names a
+    /// dropped key only in the event that drops it (`09-security-model.md`
+    /// §9.7.4.2 R8), so the event dropped `key`.
+    fn retires(&self, key: &[u8; 33], state: &ResolvedState) -> bool {
+        self.drop_event
+            .and_then(|event| state.keys_at(&event).ok())
+            .is_some_and(|keys| {
+                keys.iter().any(|entry| {
+                    entry.key == *key
+                        && entry.role == EntryRole::Active
+                        && entry.condition != KeyCondition::Current
+                })
+            })
     }
 }
 
@@ -139,6 +175,7 @@ pub fn verify_broadcast_epoch_advance(
         author_did: fields.author_did.to_owned(),
         epoch: fields.epoch,
         last_sequence: fields.last_sequence,
+        drop_event: fields.drop_event.copied(),
     })
 }
 
@@ -151,18 +188,17 @@ pub struct RetiredAuthorKey {
     /// A `key_state_head` of the author's chain at which the key was the
     /// `Current` `#active` key.
     pub held_at: [u8; 32],
-    /// The step of the author's `BroadcastEpochAdvance` that retired the
-    /// key, when the subscriber holds that distribution.
-    pub step: Option<BroadcastStep>,
 }
 
 /// Verifies `envelope`'s signature for `author`, whose key state is `state`,
 /// under the broadcast arm.
 ///
 /// A chunk under the author's current `#active` key is `Valid`. A chunk
-/// under a key of `retired` is `Valid` only below that key's step: its
-/// `key_epoch` below the step and its sequence at or below the recorded
-/// one. A retired key with no step for this context and author, and a
+/// under a key of `retired` is judged against the steps of `steps` at that
+/// key's rotation: those for this context and author whose drop event
+/// `state`'s chain shows dropping the key. It is `Valid` only when it lies
+/// below every such step, its `key_epoch` below the step and its sequence
+/// at or below the recorded one. A retired key with no such step, and a
 /// signature no listed key verifies, give `Invalid{NoBoundary}`. A `state`
 /// not fresh at `now` gives `Unverified{NoFreshKeyState}`.
 ///
@@ -174,13 +210,14 @@ pub struct RetiredAuthorKey {
 /// cannot be built; [`ClassArmError::KeyNotHeld`] when only retired keys
 /// that were not `#active` at their `held_at` verify the signature;
 /// [`ClassArmError::AfterBoundary`] for a chunk under a retired key that
-/// lies at or above its step.
+/// lies at or above a step at its rotation.
 pub fn verify_broadcast_envelope(
     envelope: &BroadcastEnvelope,
     author: &Identifier,
     state: &ResolvedState,
     now: SystemTime,
     retired: &[RetiredAuthorKey],
+    steps: &[BroadcastStep],
 ) -> Result<ContentVerdict, ClassArmError> {
     if envelope.author_did != author.to_string() {
         return Err(ClassArmError::Key(AnchoredKeyError::IdentityMismatch));
@@ -203,15 +240,25 @@ pub fn verify_broadcast_envelope(
         &digest,
         &envelope.signature,
     )?;
-    match held
-        .and_then(|r| r.step.as_ref())
-        .filter(|step| step.covers(envelope))
-    {
-        None => Ok(ContentVerdict::Invalid {
-            cause: ContentInvalidCause::NoBoundary,
-        }),
-        Some(step) if step.admits(envelope) => Ok(ContentVerdict::Valid),
-        Some(_) => Err(ClassArmError::AfterBoundary),
+    let no_boundary = Ok(ContentVerdict::Invalid {
+        cause: ContentInvalidCause::NoBoundary,
+    });
+    let Some(held) = held else {
+        return no_boundary;
+    };
+    let mut at_rotation = steps
+        .iter()
+        .filter(|step| step.covers(envelope) && step.retires(&held.key, state))
+        .peekable();
+    if at_rotation.peek().is_none() {
+        return no_boundary;
+    }
+    // Two advances naming one drop event that record different steps are
+    // the author's to reconcile; the chunk must lie below each of them.
+    if at_rotation.all(|step| step.admits(envelope)) {
+        Ok(ContentVerdict::Valid)
+    } else {
+        Err(ClassArmError::AfterBoundary)
     }
 }
 
