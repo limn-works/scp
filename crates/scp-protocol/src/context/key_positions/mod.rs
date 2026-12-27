@@ -337,16 +337,63 @@ impl KeyPositions {
     /// The RFC 8785 form of the array of every position's element, in
     /// ascending UTF-8 byte order of the identifiers' text forms.
     fn canonical_form(&self) -> String {
-        let mut form = String::from("[");
-        for (index, entry) in self.entries.values().enumerate() {
-            if index > 0 {
-                form.push(',');
-            }
-            entry.position.write_hash_element(&mut form);
-        }
-        form.push(']');
-        form
+        positions_form(self.entries.values().map(|entry| &entry.position))
     }
+}
+
+/// The RFC 8785 array of `positions`' elements, in the order given.
+fn positions_form<'a>(positions: impl Iterator<Item = &'a KeyPosition>) -> String {
+    let mut form = String::from("[");
+    for (index, position) in positions.enumerate() {
+        if index > 0 {
+            form.push(',');
+        }
+        position.write_hash_element(&mut form);
+    }
+    form.push(']');
+    form
+}
+
+/// One genesis operator's position in the founding region.
+///
+/// `05-contexts.md` §5.16.6, "Founding region", `key_positions`: `heads`
+/// is the one pair of the event whose digest is the operator's genesis
+/// `key_state_head`, and `recovered_at` names the latest `RootRecovery` at
+/// or below that event, at epoch 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoundingPosition {
+    /// The genesis operator.
+    pub identifier: Identifier,
+    /// The event at the operator's genesis `key_state_head`.
+    pub head: scp_event_log::payload::HeadPair,
+    /// `[1, seq, digest]` of the latest `RootRecovery` at or below `head`,
+    /// or `None` when there is none.
+    pub recovered_at: Option<RecoveredAt>,
+}
+
+/// The RFC 8785 bytes of the founding `key_positions` field: one Linear
+/// position per entry of `positions`, with no `presented` tip, no staging
+/// and a null `reseat`, in ascending UTF-8 byte order of the identifiers'
+/// text forms (`05-contexts.md` §5.16.6, "Founding region"; §5.13.3, "Key
+/// positions").
+///
+/// # Errors
+///
+/// The field and value of an integer above 2^53 − 1.
+pub(crate) fn founding_positions_form(
+    positions: &[FoundingPosition],
+) -> Result<Vec<u8>, (IntegerField, u64)> {
+    let mut sorted = BTreeMap::new();
+    for founding in positions {
+        let mut position = KeyPosition::new(
+            founding.identifier,
+            scp_event_log::payload::Heads::Linear(founding.head),
+        )
+        .map_err(|unsafe_field| (unsafe_field.field, unsafe_field.value))?;
+        position.set_recovered_at(founding.recovered_at);
+        sorted.insert(founding.identifier.to_string(), position);
+    }
+    Ok(positions_form(sorted.values()).into_bytes())
 }
 
 /// Whether `position` is pending in `epoch`, whose tree is `tree` (§9.7.1):

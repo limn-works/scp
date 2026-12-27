@@ -25,7 +25,9 @@ use sha2::{Digest, Sha256};
 
 use zeroize::Zeroizing;
 
-use super::evidence::{EvidenceError, FOUNDING_TAG, FoundingEvidence, founding_head_fields};
+use super::evidence::{
+    Equivocation, EvidenceError, FOUNDING_TAG, FoundingEvidence, founding_head_fields,
+};
 use super::head_route::{
     CloseNotice, DivergencePost, FoundingConfirmation, HeadRecord, HeadRouteSeal, ReattestPost,
     close_notice_head_fields,
@@ -511,6 +513,16 @@ pub enum CarrierRecord<'a> {
         /// The old context's evidence seal.
         seal: &'a dyn RecordSeal<FoundingEvidenceKind>,
     },
+    /// An equivocation (`09-security-model.md` §9.9.3 step 1, tag 0x01),
+    /// posted at the old context's head route under the evidence seal in
+    /// the single form only: it is at most 11,845 bytes, and a reader
+    /// refuses a first blob of tag 0x01.
+    Equivocation {
+        /// The evidence, tail included: `R` is its encoding.
+        evidence: &'a Equivocation,
+        /// The old context's evidence seal.
+        seal: &'a dyn RecordSeal<FoundingEvidenceKind>,
+    },
     /// A head record (§5.16.7, "Heads"), posted in one blob under
     /// `SCP-CONTEXT-HEAD-SEAL-V1`.
     HeadRecord {
@@ -580,6 +592,10 @@ impl CarrierRecord<'_> {
                     *seal,
                 )
             }
+            Self::Equivocation { evidence, seal } => {
+                let record = evidence.encode().map_err(CarrierError::RecordFields)?;
+                post_evidence_single(&record, *seal)
+            }
             Self::HeadRecord { record, seal } => {
                 post_single(seal, SealLabel::Head, &record.encode())
             }
@@ -618,6 +634,28 @@ fn post_single(
         blob: seal
             .seal_under(label, &encode_single(record))
             .map_err(|_| CarrierError::Seal)?,
+    })
+}
+
+/// Seals evidence `record` that travels in the single form only, as
+/// `0x00 ‖ R` under the evidence seal, and refuses one longer than
+/// [`MAX_RECORD_CHUNK_BYTES`].
+fn post_evidence_single(
+    record: &[u8],
+    seal: &dyn sealed::SealBlobs,
+) -> Result<PostedRecord, CarrierError> {
+    if !u64::try_from(record.len()).is_ok_and(travels_single) {
+        return Err(CarrierError::SingleTooLarge(record.len()));
+    }
+    Ok(PostedRecord::Single {
+        blob: seal
+            .seal(
+                TOKEN,
+                CarrierKind::FoundingEvidence,
+                Part::Route,
+                &encode_single(record),
+            )
+            .map_err(|RecordSealError| CarrierError::Seal)?,
     })
 }
 
@@ -1448,9 +1486,28 @@ mod tests {
     /// signature, the shortest `se` the evidence codec decodes.
     const SE_LEN: usize = 108;
 
-    /// Founding evidence's `g`, `c`, `si`, `se` and `bh`: four 32-byte
-    /// fixtures and, as `se`, a [`SE_LEN`]-byte chain entry whose fields are
-    /// fixtures. The carrier reads them as opaque fields.
+    /// The bytes of `bh`: a baseline hash form with no record signature.
+    const BH_LEN: usize = crate::context::BASELINE_HASH_FORM_HEAD_LEN + 4;
+
+    /// Vector 120's `bh`: the hash form at `p_add` 2 of the fixtures
+    /// "carrier baseline entry" and "carrier baseline field 0" to "carrier
+    /// baseline field 8", with no record signature.
+    fn carrier_bh() -> Vec<u8> {
+        let mut bh = 2u64.to_be_bytes().to_vec();
+        bh.extend_from_slice(&fixture("carrier baseline entry"));
+        bh.extend_from_slice(&9u32.to_be_bytes());
+        for index in 0..9 {
+            bh.extend_from_slice(&fixture(&format!("carrier baseline field {index}")));
+        }
+        bh.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(bh.len(), BH_LEN);
+        bh
+    }
+
+    /// Founding evidence's `g`, `c`, `si`, `se` and `bh`: three 32-byte
+    /// fixtures, as `se` a [`SE_LEN`]-byte chain entry whose fields are
+    /// fixtures, and [`carrier_bh`]. The carrier reads them as opaque
+    /// fields.
     fn evidence_head() -> [Vec<u8>; 5] {
         let mut se = fixture("carrier genesis record").to_vec();
         se.extend_from_slice(&1u64.to_be_bytes());
@@ -1463,7 +1520,7 @@ mod tests {
             fixture("carrier params").to_vec(),
             fixture("carrier start item").to_vec(),
             se,
-            fixture("carrier baseline hash form").to_vec(),
+            carrier_bh(),
         ]
     }
 
@@ -1480,7 +1537,7 @@ mod tests {
     /// The bytes of [`evidence`] over [`evidence_head`] other than `filler`:
     /// the tag, five length-prefixed head fields, and `v` with its own
     /// framing and two 32-byte fields.
-    const EVIDENCE_FIXED: usize = 1 + 5 * 4 + 4 * 32 + SE_LEN + 4 + 4 + 2 * (8 + 32) + 8;
+    const EVIDENCE_FIXED: usize = 1 + 5 * 4 + 3 * 32 + SE_LEN + BH_LEN + 4 + 4 + 2 * (8 + 32) + 8;
 
     /// The `filler` that makes [`evidence`] over [`evidence_head`]
     /// `MAX_RECORD_CHUNK_BYTES` + 1 bytes.
@@ -1724,9 +1781,9 @@ mod tests {
     /// and the reader refuses a first blob carrying it.
     #[test]
     fn head_bound_round_trips_at_each_side() -> TestResult {
-        // A is six 4-byte length prefixes, the one-byte tag, `g`, three
-        // 32-byte fields and `se`.
-        let others = 4 * 6 + 1 + 3 * 32 + SE_LEN;
+        // A is six 4-byte length prefixes, the one-byte tag, `g`, two
+        // 32-byte fields, `se` and `bh`.
+        let others = 4 * 6 + 1 + 2 * 32 + SE_LEN + BH_LEN;
         let head = evidence_head();
         for head_len in [
             MAX_RECORD_HEAD_BYTES - 1,
@@ -2247,7 +2304,7 @@ mod tests {
         let c = spec_block("c (2253 bytes):")?.into_bytes();
         assert_eq!((g.len(), c.len()), (446, 2253));
         let fixtures = evidence_head();
-        evidence(&[&g, &c, &fixtures[2], &[], &fixtures[4]], 258_241)
+        evidence(&[&g, &c, &fixtures[2], &[], &fixtures[4]], 257_937)
     }
 
     /// Spec 25 Vector 120: founding evidence one byte past one chunk, posted
@@ -2260,7 +2317,7 @@ mod tests {
         assert_eq!(record.len(), 261_121);
         assert_eq!(
             hex::encode(Evidence::Founding(evidence.clone()).hash()?),
-            "37b919aefb7d26cb5aa90d803d0a8a67ff17bb5fa623134e1afce7d02a9fb2f4"
+            "3f79c339299475f8222f1e19b088eeed0fe5ca99a157849f185dac88418b97d1"
         );
 
         let key = fixture_key();
@@ -2284,19 +2341,19 @@ mod tests {
         else {
             return Err("Vector 120's record was posted whole".into());
         };
-        assert_eq!(first_blob.len(), 2917);
+        assert_eq!(first_blob.len(), 3221);
         assert_eq!(
             sha256_hex(&first_blob),
-            "43011c96daa9b581a7ca73922ccc777cbaf7ddd54d8a74d70e03dc286ec88ffd"
+            "9999e0ac68fba5d1c6f64cbc48152ea1c18b752d5a47b77ae485d48c8ee5161e"
         );
         let expected_chunks = [
             (
-                "46bf3fe154737e93ae0eff2aec187c809fb1629ada4993faeea2fe26dd0d5baf",
+                "92b6aff49679f58d5c7d7c3538393f5a36fc7f9d1a29785f440756d13f8f6dc3",
                 261_168,
-                "a3725f533e826ae474b25ea2eb857d62c5e1cf64882be93a1056c0eb62b9ac11",
+                "cd415c501939964f01f0ac8ee3a7aac1fddaef3974a517acad754fde2bee6b5d",
             ),
             (
-                "deab8cdae151d2e2f65886fb780bdad604858223a5953983c036223ad19db378",
+                "d4bb913576a6d7bae7e96e61eb0972eacd35700841856800cccb41e714679714",
                 49,
                 "20578162ed575b928071a0600de4a91220d2df42058d97bffb1e91a865e4ef34",
             ),
@@ -2312,25 +2369,25 @@ mod tests {
 
         let seal = HeadRouteSeal::new(&key, genesis_hash);
         let opened = seal.open_under(SealLabel::Evidence, &first_blob)?;
-        assert_eq!(opened.len(), 2869);
+        assert_eq!(opened.len(), 3173);
         assert_eq!(
             sha256_hex(&opened),
-            "8077cfb48b4f5c7dd31b4f698d7f06223f8007de11411642fe42b7b713aebf40"
+            "a9d072ea442268bffbf45b2f087c6ccd551c8825b5929a3b6d2e3237e1f78207"
         );
-        // `A` is `tag` first, then `g`, `c`, `si`, `se`, `bh`: 2788 bytes.
-        assert_eq!(u32::from_be_bytes(opened[1..5].try_into()?), 2788);
+        // `A` is `tag` first, then `g`, `c`, `si`, `se`, `bh`: 3092 bytes.
+        assert_eq!(u32::from_be_bytes(opened[1..5].try_into()?), 3092);
         assert_eq!(opened[5..10], [0, 0, 0, 1, FOUNDING_TAG]);
         let ReadPost::First(first) = read_sealed(evidence_read(&seal), &seal, &first_blob)? else {
             return Err("Vector 120's first blob read as a single blob".into());
         };
         assert_eq!(
             hex::encode(&opened[opened.len() - 76..]),
-            "000000000003fc0100000002a3725f533e826ae474b25ea2eb857d62c5e1cf64882be93a1056c0eb62b9ac11\
+            "000000000003fc0100000002cd415c501939964f01f0ac8ee3a7aac1fddaef3974a517acad754fde2bee6b5d\
              20578162ed575b928071a0600de4a91220d2df42058d97bffb1e91a865e4ef34"
         );
         assert_eq!(
             hex::encode(first.manifest_hash),
-            "b5d9e3cd6b87f66e0091365aea0a3141f1b3e2121916a334c90083727556d55f"
+            "30139e1e4f6640aaceb0f298980603df14f1f3be3fce0e121f3c82e02b28154b"
         );
         let head: Vec<Vec<u8>> = evidence.head_fields().iter().map(|f| f.to_vec()).collect();
         assert_eq!(first.head_fields(), head.as_slice());
@@ -2351,6 +2408,30 @@ mod tests {
         let (first, _) = evidence_posted(&PlainSeal, evidence_read(&PlainSeal))?;
         assert_eq!(first.head_fields(), &tagged_head()[..]);
         assert_eq!(first.head_fields()[0], [FOUNDING_TAG]);
+        Ok(())
+    }
+
+    /// A first blob under the evidence seal whose `A` begins with tag 0x01
+    /// is refused with `TagMismatch` before any chunk: an equivocation
+    /// travels in the single form only (`09-security-model.md` §9.9.3 step
+    /// 1), and the same `A` with tag 0x04 reads.
+    #[test]
+    fn equivocation_first_blob_rejected() -> TestResult {
+        let first_blob = |tag: u8| -> TestResult<Vec<u8>> {
+            let mut head = Vec::new();
+            for field in
+                std::iter::once(&[tag][..]).chain(evidence_head().iter().map(Vec::as_slice))
+            {
+                head.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
+                head.extend_from_slice(field);
+            }
+            Ok(first_blob_bytes(&head, TWO_CHUNKS, 2, 2))
+        };
+        assert_eq!(
+            evidence_refusal(&first_blob(0x01)?),
+            Some(CarrierError::TagMismatch)
+        );
+        assert_eq!(evidence_refusal(&first_blob(FOUNDING_TAG)?), None);
         Ok(())
     }
 

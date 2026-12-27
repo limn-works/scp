@@ -302,7 +302,7 @@ impl ScpContextGenesis<'_> {
             context_mode: self.mode as u8,
             governance_policy_hash: jcs_sha256(self.governance)?,
             ceiling_policy: self.ceiling_policy as u8,
-            ceiling_hash: jcs_sha256(self.ceiling)?,
+            ceiling_hash: ceiling_hash(self.ceiling)?,
             parent_context_ids,
             parent_governance_hash,
             key_positions_hash: self.key_positions.hash(),
@@ -533,11 +533,11 @@ impl ScpContextExtension {
             return Err(ScpContextBindingError::GovernanceHashMismatch);
         }
 
-        // Rule 4a: ceiling hash. The ceiling is committed as a `CapabilityCeiling`
-        // (content-sorted set), so the hash is independent of the ordering of
-        // `params.ceiling`.
+        // Rule 4a: ceiling hash, over `capability_ceiling`'s RFC 8785 form,
+        // which sorts the entries, so the hash is independent of the ordering
+        // of `params.ceiling`.
         let ceiling = CapabilityCeiling::new(params.ceiling.iter().cloned());
-        let expected_ceiling = jcs_sha256(&ceiling)?;
+        let expected_ceiling = ceiling_hash(&ceiling)?;
         if self.ceiling_hash != expected_ceiling {
             return Err(ScpContextBindingError::CeilingHashMismatch);
         }
@@ -612,6 +612,14 @@ impl ScpContextExtension {
 /// Mirrors [`ParentGovernanceConfig::content_hash`](super::nesting::ParentGovernanceConfig::content_hash):
 /// JCS canonicalization for cross-implementation determinism, then SHA-256 over
 /// the canonical bytes.
+/// `SHA-256` of `capability_ceiling`'s RFC 8785 form (§5.13.3 rule 4).
+fn ceiling_hash(ceiling: &CapabilityCeiling) -> Result<[u8; 32], ScpContextBindingError> {
+    let bytes = ceiling
+        .rfc8785_form()
+        .map_err(|error| ScpContextBindingError::SerializationFailed(error.to_string()))?;
+    Ok(Sha256::digest(&bytes).into())
+}
+
 fn jcs_sha256<T: Serialize>(value: &T) -> Result<[u8; 32], ScpContextBindingError> {
     let bytes = crate::jcs::to_vec(value, crate::jcs::IntegerBound::Safe)
         .map_err(ScpContextBindingError::SerializationFailed)?;
@@ -962,13 +970,40 @@ mod tests {
         })
         .unwrap();
 
-        let bytes = crate::jcs::to_vec(&cap, crate::jcs::IntegerBound::Safe).unwrap();
-        let mut h = Sha256::new();
-        h.update(&bytes);
-        let mut expected = [0u8; 32];
-        expected.copy_from_slice(&h.finalize());
+        // §5.13.3 rule 4: an array of colon-form strings, ascending.
+        let expected: [u8; 32] = Sha256::digest(br#"["messages:read","messages:write"]"#).into();
 
         assert_eq!(ext.ceiling_hash, expected);
+    }
+
+    /// A ceiling whose `Custom` entry names a built-in has no
+    /// `ceiling_hash`: building the extension is refused with the binding's
+    /// serialization refusal, beside the built-in and alone.
+    #[test]
+    fn ceiling_hash_refuses_custom_sharing_a_built_in_name() {
+        let gov = governance();
+        for cap in [
+            ceiling(&[
+                Capability::MessagesRead,
+                Capability::Custom("messages:read".to_owned()),
+            ]),
+            ceiling(&[Capability::Custom("messages:read".to_owned())]),
+        ] {
+            let built = ScpContextExtension::for_root(ScpContextGenesis {
+                context_id: "ctx:r".to_owned(),
+                creator_did: creator(),
+                creation_timestamp_secs: TEST_T0,
+                mode: ContextMode::Encrypted,
+                governance: &gov,
+                ceiling_policy: CeilingPolicy::Immutable,
+                ceiling: &cap,
+                key_positions: &KeyPositions::default(),
+            });
+            assert!(matches!(
+                built,
+                Err(ScpContextBindingError::SerializationFailed(_))
+            ));
+        }
     }
 
     #[test]

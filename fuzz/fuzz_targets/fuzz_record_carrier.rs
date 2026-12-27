@@ -28,6 +28,7 @@
 //! `MAX_RECORD_CHUNK_BYTES`, and reads back whole through every carrier step.
 
 use libfuzzer_sys::fuzz_target;
+use scp_protocol::context::BASELINE_HASH_FORM_HEAD_LEN;
 use scp_protocol::context::evidence::{
     Evidence, FoundingCondition, FoundingEvidence, FoundingEvidenceFields,
 };
@@ -122,11 +123,22 @@ fn read_any(data: &[u8]) {
     }
 }
 
-/// Founding evidence of the second condition with every field empty: 53
-/// bytes of framing. The length the input picks goes into `operator_set`,
-/// so `A` holds the tag and five empty fields, within
+/// Founding evidence of the second condition with every field empty but
+/// `bh`, a hash form with no record signature: 53 bytes of framing and
+/// [`BH_LEN`]. The length the input picks goes into `operator_set`, so `A`
+/// holds the tag, four empty fields and `bh`, within
 /// `MAX_RECORD_HEAD_BYTES`.
-const EMPTY_EVIDENCE_LEN: usize = 53;
+const EMPTY_EVIDENCE_LEN: usize = 53 + BH_LEN;
+
+/// A baseline hash form with no record signature.
+const BH_LEN: usize = BASELINE_HASH_FORM_HEAD_LEN + 4;
+
+/// The hash form at `p_add` 0 with zero hashes and no record signature.
+fn empty_bh() -> Vec<u8> {
+    let mut bh = vec![0u8; BH_LEN];
+    bh[40..44].copy_from_slice(&9u32.to_be_bytes());
+    bh
+}
 
 fn round_trip(pick: [u8; 4]) {
     let span = 2 * MAX_RECORD_CHUNK_BYTES + 2 - EMPTY_EVIDENCE_LEN;
@@ -136,7 +148,7 @@ fn round_trip(pick: [u8; 4]) {
         c: vec![],
         si: vec![],
         se: vec![],
-        bh: vec![],
+        bh: empty_bh(),
         condition: FoundingCondition::OperatorSet {
             governance_state: vec![],
             host_assignments: vec![],
