@@ -844,6 +844,7 @@ TLS is required for all domain-based node connections (§9.13). Self-hosted node
 |-----------|---------------|-----------|-------------|
 | Domain-based | `.well-known/scp` or explicit URL | `wss://` | Yes (§9.13) |
 | Self-hosted, no domain | the source §9.13's criterion admits | `ws://` permitted | No |
+| Bootstrap or node-list node | `NODE_LIST_POINTER`, or an accepted `NodeListRecord` (`09-security-model.md` §9.6.3) | `ws://` permitted | No |
 | Self-hosted, with domain | Either | `wss://` | Yes |
 
 **Rationale.** TLS serves two purposes: confidentiality and server authentication.
