@@ -34,8 +34,8 @@ use super::host_assignment::{
 };
 use super::join_key::{HEAD_ROUTE_LABELS, JoinKey, JoinKeyError, JoinKeySeal, SealLabel};
 use super::record_carrier::{
-    CarrierError, CarrierKind, CloseNoticeKind, Form, FoundingEvidenceKind, HeadCheck, HeadRefusal,
-    OpenedPost, RecordSeal, RecordSealError, read_form, sealed,
+    CarrierError, CarrierKind, CloseNoticeKind, EvidenceKind, Form, HeadCheck, HeadRefusal,
+    OpenedLabel, OpenedPost, RecordSeal, RecordSealError, read_form, sealed,
 };
 use super::submission::{ItemBytes, ItemTooLong, check_item_len};
 use crate::bytes::Reader;
@@ -1014,8 +1014,8 @@ pub enum HeadRouteRecord {
     /// `SCP-CONTEXT-MISCONDUCT-SEAL-V1`; RCTX-061 decodes it.
     Misconduct(Vec<u8>),
     /// An opened evidence blob, single or first, under
-    /// `SCP-CONTEXT-EVIDENCE-SEAL-V1`, which only
-    /// `CarrierRead::FoundingEvidence` reads.
+    /// `SCP-CONTEXT-EVIDENCE-SEAL-V1`, which only `CarrierRead::Evidence`
+    /// reads, taking the row from the `tag` that begins it.
     Evidence(OpenedPost),
 }
 
@@ -1066,13 +1066,13 @@ fn read_opened(
     let record = match (label, form) {
         (SealLabel::Evidence, _) => {
             return Ok(HeadRouteRecord::Evidence(OpenedPost::new(
-                CarrierKind::FoundingEvidence,
+                OpenedLabel::Evidence,
                 opened,
             )));
         }
         (SealLabel::Close, Form::First(_)) => {
             return Ok(HeadRouteRecord::CloseFirst(OpenedPost::new(
-                CarrierKind::CloseNotice,
+                OpenedLabel::Close,
                 opened,
             )));
         }
@@ -1205,7 +1205,8 @@ impl<'a> HeadRouteSeal<'a> {
 }
 
 /// The label of each part of a carried kind at the head route: EVIDENCE at
-/// the route and EVIDENCE-CHUNK per chunk for evidence, CLOSE and
+/// the route and EVIDENCE-CHUNK per chunk for evidence of every tag
+/// (founding, drop and observation), CLOSE and
 /// CLOSE-CHUNK for a close notice. An invitation bundle travels under its
 /// own HPKE seal (§5.12.3.1), never under a join-time key.
 pub(crate) const fn carried_label(
@@ -1213,8 +1214,18 @@ pub(crate) const fn carried_label(
     part: sealed::Part,
 ) -> Result<SealLabel, RecordSealError> {
     match (kind, part) {
-        (CarrierKind::FoundingEvidence, sealed::Part::Route) => Ok(SealLabel::Evidence),
-        (CarrierKind::FoundingEvidence, sealed::Part::Chunk) => Ok(SealLabel::EvidenceChunk),
+        (
+            CarrierKind::FoundingEvidence
+            | CarrierKind::DropEvidence
+            | CarrierKind::ObservationEvidence,
+            sealed::Part::Route,
+        ) => Ok(SealLabel::Evidence),
+        (
+            CarrierKind::FoundingEvidence
+            | CarrierKind::DropEvidence
+            | CarrierKind::ObservationEvidence,
+            sealed::Part::Chunk,
+        ) => Ok(SealLabel::EvidenceChunk),
         (CarrierKind::CloseNotice, sealed::Part::Route) => Ok(SealLabel::Close),
         (CarrierKind::CloseNotice, sealed::Part::Chunk) => Ok(SealLabel::CloseChunk),
         (CarrierKind::InvitationBundle, _) => Err(RecordSealError),
@@ -1248,7 +1259,7 @@ impl sealed::SealBlobs for HeadRouteSeal<'_> {
     }
 }
 
-impl RecordSeal<FoundingEvidenceKind> for HeadRouteSeal<'_> {}
+impl RecordSeal<EvidenceKind> for HeadRouteSeal<'_> {}
 impl RecordSeal<CloseNoticeKind> for HeadRouteSeal<'_> {}
 
 #[cfg(test)]
