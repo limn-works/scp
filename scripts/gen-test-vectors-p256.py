@@ -4136,7 +4136,7 @@ def genesis_outlet_header() -> bytes:
 
 
 def genesis_params(outlets: list[str] | None = None) -> dict:
-    """The 38 fields of the Vector 101 and 111 context's genesis `ContextParams`
+    """The 39 fields of the Vector 101 and 111 context's genesis `ContextParams`
     (`05-contexts.md` §5.12.3.5). `roles` lists no built-in role (§5.5.1).
     `outlets` replaces the signed genesis outlet's entry, as `c_0` does
     (§5.4.1)."""
@@ -4164,6 +4164,7 @@ def genesis_params(outlets: list[str] | None = None) -> dict:
         "roles": [],
         "outlets": [genesis_outlet_header().hex()] if outlets is None else outlets,
         "outlet_registration_policy": {"rules": []},
+        "node_list": None,
         "ttl": 3600,
         "memory_scope": "Full",
         "governance": {"SingleAdmin": {"admin_did": admin_text}},
@@ -4214,7 +4215,7 @@ def context_params_c() -> bytes:
     """`c`, the RFC 8785 form of `genesis_params()`; `params_hash` is
     SHA-256(`c`) (`05-contexts.md` §5.12.3.5, §5.16.6)."""
     params = genesis_params()
-    assert len(params) == 38
+    assert len(params) == 39
     c = jcs(params)
     assert jcs(json.loads(c)) == c
     return c
@@ -4960,6 +4961,7 @@ def emit_founding_region_and_close() -> dict:
             [[admin_text, "admin"], [member_text, "member"]], key=lambda m: m[0].encode()
         ),
         "memory_scope": genesis_params()["memory_scope"],
+        "node_list": genesis_params()["node_list"],
         "outlet_policy": {"rules": []},
         "outlets": [header.hex()],
         "pseudonym_rotation": genesis_params()["pseudonym_rotation"],
