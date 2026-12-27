@@ -278,7 +278,7 @@ scp-event-log/default	real-backend	the crate declares no `default` feature; carg
 scp-ffi-common/custody	real-backend	callback-custody byte and string parsing helpers and the custody_file module, which opens the `encrypted_file` custody key file through the production `FileKeyCustody`; forwards `scp-platform/file`
 scp-ffi-common/default	real-backend	`["resolvers"]`; expands only to rows this registry lists
 scp-ffi-common/resolvers	real-backend	the full DID resolver implementations (`BridgeDidResolver`, `IdentityBackedDidResolver`) over scp-core, scp-identity, scp-event-log, scp-transport, scp-platform and scp-mcp
-scp-ffi-common/server	real-backend	the shared relay and node startup path for the bridges: scp-node, scp-transport with its `sqlite-blob` arm, scp-identity, and the three durability-only scp-platform rows; forwards no `testing` edge
+scp-ffi-common/server	real-backend	the shared relay and node startup path for the bridges: scp-node, scp-transport with its `sqlite-blob` arm, scp-identity, and the scp-platform rows `in-memory-storage` (durability-only), `file` and `encrypting` (real-backend); forwards no `testing` edge
 scp-ffi-napi/default	real-backend	`["server"]`; expands only to rows this registry lists
 scp-ffi-napi/server	real-backend	`["scp-ffi-common/server", "dep:scp-node"]`, the real node and relay startup path of the npm addon
 scp-ffi-napi/vendored-openssl	real-backend	forwards `scp-platform/vendored-openssl` for the npm addon
@@ -4711,9 +4711,18 @@ ROWS
   registry_classification_offenders \
     "$(printf '%s\n%s' "$PERMITTED_FEATURE_REGISTRY" "$registry_first_row")" >/dev/null; rc=$?
   expect "(registry) a duplicated row is REJECTED" "FAIL" "$rc"
-  same_string "$(printf '%s\n' "$PERMITTED_ALLOWLIST" | wc -l | tr -d ' ')" \
-    "$(printf '%s\n' "$PERMITTED_FEATURE_REGISTRY" | wc -l | tr -d ' ')"; rc=$?
+  # The registry's first column, computed without the `cut -f1` derivation, so a
+  # derivation that keeps one line per row but reads the wrong field (`cut -f2`)
+  # fails the comparison instead of matching a line count it always matches.
+  local registry_names="" registry_row
+  while IFS= read -r registry_row; do
+    registry_names+="${registry_row%%$'\t'*}"$'\n'
+  done <<< "$PERMITTED_FEATURE_REGISTRY"
+  registry_names="${registry_names%$'\n'}"
+  same_string "$PERMITTED_ALLOWLIST" "$registry_names"; rc=$?
   expect "(registry) the derived allowlist has one line per registry row" "PASS" "$rc"
+  same_string "$(printf '%s\n' "$PERMITTED_FEATURE_REGISTRY" | cut -f2)" "$registry_names"; rc=$?
+  expect "(registry) an allowlist derived from the second column is REJECTED" "FAIL" "$rc"
 
   echo ">> fixture: an scp-runtime* gating feature missing from NULLIFIER_CONTROL_FEATURES is REJECTED"
   runtime_gating_features_unlisted \
