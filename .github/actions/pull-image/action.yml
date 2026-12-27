@@ -1,0 +1,26 @@
+name: Pull a registry image by digest, retrying a failed pull
+description: >-
+  Pulls one image named by digest into the runner's Docker image store, making four
+  attempts with waits of 10, 20 and 30 seconds between them, and fails with a `::error::`
+  line naming the image after the last. One reset connection to a registry once failed a
+  merge-queue job whose `docker run` pulled its image implicitly with one attempt. A later
+  `docker run` or `docker create` of the same reference finds the image present and fetches
+  nothing, and buildx's docker-container driver starts buildkit from the local copy when its
+  own pull fails. Check `image-pull` in scripts/tests/ci-gate/ci_gate_selftest.py fails a
+  workflow step that runs, creates or pulls an image, or starts buildkit from one, unless
+  an earlier step of its job pulled that image through this action under the same `if:`.
+  pull.sh beside this file states every failure it reports.
+inputs:
+  image:
+    description: >-
+      The image reference, ending in `@sha256:` and 64 lowercase hex digits; pull.sh
+      refuses any other reference before it pulls.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Pull the image, retrying a failed pull
+      shell: bash
+      env:
+        PULL_IMAGE: ${{ inputs.image }}
+      run: bash "$GITHUB_ACTION_PATH/pull.sh" "$PULL_IMAGE"

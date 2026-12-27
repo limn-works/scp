@@ -434,6 +434,23 @@ nothing:
                runs android-sdk's install.py main over a planted SDK root, fails a
                job in which a step before android-sdk writes under the SDK root,
                and runs guard.py against a planted tool cache.
+  image-pull   A merge-queue job started a digest-pinned postgres image with
+               `docker run -d`, which pulled it implicitly with one attempt,
+               and the job died on `read: connection reset by peer` (exit 125)
+               after every test before it had passed; the queue then removed
+               a pull request that did not touch the step. The check fails a
+               step that runs `docker run` or `docker create` on an image, or
+               starts buildkit from one through setup-buildx-action, unless an
+               earlier step of its job used `.github/actions/pull-image` (four
+               attempts, waits of 10, 20 and 30 s) with that image and no `if:`
+               or the same `if:`. It also fails `docker pull` in any step, a
+               `--pull` that forces a second fetch, a pull-image input not
+               named by digest, and a docker run, create or pull in a tracked
+               shell script other than the action's pull.sh. It runs pull.sh
+               with `docker` and `sleep` stubbed and fails unless it retries,
+               stops at the first success, names the image in a `::error::`
+               line after the fourth failure, and refuses an undigested image
+               before pulling.
   test-prebuild
                The typescript-wasm suite built its `--features testing` wasm
                from a bun `beforeAll` hook whose limit was 120 s. Bun kills a
@@ -13763,14 +13780,16 @@ def docker_image(arguments: list[str]) -> tuple[str | None, str | None]:
     return None, "no image"
 
 
-def docker_gaps(label: str, script: str, step: dict, job: dict | None) -> list[str]:
-    """Each docker command in a script that is not permitted or pulls an unpinned image."""
-    gaps, parsed = [], 0
+def docker_commands(script: str) -> list[list[str]]:
+    """The arguments of each docker command a script runs, from its subcommand on.
+
+    `docker image pull` and `docker container run` read as `pull` and `run`.
+    """
+    found = []
     for line in logical_lines(script):
         for word, rest in command_words(line) or []:
             if posixpath.basename(word) != "docker":
                 continue
-            parsed += 1
             arguments = []
             for token in rest:
                 if token in SHELL_SEPARATORS:
@@ -13778,23 +13797,33 @@ def docker_gaps(label: str, script: str, step: dict, job: dict | None) -> list[s
                 arguments.append(token)
             if arguments[:1] == ["image"] or arguments[:1] == ["container"]:
                 arguments = arguments[1:]
-            subcommand = arguments[0] if arguments else ""
-            if subcommand not in DOCKER_SUBCOMMANDS:
-                gaps.append(
-                    f"{label} runs `docker {subcommand}`, which DOCKER_SUBCOMMANDS does not "
-                    "permit"
-                )
-                continue
-            if subcommand not in DOCKER_PULLING:
-                continue
-            image, why = docker_image(arguments)
-            if image is None:
-                gaps.append(f"{label} runs `docker {subcommand}` whose image is unreadable: {why}")
-            elif not image_pinned(image, step, job):
-                gaps.append(
-                    f"{label} runs `docker {subcommand}` on {image!r}, not named by digest "
-                    "(`@sha256:`), so Docker checks nothing it pulls"
-                )
+            found.append(arguments)
+    return found
+
+
+def docker_gaps(label: str, script: str, step: dict, job: dict | None) -> list[str]:
+    """Each docker command in a script that is not permitted or pulls an unpinned image."""
+    gaps = []
+    commands = docker_commands(script)
+    parsed = len(commands)
+    for arguments in commands:
+        subcommand = arguments[0] if arguments else ""
+        if subcommand not in DOCKER_SUBCOMMANDS:
+            gaps.append(
+                f"{label} runs `docker {subcommand}`, which DOCKER_SUBCOMMANDS does not "
+                "permit"
+            )
+            continue
+        if subcommand not in DOCKER_PULLING:
+            continue
+        image, why = docker_image(arguments)
+        if image is None:
+            gaps.append(f"{label} runs `docker {subcommand}` whose image is unreadable: {why}")
+        elif not image_pinned(image, step, job):
+            gaps.append(
+                f"{label} runs `docker {subcommand}` on {image!r}, not named by digest "
+                "(`@sha256:`), so Docker checks nothing it pulls"
+            )
     mentioned = len(DOCKER_WORD.findall(script_text(script)))
     if mentioned != parsed:
         gaps.append(
@@ -15616,6 +15645,407 @@ def run_verified_download(inputs: Inputs) -> None:
     check_verified_downloads(inputs.documents)
 
 
+PULL_IMAGE_ACTION = "./.github/actions/pull-image"
+PULL_IMAGE_SCRIPT = REPO / ".github/actions/pull-image/pull.sh"
+BUILDX_ACTION = "docker/setup-buildx-action"
+# CRITERION for image-pull: Docker fetches a registry image for a workflow step only
+# through PULL_IMAGE_ACTION, whose pull.sh makes four attempts. So, in every workflow job
+# and local action: a step that runs `docker run` or `docker create` on an image, or
+# starts buildkit from one through BUILDX_ACTION's docker-container driver, comes after a
+# step that uses PULL_IMAGE_ACTION with that image and carries either no `if:` or the
+# same `if:`; no step runs `docker pull`, and no `docker run` or `docker create` passes a
+# `--pull` other than `missing` or `never`; every image PULL_IMAGE_ACTION is given is
+# named by digest; and no tracked shell script under .github/ or scripts/ but pull.sh
+# runs, creates or pulls an image, because a step that starts a script hides its docker
+# commands from this check.
+#
+# OUTSIDE THE CRITERION, each fetched with retries by the program that fetches it:
+#   the image of a `docker://` step, of a job `container:` and of each `services:` entry:
+#             the runner pulls each before the job's first step, so no step can pull it
+#             first, and it makes three attempts (`while (retryCount < 3)` in
+#             src/Runner.Worker/ActionManager.cs and ContainerOperationProvider.cs of
+#             actions/runner);
+#   every Dockerfile `FROM` docker/build-push-action builds, which buildkit fetches inside
+#             its own container and retries on a transient network error
+#             (util/resolver/retryhandler of moby/buildkit).
+#
+# INDICATORS, not the criterion: the command forms docker_commands reads, the `driver:`
+# and `driver-opts: image=` inputs of BUILDX_ACTION, and the `.sh` suffix of a script.
+
+
+def docker_pull_policy(arguments: list[str]) -> str:
+    """The `--pull` value a `docker run|create` passes before its image; `missing` if none."""
+    index = 1
+    while index < len(arguments):
+        word = arguments[index]
+        if not word.startswith("-") or word == "-":
+            break
+        flag, has_value, value = word.partition("=")
+        if flag == "--pull":
+            if has_value:
+                return value
+            return arguments[index + 1] if index + 1 < len(arguments) else ""
+        index += 2 if flag in DOCKER_VALUE_FLAGS and not has_value else 1
+    return "missing"
+
+
+def step_condition(step: dict) -> str:
+    """A step's `if:`, whitespace collapsed; empty when it has none."""
+    return " ".join(str(step.get("if") or "").split())
+
+
+def image_pull_gaps(where: str, steps: object, job: dict | None = None) -> list[str]:
+    """Each step under `where` that makes Docker fetch an image outside PULL_IMAGE_ACTION."""
+    steps = steps if isinstance(steps, list) else []
+    gaps: list[str] = []
+    pulled: list[tuple[str, str]] = []
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        label = f"{where} step {index} ({step.get('name') or step_uses(step) or 'run'})"
+        condition = step_condition(step)
+        uses = step_uses(step)
+        if uses == PULL_IMAGE_ACTION:
+            image = str((step.get("with") or {}).get("image") or "")
+            values = image_values(image, step, job) if image else []
+            if not values or not all(PINNED_IMAGE.search(v) for v in values):
+                gaps.append(
+                    f"{label} gives {PULL_IMAGE_ACTION} the image {image!r}, which is not "
+                    "named by digest"
+                )
+            pulled += [(value, condition) for value in values]
+            continue
+        needed: list[tuple[str, str]] = []
+        for arguments in docker_commands(str(step.get("run") or "")):
+            subcommand = arguments[0] if arguments else ""
+            if subcommand == "pull":
+                gaps.append(
+                    f"{label} runs `docker pull`, which makes one attempt; pull through "
+                    f"{PULL_IMAGE_ACTION}"
+                )
+                continue
+            if subcommand not in ("run", "create"):
+                continue
+            policy = docker_pull_policy(arguments)
+            if policy not in ("missing", "never"):
+                gaps.append(
+                    f"{label} runs `docker {subcommand} --pull {policy}`, which fetches the "
+                    "image again with one attempt"
+                )
+            image, why = docker_image(arguments)
+            if image is None:
+                gaps.append(f"{label} runs `docker {subcommand}` whose image is unreadable: {why}")
+                continue
+            needed += [(value, f"`docker {subcommand}`") for value in image_values(image, step, job)]
+        if action_name(uses) == BUILDX_ACTION:
+            inputs = step.get("with") or {}
+            if str(inputs.get("driver") or "docker-container") != "docker":
+                match = re.search(r"(?:^|[\s,])image=(\S+)", str(inputs.get("driver-opts") or ""))
+                if match is None:
+                    gaps.append(
+                        f"{label} starts buildkit from its driver's default image, which the "
+                        "driver pulls with one attempt; name it in `driver-opts: image=` and "
+                        f"pull it through {PULL_IMAGE_ACTION} first"
+                    )
+                else:
+                    needed.append((match.group(1).rstrip(","), "buildkit"))
+        for image, what in needed:
+            if not any(value == image and held in ("", condition) for value, held in pulled):
+                gaps.append(
+                    f"{label} starts {what} on {image!r}, which no earlier "
+                    f"{PULL_IMAGE_ACTION} step pulls with no `if:` or with this step's "
+                    f"`if:` {condition!r}, so Docker pulls it with one attempt"
+                )
+    return gaps
+
+
+def tracked_shell_scripts() -> list[Path]:
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--", ":(glob).github/**/*.sh", ":(glob)scripts/**/*.sh"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return [REPO / path for path in listed.split("\0") if path]
+
+
+def script_image_gaps(where: str, text: str) -> list[str]:
+    """Each docker command in a shell script that runs, creates or pulls an image."""
+    return [
+        f"{where} runs `docker {arguments[0]}`; a step that starts the script hides it from "
+        f"the image-pull check, so run it in the step after a {PULL_IMAGE_ACTION} step"
+        for arguments in docker_commands(text)
+        if arguments[:1] and arguments[0] in DOCKER_PULLING
+    ]
+
+
+def tree_image_pull_gaps(documents: list[tuple[Path, dict]]) -> tuple[list[str], int, int]:
+    """Every image-pull gap in the tree, with the pull-image uses and image starts it read."""
+    gaps, pulls, starts = [], 0, 0
+    for where, steps, job in download_step_lists(documents):
+        gaps += image_pull_gaps(where, steps, job)
+        for step in steps if isinstance(steps, list) else []:
+            if not isinstance(step, dict):
+                continue
+            pulls += step_uses(step) == PULL_IMAGE_ACTION
+            starts += sum(
+                1
+                for arguments in docker_commands(str(step.get("run") or ""))
+                if arguments[:1] in (["run"], ["create"])
+            )
+            starts += action_name(step_uses(step)) == BUILDX_ACTION
+    for script in tracked_shell_scripts():
+        if script != PULL_IMAGE_SCRIPT:
+            gaps += script_image_gaps(str(script.relative_to(REPO)), script.read_text())
+    return gaps, pulls, starts
+
+
+PULL_STUB_DOCKER = """#!/bin/sh
+echo "$*" >> "$STUB_STATE/docker"
+count=$(( $(cat "$STUB_STATE/count" 2>/dev/null || echo 0) + 1 ))
+echo "$count" > "$STUB_STATE/count"
+if [ "$count" -le "${STUB_FAIL_PULLS:-0}" ]; then
+  echo 'docker: failed to copy: read: connection reset by peer' >&2
+  exit 1
+fi
+"""
+PULL_STUB_SLEEP = """#!/bin/sh
+echo "$1" >> "$STUB_STATE/sleeps"
+"""
+
+
+def run_pull_script(
+    args: list[str], fail_pulls: int
+) -> tuple[subprocess.CompletedProcess[str], list[str], list[str]]:
+    """Run pull.sh with `docker` and `sleep` stubbed; return its result, docker calls, sleeps.
+
+    The stub docker fails its first `fail_pulls` calls with the error a reset connection
+    printed, and records every call; the stub sleep records the seconds it was asked for.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        stubs, state = root / "bin", root / "state"
+        stubs.mkdir()
+        state.mkdir()
+        for name, text in (("docker", PULL_STUB_DOCKER), ("sleep", PULL_STUB_SLEEP)):
+            (stubs / name).write_text(text)
+            (stubs / name).chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{stubs}:{os.environ['PATH']}",
+            "STUB_STATE": str(state),
+            "STUB_FAIL_PULLS": str(fail_pulls),
+        }
+        result = subprocess.run(
+            ["bash", str(PULL_IMAGE_SCRIPT), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+            check=False,
+        )
+
+        def lines(name: str) -> list[str]:
+            path = state / name
+            return path.read_text().splitlines() if path.is_file() else []
+
+        return result, lines("docker"), lines("sleeps")
+
+
+def check_pull_script() -> None:
+    image = "quay.io/pypa/manylinux_2_28_x86_64:2026.10.31-1@sha256:" + "0" * 64
+    result, calls, sleeps = run_pull_script([image], 0)
+    check(
+        "pull.sh pulls once and waits for nothing when the first pull succeeds",
+        result.returncode == 0 and calls == [f"pull {image}"] and sleeps == [],
+        f"rc={result.returncode} calls={calls} sleeps={sleeps} out={result.stdout}",
+    )
+    result, calls, sleeps = run_pull_script([image], 2)
+    check(
+        "pull.sh retries two failed pulls after 10 and 20 seconds and stops at the success",
+        result.returncode == 0 and len(calls) == 3 and sleeps == ["10", "20"],
+        f"rc={result.returncode} calls={calls} sleeps={sleeps} out={result.stdout}",
+    )
+    result, calls, sleeps = run_pull_script([image], 99)
+    check(
+        "pull.sh fails after four failed pulls, waiting 10, 20 and 30 seconds, with a "
+        "::error:: line naming the image",
+        result.returncode == 1
+        and len(calls) == 4
+        and sleeps == ["10", "20", "30"]
+        and f"::error::{image}: every pull attempt failed" in result.stdout,
+        f"rc={result.returncode} calls={calls} sleeps={sleeps} out={result.stdout}",
+    )
+    for name, args in {
+        "an image named by tag": ["postgres:16.4"],
+        "a digest one hex digit short": ["postgres@sha256:" + "0" * 63],
+        "an upper-case digest": ["postgres@sha256:" + "A" * 64],
+        "no image": [],
+        "two images": [image, image],
+    }.items():
+        result, calls, _ = run_pull_script(args, 0)
+        check(
+            f"pull.sh refuses {name} before it pulls",
+            result.returncode == 2 and calls == [] and "::error::" in result.stdout,
+            f"rc={result.returncode} calls={calls} out={result.stdout}",
+        )
+
+
+def check_image_pulls(documents: list[tuple[Path, dict]]) -> None:
+    gaps, pulls, starts = tree_image_pull_gaps(documents)
+    check(
+        "every image a workflow step starts was pulled first through the retried pull",
+        not gaps,
+        "; ".join(gaps),
+    )
+    check(
+        "the image-pull check read pull-image uses and image starts in the tree",
+        pulls > 0 and starts > 0,
+        f"read {pulls} pull-image uses and {starts} image starts",
+    )
+    digest = "@sha256:" + "0" * 64
+    sha = "0" * 40
+    postgres = "postgres:16.4" + digest
+    s3 = "adobe/s3mock:4.7.0" + digest
+    buildkit = "mirror.gcr.io/moby/buildkit:buildx-stable-1" + digest
+
+    def pull(image: str, condition: str | None = None) -> dict:
+        step = {"uses": PULL_IMAGE_ACTION, "with": {"image": image}}
+        if condition is not None:
+            step["if"] = condition
+        return step
+
+    def buildx(opts: str | None, driver: str | None = None) -> dict:
+        inputs = {}
+        if opts is not None:
+            inputs["driver-opts"] = opts
+        if driver is not None:
+            inputs["driver"] = driver
+        return {"uses": f"{BUILDX_ACTION}@{sha}", "with": inputs}
+
+    matrix_job = {"strategy": {"matrix": {"include": [
+        {"image": "quay.io/pypa/manylinux_2_28_x86_64" + digest},
+        {"image": "quay.io/pypa/manylinux_2_28_aarch64" + digest},
+    ]}}}
+    by_matrix = {"env": {"IMAGE": "${{ matrix.image }}"}, "run": 'docker run --rm "$IMAGE" true'}
+    planted: dict[str, tuple[list, dict | None]] = {
+        "a bare docker run of an image named by digest": (
+            [{"run": f"docker run -d --name db {postgres}"}], None
+        ),
+        "a docker run of an image another pull-image step pulled": (
+            [pull(s3), {"run": f"docker run -d {postgres}"}], None
+        ),
+        "a docker run before the pull-image step": (
+            [{"run": f"docker run -d {postgres}"}, pull(postgres)], None
+        ),
+        "a docker run under another `if:` than its pull": (
+            [pull(postgres, "matrix.group == 'a'"),
+             {"if": "matrix.group == 'b'", "run": f"docker run -d {postgres}"}],
+            None,
+        ),
+        "a docker run with no `if:` after a conditional pull": (
+            [pull(postgres, "matrix.group == 'a'"), {"run": f"docker run -d {postgres}"}],
+            None,
+        ),
+        "a docker create with no pull": ([{"run": f"docker create {postgres}"}], None),
+        "a docker container run with no pull": (
+            [{"run": f"docker container run {postgres}"}], None
+        ),
+        "a docker run inside a loop with no pull": (
+            [{"run": f"for _ in 1 2; do docker run --rm {postgres} true && break; done"}],
+            None,
+        ),
+        "a docker pull in a run step": ([{"run": f'docker pull "{postgres}"'}], None),
+        "a retried docker pull loop in a run step": (
+            [{"env": {"IMAGE": postgres},
+              "run": 'for a in 1 2 3 4; do if docker pull "$IMAGE"; then exit 0; fi; done'}],
+            None,
+        ),
+        "a docker image pull in a run step": ([{"run": f"docker image pull {postgres}"}], None),
+        "a docker run --pull=always after its pull": (
+            [pull(postgres), {"run": f"docker run --pull=always {postgres}"}], None
+        ),
+        "a docker run --pull always after its pull": (
+            [pull(postgres), {"run": f"docker run --pull always {postgres}"}], None
+        ),
+        "a docker run through an unset variable": (
+            [pull(postgres), {"run": 'docker run "$IMAGE"'}], None
+        ),
+        "a pull-image step given an image by tag": ([pull("postgres:16.4")], None),
+        "a pull-image step given no image": ([{"uses": PULL_IMAGE_ACTION}], None),
+        "a matrix docker run whose pull names one value": (
+            [pull("quay.io/pypa/manylinux_2_28_x86_64" + digest), by_matrix], matrix_job
+        ),
+        "setup-buildx whose image no step pulled": ([buildx(f"image={buildkit}")], None),
+        "setup-buildx after a pull of another image": (
+            [pull(postgres), buildx(f"image={buildkit}")], None
+        ),
+        "setup-buildx with its driver's default image": ([buildx(None)], None),
+    }
+    for name, (steps, job) in planted.items():
+        check(
+            f"image-pull reports {name}",
+            bool(image_pull_gaps("planted", steps, job)),
+            f"{steps} went unreported",
+        )
+    controls: dict[str, tuple[list, dict | None]] = {
+        "two docker runs after their two pulls under the same `if:`": (
+            [pull(postgres, "matrix.group == 'transport-blob'"),
+             pull(s3, "matrix.group == 'transport-blob'"),
+             {"if": "matrix.group == 'transport-blob'",
+              "run": f"docker run -d --name db -p 127.0.0.1:5432:5432 -e A=b {postgres}\n"
+                     f"docker run -d --name s3 {s3}\n"
+                     "docker exec db pg_isready -U postgres"}],
+            None,
+        ),
+        "a conditional docker run after an unconditional pull": (
+            [pull(postgres), {"if": "always()", "run": f"docker run --rm {postgres} true"}],
+            None,
+        ),
+        "a docker run of an env image after its pull": (
+            [pull(postgres), {"env": {"IMAGE": postgres}, "run": 'docker run --rm "$IMAGE"'}],
+            None,
+        ),
+        "a docker run --pull=never after its pull": (
+            [pull(postgres), {"run": f"docker run --pull=never {postgres}"}], None
+        ),
+        "a matrix docker run after a matrix pull": (
+            [pull("${{ matrix.image }}"), by_matrix], matrix_job
+        ),
+        "setup-buildx after a pull of its image": (
+            [pull(buildkit), buildx(f"image={buildkit}\n")], None
+        ),
+        "setup-buildx with the docker driver": ([buildx(None, "docker")], None),
+        "docker commands that start no image": (
+            [{"run": "docker exec db true\ndocker inspect x\ndocker rm -f db"}], None
+        ),
+    }
+    for name, (steps, job) in controls.items():
+        check(
+            f"image-pull does not report {name}",
+            not image_pull_gaps("control", steps, job),
+            f"{image_pull_gaps('control', steps, job)}",
+        )
+    check(
+        "image-pull reports a shell script that runs an image",
+        bool(script_image_gaps("planted.sh", f"set -e\ndocker run --rm {postgres} true\n")),
+    )
+    check(
+        "image-pull does not report a shell script whose docker commands start no image",
+        not script_image_gaps("control.sh", "docker exec db true\n"),
+    )
+    check_pull_script()
+
+
+def run_image_pull(inputs: Inputs) -> None:
+    print(
+        "image-pull — every image a workflow step starts is pulled first by the one "
+        "retried pull"
+    )
+    check_image_pulls(inputs.documents)
+
+
 UNIFFI_BINDGEN_SCRIPT = REPO / "scripts" / "uniffi-bindgen.sh"
 UNIFFI_BINDGEN_LOCK = REPO / "tools" / "uniffi-bindgen" / "Cargo.lock"
 
@@ -17398,6 +17828,7 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
     "push-skips": run_push_skips,
     "filter-key": run_filter_key,
     "verified-download": run_verified_download,
+    "image-pull": run_image_pull,
     "test-prebuild": run_test_prebuild,
     "uniffi-bindgen-script": run_uniffi_bindgen_script,
     "module-names": run_module_names,
@@ -17463,6 +17894,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
         "push-skips",
         "filter-key",
         "verified-download",
+        "image-pull",
         "test-prebuild",
         "uniffi-bindgen-script",
         "module-names",
