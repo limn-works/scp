@@ -370,6 +370,59 @@ fn merge_closes_every_earlier_epoch() -> TestResult {
     Ok(())
 }
 
+/// A Remove alone closes no entry (§9.7.1, "Closing"): `NotHeld`, the
+/// standing of an identity whose last leaf F removed, leaves its earlier
+/// entries open. Another stale cause and a contest close them.
+#[test]
+fn remove_alone_closes_no_entry() -> TestResult {
+    let x = Signer::x()?;
+    let y = Signer::y()?;
+    let both = LeafMap::new(BTreeMap::from([
+        (3, x.entry(LeafStatus::Current)),
+        (4, y.entry(LeafStatus::Current)),
+    ]));
+    let only_y = LeafMap::new(BTreeMap::from([(4, y.entry(LeafStatus::Current))]));
+    let x_is = |standing: LeafStanding| {
+        let x = x.identifier;
+        move |key: AttestedKey<'_>| {
+            if *key.identifier == x {
+                standing
+            } else {
+                LeafStanding::Current
+            }
+        }
+    };
+    let cases = [
+        (
+            only_y.clone(),
+            LeafStanding::Stale(StaleCause::NotHeld),
+            false,
+        ),
+        (
+            only_y.clone(),
+            LeafStanding::Stale(StaleCause::NotCurrentInRole),
+            true,
+        ),
+        (only_y, LeafStanding::Contested, true),
+    ];
+    for (f_map, standing, closed) in cases {
+        let mut maps = LeafMaps::default();
+        maps.install(6, both.clone())?;
+        maps.merge(7, f_map, x_is(standing))?;
+        let at = |leaf_index| HeldRef {
+            epoch: 6,
+            leaf_index,
+        };
+        assert_eq!(
+            maps.lookup(at(3)).map(|e| e.closed),
+            Some(closed),
+            "{standing:?}"
+        );
+        assert_eq!(maps.lookup(at(4)).map(|e| e.closed), Some(false));
+    }
+    Ok(())
+}
+
 /// One entry encodes to the layout `BE32(count) ‖ BE32(index) ‖ identifier
 /// ‖ active_key ‖ status ‖ closed`, written out by hand here.
 #[test]

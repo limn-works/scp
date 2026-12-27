@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 
 use openmls::prelude::{LeafNodeIndex, StagedCommit};
 use openmls_traits::OpenMlsProvider;
-use scp_protocol::context::key_positions::{AttestedKey, LeafStanding};
+use scp_protocol::context::key_positions::{AttestedKey, LeafRole, LeafStanding};
 use scp_protocol::context::tree_key::{
     EpochAlreadyMapped, LeafMap, LeafMapDecodeError, LeafMapEntry, LeafMaps,
 };
@@ -204,6 +204,11 @@ fn write_leaf_maps(group: &ScpMlsGroup, maps: &LeafMaps) -> Result<(), LeafMapEr
 /// its `0xFF03` attestation binds, at the standing `standing` gives that
 /// attested key (§9.7.1, "The leaf map": "The identifier and `active_key`
 /// come from that leaf's `0xFF03` attestation").
+///
+/// The context leaf, whose attestation names `#host`, gets no entry, so
+/// the tree-key arm rejects every signature from it (§9.7.1, "The leaf
+/// map"). The decision reads the decoded attestation's role, never
+/// `standing`.
 fn tree_map(
     group: &ScpMlsGroup,
     standing: &impl Fn(AttestedKey<'_>) -> LeafStanding,
@@ -219,6 +224,9 @@ fn tree_map(
         let attestation = LeafAttestation::extract(leaf.extensions())
             .map_err(|error| LeafMapError::LeafAttestation { leaf_index, error })?
             .ok_or(LeafMapError::LeafNotAttested { leaf_index })?;
+        if attestation.role == LeafRole::Host {
+            continue;
+        }
         let entry = LeafMapEntry::from_attested(attestation.attested_key(), standing)
             .ok_or(LeafMapError::LeafKeyNotP256 { leaf_index })?;
         entries.insert(leaf_index, entry);
@@ -288,6 +296,11 @@ pub fn install_leaf_map(
 ///   whose key pair the group no longer holds, and the group keeps the key
 ///   pair of every own Update proposal it has queued; openmls's merge fails
 ///   only when the in-memory storage cannot encode a value openmls built;
+/// - `select_signer`, which runs after openmls's merge, refuses with
+///   [`MlsError::InvalidSigner`] only when the own leaf's key changed to
+///   one the group holds no key pair for. The own leaf's key changes only
+///   through an own Update proposal, whose key pair `check_held` confirmed
+///   before the merge, and a member F removed has no own leaf and passes;
 /// - [`LeafMapError::LeafNotAttested`], [`LeafMapError::LeafAttestation`]
 ///   and [`LeafMapError::LeafKeyNotP256`] need an occupied leaf whose
 ///   `0xFF03` is absent, undecodable or not under P-256, which

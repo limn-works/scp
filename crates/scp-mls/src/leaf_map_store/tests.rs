@@ -11,7 +11,7 @@ use scp_clock::SystemClock;
 use scp_crypto::SignError;
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_did::{DID, Identifier, SigningKeyId};
-use scp_protocol::context::key_positions::{KeyPositions, StaleCause};
+use scp_protocol::context::key_positions::{KeyPositions, LeafRole, StaleCause};
 use scp_protocol::context::params::{CeilingPolicy, ContextMode};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::context::tree_key::{
@@ -37,14 +37,20 @@ const DIGEST: [u8; 32] = [0x5C; 32];
 
 /// An identity's `#active` P-256 key, the port its leaf attestation is
 /// signed through.
+/// A clone holds the same key, so a second device of one identity signs
+/// under it.
+#[derive(Clone)]
 struct Port {
-    key: P256SecretKey,
+    key: std::sync::Arc<P256SecretKey>,
 }
 
 impl Port {
     fn new() -> Self {
         Self {
-            key: P256SecretKey::from_seed(SeedLabel::TestVectorKey, &rand::random()),
+            key: std::sync::Arc::new(P256SecretKey::from_seed(
+                SeedLabel::TestVectorKey,
+                &rand::random(),
+            )),
         }
     }
 }
@@ -195,8 +201,24 @@ async fn add(
     removed: &[u32],
     standing: impl Fn(AttestedKey<'_>) -> LeafStanding + Copy,
 ) -> TestResult<Member> {
-    let port = Port::new();
-    let identifier = Identifier::from_bytes(rand::random());
+    add_as(
+        host,
+        removed,
+        standing,
+        Identifier::from_bytes(rand::random()),
+        Port::new(),
+    )
+    .await
+}
+
+/// [`add`] for the identity `identifier`, whose `#active` port is `port`.
+async fn add_as(
+    host: &mut Member,
+    removed: &[u32],
+    standing: impl Fn(AttestedKey<'_>) -> LeafStanding + Copy,
+    identifier: Identifier,
+    port: Port,
+) -> TestResult<Member> {
     let minted = mint_attested_key_package(KeyPackageMint {
         identifier: &identifier,
         wrapping_key: &wrapping_key(),
@@ -308,7 +330,8 @@ fn closed(group: &ScpMlsGroup, leaf_index: u32, epoch: u64) -> TestResult<Option
 }
 
 /// The map `group`'s current tree attests, read leaf by leaf from each
-/// occupied leaf's `0xFF03`, every entry at `status` and open.
+/// occupied leaf's `0xFF03` but the `#host` context leaf's, every entry at
+/// `status` and open.
 fn attested_map(
     group: &ScpMlsGroup,
     status: impl Fn(&Identifier) -> LeafStatus,
@@ -318,6 +341,9 @@ fn attested_map(
     for member in inner.members() {
         let leaf = inner.public_group().leaf(member.index).ok_or("no leaf")?;
         let attestation = LeafAttestation::extract(leaf.extensions())?.ok_or("no 0xFF03")?;
+        if attestation.role == LeafRole::Host {
+            continue;
+        }
         let key = attestation.attested_key();
         entries.insert(
             member.index.u32(),
@@ -642,7 +668,8 @@ async fn injected_failure_leaves_neither() -> TestResult {
 
 /// Criterion 3, "with a crash injected after F's merge transaction commits,
 /// the restarted member holds every closing mark F caused": F makes Bob's
-/// key stale, and closes his entries, and only his, in every earlier epoch.
+/// key stale and closes his entries in every earlier epoch. The context
+/// leaf has no entry in any epoch (§9.7.1, "The leaf map").
 #[tokio::test]
 async fn crash_after_f_keeps_every_mark() -> TestResult {
     let mut pair = Pair::new().await?;
@@ -654,11 +681,7 @@ async fn crash_after_f_keeps_every_mark() -> TestResult {
         assert_eq!(restored.epoch()?, 3);
         for (epoch, mark) in [(1, Some(true)), (2, Some(true)), (3, Some(false))] {
             assert_eq!(closed(&restored, bob_leaf, epoch)?, mark, "epoch {epoch}");
-            assert_eq!(
-                closed(&restored, host_leaf, epoch)?,
-                Some(false),
-                "epoch {epoch}"
-            );
+            assert_eq!(closed(&restored, host_leaf, epoch)?, None, "epoch {epoch}");
         }
     }
     Ok(())
@@ -881,4 +904,136 @@ fn staged_merge_error_converts_to_leaf_map_error() {
         matches!(&converted, MlsError::LeafMap(LeafMapError::Storage(m)) if m == "storage lock poisoned"),
         "{converted:?}"
     );
+}
+
+/// The host's Commit that removes `removed` and adds nothing, merged on the
+/// host through the store under `standing`.
+async fn host_removes(
+    host: &mut Member,
+    removed: &[u32],
+    standing: impl Fn(AttestedKey<'_>) -> LeafStanding + Copy,
+) -> TestResult {
+    let removed: Vec<LeafNodeIndex> = removed.iter().copied().map(LeafNodeIndex::new).collect();
+    host_commits(host, |builder| builder.propose_removals(removed.clone())).await?;
+    merge_own_pending_with_leaf_map(&mut host.group, standing)?;
+    Ok(())
+}
+
+/// `identifier`'s key stands at `cause` in F; every other key is current.
+fn stale_by(
+    identifier: Identifier,
+    cause: StaleCause,
+) -> impl Fn(AttestedKey<'_>) -> LeafStanding + Copy {
+    move |key| {
+        if *key.identifier == identifier {
+            LeafStanding::Stale(cause)
+        } else {
+            LeafStanding::Current
+        }
+    }
+}
+
+/// The context leaf gets no entry (§9.7.1, "The leaf map"): a host-key
+/// signature from it, naming its leaf operator and `#active`, is refused
+/// with `NoEntry`, under a standing function that makes every key current.
+#[tokio::test]
+async fn the_context_leaf_has_no_entry() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let host_leaf = pair.host.leaf()?;
+    for group in [&pair.host.group, &pair.bob.group] {
+        assert_eq!(
+            read_leaf_maps(group)?
+                .iter()
+                .find(|(epoch, _)| *epoch == 1)
+                .and_then(|(_, map)| map.entry(host_leaf).copied()),
+            None
+        );
+    }
+    let message = pair.host.sends()?;
+    let (at, signature) = hold(&mut pair.bob.group, &message)?;
+    assert_eq!(at.leaf_index, host_leaf);
+    assert_eq!(
+        verify(&pair.bob.group, &pair.host.identifier, at, &signature)?,
+        Err(TreeKeyError::NoEntry {
+            epoch: 1,
+            leaf_index: host_leaf
+        })
+    );
+    Ok(())
+}
+
+/// A Remove alone closes no entry (§9.7.1, "Closing"). The removal of
+/// Bob's last leaf, which his position reports as `NotHeld`, leaves his
+/// epoch-1 entry open, and his epoch-1 message, decrypted after the
+/// removal, verifies.
+#[tokio::test]
+async fn last_leaf_removal_closes_no_entry() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let message = pair.bob.sends()?;
+    let bob_leaf = pair.bob.leaf()?;
+    host_removes(
+        &mut pair.host,
+        &[bob_leaf],
+        stale_by(pair.bob.identifier, StaleCause::NotHeld),
+    )
+    .await?;
+    assert_eq!(closed(&pair.host.group, bob_leaf, 1)?, Some(false));
+    let (at, signature) = hold(&mut pair.host.group, &message)?;
+    assert_eq!(
+        verify(&pair.host.group, &pair.bob.identifier, at, &signature)?,
+        Ok(())
+    );
+    Ok(())
+}
+
+/// The removal of one of Bob's two leaves, under one key, leaves his
+/// current key current and his epoch-1 entry open.
+#[tokio::test]
+async fn one_of_several_removal_closes_no_entry() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let message = pair.bob.sends()?;
+    let bob_leaf = pair.bob.leaf()?;
+    let second = add_as(
+        &mut pair.host,
+        &[],
+        current,
+        pair.bob.identifier,
+        pair.bob.port.clone(),
+    )
+    .await?;
+    assert_ne!(second.leaf()?, bob_leaf);
+    host_removes(&mut pair.host, &[bob_leaf], current).await?;
+    assert_eq!(pair.host.group.epoch()?, 3);
+    assert_eq!(closed(&pair.host.group, bob_leaf, 1)?, Some(false));
+    let (at, signature) = hold(&mut pair.host.group, &message)?;
+    assert_eq!(
+        verify(&pair.host.group, &pair.bob.identifier, at, &signature)?,
+        Ok(())
+    );
+    Ok(())
+}
+
+/// A Commit that records an advance making Bob's key stale and removes his
+/// leaf closes his earlier entries, and his epoch-1 message is refused.
+#[tokio::test]
+async fn advance_and_removal_closes_the_entry() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let message = pair.bob.sends()?;
+    let bob_leaf = pair.bob.leaf()?;
+    host_removes(
+        &mut pair.host,
+        &[bob_leaf],
+        stale_by(pair.bob.identifier, StaleCause::NotCurrentInRole),
+    )
+    .await?;
+    assert_eq!(closed(&pair.host.group, bob_leaf, 1)?, Some(true));
+    let (at, signature) = hold(&mut pair.host.group, &message)?;
+    assert_eq!(
+        verify(&pair.host.group, &pair.bob.identifier, at, &signature)?,
+        Err(TreeKeyError::Closed {
+            epoch: 1,
+            leaf_index: bob_leaf
+        })
+    );
+    Ok(())
 }

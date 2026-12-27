@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
 use scp_did::{Identifier, SigningKeyId};
 
-use crate::context::key_positions::{AttestedKey, LeafStanding};
+use crate::context::key_positions::{AttestedKey, LeafStanding, StaleCause};
 
 pub use error::{EpochAlreadyMapped, LeafMapDecodeError, TreeKeyError};
 
@@ -89,8 +89,8 @@ impl LeafMapEntry {
     /// open.
     ///
     /// `None` when `key`'s `active_key_algorithm` is not ECDSA P-256 with
-    /// SHA-256 (`0x01`): such a leaf gets no entry, so the tree-key arm
-    /// rejects its signatures as [`TreeKeyError::NoEntry`].
+    /// SHA-256 (`0x01`), the only algorithm an entry holds. What a `None`
+    /// means for the map is the caller's verdict.
     #[must_use]
     pub fn from_attested(
         key: AttestedKey<'_>,
@@ -265,10 +265,17 @@ impl LeafMaps {
     ///
     /// `standing` gives a key's standing at F's merged positions, the same
     /// function `map`'s entries were built under. An earlier entry is closed
-    /// when its attested key's standing there is not
-    /// [`LeafStanding::Current`]. That covers a leaf F leaves in place under
-    /// a key F makes stale or contested, and a leaf F replaces whose old key
-    /// F retires, whichever leaf now holds the index.
+    /// when its attested key's standing there is contested, or stale for a
+    /// cause other than [`StaleCause::NotHeld`]. That covers a leaf F leaves
+    /// in place under a key F makes stale or contested, and a leaf F replaces
+    /// whose old key F retires, whichever leaf now holds the index.
+    ///
+    /// A Remove alone closes no entry (§9.7.1, "Closing"): it records no
+    /// position, so it makes no leaf stale. The removal of an identity's
+    /// last leaf shows as [`StaleCause::NotHeld`], which a position reports
+    /// only when the identity holds no leaf in F's tree, so the entry stays
+    /// open; the removal of one of its leaves leaves its key's standing as
+    /// it was.
     ///
     /// # Errors
     ///
@@ -283,7 +290,7 @@ impl LeafMaps {
         self.require_unmapped(new_epoch)?;
         for earlier in self.0.range_mut(..new_epoch).map(|(_, map)| map) {
             for entry in earlier.0.values_mut() {
-                if standing(entry.attested_key()) != LeafStanding::Current {
+                if closes(standing(entry.attested_key())) {
                     entry.closed = true;
                 }
             }
@@ -339,6 +346,17 @@ pub enum SignatureClass {
     LogAnchored,
     /// The key-event log's own rules (§9.7.4.2 R3).
     KeyEvent,
+}
+
+/// Whether F's merge closes an earlier entry whose key stands at `standing`
+/// at F's positions (§9.7.1, "Closing"): a contest, or a stale cause other
+/// than the identity holding no leaf in F's tree, which a Remove alone
+/// causes.
+const fn closes(standing: LeafStanding) -> bool {
+    match standing {
+        LeafStanding::Current | LeafStanding::Stale(StaleCause::NotHeld) => false,
+        LeafStanding::Stale(_) | LeafStanding::Contested => true,
+    }
 }
 
 /// The arm an in-group signature takes.
