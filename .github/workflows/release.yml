@@ -1,7 +1,8 @@
 # SCP Release Pipeline
 #
 # 8-step release checklist enforced by CI:
-#   1. Conformance pass (100% — hard gate)
+#   1. Conformance pass (100% — hard gate), and the same result for every test on the
+#      shipping compiler and on the nightly CI tests with (toolchain-parity.yml)
 #   2. Changelog verification
 #   3. Version tags
 #   4. Build all artifacts (triggers build-matrix.yml)
@@ -139,6 +140,17 @@ jobs:
         run: cargo fmt --all -- --check
 
   # ===========================================================================
+  # Step 1b: The CI nightly and the shipping compiler agree on every test
+  # ===========================================================================
+  # CI may test pull requests on a nightly compiler that ships nothing. Every tagging,
+  # building, signing and publishing job reaches this one through `version-tags`.
+  toolchain-parity:
+    name: "Step 1b: Same test results on the shipping compiler"
+    permissions:
+      contents: read
+    uses: ./.github/workflows/toolchain-parity.yml
+
+  # ===========================================================================
   # Step 2: Changelog verification
   # ===========================================================================
   changelog:
@@ -181,7 +193,7 @@ jobs:
   # ===========================================================================
   version-tags:
     name: "Step 3: Create version tags"
-    needs: [conformance, changelog]
+    needs: [conformance, toolchain-parity, changelog]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:

@@ -21,7 +21,7 @@
 //! **no `wasm-bindgen-test-runner`**. Per ADR-057 Slice 3's stated fallback, the
 //! strongest proof available here is a native host test that exercises the
 //! wasm-bindgen-exposed surface with mock-JS-shaped injected adapters
-//! ([`LocalSigner`]/[`MemoryStorage`]/[`TestClock`] and a native loopback
+//! ([`LocalSigner`]/[`MemoryStorage`]/`TestClock` and a native loopback
 //! [`RelaySink`](scp_client::RelaySink) standing in for `JsSigner`/`JsStorage`/
 //! `WasmClock`/`JsSocket`). The `#[wasm_bindgen]` attribute is inert on native, so
 //! the host test drives the identical method bodies the browser `from_js`

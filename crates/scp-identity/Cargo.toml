@@ -68,6 +68,7 @@ production-dht = ["scp-dht/production-dht"]
 testing = ["scp-platform/testing", "scp-dht/testing"]
 
 [dev-dependencies]
+scp-clock = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 # `encrypting` and `sqlite` provide `EncryptingAdapter<SqliteStorage>`, the
 # store the `kel/create.rs` tests reopen to read a device record a second

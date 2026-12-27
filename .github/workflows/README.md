@@ -20,7 +20,8 @@ runbook otherwise cannot tell that its triggers never fire.
 | [`cache-prune.yml`](cache-prune.yml) | After each `cache-warm.yml` run on `main`, manual dispatch | Delete the cache entries on `main` that a newer entry replaced, so the current ones stay under GitHub's 10 GB cap |
 | [`codeql.yml`](codeql.yml) | Pushes to `main`, PRs to `main`, Sundays at 00:00 UTC | CodeQL analysis of the JavaScript/TypeScript, Python and Rust sources |
 | [`build-matrix.yml`](build-matrix.yml) | Release tags (`scp-*@*`), called by `release.yml` | Build platform-specific release artifacts for all SDKs |
-| [`release.yml`](release.yml) | Manual dispatch | 7-step release pipeline: conformance, changelog, build, sign, publish |
+| [`release.yml`](release.yml) | Manual dispatch | 7-step release pipeline: conformance, compiler parity, changelog, build, sign, publish |
+| [`toolchain-parity.yml`](toolchain-parity.yml) | Called by `release.yml`, PRs touching `rust-toolchain.toml`, `.github/ci-nightly/`, `.config/nextest.toml` or the comparison itself, manual dispatch | Run every `rust-test` shard on the shipping compiler and on the CI nightly, and fail unless each test has the same outcome on both |
 | [`fuzz.yml`](fuzz.yml) | Daily at 03:00 UTC, Saturdays at 00:00 UTC, manual dispatch | Run the cargo-fuzz targets in `fuzz/` on the nightly `fuzz/rust-toolchain.toml` names |
 | [`compile-timings.yml`](compile-timings.yml) | Manual dispatch | Time `cargo build` of the workspace test target or of one shard and upload the timing reports |
 | [`issue-prd-validate.yml`](issue-prd-validate.yml) | Issues opened or edited | Validate a story issue against `.docs/standards/prd.md` |
