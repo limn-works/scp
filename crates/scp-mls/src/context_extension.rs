@@ -878,7 +878,7 @@ mod tests {
     /// A spec extension whose running-context members are `fields`.
     fn spec_extension(fields: &RunningFields) -> ScpContextExtension {
         ScpContextExtension {
-            context_id: "ctx-running".to_owned(),
+            context_id: scp_protocol::context::genesis::context_id(&fields.genesis_hash),
             genesis_hash: fields.genesis_hash,
             context_leaf_index: fields.context_leaf_index,
             context_leaf_key: fields.context_leaf_key,

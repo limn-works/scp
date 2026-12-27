@@ -51,10 +51,10 @@ use sha2::{Digest, Sha256};
 
 use super::governance::GovernanceModelConfig;
 use super::key_positions::KeyPositions;
-use super::nesting::{ContextId, ParentGovernanceConfig, ParentRef};
+use super::nesting::ContextId;
 use super::params::{
     CeilingPolicy, ContextMode, ContextParams, ContextParamsWireError, GenesisParams,
-    PromotionPolicy,
+    GenesisParent, PromotionPolicy, parents_value,
 };
 use super::roles::CapabilityCeiling;
 
@@ -291,6 +291,15 @@ pub enum ScpContextBindingError {
     ParentStructureInvalid {
         /// Human-readable description of the structural violation.
         reason: String,
+    },
+
+    /// Spec §5.13.3 "Serialization": `member` holds a context identifier
+    /// that is not its text form, `"ctx-"` and 64 lowercase hexadecimal
+    /// characters (§5.16.6). The error carries no part of the identifier.
+    #[error("{member} holds a context identifier that is not its text form")]
+    ContextIdNotTextForm {
+        /// `context_id` or `parent_context_ids`.
+        member: &'static str,
     },
 
     /// Spec §5.13.3 "Serialization": `creation_timestamp_secs` is above
@@ -546,7 +555,7 @@ impl ActorContextExtension {
     /// cannot be canonically serialized.
     pub fn for_child_from_parents(
         genesis: ScpContextGenesis<'_>,
-        parents: &[ParentRef],
+        parents: &[GenesisParent],
     ) -> Result<Self, ScpContextBindingError> {
         if parents.is_empty() {
             return Err(ScpContextBindingError::ParentStructureInvalid {
@@ -874,37 +883,53 @@ impl ActorContextExtension {
     /// lexicographically-sorted (no-duplicate) parents and a parent-governance
     /// hash.
     fn verify_parent_structure(&self) -> Result<(), ScpContextBindingError> {
-        match (
-            self.parent_context_ids.is_empty(),
-            self.parent_governance_hash.is_some(),
-        ) {
-            // Root: no parents, no parent-governance hash.
-            (true, false) => Ok(()),
-            // Child: parents present with a parent-governance hash.
-            (false, true) => {
-                let strictly_sorted = self
-                    .parent_context_ids
-                    .windows(2)
-                    .all(|pair| pair[0] < pair[1]);
-                if strictly_sorted {
-                    Ok(())
-                } else {
-                    Err(ScpContextBindingError::ParentStructureInvalid {
-                        reason: "parent_context_ids must be sorted lexicographically \
+        check_parent_structure(
+            &self.parent_context_ids,
+            self.parent_governance_hash.as_ref(),
+        )
+    }
+}
+
+/// Rules 5 and 6 of spec §5.13.3 on the two parent members, for both
+/// extension types: a root context has no parent identifiers and no
+/// parent-governance hash; a child context has parent identifiers in
+/// ascending byte order with no repeat, and a parent-governance hash.
+///
+/// # Errors
+///
+/// [`ScpContextBindingError::ParentStructureInvalid`] naming the rule
+/// broken.
+pub(crate) fn check_parent_structure(
+    parent_context_ids: &[ContextId],
+    parent_governance_hash: Option<&[u8; 32]>,
+) -> Result<(), ScpContextBindingError> {
+    match (
+        parent_context_ids.is_empty(),
+        parent_governance_hash.is_some(),
+    ) {
+        // Root: no parents, no parent-governance hash.
+        (true, false) => Ok(()),
+        // Child: parents present with a parent-governance hash.
+        (false, true) => {
+            let strictly_sorted = parent_context_ids.windows(2).all(|pair| pair[0] < pair[1]);
+            if strictly_sorted {
+                Ok(())
+            } else {
+                Err(ScpContextBindingError::ParentStructureInvalid {
+                    reason: "parent_context_ids must be sorted lexicographically \
                                  without duplicates"
-                            .to_owned(),
-                    })
-                }
+                        .to_owned(),
+                })
             }
-            // Empty parents but a parent-governance hash: malformed root.
-            (true, true) => Err(ScpContextBindingError::ParentStructureInvalid {
-                reason: "root context must not carry a parent_governance_hash".to_owned(),
-            }),
-            // Parents present but no parent-governance hash: malformed child.
-            (false, false) => Err(ScpContextBindingError::ParentStructureInvalid {
-                reason: "child context must carry a parent_governance_hash".to_owned(),
-            }),
         }
+        // Empty parents but a parent-governance hash: malformed root.
+        (true, true) => Err(ScpContextBindingError::ParentStructureInvalid {
+            reason: "root context must not carry a parent_governance_hash".to_owned(),
+        }),
+        // Parents present but no parent-governance hash: malformed child.
+        (false, false) => Err(ScpContextBindingError::ParentStructureInvalid {
+            reason: "child context must carry a parent_governance_hash".to_owned(),
+        }),
     }
 }
 
@@ -1085,23 +1110,24 @@ pub fn ceiling_hash(ceiling: &CapabilityCeiling) -> Result<[u8; 32], ScpContextB
     Ok(Sha256::digest(&bytes).into())
 }
 
-/// `parent_governance_hash` (spec §5.13.3).
+/// `parent_governance_hash` (spec §5.13.3 rule 5).
 ///
-/// It is `SHA-256(JCS(parent_governance_configs))`, where
-/// `parent_governance_configs` is the list of each parent's
-/// [`ParentGovernanceConfig`] ordered by parent context ID (matching the
-/// lexicographic order of `parent_context_ids`).
+/// It is SHA-256 of the RFC 8785 form of the genesis `c`'s `parents`
+/// member, the array of `{"config":g,"context_id":p}` objects the §5.12.3.5
+/// `parents` row defines, in the order of its general rule 7. Both
+/// extension types take the value from here.
 ///
 /// # Errors
 ///
-/// Returns [`ScpContextBindingError::SerializationFailed`] if the
-/// configuration list cannot be canonically serialized.
-pub fn parent_governance_hash(parents: &[ParentRef]) -> Result<[u8; 32], ScpContextBindingError> {
-    let mut sorted: Vec<&ParentRef> = parents.iter().collect();
-    sorted.sort_by(|a, b| a.context_id.cmp(&b.context_id));
-    let configs: Vec<&ParentGovernanceConfig> =
-        sorted.iter().map(|p| &p.governance_config).collect();
-    jcs_sha256(&configs)
+/// [`ScpContextBindingError::GenesisParamsRefused`] when `c` could not hold
+/// `parents`: a configuration context creation does not accept, or one
+/// parent twice; [`ScpContextBindingError::SerializationFailed`] when the
+/// member has no RFC 8785 form.
+pub fn parent_governance_hash(
+    parents: &[GenesisParent],
+) -> Result<[u8; 32], ScpContextBindingError> {
+    let member = parents_value(parents).map_err(ScpContextBindingError::GenesisParamsRefused)?;
+    jcs_sha256(&member)
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,10 +1158,9 @@ fn jcs_sha256<T: Serialize>(value: &T) -> Result<[u8; 32], ScpContextBindingErro
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::context::nesting::OnSeverPolicy;
+    use crate::context::nesting::ParentGovernanceConfig;
     use crate::context::roles::Capability;
     use scp_did::DID;
-    use std::collections::BTreeSet;
 
     /// The creation timestamp the constructor fixtures commit.
     const TEST_T0: u64 = 1_700_000_000;
@@ -1161,18 +1186,12 @@ mod tests {
         }
     }
 
-    fn parent_ref(id: &str, on_sever: OnSeverPolicy) -> ParentRef {
-        ParentRef {
+    /// A parent as the genesis `c` lists it, with the one configuration
+    /// context creation accepts.
+    fn genesis_parent(id: &str) -> GenesisParent {
+        GenesisParent {
+            config: ParentGovernanceConfig::at_creation(),
             context_id: id.to_owned(),
-            ceiling: ceiling(&[Capability::MessagesRead, Capability::ChildContextCreate]),
-            governance_config: ParentGovernanceConfig {
-                can_close_child: false,
-                can_evict_members: false,
-                can_restrict_ceiling: false,
-                requires_approval_for: BTreeSet::new(),
-                on_sever,
-            },
-            members: std::iter::once(did("Alice")).collect(),
         }
     }
 
@@ -1752,10 +1771,7 @@ mod tests {
 
     #[test]
     fn for_child_from_parents_matches_manual_hash() {
-        let parents = vec![
-            parent_ref("ctx:b", OnSeverPolicy::EvictUniqueMembers),
-            parent_ref("ctx:a", OnSeverPolicy::CascadeClose),
-        ];
+        let parents = vec![genesis_parent("ctx:b"), genesis_parent("ctx:a")];
         let ext = ActorContextExtension::for_child_from_parents(
             ScpContextGenesis {
                 context_id: "ctx:c".to_owned(),
@@ -1780,14 +1796,8 @@ mod tests {
 
     #[test]
     fn parent_governance_hash_is_order_independent() {
-        let ab = vec![
-            parent_ref("ctx:a", OnSeverPolicy::CascadeClose),
-            parent_ref("ctx:b", OnSeverPolicy::EvictUniqueMembers),
-        ];
-        let ba = vec![
-            parent_ref("ctx:b", OnSeverPolicy::EvictUniqueMembers),
-            parent_ref("ctx:a", OnSeverPolicy::CascadeClose),
-        ];
+        let ab = vec![genesis_parent("ctx:a"), genesis_parent("ctx:b")];
+        let ba = vec![genesis_parent("ctx:b"), genesis_parent("ctx:a")];
         assert_eq!(
             parent_governance_hash(&ab).unwrap(),
             parent_governance_hash(&ba).unwrap()
@@ -1796,25 +1806,44 @@ mod tests {
 
     #[test]
     fn parent_governance_hash_matches_spec_sha256_jcs() {
-        // Spec §5.13.3: SHA-256(JCS(parent_governance_configs)), configs ordered
-        // by parent context id.
-        let mut parents = vec![
-            parent_ref("ctx:b", OnSeverPolicy::EvictUniqueMembers),
-            parent_ref("ctx:a", OnSeverPolicy::CascadeClose),
-        ];
-        let actual = parent_governance_hash(&parents).unwrap();
+        // Spec §5.13.3 rule 5: SHA-256 of the RFC 8785 form of `c`'s
+        // `parents` member, each parent `{"config":g,"context_id":p}` in the
+        // order of §5.12.3.5 general rule 7.
+        let parents = vec![genesis_parent("ctx:b"), genesis_parent("ctx:a")];
+        let config = concat!(
+            r#"{"can_close_child":false,"can_evict_members":false,"#,
+            r#""can_restrict_ceiling":false,"on_sever":"preserve_membership","#,
+            r#""requires_approval_for":[]}"#
+        );
+        let member = format!(
+            r#"[{{"config":{config},"context_id":"ctx:a"}},{{"config":{config},"context_id":"ctx:b"}}]"#
+        );
+        let expected: [u8; 32] = Sha256::digest(member.as_bytes()).into();
+        assert_eq!(parent_governance_hash(&parents).unwrap(), expected);
+    }
 
-        // Manual reference computation: sort by ctx id, JCS the list of configs.
-        parents.sort_by(|a, b| a.context_id.cmp(&b.context_id));
-        let configs: Vec<&ParentGovernanceConfig> =
-            parents.iter().map(|p| &p.governance_config).collect();
-        let bytes = crate::jcs::to_vec(&configs, crate::jcs::IntegerBound::Safe).unwrap();
-        let mut h = Sha256::new();
-        h.update(&bytes);
-        let mut expected = [0u8; 32];
-        expected.copy_from_slice(&h.finalize());
-
-        assert_eq!(actual, expected);
+    /// The hash is over a `parents` member `c` can hold, so a parent
+    /// configuration creation does not accept, and one parent twice, are
+    /// refused rather than hashed.
+    #[test]
+    fn parent_governance_hash_refuses_parents_c_cannot_hold() {
+        let mut powered = genesis_parent("ctx:a");
+        powered.config.can_close_child = true;
+        assert!(matches!(
+            parent_governance_hash(&[powered]),
+            Err(ScpContextBindingError::GenesisParamsRefused(
+                ContextParamsWireError::InvalidMember {
+                    name: "parents",
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(
+            parent_governance_hash(&[genesis_parent("ctx:a"), genesis_parent("ctx:a")]),
+            Err(ScpContextBindingError::GenesisParamsRefused(
+                ContextParamsWireError::ListNotCanonical { name: "parents" }
+            ))
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2069,11 +2098,8 @@ mod tests {
     }
 
     /// The parents the child-constructor cases use.
-    fn two_parents() -> Vec<ParentRef> {
-        vec![
-            parent_ref("ctx:a", OnSeverPolicy::CascadeClose),
-            parent_ref("ctx:b", OnSeverPolicy::CascadeClose),
-        ]
+    fn two_parents() -> Vec<GenesisParent> {
+        vec![genesis_parent("ctx:a"), genesis_parent("ctx:b")]
     }
 
     #[test]

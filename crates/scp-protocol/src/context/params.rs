@@ -24,6 +24,7 @@ use crate::provenance::CounterpartyPolicy;
 use crate::trust::{CapabilityRequirements, RequireParticipation};
 
 mod wire;
+pub(crate) use wire::parents_value;
 pub use wire::{
     CONTEXT_PARAMS_MEMBERS, ContextParamsWireError, GenesisParams, MAX_CONTEXT_PARAMS_BYTES,
     MAX_CONTEXT_PARAMS_DEPTH,

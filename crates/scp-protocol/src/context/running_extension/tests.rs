@@ -7,8 +7,12 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::context::genesis::OperatorSet;
 use crate::context::governance::GovernanceModelConfig;
-use crate::context::group_context_extension::{ceiling_hash, governance_policy_hash};
+use crate::context::group_context_extension::{
+    ceiling_hash, governance_policy_hash, parent_governance_hash,
+};
 use crate::context::host_assignment::AssignmentInForce;
+use crate::context::nesting::ParentGovernanceConfig;
+use crate::context::params::GenesisParent;
 use crate::context::roles::{Capability, CapabilityCeiling};
 use crate::context::submission::HeldGenesis;
 use crate::context::test_fixtures::two_operators;
@@ -19,7 +23,7 @@ use crate::test_kel::TestResult;
 /// file.
 #[cfg(test)]
 mod spec_25 {
-    /// Spec 25, read for Vector 111's extension.
+    /// Spec 25, read for Vectors 111 and 150.
     pub(super) const SPEC_25: &str = include_str!("../../../../../.docs/specs/25-test-vectors.md");
 }
 use spec_25::SPEC_25;
@@ -27,14 +31,18 @@ use spec_25::SPEC_25;
 /// The line that introduces Vector 111's epoch-1 extension.
 const VECTOR_111_HEADER: &str = "in RFC 8785 form (1297 bytes):";
 
-/// Vector 111's printed extension and the SHA-256 the vector prints for it.
-fn vector_111_extension() -> TestResult<(String, String)> {
-    let mut lines = SPEC_25
-        .lines()
-        .skip_while(|line| !line.ends_with(VECTOR_111_HEADER));
-    lines
-        .next()
-        .ok_or("spec 25 prints Vector 111's extension")?;
+/// The line that introduces Vector 150's `parents` member.
+const VECTOR_150_PARENTS_HEADER: &str = "context creation accepts (473 bytes):";
+
+/// The line that introduces Vector 150's child extension.
+const VECTOR_150_HEADER: &str = "In RFC 8785 form (1500 bytes):";
+
+/// The block spec 25 prints after the line ending in `header`, its wrapped
+/// lines joined, and the first hexadecimal value after `digest_prefix`
+/// that follows it.
+fn printed_block(header: &str, digest_prefix: &str) -> TestResult<(String, String)> {
+    let mut lines = SPEC_25.lines().skip_while(|line| !line.ends_with(header));
+    lines.next().ok_or("spec 25 prints the block")?;
     let mut lines = lines.skip_while(|line| line.is_empty() || *line == "```");
     let printed: String = lines
         .by_ref()
@@ -42,10 +50,20 @@ fn vector_111_extension() -> TestResult<(String, String)> {
         .collect();
     let digest = SPEC_25
         .lines()
-        .skip_while(|line| !line.ends_with(VECTOR_111_HEADER))
-        .find_map(|line| line.strip_prefix("SHA-256: 0x"))
-        .ok_or("the extension's SHA-256")?;
+        .skip_while(|line| !line.ends_with(header))
+        .find_map(|line| line.trim_start().strip_prefix(digest_prefix))
+        .ok_or("the block's digest")?;
     Ok((printed, digest.to_owned()))
+}
+
+/// Vector 111's printed extension and the SHA-256 the vector prints for it.
+fn vector_111_extension() -> TestResult<(String, String)> {
+    printed_block(VECTOR_111_HEADER, "SHA-256: 0x")
+}
+
+/// Vector 150's printed child extension and its SHA-256.
+fn vector_150_extension() -> TestResult<(String, String)> {
+    printed_block(VECTOR_150_HEADER, "SHA-256: 0x")
 }
 
 fn hex32(text: &str) -> TestResult<[u8; 32]> {
@@ -321,7 +339,6 @@ fn hash_at_7(assign_seq: u64) -> TestResult<[u8; 32]> {
 
 fn replacement() -> ContextLeafReplacement {
     ContextLeafReplacement {
-        context_leaf_index: 3,
         context_leaf_key: crate::test_kel::host_point(0x60),
     }
 }
@@ -378,17 +395,20 @@ fn the_founding_commit_sets_operator_set_hash_and_keeps_governance() -> TestResu
     Ok(())
 }
 
-/// An Update of the context leaf alone sets the leaf index and key its
-/// replacement gives, `operator_set_hash` over the assignments now in force,
-/// and `context_update_run` 1.
+/// An Update of the context leaf alone sets the key its replacement gives,
+/// keeps the leaf index, since an `UpdatePath` replaces the committer's leaf
+/// in place (RFC 9420 §12.4), and sets `operator_set_hash` over the
+/// assignments now in force and `context_update_run` 1.
 #[test]
-fn a_context_leaf_replacement_sets_index_key_and_operator_set_hash() -> TestResult {
-    let pre = pre(2, Some(OTHER), 0)?;
+fn a_context_leaf_replacement_sets_the_key_and_keeps_the_index() -> TestResult {
+    let pre = RunningFields {
+        context_leaf_index: 3,
+        ..pre(2, Some(OTHER), 0)?
+    };
     let next = leaf_commit(&pre, update(RecordAfterUpdate::NoneHeld), 1)??;
     assert_eq!(
         next,
         RunningFields {
-            context_leaf_index: 3,
             context_leaf_key: crate::test_kel::host_point(0x60),
             operator_set_hash: hash_at_7(1)?,
             context_update_run: 1,
@@ -404,7 +424,11 @@ fn a_context_leaf_replacement_sets_index_key_and_operator_set_hash() -> TestResu
 #[test]
 fn a_ttl_close_commit_keeps_the_leaf_and_the_governance_epoch() -> TestResult {
     let pre = pre(4, Some(OTHER), 1)?;
-    let next = leaf_commit(&pre, ContextLeafCommitKind::TtlClose, 0)??;
+    let next = leaf_commit(
+        &pre,
+        ContextLeafCommitKind::TtlClose { replacement: None },
+        0,
+    )??;
     assert_eq!(
         next,
         RunningFields {
@@ -422,7 +446,14 @@ fn a_ttl_close_commit_keeps_the_leaf_and_the_governance_epoch() -> TestResult {
 fn a_governance_executing_commit_acts_as_its_proposer() -> TestResult {
     let pre = pre(4, Some(OTHER), 0)?;
     let proposer = two_operators(0x10, 0x20)?[1].operator();
-    let next = leaf_commit(&pre, ContextLeafCommitKind::Executing { proposer }, 0)??;
+    let next = leaf_commit(
+        &pre,
+        ContextLeafCommitKind::Executing {
+            proposer,
+            replacement: None,
+        },
+        0,
+    )??;
     assert_eq!(
         next,
         RunningFields {
@@ -464,7 +495,10 @@ fn governance_epoch_stays_while_the_acting_identity_is_governance_actor() -> Tes
     );
     let executing = leaf_commit(
         &pre,
-        ContextLeafCommitKind::Executing { proposer: OTHER },
+        ContextLeafCommitKind::Executing {
+            proposer: OTHER,
+            replacement: None,
+        },
         0,
     )??;
     assert_eq!(
@@ -496,9 +530,9 @@ fn a_context_leaf_commit_without_an_acting_identity_leaves_governance() -> TestR
     let pre = pre(6, Some(OTHER), 0)?;
     for kind in [
         ContextLeafCommitKind::Founding,
-        ContextLeafCommitKind::Consequence,
-        ContextLeafCommitKind::TtlClose,
-        ContextLeafCommitKind::Reseat,
+        ContextLeafCommitKind::Consequence { replacement: None },
+        ContextLeafCommitKind::TtlClose { replacement: None },
+        ContextLeafCommitKind::Reseat { replacement: None },
         update(RecordAfterUpdate::NoneHeld),
     ] {
         let next = leaf_commit(&pre, kind, 0)??;
@@ -543,10 +577,13 @@ fn context_update_run_is_zero_after_every_other_commit() -> TestResult {
     assert_eq!(member.context_update_run, 0);
     for kind in [
         ContextLeafCommitKind::Founding,
-        ContextLeafCommitKind::Executing { proposer: OTHER },
-        ContextLeafCommitKind::Consequence,
-        ContextLeafCommitKind::TtlClose,
-        ContextLeafCommitKind::Reseat,
+        ContextLeafCommitKind::Executing {
+            proposer: OTHER,
+            replacement: None,
+        },
+        ContextLeafCommitKind::Consequence { replacement: None },
+        ContextLeafCommitKind::TtlClose { replacement: None },
+        ContextLeafCommitKind::Reseat { replacement: None },
     ] {
         assert_eq!(
             leaf_commit(&pre, kind, 0)??.context_update_run,
@@ -569,7 +606,7 @@ fn an_update_after_an_update_needs_a_move_or_host_change_between() -> TestResult
     );
     let next = leaf_commit(&pre, update(RecordAfterUpdate::MoveOrHostChange), 1)??;
     assert_eq!(next.context_update_run, 1);
-    assert_eq!(next.context_leaf_index, 3);
+    assert_eq!(next.context_leaf_key, crate::test_kel::host_point(0x60));
     Ok(())
 }
 
@@ -580,7 +617,7 @@ fn expected_refuses_assignments_of_another_context_or_position() -> TestResult {
     let pre = pre(0, None, 0)?;
     let (set, in_force) = in_force_at(5, 0)?;
     let at_7 = CommitAuthor::ContextLeaf(ContextLeafCommit {
-        kind: ContextLeafCommitKind::TtlClose,
+        kind: ContextLeafCommitKind::TtlClose { replacement: None },
         position: 7,
         operator_set: &set,
         assignments_in_force: &in_force,
@@ -611,7 +648,7 @@ fn expected_refuses_assignments_of_another_context_or_position() -> TestResult {
         expected_running_fields(
             &pre,
             &CommitAuthor::ContextLeaf(ContextLeafCommit {
-                kind: ContextLeafCommitKind::TtlClose,
+                kind: ContextLeafCommitKind::TtlClose { replacement: None },
                 position: 5,
                 operator_set: &set,
                 assignments_in_force: in_force.get(..1).ok_or("one assignment")?,
@@ -738,4 +775,177 @@ fn check_refuses_governance_epoch_actor_and_run_other_than_derived() -> TestResu
             c.context_update_run = 1;
         },
     )
+}
+
+/// A member Commit that changes `genesis_hash` (reason 11) and
+/// `operator_set_hash` (reason 6) together is refused for
+/// `operator_set_hash` with reason 6, the lowest reason that applies
+/// (§5.16.3 "Reserved fields").
+#[test]
+fn a_commit_that_changes_both_kinds_of_field_gets_the_lowest_reason() -> TestResult {
+    assert_refused(
+        RunningField::OperatorSetHash,
+        RefusalReason::ContextLeaf,
+        |c| {
+            c.genesis_hash[0] ^= 1;
+            c.operator_set_hash[31] ^= 1;
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// A replacement in every Commit kind that may carry one (§5.16.3
+// "Replacement")
+// ---------------------------------------------------------------------------
+
+/// Every Commit a context leaf authors but the founding Commit may carry a
+/// replacement: with one, it commits the replacement's key and keeps the
+/// leaf index and `context_update_run` 0; without one, it keeps the key.
+#[test]
+fn every_context_leaf_kind_but_founding_sets_the_key_its_replacement_gives() -> TestResult {
+    let pre = RunningFields {
+        context_leaf_index: 3,
+        ..pre(0, None, 1)?
+    };
+    let with = |replacement| {
+        [
+            ContextLeafCommitKind::Executing {
+                proposer: OTHER,
+                replacement,
+            },
+            ContextLeafCommitKind::Consequence { replacement },
+            ContextLeafCommitKind::TtlClose { replacement },
+            ContextLeafCommitKind::Reseat { replacement },
+        ]
+    };
+    for kind in with(Some(replacement())) {
+        let next = leaf_commit(&pre, kind, 0)??;
+        assert_eq!(
+            (
+                next.context_leaf_key,
+                next.context_leaf_index,
+                next.context_update_run
+            ),
+            (crate::test_kel::host_point(0x60), 3, 0),
+            "{kind:?}"
+        );
+    }
+    for kind in with(None) {
+        let next = leaf_commit(&pre, kind, 0)??;
+        assert_eq!(next.context_leaf_key, pre.context_leaf_key, "{kind:?}");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Rule 5 and the identifier members (Vector 150, "Serialization")
+// ---------------------------------------------------------------------------
+
+/// Vector 150's child extension decodes and writes back byte for byte as
+/// printed (1500 bytes, the printed SHA-256), and its
+/// `parent_governance_hash` is SHA-256 of the printed `parents` member,
+/// which the shared `parent_governance_hash` computes from the two parents
+/// in either order.
+#[test]
+fn child_extension_matches_vector_150() -> TestResult {
+    let (printed, digest) = vector_150_extension()?;
+    assert_eq!(printed.len(), 1500);
+    assert_eq!(hex::encode(Sha256::digest(printed.as_bytes())), digest);
+    let extension = ScpContextExtension::from_canonical_bytes(printed.as_bytes())?;
+    assert_eq!(extension.to_canonical_bytes()?, printed.as_bytes());
+
+    let (parents_member, printed_hash) = printed_block(VECTOR_150_PARENTS_HEADER, "0x")?;
+    assert_eq!(parents_member.len(), 473);
+    let member_hash: [u8; 32] = Sha256::digest(parents_member.as_bytes()).into();
+    assert_eq!(hex::encode(member_hash), printed_hash);
+    assert_eq!(extension.parent_governance_hash, Some(member_hash));
+
+    let parent = |id: &String| GenesisParent {
+        config: ParentGovernanceConfig::at_creation(),
+        context_id: id.clone(),
+    };
+    let ascending: Vec<GenesisParent> = extension.parent_context_ids.iter().map(parent).collect();
+    let descending: Vec<GenesisParent> = extension
+        .parent_context_ids
+        .iter()
+        .rev()
+        .map(parent)
+        .collect();
+    assert_eq!(ascending.len(), 2);
+    assert_eq!(parent_governance_hash(&ascending)?, member_hash);
+    assert_eq!(parent_governance_hash(&descending)?, member_hash);
+    Ok(())
+}
+
+/// `parent_context_ids` out of ascending byte order, or naming one parent
+/// twice, is refused (§5.13.3 "Serialization", rule 5).
+#[test]
+fn parent_context_ids_out_of_order_or_repeated_are_refused() -> TestResult {
+    let (printed, _) = vector_150_extension()?;
+    let first = "ctx-2dd43cdeca7275f33b63f803002cf0b690c0afc37f34c088c4ec69fdced1d9bd";
+    let second = "ctx-5ae1572dc9d176482e8c88ef84579bbc2497746219cf643ba08ccd4a4d643928";
+    let ids = format!("[\"{first}\",\"{second}\"]");
+    for other in [
+        format!("[\"{second}\",\"{first}\"]"),
+        format!("[\"{first}\",\"{first}\"]"),
+    ] {
+        assert!(
+            matches!(
+                decode_with(&printed, &ids, &other)?,
+                Err(ScpContextBindingError::ParentStructureInvalid { .. })
+            ),
+            "{other} must be refused"
+        );
+    }
+    Ok(())
+}
+
+/// A `context_id` or a parent identifier that is not `"ctx-"` and 64
+/// lowercase hexadecimal characters is refused (§5.13.3 "Serialization",
+/// §5.16.6).
+#[test]
+fn a_context_id_not_in_its_text_form_is_refused() -> TestResult {
+    let (child, _) = vector_150_extension()?;
+    let own = "ctx-4f5e593b9bcf76d87b2d81cf5335b9bcfefb3f4730cf8442961fddff89b99096";
+    let parent = "ctx-5ae1572dc9d176482e8c88ef84579bbc2497746219cf643ba08ccd4a4d643928";
+    for (value, member) in [(own, "context_id"), (parent, "parent_context_ids")] {
+        for other in [
+            value.replacen("ctx-", "ctx:", 1),
+            value.to_uppercase(),
+            value[..value.len() - 2].to_owned(),
+            "ctx-running".to_owned(),
+        ] {
+            assert_eq!(
+                decode_with(&child, value, &other)?,
+                Err(ScpContextBindingError::ContextIdNotTextForm { member }),
+                "{other} in {member}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A root extension that carries a `parent_governance_hash`, and a child
+/// one that carries none, are refused (rules 5 and 6).
+#[test]
+fn a_root_with_a_parent_hash_and_a_child_without_one_are_refused() -> TestResult {
+    let (root, _) = vector_111_extension()?;
+    assert!(matches!(
+        decode_with(
+            &root,
+            "\"parent_governance_hash\":null",
+            &format!("\"parent_governance_hash\":\"{}\"", "ab".repeat(32)),
+        )?,
+        Err(ScpContextBindingError::ParentStructureInvalid { .. })
+    ));
+    let (child, _) = vector_150_extension()?;
+    assert!(matches!(
+        decode_with(
+            &child,
+            "\"parent_governance_hash\":\"35a141c0e390ee867482f3f6bbc4a807c4db051907b5c9fd90dfc0ab8ae4d74d\"",
+            "\"parent_governance_hash\":null",
+        )?,
+        Err(ScpContextBindingError::ParentStructureInvalid { .. })
+    ));
+    Ok(())
 }

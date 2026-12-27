@@ -24,7 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::genesis::{GenesisRecordError, OperatorSet, operator_set_hash};
 use super::group_context_extension::{
-    MAX_TTL_SECS, ScpContextBindingError, check_creation_timestamp_range,
+    MAX_TTL_SECS, ScpContextBindingError, check_creation_timestamp_range, check_parent_structure,
 };
 use super::host_assignment::{AssignmentInForce, CompressedPoint};
 use super::nesting::ContextId;
@@ -127,7 +127,9 @@ pub struct ScpContextExtension {
     /// root context.
     pub parent_context_ids: Vec<ContextId>,
     /// SHA-256 of the RFC 8785 form of the genesis `c`'s `parents`, `null`
-    /// for a root context.
+    /// for a root context; the shared
+    /// [`parent_governance_hash`](super::group_context_extension::parent_governance_hash)
+    /// computes it.
     #[serde(with = "crate::serde_util::option_lower_hex_32")]
     pub parent_governance_hash: Option<[u8; 32]>,
 }
@@ -165,16 +167,22 @@ impl ScpContextExtension {
         Ok(extension)
     }
 
-    /// Checks every bounded member: `creation_timestamp_secs`, `ttl_secs`,
-    /// `binding_epoch` and `governance_epoch` at most 2^53 − 1, and
-    /// `promotion_policy`, `context_mode`, `ceiling_policy` and
-    /// `context_update_run` 0 or 1 (§5.13.3 "Serialization" and the members'
-    /// definitions).
+    /// Checks every member whose value "Serialization" bounds beyond its
+    /// JSON type: `creation_timestamp_secs`, `ttl_secs`, `binding_epoch` and
+    /// `governance_epoch` at most 2^53 − 1; `promotion_policy`,
+    /// `context_mode`, `ceiling_policy` and `context_update_run` 0 or 1;
+    /// `context_id` and each of `parent_context_ids` in the context
+    /// identifier's text form (§5.16.6); and `parent_context_ids` in
+    /// ascending byte order with no repeat, empty exactly when
+    /// `parent_governance_hash` is `null` (rules 5 and 6).
     ///
     /// # Errors
     ///
-    /// The variant of [`ScpContextBindingError`] naming the first member out
-    /// of range, in that order.
+    /// The variant of [`ScpContextBindingError`] naming the first member
+    /// that breaks its rule, in that order:
+    /// [`ScpContextBindingError::ContextIdNotTextForm`] for an identifier and
+    /// [`ScpContextBindingError::ParentStructureInvalid`] for the order or
+    /// the root and child pairing.
     pub fn check_value_ranges(&self) -> Result<(), ScpContextBindingError> {
         check_creation_timestamp_range(self.creation_timestamp_secs)?;
         if let Some(value) = self.ttl_secs
@@ -208,7 +216,24 @@ impl ScpContextExtension {
                 return Err(ScpContextBindingError::FlagOutOfRange { member, value });
             }
         }
-        Ok(())
+        if !is_context_id_text_form(&self.context_id) {
+            return Err(ScpContextBindingError::ContextIdNotTextForm {
+                member: "context_id",
+            });
+        }
+        if !self
+            .parent_context_ids
+            .iter()
+            .all(|id| is_context_id_text_form(id))
+        {
+            return Err(ScpContextBindingError::ContextIdNotTextForm {
+                member: "parent_context_ids",
+            });
+        }
+        check_parent_structure(
+            &self.parent_context_ids,
+            self.parent_governance_hash.as_ref(),
+        )
     }
 
     /// The eight members a running context owns.
@@ -225,6 +250,17 @@ impl ScpContextExtension {
             context_update_run: self.context_update_run,
         }
     }
+}
+
+/// Whether `id` is a context identifier's text form, `"ctx-"` followed by 64
+/// lowercase hexadecimal characters (§5.16.6 "Context identifier").
+fn is_context_id_text_form(id: &str) -> bool {
+    id.strip_prefix("ctx-").is_some_and(|digest| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// Deserializes an `Option<u64>` member with no default, so bytes that omit
@@ -307,12 +343,14 @@ pub struct RunningFields {
     pub context_update_run: u8,
 }
 
-/// What a context-leaf replacement sets (§5.16.3 "Replacement"): the new
-/// context leaf's index and its attesting host key.
+/// What a context-leaf replacement sets (§5.16.3 "Replacement"): the host
+/// key that attests the new context leaf.
+///
+/// It carries no leaf index. The replacement is the context leaf's own
+/// `UpdatePath`, which replaces the committer's leaf in place (RFC 9420
+/// §12.4), so `context_leaf_index` keeps its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextLeafReplacement {
-    /// The new context leaf's leaf index.
-    pub context_leaf_index: u32,
     /// The host key that attests the new context leaf.
     pub context_leaf_key: ContextLeafKey,
 }
@@ -329,20 +367,32 @@ pub enum RecordAfterUpdate {
 }
 
 /// The kind of a Commit a context leaf authors (§5.16.3 "What it authors").
+///
+/// Every kind but the founding Commit may carry a context-leaf replacement
+/// (§5.16.3 "Replacement"); an Update of the context leaf alone always
+/// carries one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextLeafCommitKind {
-    /// The founding Commit at position 2.
+    /// The founding Commit at position 2, which replaces no context leaf.
     Founding,
     /// The executing Commit of an approved governance action; it acts as
     /// `proposer` ("Governance epoch").
     Executing {
         /// The approved proposal's proposer.
         proposer: Identifier,
+        /// The replacement the Commit's `UpdatePath` carries, if any.
+        replacement: Option<ContextLeafReplacement>,
     },
     /// A consequence Commit.
-    Consequence,
+    Consequence {
+        /// The replacement the Commit's `UpdatePath` carries, if any.
+        replacement: Option<ContextLeafReplacement>,
+    },
     /// The TTL-close Commit.
-    TtlClose,
+    TtlClose {
+        /// The replacement the Commit's `UpdatePath` carries, if any.
+        replacement: Option<ContextLeafReplacement>,
+    },
     /// An Update of the context leaf alone, which replaces it (§5.16.3
     /// "Replacement").
     UpdateAlone {
@@ -353,7 +403,10 @@ pub enum ContextLeafCommitKind {
         record_after_update: RecordAfterUpdate,
     },
     /// A re-seat Commit on a recovered identity's signed request.
-    Reseat,
+    Reseat {
+        /// The replacement the Commit's `UpdatePath` carries, if any.
+        replacement: Option<ContextLeafReplacement>,
+    },
 }
 
 /// A Commit a context leaf authors, with what rule 11 reads to derive its
@@ -420,8 +473,9 @@ pub enum RunningFieldsDerivationError {
 ///
 /// - `genesis_hash` and `join_key_hash` are unchanged: no Commit changes
 ///   either (rule 11; §5.16.7, "Join-time key").
-/// - `context_leaf_index` and `context_leaf_key` are unchanged except as an
-///   Update of the context leaf alone sets them (§5.16.3 "Replacement").
+/// - `context_leaf_index` is unchanged: a replacement replaces the context
+///   leaf in place. `context_leaf_key` is unchanged except as a Commit's
+///   context-leaf replacement sets it (§5.16.3 "Replacement").
 /// - `operator_set_hash` is unchanged for a member's Commit, and for a
 ///   Commit the context leaf authors is computed over the operator set and
 ///   the assignments in force at that Commit's position (§5.16.4).
@@ -450,8 +504,15 @@ pub fn expected_running_fields(
         CommitAuthor::Member { acting } => Some(*acting),
         CommitAuthor::ContextLeaf(leaf) => {
             next.operator_set_hash = in_force_hash(pre, leaf)?;
-            match leaf.kind {
-                ContextLeafCommitKind::Executing { proposer } => Some(proposer),
+            let (acting, replacement) = match leaf.kind {
+                ContextLeafCommitKind::Founding => (None, None),
+                ContextLeafCommitKind::Executing {
+                    proposer,
+                    replacement,
+                } => (Some(proposer), replacement),
+                ContextLeafCommitKind::Consequence { replacement }
+                | ContextLeafCommitKind::TtlClose { replacement }
+                | ContextLeafCommitKind::Reseat { replacement } => (None, replacement),
                 ContextLeafCommitKind::UpdateAlone {
                     replacement,
                     record_after_update,
@@ -461,16 +522,14 @@ pub fn expected_running_fields(
                     {
                         return Err(RunningFieldsDerivationError::ConsecutiveContextUpdate);
                     }
-                    next.context_leaf_index = replacement.context_leaf_index;
-                    next.context_leaf_key = replacement.context_leaf_key;
                     next.context_update_run = 1;
-                    None
+                    (None, Some(replacement))
                 }
-                ContextLeafCommitKind::Founding
-                | ContextLeafCommitKind::Consequence
-                | ContextLeafCommitKind::TtlClose
-                | ContextLeafCommitKind::Reseat => None,
+            };
+            if let Some(replacement) = replacement {
+                next.context_leaf_key = replacement.context_leaf_key;
             }
+            acting
         }
     };
     if let Some(acting) = acting
@@ -554,7 +613,8 @@ impl fmt::Display for RunningField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the Commit sets {field} to a value rule 11 does not derive")]
 pub struct RunningFieldError {
-    /// The first differing member, in the order §5.13.3 lists them.
+    /// The first differing member in the order [`check_running_fields`]
+    /// compares them.
     pub field: RunningField,
 }
 
@@ -583,19 +643,19 @@ impl RunningFieldError {
 /// Commit's `GroupContextExtensions` proposal carries, equal `expected`,
 /// those [`expected_running_fields`] derives (rule 11).
 ///
+/// It compares the four reserved fields of §5.16.3 first and then the
+/// others, each group in the order §5.13.3 lists them, so a Commit that
+/// changes members of both groups gets reason 6, the lowest that applies
+/// (§5.16.3 "Reserved fields").
+///
 /// # Errors
 ///
-/// [`RunningFieldError`] naming the first differing member, in the order
-/// §5.13.3 lists them.
+/// [`RunningFieldError`] naming the first differing member in that order.
 pub fn check_running_fields(
     expected: &RunningFields,
     committed: &RunningFields,
 ) -> Result<(), RunningFieldError> {
     let differs = [
-        (
-            RunningField::GenesisHash,
-            expected.genesis_hash != committed.genesis_hash,
-        ),
         (
             RunningField::ContextLeafIndex,
             expected.context_leaf_index != committed.context_leaf_index,
@@ -611,6 +671,10 @@ pub fn check_running_fields(
         (
             RunningField::OperatorSetHash,
             expected.operator_set_hash != committed.operator_set_hash,
+        ),
+        (
+            RunningField::GenesisHash,
+            expected.genesis_hash != committed.genesis_hash,
         ),
         (
             RunningField::GovernanceEpoch,

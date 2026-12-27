@@ -1300,7 +1300,7 @@ fn operator_set_hash_uses_assignments_in_force_not_latest() -> TestResult {
         expected_running_fields(
             &pre,
             &CommitAuthor::ContextLeaf(ContextLeafCommit {
-                kind: ContextLeafCommitKind::TtlClose,
+                kind: ContextLeafCommitKind::TtlClose { replacement: None },
                 position: 3,
                 operator_set: &set,
                 assignments_in_force: assignments,
