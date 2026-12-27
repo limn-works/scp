@@ -439,6 +439,7 @@ fn leaf_map_bytes_follow_the_layout() -> TestResult {
     let mut expected = vec![0, 0, 0, 1, 1, 2, 3, 4];
     expected.extend_from_slice(&[0x11; 32]);
     expected.extend_from_slice(&x.key.public_key().to_compressed());
+    expected.extend_from_slice(&x.key.public_key().to_uncompressed());
     expected.extend_from_slice(&[2, 1]);
     assert_eq!(map.to_bytes(), expected);
     assert_eq!(LeafMap::from_bytes(&expected)?, map);
