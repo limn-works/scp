@@ -515,26 +515,38 @@ jobs:
       # The action's default for cache-read-only reads `github.ref_name`, which a tag
       # named `main` also matches, so the step states the main-only form that
       # ci_gate_selftest.py's main-only-writers check accepts.
+      #
+      # The action's default cleanup deletes what the saving job did not open, and that
+      # job opens no POM once Gradle has parsed it. Each reader then downloaded about
+      # 1,000 POMs before its first task, which took 35 s, to check them against
+      # gradle/verification-metadata.xml.
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-cleanup: never
       # Resolves every configuration of every project (the ktlint and detekt tool
       # classpaths among them), and compiles and packages what kotlin-test,
-      # kotlin-android-instrumented and kotlin-lint build, so the entry holds their
-      # dependencies and artifact transforms.
+      # kotlin-release-jars, kotlin-android-instrumented and kotlin-lint build, so the
+      # entry holds their dependencies, artifact transforms and, in Gradle's build cache,
+      # task outputs. No task here runs a test and no ci.yml command that runs one passes
+      # `--build-cache`, so a test result never comes out of the cache.
       - name: Resolve and compile every Kotlin project
         working-directory: bindings/kotlin
-        run: >-
-          ./gradlew --init-script ../../.github/gradle/warm-dependency-cache.gradle
-          warmDependencyCache :scp-kt:testClasses :scp-kt:jar
-          :scp-kt-android:compileDebugUnitTestKotlin :scp-kt-android:assembleDebugAndroidTest
-          -Pscp.uniffi.prebuiltBindings=true
+        run: |
+          # Holds this push's task outputs alone, so the entry does not grow with each push.
+          rm -rf ~/.gradle/caches/build-cache-1
+          ./gradlew --parallel --build-cache --init-script ../../.github/gradle/warm-dependency-cache.gradle \
+            warmDependencyCache :scp-kt:testClasses :scp-kt:jar \
+            :scp-kt-android:compileDebugUnitTestSources :scp-kt-android:assembleDebugAndroidTest \
+            :scp-kt:javadocJar :scp-kt:sourcesJar \
+            :scp-kt-android:javaDocReleaseJar :scp-kt-android:releaseSourcesJar \
+            -Pscp.uniffi.prebuiltBindings=true
       # bridge-parity-kotlin.
       - name: Build the Kotlin parity runner
         run: >-
           bindings/kotlin/gradlew -p bindings/python/tests/bridge_parity/helpers/kotlin_bridge_runner
           --init-script "$GITHUB_WORKSPACE/.github/gradle/warm-dependency-cache.gradle"
-          warmDependencyCache installDist --no-daemon -Pscp.uniffi.prebuiltBindings=true
+          warmDependencyCache installDist --no-daemon --build-cache -Pscp.uniffi.prebuiltBindings=true
 
   optional-features:
     name: Warm optional-features

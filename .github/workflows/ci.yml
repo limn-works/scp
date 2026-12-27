@@ -5526,7 +5526,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: >-
-          ./gradlew --parallel :scp-kt:testClasses :scp-kt-android:compileDebugUnitTestSources
+          ./gradlew --parallel --build-cache :scp-kt:testClasses :scp-kt-android:compileDebugUnitTestSources
           -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
       # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
@@ -5676,7 +5676,7 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: >-
-          ./gradlew :scp-kt:javadocJar :scp-kt:sourcesJar
+          ./gradlew --parallel --build-cache :scp-kt:javadocJar :scp-kt:sourcesJar
           :scp-kt-android:javaDocReleaseJar :scp-kt-android:releaseSourcesJar
           -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
@@ -5974,7 +5974,7 @@ jobs:
         if: steps.previous.outputs.cache-matched-key != ''
         working-directory: bindings/kotlin
         run: >-
-          ./gradlew :scp-kt-android:assembleDebugAndroidTest -Pscp.uniffi.prebuiltBindings=true
+          ./gradlew --parallel --build-cache :scp-kt-android:assembleDebugAndroidTest -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
       # The producer's two paths share the directory `bindings/kotlin`, so upload-artifact
       # takes that one as the artifact root. A missing artifact fails this step.
@@ -6697,7 +6697,7 @@ jobs:
         run: >-
           bindings/kotlin/gradlew
           -p bindings/python/tests/bridge_parity/helpers/kotlin_bridge_runner
-          installDist
+          installDist --parallel --build-cache
           -Pscp.uniffi.prebuiltBindings=true
           || echo "::notice::this change does not compile against the bindings main last built"
       # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so
