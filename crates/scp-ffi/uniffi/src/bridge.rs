@@ -31050,6 +31050,18 @@ mod tests {
         assert_eq!(context_code_of(err), codes::CTX_2130);
     }
 
+    /// Spec 05 §5.3.2 item 4: a refused execution of an unrecorded proposal
+    /// surfaces SCP-CTX-2009, not the catch-all SCP-CTX-2001, to Swift and
+    /// Kotlin.
+    #[test]
+    fn proposal_not_recorded_surfaces_ctx_2009() {
+        let err: ScpError = scp_core::context::ContextError::ProposalNotRecorded {
+            proposal_id: "07".repeat(32),
+        }
+        .into();
+        assert_eq!(context_code_of(err), codes::CTX_2009);
+    }
+
     /// construction.md M2: a create that declared no usable ceiling surfaces
     /// as a validation error, not a context error: an absent or null ceiling
     /// with `SCP-VALID-7004`, an empty one with `SCP-VALID-7005`.

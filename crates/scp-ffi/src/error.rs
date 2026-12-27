@@ -1148,6 +1148,17 @@ mod tests {
         }
     }
 
+    /// Spec 05 §5.3.2 item 4: a refused execution of an unrecorded proposal
+    /// surfaces SCP-CTX-2009, not the catch-all SCP-CTX-2001.
+    #[test]
+    fn proposal_not_recorded_surfaces_ctx_2009() {
+        let err: ScpPyError = scp_core::context::ContextError::ProposalNotRecorded {
+            proposal_id: "07".repeat(32),
+        }
+        .into();
+        assert_eq!(context_code_of(err), codes::CTX_2009);
+    }
+
     /// §23.16.8 / ADR-050: a signed-context-export signature verification
     /// failure must surface the dedicated SCP-CTX-2093 code, NOT the catch-all
     /// SCP-CTX-2001. This is the documented contract a forged export must hit.

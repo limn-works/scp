@@ -88,6 +88,7 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         ContextError::GovernanceModelForbidsAction { .. } => K::Context(codes::CTX_2144),
         ContextError::RoleStateRejected(_) => K::Context(codes::CTX_2145),
         ContextError::MajorityFloorNotMet { .. } => K::Context(codes::CTX_2146),
+        ContextError::ProposalNotRecorded { .. } => K::Context(codes::CTX_2009),
         ContextError::GenesisOutletsUnsupported { .. } => K::Context(codes::CTX_2148),
         ContextError::GenesisParamsRefused(_) => K::Context(codes::CTX_2149),
         ContextError::PermissionDenied(msg) => K::PermissionDenied(msg),
@@ -243,6 +244,14 @@ mod tests {
             ContextErrorClass::Context(code) if code == codes::CTX_2146
         ));
         assert!(has_dedicated_code(&floor));
+        let unrecorded = ContextError::ProposalNotRecorded {
+            proposal_id: "07".repeat(32),
+        };
+        assert!(matches!(
+            classify_context_error(&unrecorded),
+            ContextErrorClass::Context(code) if code == codes::CTX_2009
+        ));
+        assert!(has_dedicated_code(&unrecorded));
         let outlets = ContextError::GenesisOutletsUnsupported { count: 1 };
         assert!(matches!(
             classify_context_error(&outlets),

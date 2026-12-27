@@ -252,6 +252,7 @@ constant).
 | `SCP-CTX-2003` | native FFI-common registry — **cross-surface OVERLOADED (pre-existing, out of #2144 scope)** | native = "Context already exists"; Swift = "message stream already active"; Kotlin = "not a member". NOT reused by `scp-client-wasm` precisely because of this overload |
 | `SCP-CTX-2004` | native FFI-common registry | Context creation failed — native meaning; NOT emitted by `scp-client-wasm` |
 | `SCP-CTX-2005` | native FFI-common registry | Context join failed — native meaning; NOT emitted by `scp-client-wasm` |
+| `SCP-CTX-2009` | native FFI-common registry | Governance execution refused because no earlier Commit recorded the `ModifyCeiling` or `SetEconomicPolicy` proposal; no Commit is sent and no state changes (`ContextError::ProposalNotRecorded`, spec 05 §5.3.2 item 4, spec 19 §19.3) — NOT emitted by `scp-client-wasm` |
 | `SCP-CTX-2040` | native FFI-common registry | Context operation error (native `CTX_2040`) — native meaning; NOT emitted by `scp-client-wasm` |
 | `SCP-CTX-2082` | `scp-client-wasm` (browser participant) | Unknown / not-held context (`ClientError::UnknownContext`) |
 | `SCP-CTX-2083` | `scp-client-wasm` (browser participant) | Context already exists in this client (`ClientError::ContextAlreadyExists`) — browser-owned; does NOT reuse the overloaded native `2003` |
