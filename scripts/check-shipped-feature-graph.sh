@@ -207,8 +207,10 @@ cd "$REPO_ROOT"
 #     "dep:scp-node"]`, the real node/relay startup path.
 #   - `scp-ffi-common/server` — what those three activate on the shared bridge
 #     crate. It pulls the real transport, node, platform and identity crates plus
-#     three durability-only `scp-platform` rows this list already carries
-#     (`in-memory-storage`, `file`, `encrypting`).
+#     three `scp-platform` rows this list already carries: the durability-only
+#     `in-memory-storage`, and the real backends `file` (`FileKeyCustody`) and
+#     `encrypting` (`EncryptingAdapter`, which ADR-062 §Enforcement names as a
+#     real-backend feature).
 #   - `scp-ffi/default`, `scp-ffi-napi/default`, `scp-ffi-uniffi/default` — each
 #     is `["server"]`, which a bare `cargo build` at this root and the three
 #     default-feature bridge ARTIFACTS entries resolve.
@@ -296,8 +298,8 @@ scp-mls/default	real-backend	an empty `default` list; it compiles nothing
 scp-node/default	real-backend	`["node-bin"]`; expands only to rows this registry lists
 scp-node/node-bin	real-backend	Prometheus exporter, startup utilities, redb blob backend; [[bin]] requires it
 scp-platform/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
-scp-platform/encrypting	durability-only	`EncryptingAdapter`, AES-256-GCM per-value encryption around any Storage backend, which satisfies the sealed `EncryptedStorage` bound
-scp-platform/file	durability-only	`FileKeyCustody`, encrypted file-backed key custody (Argon2id and AES-256-GCM); forwards `software_platform`
+scp-platform/encrypting	real-backend	`EncryptingAdapter`, AES-256-GCM per-value encryption around any Storage backend, which satisfies the sealed `EncryptedStorage` bound
+scp-platform/file	real-backend	`FileKeyCustody`, encrypted file-backed key custody (Argon2id and AES-256-GCM); forwards `software_platform`
 scp-platform/in-memory-storage	durability-only	`InMemoryStorage`, which loses state on restart and nullifies no security property (SCP-CAPSEL-8010), selected only explicitly (SCP-CAPSEL-8011); pulls no dependency
 scp-platform/software_platform	real-backend	software crypto primitives (ed25519-dalek, rand, hmac, sha2, subtle, uuid) and aes-gcm, argon2 and unicode-normalization for the headless next-set custody's encrypted offline backup
 scp-platform/sqlite	real-backend	the SQLCipher storage adapter through scp-sqlite-pools, with argon2 and rand for passphrase key derivation
@@ -3872,18 +3874,11 @@ run_fixtures() {
   #     artifact that resolved `scp-runtime/allow_unencrypted_storage` would
   #     compile `ProtocolRepository::new_for_testing`, and this fixture proves
   #     that a ⊆ check rejects such a resolved set.
+  #     The loop runs over every NULLIFIER_CONTROL_FEATURES entry, so each name
+  #     that list holds, a whole crate such as `scp-testing` included, is
+  #     rejected against the real allowlist.
   local nf leaked
-  for nf in "scp-platform/testing" "scp-dht/testing" "scp-did/testing" "scp-testing" \
-            "scp-core/allow_unencrypted_storage" "scp-node/allow_unencrypted_storage" \
-            "scp-runtime/allow_unencrypted_storage" \
-            "scp-runtime-core/allow_unencrypted_storage" \
-            "scp-runtime-core/testing" \
-            "scp-runtime-core/saga-witness-test-mint" \
-            "scp-node/testing" "scp-ffi/testing" "scp-ffi-napi/testing" \
-            "scp-ffi-uniffi/testing" "scp-ffi-common/testing" \
-            "scp-event-log/testing" "scp-identity/testing" \
-            "scp-core/outlet-capability-test-grant" \
-            "scp-runtime/saga-witness-test-mint"; do
+  for nf in "${NULLIFIER_CONTROL_FEATURES[@]}"; do
     leaked="$(printf '%s\n%s' "$PERMITTED_ALLOWLIST" "$nf")"
     check_subset "$leaked" "$PERMITTED_ALLOWLIST" >/dev/null 2>&1; rc=$?
     expect "(soundness) leaked nullifier feature '$nf' is REJECTED" "FAIL" "$rc"
