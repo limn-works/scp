@@ -418,7 +418,7 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "in-progress",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/genesis.rs",
         "crates/scp-protocol/src/context/genesis/record.rs",
