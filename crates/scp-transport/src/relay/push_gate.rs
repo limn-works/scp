@@ -35,7 +35,7 @@
 //! [`PushPublishGate::NotPush`]. No response message and no log line carries a
 //! push token.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 #[cfg(feature = "push-store")]
 use std::time::Duration;
@@ -484,8 +484,60 @@ pub const MAX_RETIRED_PUSH_ROUTING_IDS: usize = 64;
 #[derive(Debug)]
 struct UrlState {
     current: PushReservations,
-    /// Routing IDs of released URLs, oldest first, never a current one.
-    retired: VecDeque<[u8; 32]>,
+    /// Released entries, oldest first, never a current one.
+    retired: VecDeque<PushReservation>,
+    /// Each target a bridge registry holding this handle holds a
+    /// `BRIDGE_REGISTER` registration for, with the number of registries
+    /// that hold it.
+    held: HashMap<[u8; 32], usize>,
+    /// The tier 3 push routing ID of each held target behind each own URL,
+    /// mapped to that target (§10.7.1 "Misdirected registrations").
+    /// [`UrlState::brokered_ids`] derives it from `held` and the own URLs, and
+    /// every change to either rebuilds or extends it in the same call.
+    brokered: HashMap<[u8; 32], [u8; 32]>,
+}
+
+impl UrlState {
+    /// The node's own URLs: each current or retired entry with no
+    /// `bridgeTarget`, the set whose `"scp-push-registration"` routing ID the
+    /// gate reserves for the node itself.
+    fn own_urls(&self) -> Vec<PushRelay> {
+        self.current
+            .as_slice()
+            .iter()
+            .chain(self.retired.iter())
+            .filter(|entry| entry.bridge_target().is_none())
+            .map(|entry| entry.push_relay().clone())
+            .collect()
+    }
+
+    /// The tier 3 push routing IDs of `target` behind each URL of `own`. A
+    /// routing ID equal to the absent sentinel names no `bridgeTarget`, so it
+    /// has no tier 3 ID (§9.18.2).
+    fn brokered_ids(own: &[PushRelay], target: &[u8; 32]) -> Vec<[u8; 32]> {
+        BridgeTarget::new(*target).map_or_else(
+            |_| Vec::new(),
+            |t| {
+                own.iter()
+                    .map(|url| url.brokered_push_routing_id(t))
+                    .collect()
+            },
+        )
+    }
+
+    /// Derives `brokered` again from `held` and the current own URLs.
+    fn rebuild_brokered(&mut self) {
+        let own = self.own_urls();
+        self.brokered = self
+            .held
+            .keys()
+            .flat_map(|target| {
+                Self::brokered_ids(&own, target)
+                    .into_iter()
+                    .map(move |id| (id, *target))
+            })
+            .collect();
+    }
 }
 
 /// The relay's current reserved entries, shared by every transport listener
@@ -560,6 +612,10 @@ enum Reservation {
     Current,
     /// A released URL's reserved routing ID.
     Retired,
+    /// The tier 3 push routing ID of a target a bridge registry holding the
+    /// handle holds, behind one of the node's own URLs (§10.7.1 "Misdirected
+    /// registrations"). It wins over every other variant.
+    Brokered,
     /// Any other routing ID.
     Other,
 }
@@ -571,6 +627,8 @@ impl LiveRelayUrl {
         Self(Arc::new(watch::Sender::new(UrlState {
             current: PushReservations::from(url),
             retired: VecDeque::new(),
+            held: HashMap::new(),
+            brokered: HashMap::new(),
         })))
     }
 
@@ -598,7 +656,57 @@ impl LiveRelayUrl {
     #[must_use]
     pub fn reserves(&self, routing_id: &[u8; 32]) -> bool {
         let state = self.0.borrow();
-        state.current.contains(routing_id) || state.retired.contains(routing_id)
+        state.current.contains(routing_id)
+            || state
+                .retired
+                .iter()
+                .any(|entry| entry.push_routing_id == *routing_id)
+    }
+
+    /// Whether a QUERY or a SUBSCRIBE backfill at `routing_id` returns no
+    /// blob: the ID is one the handle [`reserves`](Self::reserves)
+    /// (§10.7.1 "No blob storage"), or the tier 3 push routing ID of a target
+    /// a bridge registry holding this handle holds behind one of the node's
+    /// own URLs (§10.7.1 "Misdirected registrations"). Every transport's read
+    /// path calls it through `public_records::query_blobs`.
+    #[must_use]
+    pub(crate) fn withholds(&self, routing_id: &[u8; 32]) -> bool {
+        self.reserves(routing_id) || self.0.borrow().brokered.contains_key(routing_id)
+    }
+
+    /// Records that a bridge registry holds a registration for `target`, so
+    /// every listener refuses a PUBLISH at, and returns no blob from, the
+    /// target's tier 3 push routing ID behind each own URL. The current set
+    /// does not change, so no [`RelayUrlChanges`] watcher wakes.
+    pub(crate) fn hold_target(&self, target: [u8; 32]) {
+        self.0.send_if_modified(|state| {
+            let count = state.held.entry(target).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                let own = state.own_urls();
+                for id in UrlState::brokered_ids(&own, &target) {
+                    state.brokered.insert(id, target);
+                }
+            }
+            false
+        });
+    }
+
+    /// Undoes one [`hold_target`](Self::hold_target) of `target`. Once no
+    /// registry holds the target, its tier 3 push routing IDs are ordinary
+    /// routing IDs again.
+    pub(crate) fn release_target(&self, target: &[u8; 32]) {
+        self.0.send_if_modified(|state| {
+            let Some(count) = state.held.get_mut(target) else {
+                return false;
+            };
+            *count -= 1;
+            if *count == 0 {
+                state.held.remove(target);
+                state.brokered.retain(|_, held| held != target);
+            }
+            false
+        });
     }
 
     /// Makes `urls` the current reserved set of every listener holding this
@@ -615,21 +723,27 @@ impl LiveRelayUrl {
             }
             let old = std::mem::replace(&mut state.current, urls);
             let current = &state.current;
-            state.retired.retain(|id| !current.contains(id));
+            state
+                .retired
+                .retain(|entry| !current.contains(&entry.push_routing_id));
             for released in old.as_slice() {
                 if !current.contains(&released.push_routing_id) {
-                    state.retired.push_back(released.push_routing_id);
+                    state.retired.push_back(released.clone());
                 }
             }
             while state.retired.len() > MAX_RETIRED_PUSH_ROUTING_IDS {
                 state.retired.pop_front();
             }
+            state.rebuild_brokered();
             true
         });
     }
 
     fn reservation(&self, routing_id: &[u8; 32]) -> Reservation {
         let state = self.0.borrow();
+        if state.brokered.contains_key(routing_id) {
+            return Reservation::Brokered;
+        }
         // The entry whose ID matched, never the first entry: the gate rebuilds
         // the preimage with that entry's URL (§10.7.1 step 3). A tier 3 entry
         // classifies as `Tier3`, which carries no URL, so no path verifies an
@@ -646,12 +760,28 @@ impl LiveRelayUrl {
         if state.current.contains(routing_id) {
             return Reservation::Current;
         }
-        if state.retired.contains(routing_id) {
+        if state
+            .retired
+            .iter()
+            .any(|entry| entry.push_routing_id == *routing_id)
+        {
             Reservation::Retired
         } else {
             Reservation::Other
         }
     }
+}
+
+/// The answer of a bridge node, whatever its push role, to a PUBLISH a client
+/// sent it directly at the tier 3 push routing ID of a target it holds a
+/// `BRIDGE_REGISTER` registration for (§10.7.1 "Misdirected registrations").
+/// The answer compares routing IDs and verifies nothing.
+fn misdirected_registration() -> PushPublishGate {
+    PushPublishGate::rejected(
+        code::PUSH_REGISTRATION_REJECTED,
+        "push message at the tier 3 push routing ID of a node this node brokers \
+         must travel inside BRIDGE_DATA",
+    )
 }
 
 /// The answer of a relay that offers no push service (§10.7.1, ADR-004).
@@ -689,7 +819,9 @@ fn tier3_envelope_unopened() -> PushPublishGate {
 /// Decides a PUBLISH of `blob` to `routing_id` (§10.7.1, ADR-004).
 ///
 /// `relay_url` is the relay's live set of reserved entries, read once for this
-/// PUBLISH. `now` is the relay's clock in Unix seconds. A routing ID the relay
+/// PUBLISH. `now` is the relay's clock in Unix seconds. The tier 3 push
+/// routing ID of a target the node brokers gets `4060` whatever the push
+/// role (§10.7.1 "Misdirected registrations"). A routing ID the relay
 /// reserved before and no longer reserves is refused as [`LiveRelayUrl`]
 /// describes. A push-enabled relay answers `4060` to every PUBLISH at a
 /// current tier 3 entry's ID, because it cannot open the Tier 3 envelope
@@ -708,6 +840,7 @@ pub async fn gate_publish(
     now: u64,
 ) -> PushPublishGate {
     match (push, relay_url.reservation(routing_id)) {
+        (_, Reservation::Brokered) => misdirected_registration(),
         (_, Reservation::Other) => PushPublishGate::NotPush,
         (PushRole::Disabled, _) => not_supported(),
         (PushRole::Enabled(_), Reservation::Retired) => retired_url(),
@@ -742,6 +875,7 @@ pub fn gate_publish(
     _now: u64,
 ) -> std::future::Ready<PushPublishGate> {
     std::future::ready(match (push, relay_url.reservation(routing_id)) {
+        (_, Reservation::Brokered) => misdirected_registration(),
         (_, Reservation::Other) => PushPublishGate::NotPush,
         (PushRole::Disabled, Reservation::Current | Reservation::Retired) => not_supported(),
     })
@@ -1622,13 +1756,13 @@ mod tests {
         ));
         assert_eq!(
             live.0.borrow().retired,
-            VecDeque::from([old.push_routing_id(), b.push_routing_id()])
+            VecDeque::from([old.clone(), b.clone()])
         );
 
         live.set(PushReservations::new(a, [b]));
         assert_eq!(
             live.0.borrow().retired,
-            VecDeque::from([old.push_routing_id()]),
+            VecDeque::from([old]),
             "an entry that comes back leaves the retired list"
         );
     }

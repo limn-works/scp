@@ -294,6 +294,7 @@ impl RelayServer {
     #[must_use]
     pub fn new(config: RelayConfig, storage: impl Into<Arc<BlobStorageBackend>>) -> Self {
         let publish_rate_limiter = PublishRateLimiter::new(config.rate_limit_publishes_per_second);
+        let bridge_registry = Arc::new(BridgeRegistry::new(config.relay_url.clone()));
         Self {
             config,
             storage: storage.into(),
@@ -301,7 +302,7 @@ impl RelayServer {
             connection_tracker: rate_limit::new_connection_tracker(),
             publish_rate_limiter,
             persistence: None,
-            bridge_registry: Arc::new(BridgeRegistry::new()),
+            bridge_registry,
         }
     }
 
@@ -319,6 +320,7 @@ impl RelayServer {
         persistence: Arc<dyn RelayPersistence>,
     ) -> Self {
         let publish_rate_limiter = PublishRateLimiter::new(config.rate_limit_publishes_per_second);
+        let bridge_registry = Arc::new(BridgeRegistry::new(config.relay_url.clone()));
         Self {
             config,
             storage: storage.into(),
@@ -326,7 +328,7 @@ impl RelayServer {
             connection_tracker: rate_limit::new_connection_tracker(),
             publish_rate_limiter,
             persistence: Some(persistence),
-            bridge_registry: Arc::new(BridgeRegistry::new()),
+            bridge_registry,
         }
     }
 
@@ -372,6 +374,7 @@ impl RelayServer {
         publish_rate_limiter: PublishRateLimiter,
         connection_tracker: ConnectionTracker,
     ) -> Self {
+        let bridge_registry = Arc::new(BridgeRegistry::new(config.relay_url.clone()));
         Self {
             config,
             storage: storage.into(),
@@ -379,7 +382,7 @@ impl RelayServer {
             connection_tracker,
             publish_rate_limiter,
             persistence: None,
-            bridge_registry: Arc::new(BridgeRegistry::new()),
+            bridge_registry,
         }
     }
 
@@ -1081,7 +1084,6 @@ async fn handle_client_message(
                 subscriptions,
                 config,
                 rate_limiter,
-                bridge_registry,
             )
             .await;
         }
@@ -1102,7 +1104,6 @@ async fn handle_client_message(
                 config,
                 subscribe_rate_limiter,
                 persistence,
-                bridge_registry,
             )
             .await;
         }
@@ -1134,7 +1135,6 @@ async fn handle_client_message(
                 tx,
                 storage,
                 config,
-                bridge_registry,
             )
             .await;
         }
@@ -1207,7 +1207,6 @@ async fn handle_publish(
     subscriptions: &SubscriptionRegistry,
     config: &RelayConfig,
     rate_limiter: &PublishRateLimiter,
-    bridge_registry: &BridgeRegistry,
 ) {
     // Check rate limit.
     if !rate_limiter.check(ip).await {
@@ -1231,26 +1230,6 @@ async fn handle_publish(
                 config.max_blob_size,
                 blob.len()
             ),
-        };
-        let _ = tx.send(err).await;
-        return;
-    }
-
-    // Misdirected registrations (§10.7.1): a PUBLISH a client sent this
-    // bridge node directly at the tier 3 push routing ID of a target it holds
-    // a `BRIDGE_REGISTER` registration for is refused, whatever push service
-    // the node offers, and never reaches storage or a subscriber. The check
-    // compares routing IDs and verifies nothing.
-    if bridge_registry
-        .brokers_push_routing_id(&config.relay_url, &routing_id)
-        .await
-    {
-        let err = RelayMessage::Err {
-            ref_id,
-            code: code::PUSH_REGISTRATION_REJECTED,
-            msg: "push message at the tier 3 push routing ID of a node this node brokers \
-                  must travel inside BRIDGE_DATA"
-                .to_string(),
         };
         let _ = tx.send(err).await;
         return;
@@ -1340,7 +1319,6 @@ async fn handle_subscribe(
     config: &RelayConfig,
     subscribe_rate_limiter: &mut SubscribeRateLimiter,
     persistence: Option<&Arc<dyn RelayPersistence>>,
-    bridge_registry: &BridgeRegistry,
 ) {
     // Check subscribe rate limit (ADR-004: 20/min per connection).
     if !subscribe_rate_limiter.check() {
@@ -1417,26 +1395,17 @@ async fn handle_subscribe(
     };
     let _ = tx.send(ok).await;
 
-    // Backfill if `since` is provided. At the tier 3 push routing ID of a
-    // target this bridge node holds, the backfill carries no blob (§10.7.1
-    // "Misdirected registrations").
+    // Backfill if `since` is provided.
     if let Some(since_ts) = since {
-        let brokered = bridge_registry
-            .brokers_push_routing_id(&config.relay_url, &routing_id)
-            .await;
-        let backfill = if brokered {
-            Ok(Vec::new())
-        } else {
-            public_records::query_blobs(
-                &config.relay_url,
-                storage.as_ref(),
-                routing_id,
-                QueryCursor::Since(since_ts),
-                MAX_QUERY_LIMIT,
-            )
-            .await
-        };
-        match backfill {
+        match public_records::query_blobs(
+            &config.relay_url,
+            storage.as_ref(),
+            routing_id,
+            QueryCursor::Since(since_ts),
+            MAX_QUERY_LIMIT,
+        )
+        .await
+        {
             Ok(blobs) => {
                 for stored in blobs {
                     let _ = tx.send(public_records::blob_message(stored)).await;
@@ -1529,7 +1498,6 @@ async fn handle_query(
     tx: &mpsc::Sender<RelayMessage>,
     storage: &Arc<BlobStorageBackend>,
     config: &RelayConfig,
-    bridge_registry: &BridgeRegistry,
 ) {
     let effective_limit = limit.unwrap_or(DEFAULT_QUERY_LIMIT);
 
@@ -1559,24 +1527,15 @@ async fn handle_query(
         return;
     };
 
-    // At the tier 3 push routing ID of a target this bridge node holds, a
-    // QUERY returns no blob (§10.7.1 "Misdirected registrations").
-    let queried = if bridge_registry
-        .brokers_push_routing_id(&config.relay_url, &routing_id)
-        .await
+    let blobs = match public_records::query_blobs(
+        &config.relay_url,
+        storage.as_ref(),
+        routing_id,
+        cursor,
+        effective_limit,
+    )
+    .await
     {
-        Ok(Vec::new())
-    } else {
-        public_records::query_blobs(
-            &config.relay_url,
-            storage.as_ref(),
-            routing_id,
-            cursor,
-            effective_limit,
-        )
-        .await
-    };
-    let blobs = match queried {
         Ok(b) => b,
         Err(e) => {
             let err = RelayMessage::Err {
@@ -4021,11 +3980,12 @@ mod tests {
         drop((held_a, held_b));
     }
 
-    /// The refused IDs follow the node's own URL: after the handle moves to
-    /// another URL, the ID built from the new URL with T is refused and the
-    /// one built from the old URL is an ordinary routing ID.
+    /// The refused IDs follow the URLs the push gate reserves: after the
+    /// handle moves to another URL, the ID built from the new URL with T is
+    /// refused, and so is the one built from the former URL, which the handle
+    /// still reserves; a QUERY and a backfill at either return nothing.
     #[tokio::test]
-    async fn a_bridge_node_derives_the_refused_ids_from_its_current_url() {
+    async fn a_bridge_node_refuses_the_tier3_ids_behind_its_current_and_former_url() {
         let live = own_url();
         let addr = start_brokering_server(PushRole::Disabled, live.clone()).await;
         let key = ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]);
@@ -4043,7 +4003,13 @@ mod tests {
             err_code(&publish_to(addr, new_id, vec![2]).await),
             code::PUSH_REGISTRATION_REJECTED
         );
-        assert!(stored(&publish_to(addr, old_id, vec![3]).await));
+        assert_eq!(
+            err_code(&publish_to(addr, old_id, vec![3]).await),
+            code::PUSH_REGISTRATION_REJECTED,
+            "the former URL is still reserved"
+        );
+        assert_eq!(read_blob_counts(addr, old_id).await, (0, 0));
+        assert_eq!(read_blob_counts(addr, new_id).await, (0, 0));
         drop(held);
     }
 

@@ -399,9 +399,13 @@ pub fn query_complete(ref_id: Option<String>, served: usize) -> RelayMessage {
     }
 }
 
-/// The blobs a QUERY or a SUBSCRIBE backfill returns: none at a reserved
-/// push routing id (§10.7.1 "No blob storage"), otherwise the live blobs
-/// after `cursor` in ascending (`stored_at`, `blob_id`) order.
+/// The blobs a QUERY or a SUBSCRIBE backfill returns.
+///
+/// None at a reserved push routing id (§10.7.1 "No blob storage") or at the
+/// tier 3 push routing ID of a target the node brokers (§10.7.1 "Misdirected
+/// registrations"), otherwise the live blobs after `cursor` in ascending
+/// (`stored_at`, `blob_id`) order. Every transport's QUERY and backfill call
+/// it, so each inherits both rules.
 ///
 /// # Errors
 ///
@@ -413,7 +417,7 @@ pub async fn query_blobs<S: BlobStorage + ?Sized>(
     cursor: QueryCursor,
     limit: u32,
 ) -> Result<Vec<StoredBlob>, StorageError> {
-    if reserved.reserves(&routing_id) {
+    if reserved.withholds(&routing_id) {
         return Ok(Vec::new());
     }
     storage
