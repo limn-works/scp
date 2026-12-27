@@ -1004,7 +1004,9 @@ pub const CRYPTO_4071: &str = "SCP-CRYPTO-4071";
 ///
 /// The cause is one `TreeKeyError` variant: no leaf-map entry (`NoEntry`),
 /// a closed, stale or contested entry (`Closed`, `Stale`, `Contested`), a
-/// signer the leaf does not bind (`SignerMismatch`), a key id other than
+/// signer the leaf does not bind (`SignerMismatch`), a governance record
+/// whose `leaf_key_hash` does not name the sender leaf's `signature_key`
+/// (`LeafKeyHashMismatch`, spec 05 §5.9.1), a key id other than
 /// `#active` (`NotActive`), an attested `active_key` that is not a P-256
 /// point (`ActiveKeyInvalid`), a signature that does not verify
 /// (`SignatureInvalid`), an inner envelope whose `epoch` field is not the
@@ -1040,7 +1042,8 @@ pub const CRYPTO_4073: &str = "SCP-CRYPTO-4073";
 /// (`AfterBoundary`), or the preimage cannot be built
 /// (`PreimageUnencodable`).
 ///
-/// Maps from `ContextError::ClassArm`.
+/// Maps from `ContextError::ClassArm` and from
+/// `TrustError::ChallengeRequestClassArm`.
 pub const CRYPTO_4074: &str = "SCP-CRYPTO-4074";
 
 // -------------------------------------------------------------------------
@@ -2121,6 +2124,7 @@ pub const fn trust_error_code(e: &scp_protocol::trust::TrustError) -> &'static s
         E::GradingLeaseLost { .. } => VALID_7149,
         E::ChallengeWindowOpen { .. } => VALID_7151,
         E::ChallengeNotYetGradable { .. } => VALID_7153,
+        E::ChallengeRequestClassArm(_) => CRYPTO_4074,
         E::NoEventsForSubject { .. }
         | E::EmptyEventLog
         | E::InvalidEventData { .. }

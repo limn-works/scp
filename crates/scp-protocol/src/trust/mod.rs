@@ -15,6 +15,7 @@ pub mod caveats;
 pub mod challenge;
 #[cfg(test)]
 mod challenge_fixtures;
+pub mod challenge_p256;
 pub mod consequence;
 pub mod device_attestation;
 pub mod identifier;
@@ -434,6 +435,15 @@ pub enum TrustError {
         reason: String,
     },
 
+    /// The challenge request's P-256 signature is refused under the
+    /// attestation arm (`09-security-model.md` §9.7.1), for the arm's typed
+    /// reason: a key that cannot be read, a signature that does not verify
+    /// under the challenger's current `#active` key, or a key state older
+    /// than the freshness bound. The bridges report it as
+    /// `SCP-CRYPTO-4074`.
+    #[error("challenge request refused under the attestation arm: {0}")]
+    ChallengeRequestClassArm(crate::crypto::class_arm::ClassArmError),
+
     /// The challenge verification record's verifier Ed25519 signature is
     /// invalid, indicating a forged or tampered `passed`/`score` trust signal.
     /// The verifier signature binds every consumed field (`passed`, `score`,
@@ -834,6 +844,7 @@ impl TrustError {
             | Self::InvalidChallengeSuite { .. }
             | Self::ChallengeSuiteBelowMinimum { .. }
             | Self::ChallengeRequestSignatureInvalid { .. }
+            | Self::ChallengeRequestClassArm(_)
             | Self::ChallengeVerifierMismatch { .. }
             // An unobtainable definition is an outage, not a judgment on the
             // record (spec 07 §7.3.4.6), so the loop propagates it.

@@ -2044,6 +2044,7 @@
         "`saga_id` derives from the initiating chain position, and no supervisor mints a UUID `SagaId`.",
         "`outlet_invoke_cross_context_saga` and its streaming variants have zero occurrences in `crates/scp-ffi*` and `bindings/`, and their matrix rows are removed.",
         "No recovery arm drives another running context.",
+        "Saga records under record signatures (`09-security-model.md` §9.18.2, the `SCP-XCTX-RECEIPT-V1:`, `SCP-XCTX-STREAM-RECEIPT-V1:` and `SCP-XCTX-DIVERGENCE-V1:` rows): the context's operators sign the cross-context receipt, stream-receipt and divergence digests with record signatures (`SCP-CONTEXT-RECORD-SIG-V1:`), a receiving running context accepts each through `accept_record`, and the member-key signatures over those digests and their verifiers are deleted; a test shows a receipt whose record signature is under a key outside the operator set is refused (`saga_receipt_under_a_non_operator_key_refused`).",
         "`pipeline_wiring.rs` asserts that a peer-link SagaPhase frame reaches the saga domain."
       ],
       "actionItems": [

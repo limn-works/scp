@@ -61,39 +61,54 @@ const NO_BOUNDARY: Result<ContentVerdict, ClassArmError> = Ok(ContentVerdict::In
     cause: ContentInvalidCause::NoBoundary,
 });
 
-/// The step Alice's `BroadcastEpochAdvance` for `context` records, signed by
-/// her current key 4 and verified under the attestation arm.
-fn step(
-    alice: &Identity,
+/// The step an advance of `author` for `context` records, signed by the
+/// key `seed` names and verified under the attestation arm.
+fn signed_step(
+    author: &Identity,
+    seed: u8,
     context: &str,
     epoch: u64,
     last_sequence: u64,
+    drop_event: Option<&[u8; 32]>,
 ) -> TestResult<BroadcastStep> {
-    let author_did = alice.identifier.to_string();
+    let author_did = author.identifier.to_string();
     let fields = BroadcastEpochAdvanceFields {
         context_id: context,
         author_did: &author_did,
         epoch,
         bound_epoch: 3,
         last_sequence,
+        drop_event,
     };
-    let signature =
-        sign_prehash_rfc6979(&key(4), broadcast_epoch_advance_digest(&fields)?.as_bytes())?;
+    let signature = sign_prehash_rfc6979(
+        &key(seed),
+        broadcast_epoch_advance_digest(&fields)?.as_bytes(),
+    )?;
     Ok(verify_broadcast_epoch_advance(
         &fields,
         &signature,
-        &alice.identifier,
-        &alice.resolved()?,
+        &author.identifier,
+        &author.resolved()?,
         now(),
     )?)
 }
 
-/// Key 2, `#active` at Alice's inception, retired by `step`.
-fn retired(inception: [u8; 32], step: Option<BroadcastStep>) -> [RetiredAuthorKey; 1] {
+/// The step of Alice's advance at her rotation: signed by her current key 4,
+/// naming her rotation event, the event that dropped key 2.
+fn step(
+    alice: &Identity,
+    context: &str,
+    epoch: u64,
+    last_sequence: u64,
+) -> TestResult<BroadcastStep> {
+    signed_step(alice, 4, context, epoch, last_sequence, Some(&alice.head))
+}
+
+/// Key 2, `#active` at Alice's inception.
+fn retired(inception: [u8; 32]) -> [RetiredAuthorKey; 1] {
     [RetiredAuthorKey {
         key: point(2),
         held_at: inception,
-        step,
     }]
 }
 
@@ -103,7 +118,14 @@ fn an_envelope_under_the_current_key_is_valid() -> TestResult {
     let broadcast = generate_broadcast_key(&alice.identifier.to_string());
     let sealed = envelope(&broadcast, 4, b"post")?;
     assert_eq!(
-        verify_broadcast_envelope(&sealed, &alice.identifier, &alice.resolved()?, now(), &[]),
+        verify_broadcast_envelope(
+            &sealed,
+            &alice.identifier,
+            &alice.resolved()?,
+            now(),
+            &[],
+            &[]
+        ),
         Ok(ContentVerdict::Valid)
     );
     Ok(())
@@ -119,7 +141,14 @@ fn swapped_content_under_the_current_key_has_no_boundary() -> TestResult {
     sealed.encrypted_content =
         encrypt_broadcast(&broadcast, b"holder's words", &sealed.nonce, CONTEXT, 1)?;
     assert_eq!(
-        verify_broadcast_envelope(&sealed, &alice.identifier, &alice.resolved()?, now(), &[]),
+        verify_broadcast_envelope(
+            &sealed,
+            &alice.identifier,
+            &alice.resolved()?,
+            now(),
+            &[],
+            &[]
+        ),
         NO_BOUNDARY
     );
     Ok(())
@@ -143,7 +172,8 @@ fn a_retired_key_is_ordered_against_the_recorded_sequence() -> TestResult {
                 &alice.identifier,
                 &state,
                 now(),
-                &retired(inception, Some(step(&alice, CONTEXT, above, recorded)?)),
+                &retired(inception),
+                &[step(&alice, CONTEXT, above, recorded)?],
             ),
             Ok(ContentVerdict::Valid)
         );
@@ -154,7 +184,8 @@ fn a_retired_key_is_ordered_against_the_recorded_sequence() -> TestResult {
             &alice.identifier,
             &state,
             now(),
-            &retired(inception, Some(step(&alice, CONTEXT, above, 0)?)),
+            &retired(inception),
+            &[step(&alice, CONTEXT, above, 0)?],
         ),
         Err(ClassArmError::AfterBoundary)
     );
@@ -165,10 +196,8 @@ fn a_retired_key_is_ordered_against_the_recorded_sequence() -> TestResult {
             &alice.identifier,
             &state,
             now(),
-            &retired(
-                inception,
-                Some(step(&alice, CONTEXT, broadcast.epoch(), 1)?)
-            ),
+            &retired(inception),
+            &[step(&alice, CONTEXT, broadcast.epoch(), 1)?],
         ),
         Err(ClassArmError::AfterBoundary)
     );
@@ -185,13 +214,13 @@ fn a_retired_key_without_a_step_has_no_boundary() -> TestResult {
     let broadcast = generate_broadcast_key(&alice.identifier.to_string());
     let sealed = envelope(&broadcast, 2, b"before rotation")?;
     let elsewhere = step(&alice, "ctx:another", broadcast.epoch() + 1, 1)?;
-    for listed in [
-        retired(inception, None).to_vec(),
-        retired(inception, Some(elsewhere)).to_vec(),
-        Vec::new(),
+    for (listed, steps) in [
+        (retired(inception).to_vec(), Vec::new()),
+        (retired(inception).to_vec(), vec![elsewhere.clone()]),
+        (Vec::new(), vec![elsewhere]),
     ] {
         assert_eq!(
-            verify_broadcast_envelope(&sealed, &alice.identifier, &state, now(), &listed),
+            verify_broadcast_envelope(&sealed, &alice.identifier, &state, now(), &listed, &steps),
             NO_BOUNDARY
         );
     }
@@ -210,6 +239,7 @@ fn an_advance_under_the_retired_key_is_refused() -> TestResult {
         epoch: 9,
         bound_epoch: 3,
         last_sequence: 1_000,
+        drop_event: Some(&alice.head),
     };
     let signature =
         sign_prehash_rfc6979(&key(2), broadcast_epoch_advance_digest(&fields)?.as_bytes())?;
@@ -237,6 +267,7 @@ fn a_stale_state_leaves_the_envelope_unverified() -> TestResult {
             &alice.identifier,
             &alice.resolved()?,
             now() + Duration::from_secs(301),
+            &[],
             &[]
         ),
         Ok(ContentVerdict::Unverified {
@@ -253,8 +284,133 @@ fn an_envelope_naming_another_author_is_refused() -> TestResult {
     let broadcast = generate_broadcast_key(&bob.identifier.to_string());
     let sealed = envelope(&broadcast, 4, b"post")?;
     assert_eq!(
-        verify_broadcast_envelope(&sealed, &alice.identifier, &alice.resolved()?, now(), &[]),
+        verify_broadcast_envelope(
+            &sealed,
+            &alice.identifier,
+            &alice.resolved()?,
+            now(),
+            &[],
+            &[]
+        ),
         Err(ClassArmError::Key(AnchoredKeyError::IdentityMismatch))
     );
+    Ok(())
+}
+
+/// A block's advance records no identity-key rotation, so it names no drop
+/// event: paired with nothing, key 2's chunk has no boundary, and beside the
+/// rotation's own advance the narrower rotation step still governs. Check
+/// N1's input: retired at step 5 with sequence 100, a later block advance at
+/// step 9 with sequence 300, and a chunk at `key_epoch` 1, sequence 1 that
+/// only the block step would admit once the rotation recorded sequence 0.
+#[test]
+fn a_later_advance_is_not_paired_with_an_earlier_key() -> TestResult {
+    let (alice, inception) = alice()?;
+    let state = alice.resolved()?;
+    let broadcast = generate_broadcast_key(&alice.identifier.to_string());
+    let sealed = envelope(&broadcast, 2, b"before rotation")?;
+    let block = signed_step(&alice, 4, CONTEXT, 9, 300, None)?;
+    assert_eq!(
+        verify_broadcast_envelope(
+            &sealed,
+            &alice.identifier,
+            &state,
+            now(),
+            &retired(inception),
+            std::slice::from_ref(&block),
+        ),
+        NO_BOUNDARY
+    );
+    assert_eq!(
+        verify_broadcast_envelope(
+            &sealed,
+            &alice.identifier,
+            &state,
+            now(),
+            &retired(inception),
+            &[block, step(&alice, CONTEXT, 5, 0)?],
+        ),
+        Err(ClassArmError::AfterBoundary)
+    );
+    Ok(())
+}
+
+/// The advance at Alice's rotation, naming the event that dropped key 2,
+/// orders key 2's chunk.
+#[test]
+fn the_rotations_own_advance_is_accepted() -> TestResult {
+    let (alice, inception) = alice()?;
+    let broadcast = generate_broadcast_key(&alice.identifier.to_string());
+    let sealed = envelope(&broadcast, 2, b"before rotation")?;
+    assert_eq!(
+        verify_broadcast_envelope(
+            &sealed,
+            &alice.identifier,
+            &alice.resolved()?,
+            now(),
+            &retired(inception),
+            &[step(&alice, CONTEXT, 5, 100)?],
+        ),
+        Ok(ContentVerdict::Valid)
+    );
+    Ok(())
+}
+
+/// After a second rotation, an advance naming the event that dropped key 4,
+/// or a digest on no event of the chain, is no step for key 2.
+#[test]
+fn an_advance_naming_another_drop_event_is_refused() -> TestResult {
+    let (once, inception) = alice()?;
+    let first_drop = once.head;
+    let twice = once.rotate(5)?;
+    let broadcast = generate_broadcast_key(&twice.identifier.to_string());
+    let sealed = envelope(&broadcast, 2, b"before rotation")?;
+    let state = twice.resolved()?;
+    let verdict = |drop_event: &[u8; 32]| -> TestResult<Result<ContentVerdict, ClassArmError>> {
+        Ok(verify_broadcast_envelope(
+            &sealed,
+            &twice.identifier,
+            &state,
+            now(),
+            &retired(inception),
+            &[signed_step(&twice, 5, CONTEXT, 5, 100, Some(drop_event))?],
+        ))
+    };
+    assert_eq!(verdict(&first_drop)?, Ok(ContentVerdict::Valid));
+    assert_eq!(verdict(&twice.head)?, NO_BOUNDARY);
+    assert_eq!(verdict(&[0x42; 32])?, NO_BOUNDARY);
+    Ok(())
+}
+
+/// A `CommitmentRollover` after the rotation carries no key list, so its
+/// position's snapshot is the rotation's and still lists key 2
+/// `Superseded`; it drops no key, so an advance naming it is no step for
+/// key 2, while the advance naming the rotation still orders key 2's chunk.
+#[test]
+fn an_advance_naming_a_commitment_rollover_has_no_boundary() -> TestResult {
+    let (rotated, inception) = alice()?;
+    let rotation = rotated.head;
+    let rolled = rotated.rollover(9)?;
+    let broadcast = generate_broadcast_key(&rolled.identifier.to_string());
+    let sealed = envelope(&broadcast, 2, b"before rotation")?;
+    let state = rolled.resolved()?;
+    assert!(
+        state
+            .keys_at(&rolled.head)?
+            .iter()
+            .any(|entry| entry.key == point(2) && entry.condition != KeyCondition::Current)
+    );
+    let verdict = |drop_event: &[u8; 32]| -> TestResult<Result<ContentVerdict, ClassArmError>> {
+        Ok(verify_broadcast_envelope(
+            &sealed,
+            &rolled.identifier,
+            &state,
+            now(),
+            &retired(inception),
+            &[signed_step(&rolled, 4, CONTEXT, 5, 100, Some(drop_event))?],
+        ))
+    };
+    assert_eq!(verdict(&rolled.head)?, NO_BOUNDARY);
+    assert_eq!(verdict(&rotation)?, Ok(ContentVerdict::Valid));
     Ok(())
 }

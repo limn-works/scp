@@ -243,6 +243,13 @@ impl ChallengeOpError {
                 TrustFailureClass::Validation,
                 self.to_string(),
             ),
+            // A class-arm refusal is a crypto failure: the bridge reports
+            // it as the `ContextError::ClassArm` it carries
+            // (`SCP-CRYPTO-4074`), the code and class every other class-arm
+            // rejection has.
+            Self::Trust(TrustError::ChallengeRequestClassArm(arm)) => {
+                ChallengeFailure::Context(ContextError::from(arm))
+            }
             Self::Trust(e) => coded(
                 trust_error_code(&e),
                 TrustFailureClass::Validation,
@@ -969,6 +976,49 @@ where
     Ok(unsigned.with_subject_signature(signature.to_vec()))
 }
 
+/// The P-256 counterpart of [`respond_to_challenge`] (SCP-407 criterion 6).
+///
+/// The request's signature verifies under the challenger's current `#active`
+/// key, read from `verifier`, the challenger's resolved key state, and the
+/// response is signed under the subject's P-256 `#active` key through
+/// `signer`.
+///
+/// # Errors
+///
+/// - [`ChallengeOpError::Context`] when the signer is not P-256, or the
+///   custody failure from signing.
+/// - [`ChallengeOpError::Trust`] with `ResponseTooLarge` for an oversized
+///   request, and every refusal of
+///   `scp_protocol::trust::challenge_p256::challenge_response_unsigned_p256`.
+/// - [`ChallengeOpError::MalformedJson`] naming the first argument that
+///   does not decode.
+pub async fn respond_to_challenge_p256(
+    signer: &CommandSigner,
+    verifier: &scp_kel::ResolvedState,
+    subject: &str,
+    request_json: &str,
+    outputs_json: &str,
+    attempt: u32,
+) -> Result<ChallengeResponse, ChallengeOpError> {
+    use scp_protocol::trust::challenge_p256::{challenge_response_unsigned_p256, response_digest};
+
+    check_challenge_json_bounds(request_json.as_bytes())?;
+    let request: ChallengeRequest = decode!(JsonInput::Challenge, request_json)?;
+    let outputs: Vec<TestOutput> = decode!(JsonInput::Outputs, outputs_json)?;
+    let unsigned = challenge_response_unsigned_p256(
+        &request,
+        subject,
+        attempt,
+        outputs,
+        verifier,
+        std::time::SystemTime::now(),
+        &SystemClock,
+    )?;
+    let digest = response_digest(unsigned.response())?;
+    let signature = signer.sign_bounded_p256(&digest).await?;
+    Ok(unsigned.with_subject_signature(signature.to_vec()))
+}
+
 // ---------------------------------------------------------------------------
 // Grade
 // ---------------------------------------------------------------------------
@@ -1668,3 +1718,7 @@ pub async fn check_capability_requirements(
 #[cfg(test)]
 #[path = "challenge_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "challenge_p256_tests.rs"]
+mod p256_tests;

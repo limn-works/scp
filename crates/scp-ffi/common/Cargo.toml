@@ -85,6 +85,9 @@ scp-mcp = { path = "../../scp-mcp", optional = true }
 scp-protocol = { path = "../../scp-protocol" }
 scp-clock = { path = "../../scp-clock" }
 scp-did = { path = "../../scp-did" }
+# `ResolvedState`, the challenger's key state `respond_to_challenge_p256`
+# verifies a request under (SCP-407 criterion 6).
+scp-kel = { path = "../../scp-kel" }
 scp-event-log = { path = "../../scp-event-log", optional = true }
 scp-identity = { path = "../../scp-identity", optional = true }
 # Non-optional: the shared `FfiDhtClient` (src/dht.rs) always ships the real

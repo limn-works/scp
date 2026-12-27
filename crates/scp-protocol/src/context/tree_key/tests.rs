@@ -69,6 +69,7 @@ impl Signer {
         LeafMapEntry {
             identifier: self.identifier,
             active_key: self.key.public_key().to_compressed(),
+            signature_key: self.key.public_key().to_uncompressed(),
             status,
             closed: false,
         }
@@ -298,7 +299,9 @@ fn entry_from_attested_copies_the_attested_key() -> TestResult {
         active_key_algorithm,
     };
     let entry =
-        LeafMapEntry::from_attested(key(0x01), |_| LeafStanding::Stale(StaleCause::Presented));
+        LeafMapEntry::from_attested(key(0x01), x.key.public_key().to_uncompressed(), |_| {
+            LeafStanding::Stale(StaleCause::Presented)
+        });
     assert_eq!(entry, Some(x.entry(LeafStatus::Stale)));
     assert_eq!(entry.map(|e| e.attested_key() == key(0x01)), Some(true));
     Ok(())
@@ -317,7 +320,9 @@ fn entry_from_attested_refuses_another_algorithm() -> TestResult {
             active_key_algorithm: algorithm,
         };
         assert_eq!(
-            LeafMapEntry::from_attested(key, |_| LeafStanding::Current),
+            LeafMapEntry::from_attested(key, x.key.public_key().to_uncompressed(), |_| {
+                LeafStanding::Current
+            }),
             None,
             "{algorithm}"
         );
@@ -434,6 +439,7 @@ fn leaf_map_bytes_follow_the_layout() -> TestResult {
     let mut expected = vec![0, 0, 0, 1, 1, 2, 3, 4];
     expected.extend_from_slice(&[0x11; 32]);
     expected.extend_from_slice(&x.key.public_key().to_compressed());
+    expected.extend_from_slice(&x.key.public_key().to_uncompressed());
     expected.extend_from_slice(&[2, 1]);
     assert_eq!(map.to_bytes(), expected);
     assert_eq!(LeafMap::from_bytes(&expected)?, map);

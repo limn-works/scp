@@ -112,14 +112,20 @@ Expected bytes:
 
 ### 25.3.4 Optional Absent Field Encoding
 
-**Vector 4: Absent optional field uses SHA-256(0x00) sentinel.**
+**Vector 4: Absent optional field uses SHA-256(0x00) sentinel under its present form's rule (§9.5.1).**
 
 ```
 Input:
-  field: absent
+  field: absent, present form fixed-length (an optional u64 or 32-byte hash)
 
-Expected bytes (32 bytes):
+Expected bytes (32 bytes, bare):
   SHA-256(0x00) = 0x6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
+
+Input:
+  field: absent, present form variable-length (optional bytes)
+
+Expected bytes (36 bytes, BE32(32) || SHA-256(0x00)):
+  0x000000206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
 ```
 
 ## 25.4 InnerEnvelope Signing Vectors (§9.5.2)
@@ -1278,7 +1284,7 @@ Input:
                      (the fixture identifier subject, §25.1)
   claim:             {"level": "gold", "score": 42}
                        JCS: {"level":"gold","score":42}  (27 bytes)
-  evidence:          absent (use absent sentinel)
+  evidence:          absent (variable-length field: BE32(32) || absent sentinel)
   issued_at:         1700000000
   expires_at:        absent (no expiry — use absent sentinel)
   revocation_status: RevocationStatus::Active
@@ -1291,21 +1297,21 @@ Canonical hash input:
   || BE32(56) || issuer                          (4 + 56 = 60 bytes — issuer)
   || BE32(56) || subject                         (4 + 56 = 60 bytes — subject)
   || BE32(27) || {"level":"gold","score":42}      (4 + 27 = 31 bytes — claim as JCS)
-  || SHA-256(0x00)                                 (32 bytes, raw — no length prefix — absent evidence sentinel)
+  || BE32(32) || SHA-256(0x00)                     (4 + 32 = 36 bytes — absent evidence sentinel, prefixed as present evidence is)
   || BE64(1700000000)                              (8 bytes — issued_at)
   || SHA-256(0x00)                                 (32 bytes, raw — no length prefix — absent expires_at sentinel)
   || BE32(7)  || msgpack(Active)                  (4 + 7 = 11 bytes — revocation_status as MessagePack)
 
-Total: 19 + 17 + 2 + 60 + 60 + 31 + 32 + 8 + 32 + 11 = 272 bytes
+Total: 19 + 17 + 2 + 60 + 60 + 31 + 36 + 8 + 32 + 11 = 276 bytes
 
-Preimage (hex, 272 bytes):
-  5343502d4154544553544154494f4e2d56313a0000000d6174742d74727573742d3030310004000000387363703a6d6865366e6d70696a37347772676234366e6772616b6565746e6c79636d6e666d636770706b6671717566796c376b6b6c336961000000387363703a6b7461726736617174736a75366d6832777333686b3774356b6d73766d636b71376435657177736d6177356469336533703474610000001b7b226c6576656c223a22676f6c64222c2273636f7265223a34327d6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d000000006553f1006e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d00000007a6416374697665
+Preimage (hex, 276 bytes):
+  5343502d4154544553544154494f4e2d56313a0000000d6174742d74727573742d3030310004000000387363703a6d6865366e6d70696a37347772676234366e6772616b6565746e6c79636d6e666d636770706b6671717566796c376b6b6c336961000000387363703a6b7461726736617174736a75366d6832777333686b3774356b6d73766d636b71376435657177736d6177356469336533703474610000001b7b226c6576656c223a22676f6c64222c2273636f7265223a34327d000000206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d000000006553f1006e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d00000007a6416374697665
 
 Expected SHA-256 (= canonical_attestation_bytes output):
-  0xe1ccf47b4b1a50bd91342c14df9630a5abc8cf51c2dbe1ad7099348d9fe6d018
+  0x1f9c8030daf165902bcae0a99e6120f0501ecaba7f182aad160ca89ec9d0f8fd
 
 RFC 6979 signature over the canonical hash, reference key, 64-byte raw r || s:
-  0xc09daa8f076cfc13d93b9a1a6ae51d3d03c335ca9e62a120d1d3f55050e9884a7dd4eb8e302a9c542acee0310e3626032fcd2c825ddd22797f3d5be4e189bf1a
+  0xd095818e5e8218741043486f5c03756f7dd837d86fdc7933384247c86a6e216f769ae6de433bd71b4b51258d8b8133583707866b3a0b5976ffe2c1100e4fa944
 
 Verification vector:
   public key: 0x033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027
@@ -4207,3 +4213,63 @@ Signature:
 ```
 
 `vector_148_broadcast_envelope_signature` and `vector_149_key_destruction_signature` in `crates/scp-runtime/tests/test_vectors.rs` assert these hashes through `broadcast_envelope_digest` and `PublishableKeyDestructionAttestation::signing_digest`, and the signatures against the reference key.
+
+## 25.42 BroadcastEpochAdvance Signatures (`05-contexts.md` §5.14.8; `09-security-model.md` §9.5.1, §9.7.1)
+
+### Vector 151: a `BroadcastEpochAdvance` at an identity-key rotation
+
+The six fields of the §5.14.8 `BroadcastEpochAdvance` signature under `"SCP-BROADCAST-EPOCH-ADVANCE-V1:"`, with `drop_event` present: the advance at the rotation that dropped the author's retired `#active` key. `drop_event` is a fixed 32 bytes with no length prefix; here it is SHA-256 of `"SCP test vector drop_event"`.
+
+```
+Input:
+  context_id:    "ctx:broadcast-vector"
+  author_did:    "scp:mhe6nmpij74wrgb46ngrakeetnlycmnfmcgppkfqqufyl7kkl3ia"
+                 (the fixture identifier issuer, §25.1)
+  epoch:         3
+  bound_epoch:   5
+  last_sequence: 41
+  drop_event:    SHA-256("SCP test vector drop_event")
+
+Canonical hash input:
+  "SCP-BROADCAST-EPOCH-ADVANCE-V1:"              (31 bytes, no length prefix)
+  || BE32(20) || context_id                       (4 + 20 = 24 bytes)
+  || BE32(56) || author_did                       (4 + 56 = 60 bytes)
+  || BE64(3)                                      (8 bytes — epoch)
+  || BE64(5)                                      (8 bytes — bound_epoch)
+  || BE64(41)                                     (8 bytes — last_sequence)
+  || drop_event                                   (32 bytes, raw)
+
+Total: 31 + 24 + 60 + 8 + 8 + 8 + 32 = 171 bytes
+
+drop_event:
+  0xeb5434dcbb38a1fce589bab8c25184d834c2d0a4fa283e0fa02470bf15ca708c
+Preimage (hex, 171 bytes):
+  5343502d42524f4144434153542d45504f43482d414456414e43452d56313a000000146374783a62726f6164636173742d766563746f72000000387363703a6d
+  6865366e6d70696a37347772676234366e6772616b6565746e6c79636d6e666d636770706b6671717566796c376b6b6c33696100000000000000030000000000
+  0000050000000000000029eb5434dcbb38a1fce589bab8c25184d834c2d0a4fa283e0fa02470bf15ca708c
+Expected SHA-256:
+  0x6531bee74be5e17fe537b501ae32cbe3833dae4f9ab5187f2a10f0fa1156b079
+Signature:
+  0x2bdc4380915e39917f79a98b579c8a8d485f25277685b9587214bdbb902498fe6eee9a87f5a688aba147bff94a82a449a318a2afd2e487e70bc2b90d106235fe
+```
+
+### Vector 152: a `BroadcastEpochAdvance` with no drop event
+
+The same advance with `drop_event` absent, as a block's or a `RotateContentKeys` rotation's advance carries it. The present form is a fixed 32 bytes, so the absent form is the bare sentinel SHA-256(0x00), with no length prefix (§9.5.1), and the preimage keeps its 171 bytes.
+
+```
+Canonical hash input:
+  as Vector 151, with
+  || SHA-256(0x00)                                (32 bytes, raw — absent drop_event)
+
+Preimage (hex, 171 bytes):
+  5343502d42524f4144434153542d45504f43482d414456414e43452d56313a000000146374783a62726f6164636173742d766563746f72000000387363703a6d
+  6865366e6d70696a37347772676234366e6772616b6565746e6c79636d6e666d636770706b6671717566796c376b6b6c33696100000000000000030000000000
+  00000500000000000000296e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
+Expected SHA-256:
+  0xbe5b84e97e043ea5c75bc73c5ef918627d144aed3e9ddf8ece3859590527db62
+Signature:
+  0x3839e67102389e3882cb073e2d24850568913a26bcc5f9fa8327886628ddd4be7dfffd4ceac74be55b19754f09afdbd8998bc4763ce4734d1dc620a90d2a4a65
+```
+
+`vector_151_152_broadcast_epoch_advance_signature` in `crates/scp-runtime/tests/test_vectors.rs` asserts these hashes through `broadcast_epoch_advance_digest`, and the signatures against the reference key.

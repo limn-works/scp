@@ -552,6 +552,24 @@ impl MajorityVoteEngine {
         )?;
         self.push_and_resolve(proposal_id, voter, vote, expected, context)
     }
+
+    /// Re-run the guards for `vote`'s voter, then record `vote`, which the
+    /// tree-key arm verified, as `voter`'s `expected` vote at `context.now`.
+    fn cast_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: super::in_group::VerifiedVote,
+        expected: VoteType,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        let voter = vote.voter().clone();
+        match self.guard_vote(proposal_id, &voter, context)? {
+            super::PrecheckOutcome::Proceed => {}
+            super::PrecheckOutcome::Resolved(resolution) => return Ok(resolution),
+        }
+        let signed = vote.into_signed(proposal_id, &expected, context)?;
+        self.push_and_resolve(proposal_id, &voter, signed, expected, context)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -673,6 +691,24 @@ impl GovernanceEngine for MajorityVoteEngine {
         vote: SignedVote,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
         self.cast_signed(proposal_id, voter, context, vote, VoteType::Reject)
+    }
+
+    fn approve_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: super::in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        self.cast_verified(proposal_id, context, vote, VoteType::Approve)
+    }
+
+    fn reject_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: super::in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        self.cast_verified(proposal_id, context, vote, VoteType::Reject)
     }
 
     fn resolve(
@@ -2489,13 +2525,19 @@ mod tests {
         // Tamper with the vote signature.
         deserialized.approvals[0].signature[0] ^= 0xff;
 
-        let result = verify_proposal_votes(&deserialized, |did| {
-            if *did == alice() {
-                Some(sk_alice().verifying_key())
-            } else {
-                None
-            }
-        });
+        let result = verify_proposal_votes(
+            &deserialized,
+            "ctx",
+            &crate::context::tree_key::LeafMaps::default(),
+            &[],
+            |did| {
+                if *did == alice() {
+                    Some(sk_alice().verifying_key())
+                } else {
+                    None
+                }
+            },
+        );
 
         assert!(result.is_err());
         assert!(matches!(

@@ -295,6 +295,17 @@ impl ValidatedChain {
         self.state.compromised.get(key).map(|(from, _)| *from)
     }
 
+    /// Whether the event at `position` is the event of the chain that drops
+    /// `key`, a SEC1 compressed point, from `Current`: the state-carrying
+    /// event whose key list first names it in another condition (§9.7.4.2
+    /// R8). An event that carries no key list, such as a
+    /// `CommitmentRollover`, drops no key. One map lookup, whatever the
+    /// chain's length.
+    #[must_use]
+    pub(crate) fn drops_at(&self, key: &[u8; 33], position: u64) -> bool {
+        self.state.dropped.get(key) == Some(&position)
+    }
+
     /// The position of the event of the chain that drops `key`, a SEC1
     /// compressed point, in a condition other than `Current`, when that
     /// position is above `after`; `None` otherwise, `after` at or past the

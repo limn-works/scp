@@ -213,9 +213,9 @@ fn conf_004_agent_binding_attestation() {
             CanonicalField::VarBytes(human_did.as_bytes()),
             CanonicalField::VarBytes(agent_did.as_bytes()),
             CanonicalField::VarBytes(&claim_bytes),
-            CanonicalField::Absent, // no evidence
+            CanonicalField::optional_var(None), // no evidence
             CanonicalField::U64(1_700_000_000),
-            CanonicalField::Absent, // expires_at: None → Absent per V2 spec
+            CanonicalField::optional_u64(None), // no expires_at
             CanonicalField::VarBytes(&revocation_active_bytes),
         ],
     )
@@ -640,7 +640,7 @@ fn conf_014_send_message_pipeline() {
             CanonicalField::U64(0), // sequence
             CanonicalField::U64(1_700_000_000),
             CanonicalField::VarBytes(&payload_hash),
-            CanonicalField::Absent,
+            CanonicalField::optional_var(None),
             CanonicalField::VarBytes(b"#active"),
         ],
     )
@@ -736,7 +736,7 @@ fn conf_015_receive_message_pipeline() {
             CanonicalField::U64(0),
             CanonicalField::U64(1_700_000_000),
             CanonicalField::VarBytes(&payload_hash),
-            CanonicalField::Absent,
+            CanonicalField::optional_var(None),
             CanonicalField::VarBytes(b"#active"),
         ],
     )

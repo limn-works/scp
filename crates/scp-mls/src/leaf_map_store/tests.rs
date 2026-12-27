@@ -430,6 +430,7 @@ fn attested_map(
             LeafMapEntry {
                 identifier: *key.identifier,
                 active_key: *key.active_key,
+                signature_key: leaf.signature_key().as_slice().try_into()?,
                 status: status(key.identifier),
                 closed: false,
             },

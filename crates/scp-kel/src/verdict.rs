@@ -450,6 +450,11 @@ impl ChainView for ResolvedState {
     fn first_non_current_after(&self, key: &[u8; 33], after: u64) -> Option<u64> {
         self.chain.first_drop_after(key, after)
     }
+
+    fn drops_at(&self, digest: &[u8; 32], key: &[u8; 33]) -> bool {
+        self.sequence_of(digest)
+            .is_ok_and(|position| self.chain.drops_at(key, position))
+    }
 }
 
 /// Classifies one resolution under R9, R11, R12 and R14.

@@ -56,6 +56,7 @@ async fn sender() -> TestResult<Sender> {
             LeafMapEntry {
                 identifier,
                 active_key: point.to_compressed(),
+                signature_key: point.to_uncompressed(),
                 status: LeafStatus::Current,
                 closed: false,
             },

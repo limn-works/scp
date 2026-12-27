@@ -507,8 +507,13 @@ impl From<scp_core::provenance::ProvenanceError> for ScpNapiError {
 
 impl From<scp_core::trust::TrustError> for ScpNapiError {
     /// The code comes from the shared table, so a challenge refusal carries
-    /// its own code on every bridge.
+    /// its own code on every bridge. A class-arm refusal is a crypto
+    /// failure, reported as the `ContextError::ClassArm` it carries
+    /// (`SCP-CRYPTO-4074`).
     fn from(e: scp_core::trust::TrustError) -> Self {
+        if let scp_core::trust::TrustError::ChallengeRequestClassArm(arm) = e {
+            return Self::from(scp_core::context::ContextError::from(arm));
+        }
         Self::Validation {
             message: scp_ffi_common::error_codes::trust_error_message(&e),
             code: scp_ffi_common::error_codes::trust_error_code(&e).to_owned(),
@@ -1379,6 +1384,7 @@ mod tests {
             TreeKeyError::NotActive,
             TreeKeyError::ActiveKeyInvalid,
             TreeKeyError::SignatureInvalid,
+            TreeKeyError::LeafKeyHashMismatch,
             TreeKeyError::EpochMismatch {
                 envelope_epoch: 2,
                 epoch: 1,
@@ -1400,6 +1406,7 @@ mod tests {
                 | TreeKeyError::NotActive
                 | TreeKeyError::ActiveKeyInvalid
                 | TreeKeyError::SignatureInvalid
+                | TreeKeyError::LeafKeyHashMismatch
                 | TreeKeyError::EpochMismatch { .. }
                 | TreeKeyError::PreimageUnencodable
                 | TreeKeyError::ContextMismatch
@@ -1411,6 +1418,24 @@ mod tests {
                 other => panic!("expected ScpNapiError::Crypto, got {other:?}"),
             };
             assert_eq!(code, "SCP-CRYPTO-4072", "{error}");
+        }
+    }
+
+    /// A challenge request refused under the attestation arm keeps the
+    /// arm's typed reason to the bridge, which reports it as a crypto
+    /// failure with `SCP-CRYPTO-4074`, a stale key state included.
+    #[test]
+    fn challenge_request_class_arm_maps_to_crypto_4074() {
+        use scp_core::crypto::class_arm::ClassArmError;
+        use scp_core::trust::TrustError;
+        for arm in [
+            ClassArmError::StaleKeyState,
+            ClassArmError::SignatureInvalid,
+        ] {
+            match ScpNapiError::from(TrustError::ChallengeRequestClassArm(arm)) {
+                ScpNapiError::Crypto { code, .. } => assert_eq!(code, "SCP-CRYPTO-4074", "{arm}"),
+                other => panic!("expected Crypto, got {other:?}"),
+            }
         }
     }
 

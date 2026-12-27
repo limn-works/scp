@@ -356,6 +356,78 @@ pub struct ContextLeafInputs {
     pub prev_hash: [u8; 32],
 }
 
+/// The seven fields of a member's `"#active"` leaf that its actor supplies
+/// and signs (`09-security-model.md` §9.5.2 "Event"); `signing_key_id` is
+/// `"#active"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberLeafInputs {
+    /// The leaf's event type.
+    pub event_type: EventType,
+    /// The identity whose act the leaf records and whose `#active` key signs
+    /// it.
+    pub actor: Identifier,
+    /// The leaf's timestamp, in Unix seconds.
+    pub timestamp: u64,
+    /// The leaf's position in its log.
+    pub sequence: u64,
+    /// The leaf's payload.
+    pub payload: EventPayload,
+    /// The leaf hash of the preceding leaf, or 32 zero bytes at sequence 0.
+    pub prev_hash: [u8; 32],
+    /// The actor's key-state head when it signed.
+    pub key_state_head: [u8; 32],
+}
+
+impl MemberLeafInputs {
+    fn into_fields(self, signature: [u8; 64]) -> Fields {
+        Fields {
+            kind: self.event_type,
+            actor_did: Actor::Identity(self.actor),
+            timestamp: self.timestamp,
+            sequence: self.sequence,
+            payload: self.payload,
+            prev_hash: self.prev_hash,
+            signature,
+            signing_key_id: SigningKeyId::Active,
+            key_state_head: self.key_state_head,
+        }
+    }
+}
+
+/// The digest a member's `#active` key signs for the leaf `inputs`
+/// describes: SHA-256 of its §9.5.2 preimage, which omits the signature.
+///
+/// # Errors
+///
+/// As [`Event::context_leaf`].
+pub fn member_leaf_digest(inputs: &MemberLeafInputs) -> Result<[u8; 32], LeafError> {
+    Ok(Event::build(inputs.clone().into_fields([0u8; 64]))?.canonical_hash())
+}
+
+/// Why a received leaf is not a member's verified leaf.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MemberLeafError<E> {
+    /// The leaf is a `"#ctx"` leaf, which no member key signs.
+    #[error("a \"#ctx\" leaf is not a member's leaf")]
+    ContextLeaf,
+    /// The signature check rejected the leaf.
+    #[error("member leaf signature rejected: {0}")]
+    Verify(E),
+}
+
+/// Every field of an [`Event`] but its encoding.
+struct Fields {
+    kind: EventType,
+    actor_did: Actor,
+    timestamp: u64,
+    sequence: u64,
+    payload: EventPayload,
+    prev_hash: [u8; 32],
+    signature: [u8; 64],
+    signing_key_id: SigningKeyId,
+    key_state_head: [u8; 32],
+}
+
 /// The wire form: `07-trust-validation-and-capabilities.md` §7.3.1.1 "The
 /// leaf bound" fixes this order, which differs from the §9.5.2 preimage
 /// order. `rmp_serde::to_vec` writes a struct as an array of its fields.
@@ -476,29 +548,55 @@ impl Event {
     ///   length prefix of §9.5.2 field 5.
     /// - [`LeafError::Encode`] when `rmp_serde` fails to encode the leaf.
     pub fn context_leaf(inputs: ContextLeafInputs) -> Result<Self, LeafError> {
-        let payload_len = payload_len(inputs.payload.data.len())?;
-        let wire = Wire {
-            event_type: inputs.event_type,
-            actor_did: inputs.actor_did.to_string(),
+        Self::build(Fields {
+            kind: inputs.event_type,
+            actor_did: inputs.actor_did,
             timestamp: inputs.timestamp,
             sequence: inputs.sequence,
             payload: inputs.payload,
             prev_hash: inputs.prev_hash,
             signature: [0u8; 64],
-            signing_key_id: SigningKeyId::Ctx.as_str().to_owned(),
+            signing_key_id: SigningKeyId::Ctx,
             key_state_head: [0u8; 32],
+        })
+    }
+
+    /// Builds a member's `"#active"` leaf from `inputs` and `signature`, the
+    /// actor's P-256 signature over [`member_leaf_digest`] of the same
+    /// inputs (§9.5.2).
+    ///
+    /// # Errors
+    ///
+    /// As [`Event::context_leaf`].
+    pub fn member_leaf(inputs: MemberLeafInputs, signature: [u8; 64]) -> Result<Self, LeafError> {
+        Self::build(inputs.into_fields(signature))
+    }
+
+    /// Encodes `fields` once and holds them.
+    fn build(fields: Fields) -> Result<Self, LeafError> {
+        let payload_len = payload_len(fields.payload.data.len())?;
+        let wire = Wire {
+            event_type: fields.kind,
+            actor_did: fields.actor_did.to_string(),
+            timestamp: fields.timestamp,
+            sequence: fields.sequence,
+            payload: fields.payload,
+            prev_hash: fields.prev_hash,
+            signature: fields.signature,
+            signing_key_id: fields.signing_key_id.as_str().to_owned(),
+            key_state_head: fields.key_state_head,
         };
         let bytes = rmp_serde::to_vec(&wire).map_err(|e| LeafError::Encode(e.to_string()))?;
         Ok(Self {
             kind: wire.event_type,
-            actor_did: inputs.actor_did,
+            actor_did: fields.actor_did,
             timestamp: wire.timestamp,
             sequence: wire.sequence,
             payload: wire.payload,
             payload_len,
             prev_hash: wire.prev_hash,
             signature: wire.signature,
-            signing_key_id: SigningKeyId::Ctx,
+            signing_key_id: fields.signing_key_id,
             key_state_head: wire.key_state_head,
             bytes,
         })
@@ -669,6 +767,32 @@ impl ReceivedLeaf {
             Some(&(_, field)) => Err(LeafError::Mismatch { field }),
             None => Ok(self.leaf),
         }
+    }
+}
+
+impl ReceivedLeaf {
+    /// Verifies a member's `"#active"` leaf by its signature, and returns it
+    /// as an [`Event`]: `verify` receives the actor, the leaf's §9.5.2
+    /// canonical hash and its signature, and decides under the arm the
+    /// leaf's route takes.
+    ///
+    /// # Errors
+    ///
+    /// [`MemberLeafError::ContextLeaf`] for a `"#ctx"` leaf, and
+    /// [`MemberLeafError::Verify`] with `verify`'s error.
+    pub fn verify_member_leaf<E>(
+        self,
+        verify: impl FnOnce(&Identifier, &[u8; 32], &[u8; 64]) -> Result<(), E>,
+    ) -> Result<Event, MemberLeafError<E>> {
+        let leaf = &self.leaf;
+        let Actor::Identity(actor) = leaf.actor_did else {
+            return Err(MemberLeafError::ContextLeaf);
+        };
+        if leaf.signing_key_id != SigningKeyId::Active {
+            return Err(MemberLeafError::ContextLeaf);
+        }
+        verify(&actor, &leaf.canonical_hash(), &leaf.signature).map_err(MemberLeafError::Verify)?;
+        Ok(self.leaf)
     }
 }
 

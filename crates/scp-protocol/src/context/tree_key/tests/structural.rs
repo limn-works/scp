@@ -60,15 +60,17 @@ const ITEMS: [&str; 8] = [
 
 /// The in-group verifier files outside `context/tree_key/`, relative to
 /// `src/`, each holding one family's digest builders and tree-key verifier.
-const IN_GROUP_FILES: [&str; 2] = [
+const IN_GROUP_FILES: [&str; 4] = [
     "envelope/inner/in_group.rs",
     "crypto/sender_keys/in_group.rs",
+    "context/governance/in_group.rs",
+    "context/governance/event_leaf.rs",
 ];
 
 /// The items an in-group verifier file may name: the tree-key arm, the
 /// §9.5.1 digest type and canonical encoding, and each family's wire type
 /// and existing preimage function.
-const IN_GROUP_ITEMS: [&str; 23] = [
+const IN_GROUP_ITEMS: [&str; 42] = [
     "scp_did::SigningKeyId",
     "crate::context::tree_key::HeldRef",
     "crate::context::tree_key::LeafMaps",
@@ -92,6 +94,25 @@ const IN_GROUP_ITEMS: [&str; 23] = [
     "crate::envelope::inner::compute_provenance_hash",
     "std::collections::BTreeMap",
     "scp_crypto::p256::P256PublicKey",
+    "scp_crypto::p256::verify_prehash_strict",
+    "scp_did::DID",
+    "hex::encode",
+    "crate::context::tree_key::current_leaf_in_group",
+    "crate::context::governance::GovernanceContext",
+    "crate::context::governance::GovernanceError",
+    "crate::context::governance::ProposalId",
+    "crate::context::governance::SignedVote",
+    "crate::context::governance::VoteType",
+    "crate::context::governance::wire::ProposalRecord",
+    "crate::context::governance::wire::VoteChoice",
+    "crate::context::governance::wire::VoteRecord",
+    "crate::context::governance::wire::leaf_key_hash",
+    "scp_event_log::leaf::Event",
+    "scp_event_log::leaf::LeafError",
+    "scp_event_log::leaf::MemberLeafError",
+    "scp_event_log::leaf::MemberLeafInputs",
+    "scp_event_log::leaf::ReceivedLeaf",
+    "scp_event_log::leaf::member_leaf_digest",
 ];
 
 /// Primitive and prelude names a path may start with.

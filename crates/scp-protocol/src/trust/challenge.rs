@@ -1284,7 +1284,30 @@ pub fn challenge_response_unsigned(
     let own = CanonicalIdentifier::parse(own_identifier)?;
     CanonicalIdentifier::parse(&request.verifier)?;
     let request_digest = verify_request_signature(request, resolver)?;
-    if CanonicalIdentifier::parse(&request.subject)? != own {
+    response_unsigned_for(
+        request,
+        request_digest,
+        &own,
+        own_identifier,
+        attempt,
+        outputs,
+        clock,
+    )
+}
+
+/// Checks 2 to 6 of [`challenge_response_unsigned`] on a request whose
+/// signature over `request_digest` the caller verified, and builds the
+/// response for signing.
+pub(crate) fn response_unsigned_for(
+    request: &ChallengeRequest,
+    request_digest: [u8; 32],
+    own: &CanonicalIdentifier,
+    own_identifier: &str,
+    attempt: u32,
+    outputs: Vec<TestOutput>,
+    clock: &dyn Clock,
+) -> Result<UnsignedChallengeResponse, TrustError> {
+    if CanonicalIdentifier::parse(&request.subject)? != *own {
         return Err(TrustError::ChallengeResponderMismatch {
             expected: own_identifier.to_owned(),
             got: request.subject.to_string(),

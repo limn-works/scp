@@ -14,7 +14,10 @@
 //! - `u32`: 4 bytes big-endian.
 //! - `u16`: 2 bytes big-endian.
 //! - `u8`: 1 byte (discriminator bytes, message type tags).
-//! - Optional absent: `SHA-256(0x00)` sentinel (32 bytes).
+//! - Optional absent: the 32-byte `SHA-256(0x00)` sentinel under the rule
+//!   its present form takes, length-prefixed for a variable-length field and
+//!   bare for a fixed-length one. The `optional_*` constructors of
+//!   [`CanonicalField`] make that choice from the present form's type.
 
 use sha2::{Digest, Sha256};
 
@@ -23,11 +26,11 @@ use hex;
 
 /// Sentinel value for absent optional fields: `SHA-256(0x00)`.
 ///
-/// Pre-computed to avoid re-hashing on every call. Public so a preimage whose
-/// spec writes an absent optional as a length-prefixed sentinel (spec 07
-/// §7.3.4 `R_v` fields 7 and 12: `00 00 00 20 ‖ SHA-256(0x00)`) can encode it
-/// as `CanonicalField::VarBytes(&ABSENT_SENTINEL)`.
-pub const ABSENT_SENTINEL: [u8; 32] = [
+/// Pre-computed to avoid re-hashing on every call. A preimage field takes it
+/// through [`CanonicalField::optional_var`], [`CanonicalField::optional_u64`]
+/// or [`CanonicalField::optional_fixed32`], which pick the prefixed or bare
+/// form from the present form's type (§9.5.1).
+pub(crate) const ABSENT_SENTINEL: [u8; 32] = [
     0x6e, 0x34, 0x0b, 0x9c, 0xff, 0xb3, 0x7a, 0x98, 0x9c, 0xa5, 0x44, 0xe6, 0xbb, 0x78, 0x0a, 0x2c,
     0x78, 0x90, 0x1d, 0x3f, 0xb3, 0x37, 0x38, 0x76, 0x85, 0x11, 0xa3, 0x06, 0x17, 0xaf, 0xa0, 0x1d,
 ];
@@ -79,8 +82,39 @@ pub enum CanonicalField<'a> {
     /// Unsigned 8-bit integer: 1 byte. Used for discriminator bytes (e.g.,
     /// `MessageType`).
     U8(u8),
-    /// Optional field that is absent: uses `SHA-256(0x00)` sentinel.
-    Absent,
+}
+
+impl<'a> CanonicalField<'a> {
+    /// An optional variable-length field: the bytes under a length prefix
+    /// when present, and the sentinel `SHA-256(0x00)` under the same prefix
+    /// (`00 00 00 20 ‖ SHA-256(0x00)`) when absent (§9.5.1).
+    #[must_use]
+    pub const fn optional_var(value: Option<&'a [u8]>) -> Self {
+        match value {
+            Some(bytes) => Self::VarBytes(bytes),
+            None => Self::VarBytes(&ABSENT_SENTINEL),
+        }
+    }
+
+    /// An optional `u64`, a fixed-length field: 8 bytes big-endian when
+    /// present, and the 32 bytes `SHA-256(0x00)` bare when absent (§9.5.1).
+    #[must_use]
+    pub const fn optional_u64(value: Option<u64>) -> Self {
+        match value {
+            Some(n) => Self::U64(n),
+            None => Self::Fixed32(&ABSENT_SENTINEL),
+        }
+    }
+
+    /// An optional 32-byte fixed-length field: the 32 bytes when present,
+    /// and the 32 bytes `SHA-256(0x00)` bare when absent (§9.5.1).
+    #[must_use]
+    pub const fn optional_fixed32(value: Option<&'a [u8; 32]>) -> Self {
+        match value {
+            Some(bytes) => Self::Fixed32(bytes),
+            None => Self::Fixed32(&ABSENT_SENTINEL),
+        }
+    }
 }
 
 /// Compute the canonical hash for a signed structure.
@@ -117,7 +151,6 @@ pub fn canonical_hash(
             CanonicalField::U32(n) => hasher.update(n.to_be_bytes()),
             CanonicalField::U16(n) => hasher.update(n.to_be_bytes()),
             CanonicalField::U8(n) => hasher.update([*n]),
-            CanonicalField::Absent => hasher.update(ABSENT_SENTINEL),
         }
     }
 
@@ -128,10 +161,12 @@ pub fn canonical_hash(
 /// signer of an in-group artifact signs (`09-security-model.md` §9.5.1,
 /// §9.7.1 "Sent directly").
 ///
-/// Only this crate's preimage builders construct one, each over the domain
-/// separator and fields of one signed structure of §9.5.2, so a signer that
-/// takes a `PreimageDigest` signs no 32 bytes a caller chose. Outside this
-/// crate there is no constructor:
+/// Every value is the SHA-256 of a registered domain separator and §9.5.1
+/// fields, built by a preimage builder of this crate, so a signer that takes
+/// a `PreimageDigest` signs no 32 bytes a caller chose. No constructor
+/// outside this crate takes 32 bytes, a domain or raw fields; a family whose
+/// signer sits in another crate calls its builder here
+/// ([`crate::crypto::family_digests`]):
 ///
 /// ```compile_fail,E0423
 /// use scp_protocol::crypto::canonical::PreimageDigest;
@@ -217,7 +252,6 @@ pub fn canonical_hash_bytes(
             CanonicalField::U32(n) => bytes.extend_from_slice(&n.to_be_bytes()),
             CanonicalField::U16(n) => bytes.extend_from_slice(&n.to_be_bytes()),
             CanonicalField::U8(n) => bytes.push(*n),
-            CanonicalField::Absent => bytes.extend_from_slice(&ABSENT_SENTINEL),
         }
     }
 
@@ -293,7 +327,7 @@ mod tests {
 
     #[test]
     fn absent_differs_from_empty() -> Result<(), CanonicalError> {
-        let hash_absent = canonical_hash("TEST:", &[CanonicalField::Absent])?;
+        let hash_absent = canonical_hash("TEST:", &[CanonicalField::optional_var(None)])?;
         let hash_empty = canonical_hash("TEST:", &[CanonicalField::VarBytes(b"")])?;
         assert_ne!(hash_absent, hash_empty);
         Ok(())
@@ -373,7 +407,7 @@ mod tests {
         //   5. sequence = 42 (U64)
         //   6. timestamp = 1709654400 (U64)
         //   7. payload_hash = SHA-256("hello") with 4-byte length prefix (VarBytes)
-        //   8. provenance_hash = absent sentinel (Absent)
+        //   8. provenance_hash = absent sentinel under its length prefix
         //   9. signing_key_id = "#active" (VarBytes)
         let payload_hash: [u8; 32] = Sha256::digest(b"hello").into();
 
@@ -387,7 +421,7 @@ mod tests {
                 CanonicalField::U64(42),
                 CanonicalField::U64(1_709_654_400),
                 CanonicalField::VarBytes(&payload_hash),
-                CanonicalField::Absent,
+                CanonicalField::optional_var(None),
                 CanonicalField::VarBytes(b"#active"),
             ],
         )?;
@@ -402,7 +436,7 @@ mod tests {
         //     + lp(b'ctx-1') + lp(b'did:example:alice')
         //     + struct.pack('>Q', 1) + struct.pack('>Q', 0)
         //     + struct.pack('>Q', 42) + struct.pack('>Q', 1709654400)
-        //     + lp(payload_hash) + absent + lp(b'#active'))
+        //     + lp(payload_hash) + lp(absent) + lp(b'#active'))
         //   print(hashlib.sha256(data).hexdigest())
         assert_eq!(hex::encode(hash), {
             // Compute expected at test time (same construction, different code path)
@@ -418,6 +452,7 @@ mod tests {
             h.update(1_709_654_400u64.to_be_bytes());
             h.update(32u32.to_be_bytes()); // len(payload_hash)
             h.update(payload_hash);
+            h.update(32u32.to_be_bytes()); // len(absent sentinel)
             h.update(ABSENT_SENTINEL);
             h.update(7u32.to_be_bytes()); // len("#active")
             h.update(b"#active");
@@ -452,9 +487,45 @@ mod tests {
 
     #[test]
     fn multiple_absent_fields() -> Result<(), CanonicalError> {
-        let hash1 = canonical_hash("TEST:", &[CanonicalField::Absent])?;
-        let hash2 = canonical_hash("TEST:", &[CanonicalField::Absent, CanonicalField::Absent])?;
+        let hash1 = canonical_hash("TEST:", &[CanonicalField::optional_u64(None)])?;
+        let hash2 = canonical_hash(
+            "TEST:",
+            &[
+                CanonicalField::optional_u64(None),
+                CanonicalField::optional_u64(None),
+            ],
+        )?;
         assert_ne!(hash1, hash2);
+        Ok(())
+    }
+
+    /// §9.5.1: an absent optional field takes the rule of its present form,
+    /// so a variable-length field carries `00 00 00 20` before the sentinel
+    /// and a fixed-length one carries none.
+    #[test]
+    fn absent_optional_takes_its_present_forms_rule() -> Result<(), CanonicalError> {
+        let mut prefixed = 32u32.to_be_bytes().to_vec();
+        prefixed.extend_from_slice(&ABSENT_SENTINEL);
+        assert_eq!(
+            canonical_hash_bytes(b"", &[CanonicalField::optional_var(None)])?,
+            prefixed
+        );
+        assert_eq!(
+            canonical_hash_bytes(b"", &[CanonicalField::optional_u64(None)])?,
+            ABSENT_SENTINEL.to_vec()
+        );
+        assert_eq!(
+            canonical_hash_bytes(b"", &[CanonicalField::optional_fixed32(None)])?,
+            ABSENT_SENTINEL.to_vec()
+        );
+        assert_eq!(
+            canonical_hash_bytes(b"", &[CanonicalField::optional_var(Some(b"ab"))])?,
+            vec![0, 0, 0, 2, b'a', b'b']
+        );
+        assert_eq!(
+            canonical_hash_bytes(b"", &[CanonicalField::optional_u64(Some(1))])?,
+            1u64.to_be_bytes().to_vec()
+        );
         Ok(())
     }
 

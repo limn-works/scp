@@ -336,6 +336,34 @@ impl EveryMemberStore {
             context,
             &vote,
         )?;
+        self.record_cast(proposal_id, voter, vote, expected, context)
+    }
+
+    /// Re-run the guards for `vote`'s voter, then record `vote`, which the
+    /// tree-key arm verified, as the voter's `expected` vote at
+    /// `context.now`.
+    pub(super) fn cast_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: super::in_group::VerifiedVote,
+        expected: VoteType,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        let voter = vote.voter().clone();
+        self.guard_vote(proposal_id, &voter, context)?;
+        let signed = vote.into_signed(proposal_id, &expected, context)?;
+        self.record_cast(proposal_id, &voter, signed, expected, context)
+    }
+
+    /// Records `vote`, whose signature already verified, and resolves.
+    fn record_cast(
+        &mut self,
+        proposal_id: &ProposalId,
+        voter: &DID,
+        vote: SignedVote,
+        expected: VoteType,
+        context: &GovernanceContext,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
         let proposal = self.proposals.get_mut(proposal_id).ok_or_else(|| {
             GovernanceError::ProposalNotFound {
                 id: hex::encode(proposal_id),
@@ -625,6 +653,34 @@ impl GovernanceEngine for GovernanceEngines {
                 .cast_signed(proposal_id, voter, context, vote, VoteType::Reject)
         } else {
             self.model.reject_signed(proposal_id, voter, context, vote)
+        }
+    }
+
+    fn approve_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: super::in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        if self.every_member.holds(proposal_id) {
+            self.every_member
+                .cast_verified(proposal_id, context, vote, VoteType::Approve)
+        } else {
+            self.model.approve_verified(proposal_id, context, vote)
+        }
+    }
+
+    fn reject_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: super::in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        if self.every_member.holds(proposal_id) {
+            self.every_member
+                .cast_verified(proposal_id, context, vote, VoteType::Reject)
+        } else {
+            self.model.reject_verified(proposal_id, context, vote)
         }
     }
 
