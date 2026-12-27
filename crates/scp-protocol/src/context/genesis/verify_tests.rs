@@ -16,10 +16,14 @@ use scp_did::{DID, Identifier, KeyCondition};
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
-use super::record_tests::vector_101_record;
+use super::record_tests::{vector_101_record, vector_111_params};
 use super::*;
-use crate::context::params::{ContextMetadataKey, ContextParams, GenesisParams};
-use crate::context::submission::FirstSeen;
+use crate::context::outlets::{HeldGenesisOutletTerm, OutletContext, OutletRegistrationHeader};
+use crate::context::params::{ContextMetadataKey, ContextParams, GenesisParams, VECTOR_111_C};
+use crate::context::submission::{
+    CheckInput, FirstSeen, HeaderField, HeldGenesis, SenderRole, Submission, SubmissionError,
+    SubmissionKind,
+};
 use crate::context::test_fixtures::{
     REFERENCE_SCALAR, SECONDARY_SCALAR, TestOperator, scalar_key, two_operators,
 };
@@ -680,5 +684,162 @@ fn verified_records_differing_only_in_metadata_key_give_different_group_ids() ->
     };
     assert_ne!(group_id([0x11; 32])?, group_id([0x12; 32])?);
     assert_eq!(group_id([0x11; 32])?, group_id([0x11; 32])?);
+    Ok(())
+}
+
+/// Vector 101's `set_digest`, which Vector 111's genesis term reads.
+const VECTOR_101_SET_DIGEST: &str =
+    "0478b4ae56341b01a2b401bafb14d7272749104e4f3541a16f4751cc28fd4130";
+
+/// Vector 111's `rest_digest_0`.
+const VECTOR_111_REST_DIGEST_0: &str =
+    "f22f6d000869a2f32769ac0557d0d77d6945676a2e9a4c1235018181edde6578";
+
+fn hex32(text: &str) -> TestResult<[u8; 32]> {
+    Ok(hex::decode(text)?.try_into().map_err(|_| "not 32 bytes")?)
+}
+
+/// Vector 111's genesis outlet header: the one entry of its `c`'s
+/// `outlets`, read out of `c`.
+fn vector_111_header() -> TestResult<OutletRegistrationHeader> {
+    let c: serde_json::Value = serde_json::from_str(VECTOR_111_C)?;
+    let entry = c
+        .get("outlets")
+        .and_then(|outlets| outlets.get(0))
+        .and_then(serde_json::Value::as_str)
+        .ok_or("Vector 111's c lists one outlet")?;
+    Ok(OutletRegistrationHeader::decode(&hex::decode(entry)?)?)
+}
+
+/// Vector 101's record, decoded under Vector 111's `c`, held as verified.
+fn vector_101_verified() -> TestResult<VerifiedGenesis> {
+    let bytes = vector_101_record()?.encode().to_vec();
+    Ok(VerifiedGenesis::for_testing(GenesisRecord::decode(
+        &bytes,
+        vector_111_params()?,
+    )?))
+}
+
+/// A reseat request that passes every header check of `Submission::check`
+/// (§5.12.3.4), naming `genesis_hash`: its `side` is written out from the
+/// grammar with a 5-byte key package.
+fn reseat_naming(genesis_hash: [u8; 32]) -> Submission {
+    let sender = [0x33; 32];
+    let mut side = sender.to_vec();
+    side.extend_from_slice(&4u32.to_be_bytes());
+    side.extend_from_slice(&11u64.to_be_bytes());
+    side.extend_from_slice(&[0xad; 32]);
+    side.extend_from_slice(&2u64.to_be_bytes());
+    side.extend_from_slice(&5u32.to_be_bytes());
+    side.extend_from_slice(b"kpkg!");
+    side.extend_from_slice(&[0x51; 64]);
+    Submission {
+        kind: SubmissionKind::ReseatRequest,
+        genesis_hash,
+        sender: Identifier::from_bytes(sender),
+        leaf_index: 4,
+        sender_seq: 0,
+        side,
+        mls: Vec::new(),
+    }
+}
+
+/// Criterion 8: the verified record yields the held `genesis_hash` that
+/// `Submission::check` takes; a submission naming it passes, and one
+/// naming another context is refused with reason 11.
+///
+/// Mutant killed: `HeldGenesis::from_verified` holding the record's
+/// `rest_digest`.
+#[test]
+fn held_genesis_comes_from_the_verified_record() -> TestResult {
+    let ([a, b], _) = three()?;
+    let states = [a.state()?, b.state()?];
+    let verified = signed(unsigned(&[&a, &b], a.operator(), [0; 32])?, &[&a, &b], None)?
+        .verify(not_a_pair(&states))?;
+    let held = HeldGenesis::from_verified(&verified);
+    assert_eq!(held.genesis_hash(), &verified.genesis_hash());
+    let check = |submission: Submission| {
+        submission.check(CheckInput {
+            genesis: &held,
+            sender_role: SenderRole::Member,
+        })
+    };
+    check(reseat_naming(verified.genesis_hash()))?;
+    let refused = check(reseat_naming(verified.record().rest_digest()));
+    assert_eq!(
+        refused,
+        Err(SubmissionError::HeaderMismatch(HeaderField::GenesisHash))
+    );
+    assert_eq!(refused.map_err(|e| e.refusal_reason().code()), Err(11));
+    Ok(())
+}
+
+/// Criterion 9: Vector 111's genesis term derives through
+/// `HeldGenesisOutletTerm::from_verified` from Vector 101's record under
+/// Vector 111's `c`, and Vector 111's header digest under it verifies
+/// under the reference key.
+///
+/// Mutants killed: `rest_digest_0` over `params_hash` in place of
+/// `params_hash_0`, and over the whole record in place of `genesis_rest`.
+#[test]
+fn vector_111_genesis_term_derives_from_the_verified_record() -> TestResult {
+    let verified = vector_101_verified()?;
+    let held = HeldGenesisOutletTerm::from_verified(&verified);
+    assert_eq!(
+        held,
+        HeldGenesisOutletTerm::for_testing(
+            hex32(VECTOR_101_SET_DIGEST)?,
+            hex32(VECTOR_111_REST_DIGEST_0)?
+        )
+    );
+    assert_eq!(
+        hex::encode(held.term()),
+        "6a99dd40f8997de3870706538dccd71ff895d2534a09fffa9cdb4ddb78d4edf1"
+    );
+    let header = vector_111_header()?;
+    let digest = header.digest(&OutletContext::Genesis(held));
+    assert_eq!(
+        hex::encode(digest),
+        "f619c5139bb9086f6b2a5f0c4dc8694a3b27fc5671ecf7a4bc3f0122928dfda6"
+    );
+    verify_prehash_strict(
+        &scalar_key(REFERENCE_SCALAR)?.public_key(),
+        &digest,
+        header.signature(),
+    )?;
+    Ok(())
+}
+
+/// Criterion 9: a genesis record of another context, the same `c` and
+/// operators with another `nonce`, yields another term, under which
+/// Vector 111's header signature does not verify.
+///
+/// Mutant killed: a term computed from `set_digest` alone.
+#[test]
+fn another_contexts_term_refuses_vector_111s_header() -> TestResult {
+    let fields = UnsignedGenesisFields {
+        nonce: [0x6f; 32],
+        ..super::record_tests::vector_101_fields()?
+    };
+    let unsigned = UnsignedGenesis::new(fields)?;
+    let hash = unsigned.genesis_hash();
+    let signatures = vec![
+        sign_prehash_rfc6979(&scalar_key(SECONDARY_SCALAR)?, &hash)?,
+        sign_prehash_rfc6979(&scalar_key(REFERENCE_SCALAR)?, &hash)?,
+    ];
+    let other = VerifiedGenesis::for_testing(unsigned.into_record(signatures, None)?);
+    let held = HeldGenesisOutletTerm::from_verified(&other);
+    let own = HeldGenesisOutletTerm::from_verified(&vector_101_verified()?);
+    assert_ne!(held.term(), own.term());
+    let header = vector_111_header()?;
+    let digest = header.digest(&OutletContext::Genesis(held));
+    assert!(
+        verify_prehash_strict(
+            &scalar_key(REFERENCE_SCALAR)?.public_key(),
+            &digest,
+            header.signature()
+        )
+        .is_err()
+    );
     Ok(())
 }

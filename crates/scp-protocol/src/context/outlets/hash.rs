@@ -44,6 +44,7 @@ use sha2::{Digest, Sha256};
 use super::message_catalog::{MessageTemplate, canonical_catalog_messagepack};
 use super::registration::OutletRegistrationTerms;
 use super::registry::{OutletCost, OutletSchema, OutletTestVector};
+use crate::context::genesis::VerifiedGenesis;
 use crate::context::submission::HeldGenesis;
 
 /// The §9.18.2 separator of the V3 outlet-registration preimage (§5.4.1).
@@ -94,12 +95,12 @@ impl OutletContext {
 ///   replaced by 64 zero bytes
 ///   ([`super::OutletRegistrationHeader::encode_with_zeroed_signature`]).
 ///
-/// Its fields are private and its only constructor is for tests, as
-/// [`HeldGenesis`]'s is. A receiver therefore cannot take the two digests from
-/// a peer or from the item that carried the header. The verified genesis
-/// record gains the production constructor, which computes both digests from
-/// that record's own bytes (RCTX-004). Code outside this crate cannot build
-/// the genesis variant from two byte arrays:
+/// Its fields are private and its one production constructor is
+/// [`HeldGenesisOutletTerm::from_verified`], which computes both digests
+/// from a [`VerifiedGenesis`]'s own bytes, as [`HeldGenesis::from_verified`]
+/// is [`HeldGenesis`]'s. A receiver therefore cannot take the two digests
+/// from a peer or from the item that carried the header. Code outside this
+/// crate cannot build the genesis variant from two byte arrays:
 ///
 /// ```compile_fail,E0451
 /// use scp_protocol::context::outlets::{HeldGenesisOutletTerm, OutletContext};
@@ -123,6 +124,19 @@ pub struct HeldGenesisOutletTerm {
 }
 
 impl HeldGenesisOutletTerm {
+    /// The genesis outlet term of a verified genesis record: its
+    /// `set_digest`, and its `rest_digest` with `params_hash` replaced by
+    /// `params_hash_0`, SHA-256(`c_0`) of the record's own `c` (§5.4.1
+    /// "Signature scope").
+    #[must_use]
+    pub fn from_verified(genesis: &VerifiedGenesis) -> Self {
+        let record = genesis.record();
+        Self {
+            set_digest: *record.set_digest().as_bytes(),
+            rest_digest_0: record.rest_digest_with(&genesis.params().params_hash_0()),
+        }
+    }
+
     /// A held genesis outlet term for tests and fuzz targets.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]

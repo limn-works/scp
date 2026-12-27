@@ -24,6 +24,7 @@ use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
+use super::genesis::VerifiedGenesis;
 use super::refusal_reason::RefusalReason;
 use crate::bytes::{Reader, be32_len, put_var};
 
@@ -440,13 +441,20 @@ pub enum HeaderField {
 /// A context's `genesis_hash` as its verified genesis record gives it: the
 /// value [`Submission::check`] compares a submission's `genesis_hash` with.
 ///
-/// Its field is private and its only constructor is for tests, so a
-/// submission's own `genesis_hash` cannot stand in for it; the verified
-/// genesis record gains the production constructor (RCTX-004).
+/// Its field is private and its one production constructor is
+/// [`HeldGenesis::from_verified`], which reads a [`VerifiedGenesis`], so a
+/// submission's own `genesis_hash` cannot stand in for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HeldGenesis([u8; 32]);
 
 impl HeldGenesis {
+    /// The `genesis_hash` of a verified genesis record
+    /// (`05-contexts.md` §5.16.6 check 4).
+    #[must_use]
+    pub const fn from_verified(genesis: &VerifiedGenesis) -> Self {
+        Self(genesis.genesis_hash())
+    }
+
     /// A held `genesis_hash` for tests and fuzz targets.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]

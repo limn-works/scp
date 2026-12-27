@@ -132,7 +132,7 @@ impl Raw {
 }
 
 /// Vector 101's fields as the constructor takes them.
-fn vector_101_fields() -> Result<UnsignedGenesisFields, Box<dyn std::error::Error>> {
+pub(super) fn vector_101_fields() -> Result<UnsignedGenesisFields, Box<dyn std::error::Error>> {
     Ok(UnsignedGenesisFields {
         operator_set: vector_101_set()?,
         params: vector_111_params()?,

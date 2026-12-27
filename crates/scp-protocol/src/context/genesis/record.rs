@@ -39,6 +39,9 @@ use crate::crypto::anchored_key::AnchoredKeyError;
 /// The bytes of one operator's genesis signature.
 const SIGNATURE_LEN: usize = 64;
 
+/// The bytes of `params_hash`, the first field of `genesis_rest`.
+const PARAMS_HASH_LEN: usize = 32;
+
 /// The role every genesis record's `creator` holds (§5.16.6 `creator` row).
 const CREATOR_ROLE: &str = "admin";
 
@@ -686,6 +689,25 @@ impl GenesisRecord {
     #[must_use]
     pub fn genesis_hash(&self) -> [u8; 32] {
         self.unsigned.genesis_hash()
+    }
+
+    /// The record's `rest_digest` computed with `params_hash` replaced:
+    /// SHA-256([`REST_TAG`] ‖ `params_hash` ‖ `genesis_rest` after its own
+    /// `params_hash`). A genesis outlet's context term reads it with
+    /// SHA-256(`c_0`) as `rest_digest_0` (§5.4.1 "Signature scope"); this
+    /// is the one place that rewrites `params_hash`.
+    pub(crate) fn rest_digest_with(&self, params_hash: &[u8; 32]) -> [u8; 32] {
+        // Every `genesis_rest` starts with its 32-byte `params_hash`:
+        // `encode_rest` writes it first, and `decode` keeps the bytes
+        // `read_rest` read from it on, `params_hash` first. So the range
+        // lies inside the bytes.
+        let after_params_hash = &self.unsigned.genesis_rest[PARAMS_HASH_LEN..];
+        Sha256::new()
+            .chain_update(REST_TAG)
+            .chain_update(params_hash)
+            .chain_update(after_params_hash)
+            .finalize()
+            .into()
     }
 }
 
