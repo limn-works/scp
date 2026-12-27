@@ -185,7 +185,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def run_script(server: GitHub, root: pathlib.Path, *arguments: str) -> subprocess.CompletedProcess:
-    environment = os.environ | {"GITHUB_API_URL": server.url, "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "secret"}
+    environment = os.environ | {"GITHUB_API_URL": server.url, "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "secret", "GITHUB_JOB": "test"}
     return subprocess.run(
         [sys.executable, SCRIPT, *arguments], cwd=root, env=environment, capture_output=True, text=True, check=False
     )
@@ -291,6 +291,18 @@ class SaveAndRestore(unittest.TestCase):
         self.restore(server=self.tree_server)
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"middle"})
 
+    def test_a_whole_target_directory_stays_packed_under_another_job_definition(self):
+        workflow = self.checkout / "ci.yml"
+        workflow.write_text(workflow.read_text().replace("echo ready", "echo changed"))
+        self.assertIn("main's build had another job", self.restore(server=self.tree_server))
+        self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
+
+    def test_an_edit_to_another_job_leaves_a_whole_target_directory_usable(self):
+        with (self.checkout / "ci.yml").open("a") as workflow:
+            workflow.write("  other:\n    steps: []\n")
+        self.restore(server=self.tree_server)
+        self.assertEqual(self.rebuilt(), ALWAYS_BUILT)
+
     def test_an_edited_crate_and_the_crates_above_it_compile(self):
         (self.checkout / "middle/src/lib.rs").write_text("pub fn value() -> u32 { base::value() + 0 }\n")
         self.assertIn("1 package(s) differ from main's build: middle", self.restore())
@@ -366,7 +378,7 @@ class Workflows(unittest.TestCase):
     def test_every_leg_exists_and_compiles_through_plain_cargo_lines(self):
         for row in self.rows:
             with self.subTest(name=row["name"]):
-                self.assertTrue(snapshot.leg_commands(CI, row["name"]))
+                self.assertTrue(snapshot.leg_commands(CI, row["name"])[1])
 
     def test_every_leg_runs_where_and_from_the_cache_its_snapshot_does(self):
         checker = sys.modules["check_workflow_compile_steps"]

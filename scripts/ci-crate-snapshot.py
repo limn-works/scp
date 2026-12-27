@@ -37,6 +37,10 @@ command changes the archive without a second edit.
 With `--tree`, `save` keeps every library under one target directory, third-party ones
 and their build scripts' output included. That is for a leg that restores no rust-cache
 group, whose entry would not fit under the 10 GB GitHub allows the repository's caches.
+Such an archive also records the leg's job in ci.yml, the local actions and the runner's
+image, and `restore` leaves it packed when any of them differs. Cargo does not notice a
+change to the shell, assembler or C compiler a third-party build script starts, and the
+native-c jobs exist to run those build scripts.
 """
 
 from __future__ import annotations
@@ -137,8 +141,8 @@ def compile_only(line: str) -> list[str] | None:
     return ["cargo", *before, *after]
 
 
-def leg_commands(workflow: Path, name: str) -> list[Command]:
-    """The compile commands of the one ci.yml leg that restores the snapshot `name`."""
+def leg_commands(workflow: Path, name: str) -> tuple[str, list[Command]]:
+    """The ci.yml job of the one leg that restores the snapshot `name`, and its compiles."""
     checker = Path(__file__).with_name("check-workflow-compile-steps.py")
     spec = importlib.util.spec_from_file_location("check_workflow_compile_steps", checker)
     assert spec is not None and spec.loader is not None
@@ -170,13 +174,26 @@ def leg_commands(workflow: Path, name: str) -> list[Command]:
                 for line in reader.join_continuations(str(step["run"])).splitlines():
                     if words := compile_only(line):
                         commands.append(Command(words, step.get("working-directory", "."), environment))
-            found.append(commands)
-    if len(found) != 1 or not found[0]:
+            found.append((job_id, commands))
+    if len(found) != 1 or not found[0][1]:
         raise SystemExit(
             f"::error::{len(found)} leg(s) of {workflow} restore snapshot {name}, and `save` needs one that "
             "compiles through lines `compile_only` reads"
         )
     return found[0]
+
+
+def surroundings(workflow: Path, job: str, blobs: dict[str, str]) -> dict[str, object]:
+    """What decides how a job's third-party C code compiles, beyond what cargo compares."""
+    text = workflow.read_text(encoding="utf-8")
+    block = re.search(rf"^  {re.escape(job)}:\n(?:(?:   .*)?\n)*", text, re.MULTILINE)
+    if not block:
+        raise ValueError(f"{workflow} defines no job {job}")
+    return {
+        "job": block[0],
+        "actions": {path: blob for path, blob in blobs.items() if path.startswith(".github/actions/")},
+        "image": [os.environ.get("ImageOS"), os.environ.get("ImageVersion")],
+    }
 
 
 def is_program(path: Path) -> bool:
@@ -241,7 +258,7 @@ def tree_files(tree: Path, scripted: set[str]) -> list[Path]:
 
 
 def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None) -> int:
-    commands = leg_commands(workflow, name)
+    job, commands = leg_commands(workflow, name)
     target = root.resolve() / "target"
     metadata = json.loads(run("cargo", "metadata", "--no-deps", "--format-version", "1", cwd=root))
     scripted = {
@@ -250,7 +267,11 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
         if any("custom-build" in built["kind"] for built in package["targets"])
     }
     members = sorted({package["name"] for package in metadata["packages"]} - scripted)
-    manifest = json.dumps({"files": tracked_blobs(root)}).encode()
+    blobs = tracked_blobs(root)
+    recorded = {"files": blobs}
+    if tree:
+        recorded |= {"workflow": workflow.as_posix(), "surroundings": surroundings(workflow, job, blobs)}
+    manifest = json.dumps(recorded).encode()
     for command in commands:
         print("+", shlex.join(command.argv), flush=True)
         built = subprocess.run(
@@ -351,25 +372,44 @@ def download(artifact: int, into: Path) -> Path:
         return Path(listing.extract(entry, into))
 
 
-def unpack(archive: Path, target: Path) -> dict[str, str]:
-    """Extract an archive into the target directory, and return the blobs it records."""
+def unpack(archive: Path, root: Path) -> dict[str, str] | None:
+    """Extract an archive into the target directory, and return the blobs it records.
+
+    None when the archive was built in other surroundings and stays packed. The files are
+    moved into place only once all of them are extracted, because cargo would take a
+    third-party library cut short by a full disk for a finished one.
+    """
+    target = root / "target"
     target.mkdir(parents=True, exist_ok=True)
     unpack_command = ["zstd", "-q", "-d", "-c", str(archive)]
-    with (
-        subprocess.Popen(unpack_command, stdout=subprocess.PIPE) as unpacker,
-        tarfile.open(fileobj=unpacker.stdout, mode="r|") as source,
-    ):
-        first = source.next()
-        reader = source.extractfile(first) if first is not None and first.name == MANIFEST else None
-        if reader is None:
-            raise ValueError(f"{archive.name} does not start with {MANIFEST}")
-        recorded = json.load(reader)["files"]
-        # `data` refuses a member that would land outside the target directory.
-        while member := source.next():
-            source.extract(member, target, filter="data")
-    if unpacker.returncode:
-        raise OSError(f"zstd exited {unpacker.returncode} reading {archive.name}")
-    return recorded
+    with tempfile.TemporaryDirectory(dir=target) as staging:
+        with (
+            subprocess.Popen(unpack_command, stdout=subprocess.PIPE) as unpacker,
+            tarfile.open(fileobj=unpacker.stdout, mode="r|") as source,
+        ):
+            first = source.next()
+            reader = source.extractfile(first) if first is not None and first.name == MANIFEST else None
+            if reader is None:
+                raise ValueError(f"{archive.name} does not start with {MANIFEST}")
+            manifest = json.load(reader)
+            if "surroundings" in manifest:
+                here = surroundings(root / manifest["workflow"], os.environ["GITHUB_JOB"], tracked_blobs(root))
+                differing = [key for key, value in here.items() if manifest["surroundings"].get(key) != value]
+                if differing:
+                    print(f"every crate compiles, because main's build had another {', '.join(differing)}")
+                    unpacker.terminate()
+                    return None
+            # `data` refuses a member that would land outside the staging directory.
+            while member := source.next():
+                source.extract(member, staging, filter="data")
+        if unpacker.returncode:
+            raise OSError(f"zstd exited {unpacker.returncode} reading {archive.name}")
+        for path in Path(staging).rglob("*"):
+            if path.is_file():
+                destination = target / path.relative_to(staging)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                path.replace(destination)
+    return manifest["files"]
 
 
 def date_files(root: Path, recorded: dict[str, str]) -> set[str]:
@@ -405,7 +445,10 @@ def restore(root: Path, artifacts: str, name: str) -> int:
         with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as scratch:
             archive = download(int(artifact), Path(scratch))
             downloaded = time.monotonic()
-            changed = date_files(root, unpack(archive, root / "target"))
+            recorded = unpack(archive, root)
+            if recorded is None:
+                return 0
+            changed = date_files(root, recorded)
     # Every file keeps its checkout date until `date_files`, so a failure at any point
     # before it leaves cargo to rebuild each crate, and the job is only slower.
     except Exception as error:  # noqa: BLE001
