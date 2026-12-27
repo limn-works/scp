@@ -112,14 +112,20 @@ Expected bytes:
 
 ### 25.3.4 Optional Absent Field Encoding
 
-**Vector 4: Absent optional field uses SHA-256(0x00) sentinel.**
+**Vector 4: Absent optional field uses SHA-256(0x00) sentinel under its present form's rule (§9.5.1).**
 
 ```
 Input:
-  field: absent
+  field: absent, present form fixed-length (an optional u64 or 32-byte hash)
 
-Expected bytes (32 bytes):
+Expected bytes (32 bytes, bare):
   SHA-256(0x00) = 0x6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
+
+Input:
+  field: absent, present form variable-length (optional bytes)
+
+Expected bytes (36 bytes, BE32(32) || SHA-256(0x00)):
+  0x000000206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
 ```
 
 ## 25.4 InnerEnvelope Signing Vectors (§9.5.2)
@@ -1278,7 +1284,7 @@ Input:
                      (the fixture identifier subject, §25.1)
   claim:             {"level": "gold", "score": 42}
                        JCS: {"level":"gold","score":42}  (27 bytes)
-  evidence:          absent (use absent sentinel)
+  evidence:          absent (variable-length field: BE32(32) || absent sentinel)
   issued_at:         1700000000
   expires_at:        absent (no expiry — use absent sentinel)
   revocation_status: RevocationStatus::Active
@@ -1291,21 +1297,21 @@ Canonical hash input:
   || BE32(56) || issuer                          (4 + 56 = 60 bytes — issuer)
   || BE32(56) || subject                         (4 + 56 = 60 bytes — subject)
   || BE32(27) || {"level":"gold","score":42}      (4 + 27 = 31 bytes — claim as JCS)
-  || SHA-256(0x00)                                 (32 bytes, raw — no length prefix — absent evidence sentinel)
+  || BE32(32) || SHA-256(0x00)                     (4 + 32 = 36 bytes — absent evidence sentinel, prefixed as present evidence is)
   || BE64(1700000000)                              (8 bytes — issued_at)
   || SHA-256(0x00)                                 (32 bytes, raw — no length prefix — absent expires_at sentinel)
   || BE32(7)  || msgpack(Active)                  (4 + 7 = 11 bytes — revocation_status as MessagePack)
 
-Total: 19 + 17 + 2 + 60 + 60 + 31 + 32 + 8 + 32 + 11 = 272 bytes
+Total: 19 + 17 + 2 + 60 + 60 + 31 + 36 + 8 + 32 + 11 = 276 bytes
 
-Preimage (hex, 272 bytes):
-  5343502d4154544553544154494f4e2d56313a0000000d6174742d74727573742d3030310004000000387363703a6d6865366e6d70696a37347772676234366e6772616b6565746e6c79636d6e666d636770706b6671717566796c376b6b6c336961000000387363703a6b7461726736617174736a75366d6832777333686b3774356b6d73766d636b71376435657177736d6177356469336533703474610000001b7b226c6576656c223a22676f6c64222c2273636f7265223a34327d6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d000000006553f1006e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d00000007a6416374697665
+Preimage (hex, 276 bytes):
+  5343502d4154544553544154494f4e2d56313a0000000d6174742d74727573742d3030310004000000387363703a6d6865366e6d70696a37347772676234366e6772616b6565746e6c79636d6e666d636770706b6671717566796c376b6b6c336961000000387363703a6b7461726736617174736a75366d6832777333686b3774356b6d73766d636b71376435657177736d6177356469336533703474610000001b7b226c6576656c223a22676f6c64222c2273636f7265223a34327d000000206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d000000006553f1006e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d00000007a6416374697665
 
 Expected SHA-256 (= canonical_attestation_bytes output):
-  0xe1ccf47b4b1a50bd91342c14df9630a5abc8cf51c2dbe1ad7099348d9fe6d018
+  0x1f9c8030daf165902bcae0a99e6120f0501ecaba7f182aad160ca89ec9d0f8fd
 
 RFC 6979 signature over the canonical hash, reference key, 64-byte raw r || s:
-  0xc09daa8f076cfc13d93b9a1a6ae51d3d03c335ca9e62a120d1d3f55050e9884a7dd4eb8e302a9c542acee0310e3626032fcd2c825ddd22797f3d5be4e189bf1a
+  0xd095818e5e8218741043486f5c03756f7dd837d86fdc7933384247c86a6e216f769ae6de433bd71b4b51258d8b8133583707866b3a0b5976ffe2c1100e4fa944
 
 Verification vector:
   public key: 0x033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027
