@@ -511,7 +511,7 @@ jobs:
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: platforms;android-35
+          packages: platforms;android-36
       # The action's default for cache-read-only reads `github.ref_name`, which a tag
       # named `main` also matches, so the step states the main-only form that
       # ci_gate_selftest.py's main-only-writers check accepts.

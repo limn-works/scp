@@ -25,8 +25,8 @@ import java.security.MessageDigest
 //
 // No test covers the Play Integrity request, `attest` end to end, or
 // `assertRequest`: each calls the Play Integrity API, which only an
-// instrumented test on such a device or emulator can reach, and the module has
-// no instrumented tests.
+// instrumented test on such a device or emulator can reach, and the module's
+// instrumented tests run on emulators without Play Store.
 // Story SCP-111's criterion for end-to-end tests on a physical device is unmet.
 //
 // Uses Robolectric to provide android.util.Base64 on the host JVM.

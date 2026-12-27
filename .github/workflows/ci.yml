@@ -5109,7 +5109,7 @@ jobs:
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: platforms;android-35
+          packages: platforms;android-36
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           cache-read-only: true
@@ -5503,7 +5503,7 @@ jobs:
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: platforms;android-35
+          packages: platforms;android-36
       # No entry has the key `none`, so this restores the newest entry job
       # uniffi-cdylib-linux saved on `main`, whatever its inputs were.
       - name: Restore the Kotlin bindings of the last run on main
@@ -5653,7 +5653,7 @@ jobs:
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: platforms;android-35
+          packages: platforms;android-36
       # No entry has the key `none`, so this restores the newest entry job
       # uniffi-cdylib-linux saved on `main`, whatever its inputs were.
       - name: Restore the Kotlin bindings of the last run on main
@@ -5855,7 +5855,8 @@ jobs:
           if-no-files-found: error
 
   # Runs scp-kt-android's src/androidTest suite on an x86_64 emulator against the real
-  # Android Keystore and EncryptedSharedPreferences (ADR-027, SCP-307). The JVM suite in
+  # Android Keystore, EncryptedSharedPreferences and the packaged SQLCipher library
+  # (ADR-027, SCP-307). The JVM suite in
   # kotlin-test runs the same adapter against a fake Keystore, which cannot show that
   # Keystore accepts the P-256 signing and agreement specs, that the API-level probe picks
   # the store a device supports, or that the recorded custody equals what KeyInfo reports.
@@ -5909,7 +5910,7 @@ jobs:
       - uses: ./.github/actions/android-sdk
         with:
           packages: >-
-            platforms;android-35
+            platforms;android-36
             platform-tools
             emulator
             system-images;android-${{ matrix.api-level }};default;x86_64
@@ -6053,6 +6054,10 @@ jobs:
               "custodyMatchesKeyInfo",
               "keysSurviveANewInstance",
               "destroyRemovesEverything",
+              "aSecondInstanceReadsWhatTheFirstWrote",
+              "theFileOnDiskIsEncrypted",
+              "anotherKeyDoesNotOpenTheFile",
+              "deletesAndPrefixScansReachTheDatabase",
           }
           files = sorted(glob.glob("scp-kt-android/build/outputs/androidTest-results/connected/**/*.xml", recursive=True))
           ran, problems = set(), []
