@@ -79,6 +79,7 @@ SHIPPED=(
 # `<package>:<target name>|<reason>`
 DEV_TOOLS=(
   "scp-ffi-uniffi:uniffi-bindgen|code generator run at build time to emit Swift and Kotlin bindings; never shipped"
+  "scp-testing:release_pointer_gate|release gate run by scripts/check-release-pointer.sh in CI and the release workflow; scp-testing is publish = false, so never shipped"
 )
 
 INSTALL_LINE='use scp_alloc as _;'
