@@ -866,6 +866,20 @@
         "crates/scp-protocol/src/context/join_bundle.rs",
         "crates/scp-protocol/src/context/invitation_bundle.rs",
         "crates/scp-protocol/src/context/metadata.rs",
+        "crates/scp-protocol/src/context/metadata/tests.rs",
+        "crates/scp-protocol/src/context/join_bundle/tests.rs",
+        "crates/scp-protocol/src/context/join_bundle/vector_tests.rs",
+        "crates/scp-protocol/src/context/inclusion_path.rs",
+        "crates/scp-protocol/src/context/submission/side.rs",
+        "crates/scp-protocol/src/context/submission/check_tests.rs",
+        "crates/scp-protocol/src/context/governance/state.rs",
+        "crates/scp-runtime-types/src/context/invitation_helpers.rs",
+        "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
+        "crates/scp-runtime/tests/spawn_from_welcome_tests.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs",
         "crates/scp-protocol/tests/context_record_misuse.rs",
         "crates/scp-protocol/tests/item_encode_allocation.rs",
         ".docs/specs/25-test-vectors.md",
@@ -883,14 +897,14 @@
         "Kind-0x11 records 0x01 start, 0x02 host-change, 0x03 move (`\"SCP-CONTEXT-MOVE-RECORD-V1:\"`), 0x04 baseline and 0x05 saga phase (`\"SCP-SAGA-PHASE-V1:\"`) round-trip and match vectors.",
         "The baseline holds nine fields in order, and `baseline_digest` (`\"SCP-CONTEXT-BASELINE-V2:\"`) matches a vector.",
         "The baseline's `governance_state` field holds the bytes `GovernanceState::governance_state_value` (RCTX-062) returns, read through `GovernanceStateValue::decode`, and Vector 111's baseline carries Vector 111's `governance_state`.",
-        "The join bundle encodes in §5.16.6 order, with founding confirmations sorted by operator, and round-trips a bundle with a checkpoint snapshot and its leaves, a bundle with an empty snapshot and every leaf from sequence 0, and an authors-group bundle with its `read_bans` set.",
-        "`InvitationBundle` has no `welcome_message`, and carries `checkpoint`, `checkpoint_leaves` (each leaf followed by its inclusion proof) and `checkpoint_read_bans` in §5.12.3.1 order.",
-        "`StructuralMetadata` carries the genesis operator set, `operator_threshold`, `leaf_operator` and the current operator set.",
+        "Three `InvitationBundle`s round-trip with every field in §5.12.3.1 order, `founding_confirmations` sorted by operator: one with a checkpoint snapshot and its leaves, one with an empty snapshot and every leaf from 0, and an authors-group bundle with `read_bans` (`bundle_round_trips_with_snapshot`, `bundle_round_trips_without_snapshot_leaves_from_zero`, `authors_group_bundle_round_trips_with_read_bans`).",
+        "The §5.12.3.1 `InvitationBundle` encodes and decodes as MessagePack with every field §5.12.3.1 lists, in that order, carries no `welcome_message`, no `relay_urls`, no `key_material` and no signature, and each `checkpoint_leaves` element is a leaf followed by its RFC 6962 inclusion proof (`invitation_bundle_has_spec_field_order`).",
+        "`StructuralMetadata` carries the genesis operator set, `operator_threshold`, `leaf_operator` and the current operator set, in the field order of §5.12.3.1's `StructuralMetadata` block, each field computed by one function from `c`, the genesis record and the baseline (`structural_metadata_field_order`, `structural_metadata_matches_vector_147`).",
         "The context-leaf item decoders refuse an item longer than `MAX_ITEM_BYTES` (`09-security-model.md` §9.18.11), a boundary table at `MAX_ITEM_BYTES` − 1, `MAX_ITEM_BYTES` and `MAX_ITEM_BYTES` + 1 through each decoder's length prefix."
       ],
       "actionItems": [
         "Add the context record, baseline and join bundle codecs.",
-        "Remove `welcome_message` and add the operator fields to `StructuralMetadata`.",
+        "Add the spec `InvitationBundle` without `welcome_message`, and the operator fields to `StructuralMetadata`; the shipped types become `Actor…` (RCTX-043 deletes them).",
         "Add the vectors and tests the criteria name."
       ],
       "blockedBy": [
@@ -2512,7 +2526,11 @@
         ".docs/specs/09-security-model.md",
         ".docs/specs/25-test-vectors.md",
         ".docs/specs/26-conformance-suite.md",
-        "crates/scp-mls/src/ratchet.rs"
+        "crates/scp-mls/src/ratchet.rs",
+        "crates/scp-protocol/src/context/invitation_bundle.rs",
+        "crates/scp-protocol/src/context/metadata.rs",
+        "crates/scp-protocol/src/context/group_context_extension.rs",
+        "crates/scp-runtime-types/src/context/invitation_helpers.rs"
       ],
       "description": "ADR-071 \"What not to build\": \"No member that merges its own Commit before it verifies that Commit's chain entry\", and `05-contexts.md` §5.16.7 \"What it never finalizes\". This story gives each new member operation a wrapper in Python, TypeScript, Swift and Kotlin and a capability-matrix row, deletes `admit_and_merge_own_commit` and every member-side `ContextActor` construction path in `scp-runtime-lifecycle` and `scp-runtime-core`, and removes `wire_supervisor_to_node` from `crates/scp-ffi/common`. RCTX-054 deletes member export and import in PR 7.3, and RCTX-051 gives the member client its restart in PR 8.3b, so criterion 2 deletes the member-side restore path with the rest of the member-side actor, and criterion 6 deletes the bridge operation `restore_context`. Module and file locations named here are indicators. Deleting `admit_and_merge_own_commit` deletes the merge of `add_member`, through which `add_member_with_convergent_timestamp` builds the browser client's add Commit (`crates/scp-client/src/client.rs`), so this story also removes the ADR-057 `SCPT` timestamp blob that `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Timestamps\" retires; SCP-328 moved that removal here.",
       "acceptanceCriteria": [
@@ -2523,7 +2541,8 @@
         "`python3.12 scripts/check-sdk-coverage.py` passes.",
         "`restore_context` has zero occurrences in the PyO3, napi and UniFFI bridges and the Python, TypeScript, Swift and Kotlin SDKs, and the capability-matrix rows `restore_context` and `restore_context_includes_consequence_state` are deleted, because a member client restarts by loading what it keeps (RCTX-051).",
         "The `SCPT` blob of `add_member_with_convergent_timestamp` is gone: no Commit carries it, and `SCPT` has zero occurrences in `crates/scp-mls` (`07-trust-validation-and-capabilities.md` §7.3.1.1 \"Timestamps\") (moved from SCP-328).",
-        "`vote_signing_digest`, `compute_proposal_id`, `proposal_id_for`, `signed_vote`, `sign_vote`, `check_signed_vote`, the `\"SCP-VOTE-V1:\"` and `\"SCP-PROPOSAL-V1:\"` separators, and the `timestamp` fields of `SignedVote` and `GovernanceProposal` have zero occurrences in `crates/` and `scripts/` (`git grep -n -w -E 'vote_signing_digest|compute_proposal_id|proposal_id_for|signed_vote|sign_vote|check_signed_vote|SCP-VOTE-V1|SCP-PROPOSAL-V1' -- crates scripts` prints nothing), and `25-test-vectors.md` Vector 7 prints the `\"SCP-VOTE-V2:\"` preimage."
+        "`vote_signing_digest`, `compute_proposal_id`, `proposal_id_for`, `signed_vote`, `sign_vote`, `check_signed_vote`, the `\"SCP-VOTE-V1:\"` and `\"SCP-PROPOSAL-V1:\"` separators, and the `timestamp` fields of `SignedVote` and `GovernanceProposal` have zero occurrences in `crates/` and `scripts/` (`git grep -n -w -E 'vote_signing_digest|compute_proposal_id|proposal_id_for|signed_vote|sign_vote|check_signed_vote|SCP-VOTE-V1|SCP-PROPOSAL-V1' -- crates scripts` prints nothing), and `25-test-vectors.md` Vector 7 prints the `\"SCP-VOTE-V2:\"` preimage.",
+        "`ActorInvitationBundle`, `ActorMetadataSnapshot`, `ActorStructuralMetadata`, `ActorContextExtension` and `welcome_message` have zero occurrences in `crates/` and `bindings/`."
       ],
       "actionItems": [
         "Add the SDK wrappers and matrix rows.",
