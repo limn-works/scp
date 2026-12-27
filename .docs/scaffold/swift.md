@@ -243,11 +243,13 @@ The plugin runs in a sandbox that refuses writes outside the package directory u
 
 ## SPM Distribution
 
-Published as `SCP` Swift Package via GitHub releases with XCFramework binary target.
+Published as the `SCP` Swift package in the `limn-works/scp-swift` repository, with the XCFramework as a binary target.
+
+SwiftPM reads a package from a repository that has a `Package.swift` at its root and SemVer tags. The `scp` repository has neither, so `publish-spm`, the last job of `.github/workflows/release.yml`, runs `scripts/publish-swift-package.sh` to regenerate `scp-swift` for each release. The script fills `bindings/swift/Package.dist.swift` with the URL and SHA-256 of the XCFramework zip attached to the GitHub Release, adds the Swift sources and the Apache 2.0 license, and pushes a commit and the tag `{version}`. The job runs after the GitHub Release exists, so the URL resolves when the tag appears. The push needs the `SWIFT_MIRROR_TOKEN` secret, a token with `contents:write` on `limn-works/scp-swift`.
 
 ```swift
 // Consumer usage in Package.swift
 dependencies: [
-    .package(url: "https://github.com/limn/scp-swift", from: "0.1.0"),
+    .package(url: "https://github.com/limn-works/scp-swift", from: "0.1.0"),
 ]
 ```

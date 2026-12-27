@@ -6371,6 +6371,8 @@ jobs:
       # Whether that script rejects an empty set is a separate question, which
       # these fixtures answer by running it against real directories.
       - run: bash scripts/tests/signing-guard/run-tests.sh
+      # release.yml job publish-spm runs this script only in a release.
+      - run: bash scripts/tests/publish-swift-package/run-tests.sh
       # The criterion that decides whether the native-c-* jobs run.
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
       # Jobs rust-build, python-wheels, python-wheels-linux, typescript-napi,

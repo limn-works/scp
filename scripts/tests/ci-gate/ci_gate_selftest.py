@@ -724,9 +724,9 @@ GUARD_SCRIPT = "scripts/assert-nonempty-signing-set.sh"
 
 # CRITERION for check_signing_guard: an artifact name ending in this suffix
 # tells a consumer the artifact's contents are signed, so the job publishing it
-# must first prove its signing loop had files to sign. Job publish-spm reads
-# `swift-xcframework-signed` and writes that bundle's URL and SHA-256 into
-# bindings/swift/Package.swift, so an unsigned bundle under that name reaches
+# must first prove its signing loop had files to sign. Job package-swift zips
+# `swift-xcframework-signed`, and job publish-spm writes that zip's URL and SHA-256
+# into the scp-swift Package.swift, so an unsigned bundle under that name reaches
 # every Swift Package Manager consumer.
 SIGNED_ARTIFACT_SUFFIX = "-signed"
 
@@ -3929,16 +3929,14 @@ def check_client_uploads(documents: list[tuple[Path, dict]]) -> None:
     check("every job using ${{ matrix.target }} in a shipping workflow has a literal matrix", not gaps, "\n".join(gaps))
     gaps = check_order_gaps(docs)
     check("no client-library check in a shipping workflow runs after its job pushes or publishes", not gaps, "\n".join(gaps))
-    pushes = [
-        f"{wf}:{job_id}"
-        for wf, doc in docs.items()
-        for job_id, job in (doc.get("jobs") or {}).items()
-        if any(is_irreversible(step) for step in _steps(job)) and any(is_content_check(step) for step in _steps(job))
-    ]
+    release_jobs = docs["release.yml"]["jobs"]
+    publish_needs = release_jobs["publish-spm"].get("needs") or []
     check(
-        "release.yml:publish-spm both checks the XCFramework zip and pushes, so the order rule ran over it",
-        "release.yml:publish-spm" in pushes,
-        f"{pushes}",
+        "release.yml:package-swift checks the XCFramework zip, and github-release and publish-spm, which make it public, both need that job",
+        any(is_content_check(step) for step in _steps(release_jobs["package-swift"]))
+        and "package-swift" in publish_needs
+        and "package-swift" in (release_jobs["github-release"].get("needs") or []),
+        f"publish-spm needs {publish_needs}",
     )
     action_names = [
         str((step.get("with") or {}).get("name", ""))

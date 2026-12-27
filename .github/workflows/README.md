@@ -120,12 +120,12 @@ The `build-matrix.yml` workflow builds release artifacts for all SDK targets:
 | `python-wheels-linux` | The same wheels, built in the pypa manylinux_2_28 image pinned by digest | Linux (x86_64, aarch64) |
 | `python-sdist` | Source distribution | Platform-independent |
 | `typescript-napi` | napi-rs native addon | Linux (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64) |
-| `swift-xcframework` | XCFramework + DocC docs | macOS universal2, iOS arm64, iOS Simulator |
+| `swift-xcframework` | XCFramework + DocC docs + Swift sources (`swift-sources`), which `release.yml` commits to `limn-works/scp-swift` | macOS universal2, iOS arm64, iOS Simulator |
 | `kotlin-aar` | AAR with bundled `.so` | Android (arm64, armv7, x86_64, x86) |
 | `cbindgen` | C ABI shared library, plus the static archive on macOS only | Linux, macOS, Windows (same as Rust) |
 | `aggregate` | Combined release bundle | All of the above |
 
-Every job that uploads a client library (`rust-build` on Windows, `python-wheels`, `python-wheels-linux`, `typescript-napi`, `swift-xcframework`, `kotlin-aar`, `cbindgen`) uploads it through `.github/actions/upload-client-artifact`. That action runs `scripts/assert-no-dynamic-libcrypto.sh` on exactly the files it then uploads, opening each wheel, AAR and JAR, and fails unless every library's dependencies are on its platform's list and it neither imports nor exports an OpenSSL symbol. Check `client-upload` of `scripts/tests/ci-gate/ci_gate_selftest.py` reads `build-matrix.yml` and `release.yml`. It fails a direct `actions/upload-artifact` step unless every path is a literal file outside `target/` ending in `.tar.gz` (a glob only in the stem before it), or the step re-uploads only artifacts the action checked, as the signing jobs of `release.yml` do. It fails a package-less `cargo build` that precedes a client-library upload in its job, because that build writes the bridge libraries without `vendored-openssl`. It also fails a job that uses `${{ matrix.target }}` without a literal matrix. `release.yml` job `publish-spm` uploads the XCFramework zip through the action. `.docs/standards/sdk-common.md` §OpenSSL in Prebuilt Client Artifacts states the rule.
+Every job that uploads a client library (`rust-build` on Windows, `python-wheels`, `python-wheels-linux`, `typescript-napi`, `swift-xcframework`, `kotlin-aar`, `cbindgen`) uploads it through `.github/actions/upload-client-artifact`. That action runs `scripts/assert-no-dynamic-libcrypto.sh` on exactly the files it then uploads, opening each wheel, AAR and JAR, and fails unless every library's dependencies are on its platform's list and it neither imports nor exports an OpenSSL symbol. Check `client-upload` of `scripts/tests/ci-gate/ci_gate_selftest.py` reads `build-matrix.yml` and `release.yml`. It fails a direct `actions/upload-artifact` step unless every path is a literal file outside `target/` ending in `.tar.gz` (a glob only in the stem before it), or the step re-uploads only artifacts the action checked, as the signing jobs of `release.yml` do. It fails a package-less `cargo build` that precedes a client-library upload in its job, because that build writes the bridge libraries without `vendored-openssl`. It also fails a job that uses `${{ matrix.target }}` without a literal matrix. `release.yml` job `package-swift` uploads the XCFramework zip through the action. `.docs/standards/sdk-common.md` §OpenSSL in Prebuilt Client Artifacts states the rule.
 
 The `cbindgen` job uploads `libscp_ffi_uniffi.a` for the two macOS targets only. On Linux and Windows the archive would carry the OpenSSL it embeds as global symbols, which collide with a linking program's own OpenSSL, and no document names a static C ABI archive for those platforms, so those legs upload the shared library alone.
 
@@ -135,12 +135,13 @@ On a pull request that changes Rust or `bindings/python/`, `ci.yml` job `python-
 
 **Source:** `.docs/scaffold/shared.md` "Release Pipeline"
 
-The `release.yml` workflow enforces a 7-step checklist:
+The `release.yml` workflow enforces an 8-step checklist:
 
 1. Conformance tests pass (100% -- hard gate)
 2. Changelog updated with version bump
 3. Version tags created (`scp-core@{version}`, per-SDK tags)
 4. Build all artifacts via `build-matrix.yml` (workflow_call)
 5. Sign artifacts per platform requirements
-6. Publish to registries (crates.io, PyPI, npm, SPM, Maven Central)
+6. Publish to registries (crates.io, PyPI, npm, Maven Central)
 7. GitHub Release with binary attachments
+8. Swift package published to `limn-works/scp-swift`: job `publish-spm` runs `scripts/publish-swift-package.sh`, which regenerates that repository and pushes a SemVer tag. The push needs the `SWIFT_MIRROR_TOKEN` secret, with `contents:write` on `limn-works/scp-swift`

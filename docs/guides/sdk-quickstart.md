@@ -127,7 +127,7 @@ Add to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/limn/scp-swift", from: "0.1.0"),
+    .package(url: "https://github.com/limn-works/scp-swift", from: "0.1.0"),
 ]
 ```
 

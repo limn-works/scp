@@ -650,7 +650,8 @@ EOF
 # bun installs the TypeScript SDK's dependencies and runs tsup; `node -e`
 # rewrites package.json versions; npm publishes the packages (package.json
 # holds no prepublish script).
-# `python3 -` rewrites the binaryTarget of bindings/swift/Package.swift.
+# `publish-swift-package.sh` copies the Swift sources, a manifest and the license into a
+# limn-works/scp-swift checkout and pushes it with git; it compiles nothing.
 # git reads and writes the repository and its tags, and gh creates the release;
 # none of these passes an alias, a `-c` option or an exec option.
 # awk prints fields and the release notes, sed prints a version, tar and zip
@@ -690,6 +691,8 @@ Dockerfile	apt-get install -y --no-install-recommends ca-certificates libssl3
 .github/workflows/release.yml	cd bindings/typescript
 .github/workflows/release.yml	cd bindings/kotlin
 .github/workflows/release.yml	cd bindings/kotlin
+.github/workflows/release.yml	cd mirror
+.github/workflows/release.yml	bash ../scripts/publish-swift-package.sh ../swift-sources/swift-sources.tar.gz
 .github/workflows/release.yml	cd xcframework-signed
 .github/workflows/release.yml	cd ..
 .github/workflows/release.yml	cd release-artifacts
@@ -709,17 +712,9 @@ Dockerfile	apt-get install -y --no-install-recommends ca-certificates libssl3
 .github/workflows/release.yml	node -e "\n const fs = require('fs');\n const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));\n pkg.version = '${{ env.VERSION }}';\n for (const k of Object.keys(pkg.optionalDependencies || {})) {\n pkg.optionalDependencies[k] = '${{ env.VERSION }}';\n }\n fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');\n"
 .github/workflows/release.yml	npm publish bindings/typescript --access public
 .github/workflows/release.yml	npm publish "$pkg_dir" --access public
-.github/workflows/release.yml	python3 - <<PYEOF
 .github/workflows/release.yml	git rev-parse "$tag" >/dev/null 2>&1
 .github/workflows/release.yml	git tag -a "$tag" -m "Release $tag"
 .github/workflows/release.yml	git push origin --tags
-.github/workflows/release.yml	git config user.name "github-actions[bot]"
-.github/workflows/release.yml	git config user.email "github-actions[bot]@users.noreply.github.com"
-.github/workflows/release.yml	git add bindings/swift/Package.swift
-.github/workflows/release.yml	git commit -m "chore(swift): update Package.swift binary target for ${{ env.VERSION }}"
-.github/workflows/release.yml	git push origin HEAD:main
-.github/workflows/release.yml	git tag -a "scp-swift@${{ env.VERSION }}" -m "Swift SDK ${{ env.VERSION }}"
-.github/workflows/release.yml	git push origin "scp-swift@${{ env.VERSION }}"
 .github/workflows/release.yml	git tag --list 'scp-core@*' --sort=-version:refname
 .github/workflows/release.yml	git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-merges >> release-notes.md
 .github/workflows/release.yml	git log --pretty=format:"- %s (%h)" --no-merges -50 >> release-notes.md
@@ -727,12 +722,13 @@ Dockerfile	apt-get install -y --no-install-recommends ca-certificates libssl3
 Dockerfile	tar -xJf /tmp/cargo-chef.tar.xz -C /usr/local/bin --strip-components=1 --wildcards '*/cargo-chef'
 Dockerfile	sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml
 .github/workflows/build-matrix.yml	tar -czf swift-docs.tar.gz -C bindings/swift/docs .
+.github/workflows/build-matrix.yml	tar -czf swift-sources.tar.gz -C bindings/swift/Sources SCP
 .github/workflows/build-matrix.yml	sort
 .github/workflows/release.yml	sed 's/.*"\(.*\)".*/\1/'
 .github/workflows/release.yml	awk '{print $1}'
 .github/workflows/release.yml	awk '{print $2}'
 .github/workflows/release.yml	awk '{print $3}'
-.github/workflows/release.yml	zip -r "../$ZIP" .
+.github/workflows/release.yml	zip -r "../$ZIP" ScpFFI.xcframework
 .github/workflows/release.yml	awk '{print $1}'
 .github/workflows/release.yml	awk "/^## \[?v?${{ env.VERSION }}\]?/{flag=1; next} /^## /{flag=0} flag" "$CHANGELOG_FILE"
 .github/workflows/release.yml	sort

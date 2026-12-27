@@ -698,6 +698,20 @@ jobs:
           triple: aarch64-apple-darwin
           path: bindings/swift/ScpFFI.xcframework/
 
+      # The hand-written Swift sources with the UniFFI bindings the steps above generated
+      # from the library this XCFramework ships. release.yml job publish-spm commits them
+      # to limn-works/scp-swift.
+      - name: Archive Swift sources
+        run: tar -czf swift-sources.tar.gz -C bindings/swift/Sources SCP
+
+      - name: Upload Swift sources
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: swift-sources
+          path: swift-sources.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
       # SwiftPM runs the DocC plugin in a sandbox that may write only under `.build`
       # unless the command grants it another directory, so `docs` is granted by name.
       - name: Generate Swift DocC
