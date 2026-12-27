@@ -8,7 +8,7 @@ Reads the newest N successful runs of `.github/workflows/ci.yml` for one event t
 `gh api`, so `gh` must be signed in. For the set it prints:
 
   * the median and 90th-percentile wall time, from the run's start to its last job's
-    end, against the five-minute target;
+    end, against TARGET_SECONDS, the longest a run may take;
   * for each job, the median second at which it ended and how long it ran. The run ends
     when its last job does, so the job at the top of this list is the one to shorten;
   * each run and job that compiled with no cargo cache, when `--caches` is given. That

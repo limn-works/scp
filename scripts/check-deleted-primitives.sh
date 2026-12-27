@@ -277,7 +277,7 @@ for entry in "${BAN_ENTRIES[@]}"; do
         printf '  %s[%s]%s %d match(es) in %s (%s)\n' \
             "$C_RED" "$token" "$C_RESET" "$match_count" "$scope" "$glob" >&2
         printf '    reason: %s\n' "$reason" >&2
-        printf '%s\n' "$matches" | head -20 | while IFS= read -r ln; do
+        printf '%s\n' "$matches" | sed -n 1,20p | while IFS= read -r ln; do
             printf '      %s%s%s\n' "$C_DIM" "$ln" "$C_RESET" >&2
         done
         if [[ "$match_count" -gt 20 ]]; then

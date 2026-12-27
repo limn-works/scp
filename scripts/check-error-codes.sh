@@ -431,7 +431,7 @@ else
         # error_codes.rs that must still be scanned.
         case "$f" in ./"$OUTLET_REGISTRY"|"$OUTLET_REGISTRY") continue ;; esac
         case "$content" in *"SCP-CODE-OK:"*) continue ;; esac
-        code=$(printf '%s' "$content" | grep -oE 'SCP-OUTLET-61[0-9][0-9]' | head -1)
+        code=$(printf '%s' "$content" | grep -oE 'SCP-OUTLET-61[0-9][0-9]' | sed -n 1p)
         echo "VIOLATION: $f:$ln: raw outlet-code literal \"$code\" in Rust outside the registry —"
         echo "    reference the CODE_* constant from $OUTLET_REGISTRY instead"
         echo "    (or add an SCP-CODE-OK: marker if this is a comment / reserved-range fixture)."

@@ -819,7 +819,7 @@ check_hook_file() {
             local canonical
             canonical=$(jq -r --arg b "$bridge" --arg f "$fname" \
                 '.operations[] | select(.[$b] | index($f)) | .canonical' \
-                "$ALIASES_JSON" | head -n 1)
+                "$ALIASES_JSON" | sed -n 1p)
             if [[ -z "$canonical" ]]; then
                 continue
             fi
@@ -856,7 +856,7 @@ check_hook_file() {
             local canonical
             canonical=$(jq -r --arg b "$bridge" --arg f "$fname" \
                 '.operations[] | select(.[$b] | index($f)) | .canonical' \
-                "$ALIASES_JSON" | head -n 1)
+                "$ALIASES_JSON" | sed -n 1p)
             if [[ -z "$canonical" ]]; then
                 continue
             fi

@@ -4846,11 +4846,113 @@ def condition_assignments(doc: dict) -> list[tuple[dict[str, str], str]]:
 RUNS_OVER_A_SKIPPED_DEPENDENCY = re.compile(r"always\s*\(|!\s*cancelled\s*\(")
 
 
+AWAIT_SCRIPT = "scripts/ci-await-artifact.py"
+
+
+class Awaited(NamedTuple):
+    """The `--name` and `--producer` arguments of one ci-await-artifact.py call."""
+
+    name: str
+    producer: str
+
+
+def awaited_artifact(step: dict) -> Awaited | None:
+    """Return what a step passes to scripts/ci-await-artifact.py, or None.
+
+    A step that names the script in a shape this parser does not read, two calls in one
+    step or a missing argument, stops the self-test: every artifact check reads the
+    calls through this function, and an unread one would drop its job from them all.
+    """
+    lines = str(step.get("run") or "").replace("\\\n", " ").splitlines()
+    calls = [line for line in lines if AWAIT_SCRIPT in line and not line.lstrip().startswith("#")]
+    if not calls:
+        return None
+    words = shlex.split(calls[0])
+    arguments = {
+        flag: words[words.index(flag) + 1]
+        for flag in ("--name", "--producer")
+        if words.count(flag) == 1 and words.index(flag) + 1 < len(words)
+    }
+    if len(calls) != 1 or len(arguments) != 2:
+        raise SystemExit(f"cannot read the {AWAIT_SCRIPT} call of step {step.get('name')!r}: {calls}")
+    return Awaited(arguments["--name"], arguments["--producer"])
+
+
+def fetched_artifact(step: dict) -> str | None:
+    """Return the artifact a step brings into its job, by either means ci.yml uses."""
+    if str(step.get("uses") or "").startswith("actions/download-artifact"):
+        return (step.get("with") or {}).get("name")
+    awaited = awaited_artifact(step)
+    return awaited.name if awaited else None
+
+
+def awaited_producers(doc: dict, job: dict) -> list[str]:
+    """Return the ids of the jobs whose `name:` a job's await steps pass as `--producer`."""
+    names = {str(other.get("name")): job_id for job_id, other in doc["jobs"].items()}
+    calls = [awaited for step in job.get("steps") or [] if (awaited := awaited_artifact(step))]
+    return [names[awaited.producer] for awaited in calls if awaited.producer in names]
+
+
+def await_gaps(doc: dict) -> list[str]:
+    """Return every way an await step of ci.yml disagrees with the job it waits for.
+
+    CRITERION: the `--producer` of every scripts/ci-await-artifact.py call is the `name:`
+    of exactly one ci.yml job, that job uploads the artifact `--name` states, and the
+    calling job grants its token `actions: read`.
+
+    WHY: the script finds the producer by its display name, because the REST API reports
+    no job id. After a rename it finds no such job, so a failed producer no longer ends
+    the wait and the consumer holds a runner until the timeout. A wrong artifact name
+    ends every run in a failure, and a token without the permission does the same.
+    """
+    gaps: list[str] = []
+    for job_id, job in sorted(doc["jobs"].items()):
+        for step in job.get("steps") or []:
+            awaited = awaited_artifact(step)
+            if awaited is None:
+                continue
+            producers = [other for other in doc["jobs"].values() if other.get("name") == awaited.producer]
+            if len(producers) != 1:
+                gaps.append(f"{job_id} awaits job {awaited.producer!r}, a name {len(producers)} jobs carry")
+            elif not any(
+                str(upload.get("uses") or "").startswith(UPLOAD_ACTION_PREFIX)
+                and (upload.get("with") or {}).get("name") == awaited.name
+                for upload in producers[0].get("steps") or []
+            ):
+                gaps.append(f"{job_id} awaits {awaited.name}, which {awaited.producer!r} does not upload")
+            if (job.get("permissions") or {}).get("actions") not in ("read", "write"):
+                gaps.append(f"{job_id} awaits {awaited.name} without the `actions: read` permission")
+    return gaps
+
+
+def check_await_steps(doc: dict) -> None:
+    gaps = await_gaps(doc)
+    check("ci.yml: every awaited artifact comes from the job the step names", not gaps, "; ".join(gaps))
+    for job_id, job in doc["jobs"].items():
+        for awaited in filter(None, map(awaited_artifact, job.get("steps") or [])):
+            producer_id = awaited_producers(doc, {"steps": [{"run": f'{AWAIT_SCRIPT} --name {awaited.name} --producer "{awaited.producer}"'}]})[0]
+            # Controls: the producer renamed, its upload renamed, and the permission dropped.
+            renamed = copy.deepcopy(doc)
+            renamed["jobs"][producer_id]["name"] += " renamed"
+            uploads = copy.deepcopy(doc)
+            for step in uploads["jobs"][producer_id]["steps"]:
+                if str(step.get("uses") or "").startswith(UPLOAD_ACTION_PREFIX):
+                    step["with"]["name"] = "renamed-by-the-control"
+            unpermitted = copy.deepcopy(doc)
+            del unpermitted["jobs"][job_id]["permissions"]["actions"]
+            for label, mutant in (("job name", renamed), ("upload", uploads), ("permission", unpermitted)):
+                check(
+                    f"{job_id} awaiting {awaited.name}: a changed {label} is reported",
+                    any(gap.startswith(f"{job_id} awaits") for gap in await_gaps(mutant)),
+                    "the mutant went unreported",
+                )
+
+
 def dependency_condition_gaps(doc: dict) -> list[str]:
     """Return every (dependant, dependency) pair whose conditions can disagree.
 
     CRITERION: wherever a job's own `if:` selects it, the `if:` of every job in its
-    `needs` list must select that job too.
+    `needs` list, and of every job whose artifact it awaits, must select that job too.
 
     WHY: GitHub skips a job when any job in its `needs` list is skipped, so a
     dependency selected by a narrower condition than its dependant skips the
@@ -4874,6 +4976,9 @@ def dependency_condition_gaps(doc: dict) -> list[str]:
     for job_id, job in sorted(jobs.items()):
         needs = job.get("needs") or []
         needs = [needs] if isinstance(needs, str) else list(needs)
+        # scripts/ci-await-artifact.py fails its job when the producer skipped, so an
+        # awaited producer has to run wherever the job does, as one in `needs` has.
+        needs += awaited_producers(doc, job)
         if not needs:
             continue
         condition = job.get("if")
@@ -5189,8 +5294,7 @@ def pyo3_consumers_missing_an_assertion_fragment(
     for job_id, job in sorted(doc["jobs"].items()):
         steps = job.get("steps") or []
         if not any(
-            str(step.get("uses") or "").startswith("actions/download-artifact")
-            and (step.get("with") or {}).get("name") in artifacts
+            fetched_artifact(step) in artifacts
             for step in steps
         ):
             continue
@@ -5301,8 +5405,7 @@ def napi_consumers_missing_an_assertion_fragment(
     for job_id, job in sorted(doc["jobs"].items()):
         steps = job.get("steps") or []
         if not any(
-            str(step.get("uses") or "").startswith("actions/download-artifact")
-            and (step.get("with") or {}).get("name") in artifacts
+            fetched_artifact(step) in artifacts
             for step in steps
         ):
             gaps.extend(napi_builders_missing_the_shipped_expectation(job_id, steps))
@@ -5488,8 +5591,7 @@ def artifact_consumers(doc: dict, artifact: str) -> list[str]:
         job_id
         for job_id, job in doc["jobs"].items()
         if any(
-            str(step.get("uses") or "").startswith("actions/download-artifact")
-            and (step.get("with") or {}).get("name") == artifact
+            fetched_artifact(step) == artifact
             for step in (job.get("steps") or [])
         )
     )
@@ -5501,7 +5603,7 @@ def artifact_names_without_a_consumer(
     """Return every name in `artifacts` that no job in `doc` downloads.
 
     CRITERION: each artifact name a bridge producer in ci.yml uploads is a name some
-    job in ci.yml passes to `actions/download-artifact`.
+    job in ci.yml passes to `actions/download-artifact` or to scripts/ci-await-artifact.py.
 
     WHY: both gates above select the jobs they judge by matching a download step's
     `name` against the names `uploaded_artifact_names` reads off ci.yml's upload
@@ -5535,10 +5637,11 @@ def check_artifact_name_control(
     renamed = f"{artifact}-renamed-by-the-control"
     for job in mutated["jobs"].values():
         for step in job.get("steps") or []:
-            if (
-                str(step.get("uses") or "").startswith("actions/download-artifact")
-                and (step.get("with") or {}).get("name") == artifact
-            ):
+            if fetched_artifact(step) != artifact:
+                continue
+            if awaited_artifact(step):
+                step["run"] = step["run"].replace(f"--name {artifact}", f"--name {renamed}")
+            else:
                 step["with"]["name"] = renamed
     check(
         f"renaming every download of {artifact} is reported",
@@ -5566,10 +5669,10 @@ def shared_uploads_expiring_inside_the_rerun_window(doc: dict) -> list[str]:
     setting this file cannot read, so this check reports an omission too.
     """
     downloaded = {
-        (step.get("with") or {}).get("name")
+        name
         for job in doc["jobs"].values()
         for step in job.get("steps") or []
-        if str(step.get("uses") or "").startswith("actions/download-artifact")
+        if (name := fetched_artifact(step))
     }
     short: list[str] = []
     for job_id, job in sorted(doc["jobs"].items()):
@@ -6995,11 +7098,13 @@ VERSION_FLAGS = {"--version", "-V"}
 # INDICATORS, not the criterion: the cargo subcommands that need the network after
 # the fetch took cargo offline, so none may run after it.
 CARGO_NEEDS_NETWORK = {"install", "publish", "update", "search", "login", "owner", "yank"}
-# The jobs that run cargo with no fetch step, each with the reason. `cargo publish`
-# uploads each crate and resolves the next one against the versions it just uploaded,
-# which no fetch before the first upload can have downloaded.
+# The jobs that run cargo with no fetch step, each with the cargo subcommand that is the
+# reason and the reason. `cargo publish` uploads each crate and resolves the next one
+# against the versions it just uploaded, which no fetch before the first upload can have
+# downloaded. `cargo fmt` reads only the checkout.
 OFFLINE_CARGO_EXEMPT = {
-    ("release.yml", "publish-crates"): "cargo publish uploads to crates.io",
+    ("release.yml", "publish-crates"): ("publish", "cargo publish uploads to crates.io"),
+    ("ci.yml", "rust-fmt"): ("fmt", "cargo fmt reads no package outside the checkout"),
 }
 
 
@@ -7338,18 +7443,23 @@ def offline_cargo_gaps(
                         f"{label}, {step.get('name') or f'step {index}'}: runs cargo "
                         f"without the fetch's condition `{condition}`"
                     )
-    for (workflow, job_id), reason in OFFLINE_CARGO_EXEMPT.items():
+    for (workflow, job_id), (exempt_subcommand, reason) in OFFLINE_CARGO_EXEMPT.items():
         if workflow != name:
             continue
         job = (doc.get("jobs") or {}).get(job_id)
-        if job is None or not any(
-            word == "cargo" and subcommand == "publish"
-            for step in job.get("steps") or []
+        subcommands = {
+            subcommand
+            for step in (job or {}).get("steps") or []
             for _, word, subcommand in cargo_invocations(str(step.get("run") or ""))
-        ):
+            if word == "cargo"
+        }
+        if exempt_subcommand not in subcommands:
             gaps.append(
-                f"{name}:{job_id}: exempt because {reason}, but runs no `cargo publish`"
+                f"{name}:{job_id}: exempt because {reason}, but runs no `cargo {exempt_subcommand}`"
             )
+        # The other exempt job needs the network; this one may run nothing that does.
+        if exempt_subcommand == "fmt" and subcommands - {"fmt"}:
+            gaps.append(f"{name}:{job_id}: runs {sorted(subcommands - {'fmt'})} with no fetch step")
     return gaps
 
 
@@ -16772,6 +16882,7 @@ def run_needs_condition(inputs: Inputs) -> None:
     workflow = inputs.workflow
     print("needs-condition — a job's dependencies run wherever the job does")
     check_dependency_conditions(workflow)
+    check_await_steps(workflow)
     check_draft_condition(workflow)
     check_dependency_conditions_detect_a_narrowed_producer(workflow)
     check_dependency_conditions_detect_a_conditionless_consumer(workflow)

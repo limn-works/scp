@@ -161,7 +161,7 @@ client_entries() {
   libs="$(library_packages)" || return 1
   while IFS= read -r entry; do
     [[ -z "$entry" ]] && continue
-    printf '%s\n' "$libs" | grep -qxF -- "${entry%%|*}" || continue
+    grep -qxF -- "${entry%%|*}" <<< "$libs" || continue
     is_feature_selection "${entry#*|}" || return 1
     found+="$entry"$'\n'
   done <<<"$shipping"
@@ -203,7 +203,7 @@ unlisted_manifests() {
     json="$(cargo metadata --no-deps --offline --format-version 1 --manifest-path "$rel")" ||
       { echo "cargo metadata failed for the WORKSPACE_ROOTS entry $root" >&2; return 1; }
     path="$top"; [[ "$root" == "." ]] || path="$top/$root"
-    printf '%s\n' "$json" | grep -qF "\"workspace_root\":\"$path\"" ||
+    grep -qF "\"workspace_root\":\"$path\"" <<< "$json" ||
       { echo "the WORKSPACE_ROOTS entry $root is not a workspace root: cargo places $rel in another workspace" >&2; return 1; }
     covered+="$rel"$'\n'
     while IFS= read -r path; do
@@ -212,7 +212,7 @@ unlisted_manifests() {
     done < <(printf '%s\n' "$json" | grep -oE '"manifest_path":"[^"]*"')
   done
   while IFS= read -r path; do
-    printf '%s' "$covered" | grep -qxF -- "$path" && continue
+    grep -qxF -- "$path" <<< "${covered%$'\n'}" && continue
     echo "$path is neither the manifest of a WORKSPACE_ROOTS entry nor a member of one"
     unlisted=1
   done <<<"$tracked"
