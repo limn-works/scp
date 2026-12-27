@@ -8,44 +8,12 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::context::params::ContextMetadataKey;
+use crate::context::params::VECTOR_111_C;
 use crate::context::templates::template_params;
+use crate::context::test_fixtures::VECTOR_111_PARAMS_HASH;
 use crate::economy::EconomicPolicy;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-/// Spec 25 Vector 111's `c`, 2253 bytes, with one genesis outlet.
-const VECTOR_111_C: &str = concat!(
-    r#"{"allow_automatic_access_revocation":false,"capability_requirements":[],"ceiling":["govern"#,
-    r#"ance:propose","governance:vote","member:invite","member:remove","messages:read","messages:"#,
-    r#"write","metadata:edit","outlet:call:*","outlet:query:*","role:assign"],"ceiling_policy":"I"#,
-    r#"mmutable","consequence_rules":[],"context_metadata_key":"6163057314473af272271adf55d9ab3f7"#,
-    r#"bc984bf470528282e7c1d200ea8eacf","counterparty_policy":"Redacted","economic_policy":null,""#,
-    r#"epoch_retention":8,"extensions":[],"governance":{"SingleAdmin":{"admin_did":"scp:iqoocmyai"#,
-    r#"5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"}},"max_chain_depth":null,"max_concurrent_inbo"#,
-    r#"und_streams_per_invoker":8,"max_concurrent_inbound_streams_per_origin_invoker":16,"max_con"#,
-    r#"current_inbound_streams_per_outlet":128,"max_nesting_depth":null,"memory_scope":"Full","me"#,
-    r#"tadata_visibility":{"child_context_info":"PreJoin","context_age":"PreJoin","creator_identi"#,
-    r#"ty":"PreJoin","description":"PreJoin","economic_policy":"PreJoin","member_count":"PreJoin""#,
-    r#","name":"PreJoin","outlet_interface_count":"PreJoin"},"min_protocol_version":null,"mode":""#,
-    r#"Encrypted","outlet_registration_policy":{"rules":[]},"outlets":["9faa6b61742d6f75746c65740"#,
-    r#"00190aa4b4154206f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248e5daef9b98eacd3165f"#,
-    r#"d9a87d9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75626b7735733732756"#,
-    r#"8726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e95db0188f8b30b9"#,
-    r#"adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076ceaf"#,
-    r#"246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4c"#,
-    r#"f0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4b"#,
-    r#"d3bb550d50418c4012d6db1c440ff125e9259273fe9d2b1f7287bba7338045914776dd8b30a7568b5383b4daf4"#,
-    r#"d7a0f38c5d07dd0bd0f48b874788866b8f9fe9dab0eb2127b2061949efd915610"],"parents":[],"particip"#,
-    r#"ation_requirements":[],"predecessor_root":null,"projection_policy":null,"promotion_policy""#,
-    r#":"NoPromotion","pseudonym_rotation":null,"roles":[],"session_cap":null,"stream_cancel_ack_"#,
-    r#"secs":5,"stream_credit_stall_secs":30,"stream_max_duration_secs":900,"stream_seal_idle_sec"#,
-    r#"s":45,"stream_ucan_recheck_secs":10,"stream_window_default":32,"template_id":null,"ttl":36"#,
-    r#"00}"#,
-);
-
-/// Spec 25 Vector 111's `params_hash`, SHA-256(`c`).
-const VECTOR_111_PARAMS_HASH: &str =
-    "33b236e726e12dcd1840d31395932800af630e358754e706e78bd259cb43d0fe";
 
 /// `ContextParams::for_test` in its wire form, as a JSON object.
 fn fixture_members() -> Result<Map<String, Value>, Box<dyn std::error::Error>> {
@@ -79,6 +47,57 @@ fn vector_111_c_parses_and_hashes() -> TestResult {
     assert_eq!(params.ttl, Some(Duration::from_secs(3600)));
     assert_eq!(params.ceiling.len(), 10);
     assert_eq!(params.to_wire()?, c);
+    Ok(())
+}
+
+/// Spec 25 Vector 111's `params_hash_0`, SHA-256(`c_0`).
+///
+/// Mutants killed: zeroing the first 128 characters of the entry, zeroing
+/// the whole entry, and returning `params_hash`.
+#[test]
+fn params_hash_0_matches_vector_111() -> TestResult {
+    let genesis = GenesisParams::from_wire(VECTOR_111_C.as_bytes().to_vec())?;
+    assert_eq!(
+        hex::encode(genesis.params_hash_0()),
+        "ef438013de49d8186b38b5a027ac6dbe307737c0d99ba361788cb1cbc9ac87c5"
+    );
+    assert_eq!(hex::encode(genesis.params_hash()), VECTOR_111_PARAMS_HASH);
+    Ok(())
+}
+
+/// A `c` with no outlet is its own `c_0`.
+///
+/// Mutant killed: zeroing a fixed offset of `c` in place of each entry's
+/// signature.
+#[test]
+fn params_hash_0_equals_params_hash_without_outlets() -> TestResult {
+    let genesis = GenesisParams::encode(&ContextParams::for_test())?;
+    assert!(genesis.params().outlets.is_empty());
+    assert_eq!(genesis.params_hash_0(), genesis.params_hash());
+    Ok(())
+}
+
+/// The zeroed entry of `c_0` is the lowercase hexadecimal of the header's
+/// bytes with its signature zeroed: `c_0` written here by replacing Vector
+/// 111's entry with `encode_with_zeroed_signature` hashes to
+/// `params_hash_0`.
+///
+/// Mutant killed: a replacement that also zeroes the `0xc4 0x40` bin
+/// header before the signature.
+#[test]
+fn zeroed_entry_is_the_header_with_zeroed_signature() -> TestResult {
+    let params = ContextParams::from_wire(VECTOR_111_C.as_bytes())?;
+    let [header] = params.outlets.as_slice() else {
+        return Err("Vector 111 lists one outlet".into());
+    };
+    let entry = hex::encode(header.encode());
+    assert_eq!(VECTOR_111_C.matches(entry.as_str()).count(), 1);
+    let zeroed = hex::encode(header.encode_with_zeroed_signature());
+    assert!(zeroed.ends_with(&format!("c440{}", "0".repeat(128))));
+    let c_0 = VECTOR_111_C.replace(entry.as_str(), &zeroed);
+    let expected: [u8; 32] = Sha256::digest(c_0.as_bytes()).into();
+    let genesis = GenesisParams::from_wire(VECTOR_111_C.as_bytes().to_vec())?;
+    assert_eq!(genesis.params_hash_0(), expected);
     Ok(())
 }
 
@@ -611,5 +630,39 @@ fn to_wire_sorts_every_nested_list() -> TestResult {
     )));
     let parsed = ContextParams::from_wire(&c)?;
     assert_eq!(parsed.to_wire(), Ok(c));
+    Ok(())
+}
+
+/// `c` with a `Threshold` policy that names no signer, one with a
+/// `threshold` of 0, one with a `threshold` one above its signer count and
+/// one with 65 signers are refused (spec 05 §5.13.3 "Governance policy");
+/// one signer with a `threshold` of 1, and 64 with 64, parse.
+#[test]
+fn from_wire_refuses_threshold_counts_out_of_range() -> TestResult {
+    let signer = ContextParams::TEST_ADMIN;
+    let policy = |signers: Vec<&str>, threshold: u32| json!({"Threshold": {"signers": signers, "threshold": threshold, "voting_window_secs": 86_400}});
+    for (signers, threshold) in [(vec![], 1), (vec![signer], 0), (vec![signer], 2)] {
+        let count = signers.len();
+        let c = with_member("governance", policy(signers, threshold))?;
+        assert_eq!(
+            GenesisParams::from_wire(c).err(),
+            Some(ContextParamsWireError::ThresholdOutOfRange {
+                signers: count,
+                threshold
+            }),
+            "{count} signers, threshold {threshold}"
+        );
+    }
+    GenesisParams::from_wire(with_member("governance", policy(vec![signer], 1))?)?;
+    let many: Vec<String> = (0..=64).map(|i| format!("did:dht:s{i:03}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!(
+        GenesisParams::from_wire(with_member("governance", policy(many.clone(), 1))?).err(),
+        Some(ContextParamsWireError::ThresholdOutOfRange {
+            signers: 65,
+            threshold: 1
+        })
+    );
+    GenesisParams::from_wire(with_member("governance", policy(many[..64].to_vec(), 64))?)?;
     Ok(())
 }

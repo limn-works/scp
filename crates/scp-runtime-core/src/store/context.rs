@@ -1421,6 +1421,53 @@ mod tests {
         assert_eq!(loaded.relay_urls, snapshot.relay_urls);
     }
 
+    /// The stored snapshot holds `c` as the bytes it was read from (spec 05
+    /// §5.12.3.5 "Readers"): the stored record's `context_params` field,
+    /// read as raw bytes without `GenesisParams`' own reader, equals Vector
+    /// 111's `c`, and so does the `c` of the snapshot loaded back.
+    ///
+    /// Mutant killed: a `Serialize` for `GenesisParams` that writes any
+    /// value other than the held bytes, such as a re-encoding of the parsed
+    /// parameters with one list in another order.
+    #[tokio::test]
+    async fn snapshot_keeps_c_byte_for_byte() {
+        #[derive(serde::Deserialize)]
+        struct StoredParams {
+            #[serde(with = "serde_bytes")]
+            context_params: Vec<u8>,
+        }
+
+        let c = scp_protocol::context::params::VECTOR_111_C
+            .as_bytes()
+            .to_vec();
+        assert_eq!(c.len(), 2253);
+        let mut snapshot = make_context_snapshot();
+        snapshot.context_params =
+            scp_protocol::context::GenesisParams::from_wire(c.clone()).unwrap();
+        let store = make_store();
+        store
+            .store_full_snapshot("ctx-snap-c", &snapshot)
+            .await
+            .unwrap();
+
+        let raw = store
+            .storage
+            .retrieve("context/ctx-snap-c/full_snapshot")
+            .await
+            .unwrap()
+            .unwrap();
+        let stored: StoredParams =
+            scp_platform::store_value::from_stored_value_bytes(&raw).unwrap();
+        assert_eq!(stored.context_params, c);
+
+        let loaded = store
+            .load_full_snapshot("ctx-snap-c")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.context_params.c(), c.as_slice());
+    }
+
     /// T22. A stored snapshot missing `threshold_value` or the role state's
     /// `signers` fails to load, so restore fails closed instead of reading
     /// quorum 0 or no signers. The capability requirements are no snapshot

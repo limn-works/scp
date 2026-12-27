@@ -521,3 +521,118 @@ fn check_commitment_refuses_a_changed_input() -> TestResult {
     );
     Ok(())
 }
+
+/// Vector 111's `operator_set_hash`, the one its `0xFF02` extension
+/// carries: Vector 101's operator set and the member then admin assignment
+/// digests.
+///
+/// Mutants (run, then restored): the V1 separator in place of the V2 one,
+/// and the preimage without `BE32(m)`.
+#[test]
+fn operator_set_hash_matches_vector_111() -> TestResult {
+    use crate::context::test_fixtures::{VECTOR_111_ADMIN_DIGEST, VECTOR_111_MEMBER_DIGEST};
+    let digests = [
+        hex32(VECTOR_111_MEMBER_DIGEST)?,
+        hex32(VECTOR_111_ADMIN_DIGEST)?,
+    ];
+    assert_eq!(
+        hex::encode(operator_set_hash_over(&vector_101_set()?, &digests)),
+        "6a15800a6cacd0fcaf17d9d88914ca7e7d21dfacd65669eae386bd7da9039ccc"
+    );
+    Ok(())
+}
+
+/// Two operators' assignments in force at one position of one context:
+/// the set over the two, and each operator's assignment anchored on its
+/// log.
+fn assignments_in_force(
+    genesis_hash: [u8; 32],
+    position: u64,
+) -> Result<(OperatorSet, Vec<AssignmentInForce>), Box<dyn std::error::Error>> {
+    let ops = crate::context::test_fixtures::two_operators(0x10, 0x20)?;
+    let set = OperatorSet::new(
+        2,
+        &[ops[0].operator(), ops[1].operator()],
+        ops[0].operator(),
+    )?;
+    let held = crate::context::submission::HeldGenesis::for_testing(genesis_hash);
+    let in_force = ops
+        .iter()
+        .map(
+            |op| -> Result<AssignmentInForce, Box<dyn std::error::Error>> {
+                let anchored = op
+                    .assignment(&genesis_hash, 1)?
+                    .verify_anchored(&held, &op.state()?)?;
+                Ok(AssignmentInForce::for_testing(anchored, position))
+            },
+        )
+        .collect::<Result<_, _>>()?;
+    Ok((set, in_force))
+}
+
+/// `operator_set_hash` over assignments in force hashes their digests in
+/// operator order, and refuses one assignment too few, the operators'
+/// assignments swapped, assignments of two contexts, and assignments at two
+/// positions, each with its own variant.
+#[test]
+fn operator_set_hash_refuses_mismatched_assignments() -> TestResult {
+    let genesis_hash = [0x61; 32];
+    let (set, in_force) = assignments_in_force(genesis_hash, 9)?;
+    let digests: Vec<[u8; 32]> = in_force
+        .iter()
+        .map(|a| a.assignment().assignment_digest(&genesis_hash))
+        .collect();
+    assert_eq!(
+        operator_set_hash(&set, &in_force)?,
+        operator_set_hash_over(&set, &digests)
+    );
+
+    assert_eq!(
+        operator_set_hash(&set, &in_force[..1]),
+        Err(GenesisRecordError::AssignmentCount {
+            expected: 2,
+            got: 1
+        })
+    );
+    assert_eq!(
+        operator_set_hash(&set, &[in_force[1], in_force[0]]),
+        Err(GenesisRecordError::AssignmentOperator { index: 0 })
+    );
+    let (_, other_context) = assignments_in_force([0x62; 32], 9)?;
+    assert_eq!(
+        operator_set_hash(&set, &[in_force[0], other_context[1]]),
+        Err(GenesisRecordError::AssignmentContext { index: 1 })
+    );
+    let (_, other_position) = assignments_in_force(genesis_hash, 10)?;
+    assert_eq!(
+        operator_set_hash(&set, &[in_force[0], other_position[1]]),
+        Err(GenesisRecordError::AssignmentPosition { index: 1 })
+    );
+    Ok(())
+}
+
+/// Vector 112's `group_id`: Vector 101's `genesis_hash` and Vector 111's
+/// `context_metadata_key`.
+#[test]
+fn mls_group_id_matches_vector_112() -> TestResult {
+    let key = ContextMetadataKey::from_bytes(hex32(
+        "6163057314473af272271adf55d9ab3f7bc984bf470528282e7c1d200ea8eacf",
+    )?);
+    assert_eq!(
+        hex::encode(mls_group_id(&hex32(VECTOR_101_GENESIS_HASH)?, &key)),
+        "a66f23318d38b2cc12a20a25bea0845ca7620695c3eb6c6254dfb7f74a7be199"
+    );
+    Ok(())
+}
+
+/// Two metadata keys over one `genesis_hash` give two group IDs, and so do
+/// two `genesis_hash` values under one key.
+#[test]
+fn group_id_differs_by_metadata_key() -> TestResult {
+    let hash = hex32(VECTOR_101_GENESIS_HASH)?;
+    let key = ContextMetadataKey::from_bytes([0x11; 32]);
+    let other_key = ContextMetadataKey::from_bytes([0x12; 32]);
+    assert_ne!(mls_group_id(&hash, &key), mls_group_id(&hash, &other_key));
+    assert_ne!(mls_group_id(&hash, &key), mls_group_id(&[0x61; 32], &key));
+    Ok(())
+}

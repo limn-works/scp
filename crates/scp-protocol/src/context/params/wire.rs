@@ -19,9 +19,12 @@ use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 use super::{ContextParams, GenesisParent, TemplateId};
+use crate::context::governance::GovernanceModelConfig;
 use crate::context::nesting::{OnSeverPolicy, ParentGovernanceConfig};
 use crate::context::outlets::OutletRegistrationHeader;
-use crate::context::roles::{Capability, RoleDefinition, RoleError, validate_role_name};
+use crate::context::roles::{
+    Capability, RoleDefinition, RoleError, check_threshold_counts, validate_role_name,
+};
 use crate::jcs::{self, IntegerBound};
 
 /// `MAX_CONTEXT_PARAMS_BYTES` (spec 09 §9.18.6): the most bytes `c` holds.
@@ -133,6 +136,19 @@ pub enum ContextParamsWireError {
     ListNotCanonical {
         /// The member's name.
         name: &'static str,
+    },
+    /// The `governance` member is a `Threshold` policy that names no signer
+    /// or more than [`MAX_SIGNERS`](crate::context::roles::MAX_SIGNERS), or
+    /// whose `threshold` lies outside 1 to the number of signers (spec 05
+    /// §5.13.3 "Governance policy").
+    #[error(
+        "c member \"governance\" names {signers} signers with threshold {threshold}, outside 1 to 64 signers and 1 to the signer count"
+    )]
+    ThresholdOutOfRange {
+        /// The signers the policy names.
+        signers: usize,
+        /// The policy's `threshold`.
+        threshold: u32,
     },
     /// `roles` names a built-in role (spec 05 §5.12.3.5 `roles` row).
     #[error("c member \"roles\" names the built-in role {name:?}")]
@@ -340,18 +356,25 @@ impl ContextParams {
 pub struct GenesisParams {
     c: Vec<u8>,
     params: ContextParams,
+    /// SHA-256(`c_0`), computed from `c` when it is read.
+    params_hash_0: [u8; 32],
 }
 
 impl GenesisParams {
     /// Reads `c`, after the acceptance checks of spec 05 §5.12.3.5
-    /// "Acceptance", in that order.
+    /// "Acceptance", in that order, and computes `params_hash_0` from it.
     ///
     /// # Errors
     ///
     /// Returns the [`ContextParamsWireError`] of the first check `c` fails.
     pub fn from_wire(c: Vec<u8>) -> WireResult<Self> {
         let params = ContextParams::from_wire(&c)?;
-        Ok(Self { c, params })
+        let params_hash_0 = params_hash_0(&c)?;
+        Ok(Self {
+            c,
+            params,
+            params_hash_0,
+        })
     }
 
     /// Writes `params` as `c`: the creator's one encoding of a context's
@@ -386,6 +409,56 @@ impl GenesisParams {
         use sha2::Digest as _;
         sha2::Sha256::digest(&self.c).into()
     }
+
+    /// `params_hash_0`, SHA-256(`c_0`), where `c_0` is `c` with the last
+    /// 128 hexadecimal characters of each `outlets` entry, its
+    /// signature, replaced by `0` (spec 05 §5.4.1 "Signature scope"). A
+    /// genesis outlet's context term commits it in place of `params_hash`.
+    #[must_use]
+    pub const fn params_hash_0(&self) -> [u8; 32] {
+        self.params_hash_0
+    }
+}
+
+/// The hexadecimal characters of an outlet header's 64-byte signature, the
+/// last characters of its entry in `c` (spec 05 §5.4.1 "Signature scope").
+const SIGNATURE_HEX_LEN: usize = 128;
+
+/// SHA-256(`c_0`) for an accepted `c` (spec 05 §5.4.1 "Signature scope"):
+/// each string of the top-level `outlets` array keeps every character but
+/// its last [`SIGNATURE_HEX_LEN`], which become `0`, and `c_0` is the
+/// RFC 8785 form of the result.
+///
+/// # Errors
+///
+/// [`ContextParamsWireError::InvalidMember`] when an `outlets` entry is not
+/// a string of more than [`SIGNATURE_HEX_LEN`] ASCII characters, which no
+/// `c` that [`ContextParams::from_wire`] accepts holds, and
+/// [`ContextParamsWireError::IntegerOutOfRange`] when `c_0` has no RFC 8785
+/// form.
+fn params_hash_0(c: &[u8]) -> WireResult<[u8; 32]> {
+    use sha2::Digest as _;
+    let mut value: Value =
+        serde_json::from_slice(c).map_err(|e| ContextParamsWireError::NotJson {
+            detail: e.to_string(),
+        })?;
+    if let Some(Value::Array(entries)) = value.get_mut("outlets") {
+        for entry in entries {
+            let Value::String(text) = entry else {
+                return Err(invalid("outlets", "an outlet entry is a string"));
+            };
+            let kept = text
+                .len()
+                .checked_sub(SIGNATURE_HEX_LEN)
+                .filter(|kept| *kept > 0 && text.is_ascii())
+                .ok_or_else(|| invalid("outlets", "an outlet entry ends with its signature"))?;
+            text.truncate(kept);
+            text.extend(std::iter::repeat_n('0', SIGNATURE_HEX_LEN));
+        }
+    }
+    let c_0 = jcs::to_vec(&value, IntegerBound::Safe)
+        .map_err(|_| ContextParamsWireError::IntegerOutOfRange)?;
+    Ok(sha2::Sha256::digest(&c_0).into())
 }
 
 impl Serialize for GenesisParams {
@@ -857,7 +930,7 @@ fn decode_members(members: &Members) -> WireResult<ContextParams> {
         outlets: decode_outlets(members)?,
         ttl,
         memory_scope: members.exact("memory_scope")?,
-        governance: members.exact("governance")?,
+        governance: decode_governance(members)?,
         template_id: decode_template(members)?,
         economic_policy: members.exact("economic_policy")?,
         metadata_visibility: members.exact("metadata_visibility")?,
@@ -897,6 +970,25 @@ fn decode_members(members: &Members) -> WireResult<ContextParams> {
         predecessor_root: members.exact("predecessor_root")?,
         parents: decode_parents(members)?,
     })
+}
+
+/// The `governance` member, refused when a `Threshold` policy breaks the
+/// signer and threshold counts that context creation applies
+/// ([`check_threshold_counts`]).
+fn decode_governance(members: &Members) -> WireResult<GovernanceModelConfig> {
+    let governance: GovernanceModelConfig = members.exact("governance")?;
+    if let GovernanceModelConfig::Threshold {
+        signers, threshold, ..
+    } = &governance
+    {
+        check_threshold_counts(signers.len(), *threshold).map_err(|_| {
+            ContextParamsWireError::ThresholdOutOfRange {
+                signers: signers.len(),
+                threshold: *threshold,
+            }
+        })?;
+    }
+    Ok(governance)
 }
 
 fn optional_u32(members: &Members, name: &'static str) -> WireResult<Option<u32>> {

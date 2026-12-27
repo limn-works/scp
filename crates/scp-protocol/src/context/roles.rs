@@ -3526,6 +3526,19 @@ const RESERVED_ROLE_NAMES: &[&str] = &[
     "subscriber",
 ];
 
+/// The built-in role names of a context's mode (spec 05 §5.5.1): `admin`,
+/// `moderator`, `member` and `observer` in an encrypted context, and those
+/// four and `author` in a broadcast context. A genesis role names one of
+/// these or a role of the genesis `c`'s `roles` (`05-contexts.md` §5.16.6
+/// check 3). `subscriber` is none of them: a subscriber holds no role
+/// (§5.6.1).
+pub(crate) const fn mode_role_names(mode: ContextMode) -> &'static [&'static str] {
+    match mode {
+        ContextMode::Encrypted => &["admin", "moderator", "member", "observer"],
+        ContextMode::Broadcast => &["admin", "moderator", "member", "observer", "author"],
+    }
+}
+
 /// A custom role name, one that [`validate_role_name`] accepts.
 ///
 /// It is 1 to [`MAX_ROLE_NAME_LENGTH`] bytes of `[a-z0-9_-]` that name no
@@ -8580,5 +8593,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Each mode's names are the `name`s of its built-in role definitions:
+    /// [`builtin_roles`] in an encrypted context, and those and
+    /// [`builtin_author`] in a broadcast context, with no `subscriber`.
+    #[test]
+    fn mode_role_names_are_the_built_in_roles() {
+        let ceiling = test_ceiling();
+        let encrypted: Vec<String> = builtin_roles(&ceiling)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(
+            mode_role_names(ContextMode::Encrypted),
+            encrypted.as_slice()
+        );
+        let mut broadcast = encrypted;
+        broadcast.push(builtin_author(&ceiling).name);
+        assert_eq!(
+            mode_role_names(ContextMode::Broadcast),
+            broadcast.as_slice()
+        );
+        assert!(!mode_role_names(ContextMode::Broadcast).contains(&"subscriber"));
     }
 }

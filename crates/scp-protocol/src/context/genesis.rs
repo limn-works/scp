@@ -24,17 +24,44 @@
 //! operator, and it allocates nothing: the operators sit in a fixed array of
 //! [`MAX_OPERATORS`] slots (`09-security-model.md` §9.10.12, "it sizes no
 //! allocation from `n`").
+//!
+//! The record built on the set, its strict parser and its digests are in
+//! `record.rs`: [`UnsignedGenesis`], [`GenesisRecord`], [`context_id`].
 
 use std::fmt;
 
 use scp_did::Identifier;
 use sha2::{Digest, Sha256};
 
+use super::host_assignment::AssignmentInForce;
+use super::params::ContextMetadataKey;
+
 /// The domain separator of `set_digest` (`09-security-model.md` §9.18.2).
 pub const OPERATOR_SET_TAG: &[u8; 28] = b"SCP-CONTEXT-OPERATOR-SET-V1:";
 
 /// The domain separator of `genesis_hash` (`09-security-model.md` §9.18.2).
 pub const GENESIS_TAG: &[u8; 23] = b"SCP-CONTEXT-GENESIS-V2:";
+
+/// The domain separator of `rest_digest` (`09-security-model.md` §9.18.2).
+pub const REST_TAG: &[u8; 28] = b"SCP-CONTEXT-GENESIS-REST-V1:";
+
+/// The domain separator of `context_id` (`09-security-model.md` §9.18.2).
+pub const CONTEXT_ID_TAG: &[u8; 18] = b"SCP-CONTEXT-ID-V1:";
+
+/// The domain separator of `operator_set_hash` (`09-security-model.md`
+/// §9.18.2).
+pub const OPERATOR_SET_HASH_TAG: &[u8; 28] = b"SCP-CONTEXT-OPERATOR-SET-V2:";
+
+/// The domain separator of the MLS group ID (`09-security-model.md`
+/// §9.18.2).
+pub const MLS_GROUP_ID_TAG: &[u8; 20] = b"SCP-MLS-GROUP-ID-V1:";
+
+/// The bytes of a genesis record's `predecessor` (§5.16.6).
+pub const PREDECESSOR_LEN: usize = 136;
+
+/// The bytes of a standing pair's consent tail, `key_state_head (32) ‖
+/// consent (64)` (§5.16.6 "Strict parsing").
+pub const CONSENT_TAIL_LEN: usize = 32 + 64;
 
 /// The most operators an operator set lists (§5.16.6, "`n` is 1 to 16").
 pub const MAX_OPERATORS: usize = 16;
@@ -364,6 +391,96 @@ pub fn genesis_hash_from_commitment(
     genesis_hash(&set_digest(operator_set), rest_digest)
 }
 
+/// `context_id` = `"ctx-"` ‖ lowercase hex of SHA-256([`CONTEXT_ID_TAG`] ‖
+/// `genesis_hash`) (§5.16.6 "Context identifier").
+#[must_use]
+pub fn context_id(genesis_hash: &[u8; 32]) -> String {
+    let digest: [u8; 32] = Sha256::new()
+        .chain_update(CONTEXT_ID_TAG)
+        .chain_update(genesis_hash)
+        .finalize()
+        .into();
+    format!("ctx-{}", hex::encode(digest))
+}
+
+/// `operator_set_hash` over `operator_set` and the assignments in force
+/// (§5.16.4; §5.16.6 check 6).
+///
+/// The hash is SHA-256([`OPERATOR_SET_HASH_TAG`] ‖ `operator_set` ‖
+/// `BE32(m)` ‖ `m` × `assignment_digest`), assignment i being operator
+/// i's, all for one context at one position.
+///
+/// # Errors
+///
+/// [`GenesisRecordError::AssignmentCount`] when `assignments` does not hold
+/// one assignment per operator; [`GenesisRecordError::AssignmentOperator`]
+/// when assignment i is not operator i's;
+/// [`GenesisRecordError::AssignmentContext`] and
+/// [`GenesisRecordError::AssignmentPosition`] when assignment i names
+/// another `genesis_hash` or another position than assignment 0.
+pub fn operator_set_hash(
+    operator_set: &OperatorSet,
+    assignments: &[AssignmentInForce],
+) -> Result<[u8; 32], GenesisRecordError> {
+    let operators = operator_set.operators();
+    let first = match assignments.first() {
+        Some(first) if assignments.len() == operators.len() => first,
+        _ => {
+            return Err(GenesisRecordError::AssignmentCount {
+                expected: operators.len(),
+                got: assignments.len(),
+            });
+        }
+    };
+    let mut digests = Vec::with_capacity(assignments.len());
+    for (index, (operator, in_force)) in operators.iter().zip(assignments).enumerate() {
+        if in_force.operator() != operator {
+            return Err(GenesisRecordError::AssignmentOperator { index });
+        }
+        if in_force.genesis_hash() != first.genesis_hash() {
+            return Err(GenesisRecordError::AssignmentContext { index });
+        }
+        if in_force.position() != first.position() {
+            return Err(GenesisRecordError::AssignmentPosition { index });
+        }
+        digests.push(
+            in_force
+                .assignment()
+                .assignment_digest(in_force.genesis_hash()),
+        );
+    }
+    Ok(operator_set_hash_over(operator_set, &digests))
+}
+
+/// SHA-256([`OPERATOR_SET_HASH_TAG`] ‖ `operator_set` ‖ `BE32(m)` ‖
+/// `digests`), for `digests` that hold one assignment digest per operator,
+/// so `m` is the set's `n`.
+fn operator_set_hash_over(operator_set: &OperatorSet, digests: &[[u8; 32]]) -> [u8; 32] {
+    let mut hasher = Sha256::new()
+        .chain_update(OPERATOR_SET_HASH_TAG)
+        .chain_update(operator_set.encode())
+        .chain_update(u32::from(operator_set.count).to_be_bytes());
+    for digest in digests {
+        hasher.update(digest);
+    }
+    hasher.finalize().into()
+}
+
+/// The MLS group ID = SHA-256([`MLS_GROUP_ID_TAG`] ‖ `genesis_hash` ‖
+/// `context_metadata_key`) (§5.16.2 "Start"; §5.16.6 check 2).
+#[must_use]
+pub fn mls_group_id(
+    genesis_hash: &[u8; 32],
+    context_metadata_key: &ContextMetadataKey,
+) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(MLS_GROUP_ID_TAG)
+        .chain_update(genesis_hash)
+        .chain_update(context_metadata_key.as_bytes())
+        .finalize()
+        .into()
+}
+
 /// `operator_set` and `rest_digest` recompute a genesis hash other than the
 /// one checked. It carries nothing from the input, so a refusal reports no
 /// bytes a sender chose.
@@ -409,3 +526,13 @@ fn checked_count(n: u32) -> Result<u8, GenesisError> {
 
 #[cfg(test)]
 mod tests;
+
+mod record;
+
+pub use record::{
+    ConsentTail, GenesisField, GenesisOperator, GenesisRecord, GenesisRecordError, Predecessor,
+    UnsignedGenesis, UnsignedGenesisFields,
+};
+
+#[cfg(test)]
+mod record_tests;

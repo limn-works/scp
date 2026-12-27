@@ -122,6 +122,10 @@ pub(crate) fn high_s(signature: &[u8; 64]) -> [u8; 64] {
     out
 }
 
+/// Spec 25 Vector 111's `params_hash`, SHA-256(`c`).
+pub(crate) const VECTOR_111_PARAMS_HASH: &str =
+    "33b236e726e12dcd1840d31395932800af630e358754e706e78bd259cb43d0fe";
+
 /// Spec 25 Vector 111's member assignment, 202 bytes.
 pub(crate) const VECTOR_111_MEMBER_ASSIGNMENT: &str = concat!(
     "142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40000000000000000003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca607531",
