@@ -490,6 +490,26 @@ fn held_message_reads_live_entry() -> TestResult {
     Ok(())
 }
 
+/// Criterion 3, "a closed entry rejects": Bob's epoch-1 message, which
+/// Alice first decrypts after merging the Commit that made Bob stale, reads
+/// the entry that Commit closed.
+#[test]
+fn closed_entry_rejects() -> TestResult {
+    let mut pair = Pair::new()?;
+    let message = pair.bob_sends()?;
+    pair.advance(LeafStatus::Stale)?;
+    let (at, signature) = hold(&mut pair.alice, &message)?;
+    assert_eq!(at.epoch, 1);
+    assert_eq!(
+        verify(&pair.alice, at, &signature)?,
+        Err(TreeKeyError::Closed {
+            epoch: 1,
+            leaf_index: pair.bob_leaf
+        })
+    );
+    Ok(())
+}
+
 /// Criterion 3, "a lookup with no entry rejects": Alice holds no map for
 /// epoch 0, which no installer or merge wrote.
 #[test]
