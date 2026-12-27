@@ -4,18 +4,36 @@
 //!
 //! **Receivers.** Each receiver builds its [`MergedPositions`] on its own,
 //! from [`KeyPositions::default`], through [`KeyPositions::apply_commit`]
-//! and [`scp_protocol::context::key_positions::AppliedKeyPositions::merge`]
-//! over the same three Commits: the committer C stages X and Z from their
-//! key-event logs in epoch 1; an Add Commit in epoch 2 seats X and Z and
-//! adds Y's leaf, which no position names; an empty Commit follows in epoch
-//! 3. The Add Commit's merged positions judge Add and creation leaves, and
-//! the empty Commit's judge replacements.
+//! and [`scp_protocol::context::key_positions::AppliedKeyPositions::merge`],
+//! over two runs of Commits:
+//! - The main run. The committer C stages X, Z and W from their key-event
+//!   logs in epoch 1; an Add Commit in epoch 2 seats them and adds Y's leaf,
+//!   which no position names; a Commit in epoch 3 carries W's second branch,
+//!   which leaves W Contested. The Add Commit's merged positions judge Add
+//!   and creation leaves, and the epoch-3 Commit's judge replacements and
+//!   the Add of a Contested identity.
+//! - The re-attach run, for V alone. C stages V's first branch, an Add seats
+//!   V, a Commit removes V's leaf, so V's position is no longer held, C
+//!   presents V's second branch, which diverges below the first one's head,
+//!   and an Add seats V again. That Add re-attaches V's position from its
+//!   non-empty `presented`, so check 1 reads the adder's `member:invite` at
+//!   the `Add` site and at no other.
+//!
+//! Both receivers take one route through the same Commits, which is the
+//! sheet's "two independently built `MergedPositions` fed the same bytes":
+//! `KeyPositions` has no serialized form a second route could restore
+//! from, and another split of the Commits records other epochs. The
+//! agreement assertion in [`at_both`] therefore compares two runs of one
+//! pure function over equal inputs.
 //!
 //! **Identities.** X's log is an inception whose `#active` key is a P-256
 //! key an in-memory custody generated. Z's log rotates its custody key
 //! `Superseded`, and every Z leaf is attested under the superseded key. Y
-//! has a key-event-free identifier. H is the leaf operator of a context
-//! leaf. Every attestation is signed through a [`CustodySigner`].
+//! has a key-event-free identifier. W's two branches each rotate its
+//! inception key to another custody key. V's first branch rotates once and
+//! its second rotates twice, and V's leaves are attested under the second
+//! branch's last key. H is the leaf operator of a context leaf. Every
+//! attestation is signed through a [`CustodySigner`].
 //!
 //! **Forged leaves.** A forged leaf is built by `openmls` twice under one
 //! random tape: pass 1 records every draw and reads the leaf's keys; the
@@ -98,10 +116,17 @@ const COMMITTER: Identifier = Identifier::from_bytes([0xC0; 32]);
 /// The leaf index of the context leaf in every receiver tree.
 pub(super) const CONTEXT_LEAF_INDEX: u32 = 0;
 
-/// The leaf indices of X, Z and Y in every receiver tree; C sits at 1.
+/// The leaf indices of X, Z, Y and W in the main run's tree; C sits at 1.
 pub(super) const X_INDEX: u32 = 2;
 pub(super) const Z_INDEX: u32 = 3;
 pub(super) const Y_INDEX: u32 = 4;
+pub(super) const W_INDEX: u32 = 5;
+
+/// V's leaf index in the re-attach run's tree.
+pub(super) const V_INDEX: u32 = 2;
+
+/// An identifier no governance state of the fixture names.
+const NON_MEMBER: Identifier = Identifier::from_bytes([0xD0; 32]);
 
 /// An attesting custody port and the compressed key the custody reports
 /// for it.
@@ -201,6 +226,12 @@ pub(super) struct Fixture {
     pub(super) x: Subject,
     pub(super) z: Subject,
     pub(super) y: Subject,
+    /// W under its first branch's key, which W's minted `KeyPackage` names.
+    pub(super) w: Subject,
+    /// W under its second branch's key.
+    pub(super) w_changed: Subject,
+    /// V under its second branch's last key.
+    pub(super) v: Subject,
     pub(super) host: Subject,
     pub(super) stranger: Port,
     /// The context leaf of the group `found_attested_group` founded under
@@ -218,20 +249,32 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
+    /// The fixture, built on the heap: its future holds every subject's
+    /// mint.
     pub(super) async fn new() -> TestResult<Self> {
-        let (x_port, z_port, z_next, y_port, host_port) = (
-            port().await?,
-            port().await?,
-            port().await?,
-            port().await?,
-            port().await?,
-        );
+        Box::pin(Self::build()).await
+    }
+
+    async fn build() -> TestResult<Self> {
+        let (x_port, z_port, z_next, host_port) =
+            (port().await?, port().await?, port().await?, port().await?);
         let x_log = log(&x_port, 0x11)?;
-        let z_log = log(&z_port, 0x12)?
-            .rotate_to(z_next.key, KeyCondition::Superseded)
-            .map_err(|e| e.to_string())?;
+        let z_log = rotated(log(&z_port, 0x12)?, &z_next)?;
         let y_identifier = Identifier::from_bytes(rand::random());
         let host_identifier = Identifier::from_bytes(rand::random());
+        let (w_root, w_first, w_second) = (port().await?, port().await?, port().await?);
+        let w_inception = log(&w_root, 0x13)?;
+        let w_branches = [
+            rotated(w_inception.clone(), &w_first)?,
+            rotated(w_inception, &w_second)?,
+        ];
+        let (v_root, v_first, v_middle, v_last) =
+            (port().await?, port().await?, port().await?, port().await?);
+        let v_inception = log(&v_root, 0x14)?;
+        let v_branches = [
+            rotated(v_inception.clone(), &v_first)?,
+            rotated(rotated(v_inception, &v_middle)?, &v_last)?,
+        ];
 
         let x_wrapping = wrapping_key();
         let x_minted = minted(&x_log.identifier, &x_port, &x_wrapping, &SystemClock).await?;
@@ -248,22 +291,15 @@ impl Fixture {
         )
         .await?;
 
-        let z_wrapping = wrapping_key();
-        let z_key_package = minted(&z_log.identifier, &z_port, &z_wrapping, &SystemClock)
-            .await?
-            .bundle
-            .key_package()
-            .clone();
-        let y_wrapping = wrapping_key();
-        let y_key_package = minted(&y_identifier, &y_port, &y_wrapping, &SystemClock)
-            .await?
-            .bundle
-            .key_package()
-            .clone();
-        let receivers = [
-            Receiver::new(&x_log, &z_log, &y_identifier)?,
-            Receiver::new(&x_log, &z_log, &y_identifier)?,
-        ];
+        let logs = Logs {
+            x: &x_log,
+            z: &z_log,
+            y: &y_identifier,
+            w: &w_branches,
+            v: &v_branches,
+        };
+        let receivers = [Receiver::new(&logs)?, Receiver::new(&logs)?];
+        let w_identifier = w_branches[0].identifier;
         Ok(Self {
             x: Subject {
                 identifier: x_log.identifier,
@@ -272,20 +308,14 @@ impl Fixture {
                 wrapping: x_wrapping,
                 key_package: Some(x_key_package),
             },
-            z: Subject {
-                identifier: z_log.identifier,
-                role: LeafRole::Active,
-                port: z_port,
-                wrapping: z_wrapping,
-                key_package: Some(z_key_package),
+            z: member(z_log.identifier, z_port).await?,
+            y: member(y_identifier, port().await?).await?,
+            w: member(w_identifier, w_first).await?,
+            w_changed: Subject {
+                key_package: None,
+                ..member(w_identifier, w_second).await?
             },
-            y: Subject {
-                identifier: y_identifier,
-                role: LeafRole::Active,
-                port: y_port,
-                wrapping: y_wrapping,
-                key_package: Some(y_key_package),
-            },
+            v: member(v_branches[1].identifier, v_last).await?,
             host: Subject {
                 identifier: host_identifier,
                 role: LeafRole::Host,
@@ -310,6 +340,41 @@ impl Fixture {
             governance: &self.governance,
         }
     }
+
+    /// An adder whose `proposer` holds no role in the sending epoch, so no
+    /// `member:invite`.
+    pub(super) const fn adder_without_invite(&self) -> Adder<'_> {
+        Adder {
+            proposer: &NON_MEMBER,
+            governance: &self.governance,
+        }
+    }
+}
+
+/// A member subject: `identifier` in the `#active` role, attested through
+/// `port`, with a fresh wrapping key and a `KeyPackage` the mint built.
+async fn member(identifier: Identifier, port: Port) -> TestResult<Subject> {
+    let wrapping = wrapping_key();
+    let key_package = minted(&identifier, &port, &wrapping, &SystemClock)
+        .await?
+        .bundle
+        .key_package()
+        .clone();
+    Ok(Subject {
+        identifier,
+        role: LeafRole::Active,
+        port,
+        wrapping,
+        key_package: Some(key_package),
+    })
+}
+
+/// `identity`'s log with one rotation to `port`'s key, the earlier key
+/// `Superseded`.
+fn rotated(identity: Identity, port: &Port) -> TestResult<Identity> {
+    identity
+        .rotate_to(port.key, KeyCondition::Superseded)
+        .map_err(|e| e.to_string().into())
 }
 
 /// Founds a group under the context leaf operator `host`, adds X's minted
@@ -419,103 +484,191 @@ fn forge_group(identifier: &Identifier, signer: SignatureKeyPair) -> TestResult<
 // Receivers
 // ---------------------------------------------------------------------------
 
-/// One receiver: its merged positions for the Add Commit and for the empty
-/// Commit after it, and the tree both Commits create.
+/// The key-event logs a receiver's positions record.
+struct Logs<'a> {
+    x: &'a Identity,
+    z: &'a Identity,
+    y: &'a Identifier,
+    /// W's two branches, which diverge after W's inception.
+    w: &'a [Identity; 2],
+    /// V's two branches, which diverge after V's inception.
+    v: &'a [Identity; 2],
+}
+
+/// One receiver: its merged positions for the main run's Add Commit and
+/// for the Commit after it, and their tree; and its merged positions for
+/// the re-attach run's last Add, and that Add's tree.
 pub(super) struct Receiver {
     pub(super) add: MergedPositions,
     pub(super) steady: MergedPositions,
     pub(super) tree: EpochTree,
+    pub(super) reattach: MergedPositions,
+    pub(super) reattach_tree: EpochTree,
 }
 
-/// The epoch the Add Commit creates.
+/// The epoch the main run's Add Commit creates.
 pub(super) const ADD_EPOCH: u64 = 3;
 
-/// The epoch the empty Commit after it creates.
+/// The epoch the Commit after it creates.
 const STEADY_EPOCH: u64 = 4;
 
+/// The epoch the re-attach run's last Add creates.
+const REATTACH_EPOCH: u64 = 6;
+
+/// The merged positions a check reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// The main run's Add Commit.
+    Add,
+    /// The main run's Commit after it, in which W is Contested.
+    Steady,
+    /// The re-attach run's last Add.
+    Reattach,
+}
+
+impl Stage {
+    /// The stage a site reads by default: the Add Commit for a creation or
+    /// an Add, the Commit after it for a replacement.
+    const fn of(site: &LeafCheckSite<'_>) -> Self {
+        match site {
+            LeafCheckSite::Creation { .. } | LeafCheckSite::Add { .. } => Self::Add,
+            LeafCheckSite::UpdatePath { .. } | LeafCheckSite::UpdateProposal { .. } => Self::Steady,
+        }
+    }
+}
+
+/// The `KeyPositionRecorded` leaves of a Commit's derived payloads, which C
+/// sends.
+fn recorded(
+    derived: &[scp_event_log::payload::KeyPositionRecordedPayload],
+) -> TestResult<Vec<Event>> {
+    derived
+        .iter()
+        .zip(1..)
+        .map(|(payload, sequence)| {
+            leaf(
+                EventType::KeyPositionRecorded,
+                Actor::Identity(COMMITTER),
+                sequence,
+                payload.encode(),
+            )
+        })
+        .collect()
+}
+
+/// The `MemberJoined` leaf of an Add that seats `identifier`.
+fn seat(identifier: &Identifier, sequence: u64) -> TestResult<Event> {
+    leaf(
+        EventType::MemberJoined,
+        Actor::Context([0x11; 32]),
+        sequence,
+        encode_payload(&MembershipChangePayload {
+            subject_did: identifier.to_string(),
+            role_name: "admin".to_owned(),
+        })?,
+    )
+}
+
 impl Receiver {
-    /// The receiver's positions after C stages `x` and `z`, an Add seats
-    /// them and adds Y's leaf, and an empty Commit follows.
-    fn new(x: &Identity, z: &Identity, y: &Identifier) -> TestResult<Self> {
+    /// The receiver's positions after both runs.
+    fn new(logs: &Logs<'_>) -> TestResult<Self> {
         let governance = governance()?;
+        let [w_first, w_second] = logs.w;
+        let (x, z, w) = (logs.x.identifier, logs.z.identifier, w_first.identifier);
         let staging_tree = EpochTree::for_test(&[COMMITTER]);
-        let tree = EpochTree::for_test(&[COMMITTER, x.identifier, z.identifier, *y]);
-        let advances = [advance(x)?, advance(z)?];
+        let tree = EpochTree::for_test(&[COMMITTER, x, z, *logs.y, w]);
+        let advances = [advance(logs.x)?, advance(logs.z)?, advance(w_first)?];
         let advances: Vec<&[u8]> = advances.iter().map(Vec::as_slice).collect();
         let staged = run(
             &KeyPositions::default(),
             &governance,
             (1, &staging_tree, &staging_tree),
             &advances,
-            &|derived| {
-                derived
-                    .iter()
-                    .zip(1..)
-                    .map(|(payload, sequence)| {
-                        leaf(
-                            EventType::KeyPositionRecorded,
-                            Actor::Identity(COMMITTER),
-                            sequence,
-                            payload.encode(),
-                        )
-                    })
-                    .collect()
-            },
+            &recorded,
         )?
         .install_epoch();
-        let seat = |identifier: &Identifier, sequence| {
-            leaf(
-                EventType::MemberJoined,
-                Actor::Context([0x11; 32]),
-                sequence,
-                encode_payload(&MembershipChangePayload {
-                    subject_did: identifier.to_string(),
-                    role_name: "admin".to_owned(),
-                })?,
-            )
+        let seats = |_: &[scp_event_log::payload::KeyPositionRecordedPayload]| {
+            Ok(vec![seat(&x, 1)?, seat(&z, 2)?, seat(&w, 3)?])
         };
-        let add = run(
-            &staged,
-            &governance,
-            (2, &staging_tree, &tree),
-            &[],
-            &|_| Ok(vec![seat(&x.identifier, 1)?, seat(&z.identifier, 2)?]),
-        )?;
+        let add = run(&staged, &governance, (2, &staging_tree, &tree), &[], &seats)?;
+        let seated = run(&staged, &governance, (2, &staging_tree, &tree), &[], &seats)?;
+        let branch = tail(w_second, 1)?;
         let steady = run(
-            &run(
-                &staged,
-                &governance,
-                (2, &staging_tree, &tree),
-                &[],
-                &|_| Ok(vec![seat(&x.identifier, 1)?, seat(&z.identifier, 2)?]),
-            )?
-            .install_epoch(),
+            &seated.install_epoch(),
             &governance,
             (3, &tree, &tree),
-            &[],
-            &|_| Ok(Vec::new()),
+            &[&branch],
+            &recorded,
         )?;
-        Ok(Self { add, steady, tree })
+        let (reattach, reattach_tree) = reattached(logs.v, &governance)?;
+        Ok(Self {
+            add,
+            steady,
+            tree,
+            reattach,
+            reattach_tree,
+        })
     }
 
-    /// The check of `site` at `leaf_index`, against the Add Commit's merged
-    /// positions for a creation or an Add and the empty Commit's for a
-    /// replacement.
-    fn check<'a>(&'a self, site: LeafCheckSite<'a>, leaf_index: u32) -> LeafCheck<'a> {
-        let (merged, epoch) = match site {
-            LeafCheckSite::Creation { .. } | LeafCheckSite::Add { .. } => (&self.add, ADD_EPOCH),
-            LeafCheckSite::UpdatePath { .. } | LeafCheckSite::UpdateProposal { .. } => {
-                (&self.steady, STEADY_EPOCH)
-            }
+    /// The check of `site` at `leaf_index`, against the merged positions
+    /// and tree of `stage`.
+    fn check<'a>(
+        &'a self,
+        site: LeafCheckSite<'a>,
+        leaf_index: u32,
+        stage: Stage,
+    ) -> LeafCheck<'a> {
+        let (merged, created_tree, epoch) = match stage {
+            Stage::Add => (&self.add, &self.tree, ADD_EPOCH),
+            Stage::Steady => (&self.steady, &self.tree, STEADY_EPOCH),
+            Stage::Reattach => (&self.reattach, &self.reattach_tree, REATTACH_EPOCH),
         };
         LeafCheck {
             site,
             leaf_index,
             merged,
-            created_tree: &self.tree,
+            created_tree,
             epoch,
         }
     }
+}
+
+/// The re-attach run over V's two branches: C stages the first in epoch 1,
+/// an Add seats V in epoch 2, a Commit in epoch 3 removes V's leaf, C
+/// presents the second branch in epoch 4, and an Add in epoch 5 seats V
+/// again. Returns that Add's merged positions and its tree.
+fn reattached(
+    branches: &[Identity; 2],
+    governance: &GovernanceState,
+) -> TestResult<(MergedPositions, EpochTree)> {
+    let [first, second] = branches;
+    let v = first.identifier;
+    let without = EpochTree::for_test(&[COMMITTER]);
+    let with = EpochTree::for_test(&[COMMITTER, v]);
+    let seats = |_: &[scp_event_log::payload::KeyPositionRecordedPayload]| Ok(vec![seat(&v, 1)?]);
+    let none = |_: &[scp_event_log::payload::KeyPositionRecordedPayload]| Ok(Vec::new());
+    let first = advance(first)?;
+    let second = advance(second)?;
+    let staged = run(
+        &KeyPositions::default(),
+        governance,
+        (1, &without, &without),
+        &[&first],
+        &recorded,
+    )?
+    .install_epoch();
+    let seated = run(&staged, governance, (2, &without, &with), &[], &seats)?.install_epoch();
+    let removed = run(&seated, governance, (3, &with, &without), &[], &none)?.install_epoch();
+    let presented = run(
+        &removed,
+        governance,
+        (4, &without, &without),
+        &[&second],
+        &recorded,
+    )?
+    .install_epoch();
+    let merged = run(&presented, governance, (5, &without, &with), &[], &seats)?;
+    Ok((merged, with))
 }
 
 /// The governance state in which C joined as `admin`, which holds
@@ -571,8 +724,20 @@ fn leaf(
 
 /// The `KeyHistoryAdvance` body of `identity`'s whole log.
 fn advance(identity: &Identity) -> TestResult<Vec<u8>> {
-    let units: Vec<&[u8]> = identity.units().iter().map(Vec::as_slice).collect();
-    let frame = encode_key_event_frame(&identity.identifier, 0, &units)?;
+    tail(identity, 0)
+}
+
+/// The `KeyHistoryAdvance` body of `identity`'s log from `first_sequence`
+/// on.
+fn tail(identity: &Identity, first_sequence: usize) -> TestResult<Vec<u8>> {
+    let units: Vec<&[u8]> = identity
+        .units()
+        .iter()
+        .skip(first_sequence)
+        .map(Vec::as_slice)
+        .collect();
+    let frame =
+        encode_key_event_frame(&identity.identifier, u64::try_from(first_sequence)?, &units)?;
     Ok(KeyHistoryAdvance::encode(&decode_key_event_frame(&frame)?)?)
 }
 
@@ -620,14 +785,25 @@ fn run(
     })?)
 }
 
-/// The verdict both receivers give `site` at `leaf_index`. Asserts that
-/// the two agree.
+/// The verdict both receivers give `site` at `leaf_index`, against the
+/// stage the site reads by default. Asserts that the two agree.
 pub(super) fn at_both(fixture: &Fixture, site: LeafCheckSite<'_>, leaf_index: u32) -> Verdict {
+    at_both_in(fixture, site, leaf_index, Stage::of(&site))
+}
+
+/// The verdict both receivers give `site` at `leaf_index`, against
+/// `stage`. Asserts that the two agree.
+pub(super) fn at_both_in(
+    fixture: &Fixture,
+    site: LeafCheckSite<'_>,
+    leaf_index: u32,
+    stage: Stage,
+) -> Verdict {
     let [first, second] = &fixture.receivers;
-    let verdict = super::check_attested_leaf(first.check(site, leaf_index));
+    let verdict = super::check_attested_leaf(first.check(site, leaf_index, stage));
     assert_eq!(
         verdict,
-        super::check_attested_leaf(second.check(site, leaf_index)),
+        super::check_attested_leaf(second.check(site, leaf_index, stage)),
         "the two receivers check the leaf differently"
     );
     verdict

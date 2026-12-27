@@ -14,8 +14,8 @@ use scp_protocol::context::key_positions::{
 use syn::visit::Visit;
 
 use super::test_support::{
-    ADD_EPOCH, Break, CONTEXT_LEAF_INDEX, Fixture, TestResult, Verdict, X_INDEX, Y_INDEX, Z_INDEX,
-    at_both, minted_key_package, minted_path, minted_update,
+    ADD_EPOCH, Break, CONTEXT_LEAF_INDEX, Fixture, Stage, TestResult, V_INDEX, Verdict, W_INDEX,
+    X_INDEX, Y_INDEX, Z_INDEX, at_both, at_both_in, minted_key_package, minted_path, minted_update,
 };
 use super::{
     AddSite, LeafCheck, LeafCheckError, LeafCheckSite, SenderFreshnessError, check_attested_leaf,
@@ -209,6 +209,20 @@ async fn check_set_table_add() -> TestResult {
         &add(&f, &superseded, Z_INDEX),
         &Err(NOT_CURRENT),
     );
+    let contested = f.w.key_package.clone().ok_or("W")?;
+    row(
+        "Contested identity",
+        &at_both_in(
+            &f,
+            LeafCheckSite::Add {
+                key_package: &contested,
+                site: AddSite::Add(f.adder()),
+            },
+            W_INDEX,
+            Stage::Steady,
+        ),
+        &Err(E::Entry(LeafEntryError::ContestedAdd)),
+    );
     Ok(())
 }
 
@@ -249,6 +263,39 @@ async fn add_sites_reach_their_entry_site() -> TestResult {
             });
             assert_eq!(verdict, expected, "{site:?}");
         }
+    }
+    Ok(())
+}
+
+/// Check 1 reads the adder's `member:invite` at the `Add` site and at no
+/// other: on V's position, which the Add re-attached from a non-empty
+/// `presented`, an Add whose proposer lacks `member:invite` is refused, the
+/// same Add by C is seated, and a reset re-add, an own-device Add and a
+/// re-seat's Add of the same `KeyPackage` are seated.
+#[tokio::test]
+async fn only_the_add_site_reads_the_adders_member_invite() -> TestResult {
+    let f = Fixture::new().await?;
+    let key_package = f.v.key_package.clone().ok_or("V")?;
+    for (site, expected) in [
+        (AddSite::Add(f.adder()), Ok(LeafEntryVerdict::Seated)),
+        (
+            AddSite::Add(f.adder_without_invite()),
+            Err(E::Entry(LeafEntryError::AdderWithoutMemberInvite)),
+        ),
+        (AddSite::ResetReAdd, Ok(LeafEntryVerdict::Seated)),
+        (AddSite::OwnDeviceAdd, Ok(LeafEntryVerdict::Seated)),
+        (AddSite::Reseat, Ok(LeafEntryVerdict::Seated)),
+    ] {
+        let verdict = at_both_in(
+            &f,
+            LeafCheckSite::Add {
+                key_package: &key_package,
+                site,
+            },
+            V_INDEX,
+            Stage::Reattach,
+        );
+        assert_eq!(verdict, expected, "{site:?}");
     }
     Ok(())
 }
@@ -336,6 +383,18 @@ async fn replacement_table(f: &Fixture, path: bool) -> TestResult {
         "superseded key",
         &replacement_at(f, path, &superseded, f.z.leaf()?, Z_INDEX),
         &Err(NOT_CURRENT),
+    );
+    let kept = forge(&f.w, None).await?;
+    row(
+        "Contested, the replaced leaf's active_key kept",
+        &replacement_at(f, path, &kept, f.w.leaf()?, W_INDEX),
+        &Ok(LeafEntryVerdict::Seated),
+    );
+    let changed = forge(&f.w_changed, None).await?;
+    row(
+        "Contested, the active_key changed",
+        &replacement_at(f, path, &changed, f.w.leaf()?, W_INDEX),
+        &Err(E::Entry(LeafEntryError::ContestedKeyChange)),
     );
     Ok(())
 }
@@ -530,28 +589,53 @@ async fn key_state_free_checks_read_no_position() -> TestResult {
 // Structure
 // ---------------------------------------------------------------------------
 
-/// The check-set's source file.
+/// The check-set's source file. The structural test reads this file only,
+/// not the functions it calls.
 const SOURCE: &str = include_str!("../leaf_checks.rs");
 
-/// The paths the check-set's items may name, each a whole-segment prefix.
-/// None reaches a clock, a resolver, a node or a transport.
-const ALLOWED: [&str; 12] = [
+/// The items outside this file that the check-set may name, each by its
+/// full path. A path the file names is allowed when it resolves to one of
+/// these, or to an item one of these names (`LeafSite::Add`). None is a
+/// clock, a resolver, an identity backend, a relay, a transport or a node
+/// client.
+const ALLOWED: [&str; 20] = [
     "openmls::prelude::BasicCredential",
     "openmls::prelude::KeyPackage",
     "openmls::prelude::LeafNode",
     "openmls::treesync::LeafNodeSource",
-    "scp_protocol::context::key_positions",
-    "crate::capability_checks",
+    "scp_protocol::context::key_positions::Adder",
+    "scp_protocol::context::key_positions::EpochTree",
+    "scp_protocol::context::key_positions::LeafEntry",
+    "scp_protocol::context::key_positions::LeafEntryError",
+    "scp_protocol::context::key_positions::LeafEntryVerdict",
+    "scp_protocol::context::key_positions::LeafSite",
+    "scp_protocol::context::key_positions::MergedPositions",
+    "scp_protocol::context::key_positions::ReplacedLeaf",
+    "scp_protocol::context::key_positions::check_leaf_entry",
+    "crate::capability_checks::CapabilityError",
+    "crate::capability_checks::check_leaf_capabilities",
     "crate::credential::LeafCredential",
     "crate::keypackage_attestation::CLOCK_SKEW_TOLERANCE_SECS",
     "crate::keypackage_attestation::MAX_KEYPACKAGE_ATTESTATION_LIFETIME",
     "crate::keypackage_attestation::leaf_encryption_key",
-    "crate::leaf_attestation",
     "crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE",
 ];
 
-/// Names that reach outside the arguments: a clock, a resolver, an identity
-/// backend, a node or a transport.
+/// Items of `crate::leaf_attestation`, the attestation type the checks
+/// decode, which the check-set may name.
+const ALLOWED_ATTESTATION: [&str; 2] = [
+    "crate::leaf_attestation::LeafAttestation",
+    "crate::leaf_attestation::LeafAttestationDecodeError",
+];
+
+/// The first segments a path may start with and resolve to no import: the
+/// language's own types and prelude names, and `Self`.
+const LANGUAGE: [&str; 12] = [
+    "Self", "Option", "Some", "None", "Result", "Ok", "Err", "u8", "u16", "u32", "u64", "usize",
+];
+
+/// Names in macro bodies and method calls, which carry no resolvable path:
+/// a second layer under the allowed set.
 const FORBIDDEN: [&str; 10] = [
     "Clock",
     "SystemClock",
@@ -565,35 +649,39 @@ const FORBIDDEN: [&str; 10] = [
     "now_secs",
 ];
 
-/// Paths the check-set names that leave it: a `use` path or a path of two
-/// or more segments outside the allowed set, and any segment in
-/// [`FORBIDDEN`].
+/// Whether `path` is an allowed item or an item an allowed item names.
+fn allowed(path: &str) -> bool {
+    ALLOWED.iter().chain(&ALLOWED_ATTESTATION).any(|item| {
+        path == *item
+            || path
+                .strip_prefix(item)
+                .is_some_and(|rest| rest.starts_with("::"))
+    })
+}
+
+/// The paths a source file names that resolve outside the allowed set, and
+/// the imports it makes.
 #[derive(Default)]
 struct Violations {
-    uses: Vec<String>,
+    /// Each imported name and the full path it stands for.
+    imports: Vec<(String, String)>,
+    /// The names of the items the file defines.
+    defined: Vec<String>,
     found: Vec<String>,
 }
 
 impl Violations {
-    fn path(&mut self, segments: &[String]) {
-        for segment in segments {
-            if FORBIDDEN.contains(&segment.as_str()) {
-                self.found.push(segments.join("::"));
-            }
+    fn forbidden(&mut self, name: &str) {
+        if FORBIDDEN.contains(&name) {
+            self.found.push(name.to_owned());
         }
     }
 
-    fn import(&mut self, path: &str) {
-        let allowed = ALLOWED.iter().any(|prefix| {
-            path == *prefix
-                || path
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with("::"))
-        });
-        if !allowed {
+    fn import(&mut self, name: &str, path: &str) {
+        if !allowed(path) {
             self.found.push(path.to_owned());
         }
-        self.uses.push(path.to_owned());
+        self.imports.push((name.to_owned(), path.to_owned()));
     }
 
     fn use_tree(&mut self, prefix: &str, tree: &syn::UseTree) {
@@ -606,14 +694,49 @@ impl Violations {
         };
         match tree {
             syn::UseTree::Path(path) => self.use_tree(&join(&path.ident.to_string()), &path.tree),
-            syn::UseTree::Name(name) => self.import(&join(&name.ident.to_string())),
-            syn::UseTree::Rename(rename) => self.import(&join(&rename.ident.to_string())),
+            syn::UseTree::Name(name) => {
+                let ident = name.ident.to_string();
+                self.import(&ident, &join(&ident));
+            }
+            syn::UseTree::Rename(rename) => {
+                self.import(&rename.rename.to_string(), &join(&rename.ident.to_string()));
+            }
             syn::UseTree::Glob(_) => self.found.push(join("*")),
             syn::UseTree::Group(group) => {
                 for tree in &group.items {
                     self.use_tree(prefix, tree);
                 }
             }
+        }
+    }
+
+    /// Checks one path of an expression, a type or a pattern.
+    fn path(&mut self, segments: &[String]) {
+        for segment in segments {
+            self.forbidden(segment);
+        }
+        let Some(first) = segments.first() else {
+            return;
+        };
+        if let Some((_, full)) = self.imports.iter().find(|(name, _)| name == first) {
+            let full = std::iter::once(full.clone())
+                .chain(segments.iter().skip(1).cloned())
+                .collect::<Vec<_>>()
+                .join("::");
+            if !allowed(&full) {
+                self.found.push(full);
+            }
+            return;
+        }
+        // A single segment that no import names is a local binding, a
+        // generic, a prelude name or an item of this file.
+        if segments.len() == 1 || self.defined.contains(first) || LANGUAGE.contains(&first.as_str())
+        {
+            return;
+        }
+        let full = segments.join("::");
+        if !allowed(&full) {
+            self.found.push(full);
         }
     }
 }
@@ -630,7 +753,7 @@ impl<'ast> Visit<'ast> for Violations {
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        self.path(&[call.method.to_string()]);
+        self.forbidden(&call.method.to_string());
         syn::visit::visit_expr_method_call(self, call);
     }
 
@@ -640,84 +763,131 @@ impl<'ast> Visit<'ast> for Violations {
             .to_string()
             .split(|c: char| !c.is_alphanumeric() && c != '_')
         {
-            self.path(&[token.to_owned()]);
+            self.forbidden(token);
         }
         syn::visit::visit_macro(self, mac);
     }
 }
 
-/// The violations of `source`'s items other than its `#[cfg(test)]` ones.
+/// Whether `attrs` hold `#[cfg(test)]`.
+fn test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Ident>()
+                .is_ok_and(|ident| ident == "test")
+    })
+}
+
+/// The name an item defines, if it defines one.
+fn defined_name(item: &syn::Item) -> Option<String> {
+    match item {
+        syn::Item::Fn(item) => Some(item.sig.ident.to_string()),
+        syn::Item::Struct(item) => Some(item.ident.to_string()),
+        syn::Item::Enum(item) => Some(item.ident.to_string()),
+        syn::Item::Const(item) => Some(item.ident.to_string()),
+        syn::Item::Type(item) => Some(item.ident.to_string()),
+        syn::Item::Mod(item) => Some(item.ident.to_string()),
+        _ => None,
+    }
+}
+
+/// The attributes of an item that can carry `#[cfg(test)]`.
+fn attrs_of(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Mod(item) => &item.attrs,
+        syn::Item::Use(item) => &item.attrs,
+        syn::Item::Fn(item) => &item.attrs,
+        syn::Item::Impl(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
+/// The violations of `source`'s items other than its `#[cfg(test)]` ones:
+/// its imports first, then every path of its other items.
 fn violations(source: &str) -> TestResult<Violations> {
     let file = syn::parse_file(source)?;
-    let mut violations = Violations::default();
-    for item in &file.items {
-        let attrs = match item {
-            syn::Item::Mod(item) => &item.attrs,
-            syn::Item::Use(item) => &item.attrs,
-            syn::Item::Fn(item) => &item.attrs,
-            _ => &Vec::new(),
-        };
-        let test_only = attrs.iter().any(|attr| {
-            attr.path().is_ident("cfg")
-                && attr
-                    .parse_args::<syn::Ident>()
-                    .is_ok_and(|ident| ident == "test")
-        });
-        if !test_only {
+    let items: Vec<&syn::Item> = file
+        .items
+        .iter()
+        .filter(|item| !test_only(attrs_of(item)))
+        .collect();
+    let mut violations = Violations {
+        defined: items.iter().filter_map(|item| defined_name(item)).collect(),
+        ..Violations::default()
+    };
+    for item in &items {
+        if let syn::Item::Use(item) = item {
+            violations.visit_item_use(item);
+        }
+    }
+    for item in &items {
+        if !matches!(item, syn::Item::Use(_)) {
             violations.visit_item(item);
         }
     }
     Ok(violations)
 }
 
-/// The check-set reads no clock, no resolver, no node and no transport:
-/// every path it imports is in [`ALLOWED`], and no name it uses is in
-/// [`FORBIDDEN`] (§9.7.1, "They read no key state and no clock", and check
-/// 13's receiver part).
+/// The check-set reads no clock, no resolver and no node: every path
+/// `leaf_checks.rs` names, in an import, an expression, a type or a
+/// pattern, resolves to an item of [`ALLOWED`] or to an item of the file
+/// (§9.7.1, "They read no key state and no clock", and check 13's receiver
+/// part). The test reads that file only.
 #[test]
 fn check_set_reads_no_clock_resolver_or_node() -> TestResult {
     let found = violations(SOURCE)?;
     assert!(found.found.is_empty(), "{:?}", found.found);
     assert!(
         found
-            .uses
+            .imports
             .iter()
-            .any(|path| path.ends_with("check_leaf_entry")),
+            .any(|(name, _)| name == "check_leaf_entry"),
         "the parse saw the imports: {:?}",
-        found.uses
+        found.imports
     );
     Ok(())
 }
 
-/// The structural check fails on a copy of `check_attested_leaf` that takes
-/// a clock, named by path or imported.
+/// The structural check fails on each copy of `leaf_checks.rs` that reaches
+/// outside its allowed items: a clock parameter named by path or imported,
+/// a clock read, a resolver parameter, a method call on a monotonic clock
+/// value, and a parameter of `check_leaf_key_state_free` naming each port.
 #[test]
 fn check_set_structure_refuses_a_clock_parameter() -> TestResult {
     let signature = "pub fn check_attested_leaf(check: LeafCheck<'_>)";
-    assert!(SOURCE.contains(signature));
-    let by_path = SOURCE.replace(
-        signature,
-        "pub fn check_attested_leaf(check: LeafCheck<'_>, clock: &dyn scp_clock::Clock)",
-    );
-    assert!(!violations(&by_path)?.found.is_empty());
-    let imported = SOURCE
-        .replace(
-            "use openmls::prelude::",
-            "use scp_clock::Wall;\nuse openmls::prelude::",
-        )
-        .replace(
-            signature,
-            "pub fn check_attested_leaf(check: LeafCheck<'_>, clock: &dyn Wall)",
-        );
-    assert!(!violations(&imported)?.found.is_empty());
-    let read = SOURCE.replace(
-        "pub fn check_attested_leaf(check: LeafCheck<'_>) -> Result<LeafEntryVerdict, LeafCheckError> {",
-        "pub fn check_attested_leaf(check: LeafCheck<'_>) -> Result<LeafEntryVerdict, LeafCheckError> {\n    let _ = check.epoch.now_secs();",
-    );
-    assert_ne!(read, SOURCE);
-    assert!(!violations(&read)?.found.is_empty());
+    let body = "pub fn check_attested_leaf(check: LeafCheck<'_>) -> Result<LeafEntryVerdict, LeafCheckError> {";
     let key_state_free = "pub fn check_leaf_key_state_free(leaf: &LeafNode)";
-    assert!(SOURCE.contains(key_state_free));
+    for anchor in [signature, body, key_state_free] {
+        assert!(SOURCE.contains(anchor), "{anchor}");
+    }
+    let mut copies = vec![
+        SOURCE.replace(
+            signature,
+            "pub fn check_attested_leaf(check: LeafCheck<'_>, clock: &dyn scp_clock::Clock)",
+        ),
+        SOURCE
+            .replace(
+                "use openmls::prelude::",
+                "use scp_clock::Wall;\nuse openmls::prelude::",
+            )
+            .replace(
+                signature,
+                "pub fn check_attested_leaf(check: LeafCheck<'_>, clock: &dyn Wall)",
+            ),
+        SOURCE.replace(body, &format!("{body}\n    let _ = check.epoch.now_secs();")),
+        SOURCE.replace(body, &format!("{body}\n    let _ = std::time::UNIX_EPOCH.elapsed();")),
+        SOURCE.replace(
+            signature,
+            "pub fn check_attested_leaf(check: LeafCheck<'_>, resolver: &dyn scp_did::DidResolver)",
+        ),
+        SOURCE.replace(
+            body,
+            &format!(
+                "{body}\n    let clock = scp_clock::SystemMonotonicClock::default();\n    let _ = clock.monotonic_millis();"
+            ),
+        ),
+    ];
     for parameter in [
         "Clock",
         "Resolver",
@@ -726,11 +896,14 @@ fn check_set_structure_refuses_a_clock_parameter() -> TestResult {
         "Transport",
         "NodeClient",
     ] {
-        let copy = SOURCE.replace(
+        copies.push(SOURCE.replace(
             key_state_free,
             &format!("pub fn check_leaf_key_state_free(leaf: &LeafNode, port: &dyn {parameter})"),
-        );
-        assert!(!violations(&copy)?.found.is_empty(), "{parameter}");
+        ));
+    }
+    for (index, copy) in copies.iter().enumerate() {
+        assert_ne!(copy, SOURCE, "copy {index} changed nothing");
+        assert!(!violations(copy)?.found.is_empty(), "copy {index} passes");
     }
     Ok(())
 }

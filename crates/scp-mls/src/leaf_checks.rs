@@ -17,14 +17,23 @@
 //! - check 1 through SCP-402's [`check_leaf_entry`], which reads the merged
 //!   key positions and the tree the Commit creates.
 //!
-//! A Welcome's joiner checks its own `KeyPackage` as the Add that carried
-//! it, so the Welcome has no site of its own.
+//! The members that process an Add run checks 7 and 8 on its `KeyPackage`.
+//! A Welcome's joiner installs through the tree installer, which runs the
+//! key-state-free checks on every leaf other than its own, so a Welcome has
+//! no site of its own.
 //!
 //! Every check reads only its arguments: no clock, no resolver, no node and
 //! no transport. A receiver applies neither clock part of check 13; only the
 //! sender applies them, through [`check_sender_freshness`]. A structural
-//! test parses this file and fails when an item of it names a clock, a
-//! resolver, an identity backend, a relay, a transport or a node client.
+//! test reads `leaf_checks.rs` only: it fails when a path this file names
+//! resolves outside the items it allows, which include no clock, resolver,
+//! identity backend, relay, transport or node client. It does not read the
+//! functions this file calls.
+//!
+//! The caller takes a check's leaf and its [`LeafCheck::leaf_index`] from
+//! one read of the tree the Commit creates: check 1 decides where a `#host`
+//! leaf may sit from that index, so a leaf paired with another leaf's index
+//! is judged at the wrong place.
 //!
 //! No production path calls these functions: SCP-406 runs
 //! [`check_attested_leaf`] on the receive path and maps [`LeafCheckError`]
@@ -99,7 +108,8 @@ pub enum LeafCheckSite<'a> {
 pub struct LeafCheck<'a> {
     /// The leaf and the site that places it.
     pub site: LeafCheckSite<'a>,
-    /// The leaf's index in the tree the Commit creates.
+    /// The leaf's index in the tree the Commit creates. The caller reads it
+    /// with the leaf, from one read of that tree.
     pub leaf_index: u32,
     /// The positions [`scp_protocol::context::key_positions::AppliedKeyPositions::merge`]
     /// returned for the Commit that places the leaf.
