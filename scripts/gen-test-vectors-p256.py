@@ -6580,6 +6580,101 @@ def emit_broadcast_epoch_advance() -> None:
     sign_and_emit("vector_152", head + absent_fixed())
 
 
+# Vector 154's pkRm, draft-ietf-hpke-pq-05 Appendix A.6.1 (the MLKEM1024-P384
+# entry of the draft's test-vectors.json): the input of Vector 155.
+VECTOR_154_PK_RM = bytes.fromhex(
+    "dd5407b4430e39f3416a6bc8e7d43b2a72c4f7480b1fd19e0c552af07b8f5bba"
+    "626c2c462724600d3b1598a254fa287661f14d1cf53a08019cb352b7078b2e6d"
+    "a44afb80467bc58c0b016933941a386609b66c8fecb0802ed41559dbb80ea577"
+    "3d3c446f60c103d121049722f7106658422b1a074ccac083e3503a70a259ad15"
+    "358b49b08f7b6502125cae1c18f3e596e4318297b3634e5a57a1275b60499b6f"
+    "e88372520f3ce62e90d36300c7395769227075a796943e9c257e213791a9fba9"
+    "55647167951bab3b8fd1a6baa6fca016ec51d59caed7bc45b77c1417ea1ae266"
+    "2e96d2338cf5a81178071ea127891788511731dd450b60c125f3cb10a847b9e9"
+    "558455608271a3b26ab3a996a697421441e28a4cc410c04b35379c04098f2415"
+    "097481fb1c8a5e25392c56130e948c17d59bc0f01ac9353359ec6d5d19cbbe75"
+    "589033717f797fb967c01877272d4509fb3c8259a13dc7d78eebb51c152bab16"
+    "2b5259f0a36e3c2f8468ac14c279b65929070546f3b572d2b84324943c227011"
+    "c878533629c96a235b4d88b498c0bba890535f00c98c01b620e3c5b293014d23"
+    "00f07b9d6c6a8e4c09c05532b5b4017099d1262f299f7b92663fbb074d115a29"
+    "f7a7d56b366a6cc48c931b19d12cb6ea28487a0c27d0cd5df93349b8c5f8d595"
+    "6196543e429d41f82d734c8dc5281d214c7b7ab32d9dba2c79b0007f229ad1b0"
+    "2e91c3ad1abc8d3ac16a9b951610d5293204522f4b049c77905115418ce571c1"
+    "ac43906799a2898f901105efe93c5acca2fbc72fc61a96a13b6869931009da8b"
+    "2f472914828908d85fd4806fb12a28b254b8f600c9b9a41ada526e41c8719ffa"
+    "71a7638c1ed4b4d86972e6da7442d98a5a9b8c5dd69fa5dc5c76a11f2a439436"
+    "c779b255604f2947205434cd8a155852864d009fc062623f5c89f3c381be153e"
+    "0479b032240e1c762e67d81728993f14431c8b0b3d3bb9103cb0262ef34d02d9"
+    "a3cef9bd25845a392320156784adb54df0691428d7b290827903abaa8fc009c5"
+    "7881a42c09dfa7bd9ec8c3e234b9f107ac00b42964266fd615b25bd906a1c762"
+    "a9f7678b56af6b9598e9db1fd1573f6dd803885b3907a0c4d618a6337b29f37c"
+    "8515509755e74e7364a6b32447cba852aa396ad9863a8d444aa39b519855bd8e"
+    "f40488776c02997033a4a6ac9520d898972b7aa49edc50d4b9143197974b1b3e"
+    "36668bccc0be1754a263ba63ada761aa852717050eec3b36a46835828569c527"
+    "bae503725679654e652520c5369fb0b862174110d5b36cd5c91d78c6d49752ef"
+    "c5c10b8a6dd51ba20dbc384cc20a30308912644090c8726536a35c906a752476"
+    "63798b94a3647de50caea55324825719f99d2b649e7d77be5e242a3227c89f41"
+    "98da3c59e81c5f1b999e5601968ef5b1ca6574b2501c33383fbe92ad8ff5a2ba"
+    "98b60428153b463ff32131c49b6272681dbe2299e8d292a163b903d7911dfc61"
+    "afa104e01433c2ab322b884743d338be8272e11561e51a4d53d371daf430d41c"
+    "997192ac2c27197385cd5a373bfc3ca8d6db042e16076afa6ac31abceea7bff7"
+    "3915c42acb25077405438ba8989ccd44b05d4043f8a3217b05bf899c8651bcc7"
+    "40ba9a678c6b9bc9313bc21a8a38205e079d1051a6bf1071f6a0a38f3a0db88a"
+    "7c9415cd5af72c3dd247bd20b14ea0a1d988816f101e302c9bf3918839e68a4f"
+    "19c621e446940305c0567dbb2c8f6fb0257d09727e164a021b562a1bc2cde1b0"
+    "64dac144ba4f84f14ebee5999db03b2d892d629c134fca1457b851b1891f0554"
+    "37caeba081814b029672b21c9a4283384bc93a8579ca5eb99067d84c0e10c3b5"
+    "bc1d7311829f95458a0b40e52681b1c262112b6c7f374ea86978359c096dfcaf"
+    "af097d520b10c021c2d0e0ab9dd8570d9b3f884448379367caabbbe924478f72"
+    "b0470c7c1ed956fe4b791db29ac9b6b905a8aac1b904fff757fddb27348932a6"
+    "560f4b776c2a74510b11379800b538b27114715273f43f9f7acb63b3addf3019"
+    "66591b963979028449cef3802269c8f94282364546ce91957b509c5f5696cfa4"
+    "9bb1eacae0219c963b802b35986a0b857c0144a9d1cab7d29d851970bda11b2c"
+    "86811023b216d4930ca94f97d80b7b65a0cb7a9ada2b37bde4355c5b65c5ec15"
+    "b1eb61530b04566a4299e91afbef01cc121f19ab90b705b5bf2e57373c16c686"
+    "04a70238ee7c3f7e7d364957e5f4e32fa6747c811fb22b7efde99966fd0da372"
+    "510c6e1fce1b25ce287707e5b3b0a2384e884cc6a3ac281fa6f5705d09ef0a82"
+    "3bfed3af81d8e5a38bb914d2269de2a4e47a1d7cdc6d85cbc009ea787f2eefed"
+    "4b"
+)
+
+
+def emit_post_quantum() -> None:
+    """Vector 153's message representative and Vector 155 (§25.43).
+
+    Vector 153 is RFC 10073's composite vector and Vector 154 the
+    draft-ietf-hpke-pq-05 A.6.1 vector; their standards publish their bytes.
+    This recomputes Vector 153's `M'` from its `m` and `ctx` under
+    `09-security-model.md` §9.5, and Vector 155, the `wrapping_key_id` of
+    Vector 154's `pkRm`: `SHA-256("SCP-WRAPPING-KEY-ID-V1:" ‖ BE16(kem_id) ‖
+    public_key)` (§9.5)."""
+    section("§25.43 Vector 153 composite signature message representative")
+    message = b"The quick brown fox jumps over the lazy dog."
+    context = b"The lethargic, colorless dog sat beneath the energetic, stationary fox."
+    m_prime = (
+        b"CompositeAlgorithmSignatures2025"
+        + b"COMPSIG-MLDSA87-ECDSA-P384-SHA512"
+        + bytes([len(context)])
+        + context
+        + hashlib.sha512(message).digest()
+    )
+    assert len(m_prime) == 201
+    emit_hex("vector_153.m_prime", m_prime)
+
+    section("§25.43 Vector 155 wrapping_key_id")
+    assert len(VECTOR_154_PK_RM) == 1665
+    assert (
+        hashlib.sha256(VECTOR_154_PK_RM).hexdigest()
+        == "2fa438cda8bdfa993e8286a31a3c7d90766dacd114131cd5dfecf466eab936e3"
+    ), "Vector 154 pkRm differs from draft-ietf-hpke-pq-05 A.6.1"
+    preimage = b"SCP-WRAPPING-KEY-ID-V1:" + (0x0051).to_bytes(2, "big") + VECTOR_154_PK_RM
+    assert len(preimage) == 1690
+    emit_hex("vector_155.pk_rm", VECTOR_154_PK_RM)
+    emit_hex("vector_155.preimage_head", preimage[:25])
+    emit("vector_155.preimage_len", str(len(preimage)))
+    emit_hex("vector_155.wrapping_key_id", hashlib.sha256(preimage).digest())
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -6632,6 +6727,7 @@ def main() -> int:
     emit_headless_backups()
     emit_broadcast_and_key_destruction()
     emit_broadcast_epoch_advance()
+    emit_post_quantum()
     print("\n".join(_LINES))
     return 0
 

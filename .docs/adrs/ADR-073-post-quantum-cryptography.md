@@ -67,7 +67,7 @@ SCP has no users and no data to preserve, so this record changes SCP/1 in place 
 - **Four limits fall.** A context has at most 8 operators, not 16, an identity at most 9 root members and 5 recovery keys, not 16 of each, and the sizing of a retained key-event branch assumes 256 events, not 1,024. `09-security-model.md` §9.18 derives the root limit from the rule that a next threshold is at least the root threshold, and each of the others from the size of a record that carries that many signatures.
 - **A streamed outlet pays for one signature on each chunk.** `05-contexts.md` §5.4.5 has the operator sign every chunk, so each chunk carries about 4.7 KB beside its content.
 - **SCP carries code for the composite.** The crypto provider that OpenMLS calls needs the composite's sign, verify and key generation functions, beside the row in the suite table.
-- **SCP relies on two libraries that no one has reviewed for it,** `libcrux-p384` and the Rust SLH-DSA library. Each needs one before launch.
+- **SCP relies on four libraries that no one has reviewed for it.** The RustCrypto `ml-dsa` crate signs the ML-DSA-87 part, and its README states that it has never been independently audited. The RustCrypto `p384` crate does the P-384 arithmetic of the composite and of the KEM, and its README states the same. Cryspen's `libcrux-ml-kem` does the ML-KEM-1024 arithmetic; its portable code is formally verified with hax and F*, and no independent audit of it is one SCP relies on. The fourth is the SLH-DSA library that PQ-010 chooses. Each needs a review before launch.
 
 ## Order of the change
 

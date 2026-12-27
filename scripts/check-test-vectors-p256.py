@@ -285,7 +285,7 @@ SPEC_HEX_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{16,})\s*$")
 SPEC_HEX_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z])([0-9a-fA-F]{32,})(?![0-9A-Za-z])")
 SPEC_HEADING_RE = re.compile(r"^#{2,} ")
 # Vector headings whose bytes spec 25 says no script generates.
-NOT_GENERATED = ("### Vector 58:",)
+NOT_GENERATED = ("### Vector 58:", "### Vector 153:", "### Vector 154:")
 WHITESPACE_RE = re.compile(r"\s")
 EMITTED_HEX_RE = re.compile(
     r"^(vector_(?:41|48)\.[\w.]+|push\.bridge_target) = 0x([0-9a-fA-F]+)$",
