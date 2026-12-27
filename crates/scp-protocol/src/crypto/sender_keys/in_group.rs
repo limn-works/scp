@@ -247,4 +247,4 @@ pub fn verify_block_notification_in_group(
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+pub mod tests;

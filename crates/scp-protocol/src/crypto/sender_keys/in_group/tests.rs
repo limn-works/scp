@@ -1,7 +1,9 @@
-//! SCP-407 criterion 4, tests 4a, 4b and 4d, for the epoch advance, the
-//! key request and the block notification, each calling its tree-key
-//! verifier directly; and the harness the inner envelope's tests in
-//! `envelope/inner/in_group/tests.rs` share.
+//! SCP-407 criterion 4, tests 4a, 4b and 4d, for three direct-route
+//! families.
+//!
+//! The epoch advance, the key request and the block notification each call
+//! their tree-key verifier directly; the inner envelope's tests in
+//! `envelope/inner/in_group/tests.rs` share the harness.
 //!
 //! The scenario (§9.7.1, "Current" and "The leaf map"): X sits at leaf 3
 //! under K in epoch [`E`]. X's rotation Commit takes the group to `E + 1`
@@ -18,6 +20,7 @@ use crate::context::key_positions::{AttestedKey, LeafStanding, StaleCause};
 use crate::context::tree_key::{LeafMap, LeafMapEntry, LeafStatus};
 use crate::test_kel::key;
 
+/// The result every test and helper of the harness returns.
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// The receiver's context.
@@ -35,7 +38,7 @@ pub type Verify = Box<dyn Fn(&LeafMaps, HeldRef, &str) -> Result<(), TreeKeyErro
 pub type Sign = fn(&P256SecretKey, &str, &str, u64) -> TestResult<Verify>;
 
 /// The low-`s` P-256 signature over `digest`.
-pub fn sign_digest(key: &P256SecretKey, digest: &PreimageDigest) -> TestResult<[u8; 64]> {
+pub(crate) fn sign_digest(key: &P256SecretKey, digest: &PreimageDigest) -> TestResult<[u8; 64]> {
     Ok(sign_prehash_rfc6979(key, digest.as_bytes())?)
 }
 
@@ -49,7 +52,7 @@ pub struct Scenario {
 }
 
 impl Scenario {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             x: Identifier::from_bytes([0x11; 32]),
             y: Identifier::from_bytes([0x22; 32]),
@@ -115,12 +118,12 @@ impl Scenario {
     }
 
     /// The map of epoch `E`, for a family test outside this file.
-    pub fn before_for_tests(&self) -> TestResult<LeafMaps> {
+    pub(crate) fn before_for_tests(&self) -> TestResult<LeafMaps> {
         self.before()
     }
 
     /// X's key K and identifier text, for a family test outside this file.
-    pub fn x_for_tests(&self) -> (&P256SecretKey, String) {
+    pub(crate) fn x_for_tests(&self) -> (&P256SecretKey, String) {
         (&self.k, self.x_name())
     }
 }
@@ -130,7 +133,7 @@ const fn at(epoch: u64, leaf_index: u32) -> HeldRef {
 }
 
 /// 4a: a payload signed under K′ before X's rotation Commit is rejected.
-pub fn k_prime_before_rotation_rejected(sign: Sign) -> TestResult {
+pub(crate) fn k_prime_before_rotation_rejected(sign: Sign) -> TestResult {
     let s = Scenario::new();
     let verify = sign(&s.k_prime, &s.x_name(), CONTEXT, E)?;
     assert_eq!(
@@ -141,7 +144,7 @@ pub fn k_prime_before_rotation_rejected(sign: Sign) -> TestResult {
 }
 
 /// 4a: a payload signed under K after X's rotation Commit is rejected.
-pub fn k_after_rotation_rejected(sign: Sign) -> TestResult {
+pub(crate) fn k_after_rotation_rejected(sign: Sign) -> TestResult {
     let s = Scenario::new();
     let maps = s.after(&s.k_prime, LeafStatus::Current)?;
     let verify = sign(&s.k, &s.x_name(), CONTEXT, E + 1)?;
@@ -156,7 +159,7 @@ pub fn k_after_rotation_rejected(sign: Sign) -> TestResult {
 
 /// 4a: a payload from X's old leaf decrypted under `E` is accepted when the
 /// receiver processes it before merging the Commit, and rejected after.
-pub fn old_leaf_before_merge_accepted_after_rejected(sign: Sign) -> TestResult {
+pub(crate) fn old_leaf_before_merge_accepted_after_rejected(sign: Sign) -> TestResult {
     let s = Scenario::new();
     let verify = sign(&s.k, &s.x_name(), CONTEXT, E)?;
     assert_eq!(verify(&s.before()?, at(E, X_LEAF), CONTEXT), Ok(()));
@@ -176,7 +179,7 @@ pub fn old_leaf_before_merge_accepted_after_rejected(sign: Sign) -> TestResult {
 
 /// 4b: Y's MLS message carrying a payload whose signer is X, with a
 /// signature valid under X's key, is rejected.
-pub fn payload_signer_not_sender_leaf_rejected(sign: Sign) -> TestResult {
+pub(crate) fn payload_signer_not_sender_leaf_rejected(sign: Sign) -> TestResult {
     let s = Scenario::new();
     let verify = sign(&s.k, &s.x_name(), CONTEXT, E)?;
     let maps = s.before()?;
@@ -190,7 +193,7 @@ pub fn payload_signer_not_sender_leaf_rejected(sign: Sign) -> TestResult {
 
 /// 4d: a stale leaf's direct sends are rejected from the recording Commit
 /// on: the Commit to `E + 1` records X's leaf stale.
-pub fn stale_leaf_rejected_from_recording_commit(sign: Sign) -> TestResult {
+pub(crate) fn stale_leaf_rejected_from_recording_commit(sign: Sign) -> TestResult {
     let s = Scenario::new();
     let maps = s.after(&s.k_prime, LeafStatus::Stale)?;
     let verify = sign(&s.k_prime, &s.x_name(), CONTEXT, E + 1)?;
@@ -205,7 +208,7 @@ pub fn stale_leaf_rejected_from_recording_commit(sign: Sign) -> TestResult {
 }
 
 /// 4d: before the recording Commit, the same leaf's sends are accepted.
-pub fn stale_leaf_accepted_before_recording_commit(sign: Sign) -> TestResult {
+pub(crate) fn stale_leaf_accepted_before_recording_commit(sign: Sign) -> TestResult {
     let s = Scenario::new();
     let verify = sign(&s.k, &s.x_name(), CONTEXT, E)?;
     assert_eq!(verify(&s.before()?, at(E, X_LEAF), CONTEXT), Ok(()));
@@ -214,7 +217,7 @@ pub fn stale_leaf_accepted_before_recording_commit(sign: Sign) -> TestResult {
 
 /// The payload is bound to the receiver's context: verified under another,
 /// it fails with `refused`, the family's error for it.
-pub fn other_context_rejected(sign: Sign, refused: TreeKeyError) -> TestResult {
+pub(crate) fn other_context_rejected(sign: Sign, refused: TreeKeyError) -> TestResult {
     let s = Scenario::new();
     let verify = sign(&s.k, &s.x_name(), CONTEXT, E)?;
     assert_eq!(
