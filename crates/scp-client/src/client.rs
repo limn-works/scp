@@ -420,6 +420,11 @@ impl ScpClient {
     /// pointer holds no socket and runs no cadence; its later refreshes
     /// fail with [`ClientError::ClientClosed`] too. Calling it again
     /// changes nothing.
+    ///
+    /// A close on one thread and a refresh on another do not interleave:
+    /// the close waits for a page that is starting to send its QUERY, so
+    /// once it returns no QUERY starts and no node socket of this client
+    /// stays open.
     pub fn close(&self) {
         match &self.node_list {
             NodeListReading::Pointer(reader) => reader.source().shut(),

@@ -93,7 +93,11 @@ pub enum ReleaseRefusal {
 /// no list fetches from, and the lowest list sequence the release accepts.
 /// It carries no operator list: the record's own `operator_set` commits to
 /// `genesis_hash`. Only its constructors build one, so every pointer a
-/// party reads under passed the bootstrap rules.
+/// party reads under passed the bootstrap rules. Outside this crate a
+/// production build gets one only from [`release_pointer`], so no caller
+/// there reads under a pointer it chose: the constructors that take a
+/// caller's config compile only for tests, and the conversion of a literal
+/// is private to this crate.
 ///
 /// ```compile_fail,E0560
 /// let _ = scp_protocol::node::NodeListPointerConfig {
@@ -132,6 +136,7 @@ impl NodeListPointer {
     ///
     /// The [`NodeListPointerError`] of the first rule `config` breaks: the
     /// bootstrap rules first, then `min_list_sequence`.
+    #[cfg(any(test, feature = "testing"))]
     pub fn new(config: NodeListPointerConfig) -> Result<Self, NodeListPointerError> {
         let NodeListPointerConfig {
             genesis_hash,
@@ -167,16 +172,16 @@ impl NodeListPointer {
         Self::checked(genesis_hash, bootstrap, min_list_sequence)
     }
 
-    /// The pointer `literal` writes, under [`Self::new`]'s rules, each URL
+    /// The pointer `literal` writes, under the rules `new` applies, each URL
     /// written in its canonical form.
     ///
     /// # Errors
     ///
-    /// As [`Self::new`]; a literal that is no node URL, or not written in
-    /// its canonical form, is refused with the node list's
-    /// [`NodeListRuleError::NotNodeUrl`] or
+    /// The [`NodeListPointerError`] of the first rule `literal` breaks; a
+    /// literal that is no node URL, or not written in its canonical form, is
+    /// refused with the node list's [`NodeListRuleError::NotNodeUrl`] or
     /// [`NodeListRuleError::NotCanonical`].
-    pub fn from_release(literal: &ReleasePointer<'_>) -> Result<Self, NodeListPointerError> {
+    pub(crate) fn from_release(literal: &ReleasePointer<'_>) -> Result<Self, NodeListPointerError> {
         let bootstrap =
             bootstrap_urls(literal.bootstrap).map_err(NodeListPointerError::Bootstrap)?;
         Self::checked(literal.genesis_hash, bootstrap, literal.min_list_sequence)
@@ -223,15 +228,18 @@ impl NodeListPointer {
 /// §9.6.4): an SDK release carries a pointer, and its literal passes the
 /// constructor.
 ///
+/// It returns the verdict alone, so no caller gets a pointer from a
+/// literal it wrote.
+///
 /// # Errors
 ///
 /// [`ReleaseRefusal::Absent`] for `None`, and [`ReleaseRefusal::Pointer`]
 /// with the constructor's refusal.
-pub fn check_release(
-    pointer: Option<&ReleasePointer<'_>>,
-) -> Result<NodeListPointer, ReleaseRefusal> {
+pub fn check_release(pointer: Option<&ReleasePointer<'_>>) -> Result<(), ReleaseRefusal> {
     let literal = pointer.ok_or(ReleaseRefusal::Absent)?;
-    NodeListPointer::from_release(literal).map_err(ReleaseRefusal::Pointer)
+    NodeListPointer::from_release(literal)
+        .map(drop)
+        .map_err(ReleaseRefusal::Pointer)
 }
 
 /// This build's pointer: [`NODE_LIST_POINTER`] converted under the
@@ -244,27 +252,32 @@ pub fn check_release(
 /// a build builds no reader, and its SDK refuses to start with
 /// `SCP-IDENT-1138` (§9.6.4).
 pub fn release_pointer() -> Result<Option<NodeListPointer>, NodeListPointerError> {
-    release_pointer_of(NODE_LIST_POINTER.as_ref())
+    pointer_of(NODE_LIST_POINTER.as_ref())
 }
 
-/// The pointer `literal` gives a build, as [`release_pointer`] reads
-/// [`NODE_LIST_POINTER`].
+/// The judgement [`release_pointer`] makes of `literal`, as a build whose
+/// `NODE_LIST_POINTER` is `literal` makes it.
 ///
-/// It is `None` for a build with no pointer, else the literal under the
-/// constructor. Only [`release_pointer`] passes it a production value, the
-/// constant; a test passes a refused literal.
+/// It is `Ok` for no pointer or one the constructor accepts, and returns
+/// the verdict alone, so no caller gets a pointer from a literal it wrote;
+/// a test passes a refused literal.
 ///
 /// # Errors
 ///
 /// The [`NodeListPointerError`] of a literal the constructor refuses.
 pub fn release_pointer_of(
     literal: Option<&ReleasePointer<'_>>,
+) -> Result<(), NodeListPointerError> {
+    pointer_of(literal).map(drop)
+}
+
+/// The pointer `literal` gives a build: `None` for a build with no
+/// pointer, else the literal under the constructor. Only
+/// [`release_pointer`] hands its pointer out, and it passes the constant.
+fn pointer_of(
+    literal: Option<&ReleasePointer<'_>>,
 ) -> Result<Option<NodeListPointer>, NodeListPointerError> {
-    match check_release(literal) {
-        Ok(pointer) => Ok(Some(pointer)),
-        Err(ReleaseRefusal::Absent) => Ok(None),
-        Err(ReleaseRefusal::Pointer(error)) => Err(error),
-    }
+    literal.map(NodeListPointer::from_release).transpose()
 }
 
 #[cfg(test)]

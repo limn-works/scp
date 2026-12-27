@@ -2592,6 +2592,22 @@ mod tests {
         );
     }
 
+    /// A refused release pointer raises the identity class with
+    /// `SCP-IDENT-1138` (spec 09 §9.6.4), the class its code's prefix
+    /// names and the one the `PyO3` and napi bridges raise.
+    ///
+    /// Mutant: the conversion routes the refusal through `ScpError::storage`.
+    #[test]
+    fn a_refused_release_pointer_raises_the_identity_class() {
+        let refused = StorageInitError::ReleasePointerRefused(
+            scp_ffi_common::release_pointer::ReleasePointerRefused::min_list_sequence_zero(),
+        );
+        assert!(matches!(
+            crate::ScpError::from(refused),
+            crate::ScpError::Identity { ref code, .. } if code == codes::IDENT_1138
+        ));
+    }
+
     /// The client construction judges the build's release pointer before
     /// any store opens (spec 09 §9.6.4): it starts exactly where the
     /// judgement passes, and otherwise refuses with that refusal and

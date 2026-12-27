@@ -6,7 +6,7 @@
 //! reserved and names no variant, `SCP-IDENT-1133` through
 //! `SCP-IDENT-1136`, and `SCP-IDENT-1138`. `SCP-IDENT-1123` through
 //! `SCP-IDENT-1126` are retired and never reused, and `SCP-IDENT-1127`
-//! through `SCP-IDENT-1132` and `SCP-IDENT-1138` belong to variants other
+//! through `SCP-IDENT-1132` and `SCP-IDENT-1137` belong to variants other
 //! stories add. The superseded `did:dht` model's error is
 //! [`crate::dht::IdentityError`], whose codes sit in `SCP-IDENT-1000` through
 //! `SCP-IDENT-1099` (`.docs/standards/sdk-common.md` §Error code format).

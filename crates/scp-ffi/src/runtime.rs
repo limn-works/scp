@@ -340,6 +340,24 @@ impl std::fmt::Display for StorageInitError {
 
 impl std::error::Error for StorageInitError {}
 
+/// The class each construction failure raises: a store that did not open
+/// is a validation error carrying its `SCP-STORAGE-` code, and the build's
+/// refused release pointer is an identity error carrying `SCP-IDENT-1138`
+/// (`09-security-model.md` §9.6.4), the class the `UniFFI` bridge raises
+/// for the same failure.
+impl From<StorageInitError> for crate::error::ScpPyError {
+    fn from(err: StorageInitError) -> Self {
+        let message = err.to_string();
+        let code = err.code().to_owned();
+        match err {
+            StorageInitError::SqliteOpen { .. } | StorageInitError::LockHeld { .. } => {
+                Self::ValidationError { message, code }
+            }
+            StorageInitError::ReleasePointerRefused(_) => Self::IdentityError { message, code },
+        }
+    }
+}
+
 /// Concrete storage provider backing a [`PyBridgeInstance`].
 ///
 /// Wraps one of two encrypted storage backends. Implements
@@ -4313,6 +4331,32 @@ mod tests {
             bi.storage_provider().is_some(),
             "with_storage_py(InMemory) must initialize the storage provider"
         );
+    }
+
+    /// A refused release pointer raises the identity class with
+    /// `SCP-IDENT-1138` (spec 09 §9.6.4), the class its code's prefix
+    /// names and the one every other bridge raises, while a store that did
+    /// not open stays a validation error.
+    ///
+    /// Mutant: the construction maps every `StorageInitError` to the
+    /// validation class.
+    #[test]
+    fn a_refused_release_pointer_raises_the_identity_class() {
+        let refused = StorageInitError::ReleasePointerRefused(
+            scp_ffi_common::release_pointer::ReleasePointerRefused::min_list_sequence_zero(),
+        );
+        assert!(matches!(
+            crate::error::ScpPyError::from(refused),
+            crate::error::ScpPyError::IdentityError { ref code, .. } if code == scp_ffi_common::error_codes::IDENT_1138
+        ));
+        let unopened = StorageInitError::SqliteOpen {
+            path: "/unwritable".to_owned(),
+            message: "permission denied".to_owned(),
+        };
+        assert!(matches!(
+            crate::error::ScpPyError::from(unopened),
+            crate::error::ScpPyError::ValidationError { ref code, .. } if code == scp_ffi_common::error_codes::STORAGE_8004
+        ));
     }
 
     /// The client construction judges the build's release pointer before

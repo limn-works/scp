@@ -18,8 +18,10 @@ crate-type = ["cdylib", "rlib"]
 default = []
 # Enables non-production DID formats (did:key:, did:test:) in the underlying
 # driver, mirroring scp-client/scp-mls `testing`. Used by the native-surface
-# integration test, which builds did:key fixtures.
-testing = ["scp-client/testing"]
+# integration test, which builds did:key fixtures, and compiles
+# `WasmScpClient.fromJsUnderTestPointer`, whose pointer comes from the test
+# constructor `NodeListPointer::with_any_address`.
+testing = ["scp-client/testing", "scp-protocol/testing"]
 
 [dependencies]
 # The browser surface is a THIN translation layer over scp-client; it

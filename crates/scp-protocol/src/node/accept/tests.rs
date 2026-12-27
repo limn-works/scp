@@ -613,12 +613,9 @@ fn read_source_within<S: NodeListSource>(
     )
 }
 
-/// `page` answered at once.
+/// `page` answered.
 const fn answered<E>(page: Result<Vec<PageBlob>, E>) -> PageRead<E> {
-    PageRead::Answered {
-        page,
-        took: Duration::ZERO,
-    }
+    PageRead::Answered { page }
 }
 
 /// One refresh driven over `source` to its end.
@@ -629,9 +626,9 @@ fn refresh<S: NodeListSource>(
     now: SystemTime,
 ) -> Refresh<S::Error> {
     let mut run = RefreshRun::new(pointer, state);
-    while let Some(request) = run.next_request() {
+    while let Some(request) = run.next_request(Duration::ZERO) {
         let page = block_on(source.query_page(&request.url, request.query));
-        if run.feed(answered(page)).is_err() {
+        if run.feed(answered(page), Duration::ZERO).is_err() {
             break;
         }
     }
@@ -1229,12 +1226,16 @@ fn refresh_run_refuses_a_page_after_its_last() -> TestResult {
     let source = Served::default();
     let state = NodeListState::default();
     let mut run = RefreshRun::new(&pointer(&ctx, &[NODE], 1)?, &state);
-    while let Some(request) = run.next_request() {
-        run.feed(answered(block_on(
-            source.query_page(&request.url, request.query),
-        )))?;
+    while let Some(request) = run.next_request(Duration::ZERO) {
+        run.feed(
+            answered(block_on(source.query_page(&request.url, request.query))),
+            Duration::ZERO,
+        )?;
     }
-    assert_eq!(run.feed(answered(Ok(Vec::new()))), Err(NoPendingPage));
+    assert_eq!(
+        run.feed(answered(Ok(Vec::new())), Duration::ZERO),
+        Err(NoPendingPage)
+    );
     Ok(())
 }
 
@@ -1253,12 +1254,13 @@ fn refresh_run_stopped_early_reports_every_unread_source() -> TestResult {
     serve_record(&source, NODE, &record)?;
     let mut state = NodeListState::default();
     let mut run = RefreshRun::new(&pointer(&ctx, &[NODE], 1)?, &state);
-    let Some(request) = run.next_request() else {
+    let Some(request) = run.next_request(Duration::ZERO) else {
         return Err("the run named no page".into());
     };
-    run.feed(answered(block_on(
-        source.query_page(&request.url, request.query),
-    )))?;
+    run.feed(
+        answered(block_on(source.query_page(&request.url, request.query))),
+        Duration::ZERO,
+    )?;
     let report = run.finish(&mut state, SystemTime::now());
     let short: Vec<[u8; 32]> = report
         .unexhausted
@@ -1627,10 +1629,11 @@ fn seen_holds_no_blob_that_fails_step_one() -> TestResult {
     }
     let state = NodeListState::default();
     let mut run = RefreshRun::new(&pointer(&ctx, &[NODE], 1)?, &state);
-    while let Some(request) = run.next_request() {
-        run.feed(answered(block_on(
-            source.query_page(&request.url, request.query),
-        )))?;
+    while let Some(request) = run.next_request(Duration::ZERO) {
+        run.feed(
+            answered(block_on(source.query_page(&request.url, request.query))),
+            Duration::ZERO,
+        )?;
     }
     assert_eq!(run.seen().len(), 0);
     assert!(source.queries.load(Ordering::SeqCst) > 39);
@@ -2018,7 +2021,7 @@ fn a_page_past_its_deadline_drops_the_source() -> TestResult {
     let mut state = NodeListState::default();
     let mut run = RefreshRun::new(&pointer(&ctx, &[OTHER_NODE, NODE], 1)?, &state);
     let mut silent_asked = 0;
-    while let Some(request) = run.next_request() {
+    while let Some(request) = run.next_request(Duration::ZERO) {
         assert_eq!(request.deadline, PAGE_DEADLINE);
         let read = if request.url.as_str() == NODE {
             silent_asked += 1;
@@ -2026,7 +2029,7 @@ fn a_page_past_its_deadline_drops_the_source() -> TestResult {
         } else {
             answered(block_on(source.query_page(&request.url, request.query)))
         };
-        run.feed(read)?;
+        run.feed(read, Duration::ZERO)?;
     }
     assert_eq!(silent_asked, 1);
     let report = run.finish(&mut state, SystemTime::now());
@@ -2045,13 +2048,16 @@ fn a_page_past_its_deadline_drops_the_source() -> TestResult {
     Ok(())
 }
 
-/// §9.7.4.2 R9, §9.18.17: a source that answers every page just inside the
-/// page deadline is stopped at the walk deadline: the run gives the page
-/// after four such answers only what remains of `WALK_DEADLINE`, and past
-/// that the walk ends unexhausted with `WalkDeadline`.
+/// §9.7.4.2 R9, §9.18.17: the walk deadline bounds the wall time from the
+/// walk's first query on the caller's clock, the caller's time between
+/// pages included. A source that answers every page inside the page
+/// deadline is stopped at the walk deadline: the run gives the page after
+/// four answers only what remains of `WALK_DEADLINE`, and past that the
+/// walk ends unexhausted with `WalkDeadline`.
 ///
-/// Mutant: `next_request` gives every page `PAGE_DEADLINE`, so the source
-/// answers all forty pages and the walk ends exhausted.
+/// Mutants: `next_request` gives every page `PAGE_DEADLINE`, so the source
+/// answers all forty pages and the walk ends exhausted; the bound counts
+/// only the time each answer took, so the source answers six pages.
 #[test]
 fn a_walk_past_its_deadline_ends_unexhausted() -> TestResult {
     let a = op(0x10)?;
@@ -2065,22 +2071,28 @@ fn a_walk_past_its_deadline_ends_unexhausted() -> TestResult {
     for at in 0u32..10_000 {
         source.serve(&url, list_id, at.to_be_bytes().to_vec())?;
     }
-    let slow = PAGE_DEADLINE.saturating_sub(Duration::from_secs(1));
+    // Each page is answered 19 s after its query, and the caller spends
+    // 10 s between an answer and its next query: 29 s of wall time per page.
+    let answer = Duration::from_secs(19);
+    let work = Duration::from_secs(10);
     let mut state = NodeListState::default();
     let mut run = RefreshRun::new(&pointer(&ctx, &[NODE], 1)?, &state);
     let mut answered_pages = 0;
-    while let Some(request) = run.next_request() {
-        let read = if request.deadline > slow {
+    let mut now = Duration::ZERO;
+    while let Some(request) = run.next_request(now) {
+        let read = if request.deadline > answer {
             answered_pages += 1;
-            PageRead::Answered {
-                page: block_on(source.query_page(&request.url, request.query)),
-                took: slow,
-            }
+            now += answer;
+            answered(block_on(source.query_page(&request.url, request.query)))
         } else {
+            now += request.deadline;
             PageRead::PastDeadline
         };
-        run.feed(read)?;
+        run.feed(read, now)?;
+        now += work;
     }
+    // Four pages bring the walk to 116 s of wall time, so the fifth has 4 s
+    // left. A bound that counted only the 19 s answers would answer six.
     assert_eq!(answered_pages, 4);
     let report = run.finish(&mut state, SystemTime::now());
     assert!(

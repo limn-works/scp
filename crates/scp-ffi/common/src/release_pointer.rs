@@ -37,6 +37,16 @@ impl ReleasePointerRefused {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl ReleasePointerRefused {
+    /// The refusal of a literal whose `min_list_sequence` is 0, for the
+    /// bridges' tests of the error class each raises for a refused pointer.
+    #[must_use]
+    pub const fn min_list_sequence_zero() -> Self {
+        Self(NodeListPointerError::MinListSequenceZero)
+    }
+}
+
 /// Judges this build's `NODE_LIST_POINTER`: `Ok` for a build with no
 /// pointer or with one the constructor accepts.
 ///

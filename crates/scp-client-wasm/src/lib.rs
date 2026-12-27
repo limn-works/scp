@@ -365,6 +365,72 @@ impl WasmScpClient {
         socket: crate::socket::JsSocket,
         node_sockets: crate::node_list::JsNodeSocketPort,
     ) -> Result<Self, JsValue> {
+        Ok(Self {
+            inner: map_err(ScpClient::new(Self::js_config(
+                custody,
+                storage,
+                socket,
+                node_sockets,
+            )?))?,
+        })
+    }
+
+    /// The constructor of [`Self::from_js`] under a test pointer whose one
+    /// bootstrap node is `bootstrap` and whose `genesis_hash` is
+    /// `genesis_hash`, so the launch cadence opens a node socket through
+    /// `node_sockets`. The pointer is built by the test constructor
+    /// `NodeListPointer::with_any_address`, so a test names its node by
+    /// host. Compiled only into the `testing` build the TypeScript suite
+    /// loads, which no shipped artifact enables.
+    ///
+    /// # Errors
+    ///
+    /// `[SCP-VALID-7028]` when `bootstrap` is no node URL, `genesis_hash`
+    /// is not 32 bytes, or the test constructor refuses the pair, and every
+    /// error of [`Self::from_js`].
+    #[wasm_bindgen(js_name = "fromJsUnderTestPointer")]
+    #[cfg(all(target_arch = "wasm32", feature = "testing"))]
+    pub fn from_js_under_test_pointer(
+        custody: crate::custody::JsKeyCustody,
+        storage: crate::storage::JsStorage,
+        socket: crate::socket::JsSocket,
+        node_sockets: crate::node_list::JsNodeSocketPort,
+        bootstrap: &str,
+        genesis_hash: &[u8],
+    ) -> Result<Self, JsValue> {
+        let refused =
+            |what: &str| JsValue::from_str(&format!("[{WASM_INPUT_VALIDATION_CODE}] {what}"));
+        let url =
+            scp_did::NodeUrl::new(bootstrap).map_err(|_| refused("bootstrap is no node URL"))?;
+        let genesis_hash = <[u8; 32]>::try_from(genesis_hash)
+            .map_err(|_| refused("genesis_hash must be 32 bytes"))?;
+        let pointer = scp_protocol::node::NodeListPointer::with_any_address(
+            scp_protocol::node::NodeListPointerConfig {
+                genesis_hash,
+                bootstrap: vec![url],
+                min_list_sequence: 1,
+            },
+        )
+        .map_err(|_| refused("the test constructor refused the test pointer"))?;
+        Ok(Self {
+            inner: map_err(ScpClient::with_node_list_pointer(
+                Self::js_config(custody, storage, socket, node_sockets)?,
+                pointer,
+            ))?,
+        })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WasmScpClient {
+    /// The driver config over the JS-injected dependencies, with the
+    /// hardened clock and the browser timer built here.
+    fn js_config(
+        custody: crate::custody::JsKeyCustody,
+        storage: crate::storage::JsStorage,
+        socket: crate::socket::JsSocket,
+        node_sockets: crate::node_list::JsNodeSocketPort,
+    ) -> Result<ScpClientConfig, JsValue> {
         let signer: Arc<dyn Signer> = Arc::new(crate::custody::JsSigner::from_custody(custody)?);
         let storage: Arc<dyn Storage> = Arc::new(crate::storage::JsStorageAdapter::new(storage));
         // The clock is built HERE, hardened, and never injected — see `from_parts`
@@ -378,18 +444,19 @@ impl WasmScpClient {
         // browser's own task queue, never on one a caller injects.
         let timer: std::sync::Arc<dyn NodeListTimer> =
             std::sync::Arc::new(crate::node_list::WasmTimer);
-        Ok(Self {
-            inner: map_err(ScpClient::new(ScpClientConfig {
-                signer,
-                storage,
-                clock,
-                relay_sink,
-                node_sockets,
-                timer,
-            }))?,
+        Ok(ScpClientConfig {
+            signer,
+            storage,
+            clock,
+            relay_sink,
+            node_sockets,
+            timer,
         })
     }
+}
 
+#[wasm_bindgen]
+impl WasmScpClient {
     /// Runs one node-list refresh now (`09-security-model.md` §9.6.3 "The
     /// fetch"), beside the cadence the client runs at launch and once per
     /// `SELF_OBSERVATION_INTERVAL`. Resolves to `null` in a build that

@@ -42,8 +42,9 @@
 //! (`09-security-model.md` §9.18.17, §9.7.4.2 R9): it races each page
 //! against a sleep of the [`NodeListTimer`] for the deadline the
 //! [`RefreshRun`] names, started when the reader sends the query and never
-//! restarted by a frame the socket receives, and it hands the run the time
-//! each answer took, from which the run applies the walk bound. A source
+//! restarted by a frame the socket receives, and it hands the run the
+//! timer's reading at each request and each answer, from which the run
+//! bounds the walk's wall time from its first query. A source
 //! past either bound is dropped for that refresh with a
 //! [`scp_protocol::node::ReadFailure`]. The embedder's socket port holds no
 //! timer.
@@ -142,7 +143,9 @@ impl NodeSocketId {
 /// with that id, and reports the socket's end through
 /// [`ScpClient::node_socket_ended`](crate::ScpClient::node_socket_ended)
 /// with that id. The port holds no timer: the client owns each page's
-/// deadline.
+/// deadline. Neither `open` nor a returned sink's `send` calls
+/// [`ScpClient::close`](crate::ScpClient::close), which waits for a page
+/// that is starting to finish sending its QUERY.
 pub trait NodeSocketPort: Send + Sync {
     /// Opens a socket to `url` under the id `socket`, and returns the sink
     /// that writes to it. The sink MAY buffer frames sent before the socket
@@ -305,6 +308,12 @@ struct InboxState {
 #[derive(Clone, Default)]
 pub struct NodeInbox {
     state: Arc<Mutex<InboxState>>,
+    /// Held from a page's closed check until its QUERY is sent, and by
+    /// [`Self::close`] before it marks the inbox closed, so a close and a
+    /// page's start never interleave: once `close` returns, no QUERY
+    /// starts and every socket a page opened was handed back for closing.
+    /// Taken before `state`, never after it.
+    sending: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for NodeInbox {
@@ -331,6 +340,12 @@ impl NodeInbox {
 
     fn lock(&self) -> MutexGuard<'_, InboxState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The gate a page holds while it starts and [`Self::close`] holds
+    /// while it closes.
+    fn gate(&self) -> MutexGuard<'_, ()> {
+        self.sending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Takes `message`, which arrived on the node socket `socket`, when it
@@ -413,7 +428,12 @@ impl NodeInbox {
     /// Closes the inbox for good: the page in flight fails with
     /// [`NodePageError::Closed`], and the ids of the sockets it held open
     /// are returned for the port to close.
+    ///
+    /// It first waits for a page that is starting to send its QUERY, so the
+    /// socket that page opened is among the ids returned, and no page
+    /// starts after it. A port's `open` or a sink's `send` must not call it.
     pub(crate) fn close(&self) -> Vec<NodeSocketId> {
+        let gate = self.gate();
         let mut state = self.lock();
         state.closed = true;
         let open = std::mem::take(&mut state.open);
@@ -423,6 +443,7 @@ impl NodeInbox {
             .filter(|page| page.answer.is_none())
             .and_then(|page| page.settle(Err(NodePageError::Closed)));
         drop(state);
+        drop(gate);
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -570,7 +591,14 @@ impl NodeSocketSource {
 
     /// Judges `url`, sends the QUERY for `query` on its socket, and returns
     /// the `ref` the page in flight answers to.
+    ///
+    /// The inbox's gate is held from the closed check until the QUERY is
+    /// sent, so a [`NodeInbox::close`] on another thread either comes first,
+    /// and this page fails [`NodePageError::Closed`] before it opens a
+    /// socket, or waits until the QUERY is sent and then closes the socket
+    /// it went out on.
     fn send_query(&self, url: &NodeUrl, query: PageQuery) -> Result<String, NodePageError> {
+        let gate = self.inbox.gate();
         if self.inbox.is_closed() {
             return Err(NodePageError::Closed);
         }
@@ -611,6 +639,7 @@ impl NodeSocketSource {
             self.inbox.abandon(&ref_id);
             return Err(error);
         }
+        drop(gate);
         Ok(ref_id)
     }
 
@@ -858,8 +887,8 @@ pub type TimerFuture = Pin<Box<dyn Future<Output = ()>>>;
 /// the timer `Sync`, so the client stays `Send + Sync` there; on wasm32
 /// neither need be, as a browser promise is not `Send` and the tab runs one
 /// thread ([`TimerBounds`]). The reader times each page with it:
-/// [`Self::sleep`] is the page's deadline, and two readings of
-/// [`Self::now`] measure how long its answer took.
+/// [`Self::sleep`] is the page's deadline, and [`Self::now`] is the reading
+/// the refresh run measures the walk's wall time with.
 pub trait NodeListTimer: TimerBounds {
     /// A future that completes `duration` after the call.
     fn sleep(&self, duration: Duration) -> TimerFuture;
@@ -1087,8 +1116,7 @@ impl NodeListReader {
         let _scope = RefreshScope(&self.source);
         let mut state = self.held();
         let mut run = RefreshRun::new(&self.pointer, &state);
-        while let Some(request) = run.next_request() {
-            let sent = timer.now();
+        while let Some(request) = run.next_request(timer.now()) {
             let answer = Deadlined {
                 page: self.source.page(&request.url, request.query),
                 deadline: timer.sleep(request.deadline),
@@ -1097,13 +1125,10 @@ impl NodeListReader {
             if self.source.inbox.is_closed() {
                 return Err(NodeListReadError::Closed);
             }
-            let read = answer.map_or(PageRead::PastDeadline, |page| PageRead::Answered {
-                page,
-                took: timer.now().saturating_sub(sent),
-            });
+            let read = answer.map_or(PageRead::PastDeadline, |page| PageRead::Answered { page });
             // The run named the page just read, so it takes the answer; a
             // refusal ends the reads, and finish reports the rest short.
-            if run.feed(read).is_err() {
+            if run.feed(read, timer.now()).is_err() {
                 break;
             }
         }

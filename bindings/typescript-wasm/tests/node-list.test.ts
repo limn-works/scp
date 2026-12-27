@@ -7,16 +7,19 @@
  */
 
 import { beforeAll, expect, test } from "bun:test";
-import { encode } from "@msgpack/msgpack";
+import { decode, encode } from "@msgpack/msgpack";
 import {
   ContextError,
   InMemoryStorage,
+  type JsNodeSocketPort,
   ScpBrowserClient,
   ValidationError,
   type WebSocketLike,
+  WebSocketNodeSocketPort,
 } from "../src/index";
 import { loadRealWasm } from "./support/load-wasm";
 import { stubCustody, stubNodeSockets } from "./support/stubs";
+import { clientUnderTestPointer, TEST_NODE, until } from "./support/test-pointer";
 
 const DID = "did:key:z6MkNodeListWrapperFixtureAAAAAAAAAAAAAAAA";
 
@@ -94,7 +97,7 @@ class ClosingWebSocket implements WebSocketLike {
   }
 }
 
-test("close ends the node-list reading and closes the client's sockets", async () => {
+test("close closes a connect()ed client's relay socket", async () => {
   const sockets: ClosingWebSocket[] = [];
   const c = await ScpBrowserClient.connect({
     custody: stubCustody(DID),
@@ -108,9 +111,56 @@ test("close ends the node-list reading and closes the client's sockets", async (
     reconnect: { enabled: false },
   });
   c.close();
-  const opened = sockets.length;
-  expect(opened).toBeGreaterThan(0);
+  expect(sockets.length).toBeGreaterThan(0);
   expect(sockets.every((ws) => ws.closed)).toBe(true);
+  c.close();
+});
+
+/**
+ * A node-socket port that records each socket it opens, each QUERY frame
+ * sent on it, and each close.
+ */
+function recordingNodeSockets(): {
+  port: JsNodeSocketPort;
+  opened: bigint[];
+  sent: { socket: bigint; frame: Uint8Array }[];
+  closed: bigint[];
+} {
+  const opened: bigint[] = [];
+  const sent: { socket: bigint; frame: Uint8Array }[] = [];
+  const closed: bigint[] = [];
+  return {
+    port: {
+      open: (_url, socket) => {
+        opened.push(socket);
+        return { send: (frame) => sent.push({ socket, frame }) };
+      },
+      close: (socket) => closed.push(socket),
+    },
+    opened,
+    sent,
+    closed,
+  };
+}
+
+// Mutant: close() skips the wasm close, so the node socket the launch cadence
+// opened stays open.
+test("close ends the node-list reading and closes the client's node sockets", async () => {
+  const nodeSockets: ClosingWebSocket[] = [];
+  const managed = new WebSocketNodeSocketPort({
+    createWebSocket: (url) => {
+      const ws = new ClosingWebSocket(url);
+      nodeSockets.push(ws);
+      return ws;
+    },
+  });
+  managed.attach({ onFrame: () => {}, onEnded: () => {} });
+  const c = await clientUnderTestPointer(DID, managed, managed);
+  await until(() => nodeSockets.length === 1);
+  expect(nodeSockets[0]?.url).toBe(TEST_NODE);
+  expect(nodeSockets[0]?.closed).toBe(false);
+  c.close();
+  expect(nodeSockets.every((ws) => ws.closed)).toBe(true);
   let caught: unknown;
   try {
     await c.refreshNodeList();
@@ -120,28 +170,43 @@ test("close ends the node-list reading and closes the client's sockets", async (
   expect(caught).toBeInstanceOf(ContextError);
   expect((caught as ContextError).code).toBe("SCP-CTX-2159");
   // No socket opened and no query sent after the close.
-  expect(sockets.length).toBe(opened);
-  expect(sockets.every((ws) => ws.sent.length === 0)).toBe(true);
+  expect(nodeSockets.length).toBe(1);
+  expect(nodeSockets.every((ws) => ws.sent.length === 0)).toBe(true);
   c.close();
 });
 
+// Mutant: close() skips the wasm close, so the refresh in flight keeps its
+// socket and waits out its page deadline.
 test("a client closed during a refresh rejects that refresh", async () => {
-  const c = client();
+  const nodes = recordingNodeSockets();
+  const c = await clientUnderTestPointer(DID, nodes.port);
+  // The launch cadence's refresh sends its QUERY; answering it with an empty
+  // page ends that refresh, which closes its socket.
+  await until(() => nodes.sent.length === 1);
+  const first = nodes.sent[0];
+  if (first === undefined) {
+    throw new Error("no QUERY was sent");
+  }
+  const query = decode(first.frame) as { ref: string };
+  c.handleNodeFrame(
+    first.socket,
+    encode({ op: "EVENT", ref: query.ref, type: "query_complete", count: 0 }),
+  );
+  await until(() => nodes.closed.length === 1);
+  // A caller's refresh now opens a socket of its own and sends its QUERY.
   const refresh = c.refreshNodeList();
+  await until(() => nodes.sent.length === 2);
+  expect(nodes.opened.length).toBe(2);
   c.close();
+  expect(nodes.closed).toEqual(nodes.opened);
   let outcome: unknown;
   try {
     outcome = await refresh;
   } catch (e) {
     outcome = e;
   }
-  // A build with no pointer resolves at once; one with a pointer rejects the
-  // refresh in flight with SCP-CTX-2159, or SCP-CTX-2158 when the launch
-  // cadence held it.
-  if (outcome !== null) {
-    expect(outcome).toBeInstanceOf(ContextError);
-    expect(["SCP-CTX-2158", "SCP-CTX-2159"]).toContain((outcome as ContextError).code);
-  }
+  expect(outcome).toBeInstanceOf(ContextError);
+  expect((outcome as ContextError).code).toBe("SCP-CTX-2159");
   let after: unknown;
   try {
     await c.refreshNodeList();
@@ -149,6 +214,8 @@ test("a client closed during a refresh rejects that refresh", async () => {
     after = e;
   }
   expect((after as ContextError).code).toBe("SCP-CTX-2159");
+  expect(nodes.opened.length).toBe(2);
+  expect(nodes.sent.length).toBe(2);
 });
 
 test("using closes the client on scope exit", async () => {

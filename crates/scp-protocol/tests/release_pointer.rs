@@ -148,7 +148,7 @@ fn every_fixture_gets_the_verdict_its_rule_gives() -> TestResult {
                 bootstrap: &urls,
                 min_list_sequence: *min_list_sequence,
             });
-        let got = check_release(literal.as_ref()).map(|_| ());
+        let got = check_release(literal.as_ref());
         assert_eq!(&got, verdict, "{case}");
     }
     Ok(())
@@ -160,7 +160,7 @@ fn every_fixture_gets_the_verdict_its_rule_gives() -> TestResult {
 /// since an SDK release carries a pointer (§9.6.4).
 #[test]
 fn the_build_pointer_passes_the_release_gate() -> TestResult {
-    let verdict = check_release(NODE_LIST_POINTER.as_ref()).map(|_| ());
+    let verdict = check_release(NODE_LIST_POINTER.as_ref());
     match verdict {
         Ok(()) => Ok(()),
         Err(ReleaseRefusal::Absent) if std::env::var_os(RELEASE_GATE).is_none() => Ok(()),
@@ -173,9 +173,44 @@ fn the_build_pointer_passes_the_release_gate() -> TestResult {
 /// The types that carry a pointer.
 const POINTER_TYPES: [&str; 3] = ["NodeListPointer", "NodeListPointerConfig", "ReleasePointer"];
 
-/// The pointer domain, whose functions take the pointer they judge or
-/// accept under.
+/// The pointer domain, `scp-protocol`'s `node` module: its production
+/// entries that take a pointer are exactly those [`DOMAIN_ENTRIES`] names.
 const POINTER_DOMAIN: &str = "crates/scp-protocol/src/node/";
+
+/// The production entries of the pointer domain that take a pointer from
+/// their caller: the file, the function, and why it may. Outside this crate
+/// a production build gets a `NodeListPointer` only from `release_pointer`,
+/// because `NodeListPointer::new` and `with_any_address` compile only for
+/// tests and the conversion of a literal is private to the crate; so a
+/// function here that takes a `NodeListPointer` reads under the build's
+/// pointer or a test's, never under one a production caller chose. A new
+/// entry in the domain fails the scan until it is listed here with its
+/// reason.
+const DOMAIN_ENTRIES: [(&str, &str, &str); 4] = [
+    (
+        "crates/scp-protocol/src/node/accept/refresh.rs",
+        "new",
+        "`RefreshRun::new` runs a refresh under a held NodeListPointer, which a production \
+         caller outside this crate has only from `release_pointer`",
+    ),
+    (
+        "crates/scp-protocol/src/node/accept/persist.rs",
+        "decode",
+        "`NodeListState::decode` reads the state stored under a held NodeListPointer, which a \
+         production caller outside this crate has only from `release_pointer`",
+    ),
+    (
+        "crates/scp-protocol/src/node/pointer.rs",
+        "check_release",
+        "the release gate's verdict on a literal; it returns no pointer",
+    ),
+    (
+        "crates/scp-protocol/src/node/pointer.rs",
+        "release_pointer_of",
+        "the bridges' verdict on a literal, which `release_pointer` makes of the constant; it \
+         returns no pointer",
+    ),
+];
 
 /// The one file that declares `NODE_LIST_POINTER`.
 const POINTER_HOME: &str = "crates/scp-protocol/src/node/pointer.rs";
@@ -226,15 +261,31 @@ fn takes_pointer(sig: &syn::Signature) -> bool {
 }
 
 /// What the scan found: where each `NODE_LIST_POINTER` and other pointer
-/// constant is declared, and each production entry that takes a pointer.
+/// constant is declared, each production entry that takes a pointer, and
+/// each listed domain entry it found.
 #[derive(Default)]
 struct Scan {
     constants: Vec<String>,
     other_constants: Vec<String>,
     entries: Vec<String>,
+    listed: Vec<(String, String)>,
 }
 
 impl Scan {
+    /// Records the entry `name` of kind `kind` in `file`: a listed domain
+    /// entry is kept apart, every other one fails the scan.
+    fn entry(&mut self, file: &str, kind: &str, name: &syn::Ident) {
+        let name = name.to_string();
+        if DOMAIN_ENTRIES
+            .iter()
+            .any(|(home, listed, _)| *home == file && *listed == name)
+        {
+            self.listed.push((file.to_owned(), name));
+        } else {
+            self.entries.push(format!("{file}: {kind} {name}"));
+        }
+    }
+
     fn constant(&mut self, file: &str, name: &syn::Ident, ty: &syn::Type) {
         if name == "NODE_LIST_POINTER" {
             self.constants.push(file.to_owned());
@@ -244,7 +295,7 @@ impl Scan {
     }
 
     /// Scans `items` of `file`; `production` is false inside test-gated
-    /// code and in the pointer domain, where only constants are counted.
+    /// code, where only constants are counted.
     fn items(&mut self, file: &str, items: &[syn::Item], production: bool) {
         for item in items {
             match item {
@@ -256,7 +307,7 @@ impl Scan {
                         && matches!(item.vis, syn::Visibility::Public(_))
                         && takes_pointer(&item.sig)
                     {
-                        self.entries.push(format!("{file}: fn {}", item.sig.ident));
+                        self.entry(file, "fn", &item.sig.ident);
                     }
                 }
                 syn::Item::Impl(block) => {
@@ -276,8 +327,7 @@ impl Scan {
                                     && public
                                     && takes_pointer(&item.sig)
                                 {
-                                    self.entries
-                                        .push(format!("{file}: method {}", item.sig.ident));
+                                    self.entry(file, "method", &item.sig.ident);
                                 }
                             }
                             _ => {}
@@ -292,8 +342,7 @@ impl Scan {
                             && !test_gated(&method.attrs)
                             && takes_pointer(&method.sig)
                         {
-                            self.entries
-                                .push(format!("{file}: trait method {}", method.sig.ident));
+                            self.entry(file, "trait method", &method.sig.ident);
                         }
                     }
                 }
@@ -302,7 +351,21 @@ impl Scan {
                         matches!(field.vis, syn::Visibility::Public(_)) && names_pointer(&field.ty)
                     });
                     if production && !test_gated(&item.attrs) && pointer_field {
-                        self.entries.push(format!("{file}: struct {}", item.ident));
+                        self.entry(file, "struct", &item.ident);
+                    }
+                }
+                syn::Item::Enum(item) => {
+                    // A variant's fields are as public as the enum.
+                    let pointer_variant = item
+                        .variants
+                        .iter()
+                        .any(|variant| variant.fields.iter().any(|field| names_pointer(&field.ty)));
+                    if production
+                        && !test_gated(&item.attrs)
+                        && matches!(item.vis, syn::Visibility::Public(_))
+                        && pointer_variant
+                    {
+                        self.entry(file, "enum", &item.ident);
                     }
                 }
                 syn::Item::Mod(module) => {
@@ -345,8 +408,9 @@ fn test_file(relative: &str) -> bool {
 
 /// The pointer has one source: `NODE_LIST_POINTER`, declared once in
 /// `node/pointer.rs` and held by no other constant; no production `pub`
-/// function, method, trait method or `pub` field outside the pointer
-/// domain takes a pointer from its caller.
+/// function, method, trait method, `pub` field or enum variant field takes
+/// a pointer from its caller, but the domain entries [`DOMAIN_ENTRIES`]
+/// lists, and each listed entry still exists.
 ///
 /// Mutants: a second `pub const NODE_LIST_POINTER` in another crate; a
 /// `pub fn new(storage, client, pointer: NodeListPointer)` outside
@@ -368,8 +432,7 @@ fn one_pointer_constant_and_no_caller_supplied_pointer() -> TestResult {
         );
         let parsed = syn::parse_file(&std::fs::read_to_string(path)?)
             .map_err(|error| format!("{relative}: {error}"))?;
-        let production = !test_file(&relative) && !relative.starts_with(POINTER_DOMAIN);
-        let production = production && !test_gated(&parsed.attrs);
+        let production = !test_file(&relative) && !test_gated(&parsed.attrs);
         scan.items(&relative, &parsed.items, production);
     }
     assert_eq!(scan.constants, vec![POINTER_HOME.to_owned()]);
@@ -379,6 +442,22 @@ fn one_pointer_constant_and_no_caller_supplied_pointer() -> TestResult {
         scan.other_constants
     );
     assert!(scan.entries.is_empty(), "{:?}", scan.entries);
+    let mut listed: Vec<(String, String)> = DOMAIN_ENTRIES
+        .iter()
+        .map(|(file, name, _)| ((*file).to_owned(), (*name).to_owned()))
+        .collect();
+    listed.sort();
+    scan.listed.sort();
+    scan.listed.dedup();
+    assert_eq!(
+        scan.listed, listed,
+        "a listed domain entry no longer exists"
+    );
+    assert!(
+        DOMAIN_ENTRIES
+            .iter()
+            .all(|(file, _, reason)| file.starts_with(POINTER_DOMAIN) && !reason.is_empty())
+    );
     Ok(())
 }
 
@@ -393,7 +472,8 @@ fn the_pointer_scan_refuses_each_mutant() -> TestResult {
          pub fn new(pointer: NodeListPointer) {}
          pub struct Config { pub pointer: Option<NodeListPointer> }
          impl Network { pub fn with(&self, config: NodeListPointerConfig) {} }
-         pub trait Build { fn build(pointer: &NodeListPointer); }",
+         pub trait Build { fn build(pointer: &NodeListPointer); }
+         pub enum Source { Release, Custom(NodeListPointer) }",
     )?;
     scan.items("crates/x/src/lib.rs", &mutants.items, true);
     assert_eq!(scan.constants, vec!["crates/x/src/lib.rs".to_owned()]);
@@ -401,7 +481,34 @@ fn the_pointer_scan_refuses_each_mutant() -> TestResult {
         scan.other_constants,
         vec!["crates/x/src/lib.rs: SECOND".to_owned()]
     );
-    assert_eq!(scan.entries.len(), 4, "{:?}", scan.entries);
+    assert_eq!(scan.entries.len(), 5, "{:?}", scan.entries);
+    assert!(
+        scan.entries
+            .contains(&"crates/x/src/lib.rs: enum Source".to_owned())
+    );
+
+    // In the domain, a listed entry is kept apart and an unlisted one fails.
+    let mut domain = Scan::default();
+    let entries = syn::parse_file(
+        "impl RefreshRun { pub fn new(pointer: &NodeListPointer, state: &State) -> Self { todo!() } }
+         pub fn run_under(pointer: &NodeListPointer) {}",
+    )?;
+    domain.items(
+        "crates/scp-protocol/src/node/accept/refresh.rs",
+        &entries.items,
+        true,
+    );
+    assert_eq!(
+        domain.listed,
+        vec![(
+            "crates/scp-protocol/src/node/accept/refresh.rs".to_owned(),
+            "new".to_owned()
+        )]
+    );
+    assert_eq!(
+        domain.entries,
+        vec!["crates/scp-protocol/src/node/accept/refresh.rs: fn run_under".to_owned()]
+    );
 
     let mut clean = Scan::default();
     let passing = syn::parse_file(

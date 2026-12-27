@@ -142,21 +142,18 @@ where
         let _one = self.list.refreshing.lock().await;
         let mut state = self.held();
         let mut run = RefreshRun::new(&self.list.pointer, &state);
-        while let Some(request) = run.next_request() {
-            // The page's deadline runs from the send and nothing extends it;
-            // the run sums each answer's time into the source's walk bound
-            // (`09-security-model.md` §9.18.17, §9.7.4.2 R9).
-            let sent = tokio::time::Instant::now();
+        // The page's deadline runs from the send and nothing extends it; the
+        // run bounds each walk's wall time from its first query on this
+        // clock (`09-security-model.md` §9.18.17, §9.7.4.2 R9).
+        let origin = tokio::time::Instant::now();
+        while let Some(request) = run.next_request(origin.elapsed()) {
             let answer = tokio::time::timeout(
                 request.deadline,
                 self.network.client.query_page(&request.url, request.query),
             )
             .await;
             let read = if let Ok(page) = answer {
-                PageRead::Answered {
-                    page,
-                    took: sent.elapsed(),
-                }
+                PageRead::Answered { page }
             } else {
                 tracing::warn!(
                     url = request.url.as_str(),
@@ -164,7 +161,7 @@ where
                 );
                 PageRead::PastDeadline
             };
-            if let Err(error) = run.feed(read) {
+            if let Err(error) = run.feed(read, origin.elapsed()) {
                 // The run named the page just read, so it takes the answer;
                 // a refusal ends the reads, and finish reports the rest short.
                 tracing::error!(%error, "the node-list refresh refused a page it named");

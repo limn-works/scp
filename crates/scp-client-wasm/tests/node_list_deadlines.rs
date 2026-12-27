@@ -6,7 +6,7 @@
 //! when a test advances it, and its node sockets go to a scripted node
 //! whose answers the test hands to `ScpClient::handle_node_frame`. The
 //! page deadline runs from the send and no received frame restarts it;
-//! the walk bound sums the time each answered page took.
+//! the walk bound runs on the timer's clock from the walk's first query.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;

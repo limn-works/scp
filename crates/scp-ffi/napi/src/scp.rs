@@ -294,13 +294,11 @@ impl Scp {
             }
         };
         // FAIL CLOSED (spec §17.6): a failed durable-backend open surfaces as a
-        // JS-thrown ValidationError rather than a silent in-memory fallback.
-        let bi = NapiBridgeInstance::with_storage_napi(storage).map_err(|e| {
-            napi::Error::from(ScpNapiError::Validation {
-                message: e.to_string(),
-                code: e.code().to_owned(),
-            })
-        })?;
+        // JS-thrown ValidationError rather than a silent in-memory fallback,
+        // and a refused release pointer as an IdentityError carrying
+        // `SCP-IDENT-1138` (spec 09 §9.6.4).
+        let bi = NapiBridgeInstance::with_storage_napi(storage)
+            .map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
         Ok(Self {
             inner: Arc::new(bi),
         })

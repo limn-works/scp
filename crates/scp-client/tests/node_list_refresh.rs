@@ -428,16 +428,15 @@ fn native(nodes: &Scripted, pointer: &NodeListPointer) -> TestResult<NodeListSta
     let mut state = NodeListState::default();
     let mut run = RefreshRun::new(pointer, &state);
     let mut cx = Context::from_waker(Waker::noop());
-    while let Some(request) = run.next_request() {
+    while let Some(request) = run.next_request(Duration::ZERO) {
         let Poll::Ready(page) = pin!(nodes.query_page(&request.url, request.query)).poll(&mut cx)
         else {
             return Err("the scripted port answers at once".into());
         };
-        let read = PageRead::Answered {
-            page,
-            took: Duration::ZERO,
-        };
-        if run.feed(read).is_err() {
+        if run
+            .feed(PageRead::Answered { page }, Duration::ZERO)
+            .is_err()
+        {
             break;
         }
     }
@@ -1608,7 +1607,8 @@ fn a_source_slow_inside_the_deadline_is_dropped_at_the_walk_deadline() -> TestRe
     };
     assert_eq!(answered, 4);
     assert_eq!(list_queries(&nodes, &ctx), 5);
-    // Four answered pages took 116 s, so the fifth had 4 s of the walk left.
+    // The walk ran 116 s on the timer's clock by the fifth query, so the
+    // fifth page had 4 s of the walk left.
     assert_eq!(timer.now(), SLOW * 5);
     assert!(SLOW * 4 < WALK_DEADLINE && SLOW * 5 > WALK_DEADLINE);
     assert!(
@@ -1710,5 +1710,140 @@ fn closing_the_client_between_refreshes_ends_the_cadence() -> TestResult {
     assert_eq!(locked(&nodes.0.queries).len(), queries);
     assert_eq!(nodes.opens().len(), opens);
     assert_eq!(client.node_list().map(|list| list.sequence()), Some(1));
+    Ok(())
+}
+
+/// A sink that holds its first QUERY: it reports that it was entered,
+/// then waits for the test's release before the scripted node takes the
+/// QUERY, so the QUERY is recorded only once the release comes.
+struct HeldSocket {
+    inner: Arc<dyn RelaySink>,
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl RelaySink for HeldSocket {
+    fn send(&self, frame: Vec<u8>) -> Result<(), String> {
+        let entered = locked(&self.entered).take();
+        if let Some(entered) = entered {
+            entered.send(()).map_err(|e| e.to_string())?;
+            locked(&self.release).recv().map_err(|e| e.to_string())?;
+        }
+        self.inner.send(frame)
+    }
+}
+
+/// A port over `nodes` whose first socket holds its first QUERY.
+struct Holding {
+    nodes: Scripted,
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl NodeSocketPort for Holding {
+    fn open(&self, url: &NodeUrl, socket: NodeSocketId) -> Result<Arc<dyn RelaySink>, String> {
+        let inner = self.nodes.open(url, socket)?;
+        let Some(release) = locked(&self.release).take() else {
+            return Ok(inner);
+        };
+        Ok(Arc::new(HeldSocket {
+            inner,
+            entered: Mutex::new(locked(&self.entered).take()),
+            release: Mutex::new(release),
+        }))
+    }
+
+    fn close(&self, socket: NodeSocketId) {
+        self.nodes.close(socket);
+    }
+}
+
+/// `ScpClient::close` on one thread while a refresh on another thread is
+/// sending its QUERY: the close waits until the QUERY is sent, and when it
+/// returns the socket the QUERY went out on is closed and no QUERY goes
+/// out after it, on the injected clock's next interval included.
+///
+/// Mutant: `send_query` takes no gate, so the close returns while the
+/// QUERY is held and the QUERY is sent after the close returned.
+#[test]
+fn a_close_on_another_thread_waits_for_the_query_being_sent() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(&a)?;
+    let nodes = Scripted::default();
+    serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let timer = Arc::new(ManualTimer::default());
+    let client = ScpClient::with_node_list_pointer(
+        ScpClientConfig {
+            signer: Arc::new(LocalSigner::active(DID)),
+            storage: Arc::new(MemoryStorage::new()),
+            clock: Arc::new(TestClock::new(NOW_SECS)),
+            relay_sink: Arc::new(NoParticipantSocket),
+            node_sockets: Arc::new(Holding {
+                nodes: nodes.clone(),
+                entered: Mutex::new(Some(entered_tx)),
+                release: Mutex::new(Some(release_rx)),
+            }),
+            timer: Arc::clone(&timer) as Arc<dyn NodeListTimer>,
+        },
+        ctx.pointer(&[NODE])?,
+    )?;
+    let (client, nodes_ref) = (&client, &nodes);
+    // The refresh keeps its future until the close returned, so the
+    // future's drop, which closes the sockets the refresh holds, cannot
+    // stand in for the close.
+    let (finish_tx, finish) = std::sync::mpsc::channel::<()>();
+    let (held, waited, seen, polled) = std::thread::scope(|scope| {
+        let refresh = scope.spawn(move || {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut future = pin!(client.refresh_node_list());
+            let polled = matches!(
+                future.as_mut().poll(&mut cx),
+                Poll::Pending | Poll::Ready(Err(scp_client::ClientError::ClientClosed))
+            );
+            let finished = finish.recv().is_err();
+            polled && finished
+        });
+        let held = entered.recv_timeout(Duration::from_secs(30)).is_ok();
+        let (returned_tx, returned) = std::sync::mpsc::channel::<()>();
+        let closer = scope.spawn(move || {
+            client.close();
+            let seen = (locked(&nodes_ref.0.queries).len(), nodes_ref.closes());
+            drop(returned_tx);
+            seen
+        });
+        // The closer drops its sender once `close` returns, so a close
+        // that returns while the QUERY is held ends this wait early.
+        let waited = matches!(
+            returned.recv_timeout(Duration::from_millis(200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        let released = release.send(());
+        let seen = closer.join();
+        drop(finish_tx);
+        (held && released.is_ok(), waited, seen, refresh.join())
+    });
+    assert!(held, "the refresh's first QUERY was held");
+    assert!(waited, "the close waited for the QUERY being sent");
+    assert!(
+        polled.is_ok_and(|polled| polled),
+        "the refresh waits or fails closed"
+    );
+    let (queries, closes) = seen.map_err(|_| "the closer panicked")?;
+    assert_eq!(
+        queries, 1,
+        "the held QUERY went out before the close returned"
+    );
+    let opened: Vec<NodeSocketId> = locked(&nodes.0.opens).iter().map(|(_, id)| *id).collect();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(
+        closes, opened,
+        "every socket was closed when the close returned"
+    );
+    timer.advance(INTERVAL);
+    assert_eq!(timer.run(), 0, "the cadence's task ended");
+    assert_eq!(locked(&nodes.0.queries).len(), queries);
+    assert_eq!(nodes.opens().len(), 1);
     Ok(())
 }
