@@ -28,6 +28,7 @@ pub mod promotion;
 pub mod pseudonym;
 pub mod refusal_reason;
 pub mod roles;
+pub mod running_extension;
 pub mod state_machine;
 pub mod state_wrap;
 pub mod submission;
@@ -116,9 +117,9 @@ pub use governance::{
 #[cfg(any(test, feature = "testing"))]
 pub use governance::{GovernanceEngineRawKey, sign_vote};
 pub use group_context_extension::{
-    CREATION_TIMESTAMP_FUTURE_BOUND_SECS, GroupContextRefusal, LoadedContextState,
-    MAX_CREATION_TIMESTAMP_SECS, MAX_TTL_SECS, SCP_CONTEXT_EXTENSION_TYPE_ID,
-    ScpContextBindingError, ScpContextExtension, ScpContextGenesis, StateOrigin, verify_state,
+    ActorContextExtension, CREATION_TIMESTAMP_FUTURE_BOUND_SECS, GroupContextRefusal,
+    LoadedContextState, MAX_CREATION_TIMESTAMP_SECS, MAX_TTL_SECS, SCP_CONTEXT_EXTENSION_TYPE_ID,
+    ScpContextBindingError, ScpContextGenesis, StateOrigin, verify_state,
 };
 pub use host_assignment::{
     AnchoredAssignment, AssignmentInForce, AssignmentKeyField, AssignmentList, AssignmentListError,
@@ -165,6 +166,12 @@ pub use roles::{
     assign_role, builtin_admin, builtin_author, builtin_broadcast_roles, builtin_member,
     builtin_moderator, builtin_observer, builtin_roles, builtin_subscriber, check_ceiling,
     validate_role_definition,
+};
+pub use running_extension::{
+    CommitAuthor, ContextLeafCommit, ContextLeafCommitKind, ContextLeafKey, ContextLeafReplacement,
+    MAX_EXTENSION_EPOCH, RecordAfterUpdate, RunningField, RunningFieldError, RunningFields,
+    RunningFieldsDerivationError, ScpContextExtension, check_running_fields,
+    expected_running_fields,
 };
 pub use state_machine::transition;
 pub use submission::{
@@ -513,6 +520,13 @@ pub enum ContextError {
     /// rule 11).
     #[error("the Commit's group context extensions are refused: {0}")]
     GroupContextExtensionsRefused(group_context_extension::GroupContextRefusal),
+
+    /// A received Commit's `GroupContextExtensions` proposal commits a
+    /// running-context member of the `0xFF02` extension other than rule 11
+    /// derives, so the member does not merge it (spec 05 §5.13.3 rule 11,
+    /// §5.16.3 "Reserved fields").
+    #[error("the Commit's running-context fields are refused: {0}")]
+    CommitRunningFieldsRefused(running_extension::RunningFieldError),
 
     /// An operation was attempted that requires the context to be in the
     /// `Active` state, but the context is in a different state.

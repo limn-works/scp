@@ -1534,6 +1534,7 @@ pub const fn delivery_reached_verdict(error: &ContextError) -> bool {
         | ContextError::ContextExtensionRemoved
         | ContextError::CommitContextExtensionUndecodable(_)
         | ContextError::GroupContextExtensionsRefused(_)
+        | ContextError::CommitRunningFieldsRefused(_)
         | ContextError::ContextNotActive
         | ContextError::ContextClosed
         | ContextError::ContextExpired

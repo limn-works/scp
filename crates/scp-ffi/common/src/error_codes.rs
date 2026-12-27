@@ -811,6 +811,11 @@ pub const CTX_2155: &str = "SCP-CTX-2155";
 ///
 /// Maps from `ContextError::GroupContextExtensionsRefused`.
 pub const CTX_2156: &str = "SCP-CTX-2156";
+/// A received Commit commits a running-context member of the `0xFF02`
+/// extension other than rule 11 derives (spec 05 §5.13.3 rule 11, §5.16.3).
+///
+/// Maps from `ContextError::CommitRunningFieldsRefused`.
+pub const CTX_2157: &str = "SCP-CTX-2157";
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.

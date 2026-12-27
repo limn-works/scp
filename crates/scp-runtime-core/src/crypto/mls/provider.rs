@@ -696,7 +696,7 @@ impl NodeMlsFactory {
     /// #2148 (ADR-049 birth-into-actor): this is the production CREATE birth
     /// seam. It builds the context group through the `scp-mls` primitive
     /// ([`group::create_group_with_context`]) — the committed
-    /// [`ScpContextExtension`](scp_protocol::context::ScpContextExtension) is
+    /// [`ActorContextExtension`](scp_protocol::context::ActorContextExtension) is
     /// folded into the MLS key schedule and read back byte-identically by every
     /// joiner (because the group carries `0xFF02`, `OpenMLS` (`valn0502`) rejects
     /// any Add whose leaf does not declare `0xFF02` support — pooled key packages
@@ -720,7 +720,7 @@ impl NodeMlsFactory {
     /// MLS group creation fails.
     pub fn create_mls_group_with_context(
         &self,
-        context_extension: &scp_protocol::context::ScpContextExtension,
+        context_extension: &scp_protocol::context::ActorContextExtension,
         wrapping_public_key: &[u8; 65],
     ) -> Result<OwnedMlsCryptoState, ContextCreationError> {
         let credential = self.make_credential()?;
@@ -2838,7 +2838,9 @@ mod tests {
     }
 
     /// Root `scp_context_params` extension fixture for the provider create path.
-    fn provider_context_extension(context_id: &str) -> scp_protocol::context::ScpContextExtension {
+    fn provider_context_extension(
+        context_id: &str,
+    ) -> scp_protocol::context::ActorContextExtension {
         use scp_did::DID;
         use scp_protocol::context::GovernanceModelConfig;
         use scp_protocol::context::params::{CeilingPolicy, ContextMode};
@@ -2853,7 +2855,7 @@ mod tests {
             voting_window_secs: 86_400,
         };
         let ceiling = CapabilityCeiling::new([Capability::MessagesRead, Capability::MessagesWrite]);
-        scp_protocol::context::ScpContextExtension::for_root(
+        scp_protocol::context::ActorContextExtension::for_root(
             scp_protocol::context::ScpContextGenesis {
                 context_id: context_id.to_owned(),
                 creator_did: DID::from("did:dht:z6MkAlice".to_owned()),
@@ -2894,7 +2896,7 @@ mod tests {
         assert_eq!(
             read_back,
             Some(ctx_ext),
-            "created context group must carry the committed ScpContextExtension"
+            "created context group must carry the committed ActorContextExtension"
         );
     }
     // #2148 (ADR-049 birth-into-actor): DELETED provider-mechanic tests —

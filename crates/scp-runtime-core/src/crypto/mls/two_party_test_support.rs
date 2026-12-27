@@ -52,7 +52,7 @@ use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_protocol::context::governance::KeyResolver;
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
-use scp_protocol::context::{ContextMode, ContextParams, ScpContextExtension};
+use scp_protocol::context::{ActorContextExtension, ContextMode, ContextParams};
 use scp_protocol::crypto::sender_keys::SenderKeyDistributionMessage;
 use zeroize::Zeroizing;
 
@@ -153,8 +153,12 @@ fn joiner_params() -> ContextParams {
 /// Builds the creator-committed `scp_context_params` (`0xFF02`) extension for a
 /// ROOT context from `params`, committing `creator_did` (rule 8) exactly the way
 /// the creator write path does — so a matching-`params` join verifies.
-fn honest_ext(context_id: &str, creator_did: &str, params: &ContextParams) -> ScpContextExtension {
-    ScpContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
+fn honest_ext(
+    context_id: &str,
+    creator_did: &str,
+    params: &ContextParams,
+) -> ActorContextExtension {
+    ActorContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
         context_id: context_id.to_owned(),
         creator_did: DID::from(creator_did),
         creation_timestamp_secs: 1_700_000_000,

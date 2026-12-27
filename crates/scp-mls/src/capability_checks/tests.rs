@@ -19,7 +19,7 @@ use scp_platform::{CustodySigner, KeyCustody, KeyType};
 use scp_protocol::context::key_positions::{KeyPositions, LeafRole};
 use scp_protocol::context::params::{CeilingPolicy, ContextMode};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
-use scp_protocol::context::{GovernanceModelConfig, ScpContextExtension, ScpContextGenesis};
+use scp_protocol::context::{ActorContextExtension, GovernanceModelConfig, ScpContextGenesis};
 use tls_codec::Serialize as _;
 
 use super::*;
@@ -46,14 +46,14 @@ fn wrapping_key() -> [u8; 65] {
         .to_uncompressed()
 }
 
-fn context_extension() -> Result<ScpContextExtension, BoxError> {
+fn context_extension() -> Result<ActorContextExtension, BoxError> {
     let governance = GovernanceModelConfig::Threshold {
         signers: vec![DID::from("did:dht:z6MkAlice".to_owned())],
         threshold: 1,
         voting_window_secs: 86_400,
     };
     let ceiling = CapabilityCeiling::new([Capability::MessagesRead]);
-    Ok(ScpContextExtension::for_root(ScpContextGenesis {
+    Ok(ActorContextExtension::for_root(ScpContextGenesis {
         context_id: "ctx:capability-checks".to_owned(),
         creator_did: DID::from("did:dht:z6MkAlice".to_owned()),
         creation_timestamp_secs: 1_700_000_000,

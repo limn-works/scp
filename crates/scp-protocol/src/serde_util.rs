@@ -997,6 +997,46 @@ pub mod identifier_text {
     }
 }
 
+/// [`identifier_text`] for an optional identifier: `null` or a text form.
+///
+/// A field that takes this module has no default, so bytes that omit it do
+/// not decode (`05-contexts.md` §5.13.3 rule 1, `governance_actor`). Public
+/// like [`identifier_text_list_option`], because serde hands it
+/// `&Option<_>`.
+pub mod identifier_text_option {
+    use scp_did::Identifier;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// One identifier in its text form.
+    #[derive(Serialize, Deserialize)]
+    #[serde(transparent)]
+    struct Text(#[serde(with = "super::identifier_text")] Identifier);
+
+    /// Writes `null` or the text form.
+    ///
+    /// # Errors
+    ///
+    /// The serializer's error.
+    pub fn serialize<S>(identifier: &Option<Identifier>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        identifier.map(Text).serialize(serializer)
+    }
+
+    /// Reads `null` or a text form, refusing any other value.
+    ///
+    /// # Errors
+    ///
+    /// A value that is neither `null` nor an identifier's text form.
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Identifier>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Option::<Text>::deserialize(deserializer)?.map(|Text(identifier)| identifier))
+    }
+}
+
 /// [`identifier_text`] for an optional list of identifiers: `null` or an
 /// array of text forms.
 pub mod identifier_text_list_option {
