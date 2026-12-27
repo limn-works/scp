@@ -17,6 +17,8 @@ use scp_protocol::context::ContextError;
 use scp_protocol::envelope::EnvelopeError;
 
 // These functions are in the inner envelope module.
+use scp_did::SigningKeyId;
+use scp_protocol::envelope::inner::in_group;
 use scp_protocol::envelope::inner::{compute_canonical_hash, compute_provenance_hash};
 use scp_protocol::envelope::padding::pad_to_bucket;
 
@@ -131,6 +133,43 @@ pub async fn create_inner_envelope_signed(
     let digest =
         inner_envelope_digest(params).map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
     let signature = signer.sign_bounded_ed25519(&digest.canonical).await?;
+    assemble_inner_envelope(params, &digest, signature)
+        .map_err(|e| ContextError::CryptoFailed(e.to_string()))
+}
+
+/// Creates an inner envelope signed under the sender's P-256 `#active` key.
+///
+/// The sign goes through the command's [`CommandSigner`], for a context
+/// whose members verify it under the tree-key arm (`09-security-model.md`
+/// §9.7.1, "Sent directly"; §9.5.1).
+///
+/// The digest is the §13.2.1 canonical hash, built by
+/// [`inner_envelope_digest`](scp_protocol::envelope::inner::in_group::inner_envelope_digest)
+/// and signed through [`CommandSigner::sign_bounded_p256`] within the custody
+/// budget. The arm accepts only `#active` (§9.7.1, check 6), so an envelope
+/// naming another role is refused before custody is asked.
+///
+/// # Errors
+///
+/// - [`ContextError::CryptoFailed`] when `params.signing_key_id` is not
+///   `#active`, when provenance serialization fails or the payload exceeds
+///   the largest bucket, or when the signer's algorithm is not P-256.
+/// - [`ContextError::Custody`] when custody refuses the sign or does not
+///   answer within the budget.
+pub async fn create_inner_envelope_signed_p256(
+    params: &InnerEnvelopeParams<'_>,
+    signer: &CommandSigner,
+) -> Result<InnerEnvelope, ContextError> {
+    if params.signing_key_id != SigningKeyId::Active {
+        return Err(ContextError::CryptoFailed(
+            "a P-256 inner envelope is signed under #active only (09 §9.7.1)".to_owned(),
+        ));
+    }
+    let digest =
+        inner_envelope_digest(params).map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+    let preimage = in_group::inner_envelope_digest(params, &digest.payload, &digest.provenance)
+        .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+    let signature = signer.sign_bounded_p256(&preimage).await?;
     assemble_inner_envelope(params, &digest, signature)
         .map_err(|e| ContextError::CryptoFailed(e.to_string()))
 }
@@ -1513,5 +1552,89 @@ mod tests {
             verify_inner_signature(&via_signer, &signer.public_key()).unwrap(),
             "the signer-path envelope must verify against the signer's key"
         );
+    }
+
+    /// A signer that signs the digest itself as a prehash, by RFC 6979 under
+    /// one P-256 scalar: the signer of spec 25's P-256 vectors.
+    struct Rfc6979Signer(scp_crypto::p256::P256SecretKey);
+
+    impl scp_crypto::ScpSigner for Rfc6979Signer {
+        fn algorithm(&self) -> scp_crypto::SigAlg {
+            scp_crypto::SigAlg::EcdsaP256Sha256
+        }
+
+        fn public_key(&self) -> Vec<u8> {
+            self.0.public_key().to_compressed().to_vec()
+        }
+
+        fn sign(
+            &self,
+            digest: &[u8; 32],
+        ) -> impl std::future::Future<Output = Result<[u8; 64], scp_crypto::SignError>> + Send
+        {
+            std::future::ready(
+                scp_crypto::p256::sign_prehash_rfc6979(&self.0, digest)
+                    .map_err(|e| scp_crypto::SignError::Backend(e.to_string())),
+            )
+        }
+    }
+
+    /// Bytes of a hex string, for the vector values below.
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .filter_map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+            .collect()
+    }
+
+    /// Spec 25 Vector 5, "Minimal InnerEnvelope": signed through
+    /// `create_inner_envelope_signed_p256` under the §25.2 reference key
+    /// `scalar_1`, the envelope carries Vector 5's signature, and its hashes
+    /// are Vector 5's. Values from `scripts/gen-test-vectors-p256.py`.
+    #[tokio::test]
+    async fn inner_envelope_p256_reproduces_vector_5() -> Result<(), Box<dyn std::error::Error>> {
+        let scalar: [u8; 32] =
+            unhex("6f0712104c3f61ba04526a822836d3f4a13be12e09a8c3c7586b2da0c795998b")
+                .as_slice()
+                .try_into()?;
+        let key = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&scalar)?;
+        assert_eq!(
+            key.public_key().to_compressed().to_vec(),
+            unhex("033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027")
+        );
+        let signer = CommandSigner::new(std::sync::Arc::new(Rfc6979Signer(key)));
+        let inner = create_inner_envelope_signed_p256(
+            &InnerEnvelopeParams {
+                version: SCP_INNER_ENVELOPE_VERSION,
+                context_id: "test-context-01",
+                sender_did: "scp:hv6a3pfs4qcibthh3kaekzhfo2xxqlfnie7ups6hvcsqsmkipyla",
+                epoch: 1,
+                generation: 0,
+                sequence: 0,
+                timestamp: 1_700_000_000,
+                message_type: MessageType::Content,
+                payload: b"hello world",
+                provenance: None,
+                signing_key_id: SigningKeyId::Active,
+            },
+            &signer,
+        )
+        .await?;
+        assert_eq!(
+            inner.payload_hash.to_vec(),
+            unhex("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
+        );
+        assert_eq!(
+            inner.provenance_hash.to_vec(),
+            unhex("6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d")
+        );
+        assert_eq!(
+            inner.signature.to_vec(),
+            unhex(
+                "e497dc3efd4154502252aefe673479166c0550d7b85255caa9dacab08178eb21\
+                 09bb6c4226340c1bed189e7c5c187ae54f484dd174954a6debd301823116bf46"
+            )
+        );
+        Ok(())
     }
 }

@@ -12,23 +12,30 @@
 //! epoch's message secrets persist as one value, and §23.11 step 1 writes
 //! them in one transaction.
 //!
-//! A merge builds the new epoch's map from the merged tree's `0xFF03`
-//! attestations, closes the entries the Commit made stale or contested in
-//! every earlier retained epoch, and drops each map
-//! whose epoch openmls's `MessageSecretsStore` no longer retains, all in
-//! the copy of the group the Commit merges into. The copy replaces the
-//! group only when every step succeeded, so a failure leaves the group,
-//! its secrets and its maps as they were.
+//! A merge takes the Commit's merged key positions, refuses them unless
+//! their hash is the `key_positions_hash` the Commit's merged group context
+//! commits (`05-contexts.md` §5.13.3), builds the new epoch's map from the
+//! merged tree's `0xFF03` attestations at each leaf's standing under those
+//! positions, closes the entries the Commit made stale or contested in
+//! every earlier retained epoch, and drops each map whose epoch openmls's
+//! `MessageSecretsStore` no longer retains, all in the copy of the group
+//! the Commit merges into. The copy replaces the group only when every step
+//! succeeded, so a failure leaves the group, its secrets and its maps as
+//! they were.
 
 use std::collections::BTreeMap;
 
-use openmls::prelude::{LeafNodeIndex, StagedCommit};
+use openmls::prelude::{Extensions, GroupContext, LeafNodeIndex, StagedCommit};
 use openmls_traits::OpenMlsProvider;
-use scp_protocol::context::key_positions::{AttestedKey, LeafRole, LeafStanding};
+use scp_protocol::context::key_positions::{
+    AttestedKey, EpochTree, EpochTreeError, EpochTreeFields, EpochTreeLeaf, KeyPositions, LeafRole,
+    LeafStanding, MergedPositions,
+};
 use scp_protocol::context::tree_key::{
     EpochAlreadyMapped, LeafMap, LeafMapDecodeError, LeafMapEntry, LeafMaps,
 };
 
+use crate::context_extension::extract_context_params;
 use crate::error::MlsError;
 use crate::group::{SCP_MAX_PAST_EPOCHS, ScpMlsGroup};
 use crate::leaf_attestation::{LeafAttestation, LeafAttestationDecodeError};
@@ -67,6 +74,26 @@ pub enum LeafMapError {
         /// The leaf's index.
         leaf_index: u32,
     },
+    /// The group context the map is written for carries no `0xFF02`
+    /// extension, so no `key_positions_hash` commits the positions the
+    /// standings are read from.
+    #[error("the group context carries no scp_context_params extension")]
+    NoContextParams,
+    /// The key positions passed in do not hash to the `key_positions_hash`
+    /// the group context commits (`05-contexts.md` §5.13.3).
+    #[error("the key positions do not hash to the group context's key_positions_hash")]
+    KeyPositionsMismatch,
+    /// The tree the map is built from holds `count` leaves whose
+    /// attestation names `#host`, where it holds exactly one, the context
+    /// leaf (§9.7.1, "The context leaf").
+    #[error("the tree holds {count} #host leaves, not one")]
+    ContextLeafCount {
+        /// The `#host` leaves the tree holds.
+        count: usize,
+    },
+    /// The tree the standings are read against cannot be built.
+    #[error("the epoch tree cannot be built: {0}")]
+    EpochTree(#[from] EpochTreeError),
     /// The group's storage refused the read or the write, or a stored key is
     /// malformed.
     #[error("leaf map storage: {0}")]
@@ -87,9 +114,11 @@ impl From<MlsError> for LeafMapError {
 /// still holds the Commit.
 #[derive(thiserror::Error)]
 pub enum StagedMergeError {
-    /// The merge was refused before the Commit was consumed: the snapshot or
-    /// the restore of the working copy failed, the stored maps did not
-    /// read, or the Commit's epoch already has a map. The group is
+    /// The merge was refused before the Commit was consumed: the key
+    /// positions do not hash to the `key_positions_hash` the Commit's merged
+    /// group context commits, the snapshot or the restore of the working
+    /// copy failed, the stored maps did not read, or the Commit's epoch
+    /// already has a map. The group is
     /// unchanged, and `staged` is the caller's Commit, which a later call
     /// can merge.
     #[error("leaf map merge refused before the commit was consumed: {error}")]
@@ -200,21 +229,11 @@ fn write_leaf_maps(group: &ScpMlsGroup, maps: &LeafMaps) -> Result<(), LeafMapEr
     Ok(())
 }
 
-/// The map of `group`'s current tree: for each occupied leaf, the entry
-/// its `0xFF03` attestation binds, at the standing `standing` gives that
-/// attested key (§9.7.1, "The leaf map": "The identifier and `active_key`
-/// come from that leaf's `0xFF03` attestation").
-///
-/// The context leaf, whose attestation names `#host`, gets no entry, so
-/// the tree-key arm rejects every signature from it (§9.7.1, "The leaf
-/// map"). The decision reads the decoded attestation's role, never
-/// `standing`.
-fn tree_map(
-    group: &ScpMlsGroup,
-    standing: &impl Fn(AttestedKey<'_>) -> LeafStanding,
-) -> Result<LeafMap, LeafMapError> {
+/// Each occupied leaf of `group`'s current tree with its decoded `0xFF03`
+/// attestation, ascending by leaf index.
+fn attested_leaves(group: &ScpMlsGroup) -> Result<Vec<(u32, LeafAttestation)>, LeafMapError> {
     let inner = group.inner()?;
-    let mut entries = BTreeMap::new();
+    let mut leaves = Vec::new();
     for member in inner.members() {
         let leaf_index = member.index.u32();
         let leaf = inner
@@ -224,49 +243,124 @@ fn tree_map(
         let attestation = LeafAttestation::extract(leaf.extensions())
             .map_err(|error| LeafMapError::LeafAttestation { leaf_index, error })?
             .ok_or(LeafMapError::LeafNotAttested { leaf_index })?;
+        leaves.push((leaf_index, attestation));
+    }
+    Ok(leaves)
+}
+
+/// The tree `leaves` form as the key positions read it: every leaf with the
+/// identifier its attestation binds, and the context leaf at the index of
+/// the one leaf whose attestation names `#host` (§9.7.1, "The context
+/// leaf").
+fn epoch_tree(leaves: &[(u32, LeafAttestation)]) -> Result<EpochTree, LeafMapError> {
+    let hosts: Vec<u32> = leaves
+        .iter()
+        .filter(|(_, attestation)| attestation.role == LeafRole::Host)
+        .map(|(leaf_index, _)| *leaf_index)
+        .collect();
+    let [context_leaf_index] = hosts.as_slice() else {
+        return Err(LeafMapError::ContextLeafCount { count: hosts.len() });
+    };
+    let tree_leaves: Vec<EpochTreeLeaf> = leaves
+        .iter()
+        .map(|(leaf_index, attestation)| EpochTreeLeaf {
+            leaf_index: *leaf_index,
+            identifier: attestation.identifier,
+        })
+        .collect();
+    Ok(EpochTree::new(EpochTreeFields {
+        leaves: &tree_leaves,
+        context_leaf_index: *context_leaf_index,
+    })?)
+}
+
+/// The map of `group`'s current tree in its current epoch: for each
+/// occupied leaf, the entry its `0xFF03` attestation binds, at the standing
+/// `standing` gives that attested key against the tree (§9.7.1, "The leaf
+/// map": "The identifier and `active_key` come from that leaf's `0xFF03`
+/// attestation"). Returns the map and the tree.
+///
+/// The context leaf, whose attestation names `#host`, gets no entry, so
+/// the tree-key arm rejects every signature from it (§9.7.1, "The leaf
+/// map"). The decision reads the decoded attestation's role, never
+/// `standing`.
+fn tree_map(
+    group: &ScpMlsGroup,
+    standing: impl Fn(AttestedKey<'_>, &EpochTree) -> LeafStanding,
+) -> Result<(LeafMap, EpochTree), LeafMapError> {
+    let leaves = attested_leaves(group)?;
+    let tree = epoch_tree(&leaves)?;
+    let mut entries = BTreeMap::new();
+    for (leaf_index, attestation) in &leaves {
         if attestation.role == LeafRole::Host {
             continue;
         }
-        let entry = LeafMapEntry::from_attested(attestation.attested_key(), standing)
-            .ok_or(LeafMapError::LeafKeyNotP256 { leaf_index })?;
-        entries.insert(leaf_index, entry);
+        let entry =
+            LeafMapEntry::from_attested(attestation.attested_key(), |key| standing(key, &tree))
+                .ok_or(LeafMapError::LeafKeyNotP256 {
+                    leaf_index: *leaf_index,
+                })?;
+        entries.insert(*leaf_index, entry);
     }
-    Ok(LeafMap::new(entries))
+    Ok((LeafMap::new(entries), tree))
+}
+
+/// Refuses `positions_hash` unless it is the `key_positions_hash` that
+/// `extensions`, a group context's, commit.
+fn check_positions_hash(
+    extensions: &Extensions<GroupContext>,
+    positions_hash: [u8; 32],
+) -> Result<(), LeafMapError> {
+    let params = extract_context_params(extensions)?.ok_or(LeafMapError::NoContextParams)?;
+    if params.key_positions_hash != positions_hash {
+        return Err(LeafMapError::KeyPositionsMismatch);
+    }
+    Ok(())
 }
 
 /// Writes the map of `group`'s current tree as the map of its current
 /// epoch, the epoch an installer installs (§9.7.1, "Writing it").
 ///
-/// Each occupied leaf gets the entry its `0xFF03` attestation binds, at the
-/// standing `standing` gives that attested key under the epoch's recorded
-/// key positions. The caller supplies only the standing, which the tree
-/// does not hold.
+/// `positions` are the epoch's recorded key positions, which the installer
+/// installed with the tree. Each occupied leaf gets the entry its `0xFF03`
+/// attestation binds, at the standing `positions` give that attested key
+/// in the epoch's tree.
 ///
 /// # Errors
 ///
-/// The errors of [`read_leaf_maps`];
-/// [`LeafMapError::EpochAlreadyMapped`] when the epoch already has a map;
-/// [`LeafMapError::LeafNotAttested`], [`LeafMapError::LeafAttestation`] or
-/// [`LeafMapError::LeafKeyNotP256`] for an occupied leaf whose attestation
-/// is absent, undecodable or not under P-256. Nothing is then written.
+/// The errors of [`read_leaf_maps`]; [`LeafMapError::NoContextParams`] or
+/// [`LeafMapError::KeyPositionsMismatch`] when the group context commits no
+/// hash of `positions`; [`LeafMapError::EpochAlreadyMapped`] when the epoch
+/// already has a map; [`LeafMapError::LeafNotAttested`],
+/// [`LeafMapError::LeafAttestation`] or [`LeafMapError::LeafKeyNotP256`]
+/// for an occupied leaf whose attestation is absent, undecodable or not
+/// under P-256; [`LeafMapError::ContextLeafCount`] when the tree does not
+/// hold exactly one `#host` leaf. Nothing is then written.
 pub fn install_leaf_map(
     group: &mut ScpMlsGroup,
-    standing: impl Fn(AttestedKey<'_>) -> LeafStanding,
+    positions: &KeyPositions,
 ) -> Result<(), LeafMapError> {
+    check_positions_hash(group.inner()?.extensions(), positions.hash())?;
     let mut maps = read_leaf_maps(group)?;
-    maps.install(group.epoch()?, tree_map(group, &standing)?)?;
+    let epoch = group.epoch()?;
+    let (map, _) = tree_map(group, |key, tree| positions.leaf_standing(key, tree, epoch))?;
+    maps.install(epoch, map)?;
     write_leaf_maps(group, &maps)
 }
 
 /// Merges another member's `staged` Commit F and writes F's leaf map in the
 /// same transaction (§9.7.1, "Writing it" and "Closing").
 ///
+/// `positions` are F's merged key positions. Before F is consumed, the
+/// merge refuses them unless their hash is the `key_positions_hash` F's
+/// merged group context commits (`05-contexts.md` §5.13.3), so the
+/// standings the map holds are those of the positions every member merged.
 /// The new epoch's map is built from F's merged tree: each occupied leaf
 /// gets the entry its `0xFF03` attestation binds, at the standing
-/// `standing` gives that attested key at F's merged key positions. In each
-/// earlier retained epoch, every entry whose attested key `standing` makes
-/// stale or contested is closed. The caller supplies only the standing,
-/// which the tree does not hold.
+/// `positions` give that attested key in F's epoch and tree
+/// ([`MergedPositions::leaf_standing`]). In each earlier retained epoch,
+/// every entry whose attested key those positions make stale or contested
+/// is closed.
 ///
 /// The transaction runs on a working copy of the group: one
 /// [`ScpMlsGroup::serialize_state`] and one
@@ -281,8 +375,10 @@ pub fn install_leaf_map(
 /// when a step that runs before F is consumed fails:
 /// [`LeafMapError::Group`] for a destroyed group or a failed snapshot or
 /// restore (a stored map that does not read fails the restore); the errors
-/// of [`read_leaf_maps`]; [`LeafMapError::EpochAlreadyMapped`] when F's
-/// epoch already has a map.
+/// of [`read_leaf_maps`]; [`LeafMapError::NoContextParams`] or
+/// [`LeafMapError::KeyPositionsMismatch`] when F's merged group context
+/// commits no hash of `positions`; [`LeafMapError::EpochAlreadyMapped`]
+/// when F's epoch already has a map.
 ///
 /// [`StagedMergeError::Consumed`] when a step after F is consumed fails. F
 /// is then lost to this group: openmls does not stage the same Commit bytes
@@ -306,6 +402,13 @@ pub fn install_leaf_map(
 ///   `0xFF03` is absent, undecodable or not under P-256, which
 ///   [`crate::leaf_checks::check_leaf_key_state_free`] refuses at every
 ///   leaf-entry site;
+/// - [`LeafMapError::ContextLeafCount`] needs a merged tree that does not
+///   hold exactly one `#host` leaf. Only a Commit its context leaf authors
+///   replaces the context leaf, and the receiver's leaf checks refuse a
+///   `#host` leaf at any other index (§9.7.1, "The context leaf"). The
+///   check reads the merged tree, so it runs after F is consumed;
+/// - [`LeafMapError::EpochTree`] needs two leaves at one index, which no
+///   tree holds;
 /// - [`LeafMapError::EpochAlreadyMapped`] was checked before F was
 ///   consumed, against F's epoch;
 /// - the write takes the lock of the working copy's own storage, which no
@@ -313,9 +416,9 @@ pub fn install_leaf_map(
 pub fn merge_staged_with_leaf_map(
     group: &mut ScpMlsGroup,
     staged: StagedCommit,
-    standing: impl Fn(AttestedKey<'_>) -> LeafStanding,
+    positions: &MergedPositions,
 ) -> Result<(), StagedMergeError> {
-    merge_staged_inner(group, staged, standing, |_| Ok(()))
+    merge_staged_inner(group, staged, positions, |_| Ok(()))
 }
 
 /// The transaction of [`merge_staged_with_leaf_map`]. `between` runs after
@@ -323,10 +426,12 @@ pub fn merge_staged_with_leaf_map(
 fn merge_staged_inner(
     group: &mut ScpMlsGroup,
     staged: StagedCommit,
-    standing: impl Fn(AttestedKey<'_>) -> LeafStanding,
+    positions: &MergedPositions,
     between: impl FnOnce(&ScpMlsGroup) -> Result<(), LeafMapError>,
 ) -> Result<(), StagedMergeError> {
-    let (copy, maps) = match prepare(group, staged.epoch().as_u64()) {
+    let prepared = check_positions_hash(staged.group_context().extensions(), positions.hash())
+        .and_then(|()| prepare(group, staged.epoch().as_u64()));
+    let (copy, maps) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             return Err(StagedMergeError::Unmerged {
@@ -340,7 +445,7 @@ fn merge_staged_inner(
         copy,
         maps,
         |copy| crate::leaf_signer::merge_staged(copy, staged),
-        &standing,
+        positions,
         between,
     )
     .map_err(StagedMergeError::Consumed)
@@ -359,33 +464,30 @@ fn merge_staged_inner(
 /// group holds no pending Commit. `*group` is then unchanged.
 pub fn merge_own_pending_with_leaf_map(
     group: &mut ScpMlsGroup,
-    standing: impl Fn(AttestedKey<'_>) -> LeafStanding,
+    positions: &MergedPositions,
 ) -> Result<(), LeafMapError> {
-    merge_own_pending_inner(group, standing, |_| Ok(()))
+    merge_own_pending_inner(group, positions, |_| Ok(()))
 }
 
 /// The transaction of [`merge_own_pending_with_leaf_map`], with the hook
 /// [`merge_staged_inner`] has.
 fn merge_own_pending_inner(
     group: &mut ScpMlsGroup,
-    standing: impl Fn(AttestedKey<'_>) -> LeafStanding,
+    positions: &MergedPositions,
     between: impl FnOnce(&ScpMlsGroup) -> Result<(), LeafMapError>,
 ) -> Result<(), LeafMapError> {
-    let epoch = group
-        .inner()?
-        .pending_commit()
-        .ok_or_else(|| {
-            MlsError::CommitProcessingFailed("the group holds no pending commit".to_owned())
-        })?
-        .epoch()
-        .as_u64();
+    let pending = group.inner()?.pending_commit().ok_or_else(|| {
+        MlsError::CommitProcessingFailed("the group holds no pending commit".to_owned())
+    })?;
+    check_positions_hash(pending.group_context().extensions(), positions.hash())?;
+    let epoch = pending.epoch().as_u64();
     let (copy, maps) = prepare(group, epoch)?;
     finish(
         group,
         copy,
         maps,
         crate::leaf_signer::merge_own_pending,
-        &standing,
+        positions,
         between,
     )
 }
@@ -403,20 +505,21 @@ fn prepare(group: &ScpMlsGroup, new_epoch: u64) -> Result<(ScpMlsGroup, LeafMaps
 }
 
 /// The steps from the merge on: the merge into the copy, the new epoch's
-/// map from the merged tree, the closing marks, the prune, the write, and
-/// the swap of the copy into `*group`.
+/// map from the merged tree at the standings `positions` give, the closing
+/// marks, the prune, the write, and the swap of the copy into `*group`.
 fn finish(
     group: &mut ScpMlsGroup,
     mut copy: ScpMlsGroup,
     mut maps: LeafMaps,
     merge: impl FnOnce(&mut ScpMlsGroup) -> Result<(), MlsError>,
-    standing: &impl Fn(AttestedKey<'_>) -> LeafStanding,
+    positions: &MergedPositions,
     between: impl FnOnce(&ScpMlsGroup) -> Result<(), LeafMapError>,
 ) -> Result<(), LeafMapError> {
     merge(&mut copy)?;
     between(&copy)?;
     let epoch = copy.epoch()?;
-    maps.merge(epoch, tree_map(&copy, standing)?, standing)?;
+    let (map, tree) = tree_map(&copy, |key, tree| positions.leaf_standing(key, tree, epoch))?;
+    maps.merge(epoch, map, |key| positions.leaf_standing(key, &tree, epoch))?;
     // openmls keeps the secrets of `SCP_MAX_PAST_EPOCHS` past epochs.
     maps.prune(epoch.saturating_sub(SCP_MAX_PAST_EPOCHS as u64));
     write_leaf_maps(&copy, &maps)?;

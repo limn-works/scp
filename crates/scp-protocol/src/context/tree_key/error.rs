@@ -56,6 +56,20 @@ pub enum TreeKeyError {
     /// recomputed digest.
     #[error("the signature does not verify under the leaf's active_key")]
     SignatureInvalid,
+    /// An inner envelope's `epoch` field is not the MLS epoch whose secrets
+    /// decrypted it (§9.5, inner check 1).
+    #[error("the envelope names epoch {envelope_epoch}, decrypted under epoch {epoch}")]
+    EpochMismatch {
+        /// The envelope's `epoch` field.
+        envelope_epoch: u64,
+        /// The epoch whose secrets decrypted the carrying message.
+        epoch: u64,
+    },
+    /// The payload's §9.5.1 preimage cannot be built: a field exceeds the
+    /// 4-byte length prefix, or an inner envelope's provenance does not
+    /// serialize.
+    #[error("the payload's signed preimage cannot be encoded")]
+    PreimageUnencodable,
 }
 
 /// Why bytes are not one epoch's encoded [`LeafMap`](super::LeafMap).

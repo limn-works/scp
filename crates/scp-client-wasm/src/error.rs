@@ -435,17 +435,61 @@ mod tests {
         }
     }
 
-    /// An in-group signature the tree-key arm rejects is `SCP-CRYPTO-4072`,
+    /// Every in-group signature the tree-key arm rejects, one value of each
+    /// `TreeKeyError` variant, is `SCP-CRYPTO-4072`,
     /// the code the native bridges report, and does not fall through to the
     /// generic `SCP-CRYPTO-4041`.
     #[test]
     fn tree_key_error_maps_to_crypto_4072() {
-        assert_eq!(
-            error_code(&ClientError::Mls(MlsError::TreeKey(
-                scp_protocol::context::tree_key::TreeKeyError::SignatureInvalid
-            ))),
-            "SCP-CRYPTO-4072"
-        );
+        use scp_protocol::context::tree_key::TreeKeyError;
+        let variants = [
+            TreeKeyError::NoEntry {
+                epoch: 1,
+                leaf_index: 0,
+            },
+            TreeKeyError::Closed {
+                epoch: 1,
+                leaf_index: 0,
+            },
+            TreeKeyError::Stale {
+                epoch: 1,
+                leaf_index: 0,
+            },
+            TreeKeyError::Contested {
+                epoch: 1,
+                leaf_index: 0,
+            },
+            TreeKeyError::SignerMismatch,
+            TreeKeyError::NotActive,
+            TreeKeyError::ActiveKeyInvalid,
+            TreeKeyError::SignatureInvalid,
+            TreeKeyError::EpochMismatch {
+                envelope_epoch: 2,
+                epoch: 1,
+            },
+            TreeKeyError::PreimageUnencodable,
+        ];
+        for error in variants {
+            // A variant added to `TreeKeyError` fails this match, so the
+            // list above names every one.
+            match error {
+                TreeKeyError::NoEntry { .. }
+                | TreeKeyError::Closed { .. }
+                | TreeKeyError::Stale { .. }
+                | TreeKeyError::Contested { .. }
+                | TreeKeyError::SignerMismatch
+                | TreeKeyError::NotActive
+                | TreeKeyError::ActiveKeyInvalid
+                | TreeKeyError::SignatureInvalid
+                | TreeKeyError::EpochMismatch { .. }
+                | TreeKeyError::PreimageUnencodable => {}
+            }
+            assert_eq!(
+                error_code(&ClientError::Mls(MlsError::TreeKey(error))),
+                "SCP-CRYPTO-4072",
+                "{error}"
+            );
+        }
     }
 
     /// Every leaf map store failure, one value of each `LeafMapError`
@@ -466,6 +510,14 @@ mod tests {
             LeafMapError::LeafKeyNotP256 { leaf_index: 0 },
             LeafMapError::Storage("storage lock poisoned".to_owned()),
             LeafMapError::Group(Box::new(MlsError::GroupDestroyed)),
+            LeafMapError::NoContextParams,
+            LeafMapError::KeyPositionsMismatch,
+            LeafMapError::ContextLeafCount { count: 0 },
+            LeafMapError::EpochTree(
+                scp_protocol::context::key_positions::EpochTreeError::NoContextLeaf {
+                    context_leaf_index: 0,
+                },
+            ),
         ];
         for error in variants {
             // A variant added to `LeafMapError` fails this match, so the
@@ -477,7 +529,11 @@ mod tests {
                 | LeafMapError::LeafAttestation { .. }
                 | LeafMapError::LeafKeyNotP256 { .. }
                 | LeafMapError::Storage(_)
-                | LeafMapError::Group(_) => {}
+                | LeafMapError::Group(_)
+                | LeafMapError::NoContextParams
+                | LeafMapError::KeyPositionsMismatch
+                | LeafMapError::ContextLeafCount { .. }
+                | LeafMapError::EpochTree(_) => {}
             }
             let shown = error.to_string();
             assert_eq!(

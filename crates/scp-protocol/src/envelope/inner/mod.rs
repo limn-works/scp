@@ -25,6 +25,8 @@ use sha2::{Digest, Sha256};
 
 use super::EnvelopeError;
 use crate::trust::custody_violation::CategoryARejection;
+
+pub mod in_group;
 use scp_did::SigningKeyId;
 
 // ---------------------------------------------------------------------------

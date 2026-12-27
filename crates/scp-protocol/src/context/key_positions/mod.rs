@@ -174,6 +174,20 @@ impl MergedPositions {
         self.positions.hash()
     }
 
+    /// The standing of the leaf whose attestation names `key` in the epoch
+    /// `epoch` the Commit creates, whose tree is `tree`, at the positions
+    /// after the Commit (§9.7.1, "Current"): [`KeyPositions::leaf_standing`]
+    /// over them.
+    #[must_use]
+    pub fn leaf_standing(
+        &self,
+        key: AttestedKey<'_>,
+        tree: &EpochTree,
+        epoch: u64,
+    ) -> LeafStanding {
+        self.positions.leaf_standing(key, tree, epoch)
+    }
+
     /// The positions the epoch the Commit creates starts from, once the
     /// Commit's leaf checks have passed.
     #[must_use]
