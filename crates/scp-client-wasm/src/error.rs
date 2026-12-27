@@ -99,6 +99,9 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         // same codes.
         ClientError::Mls(MlsError::TreeKey(_)) => "SCP-CRYPTO-4072",
         ClientError::Mls(MlsError::LeafMap(_)) => "SCP-CRYPTO-4073",
+        // A refused tree install (spec 09 §9.7.1, "a member that installs a
+        // tree it did not build"); the native bridges report the same code.
+        ClientError::Mls(MlsError::TreeInstall(_)) => "SCP-CRYPTO-4075",
         // A signature a class arm that reads the signer's key state rejects
         // (spec 09 §9.7.1); the native bridges report the same code.
         ClientError::ClassArm(_) => "SCP-CRYPTO-4074",
@@ -238,6 +241,7 @@ mod tests {
             ClientError::Mls(MlsError::OwnLeafNotAttested) => "SCP-CRYPTO-4071",
             ClientError::Mls(MlsError::TreeKey(_)) => "SCP-CRYPTO-4072",
             ClientError::Mls(MlsError::LeafMap(_)) => "SCP-CRYPTO-4073",
+            ClientError::Mls(MlsError::TreeInstall(_)) => "SCP-CRYPTO-4075",
             ClientError::ClassArm(_) => "SCP-CRYPTO-4074",
             ClientError::Mls(_) => "SCP-CRYPTO-4041",
             ClientError::SenderKey(_) => "SCP-CRYPTO-4020",
@@ -302,6 +306,11 @@ mod tests {
                 "enclave".to_owned(),
             ))),
             ClientError::Mls(MlsError::OwnLeafNotAttested),
+            ClientError::Mls(MlsError::TreeInstall(
+                scp_mls::tree_install::TreeInstallError::Positions(
+                    scp_protocol::context::key_positions::InstallRefusal::HashMismatch,
+                ),
+            )),
             ClientError::SenderKey(
                 scp_protocol::crypto::sender_keys::SenderKeyError::EpochOverflow,
             ),
@@ -623,6 +632,39 @@ mod tests {
             assert_eq!(
                 error_code(&ClientError::Mls(MlsError::LeafMap(error))),
                 "SCP-CRYPTO-4073",
+                "{shown}"
+            );
+        }
+    }
+
+    /// Every refused tree install, one value of each `TreeInstallError`
+    /// variant, is `SCP-CRYPTO-4075`, the code the native bridges report,
+    /// and does not fall through to the generic `SCP-CRYPTO-4041`.
+    #[test]
+    fn tree_install_error_maps_to_crypto_4075() {
+        use scp_mls::leaf_map_store::LeafMapError;
+        use scp_mls::tree_install::TreeInstallError;
+        use scp_protocol::context::key_positions::InstallRefusal;
+        let variants = [
+            TreeInstallError::Positions(InstallRefusal::HashMismatch),
+            TreeInstallError::LeafCheck {
+                leaf_index: 1,
+                error: scp_mls::LeafCheckError::SignatureInvalid,
+            },
+            TreeInstallError::LeafMap(LeafMapError::NoContextParams),
+        ];
+        for error in variants {
+            // A variant added to `TreeInstallError` fails this match, so the
+            // list above names every one.
+            match &error {
+                TreeInstallError::Positions(_)
+                | TreeInstallError::LeafCheck { .. }
+                | TreeInstallError::LeafMap(_) => {}
+            }
+            let shown = error.to_string();
+            assert_eq!(
+                error_code(&ClientError::Mls(MlsError::TreeInstall(error))),
+                "SCP-CRYPTO-4075",
                 "{shown}"
             );
         }

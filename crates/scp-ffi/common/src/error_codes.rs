@@ -1045,6 +1045,19 @@ pub const CRYPTO_4073: &str = "SCP-CRYPTO-4073";
 /// Maps from `ContextError::ClassArm` and from
 /// `TrustError::ChallengeRequestClassArm`.
 pub const CRYPTO_4074: &str = "SCP-CRYPTO-4074";
+/// A member refused to install a tree it did not build (spec 09 §9.7.1, "a
+/// member that installs a tree it did not build").
+///
+/// The cause is one `TreeInstallError` variant: the recorded key positions
+/// were refused (`Positions`: a `key_positions_hash` mismatch, a held chain
+/// no node served by the Welcome's TTL end, a chain or a Contested branch
+/// that fails verification, a ranking or structure the chains do not
+/// reproduce), a leaf other than the installer's own fails a key-state-free
+/// check (`LeafCheck`), or the tree gives the positions no leaf map
+/// (`LeafMap`). The Welcome's group state is deleted.
+///
+/// Maps from `MlsError::TreeInstall`.
+pub const CRYPTO_4075: &str = "SCP-CRYPTO-4075";
 
 // -------------------------------------------------------------------------
 // Transport (SCP-TRANS- 5000--5999)

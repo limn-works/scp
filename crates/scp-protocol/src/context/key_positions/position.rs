@@ -311,8 +311,15 @@ impl KeyPosition {
     }
 
     /// The `KeyPositionRecorded` payload that records this position: its
-    /// first six items (§9.7.1, "Where advances ride").
-    pub(super) fn payload(&self) -> Result<KeyPositionRecordedPayload, KeyPositionFieldsError> {
+    /// first six items (§9.7.1, "Where advances ride"), which a Welcome
+    /// joiner compares with the positions it rebuilds
+    /// ([`super::PositionBasis::Rebuilt`]).
+    ///
+    /// # Errors
+    ///
+    /// [`KeyPositionFieldsError`] when the position's fields break the
+    /// payload's rules, which no merged position does.
+    pub fn payload(&self) -> Result<KeyPositionRecordedPayload, KeyPositionFieldsError> {
         KeyPositionRecordedPayload::new(KeyPositionRecordedFields {
             identifier: self.identifier,
             heads: self.heads.clone(),

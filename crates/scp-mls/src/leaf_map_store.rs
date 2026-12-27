@@ -230,7 +230,9 @@ fn write_leaf_maps(group: &ScpMlsGroup, maps: &LeafMaps) -> Result<(), LeafMapEr
 
 /// Each occupied leaf of `group`'s current tree with its decoded `0xFF03`
 /// attestation, ascending by leaf index.
-fn attested_leaves(group: &ScpMlsGroup) -> Result<Vec<(u32, LeafAttestation)>, LeafMapError> {
+pub(crate) fn attested_leaves(
+    group: &ScpMlsGroup,
+) -> Result<Vec<(u32, LeafAttestation)>, LeafMapError> {
     let inner = group.inner()?;
     let mut leaves = Vec::new();
     for member in inner.members() {
@@ -274,7 +276,7 @@ fn leaf_signature_key(
 /// the two name one leaf. The `0xFF02` extension this crate decodes does not
 /// carry `context_leaf_index` yet (RCTX-012 adds it); until it does, the
 /// store finds the context leaf by its role.
-fn epoch_tree(leaves: &[(u32, LeafAttestation)]) -> Result<EpochTree, LeafMapError> {
+pub(crate) fn epoch_tree(leaves: &[(u32, LeafAttestation)]) -> Result<EpochTree, LeafMapError> {
     let hosts: Vec<u32> = leaves
         .iter()
         .filter(|(_, attestation)| attestation.role == LeafRole::Host)

@@ -365,6 +365,10 @@ name = "identity_resolve"
 path = "tests/integration/identity_resolve.rs"
 
 [[test]]
+name = "tree_install"
+path = "tests/integration/tree_install.rs"
+
+[[test]]
 name = "test_double_gating"
 path = "tests/integration/test_double_gating.rs"
 

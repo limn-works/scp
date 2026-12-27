@@ -36,6 +36,7 @@ use scp_protocol::node::{
 use crate::backend::{IdentityBackend, sealed};
 use crate::kel::IdentityError;
 
+mod chain_fetch;
 mod list;
 mod locks;
 mod observe;
@@ -44,6 +45,7 @@ mod resolve;
 mod service_read;
 mod verifier_store;
 
+pub use chain_fetch::fetch_held_chains;
 pub use list::fallback_set;
 pub use observe::{
     ChainObservation, ChainRelation, DiscardedOwnEvent, EntryObservation, EntryReach, EntryResult,

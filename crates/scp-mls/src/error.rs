@@ -460,6 +460,12 @@ pub enum MlsError {
     /// failed (`09-security-model.md` §9.7.1, "The leaf map").
     #[error("leaf map: {0}")]
     LeafMap(crate::leaf_map_store::LeafMapError),
+
+    /// A member refused to install a tree it did not build
+    /// (`09-security-model.md` §9.7.1, "a member that installs a tree it did
+    /// not build").
+    #[error("tree install: {0}")]
+    TreeInstall(crate::tree_install::TreeInstallError),
 }
 
 /// Why a governance leaf block failed to seal or open

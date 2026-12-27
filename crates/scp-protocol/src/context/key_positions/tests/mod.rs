@@ -16,8 +16,10 @@
 
 mod advance;
 mod authority;
+mod branches;
 mod classes;
 mod entry;
+mod install;
 mod merge;
 mod own_device;
 mod pending;

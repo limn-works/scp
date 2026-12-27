@@ -1351,4 +1351,5 @@ async fn refresh_reports_an_unreachable_source() -> TestResult {
     Ok(())
 }
 
+mod chain_fetch;
 mod resolution;

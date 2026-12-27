@@ -41,7 +41,7 @@ pub struct IdentityForkObserved {
 
 /// How long a QUERY page may go unanswered before the walk of its source
 /// ends as failed (`09-security-model.md` §9.18.17).
-const SOURCE_DEADLINE: Duration = Duration::from_secs(RESOLUTION_SOURCE_DEADLINE_SECS);
+pub(super) const SOURCE_DEADLINE: Duration = Duration::from_secs(RESOLUTION_SOURCE_DEADLINE_SECS);
 
 /// How long one source's walk may run from its first QUERY before it ends
 /// unexhausted (`09-security-model.md` §9.7.4.2 R9, §9.18.17).

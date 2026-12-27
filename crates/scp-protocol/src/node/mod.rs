@@ -15,6 +15,8 @@
 //!   walks of every node it queries (`03-identity.md` §3.10.4).
 //! - [`service_read`]: the settlement of one service-record read over the
 //!   walks of every node it queries (`03-identity.md` §3.10.13).
+//! - [`chain_fetch`]: the keep rule a tree installer applies to the
+//!   key-event frames nodes serve it (`09-security-model.md` §9.7.1).
 //! - [`address`]: the ADR-004 **Endpoint refusal** judgement of one
 //!   address, which every node dial and the `WebPush` endpoint check run
 //!   (§9.13).
@@ -25,6 +27,7 @@
 
 pub mod accept;
 pub mod address;
+pub mod chain_fetch;
 pub mod frame;
 pub mod governed_list;
 pub mod key_events;

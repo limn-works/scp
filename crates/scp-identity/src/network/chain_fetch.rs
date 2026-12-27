@@ -1,0 +1,119 @@
+//! The tree installer's fetch of held chains (`09-security-model.md`
+//! §9.7.1, "Where chain bytes come from"): each open tip's identity read at
+//! its key-event routing id from the nodes of the accepted node list, one
+//! node at a time in ascending byte order of URL, until every tip is
+//! complete or the Welcome's TTL ends.
+//!
+//! The keep rule and the check order are the wasm-safe core in
+//! `scp_protocol::node::chain_fetch`; this module performs the I/O around
+//! it. It reads no service record and resolves no identity.
+
+use scp_did::NodeUrl;
+use scp_protocol::node::chain_fetch::{ChainFetch, FeedVerdict, FetchedChains};
+use scp_protocol::node::{NodeListSource, PageWalk};
+use tokio::time::Instant;
+
+use super::NodeNetwork;
+use super::resolve::{SOURCE_DEADLINE, distinct, drive};
+
+/// Fetches the chains `fetch` holds open from `urls`, each once in ascending
+/// byte order of its canonical text, and returns at `deadline` or as soon
+/// as every tip is complete.
+///
+/// Each node is asked at the routing id of every identity with an open tip,
+/// all at once, and its answer goes to the core, which keeps no event past
+/// a recorded `seq` and completes a tip only from one node's events. A node
+/// that serves a forged event under a recorded digest costs only its own
+/// answer: the next node is asked. Once every node was asked and a tip is
+/// still open, the round repeats after the source deadline, so a node that
+/// comes back before `deadline` is read.
+///
+/// The result is incomplete only when `deadline` passed with a tip open,
+/// so a caller reads the end of the Welcome's TTL from
+/// [`FetchedChains::is_complete`].
+pub async fn fetch_held_chains<C>(
+    client: &C,
+    urls: &[NodeUrl],
+    mut fetch: ChainFetch,
+    deadline: Instant,
+) -> FetchedChains
+where
+    C: NodeListSource + Sync,
+    C::Error: Send,
+{
+    let urls = distinct(urls.iter().cloned());
+    if tokio::time::timeout_at(deadline, rounds(client, &urls, &mut fetch))
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            open = fetch.routing_ids().len(),
+            "the Welcome's TTL ended with held chains no node served"
+        );
+    }
+    fetch.finish()
+}
+
+/// Asks every node in `urls`, in order, until `fetch` is complete, pausing
+/// [`SOURCE_DEADLINE`] between rounds. Returns only when `fetch` is
+/// complete; its caller bounds it by the TTL.
+async fn rounds<C>(client: &C, urls: &[NodeUrl], fetch: &mut ChainFetch)
+where
+    C: NodeListSource + Sync,
+    C::Error: Send,
+{
+    loop {
+        for url in urls {
+            if fetch.is_complete() {
+                return;
+            }
+            ask(client, url, fetch).await;
+        }
+        if fetch.is_complete() {
+            return;
+        }
+        tokio::time::sleep(SOURCE_DEADLINE).await;
+    }
+}
+
+/// One node's answer at every routing id `fetch` still needs.
+async fn ask<C>(client: &C, url: &NodeUrl, fetch: &mut ChainFetch)
+where
+    C: NodeListSource + Sync,
+    C::Error: Send,
+{
+    let open = fetch.routing_ids();
+    let mut walks: Vec<PageWalk<C::Error>> = open
+        .iter()
+        .map(|(_, routing_id)| PageWalk::new(url.clone(), *routing_id))
+        .collect();
+    drive(client, walks.iter_mut().collect()).await;
+    for ((identifier, _), walk) in open.iter().zip(walks) {
+        let read = walk.finish();
+        if fetch.feed(identifier, &read.blobs) == FeedVerdict::DigestMismatch {
+            tracing::warn!(
+                url = url.as_str(),
+                identifier = %identifier,
+                "a node served a chain under a recorded digest that fails the check order"
+            );
+        }
+    }
+}
+
+impl<S, C> NodeNetwork<S, C>
+where
+    S: Sync,
+    C: NodeListSource + Send + Sync,
+    C::Error: Send,
+{
+    /// [`fetch_held_chains`] over the nodes of the list this network
+    /// accepted. A network holding no list asks no node, so every tip stays
+    /// open until `deadline`.
+    pub async fn fetch_held_chains(&self, fetch: ChainFetch, deadline: Instant) -> FetchedChains {
+        let urls = self
+            .adopted_list()
+            .map(|list| list.urls().to_vec())
+            .unwrap_or_default();
+        fetch_held_chains(&self.client, &urls, fetch, deadline).await
+    }
+}

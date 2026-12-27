@@ -680,3 +680,69 @@ fn every_position_integer_is_bounded_at_its_write() -> TestResult {
     assert!(KeyPosition::new(identifier, Heads::Linear(pair(OVER))).is_err());
     Ok(())
 }
+
+/// Vector 80's three positions, joined in identifier order, decode as the
+/// recorded positions a baseline carries, and hash to the printed
+/// `key_positions_hash` (`05-contexts.md` §5.13.3 rule 17).
+#[test]
+fn vector_80_positions_decode_as_recorded_positions() -> TestResult {
+    let label = "**`key_positions_hash` over three positions.**";
+    let text = block(label)?;
+    let line = |name: &str| -> TestResult<&str> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{name}:")))
+            .map(str::trim)
+            .ok_or_else(|| "the block prints the position".into())
+    };
+    let form = format!(
+        "[{},{},{}]",
+        line("contested")?,
+        line("linear")?,
+        line("unheld")?
+    );
+    let recorded =
+        super::super::RecordedPositions::decode(form.as_bytes()).map_err(|e| format!("{e:?}"))?;
+    let expected = hex32(&block_value(
+        label,
+        "key_positions_hash = SHA-256(JCS(positions)):",
+    )?)?;
+    assert_eq!(recorded.hash(), expected);
+    assert_eq!(recorded.positions().count(), 3);
+    Ok(())
+}
+
+/// Vector 150: the `contested_branches` field of Vector 80's Contested
+/// position, its two one-frame branches in ascending order of their heads
+/// (`05-contexts.md` §5.12.3.1, "Contested branches").
+#[test]
+fn vector_150_contested_branches() -> TestResult {
+    let vector = section("### Vector 150:")?;
+    let start = vector
+        .find("contested_branches (")
+        .ok_or("Vector 150 prints the field")?;
+    let printed: String = vector[start..]
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.starts_with("SHA-256"))
+        .map(str::trim)
+        .collect();
+    let printed = hex::decode(printed)?;
+    let at = vector
+        .find("identifier:")
+        .ok_or("Vector 150 prints the identifier")?;
+    let identifier: Identifier = vector[at..]
+        .lines()
+        .nth(1)
+        .ok_or("the identifier line")?
+        .trim()
+        .parse()?;
+    let rollover = frame_hex("Key-event frame (§9.10.12) of the rollover")?;
+    let recovery = frame_hex("Key-event frame of the recovery")?;
+    let field = super::super::ContestedBranches::new(vec![(
+        identifier,
+        vec![vec![recovery], vec![rollover]],
+    )])?;
+    assert_eq!(field.encode(), printed);
+    assert_eq!(super::super::ContestedBranches::decode(&printed)?, field);
+    Ok(())
+}

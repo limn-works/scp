@@ -1024,3 +1024,147 @@ fn a_frame_whose_body_is_at_the_size_bound_encodes() -> TestResult {
     );
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// SCP-403 criterion 1, "Recording": branches carried by value
+// ---------------------------------------------------------------------------
+
+/// `body` with its last byte changed: the frame's last event's signature
+/// field no longer verifies under the identity's keys at the fork point.
+fn fabricated(mut body: Vec<u8>) -> TestResult<Vec<u8>> {
+    let last = body.last_mut().ok_or("an empty body")?;
+    *last ^= 0x01;
+    Ok(body)
+}
+
+/// The chain heads both receivers keep for `identifier`, asserting the two
+/// keep the same chains.
+fn kept_heads(
+    receivers: &Receivers,
+    identifier: &scp_did::Identifier,
+) -> TestResult<Vec<[u8; 32]>> {
+    let key = identifier.to_string();
+    let first = receivers.first.entries.get(&key).ok_or("no position")?;
+    let second = receivers.second.entries.get(&key).ok_or("no position")?;
+    assert_eq!(
+        first.chains, second.chains,
+        "the receivers keep other chains"
+    );
+    Ok(first
+        .chains
+        .as_deref()
+        .ok_or("no chain bytes")?
+        .iter()
+        .map(|chain| chain.head_digest())
+        .collect())
+}
+
+/// An advance that would make X Contested with a branch whose event carries
+/// no valid signature is rejected at both receivers, whether another member
+/// commits it or the committer is the creator and X the only other identity
+/// in the tree; X stays Linear at its honest head.
+#[test]
+fn a_fabricated_branch_is_rejected_at_two_receivers() -> TestResult {
+    let x = prefix()?;
+    let a = branch_k(&x, 40)?;
+    let forged = fabricated(tail(&branch_k(&x, 41)?, 6)?)?;
+    let mut receivers = holding(&a)?;
+    let m = member(0x4D);
+    let by_member = Commit {
+        committer: m,
+        grant: Grant::NoInvite,
+        ..Commit::at(4, &[x.identifier, m], vec![forged.clone()])
+    };
+    let by_creator = on_x(&a, 4, vec![forged]);
+    for commit in [by_member, by_creator] {
+        let refused = receivers.refuse(&commit)?;
+        assert!(
+            matches!(
+                refused,
+                KeyAdvanceError::EventInvalid { identifier, seq: 6, .. }
+                    if identifier == x.identifier
+            ),
+            "{refused:?}"
+        );
+    }
+    let position = receivers.position(&x.identifier)?;
+    assert_eq!(position.shape(), PositionShape::Linear);
+    assert_eq!(position.heads().pairs(), [head_of(&a)?]);
+    Ok(())
+}
+
+/// An advance carrying a real branch by value is accepted: X becomes
+/// Contested at both receivers, and both keep the bytes of both branches.
+#[test]
+fn a_real_branch_by_value_is_accepted() -> TestResult {
+    let x = prefix()?;
+    let (a, b) = (branch_k(&x, 40)?, branch_k(&x, 41)?);
+    let mut receivers = holding(&a)?;
+    receivers.commit(&on_x(&a, 6, vec![tail(&b, 6)?]))?;
+    assert_eq!(
+        receivers.position(&x.identifier)?.shape(),
+        PositionShape::Contested
+    );
+    let mut expected = vec![a.head, b.head];
+    expected.sort_unstable();
+    assert_eq!(kept_heads(&receivers, &x.identifier)?, expected);
+    Ok(())
+}
+
+/// A branch longer than one Commit's advance bytes is recorded across
+/// successive Commits, each within 13 advances and 131,072 bytes: the first
+/// makes X Contested, the next extend that branch's tip, and both receivers
+/// hold the same frames.
+#[test]
+fn a_long_branch_spans_two_commits() -> TestResult {
+    let x = prefix()?;
+    let a = branch_k(&x, 40)?;
+    let mut b = x.clone();
+    for index in 1..=800u32 {
+        b = b.rotate_to(
+            wide_key(index).public_key().to_compressed(),
+            scp_did::KeyCondition::Superseded,
+        )?;
+    }
+    let length = b.units().len();
+    let total: usize = (6..length)
+        .step_by(16)
+        .map(|from| body(&b, from, (from + 16).min(length)).map(|body| body.len()))
+        .sum::<TestResult<usize>>()?;
+    assert!(
+        total > MAX_KEY_ADVANCE_BYTES_PER_COMMIT,
+        "the branch fits one Commit"
+    );
+
+    let mut receivers = holding(&a)?;
+    let mut from = 6usize;
+    let mut epoch = 2u64;
+    let mut commits = 0;
+    while from < length {
+        let mut advances = Vec::new();
+        let mut bytes = 0usize;
+        while from < length && advances.len() < MAX_KEY_ADVANCES_PER_COMMIT {
+            let to = (from + 16).min(length);
+            let advance = body(&b, from, to)?;
+            if bytes + advance.len() > MAX_KEY_ADVANCE_BYTES_PER_COMMIT {
+                break;
+            }
+            bytes += advance.len();
+            advances.push(advance);
+            from = to;
+        }
+        receivers.commit(&on_x(&a, epoch, advances))?;
+        epoch += 1;
+        commits += 1;
+    }
+    assert!(commits >= 2, "the branch was recorded in one Commit");
+    let position = receivers.position(&x.identifier)?;
+    assert_eq!(position.shape(), PositionShape::Contested);
+    let mut expected = vec![head_of(&a)?, head_of(&b)?];
+    expected.sort_by_key(|pair| pair.event_digest);
+    assert_eq!(position.heads().pairs(), expected);
+    let mut heads = vec![a.head, b.head];
+    heads.sort_unstable();
+    assert_eq!(kept_heads(&receivers, &x.identifier)?, heads);
+    Ok(())
+}
