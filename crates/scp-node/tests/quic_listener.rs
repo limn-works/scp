@@ -19,7 +19,8 @@ mod quic_support;
 use scp_relay_client::{ClientMessage, RelayMessage};
 
 use quic_support::{
-    CONNECT_DEADLINE, build_tls_node, build_tls_node_with_push, connect_quic, serve_in_background,
+    CONNECT_DEADLINE, build_tls_node, build_tls_node_with_push, connect_quic,
+    insecure_rustls_client_config, serve_in_background,
 };
 
 /// Sends a single client message on a fresh bidi stream and reads all responses.
@@ -216,8 +217,13 @@ async fn well_known_advertises_quic_when_listener_running() {
     let conn = connect_quic(&mut serving).await;
     conn.close(0u32.into(), b"probe");
 
+    // The node refuses a classical handshake (spec section 9.13), so the
+    // client takes the harness's node client config.
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .use_preconfigured_tls(insecure_rustls_client_config(vec![
+            b"h2".to_vec(),
+            b"http/1.1".to_vec(),
+        ]))
         .timeout(CONNECT_DEADLINE)
         .build()
         .unwrap();

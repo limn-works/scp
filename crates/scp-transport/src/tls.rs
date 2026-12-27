@@ -415,17 +415,24 @@ mod tests {
                 let state = negotiated(stream.get_ref().1)?;
                 let mut byte = [0u8; 1];
                 stream.read_exact(&mut byte).await?;
-                Ok(state)
+                Ok((state, stream))
             },
             async move {
                 let mut stream = connector.connect(name, client_io).await?;
                 let state = negotiated(stream.get_ref().1)?;
                 stream.write_all(b"x").await?;
                 stream.flush().await?;
-                Ok(state)
+                Ok((state, stream))
             }
         );
-        Ok(Outcome { server, client })
+        // Each future hands its stream back, so neither end drops while the
+        // other still writes: a TLS 1.3 server writes its session tickets
+        // after the client's Finished, and a dropped peer turns that write
+        // into `BrokenPipe`.
+        Ok(Outcome {
+            server: server.map(|(state, _stream)| state),
+            client: client.map(|(state, _stream)| state),
+        })
     }
 
     fn client_trusting(
