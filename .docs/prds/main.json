@@ -13748,6 +13748,9 @@
         "crates/scp-ffi/common/src/reconnect.rs",
         "crates/scp-runtime/tests/supervisor_tests.rs",
         "crates/scp-mls/src/key_position_commit/tests.rs",
+        "crates/scp-mls/src/capability_checks/tests.rs",
+        "crates/scp-mls/src/lib.rs",
+        "crates/scp-runtime/tests/governance_integration.rs",
         "crates/scp-protocol/src/serde_util.rs",
         "scripts/check-test-vectors-p256.py",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs"
