@@ -905,7 +905,19 @@
         "crates/scp-client/tests/node_list_refresh.rs",
         "crates/scp-identity/src/network/tests.rs",
         "crates/scp-node/tests/public_records.rs",
-        "crates/scp-testing/tests/integration/node_reader.rs"
+        "crates/scp-testing/tests/integration/node_reader.rs",
+        "crates/scp-protocol/src/context/roles.rs",
+        "crates/scp-protocol/src/context/params/wire.rs",
+        "crates/scp-protocol/src/context/params/wire/tests.rs",
+        "crates/scp-runtime-core/src/context/state.rs",
+        "crates/scp-runtime-core/src/context/actor/state.rs",
+        "bindings/typescript/src/context.ts",
+        "bindings/typescript/src/index.ts",
+        "bindings/typescript/src/types.ts",
+        "bindings/typescript/tests/context-join-from-welcome.test.ts",
+        "bindings/typescript-wasm/README.md",
+        "bindings/python/scp_sdk/scp.py",
+        "bindings/swift/Sources/SCP/Internal/ScpBindings.swift"
       ],
       "description": "`05-contexts.md` §5.16.3 defines the kind-0x11 context records (0x01 start, 0x02 host-change, 0x03 move, 0x04 baseline, 0x05 saga phase) and §5.16.2 the move record's digest, §5.16.6 \"Join bundle\" the baseline and the bundle a running context delivers to a joiner, including the checkpoint snapshot, its leaves with RFC 6962 inclusion proofs, and an authors group's `read_bans`, and §5.12.3.1 the `InvitationBundle`, which carries the Welcome only in the Add item's `side`, so `welcome_message` goes. `StructuralMetadata` carries the operator set a member reads before it joins. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
