@@ -25,7 +25,9 @@ use scp_did::{DidError, NodeUrl};
 use scp_kel::constants::FIRST_CONTACT_FLOOR;
 use serde::{Deserialize, Serialize};
 
-use super::address::{AddressRefusal, Nat64Prefixes, check_global};
+use std::net::IpAddr;
+
+use super::address::{AddressRefusal, Nat64Prefixes, check_global, judged_address};
 
 /// `MAX_NODE_URL_BYTES` (`09-security-model.md` §9.18.17): the longest
 /// node-list entry or bootstrap URL, in bytes.
@@ -134,6 +136,18 @@ pub enum NodeListRuleError {
         /// The list.
         part: NodeListPart,
     },
+    /// A URL names the node an earlier URL of the list names: the same
+    /// port, the same path, and one host name or two address literals that
+    /// [`judged_address`] judges as one address.
+    #[error("{part:?} URL {index} names the node of URL {earlier}")]
+    SameNode {
+        /// The list.
+        part: NodeListPart,
+        /// The earlier URL's position.
+        earlier: usize,
+        /// The URL's position.
+        index: usize,
+    },
 }
 
 /// A node list, `{entries, bootstrap}`, that keeps every rule of
@@ -205,9 +219,10 @@ const fn check_count(
 }
 
 /// Each of `texts` as a [`NodeUrl`] under the rules `part`'s URLs keep, in
-/// strictly ascending byte order.
+/// strictly ascending byte order, no two naming one node.
 fn urls<S: AsRef<str>>(part: NodeListPart, texts: &[S]) -> Result<Vec<NodeUrl>, NodeListRuleError> {
     let mut out: Vec<NodeUrl> = Vec::with_capacity(texts.len());
+    let mut nodes: Vec<NodeKey> = Vec::with_capacity(texts.len());
     for (index, text) in texts.iter().enumerate() {
         let url = node_url(part, index, text.as_ref())?;
         if let Some(previous) = out.last() {
@@ -217,9 +232,51 @@ fn urls<S: AsRef<str>>(part: NodeListPart, texts: &[S]) -> Result<Vec<NodeUrl>, 
                 std::cmp::Ordering::Greater => return Err(NodeListRuleError::Order { part }),
             }
         }
+        let key = NodeKey::of(&url);
+        // A list holds at most `MAX_NODE_LIST_ENTRIES` URLs, so the scan is
+        // at most 120 comparisons.
+        if let Some(earlier) = nodes.iter().position(|node| *node == key) {
+            return Err(NodeListRuleError::SameNode {
+                part,
+                earlier,
+                index,
+            });
+        }
+        nodes.push(key);
         out.push(url);
     }
     Ok(out)
+}
+
+/// The node a URL names (§9.6.3 "The record"): its host, the address
+/// [`judged_address`] judges for an address literal and the host name
+/// otherwise, its port, and its path.
+#[derive(PartialEq, Eq)]
+struct NodeKey {
+    host: NodeHost,
+    port: u16,
+    path: String,
+}
+
+/// A [`NodeKey`]'s host.
+#[derive(PartialEq, Eq)]
+enum NodeHost {
+    Address(IpAddr),
+    Name(String),
+}
+
+impl NodeKey {
+    fn of(url: &NodeUrl) -> Self {
+        let host = url.address_literal().map_or_else(
+            || NodeHost::Name(url.host().to_owned()),
+            |ip| NodeHost::Address(judged_address(ip, &Nat64Prefixes::new([]))),
+        );
+        Self {
+            host,
+            port: url.port(),
+            path: url.path().to_owned(),
+        }
+    }
 }
 
 /// `text` as a node URL written in its canonical form, at most

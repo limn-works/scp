@@ -528,7 +528,7 @@ fn browser_refuses_literal_before_open() -> TestResult {
         routing_id: [7; 32],
         after: None,
     };
-    for url in ["ws://127.0.0.1:1/scp/v1", "ws://[::ffff:10.0.0.5]/scp/v1"] {
+    for url in ["ws://127.0.0.1:1/scp/v1", "ws://[64:ff9b::a00:5]/scp/v1"] {
         let answer = drive(
             reader.source().query_page(&NodeUrl::new(url)?, query),
             &client,
@@ -548,7 +548,7 @@ fn browser_refuses_literal_before_open() -> TestResult {
     let (client, reader) = browser(
         &nodes,
         &storage,
-        ctx.pointer(&["ws://127.0.0.1:1/scp/v1", "ws://[::ffff:10.0.0.5]/scp/v1"])?,
+        ctx.pointer(&["ws://127.0.0.1:1/scp/v1", "ws://[64:ff9b::a00:5]/scp/v1"])?,
         Vec::new(),
     )?;
     let report = drive(reader.refresh_node_list(), &client, &nodes)??;

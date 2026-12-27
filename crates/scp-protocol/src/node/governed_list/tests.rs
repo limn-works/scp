@@ -298,47 +298,275 @@ fn the_json_form_runs_the_rules() -> TestResult {
     Ok(())
 }
 
-/// `git grep` for each way to write an address or a prefix in Rust source
-/// over `files`, relative to this crate; `true` when a line matches.
-fn defines_an_address(files: &[&str]) -> Result<bool, Box<dyn std::error::Error>> {
-    // A path `git grep` does not find matches nothing, so each must exist.
-    for file in files {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
-        if !path.is_file() {
-            return Err(format!("{file} is not a file of this crate").into());
+/// The items of `node::address` a production file of this change may name:
+/// the judgement and what it takes and returns, never a range.
+const ADDRESS_ITEMS: [&str; 4] = [
+    "AddressRefusal",
+    "Nat64Prefixes",
+    "check_global",
+    "judged_address",
+];
+
+/// The production files of this change, by their text.
+const PRODUCTION: [(&str, &str); 4] = [
+    ("node/governed_list.rs", include_str!("../governed_list.rs")),
+    ("context/params.rs", include_str!("../../context/params.rs")),
+    (
+        "context/params/wire.rs",
+        include_str!("../../context/params/wire.rs"),
+    ),
+    (
+        "context/governance/state.rs",
+        include_str!("../../context/governance/state.rs"),
+    ),
+];
+
+/// Every path a file names, each as its segments: each `use` tree
+/// flattened, and every other path of the syntax tree.
+#[derive(Default)]
+struct Paths(Vec<(Vec<String>, bool)>);
+
+impl Paths {
+    /// Each path `tree` imports under `prefix`, a glob as the segment `*`.
+    fn use_tree(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>) {
+        let leaf = |prefix: &[String], last: String| {
+            let mut path = prefix.to_vec();
+            path.push(last);
+            (path, true)
+        };
+        match tree {
+            syn::UseTree::Path(step) => {
+                prefix.push(step.ident.to_string());
+                self.use_tree(&step.tree, prefix);
+                prefix.pop();
+            }
+            syn::UseTree::Name(name) => self.0.push(leaf(prefix, name.ident.to_string())),
+            syn::UseTree::Rename(rename) => self.0.push(leaf(prefix, rename.ident.to_string())),
+            syn::UseTree::Glob(_) => self.0.push(leaf(prefix, "*".to_owned())),
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.use_tree(item, prefix);
+                }
+            }
         }
-    }
-    let out = std::process::Command::new("git")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "grep",
-            "-n",
-            "-E",
-            r"Ipv[46]Addr::(new|from)|Nat64Prefix::new\(|prefix_matches|to_bits\(\)",
-            "--",
-        ])
-        .args(files)
-        .output()?;
-    // `git grep` exits 0 on a match, 1 on none, and above 1 on an error.
-    match out.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(String::from_utf8_lossy(&out.stderr).into_owned().into()),
     }
 }
 
+impl<'ast> syn::visit::Visit<'ast> for Paths {
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        self.use_tree(&item.tree, &mut Vec::new());
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        self.0.push((
+            path.segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect(),
+            false,
+        ));
+        syn::visit::visit_path(self, path);
+    }
+}
+
+/// Whether `path` reaches an address type or range: any `std::net` or
+/// `core::net` item but `IpAddr`, an `Ipv4Addr` or `Ipv6Addr` however it is
+/// reached, the `address` module itself, or an `address` item outside
+/// [`ADDRESS_ITEMS`]. A one-segment `address` outside a `use` is a binding.
+fn reaches_a_range(path: &[String], imported: bool) -> bool {
+    if path
+        .iter()
+        .any(|seg| seg == "Ipv4Addr" || seg == "Ipv6Addr")
+    {
+        return true;
+    }
+    for (at, segment) in path.iter().enumerate() {
+        let next = path.get(at + 1).map(String::as_str);
+        if segment == "net" && at > 0 && matches!(path[at - 1].as_str(), "std" | "core") {
+            return !(next == Some("IpAddr") && path.len() == at + 2);
+        }
+        if segment == "address" && (imported || path.len() > 1) {
+            return !next.is_some_and(|item| ADDRESS_ITEMS.contains(&item) && path.len() == at + 2);
+        }
+    }
+    false
+}
+
+/// Each path of `source` that reaches an address type or range.
+fn ranges_named(source: &str) -> Result<Vec<String>, syn::Error> {
+    let mut paths = Paths::default();
+    syn::visit::Visit::visit_file(&mut paths, &syn::parse_file(source)?);
+    Ok(paths
+        .0
+        .into_iter()
+        .filter(|(path, imported)| reaches_a_range(path, *imported))
+        .map(|(path, _)| path.join("::"))
+        .collect())
+}
+
 /// The address-literal judgement is `check_global`'s alone: no production
-/// file of this change writes an address or a prefix that could define a
-/// range. The judgement's own module, which holds the registry, matches, so
-/// the search finds what it looks for.
+/// file of this change names a `std::net` item but `IpAddr`, an IPv4 or
+/// IPv6 address type, or an item of `node::address` but the judgement and
+/// what it takes and returns, so none can write an address or a prefix.
+/// The check reads parsed syntax, every `use` tree and every path, and the
+/// planted sources below each name one way past it and must be refused.
+/// Macro bodies carry no parsed path and are not read.
 #[test]
 fn no_file_of_this_change_defines_an_address_range() -> TestResult {
-    assert!(defines_an_address(&["src/node/address.rs"])?);
-    assert!(!defines_an_address(&[
-        "src/node/governed_list.rs",
-        "src/context/params.rs",
-        "src/context/params/wire.rs",
-        "src/context/governance/state.rs",
-    ])?);
+    for (name, text) in PRODUCTION {
+        assert_eq!(ranges_named(text)?, Vec::<String>::new(), "{name}");
+    }
+    for planted in [
+        "use std::net::Ipv4Addr;",
+        "use std::net::{IpAddr, Ipv6Addr};",
+        "use std::net::*;",
+        "use core::net::SocketAddr;",
+        "use super::address;",
+        "use super::address::{check_global, IPV4_REGISTRY};",
+        "use crate::node::address::*;",
+        "fn f() -> bool { std::net::Ipv4Addr::LOCALHOST.is_loopback() }",
+        "fn f(ip: scp_did::Ipv6Addr) {}",
+        "fn f() { let _ = super::address::prefix_matches; }",
+    ] {
+        assert!(!ranges_named(planted)?.is_empty(), "{planted}");
+    }
+    assert_eq!(
+        ranges_named(
+            "use std::net::IpAddr;\n\
+             use super::address::{AddressRefusal, Nat64Prefixes, check_global};\n\
+             fn f(address: IpAddr) -> bool { check_global(address, &Nat64Prefixes::new([])).is_ok() }"
+        )?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+/// One address written three ways fills no three entries: an IPv4-mapped
+/// literal has no node URL (`09-security-model.md` §9.18.2 step 5), so the
+/// list is refused at its second entry.
+#[test]
+fn three_spellings_of_one_address_are_refused() {
+    assert!(matches!(
+        NodeList::new(
+            &[
+                "wss://8.8.8.8/scp/v1",
+                "wss://[::ffff:8.8.8.8]/scp/v1",
+                "wss://[::ffff:808:808]/scp/v1",
+            ],
+            &["ws://1.1.1.1/scp/v1"],
+        ),
+        Err(NodeListRuleError::NotNodeUrl {
+            part: NodeListPart::Entries,
+            index: 1,
+            source: DidError::InvalidNodeUrl {
+                reason: scp_did::NodeEntryUrlError::Canonical(
+                    scp_did::NodeUrlError::Ipv4MappedHost
+                ),
+                ..
+            },
+        })
+    ));
+}
+
+/// Two URLs of one list that name one node, by the address `check_global`
+/// judges, the port a client dials and the path, are refused, in either
+/// list (§9.6.3 "The record").
+#[test]
+fn two_urls_naming_one_node_are_refused() -> TestResult {
+    // The NAT64 well-known spelling of 8.8.8.8 beside 8.8.8.8.
+    assert_eq!(
+        NodeList::new(
+            &[
+                "wss://8.8.8.8/scp/v1",
+                "wss://[64:ff9b::808:808]/scp/v1",
+                "wss://node.example.com/scp/v1",
+            ],
+            &["ws://1.1.1.1/scp/v1"],
+        ),
+        Err(NodeListRuleError::SameNode {
+            part: NodeListPart::Entries,
+            earlier: 0,
+            index: 1,
+        })
+    );
+    // `ws` on port 443 beside `wss` on its default port.
+    assert_eq!(
+        NodeList::new(
+            &[
+                "ws://8.8.8.8:443/scp/v1",
+                "wss://8.8.8.8/scp/v1",
+                "wss://node.example.com/scp/v1",
+            ],
+            &["ws://1.1.1.1/scp/v1"],
+        ),
+        Err(NodeListRuleError::SameNode {
+            part: NodeListPart::Entries,
+            earlier: 0,
+            index: 1,
+        })
+    );
+    // A host name with its default port written out is not canonical, so
+    // its second spelling never reaches the node check.
+    assert_eq!(
+        NodeList::new(
+            &[
+                "wss://node.example.com/scp/v1",
+                "wss://node.example.com:443/scp/v1",
+                "wss://zz.example.com/scp/v1",
+            ],
+            &["ws://1.1.1.1/scp/v1"],
+        ),
+        Err(NodeListRuleError::NotCanonical {
+            part: NodeListPart::Entries,
+            index: 1,
+        })
+    );
+    assert_eq!(
+        NodeList::new(
+            &[
+                "wss://a.example.com/scp/v1",
+                "wss://b.example.com/scp/v1",
+                "wss://c.example.com/scp/v1",
+            ],
+            &["ws://8.8.8.8/scp/v1", "ws://[64:ff9b::808:808]/scp/v1"],
+        ),
+        Err(NodeListRuleError::SameNode {
+            part: NodeListPart::Bootstrap,
+            earlier: 0,
+            index: 1,
+        })
+    );
+    // One address on two ports, or under two paths, is two nodes.
+    let list = NodeList::new(
+        &[
+            "wss://8.8.8.8/a/scp/v1",
+            "wss://8.8.8.8/scp/v1",
+            "wss://8.8.8.8:8443/scp/v1",
+        ],
+        &["ws://1.1.1.1/scp/v1"],
+    )?;
+    assert_eq!(list.entries().len(), 3);
+    Ok(())
+}
+
+/// An IPv6 literal has one canonical spelling, RFC 5952's, so a list
+/// written with another is refused as not canonical and the two spellings
+/// give one `NodeUrl`.
+#[test]
+fn an_ipv6_literal_has_one_spelling() -> TestResult {
+    assert_eq!(
+        scp_did::NodeUrl::new("wss://[2001:4860:4860:0:0:0:0:8888]/scp/v1")?,
+        scp_did::NodeUrl::new("wss://[2001:4860:4860::8888]/scp/v1")?
+    );
+    assert_eq!(
+        NodeList::new(
+            &entries(3),
+            &["ws://[2001:4860:4860:0:0:0:0:8888]/scp/v1".to_owned()]
+        ),
+        Err(NodeListRuleError::NotCanonical {
+            part: NodeListPart::Bootstrap,
+            index: 0,
+        })
+    );
     Ok(())
 }

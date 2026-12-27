@@ -790,3 +790,60 @@ fn from_wire_rejects_a_node_list_that_breaks_a_rule() -> TestResult {
     }
     Ok(())
 }
+
+/// spec 05 §5.12.3.5 `node_list` row: each array is in ascending byte
+/// order (spec 09 §9.6.3), not general rule 7's order of RFC 8785 forms.
+/// The two differ for a URL followed by one that extends it with `!`, whose
+/// form's closing quote sorts after `!`, and for a path holding `"`, whose
+/// form `\"` sorts after `0`. Each list round-trips through `c`, and the
+/// same `c` with its first two entries in rule 7's order is refused.
+#[test]
+fn a_node_list_keeps_byte_order_in_c() -> TestResult {
+    for entries in [
+        [
+            "wss://a.example/scp/v1",
+            "wss://a.example/scp/v1!/scp/v1",
+            "wss://b.example/scp/v1",
+        ],
+        [
+            "wss://a.example/x\"/scp/v1",
+            "wss://a.example/x0/scp/v1",
+            "wss://b.example/scp/v1",
+        ],
+    ] {
+        let c = with_member(
+            "node_list",
+            json!({"bootstrap": ["ws://8.8.8.8/scp/v1"], "entries": entries}),
+        )?;
+        let params = ContextParams::from_wire(&c)?;
+        let list = params.node_list.as_ref().ok_or("the node list decoded")?;
+        assert_eq!(
+            list.entries()
+                .iter()
+                .map(scp_did::NodeUrl::as_str)
+                .collect::<Vec<_>>(),
+            entries
+        );
+        assert_eq!(params.to_wire()?, c);
+        let text = String::from_utf8(c)?;
+        let (first, second) = (
+            serde_json::to_string(entries[0])?,
+            serde_json::to_string(entries[1])?,
+        );
+        // Rule 7's order of the two forms is the reverse of their bytes'.
+        assert!(second.as_bytes() < first.as_bytes());
+        let swapped = text.replacen(
+            &format!("{first},{second}"),
+            &format!("{second},{first}"),
+            1,
+        );
+        assert_ne!(swapped, text);
+        assert_eq!(
+            ContextParams::from_wire(swapped.as_bytes()),
+            Err(ContextParamsWireError::NodeList(NodeListRuleError::Order {
+                part: crate::node::governed_list::NodeListPart::Entries,
+            }))
+        );
+    }
+    Ok(())
+}

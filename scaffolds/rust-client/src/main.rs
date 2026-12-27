@@ -342,6 +342,8 @@ async fn converse(
         // The creator draws the key (spec 05 §5.12.3).
         context_metadata_key: scp_core::context::params::ContextMetadataKey::random(),
         predecessor_root: None,
+        // Not a node-list context (spec 05 §5.12.3.5).
+        node_list: None,
         parents: Vec::new(),
     };
     // The context identifier is 32 random bytes in lowercase hex, the form

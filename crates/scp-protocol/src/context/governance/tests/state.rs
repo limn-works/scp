@@ -4451,3 +4451,48 @@ fn a_value_with_a_node_list_that_breaks_a_rule_is_refused() -> TestResult {
     assert!(GovernanceStateValue::decode(&removed).is_err());
     Ok(())
 }
+
+/// spec 05 §5.13.3: the value's `node_list` keeps each array in ascending
+/// byte order. A list whose byte order differs from general rule 7's, a URL
+/// followed by one that extends it with `!` or a path holding `"`, round-
+/// trips through the value, and the value with the two entries in rule 7's
+/// order is refused.
+#[test]
+fn the_value_keeps_a_node_list_in_byte_order() -> BoxResult<()> {
+    for entries in [
+        [
+            "wss://a.example/scp/v1",
+            "wss://a.example/scp/v1!/scp/v1",
+            "wss://b.example/scp/v1",
+        ],
+        [
+            "wss://a.example/x\"/scp/v1",
+            "wss://a.example/x0/scp/v1",
+            "wss://b.example/scp/v1",
+        ],
+    ] {
+        let list = NodeList::new(&entries, &["ws://8.8.8.8/scp/v1"])?;
+        let params = ContextParams {
+            node_list: Some(list.clone()),
+            ..ContextParams::for_test()
+        };
+        let state = GovernanceState::genesis(GenesisGovernance::of(&params, 0)?)?;
+        let bytes = state.governance_state_value();
+        let value = GovernanceStateValue::decode(bytes)?;
+        assert_eq!(value.node_list(), Some(&list));
+        assert_eq!(value.as_bytes(), bytes);
+        let text = std::str::from_utf8(bytes)?;
+        let (first, second) = (
+            serde_json::to_string(entries[0])?,
+            serde_json::to_string(entries[1])?,
+        );
+        let swapped = text.replacen(
+            &format!("{first},{second}"),
+            &format!("{second},{first}"),
+            1,
+        );
+        assert_ne!(swapped, text);
+        assert!(GovernanceStateValue::decode(swapped.as_bytes()).is_err());
+    }
+    Ok(())
+}

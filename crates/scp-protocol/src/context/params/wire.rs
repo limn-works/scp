@@ -568,7 +568,7 @@ fn check_sorted(name: &'static str, elements: &[Value]) -> WireResult<()> {
 /// `null`, or a variant without that member, reaches no list. An inner list
 /// comes before the list that holds it, so the encoder sorts the inner one
 /// first and the outer one by the forms that sorting gives.
-const NESTED_LISTS: [(&str, &[&str], &str); 7] = [
+const NESTED_LISTS: [(&str, &[&str], &str); 5] = [
     (
         "capability_requirements",
         &["*", "trusted_verifiers"],
@@ -594,8 +594,6 @@ const NESTED_LISTS: [(&str, &[&str], &str); 7] = [
         &["overrides"],
         "projection_policy.overrides",
     ),
-    ("node_list", &["bootstrap"], "node_list.bootstrap"),
-    ("node_list", &["entries"], "node_list.entries"),
 ];
 
 /// Calls `on_list` on each list `path` reaches from `value` (see

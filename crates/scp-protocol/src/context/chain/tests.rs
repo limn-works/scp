@@ -147,11 +147,11 @@ fn vector_109_fields(item_label: &str) -> TestResult<ChainEntryFields> {
 #[test]
 fn entry_digest_matches_vector_109_e1_and_e2() -> TestResult {
     assert_eq!(
-        hex::encode(vector_109_fields("equivocation item b")?.entry_digest()),
+        hex::encode(vector_109_fields("equivocation item a")?.entry_digest()),
         "367b817f620fac7376c41cf318e48eac89968f2cc3049b0482970113998430e4"
     );
     assert_eq!(
-        hex::encode(vector_109_fields("equivocation item a")?.entry_digest()),
+        hex::encode(vector_109_fields("equivocation item b")?.entry_digest()),
         "3eb939e655463218fab7dc79f71a744ffcd8e469d7d9d3db8a08ae1247a4bb63"
     );
     Ok(())
@@ -446,11 +446,11 @@ fn chain_entry_truncated_in_each_field_names_it() -> TestResult {
 fn record_sig_is_161_bytes_and_matches_vector_109() -> TestResult {
     for (label, sha) in [
         (
-            "equivocation item b",
+            "equivocation item a",
             "bdaf1e32f935c09a72dc543cd4c1d1c20dc96b50db81eec129adf1b404384812",
         ),
         (
-            "equivocation item a",
+            "equivocation item b",
             "eea343d9ce21c1991b43f38d4e1733e413efadf60f1a43994b10415df0f241bc",
         ),
     ] {
@@ -645,7 +645,7 @@ fn record_sig_rejected_high_s() -> TestResult {
 /// test target `cargo nextest` runs.
 #[test]
 fn push_signature_takes_a_record_sig() -> TestResult {
-    let mut entry = ChainEntry::new(vector_109_fields("equivocation item a")?)?;
+    let mut entry = ChainEntry::new(vector_109_fields("equivocation item b")?)?;
     let sig: RecordSig = filler_sig(entry.entry_digest(), 1);
     entry.push_signature(sig)?;
     assert_eq!(entry.signatures(), &[sig]);
