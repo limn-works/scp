@@ -8,8 +8,8 @@ four cores took 93 s that way and 21 s with the other crates' libraries already 
   save     Each job of .github/workflows/crate-snapshot.yml runs it for one ci.yml job leg.
            It compiles that leg's own cargo commands and writes the units of our crates,
            with the git blob of every tracked file those were built from, to an archive.
-  locate   ci.yml's crate-snapshots job runs it once per run. It prints the artifact id of every
-           archive the newest finished crate-snapshot.yml run on `main` uploaded, as JSON.
+  locate   ci.yml's crate-snapshots job runs it once per run. It prints the artifact id of each
+           leg's newest archive from crate-snapshot.yml on `main`, as JSON.
   restore  ./.github/actions/crate-snapshot runs it. It unpacks the leg's archive into the
            target directory and dates the checkout's files so that cargo rebuilds what
            changed. Any failure prints a warning and leaves the job to compile everything.
@@ -77,6 +77,8 @@ from typing import NamedTuple
 ACTION = "./.github/actions/crate-snapshot"
 ARTIFACT_PREFIX = "crate-snapshot-"
 MANIFEST = "ci-crate-snapshot.json"
+# How many runs `locate` reads before it settles for what it found.
+RUNS_SEARCHED = 6
 # Archive members under this name belong in cargo's home, and every other in the target directory.
 CARGO_HOME = "cargo-home"
 # Starts the last line a restore prints; what follows says whether the archive was complete.
@@ -216,9 +218,15 @@ def surroundings(workflow: Path, job: str, blobs: dict[str, str]) -> dict[str, o
     block = re.search(rf"^  {re.escape(job)}:\n(?:(?:   .*)?\n)*", text, re.MULTILINE)
     if not block:
         raise ValueError(f"{workflow} defines no job {job}")
+    # The restoring action compiles nothing, and an edit to it is no reason to compile everything.
+    used = set(re.findall(r"uses: \./(\.github/actions/[^/\s]+)", block[0])) - {ACTION.removeprefix("./")}
     return {
         "job": block[0],
-        "actions": {path: blob for path, blob in blobs.items() if path.startswith(".github/actions/")},
+        "actions": {
+            path: blob
+            for path, blob in blobs.items()
+            if path.startswith(".github/actions/lib/") or "/".join(path.split("/")[:3]) in used
+        },
         "image": [os.environ.get("ImageOS"), os.environ.get("ImageVersion")],
     }
 
@@ -380,30 +388,36 @@ def api_request(path: str) -> urllib.request.Request:
 
 
 def locate() -> dict[str, int]:
-    """Each archive's artifact from the newest finished push run of crate-snapshot.yml.
+    """Each leg's newest archive among the recent push runs of crate-snapshot.yml.
 
+    One leg takes over ten minutes and the rest about two, so a run counts while it is still
+    going, and a leg it has not uploaded yet comes from an older run. The search ends at a
+    run whose every leg succeeded, or after RUNS_SEARCHED runs. An archive records the
+    commit's files itself, so legs may come from different commits.
     `event=push` excludes a fork, whose runs reach this repository as pull_request events.
-    `branch=main` also matches a tag named `main`, so the run's commit must be on the branch.
-    A leg that failed uploaded nothing, so its job compiles every crate. A cancelled run is
-    one a newer push replaced before it started, and it uploaded nothing at all.
+    `branch=main` also matches a tag named `main`, so each run's commit must be on the branch.
     """
 
     def get(path: str) -> dict:
         with urllib.request.urlopen(api_request(path), timeout=15) as response:
             return json.load(response)
 
-    runs = get("/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&status=completed&per_page=20")
-    newest = next((run for run in runs["workflow_runs"] if run["conclusion"] != "cancelled"), None)
-    if newest is None:
-        return {}
-    if get(f"/compare/{newest['head_sha']}...refs/heads/main?per_page=1")["status"] not in ("ahead", "identical"):
-        raise ValueError(f"run {newest['id']} built {newest['head_sha']}, which is not on main")
-    listing = get(f"/actions/runs/{newest['id']}/artifacts?per_page=100")
-    return {
-        artifact["name"].removeprefix(ARTIFACT_PREFIX): artifact["id"]
-        for artifact in listing["artifacts"]
-        if artifact["name"].startswith(ARTIFACT_PREFIX) and not artifact["expired"]
-    }
+    listing = get(f"/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&per_page={RUNS_SEARCHED}")
+    found = {}
+    for run in listing["workflow_runs"]:
+        artifacts = {
+            artifact["name"].removeprefix(ARTIFACT_PREFIX): artifact["id"]
+            for artifact in get(f"/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
+            if artifact["name"].startswith(ARTIFACT_PREFIX) and not artifact["expired"]
+        }
+        if artifacts:
+            compared = get(f"/compare/{run['head_sha']}...refs/heads/main?per_page=1")["status"]
+            if compared not in ("ahead", "identical"):
+                raise ValueError(f"run {run['id']} built {run['head_sha']}, which is not on main")
+        found = artifacts | found
+        if run["conclusion"] == "success":
+            break
+    return found
 
 
 def unchanged_files(

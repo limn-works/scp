@@ -177,15 +177,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(302, Location=f"{self.server.url}/storage")
         elif self.path.startswith("/repos/o/r/actions/workflows/crate-snapshot.yml/runs?"):
             runs = [
-                {"id": 4, "head_sha": "def", "conclusion": "cancelled"},
-                {"id": 3, "head_sha": "abc", "conclusion": "failure"},
+                {"id": 5, "head_sha": "def", "conclusion": "cancelled"},
+                {"id": 4, "head_sha": "abc", "conclusion": None},
+                {"id": 3, "head_sha": "abc", "conclusion": "success"},
+                {"id": 2, "head_sha": "old", "conclusion": "success"},
             ]
             self.answer(200, json.dumps({"workflow_runs": runs}).encode())
         elif self.path.startswith("/repos/o/r/compare/abc...refs/heads/main?"):
             self.answer(200, json.dumps({"status": self.server.position}).encode())
+        elif self.path.startswith("/repos/o/r/actions/runs/5/artifacts?"):
+            self.answer(200, json.dumps({"artifacts": []}).encode())
+        elif self.path.startswith("/repos/o/r/actions/runs/4/artifacts?"):
+            uploaded = {"name": "crate-snapshot-test-app", "id": 5, "expired": False}
+            self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/3/artifacts?"):
             artifacts = [
-                {"name": "crate-snapshot-test-app", "id": 5, "expired": False},
+                {"name": "crate-snapshot-test-app", "id": 8, "expired": False},
+                {"name": "crate-snapshot-slow", "id": 9, "expired": False},
                 {"name": "crate-snapshot-old", "id": 6, "expired": True},
                 {"name": "other", "id": 7, "expired": False},
             ]
@@ -202,11 +210,12 @@ def run_script(server: GitHub, root: pathlib.Path, *arguments: str) -> subproces
 
 
 class Locate(unittest.TestCase):
-    def test_it_maps_each_live_snapshot_of_the_newest_run_not_cancelled(self):
+    def test_it_maps_each_leg_to_its_newest_live_archive(self):
         server = GitHub(None)
         answer = run_script(server, ROOT, "locate")
-        self.assertEqual(json.loads(answer.stdout), {"test-app": 5})
-        for filter_ in ("branch=main", "event=push", "status=completed"):
+        self.assertEqual(json.loads(answer.stdout), {"test-app": 5, "slow": 9})
+        self.assertFalse([path for path in server.requests if "/runs/2/" in path])
+        for filter_ in ("branch=main", "event=push"):
             self.assertIn(filter_, server.requests[0])
 
     def test_a_run_of_a_commit_outside_main_is_refused(self):
