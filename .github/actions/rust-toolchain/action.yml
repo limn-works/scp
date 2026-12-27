@@ -24,6 +24,12 @@ inputs:
 runs:
   using: composite
   steps:
+    # ./.github/actions/crate-snapshot started it, in a job that restores in the background.
+    # install.sh then finds the toolchain in place and adds only what it lacks.
+    - name: Wait for main's copy of the toolchain
+      if: env.TOOLCHAIN_RESTORE_STARTED == 'true' && inputs.toolchain-file == 'rust-toolchain.toml'
+      shell: bash
+      run: python3 scripts/ci-crate-snapshot.py finish-toolchain
     - name: Install the pinned Rust toolchain
       shell: bash
       env:

@@ -208,6 +208,39 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  # Every job that restores an archive in the background restores this one too, in place of
+  # the 8 to 10 s rustup takes. clippy is in it so that one archive serves all of them.
+  toolchain:
+    name: Snapshot the toolchain (${{ matrix.os }})
+    if: github.event_name == 'merge_group'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          components: clippy
+      - uses: ./.github/actions/cargo-fetch
+      - id: archive
+        run: |
+          python3 scripts/ci-crate-snapshot.py save-toolchain --archive "$RUNNER_TEMP/toolchain.tar.zst"
+          echo "name=$(python3 scripts/ci-crate-snapshot.py toolchain-name)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crate-snapshot-${{ steps.archive.outputs.name }}
+          path: ${{ runner.temp }}/toolchain.tar.zst
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
   # Apart from `snapshot` because its cache key holds RUSTFLAGS, which only a job's `env:` may set.
   python-wheel-build:
     name: Snapshot ${{ matrix.name }}
