@@ -20,7 +20,7 @@ use crate::test_kel::TestResult;
 fn vector_122_frame() -> TestResult<ReceivedBaselineFrame> {
     Ok(ReceivedBaselineFrame::decode(
         vector_101_genesis_hash()?,
-        &spec_bytes("baseline frame, position 2 (3044 bytes):")?,
+        &spec_bytes("baseline frame, position 2 (3061 bytes):")?,
     )?)
 }
 
