@@ -7367,8 +7367,18 @@ def check_docker_legs(doc: dict) -> None:
     }
 
     def gaps(doc: dict) -> list[str]:
-        legs = doc["jobs"]["docker-image"]["strategy"]["matrix"]["include"]
+        job = doc["jobs"]["docker-image"]
+        legs = job["strategy"]["matrix"]["include"]
         found = []
+        inputs = next(
+            step["with"] for step in job["steps"] if str(step.get("uses") or "").startswith(DOCKER_BUILD_ACTIONS)
+        )
+        if str(inputs.get("build-contexts") or "").split() != [
+            "${{", "matrix.replaced", "}}=${{", "runner.temp", "}}/placeholder"
+        ]:
+            found.append("build-contexts replaces other than the leg's one stage")
+        if "NODE_BUILDER_BASE=${{ matrix.node-builder-base }}" not in str(inputs.get("build-args")).splitlines():
+            found.append("the build ignores the leg's node-builder-base")
         if {(leg["placeholder"], leg["replaced"]) for leg in legs} != copied or len(legs) != len(copied):
             found.append(f"legs replace {legs}, the image copies {sorted(copied)}")
         found += [f"{leg['binary']}: replaces its own binary" for leg in legs if leg["binary"] == leg["placeholder"]]
@@ -7386,6 +7396,14 @@ def check_docker_legs(doc: dict) -> None:
     legs = mutant["jobs"]["docker-image"]["strategy"]["matrix"]["include"]
     legs[1]["replaced"], legs[1]["placeholder"] = legs[0]["replaced"], legs[0]["placeholder"]
     check("two docker-image legs that replace the same stage are reported", bool(gaps(mutant)))
+    mutant = copy.deepcopy(doc)
+    for step in mutant["jobs"]["docker-image"]["steps"]:
+        if "build-contexts" in (step.get("with") or {}):
+            step["with"]["build-contexts"] += "\nrelay-builder=${{ runner.temp }}/placeholder"
+    check(
+        "a docker-image step that replaces a second stage is reported",
+        gaps(mutant) == ["build-contexts replaces other than the leg's one stage"],
+    )
 
 
 def dockerfile_offline_gaps(label: str, text: str) -> list[str]:
@@ -14471,8 +14489,10 @@ def dockerfile_gaps(where: str, text: str) -> list[str]:
     for instruction, rest in dockerfile_instructions(text):
         words = rest.split()
         if instruction == "ARG" and words:
-            name, _, default = words[0].partition("=")
+            name, given, default = words[0].partition("=")
             args[name] = default
+            if given and name in DOCKERFILE_STAGE_ARGS and default not in DOCKERFILE_STAGE_ARGS[name]:
+                gaps.append(f"{where} ARG {name} defaults to {default!r}, which DOCKERFILE_STAGE_ARGS does not list")
         elif instruction == "FROM":
             positional = [w for w in words if not w.startswith("--")]
             image = positional[0] if positional else ""
@@ -15804,6 +15824,10 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
     planted_dockerfiles = {
         "a FROM by tag": "FROM rust:slim-bookworm\n",
         "a FROM by tag with a platform": "FROM --platform=$BUILDPLATFORM debian:12 AS base\n",
+        "a stage argument that defaults to an image": (
+            f"ARG NODE_BUILDER_BASE=rust:latest\nFROM alpine{digest} AS cooked\n"
+            "FROM cooked AS relay-builder\nFROM ${NODE_BUILDER_BASE}\n"
+        ),
         "a FROM of an argument no table lists": (
             f"ARG BASE=deps\nFROM alpine{digest} AS deps\nFROM ${{BASE}}\n"
         ),
