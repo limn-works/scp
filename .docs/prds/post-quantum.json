@@ -1,0 +1,477 @@
+{
+  "project": "SCP: post-quantum cryptography",
+  "description": "Build stories for ADR-073, post-quantum cryptography and algorithm replacement. The first gate writes the parts of the decision that the specs do not state yet. The other two build the parts they state.",
+  "gates": [
+    {
+      "id": "gate-pq-spec",
+      "name": "Post-quantum: identity signatures and suite moves in the specs",
+      "priority": "P0",
+      "status": "pending",
+      "stories": [
+        "PQ-001",
+        "PQ-002"
+      ]
+    },
+    {
+      "id": "gate-pq-primitives",
+      "name": "Post-quantum: signature, KEM and custody",
+      "priority": "P0",
+      "status": "pending",
+      "stories": [
+        "PQ-003",
+        "PQ-004",
+        "PQ-005"
+      ]
+    },
+    {
+      "id": "gate-pq-groups",
+      "name": "Post-quantum: MLS groups, seals, votes and TLS",
+      "priority": "P0",
+      "status": "pending",
+      "stories": [
+        "PQ-006",
+        "PQ-007",
+        "PQ-008",
+        "PQ-009"
+      ]
+    }
+  ],
+  "stories": [
+    {
+      "id": "PQ-001",
+      "title": "Specify the composite identity signatures, SLH-DSA recovery keys and the passkey unlock",
+      "gate": "gate-pq-spec",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        ".docs/specs/09-security-model.md",
+        ".docs/specs/05-contexts.md",
+        ".docs/specs/07-trust-validation-and-capabilities.md",
+        ".docs/specs/03-identity.md",
+        ".docs/specs/17-persistence-and-storage.md",
+        ".docs/specs/10-infrastructure-and-self-hosting.md",
+        ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+        ".docs/prds/main.json",
+        ".docs/prds/running-context.json"
+      ],
+      "description": "Step 2 of ADR-073, post-quantum cryptography and algorithm replacement. The specs state ECDSA on P-256 for every identity, host, envelope and UCAN signature. This story writes decisions 1, 2, 12 and 13 into the specs for those keys. It changes documents only. The identity stories that build key types, the root, recovery, custody and host keys wait on it, because their key and signature layouts change. It then rewrites the criteria of the pending stories that name a P-256 identity key.",
+      "acceptanceCriteria": [
+        "`09-security-model.md` §9.5 states that the root member, `#active`, service and host keys sign with `id-MLDSA87-ECDSA-P384-SHA512` over the full §9.5.1 preimage with a named context string, and that a recovery key signs with SLH-DSA-SHA2-192s",
+        "`09-security-model.md` §9.7.4.2 gives the byte layout of a key event that carries composite and SLH-DSA keys and signatures, a length prefix before each composite signature, and a bound under which every signer set the spec admits fits `MAX_EVENT_BYTES`",
+        "`09-security-model.md` §9.7.4.2 defines the key-state entry for a device's wrapping key, which §9.7.4 and `10-infrastructure-and-self-hosting.md` §10.7.1 cite",
+        "The specs state the passkey unlock byte for byte: the PRF input, the key derivation, the AEAD and its bound identifiers, required user verification, where the encrypted seed is stored and who can fetch it, and the least entropy of a second unlock method",
+        "The specs give a layout and a bound for each structure that repeats identity signatures: a checkpoint's cosignatures, a governance leaf, a context record's operator signatures, and a node-list change's approvals",
+        "The `0xFF03` attestation body omits the keys that its KeyPackage or leaf already carries, and `09-security-model.md` §9.18.17 shows by arithmetic that a KeyPackage fits its share of a KeyPackage set of `MAX_PUBLISHED_KEY_PACKAGES`",
+        "Every object that carries an HPKE public key carries the KEM identifier beside it",
+        "The specs state whether an application message keeps its `#active` inner signature beside the leaf signature, and whether one host-key signature covers several chain entries",
+        "Each pending story that names a P-256 identity key, a passkey signer or a 64-byte identity signature has criteria that match the amended specs",
+        "`python3.12 scripts/check-doc-citations.py`, `python3.12 scripts/check-doc-includes.py` and `python3.12 scripts/validate-prd.py` pass"
+      ],
+      "actionItems": [
+        "Amend the specs in the order ADR-073's step 2 lists",
+        "Rewrite the criteria of the pending identity, host-key and checkpoint stories",
+        "Add the build stories for the composite identity keys"
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Order of the change"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.5 Cryptographic Primitive Specification"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-002",
+      "title": "Specify how a context moves to a new suite",
+      "gate": "gate-pq-spec",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        ".docs/specs/13-versioning-and-protocol-evolution.md",
+        ".docs/specs/05-contexts.md",
+        ".docs/specs/09-security-model.md",
+        ".docs/adrs/ADR-073-post-quantum-cryptography.md"
+      ],
+      "description": "Step 3 of ADR-073. `13-versioning-and-protocol-evolution.md` §13.8 says that a context never upgrades. Decision 4 has a running context move its MLS group to a new suite by MLS ReInit at a date an SCP release states, and refuse the old suite from a second date. This story writes that into the specs. It changes documents only.",
+      "acceptanceCriteria": [
+        "`13-versioning-and-protocol-evolution.md` §13.8 states the move: who starts it, the ReInit proposal and the new group, and that the context's identifier, members, rules and log stay the same",
+        "The specs list every secret that a move draws again, as ADR-073 decision 4 names them",
+        "The specs state how a joiner and a restored device, neither of which saw the move, learn of it and refuse the old suite",
+        "The specs state what a member whose app lacks the new suite does before and after it updates",
+        "`python3.12 scripts/check-doc-citations.py` passes"
+      ],
+      "actionItems": [
+        "Amend §13.8 and the running-context sections it touches",
+        "Add the build stories for the move"
+      ],
+      "blockedBy": [
+        "PQ-001"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Order of the change"
+        },
+        {
+          "file": ".docs/specs/13-versioning-and-protocol-evolution.md",
+          "section": "## 13.8 Version Transition Procedure"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-003",
+      "title": "Build the ML-DSA-87 and P-384 composite signature in scp-crypto",
+      "gate": "gate-pq-primitives",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-crypto/src/composite.rs",
+        "crates/scp-crypto/src/lib.rs",
+        "crates/scp-crypto/Cargo.toml",
+        "Cargo.toml",
+        "deny.toml",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "`09-security-model.md` §9.5 \"Composite signature\": key generation, signing and verification for `id-MLDSA87-ECDSA-P384-SHA512` of RFC 10073. The arithmetic stays in `scp-crypto`, as P-256's does. `deny.toml` admits the ML-DSA library only as a dependency of `scp-crypto`; a human approves that change to `deny.toml` before it merges. The function takes a message and a context string, so MLS and SCP callers share it. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "A public key encodes in 2,689 bytes and a signature in at most 4,730 bytes, asserted over 1,000 generated signatures",
+        "Verification passes on the RFC 10073 test vector for `id-MLDSA87-ECDSA-P384-SHA512`",
+        "Verification fails, one test each, when the ML-DSA-87 part alone is wrong, when the P-384 part alone is wrong, when `s` is in the high half, when the DER is not the one DER encoding, when a byte follows the DER, and when the context string differs",
+        "Every signature the signer returns has `s` at most n/2",
+        "Decoding a public key refuses any length but 2,689 bytes, and refuses a P-384 point whose leading byte is not `0x04`, that is off the curve, or that is the point at infinity: one test each",
+        "The private key type zeroizes on drop and implements neither `Debug` nor `Serialize` over its secret bytes",
+        "The crate builds for `wasm32-unknown-unknown`",
+        "`25-test-vectors.md` prints one composite vector and `test_vectors.rs` asserts it",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Add the composite module and its tests",
+        "Add the dependency and the `deny.toml` entry",
+        "Add the vector"
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.5 Cryptographic Primitive Specification"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-004",
+      "title": "Replace the P-256 HPKE suite with MLKEM1024-P384",
+      "gate": "gate-pq-primitives",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-crypto/src/mlkem1024p384.rs",
+        "crates/scp-protocol/src/crypto/hpke.rs",
+        "crates/scp-protocol/src/crypto/hpke/p256.rs",
+        "crates/scp-protocol/tests/hpke_oracle.rs",
+        "deny.toml",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "`09-security-model.md` §9.5 \"HPKE\": KEM `0x0051`, HKDF-SHA384 `0x0002`, AES-256-GCM `0x0002`, Base mode only, as draft-ietf-hpke-pq-05 and draft-irtf-cfrg-concrete-hybrid-kems-04 define them. It also adds `wrapping_key_id`. This story builds the suite beside the P-256 one; PQ-005 moves custody and PQ-007 moves each caller and deletes the P-256 suite. A human approves the `deny.toml` entry for the ML-KEM library before it merges. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "A public key and an encapsulated key are 1,665 bytes each, a private key is a 32-byte seed, and the shared secret is 32 bytes",
+        "Seal and open match a published test vector of the pinned drafts, or, where the drafts publish none, the output of an independent implementation recorded in `25-test-vectors.md`",
+        "Encapsulation refuses, one test each: a key of another length, an ML-KEM-1024 part that fails the FIPS 203 §7.2 modulus check, and a P-384 part that is off the curve or does not lead with `0x04`",
+        "Opening refuses an `enc` of another length or with an invalid P-384 part before it calls the KEM",
+        "The module exports no Auth mode function",
+        "`wrapping_key_id` equals `SHA-256(\"SCP-WRAPPING-KEY-ID-V1:\" ‖ BE16(kem_id) ‖ public_key)`, asserted against a vector, and a key whose computed value differs from the expected one is refused with a typed error",
+        "The crate builds for `wasm32-unknown-unknown`",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Add the KEM to `scp-crypto` and the suite to the HPKE core",
+        "Add `wrapping_key_id`",
+        "Add the vectors"
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.5 Cryptographic Primitive Specification"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-005",
+      "title": "Replace KeyCustody::dh_agree with decapsulate in every custody and bridge",
+      "gate": "gate-pq-primitives",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-platform/src/traits.rs",
+        "crates/scp-platform/src/file.rs",
+        "crates/scp-platform/src/sqlite/key_custody.rs",
+        "crates/scp-ffi/common/src/callback_custody.rs",
+        "crates/scp-ffi/src/custody.rs",
+        "crates/scp-ffi/napi/src/custody.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "crates/scp-testing/src/conformance/key_custody.rs"
+      ],
+      "description": "ADR-073 decision 7. `KeyCustody::decapsulate(handle, enc)` returns the KEM's 32-byte shared secret, and `dh_agree` goes. A custody holds an HPKE key as `KeyType::HpkeMlKem1024P384`, a 32-byte seed. `17-persistence-and-storage.md` §17.8 names each platform's store. No platform secure element supports this KEM, so an HPKE key is a software key that the platform store encrypts. A host-callback custody that has no KEM of its own may call one Rust function the bridge exports. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "`KeyCustody` declares `decapsulate` and not `dh_agree`, and `grep -rn 'dh_agree\\|dhAgree' crates/ bindings/` returns 0",
+        "Each shipped custody passes one conformance test that seals to a generated key and opens through `decapsulate`",
+        "`decapsulate` refuses a signing key's handle with a wrong-key-type error, and an `enc` of a length other than 1,665 bytes with a typed error",
+        "The encrypted key file writes the new type as `0x06` and refuses `0x02` and `0x04` (`17-persistence-and-storage.md` §17.8)",
+        "PyO3, napi and UniFFI each expose the callback under the method name their naming rule gives, and a test per bridge drives it through a host fake",
+        "The Swift and Kotlin adapters generate, store and use the key on every OS version the SDK supports: a unit test per adapter",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Change the trait and the Rust custodies",
+        "Change the three bridges, the generated bindings and the platform adapters",
+        "Change the conformance suite"
+      ],
+      "blockedBy": [
+        "PQ-004"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.5 Cryptographic Primitive Specification"
+        },
+        {
+          "file": ".docs/specs/17-persistence-and-storage.md",
+          "section": "## 17.8 Platform-Specific Key Custody"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-006",
+      "title": "Run MLS groups on SCP's own suite 0xF014",
+      "gate": "gate-pq-groups",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-mls/src/provider.rs",
+        "crates/scp-mls/src/group.rs",
+        "crates/scp-mls/src/leaf_signer.rs",
+        "crates/scp-mls/src/keypackage_attestation.rs",
+        "crates/scp-mls/src/wrapping_extension.rs",
+        "crates/scp-mls/src/governance_leaf_block.rs",
+        "crates/scp-protocol/src/crypto/keypackage_attestation.rs",
+        "Cargo.toml",
+        "deny.toml",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "ADR-073 decision 10 and `09-security-model.md` §9.5: `SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384`, value `0xF014`, with signature scheme `0xFE14`. OpenMLS lists its suites in `openmls_traits`, so SCP pins a copy of that crate with one added suite and one added signature scheme. The provider answers the suite's KEM and signature calls from PQ-003 and PQ-004. The story also changes the `0xFF01` and `0xFF03` extension layouts to the new key sizes, and the governance leaf block's key to 32 bytes under AES-256-GCM. A human approves the `deny.toml` change before it merges. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "A group of three members under `0xF014` creates, adds, updates, removes and exchanges messages, and a member that offers any other suite is refused",
+        "`grep -rn 'MLS_128_DHKEMP256' crates/ bindings/` returns 0",
+        "A leaf's `signature_key` is 2,689 bytes, and a Commit, a LeafNode and a KeyPackage whose signature is changed to high-`s` form are each refused: one test each",
+        "The `0xFF01` extension carries 1,665 bytes and the `0xFF03` body follows `09-security-model.md` §9.5.2 with a 2,689-byte `leaf_signature_key` and three 1,665-byte HPKE keys; a vector fixes the body",
+        "The governance leaf block is AES-256-GCM under a 32-byte `SCP-GOVERNANCE-LEAF-V1` exporter key, and the block stays 32,805 bytes",
+        "A generated KeyPackage encodes in at most 26,193 bytes, so `MAX_PUBLISHED_KEY_PACKAGES` (10) fit one set frame",
+        "The browser client in `scp-client-wasm` joins a group under `0xF014`",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Pin the `openmls_traits` copy with the added suite and scheme",
+        "Implement the provider calls",
+        "Change the extension layouts and the block key",
+        "Update the vectors"
+      ],
+      "blockedBy": [
+        "PQ-003",
+        "PQ-004"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.5 Cryptographic Primitive Specification"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.5.2 Signed Structure Definitions"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.7 Group Key Management — MLS Integration"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-007",
+      "title": "Move every HPKE seal to the new suite and delete the P-256 one",
+      "gate": "gate-pq-groups",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/crypto/envelope_seal.rs",
+        "crates/scp-protocol/src/crypto/sender_keys/key_protocol_verify.rs",
+        "crates/scp-protocol/src/crypto/sender_keys/broadcast.rs",
+        "crates/scp-protocol/src/context/broadcast/mod.rs",
+        "crates/scp-protocol/src/context/state_wrap.rs",
+        "crates/scp-runtime-types/src/crypto/access_keys/wire.rs",
+        "crates/scp-runtime-types/src/crypto/sender_keys/key_protocol.rs",
+        "crates/scp-runtime-core/src/crypto/wrapping.rs",
+        "crates/scp-protocol/src/trust/participation_seed.rs"
+      ],
+      "description": "ADR-073 decision 3. The invitation bundle, sender keys, access keys, broadcast keys, the participation seed and the storage key are sealed with HPKE, each under its own `info`. This story moves each seal to the suite PQ-004 builds and deletes the P-256 suite. `storage_key_wrap` becomes a Base mode seal that the leaf operator's host key signs (`05-contexts.md` §5.16.2 item 8), which RCTX-016's first criterion states. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "Each seal the description names round-trips under MLKEM1024-P384 through `KeyCustody::decapsulate`: one test each",
+        "`grep -rniE 'DHKEM\\(P-256|hpke::p256' crates/` returns 0, and WebPush keeps its own RFC 8291 key agreement",
+        "Each wire structure that carries an encapsulated key carries 1,665 bytes, and its decoder refuses another length: one test per structure",
+        "Each HPKE vector of `25-test-vectors.md` prints values under the new suite, and `test_vectors.rs` asserts them",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Move each seal",
+        "Delete the P-256 suite",
+        "Replace the vectors"
+      ],
+      "blockedBy": [
+        "PQ-005"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.5 Cryptographic Primitive Specification"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.16 Sender-Side Key Layer (Blocking)"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-008",
+      "title": "Carry vote digests in the governance block and the vote records beside it",
+      "gate": "gate-pq-groups",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/governance/wire.rs",
+        "crates/scp-protocol/src/context/governance/tests/wire.rs",
+        "crates/scp-mls/src/governance_votes.rs",
+        "crates/scp-mls/src/lib.rs",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "ADR-073 decision 11 and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Votes beside the block\". SCP-331 built the proposal and vote records with 64-byte P-256 signatures and put whole vote records in the block. This story changes those records to composite signatures over the full §9.5.1 preimage, changes the body's `votes` array to 32-byte digests, and adds the encrypted `votes` field of a Commit's `side`. RCTX-007 places the field in `side`, and SCP-335 runs the receiver's checks on it. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "A proposal and a vote sign the full §9.5.1 preimage under the context string `SCP-LEAF-SIGNATURE-V1`, and a signature over the preimage's SHA-256 hash, or with an empty context string, fails to verify",
+        "A maximum vote record encodes in 4,836 bytes, a maximum block proposal record in 4,844 and a maximum proposal record in 4,847 plus `action_bytes`",
+        "A body holding a block proposal record, 96 digests and a 15,616-byte leaves array encodes in 23,729 bytes and fits the 32,764-byte body",
+        "The `votes` field holds the records in digest order and opens under the block's key with the `SCPV` magic, and the block's ciphertext does not open as the field or the field as the block",
+        "Decoding refuses, one test each: a field present with no digest, a field absent with one digest, a record count other than the digest count, a record whose SHA-256 differs from its digest, a byte left over, a non-minimal MessagePack header, and a field above 464,672 bytes, which is refused before decryption",
+        "Vectors fix one vote record, its digest and one encrypted field",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Change the records, the preimage signing and the body codec",
+        "Add the encrypted `votes` field",
+        "Replace the vectors"
+      ],
+      "blockedBy": [
+        "PQ-006"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.9.1 Governance Proposal and Vote Messages"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-009",
+      "title": "Require X25519MLKEM768 on every node connection",
+      "gate": "gate-pq-groups",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-transport/src/native/server.rs",
+        "crates/scp-node/src/lib.rs",
+        "crates/scp-transport/Cargo.toml",
+        "crates/scp-node/Cargo.toml"
+      ],
+      "description": "ADR-073 decision 9 and `09-security-model.md` §9.13: a node connection uses TLS 1.3 with the X25519MLKEM768 key exchange, and no party falls back to TLS 1.2. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "A node refuses a TLS 1.2 handshake and a TLS 1.3 handshake that offers no X25519MLKEM768: one test each",
+        "The Rust client offers X25519MLKEM768 and no other group, and refuses a server that selects another",
+        "A test connects client and node and asserts the negotiated group",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Set the protocol version and key-exchange group on every TLS configuration",
+        "Add the handshake tests"
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.13 Transport Security Requirements"
+        }
+      ],
+      "details": {}
+    }
+  ]
+}

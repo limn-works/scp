@@ -764,7 +764,8 @@
       "blockedBy": [
         "SCP-001",
         "SCP-391",
-        "SCP-007"
+        "SCP-007",
+        "PQ-001"
       ],
       "sources": [
         {
@@ -802,6 +803,10 @@
         {
           "file": ".docs/standards/construction.md",
           "section": "### Identity — `IdentityConfig`"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {
@@ -972,7 +977,8 @@
         "Write tests for each reveal-authorized kind (commitment match at the named index, the `Lost` refusal), for the ceremony order, for the store-set refusals, and for the lagging-device fork."
       ],
       "blockedBy": [
-        "SCP-008"
+        "SCP-008",
+        "PQ-001"
       ],
       "sources": [
         {
@@ -982,6 +988,10 @@
         {
           "file": ".docs/specs/09-security-model.md",
           "section": "### 9.7.4.1 Pre-Rotation Key Custody"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {
@@ -6212,15 +6222,15 @@
       "files": [
         "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/platform/AndroidKeyCustody.kt"
       ],
-      "description": "Implement the KeyCustody platform trait for Android Keystore. ADR-027, the Android platform adapter, as amended on 2026-09-10, sets the API levels and curve: the SDK minimum is API 26, every signing key the adapter generates is an EC P-256 key in Android Keystore at every supported API level, and P-256 key agreement uses Keystore from API 31 and a Bouncy Castle software key below API 31. ADR-027 also excludes StrongBox with no opt-in, because StrongBox operations run 10-100x slower than TEE-backed operations and SCP signs frequently, and this story follows ADR-027. Spec 17, persistence and storage, makes StrongBox opt-in in two tables: the platform-encryption table in §17.5, Serialization (\"StrongBox opt-in only\"), and the key custody table in §17.8, Platform-Specific Key Custody (\"StrongBox is available, dramatically slower, and opt-in\"). ADR-027 and spec 17 cannot both hold, so the open question \"StrongBox opt-in on Android\" in `.docs/specs/00-open-questions.md` puts that conflict to a human. Mirrors the Apple adapter structure from ADR-025. Emulator Keystore behavior differs from hardware — test on physical devices.\n\nStatus reopened 2026-09-28: ADR-027, as amended on 2026-09-10, requires an EC P-256 signing key in Keystore at every supported API level, P-256 key agreement in Keystore from API 31 with a Bouncy Castle software P-256 agreement key below it, and (acceptance criterion 6) a hardware `pseudonym_secret` that is a 32-byte symmetric key generated inside the TEE, never `SHA-256` over a signature. The shipped adapter generates Ed25519, P-256 signing and HPKE P-256 keys (the X25519 key type was removed on 2026-10-20 under SCP-307). A pseudonym is a P-256 point derived from the context seed `HMAC-SHA256(pseudonym_secret, ...)`: for a hardware identity (API 33+) the `pseudonym_secret` is an HMAC-SHA256 key generated inside Android Keystore with the identity key, and Keystore computes the seed; for a software identity (API 26-32) it is HKDF-SHA256 over the Ed25519 private seed. It reports every Keystore Ed25519 key as `CustodyType.HARDWARE` without reading the key's `KeyInfo` security level; a P-256 key records the custody class read from `KeyInfo` at mint. Key destruction deletes the Keystore entry and checks that the alias is gone; it requests no Keystore attestation, so \"Key destruction verification via Android Keystore attestation per §9.15\" is unmet.",
+      "description": "Implement the KeyCustody platform trait for Android Keystore. ADR-027, the Android platform adapter, as amended on 2026-09-10, sets the API levels and curve: the SDK minimum is API 26, every signing key the adapter generates is an EC P-256 key in Android Keystore at every supported API level, and ADR-073, post-quantum cryptography and algorithm replacement, replaces the adapter's P-256 key agreement with a KEM key that Keystore encrypts. ADR-027 also excludes StrongBox with no opt-in, because StrongBox operations run 10-100x slower than TEE-backed operations and SCP signs frequently, and this story follows ADR-027. Spec 17, persistence and storage, makes StrongBox opt-in in two tables: the platform-encryption table in §17.5, Serialization (\"StrongBox opt-in only\"), and the key custody table in §17.8, Platform-Specific Key Custody (\"StrongBox is available, dramatically slower, and opt-in\"). ADR-027 and spec 17 cannot both hold, so the open question \"StrongBox opt-in on Android\" in `.docs/specs/00-open-questions.md` puts that conflict to a human. Mirrors the Apple adapter structure from ADR-025. Emulator Keystore behavior differs from hardware — test on physical devices.\n\nStatus reopened 2026-09-28: ADR-027, as amended on 2026-09-10, requires an EC P-256 signing key in Keystore at every supported API level, P-256 key agreement in Keystore from API 31 with a Bouncy Castle software P-256 agreement key below it, and (acceptance criterion 6) a hardware `pseudonym_secret` that is a 32-byte symmetric key generated inside the TEE, never `SHA-256` over a signature. The shipped adapter generates Ed25519, P-256 signing and HPKE P-256 keys (the X25519 key type was removed on 2026-10-20 under SCP-307). A pseudonym is a P-256 point derived from the context seed `HMAC-SHA256(pseudonym_secret, ...)`: for a hardware identity (API 33+) the `pseudonym_secret` is an HMAC-SHA256 key generated inside Android Keystore with the identity key, and Keystore computes the seed; for a software identity (API 26-32) it is HKDF-SHA256 over the Ed25519 private seed. It reports every Keystore Ed25519 key as `CustodyType.HARDWARE` without reading the key's `KeyInfo` security level; a P-256 key records the custody class read from `KeyInfo` at mint. Key destruction deletes the Keystore entry and checks that the alias is gone; it requests no Keystore attestation, so \"Key destruction verification via Android Keystore attestation per §9.15\" is unmet.",
       "acceptanceCriteria": [
         "KeyCustody trait implemented for Android Keystore matching the same platform trait signatures as ADR-025",
         "`generateKeypair` generates every P-256 signing key in `AndroidKeyStore` with `ECGenParameterSpec(\"secp256r1\")` at every supported API level (API 26+) and returns `CustodyType.HARDWARE` (ADR-027 acceptance criterion 1)",
-        "`generateKeypair` generates a P-256 agreement key in `AndroidKeyStore` with `KeyProperties.PURPOSE_AGREE_KEY` on API 31+ and returns `CustodyType.HARDWARE`; on API 26-30 it generates a Bouncy Castle software key, stores it in `EncryptedSharedPreferences`, and returns `CustodyType.SOFTWARE` (ADR-027 acceptance criterion 1)",
+        "`generateKeypair` generates an MLKEM1024-P384 key as a 32-byte seed, stores it encrypted under an `AndroidKeyStore` key at every supported API level, and returns `CustodyType.SOFTWARE` (`09-security-model.md` §9.5, `17-persistence-and-storage.md` §17.8)",
         "`generateKeypair` generates no key for the root member: `09-security-model.md` §9.7.4.1 item 4 places the root in the platform credential provider as a passkey (ADR-027 acceptance criterion 1)",
         "`sign` signs with `SHA256withECDSA` under the handle's P-256 key, returns the 64-byte raw `r || s` form of §9.5 with `s` normalized into the low half of the group order, rejects an agreement-only handle with `PlatformError.wrongKeyType`, and throws `ScpException` with code `SCP-CRYPTO-4001` for a handle it does not hold (ADR-027 acceptance criterion 2)",
         "`publicKey` returns the 33-byte SEC1 compressed encoding of the P-256 public point (§9.5, ADR-027 acceptance criterion 3)",
-        "`dhAgree` performs P-256 ECDH in `AndroidKeyStore` on API 31+ and through Bouncy Castle below API 31, returns the 32-byte x-coordinate of the agreed point, and rejects a signing-only handle with `PlatformError.wrongKeyType` (ADR-027 acceptance criterion 5)",
+        "`decapsulate` returns the KEM's 32-byte shared secret for a 1,665-byte encapsulated key and rejects a signing-only handle with `PlatformError.wrongKeyType` (ADR-073, post-quantum cryptography and algorithm replacement, decision 7; PQ-005 builds it)",
         "`derivePseudonym` computes `HMAC-SHA256(pseudonym_secret, contextId || \"scp-pseudonym\")`, derives a P-256 keypair from the first 32 bytes through the seed-to-scalar step of §9.10.4, and returns a `PseudonymKeyHandle` with `custodyType = CustodyType.SOFTWARE`, for a hardware identity key too (ADR-027 acceptance criterion 6)",
         "A hardware key's `pseudonym_secret` is a 32-byte symmetric key generated inside the TEE at `generateKeypair`, never `SHA-256` over a signature; a software key's `pseudonym_secret` is `HKDF-SHA256(p256_private_scalar, salt=\"scp-pseudonym-secret-v1\", info=\"\", len=32)` and matches the §25.19 vectors (ADR-027 acceptance criterion 6)",
         "TEE-backed key operations used exclusively; StrongBox is not offered due to prohibitive latency for SCP's frequent signing operations (ADR-027)",
@@ -6250,6 +6260,10 @@
         {
           "file": ".docs/adrs/phase-6.md",
           "section": "## ADR-027: Android Platform Adapter"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {
@@ -9682,9 +9696,9 @@
         "crates/scp-ffi/src/runtime.rs",
         ".docs/specs/09-security-model.md"
       ],
-      "description": "Wire platform-injected KeyCustodyProvider callbacks through all three FFI bridges (PyO3, UniFFI, NAPI) into scp-core crypto operations. Currently, all bridges use InMemoryKeyCustody unconditionally — platform custody adapters exist (`AppleKeyCustody` under SCP-093, which holds Ed25519 keys in the Keychain and P-256 signing and HPKE P-256 keys in the Secure Enclave, or in the Security-framework platform signer on a host without one; Android Keystore under SCP-110, which holds Ed25519, P-256 signing and HPKE P-256 keys and is in progress for the gaps that story lists) but Rust cannot reach them. KeyHandle references are not retained across FFI boundaries, making all cryptographic operations impossible with real key material.\n\nWithout this wiring, 14 scp-core public functions that take &impl KeyCustody are unreachable from production FFI code:\n- Identity: the identity-creation path that signs and publishes an inception event, and the rotation path that appends a `KeyState` event under the standing root (`09-security-model.md` §9.7.4.2 R2, R3)\n- Envelope: create_inner_envelope (message signing), derive_pseudonym (routing IDs)\n- Event log: CheckpointManager::maybe_create_checkpoint, CheckpointManager::force_create_checkpoint, generate_checkpoint (checkpoint signing)\n- UCAN: mint_ucan (token signing — py_ucan_mint is a stub that doesn't call scp-core yet), delegate_ucan (delegation chain signing — no FFI bridge function exists)\n- Sender keys: publish_sender_key_epoch_advance, request_sender_key, open_sender_key_response, send_block_notification, rotate_sender_key_for_block\n\nAdditionally, 4 internal functions (the signing-closure builder, rotate_active_key, create_new_identity_keys, and generate_checkpoint_at) take KeyCustody but are called by the above — they don't need separate FFI wiring. There is no migration function to wire: the identifier is the inception event's digest and never changes (`09-security-model.md` §9.7.4.2 R13), so SCP-008 implements rotation and SCP-400 the two reveal-authorized recovery kinds and no migration.\n\nseal_envelope takes a pre-computed routing_id: &[u8] parameter, so it does not take KeyCustody directly — but its two inputs (routing_id from derive_pseudonym and InnerEnvelope from create_inner_envelope) both require KeyCustody upstream. The entire message send path is blocked.\n\nAdditionally, the InMemoryKeyCustody implementation must use the HKDF-derived pseudonym_secret (crate::pseudonym::derive_pseudonym_secret, HKDF-SHA256 over the P-256 private scalar) as the HMAC key for derive_pseudonym, per §9.10.4.A. The HMAC key is the private-derived pseudonym_secret, never the public key — public-key-keyed derivation is rejected as a membership-enumeration oracle. The golden vector test must assert this private-seed-HKDF derivation.\n\nThis is a P0 blocker because:\n1. Routing IDs use a stub HMAC derivation (context.rs) instead of KeyCustody::derive_pseudonym — relay probes never match real envelopes\n2. InMemoryKeyCustody stores private keys in unprotected heap memory on mobile devices — the entire TEE/Secure Enclave security model is dead code\n3. Key rotation always errors (\"requires wired KeyCustodyProvider\")\n4. UniFFI KeyCustodyProvider callback interface is incomplete — missing derive_pseudonym and dh_agree methods vs the full KeyCustody trait (7 methods)\n5. Inner envelope signing, UCAN minting/delegation, checkpoint signing, and all sender key protocol operations are unreachable with platform key material\n6. py_ucan_mint (ucan.rs:320) is a stub that builds a local PyUcanToken without calling scp-core::mint_ucan — no real signing occurs\n7. No py_ucan_delegate bridge function exists despite the scp-core implementation being complete (SCP-056)\n8. InMemoryKeyCustody::derive_pseudonym must key the HMAC with the private-derived pseudonym_secret (HKDF-SHA256 over the P-256 private scalar) per §9.10.4.A, never the public key — public-key-keyed derivation is a rejected membership-enumeration oracle\n\nThe architecture is fully specified in ADR-006, ADR-021, ADR-022, ADR-025, ADR-027. Both platform custody adapters hold P-256 signing and HPKE P-256 keys, and SCP-110 tracks the Android adapter's remaining gaps. This story adds the wiring from each bridge to the platform adapter.",
+      "description": "Wire platform-injected KeyCustodyProvider callbacks through all three FFI bridges (PyO3, UniFFI, NAPI) into scp-core crypto operations. Currently, all bridges use InMemoryKeyCustody unconditionally — platform custody adapters exist (`AppleKeyCustody` under SCP-093, which holds Ed25519 keys in the Keychain and P-256 signing and HPKE P-256 keys in the Secure Enclave, or in the Security-framework platform signer on a host without one; Android Keystore under SCP-110, which holds Ed25519, P-256 signing and HPKE P-256 keys and is in progress for the gaps that story lists) but Rust cannot reach them. KeyHandle references are not retained across FFI boundaries, making all cryptographic operations impossible with real key material.\n\nWithout this wiring, 14 scp-core public functions that take &impl KeyCustody are unreachable from production FFI code:\n- Identity: the identity-creation path that signs and publishes an inception event, and the rotation path that appends a `KeyState` event under the standing root (`09-security-model.md` §9.7.4.2 R2, R3)\n- Envelope: create_inner_envelope (message signing), derive_pseudonym (routing IDs)\n- Event log: CheckpointManager::maybe_create_checkpoint, CheckpointManager::force_create_checkpoint, generate_checkpoint (checkpoint signing)\n- UCAN: mint_ucan (token signing — py_ucan_mint is a stub that doesn't call scp-core yet), delegate_ucan (delegation chain signing — no FFI bridge function exists)\n- Sender keys: publish_sender_key_epoch_advance, request_sender_key, open_sender_key_response, send_block_notification, rotate_sender_key_for_block\n\nAdditionally, 4 internal functions (the signing-closure builder, rotate_active_key, create_new_identity_keys, and generate_checkpoint_at) take KeyCustody but are called by the above — they don't need separate FFI wiring. There is no migration function to wire: the identifier is the inception event's digest and never changes (`09-security-model.md` §9.7.4.2 R13), so SCP-008 implements rotation and SCP-400 the two reveal-authorized recovery kinds and no migration.\n\nseal_envelope takes a pre-computed routing_id: &[u8] parameter, so it does not take KeyCustody directly — but its two inputs (routing_id from derive_pseudonym and InnerEnvelope from create_inner_envelope) both require KeyCustody upstream. The entire message send path is blocked.\n\nAdditionally, the InMemoryKeyCustody implementation must use the HKDF-derived pseudonym_secret (crate::pseudonym::derive_pseudonym_secret, HKDF-SHA256 over the P-256 private scalar) as the HMAC key for derive_pseudonym, per §9.10.4.A. The HMAC key is the private-derived pseudonym_secret, never the public key — public-key-keyed derivation is rejected as a membership-enumeration oracle. The golden vector test must assert this private-seed-HKDF derivation.\n\nThis is a P0 blocker because:\n1. Routing IDs use a stub HMAC derivation (context.rs) instead of KeyCustody::derive_pseudonym — relay probes never match real envelopes\n2. InMemoryKeyCustody stores private keys in unprotected heap memory on mobile devices — the entire TEE/Secure Enclave security model is dead code\n3. Key rotation always errors (\"requires wired KeyCustodyProvider\")\n4. UniFFI KeyCustodyProvider callback interface is incomplete — missing derive_pseudonym and decapsulate methods vs the full KeyCustody trait (7 methods)\n5. Inner envelope signing, UCAN minting/delegation, checkpoint signing, and all sender key protocol operations are unreachable with platform key material\n6. py_ucan_mint (ucan.rs:320) is a stub that builds a local PyUcanToken without calling scp-core::mint_ucan — no real signing occurs\n7. No py_ucan_delegate bridge function exists despite the scp-core implementation being complete (SCP-056)\n8. InMemoryKeyCustody::derive_pseudonym must key the HMAC with the private-derived pseudonym_secret (HKDF-SHA256 over the P-256 private scalar) per §9.10.4.A, never the public key — public-key-keyed derivation is a rejected membership-enumeration oracle\n\nThe architecture is fully specified in ADR-006, ADR-021, ADR-022, ADR-025, ADR-027. Both platform custody adapters hold P-256 signing and HPKE P-256 keys, and SCP-110 tracks the Android adapter's remaining gaps. This story adds the wiring from each bridge to the platform adapter.",
       "acceptanceCriteria": [
-        "UniFFI KeyCustodyProvider callback interface includes all 7 KeyCustody trait methods: generate_keypair, sign, get_public_key, destroy_key, dh_agree, derive_pseudonym, custody_type",
+        "UniFFI KeyCustodyProvider callback interface includes all 7 KeyCustody trait methods: generate_keypair, sign, get_public_key, destroy_key, decapsulate, derive_pseudonym, custody_type",
         "UniFFI identity_create with CustodyMethod::Platform accepts an injected KeyCustodyProvider and creates the identity using it, signing and publishing the inception event through that provider",
         "Identity handle retains Arc<dyn KeyCustody> (or adapter wrapper) and KeyHandle references so all subsequent crypto operations use the same provider",
         "py_context_create routing ID derivation calls KeyCustody::derive_pseudonym with real key material instead of HMAC-SHA256(random_secret, ...)",
@@ -9704,7 +9718,7 @@
       ],
       "actionItems": [
         "Add derive_pseudonym(key_id: String, context_id: Vec<u8>) -> Result<PseudonymResult, ScpError> to UniFFI KeyCustodyProvider callback interface",
-        "Add dh_agree(key_id: String, peer_public: Vec<u8>) -> Result<Vec<u8>, ScpError> to UniFFI KeyCustodyProvider callback interface",
+        "Add decapsulate(key_id: String, enc: Vec<u8>) -> Result<Vec<u8>, ScpError> to UniFFI KeyCustodyProvider callback interface",
         "Create KeyCustodyAdapter struct that wraps a KeyCustodyProvider callback and implements the scp-platform KeyCustody trait via delegation",
         "Update PyO3 PyIdentity to store Arc<dyn KeyCustody> (or typed enum dispatch) alongside did/custody strings, retaining the KeyHandle from identity creation",
         "Update PyO3 parse_custody to accept optional platform custody injection",
@@ -10702,7 +10716,8 @@
       ],
       "blockedBy": [
         "SCP-312",
-        "SCP-311"
+        "SCP-311",
+        "PQ-001"
       ],
       "sources": [
         {
@@ -10720,6 +10735,10 @@
         {
           "file": ".docs/specs/09-security-model.md",
           "section": "## 9.12 Compromise Recovery Protocol"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
@@ -12164,7 +12183,9 @@
       "blockedBy": [
         "SCP-403",
         "SCP-407",
-        "SCP-372"
+        "SCP-372",
+        "PQ-001",
+        "PQ-006"
       ],
       "sources": [
         {
@@ -12182,6 +12203,10 @@
         {
           "file": ".docs/specs/09-security-model.md",
           "section": "### 9.7.1 MLS-to-SCP Concept Mapping"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
@@ -13035,7 +13060,7 @@
         "crates/scp-runtime-types/src/crypto/mls/backend.rs",
         "crates/scp-runtime-types/src/crypto/mls/production_backend.rs"
       ],
-      "description": "ADR-066 and §7.3.1.1 of the trust spec put one fixed-size governance leaf block in every Commit's authenticated data. This story builds the `scp-mls` half, treating the body as bytes (the record codec is SCP-331): the 32,805-byte `GovernanceLeafBlock` (magic `SCPG`, version 1, 12-byte nonce, `ciphertext_len` 32,784); the 32,768-byte padded plaintext (a 4-byte big-endian `body_len`, at most 32,764 bytes of body, zero padding); the empty block (`body_len` 0); AES-128-GCM under `MLS-Exporter(\"SCP-GOVERNANCE-LEAF-V1\", UTF-8 context_id, 16)` taken from `MlsGroup::export_secret` before merge (never `StagedCommit::export_secret`, which gives the new epoch), held in `Zeroizing` and dropped before the merge returns; additional data `magic ‖ version ‖ BE32(len(group_id)) ‖ group_id ‖ epoch ‖ sender_leaf_index`; the header-level canonical-encoding checks; committer entry points that set the block on add and remove Commits, on UpdatePath Commits with no Add or Remove proposal, and on every key-update and periodic Update Commit; and a two-phase receive that returns the staged Commit, its sending epoch, its pre-Commit ratchet tree view, and the decrypted body before merge. Every Commit the committer entry points emit is zero-padded so that its `PrivateMessage` `ciphertext`, the padded `PrivateMessageContent` plus the 16-byte AEAD tag, is a multiple of `COMMIT_PADDING_MULTIPLE`, 4,096 bytes, and no application message gets MLS padding (`09-security-model.md` §9.10.3 \"Commits\", ADR-066 decision 32). Every governance action travels in the one Commit that executes it, so the block has no part header. The runtime committer side is SCP-329 and the receiver side is SCP-330. This story places the block alone in `authenticated_data`, the placement of a Commit whose committer is the context leaf. RCTX-043, the story that deletes `admit_and_merge_own_commit`, gives the member Commit builders the 99-byte submission header `ad` of RCTX-007's codec and the `ad ‖ block` placement of every other Commit, because the member-side actor that story deletes is those builders' only shipped caller and holds no chain head to put in an `ad`; SCP-330's `receive_commit` reads both placements. RCTX-043, the story that deletes `admit_and_merge_own_commit`, removes the ADR-057 `SCPT` timestamp blob, because its one builder, `add_member_with_convergent_timestamp`, merges through that function. No Commit builder this story changes emits `SCPT`. `add_member_with_convergent_timestamp`, the browser client's add builder, is the one add Commit that carries no block, until RCTX-043 deletes that builder.",
+      "description": "ADR-066 and §7.3.1.1 of the trust spec put one fixed-size governance leaf block in every Commit's authenticated data. This story builds the `scp-mls` half, treating the body as bytes (the record codec is SCP-331): the 32,805-byte `GovernanceLeafBlock` (magic `SCPG`, version 1, 12-byte nonce, `ciphertext_len` 32,784); the 32,768-byte padded plaintext (a 4-byte big-endian `body_len`, at most 32,764 bytes of body, zero padding); the empty block (`body_len` 0); AES-128-GCM under a 16-byte `MLS-Exporter(\"SCP-GOVERNANCE-LEAF-V1\", UTF-8 context_id)` key, which PQ-006 changes with the MLS suite to AES-256-GCM under 32 bytes, taken from `MlsGroup::export_secret` before merge (never `StagedCommit::export_secret`, which gives the new epoch), held in `Zeroizing` and dropped before the merge returns; additional data `magic ‖ version ‖ BE32(len(group_id)) ‖ group_id ‖ epoch ‖ sender_leaf_index`; the header-level canonical-encoding checks; committer entry points that set the block on add and remove Commits, on UpdatePath Commits with no Add or Remove proposal, and on every key-update and periodic Update Commit; and a two-phase receive that returns the staged Commit, its sending epoch, its pre-Commit ratchet tree view, and the decrypted body before merge. Every Commit the committer entry points emit is zero-padded so that its `PrivateMessage` `ciphertext`, the padded `PrivateMessageContent` plus the 16-byte AEAD tag, is a multiple of `COMMIT_PADDING_MULTIPLE`, 4,096 bytes, and no application message gets MLS padding (`09-security-model.md` §9.10.3 \"Commits\", ADR-066 decision 32). Every governance action travels in the one Commit that executes it, so the block has no part header. The runtime committer side is SCP-329 and the receiver side is SCP-330. This story places the block alone in `authenticated_data`, the placement of a Commit whose committer is the context leaf. RCTX-043, the story that deletes `admit_and_merge_own_commit`, gives the member Commit builders the 99-byte submission header `ad` of RCTX-007's codec and the `ad ‖ block` placement of every other Commit, because the member-side actor that story deletes is those builders' only shipped caller and holds no chain head to put in an `ad`; SCP-330's `receive_commit` reads both placements. RCTX-043, the story that deletes `admit_and_merge_own_commit`, removes the ADR-057 `SCPT` timestamp blob, because its one builder, `add_member_with_convergent_timestamp`, merges through that function. No Commit builder this story changes emits `SCPT`. `add_member_with_convergent_timestamp`, the browser client's add builder, is the one add Commit that carries no block, until RCTX-043 deletes that builder.",
       "acceptanceCriteria": [
         "Every block the encoder emits is 32,805 bytes with `ciphertext_len` 32,784, for an empty block, a body of 1 byte, and a body of 32,764 bytes; a body of 32,765 bytes returns a typed error and builds no Commit",
         "Commit padding (`09-security-model.md` §9.10.3 \"Commits\", ADR-066 decision 32): the `PrivateMessage` `ciphertext` of every Commit the committer entry points emit, its padded `PrivateMessageContent` plus the 16-byte AEAD tag, is a multiple of 4,096 bytes, for an empty-block key-update Commit, a leaf-bearing Commit, and an `AddMember` Commit, one test each; an application message the same group sends before and after each of those Commits carries no MLS padding, so its `ciphertext` is exactly 16 bytes longer than its unpadded `PrivateMessageContent`; and after the group is loaded from storage with a `padding_size` of 4,096 persisted, its application messages carry no MLS padding (`09-security-model.md` §9.10.3 \"Commits\"). Indicator, not the criterion: openmls 0.9.0 reads `padding_size` from the group's `MlsGroupJoinConfig` in `MlsGroup::encrypt` for every message the group encrypts, and `MlsGroup::set_configuration` replaces the whole configuration, so the committer passes it a copy of the current configuration with only `padding_size` changed, 4,096 immediately before it creates a Commit and 0 immediately after, inside the context actor, so that no application message is encrypted between the two, and passes the same copy with 0 when it loads a group; openmls 0.9.0 exposes no getter for every field, so the committer builds the copy from the values it set when it created or joined the group",
@@ -13343,7 +13368,8 @@
         "Add the tests the criteria name"
       ],
       "blockedBy": [
-        "SCP-331"
+        "SCP-331",
+        "PQ-008"
       ],
       "sources": [
         {
@@ -13387,9 +13413,9 @@
         ".docs/specs/25-test-vectors.md",
         "crates/scp-protocol/src/context/governance/state.rs"
       ],
-      "description": "Per the governance-state, conflict, approval-cap, and receiver-step rules of §7.3.1.1 of the trust spec, this story builds in `scp-protocol` the pure check every receiver runs on one decoded block body before it merges a Commit. RCTX-062 builds the governance state the check reads and the function that applies a leaf to it. The check takes the body, the sender's identifier, the sending epoch E, a pre-Commit tree view, the receiver's commit-ordered leaf count N, the governance state, and, for each `MemberReset` leaf, the verified `0xFF03` attestations of the replaced and re-added leaves and the re-added leaf's `active_key`, and reads nothing else: no clock and no leaf timestamp. When a proposal is present it requires exactly one `GovernanceActionExecuted` leaf, takes that leaf's `action_bytes` as received, checks their length and their RFC 8785 and I-JSON form on those exact bytes, recomputes the `\"SCP-PROPOSAL-V2:\"` `proposal_id` from them and the block proposal record, checks it against the leaf's `proposal_id`, and checks the executed set, `anchor_seq ≤ N`, the block proposal record's `expires_epoch` at or after the `governance_epoch` of E, `GovernancePropose`, and the signature in the tree view; checks each vote is `Approve`, from a voter with no other approval in the Commit, who holds `GovernanceVote` (and is a `Threshold` signer), or for an `ExtendTtl` or `PromoteContext` action is any current member, with `E ≤ expires_epoch` and a signature under that voter's leaf in the tree view whose `0xFF03` binds the voter, rejecting the Commit on any failure; counts the approvals against the requirement computed from the current state, every current member for `ExtendTtl` and `PromoteContext` under every model; checks every identifier field of the action is a valid 56-byte text form; derives the exact leaves the Commit must carry from the decoded action, the Commit's Add and Remove proposals, the carried reset requests, and the state (§7.3.1.1 step 1.6: `MemberJoined`, `MemberLeft`, `MemberReset`, or `TtlExtended` as the action requires, then the `GovernanceActionExecuted` leaf `[target_did, action_type, proposal_id, action_bytes]`; with no proposal, `MemberReset` for each paired Remove and Add and `MemberLeft` for each other Remove) and rejects a Commit whose leaves differ in count, order, type, or any field but `signature` and `timestamp`, or whose received leaf bytes are not the encoding of the decoded `Event`; rejects an action that raises the eligible voters past the context's voter limit or adds a 97th member to a context with a TTL, and a `ReconfigureGovernance` whose resulting configuration breaks the §5.9 invariant 4 limits; and applies the conflict rule (a key with `change_seq ≥ anchor_seq`, or a subject X with `member_since[X] ≥ anchor_seq`). A `MemberReset` leaf in a Commit with no proposal needs no approvals and is authorized only when the committer holds both `member:invite` and `member:remove`, the paired reset-request record verifies over the §9.5.2 `ResetRequest` preimage under X's `#active` key with `member_since` equal to `member_since[X]`, `reset_counter > reset_counter_floor[X]`, `reset_counter` divided by 1,000 and rounded down at most the `MemberReset` leaf's `timestamp` + 300, computed without overflow, `last_known_epoch ≤ E`, a `key_package_hash` equal to the SHA-256 of the TLS-serialized `KeyPackage` the Commit's Add of X carries, a `replaced_leaf_key_hash` that names the leaf of X the paired Remove takes, or the absent sentinel when X holds exactly one leaf, and a `reason` that is one of the two §9.5.2 text forms; rejects a `PromoteContext` whose `ttl_deadline` is none or whose context's promotion policy, read from the committed `0xFF02` `promotion_policy` field and never from the bundle, is `no_promotion`; and the re-added leaf's `0xFF03` `issued_at` is later than the replaced leaf's; one in a Commit with a proposal is authorized only as the executed `ResetMember` action. Under epoch order the governance freeze for mutual removal and simultaneous commit cannot arise (ADR-031 §7 amendment), so this story deletes `ResolveConflict`, `ConflictResolution`, and the `GovernanceConflictDetected` and `GovernanceConflictResolved` event types with every caller. SCP-335 verifies a member's leaves, RCTX-060 verifies a context's own leaves, and SCP-336 signs them. A recording Commit, which carries a `ModifyCeiling`'s or `SetEconomicPolicy`'s block proposal record and one `GovernanceProposalRecorded` leaf and whose committer must be the proposer, is checked and authorized under §7.3.1.1 steps 1.3 and 2, and an executing `ModifyCeiling` or `SetEconomicPolicy` is rejected unless an earlier Commit recorded it (`05-contexts.md` §5.3.2 and §5.9 invariant 5, ADR-066 decisions 20 and 21). The story renames the `CeilingModificationPending` event type `GovernanceProposalRecorded`, keeping tag 38, in the code and in the `25-test-vectors.md` Vector 32 tag table together (ADR-066 decision 21). The check builds its governance state from the bundle-verified genesis `ContextParams`, whose `economic_policy` the state holds until an executed `SetEconomicPolicy` replaces it (RCTX-062), and the check rejects the recording or execution of a `SetEconomicPolicy` when that policy is locked or when the action's policy sets `locked` (§7.3.1.1 step 1.3, ADR-066 decision 22). RCTX-062 builds the governance state, its conflict keys and its two hashes before SCP-338, because SCP-338 writes those hashes; this story's check follows SCP-338, because it reads the committed TTL and promotion policy SCP-338 adds.",
+      "description": "Per the governance-state, conflict, approval-cap, and receiver-step rules of §7.3.1.1 of the trust spec, this story builds in `scp-protocol` the pure check every receiver runs on one decoded block body before it merges a Commit. RCTX-062 builds the governance state the check reads and the function that applies a leaf to it. The check takes the body, the vote records that PQ-008 opens from the Commit's `side`, the sender's identifier, the sending epoch E, a pre-Commit tree view, the receiver's commit-ordered leaf count N, the governance state, and, for each `MemberReset` leaf, the verified `0xFF03` attestations of the replaced and re-added leaves and the re-added leaf's `active_key`, and reads nothing else: no clock and no leaf timestamp. When a proposal is present it requires exactly one `GovernanceActionExecuted` leaf, takes that leaf's `action_bytes` as received, checks their length and their RFC 8785 and I-JSON form on those exact bytes, recomputes the `\"SCP-PROPOSAL-V2:\"` `proposal_id` from them and the block proposal record, checks it against the leaf's `proposal_id`, and checks the executed set, `anchor_seq ≤ N`, the block proposal record's `expires_epoch` at or after the `governance_epoch` of E, `GovernancePropose`, and the signature in the tree view; checks each vote is `Approve`, from a voter with no other approval in the Commit, who holds `GovernanceVote` (and is a `Threshold` signer), or for an `ExtendTtl` or `PromoteContext` action is any current member, with `E ≤ expires_epoch` and a signature under that voter's leaf in the tree view whose `0xFF03` binds the voter, rejecting the Commit on any failure; counts the approvals against the requirement computed from the current state, every current member for `ExtendTtl` and `PromoteContext` under every model; checks every identifier field of the action is a valid 56-byte text form; derives the exact leaves the Commit must carry from the decoded action, the Commit's Add and Remove proposals, the carried reset requests, and the state (§7.3.1.1 step 1.6: `MemberJoined`, `MemberLeft`, `MemberReset`, or `TtlExtended` as the action requires, then the `GovernanceActionExecuted` leaf `[target_did, action_type, proposal_id, action_bytes]`; with no proposal, `MemberReset` for each paired Remove and Add and `MemberLeft` for each other Remove) and rejects a Commit whose leaves differ in count, order, type, or any field but `signature` and `timestamp`, or whose received leaf bytes are not the encoding of the decoded `Event`; rejects an action that raises the eligible voters past the context's voter limit or adds a 97th member to a context with a TTL, and a `ReconfigureGovernance` whose resulting configuration breaks the §5.9 invariant 4 limits; and applies the conflict rule (a key with `change_seq ≥ anchor_seq`, or a subject X with `member_since[X] ≥ anchor_seq`). A `MemberReset` leaf in a Commit with no proposal needs no approvals and is authorized only when the committer holds both `member:invite` and `member:remove`, the paired reset-request record verifies over the §9.5.2 `ResetRequest` preimage under X's `#active` key with `member_since` equal to `member_since[X]`, `reset_counter > reset_counter_floor[X]`, `reset_counter` divided by 1,000 and rounded down at most the `MemberReset` leaf's `timestamp` + 300, computed without overflow, `last_known_epoch ≤ E`, a `key_package_hash` equal to the SHA-256 of the TLS-serialized `KeyPackage` the Commit's Add of X carries, a `replaced_leaf_key_hash` that names the leaf of X the paired Remove takes, or the absent sentinel when X holds exactly one leaf, and a `reason` that is one of the two §9.5.2 text forms; rejects a `PromoteContext` whose `ttl_deadline` is none or whose context's promotion policy, read from the committed `0xFF02` `promotion_policy` field and never from the bundle, is `no_promotion`; and the re-added leaf's `0xFF03` `issued_at` is later than the replaced leaf's; one in a Commit with a proposal is authorized only as the executed `ResetMember` action. Under epoch order the governance freeze for mutual removal and simultaneous commit cannot arise (ADR-031 §7 amendment), so this story deletes `ResolveConflict`, `ConflictResolution`, and the `GovernanceConflictDetected` and `GovernanceConflictResolved` event types with every caller. SCP-335 verifies a member's leaves, RCTX-060 verifies a context's own leaves, and SCP-336 signs them. A recording Commit, which carries a `ModifyCeiling`'s or `SetEconomicPolicy`'s block proposal record and one `GovernanceProposalRecorded` leaf and whose committer must be the proposer, is checked and authorized under §7.3.1.1 steps 1.3 and 2, and an executing `ModifyCeiling` or `SetEconomicPolicy` is rejected unless an earlier Commit recorded it (`05-contexts.md` §5.3.2 and §5.9 invariant 5, ADR-066 decisions 20 and 21). The story renames the `CeilingModificationPending` event type `GovernanceProposalRecorded`, keeping tag 38, in the code and in the `25-test-vectors.md` Vector 32 tag table together (ADR-066 decision 21). The check builds its governance state from the bundle-verified genesis `ContextParams`, whose `economic_policy` the state holds until an executed `SetEconomicPolicy` replaces it (RCTX-062), and the check rejects the recording or execution of a `SetEconomicPolicy` when that policy is locked or when the action's policy sets `locked` (§7.3.1.1 step 1.3, ADR-066 decision 22). RCTX-062 builds the governance state, its conflict keys and its two hashes before SCP-338, because SCP-338 writes those hashes; this story's check follows SCP-338, because it reads the committed TTL and promotion policy SCP-338 adds.",
       "acceptanceCriteria": [
-        "Given a valid body for each model, the check returns `Authorized`; one test per rejection returns a typed reason: a `proposal_id` in the executed set; `anchor_seq` above N; a `Reject` record; a voter with two approvals in one Commit; a voter without `GovernanceVote`; a vote's `expires_epoch` below the `governance_epoch` of E; a block proposal record whose `expires_epoch` is below the `governance_epoch` of E; a vote whose `leaf_key_hash` matches no leaf of the voter in the tree view; a leaf key whose `0xFF03` binds another identifier; one approval too few",
+        "Given a valid body for each model, the check returns `Authorized`; one test per rejection returns a typed reason: a `proposal_id` in the executed set; `anchor_seq` above N; a `Reject` record; a voter with two approvals in one Commit; a voter without `GovernanceVote`; a vote's `expires_epoch` below the `governance_epoch` of E; a block proposal record whose `expires_epoch` is below the `governance_epoch` of E; a vote whose `leaf_key_hash` matches no leaf of the voter in the tree view; a leaf key whose `0xFF03` binds another identifier; one approval too few; a `votes` field of the Commit's `side` that is absent beside digests, present without them, that does not open, or that holds a record whose SHA-256 differs from its digest (§7.3.1.1 step 1.4)",
         "In a `Unanimity` context of 96 eligible voters, a body carrying 96 approvals is authorized; in that context and in a `Majority` context of 191 eligible voters, an `AddMember` of a member whose role grants `GovernanceVote`, and a `ChangeRole`, a `RestoreAccess` and a `ModifyCeiling` that each give `GovernanceVote` to one more member, are each rejected for exceeding the voter limit, one test each; and in a context with a TTL of 96 members, an `AddMember` is rejected under each of `SingleAdmin`, `Threshold`, `Majority` and `Unanimity`, one test each (`05-contexts.md` §5.9 invariant 4)",
         "A body whose `GovernanceActionExecuted` leaf names another `proposal_id`, a `target_did` or `action_type` other than the decoded action's, or an `actor_did` other than the block proposal record's `proposer_did` is rejected, as is a body carrying any leaf the derivation does not produce, such as a `RoleAssigned` beside a `ChangeRole`, or omitting one it does, such as the `TtlExtended` leaf of an `ExtendTtl`, as is a body with a proposal and no such leaf, a body with a proposal and two, a body whose leaf's `action_bytes` are not the bytes the proposer and voters signed, and a body whose leaf's `action_bytes` are not in RFC 8785 form, checked on the bytes as received",
         "Conflicts: a `ChangeRole` for X anchored at sequence s is rejected when a `ChangeRole` for X executed at a sequence at or after s, and authorized when it executed before s; an action naming X is rejected when X rejoined at a sequence at or after its anchor; a `ModifyCeiling` conflicts through `ceiling`, a `RestoreAccess` of X through `access:X` after a `SuspendCapability`, `SuspendAccess` or `RevokeAccess` of X executed at or after its anchor, and an `AddMember` for X through `member:X` (SCP-361), one test each; RCTX-062 states which keys each action holds",
@@ -13423,7 +13449,8 @@
       "blockedBy": [
         "SCP-332",
         "SCP-338",
-        "SCP-402"
+        "SCP-402",
+        "PQ-008"
       ],
       "sources": [
         {
@@ -13457,6 +13484,10 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.3 Context Leaf"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
@@ -13491,7 +13522,8 @@
       ],
       "blockedBy": [
         "RCTX-030",
-        "SCP-335"
+        "SCP-335",
+        "PQ-001"
       ],
       "sources": [
         {
@@ -13509,6 +13541,10 @@
         {
           "file": ".docs/specs/09-security-model.md",
           "section": "### 9.5.2 Signed Structure Definitions"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
@@ -13627,7 +13663,8 @@
       "blockedBy": [
         "SCP-335",
         "SCP-336",
-        "SCP-338"
+        "SCP-338",
+        "PQ-001"
       ],
       "sources": [
         {
@@ -13673,6 +13710,10 @@
         {
           "file": ".docs/adrs/ADR-071-running-context-authority.md",
           "section": "## What survives, and where its code runs"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
@@ -15020,7 +15061,7 @@
       "acceptanceCriteria": [
         "`KeyPackageSet` signs `SCP-KEY-PACKAGE-SET-V1:` under the attestation class and carries no `key_state_head`; a vector in `25-test-vectors.md` pins its preimage and `test_vectors.rs` asserts it (`09-security-model.md` §9.7.4, §9.18.2)",
         "The `0x07` frame codec round-trips and refuses each rule `09-security-model.md` §9.10.12 states for that frame: one test per rule",
-        "A node holds one set per (subject, device); a set at or below the held sequence is refused; the number of device slots is bounded by the subject's `Current` wrapping-key entries; a set holding more than `MAX_PUBLISHED_KEY_PACKAGES` (64) packages is refused: a node test per rule",
+        "A node holds one set per (subject, device); a set at or below the held sequence is refused; the number of device slots is bounded by the subject's `Current` wrapping-key entries; a set holding more than `MAX_PUBLISHED_KEY_PACKAGES` (10) packages is refused: a node test per rule",
         "Admission reads each retained chain the set names, and each package passes the admission of `10-infrastructure-and-self-hosting.md` §10.7.1, with a failing package refused with `4042`: a test per refusal",
         "Consumption of a package republishes the set at `sequence + 1`, and the device's buffer counts a package as published once a node answers `OK`: a test",
         "`pipeline_wiring.rs` asserts that the replenish path in `key_package_actor.rs` reaches `IdentityBackend::publish_key_packages`",
@@ -15034,7 +15075,8 @@
         "Route the replenish path through `publish_key_packages`."
       ],
       "blockedBy": [
-        "SCP-371"
+        "SCP-371",
+        "PQ-006"
       ],
       "sources": [
         {
@@ -15552,17 +15594,17 @@
       "description": "`03-identity.md` §3.10.10 declares `add_host_key`, `rotate_host_key` and `retire_host_key` on `IdentityHandle`: each composes one `KeyState` that the standing root signs under the collection flow SCP-312, the key-event write API story, builds (`09-security-model.md` §9.7.4.2 R3, R10), and SCP-382, the host-role story, carries the `Host` role and `host_wrap_key` the event lists. `add_host_key` and `rotate_host_key` take the `host_key_fingerprint` the caller read from the generating host computer and refuse a pair whose fingerprint differs (`05-contexts.md` §5.16.5, \"Host key\"). A fingerprint that reached the caller over the same route as the `NewHostKey` bytes authenticates nothing against a party that controls that route. A running context's start check reads a leaf host key `Current` in a host role (`05-contexts.md` §5.16.2 \"Start\"), and these methods are the production path by which an operator lists one, so RCTX-015, which starts a running context, waits on this story. This story is the Rust core. SCP-313 adds the three registry methods and their `pipeline_wiring.rs` assertions, SCP-314 the bridge exports, and SCP-379 the SDK methods and capability-matrix rows; the three methods are identity operations on every SDK, phones included, because a phone may hold the root that signs a host-key change, and RCTX-045's computer-only host surface (`context_start`, `context_stop`, `host_key_generate`) does not include them. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "`IdentityHandle` declares `add_host_key(NewHostKey, HostKeyFingerprint, SignerPlan)`, `rotate_host_key(HostKeyRotation, HostKeyFingerprint, SignerPlan)` and `retire_host_key(HostKeyRetirement, SignerPlan)`, each returning `EventOutcome`, and `NewHostKey`, `HostKeyRotation`, `HostKeyRetirement` and `HostKeyFingerprint` carry the fields `03-identity.md` §3.10.10 declares and no others: a compile test calls each method and builds each type with named fields",
-        "On an identity with a 1-of-1 root this SDK holds, `add_host_key(key, fingerprint, SignerPlan::ThisSdk)` with `fingerprint` the pair's `host_key_fingerprint` for that identity returns `EventOutcome::Published`, and the published `KeyState`'s snapshot lists every entry `Current` before the event unchanged, then one `Host` entry `Current` with `key.host_key`, `key.host_wrap_key`, `key.custody_type`, `KeyAlgorithm::EcdsaP256Sha256` and `compromised_from` 0, and leaves the root threshold, service-key role, delegator and standing commitment unchanged: a test decodes the snapshot and asserts each field (`03-identity.md` §3.10.10)",
+        "On an identity with a 1-of-1 root this SDK holds, `add_host_key(key, fingerprint, SignerPlan::ThisSdk)` with `fingerprint` the pair's `host_key_fingerprint` for that identity returns `EventOutcome::Published`, and the published `KeyState`'s snapshot lists every entry `Current` before the event unchanged, then one `Host` entry `Current` with `key.host_key`, the `host_wrap_key_id` of `key.host_wrap_key`, `key.custody_type`, `KeyAlgorithm::EcdsaP256Sha256` and `compromised_from` 0, and leaves the root threshold, service-key role, delegator and standing commitment unchanged: a test decodes the snapshot and asserts each field (`03-identity.md` §3.10.10)",
         "Under `SignerPlan::Groups` on a 2-of-3 root, each of the three methods returns `EventOutcome::AwaitingSignatures`; two holders' `cosign` and the composer's `attach` publish it; `attach` with one signature returns `IdentityError::SignatureSetIncomplete` (SCP-IDENT-1112) and publishes nothing: a test per method",
         "`rotate_host_key` with `RotationReason::Routine` lists the successor `Current` in the `Host` role and drops `replaced` as `Superseded`, and with `RotationReason::Compromised` drops it as `Compromised{from: N}` with N the event's own sequence: a test per reason (`09-security-model.md` §9.7.4.2 R8)",
         "`retire_host_key` installs no key and drops `key` as `Retired` under `RotationReason::Routine` and as `Compromised{from: N}`, N the event's own sequence, under `RotationReason::Compromised`: a test per reason (`09-security-model.md` §9.7.4.2 R8)",
         "Several host keys: two `add_host_key` calls leave two `Current` `Host` entries, and a `rotate_host_key` or `retire_host_key` of one leaves the other entry byte-for-byte unchanged, `host_wrap_key` included: a test (`09-security-model.md` §9.7.4.2 definitions and R3)",
         "`rotate_host_key` and `retire_host_key` refuse with `IdentityError::HostKeyNotCurrent { key }` (SCP-IDENT-1128), with zero custody reads and zero sign calls, when the named key is the `#active` key, a root member, a host key already dropped, or a key the key state never listed: a test per case over a recording custody and a recording `KeyEventSigner` (`03-identity.md` §3.10.10)",
-        "Each method refuses with `IdentityError::IllegalKeyEvent { stage }` (SCP-IDENT-1117), `stage` being the step of `09-security-model.md` §9.7.4.2 R3's check order that rejects the candidate, with zero sign calls, when the new host key or host wrapping key is not a P-256 point, when the new host key equals a key an earlier event on the chain listed in any role (a dropped host key or the `#active` key), when the new host wrapping key equals a `host_wrap_key` an earlier event on the chain listed, when the new host wrapping key equals any key or another entry's `host_wrap_key` in the snapshot, and when the new host key's pre-rotation commitment equals a commitment fixed on the chain: a test per case (`09-security-model.md` §9.7.4.2 R3)",
+        "Each method refuses with `IdentityError::IllegalKeyEvent { stage }` (SCP-IDENT-1117), `stage` being the step of `09-security-model.md` §9.7.4.2 R3's check order that rejects the candidate, with zero sign calls, when the new host key is not a valid signing key or the host wrapping key fails the §9.5 KEM key checks, when the new host key equals a key an earlier event on the chain listed in any role (a dropped host key or the `#active` key), when the new host wrapping key equals a `host_wrap_key` an earlier event on the chain listed, when the new host wrapping key equals any key or another entry's `host_wrap_key` in the snapshot, and when the new host key's pre-rotation commitment equals a commitment fixed on the chain: a test per case (`09-security-model.md` §9.7.4.2 R3)",
         "A `KeyState` that one of the three methods composes passes `validate_entry` as the next event of the identity's chain: a test validates each method's published chain and asserts `EntryVerdict::Valid` with no discard (`09-security-model.md` §9.7.4.2 R3)",
         "`cosign`'s display confirmation of an `add_host_key` or `rotate_host_key` event shows, for every `Host` entry the event installs, the host key with its role, its `host_wrap_key` and its `host_key_fingerprint`; a declined confirmation makes no sign call and returns `IdentityError::UserVerificationDeclined` (SCP-IDENT-1109): a test per method asserts the displayed fields and a test per method the declined path (`09-security-model.md` §9.7.4.2 R10, `03-identity.md` §3.10.10)",
         "`IdentityError::HostKeyNotCurrent` maps to code `SCP-IDENT-1128`: a test asserts the code (`03-identity.md` §3.10.10)",
-        "`host_key_fingerprint` is the first 20 bytes of SHA-256(`\"SCP-HOST-KEY-FINGERPRINT-V1:\"` ‖ `operator` ‖ `host_key` ‖ `host_wrap_key`), with `operator` the listing identity: a test checks it against a fixed-input value computed outside the crate (`05-contexts.md` §5.16.5, \"Host key\")",
+        "`host_key_fingerprint` is the first 20 bytes of SHA-256(`\"SCP-HOST-KEY-FINGERPRINT-V1:\"` ‖ `operator` ‖ `host_key` ‖ `host_wrap_key_id`), with `operator` the listing identity: a test checks it against a fixed-input value computed outside the crate (`05-contexts.md` §5.16.5, \"Host key\")",
         "`add_host_key` and `rotate_host_key` refuse with `IdentityError::HostKeyFingerprintMismatch { key }` (SCP-IDENT-1130), with zero sign calls, when the fingerprint argument differs from the `host_key_fingerprint` of the pair they are asked to list for the listing identity, a fingerprint of that pair computed for another operator included: a test per method (`03-identity.md` §3.10.10)",
         "`IdentityError::HostKeyFingerprintMismatch` maps to code `SCP-IDENT-1130`: a test asserts the code (`03-identity.md` §3.10.10)",
         "`create` lists no host key and the write API installs a host key only through `add_host_key` or `rotate_host_key`: a test asserts that an inception `create` composes lists no `Host` entry, that `IdentityConfig` carries no host-key field, and that `Recovery::begin` with a `RootRecovery` installs no `Host` entry beyond its `kept_host_keys` (`03-identity.md` §3.10.10).",
@@ -15576,7 +15618,8 @@
         "Write one test per acceptance criterion."
       ],
       "blockedBy": [
-        "SCP-371"
+        "SCP-371",
+        "PQ-001"
       ],
       "sources": [
         {
@@ -15598,6 +15641,10 @@
         {
           "file": ".docs/specs/17-persistence-and-storage.md",
           "section": "## 17.3 Key Convention"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
@@ -16155,7 +16202,8 @@
       ],
       "blockedBy": [
         "SCP-390",
-        "SCP-372"
+        "SCP-372",
+        "PQ-001"
       ],
       "sources": [
         {
@@ -16177,6 +16225,10 @@
         {
           "file": ".docs/adrs/ADR-054-pre-rotation-custody-substrate-isolation.md",
           "section": "### Assertion-arm and store-set host interfaces"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
@@ -16202,7 +16254,8 @@
         "Write the tests the acceptance criteria name."
       ],
       "blockedBy": [
-        "SCP-311"
+        "SCP-311",
+        "PQ-001"
       ],
       "sources": [
         {
@@ -16212,6 +16265,10 @@
         {
           "file": ".docs/adrs/ADR-054-pre-rotation-custody-substrate-isolation.md",
           "section": "### Canonical method names (locked across bindings)"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
