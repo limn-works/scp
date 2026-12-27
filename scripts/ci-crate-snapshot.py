@@ -8,6 +8,7 @@ four cores took 93 s that way and 21 s with the other crates' libraries already 
   save     Each job of .github/workflows/crate-snapshot.yml runs it for one ci.yml job leg.
            It compiles that leg's own cargo commands and writes the units of our crates,
            with the git blob of every tracked file those were built from, to an archive.
+           That workflow runs on merge queue commits, each of which becomes `main` by merging.
            ./.github/actions/crate-snapshot-save runs it at the end of a pull request's own
            leg, so that the next push and the merge queue start from what that leg compiled.
   locate   ci.yml's crate-snapshots job runs it once per run. It prints the artifact id of each
@@ -87,7 +88,8 @@ ACTION = "./.github/actions/crate-snapshot"
 ARTIFACT_PREFIX = "crate-snapshot-"
 MANIFEST = "ci-crate-snapshot.json"
 # How many runs `locate` reads before it settles for what it found.
-RUNS_SEARCHED = 10
+# Up to five queue entries build at once, and each failure starts the later ones again.
+RUNS_SEARCHED = 25
 PULL_REQUEST_RUNS_SEARCHED = 4
 # The two sources of an archive, as `locate` names them.
 MAIN = "main"
@@ -108,7 +110,7 @@ PAST = 978307200
 ROOT_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
 CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
 # The cargo subcommands that compile and take `--message-format`.
-COMPILING = {"build", "b", "check", "c", "clippy", "run", "r", "rustc", "test", "t"}
+COMPILING = {"build", "b", "check", "c", "clippy", "doc", "run", "r", "rustc", "test", "t"}
 UNIT_PARENTS = {".fingerprint", "build"}
 # Cargo 1.98 and 1.100 name the directory of a unit's fingerprint so.
 UNIT_FINGERPRINTS = {".fingerprint", "fingerprint"}
@@ -172,7 +174,7 @@ def compile_only(line: str) -> list[str] | None:
             elif not word.startswith("--no-tests"):
                 kept.append(word)
         words = kept
-    if not words or words[0] not in ("build", "check", "clippy", "test"):
+    if not words or words[0] not in ("build", "check", "clippy", "doc", "test"):
         return None
     split = words.index("--") if "--" in words else len(words)
     before, after = words[:split], words[split:]
@@ -439,8 +441,8 @@ def record_cargo(arguments: list[str]) -> int:
 def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None, *, ours_only: bool = False) -> int:
     """Run a leg's compiles and archive what they use.
 
-    With `ours_only` the job has just run the leg itself, so cargo compiles nothing but
-    doctests and names the units the leg used. The target directory can also hold a unit of `main` that this
+    With `ours_only` the job has just run the leg itself, so cargo compiles nothing and
+    names the units the leg used. The target directory can also hold a unit of `main` that this
     change made cargo stop using, built from other sources, and only the names tell.
     """
     job, background, commands = leg_commands(workflow, name)
@@ -473,10 +475,12 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
             recording |= {"VIRTUAL_ENV": str(environment), "PATH": f"{environment / 'bin'}{os.pathsep}{path}"}
         for command in commands:
             print("+", shlex.join(command.argv), flush=True)
+            # Cargo then compiles or checks the libraries, and rustdoc writes no page and runs no doctest.
+            rustdoc = {"RUSTDOC": shutil.which("true") or "true"} if {"doc", "--doc"} & set(command.argv) else {}
             built = subprocess.run(
                 command.argv,
                 cwd=root / command.directory,
-                env=os.environ | dict(command.environment) | recording,
+                env=os.environ | dict(command.environment) | recording | rustdoc,
                 check=False,
             )
             if built.returncode:
@@ -540,26 +544,26 @@ def newest_archives(runs: list[dict], accept: Callable[[dict], bool]) -> dict[st
             print(f"::warning::skipped workflow run {run['id']}: {error}", file=sys.stderr)
             continue
         found = artifacts | found
-        if run["conclusion"] == "success" and run.get("event") == "push":
+        if run["conclusion"] == "success" and run.get("event") == "merge_group":
             break
     return found
 
 
 def main_archives() -> dict[str, int]:
-    """Each leg's newest archive among the recent push runs of crate-snapshot.yml.
+    """Each leg's newest archive among the recent merge queue runs of crate-snapshot.yml.
 
     One leg takes over ten minutes and the rest about two, so a run counts while it is still
     going, and a leg it has not uploaded yet comes from an older run. An archive records the
     commit's files itself, so legs may come from different commits.
-    `event=push` excludes a fork, whose runs reach this repository as pull_request events.
-    `branch=main` also matches a tag named `main`, so each run's commit must be on the branch.
+    A queue commit is `main`'s own once it merges, and one that never merged is refused, so
+    each run's commit must be on the branch. `event=merge_group` excludes a pull request's runs.
     """
 
     def on_main(run: dict) -> bool:
         compared = get(f"/compare/{run['head_sha']}...refs/heads/main?per_page=1")
         return compared["status"] in ("ahead", "identical")
 
-    path = f"/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&per_page={RUNS_SEARCHED}"
+    path = f"/actions/workflows/crate-snapshot.yml/runs?event=merge_group&per_page={RUNS_SEARCHED}"
     return newest_archives(get(path)["workflow_runs"], on_main)
 
 

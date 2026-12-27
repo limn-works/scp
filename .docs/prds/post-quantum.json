@@ -159,7 +159,9 @@
         "crates/scp-crypto/Cargo.toml",
         "Cargo.toml",
         "deny.toml",
-        ".docs/specs/25-test-vectors.md"
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py",
+        "scripts/check-test-vectors-p256.py"
       ],
       "description": "`09-security-model.md` §9.5 \"Composite signature\": key generation, signing and verification for `id-MLDSA87-ECDSA-P384-SHA512` of RFC 10073. The arithmetic stays in `scp-crypto`, as P-256's does. `deny.toml` admits the ML-DSA library only as a dependency of `scp-crypto`; a human approves that change to `deny.toml` before it merges. The function takes a message and a context string, so MLS and SCP callers share it. File locations and type names are indicators.",
       "acceptanceCriteria": [
@@ -204,7 +206,9 @@
         "crates/scp-protocol/src/crypto/hpke/p256.rs",
         "crates/scp-protocol/tests/hpke_oracle.rs",
         "deny.toml",
-        ".docs/specs/25-test-vectors.md"
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py",
+        "scripts/check-test-vectors-p256.py"
       ],
       "description": "`09-security-model.md` §9.5 \"HPKE\": KEM `0x0051`, HKDF-SHA384 `0x0002`, AES-256-GCM `0x0002`, Base mode only, as draft-ietf-hpke-pq-05 and draft-irtf-cfrg-concrete-hybrid-kems-04 define them. It also adds `wrapping_key_id`. This story builds the suite beside the P-256 one; PQ-005 moves custody and PQ-007 moves each caller and deletes the P-256 suite. A human approves the `deny.toml` entry for the ML-KEM library before it merges. File locations and type names are indicators.",
       "acceptanceCriteria": [
@@ -250,7 +254,9 @@
         "crates/scp-ffi/src/custody.rs",
         "crates/scp-ffi/napi/src/custody.rs",
         "crates/scp-ffi/uniffi/src/bridge.rs",
-        "crates/scp-testing/src/conformance/key_custody.rs"
+        "crates/scp-testing/src/conformance/key_custody.rs",
+        "crates/scp-client-wasm/src/custody.rs",
+        "bindings/typescript-wasm/src/adapters/web-crypto-custody.ts"
       ],
       "description": "ADR-073 decision 7. `KeyCustody::decapsulate(handle, enc)` returns the KEM's 32-byte shared secret, and `dh_agree` goes. A custody holds an HPKE key as `KeyType::HpkeMlKem1024P384`, a 32-byte seed. `17-persistence-and-storage.md` §17.8 names each platform's store. No platform secure element supports this KEM, so an HPKE key is a software key that the platform store encrypts. A host-callback custody that has no KEM of its own may call one Rust function the bridge exports. File locations and type names are indicators.",
       "acceptanceCriteria": [
@@ -260,6 +266,7 @@
         "The encrypted key file writes the new type as `0x06` and refuses `0x02` and `0x04` (`17-persistence-and-storage.md` §17.8)",
         "PyO3, napi and UniFFI each expose the callback under the method name their naming rule gives, and a test per bridge drives it through a host fake",
         "The Swift and Kotlin adapters generate, store and use the key on every OS version the SDK supports: a unit test per adapter",
+        "The browser client decapsulates. Every custody the browser client ships holds an HPKE key as the 32-byte `KeyType::HpkeMlKem1024P384` seed under the store that the Browser row of `17-persistence-and-storage.md` §17.8 names, and runs the KEM in the `wasm32-unknown-unknown` build of the suite that criterion 7 of PQ-004, the MLKEM1024-P384 HPKE suite story, requires. The test `browser_custody_decapsulate_opens_seal` seals to a key that custody generated and opens the seal through that custody's `decapsulate`. Indicators: `crates/scp-client-wasm/src/custody.rs` and the `bindings/typescript-wasm` custody adapter `src/adapters/web-crypto-custody.ts`, whose `dhAgree` seam criterion 1's grep also reaches.",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
@@ -303,7 +310,9 @@
         "crates/scp-protocol/src/crypto/keypackage_attestation.rs",
         "Cargo.toml",
         "deny.toml",
-        ".docs/specs/25-test-vectors.md"
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py",
+        "scripts/check-test-vectors-p256.py"
       ],
       "description": "ADR-073 decision 10 and `09-security-model.md` §9.5: `SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384`, value `0xF014`, with signature scheme `0xFE14`. OpenMLS lists its suites in `openmls_traits`, so SCP pins a copy of that crate with one added suite and one added signature scheme. The provider answers the suite's KEM and signature calls from PQ-003 and PQ-004. The story also changes the `0xFF01` and `0xFF03` extension layouts to the new key sizes, and the governance leaf block's key to 32 bytes under AES-256-GCM. A human approves the `deny.toml` change before it merges. File locations and type names are indicators.",
       "acceptanceCriteria": [
@@ -363,13 +372,38 @@
         "crates/scp-runtime-types/src/crypto/access_keys/wire.rs",
         "crates/scp-runtime-types/src/crypto/sender_keys/key_protocol.rs",
         "crates/scp-runtime-core/src/crypto/wrapping.rs",
-        "crates/scp-protocol/src/trust/participation_seed.rs"
+        "crates/scp-protocol/src/trust/participation_seed.rs",
+        "scripts/gen-test-vectors-p256.py",
+        "scripts/check-test-vectors-p256.py",
+        "crates/scp-protocol/src/context/join_key.rs",
+        "crates/scp-protocol/src/identity/private_state_events.rs",
+        "crates/scp-protocol/src/crypto/sender_keys/in_group.rs",
+        "crates/scp-runtime-core/src/identity/recovery.rs",
+        "crates/scp-runtime-core/src/context/store.rs",
+        "crates/scp-runtime-core/src/context/supervisor/key_package_actor.rs",
+        "crates/scp-runtime-core/src/context/shared/broadcast.rs",
+        "crates/scp-runtime-core/src/crypto/sender_keys.rs",
+        "crates/scp-client/src/crypto_state.rs",
+        "crates/scp-client/src/snapshot.rs",
+        "crates/scp-client/src/client.rs",
+        "crates/scp-client/src/context.rs",
+        "crates/scp-runtime-broadcast/src/handler.rs",
+        "crates/scp-runtime-types/src/context/outlets/signer.rs",
+        "crates/scp-protocol/src/context/host_assignment.rs",
+        "crates/scp-protocol/src/context/chain.rs",
+        "crates/scp-protocol/src/context/node_address.rs",
+        "crates/scp-protocol/src/context/join_bundle.rs",
+        "crates/scp-protocol/src/context/record_carrier.rs",
+        ".docs/specs/25-test-vectors.md"
       ],
-      "description": "ADR-073 decision 3. The invitation bundle, sender keys, access keys, broadcast keys, the participation seed and the storage key are sealed with HPKE, each under its own `info`. This story moves each seal to the suite PQ-004 builds and deletes the P-256 suite. `storage_key_wrap` becomes a Base mode seal that the leaf operator's host key signs (`05-contexts.md` §5.16.2 item 8), which RCTX-016's first criterion states. File locations and type names are indicators.",
+      "description": "ADR-073 decision 3. The invitation bundle, sender keys, access keys, broadcast keys, the participation seed and the storage key are sealed with HPKE, each under its own `info`. This story moves each seal to the suite PQ-004 builds and deletes the P-256 suite. `storage_key_wrap` becomes a Base mode seal that the leaf operator's host key signs (`05-contexts.md` §5.16.2 item 8), which RCTX-016's first criterion states. File locations and type names are indicators. It also moves each wire field that carries a KEM public key, the sizes the suite fixes, and the vectors that print them, because each such field holds a key that a seal of this story encrypts to.",
       "acceptanceCriteria": [
         "Each seal the description names round-trips under MLKEM1024-P384 through `KeyCustody::decapsulate`: one test each",
-        "`grep -rniE 'DHKEM\\(P-256|hpke::p256' crates/` returns 0, and WebPush keeps its own RFC 8291 key agreement",
-        "Each wire structure that carries an encapsulated key carries 1,665 bytes, and its decoder refuses another length: one test per structure",
+        "No code under `crates/` or `bindings/` names the P-256 HPKE suite: `grep -rniE 'DHKEM\\(P-256|hpke::p256|HpkeP256' crates/ bindings/` returns 0, and WebPush keeps its own RFC 8291 key agreement. The search terms are indicators.",
+        "Each wire structure that carries an encapsulated key or a KEM public key carries 1,665 bytes for that key, and its decoder refuses another length: one test per structure. A structure belongs to this criterion when one of its fields holds a KEM public key or an encapsulated key. Indicators: `host_wrap_key` in a host assignment (`crates/scp-protocol/src/context/host_assignment.rs`, `05-contexts.md` §5.16.5) and in `context/chain.rs`, `NodeAddress.wrapping_key` and `NODE_BRIDGE_LEN` in `context/node_address.rs` (`09-security-model.md` §9.5.2), `wrapping_key` in `crates/scp-mls/src/admission.rs`, and the `enc` of each seal.",
+        "Every file that seals or opens with HPKE on a shipped path seals and opens under MLKEM1024-P384, with one named test per file that seals to a generated key and opens the seal. The seals criterion 1 names keep their tests there. Indicators, the files outside criterion 1 that call `hpke::p256` on main, each with its test: `crates/scp-protocol/src/context/join_key.rs` (`join_key_hpke_round_trips_mlkem1024p384`), `crates/scp-protocol/src/identity/private_state_events.rs` (`private_state_events_hpke_round_trips_mlkem1024p384`), `crates/scp-protocol/src/crypto/sender_keys/in_group.rs` (`in_group_hpke_round_trips_mlkem1024p384`), `crates/scp-runtime-core/src/identity/recovery.rs` (`recovery_hpke_round_trips_mlkem1024p384`), `crates/scp-runtime-core/src/context/store.rs` (`context_store_hpke_round_trips_mlkem1024p384`), `crates/scp-runtime-core/src/context/supervisor/key_package_actor.rs` (`key_package_actor_hpke_round_trips_mlkem1024p384`), `crates/scp-runtime-core/src/context/shared/broadcast.rs` (`shared_broadcast_hpke_round_trips_mlkem1024p384`), `crates/scp-runtime-core/src/crypto/sender_keys.rs` (`runtime_sender_keys_hpke_round_trips_mlkem1024p384`), `crates/scp-client/src/crypto_state.rs` (`client_crypto_state_hpke_round_trips_mlkem1024p384`), `crates/scp-client/src/snapshot.rs` (`client_snapshot_hpke_round_trips_mlkem1024p384`), `crates/scp-client/src/client.rs` (`client_hpke_round_trips_mlkem1024p384`), `crates/scp-client/src/context.rs` (`client_context_hpke_round_trips_mlkem1024p384`), `crates/scp-runtime-broadcast/src/handler.rs` (`broadcast_handler_hpke_round_trips_mlkem1024p384`) and `crates/scp-runtime-types/src/context/outlets/signer.rs` (`outlet_signer_hpke_round_trips_mlkem1024p384`). A file that the criterion admits and this list omits gets a test named `<file stem>_hpke_round_trips_mlkem1024p384`.",
+        "The sizes that the suite fixes move in this story's pull request, one test each: `MAX_RECORD_CHUNK_BYTES` is 260,096 bytes (`09-security-model.md` §9.18.11), and a `join_key_seal` is 1,713 bytes and a joiner refuses a seal of any other length (`05-contexts.md` §5.16.7, \"Join-time key\"). PQ-013, which this story waits on, moves the `scp-kel` `Host` key-state entry to a 32-byte `host_key_id` and a 32-byte `host_wrap_key_id`. Indicators: `crates/scp-protocol/src/context/record_carrier.rs`, `context/join_bundle.rs` (`JOIN_KEY_GRANT_LEN`).",
+        "`25-test-vectors.md` Vector 109 (an equivocation proof with full signature sets), Vector 118 (address records under Vector 111's assignments) and Vector 120 (founding evidence one byte past one chunk) print values under the sizes of the criterion above, `scripts/gen-test-vectors-p256.py` emits them, `scripts/check-test-vectors-p256.py` checks them, and `test_vectors.rs` asserts them, in this story's pull request.",
         "Each HPKE vector of `25-test-vectors.md` prints values under the new suite, and `test_vectors.rs` asserts them",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
@@ -379,7 +413,8 @@
         "Replace the vectors"
       ],
       "blockedBy": [
-        "PQ-005"
+        "PQ-005",
+        "PQ-013"
       ],
       "sources": [
         {
@@ -414,7 +449,9 @@
         "crates/scp-mls/src/governance_signatures.rs",
         "crates/scp-mls/src/lib.rs",
         ".docs/specs/25-test-vectors.md",
-        "crates/scp-event-log/src/leaf.rs"
+        "crates/scp-event-log/src/leaf.rs",
+        "scripts/gen-test-vectors-p256.py",
+        "scripts/check-test-vectors-p256.py"
       ],
       "description": "ADR-073 decision 11 and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Signatures beside the block\". SCP-331 built the proposal and vote records with 64-byte P-256 signatures and put whole vote records in the block. This story changes those records to composite signatures over the full §9.5.1 preimage, changes the body's `votes` array and every leaf, checkpoint, cosignature and reset-request signature to 32-byte digests, and adds the encrypted `signatures` field of a Commit's `side`. RCTX-007 places the field in `side`, and SCP-335 runs the receiver's checks on it. File locations and type names are indicators.",
       "acceptanceCriteria": [
@@ -663,6 +700,8 @@
         "crates/scp-kel/src/key_event_signer.rs",
         "crates/scp-kel/src/validate.rs",
         "crates/scp-protocol/src/crypto/kel_frame.rs",
+        "crates/scp-kel/src/validate/chain.rs",
+        "crates/scp-kel/src/validate/content.rs",
         ".docs/specs/25-test-vectors.md"
       ],
       "description": "`09-security-model.md` §9.7.4.2 definitions, R2, R3 and R9, and the constants of §9.18.17. The snapshot lists each key by `key_id`, an event carries the full key only when it installs it, each signer group names its signature algorithms, the `Device` role joins the key state, and the WebAuthn assertion form goes. SCP-309 built the P-256 form this story replaces. File locations and type names are indicators.",
