@@ -869,6 +869,8 @@ class Scenario(NamedTuple):
 # until someone records that job's answer.
 RUST_ONLY = {
     "rust": "true",
+    # The `rust` output before `changes` clears it for files a green run already tested.
+    "rust-changed": "true",
     "python": "false",
     "typescript": "false",
     "typescript-wasm": "false",
@@ -1172,6 +1174,11 @@ FUZZ_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys
 # Each output starts its own job and not the other.
 RUST_PROSE_ONLY = {kind: DOCS_ONLY | {f"rust-prose-{kind}": "true"} for kind in ("testing", "protocol")}
 RUST_PROSE_ONLY_RUNS = {kind: DOCS_ONLY_RUNS | {f"rust-test-prose-{kind}": True} for kind in RUST_PROSE_ONLY}
+# A merge-queue run whose pull request's own green run tested the same Rust files: `rust`
+# is false and `rust-changed` true. Only the jobs that skip on a Rust-only pull request
+# run, because that run left them out.
+RUST_TESTED = DOCS_ONLY | {"rust-changed": "true"}
+RUST_TESTED_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(MACOS_BRIDGE_JOBS, True)
 # A change to Rust code and to prose its tests read: rust-test runs every target the
 # rust-test-prose jobs would, so dropping the `rust` clause from either job's `if:`
 # changes this scenario's answer.
@@ -1266,6 +1273,13 @@ SCENARIOS = {
     )
     for kind in RUST_PROSE_ONLY
     for event in ("pull_request", "merge_group", "push")
+} | {
+    "rust-tested, merge_group": Scenario(
+        name="rust-tested, merge_group",
+        filters=RUST_TESTED,
+        event="merge_group",
+        runs=on_event(RUST_TESTED_RUNS, "merge_group"),
+    )
 } | {
     f"rust-and-prose, {event}": Scenario(
         name=f"rust-and-prose, {event}",
@@ -1668,7 +1682,8 @@ def filter_key_disagreements(
     """
     defined = set(filters)
     undefined = sorted(referenced - defined - PATHS_FILTER_BUILTIN_OUTPUTS)
-    unread = sorted(defined - referenced)
+    # `changes` lists every key that matched, so an expression that reads it reads each key.
+    unread = [] if "changes" in referenced else sorted(defined - referenced)
     return undefined, unread
 
 
@@ -4849,13 +4864,19 @@ def evaluate_condition(
     return value(parse_condition(expression))
 
 
-def condition_assignments(doc: dict) -> list[tuple[dict[str, str], str]]:
-    """Every (filter-output assignment, event) pair a run of one workflow can present."""
-    keys = sorted((doc["jobs"].get("changes") or {}).get("outputs") or {})
+def condition_assignments(doc: dict, *conditions: str) -> list[tuple[dict[str, str], str]]:
+    """Every (filter-output assignment, event) pair that can tell some `if:` expressions apart.
+
+    An output none of the conditions reads changes no answer, so it stays "false".
+    """
+    published = sorted((doc["jobs"].get("changes") or {}).get("outputs") or {})
+    read = {key for condition in conditions for key in condition_outputs(condition)}
+    keys = [key for key in published if key in read]
+    unread = {key: "false" for key in published if key not in read}
     events = ("pull_request", "push", "merge_group")
     assignments = []
     for mask in range(2 ** len(keys)):
-        outputs = {
+        outputs = unread | {
             key: "true" if mask >> index & 1 else "false"
             for index, key in enumerate(keys)
         }
@@ -5032,7 +5053,7 @@ def dependency_condition_gaps(doc: dict) -> list[str]:
             try:
                 pairs = [
                     (outputs, event)
-                    for outputs, event in condition_assignments(doc)
+                    for outputs, event in condition_assignments(doc, condition, upstream)
                     if selects(condition, outputs, event)
                     and not selects(upstream, outputs, event)
                 ]
@@ -9802,7 +9823,6 @@ def push_writer_gaps(doc: dict, warm: dict | None = None) -> list[str]:
     whose dependency skipped and that check enumerates the push event.
     """
     gaps: list[str] = []
-    assignments = condition_assignments(doc)
     holders = cache_writers(doc)
     if warm is None:
         warm = load_yaml(CACHE_WARM_WORKFLOW.read_text())
@@ -9814,7 +9834,7 @@ def push_writer_gaps(doc: dict, warm: dict | None = None) -> list[str]:
             try:
                 pushed = pushed or any(
                     selects(condition, outputs, event)
-                    for outputs, event in assignments
+                    for outputs, event in condition_assignments(doc, condition)
                     if event == "push"
                 )
             except ValueError as unreadable:
@@ -9832,12 +9852,12 @@ def push_writer_gaps(doc: dict, warm: dict | None = None) -> list[str]:
         try:
             pushes = [
                 outputs
-                for outputs, event in assignments
+                for outputs, event in condition_assignments(doc, condition)
                 if event == "push" and selects(condition, outputs, event)
             ]
             dropped = [
                 outputs
-                for outputs, event in assignments
+                for outputs, event in condition_assignments(doc, condition)
                 if event == "merge_group"
                 and selects(condition, outputs, event)
                 and not selects(condition, outputs, "push")
@@ -11445,9 +11465,90 @@ def check_macos_bridges_follow_their_paths(doc: dict) -> None:
     )
 
 
+# CRITERION for untested_gaps: a merge-queue run skips a job because the pull request's
+# green run tested the same files only when that run ran the job and no file any filter
+# selects has changed since. A job reads files its own filters leave out: python-test runs
+# on a `python` change against whatever `crates/` holds. So a difference in one filter
+# keeps every output, which TESTED_FORM spells, and (1) every output is in that form
+# or listed in UNCLEARED_OUTPUTS, whose jobs no green run excuses, (2) the two paths-filter
+# steps read one set of filters, `untested` against the tested commit and `filter` against
+# the queue entry's base, and (3) a job that runs on a merge_group event and skips on a
+# pull_request event, whatever the outputs, still runs when every cleared output is false.
+# INDICATOR for (3): the assignments tried are each output alone and each pair, which holds
+# every clause shape the jobs' conditions use, two alternatives of one output each.
+TESTED_FORM = (
+    "${{{{ (steps.filter.outputs.{key} == 'true' || steps.filter.outputs.toolchain == 'true') && "
+    "steps.untested.outputs.changes != '[]' }}}}"
+)
+TESTED_EXCEPTIONS = {
+    "fuzz": "${{ steps.filter.outputs.fuzz == 'true' && steps.untested.outputs.changes != '[]' }}",
+}
+UNCLEARED_OUTPUTS = {
+    "rust-changed": "${{ steps.filter.outputs.rust == 'true' || steps.filter.outputs.toolchain == 'true' }}",
+    "toolchain": "${{ steps.filter.outputs.toolchain }}",
+    "native-c": "${{ steps.native-c.outputs.changed == 'true' || steps.filter.outputs.toolchain == 'true' }}",
+}
+FILTER_BASES = {
+    "filter": "${{ github.event.merge_group.base_sha }}",
+    "untested": "${{ steps.tested.outputs.commit || github.event.merge_group.base_sha }}",
+}
+
+
+def untested_gaps(doc: dict) -> list[str]:
+    """Return each way a merge-queue run could skip a job no run ran on the same files."""
+    changes = doc["jobs"]["changes"]
+    gaps = []
+    for name, expression in changes["outputs"].items():
+        want = UNCLEARED_OUTPUTS.get(name) or TESTED_EXCEPTIONS.get(name) or TESTED_FORM.format(key=name)
+        if expression != want:
+            gaps.append(f"output {name} is {expression!r}, want {want!r}")
+    steps = {
+        step.get("id"): step["with"]
+        for step in changes["steps"]
+        if str(step.get("uses") or "").startswith("dorny/paths-filter")
+    }
+    if {name: given.get("base") for name, given in steps.items()} != FILTER_BASES:
+        gaps.append(f"the paths-filter steps compare with {[given.get('base') for given in steps.values()]}")
+    if len({given["filters"] for given in steps.values()}) != 1:
+        gaps.append("the paths-filter steps read different filters")
+    outputs = list(changes["outputs"])
+    for chosen in [(name,) for name in outputs] + list(itertools.combinations(outputs, 2)):
+        true = set(chosen) | ({"rust-changed"} if "rust" in chosen else set())
+        selected = {name: "true" if name in true else "false" for name in outputs}
+        cleared = {
+            name: value if name in UNCLEARED_OUTPUTS else "false" for name, value in selected.items()
+        }
+        for job_id, job in doc["jobs"].items():
+            condition = job.get("if")
+            if condition is None or "always()" in condition:
+                continue
+            if (
+                selects(condition, selected, "merge_group")
+                and not selects(condition, selected, "pull_request")
+                and not selects(condition, cleared, "merge_group")
+            ):
+                gaps.append(f"{job_id} runs in the queue alone on {sorted(true)}, and a green run clears it")
+    return gaps
+
+
+def check_untested_outputs(doc: dict) -> None:
+    gaps = untested_gaps(doc)
+    check("ci.yml: the queue skips only what a green run of the same files ran", not gaps, f"{gaps[:5]}")
+    # Must fail: an output cleared when its own filter alone matches the tested commit, a
+    # second filter set, and a second base.
+    mutant = copy.deepcopy(doc)
+    outputs = mutant["jobs"]["changes"]["outputs"]
+    outputs["rust"] = outputs["rust"].replace("untested.outputs.changes != '[]'", "untested.outputs.rust == 'true'")
+    check("an output cleared while another filter's files differ is reported", any("output rust is" in gap for gap in untested_gaps(mutant)))
+    for key, value in (("filters", "rust: ['x']"), ("base", "main")):
+        mutant = copy.deepcopy(doc)
+        next(step for step in mutant["jobs"]["changes"]["steps"] if step.get("id") == "untested")["with"][key] = value
+        check(f"an `untested` step with its own `{key}` is reported", bool(untested_gaps(mutant)))
+
+
 def check_macos_bridge_mutants(doc: dict) -> None:
     """Each way of breaking the macOS bridge rule is reported."""
-    guard = "(github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true')"
+    guard = "(github.event_name != 'pull_request' && needs.changes.outputs.rust-changed == 'true')"
     crates_only = "crates-only (crates/scp-runtime/src/lib.rs)"
 
     def with_condition(job_id: str, old: str, new: str) -> dict:
@@ -11463,7 +11564,7 @@ def check_macos_bridge_mutants(doc: dict) -> None:
 
     for job_id in MACOS_BRIDGE_JOBS:
         # The `rust` clause read on pull requests too, as it was before this rule.
-        mutant = with_condition(job_id, guard, "needs.changes.outputs.rust == 'true'")
+        mutant = with_condition(job_id, guard, "needs.changes.outputs.rust-changed == 'true'")
         found, detail = reported(mutant, f"{crates_only}, pull_request")
         check(f"{job_id} running on a crates-only pull request is reported", found, detail)
         check(
@@ -11476,7 +11577,7 @@ def check_macos_bridge_mutants(doc: dict) -> None:
         )
         # The `rust` clause dropped from the merge queue as well.
         mutant = with_condition(
-            job_id, guard, "(github.event_name == 'push' && needs.changes.outputs.rust == 'true')"
+            job_id, guard, "(github.event_name == 'push' && needs.changes.outputs.rust-changed == 'true')"
         )
         found, detail = reported(mutant, f"{crates_only}, merge_group")
         check(f"{job_id} skipping a crates-only merge_group run is reported", found, detail)
@@ -11486,7 +11587,7 @@ def check_macos_bridge_mutants(doc: dict) -> None:
         mutant = with_condition(
             job_id,
             guard,
-            "(github.event_name == 'merge_group' && needs.changes.outputs.rust == 'true')",
+            "(github.event_name == 'merge_group' && needs.changes.outputs.rust-changed == 'true')",
         )
         found, detail = reported(mutant, f"{crates_only}, push")
         check(f"{job_id} skipping a crates-only push is reported", found, detail)
@@ -11495,6 +11596,13 @@ def check_macos_bridge_mutants(doc: dict) -> None:
             any(gap.startswith(f"{job_id} writes") for gap in push_writer_gaps(mutant)),
             f"{push_writer_gaps(mutant)}",
         )
+
+    # The `rust` clause read as `changes` clears it, so a merge-queue run whose pull
+    # request already tested the Rust files would skip a job that run never ran.
+    for job_id in MACOS_BRIDGE_JOBS:
+        mutant = with_condition(job_id, "outputs.rust-changed ==", "outputs.rust ==")
+        found = [gap for gap in untested_gaps(mutant) if gap.startswith(f"{job_id} ")]
+        check(f"{job_id} reading `rust` in the queue alone is reported", bool(found), f"{untested_gaps(mutant)}")
 
     # Each path group, dropped from the clause that routes it.
     python_pr = "python (bindings/python/pyproject.toml), pull_request"
@@ -17161,6 +17269,7 @@ def run_main_only_writers(inputs: Inputs) -> None:
 def run_macos_bridges(inputs: Inputs) -> None:
     workflow = inputs.workflow
     print("macos-bridges — a pull request runs the macOS bridge jobs only on their paths")
+    check_untested_outputs(workflow)
     check_macos_bridges_follow_their_paths(workflow)
     check_macos_bridge_mutants(workflow)
 

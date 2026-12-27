@@ -299,6 +299,11 @@ jobs:
       github.event_name == 'merge_group' ||
       github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Step `tested` lists the pull request's CI runs and reads its head commit.
+      actions: read
+      pull-requests: read
     # `rust-toolchain.toml` selects the compiler for every lane below, not only the Rust
     # one: `pyo3-module` and `pyo3-module-macos` run `maturin develop`, `napi-addon` runs
     # `cargo build -p scp-ffi-napi`, the two wasm jobs run `wasm-pack build`, `uniffi-cdylib-linux`
@@ -316,27 +321,38 @@ jobs:
     # these output names out of this file and fails when one of them drops the OR, so a
     # lane added later is covered without editing that gate.
     timeout-minutes: 10
+    #
+    # An output that guards jobs is true when the change selects its filter and the pull
+    # request's own green run did not test the same files already. Step `filter` compares
+    # the run's commit with the one it is built on, and step `untested` with the commit the
+    # green run tested, which differs from the first in a merge-queue run alone. `changes`
+    # lists each filter that comparison selects, and one is enough to keep every output: a
+    # job reads files its own filters leave out, so a pull request that edits the Python SDK
+    # is tested again when `main` has moved in `crates/`.
     outputs:
-      rust: ${{ steps.filter.outputs.rust == 'true' || steps.filter.outputs.toolchain == 'true' }}
+      rust: ${{ (steps.filter.outputs.rust == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
+      # The `rust` output without the second comparison. A pull request that changes Rust
+      # alone does not run the jobs that read it, so its green run says nothing of them.
+      rust-changed: ${{ steps.filter.outputs.rust == 'true' || steps.filter.outputs.toolchain == 'true' }}
       # True when a file that decides how every lane compiles changed, this workflow
       # among them. The rust-test-prose jobs read it: a Rust change skips them, and a
       # change to their own commands must not.
       toolchain: ${{ steps.filter.outputs.toolchain }}
-      rust-prose-testing: ${{ steps.filter.outputs.rust-prose-testing == 'true' || steps.filter.outputs.toolchain == 'true' }}
-      rust-prose-protocol: ${{ steps.filter.outputs.rust-prose-protocol == 'true' || steps.filter.outputs.toolchain == 'true' }}
-      python: ${{ steps.filter.outputs.python == 'true' || steps.filter.outputs.toolchain == 'true' }}
-      typescript: ${{ steps.filter.outputs.typescript == 'true' || steps.filter.outputs.toolchain == 'true' }}
-      typescript-wasm: ${{ steps.filter.outputs.typescript-wasm == 'true' || steps.filter.outputs.toolchain == 'true' }}
-      scaffold-typescript-web: ${{ steps.filter.outputs.scaffold-typescript-web == 'true' || steps.filter.outputs.toolchain == 'true' }}
-      kotlin: ${{ steps.filter.outputs.kotlin == 'true' || steps.filter.outputs.toolchain == 'true' }}
-      swift: ${{ steps.filter.outputs.swift == 'true' || steps.filter.outputs.toolchain == 'true' }}
+      rust-prose-testing: ${{ (steps.filter.outputs.rust-prose-testing == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
+      rust-prose-protocol: ${{ (steps.filter.outputs.rust-prose-protocol == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
+      python: ${{ (steps.filter.outputs.python == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
+      typescript: ${{ (steps.filter.outputs.typescript == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
+      typescript-wasm: ${{ (steps.filter.outputs.typescript-wasm == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
+      scaffold-typescript-web: ${{ (steps.filter.outputs.scaffold-typescript-web == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
+      kotlin: ${{ (steps.filter.outputs.kotlin == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
+      swift: ${{ (steps.filter.outputs.swift == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
       # True for every change outside prose; the `code` filter below says which paths
       # count as prose and which jobs this output guards.
-      code: ${{ steps.filter.outputs.code == 'true' || steps.filter.outputs.toolchain == 'true' }}
+      code: ${{ (steps.filter.outputs.code == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
       # `fuzz-build` is the one job the stable pin does not decide: it runs `cargo check`
       # with `working-directory: fuzz`, where rustup resolves `fuzz/rust-toolchain.toml`
       # instead, and the `fuzz` filter's `fuzz/**` entry already covers that file.
-      fuzz: ${{ steps.filter.outputs.fuzz }}
+      fuzz: ${{ steps.filter.outputs.fuzz == 'true' && steps.untested.outputs.changes != '[]' }}
       # True when a pull request changes a Cargo.lock entry that compiles C or supplies
       # the C sources another entry compiles; scripts/native-c-lock-change.py states the
       # criterion. It guards the three native-c-* jobs, which compile those sources for
@@ -345,7 +361,7 @@ jobs:
       # True when a change reaches what job sqlite-exit-windows compiles: the
       # scp-sqlite-pools crate and its dependency closure, which the `sqlite-exit` filter
       # below lists.
-      sqlite-exit: ${{ steps.filter.outputs.sqlite-exit == 'true' || steps.filter.outputs.toolchain == 'true' }}
+      sqlite-exit: ${{ (steps.filter.outputs.sqlite-exit == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
     steps:
       # Depth 2: a pull_request run checks out the merge commit, whose first parent is
       # the base branch's head, and step native-c reads the base's Cargo.lock from it.
@@ -363,6 +379,10 @@ jobs:
           python3 scripts/native-c-lock-change.py "$RUNNER_TEMP/base.lock" Cargo.lock \
             | tee "$RUNNER_TEMP/native-c.out"
           tail -n 1 "$RUNNER_TEMP/native-c.out" >> "$GITHUB_OUTPUT"
+      # scripts/ci-tested-commit.py reads the commit out of this step's name.
+      - name: "Record the commit this run tests: ${{ github.sha }}"
+        if: github.event_name == 'pull_request'
+        run: "true"
       - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
         with:
@@ -374,7 +394,7 @@ jobs:
           # under HEADGREEN a failed entry can merge with the passing one behind it.
           # Empty on every other event, where the action's default applies.
           base: ${{ github.event.merge_group.base_sha }}
-          filters: |
+          filters: &filters |
             # The files that decide how every lane compiles, rather than what any one lane
             # compiles. The `outputs:` block above ORs this filter into every other lane,
             # so no other filter repeats an entry listed here — except `fuzz`, whose
@@ -770,6 +790,20 @@ jobs:
               - 'LICENSE'
               - 'LICENSE-AGPL'
               - 'LICENSE-APACHE'
+      # The commit the pull request's own green run tested, or nothing. The run names it in
+      # the step above `filter`, which GitHub's API shows without a download.
+      - id: tested
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-tested-commit.py >> "$GITHUB_OUTPUT"
+      # The same filters over what differs from that commit. With no such commit the base is
+      # step `filter`'s, so the two agree.
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        id: untested
+        with:
+          base: ${{ steps.tested.outputs.commit || github.event.merge_group.base_sha }}
+          filters: *filters
 
   # ── Compiled crates of main ───────────────────────────────────────
   crate-snapshots:
@@ -4502,7 +4536,7 @@ jobs:
       needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.swift == 'true' ||
       (github.event_name != 'pull_request' &&
-      needs.changes.outputs.rust == 'true')
+      needs.changes.outputs.rust-changed == 'true')
     name: Bridge artifact / Swift XCFramework (macOS)
     runs-on: macos-latest
     timeout-minutes: 60
@@ -4652,7 +4686,7 @@ jobs:
       needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.swift == 'true' ||
       (github.event_name != 'pull_request' &&
-      needs.changes.outputs.rust == 'true')
+      needs.changes.outputs.rust-changed == 'true')
     name: Bridge artifact / PyO3 module (macOS)
     runs-on: macos-latest
     timeout-minutes: 60
@@ -6399,7 +6433,7 @@ jobs:
       github.event_name != 'push' &&
       (needs.changes.outputs.swift == 'true' ||
       (github.event_name != 'pull_request' &&
-      needs.changes.outputs.rust == 'true'))
+      needs.changes.outputs.rust-changed == 'true'))
     name: Swift / build + test
     runs-on: macos-latest
     timeout-minutes: 60
@@ -7081,7 +7115,7 @@ jobs:
       (needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.swift == 'true' ||
       (github.event_name != 'pull_request' &&
-      needs.changes.outputs.rust == 'true'))
+      needs.changes.outputs.rust-changed == 'true'))
     name: Cross-bridge runtime parity (UniFFI Swift)
     runs-on: macos-latest
     timeout-minutes: 60
@@ -7249,6 +7283,7 @@ jobs:
       # The criterion that decides whether the native-c-* jobs run.
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
       - run: bash scripts/tests/ci-await-artifact/run-tests.sh
+      - run: bash scripts/tests/ci-tested-commit/run-tests.sh
       - run: bash scripts/tests/ci-crate-snapshot/run-tests.sh
       # Jobs rust-build, python-wheels, python-wheels-linux, typescript-napi,
       # swift-xcframework, kotlin-aar and cbindgen of build-matrix.yml upload each
