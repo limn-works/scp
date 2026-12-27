@@ -137,15 +137,15 @@ fn v_bytes(entries: &[(u32, &[u8])]) -> TestResult<Vec<u8>> {
 fn entry_digest_matches_vector_109() -> TestResult {
     assert_eq!(
         hex::encode(
-            ReceivedChainEntry::decode(&chain_entry("equivocation item b", 2)?)?.entry_digest()
+            ReceivedChainEntry::decode(&chain_entry("equivocation item a", 2)?)?.entry_digest()
         ),
-        "1cdd216f031fd346dad36633084816ed64b8b9a65c9db3136397fb1f68dabb7a"
+        "367b817f620fac7376c41cf318e48eac89968f2cc3049b0482970113998430e4"
     );
     assert_eq!(
         hex::encode(
-            ReceivedChainEntry::decode(&chain_entry("equivocation item a", 2)?)?.entry_digest()
+            ReceivedChainEntry::decode(&chain_entry("equivocation item b", 2)?)?.entry_digest()
         ),
-        "b60d900643ec77bd96a45021f457065787d9797d8d8aceb83fd8c70a07716a2e"
+        "3eb939e655463218fab7dc79f71a744ffcd8e469d7d9d3db8a08ae1247a4bb63"
     );
     Ok(())
 }
@@ -155,8 +155,8 @@ fn entry_digest_matches_vector_109() -> TestResult {
 #[test]
 fn equivocation_decodes_and_encodes_its_bytes() -> TestResult {
     let (e1, e2) = (
-        chain_entry("equivocation item b", 2)?,
         chain_entry("equivocation item a", 2)?,
+        chain_entry("equivocation item b", 2)?,
     );
     let assignments = two_assignments();
     let core = framed(0x01, &[&e1, &e2])?;
@@ -186,8 +186,8 @@ fn equivocation_decodes_and_encodes_its_bytes() -> TestResult {
 #[test]
 fn equivocation_rejects_e1_e2_out_of_order() -> TestResult {
     let (e1, e2) = (
-        chain_entry("equivocation item b", 2)?,
         chain_entry("equivocation item a", 2)?,
+        chain_entry("equivocation item b", 2)?,
     );
     assert_eq!(
         Evidence::decode(&with_tail(0x01, &[&e2, &e1], &[])?),
@@ -206,8 +206,8 @@ fn equivocation_rejects_e1_e2_out_of_order() -> TestResult {
 
 #[test]
 fn equivocation_rejects_an_entry_that_is_not_a_chain_entry() -> TestResult {
-    let e1 = chain_entry("equivocation item b", 2)?;
-    let mut short_sigs = chain_entry("equivocation item a", 2)?;
+    let e1 = chain_entry("equivocation item a", 2)?;
+    let mut short_sigs = chain_entry("equivocation item b", 2)?;
     short_sigs.pop();
     assert_eq!(
         Evidence::decode(&with_tail(0x01, &[&e1, &short_sigs], &[])?),
@@ -223,7 +223,7 @@ fn equivocation_rejects_an_entry_that_is_not_a_chain_entry() -> TestResult {
 
 #[test]
 fn drop_and_observation_decode_and_encode_their_bytes() -> TestResult {
-    let entry = chain_entry("equivocation item a", 2)?;
+    let entry = chain_entry("equivocation item b", 2)?;
     let r = receipt_body(2);
     let assignments = two_assignments();
     let drop_bytes = with_tail(0x02, &[&r, &entry, b"submission"], &assignments)?;
@@ -259,11 +259,11 @@ fn drop_and_observation_decode_and_encode_their_bytes() -> TestResult {
 /// decode to an equal value.
 #[test]
 fn every_built_kind_round_trips() -> TestResult {
-    let entry = chain_entry("equivocation item a", 2)?;
+    let entry = chain_entry("equivocation item b", 2)?;
     let built = [
         Evidence::equivocation(
             entry.clone(),
-            chain_entry("equivocation item b", 2)?,
+            chain_entry("equivocation item a", 2)?,
             two_assignments().to_vec(),
         )?,
         Evidence::Drop(DropEvidence::new(
@@ -306,7 +306,7 @@ fn every_built_kind_round_trips() -> TestResult {
 /// built; under the second both pass.
 #[test]
 fn founding_start_record_may_be_empty_only_under_the_second_condition() -> TestResult {
-    let se = chain_entry("equivocation item a", 2)?;
+    let se = chain_entry("equivocation item b", 2)?;
     let bh = bh();
     let first_v = v_bytes(&[])?;
     let second_v = v_bytes(&[(1, b"state"), (7, b"assignments"), (8, b"set")])?;
@@ -350,12 +350,12 @@ fn founding_start_record_may_be_empty_only_under_the_second_condition() -> TestR
 /// observation's `e` and as a founding `se`, read or built.
 #[test]
 fn evidence_refuses_each_chain_entry_the_decoder_refuses() -> TestResult {
-    let good = chain_entry("equivocation item a", 2)?;
+    let good = chain_entry("equivocation item b", 2)?;
     let r = receipt_body(2);
     let bh = bh();
     for refused in [
-        entry_with("equivocation item b", 2, &[1, 1])?,
-        entry_with("equivocation item b", 2, &[2, 1])?,
+        entry_with("equivocation item a", 2, &[1, 1])?,
+        entry_with("equivocation item a", 2, &[2, 1])?,
     ] {
         assert!(ReceivedChainEntry::decode(&refused).is_err());
         let founding = framed(0x04, &[b"g", b"c", b"si", &refused, &bh, &v_bytes(&[])?])?;
@@ -407,7 +407,7 @@ fn evidence_refuses_each_chain_entry_the_decoder_refuses() -> TestResult {
 fn founding_evidence_decodes_and_encodes_both_conditions() -> TestResult {
     let empty_v = v_bytes(&[])?;
     assert_eq!(empty_v, [0, 0, 0, 0]);
-    let se = chain_entry("equivocation item a", 2)?;
+    let se = chain_entry("equivocation item b", 2)?;
     let bh = bh();
     let first = framed(0x04, &[b"g", b"c", b"si", &se, &bh, &empty_v])?;
     let Evidence::Founding(founding) = Evidence::decode(&first)? else {
@@ -494,8 +494,8 @@ fn decode_rejects_bytes_that_end_early() -> TestResult {
         Err(EvidenceError::Truncated)
     );
     let (e1, e2) = (
-        chain_entry("equivocation item b", 2)?,
         chain_entry("equivocation item a", 2)?,
+        chain_entry("equivocation item b", 2)?,
     );
     let r = receipt_body(2);
     for (tag, fields) in [
@@ -516,8 +516,8 @@ fn decode_rejects_bytes_that_end_early() -> TestResult {
 /// One valid encoding of each tag, tails included.
 fn one_of_each_tag() -> TestResult<[Vec<u8>; 4]> {
     let (e1, e2) = (
-        chain_entry("equivocation item b", 2)?,
         chain_entry("equivocation item a", 2)?,
+        chain_entry("equivocation item b", 2)?,
     );
     let assignments = two_assignments();
     Ok([
@@ -571,7 +571,7 @@ fn every_accepted_evidence_reencodes() -> TestResult {
 #[test]
 fn founding_head_fields_borrows_a_and_applies_the_reader_rules() -> TestResult {
     let [equivocation, drop, observation, founding] = one_of_each_tag()?;
-    let se = chain_entry("equivocation item a", 2)?;
+    let se = chain_entry("equivocation item b", 2)?;
     let bh = bh();
     assert_eq!(
         founding_head_fields(&founding)?,
@@ -600,8 +600,8 @@ fn founding_head_fields_borrows_a_and_applies_the_reader_rules() -> TestResult {
 #[test]
 fn assignments_out_of_order_rejected() -> TestResult {
     let (e1, e2) = (
-        chain_entry("equivocation item b", 2)?,
         chain_entry("equivocation item a", 2)?,
+        chain_entry("equivocation item b", 2)?,
     );
     let r = receipt_body(2);
     let [low, high] = two_assignments();
@@ -644,8 +644,8 @@ fn assignments_out_of_order_rejected() -> TestResult {
 #[test]
 fn proof_tail_over_max_or_malformed_rejected() -> TestResult {
     let (e1, e2) = (
-        chain_entry("equivocation item b", 2)?,
         chain_entry("equivocation item a", 2)?,
+        chain_entry("equivocation item b", 2)?,
     );
     let mut over = framed(0x01, &[&e1, &e2])?;
     over.extend_from_slice(&u32::try_from(MAX_PROOF_ASSIGNMENTS + 1)?.to_be_bytes());
@@ -676,7 +676,7 @@ fn proof_tail_over_max_or_malformed_rejected() -> TestResult {
 /// refused.
 #[test]
 fn bh_over_max_operators_rejected() -> TestResult {
-    let se = chain_entry("equivocation item a", 2)?;
+    let se = chain_entry("equivocation item b", 2)?;
     let founding = |bh: &[u8]| framed(0x04, &[b"g", b"c", b"si", &se, bh, &[0, 0, 0, 0]]);
     let mut count_only = bh_with(0);
     count_only.truncate(crate::context::BASELINE_HASH_FORM_HEAD_LEN);
@@ -712,7 +712,7 @@ fn bh_over_max_operators_rejected() -> TestResult {
 
 #[test]
 fn drop_s_over_max_item_bytes_rejected() -> TestResult {
-    let entry = chain_entry("equivocation item a", 2)?;
+    let entry = chain_entry("equivocation item b", 2)?;
     let r = receipt_body(2);
     let at_bound = vec![0x73; MAX_ITEM_BYTES];
     let over = vec![0x73; MAX_ITEM_BYTES + 1];
@@ -730,7 +730,7 @@ fn drop_s_over_max_item_bytes_rejected() -> TestResult {
 
 #[test]
 fn observation_i_over_max_item_bytes_rejected() -> TestResult {
-    let entry = chain_entry("equivocation item a", 2)?;
+    let entry = chain_entry("equivocation item b", 2)?;
     let at_bound = vec![0x73; MAX_ITEM_BYTES];
     let over = vec![0x73; MAX_ITEM_BYTES + 1];
     assert!(Evidence::decode(&framed(0x03, &[&entry, &at_bound])?).is_ok());
@@ -748,7 +748,7 @@ fn observation_i_over_max_item_bytes_rejected() -> TestResult {
 /// A drop's `r` that is no Receipt frame body is refused, read and built.
 #[test]
 fn drop_r_not_a_receipt_rejected() -> TestResult {
-    let entry = chain_entry("equivocation item a", 2)?;
+    let entry = chain_entry("equivocation item b", 2)?;
     let mut short = receipt_body(2);
     short.pop();
     for r in [b"receipt".to_vec(), short] {
@@ -771,14 +771,14 @@ fn record_sigs_over_max_operators_rejected() -> TestResult {
     let operators: Vec<u8> = (1..=17).collect();
     let entry = |k: u8| {
         entry_with(
-            "equivocation item a",
+            "equivocation item b",
             u32::from(k),
             &operators[..usize::from(k)],
         )
     };
     let other = |k: u8| {
         entry_with(
-            "equivocation item b",
+            "equivocation item a",
             u32::from(k),
             &operators[..usize::from(k)],
         )
@@ -796,7 +796,7 @@ fn record_sigs_over_max_operators_rejected() -> TestResult {
         } else {
             (b, a.clone())
         };
-        let good = chain_entry("equivocation item a", 2)?;
+        let good = chain_entry("equivocation item b", 2)?;
         Ok(vec![
             with_tail(0x01, &[&e1, &e2], &[])?,
             with_tail(0x02, &[&receipt_body(2), &a, b"s"], &[])?,
@@ -836,8 +836,8 @@ fn record_sigs_over_max_operators_rejected() -> TestResult {
 #[test]
 fn equivocation_at_max_operators_is_11845_bytes_and_posts_single() -> TestResult {
     let operators: Vec<u8> = (1..=16).collect();
-    let a = entry_with("equivocation item a", 16, &operators)?;
-    let b = entry_with("equivocation item b", 16, &operators)?;
+    let a = entry_with("equivocation item b", 16, &operators)?;
+    let b = entry_with("equivocation item a", 16, &operators)?;
     assert_eq!((a.len(), b.len()), (2684, 2684));
     let assignments: Vec<HostAssignment> = operators
         .iter()
@@ -908,26 +908,26 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[test]
 fn vector_109_evidence_hash_over_core() -> TestResult {
     let evidence = Evidence::equivocation(
-        signed_vector_entry(7, "equivocation item a", "equivocation previous entry")?,
         signed_vector_entry(7, "equivocation item b", "equivocation previous entry")?,
+        signed_vector_entry(7, "equivocation item a", "equivocation previous entry")?,
         vector_111_tail()?,
     )?;
     let bytes = evidence.encode()?;
     assert_eq!(bytes.len(), 1277);
     assert_eq!(
         sha256_hex(&bytes),
-        "ba59a1ac3d679f9b79f8260c931242d39ab0ef02a10537405f0b8f83e4e3c955"
+        "f24548fa1d824c0fe7000ed950bcbf9740fc49ff18699ba2733110d63351ee1b"
     );
     let core = evidence.encode_core()?;
     assert_eq!(core.len(), 869);
     assert_eq!(core.as_slice(), &bytes[..869]);
     assert_eq!(
         sha256_hex(&core),
-        "d6793c488a94053820e894aae7f27f4494ade5d3d6cd29dc0a1cb4be7d3abf68"
+        "0d0c1583eac8eb022ddcc2a43ca678c6be097a7fdec0237dd7e4cabca464f06d"
     );
     assert_eq!(
         hex::encode(evidence.hash()?),
-        "0b0af48a1e16cfc7ce8d377b1ed6f272b73e26c9d67cd3f20501ae084379ee3f"
+        "9653081c201107b0a9bb8d1f67f3b5fdd57eb0963b7f8239eff965df19575924"
     );
     assert_eq!(Evidence::decode(&bytes)?, evidence);
     Ok(())
@@ -939,8 +939,8 @@ fn vector_109_evidence_hash_over_core() -> TestResult {
 fn two_proofs_one_act_different_assignments_one_evidence_hash() -> TestResult {
     let genesis_hash = crate::context::test_fixtures::vector_101_genesis_hash()?;
     let (e1, e2) = (
-        signed_vector_entry(7, "equivocation item a", "equivocation previous entry")?,
         signed_vector_entry(7, "equivocation item b", "equivocation previous entry")?,
+        signed_vector_entry(7, "equivocation item a", "equivocation previous entry")?,
     );
     let tail = vector_111_tail()?;
     let mut resigned = tail.clone();
@@ -974,11 +974,11 @@ fn vector_123_drop_proof_bytes_and_evidence_hash() -> TestResult {
     assert_eq!(e.len(), 430);
     assert_eq!(
         sha256_hex(&e),
-        "ebf443d7232da5b1f5e85186922875aad8e6e4d8797ff3da79f131f908385eab"
+        "34937e6019388250e37fc2d2d7e87702f0957151cf0c00ce33f91b62eb03e4cf"
     );
     assert_eq!(
         hex::encode(ReceivedChainEntry::decode(&e)?.entry_digest()),
-        "9ad18ee9f19d3c32816520dc65fea181a68d3daa0c67c7bc08572f3238201b3c"
+        "6ce5c3a9bbae17c4f1caed726d3e81587007dfcce4e7999809036d1fbb5b7d2c"
     );
     let evidence = Evidence::Drop(DropEvidence::new(
         hex::decode(VECTOR_117_MESSAGE_RECEIPT_BODY)?,
@@ -990,12 +990,12 @@ fn vector_123_drop_proof_bytes_and_evidence_hash() -> TestResult {
     assert_eq!(bytes.len(), 1550);
     assert_eq!(
         sha256_hex(&bytes),
-        "a1e2cb426db34400511631bd90f9bdc387cc5578914e19a97c7c107da8eb57da"
+        "6619f79b96ba846060608b95f9e07ae7d45ede0a04d944fce31aef1eaf6bd5fd"
     );
     assert_eq!(evidence.encode_core()?.len(), 1142);
     assert_eq!(
         hex::encode(evidence.hash()?),
-        "c7666879a78d6a2e486adf8742c25889a6dbe1317787570cb25f8e56c6d53970"
+        "45e721d371599889a3c0e8c9c89a9fe3d1ee6aa09a307a2c9a8d603fe58d61cb"
     );
     assert_eq!(Evidence::decode(&bytes)?, evidence);
     Ok(())
@@ -1033,8 +1033,8 @@ fn verify_without_states(evidence: &Evidence) -> TestResult<EvidenceVerifyError>
 fn vector_109_and_123_proofs_reach_the_count() -> TestResult {
     use crate::context::test_fixtures::{VECTOR_117_MESSAGE_RECEIPT_BODY, spec_bytes};
     let equivocation = Evidence::equivocation(
-        signed_vector_entry(7, "equivocation item a", "equivocation previous entry")?,
         signed_vector_entry(7, "equivocation item b", "equivocation previous entry")?,
+        signed_vector_entry(7, "equivocation item a", "equivocation previous entry")?,
         vector_111_tail()?,
     )?;
     let drop = Evidence::Drop(DropEvidence::new(

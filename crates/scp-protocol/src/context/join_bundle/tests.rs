@@ -48,7 +48,7 @@ fn c() -> TestResult<GenesisParams> {
 
 /// Vector 122's baseline frame at position 2.
 fn baseline_frame() -> TestResult<Vec<u8>> {
-    spec_bytes("baseline frame, position 2 (3044 bytes):")
+    spec_bytes("baseline frame, position 2 (3061 bytes):")
 }
 
 /// Vector 101's genesis record, the baseline's field 0.

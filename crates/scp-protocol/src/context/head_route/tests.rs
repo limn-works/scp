@@ -1510,7 +1510,7 @@ fn close_notice_chunk_opens_under_no_head_route_label() -> TestResult {
 
 /// Spec 25 Vector 112's `entry_digest_3`.
 const VECTOR_112_ENTRY_DIGEST_3: &str =
-    "6e4af001b891394695125ddcb0889ae88abb13aa7471bf10d27d1ed6de074c7b";
+    "2a4f1f1e65c4b838d93b2d62c63364d86229de2db5000d25ff0e203560d5a67a";
 
 /// Spec 25 Vector 101's member operator, "genesis operator member".
 const VECTOR_101_MEMBER: &str = "142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40";
@@ -1553,7 +1553,7 @@ fn head_record_matches_vector_121() -> TestResult {
     assert_eq!(fields.key_state_head, fixture("member genesis head"));
     assert_eq!(
         hex::encode(fields.head_digest()),
-        "c8bebdb82a8f58190ebef291f5f71afe0abb0320be222ea4229001254513c20a"
+        "05b0648423f5dcc5057697530286113b198cfee8c9b013826d89b80934436792"
     );
     assert_eq!(
         record.entry().encode(),
@@ -1629,7 +1629,7 @@ fn founding_confirmation_matches_vector_103() -> TestResult {
     let digest = confirmation.founding_digest(&vector_101_genesis_hash()?);
     assert_eq!(
         hex::encode(digest),
-        "47a7670135cadb298848e66ddb734ee16d43623f7dbd991f80df6130af962a3e"
+        "f5aa754e68bf0db00d75837155eab008d915a66244adafca971b3c91f069ee05"
     );
     let admin_key = scalar_key(crate::context::test_fixtures::REFERENCE_SCALAR)?;
     verify_prehash_strict(&admin_key.public_key(), &digest, &confirmation.signature)?;
@@ -1653,7 +1653,7 @@ fn mls_opaque(data: &[u8]) -> TestResult<Vec<u8>> {
 fn vector_112_item(leaf_key: &[u8; 16]) -> TestResult<Vec<u8>> {
     use aes_gcm::aead::{Aead, Payload};
     use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
-    let body = spec_bytes("block body (264 bytes):")?;
+    let body = spec_bytes("block body (265 bytes):")?;
     let aad = spec_bytes("block additional data:")?;
     let group_id = spec_bytes("group_id:")?;
     let mut plaintext = u32::try_from(body.len())?.to_be_bytes().to_vec();
@@ -1705,12 +1705,12 @@ fn close_notice_matches_vector_112() -> TestResult {
     item_preimage.extend_from_slice(&item);
     assert_eq!(
         hex::encode(Sha256::digest(&item_preimage)),
-        "57bf21f5b8d14cc3739959f6a36cf10bd677f7e514a549ac23b353adf6a3f1cb"
+        "b853b3c143a3a94613bdf6dce0b248a72b0d1b0303f491573553f3eea5665b07"
     );
     let entry_bytes = spec_bytes("chain entry (430 bytes):")?;
     assert_eq!(
         hex::encode(Sha256::digest(&entry_bytes)),
-        "bb425ff681018146c81275a68aea4f24da037209f7b1a745dc0ca29d4f455ca4"
+        "142be34bc6496671166ba5f74771311628d6d590cff308e6637f290245b34ace"
     );
     let entry = ReceivedChainEntry::decode(&entry_bytes)?;
     assert_eq!(hex::encode(entry.entry_digest()), VECTOR_112_ENTRY_DIGEST_3);
@@ -1729,7 +1729,7 @@ fn close_notice_matches_vector_112() -> TestResult {
     assert_eq!(bytes.len(), 33_841);
     assert_eq!(
         hex::encode(Sha256::digest(&bytes)),
-        "48bdc9bd1f60576241d74248a085f7b5153235a6048b88bd7cded9994131c121"
+        "624e5821d8ca623829baaa6066478628868cca6030b7604fa20f61f434d49252"
     );
     let decoded = CloseNotice::decode(&bytes)?;
     assert_eq!(decoded.entry(), &entry);
@@ -1741,7 +1741,7 @@ fn close_notice_matches_vector_112() -> TestResult {
     assert_eq!(sealed.len(), 33_890);
     assert_eq!(
         hex::encode(Sha256::digest(&sealed)),
-        "f0d56f06a6653304d8f59cd79a0a5f7685e7929a0210fd6da41ce57a6f9a5137"
+        "86052e087d2476878c483a0bb19b2adfae7af6968b9b113bc5cfa1b3fa35aa3d"
     );
     Ok(())
 }

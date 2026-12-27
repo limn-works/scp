@@ -152,7 +152,7 @@ fn baseline_body_new_refuses_before_allocating() -> Result<(), Box<dyn std::erro
     let fields = BaselineFields {
         genesis_record: Vec::new(),
         governance_state: GovernanceStateValue::decode(
-            br#"{"members":[],"memory_scope":"Full","outlet_policy":{"rules":[]},"outlets":[],"pseudonym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_revocations":[],"voters":[]}"#,
+            br#"{"members":[],"memory_scope":"Full","node_list":null,"outlet_policy":{"rules":[]},"outlets":[],"pseudonym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_revocations":[],"voters":[]}"#,
         )?,
         governance_policy: Vec::new(),
         capability_ceiling: Vec::new(),

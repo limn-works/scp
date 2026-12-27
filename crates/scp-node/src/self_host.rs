@@ -607,6 +607,7 @@ impl SelfHostDeployer {
                 // The creator draws the key (spec 05 §5.12.3).
                 context_metadata_key: scp_protocol::context::params::ContextMetadataKey::random(),
                 predecessor_root: None,
+                node_list: None,
                 parents: Vec::new(),
             };
             // The node's own relay hosts the site's context (§5.12.3.1): the

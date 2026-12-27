@@ -27,7 +27,7 @@ use scp_protocol::context::{
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// A §5.13.3 governance state value with no member, no role and no outlet.
-const GOVERNANCE_STATE: &[u8] = br#"{"members":[],"memory_scope":"Full","outlet_policy":{"rules":[]},"outlets":[],"pseudonym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_revocations":[],"voters":[]}"#;
+const GOVERNANCE_STATE: &[u8] = br#"{"members":[],"memory_scope":"Full","node_list":null,"outlet_policy":{"rules":[]},"outlets":[],"pseudonym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_revocations":[],"voters":[]}"#;
 
 /// The compressed public key of the P-256 scalar of 32 bytes `scalar`.
 fn point(scalar: u8) -> Result<CompressedPoint, Box<dyn std::error::Error>> {

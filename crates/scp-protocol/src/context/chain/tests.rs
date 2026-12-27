@@ -124,11 +124,11 @@ fn entry_digest_matches_vector_113_position_1() -> TestResult {
     };
     assert_eq!(
         hex::encode(fields.entry_digest()),
-        "8b81cccc50d13f68e24dabb392fbd416c4744778d9be4fa43e5ec4da2d16c7e6"
+        "21002069d34bcb32f1d2976ae56c52ee689fb99ca9755392f504ec5c62c988b6"
     );
     assert_eq!(
         hex::encode(sha256(&signed_entry(fields)?.encode())),
-        "062e37a45758b1092f5aee7489a5f6b1353c7856c357c4aa84b4c28e9d4035a1"
+        "6ccb8e09165b4b7ec3873da7040e34795e0959c93388db6d11eae6ebe5faeda5"
     );
     Ok(())
 }
@@ -147,12 +147,12 @@ fn vector_109_fields(item_label: &str) -> TestResult<ChainEntryFields> {
 #[test]
 fn entry_digest_matches_vector_109_e1_and_e2() -> TestResult {
     assert_eq!(
-        hex::encode(vector_109_fields("equivocation item b")?.entry_digest()),
-        "1cdd216f031fd346dad36633084816ed64b8b9a65c9db3136397fb1f68dabb7a"
+        hex::encode(vector_109_fields("equivocation item a")?.entry_digest()),
+        "367b817f620fac7376c41cf318e48eac89968f2cc3049b0482970113998430e4"
     );
     assert_eq!(
-        hex::encode(vector_109_fields("equivocation item a")?.entry_digest()),
-        "b60d900643ec77bd96a45021f457065787d9797d8d8aceb83fd8c70a07716a2e"
+        hex::encode(vector_109_fields("equivocation item b")?.entry_digest()),
+        "3eb939e655463218fab7dc79f71a744ffcd8e469d7d9d3db8a08ae1247a4bb63"
     );
     Ok(())
 }
@@ -446,12 +446,12 @@ fn chain_entry_truncated_in_each_field_names_it() -> TestResult {
 fn record_sig_is_161_bytes_and_matches_vector_109() -> TestResult {
     for (label, sha) in [
         (
-            "equivocation item b",
-            "79716455275be13ecf060e21b11a06ef218f06c6698210c40fd5478df96b1d85",
+            "equivocation item a",
+            "bdaf1e32f935c09a72dc543cd4c1d1c20dc96b50db81eec129adf1b404384812",
         ),
         (
-            "equivocation item a",
-            "48b3bce8fb3277c9c8bd786081a6f800f6ee9f055f053a753b7b0f88798919de",
+            "equivocation item b",
+            "eea343d9ce21c1991b43f38d4e1733e413efadf60f1a43994b10415df0f241bc",
         ),
     ] {
         let entry = signed_entry(vector_109_fields(label)?)?;
@@ -645,7 +645,7 @@ fn record_sig_rejected_high_s() -> TestResult {
 /// test target `cargo nextest` runs.
 #[test]
 fn push_signature_takes_a_record_sig() -> TestResult {
-    let mut entry = ChainEntry::new(vector_109_fields("equivocation item a")?)?;
+    let mut entry = ChainEntry::new(vector_109_fields("equivocation item b")?)?;
     let sig: RecordSig = filler_sig(entry.entry_digest(), 1);
     entry.push_signature(sig)?;
     assert_eq!(entry.signatures(), &[sig]);

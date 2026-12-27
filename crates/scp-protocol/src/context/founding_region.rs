@@ -23,7 +23,6 @@ use super::governance::state::{
 };
 use super::host_assignment::AssignmentList;
 use super::key_positions::{FoundingPosition, IntegerField, RecoveredAt, founding_positions_form};
-use super::roles::CapabilityCeiling;
 use crate::jcs::{self, IntegerBound};
 
 /// What [`founding_region_fields`] reads.
@@ -156,30 +155,14 @@ pub(crate) fn region_fields(
     positions: &[FoundingPosition],
 ) -> Result<BaselineFields, FoundingRegionError> {
     let params = genesis.params().params();
-    let ttl_deadline = params
-        .ttl
-        .map(|ttl| {
-            genesis
-                .created_at_secs()
-                .checked_add(ttl.as_secs())
-                .ok_or(FoundingRegionError::TtlDeadline)
-        })
-        .transpose()?;
-    let ceiling = CapabilityCeiling::new(params.ceiling.iter().cloned());
-    let state = GovernanceState::from_leaves(
-        GenesisGovernance {
-            mode: params.mode,
-            custom_roles: params.roles.clone(),
-            ceiling: ceiling.clone(),
-            model: params.governance.clone(),
-            economic_policy: params.economic_policy.clone(),
-            pseudonym_rotation: params.pseudonym_rotation,
-            memory_scope: params.memory_scope,
-            ttl_deadline,
-            outlet_policy: params.outlet_registration_policy.clone(),
-        },
-        &founding_leaves(genesis)?,
-    )?;
+    // Every genesis value, `node_list` among them, from its `ContextParams`
+    // member (`05-contexts.md` §5.13.3 rules 9 and 10).
+    let values = GenesisGovernance::of(params, genesis.created_at_secs()).map_err(|e| match e {
+        GovernanceStateError::TtlDeadlineOverflow { .. } => FoundingRegionError::TtlDeadline,
+        other => FoundingRegionError::Governance(other),
+    })?;
+    let ceiling = values.ceiling.clone();
+    let state = GovernanceState::from_leaves(values, &founding_leaves(genesis)?)?;
     Ok(BaselineFields {
         genesis_record: genesis.encode().to_vec(),
         governance_state: GovernanceStateValue::decode(state.governance_state_value())?,

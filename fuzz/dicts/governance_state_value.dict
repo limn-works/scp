@@ -1,8 +1,11 @@
 # Dictionary for the 05-contexts.md §5.13.3 governance state value
-# (fuzz_governance_state_value): its nine member names, the outlet policy
+# (fuzz_governance_state_value): its ten member names, the outlet policy
 # rule's ten member names, and the tokens its values hold.
 "\"members\""
 "\"memory_scope\""
+"\"node_list\""
+"\"bootstrap\""
+"\"entries\""
 "\"outlet_policy\""
 "\"outlets\""
 "\"pseudonym_rotation\""
