@@ -558,7 +558,7 @@ jobs:
         with:
           tool: nextest
           fallback: none
-      # rust-test-optional-features's four `transport-*` legs.
+      # rust-test-optional-features's `transport-*` legs.
       - name: Compile every scp-transport feature set the transport legs test
         if: steps.cache.outputs.cache-hit != 'true'
         run: |

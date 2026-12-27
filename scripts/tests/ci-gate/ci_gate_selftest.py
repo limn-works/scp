@@ -9440,9 +9440,8 @@ def push_only_legs_repeat_other_legs(
     """Report whether every push-only leg repeats steps other events' legs run.
 
     A push to `main` may run a leg no other event runs only to write a cache those
-    legs restore: job rust-test-macos's `all` leg runs the steps its three
-    pull-request legs split between them, so one leg writes one entry holding all
-    three feature sets. Such a leg must run at least one command (leg_commands),
+    legs restore: one leg that runs the steps the pull-request legs split between
+    them writes one entry holding every feature set. Such a leg must run at least one command (leg_commands),
     and every step it runs must be, by leg_step_identities, a step some leg of
     pull_request and merge_group runs: the same `run:` script, `uses:`, `with:`
     and `env:`, under the same job keys. A leg whose steps leg_steps cannot read

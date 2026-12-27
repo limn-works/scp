@@ -135,7 +135,7 @@ env:
 #                     of them runs cargo and none of them reads a cargo cache.
 #   optional-features
 #                     `target/debug` under the feature resolutions
-#                     rust-test-optional-features's four `transport-*` legs and its
+#                     rust-test-optional-features's `transport-*` legs and its
 #                     `node-*`, `platform` and `testing` legs run: `-p scp-transport`,
 #                     `-p scp-node`, `-p scp-relay`, `-p scp-platform` and
 #                     `-p scp-testing` selections that drop `scp-runtime/testing`, which
@@ -365,7 +365,9 @@ jobs:
           # The commit a merge-queue entry was built on. Without it the action fetches
           # 100 commits of both branches to find their merge base, 6 s that every job
           # waits for. It is the entry ahead in the queue when there is one, and that
-          # entry's own run tests its changes. Empty on every other event, where the
+          # entry's own run tests its changes. That is enough only while the queue's
+          # grouping strategy is ALLGREEN, which merges no entry whose own run failed;
+          # under HEADGREEN a failed entry can merge with the passing one behind it. Empty on every other event, where the
           # action's default applies.
           base: ${{ github.event.merge_group.base_sha }}
           filters: |
@@ -2024,7 +2026,7 @@ jobs:
   # job-level conditions, so neither could see it. That self-test now rejects
   # any `needs.changes.outputs.*` reference outside a job-level `if:`.
   #
-  # ── Why this job runs on Linux in four package shards ──────────────────────
+  # ── Why this job runs on Linux in package shards ───────────────────────────
   #
   # Linux only. Job rust-test-macos tests scp-transport and scp-platform on
   # macOS.
@@ -2041,9 +2043,8 @@ jobs:
   # graph those packages need, and still runs every test of each package it
   # selects. scp-testing depends on no bridge crate, so the `testing` leg never
   # compiles scp-ffi, scp-ffi-napi or scp-ffi-uniffi, the largest test units.
-  # scp-platform runs on the `testing` leg because its passphrase-KDF tests take
-  # 126 s of summed test time in a debug build; on the `rest` leg they made
-  # that leg the slowest of the four.
+  # scp-platform has the `platform` leg to itself because its passphrase-KDF tests
+  # take 126 s of summed test time in a debug build.
   #
   # `TEST_FEATURES` is the feature list the old `--workspace` command passed.
   # It is the canonical resolution each leg reproduces, and no leg passes it
@@ -2061,7 +2062,7 @@ jobs:
   # canonical resolution built. .github/workflows/compile-timings.yml times
   # each leg's build from the arguments that script's `--legs` mode prints.
   #
-  # Every event runs the four package legs, which restore the `workspace-debug`
+  # A pull request and a merge-queue run start every package leg; the legs restore the `workspace-debug`
   # entry and write nothing; job workspace-debug of .github/workflows/cache-warm.yml
   # writes it with each leg's dependency builds.
   rust-test:
@@ -2119,7 +2120,7 @@ jobs:
           tool: nextest
           fallback: none
       # One leg runs the check: it reads ci.yml and the lockfile, which every leg
-      # shares, so a second run would only repeat its five `cargo tree` calls.
+      # shares, so a second run would only repeat its `cargo tree` calls.
       - name: Check the shards cover every member once under canonical features
         if: matrix.leg == 'testing'
         run: |
@@ -2595,9 +2596,8 @@ jobs:
   # optional-transport runs) and `platform` (the four scp-platform runs). Every
   # leg pays its own checkout, toolchain install and cache restore, about 45 s.
   #
-  # A push to `main` runs one leg, `all`, which runs every step, so the
-  # `apple-transport-platform` entry it alone writes holds all three feature
-  # sets and each pull-request leg restores it in full. Check `leg-commands` in
+  # cache-warm.yml writes the `apple-transport-platform` entry with every feature
+  # set, so each leg restores it in full. Check `leg-commands` in
   # scripts/tests/ci-gate/ci_gate_selftest.py fails when the commands one
   # event's legs run differ from the commands this job ran as one leg, or when
   # a command runs on two legs of one event.
