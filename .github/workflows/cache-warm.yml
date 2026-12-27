@@ -620,7 +620,7 @@ jobs:
         with:
           tool: nextest
           fallback: none
-      # rust-test-macos's four legs.
+      # rust-test-macos's legs.
       - name: Compile every scp-transport and scp-platform feature set the macOS legs test
         if: steps.cache.outputs.cache-hit != 'true'
         run: |

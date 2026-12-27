@@ -7306,6 +7306,88 @@ def offline_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
     return found
 
 
+# Every value a build passes, or a Dockerfile defaults to, for an `ARG` a `FROM` expands.
+# Each must name an earlier stage, so no expansion can reach an image without a digest;
+# check_dockerfile_stage_args holds ci.yml to these values.
+DOCKERFILE_STAGE_ARGS = {
+    "TARGETARCH": ("amd64", "arm64"),
+    "NODE_BUILDER_BASE": ("relay-builder", "cooked"),
+}
+
+
+def from_expansions(image: str) -> list[str]:
+    """Each name `image` can stand for, by DOCKERFILE_STAGE_ARGS."""
+    names = [image]
+    for arg, values in DOCKERFILE_STAGE_ARGS.items():
+        names = [
+            re.sub(rf"\$\{{{arg}\}}|\${arg}\b", value, name)
+            for name in names
+            for value in (values if re.search(rf"\$\{{{arg}\}}|\${arg}\b", name) else ("",))
+        ]
+    return names
+
+
+def dockerfile_stage_arg_gaps(doc: dict) -> list[str]:
+    """Each value ci.yml passes for NODE_BUILDER_BASE outside DOCKERFILE_STAGE_ARGS, or a leg it cannot read."""
+    gaps = []
+    for job_id, job in doc["jobs"].items():
+        for step in job.get("steps") or []:
+            for line in str((step.get("with") or {}).get("build-args") or "").splitlines():
+                name, _, value = line.strip().partition("=")
+                if name != "NODE_BUILDER_BASE":
+                    continue
+                values = [value]
+                if value == "${{ matrix.node-builder-base }}":
+                    legs = ((job.get("strategy") or {}).get("matrix") or {}).get("include") or []
+                    values = [str(leg.get("node-builder-base")) for leg in legs]
+                gaps += [f"{job_id}: {v}" for v in values or ["no leg"] if v not in DOCKERFILE_STAGE_ARGS[name]]
+    return gaps
+
+
+def check_dockerfile_stage_args(doc: dict) -> None:
+    gaps = dockerfile_stage_arg_gaps(doc)
+    check("ci.yml passes only stage names for NODE_BUILDER_BASE", not gaps, f"{gaps}")
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"]["docker-image"]["strategy"]["matrix"]["include"][0]["node-builder-base"] = "rust:latest"
+    gaps = dockerfile_stage_arg_gaps(mutant)
+    check("an image passed for NODE_BUILDER_BASE is reported", gaps == ["docker-image: rust:latest"], f"{gaps}")
+
+
+def check_docker_legs(doc: dict) -> None:
+    """The docker-image legs replace one builder stage each, and never both the same one.
+
+    WHY: a replaced stage's binary is a placeholder, so a stage both legs replaced would
+    build in no pull request.
+    """
+    dockerfile = offline_dockerfile_instructions((REPO / "Dockerfile").read_text())
+    copied = {
+        (posixpath.basename(rest.split()[1]), rest.split()[0].removeprefix("--from="))
+        for keyword, rest in dockerfile
+        if keyword == "COPY" and "/release/" in rest
+    }
+
+    def gaps(doc: dict) -> list[str]:
+        legs = doc["jobs"]["docker-image"]["strategy"]["matrix"]["include"]
+        found = []
+        if {(leg["placeholder"], leg["replaced"]) for leg in legs} != copied or len(legs) != len(copied):
+            found.append(f"legs replace {legs}, the image copies {sorted(copied)}")
+        found += [f"{leg['binary']}: replaces its own binary" for leg in legs if leg["binary"] == leg["placeholder"]]
+        if {leg["binary"] for leg in legs} != {binary for binary, _ in copied}:
+            found.append("the legs do not name each copied binary")
+        found += [
+            f"{leg['binary']}: its build starts from the stage it replaces"
+            for leg in legs
+            if leg["binary"] == "scp-node" and leg["node-builder-base"] == leg["replaced"]
+        ]
+        return found
+
+    check("the docker-image legs between them build every binary the image copies", len(copied) == 2 and not gaps(doc), f"{gaps(doc)}")
+    mutant = copy.deepcopy(doc)
+    legs = mutant["jobs"]["docker-image"]["strategy"]["matrix"]["include"]
+    legs[1]["replaced"], legs[1]["placeholder"] = legs[0]["replaced"], legs[0]["placeholder"]
+    check("two docker-image legs that replace the same stage are reported", bool(gaps(mutant)))
+
+
 def dockerfile_offline_gaps(label: str, text: str) -> list[str]:
     """Return each way one Dockerfile breaks the fetch-then-offline rule.
 
@@ -7327,7 +7409,9 @@ def dockerfile_offline_gaps(label: str, text: str) -> list[str]:
         flagless = [word for word in rest.split() if not word.startswith("--")]
         if keyword == "FROM":
             base = flagless[0].lower() if flagless else ""
-            fetched, offline = stages.get(base, (False, False))
+            bases = [stages.get(name.lower(), (False, False)) for name in from_expansions(flagless[0])] if base else []
+            fetched = bool(bases) and all(one[0] for one in bases)
+            offline = bool(bases) and all(one[1] for one in bases)
             has_name = len(flagless) >= 3 and flagless[1].lower() == "as"
             current = flagless[2].lower() if has_name else None
         elif keyword == "COPY" and CARGO_FETCH_SOURCE in flagless[:-1]:
@@ -7643,6 +7727,8 @@ def check_offline_cargo(documents: list[tuple[Path, dict]]) -> None:
         read == [("RUN", "a  && b"), ("ENV", "X=1")],
         f"read {read}",
     )
+    check_dockerfile_stage_args(ci)
+    check_docker_legs(ci)
     dockerfile = (REPO / "Dockerfile").read_text()
     fetch_run = next(
         line for line in dockerfile.splitlines()
@@ -10049,7 +10135,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
             ),
         ),
     ),
-    # Job rust-test-optional-features, whose `group` axis has nine legs. The table pins every command of every group,
+    # Job rust-test-optional-features. The table pins every command of every group,
     # as the one-leg job ran them.
     (
         ("rust-test-optional-features",),
@@ -14394,11 +14480,8 @@ def dockerfile_gaps(where: str, text: str) -> list[str]:
                 stage = positional[2].lower()
             else:
                 stage = None
-            if "${TARGETARCH}" in image or "$TARGETARCH" in image:
-                expansions = [
-                    image.replace("${TARGETARCH}", arch).replace("$TARGETARCH", arch)
-                    for arch in ("amd64", "arm64")
-                ]
+            expansions = from_expansions(image)
+            if expansions != [image]:
                 missing = [e for e in expansions if e.lower() not in stages]
                 if missing:
                     gaps.append(f"{where} FROM {image} expands to {missing}, not earlier stages")
@@ -15721,6 +15804,9 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
     planted_dockerfiles = {
         "a FROM by tag": "FROM rust:slim-bookworm\n",
         "a FROM by tag with a platform": "FROM --platform=$BUILDPLATFORM debian:12 AS base\n",
+        "a FROM of an argument no table lists": (
+            f"ARG BASE=deps\nFROM alpine{digest} AS deps\nFROM ${{BASE}}\n"
+        ),
         "a FROM of an expansion with a missing stage": (
             f"FROM alpine{digest} AS deps-amd64\nFROM deps-${{TARGETARCH}}\n"
         ),

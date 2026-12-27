@@ -36,6 +36,9 @@
 # checksum differ per target; BuildKit builds only the stage `TARGETARCH` selects. To move
 # the pin, change the version in both URLs and both checksums together.
 ARG TARGETARCH
+# The stage scp-node's build starts from. The default puts it after scp-relay's build; CI
+# passes `cooked` on the runner that builds scp-node alone.
+ARG NODE_BUILDER_BASE=relay-builder
 FROM scratch AS cargo-chef-amd64
 ADD --checksum=sha256:aca691abfbfbbe00d482e0ed2249eec3091b65e96a0ce92947fb5b254d48b16d \
     https://github.com/LukeMathWalker/cargo-chef/releases/download/v0.1.78/cargo-chef-x86_64-unknown-linux-musl.tar.xz \
@@ -87,8 +90,8 @@ FROM chef AS planner
 COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
-# Stage 3: Builder — cook deps then build
-FROM chef AS builder
+# Stage 3: Cooked — both binaries' dependencies, then the sources
+FROM chef AS cooked
 # The release profile's opt-level, which cargo reads from this variable in every command
 # below. The default is the profile's own, so an image built without the argument is the
 # release build. CI passes 0: it runs neither binary, and what its build proves (the
@@ -121,19 +124,23 @@ ENV CARGO_NET_OFFLINE=true
 # package, and fails every other command of this file unless the gate lists its
 # command word as one that starts no build or declares the command itself.
 #
-# Why one stage builds one binary after the other, measured on a 4-core CI runner on
+# Why one binary builds after the other, measured on a 4-core CI runner on
 # 2026-11-02 with no cook layer cached: this order took 211 s of cook and 399 s of
 # build. Two builder stages that cooked and built at the same time took 815 s, and one
 # cook of scp-node's dependencies followed by both builds at the same time took 674 s,
-# because rustc spreads each crate's code generation over every core. Only more cores,
-# one runner per binary, would cut the time.
+# because rustc spreads each crate's code generation over every core. So `node-builder`
+# starts from `relay-builder` by default, and CI builds each binary on its own runner.
 RUN cargo chef cook --release --offline --recipe-path recipe.json -p scp-relay
 RUN cargo chef cook --release --offline --recipe-path recipe.json -p scp-node
 COPY . .
+
+# Stages 4 and 5: Builders — one binary each
+FROM cooked AS relay-builder
 RUN cargo build --release --offline -p scp-relay
+FROM ${NODE_BUILDER_BASE} AS node-builder
 RUN cargo build --release --offline -p scp-node
 
-# Stage 4: Runtime — minimal Debian with both binaries
+# Stage 6: Runtime — minimal Debian with both binaries
 #
 # Both binaries link `libcrypto.so.3` dynamically, because `libsqlite3-sys` builds
 # SQLCipher against OpenSSL. `libssl3` is named explicitly rather than left to arrive as
@@ -142,7 +149,7 @@ FROM mirror.gcr.io/library/debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /app/target/release/scp-relay /usr/local/bin/scp-relay
-COPY --from=builder /app/target/release/scp-node /usr/local/bin/scp-node
+COPY --from=relay-builder /app/target/release/scp-relay /usr/local/bin/scp-relay
+COPY --from=node-builder /app/target/release/scp-node /usr/local/bin/scp-node
 EXPOSE 9000
 ENTRYPOINT ["/usr/local/bin/scp-relay"]

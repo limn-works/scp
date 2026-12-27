@@ -39,8 +39,8 @@ CACHE_PROBE_JOBS = (
     "Bridge artifact / Swift XCFramework (macOS)",
     "Bridge artifact / PyO3 module (macOS)",
     "Bridge artifact / PyO3 module (linux)",
-    "Kotlin / instrumented (API 30)",
-    "TypeScript-wasm / build + check + lint + guards + test",
+    "Bridge artifact / UniFFI cdylib + Kotlin bindings (android x86_64)",
+    "TypeScript-wasm / check + lint + test",
 )
 
 

@@ -3713,9 +3713,25 @@ jobs:
   docker-image:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
-    name: Docker / relay and node image
+    name: Docker / relay and node image (${{ matrix.binary }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # One runner per binary: the two builds took 53 s and 61 s in a row, and the
+    # `Dockerfile` states why running them at once on one runner is slower still. Each leg
+    # builds the whole runtime image with a placeholder file in place of the other leg's
+    # binary, so between them every line of the `Dockerfile` runs.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - binary: scp-relay
+            replaced: node-builder
+            placeholder: scp-node
+            node-builder-base: relay-builder
+          - binary: scp-node
+            replaced: relay-builder
+            placeholder: scp-relay
+            node-builder-base: cooked
     permissions:
       contents: read
       packages: read
@@ -3767,16 +3783,24 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Write the placeholder for the binary the other leg builds
+        run: |
+          mkdir -p "$RUNNER_TEMP/placeholder/app/target/release"
+          echo placeholder > "$RUNNER_TEMP/placeholder/app/target/release/${{ matrix.placeholder }}"
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           push: false
+          # A named context replaces the `Dockerfile` stage of the same name.
+          build-contexts: |
+            ${{ matrix.replaced }}=${{ runner.temp }}/placeholder
           # Code generation at the release level took 440 to 480 s of this job's 720. The
           # Dockerfile's comment on this argument says why level 0 proves the same thing;
           # build-matrix.yml compiles both binaries at the release level. Job
           # `docker-image-cache` passes the same value, or no layer it exports would match.
           build-args: |
             CARGO_PROFILE_RELEASE_OPT_LEVEL=0
+            NODE_BUILDER_BASE=${{ matrix.node-builder-base }}
           # A missing or unreadable cache only makes buildkit warn and build every layer.
           cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:docker-image
 
@@ -3884,14 +3908,9 @@ jobs:
   #     here carries `scp-platform/testing`, which compiles the in-memory custody and
   #     attestation nullifiers, so handing one to those jobs would delete the property
   #     they exist to prove. They keep building their own.
-  #   * typescript-wasm-check and scaffold-typescript-web-check both run
-  #     `bun run build` in bindings/typescript-wasm, which runs one `wasm-pack build`,
-  #     on one runner OS. A producer would not pay for itself: that build took 1.8 min
-  #     and 1.7 min in run 34805871209 against job totals of 4.1 min and 2.5 min, so a
-  #     producer job's own checkout, toolchain and cache steps cost about what the
-  #     second build costs, and both consumers would then start after it instead of at
-  #     the top of the run. The measurement, not the shape, is what decides: a wasm
-  #     build that grew past a few minutes would be worth splitting out.
+  # scaffold-typescript-web-check builds the release wasm package, and typescript-wasm-check
+  # waits for its glue: the scaffold job needs the whole package and runs on every change
+  # that selects the other, so sharing added no producer job.
   #
   # Each upload names `if-no-files-found: error`. An upload over an empty set succeeds
   # and publishes an empty artifact, which reaches a consumer as a missing file rather
