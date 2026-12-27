@@ -21,6 +21,7 @@
 
 pub mod broadcast;
 pub mod encrypt;
+pub mod in_group;
 pub mod key_protocol_verify;
 
 use std::collections::HashMap;

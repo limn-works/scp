@@ -1711,18 +1711,67 @@ mod tests {
         assert_eq!(code, "SCP-CRYPTO-4071");
     }
 
-    /// An in-group signature the tree-key arm rejects reports
-    /// `SCP-CRYPTO-4072` (spec 09 §9.7.1), not the generic
-    /// `SCP-CRYPTO-4001`.
+    /// Every in-group signature the tree-key arm rejects, one value of each
+    /// `TreeKeyError` variant, reports `SCP-CRYPTO-4072` (spec 09 §9.7.1),
+    /// not the generic `SCP-CRYPTO-4001`.
     #[test]
     fn tree_key_error_maps_to_crypto_4072() {
         use scp_core::context::tree_key::TreeKeyError;
         use scp_core::crypto::mls::error::MlsError;
-        let code = match ScpPyError::from(MlsError::TreeKey(TreeKeyError::SignatureInvalid)) {
-            ScpPyError::CryptoError { code, .. } => code,
-            other => panic!("expected CryptoError, got {other:?}"),
-        };
-        assert_eq!(code, "SCP-CRYPTO-4072");
+        let variants = [
+            TreeKeyError::NoEntry {
+                epoch: 1,
+                leaf_index: 0,
+            },
+            TreeKeyError::Closed {
+                epoch: 1,
+                leaf_index: 0,
+            },
+            TreeKeyError::Stale {
+                epoch: 1,
+                leaf_index: 0,
+            },
+            TreeKeyError::Contested {
+                epoch: 1,
+                leaf_index: 0,
+            },
+            TreeKeyError::SignerMismatch,
+            TreeKeyError::NotActive,
+            TreeKeyError::ActiveKeyInvalid,
+            TreeKeyError::SignatureInvalid,
+            TreeKeyError::EpochMismatch {
+                envelope_epoch: 2,
+                epoch: 1,
+            },
+            TreeKeyError::PreimageUnencodable,
+            TreeKeyError::ContextMismatch,
+            TreeKeyError::ProvenanceHashMismatch,
+            TreeKeyError::VersionIncompatible { version: 0x0200 },
+        ];
+        for error in variants {
+            // A variant added to `TreeKeyError` fails this match, so the
+            // list above names every one.
+            match error {
+                TreeKeyError::NoEntry { .. }
+                | TreeKeyError::Closed { .. }
+                | TreeKeyError::Stale { .. }
+                | TreeKeyError::Contested { .. }
+                | TreeKeyError::SignerMismatch
+                | TreeKeyError::NotActive
+                | TreeKeyError::ActiveKeyInvalid
+                | TreeKeyError::SignatureInvalid
+                | TreeKeyError::EpochMismatch { .. }
+                | TreeKeyError::PreimageUnencodable
+                | TreeKeyError::ContextMismatch
+                | TreeKeyError::ProvenanceHashMismatch
+                | TreeKeyError::VersionIncompatible { .. } => {}
+            }
+            let code = match ScpPyError::from(MlsError::TreeKey(error)) {
+                ScpPyError::CryptoError { code, .. } => code,
+                other => panic!("expected CryptoError, got {other:?}"),
+            };
+            assert_eq!(code, "SCP-CRYPTO-4072", "{error}");
+        }
     }
 
     /// Every leaf map store failure, one value of each `LeafMapError`
@@ -1745,6 +1794,9 @@ mod tests {
             LeafMapError::LeafKeyNotP256 { leaf_index: 0 },
             LeafMapError::Storage("storage lock poisoned".to_owned()),
             LeafMapError::Group(Box::new(MlsError::GroupDestroyed)),
+            LeafMapError::NoContextParams,
+            LeafMapError::KeyPositionsMismatch,
+            LeafMapError::ContextLeafCount { count: 0 },
         ];
         for error in variants {
             // A variant added to `LeafMapError` fails this match, so the
@@ -1756,7 +1808,10 @@ mod tests {
                 | LeafMapError::LeafAttestation { .. }
                 | LeafMapError::LeafKeyNotP256 { .. }
                 | LeafMapError::Storage(_)
-                | LeafMapError::Group(_) => {}
+                | LeafMapError::Group(_)
+                | LeafMapError::NoContextParams
+                | LeafMapError::KeyPositionsMismatch
+                | LeafMapError::ContextLeafCount { .. } => {}
             }
             let shown = error.to_string();
             let code = match ScpPyError::from(MlsError::LeafMap(error)) {

@@ -3,12 +3,15 @@
 //! (`09-security-model.md` §9.7.1, "Tree-key arm": "It resolves no fragment
 //! and reads no key-event log").
 //!
-//! The check is positive, over the files of `context/tree_key/`:
+//! The check is positive, over the files of `context/tree_key/`, and over
+//! the in-group verifier files [`IN_GROUP_FILES`] under their own allowed
+//! set [`IN_GROUP_ITEMS`]:
 //! - The file set is read from the directory. Its `.rs` files other than the
 //!   test module `tests.rs` are exactly [`FILES`], and its only
 //!   subdirectory is `tests`. In those files, every `mod` item is refused but
 //!   `mod error;` and the `#[cfg(test)]` `mod tests;` of `mod.rs`, so no
-//!   verifier code sits in an inline module or a new file.
+//!   verifier code sits in an inline module or a new file. An in-group
+//!   verifier file may declare only its `#[cfg(test)]` `mod tests;`.
 //! - Every `use` path, at every nesting level, starts with an item of
 //!   [`ITEMS`]. In `mod.rs` it may also start with `error`, `self::error`
 //!   or `crate::context::tree_key`; in `error.rs`, with `super::` and a
@@ -53,6 +56,42 @@ const ITEMS: [&str; 8] = [
     "crate::context::key_positions::AttestedKey",
     "crate::context::key_positions::LeafStanding",
     "crate::context::key_positions::StaleCause",
+];
+
+/// The in-group verifier files outside `context/tree_key/`, relative to
+/// `src/`, each holding one family's digest builders and tree-key verifier.
+const IN_GROUP_FILES: [&str; 2] = [
+    "envelope/inner/in_group.rs",
+    "crypto/sender_keys/in_group.rs",
+];
+
+/// The items an in-group verifier file may name: the tree-key arm, the
+/// §9.5.1 digest type and canonical encoding, and each family's wire type
+/// and existing preimage function.
+const IN_GROUP_ITEMS: [&str; 23] = [
+    "scp_did::SigningKeyId",
+    "crate::context::tree_key::HeldRef",
+    "crate::context::tree_key::LeafMaps",
+    "crate::context::tree_key::TreeKeyError",
+    "crate::context::tree_key::verify_in_group",
+    "crate::crypto::canonical::CanonicalField",
+    "crate::crypto::canonical::PreimageDigest",
+    "crate::crypto::hpke::p256::P256Point",
+    "crate::crypto::sender_keys::SenderKeyError",
+    "crate::crypto::sender_keys::key_protocol_verify::BlockNotification",
+    "crate::crypto::sender_keys::key_protocol_verify::REQUEST_NONCE_SIZE",
+    "crate::crypto::sender_keys::key_protocol_verify::SenderKeyEpochAdvance",
+    "crate::crypto::sender_keys::key_protocol_verify::SenderKeyRequest",
+    "crate::crypto::sender_keys::key_protocol_verify::compute_block_notification_hash",
+    "crate::crypto::sender_keys::key_protocol_verify::compute_epoch_advance_hash",
+    "crate::envelope::EnvelopeError",
+    "crate::envelope::inner::InnerEnvelope",
+    "crate::envelope::inner::InnerEnvelopeParams",
+    "crate::envelope::inner::check_inner_version",
+    "crate::envelope::inner::compute_canonical_hash",
+    "crate::envelope::inner::compute_provenance_hash",
+    "std::collections::BTreeMap",
+    "scp_crypto::p256::P256PublicKey",
 ];
 
 /// Primitive and prelude names a path may start with.
@@ -158,6 +197,8 @@ impl<'ast> Visit<'ast> for Names {
 struct Check<'a> {
     /// The file's name, for the `mod`, `use` and `super` rules.
     file: &'a str,
+    /// The items a path of the file may start with.
+    items: &'a [&'a str],
     names: Names,
     /// The names `mod.rs` defines, which `super::` reaches from `error.rs`.
     parent: &'a BTreeSet<String>,
@@ -182,7 +223,7 @@ impl Check<'_> {
         }
         let typed = self.names.types.contains(first)
             || PRELUDE.contains(&first.as_str())
-            || ITEMS.iter().any(|root| rooted(path, root))
+            || self.items.iter().any(|root| rooted(path, root))
             || self.parent_item(path);
         typed || (path.len() == 1 && self.names.values.contains(first))
     }
@@ -202,7 +243,7 @@ impl Check<'_> {
             && (path.first().is_some_and(|first| first == "error")
                 || rooted(path, "self::error")
                 || rooted(path, "crate::context::tree_key"));
-        own || self.parent_item(path) || ITEMS.iter().any(|root| rooted(path, root))
+        own || self.parent_item(path) || self.items.iter().any(|root| rooted(path, root))
     }
 }
 
@@ -225,8 +266,10 @@ impl<'ast> Visit<'ast> for Check<'_> {
 
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         let name = item.ident.to_string();
-        let declared = item.content.is_none() && self.file == "mod.rs";
-        let allowed = declared && (name == "error" || (name == "tests" && test_only(&item.attrs)));
+        let declared = item.content.is_none();
+        let allowed = declared
+            && ((self.file == "mod.rs" && name == "error")
+                || (name == "tests" && test_only(&item.attrs)));
         if !allowed {
             self.refused.push(format!("mod {name}"));
         }
@@ -283,14 +326,22 @@ impl<'ast> Visit<'ast> for Check<'_> {
     }
 }
 
-/// Every refusal in the file `file` whose source is `source`.
+/// Every refusal in the file `file` of `context/tree_key/` whose source is
+/// `source`.
 fn refusals(file: &str, source: &str) -> TestResult<Vec<String>> {
+    refusals_under(file, &ITEMS, source)
+}
+
+/// Every refusal in the file `file` whose source is `source`, under the
+/// allowed set `items`.
+fn refusals_under(file: &str, items: &[&str], source: &str) -> TestResult<Vec<String>> {
     let parsed = syn::parse_file(source)?;
     let mut names = Names::default();
     names.visit_file(&parsed);
     let parent = defined(&syn::parse_file(&self::source(FILES[0])?)?);
     let mut check = Check {
         file,
+        items,
         names,
         parent: &parent,
         refused: Vec::new(),
@@ -464,6 +515,63 @@ fn error_rs_super_reaches_only_mod_rs_items() -> TestResult {
             found.iter().any(|item| item == refused),
             "{added}: {found:?}"
         );
+    }
+    Ok(())
+}
+
+/// The source of `path`, relative to `src/`.
+fn crate_source(path: &str) -> TestResult<String> {
+    Ok(std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(path),
+    )?)
+}
+
+/// Row 2g over the in-group verifier files: the inner envelope's and the
+/// sender-key protocol's tree-key verifiers name only [`IN_GROUP_ITEMS`],
+/// which hold no resolver, no `IdentityBackend`, no `scp_kel` item and no
+/// `scp_identity` item.
+#[test]
+fn in_group_verifiers_read_no_resolver_or_key_event_log() -> TestResult {
+    for file in IN_GROUP_FILES {
+        assert_eq!(
+            refusals_under(file, &IN_GROUP_ITEMS, &crate_source(file)?)?,
+            Vec::<String>::new(),
+            "{file}"
+        );
+    }
+    Ok(())
+}
+
+/// A copy of a family verifier with a resolver parameter, a key-event log
+/// read, an `IdentityBackend` or a new submodule, added to either in-group
+/// file, fails the check.
+#[test]
+fn an_in_group_verifier_with_a_resolver_parameter_fails_the_check() -> TestResult {
+    let cases = [
+        (
+            "pub fn verify_copy(maps: &LeafMaps, at: HeldRef, key_resolver: &crate::context::governance::KeyResolver) -> Result<(), TreeKeyError> { maps.lookup(at).map(|_| ()).ok_or(TreeKeyError::SignatureInvalid) }",
+            "crate::context::governance::KeyResolver",
+        ),
+        (
+            "fn head() { use scp_kel::replay; let _ = replay; }",
+            "use scp_kel::replay",
+        ),
+        (
+            "fn head(backend: &dyn scp_identity::IdentityBackend) { let _ = backend; }",
+            "scp_identity::IdentityBackend",
+        ),
+        ("mod resolve;", "mod resolve"),
+        ("use super::KeyResolver;", "use super::KeyResolver"),
+    ];
+    for file in IN_GROUP_FILES {
+        let module = crate_source(file)?;
+        for (added, refused) in cases {
+            let found = refusals_under(file, &IN_GROUP_ITEMS, &format!("{module}\n{added}\n"))?;
+            assert!(
+                found.iter().any(|item| item == refused),
+                "{file}: {added}: {found:?}"
+            );
+        }
     }
     Ok(())
 }

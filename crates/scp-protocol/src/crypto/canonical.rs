@@ -124,6 +124,64 @@ pub fn canonical_hash(
     Ok(hasher.finalize().into())
 }
 
+/// The §9.5.1 canonical hash of one P-256 artifact: the only value a P-256
+/// signer of an in-group artifact signs (`09-security-model.md` §9.5.1,
+/// §9.7.1 "Sent directly").
+///
+/// Only this crate's preimage builders construct one, each over the domain
+/// separator and fields of one signed structure of §9.5.2, so a signer that
+/// takes a `PreimageDigest` signs no 32 bytes a caller chose. Outside this
+/// crate there is no constructor:
+///
+/// ```compile_fail,E0423
+/// use scp_protocol::crypto::canonical::PreimageDigest;
+/// let _ = PreimageDigest([0; 32]);
+/// ```
+///
+/// A builder is the way in:
+///
+/// ```
+/// use scp_did::SigningKeyId;
+/// use scp_protocol::crypto::sender_keys::in_group::{EpochAdvancePreimage, epoch_advance_digest};
+/// let digest = epoch_advance_digest(&EpochAdvancePreimage {
+///     context_id: "ctx",
+///     sender_did: "scp:x",
+///     epoch: 1,
+///     signer_key_ref: SigningKeyId::Active,
+/// })
+/// .map_err(|e| e.to_string())?;
+/// assert_eq!(digest.as_bytes().len(), 32);
+/// # Ok::<(), String>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreimageDigest([u8; 32]);
+
+impl PreimageDigest {
+    /// The canonical hash of `fields` under `domain` (§9.5.1).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`canonical_hash`].
+    pub(crate) fn canonical(
+        domain: &str,
+        fields: &[CanonicalField<'_>],
+    ) -> Result<Self, CanonicalError> {
+        canonical_hash(domain, fields).map(Self)
+    }
+
+    /// Wraps the canonical hash a §9.5.2 preimage builder of this crate
+    /// computed.
+    pub(crate) const fn from_canonical_hash(hash: [u8; 32]) -> Self {
+        Self(hash)
+    }
+
+    /// The 32 bytes a signer signs as a prehash.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 /// Encode fields into canonical byte representation without hashing.
 ///
 /// Same encoding rules as [`canonical_hash`] but returns the raw bytes

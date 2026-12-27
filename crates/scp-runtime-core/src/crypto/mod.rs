@@ -5,6 +5,8 @@
 
 pub mod mls;
 
+pub mod sender_keys;
+
 pub mod wrapping;
 
 #[cfg(test)]

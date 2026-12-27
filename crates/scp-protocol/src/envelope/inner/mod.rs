@@ -25,6 +25,8 @@ use sha2::{Digest, Sha256};
 
 use super::EnvelopeError;
 use crate::trust::custody_violation::CategoryARejection;
+
+pub mod in_group;
 use scp_did::SigningKeyId;
 
 // ---------------------------------------------------------------------------
@@ -377,25 +379,7 @@ pub fn verify_inner_signature(
     let provenance_hash = compute_provenance_hash(inner.provenance.as_ref())
         .map_err(|e| EnvelopeError::VerificationFailed(e.to_string()))?;
 
-    // Reject incompatible major versions before signature verification (§13.5).
-    // Same-major envelopes with different minor versions proceed in degraded
-    // mode — the canonical hash uses the wire version, so signature
-    // verification works across minor version differences.
-    let compat = super::check_version_compatibility(inner.version)?;
-    if let super::VersionCompatibility::DegradedMode {
-        local_minor,
-        remote_minor,
-    } = compat
-    {
-        tracing::warn!(
-            wire_version = format_args!("{:#06x}", inner.version),
-            local_version = format_args!("{:#06x}", super::SCP_PROTOCOL_VERSION),
-            local_minor,
-            remote_minor,
-            "inner envelope minor version mismatch during signature verification — \
-             operating in degraded mode (§13.6)"
-        );
-    }
+    check_inner_version(inner.version)?;
 
     // Reconstruct params for canonical hash computation.
     let params = InnerEnvelopeParams {
@@ -495,6 +479,37 @@ impl From<CategoryARejection> for EnvelopeError {
     fn from(rejection: CategoryARejection) -> Self {
         Self::CategoryAViolation(rejection.error_message().to_owned())
     }
+}
+
+/// The version gate every inner-envelope signature verifier runs before the
+/// signature, under either arm (§13.5).
+///
+/// Incompatible major versions are refused. Same-major envelopes with
+/// different minor versions proceed in degraded mode, with a warning: the
+/// canonical hash uses the wire version, so signature verification works
+/// across minor version differences (§13.6).
+///
+/// # Errors
+///
+/// [`EnvelopeError::UnsupportedVersion`] when the major version differs from
+/// this implementation's.
+pub(crate) fn check_inner_version(version: u16) -> Result<(), EnvelopeError> {
+    let compat = super::check_version_compatibility(version)?;
+    if let super::VersionCompatibility::DegradedMode {
+        local_minor,
+        remote_minor,
+    } = compat
+    {
+        tracing::warn!(
+            wire_version = format_args!("{:#06x}", version),
+            local_version = format_args!("{:#06x}", super::SCP_PROTOCOL_VERSION),
+            local_minor,
+            remote_minor,
+            "inner envelope minor version mismatch during signature verification — \
+             operating in degraded mode (§13.6)"
+        );
+    }
+    Ok(())
 }
 
 /// Validates that an inner envelope's version field is compatible (§13.5).

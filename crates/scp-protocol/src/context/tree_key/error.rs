@@ -56,6 +56,36 @@ pub enum TreeKeyError {
     /// recomputed digest.
     #[error("the signature does not verify under the leaf's active_key")]
     SignatureInvalid,
+    /// An inner envelope's `epoch` field is not the MLS epoch whose secrets
+    /// decrypted it (§9.8.1, inner check 1).
+    #[error("the envelope names epoch {envelope_epoch}, decrypted under epoch {epoch}")]
+    EpochMismatch {
+        /// The envelope's `epoch` field.
+        envelope_epoch: u64,
+        /// The epoch whose secrets decrypted the carrying message.
+        epoch: u64,
+    },
+    /// The payload's §9.5.1 preimage cannot be built: a field exceeds the
+    /// 4-byte length prefix, or an inner envelope's provenance does not
+    /// serialize.
+    #[error("the payload's signed preimage cannot be encoded")]
+    PreimageUnencodable,
+    /// An inner envelope's carried `context_id` is not the receiver's
+    /// context, which its signature covers.
+    #[error("the envelope's context_id is not the receiver's context")]
+    ContextMismatch,
+    /// An inner envelope's carried `provenance_hash` is not the hash of its
+    /// provenance, which its signature covers (§9.8.1, "verify
+    /// `provenance_hash`").
+    #[error("the envelope's provenance_hash is not the hash of its provenance")]
+    ProvenanceHashMismatch,
+    /// An inner envelope's major version is not this implementation's
+    /// (`13-versioning-and-protocol-evolution.md` §13.5).
+    #[error("the envelope's version {version:#06x} has another major version")]
+    VersionIncompatible {
+        /// The envelope's `version` field.
+        version: u16,
+    },
 }
 
 /// Why bytes are not one epoch's encoded [`LeafMap`](super::LeafMap).

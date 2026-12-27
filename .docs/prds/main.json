@@ -12211,7 +12211,15 @@
         "crates/scp-core/src/lib.rs",
         "crates/scp-protocol/src/crypto/sender_keys/key_protocol_verify.rs",
         "crates/scp-runtime-core/AGENTS.md",
-        ".docs/standards/sdk-common.md"
+        ".docs/standards/sdk-common.md",
+        "crates/scp-protocol/src/crypto/canonical.rs",
+        "crates/scp-protocol/src/crypto/sender_keys/mod.rs",
+        "crates/scp-protocol/src/crypto/sender_keys/in_group/tests.rs",
+        "crates/scp-protocol/src/envelope/inner/mod.rs",
+        "crates/scp-protocol/src/envelope/inner/in_group/tests.rs",
+        "crates/scp-protocol/src/context/key_positions/mod.rs",
+        "crates/scp-runtime-core/src/crypto/sender_keys/tests.rs",
+        "crates/scp-mls/src/leaf_map_store/tests/positions.rs"
       ],
       "description": "The verifier half of SCP-315's former in-group signatures criterion and the signer half of the identity switch (`09-security-model.md` §9.7.1 'The attested key is group state' and the class table 'How a verifier resolves a `signing_key_id` fragment: four arms'; §9.7.4.2 R8). For every family of artifact that an identity's `#active` key signs, this story builds a P-256 signer over the custody and the verifier of the arm the class table assigns to the family's separator. An in-group signature takes the tree-key arm: the verifier reads the leaf map entry for the leaf the route names and the recorded key positions. Every other signature takes its class arm, with the key state as an input. No verifier takes a resolver or an `IdentityBackend`. All of it sits beside the code main runs, and no production path calls it; SCP-406 switches every call site. The story lands in three parts, each a pull request that merges alone. Part 1 holds criteria 1 to 4, Part 2 criterion 5, and Part 3 criteria 6 and 11. Criteria 7 to 10 apply to every part. Each criterion names its test, the test fails when the check it names is deleted, and the PR records the mutant run for each mutant listed. The files list names one verifier module per family beside the family's current verifier as well. File locations and function names are indicators.",
       "acceptanceCriteria": [
