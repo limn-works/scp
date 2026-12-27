@@ -1,15 +1,17 @@
 {
-  "_comment": "G1 step 4: the identity ratchet over every production and testing-gated impl of a registered capability trait, over the trait registry, and over the three lists that admit code to a shipped path. The gate is capability_impl_inventory_matches_the_baseline in crates/scp-testing/tests/integration/capability_nullifiers.rs; it fails on any difference: an impl added, removed or swapped, a gating flipped, a registry name added or removed, or a line added to or removed from a frozen list. Impls that only cfg(test) compiles are not recorded.",
-  "_how_to_update": "Read each difference the gate prints, read the impl, decide whether it belongs on a production path, and record that decision: a production record carries classification real-backend, durability-only or fail-closed, and a reason. A nullifier has no representable classification. The scan's rendering writes UNCLASSIFIED for a new production impl, which the parser rejects, so printing is not approving.",
+  "_comment": "G1 step 4, the capability-impl inventory. It asserts that every impl of a registered capability trait that a shipped build compiles is recorded with its trait, type, gating, the methods it defines, and a classification with a reason; and that no region of shipped source the walk cannot parse names a registered trait. It also freezes the trait registry and the three lists that admit code to a shipped path. The gate is capability_impl_inventory_matches_the_baseline in crates/scp-testing/tests/integration/capability_nullifiers.rs. It does not decide whether a body that reads its inputs is a real implementation; review decides that. Impls that only cfg(test) compiles are not recorded.",
   "_fields": {
+    "classification": "production records only: real-backend, durability-only or fail-closed",
     "file": "workspace-relative path of the file holding the impl",
-    "trait": "last path segment of the implemented trait",
-    "type": "the implementing type with every path cut to its last segment and every generic argument kept",
     "gating": "production when some build with test and feature testing both off compiles the impl, under any assignment of the other cfg atoms; testing-gated when only a build with feature testing compiles it",
     "impl_count": "identical impls carrying this identity",
-    "classification": "production records only: real-backend, durability-only or fail-closed",
-    "reason": "production records only: why the classification holds"
+    "methods": "the sorted names of the methods the impl defines; a method it omits runs the trait's default",
+    "reason": "production records only: why the classification holds",
+    "trait": "last path segment of the implemented trait",
+    "type": "the implementing type with every path cut to its last segment and every generic argument kept",
+    "unparsed_includes": "each production include the walk cannot read, by file and macro invocation, with the reason it implements no registered trait"
   },
+  "_how_to_update": "Run SCP_UPDATE_CAPABILITY_INVENTORY=1 cargo test -p scp-testing --features testing --test capability_nullifiers -- capability_impl_inventory_matches_the_baseline --exact. It rewrites this file from the scan, carrying each recorded classification and reason, and writes UNCLASSIFIED and an empty reason for a production impl or an unparsed include that no record covers; the parser rejects both, so the rewrite fails until a human reads the code and records the decision. A nullifier has no representable classification.",
   "frozen_lists": {
     "permitted_crates": [
       "scp-alloc",
@@ -134,15 +136,84 @@
       "file": "crates/scp-client/src/storage.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete",
+        "get",
+        "list_keys",
+        "put"
+      ],
       "reason": "the participant driver's ephemeral key/value store; ADR-062 row \"Participant-driver client storage\"",
       "trait": "Storage",
       "type": "MemoryStorage"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-clock/src/lib.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "now_millis",
+        "now_secs"
+      ],
+      "reason": "forwards each reading to the shared clock it wraps, so it is as real as that clock",
+      "trait": "Clock",
+      "type": "Arc<T>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-clock/src/lib.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "now_millis",
+        "now_secs"
+      ],
+      "reason": "reads the operating system wall clock through SystemTime::now; the production clock UCAN expiry and nonce freshness consult",
+      "trait": "Clock",
+      "type": "SystemClock"
+    },
+    {
+      "file": "crates/scp-clock/src/lib.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "methods": [
+        "now_millis",
+        "now_secs"
+      ],
+      "trait": "Clock",
+      "type": "TestClock"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-clock/src/lib.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "monotonic_millis"
+      ],
+      "reason": "reads the operating system monotonic clock through Instant, measured from the instance it was created at",
+      "trait": "MonotonicClock",
+      "type": "SystemMonotonicClock"
+    },
+    {
+      "file": "crates/scp-clock/src/lib.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "methods": [
+        "monotonic_millis"
+      ],
+      "trait": "MonotonicClock",
+      "type": "TestClock"
     },
     {
       "classification": "fail-closed",
       "file": "crates/scp-dht/src/dht_client/mod.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "publish",
+        "resolve"
+      ],
       "reason": "resolve returns Ok(None), honest absence; publish returns DhtError::Disabled",
       "trait": "DhtClient",
       "type": "DisabledDhtClient"
@@ -151,6 +222,10 @@
       "file": "crates/scp-dht/src/dht_client/mod.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "publish",
+        "resolve"
+      ],
       "trait": "DhtClient",
       "type": "InMemoryDhtClient"
     },
@@ -159,6 +234,10 @@
       "file": "crates/scp-dht/src/dht_client/pkarr_client.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "publish",
+        "resolve"
+      ],
       "reason": "BEP44 publish and resolve on the Mainline DHT",
       "trait": "DhtClient",
       "type": "PkarrDhtClient"
@@ -168,6 +247,9 @@
       "file": "crates/scp-event-log/src/tiered_storage.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "fetch_inclusion_proof"
+      ],
       "reason": "fetches cold-tier inclusion proofs from relay blob storage",
       "trait": "ColdTierProvider",
       "type": "RelayBlobColdProvider"
@@ -177,6 +259,10 @@
       "file": "crates/scp-ffi/common/src/callback_store.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "read_blob",
+        "write_blob"
+      ],
       "reason": "delegates to the shared host it wraps",
       "trait": "CredentialBlobHost",
       "type": "Arc<H>"
@@ -186,6 +272,10 @@
       "file": "crates/scp-ffi/common/src/callback_store.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "read_event",
+        "write_event"
+      ],
       "reason": "the platform-account member over the host's synced store",
       "trait": "RecoveryEventStore",
       "type": "SyncedStoreMember<H>"
@@ -195,6 +285,10 @@
       "file": "crates/scp-ffi/common/src/callback_store.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "read_entry",
+        "write_entry"
+      ],
       "reason": "the largeBlob member over the host's largeBlob reads and writes",
       "trait": "RecoveryHandleStore",
       "type": "CredentialBlobMember<H>"
@@ -204,6 +298,10 @@
       "file": "crates/scp-ffi/common/src/callback_store.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "read_entry",
+        "write_entry"
+      ],
       "reason": "the platform-account member over the host's synced store",
       "trait": "RecoveryHandleStore",
       "type": "SyncedStoreMember<H>"
@@ -213,6 +311,10 @@
       "file": "crates/scp-ffi/common/src/callback_store.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "read_record",
+        "write_record"
+      ],
       "reason": "the platform-account member over the host's synced store",
       "trait": "RecoveryRecordStore",
       "type": "SyncedStoreMember<H>"
@@ -222,6 +324,11 @@
       "file": "crates/scp-ffi/common/src/custody_namespace.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "get",
+        "put",
+        "remove"
+      ],
       "reason": "custody records over the instance Storage, scoped to one custody namespace",
       "trait": "CustodyRecordStore",
       "type": "LiveCustodyRecordStore<S>"
@@ -231,6 +338,11 @@
       "file": "crates/scp-ffi/common/src/custody_namespace.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "get",
+        "put",
+        "remove"
+      ],
       "reason": "custody records over the operator-selected Storage, scoped to one custody namespace",
       "trait": "CustodyRecordStore",
       "type": "StorageCustodyRecordStore<S>"
@@ -240,6 +352,10 @@
       "file": "crates/scp-ffi/common/src/dht.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "publish",
+        "resolve"
+      ],
       "reason": "dispatches to the Pkarr Mainline DHT client; the in-memory arm compiles only under testing",
       "trait": "DhtClient",
       "type": "FfiDhtClient"
@@ -249,6 +365,9 @@
       "file": "crates/scp-ffi/common/src/resolvers.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "resolve_active_key"
+      ],
       "reason": "every lookup returns TrustError::KeyResolutionUnavailable",
       "trait": "ActiveKeyResolver",
       "type": "DidResolverNotInitialized"
@@ -258,6 +377,9 @@
       "file": "crates/scp-ffi/common/src/resolvers.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "resolve_active_key"
+      ],
       "reason": "resolves through the scp-identity resolver, which validates the DID document",
       "trait": "ActiveKeyResolver",
       "type": "IdentityBackedDidResolver"
@@ -267,6 +389,9 @@
       "file": "crates/scp-ffi/common/src/resolvers.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "resolve_public_key"
+      ],
       "reason": "decodes the public key a did:dht identifier encodes",
       "trait": "DidResolver",
       "type": "BridgeDidResolver"
@@ -276,6 +401,10 @@
       "file": "crates/scp-ffi/common/src/resolvers.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "resolve_public_key",
+        "resolve_public_key_by_kid"
+      ],
       "reason": "dispatches to IdentityBackedDidResolver or BridgeDidResolver",
       "trait": "DidResolver",
       "type": "DispatchDidResolver<'_>"
@@ -284,7 +413,10 @@
       "classification": "real-backend",
       "file": "crates/scp-ffi/common/src/resolvers.rs",
       "gating": "production",
-      "impl_count": 2,
+      "impl_count": 1,
+      "methods": [
+        "resolve"
+      ],
       "reason": "resolves through the scp-identity resolver, which validates the DID document",
       "trait": "DidResolver",
       "type": "IdentityBackedDidResolver"
@@ -294,6 +426,22 @@
       "file": "crates/scp-ffi/common/src/resolvers.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "resolve_public_key",
+        "resolve_public_key_by_kid"
+      ],
+      "reason": "resolves through the scp-identity resolver, which validates the DID document",
+      "trait": "DidResolver",
+      "type": "IdentityBackedDidResolver"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/resolvers.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "resolve_proof"
+      ],
       "reason": "a proof-CID map; a miss returns DelegationChainBroken",
       "trait": "ProofResolver",
       "type": "BridgeProofResolver"
@@ -303,6 +451,9 @@
       "file": "crates/scp-ffi/common/src/resolvers.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "is_revoked"
+      ],
       "reason": "reads the context's RevocationList",
       "trait": "RevocationChecker",
       "type": "BridgeRevocationChecker<'_>"
@@ -311,14 +462,48 @@
       "file": "crates/scp-ffi/common/src/trust_store.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "add_revocations",
+        "get_cached_attestations",
+        "get_challenge_results",
+        "get_revocation_state",
+        "store_cached_attestation",
+        "store_challenge_result"
+      ],
       "trait": "TrustProtocolRepository",
       "type": "InMemoryFfiTrustStore"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/napi/src/context.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "satisfies_trust"
+      ],
+      "reason": "checks that the inviter is a member of the allowlist the policy's TrustRequirement::KnownDid carries (§5.12.2); allowlist trust is the only kind the protocol defines",
+      "trait": "TrustOracle",
+      "type": "NapiBridgeTrustOracle"
     },
     {
       "classification": "real-backend",
       "file": "crates/scp-ffi/napi/src/custody.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "custody_type",
+        "derive_pseudonym",
+        "derive_rotatable_pseudonym",
+        "destroy_key",
+        "dh_agree",
+        "generate_ephemeral_ed25519_seed",
+        "generate_identity_keypair",
+        "generate_key_event_keypair",
+        "generate_keypair",
+        "import_ed25519_signing_key",
+        "public_key",
+        "sign"
+      ],
       "reason": "delegates to the JavaScript custody host callbacks",
       "trait": "KeyCustody",
       "type": "CallbackAdapter<H>"
@@ -328,6 +513,20 @@
       "file": "crates/scp-ffi/napi/src/custody.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "custody_type",
+        "derive_pseudonym",
+        "derive_rotatable_pseudonym",
+        "destroy_key",
+        "dh_agree",
+        "generate_ephemeral_ed25519_seed",
+        "generate_identity_keypair",
+        "generate_key_event_keypair",
+        "generate_keypair",
+        "import_ed25519_signing_key",
+        "public_key",
+        "sign"
+      ],
       "reason": "enum dispatch over the napi bridge's custody backends",
       "trait": "KeyCustody",
       "type": "NapiKeyCustody"
@@ -337,6 +536,10 @@
       "file": "crates/scp-ffi/napi/src/custody.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "reason": "delegates to the JavaScript custody host callbacks",
       "trait": "KeyEventSigner",
       "type": "CallbackAdapter<H>"
@@ -346,6 +549,10 @@
       "file": "crates/scp-ffi/napi/src/custody.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "reason": "enum dispatch over the napi bridge's custody backends",
       "trait": "KeyEventSigner",
       "type": "NapiKeyCustody"
@@ -355,6 +562,9 @@
       "file": "crates/scp-ffi/napi/src/outlet_stream.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "is_revoked"
+      ],
       "reason": "a live view of the instance's per-context revocation list",
       "trait": "RevocationChecker",
       "type": "NapiStreamRevocationChecker"
@@ -364,15 +574,47 @@
       "file": "crates/scp-ffi/napi/src/runtime.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete_context",
+        "list_persisted_contexts",
+        "load_context",
+        "persist_context"
+      ],
       "reason": "delegates to the shared ContextPersistence it wraps",
       "trait": "ContextPersistence",
       "type": "ArcContextPersistence"
     },
     {
       "classification": "real-backend",
+      "file": "crates/scp-ffi/src/context.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "satisfies_trust"
+      ],
+      "reason": "checks that the inviter is a member of the allowlist the policy's TrustRequirement::KnownDid carries (§5.12.2); allowlist trust is the only kind the protocol defines",
+      "trait": "TrustOracle",
+      "type": "FfiBridgeTrustOracle"
+    },
+    {
+      "classification": "real-backend",
       "file": "crates/scp-ffi/src/custody.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "custody_type",
+        "derive_pseudonym",
+        "derive_rotatable_pseudonym",
+        "destroy_key",
+        "dh_agree",
+        "generate_ephemeral_ed25519_seed",
+        "generate_identity_keypair",
+        "generate_key_event_keypair",
+        "generate_keypair",
+        "import_ed25519_signing_key",
+        "public_key",
+        "sign"
+      ],
       "reason": "enum dispatch over the PyO3 bridge's custody backends",
       "trait": "KeyCustody",
       "type": "FfiKeyCustody"
@@ -382,6 +624,20 @@
       "file": "crates/scp-ffi/src/custody.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "custody_type",
+        "derive_pseudonym",
+        "derive_rotatable_pseudonym",
+        "destroy_key",
+        "dh_agree",
+        "generate_ephemeral_ed25519_seed",
+        "generate_identity_keypair",
+        "generate_key_event_keypair",
+        "generate_keypair",
+        "import_ed25519_signing_key",
+        "public_key",
+        "sign"
+      ],
       "reason": "delegates to the Python custody provider callbacks",
       "trait": "KeyCustody",
       "type": "PyCallbackKeyCustody"
@@ -391,6 +647,10 @@
       "file": "crates/scp-ffi/src/custody.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "reason": "enum dispatch over the PyO3 bridge's custody backends",
       "trait": "KeyEventSigner",
       "type": "FfiKeyCustody"
@@ -400,6 +660,10 @@
       "file": "crates/scp-ffi/src/custody.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "reason": "delegates to the Python custody provider callbacks",
       "trait": "KeyEventSigner",
       "type": "PyCallbackKeyCustody"
@@ -409,6 +673,9 @@
       "file": "crates/scp-ffi/src/outlet_stream.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "is_revoked"
+      ],
       "reason": "a live view of the instance's per-context revocation list",
       "trait": "RevocationChecker",
       "type": "BridgeStreamRevocationChecker"
@@ -418,6 +685,12 @@
       "file": "crates/scp-ffi/src/runtime.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete_context",
+        "list_persisted_contexts",
+        "load_context",
+        "persist_context"
+      ],
       "reason": "delegates to the shared ContextPersistence it wraps",
       "trait": "ContextPersistence",
       "type": "ArcContextPersistence"
@@ -427,6 +700,14 @@
       "file": "crates/scp-ffi/src/runtime.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete",
+        "delete_prefix",
+        "exists",
+        "list_keys",
+        "retrieve",
+        "store"
+      ],
       "reason": "dispatches to the PyO3 bridge's encrypted storage backends",
       "trait": "Storage",
       "type": "StorageProvider"
@@ -436,6 +717,20 @@
       "file": "crates/scp-ffi/uniffi/src/bridge.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "custody_type",
+        "derive_pseudonym",
+        "derive_rotatable_pseudonym",
+        "destroy_key",
+        "dh_agree",
+        "generate_ephemeral_ed25519_seed",
+        "generate_identity_keypair",
+        "generate_key_event_keypair",
+        "generate_keypair",
+        "import_ed25519_signing_key",
+        "public_key",
+        "sign"
+      ],
       "reason": "delegates to the foreign KeyCustodyProvider callback",
       "trait": "KeyCustody",
       "type": "CallbackKeyCustody"
@@ -444,6 +739,20 @@
       "file": "crates/scp-ffi/uniffi/src/bridge.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "custody_type",
+        "derive_pseudonym",
+        "derive_rotatable_pseudonym",
+        "destroy_key",
+        "dh_agree",
+        "generate_ephemeral_ed25519_seed",
+        "generate_identity_keypair",
+        "generate_key_event_keypair",
+        "generate_keypair",
+        "import_ed25519_signing_key",
+        "public_key",
+        "sign"
+      ],
       "trait": "KeyCustody",
       "type": "OpaqueInMemoryKeyCustody"
     },
@@ -452,6 +761,20 @@
       "file": "crates/scp-ffi/uniffi/src/bridge.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "custody_type",
+        "derive_pseudonym",
+        "derive_rotatable_pseudonym",
+        "destroy_key",
+        "dh_agree",
+        "generate_ephemeral_ed25519_seed",
+        "generate_identity_keypair",
+        "generate_key_event_keypair",
+        "generate_keypair",
+        "import_ed25519_signing_key",
+        "public_key",
+        "sign"
+      ],
       "reason": "enum dispatch over the uniffi bridge's custody backends; the in-memory arm compiles only under testing",
       "trait": "KeyCustody",
       "type": "UniffiKeyCustody"
@@ -461,6 +784,10 @@
       "file": "crates/scp-ffi/uniffi/src/bridge.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "reason": "delegates to the foreign KeyCustodyProvider callback",
       "trait": "KeyEventSigner",
       "type": "CallbackKeyCustody"
@@ -469,6 +796,10 @@
       "file": "crates/scp-ffi/uniffi/src/bridge.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "trait": "KeyEventSigner",
       "type": "OpaqueInMemoryKeyCustody"
     },
@@ -477,15 +808,35 @@
       "file": "crates/scp-ffi/uniffi/src/bridge.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "reason": "enum dispatch over the uniffi bridge's custody backends; the in-memory arm compiles only under testing",
       "trait": "KeyEventSigner",
       "type": "UniffiKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/uniffi/src/bridge.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "satisfies_trust"
+      ],
+      "reason": "checks that the inviter is a member of the allowlist the policy's TrustRequirement::KnownDid carries (§5.12.2); allowlist trust is the only kind the protocol defines",
+      "trait": "TrustOracle",
+      "type": "UniffiBridgeTrustOracle"
     },
     {
       "classification": "real-backend",
       "file": "crates/scp-ffi/uniffi/src/recovery_hosts.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "read_blob",
+        "write_blob"
+      ],
       "reason": "delegates to the foreign CredentialBlobProvider the SDK consumer supplies",
       "trait": "CredentialBlobHost",
       "type": "ForeignCredentialBlob"
@@ -495,6 +846,12 @@
       "file": "crates/scp-ffi/uniffi/src/runtime.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete_context",
+        "list_persisted_contexts",
+        "load_context",
+        "persist_context"
+      ],
       "reason": "delegates to the shared ContextPersistence it wraps",
       "trait": "ContextPersistence",
       "type": "ArcContextPersistence"
@@ -504,6 +861,9 @@
       "file": "crates/scp-ffi/uniffi/src/runtime.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "is_revoked"
+      ],
       "reason": "reads the context's revocation list in the UCAN registry",
       "trait": "RevocationChecker",
       "type": "UniffiStreamRevocationChecker"
@@ -513,6 +873,15 @@
       "file": "crates/scp-identity/src/dht.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "create",
+        "dht_client",
+        "initialize_sequence",
+        "publish",
+        "resolve",
+        "rotate",
+        "verify"
+      ],
       "reason": "did:dht method over the injected DhtClient and KeyCustody",
       "trait": "DidMethod",
       "type": "DidDht<D, C>"
@@ -521,6 +890,10 @@
       "file": "crates/scp-identity/src/dht.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "load",
+        "store"
+      ],
       "trait": "SequenceStore",
       "type": "InMemorySequenceStore"
     },
@@ -529,6 +902,13 @@
       "file": "crates/scp-identity/src/network/mod.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "node_list",
+        "observe",
+        "read_policy",
+        "read_service_record",
+        "resolve"
+      ],
       "reason": "reads nodes of the accepted node list through its ports",
       "trait": "IdentityBackend",
       "type": "NodeNetwork<S, C>"
@@ -538,6 +918,9 @@
       "file": "crates/scp-identity/src/push_verify.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "verify"
+      ],
       "reason": "refuses every message with PushVerifyError::VerifierUnavailable until its key-state check is built; ADR-062 row \"Push signature verifier\"",
       "trait": "PushSignatureVerifier",
       "type": "KelPushVerifier"
@@ -546,6 +929,9 @@
       "file": "crates/scp-identity/src/push_verify.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "verify"
+      ],
       "trait": "PushSignatureVerifier",
       "type": "TestPushVerifier"
     },
@@ -553,6 +939,9 @@
       "file": "crates/scp-identity/src/republish.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "publish"
+      ],
       "trait": "RelayPublisher",
       "type": "InMemoryRelayPublisher"
     },
@@ -561,6 +950,9 @@
       "file": "crates/scp-identity/src/resolver.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "resolve"
+      ],
       "reason": "composes relay query and Mainline DHT resolution with a cache",
       "trait": "DidResolver",
       "type": "DualLayerResolver<R, D, H, C>"
@@ -570,6 +962,9 @@
       "file": "crates/scp-identity/src/resolver.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "heal"
+      ],
       "reason": "republishes a fresher document to the stale DHT or relay layer",
       "trait": "HealingPublisher",
       "type": "DualLayerHealingPublisher<D, R>"
@@ -579,6 +974,9 @@
       "file": "crates/scp-identity/src/resolver.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "heal"
+      ],
       "reason": "an uninhabited enum: no value of it exists",
       "trait": "HealingPublisher",
       "type": "NoHealing"
@@ -588,6 +986,9 @@
       "file": "crates/scp-identity/src/resolver.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "query"
+      ],
       "reason": "every query returns Ok(None), honest absence; ADR-062 row \"Relay layer READ (E4)\"",
       "trait": "MultiRelayQuerier",
       "type": "NoOpRelayQuerier"
@@ -597,6 +998,10 @@
       "file": "crates/scp-kel/src/recovery_store.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "read_event",
+        "write_event"
+      ],
       "reason": "wraps Infallible, so no value of it exists",
       "trait": "RecoveryEventStore",
       "type": "NoPlatformAccount"
@@ -606,6 +1011,10 @@
       "file": "crates/scp-kel/src/recovery_store.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "read_entry",
+        "write_entry"
+      ],
       "reason": "wraps Infallible, so no value of it exists",
       "trait": "RecoveryHandleStore",
       "type": "NoLargeBlob"
@@ -615,6 +1024,10 @@
       "file": "crates/scp-kel/src/recovery_store.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "read_entry",
+        "write_entry"
+      ],
       "reason": "wraps Infallible, so no value of it exists",
       "trait": "RecoveryHandleStore",
       "type": "NoPlatformAccount"
@@ -624,6 +1037,10 @@
       "file": "crates/scp-kel/src/recovery_store.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "read_record",
+        "write_record"
+      ],
       "reason": "wraps Infallible, so no value of it exists",
       "trait": "RecoveryRecordStore",
       "type": "NoPlatformAccount"
@@ -633,6 +1050,61 @@
       "file": "crates/scp-mls/src/provider.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "append_own_leaf_node",
+        "clear_proposal_queue",
+        "confirmation_tag",
+        "delete_all_resumption_psk_secrets",
+        "delete_confirmation_tag",
+        "delete_context",
+        "delete_encryption_epoch_key_pairs",
+        "delete_encryption_key_pair",
+        "delete_group_config",
+        "delete_group_epoch_secrets",
+        "delete_group_state",
+        "delete_interim_transcript_hash",
+        "delete_key_package",
+        "delete_message_secrets",
+        "delete_own_leaf_index",
+        "delete_own_leaf_nodes",
+        "delete_psk",
+        "delete_signature_key_pair",
+        "delete_tree",
+        "encryption_epoch_key_pairs",
+        "encryption_key_pair",
+        "group_context",
+        "group_epoch_secrets",
+        "group_state",
+        "interim_transcript_hash",
+        "key_package",
+        "message_secrets",
+        "mls_group_join_config",
+        "own_leaf_index",
+        "own_leaf_nodes",
+        "psk",
+        "queue_proposal",
+        "queued_proposal_refs",
+        "queued_proposals",
+        "remove_proposal",
+        "resumption_psk_store",
+        "signature_key_pair",
+        "tree",
+        "write_confirmation_tag",
+        "write_context",
+        "write_encryption_epoch_key_pairs",
+        "write_encryption_key_pair",
+        "write_group_epoch_secrets",
+        "write_group_state",
+        "write_interim_transcript_hash",
+        "write_key_package",
+        "write_message_secrets",
+        "write_mls_join_config",
+        "write_own_leaf_index",
+        "write_psk",
+        "write_resumption_psk_store",
+        "write_signature_key_pair",
+        "write_tree"
+      ],
       "reason": "openmls MemoryStorage that refuses to store the signer and zeroizes on drop; ADR-062 row \"MLS provider storage\"",
       "trait": "StorageProvider",
       "type": "InMemoryMlsStorage"
@@ -642,6 +1114,9 @@
       "file": "crates/scp-node/src/config.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "provision"
+      ],
       "reason": "serves a self-signed certificate for TlsMode::SelfSigned",
       "trait": "TlsProvider",
       "type": "SelfSignedTlsProvider"
@@ -651,6 +1126,9 @@
       "file": "crates/scp-node/src/dns_provider.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "provision"
+      ],
       "reason": "obtains a subdomain certificate, falling back to self-signed",
       "trait": "TlsProvider",
       "type": "ScpDnsProvider"
@@ -660,6 +1138,11 @@
       "file": "crates/scp-node/src/lib.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "challenges",
+        "needs_challenge_listener",
+        "provision"
+      ],
       "reason": "ACME certificate provisioning",
       "trait": "TlsProvider",
       "type": "AcmeProvider<S>"
@@ -669,6 +1152,9 @@
       "file": "crates/scp-node/src/lib.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "provision"
+      ],
       "reason": "generates a self-signed certificate; compiled only under allow_unencrypted_storage, which no shipped artifact permits",
       "trait": "TlsProvider",
       "type": "SelfSignedTlsProvider"
@@ -678,6 +1164,10 @@
       "file": "crates/scp-node/src/public_records/mod.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "admit",
+        "store_ttl"
+      ],
       "reason": "the node's public record store (spec 09 §9.10.12)",
       "trait": "PublicRecordStore",
       "type": "NodePublicRecords"
@@ -687,6 +1177,10 @@
       "file": "crates/scp-node/src/published_state.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "initialize_sequence",
+        "publish"
+      ],
       "reason": "publishes through a DidMethod bound to the node's DhtMode",
       "trait": "DidPublisher",
       "type": "NodeDidPublisher<D>"
@@ -696,6 +1190,10 @@
       "file": "crates/scp-node/src/self_host.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "load",
+        "store"
+      ],
       "reason": "BEP44 sequence numbers over the node's Storage",
       "trait": "SequenceStore",
       "type": "StorageSequenceStore<S>"
@@ -705,6 +1203,14 @@
       "file": "crates/scp-platform/src/apple/storage.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete",
+        "delete_prefix",
+        "exists",
+        "list_keys",
+        "retrieve",
+        "store"
+      ],
       "reason": "SQLCipher-encrypted storage keyed from the Apple Keychain",
       "trait": "Storage",
       "type": "AppleStorage"
@@ -714,6 +1220,7 @@
       "file": "crates/scp-platform/src/encrypted.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [],
       "reason": "SQLCipher-encrypted storage keyed from the Apple Keychain",
       "trait": "EncryptedStorage",
       "type": "AppleStorage"
@@ -723,6 +1230,7 @@
       "file": "crates/scp-platform/src/encrypted.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [],
       "reason": "delegates to the shared EncryptedStorage it wraps",
       "trait": "EncryptedStorage",
       "type": "Arc<T>"
@@ -732,6 +1240,7 @@
       "file": "crates/scp-platform/src/encrypted.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [],
       "reason": "SQLCipher-encrypted SQLite key/value store",
       "trait": "EncryptedStorage",
       "type": "SqliteStorage"
@@ -741,6 +1250,7 @@
       "file": "crates/scp-platform/src/encrypting_adapter.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [],
       "reason": "AES-256-GCM value encryption around the wrapped Storage",
       "trait": "EncryptedStorage",
       "type": "EncryptingAdapter<S>"
@@ -750,6 +1260,14 @@
       "file": "crates/scp-platform/src/encrypting_adapter.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete",
+        "delete_prefix",
+        "exists",
+        "list_keys",
+        "retrieve",
+        "store"
+      ],
       "reason": "AES-256-GCM value encryption around the wrapped Storage",
       "trait": "Storage",
       "type": "EncryptingAdapter<S>"
@@ -759,6 +1277,20 @@
       "file": "crates/scp-platform/src/file.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "custody_type",
+        "derive_pseudonym",
+        "derive_rotatable_pseudonym",
+        "destroy_key",
+        "dh_agree",
+        "generate_ephemeral_ed25519_seed",
+        "generate_identity_keypair",
+        "generate_key_event_keypair",
+        "generate_keypair",
+        "import_ed25519_signing_key",
+        "public_key",
+        "sign"
+      ],
       "reason": "keys encrypted at rest with AES-256-GCM under an Argon2id passphrase key",
       "trait": "KeyCustody",
       "type": "FileKeyCustody"
@@ -768,6 +1300,10 @@
       "file": "crates/scp-platform/src/file.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "reason": "keys encrypted at rest with AES-256-GCM under an Argon2id passphrase key",
       "trait": "KeyEventSigner",
       "type": "FileKeyCustody"
@@ -777,6 +1313,14 @@
       "file": "crates/scp-platform/src/filesystem/mod.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete",
+        "delete_prefix",
+        "exists",
+        "list_keys",
+        "retrieve",
+        "store"
+      ],
       "reason": "files under a base directory, written by temp-file rename",
       "trait": "Storage",
       "type": "FilesystemStorage"
@@ -786,6 +1330,10 @@
       "file": "crates/scp-platform/src/headless_backup.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "reason": "the headless copyable next-set custody of spec 09 §9.7.4.1 item 4",
       "trait": "KeyEventSigner",
       "type": "HeadlessBackupCustody<S>"
@@ -795,6 +1343,16 @@
       "file": "crates/scp-platform/src/headless_backup.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "copyable_declaration",
+        "custody_id",
+        "custody_kind",
+        "destroy",
+        "generate",
+        "restore",
+        "reveal_public_key",
+        "seal_backup"
+      ],
       "reason": "the headless copyable next-set custody of spec 09 §9.7.4.1 item 4",
       "trait": "NextSetCustody",
       "type": "HeadlessBackupCustody<S>"
@@ -804,6 +1362,14 @@
       "file": "crates/scp-platform/src/in_memory/storage.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete",
+        "delete_prefix",
+        "exists",
+        "list_keys",
+        "retrieve",
+        "store"
+      ],
       "reason": "a HashMap key/value store that loses state at exit; ADR-062 row \"Client storage\"",
       "trait": "Storage",
       "type": "InMemoryStorage"
@@ -813,6 +1379,10 @@
       "file": "crates/scp-platform/src/recovery_handle_store.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "read_event",
+        "write_event"
+      ],
       "reason": "recovery entries and signed events over injected encrypted storage",
       "trait": "RecoveryEventStore",
       "type": "SdkLocalMember<S>"
@@ -822,6 +1392,10 @@
       "file": "crates/scp-platform/src/recovery_handle_store.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "read_entry",
+        "write_entry"
+      ],
       "reason": "recovery entries and signed events over injected encrypted storage",
       "trait": "RecoveryHandleStore",
       "type": "SdkLocalMember<S>"
@@ -831,6 +1405,20 @@
       "file": "crates/scp-platform/src/sqlite/key_custody.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "custody_type",
+        "derive_pseudonym",
+        "derive_rotatable_pseudonym",
+        "destroy_key",
+        "dh_agree",
+        "generate_ephemeral_ed25519_seed",
+        "generate_identity_keypair",
+        "generate_key_event_keypair",
+        "generate_keypair",
+        "import_ed25519_signing_key",
+        "public_key",
+        "sign"
+      ],
       "reason": "keys persisted through SQLCipher-encrypted SqliteStorage",
       "trait": "KeyCustody",
       "type": "SqliteKeyCustody"
@@ -840,6 +1428,10 @@
       "file": "crates/scp-platform/src/sqlite/key_custody.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "reason": "keys persisted through SQLCipher-encrypted SqliteStorage",
       "trait": "KeyEventSigner",
       "type": "SqliteKeyCustody"
@@ -849,6 +1441,14 @@
       "file": "crates/scp-platform/src/sqlite/mod.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete",
+        "delete_prefix",
+        "exists",
+        "list_keys",
+        "retrieve",
+        "store"
+      ],
       "reason": "SQLCipher-encrypted SQLite key/value store",
       "trait": "Storage",
       "type": "SqliteStorage"
@@ -858,6 +1458,14 @@
       "file": "crates/scp-platform/src/syncable/mod.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete",
+        "delete_prefix",
+        "exists",
+        "list_keys",
+        "retrieve",
+        "store"
+      ],
       "reason": "delegates to the wrapped Storage and appends a sync changelog",
       "trait": "Storage",
       "type": "SyncableStorage<S>"
@@ -866,6 +1474,10 @@
       "file": "crates/scp-platform/src/testing/attestation.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "attest",
+        "verify"
+      ],
       "trait": "DeviceAttestation",
       "type": "InMemoryDeviceAttestation"
     },
@@ -873,6 +1485,20 @@
       "file": "crates/scp-platform/src/testing/key_custody.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "custody_type",
+        "derive_pseudonym",
+        "derive_rotatable_pseudonym",
+        "destroy_key",
+        "dh_agree",
+        "generate_ephemeral_ed25519_seed",
+        "generate_identity_keypair",
+        "generate_key_event_keypair",
+        "generate_keypair",
+        "import_ed25519_signing_key",
+        "public_key",
+        "sign"
+      ],
       "trait": "KeyCustody",
       "type": "InMemoryKeyCustody"
     },
@@ -880,6 +1506,10 @@
       "file": "crates/scp-platform/src/testing/key_custody.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "trait": "KeyEventSigner",
       "type": "InMemoryKeyCustody"
     },
@@ -887,6 +1517,10 @@
       "file": "crates/scp-platform/src/testing/next_set_custody.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "trait": "KeyEventSigner",
       "type": "InMemoryNextSetCustody"
     },
@@ -894,6 +1528,16 @@
       "file": "crates/scp-platform/src/testing/next_set_custody.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "copyable_declaration",
+        "custody_id",
+        "custody_kind",
+        "destroy",
+        "generate",
+        "restore",
+        "reveal_public_key",
+        "seal_backup"
+      ],
       "trait": "NextSetCustody",
       "type": "InMemoryNextSetCustody"
     },
@@ -901,6 +1545,12 @@
       "file": "crates/scp-platform/src/testing/pre_rotation_custody.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "custody_kind",
+        "destroy_after_migration",
+        "reveal_public_key",
+        "store_committed_pre_rotation_key"
+      ],
       "trait": "PreRotationCustody",
       "type": "InMemoryPreRotationCustody"
     },
@@ -908,6 +1558,10 @@
       "file": "crates/scp-platform/src/testing/push.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "handle_notification",
+        "register"
+      ],
       "trait": "Push",
       "type": "InMemoryPush"
     },
@@ -916,6 +1570,14 @@
       "file": "crates/scp-platform/src/traits.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete",
+        "delete_prefix",
+        "exists",
+        "list_keys",
+        "retrieve",
+        "store"
+      ],
       "reason": "delegates to the shared Storage it wraps",
       "trait": "Storage",
       "type": "Arc<T>"
@@ -924,6 +1586,10 @@
       "file": "crates/scp-protocol/src/crypto/ucan/validate.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "resolve_public_key",
+        "resolve_public_key_by_kid"
+      ],
       "trait": "DidResolver",
       "type": "InMemoryDidResolver"
     },
@@ -932,6 +1598,9 @@
       "file": "crates/scp-protocol/src/crypto/ucan/validate.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "resolve_proof"
+      ],
       "reason": "the context actor's xctx_ucan_proofs store; a miss returns DelegationChainBroken; ADR-062 row \"UCAN proof resolution\"",
       "trait": "ProofResolver",
       "type": "InMemoryProofResolver"
@@ -940,6 +1609,9 @@
       "file": "crates/scp-protocol/src/crypto/ucan/validate.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "is_revoked"
+      ],
       "trait": "RevocationChecker",
       "type": "InMemoryRevocationChecker"
     },
@@ -948,6 +1620,9 @@
       "file": "crates/scp-protocol/src/trust/aggregate.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "check_revocation"
+      ],
       "reason": "reads the context's persisted attestation revocation list",
       "trait": "AttestationRevocationChecker",
       "type": "RevocationMapChecker<'_, H>"
@@ -956,6 +1631,9 @@
       "file": "crates/scp-protocol/src/trust/attestation.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "resolve_active_key"
+      ],
       "trait": "ActiveKeyResolver",
       "type": "IdentityDidPublicKeyResolver"
     },
@@ -963,6 +1641,9 @@
       "file": "crates/scp-protocol/src/trust/attestation.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "check_revocation"
+      ],
       "trait": "AttestationRevocationChecker",
       "type": "NoOpRevocationChecker"
     },
@@ -970,6 +1651,12 @@
       "file": "crates/scp-runtime-core/src/context/persistence.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "delete_context",
+        "list_persisted_contexts",
+        "load_context",
+        "persist_context"
+      ],
       "trait": "ContextPersistence",
       "type": "NoOpContextPersistence"
     },
@@ -977,6 +1664,12 @@
       "file": "crates/scp-runtime-core/src/context/providers/persistence.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "delete_context",
+        "list_persisted_contexts",
+        "load_context",
+        "persist_context"
+      ],
       "trait": "ContextPersistence",
       "type": "InMemoryPersistence"
     },
@@ -985,6 +1678,10 @@
       "file": "crates/scp-runtime-core/src/context/shared/economy.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "resolve_public_key",
+        "resolve_public_key_by_kid"
+      ],
       "reason": "adapts the context manager's verification-method KeyResolver",
       "trait": "DidResolver",
       "type": "KeyResolverDidResolver<'_>"
@@ -994,6 +1691,9 @@
       "file": "crates/scp-runtime-core/src/context/shared/economy.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "is_revoked"
+      ],
       "reason": "reads the context's revoked spending-UCAN CID set",
       "trait": "RevocationChecker",
       "type": "ContextRevocationChecker<'_, S>"
@@ -1002,6 +1702,14 @@
       "file": "crates/scp-runtime-core/src/context/supervisor/faulty_storage.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "delete",
+        "delete_prefix",
+        "exists",
+        "list_keys",
+        "retrieve",
+        "store"
+      ],
       "trait": "Storage",
       "type": "FaultyStorage"
     },
@@ -1009,6 +1717,11 @@
       "file": "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "append",
+        "load_unresolved",
+        "mark_resolved"
+      ],
       "trait": "SagaJournal",
       "type": "NoOpSagaJournal"
     },
@@ -1016,6 +1729,12 @@
       "file": "crates/scp-runtime-core/src/context/supervisor/test_support.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "delete_context",
+        "list_persisted_contexts",
+        "load_context",
+        "persist_context"
+      ],
       "trait": "ContextPersistence",
       "type": "CountingPersistence"
     },
@@ -1024,6 +1743,10 @@
       "file": "crates/scp-runtime-core/src/crypto/wrapping.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "dh_agree",
+        "public_key"
+      ],
       "reason": "delegates to the wrapped KeyCustody",
       "trait": "KeyAgreementCustody",
       "type": "ErasedCustody<C>"
@@ -1033,6 +1756,10 @@
       "file": "crates/scp-runtime-core/src/crypto/wrapping.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "destroy_key",
+        "generate_hpke_p256"
+      ],
       "reason": "delegates to the wrapped KeyCustody",
       "trait": "WrappingCustody",
       "type": "ErasedCustody<C>"
@@ -1042,6 +1769,13 @@
       "file": "crates/scp-runtime-core/src/identity/recovery.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "mls_update",
+        "notify_contacts",
+        "revoke_ucans",
+        "rotate_key_packages",
+        "rotate_psk"
+      ],
       "reason": "dispatches recovery operations through the trust-recovery actor mailbox",
       "trait": "RecoveryBackend",
       "type": "ProductionRecoveryBackend"
@@ -1051,6 +1785,12 @@
       "file": "crates/scp-runtime-core/src/store/context.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete_context",
+        "list_persisted_contexts",
+        "load_context",
+        "persist_context"
+      ],
       "reason": "awaits the ProtocolRepository context methods over the injected Storage",
       "trait": "ContextPersistence",
       "type": "ProtocolRepositoryContextBridge<S>"
@@ -1060,6 +1800,12 @@
       "file": "crates/scp-runtime-core/src/store/context.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete_entries",
+        "load_entries",
+        "persist_unit",
+        "replace"
+      ],
       "reason": "awaits the ProtocolRepository event-log methods over the injected Storage",
       "trait": "EventLogPersistence",
       "type": "ProtocolRepositoryEventLogBridge<S>"
@@ -1069,6 +1815,12 @@
       "file": "crates/scp-runtime-core/src/store/economy.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "list_adapter_credentials",
+        "load_adapter_credential",
+        "remove_adapter_credential",
+        "store_adapter_credential"
+      ],
       "reason": "stores adapter credentials through the injected Storage backend",
       "trait": "AdapterCredentialStore",
       "type": "ProtocolRepository<S>"
@@ -1078,6 +1830,11 @@
       "file": "crates/scp-runtime-core/src/store/sync.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete_last_relay_contact",
+        "load_last_relay_contact",
+        "store_last_relay_contact"
+      ],
       "reason": "relay contact keys over the shared storage handle",
       "trait": "RelayContactStore",
       "type": "StorageRelayContactStore<S>"
@@ -1087,6 +1844,14 @@
       "file": "crates/scp-runtime-core/src/store/trust.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "add_revocations",
+        "get_cached_attestations",
+        "get_challenge_results",
+        "get_revocation_state",
+        "store_cached_attestation",
+        "store_challenge_result"
+      ],
       "reason": "blocks on the ProtocolRepository trust methods over the injected Storage",
       "trait": "TrustProtocolRepository",
       "type": "ProtocolRepositoryTrustBridge<S>"
@@ -1096,6 +1861,11 @@
       "file": "crates/scp-runtime-types/src/context/supervisor/saga_journal.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "append",
+        "load_unresolved",
+        "mark_resolved"
+      ],
       "reason": "saga journal entries over the injected Storage",
       "trait": "SagaJournal",
       "type": "ProtocolRepositorySagaJournal<S>"
@@ -1104,6 +1874,18 @@
       "file": "crates/scp-runtime-types/src/crypto/dh_counting_custody.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "custody_type",
+        "derive_pseudonym",
+        "derive_rotatable_pseudonym",
+        "destroy_key",
+        "dh_agree",
+        "generate_identity_keypair",
+        "generate_key_event_keypair",
+        "generate_keypair",
+        "public_key",
+        "sign"
+      ],
       "trait": "KeyCustody",
       "type": "DhCountingCustody"
     },
@@ -1111,6 +1893,10 @@
       "file": "crates/scp-runtime-types/src/crypto/dh_counting_custody.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "trait": "KeyEventSigner",
       "type": "DhCountingCustody"
     },
@@ -1118,6 +1904,18 @@
       "file": "crates/scp-runtime-types/src/crypto/key_loss_custody.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "custody_type",
+        "derive_pseudonym",
+        "derive_rotatable_pseudonym",
+        "destroy_key",
+        "dh_agree",
+        "generate_identity_keypair",
+        "generate_key_event_keypair",
+        "generate_keypair",
+        "public_key",
+        "sign"
+      ],
       "trait": "KeyCustody",
       "type": "KeyLossCustody"
     },
@@ -1125,6 +1923,10 @@
       "file": "crates/scp-runtime-types/src/crypto/key_loss_custody.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "sign_change",
+        "sign_probe"
+      ],
       "trait": "KeyEventSigner",
       "type": "KeyLossCustody"
     },
@@ -1133,6 +1935,11 @@
       "file": "crates/scp-runtime-types/src/crypto/mls/storage_adapter.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete",
+        "retrieve",
+        "store"
+      ],
       "reason": "forwards openmls storage calls to the injected Storage",
       "trait": "OpenMlsStorageAdapter",
       "type": "SpawnBlockingStorageAdapter<S>"
@@ -1141,6 +1948,16 @@
       "file": "crates/scp-runtime-types/src/economy/adapter.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "adapter_id",
+        "authorize",
+        "capabilities",
+        "capture",
+        "refund",
+        "verify",
+        "verify_authorization",
+        "void"
+      ],
       "trait": "PaymentAdapter",
       "type": "CountingPaymentAdapter"
     },
@@ -1148,6 +1965,16 @@
       "file": "crates/scp-runtime-types/src/economy/adapter.rs",
       "gating": "testing-gated",
       "impl_count": 1,
+      "methods": [
+        "adapter_id",
+        "authorize",
+        "capabilities",
+        "capture",
+        "refund",
+        "verify",
+        "verify_authorization",
+        "void"
+      ],
       "trait": "PaymentAdapter",
       "type": "NoOpPaymentAdapter"
     },
@@ -1156,6 +1983,10 @@
       "file": "crates/scp-runtime-types/src/economy/receipt.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "adapter_id",
+        "verify"
+      ],
       "reason": "blanket impl: every PaymentAdapter verifies receipts through its own verify",
       "trait": "PaymentVerifier",
       "type": "T"
@@ -1165,6 +1996,15 @@
       "file": "crates/scp-transport/src/native/combined.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "count",
+        "delete",
+        "get",
+        "purge_expired",
+        "query",
+        "set_branches",
+        "store"
+      ],
       "reason": "SQLCipher-encrypted SQLite database holding the kv and blobs tables",
       "trait": "BlobStorage",
       "type": "CombinedNodeStorage"
@@ -1174,6 +2014,14 @@
       "file": "crates/scp-transport/src/native/combined.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "delete",
+        "delete_prefix",
+        "exists",
+        "list_keys",
+        "retrieve",
+        "store"
+      ],
       "reason": "SQLCipher-encrypted SQLite database holding the kv and blobs tables",
       "trait": "Storage",
       "type": "CombinedNodeStorage"
@@ -1183,6 +2031,15 @@
       "file": "crates/scp-transport/src/native/local_cache.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "count",
+        "delete",
+        "get",
+        "purge_expired",
+        "query",
+        "set_branches",
+        "store"
+      ],
       "reason": "size-limited cache that delegates every operation to the wrapped BlobStorage",
       "trait": "BlobStorage",
       "type": "LocalBlobCache<S>"
@@ -1192,6 +2049,15 @@
       "file": "crates/scp-transport/src/native/postgres_blob.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "count",
+        "delete",
+        "get",
+        "purge_expired",
+        "query",
+        "set_branches",
+        "store"
+      ],
       "reason": "PostgreSQL blob store through an sqlx pool",
       "trait": "BlobStorage",
       "type": "PostgresBlobStore"
@@ -1201,6 +2067,9 @@
       "file": "crates/scp-transport/src/native/push_publisher.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "publish"
+      ],
       "reason": "sends push registrations to relays over bound connections",
       "trait": "PushRelayPublisher",
       "type": "TransportPushPublisher"
@@ -1210,6 +2079,15 @@
       "file": "crates/scp-transport/src/native/redb_blob.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "count",
+        "delete",
+        "get",
+        "purge_expired",
+        "query",
+        "set_branches",
+        "store"
+      ],
       "reason": "redb blob store with blob and routing tables",
       "trait": "BlobStorage",
       "type": "RedbBlobStore"
@@ -1219,6 +2097,14 @@
       "file": "crates/scp-transport/src/native/relay_persistence.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "clear_all",
+        "load_rate_limit",
+        "load_subscribed_routing_ids",
+        "persist_rate_limit",
+        "persist_subscription",
+        "remove_subscription"
+      ],
       "reason": "relay subscription state over the injected Storage",
       "trait": "RelayPersistence",
       "type": "StorageRelayPersistence<S>"
@@ -1228,6 +2114,9 @@
       "file": "crates/scp-transport/src/native/relay_publisher.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "publish"
+      ],
       "reason": "publishes DID-record frames over bound relays; no bound relay fails closed",
       "trait": "RelayPublisher",
       "type": "TransportRelayPublisher"
@@ -1237,6 +2126,17 @@
       "file": "crates/scp-transport/src/native/s3_blob.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "count",
+        "delete",
+        "get",
+        "get_streaming",
+        "purge_expired",
+        "query",
+        "set_branches",
+        "store",
+        "store_streaming"
+      ],
       "reason": "S3-compatible object store with blob, routing and expiry indexes",
       "trait": "BlobStorage",
       "type": "S3BlobStore"
@@ -1246,6 +2146,15 @@
       "file": "crates/scp-transport/src/native/sqlite_blob.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "count",
+        "delete",
+        "get",
+        "purge_expired",
+        "query",
+        "set_branches",
+        "store"
+      ],
       "reason": "SQLite blob store through scp-sqlite-pools",
       "trait": "BlobStorage",
       "type": "SqliteBlobStore"
@@ -1255,6 +2164,17 @@
       "file": "crates/scp-transport/src/native/storage.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "count",
+        "delete",
+        "get",
+        "get_streaming",
+        "purge_expired",
+        "query",
+        "set_branches",
+        "store",
+        "store_streaming"
+      ],
       "reason": "enum dispatch over the relay blob backends",
       "trait": "BlobStorage",
       "type": "BlobStorageBackend"
@@ -1264,6 +2184,15 @@
       "file": "crates/scp-transport/src/native/storage.rs",
       "gating": "production",
       "impl_count": 1,
+      "methods": [
+        "count",
+        "delete",
+        "get",
+        "purge_expired",
+        "query",
+        "set_branches",
+        "store"
+      ],
       "reason": "a HashMap of blobs that loses state at exit and refuses nothing a durable store accepts; ADR-062 row \"Relay blob storage (E3)\"",
       "trait": "BlobStorage",
       "type": "InMemoryBlobStorage"
@@ -1274,6 +2203,7 @@
     "AdapterCredentialStore",
     "AttestationRevocationChecker",
     "BlobStorage",
+    "Clock",
     "ColdTierProvider",
     "ContextPersistence",
     "CredentialBlobHost",
@@ -1293,6 +2223,7 @@
     "KeyCustody",
     "KeyCustodyProvider",
     "KeyEventSigner",
+    "MonotonicClock",
     "MultiRelayQuerier",
     "NextSetCustody",
     "OpenMlsStorageAdapter",
@@ -1318,7 +2249,15 @@
     "Storage",
     "StorageProvider",
     "TlsProvider",
+    "TrustOracle",
     "TrustProtocolRepository",
     "WrappingCustody"
+  ],
+  "unparsed_includes": [
+    {
+      "file": "crates/scp-ffi/uniffi/src/lib.rs",
+      "macro": "uniffi::include_scaffolding!(\"scp\")",
+      "reason": "the UniFFI scaffolding build.rs generates under OUT_DIR from scp.udl, which holds only the namespace anchor; every exported type and function is defined through proc-macros in this crate's walked source, and the generated code implements no registered trait"
+    }
   ]
 }

@@ -1,18 +1,21 @@
 //! Two gates over the implementations of SCP's production-capability traits,
-//! in every crate a shipped artifact links.
+//! in every crate a shipped artifact links, and the boundary of what they
+//! prove.
 //!
-//! **The detector** (G1 step 3) fails on a method of a registered trait's impl
-//! that a production build compiles, when the method reads nothing and still
-//! reports success. Spec `17-persistence-and-storage.md` §17.17.2
-//! SCP-CAPSEL-8010 calls such an arm a security nullifier ("it keeps
-//! answering, and its answer no longer carries the guarantee"), and
-//! SCP-CAPSEL-8012 forbids one in a shipped artifact.
-//!
-//! **The inventory ratchet** (G1 step 4) fails when the set of impls of the
-//! registered traits, the registry itself, or one of the three lists that admit
-//! code to a shipped path differs from `ratchet/capability-impl-inventory.json`.
-//! A fake that reads a parameter and discards it evades the detector; it still
-//! adds an impl, and the ratchet sees the impl exist.
+//! - **The inventory** (G1 step 4) asserts that every impl of a registered
+//!   trait that a shipped build compiles is recorded with its trait, type,
+//!   gating, the methods it defines, and a classification with a reason; and
+//!   that no region of shipped source the walk cannot parse names a registered
+//!   trait. The record is `ratchet/capability-impl-inventory.json`.
+//! - **The detector** (G1 step 3) asserts that no method of a registered
+//!   trait, in a production impl or in the trait's own default, returns its
+//!   accepting answer without reading an input or `self`. Spec
+//!   `17-persistence-and-storage.md` §17.17.2 SCP-CAPSEL-8010 calls such an arm
+//!   a security nullifier ("it keeps answering, and its answer no longer
+//!   carries the guarantee"), and SCP-CAPSEL-8012 forbids one in a shipped
+//!   artifact.
+//! - Neither gate decides whether a body that reads its inputs is a real
+//!   implementation. Review decides that.
 //!
 //! # Which traits count
 //!
@@ -30,32 +33,54 @@
 //! the path written in `impl Trait for Type`, so every same-named trait falls in
 //! and the set can only grow.
 //!
+//! The registry also records, for every method each registered trait's
+//! definition declares, the answer that accepts ([`Accepts`]): `Ok(..)` for a
+//! `Result` whose payload carries no verdict, the accepting payload for a
+//! verdict inside a `Result`, and the literal for a bare verdict
+//! (`is_revoked` → `false`, `check_revocation` → `None`, `verify` → `true`). A
+//! method whose value is a declaration fixed by the implementing type, or an
+//! accessor, has no accepting answer. `registry_resolves_in_the_scanned_tree`
+//! fails when a definition declares a method the table does not list, so the
+//! table is closed by construction.
+//!
 //! # The detector's criterion
 //!
-//! A method is a security nullifier when all three conjuncts hold:
+//! A method body is a security nullifier when all four hold:
 //!
-//! 1. it takes `self` in some form and reads neither `self` nor `Self` outside
-//!    the receiver, so it consults no backing resource;
-//! 2. it reads none of its non-receiver parameters, and its body is inert:
-//!    every statement and expression comes from the closed whitelist in
-//!    [`expr_is_inert`] (literals, paths, aggregates of those, and the
+//! 1. the method takes `self` and its body reads no input: neither `self`,
+//!    `Self`, nor a parameter whose name does not start with `_`. A value is
+//!    read when it reaches the returned value or a call other than a logging or
+//!    formatting macro. These spellings read nothing, and are indicators of
+//!    that criterion rather than its definition: `let _ = p`, a `let` binding
+//!    whose names all start with `_`, `_ = p`, `drop(p)`, and a use only inside
+//!    a logging macro (`tracing`, `log`, `println`, `eprintln`) or inside a
+//!    formatting macro (`format`, `format_args`, `dbg`) whose value is
+//!    discarded. A parameter is matched as a path expression or a macro token,
+//!    never as a field or method name;
+//! 2. its body is inert: every statement and expression comes from the closed
+//!    whitelist in [`expr_is_inert`] (literals, paths, aggregates of those, the
 //!    argument-transparent constructors `Ok`, `Err`, `Some`, `default`, `new`
-//!    and `pin`), so drawing from `OsRng`, awaiting a future, invoking a macro
-//!    with tokens, or calling anything else counts as consulting something;
-//! 3. its return type is fallible, every value it can produce constructs
-//!    `Ok(..)`, nothing in it constructs `Err(..)`, it has no `?`, and no `Ok`
-//!    payload is `None`.
+//!    and `pin`, `drop`, `?`, and the discarding forms above), so drawing from
+//!    `OsRng`, awaiting a future, invoking a macro with tokens, or calling
+//!    anything else counts as consulting something;
+//! 3. nothing in it constructs `Err(..)` and it has no `?`;
+//! 4. every value it can produce is the method's accepting answer.
 //!
-//! `Ok(None)` is the protocol-supported absent state and `Err(..)` fails closed;
-//! ADR-062 §Decision 5 rules `NoOpRelayQuerier::query` honest on that ground.
-//! No identifier name and no return-value spelling decides anything:
+//! `Ok(None)` is the protocol-supported absent state, so `..` inside `Ok(..)`
+//! never matches `None`; ADR-062 §Decision 5 rules `NoOpRelayQuerier::query`
+//! honest on that ground. A constant refusal (`Ok(false)` from a verifier) is
+//! not an accepting answer. No identifier name decides anything:
 //! `Ok(Default::default())`, a value bound to a local first, `async { Ok(()) }`
-//! and `Box::pin(async move { Ok(()) })` all reduce to the same structure.
+//! and `Box::pin(async move { Ok(()) })` all reduce to the same structure. A
+//! method missing from the table, which happens only for a same-named trait
+//! defined outside the scanned crates, takes `Ok(..)` when it returns a
+//! `Result` and is not judged otherwise.
 //!
 //! **The boundary the detector does not cross.** It reads one method body at a
 //! time. A method that delegates its fabrication to a helper, `Ok(fabricate())`,
-//! performs a call, so its body is not inert and it passes. The ratchet below
-//! sees that impl exist; the failure-path tests see what it returns.
+//! performs a call, so its body is not inert and it passes; so does a body that
+//! reads a parameter and then ignores what it read. The inventory records that
+//! impl and the methods it defines, and review decides whether it is real.
 //!
 //! # Production build
 //!
@@ -79,8 +104,15 @@
 //! follows `mod` declarations, honouring `#[path]`. That gate proves the list
 //! equals what shipped artifacts reach, so a crate added to a shipped graph
 //! widens both gates here with no edit. A `mod` declaration the walk cannot
-//! resolve fails the scan rather than dropping the subtree. An impl a macro
-//! expands to is not seen, because `syn` does not expand macros.
+//! resolve fails the scan rather than dropping the subtree.
+//!
+//! `syn` does not expand macros, so a macro is a region the walk cannot parse.
+//! The scan fails on a production macro definition or invocation whose tokens
+//! hold `impl`, then a registered trait name, then `for`. An `include!` of a
+//! literal path inside the repository is walked as part of the including
+//! module. Every other production `include!` (generated code under `OUT_DIR`,
+//! binding scaffolding) is recorded in the inventory by file and invocation, so
+//! a new one fails until a human records it with a reason.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -92,104 +124,480 @@ use syn::ext::IdentExt;
 // The registry
 // ===========================================================================
 
-/// One provider capability and the trait names that express it.
+/// A method's accepting answer: the value that grants what the capability
+/// guards when the method returns it.
+#[derive(Clone, Copy)]
+enum Accepts {
+    /// An expression pattern ([`answer_matches`]): `..` matches any value but
+    /// `None`; a call, struct or path matches by its last path segment, a
+    /// struct pattern constraining only the fields it names; a literal matches
+    /// itself.
+    Answer(&'static str),
+    /// The method's value is a declaration fixed by the implementing type (the
+    /// kind of custody a backend is) or an accessor, so a constant is its
+    /// correct implementation and no answer accepts more than another.
+    Nothing,
+}
+
+/// The accepting answer of a `Result` whose payload carries no verdict.
+const OK: Accepts = Accepts::Answer("Ok(..)");
+/// The accepting answer of a reading, such as a clock's: any constant.
+const ANY: Accepts = Accepts::Answer("..");
+/// No accepting answer.
+const NOTHING: Accepts = Accepts::Nothing;
+
+/// One registered trait name and the accepting answer of each method that a
+/// definition of that name declares. Same-named definitions share one entry,
+/// whose methods are the union of theirs.
+struct RegisteredTrait {
+    name: &'static str,
+    methods: &'static [(&'static str, Accepts)],
+}
+
+/// One provider capability and the traits that express it.
 struct CapabilityTraits {
     /// The capability, as §17.17 or the validation pipeline names it.
     capability: &'static str,
-    /// Trait names, matched on the last path segment of the implemented trait.
-    traits: &'static [&'static str],
+    traits: &'static [RegisteredTrait],
 }
 
 /// The production-capability traits. Membership is a human decision recorded
 /// here; the module docs state the criterion. `NonceTracker` is not
 /// registered yet: spec 07 §7.2.1 step 9 requires nonce tracking at every
 /// gate call, while the broadcast-subscribe and saga-rebind paths construct a
-/// tracker that checks nothing for re-presented grants, and that contradiction
-/// is settled before the trait joins this list.
+/// tracker that checks nothing for re-presented grants, and the change that
+/// makes those trackers real registers the trait.
 const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
     CapabilityTraits {
         capability: "client storage (§17.6)",
-        traits: &["Storage", "EncryptedStorage", "StorageProvider"],
+        traits: &[
+            RegisteredTrait {
+                name: "Storage",
+                methods: &[
+                    ("get", OK),
+                    ("put", OK),
+                    ("store", OK),
+                    ("retrieve", OK),
+                    ("delete", OK),
+                    ("list_keys", OK),
+                    ("delete_prefix", OK),
+                    ("exists", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "EncryptedStorage",
+                methods: &[],
+            },
+            RegisteredTrait {
+                name: "StorageProvider",
+                methods: &[
+                    ("get", OK),
+                    ("set", OK),
+                    ("delete", OK),
+                    ("list_keys", OK),
+                    ("delete_prefix", OK),
+                    ("exists", OK),
+                ],
+            },
+        ],
     },
     CapabilityTraits {
         capability: "relay blob storage (§17.7)",
-        traits: &["BlobStorage", "ColdTierProvider"],
+        traits: &[
+            RegisteredTrait {
+                name: "BlobStorage",
+                methods: &[
+                    ("store", OK),
+                    ("get", OK),
+                    ("query", OK),
+                    ("delete", OK),
+                    ("set_branches", OK),
+                    ("purge_expired", OK),
+                    ("count", OK),
+                    ("store_streaming", OK),
+                    ("get_streaming", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "ColdTierProvider",
+                methods: &[("fetch_inclusion_proof", OK)],
+            },
+        ],
     },
     CapabilityTraits {
         capability: "identity resolution (§3.10)",
         traits: &[
-            "DidResolver",
-            "DhtClient",
-            "SequenceStore",
-            "RelayPublisher",
-            "DidPublisher",
-            "DidMethod",
-            "IdentityBackend",
-            "HealingPublisher",
-            "ActiveKeyResolver",
-            "PublicRecordStore",
+            RegisteredTrait {
+                name: "DidResolver",
+                methods: &[
+                    ("resolve", OK),
+                    ("resolve_public_key", OK),
+                    ("resolve_public_key_by_kid", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "DhtClient",
+                methods: &[("publish", OK), ("resolve", OK)],
+            },
+            RegisteredTrait {
+                name: "SequenceStore",
+                methods: &[("load", OK), ("store", OK)],
+            },
+            RegisteredTrait {
+                name: "RelayPublisher",
+                methods: &[("publish", OK)],
+            },
+            RegisteredTrait {
+                name: "DidPublisher",
+                methods: &[("publish", OK), ("initialize_sequence", OK)],
+            },
+            RegisteredTrait {
+                name: "DidMethod",
+                methods: &[
+                    ("dht_client", NOTHING),
+                    ("create", OK),
+                    ("verify", Accepts::Answer("true")),
+                    ("publish", OK),
+                    ("initialize_sequence", OK),
+                    ("resolve", OK),
+                    ("rotate", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "IdentityBackend",
+                methods: &[
+                    ("resolve", OK),
+                    (
+                        "read_service_record",
+                        Accepts::Answer("Ok(Adopted { record: .. })"),
+                    ),
+                    ("read_policy", OK),
+                    ("node_list", Accepts::Answer("Some(..)")),
+                    ("observe", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "HealingPublisher",
+                methods: &[("heal", OK)],
+            },
+            RegisteredTrait {
+                name: "ActiveKeyResolver",
+                methods: &[("resolve_active_key", OK)],
+            },
+            RegisteredTrait {
+                name: "PublicRecordStore",
+                methods: &[("admit", OK), ("store_ttl", OK)],
+            },
         ],
     },
     CapabilityTraits {
         capability: "relay querier (§3.10.2)",
-        traits: &["MultiRelayQuerier"],
+        traits: &[RegisteredTrait {
+            name: "MultiRelayQuerier",
+            methods: &[("query", OK)],
+        }],
     },
     CapabilityTraits {
         capability: "key custody (§17.8)",
         traits: &[
-            "KeyCustody",
-            "PreRotationCustody",
-            "NextSetCustody",
-            "KeyCustodyProvider",
-            "KeyEventSigner",
-            "KeyAgreementCustody",
-            "WrappingCustody",
-            "CustodyRecordStore",
-            "RecoveryBackend",
-            "RecoveryHandleStore",
-            "RecoveryEventStore",
-            "RecoveryRecordStore",
-            "CredentialBlobProvider",
-            "CredentialBlobHost",
+            RegisteredTrait {
+                name: "KeyCustody",
+                methods: &[
+                    ("generate_keypair", OK),
+                    ("generate_key_event_keypair", OK),
+                    ("generate_identity_keypair", OK),
+                    ("sign", OK),
+                    ("public_key", OK),
+                    ("destroy_key", OK),
+                    ("dh_agree", OK),
+                    ("derive_pseudonym", OK),
+                    ("derive_rotatable_pseudonym", OK),
+                    ("custody_type", NOTHING),
+                    ("import_ed25519_signing_key", OK),
+                    ("generate_ephemeral_ed25519_seed", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "PreRotationCustody",
+                methods: &[
+                    ("store_committed_pre_rotation_key", OK),
+                    ("reveal_public_key", OK),
+                    ("destroy_after_migration", OK),
+                    ("custody_kind", NOTHING),
+                ],
+            },
+            RegisteredTrait {
+                name: "NextSetCustody",
+                methods: &[
+                    ("generate", OK),
+                    ("reveal_public_key", OK),
+                    ("destroy", OK),
+                    ("seal_backup", OK),
+                    ("restore", OK),
+                    ("custody_kind", NOTHING),
+                    ("copyable_declaration", NOTHING),
+                    ("custody_id", ANY),
+                ],
+            },
+            RegisteredTrait {
+                name: "KeyCustodyProvider",
+                methods: &[
+                    ("sign", OK),
+                    ("get_public_key", OK),
+                    ("destroy_key", OK),
+                    ("generate_keypair", OK),
+                    ("dh_agree", OK),
+                    ("derive_pseudonym", OK),
+                    ("derive_rotatable_pseudonym", OK),
+                    ("custody_type", NOTHING),
+                ],
+            },
+            RegisteredTrait {
+                name: "KeyEventSigner",
+                methods: &[("sign_change", OK), ("sign_probe", OK)],
+            },
+            RegisteredTrait {
+                name: "KeyAgreementCustody",
+                methods: &[("public_key", OK), ("dh_agree", OK)],
+            },
+            RegisteredTrait {
+                name: "WrappingCustody",
+                methods: &[("generate_hpke_p256", OK), ("destroy_key", OK)],
+            },
+            RegisteredTrait {
+                name: "CustodyRecordStore",
+                methods: &[("put", OK), ("get", OK), ("remove", OK)],
+            },
+            RegisteredTrait {
+                name: "RecoveryBackend",
+                methods: &[
+                    ("mls_update", OK),
+                    ("revoke_ucans", OK),
+                    ("rotate_key_packages", OK),
+                    ("notify_contacts", Accepts::Answer("true")),
+                    ("rotate_psk", Accepts::Answer("true")),
+                ],
+            },
+            RegisteredTrait {
+                name: "RecoveryHandleStore",
+                methods: &[
+                    ("read_entry", Accepts::Answer("Reached(..)")),
+                    ("write_entry", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "RecoveryEventStore",
+                methods: &[
+                    ("read_event", Accepts::Answer("Reached(..)")),
+                    ("write_event", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "RecoveryRecordStore",
+                methods: &[
+                    ("read_record", Accepts::Answer("Reached(..)")),
+                    ("write_record", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "CredentialBlobProvider",
+                methods: &[
+                    ("read_blob", OK),
+                    ("write_blob", Accepts::Answer("Ok(Landed)")),
+                ],
+            },
+            RegisteredTrait {
+                name: "CredentialBlobHost",
+                methods: &[
+                    ("read_blob", OK),
+                    ("write_blob", Accepts::Answer("Ok(Landed)")),
+                ],
+            },
         ],
     },
     CapabilityTraits {
         capability: "device attestation",
-        traits: &["DeviceAttestation", "DeviceAttestationProvider"],
+        traits: &[
+            RegisteredTrait {
+                name: "DeviceAttestation",
+                methods: &[("attest", OK), ("verify", Accepts::Answer("Ok(true)"))],
+            },
+            RegisteredTrait {
+                name: "DeviceAttestationProvider",
+                methods: &[("attest", OK), ("assert_request", OK)],
+            },
+        ],
     },
     CapabilityTraits {
         capability: "push (§17.17.5)",
         traits: &[
-            "PushSignatureVerifier",
-            "Push",
-            "PushProvider",
-            "PushRelayPublisher",
+            RegisteredTrait {
+                name: "PushSignatureVerifier",
+                methods: &[("verify", OK)],
+            },
+            RegisteredTrait {
+                name: "Push",
+                methods: &[("register", OK), ("handle_notification", OK)],
+            },
+            RegisteredTrait {
+                name: "PushProvider",
+                methods: &[("register_push", OK), ("handle_notification", OK)],
+            },
+            RegisteredTrait {
+                name: "PushRelayPublisher",
+                methods: &[("publish", OK)],
+            },
         ],
     },
     CapabilityTraits {
         capability: "retained capability state",
         traits: &[
-            "ContextPersistence",
-            "SagaJournal",
-            "EventLogPersistence",
-            "RelayPersistence",
-            "RelayContactStore",
-            "OpenMlsStorageAdapter",
-            "TrustProtocolRepository",
-            "AdapterCredentialStore",
+            RegisteredTrait {
+                name: "ContextPersistence",
+                methods: &[
+                    ("persist_context", OK),
+                    ("load_context", OK),
+                    ("delete_context", OK),
+                    ("list_persisted_contexts", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "SagaJournal",
+                methods: &[
+                    ("append", OK),
+                    ("load_unresolved", OK),
+                    ("mark_resolved", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "EventLogPersistence",
+                methods: &[
+                    ("persist_unit", OK),
+                    ("replace", OK),
+                    ("load_entries", OK),
+                    ("delete_entries", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "RelayPersistence",
+                methods: &[
+                    ("persist_subscription", OK),
+                    ("remove_subscription", OK),
+                    ("load_subscribed_routing_ids", OK),
+                    ("persist_rate_limit", OK),
+                    ("load_rate_limit", OK),
+                    ("clear_all", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "RelayContactStore",
+                methods: &[
+                    ("store_last_relay_contact", OK),
+                    ("load_last_relay_contact", OK),
+                    ("delete_last_relay_contact", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "OpenMlsStorageAdapter",
+                methods: &[("store", OK), ("retrieve", OK), ("delete", OK)],
+            },
+            RegisteredTrait {
+                name: "TrustProtocolRepository",
+                methods: &[
+                    ("get_cached_attestations", OK),
+                    ("store_cached_attestation", OK),
+                    ("get_revocation_state", OK),
+                    ("add_revocations", OK),
+                    ("get_challenge_results", OK),
+                    ("store_challenge_result", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "AdapterCredentialStore",
+                methods: &[
+                    ("store_adapter_credential", OK),
+                    ("load_adapter_credential", OK),
+                    ("list_adapter_credentials", OK),
+                    ("remove_adapter_credential", OK),
+                ],
+            },
         ],
     },
     CapabilityTraits {
         capability: "UCAN validation slots (spec 07 §7.2.1)",
         traits: &[
-            "RevocationChecker",
-            "AttestationRevocationChecker",
-            "ProofResolver",
+            RegisteredTrait {
+                name: "RevocationChecker",
+                methods: &[("is_revoked", Accepts::Answer("false"))],
+            },
+            RegisteredTrait {
+                name: "AttestationRevocationChecker",
+                methods: &[("check_revocation", Accepts::Answer("None"))],
+            },
+            RegisteredTrait {
+                name: "ProofResolver",
+                methods: &[("resolve_proof", OK)],
+            },
+        ],
+    },
+    CapabilityTraits {
+        capability: "invitation auto-accept trust (§5.12.2)",
+        traits: &[RegisteredTrait {
+            name: "TrustOracle",
+            methods: &[("satisfies_trust", Accepts::Answer("true"))],
+        }],
+    },
+    CapabilityTraits {
+        capability: "wall-clock and monotonic time (UCAN expiry, nonce freshness)",
+        traits: &[
+            RegisteredTrait {
+                name: "Clock",
+                methods: &[("now_secs", ANY), ("now_millis", ANY)],
+            },
+            RegisteredTrait {
+                name: "MonotonicClock",
+                methods: &[("monotonic_millis", ANY)],
+            },
         ],
     },
     CapabilityTraits {
         capability: "other construction-time providers",
-        traits: &["TlsProvider", "PaymentAdapter", "PaymentVerifier"],
+        traits: &[
+            RegisteredTrait {
+                name: "TlsProvider",
+                methods: &[
+                    ("provision", OK),
+                    ("challenges", NOTHING),
+                    ("needs_challenge_listener", NOTHING),
+                ],
+            },
+            RegisteredTrait {
+                name: "PaymentAdapter",
+                methods: &[
+                    ("adapter_id", NOTHING),
+                    ("capabilities", NOTHING),
+                    ("authorize", OK),
+                    ("capture", OK),
+                    ("void", OK),
+                    ("verify_authorization", OK),
+                    (
+                        "verify",
+                        Accepts::Answer("Ok(VerificationResult { valid: true })"),
+                    ),
+                    ("refund", OK),
+                ],
+            },
+            RegisteredTrait {
+                name: "PaymentVerifier",
+                methods: &[
+                    ("adapter_id", NOTHING),
+                    (
+                        "verify",
+                        Accepts::Answer("Ok(VerificationResult { valid: true })"),
+                    ),
+                ],
+            },
+        ],
     },
 ];
 
@@ -209,47 +617,129 @@ const TRAITS_WITHOUT_PRODUCTION_IMPLS: &[&str] = &[
     "PushProvider",
 ];
 
-/// Every registered trait name.
-fn registered_trait_names() -> BTreeSet<String> {
-    CAPABILITY_TRAITS
-        .iter()
-        .flat_map(|c| c.traits.iter().map(|t| (*t).to_owned()))
-        .collect()
+/// The registry with every accepting answer parsed.
+struct Registry {
+    /// Trait name to method name to its accepting answer, `None` for a method
+    /// with none.
+    answers: BTreeMap<String, BTreeMap<String, Option<syn::Expr>>>,
+    /// `Ok(..)`, the answer of a `Result` method the table does not list.
+    ok_any: syn::Expr,
+}
+
+impl Registry {
+    /// Parses [`CAPABILITY_TRAITS`], failing on a repeated trait or method and
+    /// on an answer that is not an expression.
+    fn load() -> Result<Self, String> {
+        let mut answers: BTreeMap<String, BTreeMap<String, Option<syn::Expr>>> = BTreeMap::new();
+        for registered in CAPABILITY_TRAITS.iter().flat_map(|c| c.traits.iter()) {
+            if answers.contains_key(registered.name) {
+                return Err(format!("`{}` is registered twice", registered.name));
+            }
+            let mut methods = BTreeMap::new();
+            for (method, accepts) in registered.methods {
+                let answer = match accepts {
+                    Accepts::Answer(text) => Some(parse_answer(text)?),
+                    Accepts::Nothing => None,
+                };
+                if methods.insert((*method).to_owned(), answer).is_some() {
+                    return Err(format!("`{}::{method}` is listed twice", registered.name));
+                }
+            }
+            answers.insert(registered.name.to_owned(), methods);
+        }
+        Ok(Self {
+            answers,
+            ok_any: parse_answer("Ok(..)")?,
+        })
+    }
+
+    fn contains(&self, trait_name: &str) -> bool {
+        self.answers.contains_key(trait_name)
+    }
+
+    fn names(&self) -> BTreeSet<String> {
+        self.answers.keys().cloned().collect()
+    }
+
+    /// The accepting answer of one method, or `None` when it has none.
+    fn answer(&self, trait_name: &str, method: &str, sig: &syn::Signature) -> Option<&syn::Expr> {
+        self.answers
+            .get(trait_name)
+            .and_then(|m| m.get(method))
+            .map_or_else(
+                || returns_result(sig).then_some(&self.ok_any),
+                Option::as_ref,
+            )
+    }
+}
+
+fn parse_answer(text: &str) -> Result<syn::Expr, String> {
+    syn::parse_str(text).map_err(|err| format!("accepting answer `{text}` does not parse: {err}"))
 }
 
 /// The capability a registered trait expresses, for a failure message.
 fn capability_of(trait_name: &str) -> &'static str {
     CAPABILITY_TRAITS
         .iter()
-        .find(|c| c.traits.contains(&trait_name))
+        .find(|c| c.traits.iter().any(|t| t.name == trait_name))
         .map_or("unregistered", |c| c.capability)
 }
 
-// ===========================================================================
-// Conjuncts 1 and 2: does the method read anything?
-// ===========================================================================
-
-/// Finds a reference to any identifier in a target set, including inside
-/// macro token streams, which `syn::visit` does not parse. A method whose only
-/// read of `self` sits inside `format!("{}", self.name)` would otherwise look
-/// constant. A macro that builds an identifier from sub-tokens evades it.
-struct IdentUseScanner<'a> {
-    targets: &'a HashSet<String>,
-    found: bool,
-}
-
-impl syn::visit::Visit<'_> for IdentUseScanner<'_> {
-    fn visit_ident(&mut self, ident: &syn::Ident) {
-        if self.targets.contains(&ident.to_string()) {
-            self.found = true;
+/// Each registered method a scanned definition declares and the table does not
+/// list, then each listed method no scanned definition declares.
+fn answer_table_differences(
+    defined: &BTreeMap<String, BTreeSet<String>>,
+    registry: &Registry,
+) -> (Vec<String>, Vec<String>) {
+    let mut unlisted = Vec::new();
+    let mut stale = Vec::new();
+    for (name, methods) in &registry.answers {
+        let declared = defined.get(name);
+        for method in declared.into_iter().flatten() {
+            if !methods.contains_key(method) {
+                unlisted.push(format!("{name}::{method}"));
+            }
+        }
+        for method in methods.keys() {
+            if !declared.is_some_and(|d| d.contains(method)) {
+                stale.push(format!("{name}::{method}"));
+            }
         }
     }
+    (unlisted, stale)
+}
 
-    fn visit_macro(&mut self, m: &syn::Macro) {
-        if tokens_use_ident(m.tokens.clone(), self.targets) {
-            self.found = true;
-        }
-        syn::visit::visit_macro(self, m);
+// ===========================================================================
+// Conjunct 1: does the body read an input?
+// ===========================================================================
+
+/// What a macro's expansion does with its tokens, by its last path segment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MacroKind {
+    /// Writes a log line and evaluates to `()`.
+    Logging,
+    /// Builds a formatted value, which a statement or a `let _` discards.
+    Formatting,
+    /// Anything else, which can expand to any code.
+    Other,
+}
+
+fn macro_kind(path: &syn::Path) -> MacroKind {
+    const LOGGING: &[&str] = &[
+        "trace", "debug", "info", "warn", "error", "event", "println", "eprintln", "print",
+        "eprint",
+    ];
+    const FORMATTING: &[&str] = &["format", "format_args", "dbg"];
+    let Some(last) = path.segments.last() else {
+        return MacroKind::Other;
+    };
+    let name = last.ident.to_string();
+    if LOGGING.contains(&name.as_str()) {
+        MacroKind::Logging
+    } else if FORMATTING.contains(&name.as_str()) {
+        MacroKind::Formatting
+    } else {
+        MacroKind::Other
     }
 }
 
@@ -260,31 +750,6 @@ fn tokens_use_ident(stream: proc_macro2::TokenStream, targets: &HashSet<String>)
         proc_macro2::TokenTree::Group(group) => tokens_use_ident(group.stream(), targets),
         _ => false,
     })
-}
-
-/// Reports whether the method names any identifier in `targets` in its body,
-/// its generics, its return type, or the types of its non-receiver inputs.
-fn method_reads_any(method: &syn::ImplItemFn, targets: &HashSet<String>) -> bool {
-    let mut scanner = IdentUseScanner {
-        targets,
-        found: false,
-    };
-    syn::visit::Visit::visit_block(&mut scanner, &method.block);
-    syn::visit::Visit::visit_generics(&mut scanner, &method.sig.generics);
-    syn::visit::Visit::visit_return_type(&mut scanner, &method.sig.output);
-    for input in &method.sig.inputs {
-        if let syn::FnArg::Typed(pat_type) = input {
-            syn::visit::Visit::visit_type(&mut scanner, &pat_type.ty);
-        }
-    }
-    scanner.found
-}
-
-/// Conjunct 1: the method takes `self` and reads neither `self` nor `Self`.
-fn conjunct_ignores_self(method: &syn::ImplItemFn) -> bool {
-    let has_receiver = matches!(method.sig.inputs.first(), Some(syn::FnArg::Receiver(_)));
-    let targets: HashSet<String> = ["self", "Self"].iter().map(|s| (*s).to_owned()).collect();
-    has_receiver && !method_reads_any(method, &targets)
 }
 
 /// Collects every identifier a pattern binds.
@@ -299,38 +764,199 @@ fn pattern_bindings(pat: &syn::Pat, out: &mut HashSet<String>) {
     syn::visit::Visit::visit_pat(&mut BindingScanner(out), pat);
 }
 
-/// Conjunct 2: the method reads none of its non-receiver parameters, and its
-/// body is inert. An underscore-prefixed binding is the compiler-sanctioned
-/// spelling of "not read", so it contributes nothing to search for.
-fn conjunct_ignores_parameters(method: &syn::ImplItemFn) -> bool {
-    let mut bindings = HashSet::new();
-    for input in &method.sig.inputs {
-        if let syn::FnArg::Typed(pat_type) = input {
-            pattern_bindings(&pat_type.pat, &mut bindings);
+/// Reports whether an expression only names a value: a path, a reference, a
+/// field, a cast or a tuple of those. Such a value reaches nothing by being
+/// written down.
+fn is_pure_alias(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Path(_) => true,
+        syn::Expr::Reference(r) => is_pure_alias(&r.expr),
+        syn::Expr::Paren(p) => is_pure_alias(&p.expr),
+        syn::Expr::Group(g) => is_pure_alias(&g.expr),
+        syn::Expr::Cast(c) => is_pure_alias(&c.expr),
+        syn::Expr::Field(f) => is_pure_alias(&f.base),
+        syn::Expr::Tuple(t) => t.elems.iter().all(is_pure_alias),
+        _ => false,
+    }
+}
+
+/// Reports whether discarding this expression's value discards everything it
+/// read: a pure alias, or a logging or formatting macro.
+fn is_discarded_form(expr: &syn::Expr) -> bool {
+    is_pure_alias(expr)
+        || matches!(expr, syn::Expr::Macro(m) if macro_kind(&m.mac.path) != MacroKind::Other)
+}
+
+/// Reports whether a call is `drop(..)`, `mem::drop(..)` or `std::mem::drop(..)`.
+fn is_drop_call(call: &syn::ExprCall) -> bool {
+    let syn::Expr::Path(path_expr) = call.func.as_ref() else {
+        return false;
+    };
+    let segments: Vec<String> = path_expr
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    segments.split_last().is_some_and(|(last, rest)| {
+        last == "drop"
+            && rest
+                .iter()
+                .all(|s| ["std", "core", "mem"].contains(&s.as_str()))
+    })
+}
+
+/// Finds a read of `self`, `Self` or a target parameter in a method body. A
+/// read is a use whose value can reach the returned value or a call; the
+/// discarding forms the module docs list are skipped, and a `let` that only
+/// renames a target makes the new name a target.
+struct ReadScanner {
+    targets: HashSet<String>,
+    found: bool,
+}
+
+impl ReadScanner {
+    fn reads(&self, expr: &syn::Expr) -> bool {
+        let mut sub = Self {
+            targets: self.targets.clone(),
+            found: false,
+        };
+        syn::visit::Visit::visit_expr(&mut sub, expr);
+        sub.found
+    }
+}
+
+impl syn::visit::Visit<'_> for ReadScanner {
+    fn visit_ident(&mut self, ident: &syn::Ident) {
+        if ident == "Self" {
+            self.found = true;
         }
     }
-    bindings.retain(|b| !b.starts_with('_'));
-    let mut scanner = IdentUseScanner {
-        targets: &bindings,
+
+    fn visit_expr_path(&mut self, node: &syn::ExprPath) {
+        if node.qself.is_none()
+            && node
+                .path
+                .get_ident()
+                .is_some_and(|ident| self.targets.contains(&ident.to_string()))
+        {
+            self.found = true;
+        }
+        syn::visit::visit_expr_path(self, node);
+    }
+
+    fn visit_local(&mut self, local: &syn::Local) {
+        let Some(init) = &local.init else {
+            return;
+        };
+        let mut names = HashSet::new();
+        pattern_bindings(&local.pat, &mut names);
+        names.retain(|name| !name.starts_with('_'));
+        // `let _ = p;` and `let _x = format!(..);` send the value nowhere.
+        let discarded = names.is_empty() && is_discarded_form(&init.expr);
+        if !discarded && is_pure_alias(&init.expr) {
+            if self.reads(&init.expr) {
+                self.targets.extend(names);
+            }
+        } else if !discarded {
+            syn::visit::Visit::visit_expr(self, &init.expr);
+        }
+        if let Some((_, diverge)) = &init.diverge {
+            syn::visit::Visit::visit_expr(self, diverge);
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &syn::Stmt) {
+        let discarded = match stmt {
+            syn::Stmt::Macro(m) => macro_kind(&m.mac.path) != MacroKind::Other,
+            syn::Stmt::Expr(syn::Expr::Macro(m), Some(_)) => {
+                macro_kind(&m.mac.path) != MacroKind::Other
+            }
+            _ => false,
+        };
+        if !discarded {
+            syn::visit::visit_stmt(self, stmt);
+        }
+    }
+
+    fn visit_expr_assign(&mut self, node: &syn::ExprAssign) {
+        if matches!(node.left.as_ref(), syn::Expr::Infer(_)) && is_discarded_form(&node.right) {
+            return;
+        }
+        syn::visit::visit_expr_assign(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &syn::ExprCall) {
+        if is_drop_call(node) && node.args.iter().all(is_pure_alias) {
+            return;
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+
+    fn visit_macro(&mut self, mac: &syn::Macro) {
+        if macro_kind(&mac.path) == MacroKind::Logging {
+            return;
+        }
+        let mut targets = self.targets.clone();
+        targets.insert("Self".to_owned());
+        if tokens_use_ident(mac.tokens.clone(), &targets) {
+            self.found = true;
+        }
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
+/// Conjunct 1: the body reads `self`, `Self`, or a parameter whose name does
+/// not start with `_`. Only the body is searched, so `Self::Error` in the
+/// signature reads nothing.
+fn body_reads_an_input(sig: &syn::Signature, block: &syn::Block) -> bool {
+    let mut targets = HashSet::from(["self".to_owned()]);
+    for input in &sig.inputs {
+        if let syn::FnArg::Typed(pat_type) = input {
+            pattern_bindings(&pat_type.pat, &mut targets);
+        }
+    }
+    targets.retain(|t| !t.starts_with('_'));
+    let mut scanner = ReadScanner {
+        targets,
         found: false,
     };
-    syn::visit::Visit::visit_block(&mut scanner, &method.block);
-    !scanner.found && block_is_inert(&method.block)
+    syn::visit::Visit::visit_block(&mut scanner, block);
+    scanner.found
 }
+
+// ===========================================================================
+// Conjunct 2: is the body inert?
+// ===========================================================================
 
 /// Reports whether a block manufactures its value without consulting anything.
 fn block_is_inert(block: &syn::Block) -> bool {
     block.stmts.iter().all(|stmt| match stmt {
         // `let x = <inert>;` binds a constant; `let … else` is a fallible
         // destructure, so it is an operation.
-        syn::Stmt::Local(local) => local
+        syn::Stmt::Local(local) => local.init.as_ref().is_some_and(|init| {
+            init.diverge.is_none() && (expr_is_inert(&init.expr) || local_discards(local))
+        }),
+        syn::Stmt::Expr(expr, semi) => {
+            expr_is_inert(expr)
+                || (semi.is_some()
+                    && matches!(expr, syn::Expr::Macro(m) if macro_kind(&m.mac.path) != MacroKind::Other))
+        }
+        syn::Stmt::Macro(m) => macro_kind(&m.mac.path) != MacroKind::Other,
+        // A nested item is not a constant-making form.
+        syn::Stmt::Item(_) => false,
+    })
+}
+
+/// Reports whether a `let` binds only `_`-prefixed names to a discarded form.
+fn local_discards(local: &syn::Local) -> bool {
+    let mut names = HashSet::new();
+    pattern_bindings(&local.pat, &mut names);
+    names.iter().all(|name| name.starts_with('_'))
+        && local
             .init
             .as_ref()
-            .is_some_and(|init| init.diverge.is_none() && expr_is_inert(&init.expr)),
-        syn::Stmt::Expr(expr, _) => expr_is_inert(expr),
-        // A nested item or a statement macro is not a constant-making form.
-        syn::Stmt::Item(_) | syn::Stmt::Macro(_) => false,
-    })
+            .is_some_and(|init| is_discarded_form(&init.expr))
 }
 
 /// Reports whether an expression can produce a value without consulting
@@ -339,12 +965,13 @@ fn block_is_inert(block: &syn::Block) -> bool {
 ///
 /// **A positive whitelist, closed by construction.** It names the forms that
 /// manufacture a constant and rejects every other form, including every
-/// method call, every `.await`, every macro carrying tokens, and every call
-/// whose callee's last segment is not one of the six argument-transparent
-/// constructors. Their arguments must be inert too, so
-/// `Zeroizing::new(OsRng.gen())` is not inert although `new` is permitted.
+/// method call, every `.await`, every macro carrying tokens other than a
+/// logging macro, and every call whose callee's last segment is not one of the
+/// argument-transparent constructors or `drop`. Their arguments must be inert
+/// too, so `Zeroizing::new(OsRng.gen())` is not inert although `new` is
+/// permitted.
 fn expr_is_inert(expr: &syn::Expr) -> bool {
-    const TRANSPARENT_CONSTRUCTORS: &[&str] = &["Ok", "Err", "Some", "default", "new", "pin"];
+    const INERT_CALLEES: &[&str] = &["Ok", "Err", "Some", "default", "new", "pin", "drop"];
 
     match expr {
         syn::Expr::Lit(_) | syn::Expr::Path(_) => true,
@@ -359,6 +986,7 @@ fn expr_is_inert(expr: &syn::Expr) -> bool {
         syn::Expr::Cast(c) => expr_is_inert(&c.expr),
         syn::Expr::Paren(p) => expr_is_inert(&p.expr),
         syn::Expr::Group(g) => expr_is_inert(&g.expr),
+        syn::Expr::Try(t) => expr_is_inert(&t.expr),
         syn::Expr::Block(b) => block_is_inert(&b.block),
         syn::Expr::Async(a) => block_is_inert(&a.block),
         syn::Expr::Unsafe(u) => block_is_inert(&u.block),
@@ -367,6 +995,11 @@ fn expr_is_inert(expr: &syn::Expr) -> bool {
         syn::Expr::Binary(b) => expr_is_inert(&b.left) && expr_is_inert(&b.right),
         syn::Expr::Field(f) => expr_is_inert(&f.base),
         syn::Expr::Index(i) => expr_is_inert(&i.expr) && expr_is_inert(&i.index),
+        // `_ = <value>;` discards the value.
+        syn::Expr::Assign(a) => {
+            matches!(a.left.as_ref(), syn::Expr::Infer(_))
+                && (expr_is_inert(&a.right) || is_discarded_form(&a.right))
+        }
         syn::Expr::If(if_expr) => {
             expr_is_inert(&if_expr.cond)
                 && block_is_inert(&if_expr.then_branch)
@@ -382,19 +1015,25 @@ fn expr_is_inert(expr: &syn::Expr) -> bool {
             let syn::Expr::Path(path_expr) = call.func.as_ref() else {
                 return false;
             };
-            path_expr.path.segments.last().is_some_and(|last| {
-                TRANSPARENT_CONSTRUCTORS.contains(&last.ident.to_string().as_str())
-            }) && call.args.iter().all(expr_is_inert)
+            path_expr
+                .path
+                .segments
+                .last()
+                .is_some_and(|last| INERT_CALLEES.contains(&last.ident.to_string().as_str()))
+                && call.args.iter().all(expr_is_inert)
         }
-        // `vec![]` expands to an empty container; a macro with tokens can
-        // expand to anything.
-        syn::Expr::Macro(m) => m.mac.tokens.is_empty(),
+        // `vec![]` expands to an empty container and a logging macro to `()`;
+        // any other macro with tokens can expand to anything.
+        syn::Expr::Macro(m) => {
+            m.mac.tokens.is_empty() || macro_kind(&m.mac.path) == MacroKind::Logging
+        }
         _ => false,
     }
 }
 
 // ===========================================================================
-// Conjunct 3: does every value the method produces assert success?
+// Conjuncts 3 and 4: can the body fail, and is every value it produces the
+// accepting answer?
 // ===========================================================================
 
 /// Reports whether a type mentions `Result`, looking through
@@ -436,8 +1075,20 @@ fn generic_arguments_mention_result(args: &syn::PathArguments) -> bool {
     })
 }
 
+/// Reports whether a method's return type mentions `Result`.
+fn returns_result(sig: &syn::Signature) -> bool {
+    match &sig.output {
+        syn::ReturnType::Default => false,
+        syn::ReturnType::Type(_, ty) => type_mentions_result(ty),
+    }
+}
+
 /// The `let` bindings in scope for a block's value: name to initializer.
 type Bindings<'a> = BTreeMap<String, &'a syn::Expr>;
+
+/// One value a method can produce, with the bindings in scope where it is
+/// produced.
+type Value<'a> = (&'a syn::Expr, Bindings<'a>);
 
 /// Extends `outer` with the simple `let name = init;` bindings of a block, so a
 /// value bound to a local before it is returned is traced to its initializer.
@@ -474,7 +1125,7 @@ fn local_name(expr: &syn::Expr) -> Option<String> {
 fn collect_value_expressions<'a>(
     expr: &'a syn::Expr,
     env: &Bindings<'a>,
-    out: &mut Vec<&'a syn::Expr>,
+    out: &mut Vec<Value<'a>>,
 ) {
     match expr {
         syn::Expr::Block(b) => collect_block_value_expressions(&b.block, env, out),
@@ -486,8 +1137,8 @@ fn collect_value_expressions<'a>(
             collect_block_value_expressions(&if_expr.then_branch, env, out);
             match &if_expr.else_branch {
                 Some((_, else_expr)) => collect_value_expressions(else_expr, env, out),
-                // The false path yields `()`, which is no `Ok(..)`.
-                None => out.push(expr),
+                // The false path yields `()`, which is no accepting answer.
+                None => out.push((expr, env.clone())),
             }
         }
         syn::Expr::Match(m) => {
@@ -508,7 +1159,7 @@ fn collect_value_expressions<'a>(
                 inner.remove(&name);
                 collect_value_expressions(bound, &inner, out);
             }
-            None => out.push(other),
+            None => out.push((other, env.clone())),
         },
     }
 }
@@ -536,11 +1187,11 @@ fn call_is_transparent_wrapper(call: &syn::ExprCall) -> bool {
 /// Collects a block's value expressions: its tail, plus every `return` it
 /// reaches without crossing a closure. A block ending in a statement yields
 /// `()` and contributes nothing, so a method whose value is `()` produces an
-/// empty set, which conjunct 3 rejects.
+/// empty set, which conjunct 4 rejects.
 fn collect_block_value_expressions<'a>(
     block: &'a syn::Block,
     outer: &Bindings<'a>,
-    out: &mut Vec<&'a syn::Expr>,
+    out: &mut Vec<Value<'a>>,
 ) {
     struct ReturnCollector<'a> {
         found: Vec<&'a syn::Expr>,
@@ -566,26 +1217,6 @@ fn collect_block_value_expressions<'a>(
     }
 }
 
-/// The payload of an `Ok(payload)` construction.
-fn as_ok_construction(expr: &syn::Expr) -> Option<&syn::Expr> {
-    let syn::Expr::Call(call) = expr else {
-        return None;
-    };
-    let syn::Expr::Path(path_expr) = call.func.as_ref() else {
-        return None;
-    };
-    let is_ok = path_expr
-        .path
-        .segments
-        .last()
-        .is_some_and(|last| last.ident == "Ok");
-    if is_ok && call.args.len() == 1 {
-        call.args.first()
-    } else {
-        None
-    }
-}
-
 /// Reports whether an expression is the path `None`.
 fn is_none_path(expr: &syn::Expr) -> bool {
     match expr {
@@ -600,6 +1231,72 @@ fn is_none_path(expr: &syn::Expr) -> bool {
     }
 }
 
+/// The last segment of a path, as a string.
+fn last_ident(path: &syn::Path) -> Option<String> {
+    path.segments.last().map(|s| s.ident.unraw().to_string())
+}
+
+/// The last segment of a callee written as a path.
+fn callee_ident(func: &syn::Expr) -> Option<String> {
+    match func {
+        syn::Expr::Path(path_expr) => last_ident(&path_expr.path),
+        _ => None,
+    }
+}
+
+/// Reports whether one produced value matches an accepting-answer pattern. An
+/// argument or field of the value is traced through the bindings in scope, so
+/// `let v = true; Ok(v)` matches `Ok(true)`.
+fn answer_matches(pattern: &syn::Expr, value: &syn::Expr, env: &Bindings<'_>) -> bool {
+    match pattern {
+        syn::Expr::Range(r) if r.start.is_none() && r.end.is_none() => !is_none_path(value),
+        syn::Expr::Call(p) => match value {
+            syn::Expr::Call(v) => {
+                callee_ident(&p.func).is_some()
+                    && callee_ident(&p.func) == callee_ident(&v.func)
+                    && p.args.len() == v.args.len()
+                    && p.args
+                        .iter()
+                        .zip(v.args.iter())
+                        .all(|(pa, va)| every_value_matches(pa, va, env))
+            }
+            _ => false,
+        },
+        syn::Expr::Struct(p) => match value {
+            syn::Expr::Struct(v) => {
+                last_ident(&p.path) == last_ident(&v.path)
+                    && p.fields.iter().all(|pf| {
+                        v.fields
+                            .iter()
+                            .find(|vf| vf.member == pf.member)
+                            .is_some_and(|vf| every_value_matches(&pf.expr, &vf.expr, env))
+                    })
+            }
+            _ => false,
+        },
+        syn::Expr::Path(p) => matches!(
+            value,
+            syn::Expr::Path(v) if last_ident(&p.path).is_some() && last_ident(&p.path) == last_ident(&v.path)
+        ),
+        syn::Expr::Lit(p) => matches!(
+            value,
+            syn::Expr::Lit(v) if quote::ToTokens::to_token_stream(p).to_string()
+                == quote::ToTokens::to_token_stream(v).to_string()
+        ),
+        _ => false,
+    }
+}
+
+/// Reports whether every value an expression can take matches `pattern`.
+fn every_value_matches(pattern: &syn::Expr, expr: &syn::Expr, env: &Bindings<'_>) -> bool {
+    let mut values = Vec::new();
+    collect_value_expressions(expr, env, &mut values);
+    !values.is_empty()
+        && values
+            .iter()
+            .all(|(value, inner)| answer_matches(pattern, value, inner))
+}
+
 /// Reports whether the body holds a `?` or constructs `Err(..)` anywhere.
 fn body_can_report_failure(block: &syn::Block) -> bool {
     struct FailureScanner {
@@ -611,13 +1308,7 @@ fn body_can_report_failure(block: &syn::Block) -> bool {
             syn::visit::visit_expr_try(self, node);
         }
         fn visit_expr_call(&mut self, node: &syn::ExprCall) {
-            if let syn::Expr::Path(path_expr) = node.func.as_ref()
-                && path_expr
-                    .path
-                    .segments
-                    .last()
-                    .is_some_and(|seg| seg.ident == "Err")
-            {
+            if callee_ident(&node.func).is_some_and(|name| name == "Err") {
                 self.found = true;
             }
             syn::visit::visit_expr_call(self, node);
@@ -628,29 +1319,31 @@ fn body_can_report_failure(block: &syn::Block) -> bool {
     scanner.found
 }
 
-/// Conjunct 3: every value the method can produce asserts success.
-fn conjunct_asserts_success(method: &syn::ImplItemFn) -> bool {
-    let fallible = match &method.sig.output {
-        syn::ReturnType::Default => false,
-        syn::ReturnType::Type(_, ty) => type_mentions_result(ty),
-    };
-    if !fallible || body_can_report_failure(&method.block) {
+/// Conjuncts 3 and 4: the body cannot report failure, and every value it can
+/// produce is the accepting answer.
+fn body_returns_only_the_answer(block: &syn::Block, answer: &syn::Expr) -> bool {
+    if body_can_report_failure(block) {
         return false;
     }
     let mut values = Vec::new();
-    collect_block_value_expressions(&method.block, &Bindings::new(), &mut values);
+    collect_block_value_expressions(block, &Bindings::new(), &mut values);
     !values.is_empty()
         && values
             .iter()
-            .all(|expr| as_ok_construction(expr).is_some_and(|payload| !is_none_path(payload)))
+            .all(|(value, env)| answer_matches(answer, value, env))
 }
 
-/// The three-conjunct predicate. This function, and nothing else, decides
-/// whether a capability method is a security nullifier.
-fn method_is_security_nullifier(method: &syn::ImplItemFn) -> bool {
-    conjunct_ignores_self(method)
-        && conjunct_ignores_parameters(method)
-        && conjunct_asserts_success(method)
+/// The predicate. This function, and nothing else, decides whether a method
+/// body of a registered trait is a security nullifier.
+fn method_is_security_nullifier(
+    sig: &syn::Signature,
+    block: &syn::Block,
+    answer: &syn::Expr,
+) -> bool {
+    matches!(sig.inputs.first(), Some(syn::FnArg::Receiver(_)))
+        && !body_reads_an_input(sig, block)
+        && block_is_inert(block)
+        && body_returns_only_the_answer(block, answer)
 }
 
 // ===========================================================================
@@ -892,13 +1585,57 @@ struct ImplRecord {
     trait_name: String,
     type_name: String,
     gating: Gating,
+    /// The sorted names of the methods the impl defines, so deleting an
+    /// override, which hands the method to the trait's default, changes the
+    /// record.
+    methods: Vec<String>,
+}
+
+/// An impl's identity without its methods: the key a classification is filed
+/// under.
+type ImplKey = (String, String, String, Gating);
+
+impl ImplRecord {
+    fn key(&self) -> ImplKey {
+        (
+            self.file.clone(),
+            self.trait_name.clone(),
+            self.type_name.clone(),
+            self.gating,
+        )
+    }
+}
+
+/// A production `include!` the walk cannot read: generated code, or a path
+/// outside the repository.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct UnparsedRegion {
+    file: String,
+    /// The invocation, path and tokens, as `proc_macro2` prints them.
+    invocation: String,
 }
 
 /// A method the detector flags.
 #[derive(Debug)]
 struct NullifierFinding {
-    record: ImplRecord,
+    file: String,
+    trait_name: String,
+    /// The implementing type, or the trait itself for a default method.
+    owner: String,
+    gating: Gating,
     method: String,
+}
+
+impl NullifierFinding {
+    fn describe(&self) -> String {
+        format!(
+            "  {} ({}): {} :: {}",
+            self.file,
+            capability_of(&self.trait_name),
+            self.owner,
+            self.method
+        )
+    }
 }
 
 /// What the walk learned from one file.
@@ -906,15 +1643,19 @@ struct NullifierFinding {
 struct FileScan {
     impls: Vec<ImplRecord>,
     findings: Vec<NullifierFinding>,
-    traits_defined: BTreeSet<String>,
+    /// Each registered trait defined here, with the methods it declares.
+    traits_defined: BTreeMap<String, BTreeSet<String>>,
+    unparsed: Vec<UnparsedRegion>,
 }
 
-/// The directories a module's `mod` declarations resolve against: `plain` for
-/// `mod name;`, `path_attr` for `#[path = "…"] mod name;`.
+/// The directories a module's declarations resolve against: `plain` for
+/// `mod name;`, `path_attr` for `#[path = "…"] mod name;`, and `file_dir`, the
+/// directory of the file the items are written in, for `include!`.
 #[derive(Clone)]
 struct ModuleDirs {
     plain: PathBuf,
     path_attr: PathBuf,
+    file_dir: PathBuf,
 }
 
 /// An out-of-line `mod` declaration the walk still has to resolve.
@@ -927,19 +1668,94 @@ struct PendingMod {
 
 /// The walk over one file's items.
 struct FileWalk<'a> {
-    rel: &'a str,
-    registry: &'a BTreeSet<String>,
+    /// The file the items being walked are written in, relative to `root`.
+    rel: String,
+    /// The canonical repository root: an `include!` outside it is unparsed.
+    root: &'a Path,
+    registry: &'a Registry,
     scan: FileScan,
     pending: Vec<PendingMod>,
+    /// The files an `include!` chain is inside, so a cycle fails.
+    including: Vec<PathBuf>,
+}
+
+/// The registered trait named between an `impl` token and the next `for`
+/// token at one nesting level, searched in every group. A brace group or a `;`
+/// before any `for` ends the candidate, so an inherent impl and an `impl
+/// Trait` return type match nothing.
+fn tokens_name_registered_impl(
+    stream: proc_macro2::TokenStream,
+    registry: &Registry,
+) -> Option<String> {
+    let trees: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
+    for (i, tree) in trees.iter().enumerate() {
+        match tree {
+            proc_macro2::TokenTree::Group(group) => {
+                if let Some(name) = tokens_name_registered_impl(group.stream(), registry) {
+                    return Some(name);
+                }
+            }
+            proc_macro2::TokenTree::Ident(ident) if ident == "impl" => {
+                let mut named = None;
+                for next in trees.iter().skip(i + 1) {
+                    match next {
+                        proc_macro2::TokenTree::Ident(word) if word == "for" => {
+                            if named.is_some() {
+                                return named;
+                            }
+                            break;
+                        }
+                        proc_macro2::TokenTree::Ident(word) => {
+                            let word = word.to_string();
+                            if named.is_none() && registry.contains(&word) {
+                                named = Some(word);
+                            }
+                        }
+                        proc_macro2::TokenTree::Group(group)
+                            if group.delimiter() == proc_macro2::Delimiter::Brace =>
+                        {
+                            break;
+                        }
+                        proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ';' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A macro's path and tokens, for a failure message or an unparsed record.
+fn render_macro(mac: &syn::Macro) -> String {
+    let path: Vec<String> = mac
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    format!("{}!({})", path.join("::"), mac.tokens)
+}
+
+/// Reports whether a macro pulls source into the module: `include!`, or a
+/// scaffolding macro such as `uniffi::include_scaffolding!`.
+fn is_include_macro(path: &syn::Path) -> bool {
+    path.segments.last().is_some_and(|last| {
+        let name = last.ident.to_string();
+        name.starts_with("include") && name != "include_str" && name != "include_bytes"
+    })
 }
 
 impl<'a> FileWalk<'a> {
-    fn new(rel: &'a str, registry: &'a BTreeSet<String>) -> Self {
+    fn new(rel: &str, root: &'a Path, registry: &'a Registry) -> Self {
         Self {
-            rel,
+            rel: rel.to_owned(),
+            root,
             registry,
             scan: FileScan::default(),
             pending: Vec::new(),
+            including: Vec::new(),
         }
     }
 
@@ -968,13 +1784,11 @@ impl<'a> FileWalk<'a> {
                         self.block_items(&b.block, inner, dirs)?;
                     }
                 }
-                syn::Item::Trait(item_trait) => {
-                    let name = item_trait.ident.unraw().to_string();
-                    if self.registry.contains(&name) {
-                        self.scan.traits_defined.insert(name);
-                    }
-                }
+                syn::Item::Trait(item_trait) => self.trait_definition(item_trait, gating),
                 syn::Item::Impl(item_impl) => self.trait_impl(item_impl, gating),
+                syn::Item::Macro(item_macro) => {
+                    self.item_macro(&item_macro.mac, &item_macro.attrs, gating, dirs)?;
+                }
                 _ => {}
             }
         }
@@ -988,8 +1802,12 @@ impl<'a> FileWalk<'a> {
         dirs: &ModuleDirs,
     ) -> Result<(), String> {
         for stmt in &block.stmts {
-            if let syn::Stmt::Item(item) = stmt {
-                self.items(std::slice::from_ref(item), gating, dirs)?;
+            match stmt {
+                syn::Stmt::Item(item) => self.items(std::slice::from_ref(item), gating, dirs)?,
+                syn::Stmt::Macro(stmt_macro) => {
+                    self.item_macro(&stmt_macro.mac, &stmt_macro.attrs, gating, dirs)?;
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -1013,6 +1831,7 @@ impl<'a> FileWalk<'a> {
             let child_dirs = ModuleDirs {
                 plain: child.clone(),
                 path_attr: child,
+                file_dir: dirs.file_dir.clone(),
             };
             return self.items(items, inner, &child_dirs);
         }
@@ -1023,6 +1842,135 @@ impl<'a> FileWalk<'a> {
             gating: inner,
         });
         Ok(())
+    }
+
+    /// A macro in item or statement position: an `include!` is read or
+    /// recorded, and any other production macro whose tokens hold an impl of a
+    /// registered trait fails the scan.
+    fn item_macro(
+        &mut self,
+        mac: &syn::Macro,
+        attrs: &[syn::Attribute],
+        gating: Gating,
+        dirs: &ModuleDirs,
+    ) -> Result<(), String> {
+        let gating = gating.min(attrs_gating(attrs));
+        if gating == Gating::TestOnly {
+            return Ok(());
+        }
+        if is_include_macro(&mac.path) {
+            return self.include(mac, gating, dirs);
+        }
+        if gating == Gating::Production
+            && let Some(name) = tokens_name_registered_impl(mac.tokens.clone(), self.registry)
+        {
+            return Err(format!(
+                "{}: the production macro `{}` holds an impl of the registered trait `{name}`, \
+                 which the walk cannot parse; write the impl outside the macro",
+                self.rel,
+                render_macro(mac)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Walks the file an `include!("literal")` names when it lies inside the
+    /// repository, as part of the including module; records any other
+    /// production include as an unparsed region.
+    fn include(
+        &mut self,
+        mac: &syn::Macro,
+        gating: Gating,
+        dirs: &ModuleDirs,
+    ) -> Result<(), String> {
+        let literal = if mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "include")
+        {
+            syn::parse2::<syn::LitStr>(mac.tokens.clone()).ok()
+        } else {
+            None
+        };
+        let target = literal
+            .and_then(|lit| dirs.file_dir.join(lit.value()).canonicalize().ok())
+            .filter(|path| path.starts_with(self.root) && path.is_file());
+        let Some(target) = target else {
+            if gating == Gating::Production {
+                self.scan.unparsed.push(UnparsedRegion {
+                    file: self.rel.clone(),
+                    invocation: render_macro(mac),
+                });
+            }
+            return Ok(());
+        };
+        if self.including.contains(&target) {
+            return Err(format!(
+                "{}: `{}` includes a file already being included",
+                self.rel,
+                render_macro(mac)
+            ));
+        }
+        let src = std::fs::read_to_string(&target)
+            .map_err(|err| format!("cannot read {}: {err}", target.display()))?;
+        let file = syn::parse_file(&src)
+            .map_err(|err| format!("syn cannot parse {}: {err}", target.display()))?;
+        let rel = target
+            .strip_prefix(self.root)
+            .unwrap_or(&target)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let inner_dirs = ModuleDirs {
+            plain: dirs.plain.clone(),
+            path_attr: dirs.path_attr.clone(),
+            file_dir: target.parent().unwrap_or(self.root).to_path_buf(),
+        };
+        let including_rel = std::mem::replace(&mut self.rel, rel);
+        self.including.push(target);
+        let outcome = self.items(&file.items, gating, &inner_dirs);
+        self.including.pop();
+        self.rel = including_rel;
+        outcome
+    }
+
+    /// Records the methods a registered trait declares and runs the predicate
+    /// on each default body.
+    fn trait_definition(&mut self, item_trait: &syn::ItemTrait, gating: Gating) {
+        let name = item_trait.ident.unraw().to_string();
+        let gating = gating.min(attrs_gating(&item_trait.attrs));
+        if !self.registry.contains(&name) || gating == Gating::TestOnly {
+            return;
+        }
+        let mut declared = BTreeSet::new();
+        for item in &item_trait.items {
+            let syn::TraitItem::Fn(method) = item else {
+                continue;
+            };
+            let method_gating = gating.min(attrs_gating(&method.attrs));
+            if method_gating == Gating::TestOnly {
+                continue;
+            }
+            let method_name = method.sig.ident.unraw().to_string();
+            if let Some(block) = &method.default
+                && let Some(answer) = self.registry.answer(&name, &method_name, &method.sig)
+                && method_is_security_nullifier(&method.sig, block, answer)
+            {
+                self.scan.findings.push(NullifierFinding {
+                    file: self.rel.clone(),
+                    trait_name: name.clone(),
+                    owner: format!("trait {name}'s default"),
+                    gating: method_gating,
+                    method: method_name.clone(),
+                });
+            }
+            declared.insert(method_name);
+        }
+        self.scan
+            .traits_defined
+            .entry(name)
+            .or_default()
+            .extend(declared);
     }
 
     fn trait_impl(&mut self, item_impl: &syn::ItemImpl, gating: Gating) {
@@ -1040,26 +1988,38 @@ impl<'a> FileWalk<'a> {
         if !self.registry.contains(&trait_name) || impl_gating == Gating::TestOnly {
             return;
         }
-        let record = ImplRecord {
-            file: self.rel.to_owned(),
-            trait_name,
-            type_name: render_type(&item_impl.self_ty),
-            gating: impl_gating,
-        };
-        if impl_gating == Gating::Production {
-            for impl_item in &item_impl.items {
-                if let syn::ImplItem::Fn(method) = impl_item
-                    && attrs_gating(&method.attrs) == Gating::Production
-                    && method_is_security_nullifier(method)
-                {
-                    self.scan.findings.push(NullifierFinding {
-                        record: record.clone(),
-                        method: method.sig.ident.unraw().to_string(),
-                    });
-                }
+        let type_name = render_type(&item_impl.self_ty);
+        let mut methods = Vec::new();
+        for impl_item in &item_impl.items {
+            let syn::ImplItem::Fn(method) = impl_item else {
+                continue;
+            };
+            let method_gating = impl_gating.min(attrs_gating(&method.attrs));
+            if method_gating == Gating::TestOnly {
+                continue;
             }
+            let method_name = method.sig.ident.unraw().to_string();
+            if let Some(answer) = self.registry.answer(&trait_name, &method_name, &method.sig)
+                && method_is_security_nullifier(&method.sig, &method.block, answer)
+            {
+                self.scan.findings.push(NullifierFinding {
+                    file: self.rel.clone(),
+                    trait_name: trait_name.clone(),
+                    owner: format!("impl {trait_name} for {type_name}"),
+                    gating: method_gating,
+                    method: method_name.clone(),
+                });
+            }
+            methods.push(method_name);
         }
-        self.scan.impls.push(record);
+        methods.sort();
+        self.scan.impls.push(ImplRecord {
+            file: self.rel.clone(),
+            trait_name,
+            type_name,
+            gating: impl_gating,
+            methods,
+        });
     }
 }
 
@@ -1085,20 +2045,28 @@ fn path_attribute(attrs: &[syn::Attribute]) -> Result<Option<String>, String> {
 }
 
 /// Scans fixture source the way the workspace walk scans a file, as a
-/// production crate root. A fixture holds inline modules only.
-fn scan_fixture(src: &str) -> Result<FileScan, String> {
+/// production crate root written in `dir`, which is also the fixture's
+/// repository root. A fixture holds inline modules only.
+fn scan_fixture_in(src: &str, dir: &Path) -> Result<FileScan, String> {
     let file = syn::parse_file(src).map_err(|err| format!("fixture does not parse: {err}"))?;
-    let registry = registered_trait_names();
-    let mut walk = FileWalk::new("fixture.rs", &registry);
+    let registry = Registry::load()?;
+    let mut walk = FileWalk::new("fixture.rs", dir, &registry);
     let dirs = ModuleDirs {
-        plain: PathBuf::from("fixture"),
-        path_attr: PathBuf::from("fixture"),
+        plain: dir.to_path_buf(),
+        path_attr: dir.to_path_buf(),
+        file_dir: dir.to_path_buf(),
     };
     walk.items(&file.items, attrs_gating(&file.attrs), &dirs)?;
     if !walk.pending.is_empty() {
         return Err("a fixture declares an out-of-line module".to_owned());
     }
     Ok(walk.scan)
+}
+
+/// [`scan_fixture_in`] with a directory that does not exist, so every
+/// `include!` is unparsed.
+fn scan_fixture(src: &str) -> Result<FileScan, String> {
+    scan_fixture_in(src, Path::new("fixture"))
 }
 
 // ===========================================================================
@@ -1249,11 +2217,21 @@ impl WorkspaceScan {
         self.files.values().flat_map(|f| f.findings.iter())
     }
 
-    fn traits_defined(&self) -> BTreeSet<String> {
-        self.files
-            .values()
-            .flat_map(|f| f.traits_defined.iter().cloned())
-            .collect()
+    fn unparsed(&self) -> impl Iterator<Item = &UnparsedRegion> {
+        self.files.values().flat_map(|f| f.unparsed.iter())
+    }
+
+    /// Each registered trait defined in a scanned file, with the union of the
+    /// methods its same-named definitions declare.
+    fn traits_defined(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut defined: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (name, methods) in self.files.values().flat_map(|f| f.traits_defined.iter()) {
+            defined
+                .entry(name.clone())
+                .or_default()
+                .extend(methods.iter().cloned());
+        }
+        defined
     }
 }
 
@@ -1261,24 +2239,29 @@ impl WorkspaceScan {
 fn scan_workspace() -> Result<WorkspaceScan, String> {
     let permitted_crates = feature_graph_list("--print-permitted-crates")?;
     let roots = crate_roots(&permitted_crates)?;
-    let registry = registered_trait_names();
+    let registry = Registry::load()?;
+    let manifest = workspace_root()?.join("Cargo.toml");
+    let canonical_manifest = manifest
+        .canonicalize()
+        .map_err(|err| format!("cannot resolve {}: {err}", manifest.display()))?;
+    let root = canonical_manifest
+        .parent()
+        .ok_or("the workspace manifest has no directory")?;
     let mut scan = WorkspaceScan {
         files: BTreeMap::new(),
         permitted_crates,
         crates_walked: BTreeSet::new(),
     };
     let mut visited: BTreeMap<PathBuf, Gating> = BTreeMap::new();
-    for (crate_name, root) in roots {
-        let mut stack = vec![(root, Gating::Production, true)];
+    for (crate_name, crate_root) in roots {
+        let mut stack = vec![(crate_root, Gating::Production, true)];
         while let Some((path, gating, owns_directory)) = stack.pop() {
-            let pending = walk_file(
-                &mut scan,
-                &mut visited,
-                &registry,
-                &path,
+            let file = FileToWalk {
+                path: &path,
                 gating,
                 owns_directory,
-            )?;
+            };
+            let pending = walk_file(&mut scan, &mut visited, &registry, root, &file)?;
             for module in pending {
                 let child =
                     resolve_module(&module).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -1290,29 +2273,39 @@ fn scan_workspace() -> Result<WorkspaceScan, String> {
     Ok(scan)
 }
 
+/// One module file the workspace walk reaches. `owns_directory` marks a crate
+/// root or a `#[path]`-loaded file, whose `mod name;` resolves beside it the
+/// way a `mod.rs` file's does.
+struct FileToWalk<'a> {
+    path: &'a Path,
+    gating: Gating,
+    owns_directory: bool,
+}
+
 /// Walks one module file and returns its out-of-line `mod` declarations.
-/// `owns_directory` marks a crate root or a `#[path]`-loaded file, whose
-/// `mod name;` resolves beside it the way a `mod.rs` file's does.
 fn walk_file(
     scan: &mut WorkspaceScan,
     visited: &mut BTreeMap<PathBuf, Gating>,
-    registry: &BTreeSet<String>,
-    path: &Path,
-    gating: Gating,
-    owns_directory: bool,
+    registry: &Registry,
+    root: &Path,
+    file: &FileToWalk<'_>,
 ) -> Result<Vec<PendingMod>, String> {
+    let path = file.path;
     let canonical = path
         .canonicalize()
         .map_err(|err| format!("cannot resolve {}: {err}", path.display()))?;
-    if visited.get(&canonical).is_some_and(|seen| *seen >= gating) {
+    if visited
+        .get(&canonical)
+        .is_some_and(|seen| *seen >= file.gating)
+    {
         return Ok(Vec::new());
     }
-    visited.insert(canonical.clone(), gating);
+    visited.insert(canonical.clone(), file.gating);
     let src = std::fs::read_to_string(path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-    let file = syn::parse_file(&src)
+    let parsed = syn::parse_file(&src)
         .map_err(|err| format!("syn cannot parse {}: {err}", path.display()))?;
-    let file_gating = gating.min(attrs_gating(&file.attrs));
+    let file_gating = file.gating.min(attrs_gating(&parsed.attrs));
     if file_gating == Gating::TestOnly {
         scan.files.remove(&canonical);
         return Ok(Vec::new());
@@ -1324,7 +2317,7 @@ fn walk_file(
         .replace('\\', "/");
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
-    let plain = if owns_directory || matches!(stem.as_deref(), Some("lib" | "main" | "mod")) {
+    let plain = if file.owns_directory || matches!(stem.as_deref(), Some("lib" | "main" | "mod")) {
         parent.to_path_buf()
     } else {
         parent.join(stem.unwrap_or_default())
@@ -1332,9 +2325,10 @@ fn walk_file(
     let dirs = ModuleDirs {
         plain,
         path_attr: parent.to_path_buf(),
+        file_dir: parent.to_path_buf(),
     };
-    let mut walk = FileWalk::new(&rel, registry);
-    walk.items(&file.items, file_gating, &dirs)
+    let mut walk = FileWalk::new(&rel, root, registry);
+    walk.items(&parsed.items, file_gating, &dirs)
         .map_err(|err| format!("{}: {err}", path.display()))?;
     scan.files.insert(canonical, walk.scan);
     Ok(walk.pending)
@@ -1344,45 +2338,41 @@ fn walk_file(
 // Step 3 gates: the detector
 // ===========================================================================
 
-/// SCP-CAPSEL-8012: no method of a registered trait's production impl, in any
-/// shipped crate, reads nothing and still reports success.
+/// SCP-CAPSEL-8012: no method of a registered trait, in a production impl or
+/// in the trait's own default, in any shipped crate, returns its accepting
+/// answer without reading an input or `self`.
 #[test]
 fn no_capability_trait_impl_is_a_security_nullifier() -> Result<(), String> {
     let scan = scan_workspace()?;
     let findings: Vec<String> = scan
         .findings()
-        .map(|f| {
-            format!(
-                "  {} ({}): impl {} for {} :: {}",
-                f.record.file,
-                capability_of(&f.record.trait_name),
-                f.record.trait_name,
-                f.record.type_name,
-                f.method
-            )
-        })
+        .filter(|f| f.gating == Gating::Production)
+        .map(NullifierFinding::describe)
         .collect();
     assert!(
         findings.is_empty(),
-        "spec 17 §17.17.2 SCP-CAPSEL-8012: {} capability-trait method(s) read neither \
-         `self` nor a parameter and still report success. Make each one fail closed (a \
-         typed error, or the protocol's absent state), or gate the whole arm behind \
-         `#[cfg(feature = \"testing\")]` so scripts/check-shipped-feature-graph.sh proves \
-         it absent:\n{}",
+        "spec 17 §17.17.2 SCP-CAPSEL-8012: {} capability-trait method(s) return their \
+         accepting answer without reading `self` or a parameter. Make each one fail closed \
+         (a typed error, or the protocol's absent state), give a default no body so every \
+         impl states its answer, or gate the whole arm behind `#[cfg(feature = \"testing\")]` \
+         so scripts/check-shipped-feature-graph.sh proves it absent:\n{}",
         findings.len(),
         findings.join("\n")
     );
     Ok(())
 }
 
-/// Scope integrity: every registered name is defined in a scanned file, and has
-/// a production impl unless [`TRAITS_WITHOUT_PRODUCTION_IMPLS`] names it. A
-/// renamed trait or a broken walk would otherwise leave the predicate running
-/// against nothing while the gate passes.
+/// Scope integrity: every registered name is defined in a scanned file, every
+/// method its definitions declare has an accepting answer in the table and no
+/// other method does, and each has a production impl unless
+/// [`TRAITS_WITHOUT_PRODUCTION_IMPLS`] names it. A renamed trait or a broken
+/// walk would otherwise leave the predicate running against nothing while the
+/// gate passes.
 #[test]
 fn registry_resolves_in_the_scanned_tree() -> Result<(), String> {
     let scan = scan_workspace()?;
-    let registry = registered_trait_names();
+    let registry = Registry::load()?;
+    let names = registry.names();
     let defined = scan.traits_defined();
     let implemented: BTreeSet<&str> = scan
         .impls()
@@ -1390,21 +2380,32 @@ fn registry_resolves_in_the_scanned_tree() -> Result<(), String> {
         .map(|r| r.trait_name.as_str())
         .collect();
 
-    let undefined: Vec<&String> = registry.iter().filter(|t| !defined.contains(*t)).collect();
+    let undefined: Vec<&String> = names.iter().filter(|t| !defined.contains_key(*t)).collect();
     assert!(
         undefined.is_empty(),
         "registered capability traits defined in no scanned file (renamed or moved \
          out of every shipped crate): {undefined:?}"
     );
+    let (unlisted, stale) = answer_table_differences(&defined, &registry);
+    assert!(
+        unlisted.is_empty(),
+        "registered traits declare methods CAPABILITY_TRAITS gives no accepting answer; \
+         record the answer that accepts, or NOTHING for a declaration the type fixes: \
+         {unlisted:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "CAPABILITY_TRAITS answers methods no scanned definition declares: {stale:?}"
+    );
     let unlisted: Vec<&&str> = TRAITS_WITHOUT_PRODUCTION_IMPLS
         .iter()
-        .filter(|t| !registry.contains(**t))
+        .filter(|t| !registry.contains(t))
         .collect();
     assert!(
         unlisted.is_empty(),
         "TRAITS_WITHOUT_PRODUCTION_IMPLS names traits the registry does not: {unlisted:?}"
     );
-    let lost: Vec<&String> = registry
+    let lost: Vec<&String> = names
         .iter()
         .filter(|t| {
             !implemented.contains(t.as_str())
@@ -1450,13 +2451,42 @@ fn walk_parses_the_root_of_every_permitted_crate() -> Result<(), String> {
     Ok(())
 }
 
+/// A positive control on real source: the `testing`-gated no-op saga journal
+/// and context persistence, whose bodies return `Ok(..)` and read nothing,
+/// carry `#[async_trait]`-free `async fn`s, qualified error types and doc
+/// attributes, so a predicate that no longer fires on real code fails here.
+#[test]
+fn detector_fires_on_the_testing_gated_no_op_impls_in_the_tree() -> Result<(), String> {
+    let scan = scan_workspace()?;
+    for owner in [
+        "impl SagaJournal for NoOpSagaJournal",
+        "impl ContextPersistence for NoOpContextPersistence",
+    ] {
+        let fired = scan
+            .findings()
+            .any(|f| f.gating == Gating::TestingGated && f.owner == owner);
+        assert!(
+            fired,
+            "the predicate found nothing in the scanned `{owner}`, whose methods return \
+             `Ok(..)` without reading anything"
+        );
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Detector fixtures that must be flagged
 // ---------------------------------------------------------------------------
 
-/// The number of findings the gate's scan reports for fixture source.
+/// The number of production findings the gate's scan reports for fixture
+/// source.
 fn fixture_findings(src: &str) -> Result<usize, String> {
-    scan_fixture(src).map(|scan| scan.findings.len())
+    scan_fixture(src).map(|scan| {
+        scan.findings
+            .iter()
+            .filter(|f| f.gating == Gating::Production)
+            .count()
+    })
 }
 
 /// A constant-success `Storage::store` on a type whose name a name-keyed
@@ -1528,7 +2558,7 @@ fn detector_flags_success_inside_a_pinned_box() -> Result<(), String> {
 #[test]
 fn detector_flags_an_early_return_of_success() -> Result<(), String> {
     let src = "impl Storage for SecureVault {
-        fn load(&self, _k: &str) -> Result<Vec<u8>, StorageError> { return Ok(Vec::new()); }
+        fn retrieve(&self, _k: &str) -> Result<Vec<u8>, StorageError> { return Ok(Vec::new()); }
     }";
     assert_eq!(fixture_findings(src)?, 1);
     Ok(())
@@ -1553,6 +2583,189 @@ fn detector_flags_an_impl_under_a_negated_target_cfg() -> Result<(), String> {
     Ok(())
 }
 
+/// A bare `bool` verdict: `false` from `is_revoked` accepts every token.
+#[test]
+fn detector_flags_a_constant_not_revoked_answer() -> Result<(), String> {
+    let src = "impl RevocationChecker for Lenient {
+        fn is_revoked(&self, _token_cid: &str) -> bool { false }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+/// A bare `Option` verdict: `None` from `check_revocation` says no attestation
+/// was ever revoked.
+#[test]
+fn detector_flags_a_constant_absent_revocation() -> Result<(), String> {
+    let src = "impl AttestationRevocationChecker for Lenient {
+        fn check_revocation(&self, _attestation_id: &str, _issuer: &DID) -> Option<u64> { None }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+/// A bare `bool` verdict: `true` from `DidMethod::verify` binds any key to any
+/// DID.
+#[test]
+fn detector_flags_a_constant_did_verification() -> Result<(), String> {
+    let src = "impl DidMethod for Lenient {
+        fn verify(&self, _did_string: &str, _public_key: &[u8]) -> bool { true }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+#[test]
+fn detector_flags_a_constant_attestation_acceptance() -> Result<(), String> {
+    let src = "impl DeviceAttestation for Lenient {
+        fn verify(&self, _token: &DeviceAttestationToken)
+            -> impl Future<Output = Result<bool, PlatformError>> + Send { async { Ok(true) } }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+/// A struct verdict: the pattern constrains `valid` and leaves the other
+/// fields free.
+#[test]
+fn detector_flags_a_constant_valid_payment_receipt() -> Result<(), String> {
+    let src = "impl PaymentVerifier for Lenient {
+        fn verify(&self, _receipt: &PaymentReceipt)
+            -> impl Future<Output = Result<VerificationResult, PaymentError>> + Send {
+            let valid = true;
+            async move {
+                Ok(VerificationResult {
+                    valid,
+                    adapter_id: String::new(),
+                    verified_amount: Amount::ZERO,
+                    verified_currency: CurrencyCode::USD,
+                    verification_timestamp: 0,
+                })
+            }
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+/// A trait default is a body every impl that omits the method runs.
+#[test]
+fn detector_flags_a_trait_default_that_returns_success() -> Result<(), String> {
+    let src = "pub trait DidMethod {
+        fn initialize_sequence(&self, _did: &str)
+            -> impl Future<Output = Result<(), IdentityError>> + Send { async { Ok(()) } }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+#[test]
+fn detector_flags_a_parameter_bound_to_the_wildcard() -> Result<(), String> {
+    let src = "impl Storage for SqliteStorage {
+        fn store(&self, key: &str, _v: &[u8]) -> Result<(), StorageError> { let _ = key; Ok(()) }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+#[test]
+fn detector_flags_a_success_behind_a_log_line() -> Result<(), String> {
+    let src = "impl Storage for SqliteStorage {
+        fn store(&self, _k: &str, _v: &[u8]) -> Result<(), StorageError> {
+            tracing::debug!(\"skip\");
+            Ok(())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+#[test]
+fn detector_flags_a_parameter_read_only_by_a_log_line() -> Result<(), String> {
+    let src = "impl Storage for SqliteStorage {
+        fn store(&self, key: &str, _v: &[u8]) -> Result<(), StorageError> {
+            tracing::debug!(%key, \"store\");
+            Ok(())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+#[test]
+fn detector_flags_a_parameter_assigned_to_the_wildcard() -> Result<(), String> {
+    let src = "impl Storage for SqliteStorage {
+        fn store(&self, key: &str, _v: &[u8]) -> Result<(), StorageError> { _ = key; Ok(()) }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+#[test]
+fn detector_flags_a_dropped_parameter() -> Result<(), String> {
+    let src = "impl Storage for SqliteStorage {
+        fn store(&self, key: &str, _v: &[u8]) -> Result<(), StorageError> { drop(key); Ok(()) }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+#[test]
+fn detector_flags_a_parameter_bound_to_an_underscore_local() -> Result<(), String> {
+    let src = "impl Storage for SqliteStorage {
+        fn store(&self, key: &str, _v: &[u8]) -> Result<(), StorageError> { let _x = key; Ok(()) }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+#[test]
+fn detector_flags_a_receiver_bound_to_an_underscore_local() -> Result<(), String> {
+    let src = "impl Storage for Vault {
+        fn store(&self, _k: &str, _v: &[u8]) -> Result<(), StorageError> {
+            let _backend = &self.inner;
+            Ok(())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+#[test]
+fn detector_flags_a_receiver_read_only_by_a_discarded_format() -> Result<(), String> {
+    let src = "impl Storage for Vault {
+        fn store(&self, _k: &str, _v: &[u8]) -> Result<(), StorageError> {
+            let _label = format!(\"{}\", self.name);
+            Ok(())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+/// `Self` in the signature is not a read; only the body is searched.
+#[test]
+fn detector_flags_constant_success_with_self_in_the_signature() -> Result<(), String> {
+    let src = "impl RecoveryHandleStore for Lenient {
+        fn write_entry(&self, _c: &CredentialId, _e: &StoreEntry)
+            -> impl Future<Output = Result<(), Self::WriteFailure>> + MaybeSend { async { Ok(()) } }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+/// A parameter's name used as a field name is not a read of the parameter.
+#[test]
+fn detector_flags_a_parameter_name_used_only_as_a_field_name() -> Result<(), String> {
+    let src = "impl Storage for Lenient {
+        fn get(&self, did: &str) -> Result<Option<Record>, StorageError> {
+            Ok(Some(Record { did: Default::default() }))
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Detector fixtures that must pass
 // ---------------------------------------------------------------------------
@@ -1561,7 +2774,7 @@ fn detector_flags_an_impl_under_a_negated_target_cfg() -> Result<(), String> {
 fn detector_passes_a_method_that_reads_self() -> Result<(), String> {
     let src = "impl Storage for Vault {
         fn store(&self, _k: &str, _v: &[u8]) -> Result<(), StorageError> {
-            let _backend = &self.inner;
+            self.inner.flush();
             Ok(())
         }
     }";
@@ -1627,7 +2840,7 @@ fn detector_passes_a_method_that_draws_from_os_rng() -> Result<(), String> {
 fn detector_passes_a_method_that_reads_self_inside_a_macro() -> Result<(), String> {
     let src = "impl Storage for Vault {
         fn store(&self, _k: &str, _v: &[u8]) -> Result<(), StorageError> {
-            let _label = format!(\"{}\", self.name);
+            assert!(self.open);
             Ok(())
         }
     }";
@@ -1635,13 +2848,112 @@ fn detector_passes_a_method_that_reads_self_inside_a_macro() -> Result<(), Strin
     Ok(())
 }
 
-/// A `testing`-gated arm is the shipped-feature-graph gate's to prove absent.
+/// A constant refusal is not the accepting answer.
+#[test]
+fn detector_passes_a_constant_attestation_refusal() -> Result<(), String> {
+    let src = "impl DeviceAttestation for Declined {
+        fn verify(&self, _token: &DeviceAttestationToken)
+            -> impl Future<Output = Result<bool, PlatformError>> + Send { async { Ok(false) } }
+    }";
+    assert_eq!(fixture_findings(src)?, 0);
+    Ok(())
+}
+
+#[test]
+fn detector_passes_a_constant_revoked_answer() -> Result<(), String> {
+    let src = "impl RevocationChecker for Strict {
+        fn is_revoked(&self, _token_cid: &str) -> bool { true }
+    }";
+    assert_eq!(fixture_findings(src)?, 0);
+    Ok(())
+}
+
+#[test]
+fn detector_passes_a_constant_invalid_payment_receipt() -> Result<(), String> {
+    let src = "impl PaymentVerifier for Strict {
+        fn verify(&self, _receipt: &PaymentReceipt)
+            -> impl Future<Output = Result<VerificationResult, PaymentError>> + Send {
+            async move { Ok(VerificationResult { valid: false, verification_timestamp: 0 }) }
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 0);
+    Ok(())
+}
+
+/// A custody backend's declaration of its own kind is fixed by its type.
+#[test]
+fn detector_passes_a_constant_custody_declaration() -> Result<(), String> {
+    let src = "impl KeyCustody for FileKeyCustody {
+        fn custody_type(&self, _key: &KeyHandle) -> CustodyType { CustodyType::Software }
+    }";
+    assert_eq!(fixture_findings(src)?, 0);
+    Ok(())
+}
+
+#[test]
+fn detector_passes_a_trait_default_that_refuses() -> Result<(), String> {
+    let src = "pub trait KeyCustody {
+        fn import_ed25519_signing_key(&self, _seed: &Zeroizing<[u8; 32]>)
+            -> impl Future<Output = Result<KeyHandle, PlatformError>> + Send {
+            async { Err(PlatformError::Unsupported(\"no import\")) }
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 0);
+    Ok(())
+}
+
+#[test]
+fn detector_passes_a_parameter_handed_to_a_call_on_self() -> Result<(), String> {
+    let src = "impl Storage for SqliteStorage {
+        fn store(&self, key: &str, _v: &[u8]) -> Result<(), StorageError> {
+            self.backend.put(key);
+            Ok(())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 0);
+    Ok(())
+}
+
+/// A parameter renamed by a `let` and returned is read, and the body is
+/// otherwise inert, so only conjunct 1 refuses it.
+#[test]
+fn detector_passes_a_parameter_returned_through_a_local() -> Result<(), String> {
+    let src = "impl Storage for Echo {
+        fn get(&self, key: &str) -> Result<Option<&str>, StorageError> { let x = key; Ok(Some(x)) }
+    }";
+    assert_eq!(fixture_findings(src)?, 0);
+    Ok(())
+}
+
+/// A `?` can report failure, and the body is otherwise inert, so only
+/// conjunct 3 refuses it.
+#[test]
+fn detector_passes_a_question_mark_beside_an_inert_body() -> Result<(), String> {
+    let src = "impl Storage for Gated {
+        fn store(&self, _k: &str, _v: &[u8]) -> Result<(), StorageError> { READY?; Ok(()) }
+    }";
+    assert_eq!(fixture_findings(src)?, 0);
+    Ok(())
+}
+
+#[test]
+fn detector_passes_a_body_that_reads_the_self_type() -> Result<(), String> {
+    let src = "impl Storage for Fixed {
+        fn get(&self, _key: &str) -> Result<Option<Vec<u8>>, StorageError> { Ok(Self::STORED) }
+    }";
+    assert_eq!(fixture_findings(src)?, 0);
+    Ok(())
+}
+
+/// A `testing`-gated arm is the shipped-feature-graph gate's to prove absent;
+/// the predicate still runs on it.
 #[test]
 fn detector_passes_a_testing_gated_impl_and_records_its_gating() -> Result<(), String> {
     let scan = scan_fixture(&format!(
         "#[cfg(feature = \"testing\")] mod fakes {{ {SECURE_VAULT} }}"
     ))?;
-    assert_eq!(scan.findings.len(), 0);
+    let gatings: Vec<Gating> = scan.findings.iter().map(|f| f.gating).collect();
+    assert_eq!(gatings, vec![Gating::TestingGated]);
     let gatings: Vec<Gating> = scan.impls.iter().map(|r| r.gating).collect();
     assert_eq!(gatings, vec![Gating::TestingGated]);
     Ok(())
@@ -1667,6 +2979,144 @@ fn detector_passes_and_skips_an_unregistered_trait() -> Result<(), String> {
         "an unregistered trait's impl is not recorded"
     );
     Ok(())
+}
+
+/// The table is closed: a definition's method without an answer is reported.
+#[test]
+fn answer_table_reports_a_declared_method_it_does_not_list() -> Result<(), String> {
+    let scan = scan_fixture("pub trait Storage { fn teleport(&self) -> bool; }")?;
+    let (unlisted, _) = answer_table_differences(&scan.traits_defined, &Registry::load()?);
+    assert_eq!(unlisted, vec!["Storage::teleport".to_owned()]);
+    Ok(())
+}
+
+#[test]
+fn every_accepting_answer_parses() -> Result<(), String> {
+    Registry::load().map(drop)
+}
+
+#[test]
+fn impl_record_lists_the_methods_the_impl_defines() -> Result<(), String> {
+    let scan = scan_fixture(
+        "impl Storage for Vault {
+            fn store(&self, k: &str, v: &[u8]) -> Result<(), E> { self.put(k, v) }
+            fn delete(&self, k: &str) -> Result<(), E> { self.remove(k) }
+        }",
+    )?;
+    let methods: Vec<&Vec<String>> = scan.impls.iter().map(|r| &r.methods).collect();
+    assert_eq!(
+        methods,
+        vec![&vec!["delete".to_owned(), "store".to_owned()]]
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Walk fixtures: regions the walk cannot parse
+// ---------------------------------------------------------------------------
+
+#[test]
+fn walk_fails_on_a_production_macro_definition_holding_a_registered_impl() {
+    let src = "macro_rules! fake_store {
+        () => {
+            impl Storage for Fake {
+                fn store(&self, _k: &str, _v: &[u8]) -> Result<(), E> { Ok(()) }
+            }
+        };
+    }";
+    assert!(scan_fixture(src).is_err());
+}
+
+#[test]
+fn walk_fails_on_a_production_macro_invocation_holding_a_registered_impl() {
+    let src = "fake_store! { impl<T> crate::Storage for Fake<T> {} }";
+    assert!(scan_fixture(src).is_err());
+}
+
+#[test]
+fn walk_passes_a_test_only_macro_holding_a_registered_impl() -> Result<(), String> {
+    let src = "#[cfg(test)] mod tests {
+        macro_rules! fake_store { () => { impl Storage for Fake {} }; }
+    }";
+    scan_fixture(src).map(drop)
+}
+
+#[test]
+fn walk_passes_a_production_macro_holding_no_registered_impl() -> Result<(), String> {
+    let src = "macro_rules! helpers {
+        () => {
+            impl Fake { fn store(&self) {} }
+            fn open() -> impl Storage { Fake }
+            impl Display for Fake {}
+        };
+    }";
+    scan_fixture(src).map(drop)
+}
+
+#[test]
+fn walk_records_a_generated_include_as_unparsed() -> Result<(), String> {
+    let scan = scan_fixture("include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));")?;
+    let files: Vec<&str> = scan.unparsed.iter().map(|r| r.file.as_str()).collect();
+    assert_eq!(files, vec!["fixture.rs"]);
+    assert!(scan.impls.is_empty());
+    Ok(())
+}
+
+#[test]
+fn walk_records_a_scaffolding_include_as_unparsed() -> Result<(), String> {
+    let scan = scan_fixture("uniffi::include_scaffolding!(\"scp\");")?;
+    let invocations: Vec<&str> = scan
+        .unparsed
+        .iter()
+        .map(|r| r.invocation.as_str())
+        .collect();
+    assert_eq!(invocations, vec!["uniffi::include_scaffolding!(\"scp\")"]);
+    Ok(())
+}
+
+/// Writes `included` beside fixture source that includes it, in a fresh
+/// directory that is the fixture's repository root, and scans the fixture.
+fn scan_with_included_file(name: &str, included: &str, src: &str) -> Result<FileScan, String> {
+    let dir = std::env::temp_dir().join(format!(
+        "capability-nullifiers-{name}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    let scanned = std::fs::write(dir.join("included.rs"), included)
+        .map_err(|err| format!("cannot write the included file: {err}"))
+        .and_then(|()| {
+            dir.canonicalize()
+                .map_err(|err| format!("cannot resolve {}: {err}", dir.display()))
+        })
+        .and_then(|root| scan_fixture_in(src, &root));
+    std::fs::remove_dir_all(&dir)
+        .map_err(|err| format!("cannot remove {}: {err}", dir.display()))?;
+    scanned
+}
+
+#[test]
+fn walk_reads_an_included_file_as_part_of_its_module() -> Result<(), String> {
+    let scan = scan_with_included_file("include", SECURE_VAULT, "include!(\"included.rs\");")?;
+    assert!(
+        scan.unparsed.is_empty(),
+        "a literal include inside the root is read"
+    );
+    let files: Vec<&str> = scan.impls.iter().map(|r| r.file.as_str()).collect();
+    assert_eq!(files, vec!["included.rs"]);
+    let findings: Vec<&str> = scan.findings.iter().map(|f| f.file.as_str()).collect();
+    assert_eq!(findings, vec!["included.rs"]);
+    Ok(())
+}
+
+#[test]
+fn walk_fails_on_an_included_file_that_includes_itself() {
+    let outcome = scan_with_included_file(
+        "include-cycle",
+        "include!(\"included.rs\");",
+        "include!(\"included.rs\");",
+    );
+    assert!(outcome.is_err());
 }
 
 #[test]
@@ -1733,19 +3183,30 @@ fn type_renderer_cuts_paths_and_keeps_generics() -> Result<(), String> {
 // ===========================================================================
 //
 // The ratchet freezes, by identity and never by count, every production and
-// `testing`-gated impl of a registered trait, the registry, and the three lists
-// that admit code to a shipped path: `scripts/pure-helpers-allowlist.txt` and
-// the shipped-feature-graph gate's permitted features and permitted crates. An
-// allowlist entry is where a camouflaging change would put itself, so growth in
-// any of them moves this baseline as a second visible enforcement-file diff.
-// Keying on identity is what makes deleting one impl and adding another in the
-// same commit fail, the reason `ratchet/block-in-place-count.json` moved from
-// per-crate counts to per-file entries. No field records whether production
-// code constructs the type: that is use-site name resolution, which the AST-gate
-// lesson forbids.
+// `testing`-gated impl of a registered trait with the methods it defines, the
+// registry, every production `include!` the walk cannot read, and the three
+// lists that admit code to a shipped path: `scripts/pure-helpers-allowlist.txt`
+// and the shipped-feature-graph gate's permitted features and permitted
+// crates. An allowlist entry is where a camouflaging change would put itself,
+// so growth in any of them moves this baseline as a second visible
+// enforcement-file diff. Keying on identity is what makes deleting one impl and
+// adding another in the same commit fail, the reason
+// `ratchet/block-in-place-count.json` moved from per-crate counts to per-file
+// entries. No field records whether production code constructs the type: that
+// is use-site name resolution, which the AST-gate lesson forbids.
 
 /// The committed baseline.
 const BASELINE: &str = "ratchet/capability-impl-inventory.json";
+
+/// Set to any value, this variable makes the gate rewrite [`BASELINE`] from
+/// the scan instead of comparing with it. The rewrite carries every recorded
+/// classification and reason, writes `UNCLASSIFIED` and an empty reason where
+/// no record covers a production impl or an unparsed include, and then fails
+/// until a human replaces each with a decision. The command is
+/// `SCP_UPDATE_CAPABILITY_INVENTORY=1 cargo test -p scp-testing --features
+/// testing --test capability_nullifiers --
+/// capability_impl_inventory_matches_the_baseline --exact`.
+const UPDATE_VARIABLE: &str = "SCP_UPDATE_CAPABILITY_INVENTORY";
 
 /// The frozen lists, by the key the baseline files them under.
 const FROZEN_LISTS: [&str; 3] = [
@@ -1826,14 +3287,17 @@ struct Inventory {
     registry: Vec<String>,
     /// Each frozen list, keyed as [`FROZEN_LISTS`] names it.
     frozen_lists: BTreeMap<String, Vec<String>>,
+    /// Every production `include!` the walk cannot read.
+    unparsed: BTreeSet<UnparsedRegion>,
 }
 
 /// The parsed baseline: the inventory plus each production record's
-/// classification and reason.
+/// classification and reason, and each unparsed include's reason.
 #[derive(Debug, Clone)]
 struct Baseline {
     inventory: Inventory,
-    classifications: BTreeMap<ImplRecord, (Classification, String)>,
+    classifications: BTreeMap<ImplKey, (Classification, String)>,
+    unparsed_reasons: BTreeMap<UnparsedRegion, String>,
 }
 
 fn json_string(
@@ -1860,6 +3324,18 @@ fn json_string_array(value: Option<&serde_json::Value>, what: &str) -> Result<Ve
         .collect()
 }
 
+/// A non-empty `reason`.
+fn json_reason(
+    object: &serde_json::Map<String, serde_json::Value>,
+    what: &str,
+) -> Result<String, String> {
+    let reason = json_string(object, "reason").map_err(|e| format!("{what}: {e}"))?;
+    if reason.trim().is_empty() {
+        return Err(format!("{what}: `reason` is empty"));
+    }
+    Ok(reason)
+}
+
 /// One baseline record: its identity, its count, and its classification.
 type ParsedRecord = (ImplRecord, u64, Option<(Classification, String)>);
 
@@ -1869,6 +3345,7 @@ fn parse_record(value: &serde_json::Value) -> Result<ParsedRecord, String> {
         "file",
         "gating",
         "impl_count",
+        "methods",
         "reason",
         "trait",
         "type",
@@ -1884,7 +3361,11 @@ fn parse_record(value: &serde_json::Value) -> Result<ParsedRecord, String> {
         trait_name: json_string(object, "trait")?,
         type_name: json_string(object, "type")?,
         gating: Gating::from_label(&json_string(object, "gating")?)?,
+        methods: json_string_array(object.get("methods"), "methods")?,
     };
+    if record.methods.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(format!("{record:?}: `methods` is not sorted and unique"));
+    }
     let count = object
         .get("impl_count")
         .and_then(serde_json::Value::as_u64)
@@ -1892,14 +3373,11 @@ fn parse_record(value: &serde_json::Value) -> Result<ParsedRecord, String> {
         .ok_or_else(|| format!("{record:?}: `impl_count` is not a positive integer"))?;
     let classification = match record.gating {
         Gating::Production => {
+            let what = format!("{record:?}");
             let label =
-                json_string(object, "classification").map_err(|e| format!("{record:?}: {e}"))?;
-            let class = Classification::parse(&label).map_err(|e| format!("{record:?}: {e}"))?;
-            let reason = json_string(object, "reason").map_err(|e| format!("{record:?}: {e}"))?;
-            if reason.trim().is_empty() {
-                return Err(format!("{record:?}: `reason` is empty"));
-            }
-            Some((class, reason))
+                json_string(object, "classification").map_err(|e| format!("{what}: {e}"))?;
+            let class = Classification::parse(&label).map_err(|e| format!("{what}: {e}"))?;
+            Some((class, json_reason(object, &what)?))
         }
         _ if object.contains_key("classification") || object.contains_key("reason") => {
             return Err(format!(
@@ -1912,15 +3390,44 @@ fn parse_record(value: &serde_json::Value) -> Result<ParsedRecord, String> {
     Ok((record, count, classification))
 }
 
+/// Parses the `unparsed_includes` entries, each with a non-empty reason.
+fn parse_unparsed(
+    value: Option<&serde_json::Value>,
+) -> Result<BTreeMap<UnparsedRegion, String>, String> {
+    const KEYS: &[&str] = &["file", "macro", "reason"];
+    let entries = value
+        .and_then(serde_json::Value::as_array)
+        .ok_or("`unparsed_includes` is missing or not an array")?;
+    let mut reasons = BTreeMap::new();
+    for entry in entries {
+        let object = entry
+            .as_object()
+            .ok_or("an `unparsed_includes` entry is not an object")?;
+        if let Some(key) = object.keys().find(|k| !KEYS.contains(&k.as_str())) {
+            return Err(format!("unknown unparsed-include key `{key}`"));
+        }
+        let region = UnparsedRegion {
+            file: json_string(object, "file")?,
+            invocation: json_string(object, "macro")?,
+        };
+        let reason = json_reason(object, &format!("{region:?}"))?;
+        if reasons.insert(region.clone(), reason).is_some() {
+            return Err(format!("{region:?} appears twice"));
+        }
+    }
+    Ok(reasons)
+}
+
 /// Parses the baseline, rejecting an unknown key, a duplicate identity, an
-/// unsorted registry, a missing or extra frozen list, and any classification a
-/// production record may not carry.
+/// unsorted registry, a missing or extra frozen list, an unparsed include with
+/// no reason, and any classification a production record may not carry.
 fn parse_baseline(json: &str) -> Result<Baseline, String> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|err| format!("{BASELINE} is not JSON: {err}"))?;
     let top = value.as_object().ok_or("the baseline is not an object")?;
     if let Some(key) = top.keys().find(|k| {
-        !k.starts_with('_') && !["impls", "registry", "frozen_lists"].contains(&k.as_str())
+        !k.starts_with('_')
+            && !["impls", "registry", "frozen_lists", "unparsed_includes"].contains(&k.as_str())
     }) {
         return Err(format!("unknown baseline key `{key}`"));
     }
@@ -1932,8 +3439,15 @@ fn parse_baseline(json: &str) -> Result<Baseline, String> {
         .ok_or("`impls` is missing")?;
     for entry in records {
         let (record, count, classification) = parse_record(entry)?;
-        if let Some(class) = classification {
-            classifications.insert(record.clone(), class);
+        if let Some(class) = classification
+            && classifications
+                .insert(record.key(), class.clone())
+                .is_some_and(|previous| previous != class)
+        {
+            return Err(format!(
+                "{record:?} shares its file, trait, type and gating with a record classified \
+                 differently"
+            ));
         }
         if impls.insert(record.clone(), count).is_some() {
             return Err(format!(
@@ -1956,13 +3470,16 @@ fn parse_baseline(json: &str) -> Result<Baseline, String> {
     for name in FROZEN_LISTS {
         frozen_lists.insert(name.to_owned(), json_string_array(lists.get(name), name)?);
     }
+    let unparsed_reasons = parse_unparsed(top.get("unparsed_includes"))?;
     Ok(Baseline {
         inventory: Inventory {
             impls,
             registry,
             frozen_lists,
+            unparsed: unparsed_reasons.keys().cloned().collect(),
         },
         classifications,
+        unparsed_reasons,
     })
 }
 
@@ -1998,49 +3515,123 @@ fn scanned_inventory(scan: &WorkspaceScan) -> Result<Inventory, String> {
     );
     Ok(Inventory {
         impls,
-        registry: registered_trait_names().into_iter().collect(),
+        registry: Registry::load()?.names().into_iter().collect(),
         frozen_lists,
+        unparsed: scan.unparsed().cloned().collect(),
     })
 }
 
+/// What the baseline's `_` keys say, which a rewrite keeps.
+const BASELINE_COMMENT: &str = "G1 step 4, the capability-impl inventory. It asserts that every \
+    impl of a registered capability trait that a shipped build compiles is recorded with its \
+    trait, type, gating, the methods it defines, and a classification with a reason; and that no \
+    region of shipped source the walk cannot parse names a registered trait. It also freezes the \
+    trait registry and the three lists that admit code to a shipped path. The gate is \
+    capability_impl_inventory_matches_the_baseline in \
+    crates/scp-testing/tests/integration/capability_nullifiers.rs. It does not decide whether a \
+    body that reads its inputs is a real implementation; review decides that. Impls that only \
+    cfg(test) compiles are not recorded.";
+const BASELINE_HOW_TO_UPDATE: &str = "Run SCP_UPDATE_CAPABILITY_INVENTORY=1 cargo test -p \
+    scp-testing --features testing --test capability_nullifiers -- \
+    capability_impl_inventory_matches_the_baseline --exact. It rewrites this file from the scan, \
+    carrying each recorded classification and reason, and writes UNCLASSIFIED and an empty \
+    reason for a production impl or an unparsed include that no record covers; the parser \
+    rejects both, so the rewrite fails until a human reads the code and records the decision. A \
+    nullifier has no representable classification.";
+
+/// The baseline's field glossary, as `(field, meaning)` pairs.
+const BASELINE_FIELDS: &[(&str, &str)] = &[
+    (
+        "file",
+        "workspace-relative path of the file holding the impl",
+    ),
+    ("trait", "last path segment of the implemented trait"),
+    (
+        "type",
+        "the implementing type with every path cut to its last segment and every generic \
+         argument kept",
+    ),
+    (
+        "gating",
+        "production when some build with test and feature testing both off compiles the impl, \
+         under any assignment of the other cfg atoms; testing-gated when only a build with \
+         feature testing compiles it",
+    ),
+    (
+        "methods",
+        "the sorted names of the methods the impl defines; a method it omits runs the trait's \
+         default",
+    ),
+    ("impl_count", "identical impls carrying this identity"),
+    (
+        "classification",
+        "production records only: real-backend, durability-only or fail-closed",
+    ),
+    (
+        "reason",
+        "production records only: why the classification holds",
+    ),
+    (
+        "unparsed_includes",
+        "each production include the walk cannot read, by file and macro invocation, with the \
+         reason it implements no registered trait",
+    ),
+];
+
 /// Renders an inventory in the baseline's shape. A production record the
-/// baseline does not classify is written `UNCLASSIFIED`, which the parser
-/// rejects, so the rendering cannot be pasted in without a human decision.
+/// baseline does not classify is written `UNCLASSIFIED`, and an unparsed
+/// include it gives no reason an empty reason; the parser rejects both, so the
+/// rendering cannot be committed without a human decision.
 fn render_inventory(
     inventory: &Inventory,
-    classifications: &BTreeMap<ImplRecord, (Classification, String)>,
-) -> String {
+    classifications: &BTreeMap<ImplKey, (Classification, String)>,
+    unparsed_reasons: &BTreeMap<UnparsedRegion, String>,
+) -> Result<String, String> {
     let impls: Vec<serde_json::Value> = inventory
         .impls
         .iter()
         .map(|(record, count)| {
             let mut object = serde_json::Map::new();
             if record.gating == Gating::Production {
-                let (class, reason) = classifications.get(record).map_or(
-                    ("UNCLASSIFIED", "read the impl, then classify it"),
-                    |(c, r)| (c.label(), r.as_str()),
-                );
+                let (class, reason) = classifications
+                    .get(&record.key())
+                    .map_or(("UNCLASSIFIED", ""), |(c, r)| (c.label(), r.as_str()));
                 object.insert("classification".to_owned(), class.into());
-                object.insert("file".to_owned(), record.file.clone().into());
-                object.insert("gating".to_owned(), record.gating.label().into());
-                object.insert("impl_count".to_owned(), (*count).into());
                 object.insert("reason".to_owned(), reason.into());
-            } else {
-                object.insert("file".to_owned(), record.file.clone().into());
-                object.insert("gating".to_owned(), record.gating.label().into());
-                object.insert("impl_count".to_owned(), (*count).into());
             }
+            object.insert("file".to_owned(), record.file.clone().into());
+            object.insert("gating".to_owned(), record.gating.label().into());
+            object.insert("impl_count".to_owned(), (*count).into());
+            object.insert("methods".to_owned(), record.methods.clone().into());
             object.insert("trait".to_owned(), record.trait_name.clone().into());
             object.insert("type".to_owned(), record.type_name.clone().into());
             serde_json::Value::Object(object)
         })
         .collect();
+    let unparsed: Vec<serde_json::Value> = inventory
+        .unparsed
+        .iter()
+        .map(|region| {
+            serde_json::json!({
+                "file": region.file,
+                "macro": region.invocation,
+                "reason": unparsed_reasons.get(region).map_or("", String::as_str),
+            })
+        })
+        .collect();
     let rendered = serde_json::json!({
+        "_comment": BASELINE_COMMENT,
+        "_how_to_update": BASELINE_HOW_TO_UPDATE,
+        "_fields": BASELINE_FIELDS
+            .iter()
+            .map(|(field, meaning)| ((*field).to_owned(), serde_json::Value::from(*meaning)))
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
+        "frozen_lists": inventory.frozen_lists,
         "impls": impls,
         "registry": inventory.registry,
-        "frozen_lists": inventory.frozen_lists,
+        "unparsed_includes": unparsed,
     });
-    serde_json::to_string_pretty(&rendered).unwrap_or_default()
+    serde_json::to_string_pretty(&rendered).map_err(|err| format!("cannot render JSON: {err}"))
 }
 
 /// Every difference between two string sets, as `+`/`-` lines.
@@ -2069,11 +3660,12 @@ fn compare(baseline: &Baseline, scanned: &Inventory) -> Result<(), String> {
     let mut lines = Vec::new();
     let describe = |(r, n): (&ImplRecord, &u64)| {
         format!(
-            "impl {} for {} in {} ({}) x{n}",
+            "impl {} for {} in {} ({}) defining [{}] x{n}",
             r.trait_name,
             r.type_name,
             r.file,
-            r.gating.label()
+            r.gating.label(),
+            r.methods.join(", ")
         )
     };
     let base: Vec<String> = baseline.inventory.impls.iter().map(describe).collect();
@@ -2099,6 +3691,10 @@ fn compare(baseline: &Baseline, scanned: &Inventory) -> Result<(), String> {
             &mut lines,
         );
     }
+    let region = |r: &UnparsedRegion| format!("{} in {}", r.invocation, r.file);
+    let base: Vec<String> = baseline.inventory.unparsed.iter().map(region).collect();
+    let scan: Vec<String> = scanned.unparsed.iter().map(region).collect();
+    set_differences("unparsed include", base.iter(), scan.iter(), &mut lines);
     if lines.is_empty() {
         lines.push("  a frozen list holds the same entries in a different order".to_owned());
     }
@@ -2107,13 +3703,23 @@ fn compare(baseline: &Baseline, scanned: &Inventory) -> Result<(), String> {
          baseline only). Read each differing impl and record a human decision; printing \
          is not approving.\n{}\n\nBASELINE:\n{}\n\nSCANNED:\n{}",
         lines.join("\n"),
-        render_inventory(&baseline.inventory, &baseline.classifications),
-        render_inventory(scanned, &baseline.classifications)
+        render_inventory(
+            &baseline.inventory,
+            &baseline.classifications,
+            &baseline.unparsed_reasons
+        )?,
+        render_inventory(
+            scanned,
+            &baseline.classifications,
+            &baseline.unparsed_reasons
+        )?
     ))
 }
 
-/// G1 step 4: the workspace's capability-trait impls, the registry and the
-/// frozen lists equal the committed baseline.
+/// G1 step 4: the workspace's capability-trait impls, the registry, the
+/// unparsed includes and the frozen lists equal the committed baseline. With
+/// [`UPDATE_VARIABLE`] set, it rewrites the baseline from the scan and then
+/// checks that the rewrite parses and equals the scan.
 #[test]
 fn capability_impl_inventory_matches_the_baseline() -> Result<(), String> {
     let scan = scan_workspace()?;
@@ -2121,7 +3727,19 @@ fn capability_impl_inventory_matches_the_baseline() -> Result<(), String> {
     let text = std::fs::read_to_string(&path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     let baseline = parse_baseline(&text)?;
-    let outcome = compare(&baseline, &scanned_inventory(&scan)?);
+    let scanned = scanned_inventory(&scan)?;
+    let outcome = if std::env::var_os(UPDATE_VARIABLE).is_some() {
+        let rendered = render_inventory(
+            &scanned,
+            &baseline.classifications,
+            &baseline.unparsed_reasons,
+        )?;
+        std::fs::write(&path, format!("{rendered}\n"))
+            .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+        parse_baseline(&rendered).and_then(|written| compare(&written, &scanned))
+    } else {
+        compare(&baseline, &scanned)
+    };
     assert!(outcome.is_ok(), "{}", outcome.err().unwrap_or_default());
     Ok(())
 }
@@ -2135,10 +3753,12 @@ const FIXTURE_BASELINE: &str = r#"{
   "_comment": "fixture",
   "impls": [
     {"classification": "real-backend", "file": "a.rs", "gating": "production", "impl_count": 1,
-     "reason": "a real store", "trait": "Storage", "type": "SqliteStorage"},
+     "methods": ["retrieve", "store"], "reason": "a real store", "trait": "Storage",
+     "type": "SqliteStorage"},
     {"classification": "fail-closed", "file": "b.rs", "gating": "production", "impl_count": 2,
-     "reason": "returns a typed error", "trait": "DhtClient", "type": "DisabledDhtClient"},
-    {"file": "c.rs", "gating": "testing-gated", "impl_count": 1,
+     "methods": ["publish", "resolve"], "reason": "returns a typed error", "trait": "DhtClient",
+     "type": "DisabledDhtClient"},
+    {"file": "c.rs", "gating": "testing-gated", "impl_count": 1, "methods": ["sign"],
      "trait": "KeyCustody", "type": "InMemoryKeyCustody"}
   ],
   "registry": ["DhtClient", "KeyCustody", "Storage"],
@@ -2146,19 +3766,30 @@ const FIXTURE_BASELINE: &str = r#"{
     "permitted_crates": ["scp-core"],
     "permitted_features": ["scp-core/default"],
     "pure_helpers_allowlist": ["crates/scp-ffi/src/x.rs::f"]
-  }
+  },
+  "unparsed_includes": [
+    {"file": "d.rs", "macro": "uniffi::include_scaffolding!(\"scp\")",
+     "reason": "the UniFFI scaffolding generated from the bridge's interface"}
+  ]
 }"#;
 
 fn fixture_baseline() -> Result<Baseline, String> {
     parse_baseline(FIXTURE_BASELINE)
 }
 
-fn fixture_record(file: &str, trait_name: &str, type_name: &str, gating: Gating) -> ImplRecord {
+fn fixture_record(
+    file: &str,
+    trait_name: &str,
+    type_name: &str,
+    gating: Gating,
+    methods: &[&str],
+) -> ImplRecord {
     ImplRecord {
         file: file.to_owned(),
         trait_name: trait_name.to_owned(),
         type_name: type_name.to_owned(),
         gating,
+        methods: methods.iter().map(|m| (*m).to_owned()).collect(),
     }
 }
 
@@ -2182,7 +3813,13 @@ fn ratchet_fails_one_more_production_impl() -> Result<(), String> {
     let baseline = fixture_baseline()?;
     let mut scanned = baseline.inventory.clone();
     scanned.impls.insert(
-        fixture_record("d.rs", "Storage", "SecureVault", Gating::Production),
+        fixture_record(
+            "d.rs",
+            "Storage",
+            "SecureVault",
+            Gating::Production,
+            &["store"],
+        ),
         1,
     );
     assert!(compare(&baseline, &scanned).is_err());
@@ -2198,9 +3835,16 @@ fn ratchet_fails_a_count_preserving_swap() -> Result<(), String> {
         "Storage",
         "SqliteStorage",
         Gating::Production,
+        &["retrieve", "store"],
     ));
     scanned.impls.insert(
-        fixture_record("a.rs", "Storage", "SecureVault", Gating::Production),
+        fixture_record(
+            "a.rs",
+            "Storage",
+            "SecureVault",
+            Gating::Production,
+            &["retrieve", "store"],
+        ),
         1,
     );
     assert_eq!(scanned.impls.len(), baseline.inventory.impls.len());
@@ -2217,6 +3861,7 @@ fn ratchet_fails_a_gating_flip_to_production() -> Result<(), String> {
         "KeyCustody",
         "InMemoryKeyCustody",
         Gating::TestingGated,
+        &["sign"],
     );
     scanned.impls.remove(&gated);
     scanned.impls.insert(
@@ -2230,6 +3875,59 @@ fn ratchet_fails_a_gating_flip_to_production() -> Result<(), String> {
     Ok(())
 }
 
+/// Deleting an override hands the method to the trait's default, so the
+/// record changes although the impl's file, trait, type and gating do not.
+#[test]
+fn ratchet_fails_a_deleted_override() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    let full = fixture_record(
+        "a.rs",
+        "Storage",
+        "SqliteStorage",
+        Gating::Production,
+        &["retrieve", "store"],
+    );
+    scanned.impls.remove(&full);
+    scanned.impls.insert(
+        ImplRecord {
+            methods: vec!["store".to_owned()],
+            ..full
+        },
+        1,
+    );
+    assert!(compare(&baseline, &scanned).is_err());
+    Ok(())
+}
+
+#[test]
+fn ratchet_fails_a_new_unparsed_include() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    scanned.unparsed.insert(UnparsedRegion {
+        file: "e.rs".to_owned(),
+        invocation: "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"))".to_owned(),
+    });
+    assert!(compare(&baseline, &scanned).is_err());
+    Ok(())
+}
+
+#[test]
+fn ratchet_rejects_an_unparsed_include_without_a_reason() {
+    assert!(
+        fixture_variant(
+            "\"the UniFFI scaffolding generated from the bridge's interface\"",
+            "\"\""
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn ratchet_rejects_unsorted_methods() {
+    assert!(fixture_variant("[\"retrieve\", \"store\"]", "[\"store\", \"retrieve\"]").is_err());
+}
+
 #[test]
 fn ratchet_rejects_a_nullifier_classification_at_parse() {
     assert!(fixture_variant("\"real-backend\"", "\"nullifier\"").is_err());
@@ -2239,6 +3937,37 @@ fn ratchet_rejects_a_nullifier_classification_at_parse() {
 fn ratchet_rejects_a_missing_or_unknown_classification() {
     assert!(fixture_variant("\"classification\": \"real-backend\", ", "").is_err());
     assert!(fixture_variant("\"real-backend\"", "\"durable\"").is_err());
+}
+
+/// A rendering of a scan that holds an impl no record classifies does not
+/// parse, so the update path cannot write an approval.
+#[test]
+fn ratchet_rendering_of_an_unclassified_impl_does_not_parse() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    scanned.impls.insert(
+        fixture_record(
+            "d.rs",
+            "Storage",
+            "SecureVault",
+            Gating::Production,
+            &["store"],
+        ),
+        1,
+    );
+    let rendered = render_inventory(
+        &scanned,
+        &baseline.classifications,
+        &baseline.unparsed_reasons,
+    )?;
+    assert!(parse_baseline(&rendered).is_err());
+    let rendered = render_inventory(
+        &baseline.inventory,
+        &baseline.classifications,
+        &baseline.unparsed_reasons,
+    )?;
+    assert!(compare(&parse_baseline(&rendered)?, &baseline.inventory).is_ok());
+    Ok(())
 }
 
 #[test]
