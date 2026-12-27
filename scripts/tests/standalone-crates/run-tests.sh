@@ -40,6 +40,8 @@
 #                   half rejects and rejects its own, and the lint half keeps the
 #                   feature rule
 #   only-typo       the refusal of an `--only` value that names no half
+#   part-*          each of two `--part`s checks the roots the other leaves out, and a part
+#                   that names none is refused
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
@@ -77,7 +79,7 @@ tree() {
 }
 
 # run_case <name> <expected exit> <expected line...>
-# ONLY passes the gate `--only $ONLY`, and TREE_NAME names a tree other than <name>.
+# ONLY passes the gate `--only $ONLY`, PART passes it `--part $PART`, and TREE_NAME names a tree other than <name>.
 run_case() {
   local name="$1" expected="$2"
   shift 2
@@ -85,7 +87,7 @@ run_case() {
   # Every tree shares one target directory and one package name, so cargo would take a
   # tree written before the last build for that build's own unchanged source.
   [[ -z ${TREE_NAME:-} ]] || find "$WORK/$TREE_NAME" -name '*.rs' -exec touch {} +
-  out="$(bash "$GATE" ${ONLY:+--only "$ONLY"} "$WORK/${TREE_NAME:-$name}" 2>&1)" || rc=$?
+  out="$(bash "$GATE" ${ONLY:+--only "$ONLY"} ${PART:+--part "$PART"} "$WORK/${TREE_NAME:-$name}" 2>&1)" || rc=$?
   local ok=true line
   [[ $rc == "$expected" ]] || ok=false
   for line in "$@"; do
@@ -249,6 +251,19 @@ ONLY=lint TREE_NAME=deniedfeature run_case lint-deniedfeature 1 "FAIL — $APP: 
 ONLY=test TREE_NAME=deniedfeature run_case test-deniedfeature 0 "OK — $APP" "OK — 1 standalone workspace(s) checked (test only)"
 ONLY=test TREE_NAME=failingtest run_case test-failingtest 1 "FAIL — $APP: cargo test --workspace --all-targets failed"
 ONLY=tests TREE_NAME=ok run_case only-typo 1 "FAIL — --only takes lint or test, not 'tests'"
+
+# Three roots, of which only the second fails its tests.
+tree three
+package "$WORK/three/scaffolds/a" a bin '[workspace]'
+package "$WORK/three/scaffolds/b" b bin '[workspace]'
+printf 'fn main() {}\n#[test]\nfn fails() {\n    panic!();\n}\n' >"$WORK/three/scaffolds/b/src/main.rs"
+package "$WORK/three/templates/c" c bin '[workspace]'
+ONLY=test PART=1/2 TREE_NAME=three run_case part-first 0 "OK — scaffolds/a/Cargo.toml" "OK — templates/c/Cargo.toml" \
+  "OK — 2 standalone workspace(s) checked (test only) (part 1/2)"
+ONLY=test PART=2/2 TREE_NAME=three run_case part-second 1 \
+  "FAIL — scaffolds/b/Cargo.toml: cargo test --workspace --all-targets failed" \
+  "FAIL — 1 problem(s) across 1 standalone workspace(s)"
+PART=3/2 TREE_NAME=ok run_case part-out-of-range 1 "FAIL — --part takes I/N with I from 1 to N, not '3/2'"
 
 echo "$passed passed, $failed failed"
 ((failed == 0))

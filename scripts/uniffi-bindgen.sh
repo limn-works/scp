@@ -14,7 +14,7 @@
 #
 # The tool builds under the dev profile into tools/uniffi-bindgen/target. The
 # android-x86_64-testing cargo cache group holds that directory beside `target`
-# (`workspaces` in kotlin-android-instrumented of .github/workflows/ci.yml and in
+# (`workspaces` in uniffi-cdylib-android of .github/workflows/ci.yml and in
 # .github/workflows/cache-warm.yml, whose writer runs the same command). The
 # workspace-debug group, whose jobs run this script through generate-uniffi-kotlin.sh,
 # leaves it out; UNCACHED_TARGET_DIRS in scripts/check-workflow-compile-steps.py states

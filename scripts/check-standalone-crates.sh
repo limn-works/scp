@@ -31,10 +31,13 @@
 # Discovery reads the file tree, not a list, so a crate added later is covered without
 # editing this file or the workflow.
 #
-# Usage: scripts/check-standalone-crates.sh [--only lint|test] [TREE]
+# Usage: scripts/check-standalone-crates.sh [--only lint|test] [--part I/N] [TREE]
 #   With no `--only`, every point above is checked. CI runs the two halves in two jobs at
 #   once, because the lint and the test build share no compiled unit: `--only lint` checks
 #   all but point 5 and `--only test` all but points 4 and 6. Both discover the roots.
+#   `--part I/N` checks the roots at positions I, I+N, I+2N of the sorted list, so the N
+#   parts together check each root once whatever crates a later change adds. Points 1 and
+#   2 hold for every root in each part.
 #   TREE defaults to the repository root; scripts/tests/standalone-crates/run-tests.sh
 #   passes a fixture tree. Cargo runs from the repository root either way, so rustup
 #   resolves the root `rust-toolchain.toml`. CARGO_TARGET_DIR defaults to
@@ -55,6 +58,16 @@ if [[ ${1:-} == --only ]]; then
       exit 1
       ;;
   esac
+  shift 2
+fi
+PART=1 PARTS=1
+if [[ ${1:-} == --part ]]; then
+  if ! [[ ${2:-} =~ ^([1-9])/([1-9])$ ]] || ((BASH_REMATCH[1] > BASH_REMATCH[2])); then
+    echo "FAIL — --part takes I/N with I from 1 to N, not '${2:-}'"
+    exit 1
+  fi
+  PART=${BASH_REMATCH[1]} PARTS=${BASH_REMATCH[2]}
+  ONLY_NOTE+=" (part $2)"
   shift 2
 fi
 runs() { [[ $HALVES == *" $1 "* ]]; }
@@ -105,7 +118,12 @@ for manifest in "${manifests[@]}"; do
   [[ " ${roots[*]-} " == *" $root "* ]] || roots+=("$root")
 done
 
-for manifest in ${roots[@]+"${roots[@]}"}; do
+selected=()
+for ((i = PART - 1; i < ${#roots[@]}; i += PARTS)); do
+  selected+=("${roots[i]}")
+done
+
+for manifest in ${selected[@]+"${selected[@]}"}; do
   dir="$(dirname "$manifest")"
   rel="${manifest#"$TREE"/}"
   echo "── $rel"
@@ -167,7 +185,7 @@ for manifest in ${roots[@]+"${roots[@]}"}; do
 done
 
 if ((failures > 0)); then
-  echo "FAIL — $failures problem(s) across ${#roots[@]} standalone workspace(s)"
+  echo "FAIL — $failures problem(s) across ${#selected[@]} standalone workspace(s)"
   exit 1
 fi
-echo "OK — ${#roots[@]} standalone workspace(s) checked$ONLY_NOTE"
+echo "OK — ${#selected[@]} standalone workspace(s) checked$ONLY_NOTE"

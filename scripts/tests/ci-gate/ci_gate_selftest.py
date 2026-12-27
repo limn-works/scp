@@ -880,6 +880,7 @@ RUST_ONLY = {
     "rust-prose": "false",
     "native-c": "false",
     "sqlite-exit": "false",
+    "toolchain": "false",
 }
 DOCS_ONLY = dict.fromkeys(RUST_ONLY, "false")
 
@@ -1017,6 +1018,7 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "toolchain-wiring-cases",
     "typescript-check",
     "typescript-wasm-check",
+    "uniffi-cdylib-android",
     "vendored-openssl-scope",
     "wasm-protocol",
     "wasm-test",
@@ -1068,8 +1070,8 @@ RUST_ONLY_RUNS = {
     "rust-doctest": True,
     "rust-fmt": True,
     "rust-test": True,
-    # rust-test runs its targets on every change `rust` selects; it runs on
-    # `rust-prose` alone, which a Rust-only change leaves false.
+    # rust-test runs its targets on every change `rust` selects, so it runs on a
+    # `rust-prose` change `rust` leaves out, and on a `toolchain` change.
     "rust-test-prose": False,
     "rust-test-optional-features": True,
     "rust-test-macos": True,
@@ -1081,6 +1083,7 @@ RUST_ONLY_RUNS = {
     "swift-lint": False,
     "typescript-check": True,
     "typescript-wasm-check": False,
+    "uniffi-cdylib-android": False,
     "uniffi-cdylib-linux": True,
     "xcframework": True,
 } | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(NATIVE_C_JOBS, False) | dict.fromkeys(
@@ -1164,6 +1167,15 @@ FUZZ_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys
 # no filter but `rust-prose` lists it, and it is prose, so `code` is false too.
 RUST_PROSE_ONLY = DOCS_ONLY | {"rust-prose": "true"}
 RUST_PROSE_ONLY_RUNS = DOCS_ONLY_RUNS | {"rust-test-prose": True}
+# A change to Rust code and to prose its tests read: rust-test runs every target
+# rust-test-prose would, so dropping the `rust` clause from that job's `if:` changes
+# this scenario's answer.
+RUST_AND_PROSE = RUST_ONLY | {"rust-prose": "true"}
+# A change to a file that decides how every lane compiles, such as ci.yml: `changes`
+# ORs the `toolchain` filter into every output, so every job runs, rust-test-prose
+# included, and dropping that job's `toolchain` clause changes this scenario's answer.
+TOOLCHAIN = dict.fromkeys(RUST_ONLY, "true")
+TOOLCHAIN_RUNS = dict.fromkeys(RUST_ONLY_RUNS, True)
 # A change whose only effect on the filters is the `native-c` output, so dropping
 # that clause from a native-c job's `if:` changes this scenario's answer, and the
 # merge_group and push events show the event clause skipping the three jobs.
@@ -1246,6 +1258,22 @@ SCENARIOS = {
         filters=RUST_PROSE_ONLY,
         event=event,
         runs=on_event(RUST_PROSE_ONLY_RUNS, event),
+    )
+    for event in ("pull_request", "merge_group", "push")
+} | {
+    f"rust-and-prose, {event}": Scenario(
+        name=f"rust-and-prose, {event}",
+        filters=RUST_AND_PROSE,
+        event=event,
+        runs=on_event(RUST_ONLY_PR_RUNS if event == "pull_request" else RUST_ONLY_RUNS, event),
+    )
+    for event in ("pull_request", "merge_group", "push")
+} | {
+    f"toolchain, {event}": Scenario(
+        name=f"toolchain, {event}",
+        filters=TOOLCHAIN,
+        event=event,
+        runs=on_event(TOOLCHAIN_RUNS, event),
     )
     for event in ("pull_request", "merge_group", "push")
 } | {
@@ -7278,6 +7306,106 @@ def offline_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
     return found
 
 
+# Every value a build passes, or a Dockerfile defaults to, for an `ARG` a `FROM` expands.
+# Each must name an earlier stage, so no expansion can reach an image without a digest;
+# check_dockerfile_stage_args holds ci.yml to these values.
+DOCKERFILE_STAGE_ARGS = {
+    "TARGETARCH": ("amd64", "arm64"),
+    "NODE_BUILDER_BASE": ("relay-builder", "cooked"),
+}
+
+
+def from_expansions(image: str) -> list[str]:
+    """Each name `image` can stand for, by DOCKERFILE_STAGE_ARGS."""
+    names = [image]
+    for arg, values in DOCKERFILE_STAGE_ARGS.items():
+        names = [
+            re.sub(rf"\$\{{{arg}\}}|\${arg}\b", value, name)
+            for name in names
+            for value in (values if re.search(rf"\$\{{{arg}\}}|\${arg}\b", name) else ("",))
+        ]
+    return names
+
+
+def dockerfile_stage_arg_gaps(doc: dict) -> list[str]:
+    """Each value ci.yml passes for NODE_BUILDER_BASE outside DOCKERFILE_STAGE_ARGS, or a leg it cannot read."""
+    gaps = []
+    for job_id, job in doc["jobs"].items():
+        for step in job.get("steps") or []:
+            for line in str((step.get("with") or {}).get("build-args") or "").splitlines():
+                name, _, value = line.strip().partition("=")
+                if name != "NODE_BUILDER_BASE":
+                    continue
+                values = [value]
+                if value == "${{ matrix.node-builder-base }}":
+                    legs = ((job.get("strategy") or {}).get("matrix") or {}).get("include") or []
+                    values = [str(leg.get("node-builder-base")) for leg in legs]
+                gaps += [f"{job_id}: {v}" for v in values or ["no leg"] if v not in DOCKERFILE_STAGE_ARGS[name]]
+    return gaps
+
+
+def check_dockerfile_stage_args(doc: dict) -> None:
+    gaps = dockerfile_stage_arg_gaps(doc)
+    check("ci.yml passes only stage names for NODE_BUILDER_BASE", not gaps, f"{gaps}")
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"]["docker-image"]["strategy"]["matrix"]["include"][0]["node-builder-base"] = "rust:latest"
+    gaps = dockerfile_stage_arg_gaps(mutant)
+    check("an image passed for NODE_BUILDER_BASE is reported", gaps == ["docker-image: rust:latest"], f"{gaps}")
+
+
+def check_docker_legs(doc: dict) -> None:
+    """The docker-image legs replace one builder stage each, and never both the same one.
+
+    WHY: a replaced stage's binary is a placeholder, so a stage both legs replaced would
+    build in no pull request.
+    """
+    dockerfile = offline_dockerfile_instructions((REPO / "Dockerfile").read_text())
+    copied = {
+        (posixpath.basename(rest.split()[1]), rest.split()[0].removeprefix("--from="))
+        for keyword, rest in dockerfile
+        if keyword == "COPY" and "/release/" in rest
+    }
+
+    def gaps(doc: dict) -> list[str]:
+        job = doc["jobs"]["docker-image"]
+        legs = job["strategy"]["matrix"]["include"]
+        found = []
+        inputs = next(
+            step["with"] for step in job["steps"] if str(step.get("uses") or "").startswith(DOCKER_BUILD_ACTIONS)
+        )
+        if str(inputs.get("build-contexts") or "").split() != [
+            "${{", "matrix.replaced", "}}=${{", "runner.temp", "}}/placeholder"
+        ]:
+            found.append("build-contexts replaces other than the leg's one stage")
+        if "NODE_BUILDER_BASE=${{ matrix.node-builder-base }}" not in str(inputs.get("build-args")).splitlines():
+            found.append("the build ignores the leg's node-builder-base")
+        if {(leg["placeholder"], leg["replaced"]) for leg in legs} != copied or len(legs) != len(copied):
+            found.append(f"legs replace {legs}, the image copies {sorted(copied)}")
+        found += [f"{leg['binary']}: replaces its own binary" for leg in legs if leg["binary"] == leg["placeholder"]]
+        if {leg["binary"] for leg in legs} != {binary for binary, _ in copied}:
+            found.append("the legs do not name each copied binary")
+        found += [
+            f"{leg['binary']}: its build starts from the stage it replaces"
+            for leg in legs
+            if leg["binary"] == "scp-node" and leg["node-builder-base"] == leg["replaced"]
+        ]
+        return found
+
+    check("the docker-image legs between them build every binary the image copies", len(copied) == 2 and not gaps(doc), f"{gaps(doc)}")
+    mutant = copy.deepcopy(doc)
+    legs = mutant["jobs"]["docker-image"]["strategy"]["matrix"]["include"]
+    legs[1]["replaced"], legs[1]["placeholder"] = legs[0]["replaced"], legs[0]["placeholder"]
+    check("two docker-image legs that replace the same stage are reported", bool(gaps(mutant)))
+    mutant = copy.deepcopy(doc)
+    for step in mutant["jobs"]["docker-image"]["steps"]:
+        if "build-contexts" in (step.get("with") or {}):
+            step["with"]["build-contexts"] += "\nrelay-builder=${{ runner.temp }}/placeholder"
+    check(
+        "a docker-image step that replaces a second stage is reported",
+        gaps(mutant) == ["build-contexts replaces other than the leg's one stage"],
+    )
+
+
 def dockerfile_offline_gaps(label: str, text: str) -> list[str]:
     """Return each way one Dockerfile breaks the fetch-then-offline rule.
 
@@ -7299,7 +7427,9 @@ def dockerfile_offline_gaps(label: str, text: str) -> list[str]:
         flagless = [word for word in rest.split() if not word.startswith("--")]
         if keyword == "FROM":
             base = flagless[0].lower() if flagless else ""
-            fetched, offline = stages.get(base, (False, False))
+            bases = [stages.get(name.lower(), (False, False)) for name in from_expansions(flagless[0])] if base else []
+            fetched = bool(bases) and all(one[0] for one in bases)
+            offline = bool(bases) and all(one[1] for one in bases)
             has_name = len(flagless) >= 3 and flagless[1].lower() == "as"
             current = flagless[2].lower() if has_name else None
         elif keyword == "COPY" and CARGO_FETCH_SOURCE in flagless[:-1]:
@@ -7615,6 +7745,8 @@ def check_offline_cargo(documents: list[tuple[Path, dict]]) -> None:
         read == [("RUN", "a  && b"), ("ENV", "X=1")],
         f"read {read}",
     )
+    check_dockerfile_stage_args(ci)
+    check_docker_legs(ci)
     dockerfile = (REPO / "Dockerfile").read_text()
     fetch_run = next(
         line for line in dockerfile.splitlines()
@@ -8411,7 +8543,46 @@ def step_paths(step: dict) -> list[str]:
     return str((step.get("with") or {}).get("path") or "").split()
 
 
+# Producers that build on every run and restore no earlier artifact, so no key of theirs
+# can omit an input. check_always_building_producers fails one that gains an
+# `actions/cache` step, which must then leave this set and satisfy artifact_cache_key_gaps.
+ALWAYS_BUILDING_PRODUCERS = frozenset({"scaffold-typescript-web-check", "uniffi-cdylib-android"})
+
+
 def bridge_producers(doc: dict) -> list[str]:
+    """Return every ci.yml job outside ALWAYS_BUILDING_PRODUCERS that uploads an artifact another job downloads."""
+    return [job_id for job_id in artifact_producers(doc) if job_id not in ALWAYS_BUILDING_PRODUCERS]
+
+
+def always_building_producer_gaps(doc: dict) -> list[str]:
+    """Name each ALWAYS_BUILDING_PRODUCERS job that uploads nothing a job downloads or restores a cache."""
+    producers = artifact_producers(doc)
+    gaps = [
+        f"{job_id}: uploads no artifact another job downloads"
+        for job_id in sorted(ALWAYS_BUILDING_PRODUCERS)
+        if job_id not in producers
+    ]
+    return gaps + [
+        f"{job_id}: step {index} uses {step['uses']}"
+        for job_id in sorted(ALWAYS_BUILDING_PRODUCERS & set(producers))
+        for index, step in enumerate(doc["jobs"][job_id]["steps"])
+        if str(step.get("uses") or "").startswith("actions/cache")
+    ]
+
+
+def check_always_building_producers(doc: dict) -> None:
+    gaps = always_building_producer_gaps(doc)
+    check("every ALWAYS_BUILDING_PRODUCERS job uploads an artifact and restores none", not gaps, f"{gaps}")
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"]["uniffi-cdylib-android"]["steps"].insert(0, {"uses": "actions/cache/restore@0"})
+    check(
+        "an ALWAYS_BUILDING_PRODUCERS job that restores a cache is reported",
+        always_building_producer_gaps(mutant)
+        == gaps + ["uniffi-cdylib-android: step 0 uses actions/cache/restore@0"],
+    )
+
+
+def artifact_producers(doc: dict) -> list[str]:
     """Return every ci.yml job that uploads an artifact another job downloads."""
     return sorted(
         job_id
@@ -8427,8 +8598,8 @@ def bridge_producers(doc: dict) -> list[str]:
 def artifact_cache_key_gaps(doc: dict) -> list[str]:
     """Return one line per input a bridge producer's artifact cache key omits.
 
-    CRITERION: every ci.yml job that uploads an artifact another ci.yml job downloads
-    restores that artifact with `actions/cache/restore` under a key that names the
+    CRITERION: every ci.yml job that uploads an artifact another ci.yml job downloads,
+    other than an ALWAYS_BUILDING_PRODUCERS job, restores that artifact with `actions/cache/restore` under a key that names the
     version literal, each file pattern in ARTIFACT_KEY_FILE_INPUTS and the job's
     entries in ARTIFACT_KEY_JOB_FILE_INPUTS inside a `hashFiles` call, and each context in ARTIFACT_KEY_EXPRESSION_INPUTS; computes the
     digest that key reads in a step before the restore that hashes the job's own
@@ -8557,6 +8728,7 @@ def check_artifact_cache_keys(doc: dict) -> None:
         f"{gaps}; a key missing an input restores a stale artifact after that input "
         f"changes",
     )
+    check_always_building_producers(doc)
     producers = bridge_producers(doc)
     check(
         "ci.yml: the artifact cache check reads all five bridge producers",
@@ -8925,6 +9097,13 @@ MULTI_PATH_PRODUCERS = (
         False,
     ),
     ("uniffi-cdylib-linux", "uniffi-kotlin-linux", "uniffi-kotlin-build-start", (), True),
+    (
+        "uniffi-cdylib-android",
+        "uniffi-kotlin-android",
+        "uniffi-kotlin-android-build-start",
+        (),
+        True,
+    ),
 )
 # Uploaded paths that name a file rather than a directory.
 UPLOADED_FILE_SUFFIXES = (".swift", ".so", ".kt")
@@ -9092,6 +9271,15 @@ def check_multi_path_outputs_are_verified(
             run_with(None, path) != 0,
             f"the verify step before the upload passes over a stale {path}",
         )
+    if rejects_empty:
+        for path in paths:
+            check(
+                f"{job_id}: a zero-byte {path} written by the build fails the producer",
+                run_with(None, None, empty=path) != 0,
+                f"the verify step before the upload passes over an empty {path}",
+            )
+    if job_id in ALWAYS_BUILDING_PRODUCERS:
+        return
     check(
         f"{job_id}: on a cache hit the verify step passes when the restore wrote "
         "every output",
@@ -9107,11 +9295,6 @@ def check_multi_path_outputs_are_verified(
         )
     if rejects_empty:
         for path in paths:
-            check(
-                f"{job_id}: a zero-byte {path} written by the build fails the producer",
-                run_with(None, None, empty=path) != 0,
-                f"the verify step before the upload passes over an empty {path}",
-            )
             check(
                 f"{job_id}: on a cache hit a zero-byte {path} fails the producer",
                 run_with(None, None, hit=True, empty=path) != 0,
@@ -9812,7 +9995,7 @@ CLIPPY_WORKSPACE_FEATURES = (
     "scp-ffi-uniffi/outlet-capability-test-grant"
 )
 NEXTEST = "cargo nextest run --no-tests=fail"
-# rust-test's eight package shards. scripts/check-test-shard-features.py holds each
+# rust-test's package shards. scripts/check-test-shard-features.py holds each
 # shard's packages and features to the workspace resolution; this table pins the
 # commands so a leg cannot drop or repeat one.
 RUST_TEST_SHARDS = (
@@ -9856,8 +10039,11 @@ RUST_TEST_SHARDS = (
         f"{NEXTEST} -p scp-platform --features scp-platform/filesystem,scp-platform/sqlite"
     ),
     (
+        f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth"
+    ),
+    (
         f"{NEXTEST} -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p "
-        "scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-protocol -p "
+        "scp-kel -p scp-dht -p scp-identity -p scp-event-log -p "
         "scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p "
         "scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,"
         "scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,"
@@ -9967,7 +10153,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
             ),
         ),
     ),
-    # Job rust-test-optional-features, whose `group` axis has nine legs. The table pins every command of every group,
+    # Job rust-test-optional-features. The table pins every command of every group,
     # as the one-leg job ran them.
     (
         ("rust-test-optional-features",),
@@ -14303,8 +14489,10 @@ def dockerfile_gaps(where: str, text: str) -> list[str]:
     for instruction, rest in dockerfile_instructions(text):
         words = rest.split()
         if instruction == "ARG" and words:
-            name, _, default = words[0].partition("=")
+            name, given, default = words[0].partition("=")
             args[name] = default
+            if given and name in DOCKERFILE_STAGE_ARGS and default not in DOCKERFILE_STAGE_ARGS[name]:
+                gaps.append(f"{where} ARG {name} defaults to {default!r}, which DOCKERFILE_STAGE_ARGS does not list")
         elif instruction == "FROM":
             positional = [w for w in words if not w.startswith("--")]
             image = positional[0] if positional else ""
@@ -14312,11 +14500,8 @@ def dockerfile_gaps(where: str, text: str) -> list[str]:
                 stage = positional[2].lower()
             else:
                 stage = None
-            if "${TARGETARCH}" in image or "$TARGETARCH" in image:
-                expansions = [
-                    image.replace("${TARGETARCH}", arch).replace("$TARGETARCH", arch)
-                    for arch in ("amd64", "arm64")
-                ]
+            expansions = from_expansions(image)
+            if expansions != [image]:
                 missing = [e for e in expansions if e.lower() not in stages]
                 if missing:
                     gaps.append(f"{where} FROM {image} expands to {missing}, not earlier stages")
@@ -15639,6 +15824,13 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
     planted_dockerfiles = {
         "a FROM by tag": "FROM rust:slim-bookworm\n",
         "a FROM by tag with a platform": "FROM --platform=$BUILDPLATFORM debian:12 AS base\n",
+        "a stage argument that defaults to an image": (
+            f"ARG NODE_BUILDER_BASE=rust:latest\nFROM alpine{digest} AS cooked\n"
+            "FROM cooked AS relay-builder\nFROM ${NODE_BUILDER_BASE}\n"
+        ),
+        "a FROM of an argument no table lists": (
+            f"ARG BASE=deps\nFROM alpine{digest} AS deps\nFROM ${{BASE}}\n"
+        ),
         "a FROM of an expansion with a missing stage": (
             f"FROM alpine{digest} AS deps-amd64\nFROM deps-${{TARGETARCH}}\n"
         ),
@@ -16503,9 +16695,45 @@ def run_matrix_axis(inputs: Inputs) -> None:
     check_matrix_axis_controls(workflow)
 
 
+STANDALONE_COMMANDS = {
+    "bash scripts/tests/standalone-crates/run-tests.sh",
+    "bash scripts/check-standalone-crates.sh --only lint",
+    "bash scripts/check-standalone-crates.sh --only test --part 1/2",
+    "bash scripts/check-standalone-crates.sh --only test --part 2/2",
+}
+
+
+def standalone_leg_gaps(doc: dict) -> list[str]:
+    """Each STANDALONE_COMMANDS entry no leg of job standalone-crates runs, or a command beyond them."""
+    job = doc["jobs"]["standalone-crates"]
+    legs = job["strategy"]["matrix"]["half"]
+    ran = [
+        line
+        for step in job["steps"]
+        for leg in legs
+        if " ".join(str(step.get("if") or "").split()) == f"matrix.half == '{leg}'"
+        for line in logical_lines(str(step.get("run") or ""))
+    ]
+    return sorted(STANDALONE_COMMANDS ^ set(ran))
+
+
+def check_standalone_legs(doc: dict) -> None:
+    gaps = standalone_leg_gaps(doc)
+    check("the standalone-crates legs lint every root and test both parts", not gaps, f"{gaps}")
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"]["standalone-crates"]["strategy"]["matrix"]["half"].remove("test 2/2")
+    gaps = standalone_leg_gaps(mutant)
+    check(
+        "a standalone-crates job without its second test leg is reported",
+        gaps == ["bash scripts/check-standalone-crates.sh --only test --part 2/2"],
+        f"{gaps}",
+    )
+
+
 def run_leg_commands(inputs: Inputs) -> None:
     print("leg-commands — each split job's legs run its pinned commands exactly once")
     check_leg_commands(inputs.workflow)
+    check_standalone_legs(inputs.workflow)
 
 
 # Crates whose off-by-default features gate code that only a clippy command
