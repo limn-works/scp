@@ -616,6 +616,57 @@ private suspend fun opEventLogQueryFiltered(args: JsonObject): JsonObject =
         }
     }
 
+/**
+ * Claims inclusion of the `ContextCreated` leaf, then absence of that same
+ * leaf hash, through the UniFFI `eventLogVerify` export. Mirrors
+ * `seed_operations.py::_py_event_log_verify`.
+ */
+@Suppress("UnusedParameter")
+private suspend fun opEventLogVerify(args: JsonObject): JsonObject =
+    uniffi.scp.Scp.withStorage(uniffi.scp.StorageConfig.InMemory).use { scp ->
+        val identity = scp.identityCreate("in_memory", null)
+        val handle = scp.contextCreate(identity, buildContextParams())
+        val created = scp.eventLogQuery(handle, """{"event_type":"ContextCreated"}""")
+        check(created.size == 1) { "expected one ContextCreated event, got ${created.size}" }
+        val leafIndex = created.first().sequence.toLong()
+        val proof = scp.eventLogVerify(
+            handle,
+            """{"type":"inclusion","leaf_index":$leafIndex}"""
+        )
+        val details = JSON.parseToJsonElement(proof.detailsJson).jsonObject
+        val leafHash = details.getValue("leaf_hash").jsonPrimitive.content
+        val absence = try {
+            scp.eventLogVerify(handle, """{"type":"absence","event_hash":"$leafHash"}""")
+            buildJsonObject {
+                put("type", JsonPrimitive("none"))
+                put("code", JsonPrimitive("NONE"))
+            }
+        } catch (e: Throwable) {
+            buildJsonObject {
+                put("type", JsonPrimitive(e::class.simpleName ?: "Exception"))
+                put("code", JsonPrimitive(extractScpCode(e.message ?: e.toString())))
+            }
+        }
+        buildJsonObject {
+            put("leaf_index_claimed", JsonPrimitive(leafIndex))
+            put(
+                "inclusion",
+                buildJsonObject {
+                    put("proof_type", JsonPrimitive(proof.proofType))
+                    put("verified", JsonPrimitive(proof.verified))
+                    put("leaf_index", details.getValue("leaf_index"))
+                    put("path_length", details.getValue("path_length"))
+                    put("leaf_hash_hex_length", JsonPrimitive(leafHash.length))
+                    put(
+                        "root_hex_length",
+                        JsonPrimitive(details.getValue("root").jsonPrimitive.content.length)
+                    )
+                }
+            )
+            put("absence", buildJsonObject { put("error", absence) })
+        }
+    }
+
 // Fixed 32-byte nonce used when `signed_at_override` pins the SCPID
 // response. Must match
 // `bindings/python/tests/bridge_parity/seed_operations.py::PARITY_NONCE_HEX`.
@@ -723,6 +774,7 @@ private suspend fun dispatch(req: RawRequest): String {
             "ucan_evaluate_structured" -> opUcanEvaluateStructured(req.args)
             "transport_status" -> opTransportStatus(req.args)
             "event_log_query_filtered" -> opEventLogQueryFiltered(req.args)
+            "event_log_verify" -> opEventLogVerify(req.args)
             "unregistered_did_rejected" -> opUnregisteredDidRejected(req.args)
             "outlet_capability_parse" -> opOutletCapabilityParse(req.args)
             else -> return errResponse(

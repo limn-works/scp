@@ -685,6 +685,69 @@ func opEventLogQueryFiltered(_ req: BridgeRequest) async throws -> [String: JSON
     ]
 }
 
+/// Claims inclusion of the `ContextCreated` leaf, then absence of that same
+/// leaf hash, through the UniFFI `eventLogVerify` export. Mirrors
+/// `seed_operations.py::_py_event_log_verify`.
+func opEventLogVerify(_ req: BridgeRequest) async throws -> [String: JSONValue] {
+    _ = req
+    func runnerError(_ message: String) -> NSError {
+        NSError(
+            domain: "swift_bridge_runner",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "event_log_verify: \(message)"]
+        )
+    }
+    let scp = try Scp.withStorage(config: .inMemory)
+    let identity = try await scp.identityCreate(custody: "in_memory", testingSeed: nil)
+    let handle = try await scp.contextCreate(
+        identity: identity, params: buildContextParams()
+    )
+    let created = try await scp.eventLogQuery(
+        handle: handle, filterJson: "{\"event_type\":\"ContextCreated\"}"
+    )
+    guard created.count == 1, let first = created.first else {
+        throw runnerError("expected one ContextCreated event, got \(created.count)")
+    }
+    let leafIndex = Int64(first.sequence)
+    let proof = try await scp.eventLogVerify(
+        handle: handle,
+        claimJson: "{\"type\":\"inclusion\",\"leaf_index\":\(leafIndex)}"
+    )
+    guard let data = proof.detailsJson.data(using: .utf8),
+          let details = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let leafHash = details["leaf_hash"] as? String,
+          let root = details["root"] as? String,
+          let proofLeafIndex = details["leaf_index"] as? NSNumber,
+          let pathLength = details["path_length"] as? NSNumber else {
+        throw runnerError("inclusion proof details lack leaf_hash, root, leaf_index or path_length")
+    }
+    let absence: JSONValue
+    do {
+        _ = try await scp.eventLogVerify(
+            handle: handle,
+            claimJson: "{\"type\":\"absence\",\"event_hash\":\"\(leafHash)\"}"
+        )
+        absence = .object(["type": .string("none"), "code": .string("NONE")])
+    } catch {
+        absence = .object([
+            "type": .string(String(describing: type(of: error))),
+            "code": .string(extractScpCode(String(describing: error)))
+        ])
+    }
+    return [
+        "leaf_index_claimed": .integer(leafIndex),
+        "inclusion": .object([
+            "proof_type": .string(proof.proofType),
+            "verified": .bool(proof.verified),
+            "leaf_index": .integer(proofLeafIndex.int64Value),
+            "path_length": .integer(pathLength.int64Value),
+            "leaf_hash_hex_length": .integer(Int64(leafHash.count)),
+            "root_hex_length": .integer(Int64(root.count))
+        ]),
+        "absence": .object(["error": absence])
+    ]
+}
+
 // Fixed 32-byte nonce used when `signed_at_override` pins the SCPID
 // response. Must match
 // `bindings/python/tests/bridge_parity/seed_operations.py::PARITY_NONCE_HEX`.
@@ -811,6 +874,8 @@ func dispatch(_ req: BridgeRequest) async -> Any {
             result = try await opTransportStatus(req)
         case "event_log_query_filtered":
             result = try await opEventLogQueryFiltered(req)
+        case "event_log_verify":
+            result = try await opEventLogVerify(req)
         case "unregistered_did_rejected":
             result = try await opUnregisteredDidRejected(req)
         case "outlet_capability_parse":

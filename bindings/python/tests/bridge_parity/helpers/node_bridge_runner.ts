@@ -345,6 +345,12 @@ async function dispatch(req: BridgeRequest): Promise<OkResponse | ErrResponse> {
           ok: true,
           result: await opEventLogQueryFiltered(req),
         };
+      case "event_log_verify":
+        return {
+          id: req.id,
+          ok: true,
+          result: await opEventLogVerify(req),
+        };
       case "unregistered_did_rejected":
         return {
           id: req.id,
@@ -798,6 +804,55 @@ async function opEventLogQueryFiltered(
     event_count: events.length,
     first_event_type: first ? String(first.eventType) : "",
   };
+}
+
+// Claims inclusion of the `ContextCreated` leaf, then absence of that same
+// leaf hash, through the NAPI `eventLogVerify` export. Mirrors
+// `seed_operations.py::_py_event_log_verify`.
+async function opEventLogVerify(req: BridgeRequest): Promise<Record<string, unknown>> {
+  requireNapi(req.bridgeMode);
+  const params = { governance: { model: "single_admin" }, epochRetention: 8, outletRegistrationPolicy: { rules: [] }, mode: "encrypted", ceiling: PARITY_CEILING };
+  const scp = await newNapiScp();
+  const identity = await scp.identityCreate("in_memory");
+  const handle = await scp.contextCreate(identity, JSON.stringify(params));
+  const created = await scp.eventLogQuery(
+    handle,
+    JSON.stringify({ event_type: "ContextCreated" }),
+  );
+  const first = created[0];
+  if (created.length !== 1 || !first) {
+    throw new Error(`expected one ContextCreated event, got ${created.length}`);
+  }
+  const leafIndex = Number(first.sequence);
+  const proof = await scp.eventLogVerify(
+    handle,
+    JSON.stringify({ type: "inclusion", leaf_index: leafIndex }),
+  );
+  const details = JSON.parse(proof.detailsJson) as Record<string, unknown>;
+  const leafHash = String(details.leaf_hash);
+  const inclusion = {
+    proof_type: String(proof.proofType),
+    verified: Boolean(proof.verified),
+    leaf_index: Number(details.leaf_index),
+    path_length: Number(details.path_length),
+    leaf_hash_hex_length: leafHash.length,
+    root_hex_length: String(details.root).length,
+  };
+  let absence: Record<string, unknown>;
+  try {
+    await scp.eventLogVerify(handle, JSON.stringify({ type: "absence", event_hash: leafHash }));
+    absence = { error: { type: "none", code: "NONE" } };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    const codeMatch = message.match(/SCP-[A-Z]+-\d+/);
+    absence = {
+      error: {
+        type: err instanceof Error ? err.constructor.name : "unknown",
+        code: codeMatch ? codeMatch[0] : "UNKNOWN",
+      },
+    };
+  }
+  return { leaf_index_claimed: leafIndex, inclusion, absence };
 }
 
 async function opSignMessage(req: BridgeRequest): Promise<Record<string, unknown>> {
