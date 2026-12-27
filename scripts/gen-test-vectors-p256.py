@@ -4384,9 +4384,28 @@ def vector_101_genesis() -> dict:
     }
 
 
+def vector_103_confirmation() -> tuple[bytes, bytes]:
+    """Vector 103's `founding_digest` and the admin operator's founding
+    confirmation over it (`05-contexts.md` §5.16.7, "Founding
+    confirmation"), which Vector 147's founding confirmations carry."""
+    admin_key = REF_KEY_1
+    ops = vector_101_operators()
+    admin = identifier_bytes(CTX_ADMIN)
+    genesis_hash = vector_101_genesis()["genesis_hash"]
+    entry_digest_2 = fixture_digest("founding entry digest 2")
+    head = ops[admin][2]
+    founding_digest = sha256(
+        b"SCP-CONTEXT-FOUNDING-OK-V1:", genesis_hash, admin, head, entry_digest_2
+    )
+    signature = ecdsa_sign(admin_key.d, founding_digest)
+    assert ecdsa_verify(admin_key.point, founding_digest, signature)
+    confirmation = admin + head + entry_digest_2 + signature
+    assert len(confirmation) == 160
+    return founding_digest, confirmation
+
+
 def emit_context_leaf_commits() -> None:
     section("§25.37 Vectors 101-110 Commits a context leaf authors")
-    admin_key = REF_KEY_1
     ops = vector_101_operators()
     order = sorted(ops)
     admin = identifier_bytes(CTX_ADMIN)
@@ -4416,15 +4435,7 @@ def emit_context_leaf_commits() -> None:
     emit_hex("vector_102.key_positions_hash", key_positions_hash(positions))
 
     # --- Vector 103: the admin operator's founding confirmation.
-    entry_digest_2 = fixture_digest("founding entry digest 2")
-    head = ops[admin][2]
-    founding_digest = sha256(
-        b"SCP-CONTEXT-FOUNDING-OK-V1:", genesis_hash, admin, head, entry_digest_2
-    )
-    signature = ecdsa_sign(admin_key.d, founding_digest)
-    assert ecdsa_verify(admin_key.point, founding_digest, signature)
-    confirmation = admin + head + entry_digest_2 + signature
-    assert len(confirmation) == 160
+    founding_digest, confirmation = vector_103_confirmation()
     emit_hex("vector_103.founding_digest", founding_digest)
     emit_hex("vector_103.founding_confirmation", confirmation)
 
@@ -5191,12 +5202,29 @@ def emit_founding_region_and_close() -> dict:
 # ---------------------------------------------------------------------------
 
 
+VECTOR_124_TIMESTAMP = 1_700_000_000
+VECTOR_124_SEQUENCE = 2
+
+
+def vector_124_payload_and_prev() -> tuple[bytes, bytes]:
+    """Vector 124's `MemberJoined` payload and `prev_hash`."""
+    payload = mp_array([mp_str(CTX_MEMBER), mp_str("member")])
+    return payload, fixture_digest("context leaf leaf prev hash")
+
+
+def vector_124_leaf() -> bytes:
+    """Vector 124's leaf, which Vector 147's checkpoint leaf carries."""
+    payload, prev = vector_124_payload_and_prev()
+    return ctx_event_bytes(
+        "MemberJoined", CTX_MEMBER, VECTOR_124_TIMESTAMP, VECTOR_124_SEQUENCE, payload, prev
+    )
+
+
 def emit_context_leaf_leaf() -> None:
     section("§25.37 Vector 124 one context-leaf leaf")
-    timestamp = 1_700_000_000
-    sequence = 2
-    payload = mp_array([mp_str(CTX_MEMBER), mp_str("member")])
-    prev = fixture_digest("context leaf leaf prev hash")
+    timestamp = VECTOR_124_TIMESTAMP
+    sequence = VECTOR_124_SEQUENCE
+    payload, prev = vector_124_payload_and_prev()
     preimage = canonical_preimage(
         "SCP-EVENT-V2:",
         u16(4),  # MemberJoined, spec 25 Vector 32's tag table
@@ -5209,7 +5237,8 @@ def emit_context_leaf_leaf() -> None:
         fixed_field(bytes(32)),
     )
     assert len(preimage) == 13 + 2 + 4 + 56 + 8 + 8 + 4 + 66 + 32 + 4 + 4 + 32
-    leaf = ctx_event_bytes("MemberJoined", CTX_MEMBER, timestamp, sequence, payload, prev)
+    leaf = vector_124_leaf()
+    assert leaf == ctx_event_bytes("MemberJoined", CTX_MEMBER, timestamp, sequence, payload, prev)
     assert leaf[0] == 0x99  # a 9-element fixarray
     emit("vector_124.actor_did", CTX_MEMBER)
     emit_hex("vector_124.payload", payload)
@@ -5456,6 +5485,134 @@ def vector_115_submissions() -> dict:
         "message": message,
         "resubmission": resubmission,
     }
+
+
+# ---------------------------------------------------------------------------
+# §25.39 Vector 147: join bundle parts (`05-contexts.md` §5.12.3.1). The
+# structural metadata is MessagePack in `rmp_serde`'s named form: a struct is
+# a map of its fields in order, a unit variant its name, `None` nil.
+
+# The serde variant name of each capability's colon form (`roles.rs`).
+CAPABILITY_VARIANTS = {
+    "governance:propose": "GovernancePropose",
+    "governance:vote": "GovernanceVote",
+    "member:invite": "MemberInvite",
+    "member:remove": "MemberRemove",
+    "messages:read": "MessagesRead",
+    "messages:write": "MessagesWrite",
+    "metadata:edit": "MetadataEdit",
+    "outlet:call:*": "OutletCallAll",
+    "outlet:query:*": "OutletQueryAll",
+    "role:assign": "RoleAssign",
+}
+
+# `MetadataVisibilityPolicy`'s fields, in its definition order.
+VISIBILITY_FIELDS = [
+    "member_count",
+    "context_age",
+    "creator_identity",
+    "name",
+    "description",
+    "economic_policy",
+    "outlet_interface_count",
+    "child_context_info",
+]
+
+
+def parse_operator_set(raw: bytes) -> tuple[int, list[bytes], bytes]:
+    """`BE32(operator_threshold) ‖ BE32(n) ‖ n × operator ‖ leaf_operator`."""
+    threshold = int.from_bytes(raw[:4], "big")
+    count = int.from_bytes(raw[4:8], "big")
+    operators = [raw[8 + 32 * i : 40 + 32 * i] for i in range(count)]
+    leaf = raw[8 + 32 * count :]
+    assert len(leaf) == 32 and operators == sorted(operators)
+    return threshold, operators, leaf
+
+
+def mp_identifiers(identifiers: list[bytes]) -> bytes:
+    return mp_array([mp_str(scp_text_form(op)) for op in identifiers])
+
+
+def vector_147_structural(founding: dict) -> bytes:
+    """Vector 111's `StructuralMetadata` (`05-contexts.md` §5.12.3.1): each
+    field fixed at genesis from `c`, each governed field from the position-2
+    baseline, the genesis operators from the genesis record and the current
+    set from the baseline's `operator_set`."""
+    c = genesis_params()
+    fields = founding["baseline_fields"]
+    governance_state = json.loads(fields[1])
+    governance_policy = json.loads(fields[2])
+    ceiling = json.loads(fields[3])
+    assert fields[4] == b"null" and c["roles"] == [] and c["consequence_rules"] == []
+    assert c["template_id"] is None and list(c["metadata_visibility"]) == VISIBILITY_FIELDS
+    # A `SingleAdmin` policy's public model drops its admin (§5.7).
+    assert list(governance_policy) == ["SingleAdmin"]
+    g_threshold, g_operators, g_leaf = parse_operator_set(vector_101_genesis()["operator_set"])
+    threshold, operators, leaf = parse_operator_set(fields[8])
+    allow = b"\xc3" if c["allow_automatic_access_revocation"] else b"\xc2"
+    return mp_map(
+        [
+            ("template_id", mp_none()),
+            ("ceiling", mp_array([mp_str(CAPABILITY_VARIANTS[name]) for name in ceiling])),
+            ("ceiling_policy", mp_str(c["ceiling_policy"])),
+            ("roles", mp_array([])),
+            ("governance", mp_str("SingleAdmin")),
+            ("ttl_deadline", mp_uint(governance_state["ttl_deadline"])),
+            ("promotion_policy", mp_str(c["promotion_policy"])),
+            ("memory_scope", mp_str(governance_state["memory_scope"])),
+            ("mode", mp_str(c["mode"])),
+            (
+                "metadata_visibility",
+                mp_map([(k, mp_str(c["metadata_visibility"][k])) for k in VISIBILITY_FIELDS]),
+            ),
+            ("economic_policy", mp_none()),
+            ("genesis_operators", mp_identifiers(g_operators)),
+            ("operator_threshold", mp_uint(g_threshold)),
+            ("leaf_operator", mp_str(scp_text_form(g_leaf))),
+            (
+                "current_operator_set",
+                mp_map(
+                    [
+                        ("operator_threshold", mp_uint(threshold)),
+                        ("operators", mp_identifiers(operators)),
+                        ("leaf_operator", mp_str(scp_text_form(leaf))),
+                    ]
+                ),
+            ),
+            ("consequence_rules", mp_array([])),
+            ("allow_automatic_access_revocation", allow),
+        ]
+    )
+
+
+def emit_join_bundle_parts(founding: dict) -> None:
+    """Vector 147: the parts of a join bundle whose bytes another
+    implementation must match (`05-contexts.md` §5.12.3.1): Vector 111's
+    structural metadata, one founding confirmation, and one checkpoint leaf
+    with its inclusion proof."""
+    section("§25.39 Vector 147 Join bundle parts")
+    structural = vector_147_structural(founding)
+    emit("vector_147.structural_len", len(structural))
+    emit_hex("vector_147.structural", structural)
+
+    _, confirmation = vector_103_confirmation()
+    founding_confirmations = u32(1) + confirmation
+    assert len(founding_confirmations) == 164
+    emit_hex("vector_147.founding_confirmations", founding_confirmations)
+
+    # Vector 124's leaf at index 0 of a two-leaf tree whose second leaf is
+    # the 32-byte fixture "vector 147 sibling leaf"; its path is the
+    # sibling's leaf hash.
+    leaf = vector_124_leaf()
+    sibling = fixture_digest("vector 147 sibling leaf")
+    root = merkle_root([leaf_hash(leaf), leaf_hash(sibling)])
+    assert root == interior_hash(leaf_hash(leaf), leaf_hash(sibling))
+    proof = u64(0) + u64(2) + u8(1) + leaf_hash(sibling)
+    checkpoint_leaf = u32(len(leaf)) + leaf + proof
+    emit_hex("vector_147.sibling_leaf_hash", leaf_hash(sibling))
+    emit_hex("vector_147.root", root)
+    emit("vector_147.checkpoint_leaf_len", len(checkpoint_leaf))
+    emit_hex("vector_147.checkpoint_leaf", checkpoint_leaf)
 
 
 def emit_submissions() -> None:
@@ -6159,6 +6316,7 @@ def main() -> int:
     emit_join_key_and_carrier()
     emit_head_route_records(close)
     emit_context_records(close)
+    emit_join_bundle_parts(close)
     emit_submissions()
     emit_answers_and_address_records()
     emit_headless_backups()

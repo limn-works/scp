@@ -715,3 +715,5 @@ impl std::io::Write for ByteCounter {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vector_tests;
