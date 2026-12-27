@@ -4189,7 +4189,14 @@ jobs:
         with:
           path: bindings/python/scp_sdk/_scp_core*.so
           key: bridge-artifact-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'crates/**', 'bindings/python/pyproject.toml') }}-${{ steps.artifact-inputs.outputs.digest }}
+      - uses: ./.github/actions/crate-snapshot
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/crate-snapshot-finish
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - uses: ./.github/actions/rust-cache
         if: steps.artifact-cache.outputs.cache-hit != 'true'
@@ -4198,10 +4205,6 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
-      - uses: ./.github/actions/crate-snapshot
-        if: steps.artifact-cache.outputs.cache-hit != 'true'
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Build PyO3 native module
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         working-directory: bindings/python
@@ -4237,6 +4240,8 @@ jobs:
         with:
           path: bindings/python/scp_sdk/_scp_core*.so
           key: ${{ steps.artifact-cache.outputs.cache-primary-key }}
+      - uses: ./.github/actions/crate-snapshot-save
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
 
   napi-addon:
     needs: changes
@@ -4402,7 +4407,20 @@ jobs:
             bindings/swift/Headers
             bindings/swift/Sources/SCP/Internal/ScpBindings.swift
           key: bridge-artifact-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'crates/**', 'bindings/swift/build-xcframework.sh') }}-${{ steps.artifact-inputs.outputs.digest }}
+      # crate-snapshot-save installs PyYAML, which the image's own Python refuses.
+      - uses: ./.github/actions/toolcache-setup
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          tool: python
+          version: "3.12"
+      - uses: ./.github/actions/crate-snapshot
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/crate-snapshot-finish
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - uses: ./.github/actions/rust-cache
         if: steps.artifact-cache.outputs.cache-hit != 'true'
@@ -4411,10 +4429,6 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
-      - uses: ./.github/actions/crate-snapshot
-        if: steps.artifact-cache.outputs.cache-hit != 'true'
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Build XCFramework (dev mode — macOS arm64 only)
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         run: |
@@ -4483,6 +4497,8 @@ jobs:
             bindings/swift/Headers
             bindings/swift/Sources/SCP/Internal/ScpBindings.swift
           key: ${{ steps.artifact-cache.outputs.cache-primary-key }}
+      - uses: ./.github/actions/crate-snapshot-save
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
 
   pyo3-module-macos:
     needs: [changes, crate-snapshots]
@@ -4548,7 +4564,14 @@ jobs:
         with:
           path: bindings/python/scp_sdk/_scp_core*.so
           key: bridge-artifact-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'crates/**', 'bindings/python/pyproject.toml') }}-${{ steps.artifact-inputs.outputs.digest }}
+      - uses: ./.github/actions/crate-snapshot
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/crate-snapshot-finish
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - uses: ./.github/actions/rust-cache
         if: steps.artifact-cache.outputs.cache-hit != 'true'
@@ -4557,10 +4580,6 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
-      - uses: ./.github/actions/crate-snapshot
-        if: steps.artifact-cache.outputs.cache-hit != 'true'
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Build PyO3 native module
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         working-directory: bindings/python
@@ -4580,6 +4599,8 @@ jobs:
         with:
           path: bindings/python/scp_sdk/_scp_core*.so
           key: ${{ steps.artifact-cache.outputs.cache-primary-key }}
+      - uses: ./.github/actions/crate-snapshot-save
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
 
   # ── Python ──────────────────────────────────────────────────────────
   python-lint:
@@ -4775,15 +4796,17 @@ jobs:
           version: |
             3.10
             3.12
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
         with:
           shared-key: python-wheel
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: ./.github/actions/crate-snapshot
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Install maturin
         run: python3.12 -m pip install --require-hashes -r .github/requirements/maturin.txt
       # No --features, no --manifest-path and no --release: maturin reads the
@@ -4840,6 +4863,7 @@ jobs:
             fi
             echo "$py: no NEEDED entry names libcrypto or libssl"
           done
+      - uses: ./.github/actions/crate-snapshot-save
 
   # ── TypeScript ──────────────────────────────────────────────────────
   # ORs on `rust` for a reason spelled out above python-test: the NAPI addon job
@@ -4994,17 +5018,19 @@ jobs:
       - uses: ./.github/actions/pinned-tool
         with:
           tool: bun
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         with:
           targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
         with:
           shared-key: wasm32
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: ./.github/actions/crate-snapshot
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       # wasm-pack downloads wasm-bindgen from GitHub unchecked unless PATH holds the
       # version Cargo.lock names, and wasm-opt unless PATH holds one
       # (src/install/mod.rs:55-90 and src/wasm_opt.rs at 0.14.0). taiki-e checks both
@@ -5049,6 +5075,7 @@ jobs:
           bun run check
           bun run lint
           bun test
+      - uses: ./.github/actions/crate-snapshot-save
 
   # ── TypeScript (browser scaffold) ───────────────────────────────────
   # Bounded gate for the structural browser scaffold (ADR-057 Slice 4, #1951):
@@ -5097,17 +5124,19 @@ jobs:
       - uses: ./.github/actions/pinned-tool
         with:
           tool: bun
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         with:
           targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
         with:
           shared-key: wasm32
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: ./.github/actions/crate-snapshot
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       # wasm-pack downloads wasm-bindgen from GitHub unchecked unless PATH holds the
       # version Cargo.lock names, and wasm-opt unless PATH holds one
       # (src/install/mod.rs:55-90 and src/wasm_opt.rs at 0.14.0). taiki-e checks both
@@ -5152,6 +5181,7 @@ jobs:
           bun run check
           bun run lint
           bun run build
+      - uses: ./.github/actions/crate-snapshot-save
 
   # ── Kotlin ──────────────────────────────────────────────────────────
   kotlin-lint:
@@ -5451,7 +5481,14 @@ jobs:
       - name: Mark the start of the build
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         run: touch "$RUNNER_TEMP/uniffi-kotlin-build-start"
+      - uses: ./.github/actions/crate-snapshot
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/crate-snapshot-finish
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - uses: ./.github/actions/rust-cache
         if: steps.artifact-cache.outputs.cache-hit != 'true'
@@ -5460,10 +5497,6 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
-      - uses: ./.github/actions/crate-snapshot
-        if: steps.artifact-cache.outputs.cache-hit != 'true'
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       # The generator compiles while the next step compiles the library, whose last crates
       # leave most processors idle; the bindings step spent about 30 s compiling it alone.
       # That step runs the same script, which waits for this build, finds it fresh and
@@ -5531,6 +5564,8 @@ jobs:
             target/debug/libscp_ffi_uniffi.so
             bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt
           key: ${{ steps.artifact-cache.outputs.cache-primary-key }}
+      - uses: ./.github/actions/crate-snapshot-save
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
 
   # ORs on `rust` for a reason spelled out above python-test: the UniFFI cdylib
   # job uniffi-cdylib-linux builds for this job's Kotlin suite reaches every Rust
@@ -5877,9 +5912,14 @@ jobs:
             echo "AR_x86_64_linux_android=$ndk_bin/llvm-ar"
             echo "RANLIB_x86_64_linux_android=$ndk_bin/llvm-ranlib"
           } >> "$GITHUB_ENV"
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
         with:
           targets: x86_64-linux-android
+      - uses: ./.github/actions/crate-snapshot-finish
       # The group's one writer is job android-x86_64-testing of cache-warm.yml, which
       # names the same two workspaces: the root one, and tools/uniffi-bindgen, whose
       # target directory holds the tool the bindings step below builds.
@@ -5891,9 +5931,6 @@ jobs:
             . -> target
             tools/uniffi-bindgen -> target
       - uses: ./.github/actions/cargo-fetch
-      - uses: ./.github/actions/crate-snapshot
-        with:
-          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Build the UniFFI cdylib for the emulator
         run: |
           set -euo pipefail
@@ -5944,6 +5981,7 @@ jobs:
             bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt
           retention-days: 30
           if-no-files-found: error
+      - uses: ./.github/actions/crate-snapshot-save
 
   # Runs scp-kt-android's src/androidTest suite on an x86_64 emulator against the real
   # Android Keystore, EncryptedSharedPreferences and the packaged SQLCipher library

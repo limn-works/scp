@@ -18023,7 +18023,7 @@ def run_test_prebuild(inputs: Inputs) -> None:
 
     def folded(steps: list) -> list:
         kept = removed(steps)
-        last = kept[-1]
+        last = next(step for step in reversed(kept) if "run" in step)
         last["run"] = f"{build}\n{last.get('run') or ''}"
         return kept
 
