@@ -7,4 +7,3 @@
 # no release goes out on results only the nightly produced.
 [toolchain]
 channel = "nightly-2026-12-26"
-components = ["rustc-codegen-cranelift-preview"]
