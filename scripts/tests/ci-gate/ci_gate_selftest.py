@@ -7098,11 +7098,13 @@ VERSION_FLAGS = {"--version", "-V"}
 # INDICATORS, not the criterion: the cargo subcommands that need the network after
 # the fetch took cargo offline, so none may run after it.
 CARGO_NEEDS_NETWORK = {"install", "publish", "update", "search", "login", "owner", "yank"}
-# The jobs that run cargo with no fetch step, each with the reason. `cargo publish`
-# uploads each crate and resolves the next one against the versions it just uploaded,
-# which no fetch before the first upload can have downloaded.
+# The jobs that run cargo with no fetch step, each with the cargo subcommand that is the
+# reason and the reason. `cargo publish` uploads each crate and resolves the next one
+# against the versions it just uploaded, which no fetch before the first upload can have
+# downloaded. `cargo fmt` reads only the checkout.
 OFFLINE_CARGO_EXEMPT = {
-    ("release.yml", "publish-crates"): "cargo publish uploads to crates.io",
+    ("release.yml", "publish-crates"): ("publish", "cargo publish uploads to crates.io"),
+    ("ci.yml", "rust-fmt"): ("fmt", "cargo fmt reads no package outside the checkout"),
 }
 
 
@@ -7441,18 +7443,23 @@ def offline_cargo_gaps(
                         f"{label}, {step.get('name') or f'step {index}'}: runs cargo "
                         f"without the fetch's condition `{condition}`"
                     )
-    for (workflow, job_id), reason in OFFLINE_CARGO_EXEMPT.items():
+    for (workflow, job_id), (exempt_subcommand, reason) in OFFLINE_CARGO_EXEMPT.items():
         if workflow != name:
             continue
         job = (doc.get("jobs") or {}).get(job_id)
-        if job is None or not any(
-            word == "cargo" and subcommand == "publish"
-            for step in job.get("steps") or []
+        subcommands = {
+            subcommand
+            for step in (job or {}).get("steps") or []
             for _, word, subcommand in cargo_invocations(str(step.get("run") or ""))
-        ):
+            if word == "cargo"
+        }
+        if exempt_subcommand not in subcommands:
             gaps.append(
-                f"{name}:{job_id}: exempt because {reason}, but runs no `cargo publish`"
+                f"{name}:{job_id}: exempt because {reason}, but runs no `cargo {exempt_subcommand}`"
             )
+        # The other exempt job needs the network; this one may run nothing that does.
+        if exempt_subcommand == "fmt" and subcommands - {"fmt"}:
+            gaps.append(f"{name}:{job_id}: runs {sorted(subcommands - {'fmt'})} with no fetch step")
     return gaps
 
 

@@ -6,11 +6,14 @@
 # WHAT THE STUBS REPLACE. `cargo` and `sleep` are stubs on PATH, so no case downloads a
 # crate or waits out a backoff. The stub cargo fails its first `STUB_FAIL_FETCHES`
 # `fetch` calls with the error chain cargo printed in run 38171293381
-# (`Could not resolve host: index.crates.io`), and records every call with the
+# (`Could not resolve host: index.crates.io`), hangs in its first `STUB_HANG_FETCHES`, fails
+# an offline `fetch` unless `STUB_CACHED` is set, and records every call with the
 # `CARGO_NET_RETRY` and `CARGO_NET_OFFLINE` it saw. The stub sleep records the seconds it
 # was asked to wait.
 #
-# WHAT EACH CASE PROVES. The fetch runs `cargo fetch --locked` with `CARGO_NET_RETRY=10`,
+# WHAT EACH CASE PROVES. An offline `cargo fetch --locked` runs first, and when it succeeds
+# no online one does. Otherwise the fetch runs `cargo fetch --locked` with `CARGO_NET_RETRY=10`,
+# stops an attempt that outlives its time limit,
 # retries a failed attempt and stops at the first success, waiting 10, 20 and 40 seconds
 # between four attempts; after the last failed attempt it exits non-zero with cargo's error
 # chain in a `::error::` line and writes nothing to `$GITHUB_ENV`; after a success it runs an
@@ -50,6 +53,8 @@ report() {
     fi
 }
 
+REAL_SLEEP=$(command -v sleep)
+export REAL_SLEEP
 STUB_BIN="$TMP_PARENT/bin"
 mkdir -p "$STUB_BIN"
 
@@ -68,8 +73,16 @@ case "${args[0]:-}" in
         exit 0
         ;;
     fetch)
+        if [[ ${CARGO_NET_OFFLINE:-} == true ]]; then
+            [[ -n ${STUB_CACHED:-} ]] && exit 0
+            echo "error: failed to download from index (offline)" >&2
+            exit 101
+        fi
         count=$(( $(cat "$STUB_STATE/fetches" 2>/dev/null || echo 0) + 1 ))
         echo "$count" > "$STUB_STATE/fetches"
+        if (( count <= ${STUB_HANG_FETCHES:-0} )); then
+            exec "$REAL_SLEEP" 30
+        fi
         if (( count <= ${STUB_FAIL_FETCHES:-0} )); then
             cat >&2 <<'ERR'
     Updating crates.io index
@@ -142,13 +155,14 @@ run_fetch() {
     done
     if (( with_env )); then env_args+=(GITHUB_ENV="$ENVFILE"); fi
     if (( with_output )); then env_args+=(GITHUB_OUTPUT="$OUTFILE"); fi
-    OUT=$(cd "$CHECKOUT" && env -u CARGO_NET_OFFLINE -u GITHUB_ENV -u GITHUB_OUTPUT -u CARGO_HOME -u CARGO_FETCH_RETRY_DELAY_SECONDS \
+    OUT=$(cd "$CHECKOUT" && env -u CARGO_NET_OFFLINE -u GITHUB_ENV -u GITHUB_OUTPUT -u CARGO_HOME -u CARGO_FETCH_RETRY_DELAY_SECONDS -u CARGO_FETCH_ATTEMPT_SECONDS \
         PATH="$STUB_BIN:$PATH" STUB_STATE="$STATE" ${env_args[@]+"${env_args[@]}"} \
         bash "$FETCH" "$directory" "$toolchain" 2>&1)
     RC=$?
 }
 
-fetch_calls() { command grep -c '|fetch --locked$' "$STATE/calls"; }
+# The online attempts: the offline one records `|true|`.
+fetch_calls() { command grep -c '||fetch --locked$' "$STATE/calls"; }
 any_fetch() { command grep -q 'fetch' "$STATE/calls"; }
 sleeps() { tr '\n' ' ' < "$STATE/sleeps" 2>/dev/null | sed 's/ $//'; }
 env_written() { [[ $(cat "$ENVFILE") == "CARGO_NET_OFFLINE=true" ]]; }
@@ -250,6 +264,8 @@ run_fetch . 'nightly;rm -rf /'
 refusal "a malformed toolchain name is refused" "is not a rustup toolchain name"
 run_fetch . "" CARGO_FETCH_RETRY_DELAY_SECONDS=soon
 refusal "a non-numeric retry delay is refused" "is not a whole number"
+run_fetch . "" CARGO_FETCH_ATTEMPT_SECONDS=0
+refusal "a zero attempt limit is refused" "is not a positive whole number"
 
 # 17. A cargo that cannot report its version is a toolchain fault: one -V call, no fetch,
 #     no retry.
@@ -261,6 +277,25 @@ if [[ $RC -ne 0 && ! -s $ENVFILE && $(wc -l < "$STATE/calls" | tr -d ' ') -eq 1 
 fi
 report "a cargo that cannot report its version fails at once without fetching or retrying" $rc \
     "rc=$RC calls=$(tr '\n' ';' < "$STATE/calls") out=$OUT"
+
+# 18. A restored cargo home that holds every package: no online fetch, and the proof and
+#     both outputs as after a download.
+run_fetch . "" STUB_CACHED=1
+rc=1
+if [[ $RC -eq 0 && $(fetch_calls) -eq 0 ]] && env_written && output_is "$CHECKOUT/.cargo" &&
+    command grep -q '|true|metadata --locked' "$STATE/calls" &&
+    command grep -q 'with no network request' <<<"$OUT"; then
+    rc=0
+fi
+report "a complete restored cargo home is unpacked without a network request" $rc \
+    "rc=$RC calls=$(tr '\n' ';' < "$STATE/calls") out=$OUT"
+
+# 19. An attempt that hangs is stopped at its limit and the next one runs.
+run_fetch . "" STUB_HANG_FETCHES=1 CARGO_FETCH_ATTEMPT_SECONDS=1
+rc=1
+[[ $RC -eq 0 && $(fetch_calls) -eq 2 && $(sleeps) == "10" ]] && env_written && rc=0
+report "an attempt that hangs is stopped after its limit and retried" $rc \
+    "rc=$RC fetches=$(fetch_calls) sleeps=$(sleeps) out=$OUT"
 
 echo
 echo "$passed passed, $failed failed"

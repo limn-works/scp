@@ -367,8 +367,8 @@ jobs:
           # waits for. It is the entry ahead in the queue when there is one, and that
           # entry's own run tests its changes. That is enough only while the queue's
           # grouping strategy is ALLGREEN, which merges no entry whose own run failed;
-          # under HEADGREEN a failed entry can merge with the passing one behind it. Empty on every other event, where the
-          # action's default applies.
+          # under HEADGREEN a failed entry can merge with the passing one behind it.
+          # Empty on every other event, where the action's default applies.
           base: ${{ github.event.merge_group.base_sha }}
           filters: |
             # The files that decide how every lane compiles, rather than what any one lane
@@ -1770,7 +1770,8 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
         with:
           components: rustfmt
-      - uses: ./.github/actions/cargo-fetch
+      # No fetch step: `cargo fmt` reads the workspace with `cargo metadata --no-deps`,
+      # which needs no package but the checkout's own.
       - run: cargo fmt --all -- --check
 
   # ── Why this job is a matrix ────────────────────────────────────────────────
