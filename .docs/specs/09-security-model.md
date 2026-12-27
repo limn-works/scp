@@ -614,6 +614,8 @@ A subscriber resolves the `#active` fragment under the arm §9.7.1's classificat
 | 6 | `nonce` | 16 bytes (fixed-size CSPRNG, prevents replay) |
 | 7 | `timestamp` | 8-byte BE u64 |
 
+This preimage gained `context_id` as field 1, ahead of the six fields it had before, and kept the `V1` suffix under §9.5.1's pre-release rule: no signature over the earlier six-field preimage is carried forward.
+
 **Attestation** — domain: `"SCP-ATTESTATION-V1:"`
 
 | Order | Field | Encoding |
