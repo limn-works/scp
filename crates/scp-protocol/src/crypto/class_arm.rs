@@ -19,7 +19,7 @@
 //! - Content outside the group (§9.7.1, "Content outside the group" and
 //!   "No boundary here"): [`verify_content_arm`].
 
-use scp_crypto::p256::{P256PublicKey, verify_prehash_lenient, verify_prehash_strict};
+use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
 use std::time::SystemTime;
 
 use scp_did::{EntryRole, Identifier, KeyCondition, KeyEntry};
@@ -193,28 +193,6 @@ pub fn verify_attestation_arm(
     } else {
         Err(ClassArmError::SignatureInvalid)
     }
-}
-
-/// The attestation arm for a JOSE ES256 signature (`09-security-model.md`
-/// §9.5, "UCAN signing"): the signature verifies under the `Current`
-/// `#active` key at the head of `state` over `digest`, the SHA-256 of the
-/// JWS signing input. The low-`s` rule binds no JOSE ES256 signature on a
-/// UCAN an outside party issued (§9.5), so a high `s` verifies.
-///
-/// # Errors
-///
-/// As [`verify_attestation_arm`].
-pub(crate) fn verify_attestation_arm_es256(
-    signer: &Identifier,
-    state: &ResolvedState,
-    now: SystemTime,
-    digest: &PreimageDigest,
-    signature: &[u8],
-) -> Result<(), ClassArmError> {
-    let key = current_active(state, signer)?;
-    fresh(state, now)?;
-    verify_prehash_lenient(&key, digest.as_bytes(), signature)
-        .map_err(|_| ClassArmError::SignatureInvalid)
 }
 
 /// The log-anchored arm: the signature verifies under the `#active` key

@@ -12,13 +12,15 @@ use crate::crypto::class_arm::{ContentInvalidCause, WatchedKey};
 use crate::test_kel::{Identity, TestResult, incept, key, point};
 
 const CAVEATS: [u8; 32] = [0x5C; 32];
+/// The boundary the context recorded for key 2.
+const BOUNDARY: u64 = 7;
+/// The stream opened at epoch 4, below [`BOUNDARY`].
 const BINDING: StreamBinding<'static> = StreamBinding {
     context_id: "ctx:host",
     outlet_id: "outlet-1",
     caveats_binding: &CAVEATS,
+    stream_epoch: 4,
 };
-/// The boundary the context recorded for key 2.
-const BOUNDARY: u64 = 7;
 
 /// The signer after the rotation, and its inception digest.
 fn rotated() -> TestResult<(Identity, [u8; 32])> {
@@ -34,8 +36,9 @@ enum Family {
     Cancel,
 }
 
-/// The family's artifact signed by key `seed` at stream epoch
-/// `reached_epoch`, judged against `signer` with `watched`.
+/// The family's artifact on [`BINDING`] signed by key `seed`, carried by a
+/// message reached at `reached_epoch`, judged against `signer` with
+/// `watched`.
 fn judge(
     family: Family,
     seed: u8,
@@ -72,10 +75,8 @@ fn judge(
                 monotonic_seq: 1,
                 sig: [0; 64],
             };
-            credit.sig = sign_prehash_rfc6979(
-                &secret,
-                credit_digest(&credit, &BINDING, reached_epoch).as_bytes(),
-            )?;
+            credit.sig =
+                sign_prehash_rfc6979(&secret, credit_digest(&credit, &BINDING).as_bytes())?;
             verify_credit_content(&credit, &BINDING, &keys)
         }
         Family::Cancel => {
@@ -153,6 +154,30 @@ fn stream_signatures_unwatched_retired_key_no_boundary() -> TestResult {
     Ok(())
 }
 
+/// The stream opened at epoch 4, below key 2's boundary; each message is
+/// reached at or after the boundary. The retired key's chunk, credit and
+/// cancel are each refused, and the current key's are each valid: the
+/// boundary is judged against the reached epoch, never the stream epoch.
+#[test]
+fn stream_opened_below_the_boundary_reached_at_or_after_it() -> TestResult {
+    let (signer, inception) = rotated()?;
+    let watched = watched(inception, Some(BOUNDARY));
+    const { assert!(BINDING.stream_epoch < BOUNDARY) };
+    for reached in [BOUNDARY, BOUNDARY + 2] {
+        for family in FAMILIES {
+            assert_eq!(
+                judge(family, 2, &signer, &watched, reached)?,
+                Err(ClassArmError::AfterBoundary)
+            );
+            assert_eq!(
+                judge(family, 4, &signer, &watched, reached)?,
+                Ok(ContentVerdict::Valid)
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn credit_digest_binds_the_stream_epoch() {
     let credit = OutletStreamCredit {
@@ -161,9 +186,13 @@ fn credit_digest_binds_the_stream_epoch() {
         monotonic_seq: 1,
         sig: [0; 64],
     };
+    let later = StreamBinding {
+        stream_epoch: 5,
+        ..BINDING
+    };
     assert_ne!(
-        credit_digest(&credit, &BINDING, 1),
-        credit_digest(&credit, &BINDING, 2)
+        credit_digest(&credit, &BINDING),
+        credit_digest(&credit, &later)
     );
 }
 

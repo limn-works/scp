@@ -13,10 +13,11 @@ use std::time::SystemTime;
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use scp_protocol::crypto::anchored_key::AnchoredKeyError;
-use scp_protocol::crypto::canonical::{CanonicalField, PreimageDigest};
+use scp_protocol::crypto::canonical::PreimageDigest;
 use scp_protocol::crypto::class_arm::{
     ClassArmError, ContentVerdict, WatchedKey, verify_attestation_arm, verify_content_arm,
 };
+use scp_protocol::crypto::family_digests::{self, PaymentReceiptFields};
 use scp_protocol::economy::types::PaidActionType;
 
 use super::adapter::PaymentReceipt;
@@ -45,20 +46,17 @@ pub const fn action_type_tag(action: &PaidActionType) -> u8 {
 /// [`ClassArmError::PreimageUnencodable`] when a field exceeds its length
 /// prefix.
 pub fn payment_receipt_digest(receipt: &PaymentReceipt) -> Result<PreimageDigest, ClassArmError> {
-    PreimageDigest::canonical(
-        "SCP-RECEIPT-V1:",
-        &[
-            CanonicalField::Fixed32(&receipt.receipt_id),
-            CanonicalField::VarBytes(receipt.payer.as_ref().as_bytes()),
-            CanonicalField::VarBytes(receipt.payee.as_ref().as_bytes()),
-            CanonicalField::U64(receipt.amount.0),
-            CanonicalField::RawBytes(receipt.currency.as_bytes()),
-            CanonicalField::U8(action_type_tag(&receipt.action_type)),
-            CanonicalField::optional_var(receipt.context_id.as_deref().map(str::as_bytes)),
-            CanonicalField::VarBytes(receipt.adapter_id.as_bytes()),
-            CanonicalField::U64(receipt.timestamp),
-        ],
-    )
+    family_digests::payment_receipt_digest(&PaymentReceiptFields {
+        receipt_id: &receipt.receipt_id,
+        payer: receipt.payer.as_ref(),
+        payee: receipt.payee.as_ref(),
+        amount: receipt.amount.0,
+        currency: &receipt.currency,
+        action_type_tag: action_type_tag(&receipt.action_type),
+        context_id: receipt.context_id.as_deref(),
+        adapter_id: &receipt.adapter_id,
+        timestamp: receipt.timestamp,
+    })
     .map_err(|_| ClassArmError::PreimageUnencodable)
 }
 

@@ -20,9 +20,15 @@ const CTX: &str = "ctx-governance-sign";
 
 /// A one-member group, its member's identifier, and the leaf maps of its
 /// epoch with the member's leaf `Current`.
-fn fixture() -> TestResult<(ScpMlsGroup, Identifier, LeafMaps, HeldRef, [u8; 65])> {
+fn fixture() -> TestResult<(ScpMlsGroup, Identifier, LeafMaps, HeldRef)> {
     let identifier = Identifier::from_bytes([0x31; 32]);
-    let credential = ScpCredential::new(identifier.to_string(), None, SigningKeyId::Active)?;
+    // The credential carries a did:dht DID, the form ScpCredential accepts;
+    // the leaf map binds the leaf to `identifier`.
+    let credential = ScpCredential::new(
+        "did:dht:z6MkGovernanceSign".to_owned(),
+        None,
+        SigningKeyId::Active,
+    )?;
     let group = create_group(
         &credential,
         &scp_crypto::p256::testing::uncompressed_point_for(&identifier.to_string()),
@@ -45,6 +51,7 @@ fn fixture() -> TestResult<(ScpMlsGroup, Identifier, LeafMaps, HeldRef, [u8; 65]
                 identifier,
                 active_key: scp_crypto::p256::P256PublicKey::from_uncompressed(&signature_key)?
                     .to_compressed(),
+                signature_key,
                 status: LeafStatus::Current,
                 closed: false,
             },
@@ -54,15 +61,15 @@ fn fixture() -> TestResult<(ScpMlsGroup, Identifier, LeafMaps, HeldRef, [u8; 65]
         epoch: 0,
         leaf_index,
     };
-    Ok((group, identifier, maps, at, signature_key))
+    Ok((group, identifier, maps, at))
 }
 
 #[test]
 fn sign_vote_verifies_in_group() -> TestResult {
-    let (group, voter, maps, at, signature_key) = fixture()?;
+    let (group, voter, maps, at) = fixture()?;
     let leaf_key_hash = group.own_leaf_key_hash()?;
     let proposal_id = [0x44; 32];
-    let record = sign_vote(
+    let record = sign_leaf_vote(
         &group,
         &VotePreimage {
             context_id: CTX,
@@ -73,14 +80,14 @@ fn sign_vote_verifies_in_group() -> TestResult {
             expires_epoch: 3,
         },
     )?;
-    let verified = verify_vote_in_group(&record, &proposal_id, CTX, &maps, at, &signature_key)?;
+    let verified = verify_vote_in_group(&record, &proposal_id, CTX, &maps, at, 3)?;
     assert_eq!(verified.voter().as_ref(), voter.to_string());
     Ok(())
 }
 
 #[test]
 fn sign_proposal_verifies_in_group() -> TestResult {
-    let (group, proposer, maps, at, signature_key) = fixture()?;
+    let (group, proposer, maps, at) = fixture()?;
     let leaf_key_hash = group.own_leaf_key_hash()?;
     let action = encode_action(&GovernanceAction::ExtendTtl {
         additional_secs: 60,
@@ -93,9 +100,9 @@ fn sign_proposal_verifies_in_group() -> TestResult {
         expires_epoch: 3,
         leaf_key_hash: &leaf_key_hash,
     };
-    let record = sign_proposal(&group, &preimage, None)?;
+    let record = sign_leaf_proposal(&group, &preimage, None)?;
     assert_eq!(
-        verify_proposal_in_group(&record, CTX, &maps, at, &signature_key)?,
+        verify_proposal_in_group(&record, CTX, &maps, at)?,
         preimage.proposal_id()?
     );
     Ok(())
@@ -104,7 +111,7 @@ fn sign_proposal_verifies_in_group() -> TestResult {
 #[test]
 fn a_preimage_naming_another_leaf_key_is_refused() -> TestResult {
     let (group, voter, ..) = fixture()?;
-    let result = sign_vote(
+    let result = sign_leaf_vote(
         &group,
         &VotePreimage {
             context_id: CTX,

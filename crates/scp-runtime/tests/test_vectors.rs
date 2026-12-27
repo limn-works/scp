@@ -2065,6 +2065,63 @@ fn vector_148_broadcast_envelope_signature() {
     );
 }
 
+/// Spec 25 Vectors 151 and 152: the six-field
+/// `"SCP-BROADCAST-EPOCH-ADVANCE-V1:"` preimage (`05-contexts.md` §5.14.8)
+/// through `broadcast_epoch_advance_digest`, with a `drop_event` and with
+/// the bare absent sentinel in its place.
+#[test]
+fn vector_151_152_broadcast_epoch_advance_signature() {
+    use scp_protocol::crypto::sender_keys::broadcast_arm::{
+        BroadcastEpochAdvanceFields, broadcast_epoch_advance_digest,
+    };
+
+    let drop_event = sha256(b"SCP test vector drop_event");
+    let with_drop = BroadcastEpochAdvanceFields {
+        context_id: "ctx:broadcast-vector",
+        author_did: ID_ISSUER,
+        epoch: 3,
+        bound_epoch: 5,
+        last_sequence: 41,
+        drop_event: Some(&drop_event),
+    };
+    let at_rotation = broadcast_epoch_advance_digest(&with_drop).unwrap();
+    assert_eq!(
+        hex::encode(at_rotation.as_bytes()),
+        "6531bee74be5e17fe537b501ae32cbe3833dae4f9ab5187f2a10f0fa1156b079"
+    );
+    assert_spec_preimage(
+        "vector 151",
+        "5343502d42524f4144434153542d45504f43482d414456414e43452d56313a000000146374783a62726f6164636173742d766563746f72000000387363703a6d6865366e6d70696a37347772676234366e6772616b6565746e6c79636d6e666d636770706b6671717566796c376b6b6c336961000000000000000300000000000000050000000000000029eb5434dcbb38a1fce589bab8c25184d834c2d0a4fa283e0fa02470bf15ca708c",
+        171,
+        at_rotation.as_bytes(),
+    );
+    assert_reference_signature(
+        "vector 151",
+        at_rotation.as_bytes(),
+        "2bdc4380915e39917f79a98b579c8a8d485f25277685b9587214bdbb902498fe6eee9a87f5a688aba147bff94a82a449a318a2afd2e487e70bc2b90d106235fe",
+    );
+    let without = broadcast_epoch_advance_digest(&BroadcastEpochAdvanceFields {
+        drop_event: None,
+        ..with_drop
+    })
+    .unwrap();
+    assert_eq!(
+        hex::encode(without.as_bytes()),
+        "be5b84e97e043ea5c75bc73c5ef918627d144aed3e9ddf8ece3859590527db62"
+    );
+    assert_spec_preimage(
+        "vector 152",
+        "5343502d42524f4144434153542d45504f43482d414456414e43452d56313a000000146374783a62726f6164636173742d766563746f72000000387363703a6d6865366e6d70696a37347772676234366e6772616b6565746e6c79636d6e666d636770706b6671717566796c376b6b6c3369610000000000000003000000000000000500000000000000296e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+        171,
+        without.as_bytes(),
+    );
+    assert_reference_signature(
+        "vector 152",
+        without.as_bytes(),
+        "3839e67102389e3882cb073e2d24850568913a26bcc5f9fa8327886628ddd4be7dfffd4ceac74be55b19754f09afdbd8998bc4763ce4734d1dc620a90d2a4a65",
+    );
+}
+
 /// Spec 25 Vector 149: the six-field `"SCP-KEY-DESTRUCTION-V1:"` preimage
 /// (`09-security-model.md` §9.5.2), with and without a platform proof,
 /// through `PublishableKeyDestructionAttestation::signing_digest`.

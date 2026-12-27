@@ -545,18 +545,15 @@ pub(crate) fn compute_request_hash(
     wrapping_pubkey: &P256Point,
     nonce: &[u8; ACCESS_KEY_NONCE_SIZE],
 ) -> Result<PreimageDigest, AccessKeyError> {
-    use scp_protocol::crypto::canonical::CanonicalField;
+    use scp_protocol::crypto::family_digests::{AccessKeyRequestFields, access_key_request_digest};
 
-    PreimageDigest::canonical(
-        "SCP-ACCESS-KEY-REQUEST-V1:",
-        &[
-            CanonicalField::VarBytes(context_id.as_bytes()),
-            CanonicalField::VarBytes(requester_did.as_bytes()),
-            CanonicalField::U64(timestamp),
-            CanonicalField::RawBytes(wrapping_pubkey.as_bytes()),
-            CanonicalField::RawBytes(nonce),
-        ],
-    )
+    access_key_request_digest(&AccessKeyRequestFields {
+        context_id,
+        requester_did,
+        timestamp,
+        wrapping_pubkey,
+        nonce,
+    })
     .map_err(|e| AccessKeyError::VerificationFailed(format!("canonical hash failed: {e}")))
 }
 

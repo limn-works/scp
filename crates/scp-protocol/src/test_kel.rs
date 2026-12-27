@@ -561,6 +561,16 @@ impl Identity {
     ///
     /// A signing, encoding or key-event-log error, boxed.
     pub fn resolved(&self) -> TestResult<ResolvedState> {
+        self.resolved_at(SystemTime::now())
+    }
+
+    /// As [`Self::resolved`], resolved at `now`: a state resolved more than
+    /// the §9.18.7 freshness bound before a verifier reads it is stale.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::resolved`].
+    pub fn resolved_at(&self, now: SystemTime) -> TestResult<ResolvedState> {
         let listed = ["a", "b", "c"]
             .into_iter()
             .map(|name| NodeUrl::new(&format!("wss://{name}.example/scp/v1")))
@@ -579,7 +589,7 @@ impl Identity {
             reads: &reads,
             listed: &listed,
             own_nodes: &HashSet::new(),
-            now: SystemTime::now(),
+            now,
         })?;
         match classification.verdict {
             ResolutionVerdict::Adopted { .. } | ResolutionVerdict::Confirmed => {}

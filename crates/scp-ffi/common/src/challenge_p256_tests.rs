@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{KeyCustody, KeyType};
+use scp_protocol::crypto::class_arm::ClassArmError;
 use scp_protocol::test_kel::{Identity, TestResult, incept, key};
 use scp_protocol::trust::ChallengeCase;
 use scp_protocol::trust::challenge_p256::{request_digest, verify_challenge_response_p256};
@@ -94,8 +95,39 @@ async fn challenge_request_under_a_retired_key_is_not_answered() -> TestResult {
     assert!(matches!(
         refused,
         Err(ChallengeOpError::Trust(
-            TrustError::ChallengeRequestSignatureInvalid { .. }
+            TrustError::ChallengeRequestClassArm(ClassArmError::SignatureInvalid)
         ))
     ));
+    Ok(())
+}
+
+/// A request read under a key state older than the freshness bound is
+/// refused with the arm's typed `StaleKeyState`, which every bridge reports
+/// as `SCP-CRYPTO-4074` through the one shared trust-error mapping.
+#[tokio::test]
+async fn challenge_request_under_a_stale_key_state_reports_4074() -> TestResult {
+    let challenger = incept(1, 2, 3)?.rotate(4)?;
+    let (subject, signer) = subject().await?;
+    let stale = challenger.resolved_at(SystemTime::now() - std::time::Duration::from_secs(3600))?;
+    let refused = respond_to_challenge_p256(
+        &signer,
+        &stale,
+        &subject.identifier.to_string(),
+        &request_json(&challenger, &subject, 4)?,
+        OUTPUTS,
+        1,
+    )
+    .await;
+    let Err(ChallengeOpError::Trust(trust)) = refused else {
+        return Err(format!("expected a trust refusal, got {refused:?}").into());
+    };
+    assert!(matches!(
+        trust,
+        TrustError::ChallengeRequestClassArm(ClassArmError::StaleKeyState)
+    ));
+    assert_eq!(
+        crate::error_codes::trust_error_code(&trust),
+        crate::error_codes::CRYPTO_4074
+    );
     Ok(())
 }

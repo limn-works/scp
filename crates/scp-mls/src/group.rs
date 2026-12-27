@@ -32,6 +32,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 use scp_clock::Clock;
 use scp_protocol::context::ScpContextExtension;
+use scp_protocol::crypto::canonical::PreimageDigest;
 use tls_codec::Serialize as TlsSerializeTrait;
 
 /// The single ciphersuite used by all SCP MLS groups.
@@ -574,16 +575,21 @@ impl ScpMlsGroup {
     /// key: the low-`s` RFC 6979 P-256 signature of a governance proposal
     /// or vote (`05-contexts.md` §5.9.1).
     ///
+    /// The leaf key also signs MLS content, whose `SignContent` begins with
+    /// `MLS 1.0 `; a [`PreimageDigest`] is only ever an SCP canonical hash
+    /// under an `SCP-` separator, so this signs no MLS structure. It is
+    /// private to this crate, and only [`crate::governance_sign`] calls it.
+    ///
     /// # Errors
     ///
     /// [`MlsError::GroupDestroyed`] after destruction, and
     /// [`MlsError::InvalidSigner`] when the signer is not a P-256 pair SCP
     /// can sign with.
-    pub fn sign_leaf_digest(&self, digest: &[u8; 32]) -> Result<[u8; 64], MlsError> {
+    pub(crate) fn sign_leaf_digest(&self, digest: &PreimageDigest) -> Result<[u8; 64], MlsError> {
         let scalar = extract_p256_scalar(self.signer_key_pair()?)?;
         let key = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&scalar)
             .map_err(|e| MlsError::InvalidSigner(SignerDefect::KeyPair(e)))?;
-        scp_crypto::p256::sign_prehash_rfc6979(&key, digest)
+        scp_crypto::p256::sign_prehash_rfc6979(&key, digest.as_bytes())
             .map_err(|e| MlsError::InvalidSigner(SignerDefect::KeyPair(e)))
     }
 }

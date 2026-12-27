@@ -68,8 +68,10 @@ pub enum LeafMapError {
         error: LeafAttestationDecodeError,
     },
     /// An occupied leaf's attested `active_key` is not under ECDSA P-256 with
-    /// SHA-256, the only algorithm a leaf-map entry holds.
-    #[error("leaf {leaf_index}'s attested active_key is not a P-256 key")]
+    /// SHA-256, the only algorithm a leaf-map entry holds, or its
+    /// ratchet-tree `signature_key` is not a 65-byte uncompressed P-256
+    /// point.
+    #[error("leaf {leaf_index}'s attested active_key or signature_key is not a P-256 key")]
     LeafKeyNotP256 {
         /// The leaf's index.
         leaf_index: u32,
@@ -245,6 +247,21 @@ fn attested_leaves(group: &ScpMlsGroup) -> Result<Vec<(u32, LeafAttestation)>, L
     Ok(leaves)
 }
 
+/// The `signature_key` of the leaf at `leaf_index` in the group's own
+/// ratchet tree, `None` when it is not a 65-byte uncompressed P-256 point
+/// (`05-contexts.md` §5.9.1 check 2 reads it from the verifier's own tree).
+fn leaf_signature_key(
+    group: &ScpMlsGroup,
+    leaf_index: u32,
+) -> Result<Option<[u8; 65]>, LeafMapError> {
+    let inner = group.inner()?;
+    let leaf = inner
+        .public_group()
+        .leaf(LeafNodeIndex::new(leaf_index))
+        .ok_or(LeafMapError::LeafNotAttested { leaf_index })?;
+    Ok(leaf.signature_key().as_slice().try_into().ok())
+}
+
 /// The tree `leaves` form as the key positions read it: every leaf other
 /// than the context leaf, with the identifier its attestation binds, and
 /// the context leaf's index.
@@ -294,11 +311,14 @@ fn tree_map(
         if attestation.role == LeafRole::Host {
             continue;
         }
-        let entry =
-            LeafMapEntry::from_attested(attestation.attested_key(), |key| standing(key, &tree))
-                .ok_or(LeafMapError::LeafKeyNotP256 {
-                    leaf_index: *leaf_index,
-                })?;
+        let not_p256 = || LeafMapError::LeafKeyNotP256 {
+            leaf_index: *leaf_index,
+        };
+        let signature_key = leaf_signature_key(group, *leaf_index)?.ok_or_else(not_p256)?;
+        let entry = LeafMapEntry::from_attested(attestation.attested_key(), signature_key, |key| {
+            standing(key, &tree)
+        })
+        .ok_or_else(not_p256)?;
         entries.insert(*leaf_index, entry);
     }
     Ok((LeafMap::new(entries), tree))

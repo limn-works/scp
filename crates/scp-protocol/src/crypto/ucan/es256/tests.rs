@@ -52,7 +52,27 @@ fn ucan_es256_current_key_accepted() -> TestResult {
     let token = token(&UcanHeader::es256(), &payload(&issuer), 4)?;
     assert_eq!(
         verify_signature_es256(&token, &issuer.resolved()?, SystemTime::now()),
-        Ok(())
+        Ok(payload(&issuer))
+    );
+    Ok(())
+}
+
+/// The verifier returns the payload the signature covers, never the
+/// token's decoded `payload` field: a token whose field names a wider
+/// capability than its signed bytes yields the signed payload.
+#[test]
+fn ucan_es256_returns_the_signed_payload() -> TestResult {
+    let issuer = issuer()?;
+    let signed = token(&UcanHeader::es256(), &payload(&issuer), 4)?;
+    let mut wider = payload(&issuer);
+    wider.att[0].with = "scp:ctx:*/messages:write".to_owned();
+    let relabelled = UcanToken {
+        payload: wider,
+        ..signed
+    };
+    assert_eq!(
+        verify_signature_es256(&relabelled, &issuer.resolved()?, SystemTime::now()),
+        Ok(payload(&issuer))
     );
     Ok(())
 }
@@ -132,10 +152,11 @@ fn negate_s(signature: &[u8]) -> Vec<u8> {
     out
 }
 
-/// §9.5: the low-`s` rule binds no JOSE ES256 signature on a UCAN an outside
-/// party issued, so the high-`s` twin of a valid signature verifies.
+/// §9.5: every SCP signature takes the low-`s` form, and this verifier only
+/// judges a token an SCP identity issued, so the high-`s` twin of a valid
+/// signature, which would carry a new revocation identifier, is refused.
 #[test]
-fn ucan_es256_high_s_accepted() -> TestResult {
+fn ucan_es256_high_s_refused() -> TestResult {
     let issuer = issuer()?;
     let signed = token(&UcanHeader::es256(), &payload(&issuer), 4)?;
     let high = negate_s(&signed.signature);
@@ -154,7 +175,7 @@ fn ucan_es256_high_s_accepted() -> TestResult {
     );
     assert_eq!(
         verify_signature_es256(&twin, &issuer.resolved()?, SystemTime::now()),
-        Ok(())
+        Err(ClassArmError::SignatureInvalid)
     );
     Ok(())
 }

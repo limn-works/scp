@@ -243,6 +243,13 @@ impl ChallengeOpError {
                 TrustFailureClass::Validation,
                 self.to_string(),
             ),
+            // A class-arm refusal is a crypto failure: the bridge reports
+            // it as the `ContextError::ClassArm` it carries
+            // (`SCP-CRYPTO-4074`), the code and class every other class-arm
+            // rejection has.
+            Self::Trust(TrustError::ChallengeRequestClassArm(arm)) => {
+                ChallengeFailure::Context(ContextError::from(arm))
+            }
             Self::Trust(e) => coded(
                 trust_error_code(&e),
                 TrustFailureClass::Validation,

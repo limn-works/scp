@@ -48,6 +48,7 @@ async fn member_leaf_p256_signer_round_trips() -> TestResult {
     let entry = LeafMapEntry {
         identifier: alice.identity.identifier,
         active_key: alice.active,
+        signature_key: scp_crypto::p256::P256PublicKey::from_sec1(&alice.active)?.to_uncompressed(),
         status: LeafStatus::Current,
         closed: false,
     };

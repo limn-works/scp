@@ -2525,13 +2525,18 @@ mod tests {
         // Tamper with the vote signature.
         deserialized.approvals[0].signature[0] ^= 0xff;
 
-        let result = verify_proposal_votes(&deserialized, |did| {
-            if *did == alice() {
-                Some(sk_alice().verifying_key())
-            } else {
-                None
-            }
-        });
+        let result = verify_proposal_votes(
+            &deserialized,
+            "ctx",
+            &crate::context::tree_key::LeafMaps::default(),
+            |did| {
+                if *did == alice() {
+                    Some(sk_alice().verifying_key())
+                } else {
+                    None
+                }
+            },
+        );
 
         assert!(result.is_err());
         assert!(matches!(

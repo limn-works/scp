@@ -4902,6 +4902,7 @@ mod tests {
             vote: scp_protocol::context::governance::VoteType::Approve,
             timestamp: 1_700_000_000,
             signature: vec![0; 64],
+            rule: scp_protocol::context::governance::VoteRule::Ed25519,
         }
     }
 

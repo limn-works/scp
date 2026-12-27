@@ -381,3 +381,36 @@ fn an_advance_naming_another_drop_event_is_refused() -> TestResult {
     assert_eq!(verdict(&[0x42; 32])?, NO_BOUNDARY);
     Ok(())
 }
+
+/// A `CommitmentRollover` after the rotation carries no key list, so its
+/// position's snapshot is the rotation's and still lists key 2
+/// `Superseded`; it drops no key, so an advance naming it is no step for
+/// key 2, while the advance naming the rotation still orders key 2's chunk.
+#[test]
+fn an_advance_naming_a_commitment_rollover_has_no_boundary() -> TestResult {
+    let (rotated, inception) = alice()?;
+    let rotation = rotated.head;
+    let rolled = rotated.rollover(9)?;
+    let broadcast = generate_broadcast_key(&rolled.identifier.to_string());
+    let sealed = envelope(&broadcast, 2, b"before rotation")?;
+    let state = rolled.resolved()?;
+    assert!(
+        state
+            .keys_at(&rolled.head)?
+            .iter()
+            .any(|entry| entry.key == point(2) && entry.condition != KeyCondition::Current)
+    );
+    let verdict = |drop_event: &[u8; 32]| -> TestResult<Result<ContentVerdict, ClassArmError>> {
+        Ok(verify_broadcast_envelope(
+            &sealed,
+            &rolled.identifier,
+            &state,
+            now(),
+            &retired(inception),
+            &[signed_step(&rolled, 4, CONTEXT, 5, 100, Some(drop_event))?],
+        ))
+    };
+    assert_eq!(verdict(&rolled.head)?, NO_BOUNDARY);
+    assert_eq!(verdict(&rotation)?, Ok(ContentVerdict::Valid));
+    Ok(())
+}

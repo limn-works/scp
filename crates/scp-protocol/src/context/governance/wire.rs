@@ -35,7 +35,7 @@ use crate::context::outlets::OutletRegistrationTerms;
 use crate::context::outlets::interface::{OutboundPolicy, OutletInterface, PerCallerRateLimit};
 use crate::context::outlets::registry::OutletCost;
 use crate::context::params::{ContextParams, ProjectionOverride, ProjectionPolicy};
-use crate::crypto::canonical::{CanonicalError, CanonicalField, canonical_hash};
+use crate::crypto::canonical::{CanonicalError, CanonicalField, PreimageDigest, canonical_hash};
 use crate::economy::types::EconomicPolicy;
 use crate::jcs::{self, IJsonViolation, IntegerBound};
 use crate::trust::consequence::{ConsequenceAction, ConsequenceRule, EnforcementSeverity};
@@ -530,6 +530,16 @@ impl ProposalPreimage<'_> {
             ],
         )?)
     }
+
+    /// [`Self::digest`] as the [`PreimageDigest`] the proposer's MLS leaf
+    /// key signs, so the leaf key signs nothing but an SCP canonical hash.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::digest`].
+    pub fn signing_digest(&self) -> Result<PreimageDigest, GovernanceWireError> {
+        self.digest().map(PreimageDigest::from_canonical_hash)
+    }
 }
 
 /// The six fields of the `"SCP-VOTE-V2:"` preimage, in its order
@@ -574,6 +584,16 @@ impl VotePreimage<'_> {
                 CanonicalField::U64(self.expires_epoch),
             ],
         )?)
+    }
+
+    /// [`Self::digest`] as the [`PreimageDigest`] the voter's MLS leaf key
+    /// signs, so the leaf key signs nothing but an SCP canonical hash.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::digest`].
+    pub fn signing_digest(&self) -> Result<PreimageDigest, GovernanceWireError> {
+        self.digest().map(PreimageDigest::from_canonical_hash)
     }
 }
 

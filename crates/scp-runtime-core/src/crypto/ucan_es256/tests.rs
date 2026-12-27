@@ -39,7 +39,7 @@ async fn ucan_es256_round_trips() -> TestResult {
     assert_eq!(token.header.alg, "ES256");
     assert_eq!(
         verify_signature_es256(&token, &issuer.identity.resolved()?, SystemTime::now()),
-        Ok(())
+        Ok(token.payload.clone())
     );
     Ok(())
 }

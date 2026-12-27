@@ -30,7 +30,7 @@ use hex;
 /// through [`CanonicalField::optional_var`], [`CanonicalField::optional_u64`]
 /// or [`CanonicalField::optional_fixed32`], which pick the prefixed or bare
 /// form from the present form's type (§9.5.1).
-pub const ABSENT_SENTINEL: [u8; 32] = [
+pub(crate) const ABSENT_SENTINEL: [u8; 32] = [
     0x6e, 0x34, 0x0b, 0x9c, 0xff, 0xb3, 0x7a, 0x98, 0x9c, 0xa5, 0x44, 0xe6, 0xbb, 0x78, 0x0a, 0x2c,
     0x78, 0x90, 0x1d, 0x3f, 0xb3, 0x37, 0x38, 0x76, 0x85, 0x11, 0xa3, 0x06, 0x17, 0xaf, 0xa0, 0x1d,
 ];
@@ -161,12 +161,12 @@ pub fn canonical_hash(
 /// signer of an in-group artifact signs (`09-security-model.md` §9.5.1,
 /// §9.7.1 "Sent directly").
 ///
-/// Every value is the SHA-256 of a domain separator and §9.5.1 fields, built
-/// by [`PreimageDigest::canonical`] or by a preimage builder of this crate,
-/// so a signer that takes a `PreimageDigest` signs no 32 bytes a caller
-/// chose. A family whose preimage builder sits in another crate builds its
-/// digest through [`PreimageDigest::canonical`]. There is no constructor
-/// from 32 bytes outside this crate:
+/// Every value is the SHA-256 of a registered domain separator and §9.5.1
+/// fields, built by a preimage builder of this crate, so a signer that takes
+/// a `PreimageDigest` signs no 32 bytes a caller chose. No constructor
+/// outside this crate takes 32 bytes, a domain or raw fields; a family whose
+/// signer sits in another crate calls its builder here
+/// ([`crate::crypto::family_digests`]):
 ///
 /// ```compile_fail,E0423
 /// use scp_protocol::crypto::canonical::PreimageDigest;
@@ -197,7 +197,10 @@ impl PreimageDigest {
     /// # Errors
     ///
     /// The errors of [`canonical_hash`].
-    pub fn canonical(domain: &str, fields: &[CanonicalField<'_>]) -> Result<Self, CanonicalError> {
+    pub(crate) fn canonical(
+        domain: &str,
+        fields: &[CanonicalField<'_>],
+    ) -> Result<Self, CanonicalError> {
         canonical_hash(domain, fields).map(Self)
     }
 

@@ -64,14 +64,18 @@ impl LeafStatus {
     }
 }
 
-/// One leaf's entry in one epoch's map: `{identifier, active_key, status,
-/// closed}` (§9.7.1, "The leaf map").
+/// One leaf's entry in one epoch's map: `{identifier, active_key,
+/// signature_key, status, closed}` (§9.7.1, "The leaf map").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeafMapEntry {
     /// The identity the leaf's `0xFF03` attestation binds.
     pub identifier: Identifier,
     /// The attestation's `active_key`: a SEC1 compressed P-256 point.
     pub active_key: [u8; 33],
+    /// The leaf's own `signature_key` in the epoch's ratchet tree: the
+    /// 65-byte uncompressed SEC1 P-256 point a governance proposal or vote
+    /// from the leaf verifies under (`05-contexts.md` §5.9.1 check 2).
+    pub signature_key: [u8; 65],
     /// The leaf's status in the epoch.
     pub status: LeafStatus,
     /// Whether a later Commit that made the leaf stale or contested closed
@@ -84,9 +88,9 @@ pub struct LeafMapEntry {
 const P256_ALGORITHM: u8 = 0x01;
 
 impl LeafMapEntry {
-    /// The entry of a leaf whose verified attestation names `key`, at the
-    /// standing `standing` gives that key in the epoch. The entry starts
-    /// open.
+    /// The entry of a leaf whose verified attestation names `key` and whose
+    /// ratchet-tree `signature_key` is `signature_key`, at the standing
+    /// `standing` gives that key in the epoch. The entry starts open.
     ///
     /// `None` when `key`'s `active_key_algorithm` is not ECDSA P-256 with
     /// SHA-256 (`0x01`), the only algorithm an entry holds. What a `None`
@@ -94,11 +98,13 @@ impl LeafMapEntry {
     #[must_use]
     pub fn from_attested(
         key: AttestedKey<'_>,
+        signature_key: [u8; 65],
         standing: impl FnOnce(AttestedKey<'_>) -> LeafStanding,
     ) -> Option<Self> {
         (key.active_key_algorithm == P256_ALGORITHM).then(|| Self {
             identifier: *key.identifier,
             active_key: *key.active_key,
+            signature_key,
             status: standing(key).into(),
             closed: false,
         })
@@ -117,8 +123,8 @@ impl LeafMapEntry {
 }
 
 /// The encoded length of one entry: `BE32(leaf_index) ‖ identifier (32) ‖
-/// active_key (33) ‖ status (1) ‖ closed (1)`.
-const ENTRY_LEN: usize = 4 + 32 + 33 + 1 + 1;
+/// active_key (33) ‖ signature_key (65) ‖ status (1) ‖ closed (1)`.
+const ENTRY_LEN: usize = 4 + 32 + 33 + 65 + 1 + 1;
 
 /// One epoch's leaf map, from `leaf_index` to the leaf's entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -158,6 +164,7 @@ impl LeafMap {
             out.extend_from_slice(&index.to_be_bytes());
             out.extend_from_slice(entry.identifier.as_bytes());
             out.extend_from_slice(&entry.active_key);
+            out.extend_from_slice(&entry.signature_key);
             out.push(entry.status.to_byte());
             out.push(u8::from(entry.closed));
         }
@@ -202,7 +209,8 @@ impl LeafMap {
 fn decode_entry(bytes: &[u8; ENTRY_LEN]) -> Result<(u32, LeafMapEntry), LeafMapDecodeError> {
     let (index, rest) = bytes.split_at(4);
     let (identifier, rest) = rest.split_at(32);
-    let (active_key, flags) = rest.split_at(33);
+    let (active_key, rest) = rest.split_at(33);
+    let (signature_key, flags) = rest.split_at(65);
     let index: [u8; 4] = index
         .try_into()
         .map_err(|_| LeafMapDecodeError::Truncated)?;
@@ -210,6 +218,9 @@ fn decode_entry(bytes: &[u8; ENTRY_LEN]) -> Result<(u32, LeafMapEntry), LeafMapD
         .try_into()
         .map_err(|_| LeafMapDecodeError::Truncated)?;
     let active_key: [u8; 33] = active_key
+        .try_into()
+        .map_err(|_| LeafMapDecodeError::Truncated)?;
+    let signature_key: [u8; 65] = signature_key
         .try_into()
         .map_err(|_| LeafMapDecodeError::Truncated)?;
     let [status, closed] = *flags else {
@@ -225,6 +236,7 @@ fn decode_entry(bytes: &[u8; ENTRY_LEN]) -> Result<(u32, LeafMapEntry), LeafMapD
         LeafMapEntry {
             identifier: Identifier::from_bytes(identifier),
             active_key,
+            signature_key,
             status: LeafStatus::from_byte(status)?,
             closed,
         },

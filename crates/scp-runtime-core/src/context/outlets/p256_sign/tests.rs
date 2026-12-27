@@ -19,8 +19,10 @@ const BINDING: StreamBinding<'static> = StreamBinding {
     context_id: "ctx:host",
     outlet_id: "outlet-1",
     caveats_binding: &CAVEATS,
+    stream_epoch: 3,
 };
-const STREAM_EPOCH: u64 = 3;
+/// The epoch the messages are reached under, after the stream's epoch.
+const REACHED_EPOCH: u64 = 5;
 
 #[tokio::test]
 async fn stream_signatures_p256_signer_round_trips() -> TestResult {
@@ -31,7 +33,7 @@ async fn stream_signatures_p256_signer_round_trips() -> TestResult {
         state: &state,
         now: SystemTime::now(),
         watched: &[],
-        reached_epoch: STREAM_EPOCH,
+        reached_epoch: REACHED_EPOCH,
     };
     let chunk = sign_chunk_p256(
         OutletStreamChunk {
@@ -59,7 +61,6 @@ async fn stream_signatures_p256_signer_round_trips() -> TestResult {
             sig: [0; 64],
         },
         &BINDING,
-        STREAM_EPOCH,
         &signer.signer,
     )
     .await?;

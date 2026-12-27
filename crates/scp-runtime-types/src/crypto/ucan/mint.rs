@@ -516,9 +516,9 @@ impl UnsignedUcan {
 /// # Errors
 ///
 /// [`mint_ucan`]'s validation errors, and
-/// [`UcanError::KeyScopeMismatch`] when `params.signing_key_id` names a key
-/// other than `#active`, because an ES256 UCAN is signed under `#active`
-/// only.
+/// [`UcanError::KeyScopeMismatch`] when `params.signing_key_id` or
+/// `params.key_scope` names a key other than `#active`, because an ES256
+/// UCAN is signed under `#active` only.
 pub fn unsigned_ucan_es256(
     params: &MintParams<'_>,
     clock: &dyn Clock,
@@ -529,6 +529,16 @@ pub fn unsigned_ucan_es256(
         return Err(UcanError::KeyScopeMismatch {
             expected_scope: scp_protocol::crypto::ucan::ES256_KID.to_owned(),
             actual_kid: signing_key_id.as_fragment().to_owned(),
+        });
+    }
+    if let Some(key_scope) = params.key_scope.as_ref()
+        && key_scope != scp_protocol::crypto::ucan::ES256_KID
+    {
+        // The ES256 header names `kid` `#active`; a token whose
+        // `scp_key_scope` names another key fails validation's kid check.
+        return Err(UcanError::KeyScopeMismatch {
+            expected_scope: key_scope.clone(),
+            actual_kid: scp_protocol::crypto::ucan::ES256_KID.to_owned(),
         });
     }
     build_unsigned(params, UcanHeader::es256(), clock)
@@ -3575,5 +3585,32 @@ mod tests {
             matches!(err, UcanError::CapabilityOutsideCeiling(_)),
             "outlet:call:* must be rejected when not in ceiling: {err:?}"
         );
+    }
+
+    /// An ES256 UCAN is signed under `#active`, so a `key_scope` naming
+    /// another key is refused before any signing: validation would refuse
+    /// the token's `kid` against that scope.
+    #[test]
+    fn unsigned_ucan_es256_refuses_another_key_scope() {
+        let caps = vec!["messages:write".to_owned()];
+        let params = MintParams {
+            issuer_did: "scp:issuer",
+            issuer_key: &KeyHandle::new(0),
+            audience_did: "scp:issuer",
+            context_id: "ctx-abc123",
+            capabilities: &caps,
+            lifetime_secs: 3600,
+            not_before: None,
+            proofs: vec![],
+            facts: None,
+            key_scope: Some("#agent".to_owned()),
+            signing_key_id: None,
+            ceiling: None,
+        };
+        assert!(matches!(
+            unsigned_ucan_es256(&params, &scp_clock::SystemClock),
+            Err(UcanError::KeyScopeMismatch { expected_scope, actual_kid })
+                if expected_scope == "#agent" && actual_kid == "#active"
+        ));
     }
 }

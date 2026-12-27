@@ -130,12 +130,15 @@ impl BroadcastStep {
     }
 
     /// Whether this step is the one at `key`'s rotation: it names a drop
-    /// event, and `state`'s chain lists `key` as an `#active` key in a
-    /// condition other than `Current` at that event. A key list names a
-    /// dropped key only in the event that drops it (`09-security-model.md`
-    /// §9.7.4.2 R8), so the event dropped `key`.
+    /// event, that event is the state-carrying event of `state`'s chain that
+    /// drops `key` from `Current` ([`ChainView::drops_at`]), and its key list
+    /// names `key` as an `#active` key. An event that carries no key list,
+    /// such as a `CommitmentRollover`, whose position's snapshot still lists
+    /// the dropped key, drops nothing, so an advance naming it records no
+    /// step for `key` (`09-security-model.md` §9.7.1).
     fn retires(&self, key: &[u8; 33], state: &ResolvedState) -> bool {
         self.drop_event
+            .filter(|event| state.drops_at(event, key))
             .and_then(|event| state.keys_at(&event).ok())
             .is_some_and(|keys| {
                 keys.iter().any(|entry| {

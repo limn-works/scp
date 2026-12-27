@@ -9,6 +9,15 @@
 //! `SHA-256(header_b64 ‖ "." ‖ payload_b64)` under the `Current` `#active`
 //! key of the issuer the payload's `iss` names.
 //!
+//! The signature must be the low-`s` form, as every SCP signature is
+//! (§9.5): this verifier reads the issuer's key from an SCP key state, so
+//! it only ever judges a token an SCP identity issued, and §9.5's exemption
+//! for a JOSE ES256 signature an outside party issued does not reach it. A
+//! second encoding would let a holder of a revoked token re-encode its
+//! signature and give the copy a new revocation identifier. It returns the
+//! payload it decoded from the signed bytes, the only payload a caller reads
+//! capabilities from.
+//!
 //! [`es256_signing_digest`] is the one function that turns a signing input
 //! into the digest both the signer and the verifier use. It accepts only
 //! two base64url segments whose header names ES256 under `#active`, so the
@@ -28,7 +37,7 @@ use sha2::{Digest as _, Sha256};
 use super::{ES256_KID, UcanHeader, UcanPayload, UcanToken};
 use crate::crypto::anchored_key::AnchoredKeyError;
 use crate::crypto::canonical::PreimageDigest;
-use crate::crypto::class_arm::{ClassArmError, verify_attestation_arm_es256};
+use crate::crypto::class_arm::{ClassArmError, verify_attestation_arm};
 
 /// The digest an ES256 UCAN signature covers, `SHA-256(signing_input)`, for
 /// a signing input `header_b64 "." payload_b64` whose header names `alg`
@@ -75,15 +84,20 @@ fn segments(encoded: &str) -> Result<Segments<'_>, ClassArmError> {
     })
 }
 
-/// Verifies `token`'s ES256 signature under the attestation arm, against
-/// `issuer`, the issuer's resolved key state, fresh at `now`.
+/// Verifies `token`'s ES256 signature under the attestation arm and returns
+/// the payload decoded from the signed bytes of `token.encoded`.
+///
+/// The key is `issuer`'s, read from its resolved key state, fresh at `now`.
+///
+/// `token.payload` is not read: a caller reads capabilities from the
+/// returned payload, which the signature covers.
 ///
 /// # Errors
 ///
 /// [`ClassArmError::SignatureInvalid`] when the encoded token is not three
 /// base64url segments, when its header does not name `alg` `"ES256"` and
-/// `kid` `"#active"`, or when the signature does not verify under the
-/// issuer's current `#active` key; [`ClassArmError::Key`]
+/// `kid` `"#active"`, when the signature is not a 64-byte low-`s` `r ‖ s`,
+/// or when it does not verify under the issuer's current `#active` key; [`ClassArmError::Key`]
 /// (`IdentityMismatch`) when `issuer` is not the identifier the encoded
 /// payload's `iss` names; [`ClassArmError::StaleKeyState`] when `issuer` is
 /// not fresh at `now`.
@@ -91,16 +105,19 @@ pub fn verify_signature_es256(
     token: &UcanToken,
     issuer: &ResolvedState,
     now: SystemTime,
-) -> Result<(), ClassArmError> {
+) -> Result<UcanPayload, ClassArmError> {
     let segments = segments(&token.encoded)?;
     let digest = es256_signing_digest(segments.signing_input)?;
     let payload: UcanPayload = decode_json(segments.payload)?;
     let named = Identifier::from_str(&payload.iss)
         .map_err(|_| ClassArmError::Key(AnchoredKeyError::IdentityMismatch))?;
-    let signature = URL_SAFE_NO_PAD
+    let signature: [u8; 64] = URL_SAFE_NO_PAD
         .decode(segments.signature)
+        .map_err(|_| ClassArmError::SignatureInvalid)?
+        .try_into()
         .map_err(|_| ClassArmError::SignatureInvalid)?;
-    verify_attestation_arm_es256(&named, issuer, now, &digest, &signature)
+    verify_attestation_arm(&named, issuer, now, &digest, &signature)?;
+    Ok(payload)
 }
 
 fn decode_json<T: serde::de::DeserializeOwned>(segment: &str) -> Result<T, ClassArmError> {

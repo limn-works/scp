@@ -1018,7 +1018,8 @@ pub const CRYPTO_4073: &str = "SCP-CRYPTO-4073";
 /// (`AfterBoundary`), or the preimage cannot be built
 /// (`PreimageUnencodable`).
 ///
-/// Maps from `ContextError::ClassArm`.
+/// Maps from `ContextError::ClassArm` and from
+/// `TrustError::ChallengeRequestClassArm`.
 pub const CRYPTO_4074: &str = "SCP-CRYPTO-4074";
 
 // -------------------------------------------------------------------------
@@ -2099,6 +2100,7 @@ pub const fn trust_error_code(e: &scp_protocol::trust::TrustError) -> &'static s
         E::GradingLeaseLost { .. } => VALID_7149,
         E::ChallengeWindowOpen { .. } => VALID_7151,
         E::ChallengeNotYetGradable { .. } => VALID_7153,
+        E::ChallengeRequestClassArm(_) => CRYPTO_4074,
         E::NoEventsForSubject { .. }
         | E::EmptyEventLog
         | E::InvalidEventData { .. }

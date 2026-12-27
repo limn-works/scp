@@ -2183,3 +2183,29 @@ fn first_non_current_after_none_at_head() -> TestResult {
     assert_eq!(state.first_non_current_after(&host_key, u64::MAX), None);
     Ok(())
 }
+
+/// `ChainView::drops_at` is true at the one event that drops the key from
+/// `Current` (position 2), false at every other event of the chain, the
+/// `KeyState` above the drop included, and false for a digest off the
+/// chain.
+#[test]
+fn drops_at_names_only_the_dropping_event() -> TestResult {
+    let mut keys = Keys::new()?;
+    let (o, host_key) = host_dropped_at_2(&mut keys, KeyCondition::Superseded)?;
+    let state = resolved_of(&o)?;
+    let events: Vec<(u64, [u8; 32])> = o
+        .chain
+        .events()
+        .map(|event| (event.sequence, event.digest))
+        .collect();
+    assert_eq!(events.len(), 4);
+    for (sequence, digest) in events {
+        assert_eq!(
+            crate::ChainView::drops_at(&state, &digest, &host_key),
+            sequence == 2,
+            "{sequence}"
+        );
+    }
+    assert!(!crate::ChainView::drops_at(&state, &[0x42; 32], &host_key));
+    Ok(())
+}

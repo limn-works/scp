@@ -24,10 +24,13 @@ use crate::group::ScpMlsGroup;
 /// `preimage.leaf_key_hash` does not name the group's own leaf key, or with
 /// [`TreeKeyError::PreimageUnencodable`] when the preimage cannot be built;
 /// the [`ScpMlsGroup::sign_leaf_digest`] errors.
-pub fn sign_vote(group: &ScpMlsGroup, preimage: &VotePreimage<'_>) -> Result<VoteRecord, MlsError> {
+pub fn sign_leaf_vote(
+    group: &ScpMlsGroup,
+    preimage: &VotePreimage<'_>,
+) -> Result<VoteRecord, MlsError> {
     require_own_leaf(group, preimage.leaf_key_hash)?;
     let digest = preimage
-        .digest()
+        .signing_digest()
         .map_err(|_| MlsError::TreeKey(TreeKeyError::PreimageUnencodable))?;
     Ok(VoteRecord {
         voter_did: *preimage.voter_did,
@@ -43,15 +46,15 @@ pub fn sign_vote(group: &ScpMlsGroup, preimage: &VotePreimage<'_>) -> Result<Vot
 ///
 /// # Errors
 ///
-/// As [`sign_vote`].
-pub fn sign_proposal(
+/// As [`sign_leaf_vote`].
+pub fn sign_leaf_proposal(
     group: &ScpMlsGroup,
     preimage: &ProposalPreimage<'_>,
     child_params: Option<ChildParams>,
 ) -> Result<ProposalRecord, MlsError> {
     require_own_leaf(group, preimage.leaf_key_hash)?;
     let digest = preimage
-        .digest()
+        .signing_digest()
         .map_err(|_| MlsError::TreeKey(TreeKeyError::PreimageUnencodable))?;
     Ok(ProposalRecord {
         proposer_did: *preimage.proposer_did,

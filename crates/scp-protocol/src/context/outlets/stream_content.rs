@@ -5,9 +5,16 @@
 //! The operator's `#active` key signs a chunk; the invoker's `#active` key
 //! signs a credit grant and a cancel. Each digest is the existing §5.4.5
 //! preimage function of its separator, and each verifier judges the
-//! signature under [`ContentKeyState::verify`]. The epoch under which the
-//! content reached the party is the stream's MLS epoch pinned at open, so a
-//! credit grant's preimage binds the same `reached_epoch`.
+//! signature under [`ContentKeyState::verify`].
+//!
+//! Two epochs enter and they are distinct inputs. The stream epoch, the MLS
+//! epoch pinned when the stream opened, is part of the stream's identity
+//! ([`StreamBinding::stream_epoch`]); a credit grant's preimage binds it.
+//! [`ContentKeyState::reached_epoch`] is only the epoch whose secrets
+//! decrypted the message carrying the signature, and the content arm judges
+//! a retired key's boundary against it. A stream opened before a retired
+//! key's boundary therefore gains no signature under that key from a
+//! message reached at or after the boundary.
 
 use crate::context::outlets::stream::{
     OutletStreamCancel, OutletStreamChunk, OutletStreamCredit, compute_cancel_sig_preimage,
@@ -25,6 +32,10 @@ pub struct StreamBinding<'a> {
     pub outlet_id: &'a str,
     /// The stream's `caveats_binding`.
     pub caveats_binding: &'a [u8; 32],
+    /// The stream's MLS epoch, pinned at open: the `stream_epoch` a credit
+    /// grant's preimage binds. Never the epoch a message reached the party
+    /// under.
+    pub stream_epoch: u64,
 }
 
 /// The `"SCP-OUTLET-CHUNK-SIG-V1:"` digest of `chunk` on the stream
@@ -51,20 +62,16 @@ pub fn chunk_digest(
 }
 
 /// The `"SCP-OUTLET-CREDIT-V1:"` digest of `credit` on the stream `binding`
-/// names, pinned at `stream_epoch`.
+/// names, pinned at `binding.stream_epoch`.
 #[must_use]
-pub fn credit_digest(
-    credit: &OutletStreamCredit,
-    binding: &StreamBinding<'_>,
-    stream_epoch: u64,
-) -> PreimageDigest {
+pub fn credit_digest(credit: &OutletStreamCredit, binding: &StreamBinding<'_>) -> PreimageDigest {
     PreimageDigest::from_canonical_hash(compute_credit_sig_preimage(
         binding.context_id,
         binding.outlet_id,
         &credit.request_id,
         credit.grant,
         credit.monotonic_seq,
-        stream_epoch,
+        binding.stream_epoch,
         binding.caveats_binding,
     ))
 }
@@ -97,7 +104,8 @@ pub fn verify_chunk_content(
 }
 
 /// Judges `credit`'s signature under the invoker's key state; the preimage
-/// binds `invoker.reached_epoch` as the stream epoch.
+/// binds `binding.stream_epoch`, and `invoker.reached_epoch` is read only
+/// against a retired key's boundary.
 ///
 /// # Errors
 ///
@@ -107,10 +115,7 @@ pub fn verify_credit_content(
     binding: &StreamBinding<'_>,
     invoker: &ContentKeyState<'_>,
 ) -> Result<ContentVerdict, ClassArmError> {
-    invoker.verify(
-        &credit_digest(credit, binding, invoker.reached_epoch),
-        &credit.sig,
-    )
+    invoker.verify(&credit_digest(credit, binding), &credit.sig)
 }
 
 /// Judges `cancel`'s signature under the invoker's key state.

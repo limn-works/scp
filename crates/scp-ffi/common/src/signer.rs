@@ -85,13 +85,18 @@ mod tests {
     /// the signature verifies under the public key custody reports.
     #[tokio::test]
     async fn identity_command_signer_p256_signs_with_the_custody_key() -> TestResult {
-        use scp_protocol::crypto::canonical::{CanonicalField, PreimageDigest};
+        use scp_protocol::crypto::family_digests::{ScpIdResponseFields, scpid_response_digest};
         let custody = Arc::new(InMemoryKeyCustody::new());
         let handle = custody.generate_keypair(KeyType::P256Signing).await?;
         let public_key = custody.public_key(&handle).await?;
         let signer = identity_command_signer_p256(Arc::clone(&custody), handle).await?;
-        let digest =
-            PreimageDigest::canonical("SCP-SIGNER-TEST:", &[CanonicalField::VarBytes(b"x")])?;
+        let digest = scpid_response_digest(&ScpIdResponseFields {
+            did: "scp:signer",
+            signing_key_id: scp_did::SigningKeyId::Active,
+            nonce: &[0x5A; 32],
+            audience: "https://rp.example",
+            signed_at: 1,
+        })?;
         let signature = signer.sign_bounded_p256(&digest).await?;
         let key = scp_crypto::p256::P256PublicKey::from_sec1(public_key.as_bytes())?;
         scp_crypto::p256::verify_prehash_strict(&key, digest.as_bytes(), &signature)?;

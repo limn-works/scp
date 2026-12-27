@@ -147,8 +147,8 @@ pub fn verify_challenge_verification_p256(
 ///
 /// # Errors
 ///
-/// [`TrustError::ChallengeRequestSignatureInvalid`] when the request's
-/// signature is refused under the attestation arm, with the arm's reason;
+/// [`TrustError::ChallengeRequestClassArm`] when the request's signature
+/// is refused under the attestation arm, carrying the arm's typed reason;
 /// every other error of `challenge_response_unsigned`.
 pub fn challenge_response_unsigned_p256(
     request: &ChallengeRequest,
@@ -161,11 +161,8 @@ pub fn challenge_response_unsigned_p256(
 ) -> Result<UnsignedChallengeResponse, TrustError> {
     let own = CanonicalIdentifier::parse(own_identifier)?;
     CanonicalIdentifier::parse(&request.verifier)?;
-    verify_challenge_request_p256(request, verifier, now).map_err(|e| {
-        TrustError::ChallengeRequestSignatureInvalid {
-            reason: e.to_string(),
-        }
-    })?;
+    verify_challenge_request_p256(request, verifier, now)
+        .map_err(TrustError::ChallengeRequestClassArm)?;
     let request_digest = challenge_request_signing_digest(request)?;
     response_unsigned_for(
         request,

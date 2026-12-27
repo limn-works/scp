@@ -18,7 +18,7 @@ use scp_crypto::verify_ed25519_signature;
 use scp_did::{SigningKeyId, decode_multibase_key};
 use scp_identity::resolver::DidResolver;
 use scp_platform::traits::{KeyCustody, KeyHandle};
-use scp_protocol::crypto::canonical::{CanonicalField, PreimageDigest};
+use scp_protocol::crypto::canonical::PreimageDigest;
 
 // Re-export pure types from scp-protocol for backward compatibility.
 pub use scp_protocol::identity::scpid::{
@@ -375,15 +375,14 @@ pub fn scpid_response_digest(
     audience: &str,
     signed_at: u64,
 ) -> Result<PreimageDigest, ScpIdError> {
-    PreimageDigest::canonical(
-        SCPID_DOMAIN_SEPARATOR,
-        &[
-            CanonicalField::VarBytes(did.as_bytes()),
-            CanonicalField::VarBytes(signing_key_id.as_fragment().as_bytes()),
-            CanonicalField::Fixed32(nonce),
-            CanonicalField::VarBytes(audience.as_bytes()),
-            CanonicalField::U64(signed_at),
-        ],
+    scp_protocol::crypto::family_digests::scpid_response_digest(
+        &scp_protocol::crypto::family_digests::ScpIdResponseFields {
+            did,
+            signing_key_id,
+            nonce,
+            audience,
+            signed_at,
+        },
     )
     .map_err(|e| ScpIdError::SigningFailed(format!("canonical hash failed: {e}")))
 }

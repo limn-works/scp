@@ -109,7 +109,7 @@ pub use governance::{
     GovernanceAction, GovernanceContext, GovernanceEngine, GovernanceError, GovernanceEvent,
     GovernanceModelConfig, GovernancePolicyError, GovernanceProposal, GovernanceReconfigAction,
     KeyResolver, ProposalId, ProposalStatus, ProposeIntent, RejectionReason, SignedVote,
-    VoteIntent, VoteType, actions_conflict, compute_proposal_id, signed_vote,
+    VoteIntent, VoteRule, VoteType, actions_conflict, compute_proposal_id, signed_vote,
     verify_proposal_votes, verify_vote, vote_signing_digest,
 };
 #[cfg(any(test, feature = "testing"))]

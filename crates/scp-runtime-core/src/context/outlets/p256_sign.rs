@@ -36,7 +36,7 @@ pub async fn sign_chunk_p256(
 }
 
 /// Signs `credit` for the stream `binding` names, pinned at
-/// `stream_epoch`, under the invoker's P-256 `#active` key.
+/// `binding.stream_epoch`, under the invoker's P-256 `#active` key.
 ///
 /// # Errors
 ///
@@ -44,11 +44,10 @@ pub async fn sign_chunk_p256(
 pub async fn sign_credit_p256(
     mut credit: OutletStreamCredit,
     binding: &StreamBinding<'_>,
-    stream_epoch: u64,
     signer: &CommandSigner,
 ) -> Result<OutletStreamCredit, ContextError> {
     credit.sig = signer
-        .sign_bounded_p256(&credit_digest(&credit, binding, stream_epoch))
+        .sign_bounded_p256(&credit_digest(&credit, binding))
         .await?;
     Ok(credit)
 }

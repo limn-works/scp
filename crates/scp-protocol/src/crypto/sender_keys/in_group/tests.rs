@@ -66,6 +66,7 @@ impl Scenario {
         LeafMapEntry {
             identifier,
             active_key: key.public_key().to_compressed(),
+            signature_key: key.public_key().to_uncompressed(),
             status,
             closed: false,
         }
