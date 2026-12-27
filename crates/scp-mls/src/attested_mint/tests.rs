@@ -370,6 +370,50 @@ async fn founding_mint_refuses_a_divergent_build() -> TestResult {
     Ok(())
 }
 
+/// A pass 2 that replays every draw pass 1 made but leaves one more
+/// recorded draw unconsumed builds the attested keys, and the `KeyPackage`
+/// mint still refuses it: only the unconsumed-draw check decides this.
+#[tokio::test]
+async fn key_package_mint_refuses_an_unconsumed_draw() -> TestResult {
+    let port = LocalPort::new();
+    let id = identifier()?;
+    let mut draft =
+        draft_key_package(&id, &wrapping_key(), &TestClock::new(NOW), port_key(&port)?)?;
+    let attestation = sign_draft(&draft.attestation, &port).await?;
+    draft.draws.0.push(Zeroizing::new(vec![0; 32]));
+    assert!(matches!(
+        finish_key_package(draft, attestation),
+        Err(MlsError::KeyPackageMintNonDeterministic)
+    ));
+    Ok(())
+}
+
+/// The founding mint refuses a pass 2 that leaves a recorded draw
+/// unconsumed, though the keys it built match the attestation.
+#[tokio::test]
+async fn founding_mint_refuses_an_unconsumed_draw() -> TestResult {
+    let port = LocalPort::new();
+    let id = identifier()?;
+    let ext = context_extension()?;
+    let wrapping = wrapping_key();
+    let clock = TestClock::new(NOW);
+    let founding = ContextLeafFounding {
+        leaf_operator: &id,
+        wrapping_key: &wrapping,
+        context_extension: &ext,
+        clock: &clock,
+        host_signer: &port,
+    };
+    let mut draft = draft_context_leaf(&founding, port_key(&port)?)?;
+    let attestation = sign_draft(&draft.leaf.attestation, &port).await?;
+    draft.leaf.draws.0.push(Zeroizing::new(vec![0; 32]));
+    assert!(matches!(
+        finish_context_leaf(draft, &attestation),
+        Err(MlsError::KeyPackageMintNonDeterministic)
+    ));
+    Ok(())
+}
+
 /// A replay that leaves a recorded draw unconsumed, or asks for a draw past
 /// the last, is refused; a replay of every draw is complete.
 #[test]

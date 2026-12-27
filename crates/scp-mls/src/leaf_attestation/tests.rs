@@ -2,7 +2,7 @@
 //! §9.5.2; spec 25 §25.23 Vector 37).
 
 use openmls::prelude::{Extension, Extensions, LeafNode, UnknownExtension};
-use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
+use scp_crypto::p256::{P256PublicKey, P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 
 use super::*;
 
@@ -281,20 +281,61 @@ fn identifier_not_canonical_is_refused() -> TestResult {
     Ok(())
 }
 
-/// Each of fields 2 to 5 refuses a value that is not an uncompressed
-/// P-256 point: a `0x02` prefix, a point off the curve, and `x = p`.
-/// Removing the point check of one field lets that field's rows decode.
-#[test]
-fn invalid_point_at_each_key_field_is_refused() -> TestResult {
-    // The P-256 field prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1, big-endian.
+/// The P-256 field prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1, big-endian.
+fn field_prime() -> [u8; 32] {
     let mut p = [0u8; 32];
     p[..4].fill(0xFF);
     p[7] = 1;
     p[20..].fill(0xFF);
+    p
+}
+
+/// The uncompressed point whose `x` is the smallest integer that is the
+/// `x` of a point, read back from its compressed form, so `x + p` still
+/// fits in 32 bytes.
+fn point_with_small_x() -> Result<[u8; POINT_LEN], Box<dyn std::error::Error>> {
+    for k in 1u8..=u8::MAX {
+        let mut compressed = [0u8; 33];
+        compressed[0] = 0x02;
+        compressed[32] = k;
+        if let Ok(point) = P256PublicKey::from_sec1(&compressed) {
+            return Ok(point.to_uncompressed());
+        }
+    }
+    Err("no point with x below 256".into())
+}
+
+/// `a + b` over 32-byte big-endian integers, refusing a carry out.
+fn add_be(a: &[u8], b: &[u8; 32]) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    let mut out = [0u8; 32];
+    let mut carry = 0u16;
+    for i in (0..32).rev() {
+        let sum = u16::from(a[i]) + u16::from(b[i]) + carry;
+        out[i] = sum.to_be_bytes()[1];
+        carry = sum >> 8;
+    }
+    if carry == 0 {
+        Ok(out)
+    } else {
+        Err("x + p overflows 32 bytes".into())
+    }
+}
+
+/// Each of fields 2 to 5 refuses a value that is not an uncompressed
+/// P-256 point: a `0x02` prefix, a point off the curve, and `x + p` for a
+/// point `(x, y)` with a small `x`. Reduced mod p, `(x + p, y)` is that
+/// point, which the field decodes (the positive control), so only the check
+/// that `x < p` refuses the last row. Removing the point check of one field
+/// lets that field's rows decode.
+#[test]
+fn invalid_point_at_each_key_field_is_refused() -> TestResult {
     let body = vector37()?.to_extension_body();
     let mut off_curve = [0u8; POINT_LEN];
     off_curve[0] = 0x04;
     off_curve[POINT_LEN - 1] = 1;
+    let small = point_with_small_x()?;
+    let mut x_plus_p = small;
+    x_plus_p[1..33].copy_from_slice(&add_be(&small[1..33], &field_prime())?);
     for (position, field) in [
         LeafAttestationField::LeafSignatureKey,
         LeafAttestationField::LeafEncryptionKey,
@@ -308,12 +349,16 @@ fn invalid_point_at_each_key_field_is_refused() -> TestResult {
         let original: [u8; POINT_LEN] = body[offset..offset + POINT_LEN].try_into()?;
         let mut wrong_prefix = original;
         wrong_prefix[0] = 0x02;
-        let mut x_is_p = original;
-        x_is_p[1..33].copy_from_slice(&p);
+        let mut control = body.clone();
+        control[offset..offset + POINT_LEN].copy_from_slice(&small);
+        assert!(
+            LeafAttestation::from_extension_body(&control).is_ok(),
+            "{field:?}: the small-x point decodes"
+        );
         for (row, key) in [
             ("0x02 prefix", wrong_prefix),
             ("off curve", off_curve),
-            ("x = p", x_is_p),
+            ("x + p", x_plus_p),
         ] {
             let mut changed = body.clone();
             changed[offset..offset + POINT_LEN].copy_from_slice(&key);
