@@ -88,8 +88,11 @@ impl Ctx {
             .iter()
             .map(|op| {
                 Ok(AssignmentInForce::for_testing(
-                    op.assignment(&self.genesis_hash, 1)?
-                        .verify_anchored(&self.genesis, &op.state()?)?,
+                    op.assignment(&self.genesis_hash, 1)?.verify_anchored(
+                        &self.genesis,
+                        &op.state()?,
+                        SystemTime::now(),
+                    )?,
                     AT,
                 ))
             })
@@ -176,6 +179,7 @@ fn run(
         chain,
         operator_states: &states,
         first_seen: &first_seen,
+        now: SystemTime::now(),
     };
     Ok(if observation {
         sealed::CheckHead::check(&ObservationHeadCheck(check), a)
@@ -218,6 +222,7 @@ fn observation_head_check_refuses_unheld_position() -> TestResult {
             chain: held,
             operator_states: &states,
             first_seen: &first_seen,
+            now: SystemTime::now(),
         });
         let read = CarrierRead::Evidence {
             founding: &PassingCheck,
@@ -333,6 +338,7 @@ fn drop_head_check_runs_before_any_chunk() -> TestResult {
             chain: &held,
             operator_states: &states,
             first_seen: &first_seen,
+            now: SystemTime::now(),
         });
         let read = CarrierRead::Evidence {
             founding: &PassingCheck,

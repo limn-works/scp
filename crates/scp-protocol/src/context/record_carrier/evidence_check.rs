@@ -7,6 +7,8 @@
 //! [`Acceptance::LogAnchored`], the one log-anchored count every record at a
 //! position takes (§5.16.5, "Acceptance").
 
+use std::time::SystemTime;
+
 use super::{DropEvidenceKind, HeadCheck, HeadRefusal, ObservationEvidenceKind, sealed};
 use crate::context::acceptance::{
     Acceptance, AnchoredAcceptanceInput, OperatorStates, accept_record,
@@ -61,6 +63,9 @@ pub struct HeldChainCheck<'a> {
     pub operator_states: &'a OperatorStates,
     /// The reader's first-seen records (`09-security-model.md` §9.7.1).
     pub first_seen: &'a FirstSeenSet,
+    /// The reader's current time: a signer's key state counts only when it
+    /// is fresh then (`09-security-model.md` §9.7.1).
+    pub now: SystemTime,
 }
 
 impl std::fmt::Debug for HeldChainCheck<'_> {
@@ -90,6 +95,7 @@ impl HeldChainCheck<'_> {
                 in_force: in_force.assignments,
                 operator_states: self.operator_states,
                 first_seen: self.first_seen,
+                now: self.now,
             }),
         )
         .map(drop)
