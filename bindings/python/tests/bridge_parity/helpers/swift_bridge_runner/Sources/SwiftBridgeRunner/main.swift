@@ -258,7 +258,7 @@ func toErrResponse(_ id: Int, _ error: Error) -> ErrResponse {
 
 func buildContextParams(
     ceiling: [String] = ["messages:read", "messages:write"],
-    nodeList: NodeList? = nil
+    nodeListJson: String? = nil
 ) -> ContextParams {
     return ContextParams(
         mode: .encrypted,
@@ -279,26 +279,23 @@ func buildContextParams(
         allowAutomaticAccessRevocation: false,
         capabilityRequirementsJson: nil,
         pseudonymRotation: nil,
-        nodeList: nodeList
+        nodeListJson: nodeListJson
     )
 }
 
-/// The `nodeList` a node-list op carries (spec 05 §5.12.3.5).
-func nodeListFromArgs(_ args: [String: JSONValue]) -> NodeList {
-    let list = args["nodeList"]?.objectValue ?? [:]
-    func urls(_ key: String) -> [String] {
-        guard case let .array(arr)? = list[key] else { return [] }
-        return arr.compactMap { $0.stringValue }
+/// The `nodeList` a node-list op carries (spec 05 §5.12.3.5), as the JSON
+/// text the UniFFI member `nodeListJson` takes.
+func nodeListJsonFromArgs(_ args: [String: JSONValue]) throws -> String {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    guard let text = String(bytes: try encoder.encode(args["nodeList"] ?? .null), encoding: .utf8) else {
+        throw NSError(
+            domain: "swift_bridge_runner",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "args.nodeList did not encode to UTF-8 JSON"]
+        )
     }
-    return NodeList(entries: urls("entries"), bootstrap: urls("bootstrap"))
-}
-
-func listForm(_ list: NodeList?) -> JSONValue {
-    guard let list else { return .null }
-    return .object([
-        "entries": .array(list.entries.map { .string($0) }),
-        "bootstrap": .array(list.bootstrap.map { .string($0) })
-    ])
+    return text
 }
 
 func opContextCreateWithNodeList(_ req: BridgeRequest) async throws -> [String: JSONValue] {
@@ -306,14 +303,19 @@ func opContextCreateWithNodeList(_ req: BridgeRequest) async throws -> [String: 
     let identity = try await scp.identityCreate(custody: "in_memory", testingSeed: nil)
     let handle = try await scp.contextCreate(
         identity: identity,
-        params: buildContextParams(nodeList: nodeListFromArgs(req.args))
+        params: buildContextParams(nodeListJson: try nodeListJsonFromArgs(req.args))
     )
-    let read = try await scp.contextNodeList(handle: handle)
-    return [
-        "genesis": listForm(read.genesis),
-        "in_force": listForm(read.inForce),
-        "params_hash": .string(read.paramsHash)
-    ]
+    let read = try JSONDecoder().decode(
+        JSONValue.self, from: Data(try await scp.contextNodeList(handle: handle).utf8)
+    )
+    guard let object = read.objectValue else {
+        throw NSError(
+            domain: "swift_bridge_runner",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "contextNodeList returned no JSON object"]
+        )
+    }
+    return object
 }
 
 func opContextCreateNodeListRefused(_ req: BridgeRequest) async throws -> [String: JSONValue] {
@@ -322,7 +324,7 @@ func opContextCreateNodeListRefused(_ req: BridgeRequest) async throws -> [Strin
     do {
         _ = try await scp.contextCreate(
             identity: identity,
-            params: buildContextParams(nodeList: nodeListFromArgs(req.args))
+            params: buildContextParams(nodeListJson: try nodeListJsonFromArgs(req.args))
         )
         return [
             "error": .object([

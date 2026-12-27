@@ -9,14 +9,14 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { ScpError } from "../src/errors";
+import { type ScpError, ValidationError } from "../src/errors";
 import { SCP } from "../src/scp";
-import type { ContextParams, NodeList } from "../src/types";
+import type { ContextNodeList, ContextParams } from "../src/types";
 import { createInMemoryIdentity } from "./harness-custody";
 import { mockContext, mountMockScp } from "./mock-bridge";
 import { napiSuite } from "./napi-guard";
 
-const LIST: NodeList = {
+const LIST: ContextNodeList = {
   entries: [
     "wss://node00.example.com/scp/v1",
     "wss://node01.example.com/scp/v1",
@@ -25,7 +25,7 @@ const LIST: NodeList = {
   bootstrap: ["ws://8.8.8.1/scp/v1"],
 };
 
-function params(nodeList: NodeList | null | undefined): ContextParams {
+function params(nodeList: ContextNodeList | null | undefined): ContextParams {
   const base: ContextParams = {
     ceiling: ["messages:read"],
     memoryScope: "ephemeral",
@@ -99,15 +99,50 @@ suite.describe("a node list founds a context (real NAPI)", () => {
     const scp = new SCP({ storage: { type: "in_memory" } });
     try {
       const creator = await createInMemoryIdentity(scp);
-      const cases: readonly (readonly [NodeList, string])[] = [
+      const cases: readonly (readonly [ContextNodeList, string])[] = [
         [{ entries: LIST.entries.slice(0, 2), bootstrap: LIST.bootstrap }, "SCP-VALID-7160"],
         [{ entries: LIST.entries, bootstrap: ["wss://boot.example.com/scp/v1"] }, "SCP-VALID-7165"],
       ];
       for (const [list, code] of cases) {
         const err = await scp.contextCreate(creator, params(list)).catch((e: unknown) => e);
-        expect(err).toBeInstanceOf(ScpError);
+        expect(err).toBeInstanceOf(ValidationError);
         expect((err as ScpError).code).toBe(code);
       }
+    } finally {
+      await scp.shutdown(1000).catch(() => {});
+    }
+  });
+
+  test("a malformed list is refused with SCP-VALID-7000", async () => {
+    const scp = new SCP({ storage: { type: "in_memory" } });
+    try {
+      const creator = await createInMemoryIdentity(scp);
+      const loneSurrogate = `${LIST.entries[0]}\ud800`;
+      const malformed: readonly unknown[] = [
+        { entries: [loneSurrogate, ...LIST.entries.slice(1)], bootstrap: LIST.bootstrap },
+        { entries: LIST.entries, bootstrap: LIST.bootstrap, extra: [] },
+        { entries: LIST.entries.join(","), bootstrap: LIST.bootstrap },
+      ];
+      for (const nodeList of malformed) {
+        const err = await scp
+          .contextCreate(creator, { ...params(undefined), nodeList } as ContextParams)
+          .catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(ValidationError);
+        expect((err as ScpError).code).toBe("SCP-VALID-7000");
+      }
+    } finally {
+      await scp.shutdown(1000).catch(() => {});
+    }
+  });
+
+  test("a create that names a templateId and carries a list is refused with SCP-VALID-7000", async () => {
+    const scp = new SCP({ storage: { type: "in_memory" } });
+    try {
+      const creator = await createInMemoryIdentity(scp);
+      const templated = { ...params(LIST), templateId: "GroupDiscussion" } as ContextParams;
+      const err = await scp.contextCreate(creator, templated).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ValidationError);
+      expect((err as ScpError).code).toBe("SCP-VALID-7000");
     } finally {
       await scp.shutdown(1000).catch(() => {});
     }

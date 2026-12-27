@@ -222,30 +222,65 @@ export interface ContextParams {
   /**
    * The genesis member `node_list` (spec 05 §5.12.3.5). Omit or pass `null`
    * for a context whose member is `null`. A list that breaks a rule of spec
-   * 09 §9.6.3 "The record" fails `contextCreate` with the rule's code,
-   * `SCP-VALID-7160` to `SCP-VALID-7169`, before any key is generated; a
-   * value of another shape fails it with `SCP-VALID-7000`.
+   * 09 §9.6.3 "The record" fails `contextCreate` with the rule's code, which
+   * {@link ContextNodeList} lists, before any key is generated; a value of
+   * another shape fails it with `SCP-VALID-7000`.
    */
-  readonly nodeList?: NodeList | null;
+  readonly nodeList?: ContextNodeList | null;
 }
 
 /**
- * A node list: its entries and bootstrap URLs (spec 05 §5.12.3.5), each a
- * node URL string, in ascending byte order.
+ * A node list: its entries and bootstrap URLs (spec 05 §5.12.3.5), named
+ * fields so the two lists cannot change places. `contextCreate` refuses a
+ * list that breaks a rule of spec 09 §9.6.3 "The record" with a
+ * `ValidationError` carrying the rule's code:
+ *
+ * - `entries` holds 3 to 16 URLs and `bootstrap` 1 to 15 (`SCP-VALID-7160`);
+ * - a URL is at most 128 bytes long (`SCP-VALID-7161`);
+ * - a URL is a node URL: scheme `ws` or `wss`, a path that ends in
+ *   `/scp/v1`, and for `ws` a host that is an address literal
+ *   (`SCP-VALID-7162`);
+ * - a URL is written in its canonical form (spec 09 §9.18.2), such as a
+ *   lowercase host and no default port (`SCP-VALID-7163`);
+ * - an entry's host is no local address literal, such as `127.0.0.1`
+ *   (`SCP-VALID-7164`);
+ * - a bootstrap URL's host is a public address literal, never a host name
+ *   (`SCP-VALID-7165`) and never a local address literal (`SCP-VALID-7166`);
+ * - each list is in strictly ascending byte order, so no URL repeats
+ *   (`SCP-VALID-7167` for a repeat, `SCP-VALID-7168` for the order);
+ * - no two URLs of one list name one node: equal port, equal path and one
+ *   host, such as `wss://8.8.8.8/scp/v1` and `ws://8.8.8.8:443/scp/v1`
+ *   (`SCP-VALID-7169`).
+ *
+ * A value that is not this shape, a lone surrogate in a URL among them, is
+ * refused with `SCP-VALID-7000`. A create takes no template, so no template
+ * fixes the list here.
+ *
+ * @example
+ * ```ts
+ * const nodeList: ContextNodeList = {
+ *   entries: [
+ *     "wss://node00.example.com/scp/v1",
+ *     "wss://node01.example.com/scp/v1",
+ *     "wss://node02.example.com/scp/v1",
+ *   ],
+ *   bootstrap: ["ws://8.8.8.1/scp/v1"],
+ * };
+ * ```
  */
-export interface NodeList {
+export interface ContextNodeList {
   /** The entries, 3 to 16 node URLs. */
   readonly entries: readonly string[];
-  /** The bootstrap URLs, 1 to 15 node URLs whose host is a global address literal. */
+  /** The bootstrap URLs, 1 to 15 node URLs whose host is a public address literal. */
   readonly bootstrap: readonly string[];
 }
 
 /** What {@link SCP.contextNodeList} reads for one context. */
 export interface ContextNodeLists {
   /** The genesis member `node_list` decoded from the context's `c`, or `null`. */
-  readonly genesis: NodeList | null;
+  readonly genesis: ContextNodeList | null;
   /** The governance state's `node_list`, the list in force, or `null`. */
-  readonly inForce: NodeList | null;
+  readonly inForce: ContextNodeList | null;
   /** `params_hash`, SHA-256 of `c`, as lowercase hexadecimal. */
   readonly paramsHash: string;
 }

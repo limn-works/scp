@@ -33,6 +33,7 @@ _PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 _README = _PACKAGE_ROOT / "README.md"
 _QUICK_START = "Quick Start"
 _ERROR_HANDLING = "Error Handling"
+_NODE_LIST = "Founding a Context with a Node List"
 _FENCE_OPEN = "```python\n"
 _FENCE_CLOSE = "\n```\n"
 
@@ -105,3 +106,13 @@ def test_readme_error_handling_catches_the_typed_error(tmp_path: Path) -> None:
     assert result.stdout.startswith("[SCP-IDENT-1116] "), (
         f"the except clause did not run: {result.stdout!r}"
     )
+
+
+def test_readme_node_list_example_founds_and_refuses(tmp_path: Path) -> None:
+    """The node-list block founds a context with its example list, reads the
+    list back, and catches the two-entry list's refusal as ``ValidationError``
+    with ``SCP-VALID-7160``."""
+    result = run_readme_block(_NODE_LIST, tmp_path)
+    assert result.returncode == 0, f"the README node-list example failed:\n{result.stderr}"
+    assert "Genesis list: True" in result.stdout, result.stdout
+    assert "Refused: SCP-VALID-7160" in result.stdout, result.stdout

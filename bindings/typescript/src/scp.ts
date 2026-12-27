@@ -87,6 +87,7 @@ import type {
   ChildContextProposal,
   ChildProposalResponse,
   ConsequenceRule,
+  ContextNodeList,
   ContextNodeLists,
   ContextParams,
   CreateChallengeConfig,
@@ -95,7 +96,6 @@ import type {
   GradedChallenge,
   InviteMemberOutcome,
   MemberRole,
-  NodeList,
   OutletDefinition,
   ParticipationProfile,
   RequireParticipation,
@@ -2338,8 +2338,8 @@ export class SCP {
   async contextNodeList(context: Context): Promise<ContextNodeLists> {
     const handle = contextHandle("contextNodeList", "context", context);
     type Raw = {
-      readonly genesis?: NodeList | null;
-      readonly inForce?: NodeList | null;
+      readonly genesis?: ContextNodeList | null;
+      readonly inForce?: ContextNodeList | null;
       readonly paramsHash: string;
     };
     let raw: Raw;

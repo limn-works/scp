@@ -18,7 +18,6 @@ import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextMode
 import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
-import uniffi.scp.NodeList
 import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.ScpException
 import uniffi.scp.StorageConfig
@@ -33,7 +32,7 @@ class ContextNodeListFfiTest {
     private lateinit var scp: SCP
 
     private val list =
-        NodeList(
+        ContextNodeList(
             entries =
                 listOf(
                     "wss://node00.example.com/scp/v1",
@@ -50,7 +49,7 @@ class ContextNodeListFfiTest {
             cpuDispatcher = Dispatchers.Default,
         )
 
-    private fun params(nodeList: NodeList?): TypedContextParams =
+    private fun params(nodeList: ContextNodeList?): TypedContextParams =
         TypedContextParams(
             mode = ContextMode.ENCRYPTED,
             ceiling = listOf("messages:read"),
@@ -77,11 +76,64 @@ class ContextNodeListFfiTest {
         runBlocking { scp.shutdown(bridge(), 1.seconds) }
     }
 
-    /** The typed params carry `nodeList` into the UniFFI record as written. */
+    /**
+     * The typed params encode `nodeList` to the JSON object of `entries` and
+     * `bootstrap`, and leave `nodeListJson` `null` when the caller passes none.
+     */
     @Test
-    fun `the typed params carry the node list into the record`() {
-        assertEquals(list, params(list).toContextParams().nodeList)
-        assertNull(params(null).toContextParams().nodeList)
+    fun `the typed params encode the node list into the record`() {
+        val json = params(list).toContextParams().nodeListJson
+        assertEquals(
+            "{\"bootstrap\":[\"ws://8.8.8.1/scp/v1\"],\"entries\":[\"wss://node00.example.com/scp/v1\"," +
+                "\"wss://node01.example.com/scp/v1\",\"wss://node02.example.com/scp/v1\"]}",
+            json,
+        )
+        assertNull(params(null).toContextParams().nodeListJson)
+    }
+
+    /**
+     * A quote, a backslash, a control character and every surrogate code unit
+     * are escaped, so a lone surrogate crosses the bridge as `\ud800`.
+     */
+    @Test
+    fun `the encoding escapes surrogates and control characters`() {
+        val odd = ContextNodeList(entries = listOf("a\"b\\c\u0001\ud800"), bootstrap = emptyList())
+        assertEquals("{\"bootstrap\":[],\"entries\":[\"a\\\"b\\\\c\\u0001\\ud800\"]}", odd.jsonText())
+    }
+
+    /**
+     * `entries` and `bootstrap` bind only by name: every parameter after the
+     * `vararg` is named, and no caller can build a [NamedArgumentsOnly].
+     */
+    @Test
+    fun `the two lists bind by name only`() {
+        val swapped = ContextNodeList(bootstrap = list.bootstrap, entries = list.entries)
+        assertEquals(list, swapped)
+        assertEquals(list.hashCode(), swapped.hashCode())
+        assertEquals(0, NamedArgumentsOnly::class.java.constructors.size)
+    }
+
+    /** The read's JSON decodes into [ContextNodeLists]; other text throws `SCP-VALID-7000`. */
+    @Test
+    fun `the read decodes the bridge JSON`() {
+        val read =
+            ContextNodeLists.fromBridge(
+                "{\"genesis\":{\"entries\":[\"a\"],\"bootstrap\":[\"b\"]}," +
+                    "\"in_force\":null,\"params_hash\":\"00\"}",
+            )
+        val expected =
+            ContextNodeLists(
+                genesis = ContextNodeList(entries = listOf("a"), bootstrap = listOf("b")),
+                inForce = null,
+                paramsHash = "00",
+            )
+        assertEquals(expected, read)
+        val malformed =
+            listOf("{", "{}", "{\"params_hash\":\"00\",\"genesis\":{\"entries\":[1],\"bootstrap\":[]}}")
+        for (text in malformed) {
+            val error = assertFailsWith<ScpException.Validation> { ContextNodeLists.fromBridge(text) }
+            assertEquals("SCP-VALID-7000", error.code)
+        }
     }
 
     /**
@@ -109,8 +161,8 @@ class ContextNodeListFfiTest {
         runBlocking {
             val creator = scp.identityCreateInMemory()
             for ((refused, code) in listOf(
-                NodeList(entries = list.entries.take(2), bootstrap = list.bootstrap) to "SCP-VALID-7160",
-                NodeList(entries = list.entries, bootstrap = listOf("wss://boot.example.com/scp/v1")) to
+                ContextNodeList(entries = list.entries.take(2), bootstrap = list.bootstrap) to "SCP-VALID-7160",
+                ContextNodeList(entries = list.entries, bootstrap = listOf("wss://boot.example.com/scp/v1")) to
                     "SCP-VALID-7165",
             )) {
                 val error =
@@ -119,6 +171,21 @@ class ContextNodeListFfiTest {
                     }
                 assertEquals(code, error.code)
             }
+        }
+    }
+
+    /** A URL holding a lone surrogate fails the create with `SCP-VALID-7000`. */
+    @Test
+    fun `a lone surrogate is refused with 7000`() {
+        runBlocking {
+            val creator = scp.identityCreateInMemory()
+            val refused =
+                ContextNodeList(
+                    entries = list.entries.dropLast(1) + "${list.entries.last()}\ud800",
+                    bootstrap = list.bootstrap,
+                )
+            val error = assertFailsWith<ScpException.Validation> { scp.contextCreate(creator, params(refused)) }
+            assertEquals("SCP-VALID-7000", error.code)
         }
     }
 }

@@ -2337,7 +2337,10 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * Returns what the context committed of its genesis member `node_list`
      * (spec 05 §5.12.3.5), the governance state's `node_list` in force, and
      * `params_hash`, read through
-     * [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists).
+     * [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists),
+     * as the JSON text of
+     * [`ContextNodeLists::to_json`](scp_ffi_common::node_list::ContextNodeLists::to_json),
+     * which the Swift and Kotlin SDKs decode into their `ContextNodeLists`.
      *
      * # Errors
      *
@@ -2346,7 +2349,7 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * returns: a context this instance does not serve is
      * `ContextError::ContextNotRegistered`.
      */
-    func contextNodeList(handle: ContextHandle) async throws  -> ContextNodeLists
+    func contextNodeList(handle: ContextHandle) async throws  -> String
     
     /**
      * Reconnects `identity`'s contexts after an offline period, running
@@ -5002,7 +5005,10 @@ open func contextMemberRole(handle: ContextHandle, did: String)async  -> String?
      * Returns what the context committed of its genesis member `node_list`
      * (spec 05 §5.12.3.5), the governance state's `node_list` in force, and
      * `params_hash`, read through
-     * [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists).
+     * [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists),
+     * as the JSON text of
+     * [`ContextNodeLists::to_json`](scp_ffi_common::node_list::ContextNodeLists::to_json),
+     * which the Swift and Kotlin SDKs decode into their `ContextNodeLists`.
      *
      * # Errors
      *
@@ -5011,7 +5017,7 @@ open func contextMemberRole(handle: ContextHandle, did: String)async  -> String?
      * returns: a context this instance does not serve is
      * `ContextError::ContextNotRegistered`.
      */
-open func contextNodeList(handle: ContextHandle)async throws  -> ContextNodeLists  {
+open func contextNodeList(handle: ContextHandle)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -5023,7 +5029,7 @@ open func contextNodeList(handle: ContextHandle)async throws  -> ContextNodeList
             pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
             completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeContextNodeLists_lift,
+            liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypeScpError_lift
         )
 }
@@ -10451,108 +10457,6 @@ public func FfiConverterTypeChildContextProposal_lower(_ value: ChildContextProp
 
 
 /**
- * What `context_node_list` reads (`.docs/standards/sdk-common.md` §A node
- * list in the create params).
- */
-public struct ContextNodeLists {
-    /**
-     * The genesis member `node_list` decoded from the context's `c`, or
-     * `None` when it is `null`.
-     */
-    public var genesis: NodeList?
-    /**
-     * The governance state's `node_list`, the list in force, or `None`.
-     */
-    public var inForce: NodeList?
-    /**
-     * `params_hash`, SHA-256 of `c`, as lowercase hexadecimal.
-     */
-    public var paramsHash: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * The genesis member `node_list` decoded from the context's `c`, or
-         * `None` when it is `null`.
-         */genesis: NodeList?, 
-        /**
-         * The governance state's `node_list`, the list in force, or `None`.
-         */inForce: NodeList?, 
-        /**
-         * `params_hash`, SHA-256 of `c`, as lowercase hexadecimal.
-         */paramsHash: String) {
-        self.genesis = genesis
-        self.inForce = inForce
-        self.paramsHash = paramsHash
-    }
-}
-
-#if compiler(>=6)
-extension ContextNodeLists: Sendable {}
-#endif
-
-
-extension ContextNodeLists: Equatable, Hashable {
-    public static func ==(lhs: ContextNodeLists, rhs: ContextNodeLists) -> Bool {
-        if lhs.genesis != rhs.genesis {
-            return false
-        }
-        if lhs.inForce != rhs.inForce {
-            return false
-        }
-        if lhs.paramsHash != rhs.paramsHash {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(genesis)
-        hasher.combine(inForce)
-        hasher.combine(paramsHash)
-    }
-}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeContextNodeLists: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ContextNodeLists {
-        return
-            try ContextNodeLists(
-                genesis: FfiConverterOptionTypeNodeList.read(from: &buf), 
-                inForce: FfiConverterOptionTypeNodeList.read(from: &buf), 
-                paramsHash: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: ContextNodeLists, into buf: inout [UInt8]) {
-        FfiConverterOptionTypeNodeList.write(value.genesis, into: &buf)
-        FfiConverterOptionTypeNodeList.write(value.inForce, into: &buf)
-        FfiConverterString.write(value.paramsHash, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeContextNodeLists_lift(_ buf: RustBuffer) throws -> ContextNodeLists {
-    return try FfiConverterTypeContextNodeLists.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeContextNodeLists_lower(_ value: ContextNodeLists) -> RustBuffer {
-    return FfiConverterTypeContextNodeLists.lower(value)
-}
-
-
-/**
  * Context creation parameters.
  *
  * See ADR-008 (Context Lifecycle) and spec §5 (Contexts).
@@ -10658,12 +10562,16 @@ public struct ContextParams {
      */
     public var pseudonymRotation: PseudonymRotationPolicy?
     /**
-     * The genesis member `node_list` (spec 05 §5.12.3.5). `None` founds a
-     * context whose member is `null`; a list that breaks a rule of spec 09
-     * §9.6.3 "The record" fails the create with the rule's code,
+     * The genesis member `node_list` (spec 05 §5.12.3.5) as the JSON text
+     * of `null` or of an object of exactly `entries` and `bootstrap`, each
+     * an array of node URL strings, as `consequence_rules_json` carries its
+     * rules. `None` founds a context whose member is `null`. Text that is
+     * not that JSON fails the create with `SCP-VALID-7000`, and a list that
+     * breaks a rule of spec 09 §9.6.3 "The record" with the rule's code,
      * `SCP-VALID-7160` to `SCP-VALID-7169`, before any key is generated.
+     * The Swift and Kotlin SDKs encode their `ContextNodeList` here.
      */
-    public var nodeList: NodeList?
+    public var nodeListJson: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -10750,11 +10658,15 @@ public struct ContextParams {
          * `SCP-VALID-7000`.
          */pseudonymRotation: PseudonymRotationPolicy?, 
         /**
-         * The genesis member `node_list` (spec 05 §5.12.3.5). `None` founds a
-         * context whose member is `null`; a list that breaks a rule of spec 09
-         * §9.6.3 "The record" fails the create with the rule's code,
+         * The genesis member `node_list` (spec 05 §5.12.3.5) as the JSON text
+         * of `null` or of an object of exactly `entries` and `bootstrap`, each
+         * an array of node URL strings, as `consequence_rules_json` carries its
+         * rules. `None` founds a context whose member is `null`. Text that is
+         * not that JSON fails the create with `SCP-VALID-7000`, and a list that
+         * breaks a rule of spec 09 §9.6.3 "The record" with the rule's code,
          * `SCP-VALID-7160` to `SCP-VALID-7169`, before any key is generated.
-         */nodeList: NodeList? = nil) {
+         * The Swift and Kotlin SDKs encode their `ContextNodeList` here.
+         */nodeListJson: String? = nil) {
         self.mode = mode
         self.ceiling = ceiling
         self.ceilingPolicy = ceilingPolicy
@@ -10773,7 +10685,7 @@ public struct ContextParams {
         self.allowAutomaticAccessRevocation = allowAutomaticAccessRevocation
         self.capabilityRequirementsJson = capabilityRequirementsJson
         self.pseudonymRotation = pseudonymRotation
-        self.nodeList = nodeList
+        self.nodeListJson = nodeListJson
     }
 }
 
@@ -10838,7 +10750,7 @@ extension ContextParams: Equatable, Hashable {
         if lhs.pseudonymRotation != rhs.pseudonymRotation {
             return false
         }
-        if lhs.nodeList != rhs.nodeList {
+        if lhs.nodeListJson != rhs.nodeListJson {
             return false
         }
         return true
@@ -10863,7 +10775,7 @@ extension ContextParams: Equatable, Hashable {
         hasher.combine(allowAutomaticAccessRevocation)
         hasher.combine(capabilityRequirementsJson)
         hasher.combine(pseudonymRotation)
-        hasher.combine(nodeList)
+        hasher.combine(nodeListJson)
     }
 }
 
@@ -10894,7 +10806,7 @@ public struct FfiConverterTypeContextParams: FfiConverterRustBuffer {
                 allowAutomaticAccessRevocation: FfiConverterBool.read(from: &buf), 
                 capabilityRequirementsJson: FfiConverterOptionString.read(from: &buf), 
                 pseudonymRotation: FfiConverterOptionTypePseudonymRotationPolicy.read(from: &buf), 
-                nodeList: FfiConverterOptionTypeNodeList.read(from: &buf)
+                nodeListJson: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -10917,7 +10829,7 @@ public struct FfiConverterTypeContextParams: FfiConverterRustBuffer {
         FfiConverterBool.write(value.allowAutomaticAccessRevocation, into: &buf)
         FfiConverterOptionString.write(value.capabilityRequirementsJson, into: &buf)
         FfiConverterOptionTypePseudonymRotationPolicy.write(value.pseudonymRotation, into: &buf)
-        FfiConverterOptionTypeNodeList.write(value.nodeList, into: &buf)
+        FfiConverterOptionString.write(value.nodeListJson, into: &buf)
     }
 }
 
@@ -12425,94 +12337,6 @@ public func FfiConverterTypeMessage_lift(_ buf: RustBuffer) throws -> Message {
 #endif
 public func FfiConverterTypeMessage_lower(_ value: Message) -> RustBuffer {
     return FfiConverterTypeMessage.lower(value)
-}
-
-
-/**
- * A node list: its entries and bootstrap URLs (spec 05 §5.12.3.5), each a
- * node URL string, in ascending byte order.
- */
-public struct NodeList {
-    /**
-     * The entries, 3 to 16 node URLs.
-     */
-    public var entries: [String]
-    /**
-     * The bootstrap URLs, 1 to 15 node URLs whose host is a global address
-     * literal.
-     */
-    public var bootstrap: [String]
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * The entries, 3 to 16 node URLs.
-         */entries: [String], 
-        /**
-         * The bootstrap URLs, 1 to 15 node URLs whose host is a global address
-         * literal.
-         */bootstrap: [String]) {
-        self.entries = entries
-        self.bootstrap = bootstrap
-    }
-}
-
-#if compiler(>=6)
-extension NodeList: Sendable {}
-#endif
-
-
-extension NodeList: Equatable, Hashable {
-    public static func ==(lhs: NodeList, rhs: NodeList) -> Bool {
-        if lhs.entries != rhs.entries {
-            return false
-        }
-        if lhs.bootstrap != rhs.bootstrap {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(entries)
-        hasher.combine(bootstrap)
-    }
-}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeNodeList: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NodeList {
-        return
-            try NodeList(
-                entries: FfiConverterSequenceString.read(from: &buf), 
-                bootstrap: FfiConverterSequenceString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: NodeList, into buf: inout [UInt8]) {
-        FfiConverterSequenceString.write(value.entries, into: &buf)
-        FfiConverterSequenceString.write(value.bootstrap, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeNodeList_lift(_ buf: RustBuffer) throws -> NodeList {
-    return try FfiConverterTypeNodeList.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeNodeList_lower(_ value: NodeList) -> RustBuffer {
-    return FfiConverterTypeNodeList.lower(value)
 }
 
 
@@ -21701,30 +21525,6 @@ fileprivate struct FfiConverterOptionTypeDataProvenance: FfiConverterRustBuffer 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeNodeList: FfiConverterRustBuffer {
-    typealias SwiftType = NodeList?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeNodeList.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeNodeList.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeOutletCostDefinition: FfiConverterRustBuffer {
     typealias SwiftType = OutletCostDefinition?
 
@@ -23602,7 +23402,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_member_role() != 16382) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_node_list() != 18603) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_node_list() != 53180) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_reconnect() != 16281) {

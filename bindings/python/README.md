@@ -49,6 +49,73 @@ asyncio.run(main())
 
 `tests/test_readme_quickstart.py` reads the block above from this file and runs it.
 
+## Founding a Context with a Node List
+
+A context founded with the create params member `node_list` publishes a node list (spec 09 §9.6.3). `ContextNodeList` takes `entries` and `bootstrap` by keyword only. The bridge checks the list before any other member and refuses a list that breaks a rule with `ValidationError` carrying the rule's code:
+
+| Rule | Code |
+|------|------|
+| `entries` holds 3 to 16 URLs, `bootstrap` 1 to 15 | `SCP-VALID-7160` |
+| A URL is at most 128 bytes long | `SCP-VALID-7161` |
+| A URL is a node URL: scheme `ws` or `wss`, a path that ends in `/scp/v1`, and for `ws` a host that is an address literal | `SCP-VALID-7162` |
+| A URL is in its canonical form (spec 09 §9.18.2): lowercase host, no default port | `SCP-VALID-7163` |
+| An entry's host is no local address literal, such as `127.0.0.1` | `SCP-VALID-7164` |
+| A bootstrap URL's host is a public address literal, not a host name | `SCP-VALID-7165` |
+| A bootstrap URL's host is not a local address literal | `SCP-VALID-7166` |
+| No URL repeats within a list | `SCP-VALID-7167` |
+| Each list is in strictly ascending byte order | `SCP-VALID-7168` |
+| No two URLs of one list name one node (equal port, path and host) | `SCP-VALID-7169` |
+
+A value that is not `None`, a `ContextNodeList` or a dict of exactly `entries` and `bootstrap`, each a list of strings, is refused with `SCP-VALID-7000`, and so is a list in a create that names a `template_id`. `scp.context_node_list(context)` reads the genesis list, the list in force and `params_hash`. This example runs in a build compiled with the `testing` feature, with `SCP_KEY_PASSPHRASE` set, as the quick start does.
+
+```python
+import asyncio
+
+from scp_sdk import SCP, ContextNodeList, CustodyType, OutletRegistrationPolicy, ValidationError
+
+
+def params(node_list):
+    return {
+        "ceiling": ["messages:read", "messages:write"],
+        "memory_scope": "ephemeral",
+        "governance": {"model": "single_admin"},
+        "epoch_retention": 8,
+        "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
+        "node_list": node_list,
+    }
+
+
+async def main():
+    scp = SCP({"type": "in_memory"})
+    founder = await scp.identity_create(CustodyType.ENCRYPTED_FILE)
+    node_list = ContextNodeList(
+        entries=[
+            "wss://node00.example.com/scp/v1",
+            "wss://node01.example.com/scp/v1",
+            "wss://node02.example.com/scp/v1",
+        ],
+        bootstrap=["ws://8.8.8.1/scp/v1"],
+    )
+    context = await scp.context_create(founder.did, params(node_list))
+    read = await scp.context_node_list(context)
+    print(f"Genesis list: {read.genesis == node_list}")
+
+    try:
+        await scp.context_create(
+            founder.did,
+            params(ContextNodeList(entries=node_list.entries[:2], bootstrap=node_list.bootstrap)),
+        )
+    except ValidationError as refused:
+        print(f"Refused: {refused.code}")
+
+    await scp.shutdown(5.0)
+
+
+asyncio.run(main())
+```
+
+`tests/test_readme_quickstart.py` runs the block above.
+
 ## Requirements
 
 - A Python version inside the `requires-python` range that `pyproject.toml` declares

@@ -1386,7 +1386,7 @@ class TestTrust:
 
         # SDK wrapper: a malformed subject DID fails boundary validation with
         # the generic validation code shared by all three bridges.
-        with pytest.raises(_scp_core.ValidationError, match="SCP-VALID-7000"):
+        with pytest.raises(ValidationError, match="SCP-VALID-7000"):
             verify_participation_requirements("not-a-did", [], [])
 
         # SDK wrapper: a requirement with no satisfying profiles fails the
@@ -1397,7 +1397,7 @@ class TestTrust:
             max_age_secs=3600,
             min_contexts=0,
         )
-        with pytest.raises(_scp_core.ValidationError, match="SCP-VALID-7032"):
+        with pytest.raises(ValidationError, match="SCP-VALID-7032"):
             verify_participation_requirements("did:key:alice", [requirement], [])
 
         # Raw bridge: the per-position JSON parse codes (unreachable through

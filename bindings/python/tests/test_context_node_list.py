@@ -8,17 +8,18 @@ field), spec 09 §9.6.3 "The record" (the rules a list must meet), and
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
-from scp_sdk import _scp_core
+import scp_sdk
 from scp_sdk.context import template_get_params, validate_against_template
 from scp_sdk.errors import ValidationError
 from scp_sdk.outlets import OutletRegistrationPolicy
 from scp_sdk.scp import SCP
-from scp_sdk.types import ContextNodeLists, NodeList
+from scp_sdk.types import ContextNodeList, ContextNodeLists
 from tests.harness_custody import create_in_memory_identity
 
 _ENTRIES = [
@@ -45,43 +46,65 @@ class _Sent(Exception):
     """Raised by the native double once it has recorded the params it got."""
 
 
-def test_the_wrapper_lowers_a_node_list_to_its_wire_dict() -> None:
-    """``context_create`` passes a ``NodeList`` to the bridge as the dict of
-    ``entries`` and ``bootstrap``, and ``None`` as ``None``."""
+def _mocked_scp() -> tuple[SCP, MagicMock]:
     native = MagicMock()
     native.context_create.side_effect = _Sent
     scp = SCP.__new__(SCP)
     scp._native = native
-    with pytest.raises(_Sent):
-        asyncio.run(scp.context_create("did:dht:zCreator", _params(NodeList(_ENTRIES, _BOOTSTRAP))))
-    sent = native.context_create.call_args.args[1]
-    assert sent["node_list"] == {"entries": _ENTRIES, "bootstrap": _BOOTSTRAP}
+    return scp, native
 
-    with pytest.raises(_Sent):
-        asyncio.run(scp.context_create("did:dht:zCreator", _params(None)))
-    assert native.context_create.call_args.args[1]["node_list"] is None
+
+def test_entries_and_bootstrap_are_keyword_only() -> None:
+    """``ContextNodeList`` takes no positional argument, so the two lists
+    cannot change places."""
+    with pytest.raises(TypeError):
+        ContextNodeList(_ENTRIES, _BOOTSTRAP)  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        ContextNodeLists(None, None, "00")  # type: ignore[misc]
+    assert ContextNodeList(bootstrap=_BOOTSTRAP, entries=_ENTRIES).entries == _ENTRIES
+
+
+def test_the_wrapper_lowers_a_node_list_to_its_wire_dict() -> None:
+    """``context_create`` passes a ``ContextNodeList`` to the bridge as the
+    dict of ``entries`` and ``bootstrap``, a dict and ``None`` as written."""
+    scp, native = _mocked_scp()
+    supplied = ContextNodeList(entries=_ENTRIES, bootstrap=_BOOTSTRAP)
+    wire = {"entries": _ENTRIES, "bootstrap": _BOOTSTRAP}
+    for value, sent in ((supplied, wire), (wire, wire), (None, None)):
+        with pytest.raises(_Sent):
+            asyncio.run(scp.context_create("did:dht:zCreator", _params(value)))
+        assert native.context_create.call_args.args[1]["node_list"] == sent
 
 
 def test_a_node_list_of_another_type_is_refused_before_the_bridge() -> None:
-    """A ``node_list`` that is neither ``None`` nor a ``NodeList`` raises
-    ``ValidationError`` with ``SCP-VALID-7000`` and reaches no bridge call."""
-    native = MagicMock()
-    scp = SCP.__new__(SCP)
-    scp._native = native
-    for value in ({"entries": _ENTRIES, "bootstrap": _BOOTSTRAP}, _ENTRIES, "x"):
+    """A ``node_list`` that is neither ``None``, a ``ContextNodeList`` nor a
+    dict raises ``ValidationError`` with ``SCP-VALID-7000`` and reaches no
+    bridge call."""
+    scp, native = _mocked_scp()
+    for value in (_ENTRIES, (_ENTRIES, _BOOTSTRAP), b"x", "x"):
         with pytest.raises(ValidationError) as info:
             asyncio.run(scp.context_create("did:dht:zCreator", _params(value)))
         assert info.value.code == "SCP-VALID-7000"
     native.context_create.assert_not_called()
 
 
+def test_the_documented_example_list_passes_every_rule() -> None:
+    """The example in the ``ContextNodeList`` docstring evaluates to a list
+    whose wire form the template check takes as a well-formed member."""
+    doc = ContextNodeList.__doc__ or ""
+    example = doc.split("Example of a list that passes::", 1)[1].split("Attributes:", 1)[0]
+    built = eval(example.strip(), {"ContextNodeList": ContextNodeList})
+    assert built == ContextNodeList(entries=_ENTRIES, bootstrap=_BOOTSTRAP)
+
+
 @pytest.mark.asyncio
 async def test_a_supplied_node_list_is_committed_and_read_back(scp: SCP) -> None:
-    """A create with a ``NodeList`` founds a context whose genesis member and
-    governance-state field hold the list; ``params_hash`` is 64 lowercase hex
-    digits. A create with none holds ``None`` in both."""
+    """A create with a ``ContextNodeList`` founds a context whose genesis
+    member and governance-state field hold the list; ``params_hash`` is 64
+    lowercase hex digits. A create with the dict form commits the same list,
+    and a create with none holds ``None`` in both."""
     creator = await create_in_memory_identity(scp)
-    supplied = NodeList(entries=_ENTRIES, bootstrap=_BOOTSTRAP)
+    supplied = ContextNodeList(entries=_ENTRIES, bootstrap=_BOOTSTRAP)
     context = await scp.context_create(creator.did, _params(supplied))
     read = await scp.context_node_list(context)
     assert isinstance(read, ContextNodeLists)
@@ -91,6 +114,11 @@ async def test_a_supplied_node_list_is_committed_and_read_back(scp: SCP) -> None
     assert read.params_hash == read.params_hash.lower()
     bytes.fromhex(read.params_hash)
 
+    as_dict = await scp.context_create(
+        creator.did, _params({"entries": _ENTRIES, "bootstrap": _BOOTSTRAP})
+    )
+    assert (await scp.context_node_list(as_dict)).genesis == supplied
+
     plain = await scp.context_create(creator.did, _params(None))
     read = await scp.context_node_list(plain)
     assert read.genesis is None
@@ -98,20 +126,53 @@ async def test_a_supplied_node_list_is_committed_and_read_back(scp: SCP) -> None
 
 
 @pytest.mark.asyncio
-async def test_a_list_that_breaks_a_rule_raises_its_code(scp: SCP) -> None:
+async def test_a_rule_refusal_is_caught_by_the_exported_class(scp: SCP) -> None:
     """Two entries break the count rule (``SCP-VALID-7160``) and a bootstrap
     URL whose host is a name breaks the bootstrap-host rule
-    (``SCP-VALID-7165``)."""
+    (``SCP-VALID-7165``); each refusal is the exported
+    ``scp_sdk.ValidationError`` carrying the rule's code."""
     creator = await create_in_memory_identity(scp)
     for node_list, code in (
-        (NodeList(entries=_ENTRIES[:2], bootstrap=_BOOTSTRAP), "SCP-VALID-7160"),
+        (ContextNodeList(entries=_ENTRIES[:2], bootstrap=_BOOTSTRAP), "SCP-VALID-7160"),
         (
-            NodeList(entries=_ENTRIES, bootstrap=["wss://boot.example.com/scp/v1"]),
+            ContextNodeList(entries=_ENTRIES, bootstrap=["wss://boot.example.com/scp/v1"]),
             "SCP-VALID-7165",
         ),
     ):
-        with pytest.raises(_scp_core.ValidationError, match=rf"^\[{code}\] "):
+        with pytest.raises(scp_sdk.ValidationError) as info:
             await scp.context_create(creator.did, _params(node_list))
+        assert info.value.code == code
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_list_is_refused_with_valid_7000(scp: SCP) -> None:
+    """A tuple of entries, a ``bytes`` entry, an entry holding a lone
+    surrogate, and a dict with a member other than ``entries`` and
+    ``bootstrap`` each reach the bridge and are refused with
+    ``SCP-VALID-7000``."""
+    creator = await create_in_memory_identity(scp)
+    for node_list in (
+        ContextNodeList(entries=tuple(_ENTRIES), bootstrap=_BOOTSTRAP),  # type: ignore[arg-type]
+        ContextNodeList(entries=[_ENTRIES[0].encode(), *_ENTRIES[1:]], bootstrap=_BOOTSTRAP),  # type: ignore[list-item]
+        ContextNodeList(entries=[_ENTRIES[0] + "\ud800", *_ENTRIES[1:]], bootstrap=_BOOTSTRAP),
+        {"entries": _ENTRIES, "bootstrap": _BOOTSTRAP, "extra": []},
+    ):
+        with pytest.raises(ValidationError) as info:
+            await scp.context_create(creator.did, _params(node_list))
+        assert info.value.code == "SCP-VALID-7000", info.value
+
+
+@pytest.mark.asyncio
+async def test_a_template_create_refuses_a_node_list(scp: SCP) -> None:
+    """A create that names a ``template_id`` and carries a list is refused
+    with ``SCP-VALID-7000`` naming ``node_list``."""
+    creator = await create_in_memory_identity(scp)
+    template = {**_params(ContextNodeList(entries=_ENTRIES, bootstrap=_BOOTSTRAP))}
+    template["template_id"] = "GroupDiscussion"
+    with pytest.raises(ValidationError) as info:
+        await scp.context_create(creator.did, template)
+    assert info.value.code == "SCP-VALID-7000"
+    assert re.search(r"\bnode_list\b", info.value.message), info.value
 
 
 def test_a_template_refuses_a_node_list() -> None:

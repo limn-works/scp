@@ -208,6 +208,19 @@ impl ContextHandle {
         self.params.pseudonym_rotation = policy;
     }
 
+    /// Replaces `ContextParams.node_list` in the current parameters, the
+    /// list in force, leaving the genesis parameters `c` unchanged. A test
+    /// builds a context whose list changed after founding with it while no
+    /// production path executes `SetNodeList` (spec 09 §9.6.3, "The list and
+    /// its change").
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_node_list_for_test(
+        &mut self,
+        node_list: Option<scp_protocol::node::governed_list::NodeList>,
+    ) {
+        self.params.node_list = node_list;
+    }
+
     /// Returns the context's current lifecycle state.
     ///
     /// A lock-free atomic load of the cached state (ADR-049 §10).

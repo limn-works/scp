@@ -13,7 +13,6 @@ import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
 import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
-import uniffi.scp.NodeList
 import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.PseudonymRotationPolicy
 
@@ -39,9 +38,9 @@ import uniffi.scp.PseudonymRotationPolicy
  * @property pseudonymRotation The context's pseudonym rotation policy;
  *   `null` sets none.
  * @property nodeList The genesis member `node_list` (spec 05 §5.12.3.5),
- *   forwarded as written; `null` founds a context whose member is `null`. A
- *   list that breaks a rule of spec 09 §9.6.3 makes the create fail with the
- *   rule's code, `SCP-VALID-7160` to `SCP-VALID-7169`.
+ *   encoded to `nodeListJson`; `null` founds a context whose member is
+ *   `null`. A list that breaks a rule of spec 09 §9.6.3 makes the create fail
+ *   with the rule's code, which [ContextNodeList] lists.
  */
 data class TypedContextParams(
     val mode: ContextMode,
@@ -62,7 +61,7 @@ data class TypedContextParams(
     val allowAutomaticAccessRevocation: Boolean,
     val capabilityRequirements: List<CapabilityRequirement>? = null,
     val pseudonymRotation: PseudonymRotationPolicy? = null,
-    val nodeList: NodeList? = null,
+    val nodeList: ContextNodeList? = null,
 ) {
     /** The UniFFI record, with each typed value encoded to its JSON wire form. */
     internal fun toContextParams(): ContextParams =
@@ -85,6 +84,6 @@ data class TypedContextParams(
             allowAutomaticAccessRevocation = allowAutomaticAccessRevocation,
             capabilityRequirementsJson = capabilityRequirements?.let { encodeCapabilityRequirementsJson(it) },
             pseudonymRotation = pseudonymRotation,
-            nodeList = nodeList,
+            nodeListJson = nodeList?.jsonText(),
         )
 }

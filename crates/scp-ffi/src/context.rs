@@ -1271,7 +1271,8 @@ impl PyContextParams {
 ///
 /// `ValidationError` with `SCP-VALID-7000` for a value that is neither
 /// `None` nor a dict of exactly `entries` and `bootstrap`, each a list of
-/// strings.
+/// strings: a tuple, a set, `bytes` or a `str` that is not valid UTF-8 (a
+/// lone surrogate) anywhere in the dict is refused with that code too.
 fn node_list_from_py(
     dict: &Bound<'_, PyDict>,
 ) -> PyResult<Option<scp_ffi_common::context_params::NodeListInput>> {
@@ -1292,7 +1293,20 @@ fn node_list_from_py(
                 .to_owned(),
         ))
     })?;
-    let json = crate::types::py_dict_to_json(list).map_err(PyErr::from)?;
+    // A value the JSON conversion cannot carry is a malformed list, the same
+    // refusal `from_json` gives a list of another shape.
+    let json = crate::types::py_dict_to_json(list).map_err(|e| {
+        let detail = match e {
+            crate::error::ScpPyError::ValidationError { message, .. } => message,
+            other => other.to_string(),
+        };
+        refused(scp_ffi_common::context_params::ContextParamsError::Invalid(
+            format!(
+                "node_list must be None or a dict of exactly entries and bootstrap, each a list \
+                 of node URL strings: {detail}"
+            ),
+        ))
+    })?;
     scp_ffi_common::context_params::NodeListInput::from_json(&json, "node_list").map_err(refused)
 }
 
@@ -3120,6 +3134,41 @@ impl From<scp_ffi_common::reconnect::ReconnectReport> for PyReconnectReport {
     }
 }
 
+/// The bridge state `register_context` wrote for a create in progress.
+///
+/// Dropping it removes that state unless [`Self::keep`] ran, so every exit
+/// of [`crate::scp::PyScp::context_create`] between `register_context` and
+/// the supervisor's create (a failed pseudonym derivation, relay-set read,
+/// supervisor lookup or create) leaves none behind.
+struct RegisteredContextState<'a> {
+    bi: &'a crate::runtime::PyBridgeInstance,
+    context_id: &'a str,
+    kept: bool,
+}
+
+impl<'a> RegisteredContextState<'a> {
+    const fn new(bi: &'a crate::runtime::PyBridgeInstance, context_id: &'a str) -> Self {
+        Self {
+            bi,
+            context_id,
+            kept: false,
+        }
+    }
+
+    /// Keeps the state: the supervisor now holds the context.
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for RegisteredContextState<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            crate::runtime::remove_context(self.bi, self.context_id);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PyScp methods — migrated from #[pyfunction] exports (Phase 4 PR 4, #1549).
 // ---------------------------------------------------------------------------
@@ -3189,6 +3238,9 @@ impl crate::scp::PyScp {
         crate::runtime::register_context(bi, &context_id, identity_did, &parsed.ceiling).map_err(
             |e| PyRuntimeError::new_err(format!("failed to register context state: {e}")),
         )?;
+        // Every exit from here until the supervisor holds the context removes
+        // the state just registered.
+        let registered = RegisteredContextState::new(bi, &context_id);
         let create_is_broadcast = matches!(
             core_params.mode,
             scp_core::context::params::ContextMode::Broadcast
@@ -3243,12 +3295,9 @@ impl crate::scp::PyScp {
                 sup.register_local_did(creator_did_for_register).await;
                 Ok::<(), scp_core::context::ContextError>(())
             })?
-            .map_err(|e| {
-                // Clean up FFI state on ContextManager failure.
-                crate::runtime::remove_context(bi, &context_id);
-                typed_supervisor_failure("ContextManager create_context", &e)
-            })?;
+            .map_err(|e| typed_supervisor_failure("ContextManager create_context", &e))?;
         }
+        registered.keep();
 
         // §9.10.4: Send pseudonym announcement to inform other members of the
         // creator's per-context routing ID. For freshly created single-member
@@ -11496,7 +11545,9 @@ class SlowAgreeCustody(P256Custody):
 
     /// A node list that breaks a rule of spec 09 §9.6.3 is refused with the
     /// rule's code before the create registers any bridge state or spawns an
-    /// actor; a value of another shape is refused with `SCP-VALID-7000`.
+    /// actor; a value of another shape, a tuple of entries, a `bytes` entry
+    /// and an entry holding a lone surrogate among them, is refused with
+    /// `SCP-VALID-7000`, and so is a list in a create that names a template.
     #[test]
     #[cfg(feature = "testing")]
     fn context_create_refuses_a_node_list_before_writing_state() {
@@ -11513,17 +11564,54 @@ class SlowAgreeCustody(P256Custody):
                 .into_pyobject(py)
                 .unwrap()
                 .into_any();
+            let malformed = |entries: &std::ffi::CStr| {
+                let list = node_list_dict(py, &NODE_LIST_ENTRIES, &NODE_LIST_BOOTSTRAP);
+                list.set_item("entries", py.eval(entries, None, None).unwrap())
+                    .unwrap();
+                list
+            };
+            let tuple = malformed(
+                c"('wss://node00.example.com/scp/v1', 'wss://node01.example.com/scp/v1', \
+                  'wss://node02.example.com/scp/v1')",
+            );
+            let bytes_entry = malformed(
+                c"[b'wss://node00.example.com/scp/v1', 'wss://node01.example.com/scp/v1', \
+                  'wss://node02.example.com/scp/v1']",
+            );
+            let lone_surrogate = malformed(
+                c"['wss://node00.example.com/scp/v1\\ud800', 'wss://node01.example.com/scp/v1', \
+                  'wss://node02.example.com/scp/v1']",
+            );
             for (list, code) in [
                 (two_entries, codes::VALID_7160),
                 (named_bootstrap, codes::VALID_7165),
                 (a_list, codes::VALID_7000),
+                (tuple, codes::VALID_7000),
+                (bytes_entry, codes::VALID_7000),
+                (lone_surrogate, codes::VALID_7000),
             ] {
                 let err = scp
                     .context_create(py, &creator_did, &node_list_params(py, Some(list)))
                     .expect_err("the node list must be refused")
                     .to_string();
-                assert!(err.contains(code), "expected {code}, got: {err}");
+                assert!(
+                    err.contains(&format!("[{code}]")),
+                    "expected {code}, got: {err}"
+                );
             }
+            let template = node_list_params(
+                py,
+                Some(node_list_dict(py, &NODE_LIST_ENTRIES, &NODE_LIST_BOOTSTRAP)),
+            );
+            template.set_item("template_id", "GroupDiscussion").unwrap();
+            let err = scp
+                .context_create(py, &creator_did, &template)
+                .expect_err("a template create refuses a node list")
+                .to_string();
+            assert!(
+                err.contains("[SCP-VALID-7000]") && err.contains("node_list"),
+                "expected SCP-VALID-7000 naming node_list, got: {err}"
+            );
             let stats = crate::runtime::registry_stats(&scp.inner);
             assert_eq!(
                 (stats.contexts, stats.known_contexts),
@@ -11536,6 +11624,35 @@ class SlowAgreeCustody(P256Custody):
                     "a refused node list spawns no actor"
                 );
             }
+        });
+    }
+
+    /// An exit between `register_context` and the supervisor's create leaves
+    /// no bridge state: a creator this instance holds no key for fails the
+    /// pseudonym derivation, and the create's registered state is removed.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn context_create_leaves_no_state_when_it_fails_after_registering() {
+        pyo3::prepare_freethreaded_python();
+        crate::init_runtime().ok();
+        Python::with_gil(|py| {
+            let scp = crate::scp::PyScp::new_in_memory_for_test();
+            let elsewhere = crate::scp::PyScp::new_in_memory_for_test();
+            let stranger = elsewhere.identity_create(py, "in_memory", None).unwrap();
+            let err = scp
+                .context_create(py, stranger.did(), &node_list_params(py, None))
+                .expect_err("a creator with no key on this instance cannot derive a pseudonym")
+                .to_string();
+            assert!(
+                err.contains(codes::IDENT_1054),
+                "expected IDENT-1054, got: {err}"
+            );
+            let stats = crate::runtime::registry_stats(&scp.inner);
+            assert_eq!(
+                (stats.contexts, stats.known_contexts),
+                (0, 0),
+                "the failed create leaves no bridge context state"
+            );
         });
     }
 

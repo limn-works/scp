@@ -30,7 +30,6 @@ import uniffi.scp.BatchPublishResult
 import uniffi.scp.Checkpoint
 import uniffi.scp.ChildContextProposal
 import uniffi.scp.ContextHandle
-import uniffi.scp.ContextNodeLists
 import uniffi.scp.ContextParams
 import uniffi.scp.DidDocument
 import uniffi.scp.Event
@@ -724,13 +723,15 @@ class SCP internal constructor(
     suspend fun contextMemberDids(handle: ContextHandle): List<String> = inner.contextMemberDids(handle = handle)
 
     /**
-     * Forwards to [NativeScp.contextNodeList] on [inner]: the genesis member
-     * `node_list` the context committed (spec 05 §5.12.3.5), the governance
-     * state's `node_list` in force (§5.13.3), and `params_hash`.
+     * Forwards to [NativeScp.contextNodeList] on [inner] and decodes its JSON
+     * text: the genesis member `node_list` the context committed (spec 05
+     * §5.12.3.5), the governance state's `node_list` in force (§5.13.3), and
+     * `params_hash`.
      *
      * Throws a `ContextError` when this instance does not serve the context.
      */
-    suspend fun contextNodeList(handle: ContextHandle): ContextNodeLists = inner.contextNodeList(handle = handle)
+    suspend fun contextNodeList(handle: ContextHandle): ContextNodeLists =
+        ContextNodeLists.fromBridge(inner.contextNodeList(handle = handle))
 
     /** Forwards to [NativeScp.contextMemberRole] on [inner]. */
     suspend fun contextMemberRole(

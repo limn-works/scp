@@ -32,6 +32,23 @@ impl ContextNodeLists {
     pub fn params_hash_hex(&self) -> String {
         hex::encode(self.params_hash)
     }
+
+    /// The JSON object a bridge that returns the read as JSON text returns:
+    /// `genesis` and `in_force` each `null` or the
+    /// [`NodeListInput::to_json`] object, and `params_hash` its lowercase
+    /// hexadecimal string.
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        let list = |l: &Option<NodeListInput>| {
+            l.as_ref()
+                .map_or(serde_json::Value::Null, NodeListInput::to_json)
+        };
+        serde_json::json!({
+            "genesis": list(&self.genesis),
+            "in_force": list(&self.in_force),
+            "params_hash": self.params_hash_hex(),
+        })
+    }
 }
 
 /// Reads [`ContextNodeLists`] for `context_id` through the supervisor's

@@ -1336,7 +1336,7 @@ mod tests {
             outlet_registration_policy: crate::bridge::OutletRegistrationPolicy {
                 rules: Vec::new(),
             },
-            node_list: None,
+            node_list_json: None,
         };
 
         let handle = rt
@@ -1404,7 +1404,7 @@ mod tests {
             outlet_registration_policy: crate::bridge::OutletRegistrationPolicy {
                 rules: Vec::new(),
             },
-            node_list: None,
+            node_list_json: None,
         };
 
         let handle = rt

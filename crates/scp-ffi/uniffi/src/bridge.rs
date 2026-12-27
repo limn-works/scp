@@ -2347,64 +2347,16 @@ pub struct ContextParams {
     /// `interval_secs` must be at least 600; otherwise the create fails with
     /// `SCP-VALID-7000`.
     pub pseudonym_rotation: Option<PseudonymRotationPolicy>,
-    /// The genesis member `node_list` (spec 05 §5.12.3.5). `None` founds a
-    /// context whose member is `null`; a list that breaks a rule of spec 09
-    /// §9.6.3 "The record" fails the create with the rule's code,
+    /// The genesis member `node_list` (spec 05 §5.12.3.5) as the JSON text
+    /// of `null` or of an object of exactly `entries` and `bootstrap`, each
+    /// an array of node URL strings, as `consequence_rules_json` carries its
+    /// rules. `None` founds a context whose member is `null`. Text that is
+    /// not that JSON fails the create with `SCP-VALID-7000`, and a list that
+    /// breaks a rule of spec 09 §9.6.3 "The record" with the rule's code,
     /// `SCP-VALID-7160` to `SCP-VALID-7169`, before any key is generated.
+    /// The Swift and Kotlin SDKs encode their `ContextNodeList` here.
     #[uniffi(default = None)]
-    pub node_list: Option<NodeList>,
-}
-
-/// A node list: its entries and bootstrap URLs (spec 05 §5.12.3.5), each a
-/// node URL string, in ascending byte order.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct NodeList {
-    /// The entries, 3 to 16 node URLs.
-    pub entries: Vec<String>,
-    /// The bootstrap URLs, 1 to 15 node URLs whose host is a global address
-    /// literal.
-    pub bootstrap: Vec<String>,
-}
-
-impl From<scp_ffi_common::context_params::NodeListInput> for NodeList {
-    fn from(list: scp_ffi_common::context_params::NodeListInput) -> Self {
-        Self {
-            entries: list.entries,
-            bootstrap: list.bootstrap,
-        }
-    }
-}
-
-impl From<NodeList> for scp_ffi_common::context_params::NodeListInput {
-    fn from(list: NodeList) -> Self {
-        Self {
-            entries: list.entries,
-            bootstrap: list.bootstrap,
-        }
-    }
-}
-
-/// What `context_node_list` reads (`.docs/standards/sdk-common.md` §A node
-/// list in the create params).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct ContextNodeLists {
-    /// The genesis member `node_list` decoded from the context's `c`, or
-    /// `None` when it is `null`.
-    pub genesis: Option<NodeList>,
-    /// The governance state's `node_list`, the list in force, or `None`.
-    pub in_force: Option<NodeList>,
-    /// `params_hash`, SHA-256 of `c`, as lowercase hexadecimal.
-    pub params_hash: String,
-}
-
-impl From<scp_ffi_common::node_list::ContextNodeLists> for ContextNodeLists {
-    fn from(read: scp_ffi_common::node_list::ContextNodeLists) -> Self {
-        Self {
-            params_hash: read.params_hash_hex(),
-            genesis: read.genesis.map(NodeList::from),
-            in_force: read.in_force.map(NodeList::from),
-        }
-    }
+    pub node_list_json: Option<String>,
 }
 
 /// A kind of outlet change (spec 05 §5.4).
@@ -8009,7 +7961,18 @@ fn bridge_params_to_core(
                 &params.outlet_registration_policy.to_wire(),
             ))
             .map_err(refused)?,
-        node_list: params.node_list.clone().map(Into::into),
+        node_list: params
+            .node_list_json
+            .as_deref()
+            .map(|text| {
+                scp_ffi_common::context_params::NodeListInput::from_json_text(
+                    text,
+                    "node_list_json",
+                )
+            })
+            .transpose()
+            .map_err(refused)?
+            .flatten(),
         // Named so a new common field does not compile until this bridge
         // reads it.
         roles: Vec::new(),
@@ -14335,7 +14298,10 @@ impl Scp {
     /// Returns what the context committed of its genesis member `node_list`
     /// (spec 05 §5.12.3.5), the governance state's `node_list` in force, and
     /// `params_hash`, read through
-    /// [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists).
+    /// [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists),
+    /// as the JSON text of
+    /// [`ContextNodeLists::to_json`](scp_ffi_common::node_list::ContextNodeLists::to_json),
+    /// which the Swift and Kotlin SDKs decode into their `ContextNodeLists`.
     ///
     /// # Errors
     ///
@@ -14343,10 +14309,7 @@ impl Scp {
     /// supervisor or a suspended one, and the `ContextError` the read
     /// returns: a context this instance does not serve is
     /// `ContextError::ContextNotRegistered`.
-    pub async fn context_node_list(
-        &self,
-        handle: Arc<ContextHandle>,
-    ) -> Result<ContextNodeLists, ScpError> {
+    pub async fn context_node_list(&self, handle: Arc<ContextHandle>) -> Result<String, ScpError> {
         self.inner
             .core
             .check_handle(handle.instance_id())
@@ -14354,7 +14317,7 @@ impl Scp {
         let supervisor = self.inner.context_manager_or_error()?;
         scp_ffi_common::node_list::read_context_node_lists(supervisor, &handle.context_id)
             .await
-            .map(ContextNodeLists::from)
+            .map(|read| read.to_json().to_string())
             .map_err(ScpError::from)
     }
 
@@ -20928,14 +20891,14 @@ mod tests {
             pseudonym_rotation: None,
             epoch_retention: 1,
             outlet_registration_policy: OutletRegistrationPolicy { rules: Vec::new() },
-            node_list: None,
+            node_list_json: None,
         }
     }
 
     /// A node list three entries and one bootstrap URL long.
     #[cfg(feature = "testing")]
-    fn valid_node_list() -> NodeList {
-        NodeList {
+    fn valid_node_list() -> scp_ffi_common::context_params::NodeListInput {
+        scp_ffi_common::context_params::NodeListInput {
             entries: vec![
                 "wss://node00.example.com/scp/v1".to_owned(),
                 "wss://node01.example.com/scp/v1".to_owned(),
@@ -20945,10 +20908,11 @@ mod tests {
         }
     }
 
-    /// A create that supplies `node_list` founds a context whose genesis
-    /// member, decoded from the stored `c`, and governance-state field hold
-    /// the list, and whose `params_hash` is SHA-256 of that `c`; a create
-    /// with no list holds `None` in both.
+    /// A create whose `node_list_json` holds a list founds a context whose
+    /// genesis member, decoded from the stored `c`, and governance-state
+    /// field hold the list, and the read's JSON carries both with
+    /// `params_hash`, SHA-256 of that `c`; a create with none reads `null`
+    /// in both.
     #[test]
     #[cfg(feature = "testing")]
     fn context_create_commits_a_supplied_node_list() {
@@ -20963,41 +20927,91 @@ mod tests {
             .block_on(scp.context_create(
                 Arc::clone(&identity),
                 ContextParams {
-                    node_list: Some(supplied.clone()),
+                    node_list_json: Some(supplied.to_json().to_string()),
                     ..encrypted_join_test_params()
                 },
             ))
             .expect("a valid node list creates the context");
-        let read = rt
-            .block_on(scp.context_node_list(Arc::clone(&handle)))
-            .expect("the created context answers the read");
-        assert_eq!(read.genesis, Some(supplied.clone()));
-        assert_eq!(read.in_force, Some(supplied.clone()));
+        let read: serde_json::Value = serde_json::from_str(
+            &rt.block_on(scp.context_node_list(Arc::clone(&handle)))
+                .expect("the created context answers the read"),
+        )
+        .unwrap();
+        assert_eq!(read["genesis"], supplied.to_json());
+        assert_eq!(read["in_force"], supplied.to_json());
         let sup = Arc::clone(scp.inner.context_manager_or_error().unwrap());
         let genesis = rt
             .block_on(sup.genesis_params(&handle.context_id))
             .expect("the supervisor serves the created context");
         assert_eq!(
-            read.params_hash,
+            read["params_hash"],
             hex::encode(sha2::Sha256::digest(genesis.c()))
         );
         let from_c = scp_core::context::GenesisParams::from_wire(genesis.c().to_vec()).unwrap();
         assert_eq!(
-            from_c.params().node_list.as_ref().map(|l| NodeList::from(
-                scp_ffi_common::context_params::NodeListInput::from_list(l)
-            )),
+            from_c
+                .params()
+                .node_list
+                .as_ref()
+                .map(scp_ffi_common::context_params::NodeListInput::from_list),
             Some(supplied)
         );
 
         let none = rt
             .block_on(scp.context_create(Arc::clone(&identity), encrypted_join_test_params()))
             .expect("a create with no node list creates the context");
-        let read = rt.block_on(scp.context_node_list(none)).unwrap();
-        assert!(read.genesis.is_none() && read.in_force.is_none());
+        let read: serde_json::Value =
+            serde_json::from_str(&rt.block_on(scp.context_node_list(none)).unwrap()).unwrap();
+        assert!(read["genesis"].is_null() && read["in_force"].is_null());
+    }
+
+    /// The read takes `in_force` from the list in force and `genesis` from
+    /// the stored `c`: after the list in force changes, the read returns the
+    /// founding list as `genesis` and the changed list as `in_force`.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn the_read_tells_the_list_in_force_from_the_genesis_list() {
+        let rt = runtime();
+        let scp = scp_test();
+        let identity = rt
+            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .expect("identity_create failed");
+        let founded = valid_node_list();
+        let handle = rt
+            .block_on(scp.context_create(
+                Arc::clone(&identity),
+                ContextParams {
+                    node_list_json: Some(founded.to_json().to_string()),
+                    ..encrypted_join_test_params()
+                },
+            ))
+            .expect("a valid node list creates the context");
+        let mut changed = valid_node_list();
+        changed
+            .entries
+            .push("wss://node03.example.com/scp/v1".to_owned());
+        let sup = Arc::clone(scp.inner.context_manager_or_error().unwrap());
+        rt.block_on(
+            sup.test_set_node_list(
+                &handle.context_id,
+                Some(
+                    changed
+                        .to_list()
+                        .expect("the changed list meets every rule"),
+                ),
+            ),
+        )
+        .expect("the active context takes the list in force");
+        let read: serde_json::Value =
+            serde_json::from_str(&rt.block_on(scp.context_node_list(handle)).unwrap()).unwrap();
+        assert_eq!(read["genesis"], founded.to_json());
+        assert_eq!(read["in_force"], changed.to_json());
     }
 
     /// A node list that breaks a rule of spec 09 §9.6.3 is refused with the
-    /// rule's code before the create attaches a supervisor, derives a
+    /// rule's code, and `node_list_json` text that is not the list's JSON
+    /// (not JSON, an escaped lone surrogate, another shape) with
+    /// `SCP-VALID-7000`, before the create attaches a supervisor, derives a
     /// pseudonym or spawns an actor.
     #[test]
     #[cfg(feature = "testing")]
@@ -21012,22 +21026,28 @@ mod tests {
         two_entries.entries.truncate(2);
         let mut named_bootstrap = valid_node_list();
         named_bootstrap.bootstrap = vec!["wss://boot.example.com/scp/v1".to_owned()];
-        for (list, code) in [
-            (two_entries, codes::VALID_7160),
-            (named_bootstrap, codes::VALID_7165),
+        for (text, code) in [
+            (two_entries.to_json().to_string(), codes::VALID_7160),
+            (named_bootstrap.to_json().to_string(), codes::VALID_7165),
+            ("{".to_owned(), codes::VALID_7000),
+            (
+                r#"{"bootstrap":["ws://8.8.8.1/scp/v1"],"entries":["\ud800"]}"#.to_owned(),
+                codes::VALID_7000,
+            ),
+            (r#"{"entries":[]}"#.to_owned(), codes::VALID_7000),
         ] {
             let Err(err) = rt.block_on(scp.context_create(
                 Arc::clone(&identity),
                 ContextParams {
-                    node_list: Some(list),
+                    node_list_json: Some(text.clone()),
                     ..encrypted_join_test_params()
                 },
             )) else {
-                panic!("the node list must be refused with {code}");
+                panic!("{text} must be refused with {code}");
             };
             assert!(
                 matches!(err, ScpError::Validation { .. }) && err.code() == code,
-                "expected Validation {code}, got: {err:?}"
+                "{text}: expected Validation {code}, got: {err:?}"
             );
         }
         assert_eq!(
@@ -35768,7 +35788,7 @@ mod tests {
                 pseudonym_rotation: None,
                 epoch_retention: 1,
                 outlet_registration_policy: OutletRegistrationPolicy { rules: Vec::new() },
-                node_list: None,
+                node_list_json: None,
             }
         }
 

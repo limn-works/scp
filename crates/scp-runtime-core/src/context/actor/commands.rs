@@ -478,6 +478,25 @@ pub enum MessagingCommand {
         reply: oneshot::Sender<Result<(), ContextError>>,
     },
 
+    /// Replace the list in force, the `node_list` of the context's current
+    /// parameters, through
+    /// [`ContextHandle::set_node_list_for_test`](crate::context::ContextHandle::set_node_list_for_test),
+    /// leaving the genesis `c` unchanged, while no production path executes
+    /// `SetNodeList`.
+    ///
+    /// Gated behind the `testing` feature — never compiled into production
+    /// builds, never reachable from any FFI bridge.
+    #[cfg(feature = "testing")]
+    TestSetNodeList {
+        /// Context identifier.
+        context_id: String,
+        /// The list the current parameters hold afterward.
+        node_list: Option<Box<scp_protocol::node::governed_list::NodeList>>,
+        /// Oneshot reply channel. Replies `Ok(())` once the list is replaced,
+        /// or `Err` if the context is inactive.
+        reply: oneshot::Sender<Result<(), ContextError>>,
+    },
+
     /// Grant a member a capability its context's ceiling contains, through the
     /// ceiling-checked signer-grant writer, bypassing the governance
     /// round-trip — test-only.

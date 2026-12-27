@@ -42,9 +42,11 @@ from scp_sdk.errors import (
     InvalidGrant,
     OutletError,
     ProtocolError,
+    ScpError,
     StreamAlreadyClosed,
     StreamGap,
     ValidationError,
+    _bridge_cause,
     _coded_bridge_error,
     _saga_terminal_from_bridge,
 )
@@ -75,8 +77,12 @@ def _translate_bridge_error(exc: Exception) -> Exception:
     passed through, so a money-moving rejection (e.g. a non-invoker
     grant/cancel/recover) surfaces ``.code == "SCP-PERM-3001"`` rather than the
     receiving SDK class's generic default. An unbracketed bridge message carries
-    no recoverable code, so the SDK class default applies.
+    no recoverable code, so the SDK class default applies. An SDK
+    :class:`~scp_sdk.errors.ScpError`, which :mod:`scp_sdk._extension` has
+    already translated, is returned as it is.
     """
+    if isinstance(exc, ScpError):
+        return exc
     sdk_cls = BRIDGE_ERROR_MAP.get(type(exc).__name__, ContextError)
     message = str(exc)
     match = _LEADING_BRIDGE_CODE.match(message)
@@ -890,7 +896,7 @@ class InvocationHandle:
                     # Open rejections (UCAN denial, input-schema violation,
                     # escrow InsufficientFunds/overflow) surface on the first
                     # await / iteration / control call as the matching SDK type.
-                    raise _coded_bridge_error(exc) from exc
+                    raise _coded_bridge_error(exc) from _bridge_cause(exc)
                 self._handle_id = str(handle_id)
             return self._handle_id
 
@@ -915,7 +921,7 @@ class InvocationHandle:
             except Exception as exc:
                 # A mid-drain bridge rejection (unknown handle, transport fault)
                 # surfaces on `async for` / `aggregate` as the matching SDK type.
-                raise _coded_bridge_error(exc) from exc
+                raise _coded_bridge_error(exc) from _bridge_cause(exc)
             if raw is None:
                 # Abnormal terminal: sender dropped without a terminal chunk.
                 self._closed = True
@@ -1028,7 +1034,7 @@ class InvocationHandle:
                 grant.value,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def cancel(self) -> None:
         """Request cancellation of the live stream (§5.4.5 cancellation).
@@ -1073,7 +1079,7 @@ class InvocationHandle:
                 self._params.caller_did,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -1323,7 +1329,7 @@ class StreamingSagaHandle:
                     # terminal, or an input/UCAN rejection — surface on the first
                     # await / iteration as the matching SDK type. The receiver is
                     # NEVER handed out (self._saga_id stays None).
-                    raise _translate_saga_open_error(exc) from exc
+                    raise _translate_saga_open_error(exc) from _bridge_cause(exc)
                 self._saga_id = str(saga_id)
             return self._saga_id
 
@@ -1348,7 +1354,7 @@ class StreamingSagaHandle:
             except Exception as exc:
                 # A mid-drain bridge rejection (unknown / evicted saga_id,
                 # serialization fault) surfaces as the matching SDK type.
-                raise _translate_bridge_error(exc) from exc
+                raise _translate_bridge_error(exc) from _bridge_cause(exc)
             if raw is None:
                 # Abnormal terminal: the sender dropped without a terminal chunk.
                 self._closed = True

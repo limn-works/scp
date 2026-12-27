@@ -61,6 +61,26 @@ class ReadmeQuickStartTest {
     }
 
     @Test
+    fun `the node list copy matches the README block`() {
+        assertCopyMatchesReadme("ReadmeNodeList.kt", NODE_LIST)
+    }
+
+    // The README function returns a code only from its
+    // `catch (e: ScpException.Validation)` clause, so `SCP-VALID-7160` proves
+    // the two-entry list was refused by the count rule.
+    @Test
+    fun `the README node list founds a context and refuses a short list`() {
+        runBlocking {
+            val scp = SCP(StorageConfig.InMemory)
+            val identity = scp.identityCreateInMemory()
+            val (read, code) = foundWithNodeList(scp = scp, identity = identity)
+            assertEquals(3, read.genesis?.entries?.size)
+            assertEquals(read.genesis, read.inForce)
+            assertEquals("SCP-VALID-7160", code)
+        }
+    }
+
+    @Test
     fun `the README quick start runs`(
         @TempDir home: File,
     ) {
@@ -111,6 +131,7 @@ class ReadmeQuickStartTest {
     private companion object {
         const val QUICK_START = "Quick Start"
         const val ERROR_HANDLING = "Error Handling"
+        const val NODE_LIST = "Founding a Context with a Node List"
         const val FENCE_OPEN = "```kotlin\n"
         const val FENCE_CLOSE = "\n```\n"
         const val PACKAGE_LINE = "package works.limn.scp.quickstart\n\n"

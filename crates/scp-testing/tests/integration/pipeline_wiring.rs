@@ -7589,7 +7589,7 @@ fn ffi_context_create_reads_the_node_list() {
             && fn_body_contains(
                 UNIFFI_BRIDGE_SRC,
                 "bridge_params_to_core",
-                "node_list: params.node_list.clone().map(Into::into)"
+                "NodeListInput::from_json_text("
             ),
         "each bridge must pass its node list to the common builder, which must commit it"
     );

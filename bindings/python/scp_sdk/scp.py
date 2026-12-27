@@ -59,12 +59,13 @@ from typing import (
     runtime_checkable,
 )
 
-from scp_sdk._extension import EXTENSION_LOAD_FAILED_CODE, native_module
+from scp_sdk._extension import EXTENSION_LOAD_FAILED_CODE, mapped_native, native_module
 from scp_sdk.context import Context
 from scp_sdk.errors import (
     IdentityError,
     ScpError,
     ValidationError,
+    _bridge_cause,
     _coded_bridge_error,
     _require_type,
 )
@@ -81,7 +82,7 @@ from scp_sdk.governance import (
 from scp_sdk.identity import Identity
 from scp_sdk.mcp import McpClient, McpServer
 from scp_sdk.server import Node, NodeStartConfig, Relay
-from scp_sdk.types import ContextNodeLists, CustodyType, CustomRole, MemberRole, NodeList
+from scp_sdk.types import ContextNodeList, ContextNodeLists, CustodyType, CustomRole, MemberRole
 
 if TYPE_CHECKING:
     from scp_sdk.outlets import OutletDefinition, SagaResult, StreamingSagaHandle
@@ -479,7 +480,7 @@ def p256_pseudonym_point(context_seed: bytes | bytearray) -> bytes:
     try:
         return fn(context_seed)
     except Exception as exc:
-        raise _coded_bridge_error(exc) from exc
+        raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
 
 def p256_software_pseudonym_point(
@@ -503,7 +504,7 @@ def p256_software_pseudonym_point(
     except OverflowError:
         raise
     except Exception as exc:
-        raise _coded_bridge_error(exc) from exc
+        raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
 
 def _native_cls() -> Any:
@@ -683,15 +684,16 @@ def _encode_context_params(params: dict[str, Any], method: str) -> dict[str, Any
 
     ``outlet_registration_policy`` becomes its wire dict,
     ``capability_requirements`` its JSON array and a
-    :class:`~scp_sdk.types.NodeList` ``node_list`` its wire dict; every other
-    key stays as written.
+    :class:`~scp_sdk.types.ContextNodeList` ``node_list`` its wire dict; a
+    ``node_list`` dict, the form the bridge reads, and every other key stay
+    as written.
 
     Raises:
         ValidationError: ``SCP-VALID-7000`` when ``params`` is not a dict,
             ``outlet_registration_policy`` is absent or not an
             :class:`~scp_sdk.outlets.OutletRegistrationPolicy`, or
-            ``node_list`` is neither ``None`` nor a
-            :class:`~scp_sdk.types.NodeList`;
+            ``node_list`` is neither ``None``, a
+            :class:`~scp_sdk.types.ContextNodeList` nor a dict;
             :data:`scp_sdk.trust.INVALID_REQUIREMENT_CODE` when
             ``capability_requirements`` is not a list of requirements.
     """
@@ -719,19 +721,25 @@ def _encode_context_params(params: dict[str, Any], method: str) -> dict[str, Any
             ),
         }
     node_list = params.get("node_list")
-    if node_list is not None:
-        if not isinstance(node_list, NodeList):
-            msg = f'{method} params["node_list"] must be None or a NodeList, got {node_list!r}'
-            raise ValidationError(msg, "SCP-VALID-7000")
+    if isinstance(node_list, ContextNodeList):
         params = {**params, "node_list": node_list.to_wire()}
+    elif node_list is not None and not isinstance(node_list, dict):
+        # The bridge reads a dict of exactly `entries` and `bootstrap` and
+        # refuses every other dict with this code; any other value is refused
+        # here.
+        msg = (
+            f'{method} params["node_list"] must be None, a ContextNodeList or a dict of '
+            f"entries and bootstrap, got {node_list!r}"
+        )
+        raise ValidationError(msg, "SCP-VALID-7000")
     return params
 
 
-def _node_list_from_bridge(raw: Any) -> NodeList | None:
-    """Return the :class:`NodeList` a bridge ``PyNodeList`` carries, or ``None``."""
+def _node_list_from_bridge(raw: Any) -> ContextNodeList | None:
+    """Return the :class:`ContextNodeList` a bridge ``PyNodeList`` carries, or ``None``."""
     if raw is None:
         return None
-    return NodeList(entries=list(raw.entries), bootstrap=list(raw.bootstrap))
+    return ContextNodeList(entries=list(raw.entries), bootstrap=list(raw.bootstrap))
 
 
 def _child_proposal_dict(proposal: ChildContextProposal) -> dict[str, Any]:
@@ -798,7 +806,8 @@ class SCP:
     :meth:`shutdown` with a 5-second timeout on exit.
     """
 
-    # The native PyO3 SCP handle. `frozen=True` on the Rust side guarantees
+    # The native PyO3 SCP handle, behind `scp_sdk._extension.MappedNative`
+    # (set in `__init__`). `frozen=True` on the Rust side guarantees
     # we never mutate it from Python; all state mutation is through the
     # interior atomics/mutexes on `PyBridgeInstance`.
     _native: Any
@@ -831,13 +840,16 @@ class SCP:
             For the ``sqlite`` type, supply exactly one of ``key`` or
             ``passphrase`` — providing both, or neither, is a
             ``ValidationError``. A failed SQLCipher open (bad key/passphrase,
-            permission denied, corrupt file) also raises a
-            ``ValidationError``: storage selection FAILS CLOSED (spec §17.6)
-            and never silently degrades to in-memory.
-        :raises ValidationError: If ``storage`` contains an unknown
-            ``type``, is missing required fields for the selected variant,
-            supplies both/neither of ``key``/``passphrase`` for ``sqlite``,
-            or the durable backend cannot be opened.
+            permission denied, corrupt file) raises a :class:`StorageError`
+            with ``SCP-STORAGE-8004``: storage selection FAILS CLOSED (spec
+            §17.6) and never silently degrades to in-memory.
+        :raises StorageError: ``SCP-STORAGE-8000`` when ``storage`` has no
+            ``type`` or an unknown one, ``SCP-STORAGE-8004`` when the durable
+            backend cannot be opened, and ``SCP-STORAGE-8005`` when another
+            store holds it.
+        :raises ValidationError: If ``storage`` is missing required fields
+            for the selected variant, or supplies both/neither of
+            ``key``/``passphrase`` for ``sqlite``.
 
         .. note::
 
@@ -850,8 +862,9 @@ class SCP:
            trait is deferred; no tracking issue is open because SQLite
            covers the documented use cases.
         """
-        cls = _native_cls()
-        self._native = cls.with_storage(storage)
+        # Every native call goes through `MappedNative`, so a bridge refusal
+        # reaches the caller as its `scp_sdk.errors` class with its code.
+        self._native = mapped_native(mapped_native(_native_cls()).with_storage(storage))
 
     @property
     def instance_id(self) -> int:
@@ -896,7 +909,7 @@ class SCP:
         try:
             await asyncio.to_thread(self._native.suspend, millis)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def resume(self) -> None:
         """Resume a suspended bridge instance.
@@ -1005,7 +1018,7 @@ class SCP:
         try:
             await asyncio.to_thread(self._native.shutdown, millis)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     def __enter__(self) -> SCP:
         """Enter the synchronous context-manager scope — returns ``self``."""
@@ -1035,7 +1048,7 @@ class SCP:
         except Exception as shutdown_exc:
             coded = _coded_bridge_error(shutdown_exc)
             if exc is None:
-                raise coded from shutdown_exc
+                raise coded from _bridge_cause(shutdown_exc)
             logger.warning("SCP shutdown on with-scope exit failed: %s", coded)
 
     async def __aenter__(self) -> SCP:
@@ -1127,7 +1140,7 @@ class SCP:
         try:
             raw = await asyncio.to_thread(self._native.identity_add_agent_key, native_handle)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return Identity(raw)
 
     async def identity_attest_device(self, identity_did: str) -> Any:
@@ -1295,7 +1308,7 @@ class SCP:
                 self._native.identity_execute_recovery, did, tier, context_ids
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return json.loads(result_json) if isinstance(result_json, str) else result_json
 
     async def identity_link_attestations(self, did: str) -> list[Any]:
@@ -1379,7 +1392,7 @@ class SCP:
                 self._native.identity_migrate, native_handle
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return Identity(raw_handle, rotation_event_json=rotation_event_json)
 
     async def identity_remove_agent_key(self, identity: Identity) -> Identity:
@@ -1389,7 +1402,7 @@ class SCP:
         try:
             raw = await asyncio.to_thread(self._native.identity_remove_agent_key, native_handle)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return Identity(raw)
 
     async def identity_remove(self, did: str) -> None:
@@ -1403,7 +1416,7 @@ class SCP:
         try:
             await asyncio.to_thread(self._native.identity_remove, did)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def identity_remove_if_present(self, did: str) -> bool:
         """Remove a DID from the identity registry if present.
@@ -1416,7 +1429,7 @@ class SCP:
         try:
             return await asyncio.to_thread(self._native.identity_remove_if_present, did)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def identity_renew_attestation(self, did: str, attestation_id: str) -> Any:
         """Renew an identity link attestation (§3.5.2).
@@ -1456,7 +1469,7 @@ class SCP:
         try:
             raw = await asyncio.to_thread(self._native.identity_rotate_agent_key, native_handle)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return Identity(raw)
 
     async def identity_rotate_key(self, identity: Identity) -> Identity:
@@ -1466,7 +1479,7 @@ class SCP:
         try:
             raw = await asyncio.to_thread(self._native.identity_rotate_key, native_handle)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return Identity(raw)
 
     async def identity_verify_device_attestation(self, did: str, token_base64: str) -> Any:
@@ -1621,11 +1634,15 @@ class SCP:
         malformed value raises ``ValidationError`` with ``SCP-VALID-7000``.
 
         ``params["node_list"]`` (spec 05 §5.12.3.5) is ``None`` (the default:
-        the genesis member is ``null``) or a :class:`~scp_sdk.types.NodeList`.
-        A list that breaks a rule of spec 09 §9.6.3 raises ``ValidationError``
-        with the rule's code, ``SCP-VALID-7160`` to ``SCP-VALID-7169``, before
-        any key is generated or any state is written. A create with a
-        ``template_id`` refuses a list, because every template fixes the
+        the genesis member is ``null``), a
+        :class:`~scp_sdk.types.ContextNodeList`, or the dict of exactly
+        ``entries`` and ``bootstrap`` the bridge reads. A list that breaks a
+        rule of spec 09 §9.6.3 raises ``ValidationError`` with the rule's
+        code, ``SCP-VALID-7160`` to ``SCP-VALID-7169``, before any key is
+        generated or any state is written; :class:`~scp_sdk.types.ContextNodeList`
+        states each rule with its code. A value of another shape raises
+        ``ValidationError`` with ``SCP-VALID-7000``, and so does a list in a
+        create with a ``template_id``, because every template fixes the
         member to ``null``; a founder passes explicit params.
 
         ``params["capability_requirements"]`` is optional and defaults to no
@@ -1681,7 +1698,7 @@ class SCP:
                 self._native.context_import, data, importer_did
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return context_id
 
     async def context_is_member(self, handle: Context, did: str) -> Any:
@@ -1903,7 +1920,7 @@ class SCP:
         try:
             return await asyncio.to_thread(self._native.context_member_count, native_handle)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def context_member_dids(self, handle: Context) -> Any:
         """Delegate to ``_scp_core.SCP.context_member_dids``."""
@@ -1924,7 +1941,7 @@ class SCP:
         try:
             raw = await asyncio.to_thread(self._native.context_node_list, native_handle)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return ContextNodeLists(
             genesis=_node_list_from_bridge(raw.genesis),
             in_force=_node_list_from_bridge(raw.in_force),
@@ -2020,7 +2037,7 @@ class SCP:
                 self._native.context_send, native_handle, identity_did, payload, spending_ucan_jwt
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def get_economic_policy(self, handle: Context) -> Any:
         """Delegate to ``_scp_core.SCP.get_economic_policy``."""
@@ -2069,7 +2086,7 @@ class SCP:
                 capabilities,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return UcanToken._from_bridge(raw)
 
     async def ucan_mint(
@@ -2091,7 +2108,7 @@ class SCP:
                 self._native.ucan_mint, context_id, member_did, capabilities, proofs
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return UcanToken._from_bridge(raw)
 
     async def ucan_revoke(self, context_id: str, token: str, revoker_did: str) -> Any:
@@ -2107,7 +2124,7 @@ class SCP:
         try:
             return await asyncio.to_thread(self._native.ucan_revoke, context_id, token, revoker_did)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def ucan_validate(
         self,
@@ -2139,7 +2156,7 @@ class SCP:
                 proof_tokens,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def ucan_evaluate(
         self,
@@ -2202,7 +2219,7 @@ class SCP:
                 proof_tokens,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         # Shared six-field projection — pins the canonical CapabilityValidation
         # shape in one place (the same helper Layer 1 of ``evaluate_trust`` uses).
         return structured_to_capability_validation(raw)
@@ -2512,7 +2529,7 @@ class SCP:
                 self._native.governance_propose_child, native_handle, identity_did, proposal_dict
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         # Checked outside the try block, so an unknown name is never re-coded
         # as a bridge error.
         return _check_child_proposal_response(raw)
@@ -2562,7 +2579,7 @@ class SCP:
                 child_params.to_hex(),
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         # Checked outside the try block, so an unknown name is never re-coded
         # as a bridge error.
         return _check_child_proposal_response(raw)
@@ -2595,7 +2612,7 @@ class SCP:
                 self._native.governance_propose, native_handle, identity_did, action_json
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         # Checked outside the try block, so an unknown name is never re-coded
         # as a bridge error.
         return check_proposal_response(raw)
@@ -3002,7 +3019,7 @@ class SCP:
         try:
             raw_events = await asyncio.to_thread(self._native.event_log_query, context_id, filter)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return [
             Event(
                 event_type=e.event_type,
@@ -3114,7 +3131,7 @@ class SCP:
                 self._native.economy_verify_payment_receipts, receipts_json
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return json.loads(raw)
 
     # endregion Economy
@@ -3260,7 +3277,7 @@ class SCP:
                 policy_dict,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         from scp_sdk.trust import ChallengeRequest as _ChallengeRequest
 
         return _ChallengeRequest.from_dict(json.loads(created["request_json"]))
@@ -3310,7 +3327,7 @@ class SCP:
                 attempt,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return _ChallengeResponse.from_dict(json.loads(response_json))
 
     async def trust_grade_response(
@@ -3366,7 +3383,7 @@ class SCP:
                 json.dumps(response._to_wire()),
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         results = json.loads(graded["reasons_json"])
         if not isinstance(results, list):
             msg = f"case results must be a list, got {results!r}"
@@ -3427,7 +3444,7 @@ class SCP:
                 challenge_verifications_json,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def evaluate_trust(
         self,
@@ -3625,7 +3642,7 @@ class SCP:
                 self._native.outlet_interface_accept, context_id, interface_json
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def outlet_interface_expose(
         self,
@@ -3644,7 +3661,7 @@ class SCP:
                 rate_limit_json,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def outlet_interface_revoke(self, context_id: str, interface_id_hex: str) -> Any:
         """Delegate to ``_scp_core.SCP.outlet_interface_revoke``."""
@@ -3653,7 +3670,7 @@ class SCP:
                 self._native.outlet_interface_revoke, context_id, interface_id_hex
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def outlet_invoke(
         self,
@@ -3679,7 +3696,7 @@ class SCP:
                 spending_ucan,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def outlet_invoke_cross_context(
         self,
@@ -3725,7 +3742,7 @@ class SCP:
                 proof_tokens,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def outlet_invoke_cross_context_saga(
         self,
@@ -3797,7 +3814,7 @@ class SCP:
             translated = _saga_terminal_from_bridge(exc)
             if translated is None:
                 raise
-            raise translated from exc
+            raise translated from _bridge_cause(exc)
 
         return SagaResult(
             saga_id=native_result.saga_id,
@@ -3949,7 +3966,9 @@ class SCP:
             )
         except Exception as exc:
             translated = _saga_terminal_from_bridge(exc)
-            raise (translated if translated is not None else _translate_bridge_error(exc)) from exc
+            raise (
+                translated if translated is not None else _translate_bridge_error(exc)
+            ) from _bridge_cause(exc)
 
     async def outlet_register(
         self, context_id: str, registration: OutletDefinition | dict[str, Any]
@@ -3976,7 +3995,7 @@ class SCP:
         try:
             return await asyncio.to_thread(self._native.outlet_register, context_id, payload)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def outlet_session_close(self, context_id: str, session_id: str) -> Any:
         """Delegate to ``_scp_core.SCP.outlet_session_close``."""
@@ -3985,7 +4004,7 @@ class SCP:
                 self._native.outlet_session_close, context_id, session_id
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def outlet_session_create(
         self,
@@ -4019,7 +4038,7 @@ class SCP:
                 ttl_seconds,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def outlet_session_invoke(
         self,
@@ -4042,7 +4061,7 @@ class SCP:
                 proof_tokens,
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     async def outlet_verify(self, context_id: str, outlet_id: str) -> Any:
         """Delegate to ``_scp_core.SCP.outlet_verify``.
@@ -4055,7 +4074,7 @@ class SCP:
         try:
             return await asyncio.to_thread(self._native.outlet_verify, context_id, outlet_id)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
     # endregion Outlets
 
@@ -4325,7 +4344,7 @@ class SCP:
         try:
             raw = await asyncio.to_thread(self._native.node_start, config_json, operator)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return Node(raw)
 
     async def node_start_in_memory(self, identity_did: str | None = None) -> Node:
@@ -4345,7 +4364,7 @@ class SCP:
         try:
             raw = await asyncio.to_thread(self._native.node_start_in_memory, identity_did)
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return Node(raw)
 
     async def node_start_local(
@@ -4370,7 +4389,7 @@ class SCP:
                 self._native.node_start_local, data_dir, identity_did, passphrase
             )
         except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
         return Node(raw)
 
     async def relay_start_in_memory(self) -> Relay:

@@ -16,7 +16,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from scp_sdk import _scp_core
 from scp_sdk.errors import IdentityError, ValidationError
 from scp_sdk.scp import CUSTODY_REQUIRED_CODE, SCP
 from scp_sdk.types import CustodyType
@@ -193,7 +192,7 @@ async def test_encrypted_file_without_a_passphrase_raises_valid_7001(
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("SCP_KEY_PASSPHRASE", raising=False)
 
-    with pytest.raises(_scp_core.ValidationError, match=r"^\[SCP-VALID-7001\] ") as excinfo:
+    with pytest.raises(ValidationError, match=r"^\[SCP-VALID-7001\] ") as excinfo:
         await getattr(scp, method)(CustodyType.ENCRYPTED_FILE)
 
     assert "SCP_KEY_PASSPHRASE" in str(excinfo.value)
@@ -203,7 +202,7 @@ async def test_encrypted_file_without_a_passphrase_raises_valid_7001(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["identity_create", "identity_create_with_agent_key"])
 async def test_os_keystore_without_a_provider_raises_ident_1003(scp: SCP, method: str) -> None:
-    with pytest.raises(_scp_core.IdentityError, match=r"^\[SCP-IDENT-1003\] ") as excinfo:
+    with pytest.raises(IdentityError, match=r"^\[SCP-IDENT-1003\] ") as excinfo:
         await getattr(scp, method)(CustodyType.OS_KEYSTORE)
 
     assert "identity_create_with_custody" in str(excinfo.value)
@@ -215,7 +214,7 @@ async def test_os_keystore_without_a_provider_raises_ident_1003(scp: SCP, method
 async def test_a_string_outside_the_vocabulary_raises_valid_7005(
     scp: SCP, method: str, custody: str
 ) -> None:
-    with pytest.raises(_scp_core.ValidationError, match=r"^\[SCP-VALID-7005\] ") as excinfo:
+    with pytest.raises(ValidationError, match=r"^\[SCP-VALID-7005\] ") as excinfo:
         await getattr(scp, method)(custody)
 
     assert '"encrypted_file"' in str(excinfo.value)
@@ -227,7 +226,7 @@ def test_a_seed_without_in_memory_raises_valid_7009_before_the_request_is_read(
     scp: SCP, custody: str
 ) -> None:
     # The SDK takes no seed, so the raw bridge carries this row of the table.
-    with pytest.raises(_scp_core.ValidationError, match=r"^\[SCP-VALID-7009\] "):
+    with pytest.raises(ValidationError, match=r"^\[SCP-VALID-7009\] "):
         scp._native.identity_create(custody, bytes(32))
 
 

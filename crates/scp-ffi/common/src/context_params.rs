@@ -381,6 +381,34 @@ impl NodeListInput {
         }))
     }
 
+    /// Parses `text`, the JSON text of the form [`Self::from_json`] reads,
+    /// for a bridge whose create params carry the list as a JSON string.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextParamsError::Invalid`] (`SCP-VALID-7000`) naming `member`
+    /// when `text` is not JSON (an escaped lone surrogate among such text),
+    /// and every error of [`Self::from_json`].
+    pub fn from_json_text(text: &str, member: &str) -> Result<Option<Self>, ContextParamsError> {
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+            ContextParamsError::Invalid(format!(
+                "{member} must be the JSON text of null or of an object of exactly entries and \
+                 bootstrap: {e}"
+            ))
+        })?;
+        Self::from_json(&value, member)
+    }
+
+    /// The [`NodeList`] this input names, under every rule of
+    /// `09-security-model.md` §9.6.3 "The record".
+    ///
+    /// # Errors
+    ///
+    /// The [`NodeListRuleError`] of the first rule the input breaks.
+    pub fn to_list(&self) -> Result<NodeList, NodeListRuleError> {
+        NodeList::new(&self.entries, &self.bootstrap)
+    }
+
     /// The input that names `list`, for a bridge that reports a joined
     /// context's params in its own create-input form.
     #[must_use]
@@ -648,8 +676,9 @@ fn parse_choices(
 /// Returns [`ContextParamsError::NodeList`] for a node list that breaks a
 /// rule of `09-security-model.md` §9.6.3 "The record", checked before any
 /// other member and before the context metadata key is drawn, so a refused
-/// list leaves nothing derived; [`ContextParamsError::Requirement`] for a
-/// capability requirement
+/// list leaves nothing derived; [`ContextParamsError::Invalid`]
+/// (`SCP-VALID-7000`) for a list in a create that names a `template_id`;
+/// [`ContextParamsError::Requirement`] for a capability requirement
 /// the validating type refuses, [`ContextParamsError::EmptySignerList`]
 /// for a `threshold` policy with no signer, and
 /// [`ContextParamsError::Invalid`] on:
@@ -668,6 +697,16 @@ pub fn build_context_params(
         .as_ref()
         .map(|list| NodeList::new(&list.entries, &list.bootstrap))
         .transpose()?;
+    // Every template fixes `node_list` to `null`, so the supervisor's template
+    // check refuses this create; refusing it here gives it one code on every
+    // bridge, before any state is registered.
+    if node_list.is_some() && params.template_id.is_some() {
+        return Err(ContextParamsError::Invalid(
+            "node_list must be null in a create that names a template_id: every template fixes \
+             node_list to null"
+                .to_owned(),
+        ));
+    }
     let (mode, ceiling_policy, promotion_policy, memory_scope) = parse_choices(params)?;
     // Strict §5.4.2.1 parser — malformed outlet stems (e.g. `outlet:invoke:foo`,
     // `outlet_query:` empty suffix, `outlet_query:FOO` uppercase, suffix > 128
@@ -1771,6 +1810,52 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), "SCP-VALID-7160", "{err}");
+    }
+
+    /// A create that names a template and carries a list is refused with
+    /// `SCP-VALID-7000` naming `node_list`; the same create with no list
+    /// builds.
+    #[test]
+    fn a_template_create_refuses_a_node_list() {
+        let template = || CommonContextParams {
+            template_id: Some("GroupDiscussion".to_owned()),
+            ..base()
+        };
+        let err = build_context_params(
+            &CommonContextParams {
+                node_list: Some(node_list_input()),
+                ..template()
+            },
+            &creator(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "SCP-VALID-7000", "{err}");
+        assert!(err.to_string().contains("node_list"), "{err}");
+        assert!(build_context_params(&template(), &creator()).is_ok());
+    }
+
+    /// The JSON text form reads as the JSON form does, and text that is not
+    /// JSON, an escaped lone surrogate among it, is `SCP-VALID-7000`.
+    #[test]
+    fn node_list_input_reads_its_json_text() {
+        let input = node_list_input();
+        assert_eq!(
+            NodeListInput::from_json_text(&input.to_json().to_string(), "nodeListJson").unwrap(),
+            Some(input)
+        );
+        assert_eq!(
+            NodeListInput::from_json_text("null", "nodeListJson").unwrap(),
+            None
+        );
+        for text in [
+            "{",
+            r#"{"entries":["\ud800"],"bootstrap":[]}"#,
+            r#"{"entries":[],"bootstrap":[],"extra":1}"#,
+        ] {
+            let err = NodeListInput::from_json_text(text, "nodeListJson").unwrap_err();
+            assert_eq!(err.code(), "SCP-VALID-7000", "{text}: {err}");
+            assert!(err.to_string().contains("nodeListJson"), "{err}");
+        }
     }
 
     /// The JSON form reads `null` as no list and an object of exactly
