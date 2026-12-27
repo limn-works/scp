@@ -1430,7 +1430,7 @@ if grep -qF 'NOT CHECKED — scripts/check-examples-compile.sh assertion 1 over 
 else
     report "case 22b names the examples gate over the packages an example compiles" 1 "the output holds no NOT CHECKED line naming scp-clock and scp-transport alone: $(output_tail 6 "$HARNESS22B/out.txt")"
 fi
-if grep -F 'check-examples-compile.sh assertion 1 over the example targets that compile' "$HARNESS22B/out.txt" | grep -qF 'scp-ffi'; then
+if grep -F 'check-examples-compile.sh assertion 1 over the example targets that compile' "$HARNESS22B/out.txt" | grep -F 'scp-ffi' >/dev/null; then
     report "case 22b names no package that no example compiles" 1 "$(grep -F 'check-examples-compile.sh' "$HARNESS22B/out.txt")"
 else
     report "case 22b names no package that no example compiles" 0 ""
@@ -1532,7 +1532,7 @@ git -C "$FIXTURE22E" add -A
 git -C "$FIXTURE22E" -c user.email=fix-round-check@example.invalid -c user.name='fix-round-check tests' \
     commit -q --no-gpg-sign --no-verify -m 'fixture edit'
 run_fixture "$FIXTURE22E"
-if ! sed -n '/^GATES_NOT_RUN=(/,/^)/p' "$FIXTURE22E/scripts/fix-round-check.sh" | grep -qF 'scripts/check-fixture-unstarted.sh'; then
+if ! sed -n '/^GATES_NOT_RUN=(/,/^)/p' "$FIXTURE22E/scripts/fix-round-check.sh" | grep -F 'scripts/check-fixture-unstarted.sh' >/dev/null; then
     report "case 22c names any unstarted GATES_NOT_RUN gate an edit left unrun" 1 "the fixture's GATES_NOT_RUN gained no scripts/check-fixture-unstarted.sh entry, so this case tested nothing"
 elif grep -qF "NOT CHECKED — scripts/check-fixture-unstarted.sh over this repository's workspace: this branch changed that gate, and this run never starts it" "$FIXTURE22E.harness/out.txt"; then
     report "case 22c names any unstarted GATES_NOT_RUN gate an edit left unrun" 0 ""
