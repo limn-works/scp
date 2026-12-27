@@ -14610,6 +14610,7 @@
         "crates/scp-kel/src/validate/chain.rs",
         "crates/scp-identity/Cargo.toml",
         "crates/scp-identity/src/network/mod.rs",
+        "crates/scp-identity/src/network/locks.rs",
         "crates/scp-identity/src/network/tests.rs",
         "crates/scp-identity/src/network/tests/resolution.rs",
         "crates/scp-transport/src/native/node_client.rs",
