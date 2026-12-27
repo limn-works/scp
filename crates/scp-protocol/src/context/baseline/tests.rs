@@ -72,7 +72,7 @@ fn body_of(fields: BaselineFields) -> Result<BaselineBody, BaselineError> {
 }
 
 /// A body of `fields()`, for the record tests too.
-pub fn body() -> TestResult<BaselineBody> {
+pub(crate) fn body() -> TestResult<BaselineBody> {
     Ok(body_of(fields()?)?)
 }
 

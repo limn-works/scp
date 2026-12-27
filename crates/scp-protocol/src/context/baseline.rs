@@ -45,7 +45,7 @@ use super::submission::check_item_len;
 use crate::bytes::Reader;
 
 #[cfg(test)]
-pub(crate) mod tests;
+pub mod tests;
 #[cfg(test)]
 mod vector_tests;
 
