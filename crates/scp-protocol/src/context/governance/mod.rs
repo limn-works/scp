@@ -44,6 +44,7 @@
 //!
 //! See ADR-031 in `.docs/adrs/phase-6.md` for the full specification.
 
+pub mod child_params;
 pub mod every_member;
 pub mod majority;
 pub mod mls_integration;

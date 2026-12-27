@@ -684,6 +684,7 @@ pub use record::{
     ConsentTail, GenesisField, GenesisOperator, GenesisRecord, GenesisRecordError, Predecessor,
     UnsignedGenesis, UnsignedGenesisFields,
 };
+pub(crate) use record::{check_operator_entries, check_operator_roles};
 pub use verify::{GenesisCheck, PairCheck, VerifiedGenesis};
 
 #[cfg(test)]

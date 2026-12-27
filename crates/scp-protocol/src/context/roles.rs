@@ -745,6 +745,27 @@ impl CapabilityCeiling {
         false
     }
 
+    /// The capabilities of `capabilities` this ceiling does not admit: each
+    /// one that neither [`Self::contains`] admits nor an entry of the ceiling
+    /// [`Capability::covers`] (§5.3.1), so `outlet:call:*` and `payments:*`
+    /// admit `outlet:call:x` and `payments:refund`. A child's ceiling lies
+    /// within a parent's exactly when this returns nothing for it
+    /// (`05-contexts.md` §5.13.1, §5.13.2 item 2 (a)).
+    #[must_use]
+    pub fn uncovered(&self, capabilities: &[Capability]) -> Vec<Capability> {
+        capabilities
+            .iter()
+            .filter(|capability| {
+                !self.contains(capability)
+                    && !self
+                        .capabilities
+                        .iter()
+                        .any(|entry| entry.covers(capability))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Returns `true` if all capabilities in the given set are within the ceiling.
     #[must_use]
     pub fn contains_all(&self, capabilities: &HashSet<Capability>) -> bool {
@@ -3743,6 +3764,35 @@ mod tests {
     // -----------------------------------------------------------------------
     // Capability enum
     // -----------------------------------------------------------------------
+
+    /// `uncovered` returns each capability neither an equal entry, an
+    /// `outlet:*:*` wildcard of `contains`, nor a `{resource}:*` entry
+    /// covers (§5.3.1), in input order.
+    #[test]
+    fn ceiling_uncovered_reads_wildcard_coverage() {
+        let ceiling = CapabilityCeiling::new([
+            Capability::MessagesRead,
+            Capability::OutletCallAll,
+            Capability::new("payments:*").expect("a capability name"),
+        ]);
+        let asked = [
+            Capability::MessagesRead,
+            Capability::new("outlet:call:x").expect("a capability name"),
+            Capability::new("payments:refund").expect("a capability name"),
+            Capability::MessagesWrite,
+            Capability::new("outlet:query:x").expect("a capability name"),
+            Capability::new("ledger:refund").expect("a capability name"),
+        ];
+        assert_eq!(
+            ceiling.uncovered(&asked),
+            vec![
+                Capability::MessagesWrite,
+                Capability::new("outlet:query:x").expect("a capability name"),
+                Capability::new("ledger:refund").expect("a capability name"),
+            ]
+        );
+        assert!(ceiling.uncovered(&[]).is_empty());
+    }
 
     #[test]
     fn capability_variants_are_distinct() {

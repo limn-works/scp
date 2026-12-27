@@ -812,6 +812,27 @@ const fn check_role_len(index: usize, len: usize) -> Result<(), GenesisRecordErr
     Ok(())
 }
 
+/// A listed operator's role as §5.16.6 check 3 reads it: a genesis
+/// record's [`GenesisOperator`] or a child creation proposal's role
+/// (`05-contexts.md` §5.9.1 `child_params`), whose operators carry no
+/// `key_state_head`.
+pub trait OperatorRole {
+    /// The operator's role.
+    fn role(&self) -> &str;
+}
+
+impl OperatorRole for GenesisOperator {
+    fn role(&self) -> &str {
+        &self.role
+    }
+}
+
+impl OperatorRole for String {
+    fn role(&self) -> &str {
+        self
+    }
+}
+
 /// The field checks of §5.16.6 check 3 that read the record and `c`, in
 /// this order: one entry per operator; each role 1 to 64 bytes; `creator`
 /// among the operators; SHA-256(`c`) equal to `params_hash`; each role a
@@ -824,34 +845,82 @@ fn check_fields(
     rest: &Rest,
 ) -> Result<(), GenesisRecordError> {
     let listed = operator_set.operators();
-    if rest.operators.len() != listed.len() {
-        return Err(GenesisRecordError::OperatorEntries {
-            expected: listed.len(),
-            got: rest.operators.len(),
-        });
-    }
-    for (index, operator) in rest.operators.iter().enumerate() {
-        check_role_len(index, operator.role.len())?;
-    }
-    let creator_role = listed
-        .iter()
-        .zip(&rest.operators)
-        .find(|(operator, _)| **operator == rest.creator)
-        .map(|(_, entry)| entry.role.as_str())
-        .ok_or(GenesisRecordError::CreatorNotListed)?;
+    check_operator_entries(listed, &rest.operators, rest.creator)?;
     if params.params_hash() != rest.params_hash {
         return Err(GenesisRecordError::ParamsHashMismatch);
     }
-    let context = params.params();
-    for (index, operator) in rest.operators.iter().enumerate() {
-        if !role_defined(context, &operator.role) {
+    check_operator_roles(listed, &rest.operators, rest.creator, params.params())
+}
+
+/// Check 3's clauses that read the operators alone, in this order: one
+/// entry per listed operator, each role 1 to 64 bytes, and `creator` among
+/// the operators. The genesis record and a child creation proposal's
+/// `child_params` (`05-contexts.md` §5.9.1 check 3) run it, then
+/// [`check_operator_roles`].
+///
+/// # Errors
+///
+/// [`GenesisRecordError::OperatorEntries`],
+/// [`GenesisRecordError::RoleLength`] and
+/// [`GenesisRecordError::CreatorNotListed`].
+pub fn check_operator_entries<R: OperatorRole>(
+    listed: &[Identifier],
+    operators: &[R],
+    creator: Identifier,
+) -> Result<(), GenesisRecordError> {
+    if operators.len() != listed.len() {
+        return Err(GenesisRecordError::OperatorEntries {
+            expected: listed.len(),
+            got: operators.len(),
+        });
+    }
+    for (index, operator) in operators.iter().enumerate() {
+        check_role_len(index, operator.role().len())?;
+    }
+    creator_role(listed, operators, creator).map(|_| ())
+}
+
+/// Check 3's clauses that read the operators against `context`, the
+/// parameters `c` holds, in this order: each role a built-in role of the
+/// mode or a role of `c`'s `roles`, `creator`'s role `admin`, then the
+/// governance clauses ([`check_governance`]).
+///
+/// # Errors
+///
+/// [`GenesisRecordError::RoleNotDefined`],
+/// [`GenesisRecordError::CreatorNotListed`] for a `creator` that
+/// [`check_operator_entries`] would refuse,
+/// [`GenesisRecordError::CreatorNotAdmin`] and the errors of
+/// [`check_governance`].
+pub fn check_operator_roles<R: OperatorRole>(
+    listed: &[Identifier],
+    operators: &[R],
+    creator: Identifier,
+    context: &ContextParams,
+) -> Result<(), GenesisRecordError> {
+    for (index, operator) in operators.iter().enumerate() {
+        if !role_defined(context, operator.role()) {
             return Err(GenesisRecordError::RoleNotDefined { index });
         }
     }
-    if creator_role != CREATOR_ROLE {
+    if creator_role(listed, operators, creator)? != CREATOR_ROLE {
         return Err(GenesisRecordError::CreatorNotAdmin);
     }
-    check_governance(listed, &rest.operators, rest.creator, context)
+    check_governance(listed, operators, creator, context)
+}
+
+/// `creator`'s role among operators `listed` with entries `operators`.
+fn creator_role<'a, R: OperatorRole>(
+    listed: &[Identifier],
+    operators: &'a [R],
+    creator: Identifier,
+) -> Result<&'a str, GenesisRecordError> {
+    listed
+        .iter()
+        .zip(operators)
+        .find(|(operator, _)| **operator == creator)
+        .map(|(_, entry)| entry.role())
+        .ok_or(GenesisRecordError::CreatorNotListed)
 }
 
 /// Check 3's governance clauses for operators `listed` with entries
@@ -859,9 +928,9 @@ fn check_fields(
 /// `Threshold`, the policy names 1 to 64 signers and a `threshold` from 1
 /// to their number ([`check_threshold_counts`]), and every signer is an
 /// operator whose role grants `GovernanceVote`.
-pub(super) fn check_governance(
+pub(super) fn check_governance<R: OperatorRole>(
     listed: &[Identifier],
-    operators: &[GenesisOperator],
+    operators: &[R],
     creator: Identifier,
     context: &ContextParams,
 ) -> Result<(), GenesisRecordError> {
@@ -882,7 +951,7 @@ pub(super) fn check_governance(
             })?;
             for (index, signer) in signers.iter().enumerate() {
                 let votes = listed.iter().zip(operators).any(|(operator, entry)| {
-                    signer.0 == operator.to_string() && role_grants_vote(context, &entry.role)
+                    signer.0 == operator.to_string() && role_grants_vote(context, entry.role())
                 });
                 if !votes {
                     return Err(GenesisRecordError::SignerNotVotingOperator { index });
