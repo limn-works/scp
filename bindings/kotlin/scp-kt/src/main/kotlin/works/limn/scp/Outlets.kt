@@ -346,8 +346,9 @@ internal class ScpOffersNamespace(
             rateLimitJson = rateLimit,
         )
 
-    override suspend fun accept(offerJson: String): String =
-        scp.outletInterfaceAccept(handle = handle, interfaceJson = offerJson)
+    override suspend fun accept(offerJson: String): String {
+        return scp.outletInterfaceAccept(handle = handle, interfaceJson = offerJson)
+    }
 
     override suspend fun revoke(interfaceIdHex: String): String =
         scp.outletInterfaceRevoke(handle = handle, interfaceIdHex = interfaceIdHex)
@@ -372,8 +373,9 @@ internal class ScpOutletNamespace(
 
     override val offers: OffersNamespace = ScpOffersNamespace(scp, handle)
 
-    override suspend fun register(definition: OutletDefinition): String =
-        scp.outletRegister(handle = handle, definition = definition)
+    override suspend fun register(definition: OutletDefinition): String {
+        return scp.outletRegister(handle = handle, definition = definition)
+    }
 
     override fun invoke(
         outletId: String,
@@ -412,11 +414,13 @@ internal class ScpOutletNamespace(
     override suspend fun get(outletId: String): RegisteredOutlet =
         RegisteredOutlet.fromTermsJson(scp.outletGet(handle = handle, outletId = outletId))
 
-    override suspend fun list(): List<RegisteredOutlet> =
-        scp.outletList(handle = handle).map(RegisteredOutlet::fromTermsJson)
+    override suspend fun list(): List<RegisteredOutlet> {
+        return scp.outletList(handle = handle).map(RegisteredOutlet::fromTermsJson)
+    }
 
-    override suspend fun verify(outletId: String): OutletVerificationResult =
-        scp.outletVerify(handle = handle, outletId = outletId)
+    override suspend fun verify(outletId: String): OutletVerificationResult {
+        return scp.outletVerify(handle = handle, outletId = outletId)
+    }
 
     override suspend fun deregister(outletId: String) {
         get(outletId)
