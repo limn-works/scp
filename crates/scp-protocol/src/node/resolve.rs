@@ -79,9 +79,12 @@ pub struct ResolutionOutcome {
     /// The candidates this resolution could not retain under R9's bounds;
     /// it equals `Contested`'s `residue` where the verdict is `Contested`.
     pub residue: u32,
-    /// The head digest of each valid branch the resolver retained under R9
+    /// The head digest of each valid branch the resolver retains under R9
     /// and did not adopt, in ascending byte order (`09-security-model.md`
-    /// §9.7.4.3).
+    /// §9.7.4.3). Outside the tied chains of a `Contested` verdict, a branch
+    /// that only an unexhausted source served has no head here, because R9
+    /// retains no such chain (§9.7.4.2 R9), and `sources.unexhausted` names
+    /// that source.
     pub unadopted_heads: Vec<[u8; 32]>,
 }
 
@@ -378,9 +381,11 @@ fn distinct<'u>(urls: impl Iterator<Item = &'u NodeUrl>) -> Vec<NodeUrl> {
 
 /// The head of every suffix `set` retains beside its basis, each once in
 /// ascending byte order: the valid branches the resolver retains under R9
-/// and did not adopt. A branch R9's bounds refuse has no head here and
-/// counts in the residue only, and a losing chain that only an unexhausted
-/// source served has none either, because the classifier never retains it.
+/// and did not adopt (§9.7.4.3). A branch R9's bounds refuse has no head
+/// here and counts in the residue only. Outside the tied chains of a
+/// `Contested` verdict, a chain that only an unexhausted source served has
+/// no head here and counts in no residue, because R9 retains no such chain
+/// (§9.7.4.2 R9).
 fn unadopted_heads(set: &RetentionSet) -> Vec<[u8; 32]> {
     let basis = set.basis().chain().head_digest();
     let heads: BTreeSet<[u8; 32]> = set
