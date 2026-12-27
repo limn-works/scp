@@ -2156,7 +2156,7 @@
     },
     {
       "id": "PUSH-034",
-      "title": "A bridge relay rejects a PUBLISH at the tier 3 push routing ID of a node it brokers",
+      "title": "A node that brokers tier 3 connections rejects a PUBLISH at the tier 3 push routing ID of a target it holds a registration for",
       "gate": "gate-push-relay",
       "priority": "P1",
       "severity": "major",
@@ -2166,7 +2166,7 @@
         "crates/scp-transport/src/relay/bridge.rs",
         "crates/scp-transport/src/native/server.rs"
       ],
-      "description": "Implements **Misdirected registrations** in `10-infrastructure-and-self-hosting.md` \u00a710.7.1 **Tier 3 relays**. A client that sends a tier 3 registration to the bridge relay directly, instead of inside `BRIDGE_DATA`, would otherwise have the bridge relay store the plaintext registration as a blob and deliver the identity's token to any subscriber of that routing ID. The bridge relay already holds both inputs of the tier 3 push routing ID, its own canonical URL and each routing ID registered through `BRIDGE_REGISTER` (\u00a710.12.4), so it computes each ID with PUSH-032's derivation and rejects a PUBLISH at it with `4060` PUSH_REGISTRATION_REJECTED (ADR-004), without verifying a signature. The rule is defense in depth under the relay tenet: the bridge relay is untrusted, and no client relies on it. This story owns bridge-relay PUBLISH handling; the node side is PUSH-032 and PUSH-033. File locations are indicators.",
+      "description": "Implements **Misdirected registrations** in `10-infrastructure-and-self-hosting.md` \u00a710.7.1 **Nodes behind a bridge**. A client that sends a tier 3 registration to the bridge node directly, instead of inside `BRIDGE_DATA`, would otherwise have the bridge node store the plaintext registration as a blob and deliver the identity's token to any subscriber of that routing ID. The bridge node already holds both inputs of the tier 3 push routing ID, its own canonical URL and each routing ID registered through `BRIDGE_REGISTER` (\u00a710.12.4), so it computes each ID with PUSH-032's derivation and rejects a PUBLISH at it with `4060` PUSH_REGISTRATION_REJECTED (ADR-004), without verifying a signature. The rule is defense in depth under the encryption-as-access-control tenet: the bridge node is untrusted, and no client relies on it. This story owns PUBLISH handling on the bridge node; the side of the node behind the bridge is PUSH-032 and PUSH-033. File locations are indicators.",
       "acceptanceCriteria": [
         "A relay whose broker role is enabled and which holds a `BRIDGE_REGISTER` registration for target T rejects a PUBLISH at `SHA-256(\"scp-push-bridge:\" || its own canonical URL || T)` with `4060`, whatever the push role, and a QUERY and a SUBSCRIBE at that ID afterwards return nothing.",
         "After the registration for T ends (the registrant disconnects), a PUBLISH at that ID is stored as an ordinary blob, so the rule covers only targets the relay currently holds.",
