@@ -2206,7 +2206,7 @@ PUSH_SCRIPTS = {
 # Gradle tasks a push step may run: compiles, packaging, installs, and dependency
 # resolution. A verification task (test, check, lint, detekt, ktlint) matches none.
 GRADLE_TASK = re.compile(
-    r"(?:^|:)(?:compile\w*|assemble\w*|\w*[Cc]lasses|jar|installDist|warmDependencyCache)$"
+    r"(?:^|:)(?:compile\w*|assemble\w*|\w*[Cc]lasses|jar|\w*Jar|installDist|warmDependencyCache)$"
 )
 PYTHON_PROGRAMS = frozenset({"python", "python3", "python3.12"})
 # A job a push runs that writes no cache and that no writer needs, mapped to the needed

@@ -3283,11 +3283,15 @@ jobs:
   # rust-test enables `scp-ffi-uniffi/testing` and runs each of them there,
   # exactly as it did before.
   rust-build-uniffi-production:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / build + fail-closed test (uniffi production config, ${{ matrix.leg }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -3320,6 +3324,9 @@ jobs:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Lint every uniffi target in production config
         if: matrix.leg == 'lint'
         run: |
@@ -4056,7 +4063,7 @@ jobs:
   # scripts/tests/ci-gate/ci_gate_selftest.py
   # reports a producer whose key drops one of the file inputs above.
   pyo3-module:
-    needs: changes
+    needs: [changes, crate-snapshots]
     # GitHub skips a job whose `needs` holds a skipped job, so a producer selected by
     # anything narrower than the union of its consumers' conditions would turn a
     # consumer that was supposed to run into a skip. The `ci` aggregator evaluates
@@ -4073,6 +4080,10 @@ jobs:
     name: Bridge artifact / PyO3 module (linux)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -4143,11 +4154,15 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/crate-snapshot
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Build PyO3 native module
         if: steps.artifact-cache.outputs.cache-hit != 'true'
+        working-directory: bindings/python
         run: |
-          source .venv/bin/activate
-          cd bindings/python
+          source ../../.venv/bin/activate
           # `testing` forwards `scp-dht/testing`, which compiles the in-memory
           # DHT seam (`FfiDhtClient::InMemory`) the co-located multi-party tests
           # rely on to resolve each participant's DID within one process. Without
@@ -4426,7 +4441,7 @@ jobs:
           key: ${{ steps.artifact-cache.outputs.cache-primary-key }}
 
   pyo3-module-macos:
-    needs: changes
+    needs: [changes, crate-snapshots]
     # bridge-parity-swift is the only consumer.
     # An Ubuntu build cannot serve it: a Python extension module is a native shared
     # object, and the one job pyo3-module publishes is an ELF `.so` built against
@@ -4439,6 +4454,10 @@ jobs:
     name: Bridge artifact / PyO3 module (macOS)
     runs-on: macos-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -4494,11 +4513,15 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/crate-snapshot
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Build PyO3 native module
         if: steps.artifact-cache.outputs.cache-hit != 'true'
+        working-directory: bindings/python
         run: |
-          source .venv/bin/activate
-          cd bindings/python
+          source ../../.venv/bin/activate
           maturin develop --profile ci-bridge --features testing
       - name: Upload PyO3 native module
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -4680,7 +4703,7 @@ jobs:
   # compiled every dependency on every run, 270 to 309 s. A push to `main` runs
   # it and writes the `python-wheel` entry; every other run restores it.
   python-wheel-build:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.rust == 'true' ||
@@ -4688,6 +4711,10 @@ jobs:
     name: Python / wheel (vendored OpenSSL)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     # Job-level, so the cache step's key holds it: RUSTFLAGS changes every artifact.
     env:
       RUSTFLAGS: "-D warnings"
@@ -4710,6 +4737,9 @@ jobs:
           shared-key: python-wheel
           save-if: false
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Install maturin
         run: python3.12 -m pip install --require-hashes -r .github/requirements/maturin.txt
       # No --features, no --manifest-path and no --release: maturin reads the
@@ -4892,7 +4922,7 @@ jobs:
     # The suite and the type check read `src/wasm`, the glue of the release build, which
     # job scaffold-typescript-web-check builds on every change that selects this job. This
     # job builds the test wasm meanwhile; it built both in a row, about 75 s each.
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.typescript-wasm == 'true'
     name: TypeScript-wasm / check + lint + test
     runs-on: ubuntu-latest
@@ -4928,6 +4958,9 @@ jobs:
           shared-key: wasm32
           save-if: false
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       # wasm-pack downloads wasm-bindgen from GitHub unchecked unless PATH holds the
       # version Cargo.lock names, and wasm-opt unless PATH holds one
       # (src/install/mod.rs:55-90 and src/wasm_opt.rs at 0.14.0). taiki-e checks both
@@ -4989,7 +5022,7 @@ jobs:
   # and is verified against `cargo tree -p scp-client-wasm -e no-dev`, so ORing
   # on it reuses one enumeration instead of copying it into a second place.
   scaffold-typescript-web-check:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.scaffold-typescript-web == 'true' ||
@@ -4997,6 +5030,10 @@ jobs:
     name: TypeScript-web scaffold / build wasm dep + guards + check + lint + build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -5024,6 +5061,9 @@ jobs:
           shared-key: wasm32
           save-if: false
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       # wasm-pack downloads wasm-bindgen from GitHub unchecked unless PATH holds the
       # version Cargo.lock names, and wasm-opt unless PATH holds one
       # (src/install/mod.rs:55-90 and src/wasm_opt.rs at 0.14.0). taiki-e checks both
@@ -5750,11 +5790,15 @@ jobs:
   # scripts/uniffi-bindgen.sh builds uniffi-bindgen from tools/uniffi-bindgen, which
   # compiles the `uniffi` crate alone, not scp-ffi-uniffi for the host.
   uniffi-cdylib-android:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.kotlin == 'true'
     name: Bridge artifact / UniFFI cdylib + Kotlin bindings (android x86_64)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -5803,6 +5847,9 @@ jobs:
             . -> target
             tools/uniffi-bindgen -> target
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Build the UniFFI cdylib for the emulator
         run: |
           set -euo pipefail

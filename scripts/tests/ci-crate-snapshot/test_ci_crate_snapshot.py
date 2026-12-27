@@ -80,6 +80,10 @@ class CompileOnly(unittest.TestCase):
             "cargo build -p a": ["cargo", "build", "-p", "a"],
             "cargo metadata": None,
             "maturin build --release": ["maturin", "build", "--release"],
+            "maturin develop --features a": ["maturin", "build", "--compatibility", "linux", "--auditwheel", "skip", "--features", "a"],
+            "bun run build:wasm:test": ["bun", "run", "build:wasm:test"],
+            "bun run build": ["bun", "run", "build:wasm"],
+            "bun run build:bundle": None,
             "bash scripts/check-standalone-crates.sh --only lint": [
                 "bash",
                 "scripts/check-standalone-crates.sh",
