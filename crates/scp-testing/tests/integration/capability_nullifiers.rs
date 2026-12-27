@@ -1,14 +1,15 @@
 //! Two gates over the implementations of SCP's production-capability traits,
 //! in every crate a shipped artifact links. They make different claims.
 //!
-//! - **The inventory is the control** (G1 step 4). Every implementation of a
-//!   registered trait that a shipped crate's source can produce is a record in
-//!   `ratchet/capability-impl-inventory.json` with its trait, type, gating and
-//!   the methods it defines, and a production record carries a classification
-//!   and a reason that a reviewer reads. The claim holds by construction: the
-//!   walk reaches every position where Rust source can hold or emit such an
-//!   implementation, and a position the walk cannot read is itself a frozen
-//!   record (see *Positions the walk cannot read*).
+//! - **The inventory** (G1 step 4). Every hand-written
+//!   `impl <registered trait> for <type>` in a shipped crate's source, written
+//!   with a path the walk resolves, is a classified record in
+//!   `ratchet/capability-impl-inventory.json`, and a change to that set fails
+//!   until someone classifies it. A record carries the impl's trait, type,
+//!   gating and the methods it defines, and a production record carries a
+//!   classification and a reason that a reviewer reads. Outside that set the
+//!   inventory is an indicator: only the compiler's own list of implementations
+//!   holds them all, and *What the walk does not see* lists the gaps.
 //! - **The detector is an indicator** (G1 step 3). It flags the body forms an
 //!   honest stand-in takes: a method of a registered trait, in a production
 //!   impl or in the trait's own default, that returns its accepting answer
@@ -116,7 +117,7 @@
 //! equals what shipped artifacts reach, so a crate added to a shipped graph
 //! widens both gates here with no edit. A `mod` declaration the walk cannot
 //! resolve fails the scan rather than dropping the subtree. Within a file the
-//! walk is one `syn::visit::Visit` that reaches every impl, trait, module and
+//! walk is one `syn::visit::Visit` that reaches every written impl, trait, module and
 //! macro at any depth: inside a block, a `let` initializer, a closure, an
 //! `async` block, a match arm, or the method body of an inherent impl.
 //!
@@ -141,6 +142,21 @@
 //!
 //! The scan also fails on a production macro invocation whose tokens hold a
 //! written `impl <registered trait> for`.
+//!
+//! # What the walk does not see
+//!
+//! - An implementation a procedural macro of another package emits. On main,
+//!   `#[uniffi::export(callback_interface)]` marks `KeyCustodyProvider`,
+//!   `StorageProvider`, `PushProvider`, `DeviceAttestationProvider` and
+//!   `CredentialBlobProvider`, and uniffi generates one forwarding
+//!   implementation of each.
+//! - An implementation written against an alias, a renamed re-export or a
+//!   renamed Cargo dependency of a registered trait.
+//! - An implementation in a file where two `use` items bind one name.
+//! - A `macro_rules!` that spells the trait as a repetition, or one invoked
+//!   under another name.
+//! - A `cfg` that a build script or `RUSTFLAGS` sets.
+//! - `cfg_attr` and `cfg!`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -629,10 +645,12 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
     },
 ];
 
-/// Registered traits with no impl a production build compiles. Each is either
-/// a foreign-implemented callback interface (the SDK consumer writes the impl
-/// in Swift, Kotlin or TypeScript) or a capability whose only arm is
-/// `testing`-gated. A name leaving this list, or a registered name with no
+/// Registered traits with no hand-written implementation a production build
+/// compiles. Each is either a foreign-implemented callback interface (the SDK
+/// consumer writes the implementation in Swift, Kotlin or TypeScript, and for
+/// the five marked `#[uniffi::export(callback_interface)]` uniffi generates a
+/// forwarding implementation the walk does not see) or a capability whose only
+/// arm is `testing`-gated. A name leaving this list, or a registered name with no
 /// production impl that is not on it, fails `registry_resolves_in_the_scanned_tree`.
 const TRAITS_WITHOUT_PRODUCTION_IMPLS: &[&str] = &[
     "CredentialBlobProvider",
@@ -2100,7 +2118,7 @@ fn is_include_macro(path: &syn::Path) -> bool {
     })
 }
 
-/// The walk over one file: one `syn::visit::Visit` that reaches every impl,
+/// The walk over one file: one `syn::visit::Visit` that reaches every written impl,
 /// trait, module and macro at any depth, carrying the gating of every
 /// enclosing item, statement and expression.
 struct FileWalk<'a> {
@@ -3729,7 +3747,7 @@ fn walk_fails_on_an_included_file_that_includes_itself() {
 }
 
 // ---------------------------------------------------------------------------
-// Walk fixtures: every position, at any depth
+// Walk fixtures: hand-written impls at any depth
 // ---------------------------------------------------------------------------
 
 /// A constant-success `Storage` impl, for the depth fixtures to nest.
