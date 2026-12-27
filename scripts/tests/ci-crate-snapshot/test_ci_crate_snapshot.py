@@ -71,14 +71,13 @@ def git(root: pathlib.Path, *arguments: str) -> None:
 
 class CompileOnly(unittest.TestCase):
     def test_each_command_form(self):
-        json_flag = "--message-format=json"
         for line, expected in {
-            "cargo nextest run --no-tests=fail -p a --lib -E 'test(x) | test(y)'": ["cargo", "test", "-p", "a", "--lib", "--no-run", json_flag],
-            "  cargo test -p a --features b": ["cargo", "test", "-p", "a", "--features", "b", "--no-run", json_flag],
-            "cargo test -p a -- --ignored": ["cargo", "test", "-p", "a", "--no-run", json_flag],
-            "cargo test -p a --doc": ["cargo", "test", "-p", "a", "--doc", json_flag, "--", "--list"],
-            "cargo clippy -p a -- -D warnings": ["cargo", "clippy", "-p", "a", json_flag, "--", "-D", "warnings"],
-            "cargo build -p a": ["cargo", "build", "-p", "a", json_flag],
+            "cargo nextest run --no-tests=fail -p a --lib -E 'test(x) | test(y)'": ["cargo", "test", "-p", "a", "--lib", "--no-run"],
+            "  cargo test -p a --features b": ["cargo", "test", "-p", "a", "--features", "b", "--no-run"],
+            "cargo test -p a -- --ignored": ["cargo", "test", "-p", "a", "--no-run"],
+            "cargo test -p a --doc": ["cargo", "test", "-p", "a", "--doc", "--", "--list"],
+            "cargo clippy -p a -- -D warnings": ["cargo", "clippy", "-p", "a", "--", "-D", "warnings"],
+            "cargo build -p a": ["cargo", "build", "-p", "a"],
             "cargo metadata": None,
             "maturin build --release": ["maturin", "build", "--release"],
             "bash scripts/check-standalone-crates.sh --only lint": [
@@ -87,6 +86,7 @@ class CompileOnly(unittest.TestCase):
                 "--only",
                 "lint",
             ],
+            "bash scripts/check-examples-compile.sh": ["bash", "scripts/check-examples-compile.sh"],
             "bash scripts/tests/standalone-crates/run-tests.sh": None,
             "echo cargo test": None,
             "cargo-deny check": None,

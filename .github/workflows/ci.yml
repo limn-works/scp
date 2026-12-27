@@ -3472,11 +3472,15 @@ jobs:
   # none of their intra-doc links and `cargo test --doc` compiles none of their
   # doctests.
   rust-doctest:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / doctest
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -3505,6 +3509,9 @@ jobs:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Run doc tests
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"

@@ -6,7 +6,7 @@ compiled all of them again, whatever its change touched. Compiling scp-testing's
 four cores took 93 s that way and 21 s with the other crates' libraries already built.
 
   save     Each job of .github/workflows/crate-snapshot.yml runs it for one ci.yml job leg.
-           It compiles that leg's own cargo commands and writes the library units they use,
+           It compiles that leg's own cargo commands and writes the units of our crates,
            with the git blob of every tracked file those were built from, to an archive.
   locate   ci.yml's crate-snapshots job runs it once per run. It prints the artifact id of every
            archive the newest finished crate-snapshot.yml run on `main` uploaded, as JSON.
@@ -28,8 +28,10 @@ above it compile again. Cargo itself still compares features, profile, compiler,
 dependency versions, and rebuilds a unit whose inputs differ in any of them.
 
 `save` leaves out every workspace package with a build script, because what a script reads
-is not always declared, and every test, example and binary unit, which are large and are
-the units a job links itself. It takes each leg's commands from ci.yml, so an edited
+is not always declared, and every linked test, example and binary, which are large and
+which a job links itself. A leg that only checks its crates links none, so its snapshot
+holds its tests and examples too. rust-cache restored no unit of a workspace crate, so each
+one `save` finds was compiled by the leg's own commands. It takes each leg's commands from ci.yml, so an edited
 command changes the archive without a second edit.
 
 With `--tree`, `save` keeps every library under one target directory, third-party ones
@@ -65,13 +67,7 @@ MANIFEST = "ci-crate-snapshot.json"
 # Any date before the archive's build serves; this one is recognizable in a listing.
 PAST = 978307200
 CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
-# Cargo 1.98 writes a library to `<profile>/deps/` and its fingerprint to
-# `<profile>/.fingerprint/<package>-<hash>/`; 1.100 writes both under one directory,
-# `<profile>/build/<package>/<hash>/`.
-SHARED_LAYOUT = re.compile(r"^(?P<profile>.+)/deps/lib(?P<library>\w+)-(?P<hash>[0-9a-f]{16})\.rmeta$")
-UNIT_LAYOUT = re.compile(r"^(?P<unit>.+/build/[^/]+/[0-9a-f]{16})/out/lib\w+-[0-9a-f]{16}\.rmeta$")
 UNIT_PARENTS = {".fingerprint", "build"}
-LIBRARY_KINDS = {"lib", "rlib"}
 
 
 def run(*command: str, cwd: Path) -> str:
@@ -112,7 +108,7 @@ def compile_only(line: str) -> list[str] | None:
     None for a line that is no compile. `cargo nextest run` compiles through
     `cargo test --no-run`, so that is what stands in for it here.
     """
-    if re.match(r"\s*(maturin build|bash scripts/check-standalone-crates\.sh)\s", line):
+    if re.match(r"\s*(maturin build|bash scripts/(check-standalone-crates|check-examples-compile)\.sh)(\s|$)", line):
         return shlex.split(line, comments=True)
     if not re.match(r"\s*cargo\s", line):
         return None
@@ -138,7 +134,7 @@ def compile_only(line: str) -> list[str] | None:
             before, after = [*before, "--no-run"], []
     if any("$" in word for word in before):
         raise SystemExit(f"::error::cannot resolve the shell variable in `{line.strip()}`")
-    return ["cargo", *before, "--message-format=json", *after]
+    return ["cargo", *before, *after]
 
 
 def leg_commands(workflow: Path, name: str) -> list[Command]:
@@ -183,37 +179,34 @@ def leg_commands(workflow: Path, name: str) -> list[Command]:
     return found[0]
 
 
-def library_metadata(messages: str, members: set[str]) -> set[str]:
-    """The `.rmeta` path of each member library cargo reported, built or already fresh."""
-    found = set()
-    for line in messages.splitlines():
-        if not line.startswith("{"):
-            continue
-        message = json.loads(line)
-        if (
-            message.get("reason") == "compiler-artifact"
-            and message["package_id"] in members
-            and not message["profile"]["test"]
-            and LIBRARY_KINDS & set(message["target"]["kind"])
-        ):
-            found |= {name for name in message["filenames"] if name.endswith(".rmeta")}
-    return found
+def is_program(path: Path) -> bool:
+    """Whether a unit's output is an executable or its debugging symbols."""
+    return path.suffix in (".exe", ".pdb") or (not path.suffix and bool(path.stat().st_mode & 0o111))
 
 
-def unit_files(metadata: str) -> list[Path]:
-    """Every file of the library unit that wrote `metadata`: its fingerprint and outputs."""
-    if match := UNIT_LAYOUT.match(metadata):
-        return sorted(path for path in Path(match["unit"]).rglob("*") if path.is_file())
-    match = SHARED_LAYOUT.match(metadata)
-    if not match:
-        raise SystemExit(f"::error::cargo wrote {metadata}, a layout this script does not know")
-    profile, library, digest = Path(match["profile"]), match["library"], match["hash"]
-    fingerprints = list((profile / ".fingerprint").glob(f"*-{digest}"))
-    if len(fingerprints) != 1:
-        raise SystemExit(f"::error::{len(fingerprints)} fingerprints name unit {library}-{digest}, not 1")
-    outputs = [f"lib{library}-{digest}.rlib", f"lib{library}-{digest}.rmeta", f"{library}-{digest}.d"]
-    files = [*sorted(fingerprints[0].iterdir()), *(profile / "deps" / output for output in outputs)]
-    return [path for path in files if path.is_file()]
+def unit_files(target: Path, member: str) -> list[Path]:
+    """The fingerprint and outputs of each unit of one package that is not a linked program.
+
+    Cargo 1.98 writes a unit's outputs to `<profile>/deps/` and its fingerprint to
+    `<profile>/.fingerprint/<package>-<hash>/`; 1.100 writes both under one directory,
+    `<profile>/build/<package>/<hash>/`. A profile directory sits in the target directory
+    or in one named after a target triple.
+    """
+    files = []
+    digits = "[0-9a-f]" * 16
+    for depth in ("*", "*/*"):
+        for fingerprint in sorted(target.glob(f"{depth}/.fingerprint/{member}-{digits}")):
+            digest = fingerprint.name[-16:]
+            outputs = [
+                path for path in (fingerprint.parents[1] / "deps").glob(f"*-{digest}*") if not is_program(path)
+            ]
+            if any(path.suffix == ".rmeta" for path in outputs):
+                files += [*fingerprint.iterdir(), *outputs]
+        for unit in sorted(target.glob(f"{depth}/build/{member}/{digits}")):
+            found = [path for path in unit.rglob("*") if path.is_file() and not is_program(path)]
+            if any(path.suffix == ".rmeta" for path in found):
+                files += found
+    return files
 
 
 def write_archive(archive: Path, manifest: bytes, target: Path, files: list[Path]) -> None:
@@ -241,7 +234,7 @@ def tree_files(tree: Path, scripted: set[str]) -> list[Path]:
             continue
         # A build script's own `out` directory has no `fingerprint` beside it in either.
         linked = path.parent.name == "deps" or (path.parent.name == "out" and (path.parents[1] / "fingerprint").is_dir())
-        if linked and (path.suffix in (".exe", ".pdb") or (not path.suffix and path.stat().st_mode & 0o111)):
+        if linked and is_program(path):
             continue
         kept.append(path)
     return kept
@@ -252,31 +245,27 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
     target = root.resolve() / "target"
     metadata = json.loads(run("cargo", "metadata", "--no-deps", "--format-version", "1", cwd=root))
     scripted = {
-        package["name"]: package["id"]
+        package["name"]
         for package in metadata["packages"]
         if any("custom-build" in built["kind"] for built in package["targets"])
     }
-    members = set(metadata["workspace_members"]) - set(scripted.values())
+    members = sorted({package["name"] for package in metadata["packages"]} - scripted)
     manifest = json.dumps({"files": tracked_blobs(root)}).encode()
-    units: set[str] = set()
     for command in commands:
         print("+", shlex.join(command.argv), flush=True)
         built = subprocess.run(
             command.argv,
             cwd=root / command.directory,
             env=os.environ | dict(command.environment),
-            stdout=None if tree else subprocess.PIPE,
-            text=True,
             check=False,
         )
         if built.returncode:
             print(f"::error::{command.argv[0]} exited {built.returncode}")
             return 1
-        units |= library_metadata(built.stdout or "", members)
     if tree:
-        files = tree_files((root / tree).resolve(), set(scripted))
+        files = tree_files((root / tree).resolve(), scripted)
     else:
-        files = [path for unit in sorted(units) for path in unit_files(unit)]
+        files = [path for member in members for path in unit_files(target, member)]
     if not files:
         print(f"::error::the commands of {name} build no library `save` keeps")
         return 1

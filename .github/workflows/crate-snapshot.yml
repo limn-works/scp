@@ -1,7 +1,7 @@
 name: Crate snapshot
 
 # Compiles the workspace's own crates on each push to `main`, once per ci.yml job leg named
-# below, and uploads the library units each leg uses. rust-cache keeps third-party crates
+# below, and uploads the units each leg compiles. rust-cache keeps third-party crates
 # only, so without a snapshot every job of every run compiles all of ours again.
 # ./.github/actions/crate-snapshot restores one, and scripts/ci-crate-snapshot.py states
 # what it holds and why cargo still rebuilds everything a change reaches.
@@ -61,9 +61,12 @@ jobs:
           - { name: rust-test-prose, group: workspace-debug, os: ubuntu-latest }
           - { name: uniffi-cdylib-linux, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-workspace, group: workspace-check, os: ubuntu-latest }
+          - { name: rust-doctest, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-clippy-examples, group: clippy-examples, os: ubuntu-latest }
           - { name: rust-clippy-packages-network, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-push, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-node-lib, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-test-optional-features-node-transport, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-network, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-push, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-node-relay, group: optional-features, os: ubuntu-latest }
