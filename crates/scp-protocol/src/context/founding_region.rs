@@ -184,7 +184,9 @@ pub(crate) fn region_fields(
         genesis_record: genesis.encode().to_vec(),
         governance_state: GovernanceStateValue::decode(state.governance_state_value())?,
         governance_policy: canonical(&params.governance)?,
-        capability_ceiling: canonical(&ceiling)?,
+        capability_ceiling: ceiling
+            .rfc8785_form()
+            .map_err(|_| FoundingRegionError::NoRfc8785Form)?,
         economic_policy: state.economic_policy_value().to_vec(),
         key_positions: founding_positions_form(positions)
             .map_err(|(field, value)| FoundingRegionError::UnsafeInteger { field, value })?,

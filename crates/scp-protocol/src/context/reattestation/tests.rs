@@ -92,6 +92,7 @@ impl Ctx {
             position,
             entry_digest,
             posts,
+            &self.set,
             &self.states()?,
         )?)
     }
@@ -337,18 +338,26 @@ fn reattestation_under_host_key_refused() -> TestResult {
 }
 
 /// Entries 3 to 5 signed under a host key its operator later marks
-/// `Compromised`: log-anchored acceptance outside first-seen refuses entry
-/// 4, and a counted re-attestation of entry 5 covers 3 to 5.
+/// `Compromised`, and a re-attestation of entry 5 that `verify` counts
+/// before the mark. The operator then marks that host key and the `#active`
+/// key that signed its post `Compromised`: log-anchored acceptance outside
+/// first-seen refuses entry 4, a fresh `verify` of the same re-attestation
+/// refuses it, and the re-attestation counted before the mark still covers
+/// entries 3 to 5, and only those entries.
 #[test]
 fn covered_entry_under_later_compromised_key_accepted() -> TestResult {
     let mut c = ctx()?;
     let entries = c.chain(3, POSITION)?;
     let in_force = c.in_force(4, 1)?;
+    let last = entries.last().ok_or("no entries")?;
+    let reattestation = c.both(POSITION, last.entry_digest())?;
+    let counted = c.verify(&reattestation, FirstSeen::Unrecorded)??;
     let host = c.ops[0].host.0;
     c.ops[0].id = c.ops[0]
         .id
         .clone()
-        .drop_host(host, KeyCondition::Compromised)?;
+        .drop_host(host, KeyCondition::Compromised)?
+        .rotate_dropping(0x1a, KeyCondition::Compromised)?;
     let states = c.states()?;
     let entry = &entries[1];
     assert_eq!(
@@ -368,14 +377,39 @@ fn covered_entry_under_later_compromised_key_accepted() -> TestResult {
             threshold: 2
         })
     );
+    assert_eq!(
+        c.verify(&reattestation, FirstSeen::Unrecorded)?,
+        Err(ONE_OF_TWO)
+    );
+    let covered = counted.covers(&entries)?;
+    for entry in &entries {
+        assert!(covered.covers_entry(entry.fields().position, &entry.entry_digest()));
+    }
+    assert!(!covered.covers_entry(POSITION + 1, &fixture("reattestation item 6")));
+    assert_eq!(covered.genesis_hash(), &c.genesis_hash);
+    Ok(())
+}
+
+/// A different entry at a covered position is not covered: the
+/// re-attestation covers the entries `covers` checked, not their positions.
+#[test]
+fn covered_entries_refuse_another_entry_at_a_covered_position() -> TestResult {
+    let c = ctx()?;
+    let entries = c.chain(3, POSITION)?;
     let last = entries.last().ok_or("no entries")?;
     let counted = c.verify(
         &c.both(POSITION, last.entry_digest())?,
         FirstSeen::Unrecorded,
     )??;
     let covered = counted.covers(&entries)?;
-    assert_eq!((covered.first(), covered.last()), (3, POSITION));
-    assert_eq!(covered.genesis_hash(), &c.genesis_hash);
+    let other = c.entry(
+        4,
+        fixture("reattestation other item 4"),
+        entries[0].entry_digest(),
+    )?;
+    assert_ne!(other.entry_digest(), entries[1].entry_digest());
+    assert!(covered.covers_entry(4, &entries[1].entry_digest()));
+    assert!(!covered.covers_entry(4, &other.entry_digest()));
     Ok(())
 }
 
@@ -398,7 +432,9 @@ fn uncovered_entry_under_compromised_key_refused() -> TestResult {
         FirstSeen::Unrecorded,
     )??;
     assert_eq!(counted.covers(&entries), Err(ReattestError::EndsElsewhere));
-    assert_eq!(counted.covers(&entries[..3])?.last(), POSITION);
+    let covered = counted.covers(&entries[..3])?;
+    assert!(covered.covers_entry(POSITION, &entries[2].entry_digest()));
+    assert!(!covered.covers_entry(POSITION + 1, &entries[3].entry_digest()));
     let after = &entries[3];
     assert_eq!(
         accept_record(
@@ -605,7 +641,8 @@ struct MoveCase {
 
 fn move_case() -> TestResult<MoveCase> {
     let mut c = ctx()?;
-    let in_force = c.in_force(CHAIN_HEAD, 1)?;
+    // In force at the move record's position, before the move applies.
+    let in_force = c.in_force(CHAIN_HEAD + 1, 1)?;
     let old_hosts = [c.ops[0].host.0, c.ops[1].host.0];
     let old_heads = [c.ops[0].id.head, c.ops[1].id.head];
     for (op, new) in c.ops.iter_mut().zip([(0x1a, 0x1b), (0x2a, 0x2b)]) {
@@ -865,7 +902,7 @@ fn signable_move_refuses_not_ordered_above() -> TestResult {
         m.c.ops[1]
             .assignment(&m.c.genesis_hash, 5)?
             .verify_anchored(&m.c.genesis, &m.c.ops[1].state()?)?,
-        CHAIN_HEAD,
+        CHAIN_HEAD + 1,
     );
     let item = MoveCase::move_item(m.newest.to_vec())?;
     let entry = m.entry_over(&item, m.old_signers())?;
@@ -1048,5 +1085,78 @@ fn head_reattest_digest_matches_vector_123() -> TestResult {
         )?;
         verify_prehash_strict(&active.public_key(), &computed, &sig.signature)?;
     }
+    Ok(())
+}
+
+/// An assignment in force at another position than the move record's, or
+/// of another context, is refused before any carried assignment is read.
+#[test]
+fn signable_move_refuses_in_force_elsewhere() -> TestResult {
+    let m = move_case()?;
+    let item = MoveCase::move_item(m.newest.to_vec())?;
+    let entry = m.entry_over(&item, m.old_signers())?;
+    let at_head = m.c.in_force(CHAIN_HEAD, 1)?;
+    let other_genesis = HeldGenesis::for_testing(fixture("another genesis"));
+    let mut other_context = m.in_force.clone();
+    other_context[1] = AssignmentInForce::for_testing(
+        m.c.ops[1]
+            .assignment(&fixture("another genesis"), 1)?
+            .verify_anchored(&other_genesis, &m.c.ops[1].state()?)?,
+        CHAIN_HEAD + 1,
+    );
+    for in_force in [&at_head, &other_context] {
+        assert_eq!(
+            m.signable(
+                &entry,
+                &item,
+                (CHAIN_HEAD, MoveCase::head_digest()),
+                &m.newest[0],
+                in_force
+            )?,
+            Err(SignRefusal::InForceElsewhere)
+        );
+    }
+    Ok(())
+}
+
+/// Posts from 17 identities, of which 3 are the operator set's, assemble
+/// into the 3 operators' entries: a post from outside the set is dropped
+/// before the `MAX_OPERATORS` bound applies, and never appears.
+#[test]
+fn assemble_drops_posts_from_outside_the_operator_set() -> TestResult {
+    let posters = (0..17u8)
+        .map(|i| TestOperator::new(0x08 + i * 8))
+        .collect::<TestResult<Vec<_>>>()?;
+    let genesis_hash = fixture("reattestation genesis");
+    let genesis = HeldGenesis::for_testing(genesis_hash);
+    let mut operators: Vec<Identifier> =
+        posters.iter().take(3).map(TestOperator::operator).collect();
+    operators.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let set = OperatorSet::new(2, &operators, operators[0])?;
+    let states = OperatorStates::new(
+        posters
+            .iter()
+            .map(TestOperator::state)
+            .collect::<TestResult<Vec<_>>>()?,
+    )?;
+    let digest = fixture("reattested entry");
+    let posts = posters
+        .iter()
+        .map(|op| {
+            let operator = op.operator();
+            let signed =
+                head_reattest_digest(&genesis_hash, POSITION, &digest, &operator, &op.id.head);
+            Ok(ReattestPost {
+                position: POSITION,
+                entry_digest: digest,
+                operator,
+                key_state_head: op.id.head,
+                signature: sign_prehash_rfc6979(&key(op.active), &signed)?,
+            })
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    let assembled = HeadReattestation::assemble(&genesis, POSITION, digest, &posts, &set, &states)?;
+    let named: Vec<Identifier> = assembled.sigs().iter().map(|sig| sig.operator).collect();
+    assert_eq!(named, operators);
     Ok(())
 }

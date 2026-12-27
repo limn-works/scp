@@ -1117,3 +1117,55 @@ fn assignment_of_other_context_refused() -> TestResult {
     ));
     Ok(())
 }
+
+/// Records out of strictly ascending position order are refused, also two
+/// records at one position.
+#[test]
+fn records_out_of_order_refused() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    let change = ContextRecord::HostChange(assignment_of(&operators[0], 1, 1)?);
+    for records in [[(3, &change), (1, &start)], [(1, &start), (1, &change)]] {
+        assert_eq!(
+            in_force(&operators, &records, 3).err(),
+            Some(InForceError::RecordsOutOfOrder)
+        );
+    }
+    Ok(())
+}
+
+/// A start record at a position other than 1, and a second start record
+/// after the first, are refused.
+#[test]
+fn start_not_at_position_one_refused() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    assert_eq!(
+        in_force(&operators, &[(2, &start)], 2).err(),
+        Some(InForceError::StartNotAtPositionOne)
+    );
+    assert_eq!(
+        in_force(&operators, &[(1, &start), (3, &start)], 3).err(),
+        Some(InForceError::StartNotAtPositionOne)
+    );
+    Ok(())
+}
+
+/// A host-change record carrying an assignment of an identity outside the
+/// operator set is refused.
+#[test]
+fn host_change_of_non_operator_refused() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    let outsider = InForceOperator {
+        id: incept(0x61, 0x62, 0x63)?.install_hosts(&[(0x64, 0x65)])?,
+        active: 0x62,
+        hosts: [(0x64, 0x65), (0x64, 0x65)],
+    };
+    let change = ContextRecord::HostChange(assignment_of(&outsider, 1, 0)?);
+    assert_eq!(
+        in_force(&operators, &[(1, &start), (3, &change)], 3).err(),
+        Some(InForceError::NotGenesisOperator)
+    );
+    Ok(())
+}

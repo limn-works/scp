@@ -1000,3 +1000,65 @@ fn vector_123_drop_proof_bytes_and_evidence_hash() -> TestResult {
     assert_eq!(Evidence::decode(&bytes)?, evidence);
     Ok(())
 }
+
+/// `Evidence::verify` on `evidence` in Vector 101's context with no
+/// operator state: every check before the count passes, and the first
+/// record counts no signature.
+fn verify_without_states(evidence: &Evidence) -> TestResult<EvidenceVerifyError> {
+    use crate::context::acceptance::OperatorStates;
+    use crate::context::genesis::{OperatorSet, PairCheck};
+    use crate::context::submission::HeldGenesis;
+    let [(member, _), (admin, _)] = crate::context::test_fixtures::vector_111_signers()?;
+    let set = OperatorSet::new(2, &[member.operator, admin.operator], admin.operator)?;
+    let states = OperatorStates::new(Vec::new())?;
+    let held = HeldGenesis::for_testing(crate::context::test_fixtures::vector_101_genesis_hash()?);
+    match evidence.verify(EvidenceCheck {
+        genesis: &held,
+        operator_set: &set,
+        operator_states: &states,
+        first_seen: FirstSeenRecords::default(),
+        pair: PairCheck::NotAPair,
+    }) {
+        Ok(_) => Err("evidence verified with no operator state".into()),
+        Err(error) => Ok(error),
+    }
+}
+
+/// Spec 25 Vectors 109 and 123 (b) pass every verifier check that reads no
+/// key-event log: the equivocation's context and position, and the drop's
+/// position, differing item hash, SHA-256 of `s` and `s`'s kind. With no
+/// operator state the first record counts no signature, which no earlier
+/// check reaches.
+#[test]
+fn vector_109_and_123_proofs_reach_the_count() -> TestResult {
+    use crate::context::test_fixtures::{VECTOR_117_MESSAGE_RECEIPT_BODY, spec_bytes};
+    let equivocation = Evidence::equivocation(
+        signed_vector_entry(7, "equivocation item a", "equivocation previous entry")?,
+        signed_vector_entry(7, "equivocation item b", "equivocation previous entry")?,
+        vector_111_tail()?,
+    )?;
+    let drop = Evidence::Drop(DropEvidence::new(
+        hex::decode(VECTOR_117_MESSAGE_RECEIPT_BODY)?,
+        signed_vector_entry(10, "drop item", "drop previous entry")?,
+        spec_bytes("application message submission (333 bytes):")?,
+        vector_111_tail()?,
+    )?);
+    for (evidence, record) in [
+        (equivocation, EvidenceRecord::E1),
+        (drop, EvidenceRecord::Receipt),
+    ] {
+        let error = verify_without_states(&evidence)?;
+        assert!(
+            matches!(
+                error,
+                EvidenceVerifyError::BelowThreshold {
+                    record: counted_record,
+                    counted: 0,
+                    threshold: 2,
+                } if counted_record == record
+            ),
+            "{error:?}"
+        );
+    }
+    Ok(())
+}

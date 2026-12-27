@@ -42,13 +42,43 @@ pub struct EvidenceCheck<'a> {
     pub operator_set: &'a OperatorSet,
     /// The member's adopted key state of each signer.
     pub operator_states: &'a OperatorStates,
-    /// Whether the member holds its first-seen record for the evidence
-    /// (`09-security-model.md` §9.7.1), which alone lets a signature under a
-    /// host key its operator's log marks `Compromised` attribute misconduct.
-    pub first_seen: FirstSeen,
+    /// The member's first-seen records, one standing per artifact
+    /// (`09-security-model.md` §9.7.1, §9.9.3): each record of the evidence
+    /// is read under the member's record of that record alone.
+    pub first_seen: FirstSeenRecords<'a>,
     /// The standing pair founding evidence's `g` is checked against
     /// (`05-contexts.md` §5.16.6 check 4); proofs do not read it.
     pub pair: PairCheck<'a>,
+}
+
+/// The artifacts a member holds first-seen records of
+/// (`09-security-model.md` §9.7.1, log-anchored class).
+///
+/// Each is named by digest: a chain entry, receipt or baseline hash form by its `record_digest`, a
+/// genesis record by its `genesis_hash`. Every artifact it does not name is
+/// [`FirstSeen::Unrecorded`]; no value of this type stands for a whole
+/// evidence, so each record of one is read under its own standing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FirstSeenRecords<'a> {
+    digests: &'a [[u8; 32]],
+}
+
+impl<'a> FirstSeenRecords<'a> {
+    /// The records named by `digests`.
+    #[must_use]
+    pub const fn new(digests: &'a [[u8; 32]]) -> Self {
+        Self { digests }
+    }
+
+    /// The member's standing for the artifact named by `digest`.
+    #[must_use]
+    pub fn standing(&self, digest: &[u8; 32]) -> FirstSeen {
+        if self.digests.contains(digest) {
+            FirstSeen::Recorded
+        } else {
+            FirstSeen::Unrecorded
+        }
+    }
 }
 
 /// Evidence that verified, with the operators it names.
@@ -135,6 +165,15 @@ pub enum EvidenceVerifyError {
     /// A drop's `s` is of a kind other than 0x01, 0x02 or 0x03.
     #[error("a drop's submission is not of kind 0x01, 0x02 or 0x03")]
     SubmissionKind,
+    /// An assignment the evidence carries names an identity outside the
+    /// operator set, or does not verify as log-anchored evidence under its
+    /// operator's `#active` key at its `key_state_head` over the held
+    /// `genesis_hash`.
+    #[error("the evidence carries an assignment of {operator} that does not verify")]
+    AssignmentNotVerified {
+        /// The assignment's operator.
+        operator: Identifier,
+    },
     /// A proof carries an assignment for a pair none of whose record
     /// signatures it counts.
     #[error("the proof carries an assignment of {operator} no counted signature uses")]
@@ -286,6 +325,7 @@ impl<'c> Counter<'c> {
     }
 
     fn count(&mut self, record: &dyn SignedRecord, sigs: &[ReceivedRecordSig]) -> Counted {
+        let first_seen = self.check.first_seen.standing(&record.record_digest());
         let mut counted = Vec::new();
         for sig in sigs {
             if !self.operators.contains(&sig.operator) {
@@ -307,23 +347,27 @@ impl<'c> Counter<'c> {
                 continue;
             };
             self.used[at] = true;
-            let attributes = self.check.first_seen == FirstSeen::Recorded
+            let attributes = first_seen == FirstSeen::Recorded
                 || verified.standing() == HostKeyStanding::Uncompromised;
             counted.push((sig.operator, attributes));
         }
         counted
     }
 
-    /// Refuses an assignment no counted signature used.
+    /// Refuses, in the assignments' order, one that does not verify and one
+    /// no counted signature used.
     fn check_used(&self) -> Result<(), EvidenceVerifyError> {
-        self.used
-            .iter()
-            .position(|used| !used)
-            .map_or(Ok(()), |at| {
-                Err(EvidenceVerifyError::UnusedAssignment {
-                    operator: self.assignments[at].operator,
-                })
-            })
+        for ((assignment, valid), used) in self.assignments.iter().zip(&self.valid).zip(&self.used)
+        {
+            let operator = assignment.operator;
+            if !valid {
+                return Err(EvidenceVerifyError::AssignmentNotVerified { operator });
+            }
+            if !used {
+                return Err(EvidenceVerifyError::UnusedAssignment { operator });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -360,8 +404,8 @@ fn named_on_both(a: &Counted, b: &Counted) -> Vec<Identifier> {
     named
 }
 
-/// The two-record count of a proof: both records counted, then the unused
-/// assignment check, then each record's threshold, in order.
+/// The two-record count of a proof: both records counted, then each
+/// record's threshold, then the assignment checks, in order.
 fn count_proof(
     check: &EvidenceCheck<'_>,
     assignments: &[HostAssignment],
@@ -369,11 +413,11 @@ fn count_proof(
 ) -> Result<Vec<Identifier>, EvidenceVerifyError> {
     let mut signers = Counter::new(check, check.operator_set.operators(), assignments);
     let counts = records.map(|(which, record, sigs)| (which, signers.count(record, sigs)));
-    signers.check_used()?;
     let threshold = check.operator_set.operator_threshold();
     for (which, counted) in &counts {
         check_threshold(*which, counted, threshold)?;
     }
+    signers.check_used()?;
     Ok(named_on_both(&counts[0].1, &counts[1].1))
 }
 
@@ -474,7 +518,7 @@ fn verify_founding(
         .clone()
         .verify(GenesisCheck {
             operator_states: &states,
-            first_seen: check.first_seen,
+            first_seen: check.first_seen.standing(&genesis.genesis_hash()),
             pair: check.pair,
         })
         .map_err(EvidenceVerifyError::Genesis)?;

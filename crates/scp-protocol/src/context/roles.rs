@@ -713,6 +713,26 @@ impl TryFrom<CapabilityCeilingRaw> for CapabilityCeiling {
 }
 
 impl CapabilityCeiling {
+    /// `capability_ceiling`'s RFC 8785 form (`05-contexts.md` §5.13.3 rule
+    /// 4): a JSON array holding each entry once as the JSON string of its
+    /// colon form, in ascending order of the strings' UTF-8 bytes. A
+    /// baseline's `capability_ceiling` field and `ceiling_hash` hash these
+    /// bytes; the serde form of this type is not that form.
+    ///
+    /// # Errors
+    ///
+    /// The canonicalizer's message when an entry has no RFC 8785 form.
+    pub fn rfc8785_form(&self) -> Result<Vec<u8>, String> {
+        let mut names: Vec<String> = self
+            .capabilities
+            .iter()
+            .map(|capability| capability.name().into_owned())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        crate::jcs::to_vec(&names, crate::jcs::IntegerBound::Safe)
+    }
+
     /// Creates a new capability ceiling from an iterator of capabilities.
     #[must_use]
     pub fn new(capabilities: impl IntoIterator<Item = Capability>) -> Self {

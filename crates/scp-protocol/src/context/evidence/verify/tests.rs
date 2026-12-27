@@ -29,10 +29,15 @@ struct Ctx {
 }
 
 fn ctx() -> TestResult<Ctx> {
+    ctx_at(2)
+}
+
+/// [`ctx`] at operator threshold `threshold`.
+fn ctx_at(threshold: u32) -> TestResult<Ctx> {
     let ops = two_operators(0x10, 0x20)?;
     let genesis_hash = fixture("evidence genesis");
     let set = OperatorSet::new(
-        2,
+        threshold,
         &[ops[0].operator(), ops[1].operator()],
         ops[0].operator(),
     )?;
@@ -156,7 +161,11 @@ impl Ctx {
         self.drop_of(s, hash)
     }
 
-    fn check<'a>(&'a self, states: &'a OperatorStates, first_seen: FirstSeen) -> EvidenceCheck<'a> {
+    fn check<'a>(
+        &'a self,
+        states: &'a OperatorStates,
+        first_seen: FirstSeenRecords<'a>,
+    ) -> EvidenceCheck<'a> {
         EvidenceCheck {
             genesis: &self.genesis,
             operator_set: &self.set,
@@ -168,7 +177,7 @@ impl Ctx {
 
     fn verify(&self, evidence: &Evidence) -> Result<VerifiedEvidence, Box<dyn std::error::Error>> {
         let states = self.states()?;
-        Ok(evidence.verify(self.check(&states, FirstSeen::Unrecorded))?)
+        Ok(evidence.verify(self.check(&states, FirstSeenRecords::default()))?)
     }
 
     fn both_named(&self) -> Vec<Identifier> {
@@ -213,7 +222,7 @@ fn drop_proof_rejects_matching_item_hash() -> TestResult {
 /// The kind error of verifying `evidence`, or the other result.
 fn verify_error(c: &Ctx, evidence: &Evidence) -> TestResult<EvidenceVerifyError> {
     let states = c.states()?;
-    match evidence.verify(c.check(&states, FirstSeen::Unrecorded)) {
+    match evidence.verify(c.check(&states, FirstSeenRecords::default())) {
         Ok(_) => Err("the evidence verified".into()),
         Err(error) => Ok(error),
     }
@@ -378,29 +387,56 @@ fn unused_of(error: &EvidenceVerifyError) -> Option<Identifier> {
     }
 }
 
+fn not_verified_of(error: &EvidenceVerifyError) -> Option<Identifier> {
+    match error {
+        EvidenceVerifyError::AssignmentNotVerified { operator } => Some(*operator),
+        _ => None,
+    }
+}
+
+/// The record digests of a proof's two records, as a member that holds
+/// both first-seen names them.
+fn record_digests(evidence: &Evidence) -> TestResult<Vec<[u8; 32]>> {
+    Ok(match evidence {
+        Evidence::Equivocation(equivocation) => vec![
+            read_chain_entry(equivocation.e1())?.record_digest(),
+            read_chain_entry(equivocation.e2())?.record_digest(),
+        ],
+        Evidence::Drop(drop) => {
+            let entry = read_chain_entry(drop.e())?;
+            vec![
+                read_receipt(entry.fields().genesis_hash, drop.r())?.record_digest(),
+                entry.record_digest(),
+            ]
+        }
+        _ => return Err("a proof has two records".into()),
+    })
+}
+
 /// An assignment signed by a key other than the `#active` its operator's
-/// log lists at its head counts no signature, and is refused as unused.
+/// log lists at its head counts no signature, and is refused as not
+/// verifying, at threshold 1 so the other operator's signatures carry each
+/// record past the threshold check.
 #[test]
 fn proof_assignment_not_under_active_refused() -> TestResult {
-    let c = ctx()?;
+    let c = ctx_at(1)?;
     let mut assignment = c.ops[1].assignment(&c.genesis_hash, 0)?;
     assignment.signature = scp_crypto::p256::sign_prehash_rfc6979(
         &key(c.ops[1].host.0),
         &assignment.assignment_digest(&c.genesis_hash),
     )?;
     assert_eq!(
-        unused_of(&verify_error(&c, &with_second(&c, assignment)?)?),
+        not_verified_of(&verify_error(&c, &with_second(&c, assignment)?)?),
         Some(c.ops[1].operator())
     );
     Ok(())
 }
 
 /// An assignment naming a host key other than the one that signed counts
-/// no signature: it is refused as unused, though its operator listed that
-/// key.
+/// no signature: it verifies, so it is refused as unused, at threshold 1.
 #[test]
 fn proof_assignment_naming_other_host_key_refused() -> TestResult {
-    let mut c = ctx()?;
+    let mut c = ctx_at(1)?;
     c.ops[1].id = c.ops[1].id.clone().install_hosts(&[(0x2e, 0x2f)])?;
     let mut second = c.ops[1].clone();
     second.host = (0x2e, 0x2f);
@@ -489,13 +525,13 @@ fn proof_assignments_out_of_order_refused() -> TestResult {
 }
 
 /// An assignment signed over another context's `genesis_hash` counts no
-/// signature of this context's proof.
+/// signature of this context's proof and is refused as not verifying.
 #[test]
 fn proof_assignment_of_other_context_refused() -> TestResult {
-    let c = ctx()?;
+    let c = ctx_at(1)?;
     let assignment = c.ops[1].assignment(&fixture("another genesis"), 0)?;
     assert_eq!(
-        unused_of(&verify_error(&c, &with_second(&c, assignment)?)?),
+        not_verified_of(&verify_error(&c, &with_second(&c, assignment)?)?),
         Some(c.ops[1].operator())
     );
     Ok(())
@@ -558,10 +594,39 @@ fn proof_signing_host_key_compromised_names_no_operator() -> TestResult {
         .drop_host(host, KeyCondition::Compromised)?;
     let states = c.states()?;
     for evidence in &proofs {
-        let outside = evidence.verify(c.check(&states, FirstSeen::Unrecorded))?;
+        let outside = evidence.verify(c.check(&states, FirstSeenRecords::default()))?;
         assert_eq!(outside.named(), [c.ops[1].operator()].as_slice());
-        let inside = evidence.verify(c.check(&states, FirstSeen::Recorded))?;
+        let digests = record_digests(evidence)?;
+        let inside = evidence.verify(c.check(&states, FirstSeenRecords::new(&digests)))?;
         assert_eq!(inside.named(), c.both_named().as_slice());
+    }
+    Ok(())
+}
+
+/// Each of a proof's two records is read under the member's first-seen
+/// standing for that record alone: with the first operator's host key
+/// marked `Compromised`, a member that holds only one record first-seen
+/// attributes on that record only, so the operator is named on neither
+/// proof; holding both, it is named.
+#[test]
+fn proof_records_read_under_their_own_first_seen_standing() -> TestResult {
+    let mut c = ctx()?;
+    let proofs = [c.equivocation()?, c.drop_proof()?];
+    let host = c.ops[0].host.0;
+    c.ops[0].id = c.ops[0]
+        .id
+        .clone()
+        .drop_host(host, KeyCondition::Compromised)?;
+    let states = c.states()?;
+    for evidence in &proofs {
+        let digests = record_digests(evidence)?;
+        for one in &digests {
+            let only = [*one];
+            let verified = evidence.verify(c.check(&states, FirstSeenRecords::new(&only)))?;
+            assert_eq!(verified.named(), [c.ops[1].operator()].as_slice());
+        }
+        let both = evidence.verify(c.check(&states, FirstSeenRecords::new(&digests)))?;
+        assert_eq!(both.named(), c.both_named().as_slice());
     }
     Ok(())
 }
@@ -783,11 +848,21 @@ impl Founding {
         held: &HeldGenesis,
         states: &OperatorStates,
     ) -> Result<VerifiedEvidence, EvidenceVerifyError> {
+        self.verify_seen(evidence, held, states, FirstSeenRecords::default())
+    }
+
+    fn verify_seen(
+        &self,
+        evidence: &Evidence,
+        held: &HeldGenesis,
+        states: &OperatorStates,
+        first_seen: FirstSeenRecords<'_>,
+    ) -> Result<VerifiedEvidence, EvidenceVerifyError> {
         evidence.verify(EvidenceCheck {
             genesis: held,
             operator_set: self.genesis.operator_set(),
             operator_states: states,
-            first_seen: FirstSeen::Unrecorded,
+            first_seen,
             pair: PairCheck::NotAPair,
         })
     }
@@ -801,6 +876,53 @@ impl Founding {
 
     fn both_named(&self) -> Vec<Identifier> {
         vec![self.ops[0].operator(), self.ops[1].operator()]
+    }
+
+    /// The nine position-2 field hashes, computed field by field here rather
+    /// than by `founding_region_fields`: `g`'s bytes, the governance state
+    /// [`region_fields`](crate::context::founding_region::region_fields)
+    /// derives (Vector 122 pins it) over key positions read here from each
+    /// operator's genesis head, the genesis policies' JSON, the ceiling's
+    /// colon names in byte order, `null`, those key positions, `[]`, the
+    /// start assignments and the genesis operator set.
+    fn independent_hashes(&self) -> TestResult<[[u8; 32]; 9]> {
+        use crate::context::key_positions::{FoundingPosition, founding_positions_form};
+        let positions = self
+            .ops
+            .iter()
+            .map(|op| {
+                Ok(FoundingPosition {
+                    identifier: op.operator(),
+                    head: scp_event_log::payload::HeadPair {
+                        seq: op.state()?.head_sequence(),
+                        event_digest: op.id.head,
+                    },
+                    recovered_at: None,
+                })
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        let params = self.genesis.params().params();
+        let mut ceiling: Vec<String> = params
+            .ceiling
+            .iter()
+            .map(|capability| capability.name().into_owned())
+            .collect();
+        ceiling.sort();
+        let region =
+            crate::context::founding_region::region_fields(&self.genesis, &self.start, &positions)?;
+        let fields: [Vec<u8>; 9] = [
+            self.genesis.encode().to_vec(),
+            region.governance_state.as_bytes().to_vec(),
+            crate::jcs::to_vec(&params.governance, crate::jcs::IntegerBound::Safe)?,
+            serde_json::to_vec(&ceiling)?,
+            b"null".to_vec(),
+            founding_positions_form(&positions)
+                .map_err(|(field, value)| format!("{field:?} {value}"))?,
+            b"[]".to_vec(),
+            self.start.encode(),
+            self.genesis.operator_set().encode(),
+        ];
+        Ok(fields.map(|field| Sha256::digest(&field).into()))
     }
 
     /// The honest field hashes with `index` replaced by the hash of `bytes`.
@@ -824,7 +946,8 @@ fn founding_off_shape_names_both_and_honest_proves_nothing() -> TestResult {
     let verified = f.verify(&f.first(f.bh(2, &off, &[0, 1])?)?)??;
     assert_eq!(verified.named(), f.both_named().as_slice());
     assert_eq!(verified.tag(), EvidenceTag::FoundingContradiction);
-    let honest = f.fields.field_hashes();
+    let honest = f.independent_hashes()?;
+    assert_eq!(honest, f.fields.field_hashes());
     assert!(matches!(
         f.verify(&f.first(f.bh(2, &honest, &[0, 1])?)?)?,
         Err(EvidenceVerifyError::NoContradiction)
@@ -1084,6 +1207,19 @@ fn founding_genesis_checks_refuse() -> TestResult {
         f.verify_under(&honest, &f.held, &states),
         Err(EvidenceVerifyError::Genesis(_))
     ));
+    // A member that recorded `g` first-seen before the mark still reads `g`
+    // as passing check 4, so the evidence verifies and names both.
+    let recorded_g = [f.genesis_hash];
+    assert_eq!(
+        f.verify_seen(
+            &honest,
+            &f.held,
+            &states,
+            FirstSeenRecords::new(&recorded_g)
+        )?
+        .named(),
+        f.both_named().as_slice()
+    );
 
     Ok(())
 }

@@ -143,14 +143,16 @@ pub struct CountedReattestation {
     counted: Vec<Identifier>,
 }
 
-/// The entries a counted head re-attestation covers: consecutive positions
-/// from `first` to the re-attested position, each linked to the one before
-/// it by its `previous_hash`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The entries a counted head re-attestation covers.
+///
+/// It holds the (position, `entry_digest`) of each entry [`CountedReattestation::covers`] checked,
+/// at consecutive positions ending at the re-attested one, each linked to
+/// the one before it by its `previous_hash`. A caller accepts an entry by
+/// [`Self::covers_entry`] only, so no entry it did not check is accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoveredEntries {
     genesis_hash: [u8; 32],
-    first: u64,
-    last: u64,
+    entries: Vec<(u64, [u8; 32])>,
 }
 
 impl CoveredEntries {
@@ -160,16 +162,13 @@ impl CoveredEntries {
         &self.genesis_hash
     }
 
-    /// The first covered position.
+    /// Whether the entry at `position` with `entry_digest` is one the
+    /// re-attestation covers.
     #[must_use]
-    pub const fn first(&self) -> u64 {
-        self.first
-    }
-
-    /// The re-attested position, the last covered one.
-    #[must_use]
-    pub const fn last(&self) -> u64 {
-        self.last
+    pub fn covers_entry(&self, position: u64, entry_digest: &[u8; 32]) -> bool {
+        self.entries
+            .iter()
+            .any(|(at, digest)| *at == position && digest == entry_digest)
     }
 }
 
@@ -259,8 +258,9 @@ impl HeadReattestation {
     /// A collector's assembly of `posts` into the re-attestation of
     /// (`position`, `entry_digest`).
     ///
-    /// It keeps the posts that name that pair, drops a post of an operator
-    /// with no held state or whose signature does not verify under the
+    /// It keeps the posts that name that pair, drops a post whose identity
+    /// is outside `operator_set`, the set in force at the re-attested entry,
+    /// drops a post of an operator with no held state or whose signature does not verify under the
     /// `#active` key its operator's log lists `Current` at its
     /// `key_state_head`, keeps of two posts from one operator the one whose
     /// `key_state_head` is later on that operator's log (either one when the
@@ -271,17 +271,22 @@ impl HeadReattestation {
     /// # Errors
     ///
     /// [`ReattestError::TooManyEntries`] when the kept posts name more than
-    /// `MAX_OPERATORS` operators.
+    /// `MAX_OPERATORS` operators, which no operator set of at most
+    /// `MAX_OPERATORS` operators allows.
     pub fn assemble(
         genesis: &HeldGenesis,
         position: u64,
         entry_digest: [u8; 32],
         posts: &[ReattestPost],
+        operator_set: &OperatorSet,
         operator_states: &OperatorStates,
     ) -> Result<Self, ReattestError> {
         let mut kept: Vec<(ReattestSig, u64)> = Vec::new();
         for post in posts {
-            if post.position != position || post.entry_digest != entry_digest {
+            if post.position != position
+                || post.entry_digest != entry_digest
+                || !operator_set.operators().contains(&post.operator)
+            {
                 continue;
             }
             let Some(state) = operator_states.get(&post.operator) else {
@@ -418,14 +423,16 @@ impl CountedReattestation {
             }
         }
         match (entries.first(), entries.last()) {
-            (Some(first), Some(last))
+            (Some(_), Some(last))
                 if last.fields().position == self.position
                     && last.entry_digest() == self.entry_digest =>
             {
                 Ok(CoveredEntries {
                     genesis_hash: self.genesis_hash,
-                    first: first.fields().position,
-                    last: self.position,
+                    entries: entries
+                        .iter()
+                        .map(|entry| (entry.fields().position, entry.entry_digest()))
+                        .collect(),
                 })
             }
             _ => Err(ReattestError::EndsElsewhere),
@@ -512,8 +519,9 @@ pub struct SignableInput<'a> {
     pub own_operator: &'a Identifier,
     /// Its own operator's newest assignment.
     pub own_newest: &'a HostAssignment,
-    /// Each operator's assignment in force at the verified chain's last
-    /// entry.
+    /// Each operator's assignment in force at the move record's position,
+    /// as `assignments_in_force_at` returns it there: the assignments in
+    /// force before the move. A held target does not read it.
     pub in_force: &'a [AssignmentInForce],
     /// The member's adopted key state of each operator.
     pub operator_states: &'a OperatorStates,
@@ -554,6 +562,10 @@ pub enum SignRefusal {
         /// The operator.
         operator: Identifier,
     },
+    /// An assignment in force the caller passed is of another context, or
+    /// in force at a position other than the move record's.
+    #[error("an assignment in force is of another context or another position")]
+    InForceElsewhere,
     /// Another assignment the move record carries is not ordered above that
     /// operator's assignment in force.
     #[error("a carried assignment is not ordered above its operator's assignment in force")]
@@ -627,6 +639,11 @@ fn move_signable(
     let Ok(ContextRecord::Move(carried)) = ContextRecord::decode(item) else {
         return Err(SignRefusal::NotMoveRecord);
     };
+    if input.in_force.iter().any(|in_force| {
+        in_force.genesis_hash() != genesis_hash || in_force.position() != fields.position
+    }) {
+        return Err(SignRefusal::InForceElsewhere);
+    }
     let all_compromised = !entry.signatures().is_empty()
         && entry.signatures().iter().all(|sig| {
             input

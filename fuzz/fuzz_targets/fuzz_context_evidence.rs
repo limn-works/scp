@@ -16,14 +16,15 @@
 //!
 //! I2: no decoded evidence panics the verifier (§9.9.3, "Two proofs" and
 //! the founding checks) under two fixed key states of two test identities,
-//! in Vector 101's context, whose genesis hash every seed names. Evidence
+//! in Vector 101's context, whose genesis hash every seed names, with no
+//! first-seen record and with one of the genesis record. Evidence
 //! that verifies keeps its tag and its `evidence_hash`, and names operators
 //! of the operator set only, in ascending byte order, each once.
 
 use libfuzzer_sys::fuzz_target;
-use scp_protocol::context::evidence::{Evidence, EvidenceCheck};
+use scp_protocol::context::evidence::{Evidence, EvidenceCheck, FirstSeenRecords};
 use scp_protocol::context::genesis::{OperatorSet, PairCheck};
-use scp_protocol::context::{FirstSeen, HeldGenesis, OperatorStates};
+use scp_protocol::context::{HeldGenesis, OperatorStates};
 use scp_protocol::test_kel::incept;
 use sha2::{Digest, Sha256};
 
@@ -61,7 +62,11 @@ fn verify(evidence: &Evidence) {
             return;
         };
         let held = HeldGenesis::for_testing(GENESIS_HASH);
-        for first_seen in [FirstSeen::Unrecorded, FirstSeen::Recorded] {
+        let recorded = [GENESIS_HASH];
+        for first_seen in [
+            FirstSeenRecords::default(),
+            FirstSeenRecords::new(&recorded),
+        ] {
             let Ok(verified) = evidence.verify(EvidenceCheck {
                 genesis: &held,
                 operator_set: set,
