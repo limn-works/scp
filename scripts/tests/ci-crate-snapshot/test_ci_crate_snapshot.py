@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 import unittest.mock
+import urllib.error
 import zipfile
 
 import yaml
@@ -157,6 +158,8 @@ class GitHub(http.server.ThreadingHTTPServer):
         self.head = {"ref": "topic/x", "repo": {"full_name": "o/r"}}
         self.tokens_at_storage = []
         self.requests = []
+        self.ranges = True
+        self.parts = []
         self.position = "ahead"
         self.unreadable = "/none"
         if archive:
@@ -189,7 +192,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(500)
         elif self.path.startswith("/storage/"):
             self.server.tokens_at_storage.append(self.headers.get("Authorization"))
-            self.answer(200, self.server.zips[int(self.path.removeprefix("/storage/"))])
+            held = self.server.zips[int(self.path.removeprefix("/storage/"))]
+            asked = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+            if asked is None or not self.server.ranges:
+                self.answer(200, held)
+                return
+            first, last = int(asked[1]), min(int(asked[2]), len(held) - 1)
+            self.server.parts.append((first, last))
+            self.answer(206, held[first : last + 1], **{"Content-Range": f"bytes {first}-{last}/{len(held)}"})
         elif match := re.fullmatch(r"/repos/o/r/actions/artifacts/(\d+)/zip", self.path):
             self.answer(302, Location=f"{self.server.url}/storage/{match[1]}")
         elif self.path == "/repos/o/r/pulls/12":
@@ -242,6 +252,42 @@ def run_script(server: GitHub, root: pathlib.Path, *arguments: str, ref: str = "
 
 
 EMPTY_MAP = {"main": {}, "pull request": {}}
+
+
+class Transfer(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(unittest.mock.patch.object(snapshot, "DOWNLOAD_PART", 100))
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.packed = pathlib.Path(scratch.name, "artifact.zip")
+        self.server = GitHub(None)
+        self.location = f"{self.server.url}/storage/5"
+
+    def test_parts_of_any_size_make_the_whole_file(self):
+        for size in (1, 99, 100, 101, 2050):
+            with self.subTest(size=size):
+                self.server.parts.clear()
+                self.server.zips[5] = os.urandom(size)
+                snapshot.transfer(self.location, self.packed)
+                self.assertEqual(self.packed.read_bytes(), self.server.zips[5])
+                self.assertEqual(len(self.server.parts), -(-size // 100))
+
+    def test_a_server_without_ranges_sends_the_whole_file_once(self):
+        self.server.ranges = False
+        self.server.zips[5] = os.urandom(2050)
+        snapshot.transfer(self.location, self.packed)
+        self.assertEqual(self.packed.read_bytes(), self.server.zips[5])
+        self.assertEqual(self.server.requests, ["/storage/5"])
+
+    def test_a_part_that_fails_fails_the_download(self):
+        self.server.zips[5] = os.urandom(2050)
+        whole = snapshot.ranged
+
+        def one_missing(location, first, last):
+            return whole(location.replace("/storage/5", "/absent") if first == 1000 else location, first, last)
+
+        with unittest.mock.patch.object(snapshot, "ranged", one_missing), self.assertRaises(urllib.error.HTTPError):
+            snapshot.transfer(self.location, self.packed)
 
 
 class Locate(unittest.TestCase):

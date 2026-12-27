@@ -91,6 +91,8 @@ MANIFEST = "ci-crate-snapshot.json"
 # Up to five queue entries build at once, and each failure starts the later ones again.
 RUNS_SEARCHED = 25
 PULL_REQUEST_RUNS_SEARCHED = 4
+DOWNLOAD_CONNECTIONS = 8
+DOWNLOAD_PART = 8 * 1024 * 1024
 # The two sources of an archive, as `locate` names them.
 MAIN = "main"
 PULL_REQUEST = "pull request"
@@ -627,6 +629,37 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def ranged(location: str, first: int, last: int) -> urllib.request.Request:
+    return urllib.request.Request(location, headers={"Range": f"bytes={first}-{last}"})
+
+
+def transfer(location: str, packed: Path) -> None:
+    """Write what a storage URL holds to `packed`, over DOWNLOAD_CONNECTIONS connections at once.
+
+    One connection carried 11 to 100 MB/s in the merge queue, and a leg waited up to 36 s for
+    its archives while the runner's network was mostly idle. A server that ignores the range
+    answers 200 with the whole file, and the first connection then writes it all.
+    """
+    with urllib.request.urlopen(ranged(location, 0, DOWNLOAD_PART - 1), timeout=30) as response, packed.open("wb") as out:
+        shutil.copyfileobj(response, out, 1024 * 1024)
+        if response.status != 206:
+            return
+        size = int(response.headers["Content-Range"].rpartition("/")[2])
+        out.truncate(size)
+
+    def part(first: int) -> None:
+        last = min(first + DOWNLOAD_PART, size) - 1
+        with urllib.request.urlopen(ranged(location, first, last), timeout=30) as response, packed.open("r+b") as out:
+            if response.status != 206:
+                raise OSError("the storage server answered a range with the whole file")
+            out.seek(first)
+            shutil.copyfileobj(response, out, 1024 * 1024)
+
+    with concurrent.futures.ThreadPoolExecutor(DOWNLOAD_CONNECTIONS) as pool:
+        # Reading the results raises what a part raised.
+        list(pool.map(part, range(DOWNLOAD_PART, size, DOWNLOAD_PART)))
+
+
 def download(artifact: int, into: Path) -> Path:
     """Fetch an artifact and extract the one archive it holds.
 
@@ -642,8 +675,7 @@ def download(artifact: int, into: Path) -> Path:
             raise
         location = answer.headers["Location"]
     packed = into / "artifact.zip"
-    with urllib.request.urlopen(location, timeout=30) as response, packed.open("wb") as out:
-        shutil.copyfileobj(response, out, 1024 * 1024)
+    transfer(location, packed)
     with zipfile.ZipFile(packed) as listing:
         (entry,) = listing.namelist()
         return Path(listing.extract(entry, into))
