@@ -749,6 +749,40 @@ func opSignMessage(_ req: BridgeRequest) async throws -> [String: JSONValue] {
     ]
 }
 
+/// Answers the §5.4.2.1 parse-fixture probes through the UniFFI
+/// scoped-capability check (`sandboxCheckCapability`): each probe is a granted
+/// list and a required string, and the answer is "grant" or "deny". Mirrors
+/// `seed_operations.py::_py_outlet_capability_parse`, which builds the probes
+/// and the verdicts they must yield.
+func opOutletCapabilityParse(_ req: BridgeRequest) throws -> [String: JSONValue] {
+    func probeError(_ message: String) -> NSError {
+        NSError(
+            domain: "swift_bridge_runner",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "outlet_capability_parse: \(message)"]
+        )
+    }
+    guard case let .array(probes)? = req.args["probes"] else {
+        throw probeError("args.probes must be an array")
+    }
+    let verdicts: [JSONValue] = try probes.map { element in
+        guard let probe = element.objectValue,
+              case let .array(grantedValues)? = probe["granted"],
+              let required = probe["required"]?.stringValue else {
+            throw probeError("every probe needs an array `granted` and a string `required`")
+        }
+        let granted = try grantedValues.map { value -> String in
+            guard let text = value.stringValue else {
+                throw probeError("granted holds strings only")
+            }
+            return text
+        }
+        let allowed = sandboxCheckCapability(grantedCapabilities: granted, requiredCapability: required)
+        return .string(allowed ? "grant" : "deny")
+    }
+    return ["verdicts": .array(verdicts)]
+}
+
 func dispatch(_ req: BridgeRequest) async -> Any {
     do {
         let result: [String: JSONValue]
@@ -779,6 +813,8 @@ func dispatch(_ req: BridgeRequest) async -> Any {
             result = try await opEventLogQueryFiltered(req)
         case "unregistered_did_rejected":
             result = try await opUnregisteredDidRejected(req)
+        case "outlet_capability_parse":
+            result = try opOutletCapabilityParse(req)
         default:
             return ErrResponse(
                 id: req.id,

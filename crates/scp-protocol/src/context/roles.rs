@@ -7350,6 +7350,87 @@ mod tests {
         assert!(!ceiling.contains(&Capability::OutletQueryAll));
     }
 
+    /// The §5.4.2.1 parse fixture every bridge replays
+    /// (`tests/conformance/vectors/outlet_capability_parse.json`). This test
+    /// holds the fixture to the canonical parser; the bridge parity harness
+    /// (`bindings/python/tests/bridge_parity`) holds each bridge to the same
+    /// fixture.
+    const OUTLET_CAPABILITY_PARSE_FIXTURE: &str =
+        include_str!("../../../../tests/conformance/vectors/outlet_capability_parse.json");
+
+    #[test]
+    fn capability_parse_fixture_matches_the_canonical_parser() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(OUTLET_CAPABILITY_PARSE_FIXTURE).expect("fixture is JSON");
+        let cases = fixture["cases"]
+            .as_array()
+            .expect("fixture has a cases array");
+        for kind in ["outlet", "none", "not_outlet"] {
+            assert!(
+                cases.iter().any(|c| c["parse"] == kind),
+                "the fixture holds a {kind} case"
+            );
+        }
+        let query_all = CapabilityCeiling::new([Capability::OutletQueryAll]);
+        let call_all = CapabilityCeiling::new([Capability::OutletCallAll]);
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let input = case["input"].as_str().expect("case input");
+            let parsed = Capability::new(input);
+            match case["parse"].as_str().expect("case parse") {
+                "outlet" => {
+                    let id = case["outlet_id"].as_str().expect("case outlet_id");
+                    let (expected, own_family, other_family) =
+                        match (case["family"].as_str().expect("case family"), id) {
+                            ("query", "*") => (Capability::OutletQueryAll, &query_all, &call_all),
+                            ("query", _) => (
+                                Capability::OutletQuery(id.to_owned()),
+                                &query_all,
+                                &call_all,
+                            ),
+                            ("call", "*") => (Capability::OutletCallAll, &call_all, &query_all),
+                            ("call", _) => {
+                                (Capability::OutletCall(id.to_owned()), &call_all, &query_all)
+                            }
+                            (family, _) => panic!("{name}: unknown family {family:?}"),
+                        };
+                    assert_eq!(parsed.as_ref(), Some(&expected), "{name}: {input:?}");
+                    assert_eq!(
+                        Some(expected.to_string().as_str()),
+                        case["canonical"].as_str(),
+                        "{name}: canonical form"
+                    );
+                    // Query and call are disjoint families (§5.4.2): a ceiling
+                    // of one family's wildcard admits the row and a ceiling of
+                    // the other's does not.
+                    assert!(own_family.contains(&expected), "{name}: own family");
+                    assert!(!other_family.contains(&expected), "{name}: other family");
+                }
+                "none" => assert_eq!(parsed, None, "{name}: {input:?} must not parse"),
+                "not_outlet" => {
+                    // §5.4.2.1 step 1: admitted as neither stem.
+                    assert!(
+                        !matches!(
+                            parsed,
+                            Some(
+                                Capability::OutletQuery(_)
+                                    | Capability::OutletQueryAll
+                                    | Capability::OutletCall(_)
+                                    | Capability::OutletCallAll
+                            )
+                        ),
+                        "{name}: {input:?} parsed as an outlet capability"
+                    );
+                    if let Some(parsed) = &parsed {
+                        assert!(!query_all.contains(parsed), "{name}: query family");
+                        assert!(!call_all.contains(parsed), "{name}: call family");
+                    }
+                }
+                other => panic!("{name}: unknown parse {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn out014_capability_uri_matches_rejects_cross_class() {
         // The UCAN-layer attenuation check (CapabilityUri::matches) MUST reject

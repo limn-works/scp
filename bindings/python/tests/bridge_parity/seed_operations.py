@@ -25,13 +25,15 @@ and emit identical canonical output. See `OpContext.attached_scp` for the
 full rationale. Non-context ops (identity_create, scpid_sign error paths,
 transport_status) need no supervisor and keep the bare `SCP({"type": "in_memory"})` constructor.
 
-Current op library: 12 ops. The first 5 are the MVP per ADR-046;
+Current op library: 14 ops (`SEED_OPS` below). The first 5 are the MVP per ADR-046;
 ops 6-10 cover outlet registration, UCAN mint/validate-error, transport
 status, and filtered event-log query; op 11 pins the
 unregistered-DID rejection code (SCP-IDENT-1001) across every bridge;
 the structured `ucan_evaluate` op pins the six-boolean
 `CapabilityValidation` return (no-throw partial-false path) across
-every bridge.
+every bridge; `outlet_capability_parse` replays the §5.4.2.1 parse
+fixture `tests/conformance/vectors/outlet_capability_parse.json` through
+every bridge's scoped-capability check.
 Crypto outputs compare byte-exactly: `identity_create_deterministic`
 pins DID + identity-key verifying bytes under a fixed seed, and
 `sign_message` pins the SCPID signature byte-exactly under the
@@ -86,6 +88,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .normalizer import FieldSpec, OpSchema
@@ -1178,6 +1181,110 @@ OP_UNREGISTERED_DID_REJECTED = OpSpec(
 
 
 # ---------------------------------------------------------------------------
+# op 12: outlet_capability_parse
+#
+# Every case of `tests/conformance/vectors/outlet_capability_parse.json`
+# (05-contexts.md §5.4.2.1, which requires bridge parsers to apply the stem
+# algorithm identically) becomes a list of probes, each a granted list and a
+# required string, that every bridge answers through its scoped-capability
+# check: PyO3 `py_check_scoped_capability`, napi `checkScopedCapability`,
+# UniFFI `sandbox_check_capability` (Kotlin `sandboxCheckCapability`, Swift
+# `sandboxCheckCapability(grantedCapabilities:requiredCapability:)`). Each
+# check parses every string with `Capability::new`, drops a granted string
+# that fails, denies a required string that fails, and otherwise returns
+# `CapabilityCeiling::contains`, under which `outlet_query:*` covers every
+# query id, `outlet_call:*` every call id, and neither covers the other
+# family (§5.4.2).
+#
+# The probes pin which capability a bridge parsed, not only whether it
+# parsed. For an `outlet` case of family F, id I, and other family G:
+# - granted [input] covers `outlet_F:I` and does not cover `outlet_G:I`;
+# - for one id, granted [input] does not cover `outlet_F:other-outlet`, and
+#   for the wildcard it does;
+# - granted [`outlet_F:*`] covers the input and granted [`outlet_G:*`] does
+#   not, so a parse into the wrong family or into a custom capability fails.
+# A `none` case is denied to a holder of exactly its own string. A
+# `not_outlet` case (step 1: admitted as neither stem) is covered by neither
+# family wildcard. A bridge answers "grant" or "deny" per probe, in order,
+# and both sides must also equal the verdicts the fixture implies.
+# ---------------------------------------------------------------------------
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_PARSE_FIXTURE = _REPO_ROOT / "tests/conformance/vectors/outlet_capability_parse.json"
+
+# An outlet id no fixture case uses.
+_OTHER_OUTLET_ID = "other-outlet"
+
+
+def _outlet_capability_parse_probes() -> list[tuple[list[str], str, str]]:
+    fixture = json.loads(_PARSE_FIXTURE.read_text(encoding="utf-8"))
+    cases = fixture["cases"]
+    kinds = {case["parse"] for case in cases}
+    if kinds != {"outlet", "none", "not_outlet"}:
+        raise AssertionError(
+            f"outlet_capability_parse.json must hold outlet, none and not_outlet cases, has {kinds}"
+        )
+    probes: list[tuple[list[str], str, str]] = []
+    for case in cases:
+        value = case["input"]
+        if case["parse"] == "outlet":
+            family = case["family"]
+            outlet_id = case["outlet_id"]
+            other = {"query": "call", "call": "query"}[family]
+            if outlet_id == _OTHER_OUTLET_ID:
+                raise AssertionError(f"{case['name']}: outlet id collides with the probe id")
+            wildcard = outlet_id == "*"
+            probes += [
+                ([value], f"outlet_{family}:{outlet_id}", "grant"),
+                ([value], f"outlet_{other}:{outlet_id}", "deny"),
+                ([value], f"outlet_{family}:{_OTHER_OUTLET_ID}", "grant" if wildcard else "deny"),
+                ([f"outlet_{family}:*"], value, "grant"),
+                ([f"outlet_{other}:*"], value, "deny"),
+            ]
+        elif case["parse"] == "none":
+            probes.append(([value], value, "deny"))
+        elif case["parse"] == "not_outlet":
+            probes += [
+                (["outlet_query:*"], value, "deny"),
+                (["outlet_call:*"], value, "deny"),
+            ]
+        else:
+            raise AssertionError(f"{case['name']}: unknown parse {case['parse']!r}")
+    return probes
+
+
+_OUTLET_CAPABILITY_PARSE_PROBES = _outlet_capability_parse_probes()
+
+
+def _py_outlet_capability_parse(ctx: OpContext) -> dict[str, Any]:
+    check = ctx.scp_core.py_check_scoped_capability
+    return {
+        "verdicts": [
+            "grant" if check(granted, required) else "deny"
+            for granted, required, _ in _OUTLET_CAPABILITY_PARSE_PROBES
+        ]
+    }
+
+
+OP_OUTLET_CAPABILITY_PARSE = OpSpec(
+    name="outlet_capability_parse",
+    py_call=_py_outlet_capability_parse,
+    node_call={
+        "op": "outlet_capability_parse",
+        "args": {
+            "probes": [
+                {"granted": granted, "required": required}
+                for granted, required, _ in _OUTLET_CAPABILITY_PARSE_PROBES
+            ]
+        },
+    },
+    schema=OpSchema(fields=(FieldSpec("verdicts", "exact"),)),
+    expected_values=(("verdicts", [verdict for _, _, verdict in _OUTLET_CAPABILITY_PARSE_PROBES]),),
+)
+
+
+# ---------------------------------------------------------------------------
 # Why there is NO missing-signing-custody parity op here.
 #
 # The missing-signing-custody condition (a sign operation invoked for an
@@ -1213,4 +1320,5 @@ SEED_OPS: tuple[OpSpec, ...] = (
     OP_TRANSPORT_STATUS,
     OP_EVENT_LOG_FILTERED,
     OP_UNREGISTERED_DID_REJECTED,
+    OP_OUTLET_CAPABILITY_PARSE,
 )

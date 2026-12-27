@@ -190,6 +190,12 @@ jobs:
             dict: capability_uri.dict
             max_len: 4096
             time: 300
+          # 05-contexts.md §5.4.2.1: a stem and a 128-byte outlet id are 141
+          # bytes; 4096 leaves room for the suffixes the parser must reject.
+          - target: fuzz_ucan_capability_parse_ffi
+            dict: ucan_capability_parse_ffi.dict
+            max_len: 4096
+            time: 300
           - target: fuzz_broadcast_content
             dict: msgpack_broadcast.dict
             max_len: 524288

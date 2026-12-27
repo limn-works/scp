@@ -51,4 +51,8 @@
 "scp:ctx:"
 "messages:write"
 "messages:read"
+"outlet_query:"
+"outlet_call:"
+# Pre-rename stem, kept as an invalid input: the parser rejects it
+# (05-contexts.md §5.4.2.1).
 "tool_invoke:*"
