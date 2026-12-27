@@ -1730,3 +1730,543 @@ fn type_renderer_cuts_paths_and_keeps_generics() -> Result<(), String> {
     }
     Ok(())
 }
+
+// ===========================================================================
+// Step 4: the impl-inventory ratchet
+// ===========================================================================
+//
+// The ratchet freezes, by identity and never by count, every production and
+// `testing`-gated impl of a registered trait, the registry, and the three lists
+// that admit code to a shipped path: `scripts/pure-helpers-allowlist.txt` and
+// the shipped-feature-graph gate's permitted features and permitted crates. An
+// allowlist entry is where a camouflaging change would put itself, so growth in
+// any of them moves this baseline as a second visible enforcement-file diff.
+// Keying on identity is what makes deleting one impl and adding another in the
+// same commit fail, the reason `ratchet/block-in-place-count.json` moved from
+// per-crate counts to per-file entries. No field records whether production
+// code constructs the type: that is use-site name resolution, which the AST-gate
+// lesson forbids.
+
+/// The committed baseline.
+const BASELINE: &str = "ratchet/capability-impl-inventory.json";
+
+/// The frozen lists, by the key the baseline files them under.
+const FROZEN_LISTS: [&str; 3] = [
+    "permitted_crates",
+    "permitted_features",
+    "pure_helpers_allowlist",
+];
+
+impl Gating {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::TestOnly => "test-only",
+            Self::TestingGated => "testing-gated",
+            Self::Production => "production",
+        }
+    }
+
+    /// Parses a baseline record's gating. `test-only` impls are not recorded.
+    fn from_label(label: &str) -> Result<Self, String> {
+        match label {
+            "production" => Ok(Self::Production),
+            "testing-gated" => Ok(Self::TestingGated),
+            other => Err(format!(
+                "gating `{other}` is neither `production` nor `testing-gated`"
+            )),
+        }
+    }
+}
+
+/// What a human decided a production impl is. A production nullifier has no
+/// representable value, so it has no representable record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Classification {
+    /// A backend that does the work the capability names.
+    RealBackend,
+    /// Loses state on restart and nullifies no security property
+    /// (SCP-CAPSEL-8010).
+    DurabilityOnly,
+    /// Returns a typed error or the protocol's absent state, or no value can
+    /// construct it.
+    FailClosed,
+}
+
+impl Classification {
+    fn parse(label: &str) -> Result<Self, String> {
+        match label {
+            "real-backend" => Ok(Self::RealBackend),
+            "durability-only" => Ok(Self::DurabilityOnly),
+            "fail-closed" => Ok(Self::FailClosed),
+            "nullifier" => Err(
+                "classification `nullifier` is not representable: SCP-CAPSEL-8012 forbids a \
+                 nullifier arm on a production path, so fix the impl or gate it behind \
+                 `feature = \"testing\"`"
+                    .to_owned(),
+            ),
+            other => Err(format!(
+                "classification `{other}` is not one of `real-backend`, `durability-only`, \
+                 `fail-closed`"
+            )),
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::RealBackend => "real-backend",
+            Self::DurabilityOnly => "durability-only",
+            Self::FailClosed => "fail-closed",
+        }
+    }
+}
+
+/// The members the ratchet compares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Inventory {
+    /// Each impl identity and how many identical impls carry it.
+    impls: BTreeMap<ImplRecord, u64>,
+    /// The sorted registered trait names.
+    registry: Vec<String>,
+    /// Each frozen list, keyed as [`FROZEN_LISTS`] names it.
+    frozen_lists: BTreeMap<String, Vec<String>>,
+}
+
+/// The parsed baseline: the inventory plus each production record's
+/// classification and reason.
+#[derive(Debug, Clone)]
+struct Baseline {
+    inventory: Inventory,
+    classifications: BTreeMap<ImplRecord, (Classification, String)>,
+}
+
+fn json_string(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<String, String> {
+    object
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("missing or non-string `{key}`"))
+}
+
+fn json_string_array(value: Option<&serde_json::Value>, what: &str) -> Result<Vec<String>, String> {
+    value
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| format!("`{what}` is missing or not an array"))?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("`{what}` holds a non-string entry"))
+        })
+        .collect()
+}
+
+/// One baseline record: its identity, its count, and its classification.
+type ParsedRecord = (ImplRecord, u64, Option<(Classification, String)>);
+
+fn parse_record(value: &serde_json::Value) -> Result<ParsedRecord, String> {
+    const KEYS: &[&str] = &[
+        "classification",
+        "file",
+        "gating",
+        "impl_count",
+        "reason",
+        "trait",
+        "type",
+    ];
+    let object = value
+        .as_object()
+        .ok_or("an `impls` entry is not an object")?;
+    if let Some(key) = object.keys().find(|k| !KEYS.contains(&k.as_str())) {
+        return Err(format!("unknown record key `{key}`"));
+    }
+    let record = ImplRecord {
+        file: json_string(object, "file")?,
+        trait_name: json_string(object, "trait")?,
+        type_name: json_string(object, "type")?,
+        gating: Gating::from_label(&json_string(object, "gating")?)?,
+    };
+    let count = object
+        .get("impl_count")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| format!("{record:?}: `impl_count` is not a positive integer"))?;
+    let classification = match record.gating {
+        Gating::Production => {
+            let label =
+                json_string(object, "classification").map_err(|e| format!("{record:?}: {e}"))?;
+            let class = Classification::parse(&label).map_err(|e| format!("{record:?}: {e}"))?;
+            let reason = json_string(object, "reason").map_err(|e| format!("{record:?}: {e}"))?;
+            if reason.trim().is_empty() {
+                return Err(format!("{record:?}: `reason` is empty"));
+            }
+            Some((class, reason))
+        }
+        _ if object.contains_key("classification") || object.contains_key("reason") => {
+            return Err(format!(
+                "{record:?}: a `testing`-gated record carries no classification; the \
+                 shipped-feature-graph gate proves it absent"
+            ));
+        }
+        _ => None,
+    };
+    Ok((record, count, classification))
+}
+
+/// Parses the baseline, rejecting an unknown key, a duplicate identity, an
+/// unsorted registry, a missing or extra frozen list, and any classification a
+/// production record may not carry.
+fn parse_baseline(json: &str) -> Result<Baseline, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|err| format!("{BASELINE} is not JSON: {err}"))?;
+    let top = value.as_object().ok_or("the baseline is not an object")?;
+    if let Some(key) = top.keys().find(|k| {
+        !k.starts_with('_') && !["impls", "registry", "frozen_lists"].contains(&k.as_str())
+    }) {
+        return Err(format!("unknown baseline key `{key}`"));
+    }
+    let mut impls = BTreeMap::new();
+    let mut classifications = BTreeMap::new();
+    let records = top
+        .get("impls")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("`impls` is missing")?;
+    for entry in records {
+        let (record, count, classification) = parse_record(entry)?;
+        if let Some(class) = classification {
+            classifications.insert(record.clone(), class);
+        }
+        if impls.insert(record.clone(), count).is_some() {
+            return Err(format!(
+                "{record:?} appears twice; raise its `impl_count` instead"
+            ));
+        }
+    }
+    let registry = json_string_array(top.get("registry"), "registry")?;
+    if registry.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err("`registry` is not sorted and unique".to_owned());
+    }
+    let lists = top
+        .get("frozen_lists")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("`frozen_lists` is missing")?;
+    if lists.len() != FROZEN_LISTS.len() {
+        return Err(format!("`frozen_lists` must hold exactly {FROZEN_LISTS:?}"));
+    }
+    let mut frozen_lists = BTreeMap::new();
+    for name in FROZEN_LISTS {
+        frozen_lists.insert(name.to_owned(), json_string_array(lists.get(name), name)?);
+    }
+    Ok(Baseline {
+        inventory: Inventory {
+            impls,
+            registry,
+            frozen_lists,
+        },
+        classifications,
+    })
+}
+
+/// The lines of `scripts/pure-helpers-allowlist.txt`, comments and blank lines
+/// dropped.
+fn pure_helpers_allowlist(workspace: &Path) -> Result<Vec<String>, String> {
+    let path = workspace.join("scripts/pure-helpers-allowlist.txt");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+/// The inventory the workspace holds now.
+fn scanned_inventory(scan: &WorkspaceScan) -> Result<Inventory, String> {
+    let mut impls = BTreeMap::new();
+    for record in scan.impls() {
+        *impls.entry(record.clone()).or_insert(0) += 1;
+    }
+    let mut frozen_lists = BTreeMap::new();
+    frozen_lists.insert("permitted_crates".to_owned(), scan.permitted_crates.clone());
+    frozen_lists.insert(
+        "permitted_features".to_owned(),
+        feature_graph_list(&scan.workspace, "--print-permitted-features")?,
+    );
+    frozen_lists.insert(
+        "pure_helpers_allowlist".to_owned(),
+        pure_helpers_allowlist(&scan.workspace)?,
+    );
+    Ok(Inventory {
+        impls,
+        registry: registered_trait_names().into_iter().collect(),
+        frozen_lists,
+    })
+}
+
+/// Renders an inventory in the baseline's shape. A production record the
+/// baseline does not classify is written `UNCLASSIFIED`, which the parser
+/// rejects, so the rendering cannot be pasted in without a human decision.
+fn render_inventory(
+    inventory: &Inventory,
+    classifications: &BTreeMap<ImplRecord, (Classification, String)>,
+) -> String {
+    let impls: Vec<serde_json::Value> = inventory
+        .impls
+        .iter()
+        .map(|(record, count)| {
+            let mut object = serde_json::Map::new();
+            if record.gating == Gating::Production {
+                let (class, reason) = classifications.get(record).map_or(
+                    ("UNCLASSIFIED", "read the impl, then classify it"),
+                    |(c, r)| (c.label(), r.as_str()),
+                );
+                object.insert("classification".to_owned(), class.into());
+                object.insert("file".to_owned(), record.file.clone().into());
+                object.insert("gating".to_owned(), record.gating.label().into());
+                object.insert("impl_count".to_owned(), (*count).into());
+                object.insert("reason".to_owned(), reason.into());
+            } else {
+                object.insert("file".to_owned(), record.file.clone().into());
+                object.insert("gating".to_owned(), record.gating.label().into());
+                object.insert("impl_count".to_owned(), (*count).into());
+            }
+            object.insert("trait".to_owned(), record.trait_name.clone().into());
+            object.insert("type".to_owned(), record.type_name.clone().into());
+            serde_json::Value::Object(object)
+        })
+        .collect();
+    let rendered = serde_json::json!({
+        "impls": impls,
+        "registry": inventory.registry,
+        "frozen_lists": inventory.frozen_lists,
+    });
+    serde_json::to_string_pretty(&rendered).unwrap_or_default()
+}
+
+/// Every difference between two string sets, as `+`/`-` lines.
+fn set_differences<'a>(
+    label: &str,
+    baseline: impl Iterator<Item = &'a String>,
+    scanned: impl Iterator<Item = &'a String>,
+    out: &mut Vec<String>,
+) {
+    let baseline: BTreeSet<&String> = baseline.collect();
+    let scanned: BTreeSet<&String> = scanned.collect();
+    for added in scanned.difference(&baseline) {
+        out.push(format!("  + {label}: {added}"));
+    }
+    for removed in baseline.difference(&scanned) {
+        out.push(format!("  - {label}: {removed}"));
+    }
+}
+
+/// Compares a scanned inventory with the baseline by identity. The error names
+/// each difference, then prints the baseline's JSON and the scan's JSON.
+fn compare(baseline: &Baseline, scanned: &Inventory) -> Result<(), String> {
+    if baseline.inventory == *scanned {
+        return Ok(());
+    }
+    let mut lines = Vec::new();
+    let describe = |(r, n): (&ImplRecord, &u64)| {
+        format!(
+            "impl {} for {} in {} ({}) x{n}",
+            r.trait_name,
+            r.type_name,
+            r.file,
+            r.gating.label()
+        )
+    };
+    let base: Vec<String> = baseline.inventory.impls.iter().map(describe).collect();
+    let scan: Vec<String> = scanned.impls.iter().map(describe).collect();
+    set_differences("impl", base.iter(), scan.iter(), &mut lines);
+    set_differences(
+        "registry",
+        baseline.inventory.registry.iter(),
+        scanned.registry.iter(),
+        &mut lines,
+    );
+    for name in FROZEN_LISTS {
+        let empty = Vec::new();
+        set_differences(
+            name,
+            baseline
+                .inventory
+                .frozen_lists
+                .get(name)
+                .unwrap_or(&empty)
+                .iter(),
+            scanned.frozen_lists.get(name).unwrap_or(&empty).iter(),
+            &mut lines,
+        );
+    }
+    if lines.is_empty() {
+        lines.push("  a frozen list holds the same entries in a different order".to_owned());
+    }
+    Err(format!(
+        "{BASELINE} differs from the workspace (+ is in the workspace only, - in the \
+         baseline only). Read each differing impl and record a human decision; printing \
+         is not approving.\n{}\n\nBASELINE:\n{}\n\nSCANNED:\n{}",
+        lines.join("\n"),
+        render_inventory(&baseline.inventory, &baseline.classifications),
+        render_inventory(scanned, &baseline.classifications)
+    ))
+}
+
+/// G1 step 4: the workspace's capability-trait impls, the registry and the
+/// frozen lists equal the committed baseline.
+#[test]
+fn capability_impl_inventory_matches_the_baseline() -> Result<(), String> {
+    let scan = scan_workspace()?;
+    let path = scan.workspace.join(BASELINE);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let baseline = parse_baseline(&text)?;
+    let outcome = compare(&baseline, &scanned_inventory(&scan)?);
+    assert!(outcome.is_ok(), "{}", outcome.err().unwrap_or_default());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Ratchet fixtures
+// ---------------------------------------------------------------------------
+
+/// A small baseline the fixtures mutate.
+const FIXTURE_BASELINE: &str = r#"{
+  "_comment": "fixture",
+  "impls": [
+    {"classification": "real-backend", "file": "a.rs", "gating": "production", "impl_count": 1,
+     "reason": "a real store", "trait": "Storage", "type": "SqliteStorage"},
+    {"classification": "fail-closed", "file": "b.rs", "gating": "production", "impl_count": 2,
+     "reason": "returns a typed error", "trait": "DhtClient", "type": "DisabledDhtClient"},
+    {"file": "c.rs", "gating": "testing-gated", "impl_count": 1,
+     "trait": "KeyCustody", "type": "InMemoryKeyCustody"}
+  ],
+  "registry": ["DhtClient", "KeyCustody", "Storage"],
+  "frozen_lists": {
+    "permitted_crates": ["scp-core"],
+    "permitted_features": ["scp-core/default"],
+    "pure_helpers_allowlist": ["crates/scp-ffi/src/x.rs::f"]
+  }
+}"#;
+
+fn fixture_baseline() -> Result<Baseline, String> {
+    parse_baseline(FIXTURE_BASELINE)
+}
+
+fn fixture_record(file: &str, trait_name: &str, type_name: &str, gating: Gating) -> ImplRecord {
+    ImplRecord {
+        file: file.to_owned(),
+        trait_name: trait_name.to_owned(),
+        type_name: type_name.to_owned(),
+        gating,
+    }
+}
+
+/// The fixture baseline's JSON with one substring replaced, parsed.
+fn fixture_variant(from: &str, to: &str) -> Result<Baseline, String> {
+    if !FIXTURE_BASELINE.contains(from) {
+        return Err(format!("the fixture holds no `{from}`"));
+    }
+    parse_baseline(&FIXTURE_BASELINE.replacen(from, to, 1))
+}
+
+#[test]
+fn ratchet_passes_the_baseline_against_itself() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    assert!(compare(&baseline, &baseline.inventory).is_ok());
+    Ok(())
+}
+
+#[test]
+fn ratchet_fails_one_more_production_impl() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    scanned.impls.insert(
+        fixture_record("d.rs", "Storage", "SecureVault", Gating::Production),
+        1,
+    );
+    assert!(compare(&baseline, &scanned).is_err());
+    Ok(())
+}
+
+#[test]
+fn ratchet_fails_a_count_preserving_swap() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    scanned.impls.remove(&fixture_record(
+        "a.rs",
+        "Storage",
+        "SqliteStorage",
+        Gating::Production,
+    ));
+    scanned.impls.insert(
+        fixture_record("a.rs", "Storage", "SecureVault", Gating::Production),
+        1,
+    );
+    assert_eq!(scanned.impls.len(), baseline.inventory.impls.len());
+    assert!(compare(&baseline, &scanned).is_err());
+    Ok(())
+}
+
+#[test]
+fn ratchet_fails_a_gating_flip_to_production() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    let gated = fixture_record(
+        "c.rs",
+        "KeyCustody",
+        "InMemoryKeyCustody",
+        Gating::TestingGated,
+    );
+    scanned.impls.remove(&gated);
+    scanned.impls.insert(
+        ImplRecord {
+            gating: Gating::Production,
+            ..gated
+        },
+        1,
+    );
+    assert!(compare(&baseline, &scanned).is_err());
+    Ok(())
+}
+
+#[test]
+fn ratchet_rejects_a_nullifier_classification_at_parse() {
+    assert!(fixture_variant("\"real-backend\"", "\"nullifier\"").is_err());
+}
+
+#[test]
+fn ratchet_rejects_a_missing_or_unknown_classification() {
+    assert!(fixture_variant("\"classification\": \"real-backend\", ", "").is_err());
+    assert!(fixture_variant("\"real-backend\"", "\"durable\"").is_err());
+}
+
+#[test]
+fn ratchet_fails_one_more_line_in_each_frozen_list() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    for name in FROZEN_LISTS {
+        let mut scanned = baseline.inventory.clone();
+        scanned
+            .frozen_lists
+            .entry(name.to_owned())
+            .or_default()
+            .push("an-added-entry".to_owned());
+        assert!(
+            compare(&baseline, &scanned).is_err(),
+            "an added {name} line passed"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ratchet_fails_a_removed_registry_name() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    scanned.registry.retain(|name| name != "KeyCustody");
+    assert!(compare(&baseline, &scanned).is_err());
+    Ok(())
+}

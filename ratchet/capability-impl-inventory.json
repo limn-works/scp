@@ -1,0 +1,1324 @@
+{
+  "_comment": "G1 step 4: the identity ratchet over every production and testing-gated impl of a registered capability trait, over the trait registry, and over the three lists that admit code to a shipped path. The gate is capability_impl_inventory_matches_the_baseline in crates/scp-testing/tests/integration/capability_nullifiers.rs; it fails on any difference: an impl added, removed or swapped, a gating flipped, a registry name added or removed, or a line added to or removed from a frozen list. Impls that only cfg(test) compiles are not recorded.",
+  "_how_to_update": "Read each difference the gate prints, read the impl, decide whether it belongs on a production path, and record that decision: a production record carries classification real-backend, durability-only or fail-closed, and a reason. A nullifier has no representable classification. The scan's rendering writes UNCLASSIFIED for a new production impl, which the parser rejects, so printing is not approving.",
+  "_fields": {
+    "file": "workspace-relative path of the file holding the impl",
+    "trait": "last path segment of the implemented trait",
+    "type": "the implementing type with every path cut to its last segment and every generic argument kept",
+    "gating": "production when some build with test and feature testing both off compiles the impl, under any assignment of the other cfg atoms; testing-gated when only a build with feature testing compiles it",
+    "impl_count": "identical impls carrying this identity",
+    "classification": "production records only: real-backend, durability-only or fail-closed",
+    "reason": "production records only: why the classification holds"
+  },
+  "frozen_lists": {
+    "permitted_crates": [
+      "scp-alloc",
+      "scp-client",
+      "scp-clock",
+      "scp-core",
+      "scp-crypto",
+      "scp-dht",
+      "scp-did",
+      "scp-event-log",
+      "scp-ffi",
+      "scp-ffi-common",
+      "scp-ffi-napi",
+      "scp-ffi-uniffi",
+      "scp-identity",
+      "scp-kel",
+      "scp-mcp",
+      "scp-media",
+      "scp-mls",
+      "scp-node",
+      "scp-platform",
+      "scp-protocol",
+      "scp-relay",
+      "scp-relay-client",
+      "scp-runtime",
+      "scp-runtime-broadcast",
+      "scp-runtime-core",
+      "scp-runtime-economy",
+      "scp-runtime-governance",
+      "scp-runtime-lifecycle",
+      "scp-runtime-lifecycle-control",
+      "scp-runtime-messaging",
+      "scp-runtime-outlets",
+      "scp-runtime-push",
+      "scp-runtime-queries",
+      "scp-runtime-saga",
+      "scp-runtime-standing",
+      "scp-runtime-trust-recovery",
+      "scp-runtime-ttl-close",
+      "scp-runtime-types",
+      "scp-sqlite-pools",
+      "scp-transport"
+    ],
+    "permitted_features": [
+      "scp-alloc/default",
+      "scp-client-wasm/default",
+      "scp-client/default",
+      "scp-clock/default",
+      "scp-core/default",
+      "scp-crypto/default",
+      "scp-dht/default",
+      "scp-dht/production-dht",
+      "scp-did/default",
+      "scp-event-log/default",
+      "scp-ffi-common/custody",
+      "scp-ffi-common/default",
+      "scp-ffi-common/resolvers",
+      "scp-ffi-common/server",
+      "scp-ffi-napi/default",
+      "scp-ffi-napi/server",
+      "scp-ffi-napi/vendored-openssl",
+      "scp-ffi-uniffi/default",
+      "scp-ffi-uniffi/server",
+      "scp-ffi-uniffi/vendored-openssl",
+      "scp-ffi/default",
+      "scp-ffi/extension-module",
+      "scp-ffi/server",
+      "scp-ffi/vendored-openssl",
+      "scp-identity/default",
+      "scp-identity/production-dht",
+      "scp-kel/default",
+      "scp-mcp/default",
+      "scp-media/default",
+      "scp-mls/default",
+      "scp-node/default",
+      "scp-node/node-bin",
+      "scp-platform/default",
+      "scp-platform/encrypting",
+      "scp-platform/file",
+      "scp-platform/in-memory-storage",
+      "scp-platform/software_platform",
+      "scp-platform/sqlite",
+      "scp-platform/vendored-openssl",
+      "scp-protocol/default",
+      "scp-relay-client/default",
+      "scp-runtime-broadcast/default",
+      "scp-runtime-core/default",
+      "scp-runtime-economy/default",
+      "scp-runtime-governance/default",
+      "scp-runtime-lifecycle-control/default",
+      "scp-runtime-lifecycle/default",
+      "scp-runtime-messaging/default",
+      "scp-runtime-outlets/default",
+      "scp-runtime-push/default",
+      "scp-runtime-queries/default",
+      "scp-runtime-saga/default",
+      "scp-runtime-standing/default",
+      "scp-runtime-trust-recovery/default",
+      "scp-runtime-ttl-close/default",
+      "scp-runtime-types/default",
+      "scp-runtime/default",
+      "scp-sqlite-pools/default",
+      "scp-transport/default",
+      "scp-transport/push-store",
+      "scp-transport/redb-blob",
+      "scp-transport/sqlite-blob",
+      "scp-transport/startup",
+      "scp-transport/webpush"
+    ],
+    "pure_helpers_allowlist": [
+      "crates/scp-ffi/src/outlet_stream.rs::outlet_stream_verify_chunk_signature",
+      "crates/scp-ffi/src/outlet_stream.rs::outlet_stream_compute_caveats_binding",
+      "crates/scp-ffi/napi/src/scp.rs::outlet_stream_verify_chunk_signature",
+      "crates/scp-ffi/napi/src/scp.rs::outlet_stream_compute_caveats_binding",
+      "crates/scp-ffi/uniffi/src/outlet_stream.rs::outlet_stream_verify_chunk_signature",
+      "crates/scp-ffi/uniffi/src/outlet_stream.rs::outlet_stream_compute_caveats_binding"
+    ]
+  },
+  "impls": [
+    {
+      "classification": "durability-only",
+      "file": "crates/scp-client/src/storage.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "the participant driver's ephemeral key/value store; ADR-062 row \"Participant-driver client storage\"",
+      "trait": "Storage",
+      "type": "MemoryStorage"
+    },
+    {
+      "classification": "fail-closed",
+      "file": "crates/scp-dht/src/dht_client/mod.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "resolve returns Ok(None), honest absence; publish returns DhtError::Disabled",
+      "trait": "DhtClient",
+      "type": "DisabledDhtClient"
+    },
+    {
+      "file": "crates/scp-dht/src/dht_client/mod.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "DhtClient",
+      "type": "InMemoryDhtClient"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-dht/src/dht_client/pkarr_client.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "BEP44 publish and resolve on the Mainline DHT",
+      "trait": "DhtClient",
+      "type": "PkarrDhtClient"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-event-log/src/tiered_storage.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "fetches cold-tier inclusion proofs from relay blob storage",
+      "trait": "ColdTierProvider",
+      "type": "RelayBlobColdProvider"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/callback_store.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the shared host it wraps",
+      "trait": "CredentialBlobHost",
+      "type": "Arc<H>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/callback_store.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "the platform-account member over the host's synced store",
+      "trait": "RecoveryEventStore",
+      "type": "SyncedStoreMember<H>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/callback_store.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "the largeBlob member over the host's largeBlob reads and writes",
+      "trait": "RecoveryHandleStore",
+      "type": "CredentialBlobMember<H>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/callback_store.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "the platform-account member over the host's synced store",
+      "trait": "RecoveryHandleStore",
+      "type": "SyncedStoreMember<H>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/callback_store.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "the platform-account member over the host's synced store",
+      "trait": "RecoveryRecordStore",
+      "type": "SyncedStoreMember<H>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/custody_namespace.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "custody records over the instance Storage, scoped to one custody namespace",
+      "trait": "CustodyRecordStore",
+      "type": "LiveCustodyRecordStore<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/custody_namespace.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "custody records over the operator-selected Storage, scoped to one custody namespace",
+      "trait": "CustodyRecordStore",
+      "type": "StorageCustodyRecordStore<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/dht.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "dispatches to the Pkarr Mainline DHT client; the in-memory arm compiles only under testing",
+      "trait": "DhtClient",
+      "type": "FfiDhtClient"
+    },
+    {
+      "classification": "fail-closed",
+      "file": "crates/scp-ffi/common/src/resolvers.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "every lookup returns TrustError::KeyResolutionUnavailable",
+      "trait": "ActiveKeyResolver",
+      "type": "DidResolverNotInitialized"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/resolvers.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "resolves through the scp-identity resolver, which validates the DID document",
+      "trait": "ActiveKeyResolver",
+      "type": "IdentityBackedDidResolver"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/resolvers.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "decodes the public key a did:dht identifier encodes",
+      "trait": "DidResolver",
+      "type": "BridgeDidResolver"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/resolvers.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "dispatches to IdentityBackedDidResolver or BridgeDidResolver",
+      "trait": "DidResolver",
+      "type": "DispatchDidResolver<'_>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/resolvers.rs",
+      "gating": "production",
+      "impl_count": 2,
+      "reason": "resolves through the scp-identity resolver, which validates the DID document",
+      "trait": "DidResolver",
+      "type": "IdentityBackedDidResolver"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/resolvers.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "a proof-CID map; a miss returns DelegationChainBroken",
+      "trait": "ProofResolver",
+      "type": "BridgeProofResolver"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/resolvers.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "reads the context's RevocationList",
+      "trait": "RevocationChecker",
+      "type": "BridgeRevocationChecker<'_>"
+    },
+    {
+      "file": "crates/scp-ffi/common/src/trust_store.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "TrustProtocolRepository",
+      "type": "InMemoryFfiTrustStore"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/napi/src/custody.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the JavaScript custody host callbacks",
+      "trait": "KeyCustody",
+      "type": "CallbackAdapter<H>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/napi/src/custody.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "enum dispatch over the napi bridge's custody backends",
+      "trait": "KeyCustody",
+      "type": "NapiKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/napi/src/custody.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the JavaScript custody host callbacks",
+      "trait": "KeyEventSigner",
+      "type": "CallbackAdapter<H>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/napi/src/custody.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "enum dispatch over the napi bridge's custody backends",
+      "trait": "KeyEventSigner",
+      "type": "NapiKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/napi/src/outlet_stream.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "a live view of the instance's per-context revocation list",
+      "trait": "RevocationChecker",
+      "type": "NapiStreamRevocationChecker"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/napi/src/runtime.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the shared ContextPersistence it wraps",
+      "trait": "ContextPersistence",
+      "type": "ArcContextPersistence"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/src/custody.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "enum dispatch over the PyO3 bridge's custody backends",
+      "trait": "KeyCustody",
+      "type": "FfiKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/src/custody.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the Python custody provider callbacks",
+      "trait": "KeyCustody",
+      "type": "PyCallbackKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/src/custody.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "enum dispatch over the PyO3 bridge's custody backends",
+      "trait": "KeyEventSigner",
+      "type": "FfiKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/src/custody.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the Python custody provider callbacks",
+      "trait": "KeyEventSigner",
+      "type": "PyCallbackKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/src/outlet_stream.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "a live view of the instance's per-context revocation list",
+      "trait": "RevocationChecker",
+      "type": "BridgeStreamRevocationChecker"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/src/runtime.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the shared ContextPersistence it wraps",
+      "trait": "ContextPersistence",
+      "type": "ArcContextPersistence"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/src/runtime.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "dispatches to the PyO3 bridge's encrypted storage backends",
+      "trait": "Storage",
+      "type": "StorageProvider"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/uniffi/src/bridge.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the foreign KeyCustodyProvider callback",
+      "trait": "KeyCustody",
+      "type": "CallbackKeyCustody"
+    },
+    {
+      "file": "crates/scp-ffi/uniffi/src/bridge.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "KeyCustody",
+      "type": "OpaqueInMemoryKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/uniffi/src/bridge.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "enum dispatch over the uniffi bridge's custody backends; the in-memory arm compiles only under testing",
+      "trait": "KeyCustody",
+      "type": "UniffiKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/uniffi/src/bridge.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the foreign KeyCustodyProvider callback",
+      "trait": "KeyEventSigner",
+      "type": "CallbackKeyCustody"
+    },
+    {
+      "file": "crates/scp-ffi/uniffi/src/bridge.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "KeyEventSigner",
+      "type": "OpaqueInMemoryKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/uniffi/src/bridge.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "enum dispatch over the uniffi bridge's custody backends; the in-memory arm compiles only under testing",
+      "trait": "KeyEventSigner",
+      "type": "UniffiKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/uniffi/src/recovery_hosts.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the foreign CredentialBlobProvider the SDK consumer supplies",
+      "trait": "CredentialBlobHost",
+      "type": "ForeignCredentialBlob"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/uniffi/src/runtime.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the shared ContextPersistence it wraps",
+      "trait": "ContextPersistence",
+      "type": "ArcContextPersistence"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/uniffi/src/runtime.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "reads the context's revocation list in the UCAN registry",
+      "trait": "RevocationChecker",
+      "type": "UniffiStreamRevocationChecker"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-identity/src/dht.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "did:dht method over the injected DhtClient and KeyCustody",
+      "trait": "DidMethod",
+      "type": "DidDht<D, C>"
+    },
+    {
+      "file": "crates/scp-identity/src/dht.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "SequenceStore",
+      "type": "InMemorySequenceStore"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-identity/src/network/mod.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "reads nodes of the accepted node list through its ports",
+      "trait": "IdentityBackend",
+      "type": "NodeNetwork<S, C>"
+    },
+    {
+      "classification": "fail-closed",
+      "file": "crates/scp-identity/src/push_verify.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "refuses every message with PushVerifyError::VerifierUnavailable until its key-state check is built; ADR-062 row \"Push signature verifier\"",
+      "trait": "PushSignatureVerifier",
+      "type": "KelPushVerifier"
+    },
+    {
+      "file": "crates/scp-identity/src/push_verify.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "PushSignatureVerifier",
+      "type": "TestPushVerifier"
+    },
+    {
+      "file": "crates/scp-identity/src/republish.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "RelayPublisher",
+      "type": "InMemoryRelayPublisher"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-identity/src/resolver.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "composes relay query and Mainline DHT resolution with a cache",
+      "trait": "DidResolver",
+      "type": "DualLayerResolver<R, D, H, C>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-identity/src/resolver.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "republishes a fresher document to the stale DHT or relay layer",
+      "trait": "HealingPublisher",
+      "type": "DualLayerHealingPublisher<D, R>"
+    },
+    {
+      "classification": "fail-closed",
+      "file": "crates/scp-identity/src/resolver.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "an uninhabited enum: no value of it exists",
+      "trait": "HealingPublisher",
+      "type": "NoHealing"
+    },
+    {
+      "classification": "fail-closed",
+      "file": "crates/scp-identity/src/resolver.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "every query returns Ok(None), honest absence; ADR-062 row \"Relay layer READ (E4)\"",
+      "trait": "MultiRelayQuerier",
+      "type": "NoOpRelayQuerier"
+    },
+    {
+      "classification": "fail-closed",
+      "file": "crates/scp-kel/src/recovery_store.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "wraps Infallible, so no value of it exists",
+      "trait": "RecoveryEventStore",
+      "type": "NoPlatformAccount"
+    },
+    {
+      "classification": "fail-closed",
+      "file": "crates/scp-kel/src/recovery_store.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "wraps Infallible, so no value of it exists",
+      "trait": "RecoveryHandleStore",
+      "type": "NoLargeBlob"
+    },
+    {
+      "classification": "fail-closed",
+      "file": "crates/scp-kel/src/recovery_store.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "wraps Infallible, so no value of it exists",
+      "trait": "RecoveryHandleStore",
+      "type": "NoPlatformAccount"
+    },
+    {
+      "classification": "fail-closed",
+      "file": "crates/scp-kel/src/recovery_store.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "wraps Infallible, so no value of it exists",
+      "trait": "RecoveryRecordStore",
+      "type": "NoPlatformAccount"
+    },
+    {
+      "classification": "durability-only",
+      "file": "crates/scp-mls/src/provider.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "openmls MemoryStorage that refuses to store the signer and zeroizes on drop; ADR-062 row \"MLS provider storage\"",
+      "trait": "StorageProvider",
+      "type": "InMemoryMlsStorage"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-node/src/config.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "serves a self-signed certificate for TlsMode::SelfSigned",
+      "trait": "TlsProvider",
+      "type": "SelfSignedTlsProvider"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-node/src/dns_provider.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "obtains a subdomain certificate, falling back to self-signed",
+      "trait": "TlsProvider",
+      "type": "ScpDnsProvider"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-node/src/lib.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "ACME certificate provisioning",
+      "trait": "TlsProvider",
+      "type": "AcmeProvider<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-node/src/lib.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "generates a self-signed certificate; compiled only under allow_unencrypted_storage, which no shipped artifact permits",
+      "trait": "TlsProvider",
+      "type": "SelfSignedTlsProvider"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-node/src/public_records/mod.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "the node's public record store (spec 09 §9.10.12)",
+      "trait": "PublicRecordStore",
+      "type": "NodePublicRecords"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-node/src/published_state.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "publishes through a DidMethod bound to the node's DhtMode",
+      "trait": "DidPublisher",
+      "type": "NodeDidPublisher<D>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-node/src/self_host.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "BEP44 sequence numbers over the node's Storage",
+      "trait": "SequenceStore",
+      "type": "StorageSequenceStore<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/apple/storage.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "SQLCipher-encrypted storage keyed from the Apple Keychain",
+      "trait": "Storage",
+      "type": "AppleStorage"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/encrypted.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "SQLCipher-encrypted storage keyed from the Apple Keychain",
+      "trait": "EncryptedStorage",
+      "type": "AppleStorage"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/encrypted.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the shared EncryptedStorage it wraps",
+      "trait": "EncryptedStorage",
+      "type": "Arc<T>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/encrypted.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "SQLCipher-encrypted SQLite key/value store",
+      "trait": "EncryptedStorage",
+      "type": "SqliteStorage"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/encrypting_adapter.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "AES-256-GCM value encryption around the wrapped Storage",
+      "trait": "EncryptedStorage",
+      "type": "EncryptingAdapter<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/encrypting_adapter.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "AES-256-GCM value encryption around the wrapped Storage",
+      "trait": "Storage",
+      "type": "EncryptingAdapter<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/file.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "keys encrypted at rest with AES-256-GCM under an Argon2id passphrase key",
+      "trait": "KeyCustody",
+      "type": "FileKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/file.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "keys encrypted at rest with AES-256-GCM under an Argon2id passphrase key",
+      "trait": "KeyEventSigner",
+      "type": "FileKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/filesystem/mod.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "files under a base directory, written by temp-file rename",
+      "trait": "Storage",
+      "type": "FilesystemStorage"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/headless_backup.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "the headless copyable next-set custody of spec 09 §9.7.4.1 item 4",
+      "trait": "KeyEventSigner",
+      "type": "HeadlessBackupCustody<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/headless_backup.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "the headless copyable next-set custody of spec 09 §9.7.4.1 item 4",
+      "trait": "NextSetCustody",
+      "type": "HeadlessBackupCustody<S>"
+    },
+    {
+      "classification": "durability-only",
+      "file": "crates/scp-platform/src/in_memory/storage.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "a HashMap key/value store that loses state at exit; ADR-062 row \"Client storage\"",
+      "trait": "Storage",
+      "type": "InMemoryStorage"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/recovery_handle_store.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "recovery entries and signed events over injected encrypted storage",
+      "trait": "RecoveryEventStore",
+      "type": "SdkLocalMember<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/recovery_handle_store.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "recovery entries and signed events over injected encrypted storage",
+      "trait": "RecoveryHandleStore",
+      "type": "SdkLocalMember<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/sqlite/key_custody.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "keys persisted through SQLCipher-encrypted SqliteStorage",
+      "trait": "KeyCustody",
+      "type": "SqliteKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/sqlite/key_custody.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "keys persisted through SQLCipher-encrypted SqliteStorage",
+      "trait": "KeyEventSigner",
+      "type": "SqliteKeyCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/sqlite/mod.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "SQLCipher-encrypted SQLite key/value store",
+      "trait": "Storage",
+      "type": "SqliteStorage"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/syncable/mod.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the wrapped Storage and appends a sync changelog",
+      "trait": "Storage",
+      "type": "SyncableStorage<S>"
+    },
+    {
+      "file": "crates/scp-platform/src/testing/attestation.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "DeviceAttestation",
+      "type": "InMemoryDeviceAttestation"
+    },
+    {
+      "file": "crates/scp-platform/src/testing/key_custody.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "KeyCustody",
+      "type": "InMemoryKeyCustody"
+    },
+    {
+      "file": "crates/scp-platform/src/testing/key_custody.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "KeyEventSigner",
+      "type": "InMemoryKeyCustody"
+    },
+    {
+      "file": "crates/scp-platform/src/testing/next_set_custody.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "KeyEventSigner",
+      "type": "InMemoryNextSetCustody"
+    },
+    {
+      "file": "crates/scp-platform/src/testing/next_set_custody.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "NextSetCustody",
+      "type": "InMemoryNextSetCustody"
+    },
+    {
+      "file": "crates/scp-platform/src/testing/pre_rotation_custody.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "PreRotationCustody",
+      "type": "InMemoryPreRotationCustody"
+    },
+    {
+      "file": "crates/scp-platform/src/testing/push.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "Push",
+      "type": "InMemoryPush"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-platform/src/traits.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the shared Storage it wraps",
+      "trait": "Storage",
+      "type": "Arc<T>"
+    },
+    {
+      "file": "crates/scp-protocol/src/crypto/ucan/validate.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "DidResolver",
+      "type": "InMemoryDidResolver"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-protocol/src/crypto/ucan/validate.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "the context actor's xctx_ucan_proofs store; a miss returns DelegationChainBroken; ADR-062 row \"UCAN proof resolution\"",
+      "trait": "ProofResolver",
+      "type": "InMemoryProofResolver"
+    },
+    {
+      "file": "crates/scp-protocol/src/crypto/ucan/validate.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "RevocationChecker",
+      "type": "InMemoryRevocationChecker"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-protocol/src/trust/aggregate.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "reads the context's persisted attestation revocation list",
+      "trait": "AttestationRevocationChecker",
+      "type": "RevocationMapChecker<'_, H>"
+    },
+    {
+      "file": "crates/scp-protocol/src/trust/attestation.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "ActiveKeyResolver",
+      "type": "IdentityDidPublicKeyResolver"
+    },
+    {
+      "file": "crates/scp-protocol/src/trust/attestation.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "AttestationRevocationChecker",
+      "type": "NoOpRevocationChecker"
+    },
+    {
+      "file": "crates/scp-runtime-core/src/context/persistence.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "ContextPersistence",
+      "type": "NoOpContextPersistence"
+    },
+    {
+      "file": "crates/scp-runtime-core/src/context/providers/persistence.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "ContextPersistence",
+      "type": "InMemoryPersistence"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-core/src/context/shared/economy.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "adapts the context manager's verification-method KeyResolver",
+      "trait": "DidResolver",
+      "type": "KeyResolverDidResolver<'_>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-core/src/context/shared/economy.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "reads the context's revoked spending-UCAN CID set",
+      "trait": "RevocationChecker",
+      "type": "ContextRevocationChecker<'_, S>"
+    },
+    {
+      "file": "crates/scp-runtime-core/src/context/supervisor/faulty_storage.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "Storage",
+      "type": "FaultyStorage"
+    },
+    {
+      "file": "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "SagaJournal",
+      "type": "NoOpSagaJournal"
+    },
+    {
+      "file": "crates/scp-runtime-core/src/context/supervisor/test_support.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "ContextPersistence",
+      "type": "CountingPersistence"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-core/src/crypto/wrapping.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the wrapped KeyCustody",
+      "trait": "KeyAgreementCustody",
+      "type": "ErasedCustody<C>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-core/src/crypto/wrapping.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "delegates to the wrapped KeyCustody",
+      "trait": "WrappingCustody",
+      "type": "ErasedCustody<C>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-core/src/identity/recovery.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "dispatches recovery operations through the trust-recovery actor mailbox",
+      "trait": "RecoveryBackend",
+      "type": "ProductionRecoveryBackend"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-core/src/store/context.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "awaits the ProtocolRepository context methods over the injected Storage",
+      "trait": "ContextPersistence",
+      "type": "ProtocolRepositoryContextBridge<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-core/src/store/context.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "awaits the ProtocolRepository event-log methods over the injected Storage",
+      "trait": "EventLogPersistence",
+      "type": "ProtocolRepositoryEventLogBridge<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-core/src/store/economy.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "stores adapter credentials through the injected Storage backend",
+      "trait": "AdapterCredentialStore",
+      "type": "ProtocolRepository<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-core/src/store/sync.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "relay contact keys over the shared storage handle",
+      "trait": "RelayContactStore",
+      "type": "StorageRelayContactStore<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-core/src/store/trust.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "blocks on the ProtocolRepository trust methods over the injected Storage",
+      "trait": "TrustProtocolRepository",
+      "type": "ProtocolRepositoryTrustBridge<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-types/src/context/supervisor/saga_journal.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "saga journal entries over the injected Storage",
+      "trait": "SagaJournal",
+      "type": "ProtocolRepositorySagaJournal<S>"
+    },
+    {
+      "file": "crates/scp-runtime-types/src/crypto/dh_counting_custody.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "KeyCustody",
+      "type": "DhCountingCustody"
+    },
+    {
+      "file": "crates/scp-runtime-types/src/crypto/dh_counting_custody.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "KeyEventSigner",
+      "type": "DhCountingCustody"
+    },
+    {
+      "file": "crates/scp-runtime-types/src/crypto/key_loss_custody.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "KeyCustody",
+      "type": "KeyLossCustody"
+    },
+    {
+      "file": "crates/scp-runtime-types/src/crypto/key_loss_custody.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "KeyEventSigner",
+      "type": "KeyLossCustody"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-types/src/crypto/mls/storage_adapter.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "forwards openmls storage calls to the injected Storage",
+      "trait": "OpenMlsStorageAdapter",
+      "type": "SpawnBlockingStorageAdapter<S>"
+    },
+    {
+      "file": "crates/scp-runtime-types/src/economy/adapter.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "PaymentAdapter",
+      "type": "CountingPaymentAdapter"
+    },
+    {
+      "file": "crates/scp-runtime-types/src/economy/adapter.rs",
+      "gating": "testing-gated",
+      "impl_count": 1,
+      "trait": "PaymentAdapter",
+      "type": "NoOpPaymentAdapter"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-types/src/economy/receipt.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "blanket impl: every PaymentAdapter verifies receipts through its own verify",
+      "trait": "PaymentVerifier",
+      "type": "T"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-transport/src/native/combined.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "SQLCipher-encrypted SQLite database holding the kv and blobs tables",
+      "trait": "BlobStorage",
+      "type": "CombinedNodeStorage"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-transport/src/native/combined.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "SQLCipher-encrypted SQLite database holding the kv and blobs tables",
+      "trait": "Storage",
+      "type": "CombinedNodeStorage"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-transport/src/native/local_cache.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "size-limited cache that delegates every operation to the wrapped BlobStorage",
+      "trait": "BlobStorage",
+      "type": "LocalBlobCache<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-transport/src/native/postgres_blob.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "PostgreSQL blob store through an sqlx pool",
+      "trait": "BlobStorage",
+      "type": "PostgresBlobStore"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-transport/src/native/push_publisher.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "sends push registrations to relays over bound connections",
+      "trait": "PushRelayPublisher",
+      "type": "TransportPushPublisher"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-transport/src/native/redb_blob.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "redb blob store with blob and routing tables",
+      "trait": "BlobStorage",
+      "type": "RedbBlobStore"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-transport/src/native/relay_persistence.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "relay subscription state over the injected Storage",
+      "trait": "RelayPersistence",
+      "type": "StorageRelayPersistence<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-transport/src/native/relay_publisher.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "publishes DID-record frames over bound relays; no bound relay fails closed",
+      "trait": "RelayPublisher",
+      "type": "TransportRelayPublisher"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-transport/src/native/s3_blob.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "S3-compatible object store with blob, routing and expiry indexes",
+      "trait": "BlobStorage",
+      "type": "S3BlobStore"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-transport/src/native/sqlite_blob.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "SQLite blob store through scp-sqlite-pools",
+      "trait": "BlobStorage",
+      "type": "SqliteBlobStore"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-transport/src/native/storage.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "enum dispatch over the relay blob backends",
+      "trait": "BlobStorage",
+      "type": "BlobStorageBackend"
+    },
+    {
+      "classification": "durability-only",
+      "file": "crates/scp-transport/src/native/storage.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "reason": "a HashMap of blobs that loses state at exit and refuses nothing a durable store accepts; ADR-062 row \"Relay blob storage (E3)\"",
+      "trait": "BlobStorage",
+      "type": "InMemoryBlobStorage"
+    }
+  ],
+  "registry": [
+    "ActiveKeyResolver",
+    "AdapterCredentialStore",
+    "AttestationRevocationChecker",
+    "BlobStorage",
+    "ColdTierProvider",
+    "ContextPersistence",
+    "CredentialBlobHost",
+    "CredentialBlobProvider",
+    "CustodyRecordStore",
+    "DeviceAttestation",
+    "DeviceAttestationProvider",
+    "DhtClient",
+    "DidMethod",
+    "DidPublisher",
+    "DidResolver",
+    "EncryptedStorage",
+    "EventLogPersistence",
+    "HealingPublisher",
+    "IdentityBackend",
+    "KeyAgreementCustody",
+    "KeyCustody",
+    "KeyCustodyProvider",
+    "KeyEventSigner",
+    "MultiRelayQuerier",
+    "NextSetCustody",
+    "OpenMlsStorageAdapter",
+    "PaymentAdapter",
+    "PaymentVerifier",
+    "PreRotationCustody",
+    "ProofResolver",
+    "PublicRecordStore",
+    "Push",
+    "PushProvider",
+    "PushRelayPublisher",
+    "PushSignatureVerifier",
+    "RecoveryBackend",
+    "RecoveryEventStore",
+    "RecoveryHandleStore",
+    "RecoveryRecordStore",
+    "RelayContactStore",
+    "RelayPersistence",
+    "RelayPublisher",
+    "RevocationChecker",
+    "SagaJournal",
+    "SequenceStore",
+    "Storage",
+    "StorageProvider",
+    "TlsProvider",
+    "TrustProtocolRepository",
+    "WrappingCustody"
+  ]
+}

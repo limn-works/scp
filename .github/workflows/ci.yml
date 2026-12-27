@@ -548,6 +548,8 @@ jobs:
               - 'tests/conformance/**'
               - 'bindings/typescript-wasm/tests/fixtures/outlet-stream-invoker-kat.json'
               - 'scripts/pure-helpers-allowlist.txt'
+              # `capability_nullifiers.rs` reads the impl-inventory baseline at run time.
+              - 'ratchet/capability-impl-inventory.json'
               - 'scripts/tests/bridge-symmetry/fixtures/**'
               - 'bindings/python/scp_sdk/**'
               - 'bindings/typescript/src/**'
