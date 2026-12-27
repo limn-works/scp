@@ -351,7 +351,8 @@
         "SCP-411",
         "SCP-412",
         "SCP-413",
-        "SCP-414"
+        "SCP-414",
+        "SCP-415"
       ]
     },
     {
@@ -16739,7 +16740,8 @@
       "blockedBy": [
         "SCP-408",
         "SCP-412",
-        "RCTX-034"
+        "RCTX-034",
+        "SCP-415"
       ],
       "sources": [
         {
@@ -16811,6 +16813,79 @@
         {
           "file": ".docs/adrs/ADR-072-node-list-founding.md",
           "section": "## Decision"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-415",
+      "title": "Found a context that carries a node list through the bridges and SDKs",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-ffi/common/src/context_params.rs",
+        "crates/scp-ffi/common/src/context_params_json.rs",
+        "crates/scp-ffi/common/src/node_list.rs",
+        "crates/scp-ffi/common/src/error_codes.rs",
+        "crates/scp-ffi/common/src/lib.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/src/scp.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/napi/src/scp.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "crates/scp-protocol/src/context/templates.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs",
+        "bindings/python/scp_sdk/",
+        "bindings/python/tests/test_context_node_list.py",
+        "bindings/python/tests/bridge_parity/",
+        "bindings/typescript/src/",
+        "bindings/typescript/tests/context-node-list.test.ts",
+        "bindings/swift/Sources/SCP/",
+        "bindings/swift/Tests/SCPTests/ContextNodeListTests.swift",
+        "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/",
+        "bindings/kotlin/scp-kt/src/test/kotlin/works/limn/scp/ContextNodeListFfiTest.kt",
+        ".docs/standards/sdk-capability-matrix.json",
+        ".docs/standards/sdk-common.md"
+      ],
+      "description": "`05-contexts.md` §5.12.3.5 (the `node_list` member) and §5.13.3; `09-security-model.md` §9.6.3 \"The record\"; `.docs/standards/sdk-common.md` §A node list in the create params; ADR-072, founding the node-list context and changing its list, decision 2. The founding runbook (`.docs/runbooks/node-list-founding.md`, step 3) has the founder build a genesis whose `ContextParams` member `node_list` holds the entries and bootstrap URLs with a computer SDK build. After SCP-410 no creation path an SDK reaches takes a list: `build_context_params` passes `node_list: None`. This story adds the member to every SDK's create params, carries it to the genesis, and adds the read that shows what the context committed. The founder uses `context_create` (`contextCreate` in TypeScript, Swift and Kotlin) with explicit params and no `template_id`. The browser client founds no context (ADR-057, as ADR-071 amends it), so its `createContext` takes no `ContextParams` and gains no member. `SetNodeList`, which changes the governance-state field, is SCP-411. File locations and test names are indicators.",
+      "acceptanceCriteria": [
+        "(a) Each SDK's create params type has one optional member for the node list, `node_list` in Python and `nodeList` in TypeScript, Swift and Kotlin, whose value is absent, null, or a `NodeList` of two string lists, `entries` and `bootstrap`, in every SDK; a flat named field, no builder (`.docs/standards/construction.md`, ADR-052). Each bridge lowers it into `CommonContextParams.node_list`, and a value that is not null and not an object of exactly `entries` and `bootstrap`, each a list of strings, is refused with `SCP-VALID-7000`: tests `the_node_list_member_takes_entries_and_bootstrap` and `a_node_list_member_of_another_shape_is_refused` (scp-ffi-common), and one SDK test per language (`test_context_node_list.py`, `context-node-list.test.ts`, `ContextNodeListTests.swift`, `ContextNodeListFfiTest.kt`) that builds the create params with the member.",
+        "(b) A create that supplies a list founds a context whose genesis `ContextParams.node_list` (decoded from `c`), governance-state `node_list` and `params_hash` hold that list, read back through each SDK's `context_node_list` (`contextNodeList`): `params_hash` is SHA-256 of the context's stored `c` and `c` decodes to the supplied list. Tests: `context_create_commits_a_supplied_node_list` in each bridge (PyO3, napi, UniFFI), and the SDK test of each language reads the list back.",
+        "(c) A list that breaks a rule of `09-security-model.md` §9.6.3 \"The record\" is refused by `build_context_params` before it reads any other member, so the create derives no key and writes no state, with the `NodeListRuleError` of the broken rule and its registered code, `SCP-VALID-7160` to `SCP-VALID-7169`, the same on every bridge: test `each_node_list_rule_refuses_with_its_code` (one case per variant), test `context_create_refuses_a_node_list_before_writing_state` in each bridge (no supervisor actor and no bridge context state after the refusal), and the cross-bridge parity operation `context_create_node_list_refused`.",
+        "(d) A create that supplies no list, or null, founds a context whose genesis member and governance-state field are null: test `a_create_without_a_node_list_holds_null` (scp-ffi-common) and the SDK test of each language.",
+        "(e) A create from a template refuses a supplied list with `TemplateError::Mismatch` naming `node_list` (`validate_fixed_members`, `05-contexts.md` §5.12.1, §5.12.3.5): test `a_template_refuses_a_node_list` (scp-protocol) and the Python SDK test, Python being the one SDK whose create takes a `template_id`.",
+        "(f) The integration checklist of the root `AGENTS.md` holds: the create dispatch path (`LifecycleCommand::CreateContext` from each bridge's create) carries the list; the read `context_node_list` is exported by PyO3, napi and UniFFI and reaches `scp_ffi_common::node_list::read_context_node_lists`; each SDK wraps it; `pipeline_wiring.rs` asserts both (`ffi_context_create_reads_the_node_list`, `ffi_context_node_list_reaches_the_shared_read`); `.docs/standards/sdk-capability-matrix.json` lists `Context/node_list` for all four SDKs; and `bindings/python/tests/bridge_parity` holds the operations `context_create_with_node_list` and `context_create_node_list_refused` run on every bridge."
+      ],
+      "actionItems": [
+        "Add `NodeListInput` and `CommonContextParams.node_list`; check it with `NodeList::new` first in `build_context_params`; register `SCP-VALID-7160` to `SCP-VALID-7169`.",
+        "Read the member in each bridge's create params (PyO3 dict, napi JSON, UniFFI record) and add the read `context_node_list` on each bridge.",
+        "Add the member and the read to the Python, TypeScript, Swift and Kotlin SDKs, the parity operations, the `pipeline_wiring.rs` assertions and the capability-matrix row."
+      ],
+      "blockedBy": [
+        "SCP-410"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "#### 5.12.3.5 ContextParams Wire Form"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.3 Creation"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.3 Node List Authentication"
+        },
+        {
+          "file": ".docs/adrs/ADR-072-node-list-founding.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/standards/sdk-common.md",
+          "section": "### A node list in the create params"
         }
       ],
       "details": {}
