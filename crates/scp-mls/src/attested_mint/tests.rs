@@ -14,7 +14,7 @@ use scp_platform::{CustodySigner, KeyCustody, KeyType};
 use scp_protocol::context::key_positions::KeyPositions;
 use scp_protocol::context::params::{CeilingPolicy, ContextMode};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
-use scp_protocol::context::{GovernanceModel, ScpContextGenesis};
+use scp_protocol::context::{GovernanceModelConfig, ScpContextGenesis};
 use tls_codec::{Deserialize as _, Serialize as _};
 
 use super::*;
@@ -51,9 +51,10 @@ async fn custody_signer()
 }
 
 fn context_extension() -> Result<ScpContextExtension, Box<dyn std::error::Error>> {
-    let governance = GovernanceModel::Threshold {
-        threshold: 1,
+    let governance = GovernanceModelConfig::Threshold {
         signers: vec![DID::from("did:dht:z6MkAlice".to_owned())],
+        threshold: 1,
+        voting_window_secs: 86_400,
     };
     let ceiling = CapabilityCeiling::new([Capability::MessagesRead]);
     Ok(ScpContextExtension::for_root(ScpContextGenesis {

@@ -286,7 +286,11 @@ fn identifier_not_canonical_is_refused() -> TestResult {
 /// Removing the point check of one field lets that field's rows decode.
 #[test]
 fn invalid_point_at_each_key_field_is_refused() -> TestResult {
-    const P: &str = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff";
+    // The P-256 field prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1, big-endian.
+    let mut p = [0u8; 32];
+    p[..4].fill(0xFF);
+    p[7] = 1;
+    p[20..].fill(0xFF);
     let body = vector37()?.to_extension_body();
     let mut off_curve = [0u8; POINT_LEN];
     off_curve[0] = 0x04;
@@ -305,7 +309,7 @@ fn invalid_point_at_each_key_field_is_refused() -> TestResult {
         let mut wrong_prefix = original;
         wrong_prefix[0] = 0x02;
         let mut x_is_p = original;
-        x_is_p[1..33].copy_from_slice(&hex::decode(P)?);
+        x_is_p[1..33].copy_from_slice(&p);
         for (row, key) in [
             ("0x02 prefix", wrong_prefix),
             ("off curve", off_curve),
