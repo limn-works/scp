@@ -32,6 +32,8 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".github/workflows/crate-snapshot.yml"
+      - "scripts/ci-crate-snapshot.py"
 
 permissions:
   contents: read
