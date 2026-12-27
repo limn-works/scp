@@ -390,10 +390,12 @@ impl RelayTransportDiscovery {
     /// Returns the HTTPS client for the discovery fetch, building it on first
     /// use.
     ///
-    /// The relay's own host serves `.well-known/scp` on the node listener, so
-    /// the fetch is a node connection (`09-security-model.md` §9.13): reqwest
-    /// runs the config [`node_tls`] builds, TLS 1.3 with X25519MLKEM768 the
-    /// only group offered, under the Web PKI roots. It is NEVER permissive.
+    /// This client controls its own TLS stack, so under the client half of
+    /// `09-security-model.md` §9.13 the fetch offers X25519MLKEM768 and no
+    /// other group, whichever listener serves `.well-known/scp`, the
+    /// `--self-host` website surface included (§10.12.11): reqwest runs the
+    /// config [`node_tls`] builds, TLS 1.3 only, under the Web PKI roots. It
+    /// is NEVER permissive.
     /// Returns `None` if the client cannot be built (treated as a fail-open
     /// discovery failure → WebSocket baseline).
     #[cfg(feature = "quic")]
@@ -635,9 +637,9 @@ pub(crate) fn node_tls(
 mod tests {
     use super::*;
 
-    /// §9.13: the `.well-known/scp` fetch is a node connection, so its TLS
-    /// offers X25519MLKEM768 and no other group, and reqwest gets the ALPN
-    /// it would have set itself.
+    /// §9.13's client half: the `.well-known/scp` fetch offers
+    /// X25519MLKEM768 and no other group, and reqwest gets the ALPN it would
+    /// have set itself.
     #[cfg(feature = "quic")]
     #[test]
     fn discovery_tls_offers_only_x25519mlkem768() {
