@@ -535,7 +535,8 @@ jobs:
         shell: bash
         run: |
           mkdir -p napi-out
-          LIB=$(find "target/${{ matrix.target }}/release" -maxdepth 1 \( -name "libscp_ffi_napi.dylib" -o -name "libscp_ffi_napi.so" \) | head -1)
+          NAPI_LIBS=$(find "target/${{ matrix.target }}/release" -maxdepth 1 \( -name "libscp_ffi_napi.dylib" -o -name "libscp_ffi_napi.so" \))
+          LIB=${NAPI_LIBS%%$'\n'*}
           [ -z "$LIB" ] && { echo "::error::cdylib not found"; exit 1; }
           cp "$LIB" napi-out/index.node
 
