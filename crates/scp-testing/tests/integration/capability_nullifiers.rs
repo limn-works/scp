@@ -1107,19 +1107,19 @@ fn scan_fixture(src: &str) -> Result<FileScan, String> {
 
 /// The workspace root, from this crate's manifest directory.
 fn workspace_root() -> Result<PathBuf, String> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "scp-testing's manifest directory has no workspace root".to_owned())
+    Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .ok_or("scp-testing's manifest directory has no workspace root")?
+        .to_path_buf())
 }
 
 /// The lines one of the shipped-feature-graph gate's print modes writes.
-fn feature_graph_list(workspace: &Path, mode: &str) -> Result<Vec<String>, String> {
+fn feature_graph_list(mode: &str) -> Result<Vec<String>, String> {
+    // The gate changes to the repository root itself before it prints.
     let out = Command::new("bash")
-        .arg("scripts/check-shipped-feature-graph.sh")
+        .arg(workspace_root()?.join("scripts/check-shipped-feature-graph.sh"))
         .arg(mode)
-        .current_dir(workspace)
         .output()
         .map_err(|err| format!("cannot run the shipped-feature-graph gate {mode}: {err}"))?;
     if !out.status.success() {
@@ -1143,7 +1143,7 @@ fn feature_graph_list(workspace: &Path, mode: &str) -> Result<Vec<String>, Strin
 
 /// The root file of every library and binary target of each named crate, read
 /// from `cargo metadata`. A name with no such target fails.
-fn crate_roots(workspace: &Path, crates: &[String]) -> Result<Vec<(String, PathBuf)>, String> {
+fn crate_roots(crates: &[String]) -> Result<Vec<(String, PathBuf)>, String> {
     const ROOT_KINDS: &[&str] = &[
         "lib",
         "rlib",
@@ -1161,7 +1161,7 @@ fn crate_roots(workspace: &Path, crates: &[String]) -> Result<Vec<(String, PathB
             "1",
             "--manifest-path",
         ])
-        .arg(workspace.join("Cargo.toml"))
+        .arg(workspace_root()?.join("Cargo.toml"))
         .output()
         .map_err(|err| format!("cannot run cargo metadata: {err}"))?;
     if !out.status.success() {
@@ -1232,7 +1232,6 @@ fn resolve_module(pending: &PendingMod) -> Result<PathBuf, String> {
 
 /// The result of walking every shipped crate.
 struct WorkspaceScan {
-    workspace: PathBuf,
     /// Each walked file's scan, keyed by canonical path. A file reached again
     /// under a wider gating is walked again and its entry replaced, so one impl
     /// never yields two readings.
@@ -1260,12 +1259,10 @@ impl WorkspaceScan {
 
 /// Walks the module tree of every crate the shipped-feature-graph gate permits.
 fn scan_workspace() -> Result<WorkspaceScan, String> {
-    let workspace = workspace_root()?;
-    let permitted_crates = feature_graph_list(&workspace, "--print-permitted-crates")?;
-    let roots = crate_roots(&workspace, &permitted_crates)?;
+    let permitted_crates = feature_graph_list("--print-permitted-crates")?;
+    let roots = crate_roots(&permitted_crates)?;
     let registry = registered_trait_names();
     let mut scan = WorkspaceScan {
-        workspace,
         files: BTreeMap::new(),
         permitted_crates,
         crates_walked: BTreeSet::new(),
@@ -1321,7 +1318,7 @@ fn walk_file(
         return Ok(Vec::new());
     }
     let rel = path
-        .strip_prefix(&scan.workspace)
+        .strip_prefix(&workspace_root()?)
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
@@ -1971,8 +1968,8 @@ fn parse_baseline(json: &str) -> Result<Baseline, String> {
 
 /// The lines of `scripts/pure-helpers-allowlist.txt`, comments and blank lines
 /// dropped.
-fn pure_helpers_allowlist(workspace: &Path) -> Result<Vec<String>, String> {
-    let path = workspace.join("scripts/pure-helpers-allowlist.txt");
+fn pure_helpers_allowlist() -> Result<Vec<String>, String> {
+    let path = workspace_root()?.join("scripts/pure-helpers-allowlist.txt");
     let text = std::fs::read_to_string(&path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     Ok(text
@@ -1993,11 +1990,11 @@ fn scanned_inventory(scan: &WorkspaceScan) -> Result<Inventory, String> {
     frozen_lists.insert("permitted_crates".to_owned(), scan.permitted_crates.clone());
     frozen_lists.insert(
         "permitted_features".to_owned(),
-        feature_graph_list(&scan.workspace, "--print-permitted-features")?,
+        feature_graph_list("--print-permitted-features")?,
     );
     frozen_lists.insert(
         "pure_helpers_allowlist".to_owned(),
-        pure_helpers_allowlist(&scan.workspace)?,
+        pure_helpers_allowlist()?,
     );
     Ok(Inventory {
         impls,
@@ -2120,7 +2117,7 @@ fn compare(baseline: &Baseline, scanned: &Inventory) -> Result<(), String> {
 #[test]
 fn capability_impl_inventory_matches_the_baseline() -> Result<(), String> {
     let scan = scan_workspace()?;
-    let path = scan.workspace.join(BASELINE);
+    let path = workspace_root()?.join(BASELINE);
     let text = std::fs::read_to_string(&path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     let baseline = parse_baseline(&text)?;
