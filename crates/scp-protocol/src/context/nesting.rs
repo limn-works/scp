@@ -1623,6 +1623,50 @@ mod tests {
         );
     }
 
+    /// A parent entry outside the §5.3.1.1 grammar grants a child no
+    /// capability by wildcard, and a child capability outside it is not
+    /// covered by one: parent A holds only the forged entry, parent B holds
+    /// the asked capability and the creator's `ChildContextCreate`, and each
+    /// child is refused for A, as main's exact check refused it.
+    #[test]
+    fn child_ceiling_refuses_coverage_by_entries_outside_the_grammar() {
+        let alice = did("Alice");
+        let custom = |name: &str| Capability::Custom(name.to_owned());
+        for (entry, asked) in [
+            (custom("governance:*"), Capability::GovernanceVote),
+            (custom("context:child:*"), Capability::ChildContextCreate),
+            (custom("member:*"), Capability::MemberBan),
+            (custom("prefix:*"), custom("prefix")),
+            (custom("prefix:*"), custom("prefix:")),
+        ] {
+            let forged = make_parent(
+                "A",
+                std::slice::from_ref(&entry),
+                &[alice.clone()],
+                OnSeverPolicy::EvictUniqueMembers,
+            );
+            let holder = make_parent(
+                "B",
+                &[asked.clone(), Capability::ChildContextCreate],
+                &[alice.clone()],
+                OnSeverPolicy::EvictUniqueMembers,
+            );
+            let result = ContextNesting::new(
+                "child".to_owned(),
+                vec![forged, holder],
+                make_ceiling(std::slice::from_ref(&asked)),
+                &alice,
+                &approvals(&["A", "B"]),
+                1,
+                None,
+            );
+            assert!(
+                matches!(result, Err(NestingError::CeilingNotSubset(ref v)) if *v == [asked.clone()]),
+                "{entry:?} must not cover {asked:?}: {result:?}"
+            );
+        }
+    }
+
     /// The type holds the eight fields of §5.13.3 "Proposal format", named
     /// with no rest pattern, so a ninth field, such as `child_params`, does
     /// not compile here.

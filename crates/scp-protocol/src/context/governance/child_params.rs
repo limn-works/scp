@@ -109,8 +109,13 @@ pub enum ChildParamsField {
     LeafOperator,
 }
 
-/// Why `child_params` are refused (`05-contexts.md` §5.9.1 check 3). No
-/// variant carries bytes read from the input.
+/// Why `child_params` are refused (`05-contexts.md` §5.9.1 check 3).
+///
+/// A variant carries lengths, counts, indices and field names, with one
+/// exception: [`ChildParamsError::Params`] carries §5.12.3.5's error for
+/// `c_child`, which can name a member or role read from `c_child` or carry
+/// the parser's account of its content. No variant carries the
+/// `child_params` bytes or `c_child`'s `context_metadata_key`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ChildParamsError {
     /// The bytes end inside a field.

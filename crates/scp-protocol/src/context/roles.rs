@@ -751,16 +751,27 @@ impl CapabilityCeiling {
     /// admit `outlet:call:x` and `payments:refund`. A child's ceiling lies
     /// within a parent's exactly when this returns nothing for it
     /// (`05-contexts.md` §5.13.1, §5.13.2 item 2 (a)).
+    ///
+    /// Coverage decides only over entries of the §5.3.1.1 grammar: an entry,
+    /// or an asked capability, that fails
+    /// [`Capability::validate_as_ceiling_entry`] is admitted only by an equal
+    /// entry. [`Self::new`] checks no entry, and `covers` compares UCAN
+    /// projections that an unchecked string can forge, so an unchecked
+    /// `governance:*` would otherwise cover `governance:vote`, `member:*` the
+    /// built-in `member:ban`, and `prefix:*` the malformed `prefix`.
     #[must_use]
     pub fn uncovered(&self, capabilities: &[Capability]) -> Vec<Capability> {
+        let covering: Vec<&Capability> = self
+            .capabilities
+            .iter()
+            .filter(|entry| entry.validate_as_ceiling_entry().is_ok())
+            .collect();
         capabilities
             .iter()
             .filter(|capability| {
                 !self.contains(capability)
-                    && !self
-                        .capabilities
-                        .iter()
-                        .any(|entry| entry.covers(capability))
+                    && (capability.validate_as_ceiling_entry().is_err()
+                        || !covering.iter().any(|entry| entry.covers(capability)))
             })
             .cloned()
             .collect()
@@ -3792,6 +3803,40 @@ mod tests {
             ]
         );
         assert!(ceiling.uncovered(&[]).is_empty());
+    }
+
+    /// An entry outside the §5.3.1.1 grammar covers only an equal capability,
+    /// and an asked capability outside it is covered only by an equal entry:
+    /// `CapabilityCeiling::new` checks neither, and `covers` compares UCAN
+    /// projections an unchecked string forges. A valid `payments:*` still
+    /// covers `payments:refund`.
+    #[test]
+    fn ceiling_uncovered_refuses_coverage_by_entries_outside_the_grammar() {
+        let custom = |name: &str| Capability::Custom(name.to_owned());
+        for (entry, asked) in [
+            (custom("governance:*"), Capability::GovernanceVote),
+            (custom("context:child:*"), Capability::ChildContextCreate),
+            (custom("member:*"), Capability::MemberBan),
+            (custom("prefix:*"), custom("prefix")),
+            (custom("prefix:*"), custom("prefix:")),
+        ] {
+            assert!(
+                entry.covers(&asked),
+                "non-vacuity: {entry:?} projects onto {asked:?}"
+            );
+            let ceiling = CapabilityCeiling::new([entry.clone()]);
+            assert_eq!(
+                ceiling.uncovered(std::slice::from_ref(&asked)),
+                vec![asked.clone()],
+                "{entry:?} must not cover {asked:?}"
+            );
+            assert!(
+                ceiling.uncovered(std::slice::from_ref(&entry)).is_empty(),
+                "{entry:?} still admits itself"
+            );
+        }
+        let payments = CapabilityCeiling::new([custom("payments:*")]);
+        assert!(payments.uncovered(&[custom("payments:refund")]).is_empty());
     }
 
     #[test]

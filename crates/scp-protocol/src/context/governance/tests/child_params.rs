@@ -283,9 +283,11 @@ fn child_params_serde_form_is_lowercase_hex_of_its_bytes() -> TestResult {
     Ok(())
 }
 
-/// No `Debug` output of `ChildParams` or `ChildParamsConfig` holds the
-/// child's `context_metadata_key`, in hexadecimal or as a byte array, or the
-/// `child_params` bytes.
+/// No `Debug` output of `ChildParams` or `ChildParamsConfig`, and no
+/// `Debug` or `Display` text of a `decode` error over a `c_child` holding the
+/// key, holds the child's `context_metadata_key`, in hexadecimal or as a byte
+/// array, or the `child_params` bytes. The errors: an unlisted member, which
+/// `Params` names, and a key whose last hexadecimal digit is not one.
 #[test]
 fn child_params_debug_omits_the_metadata_key() -> TestResult {
     let raw = Raw::two()?;
@@ -295,15 +297,52 @@ fn child_params_debug_omits_the_metadata_key() -> TestResult {
     let key_hex = hex::encode(key.as_bytes());
     let key_array = format!("{:?}", key.as_bytes());
     let bytes_hex = hex::encode(built.as_bytes());
-    for (name, text) in [
+    let mut unlisted = raw.clone();
+    let close = unlisted.c.len().checked_sub(1).ok_or("empty c")?;
+    unlisted
+        .c
+        .splice(close..close, b",\"zz\":0".iter().copied());
+    let mut bad_key = raw.clone();
+    let at = bad_key
+        .c
+        .windows(key_hex.len())
+        .position(|w| w == key_hex.as_bytes())
+        .ok_or("c_child holds the key")?;
+    let last = bad_key.c.get_mut(at + key_hex.len() - 1).ok_or("short c")?;
+    *last = b'g';
+    // The prefix of the key before the bad digit, which a message quoting
+    // the malformed value would print.
+    let bad_key_prefix = key_hex.get(..key_hex.len() - 1).ok_or("short key")?;
+    let mut texts = vec![
         ("ChildParams", format!("{built:?}")),
         ("ChildParamsConfig", format!("{config:?}")),
-    ] {
+    ];
+    for (name, raw) in [("unlisted member", &unlisted), ("malformed key", &bad_key)] {
+        let error = ChildParams::decode(&raw.bytes())
+            .err()
+            .ok_or("decode refuses the c_child")?;
+        assert!(
+            matches!(error, ChildParamsError::Params(_)),
+            "{name}: {error:?}"
+        );
+        texts.push((name, format!("{error:?}")));
+        texts.push((name, error.to_string()));
+    }
+    assert!(
+        texts.iter().any(|(_, text)| text.contains("zz")),
+        "non-vacuity: Params names the unlisted member: {texts:?}"
+    );
+    for (name, text) in &texts {
+        assert!(!text.contains(bad_key_prefix), "{name} prints the key");
+    }
+    for (index, (name, text)) in texts.iter().enumerate() {
         assert!(!text.contains(&key_hex), "{name} prints the key in hex");
         assert!(!text.contains(&key_array), "{name} prints the key bytes");
         assert!(!text.contains(&bytes_hex), "{name} prints child_params");
+        // The two types' Debug prints no member of c_child; an error may
+        // name the member it refuses.
         assert!(
-            !text.contains("context_metadata_key"),
+            index >= 2 || !text.contains("context_metadata_key"),
             "{name} prints c_child"
         );
     }
