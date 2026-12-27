@@ -64,8 +64,8 @@ const _: () = assert!(
 
 // Re-exports for backward compatibility — downstream code uses `crate::context::X`.
 pub use acceptance::{
-    AcceptanceError, AcceptedRecord, LastAcceptedHead, LiveAcceptanceInput, OperatorStates,
-    SignerAssignments, accept_live,
+    Acceptance, AcceptanceError, AcceptedRecord, AnchoredAcceptanceInput, LastAcceptedHead,
+    LiveAcceptanceInput, OperatorStates, SignerAssignments, accept_live, accept_record,
 };
 pub use address_record::{
     ADDRESS_TAG, AcceptedAddressRecord, AddressAcceptanceInput, AddressField, AddressNodesError,
@@ -115,9 +115,10 @@ pub use group_context_extension::{
 };
 pub use host_assignment::{
     AnchoredAssignment, AssignmentInForce, AssignmentKeyField, AssignmentList, AssignmentListError,
-    AssignmentListField, CompressedPoint, CurrentAssignment, HOST_ASSIGN_TAG, HOST_ASSIGNMENT_LEN,
-    HostAssignment, HostAssignmentError, NoCurrentAssignment, NotACompressedPoint,
-    VerifiedAssignment, VoidCause, current_assignment, void_cause,
+    AssignmentListField, ChainRecordAt, CompressedPoint, CurrentAssignment, HOST_ASSIGN_TAG,
+    HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError, InForceError, NoCurrentAssignment,
+    NotACompressedPoint, VerifiedAssignment, VoidCause, assignments_in_force_at,
+    current_assignment, void_cause,
 };
 pub use inclusion_path::InclusionPath;
 pub use invitation_bundle::{

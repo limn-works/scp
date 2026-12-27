@@ -520,6 +520,20 @@ impl AnchoredAssignment {
     pub const fn host_wrap_key(&self) -> &[u8; 33] {
         self.assignment.host_wrap_key.as_bytes()
     }
+
+    /// An unverified assignment held as verified, for the acceptance test
+    /// whose assignment names a key no verification would admit, an
+    /// operator's `#active` key as its host key.
+    #[cfg(test)]
+    pub(crate) const fn unverified_for_testing(
+        assignment: HostAssignment,
+        genesis_hash: [u8; 32],
+    ) -> Self {
+        Self {
+            assignment,
+            genesis_hash,
+        }
+    }
 }
 
 /// One operator's assignment in force at a chain position.

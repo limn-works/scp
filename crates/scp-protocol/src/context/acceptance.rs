@@ -1,4 +1,5 @@
-//! Live acceptance of a record's record signatures.
+//! Acceptance of a record's record signatures, live or as log-anchored
+//! evidence.
 //!
 //! Source: `05-contexts.md` §5.16.5 "Acceptance". A member accepts a live
 //! record only when at least `operator_threshold` distinct operators of the
@@ -19,6 +20,15 @@
 //! and the assignments it carries, each its operator's current assignment.
 //! A signature that fails a condition is not counted.
 //!
+//! Every other record, checked as log-anchored evidence, counts a signature
+//! that verifies under a host key `Current` in a host role at its
+//! `key_state_head` and named by its operator's assignment in force at the
+//! record's position, from at least `operator_threshold` distinct operators
+//! of the operator set in force there. A host key its operator's log marks
+//! `Compromised` counts only inside the member's first-seen record
+//! (§5.16.5 "Attribution"; `09-security-model.md` §9.7.1). [`accept_record`]
+//! takes either check through the required [`Acceptance`] choice.
+//!
 //! Every read of a host key's condition takes the signing operator's own
 //! key state, found by its identifier in [`OperatorStates`], so another
 //! identity's log that lists the same key bytes bears on nothing.
@@ -27,10 +37,10 @@ use scp_crypto::p256::verify_prehash_strict;
 use scp_did::Identifier;
 use scp_kel::{ChainView, ResolvedState};
 
-use super::chain::{ReceivedRecordSig, SignedRecord, SignerRule, signer_digest};
+use super::chain::{HostKeyStanding, ReceivedRecordSig, SignedRecord, SignerRule, signer_digest};
 use super::genesis::OperatorSet;
 use super::host_assignment::{AssignmentInForce, CurrentAssignment};
-use super::submission::HeldGenesis;
+use super::submission::{FirstSeen, HeldGenesis};
 use crate::crypto::anchored_key::current_host;
 
 /// Why a record's signature set is not accepted as live, or why the
@@ -369,6 +379,145 @@ pub fn accept_live(
         ) {
             counted.push((sig.operator, sig.host_key));
         }
+    }
+    counted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let count = u32::try_from(counted.len()).unwrap_or(u32::MAX);
+    let threshold = input.operator_set.operator_threshold();
+    if count < threshold {
+        return Err(AcceptanceError::BelowThreshold {
+            counted: count,
+            threshold,
+        });
+    }
+    Ok(AcceptedRecord {
+        record_digest,
+        genesis_hash: *genesis_hash,
+        counted: counted.iter().map(|(operator, _)| *operator).collect(),
+        signers: counted,
+    })
+}
+
+/// The inputs of the log-anchored check of [`accept_record`].
+#[derive(Debug, Clone, Copy)]
+pub struct AnchoredAcceptanceInput<'a> {
+    /// The member's held genesis.
+    pub genesis: &'a HeldGenesis,
+    /// The operator set in force at the record's position.
+    pub operator_set: &'a OperatorSet,
+    /// Each operator's assignment in force at the record's position, from
+    /// [`assignments_in_force_at`](super::host_assignment::assignments_in_force_at).
+    pub in_force: &'a [AssignmentInForce],
+    /// The member's adopted key state of each operator.
+    pub operator_states: &'a OperatorStates,
+    /// Whether the member holds its first-seen record for the record
+    /// (`09-security-model.md` §9.7.1), which alone admits a signature
+    /// under a host key its operator's log marks `Compromised`.
+    pub first_seen: FirstSeen,
+}
+
+/// How a member checks a record, a choice its caller states.
+#[derive(Debug, Clone, Copy)]
+pub enum Acceptance<'a> {
+    /// The record is live for the member (§5.16.5 "Acceptance"); the check
+    /// is [`accept_live`].
+    Live(LiveAcceptanceInput<'a>),
+    /// Every other record: log-anchored evidence at each signature's
+    /// `key_state_head`, under the assignments in force at its position.
+    LogAnchored(AnchoredAcceptanceInput<'a>),
+}
+
+/// §5.16.5 "Acceptance" for a record, live or as log-anchored evidence, as
+/// `acceptance` states.
+///
+/// The [`Acceptance::Live`] arm is [`accept_live`]. The
+/// [`Acceptance::LogAnchored`] arm takes a record at a position only, and
+/// checks its inputs in this order: the record's signer rule names a
+/// position; the record and every assignment in force are of the held
+/// genesis's context; every assignment in force is for that position; no
+/// operator has two. A signature then counts only when its operator is in
+/// the set, an assignment in force names its host key, a key state is held
+/// for it, it verifies as log-anchored evidence
+/// ([`ReceivedRecordSig::verify_log_anchored`]), and its host key is not
+/// marked `Compromised` unless the member holds its first-seen record. Each
+/// operator counts once.
+///
+/// # Errors
+///
+/// For the live arm, the errors of [`accept_live`]. For the log-anchored
+/// arm, [`AcceptanceError::RuleMismatch`] for a record that carries its
+/// signers' assignments, [`AcceptanceError::ContextMismatch`],
+/// [`AcceptanceError::PositionMismatch`],
+/// [`AcceptanceError::DuplicateSignerAssignment`] and
+/// [`AcceptanceError::BelowThreshold`].
+pub fn accept_record(
+    record: &dyn SignedRecord,
+    sigs: &[ReceivedRecordSig],
+    acceptance: Acceptance<'_>,
+) -> Result<AcceptedRecord, AcceptanceError> {
+    match acceptance {
+        Acceptance::Live(input) => accept_live(record, sigs, input),
+        Acceptance::LogAnchored(input) => accept_anchored(record, sigs, input),
+    }
+}
+
+/// The log-anchored arm of [`accept_record`].
+fn accept_anchored(
+    record: &dyn SignedRecord,
+    sigs: &[ReceivedRecordSig],
+    input: AnchoredAcceptanceInput<'_>,
+) -> Result<AcceptedRecord, AcceptanceError> {
+    let SignerRule::InForceAt(position) = record.signer_rule() else {
+        return Err(AcceptanceError::RuleMismatch);
+    };
+    let genesis_hash = input.genesis.genesis_hash();
+    if record.genesis_hash() != genesis_hash
+        || input
+            .in_force
+            .iter()
+            .any(|in_force| in_force.genesis_hash() != genesis_hash)
+    {
+        return Err(AcceptanceError::ContextMismatch);
+    }
+    if input
+        .in_force
+        .iter()
+        .any(|in_force| in_force.position() != position)
+    {
+        return Err(AcceptanceError::PositionMismatch);
+    }
+    for (at, in_force) in input.in_force.iter().enumerate() {
+        if input.in_force[..at]
+            .iter()
+            .any(|held| held.operator() == in_force.operator())
+        {
+            return Err(AcceptanceError::DuplicateSignerAssignment);
+        }
+    }
+    let record_digest = record.record_digest();
+    let mut counted: Vec<(Identifier, [u8; 33])> = Vec::new();
+    for sig in sigs {
+        if counted
+            .iter()
+            .any(|(operator, _)| *operator == sig.operator)
+            || !input.operator_set.operators().contains(&sig.operator)
+            || !input.in_force.iter().any(|in_force| {
+                *in_force.operator() == sig.operator && *in_force.host_key() == sig.host_key
+            })
+        {
+            continue;
+        }
+        let Some(state) = input.operator_states.get(&sig.operator) else {
+            continue;
+        };
+        let Ok(verified) = sig.verify_log_anchored(record, state) else {
+            continue;
+        };
+        if matches!(verified.standing(), HostKeyStanding::Compromised { .. })
+            && input.first_seen == FirstSeen::Unrecorded
+        {
+            continue;
+        }
+        counted.push((sig.operator, sig.host_key));
     }
     counted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     let count = u32::try_from(counted.len()).unwrap_or(u32::MAX);

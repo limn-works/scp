@@ -568,3 +568,458 @@ fn operator_states_keyed_by_own_identifier() -> TestResult {
     assert!(states.get(&TestOperator::new(0x60)?.operator()).is_none());
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Log-anchored acceptance through `accept_record` (`05-contexts.md` §5.16.5
+// "Acceptance", "Attribution")
+// ---------------------------------------------------------------------------
+
+/// `accept_record`'s log-anchored arm for `record` under `in_force` and
+/// `states`.
+fn anchored(
+    c: &Ctx,
+    record: &dyn SignedRecord,
+    sigs: &[ReceivedRecordSig],
+    in_force: &[AssignmentInForce],
+    states: &OperatorStates,
+    first_seen: FirstSeen,
+) -> Result<AcceptedRecord, AcceptanceError> {
+    accept_record(
+        record,
+        sigs,
+        Acceptance::LogAnchored(AnchoredAcceptanceInput {
+            genesis: &c.genesis,
+            operator_set: &c.set,
+            in_force,
+            operator_states: states,
+            first_seen,
+        }),
+    )
+}
+
+/// Both signatures counted, and `counted` in ascending operator order.
+fn both_counted(c: &Ctx, accepted: &AcceptedRecord) {
+    assert_eq!(
+        accepted.counted(),
+        &[c.ops[0].operator(), c.ops[1].operator()]
+    );
+}
+
+#[test]
+fn anchored_below_threshold_refused() -> TestResult {
+    let c = ctx()?;
+    let receipt = c.receipt()?;
+    let in_force = c.in_force(10)?;
+    let sigs = c.sigs(&receipt)?;
+    let states = c.states()?;
+    both_counted(
+        &c,
+        &anchored(
+            &c,
+            &receipt,
+            &sigs,
+            &in_force,
+            &states,
+            FirstSeen::Unrecorded,
+        )?,
+    );
+    assert_eq!(
+        anchored(
+            &c,
+            &receipt,
+            &sigs[..1],
+            &in_force,
+            &states,
+            FirstSeen::Unrecorded
+        ),
+        Err(ONE_OF_TWO)
+    );
+    Ok(())
+}
+
+#[test]
+fn anchored_signature_passed_twice_counts_once() -> TestResult {
+    let c = ctx()?;
+    let receipt = c.receipt()?;
+    let in_force = c.in_force(10)?;
+    let sigs = c.sigs(&receipt)?;
+    assert_eq!(
+        anchored(
+            &c,
+            &receipt,
+            &[sigs[0], sigs[0]],
+            &in_force,
+            &c.states()?,
+            FirstSeen::Unrecorded
+        ),
+        Err(ONE_OF_TWO)
+    );
+    Ok(())
+}
+
+/// A third operator with a state, an assignment in force and a valid
+/// signature is not in the operator set and is not counted.
+#[test]
+fn anchored_operator_outside_set_not_counted() -> TestResult {
+    let c = ctx()?;
+    let third = TestOperator::new(0x40)?;
+    let receipt = c.receipt()?;
+    let mut in_force = c.in_force(10)?;
+    in_force.push(AssignmentInForce::for_testing(
+        third
+            .assignment(&c.genesis_hash, 1)?
+            .verify_anchored(&c.genesis, &third.state()?)?,
+        10,
+    ));
+    let states = OperatorStates::new(vec![c.ops[0].state()?, c.ops[1].state()?, third.state()?])?;
+    let sigs = [
+        c.ops[0].sign(&receipt, c.ops[0].id.head)?,
+        third.sign(&receipt, third.id.head)?,
+    ];
+    assert_eq!(
+        anchored(
+            &c,
+            &receipt,
+            &sigs,
+            &in_force,
+            &states,
+            FirstSeen::Unrecorded
+        ),
+        Err(ONE_OF_TWO)
+    );
+    Ok(())
+}
+
+#[test]
+fn anchored_head_not_on_log_not_counted() -> TestResult {
+    let c = ctx()?;
+    let receipt = c.receipt()?;
+    let in_force = c.in_force(10)?;
+    let mut sigs = c.sigs(&receipt)?;
+    sigs[1] = c.ops[1].sign(&receipt, fixture("a head on no log"))?;
+    assert_eq!(
+        anchored(
+            &c,
+            &receipt,
+            &sigs,
+            &in_force,
+            &c.states()?,
+            FirstSeen::Unrecorded
+        ),
+        Err(ONE_OF_TWO)
+    );
+    Ok(())
+}
+
+/// A host key installed after the head a signature names is not `Current`
+/// there; the same signature at the installing head counts.
+#[test]
+fn anchored_host_key_not_current_at_head_not_counted() -> TestResult {
+    let mut c = ctx()?;
+    let before = c.ops[0].id.head;
+    c.ops[0].id = c.ops[0].id.clone().install_hosts(&[(0x1e, 0x1f)])?;
+    c.ops[0].host = (0x1e, 0x1f);
+    let receipt = c.receipt()?;
+    let in_force = c.in_force(10)?;
+    let states = c.states()?;
+    let mut sigs = c.sigs(&receipt)?;
+    sigs[0] = c.ops[0].sign(&receipt, before)?;
+    assert_eq!(
+        anchored(
+            &c,
+            &receipt,
+            &sigs,
+            &in_force,
+            &states,
+            FirstSeen::Unrecorded
+        ),
+        Err(ONE_OF_TWO)
+    );
+    sigs[0] = c.ops[0].sign(&receipt, c.ops[0].id.head)?;
+    both_counted(
+        &c,
+        &anchored(
+            &c,
+            &receipt,
+            &sigs,
+            &in_force,
+            &states,
+            FirstSeen::Unrecorded,
+        )?,
+    );
+    Ok(())
+}
+
+/// A signature under the operator's `#active` key, named as the host key
+/// of its assignment in force, is not counted: the key holds no host role.
+#[test]
+fn anchored_active_key_as_host_key_not_counted() -> TestResult {
+    let c = ctx()?;
+    let receipt = c.receipt()?;
+    let mut in_force = c.in_force(10)?;
+    let mut assignment = c.ops[0].assignment(&c.genesis_hash, 1)?;
+    assignment.host_key = crate::test_kel::host_point(c.ops[0].active);
+    in_force[0] = AssignmentInForce::for_testing(
+        crate::context::host_assignment::AnchoredAssignment::unverified_for_testing(
+            assignment,
+            c.genesis_hash,
+        ),
+        10,
+    );
+    let mut sigs = c.sigs(&receipt)?;
+    sigs[0] = ReceivedRecordSig::decode(
+        &RecordSig::sign_for_testing(
+            &receipt,
+            c.ops[0].operator(),
+            &key(c.ops[0].active),
+            c.ops[0].id.head,
+        )?
+        .encode(),
+    )?;
+    assert_eq!(
+        anchored(
+            &c,
+            &receipt,
+            &sigs,
+            &in_force,
+            &c.states()?,
+            FirstSeen::Recorded
+        ),
+        Err(ONE_OF_TWO)
+    );
+    Ok(())
+}
+
+/// A host key `Current` at the signature's head that the operator's
+/// assignment in force does not name is not counted.
+#[test]
+fn anchored_host_key_not_named_by_in_force_assignment_not_counted() -> TestResult {
+    let mut c = ctx()?;
+    let in_force = c.in_force(10)?;
+    c.ops[0].id = c.ops[0].id.clone().install_hosts(&[(0x1e, 0x1f)])?;
+    let receipt = c.receipt()?;
+    let mut sigs = c.sigs(&receipt)?;
+    sigs[0] = ReceivedRecordSig::decode(
+        &RecordSig::sign_for_testing(&receipt, c.ops[0].operator(), &key(0x1e), c.ops[0].id.head)?
+            .encode(),
+    )?;
+    assert_eq!(
+        anchored(
+            &c,
+            &receipt,
+            &sigs,
+            &in_force,
+            &c.states()?,
+            FirstSeen::Unrecorded
+        ),
+        Err(ONE_OF_TWO)
+    );
+    Ok(())
+}
+
+/// The signing host key rotated out `Superseded` after the signature: the
+/// log-anchored check reads the key at the signature's head and counts it.
+#[test]
+fn anchored_counts_after_later_host_key_rotation() -> TestResult {
+    let mut c = ctx()?;
+    let receipt = c.receipt()?;
+    let in_force = c.in_force(10)?;
+    let sigs = c.sigs(&receipt)?;
+    let old = c.ops[0].host.0;
+    c.ops[0].id = c.ops[0].id.clone().rotate_host(old, 0x1e, 0x1f)?;
+    both_counted(
+        &c,
+        &anchored(
+            &c,
+            &receipt,
+            &sigs,
+            &in_force,
+            &c.states()?,
+            FirstSeen::Unrecorded,
+        )?,
+    );
+    Ok(())
+}
+
+/// The signing host key marked `Compromised` after the signature counts
+/// inside the member's first-seen record only.
+#[test]
+fn anchored_compromised_host_key_counts_only_first_seen() -> TestResult {
+    let mut c = ctx()?;
+    let receipt = c.receipt()?;
+    let in_force = c.in_force(10)?;
+    let sigs = c.sigs(&receipt)?;
+    let host = c.ops[0].host.0;
+    c.ops[0].id = c.ops[0]
+        .id
+        .clone()
+        .drop_host(host, KeyCondition::Compromised)?;
+    let states = c.states()?;
+    assert_eq!(
+        anchored(
+            &c,
+            &receipt,
+            &sigs,
+            &in_force,
+            &states,
+            FirstSeen::Unrecorded
+        ),
+        Err(ONE_OF_TWO)
+    );
+    both_counted(
+        &c,
+        &anchored(&c, &receipt, &sigs, &in_force, &states, FirstSeen::Recorded)?,
+    );
+    Ok(())
+}
+
+/// The operator's `#active` key rotated after its assignment voids the
+/// assignment for a current reader, and the assignment stays in force.
+#[test]
+fn anchored_void_assignment_stays_in_force() -> TestResult {
+    let mut c = ctx()?;
+    let receipt = c.receipt()?;
+    let in_force = c.in_force(10)?;
+    let sigs = c.sigs(&receipt)?;
+    c.ops[0].id = c.ops[0].id.clone().rotate(0x1d)?;
+    let states = c.states()?;
+    let state = states.get(&c.ops[0].operator()).ok_or("no state")?;
+    assert!(
+        crate::context::host_assignment::void_cause(in_force[0].assignment(), state)?.is_some()
+    );
+    both_counted(
+        &c,
+        &anchored(
+            &c,
+            &receipt,
+            &sigs,
+            &in_force,
+            &states,
+            FirstSeen::Unrecorded,
+        )?,
+    );
+    Ok(())
+}
+
+/// A record of another context, and an assignment in force of another
+/// context, are refused.
+#[test]
+fn anchored_other_context_refused() -> TestResult {
+    let c = ctx()?;
+    let states = c.states()?;
+    let in_force = c.in_force(10)?;
+    let other = Receipt::for_entry(&ChainEntry::new(ChainEntryFields {
+        genesis_hash: fixture("another genesis"),
+        position: 10,
+        item_hash: fixture("acceptance item"),
+        previous_hash: fixture("acceptance previous"),
+    })?)?;
+    assert_eq!(
+        anchored(
+            &c,
+            &other,
+            &c.sigs(&other)?,
+            &in_force,
+            &states,
+            FirstSeen::Unrecorded
+        ),
+        Err(AcceptanceError::ContextMismatch)
+    );
+    let other_genesis = fixture("another genesis");
+    let mut foreign = c.in_force(10)?;
+    foreign[1] = AssignmentInForce::for_testing(
+        c.ops[1]
+            .assignment(&other_genesis, 1)?
+            .verify_anchored(&HeldGenesis::for_testing(other_genesis), &c.ops[1].state()?)?,
+        10,
+    );
+    let receipt = c.receipt()?;
+    assert_eq!(
+        anchored(
+            &c,
+            &receipt,
+            &c.sigs(&receipt)?,
+            &foreign,
+            &states,
+            FirstSeen::Unrecorded
+        ),
+        Err(AcceptanceError::ContextMismatch)
+    );
+    Ok(())
+}
+
+#[test]
+fn anchored_position_mismatch_refused() -> TestResult {
+    let c = ctx()?;
+    let receipt = c.receipt()?;
+    let in_force = c.in_force(9)?;
+    assert_eq!(
+        anchored(
+            &c,
+            &receipt,
+            &c.sigs(&receipt)?,
+            &in_force,
+            &c.states()?,
+            FirstSeen::Unrecorded
+        ),
+        Err(AcceptanceError::PositionMismatch)
+    );
+    Ok(())
+}
+
+/// A record that carries its signers' assignments takes no log-anchored
+/// check at a position.
+#[test]
+fn anchored_carried_rule_refused() -> TestResult {
+    let c = ctx()?;
+    let record = c.carrying()?;
+    let in_force = c.in_force(10)?;
+    assert_eq!(
+        anchored(
+            &c,
+            &record,
+            &c.sigs(&record)?,
+            &in_force,
+            &c.states()?,
+            FirstSeen::Recorded
+        ),
+        Err(AcceptanceError::RuleMismatch)
+    );
+    Ok(())
+}
+
+/// A host key superseded after signing: the `Live` arm refuses it and
+/// returns exactly `accept_live`'s result, and the `LogAnchored` arm
+/// accepts it.
+#[test]
+fn live_arm_calls_accept_live() -> TestResult {
+    let mut c = ctx()?;
+    let receipt = c.receipt()?;
+    let in_force = c.in_force(10)?;
+    let sigs = c.sigs(&receipt)?;
+    let old = c.ops[0].host.0;
+    c.ops[0].id = c.ops[0].id.clone().rotate_host(old, 0x1e, 0x1f)?;
+    let states = c.states()?;
+    let live = LiveAcceptanceInput {
+        genesis: &c.genesis,
+        operator_set: &c.set,
+        signers: SignerAssignments::InForce(&in_force),
+        operator_states: &states,
+        last_accepted_heads: &[],
+    };
+    let through_record = accept_record(&receipt, &sigs, Acceptance::Live(live));
+    assert_eq!(through_record, Err(ONE_OF_TWO));
+    assert_eq!(through_record, accept_live(&receipt, &sigs, live));
+    both_counted(
+        &c,
+        &anchored(
+            &c,
+            &receipt,
+            &sigs,
+            &in_force,
+            &states,
+            FirstSeen::Unrecorded,
+        )?,
+    );
+    Ok(())
+}
