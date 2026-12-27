@@ -397,13 +397,29 @@ def expand_matrix_key(where: str, key: str, job: dict) -> tuple[list[str], list[
 
     Each `${{ matrix.<axis> }}` in the key is replaced by every value of that axis's
     list in `strategy.matrix`, so a templated key counts as one group per value, as
-    GitHub expands it at runtime. An axis with no list of scalars there (absent, or
-    defined only through `include`) is reported, and so is a matrix carrying
-    `include` or `exclude`, because either one can add or remove legs, and this
-    check could not say which groups the step writes.
+    GitHub expands it at runtime. A matrix that is one `include` list and nothing else
+    has exactly the legs it lists, so there the key is expanded leg by leg, provided
+    every leg gives each axis a scalar. An axis with no list of scalars in any other
+    matrix is reported, and so is a matrix carrying `include` or `exclude` beside other
+    axes, because either one can add or remove legs, and this check could not say which
+    groups the step writes.
     """
     keys = [key]
     matrix = (job.get("strategy") or {}).get("matrix")
+    only_include = isinstance(matrix, dict) and set(matrix) == {"include"}
+    legs = matrix["include"] if only_include else None
+    axes = MATRIX_REFERENCE.findall(key)
+    if (
+        isinstance(legs, list)
+        and legs
+        and all(
+            isinstance(leg, dict) and isinstance(leg.get(axis), (str, int, float, bool))
+            for leg in legs
+            for axis in axes
+        )
+    ):
+        # Repeats stay, so two writing legs of one group count as its two writers.
+        return [substitute_matrix(key, leg) for leg in legs], []
     for axis in dict.fromkeys(MATRIX_REFERENCE.findall(key)):
         expanders = [
             k
@@ -2116,6 +2132,7 @@ PUSH_ACTIONS = (
     "docker/build-push-action@",
     "./.github/actions/rust-toolchain",
     "./.github/actions/rust-cache",
+    "./.github/actions/crate-snapshot",
     "./.github/actions/cargo-fetch",
     "./.github/actions/android-sdk",
     "./.github/actions/toolcache-setup",
@@ -2178,6 +2195,7 @@ VERSION_ARGUMENTS = frozenset({"--version", "-version", "-V", "-VV"})
 # Repository scripts a push step may run, each a build or a generator that asserts nothing
 # about the tree beyond its own outputs existing.
 PUSH_SCRIPTS = {
+    "scripts/ci-crate-snapshot.py": "looks up, restores or saves compiled crates, asserting nothing",
     "scripts/compile-examples.sh": "compiles every example target, asserting nothing",
     "scripts/generate-uniffi-kotlin.sh": "builds the UniFFI library and generates Kotlin",
     "scripts/uniffi-bindgen.sh": "builds tools/uniffi-bindgen and generates Kotlin with it",

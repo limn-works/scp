@@ -453,6 +453,9 @@ jobs:
               - 'Cargo.lock'
               - '.github/actions/pinned-tool/**'
             rust:
+              # Most Rust jobs restore the crates `main` compiled with these two.
+              - 'scripts/ci-crate-snapshot.py'
+              - '.github/actions/crate-snapshot/**'
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -758,6 +761,34 @@ jobs:
               - 'LICENSE'
               - 'LICENSE-AGPL'
               - 'LICENSE-APACHE'
+
+  # ── Compiled crates of main ───────────────────────────────────────
+  crate-snapshots:
+    # Runs beside `changes`, so no job waits longer for it. It looks the snapshots up once
+    # for every job, because each lookup is an API request and GitHub limits those per
+    # hour across every run of the repository.
+    name: Find the crates main already compiled
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # scripts/ci-crate-snapshot.py lists the runs and artifacts of crate-snapshot.yml.
+      actions: read
+    outputs:
+      # The artifact id of each snapshot, as JSON by snapshot name.
+      found: ${{ steps.locate.outputs.found }}
+    # Both steps may fail without failing the job, because GitHub would then skip every job
+    # that needs it, and those compile every crate when they are given no snapshot.
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        continue-on-error: true
+      # `locate` warns and prints `{}` when the lookup fails, and each job then compiles
+      # every crate.
+      - id: locate
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "found=$(scripts/ci-crate-snapshot.py locate)" >> "$GITHUB_OUTPUT"
 
   # ── Error codes ───────────────────────────────────────────────────
   error-codes:
@@ -1820,11 +1851,15 @@ jobs:
   # legs run differ from the commands this job ran as one leg, or when a command
   # runs on two legs of one event.
   rust-clippy:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / clippy (${{ matrix.leg }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -1887,6 +1922,9 @@ jobs:
           shared-key: clippy-packages
           save-if: false
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Run clippy over the workspace
         if: matrix.leg == 'workspace'
         run: |
@@ -2078,11 +2116,15 @@ jobs:
   # entry and write nothing; job workspace-debug of .github/workflows/cache-warm.yml
   # writes it with each leg's dependency builds.
   rust-test:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / test (${{ matrix.leg }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     env:
       TEST_FEATURES: scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant,scp-runtime-core/context-store
     strategy:
@@ -2127,6 +2169,9 @@ jobs:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
         with:
           tool: nextest
@@ -2208,13 +2253,17 @@ jobs:
   # there whenever `rust` selects the push, and the merge_group run already ran
   # them before the change merged.
   rust-test-prose:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: >-
       github.event_name != 'push' && needs.changes.outputs.rust-prose == 'true' &&
       (needs.changes.outputs.rust != 'true' || needs.changes.outputs.toolchain == 'true')
     name: Rust / test (prose readers)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -2227,6 +2276,9 @@ jobs:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
         with:
           tool: nextest
@@ -2330,11 +2382,15 @@ jobs:
   # event's legs run differ from the commands the one `transport` leg ran, or
   # when a command runs on two legs of one event.
   rust-test-optional-features:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / test (optional features, ${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -2353,6 +2409,9 @@ jobs:
           shared-key: optional-features
           save-if: false
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
         with:
           tool: nextest
@@ -2637,11 +2696,15 @@ jobs:
   # event's legs run differ from the commands this job ran as one leg, or when
   # a command runs on two legs of one event.
   rust-test-macos:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / test (macos-latest, ${{ matrix.leg }})
     runs-on: macos-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -2658,6 +2721,9 @@ jobs:
           shared-key: apple-transport-platform
           save-if: false
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
         with:
           tool: nextest
@@ -5209,7 +5275,7 @@ jobs:
   # whose `needs` holds a skipped job, so a narrower condition here would skip a
   # consumer on a change it reads and fail the `ci` aggregator on that skip.
   uniffi-cdylib-linux:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: >-
       needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.kotlin == 'true' ||
@@ -5217,6 +5283,10 @@ jobs:
     name: Bridge artifact / UniFFI cdylib + Kotlin bindings (linux)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -5281,6 +5351,10 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/crate-snapshot
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       # The generator compiles while the next step compiles the library, whose last crates
       # leave most processors idle; the bindings step spent about 30 s compiling it alone.
       # That step runs the same script, which waits for this build, finds it fresh and
@@ -6860,6 +6934,7 @@ jobs:
       # The criterion that decides whether the native-c-* jobs run.
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
       - run: bash scripts/tests/ci-await-artifact/run-tests.sh
+      - run: bash scripts/tests/ci-crate-snapshot/run-tests.sh
       # Jobs rust-build, python-wheels, python-wheels-linux, typescript-napi,
       # swift-xcframework, kotlin-aar and cbindgen of build-matrix.yml upload each
       # client library through .github/actions/upload-client-artifact, which runs
@@ -6902,6 +6977,7 @@ jobs:
     needs:
       - check-draft
       - changes
+      - crate-snapshots
       - error-codes
       - shipped-feature-graph
       - vendored-openssl-scope
