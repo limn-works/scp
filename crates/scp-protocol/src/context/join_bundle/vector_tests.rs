@@ -27,7 +27,7 @@ fn spec_digest(header: &str) -> TestResult<[u8; 32]> {
 /// The structural metadata computed from Vector 111's records encodes to
 /// Vector 147's bytes, which decode to it.
 #[test]
-fn vector_147_structural_metadata_matches() -> TestResult {
+fn structural_metadata_matches_vector_147() -> TestResult {
     let expected = spec_bytes("structural metadata (1041 bytes):")?;
     let derived = vector_111_structural()?;
     assert_eq!(rmp_serde::to_vec_named(&derived)?, expected);
