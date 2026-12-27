@@ -37,17 +37,47 @@ const DTLS_RECV_TIMEOUT: Duration = Duration::from_secs(10);
 /// A "connected" `std::net::UdpSocket` (via `connect()`) supports `recv()`
 /// and `send()` which map naturally to `Read::read` and `Write::write`.
 #[derive(Debug)]
-pub struct ConnectedUdpSocket(pub UdpSocket);
+pub struct ConnectedUdpSocket {
+    socket: UdpSocket,
+    /// A datagram of this peer that another socket already received, which the
+    /// first read returns.
+    received: Option<Vec<u8>>,
+}
+
+impl ConnectedUdpSocket {
+    /// Wraps a connected socket.
+    #[must_use]
+    pub const fn new(socket: UdpSocket) -> Self {
+        Self {
+            socket,
+            received: None,
+        }
+    }
+
+    /// Wraps a connected socket whose first read returns `datagram`, which
+    /// another socket received from the same peer.
+    #[must_use]
+    pub const fn with_received(socket: UdpSocket, datagram: Vec<u8>) -> Self {
+        Self {
+            socket,
+            received: Some(datagram),
+        }
+    }
+}
 
 impl Read for ConnectedUdpSocket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.recv(buf)
+        // As `recv` does, a datagram longer than `buf` loses its tail.
+        if let Some(datagram) = self.received.take() {
+            return datagram.as_slice().read(buf);
+        }
+        self.socket.recv(buf)
     }
 }
 
 impl Write for ConnectedUdpSocket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.send(buf)
+        self.socket.send(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -113,7 +143,7 @@ impl DtlsStream {
             TransportError::ConnectionFailed(format!("failed to set read timeout: {e}"))
         })?;
 
-        let connected = ConnectedUdpSocket(socket);
+        let connected = ConnectedUdpSocket::new(socket);
 
         let ssl = Ssl::new(ssl_ctx).map_err(|e| {
             TransportError::ConnectionFailed(format!("failed to create SSL object: {e}"))
@@ -131,12 +161,19 @@ impl DtlsStream {
     /// Performs a server-side DTLS accept on a connected UDP socket.
     ///
     /// The caller provides a `std::net::UdpSocket` that has been connected
-    /// to the remote client address. This is a blocking operation.
+    /// to the remote client address, and `client_hello`, the datagram that
+    /// opened the session, which the listener's main socket received. The
+    /// handshake answers it at once; without it the handshake would wait for
+    /// the client to send it again. This is a blocking operation.
     ///
     /// # Errors
     ///
     /// Returns [`TransportError::ConnectionFailed`] if the DTLS accept fails.
-    pub fn accept(ssl_ctx: &SslContext, socket: UdpSocket) -> Result<Self, TransportError> {
+    pub fn accept(
+        ssl_ctx: &SslContext,
+        socket: UdpSocket,
+        client_hello: Vec<u8>,
+    ) -> Result<Self, TransportError> {
         // Set a read timeout to prevent blocking forever during handshake.
         socket
             .set_read_timeout(Some(DTLS_RECV_TIMEOUT))
@@ -144,7 +181,7 @@ impl DtlsStream {
                 TransportError::ConnectionFailed(format!("failed to set read timeout: {e}"))
             })?;
 
-        let connected = ConnectedUdpSocket(socket);
+        let connected = ConnectedUdpSocket::with_received(socket, client_hello);
 
         let ssl = Ssl::new(ssl_ctx).map_err(|e| {
             TransportError::ConnectionFailed(format!("failed to create SSL object: {e}"))
@@ -272,17 +309,22 @@ impl AsyncDtlsSession {
         })
     }
 
-    /// Performs an async server-side DTLS accept.
+    /// Performs an async server-side DTLS accept; see [`DtlsStream::accept`].
     ///
     /// # Errors
     ///
     /// Returns [`TransportError::ConnectionFailed`] if the accept fails.
-    pub async fn accept(ssl_ctx: SslContext, socket: UdpSocket) -> Result<Self, TransportError> {
-        let stream = tokio::task::spawn_blocking(move || DtlsStream::accept(&ssl_ctx, socket))
-            .await
-            .map_err(|e| {
-                TransportError::ConnectionFailed(format!("DTLS accept task panicked: {e}"))
-            })??;
+    pub async fn accept(
+        ssl_ctx: SslContext,
+        socket: UdpSocket,
+        client_hello: Vec<u8>,
+    ) -> Result<Self, TransportError> {
+        let stream =
+            tokio::task::spawn_blocking(move || DtlsStream::accept(&ssl_ctx, socket, client_hello))
+                .await
+                .map_err(|e| {
+                    TransportError::ConnectionFailed(format!("DTLS accept task panicked: {e}"))
+                })??;
 
         Ok(Self {
             inner: Arc::new(Mutex::new(stream)),
@@ -423,8 +465,8 @@ mod tests {
     fn connected_udp_socket_read_write() {
         let (socket_a, socket_b) = connected_socket_pair();
 
-        let mut writer = ConnectedUdpSocket(socket_a);
-        let mut reader = ConnectedUdpSocket(socket_b);
+        let mut writer = ConnectedUdpSocket::new(socket_a);
+        let mut reader = ConnectedUdpSocket::new(socket_b);
 
         let msg = b"hello dtls";
         let written = writer.write(msg).unwrap();
@@ -446,13 +488,13 @@ mod tests {
 
         // Spawn client and server handshakes concurrently on blocking threads.
         let client_handle = tokio::task::spawn_blocking(move || {
-            let connected = ConnectedUdpSocket(sock_a);
+            let connected = ConnectedUdpSocket::new(sock_a);
             let ssl = Ssl::new(&client_ctx).unwrap();
             ssl.connect(connected).unwrap()
         });
 
         let server_handle = tokio::task::spawn_blocking(move || {
-            let connected = ConnectedUdpSocket(sock_b);
+            let connected = ConnectedUdpSocket::new(sock_b);
             let ssl = Ssl::new(&server_ctx).unwrap();
             ssl.accept(connected).unwrap()
         });
@@ -488,11 +530,11 @@ mod tests {
         let server_ctx = build_test_server_ctx();
         let client = tokio::task::spawn_blocking(move || {
             let ssl = Ssl::new(&client_ctx).unwrap();
-            ssl.connect(ConnectedUdpSocket(sock_a)).unwrap()
+            ssl.connect(ConnectedUdpSocket::new(sock_a)).unwrap()
         });
         let server = tokio::task::spawn_blocking(move || {
             let ssl = Ssl::new(&server_ctx).unwrap();
-            ssl.accept(ConnectedUdpSocket(sock_b)).unwrap()
+            ssl.accept(ConnectedUdpSocket::new(sock_b)).unwrap()
         });
         let (client, server) = tokio::join!(client, server);
         let client = DtlsStream {
@@ -526,12 +568,12 @@ mod tests {
         let sc = build_test_server_ctx();
 
         let client_h = tokio::task::spawn_blocking(move || {
-            let connected = ConnectedUdpSocket(sock_e);
+            let connected = ConnectedUdpSocket::new(sock_e);
             let ssl = Ssl::new(&cc).unwrap();
             ssl.connect(connected).unwrap()
         });
         let server_h = tokio::task::spawn_blocking(move || {
-            let connected = ConnectedUdpSocket(sock_f);
+            let connected = ConnectedUdpSocket::new(sock_f);
             let ssl = Ssl::new(&sc).unwrap();
             ssl.accept(connected).unwrap()
         });

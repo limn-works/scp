@@ -461,16 +461,14 @@ async fn dispatch_datagram<S: BlobStorage + 'static>(
 /// routes datagrams from a connected client to the connected socket (which
 /// has higher routing priority than the unconnected main socket).
 ///
-/// The initial `ClientHello` was already consumed from the main socket.
-/// DTLS has built-in retransmission: the client will retransmit the
-/// `ClientHello` after a timeout (typically 1 second). The retransmitted
-/// `ClientHello` is routed by the kernel to the per-client connected
-/// socket, allowing the DTLS accept to proceed.
+/// The main socket already received the initial `ClientHello`, so the accept
+/// is given that datagram and answers it at once. Every later datagram of the
+/// client is routed by the kernel to the per-client connected socket.
 ///
 /// Returns `true` if the DTLS session was successfully established.
 async fn handle_new_client<S: BlobStorage + 'static>(
     ctx: &DispatchCtx<S>,
-    _initial_datagram: Vec<u8>,
+    client_hello: Vec<u8>,
     remote_addr: SocketAddr,
 ) -> bool {
     // Check global session limit using atomic counter to avoid TOCTOU.
@@ -544,9 +542,7 @@ async fn handle_new_client<S: BlobStorage + 'static>(
     let ssl_ctx = ctx.ssl_ctx.clone();
 
     // Perform DTLS accept on the per-client socket (blocking).
-    // The client will retransmit the ClientHello (DTLS retransmission),
-    // which is now routed to this connected socket by the kernel.
-    let dtls = match AsyncDtlsSession::accept(ssl_ctx, client_socket).await {
+    let dtls = match AsyncDtlsSession::accept(ssl_ctx, client_socket, client_hello).await {
         Ok(session) => session,
         Err(e) => {
             debug!(remote = %remote_addr, error = %e, "DTLS accept failed for new client");
@@ -1299,26 +1295,13 @@ mod tests {
     /// links. Loopback tests are the opposite regime and need a shorter,
     /// fail-fast timeout, but it cannot be made arbitrarily short.
     ///
-    /// The listener deliberately discards the first `ClientHello` (consumed on
-    /// the main socket) and relies on the client's DTLS retransmission to drive
-    /// the handshake on the per-client connected socket. OpenSSL's blocking
-    /// DTLS handshake only retransmits *after* a blocking `recv` returns: with a
-    /// plain `UdpSocket` it cannot fire its retransmission timer mid-`recv`, so
-    /// the client's first `recv` necessarily blocks for the **full** read
-    /// timeout before the retransmission is sent and the server responds. The
-    /// read timeout is therefore a hard floor on handshake latency, and it MUST
-    /// exceed OpenSSL's ~1 s DTLS1.2 initial retransmission interval — set it
-    /// below that and the `recv` times out and OpenSSL aborts the handshake with
-    /// "a nonblocking read call would have blocked" before any retransmission
-    /// happens, so *every* attempt fails (verified empirically: 400 ms fails
-    /// every time; 1.05 s succeeds in ~1.05 s; 1.5 s succeeds in ~1.5 s).
-    ///
-    /// 1.5 s keeps a comfortable margin over the ~1 s floor to absorb scheduling
-    /// jitter under heavy CI parallelism, while bounding the cost of a misrouted
-    /// attempt (one that blocks the full timeout, then fails) so the retry below
-    /// can land on the correct socket within a couple of seconds instead of the
-    /// ~150 s a single 10 s-timeout attempt could compound to. The production
-    /// timeout is unchanged.
+    /// The listener answers the first `ClientHello`, so a handshake whose
+    /// datagrams all reach the right socket takes milliseconds. A misrouted one
+    /// waits out this timeout, and `OpenSSL` then sends its flight again. The
+    /// timeout MUST exceed OpenSSL's ~1 s DTLS1.2 initial retransmission
+    /// interval: below that the `recv` times out before a retransmission is due
+    /// and `OpenSSL` aborts the handshake with "a nonblocking read call would
+    /// have blocked".
     const TEST_DTLS_RECV_TIMEOUT: Duration = Duration::from_millis(1500);
 
     /// Hard ceiling on a single handshake attempt.
@@ -1345,7 +1328,7 @@ mod tests {
     /// Retries the full handshake to absorb kernel UDP routing races on
     /// localhost: when many test listeners run concurrently, the `SO_REUSEPORT`
     /// reuseport group that the listener uses for per-client DTLS multiplexing
-    /// can deliver a retransmitted `ClientHello` to the wrong socket. Each
+    /// can deliver a handshake datagram to the wrong socket. Each
     /// attempt uses a short read timeout (`TEST_DTLS_RECV_TIMEOUT`) and a hard
     /// wall-clock ceiling (`TEST_DTLS_ATTEMPT_TIMEOUT`) so a misrouted attempt
     /// fails fast and is retried, rather than blocking on the production 10 s
@@ -1696,6 +1679,24 @@ mod tests {
             matches!(resp, RelayMessage::Pong { .. }),
             "unexpected: {resp:?}"
         );
+        handle.shutdown();
+    }
+
+    /// The listener answers a client's first `ClientHello`. The production
+    /// client sends another only after its 10 s read timeout, so a listener
+    /// that discarded the first would hold the connect that long.
+    #[tokio::test]
+    async fn the_first_client_hello_opens_the_session() {
+        let (handle, addr, _storage) = start_test_listener().await;
+        let client = tokio::time::timeout(
+            Duration::from_secs(5),
+            AsyncDtlsSession::connect(build_test_client_ctx(), addr),
+        )
+        .await
+        .expect("the connect must not wait for a retransmission")
+        .expect("the handshake succeeds");
+        let response = send_and_recv(&client, &ClientMessage::Ping { ts: 7 }).await;
+        assert!(matches!(response, RelayMessage::Pong { ts: 7 }));
         handle.shutdown();
     }
 
