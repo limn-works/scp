@@ -1799,20 +1799,29 @@ pub struct ResolutionSources {
 /// What a service-record read returned (§3.10.13). `Adopted` carries a
 /// `VerifiedServiceRecord`, the only value from which a caller reads a
 /// record's entries: only verification under the `ResolvedState` of the
-/// identifier read builds one. A store's admission returns a distinct type,
+/// identifier read builds one, or, on §3.10.13's contested arm, verification
+/// under the `ContestedBasis` of that identifier's `Contested` verdict, the
+/// shared prefix. Only `RetentionSet::contested_basis` builds one, over the
+/// prefix the verdict classifier recorded or the verifier's own persisted set
+/// restored; no caller sets a retention set's basis to a chain it chose, and
+/// the value exposes no key state. A store's admission returns a distinct type,
 /// and so does the writer's check, whose `SignedServiceRecord` is the type
 /// `publish_service_record` takes.
 pub enum ServiceRecordVerdict {
     /// The record the reader verified. `record.frame()` gives the signed
     /// frame bytes a node stores. A reader holding a `Contested` resolution
-    /// verdict returns the retained record here where that record still meets
-    /// both conditions §3.10.13 states, and the caller reads the contest off
-    /// the resolution verdict it already holds.
+    /// verdict returns the record it holds here where that record qualifies
+    /// under §3.10.13's contested paragraph, and the caller reads the contest
+    /// off the resolution verdict it already holds.
     Adopted { record: VerifiedServiceRecord },
+    /// The refusal §3.10.13's "How a reader settles one read" names.
     Rejected { cause: ServiceRecordRejection },
+    /// No record is a candidate, and the reader holds a mark, whatever the
+    /// nodes served, or, holding none, met the first-contact floor with
+    /// nothing served (§3.10.13).
     Absent,
-    /// The reader holds no accepted record and could not meet the
-    /// first-contact floor on its `scp:svc:` query (§3.10.13). The two
+    /// The reader holds no mark and could not meet the first-contact floor
+    /// on its `scp:svc:` query (§3.10.13). The two
     /// fields are the payload `09-security-model.md` §9.7.4.2 R14's
     /// `BelowFloor` cause carries, written here directly and under no
     /// `InconclusiveCause` discriminator: a service record occupies no
@@ -1830,20 +1839,23 @@ pub enum ServiceRecordRejection {
     TooManyEntries,
     /// The record's sequence is the maximum representable value.
     SequenceExhausted,
-    /// The record's sequence is at or below the reader's high-water mark for
-    /// this identifier and this designated key.
-    StaleSequence,
-    /// The signature does not verify against the designated key.
+    /// The signature does not verify against the designated key, or the key
+    /// state designates none.
     SignatureInvalid,
-    /// The reader holds two signature-valid records at one sequence.
+    /// Two records that verify at the read's top sequence carry different
+    /// signed bytes, the held record counting as one.
     Equivocation,
     /// The identity's resolution returned `Contested` and the reader holds no
-    /// retained record meeting both conditions of §3.10.13's contested
-    /// paragraph, so it routes on nothing. Where it does hold one, the read
-    /// returns that record as `Adopted`.
+    /// record that qualifies under §3.10.13's contested paragraph, so it
+    /// routes on nothing. Where it does hold one, the read returns that
+    /// record as `Adopted`.
     IdentityContested,
-    /// The record names an identifier other than the one read.
+    /// The record, the reader's mark, the key state it verifies under or the
+    /// walks it settles names an identifier other than the one read.
     IdentifierMismatch,
+    /// The key state's head sits below the head the reader's mark was
+    /// accepted under: the read keeps the mark and settles nothing.
+    StateBehindMark,
 }
 ```
 
@@ -1945,9 +1957,11 @@ under the `09-security-model.md` §9.5.1 construction: the 32-byte identifier ra
 
 **How a reader settles two copies: last writer wins on the record's own sequence**, which is monotonic and unrelated to the log's. A reader rejects a record at the maximum representable value, so no writer exhausts the space. **The high-water mark is keyed to the pair (identifier, the 33 public-key bytes the designation resolved to)**: a mark scoped to the identifier alone would let one record written at a high sequence by a briefly held key block the controller's own recovery record forever. **The mark resets when the key state lists different bytes `Current` in the designated role**, so a routine rotation resets it and the reader accepts the first record the new key signs at any sequence. **This pair key is a reader's acceptance test**, so a party designating a fresh key on every `KeyState` plants no second stored record while each reader still refuses a stale one. The reset is sound because a root signature covers the event listing those bytes and the replaced key's holder cannot produce one. **Fork precedence does not apply here and MUST NOT be applied**: a service record has no reveal-authorized event class, so no legitimate update lowers the sequence, and two signature-valid records at one sequence are the designated key's holder equivocating. A reader holding two such records rejects both and reports the identity's transport metadata as unresolved.
 
-**A reader holding a `Contested` verdict accepts no new service record** for that identity, because a contested identity has no adopted key state and therefore no authorized designation. It keeps routing on the last record it accepted before it observed any divergent-suffix event, and only while that record's designated key is `Current` in the shared prefix's key state; `read_service_record` returns that retained record as `Adopted` (§3.10.10), and the caller reads the contest off the resolution verdict it already holds. Where no record it holds meets both conditions it routes on nothing and says so, returning `Rejected{IdentityContested}`, with the caching bound suspended for that identity. Freezing on a record the divergence's author wrote would hand routing to whichever claimant published last, and reporting every contested identity unroutable would let any party that contests an identity cut its transport.
+**How a reader settles one read.** A read queries several nodes, and the reader settles it over every record they served together. Each blob is one record, and a blob that does not decode as a service-record frame is dropped and decides nothing. **A reader refuses a record** that carries more than the entry cap (`TooManyEntries`), sits at the maximum sequence (`SequenceExhausted`), names another identifier (`IdentifierMismatch`) or fails the designated key's signature (`SignatureInvalid`), and it runs the checks in that order. A record that breaks both decode checks is refused for `SequenceExhausted`, because the record's bytes carry the sequence before the entry count, and a key state that designates no key fails every record's signature check. A record that verifies at a sequence below the reader's mark for its designated key is no candidate either, and the read reports it as it reports any refusal to a reader holding a mark: not at all. **A refused record is no candidate, whatever another node served**: a node chooses what it serves, so a rule under which one node's refused record defeated another node's verifying record would let any single node deny an identity's transport metadata. The candidates are the records that pass every check, served by any node, listed or not, read to exhaustion or not. The highest sequence among them wins. Two candidates at that sequence whose signed bytes differ are `Rejected{Equivocation}` and move no mark, and the held record counts as one of them where that sequence is the mark's; equivocation is the one refusal that defeats a verifying record, because it needs two signatures by the designated key. A candidate carrying the held record's signed bytes is the held record: the read returns the held record, re-verified under the key state, as `Adopted`, and moves only the instant the reader last accepted it, from which the caching bound counts, so the head the mark was first accepted under stays its anchor. A newly adopted record becomes the mark, and the mark records the head digest and sequence of the `ResolvedState` the record verified under, which the contested paragraph below reads. **A reader holding a mark that has no candidate returns `Absent`, whatever refused records the nodes served**, and keeps its mark and its held copy as `Absent` leaves them: every refusal cause is one a single node can produce, because a malformed frame needs no key and an old genuine record can be replayed, so none may change what a mark holder routes on. Its held copy stays usable until the caching bound, and the mark stays, so a later truncated copy is still no candidate. **A reader holding no mark is a first contact**, and the first-contact floor binds it alone. Where it has no candidate and some record was refused, the read returns `Rejected` with the refusal furthest down the check order, the record that passed the most checks, and that refusal outranks `Absent` and `Inconclusive` because it reports a record a node served. Otherwise the floor counts the distinct listed URLs, none a node the verifier runs, read to exhaustion that served a candidate, or, where nothing was served, read to exhaustion; below `FIRST_CONTACT_FLOOR` the read returns `Inconclusive`, whose `exhausted` counts the URLs that served a candidate (0 where nothing was served) and whose `reached` counts the listed URLs that answered, none a node the verifier runs. Exhaustion gates that count and nothing else: a record is one self-authenticating frame, so a node that pads its answer past the fetch bound gains nothing it could not gain by withholding the record. **A mark whose record the key state's designated key no longer verifies is reset before the checks, and the read then settles exactly as a reader holding no mark**: under no stale check, as "The mark resets" above states, and under the first-contact floor, because the reader knows nothing of the new key's records that a first-contact reader does not, so one node could otherwise roll it back to an older record of the new key. A reset read that adopts nothing leaves the reader holding no mark, because the held copy is signed by a key the identity no longer designates. A mark resets only under a key state whose head is at or past the head the mark was accepted under: a key state below it is `Rejected{StateBehindMark}`, and the mark stays, because an older state can designate a key the identity has since replaced. A mark, a key state or a set of walks naming another identifier than the one read is `Rejected{IdentifierMismatch}`, and the mark stays.
 
-**A reader MUST NOT route to a node URL from a cached copy past the caching bound** of §9.10.7: it re-resolves, and where it cannot it reports the identity as unroutable. A stale service record loses an identity its reachability and costs it none of its key state, because key state comes from the log.
+**A reader holding a `Contested` verdict accepts no new service record** for that identity, because a contested identity has no adopted key state and therefore no authorized designation: it reads no served record, so it sends no query, and it moves no mark. **It keeps one record, the one it holds, and routes on it where that record qualifies**: the head the reader verified the record under when it accepted it is an event of the shared prefix, and the shared prefix's key state designates, in the service-record role, the key the record verifies under. The reader re-tests both conditions from the stored frame bytes on every read, because a composite tie can lower the shared prefix later, and the key the mark stores beside the frame is an index that decides neither. `read_service_record` returns a qualifying record as `Adopted` (§3.10.10), and the caller reads the contest off the resolution verdict it already holds. **While the verdict is `Contested` and the held record qualifies, the caching bound of `09-security-model.md` §9.10.7 does not run for that record**, because the reader accepts no new record while the contest stands, and a bound would let a contester cut the identity's transport once it passed. Where the record does not qualify, or the reader holds none, it routes on nothing and says so, returning `Rejected{IdentityContested}`. **A reader that accepted its record under a branch past the shared prefix holds no qualifying record**, and so returns `Rejected{IdentityContested}`; a holder of a threshold of the identity's next keys whose branch the reader adopted before the controller's own branch reached it causes that case. Freezing on a record the divergence's author wrote would hand routing to whichever claimant published last, and reporting every contested identity unroutable would let any party that contests an identity cut its transport, which the qualifying record prevents for every party whose branch the reader did not adopt.
+
+**A reader MUST NOT route to a node URL from a cached copy past the caching bound** of §9.10.7, except from the qualifying record of the contested paragraph above: it re-resolves, and where it cannot it reports the identity as unroutable. A stale service record loses an identity its reachability and costs it none of its key state, because key state comes from the log.
 
 **What changing the record costs, and what it does not.** A node-entry change, a move of private state to other nodes, and a capability-URI edit are each one service-record write signed by the designated operational key. Each appends no key event and changes no key state, so the root set stays cold across every change to an identity's transport configuration, which is the property the split exists to deliver. KERI draws the same line: changing an endpoint is a reply record and not a key event.
 

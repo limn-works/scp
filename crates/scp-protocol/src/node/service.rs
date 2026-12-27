@@ -23,10 +23,13 @@
 //! A party verifies under the [`ResolvedState`] of the identifier it read,
 //! which carries that identifier and the key state of the log the resolution
 //! accepted (`03-identity.md` §3.10.10: a party's verifier "takes a
-//! `ResolvedState` only"). A node admits a record under a [`RetainedChain`]
-//! it holds through [`ServiceRecordFrame::admit`], which returns an
+//! `ResolvedState` only"), or, holding a `Contested` verdict, re-verifies the
+//! record it holds through [`ServiceRecordFrame::verify_contested`] under the
+//! [`ContestedBasis`] that verdict's retention set alone builds (§3.10.13).
+//! A node admits a record under a [`RetainedChain`] it holds through
+//! [`ServiceRecordFrame::admit`], which returns an
 //! [`AdmittedServiceRecord`], a type no party consumer takes (§3.10.10's
-//! store admission). All three refuse a record naming another identifier
+//! store admission). All four refuse a record naming another identifier
 //! before any signature work and read the designated key through
 //! [`designated_service_key`]. No other function builds a
 //! `VerifiedServiceRecord`, and the field-bytes parser is private to this
@@ -46,7 +49,7 @@
 use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::{Identifier, NodeUrl, ServiceKeyDesignationError, designated_service_key};
 use scp_kel::constants::MAX_SERVICE_RECORD_ENTRIES;
-use scp_kel::{ResolvedState, RetainedChain};
+use scp_kel::{ContestedBasis, ResolvedState, RetainedChain};
 use sha2::{Digest, Sha256};
 
 use super::frame::{FramePrefixError, MAX_RECORD_FRAME_VALUE_LEN, join_frame, split_frame};
@@ -172,8 +175,9 @@ pub struct ServiceRecordFrame {
 /// A service record whose signature verified under the key its identity's
 /// key state designates, for the identifier the reader read (§3.10.13).
 ///
-/// Only [`ServiceRecordFrame::verify`] builds one, so holding one proves a
-/// reader's check ran. It is the only value
+/// Only [`ServiceRecordFrame::verify`] builds one, and, on §3.10.13's
+/// contested arm, [`ServiceRecordFrame::verify_contested`], so holding one
+/// proves a reader's check ran. It is the only value
 /// from which code outside this module reads a decoded record's entries,
 /// sequence or node URLs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,6 +498,24 @@ impl ServiceRecordFrame {
         self.encoded.record.identifier
     }
 
+    /// The record's own sequence, read before the signature is checked: a
+    /// stored mark's index, never a value a reader routes on.
+    pub(in crate::node) const fn sequence(&self) -> u64 {
+        self.encoded.record.sequence
+    }
+
+    /// The frame bytes this value decoded from.
+    pub(in crate::node) fn bytes(&self) -> &[u8] {
+        &self.frame
+    }
+
+    /// `SHA-256("SCP-SERVICE-RECORD-V1:" ‖ fields)`: two frames share it
+    /// exactly where they carry the same signed bytes, whatever their
+    /// signatures.
+    pub(in crate::node) const fn signing_digest(&self) -> &[u8; 32] {
+        &self.signing_digest
+    }
+
     /// Verifies the record for a party under `resolved`, the state its
     /// resolution of the identifier it read accepted, and returns the
     /// verified record (§3.10.13 "Who signs it", "Where the record lives").
@@ -518,6 +540,27 @@ impl ServiceRecordFrame {
                 &resolved.key_state().keys,
             ),
         )?;
+        Ok(VerifiedServiceRecord {
+            record: self.encoded.record.clone(),
+            designated_key,
+            frame: self.frame.clone(),
+        })
+    }
+
+    /// Verifies the record for a party holding a `Contested` resolution
+    /// verdict under `basis`, that verdict's shared prefix, with the checks
+    /// and the order of [`Self::verify`] (§3.10.13, the contested paragraph:
+    /// the held record qualifies only where the shared prefix's key state
+    /// designates the key it verifies under).
+    ///
+    /// # Errors
+    ///
+    /// Every error of [`Self::verify`], read against `basis`.
+    pub fn verify_contested(
+        &self,
+        basis: &ContestedBasis,
+    ) -> Result<VerifiedServiceRecord, ServiceRecordVerifyError> {
+        let designated_key = self.check(basis.identifier(), basis.designated_service_key())?;
         Ok(VerifiedServiceRecord {
             record: self.encoded.record.clone(),
             designated_key,

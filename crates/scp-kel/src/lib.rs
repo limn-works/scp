@@ -51,10 +51,11 @@ pub use preimage::{
     prerotation_commitment,
 };
 pub use rank::{
-    AcceptedChainHolder, Admission, AdoptedBasis, BasisKind, ChainPairing, Divergence, ForkRank,
-    HoldError, HoldOutcome, NoResolution, PersistedBasis, PersistedRetention, PersistedSuffix,
-    Rerank, ResolveError, RestoreError, RetainedSuffix, RetentionBasis, RetentionError,
-    RetentionSet, SetResolution, TieClass, UnrelatedChains, pair_chains, resolve_set,
+    AcceptedChainHolder, Admission, AdoptedBasis, BasisKind, ChainPairing, ContestedBasis,
+    Divergence, ForkRank, HoldError, HoldOutcome, NoResolution, PersistedBasis, PersistedRetention,
+    PersistedSuffix, Rerank, ResolveError, RestoreError, RetainedSuffix, RetentionBasis,
+    RetentionError, RetentionSet, SetResolution, TieClass, UnrelatedChains, pair_chains,
+    resolve_set,
 };
 pub use relation::{
     ChainRelation, EntryAdoption, EntryRelations, ExtendingAct, RelationError, ServedChainReading,

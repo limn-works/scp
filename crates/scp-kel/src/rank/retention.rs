@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use scp_did::Identifier;
+use scp_did::{Identifier, ServiceKeyDesignationError, designated_service_key};
 
 use super::{
     ChainPairing, Decision, ForkRank, NoResolution, ResolveError, SetResolution, Tournament,
@@ -364,6 +364,88 @@ pub enum RestoreError {
     Resolve(#[from] ResolveError),
 }
 
+/// The shared prefix of a standing `Contested` verdict, read as the basis a
+/// service-record reader verifies its held record under
+/// (`03-identity.md` §3.10.13, `09-security-model.md` §9.7.4.2 R7).
+///
+/// Only [`RetentionSet::contested_basis`] builds one, from the prefix the set
+/// records. A set's contested prefix comes from the verdict classifier, which
+/// records the shared prefix a `Contested` verdict names, or from
+/// [`RetentionSet::restore`], the verifier's own persistence path, which
+/// rebuilds the set the verifier persisted against the basis its persisted
+/// verdict names. No code outside this crate builds a set over a chain it
+/// chose, because the constructor and the basis move are crate-private, so
+/// no caller makes a tied suffix the basis:
+///
+/// ```compile_fail,E0624
+/// use scp_kel::{ContestedBasis, RetentionBasis, RetentionSet, ValidatedChain};
+/// fn tied(suffix: ValidatedChain) -> Option<ContestedBasis> {
+///     RetentionSet::new(RetentionBasis::ContestedPrefix(suffix)).contested_basis()
+/// }
+/// ```
+///
+/// and moving a held set's basis to one does not compile either:
+///
+/// ```compile_fail,E0624
+/// use scp_kel::{ContestedBasis, RetentionBasis, RetentionSet};
+/// fn tied(mut set: RetentionSet) -> Option<ContestedBasis> {
+///     let suffix = set.suffixes()[0].chain().clone();
+///     set.rerank(RetentionBasis::ContestedPrefix(suffix)).ok()?;
+///     set.contested_basis()
+/// }
+/// ```
+///
+/// It exposes the prefix's identifier, its events and the key its key state
+/// designates in the service-record role, and no key state: R7's "MUST NOT
+/// serve that state as the identity's key state" holds because there is no
+/// state here to serve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContestedBasis {
+    identifier: Identifier,
+    events: Vec<[u8; 32]>,
+    designation: Result<[u8; 33], ServiceKeyDesignationError>,
+}
+
+impl ContestedBasis {
+    fn of(prefix: &ValidatedChain) -> Self {
+        let replayed = crate::replay(prefix);
+        let key_state = replayed.key_state();
+        Self {
+            identifier: prefix.identifier(),
+            events: prefix.event_digests().collect(),
+            designation: designated_service_key(key_state.service_key_role, &key_state.keys),
+        }
+    }
+
+    /// The identifier the prefix's inception recomputes to.
+    #[must_use]
+    pub const fn identifier(&self) -> &Identifier {
+        &self.identifier
+    }
+
+    /// Whether the prefix's event at `sequence` has preimage digest
+    /// `digest`: whether a head named by that pair is an event of the
+    /// shared prefix.
+    #[must_use]
+    pub fn contains(&self, digest: &[u8; 32], sequence: u64) -> bool {
+        usize::try_from(sequence)
+            .ok()
+            .and_then(|index| self.events.get(index))
+            == Some(digest)
+    }
+
+    /// The key the prefix's key state designates in the service-record role
+    /// (`scp_did::designated_service_key` over that state's two fields).
+    ///
+    /// # Errors
+    ///
+    /// The designation's [`ServiceKeyDesignationError`] where the prefix's
+    /// key state designates no key.
+    pub const fn designated_service_key(&self) -> Result<[u8; 33], ServiceKeyDesignationError> {
+        self.designation
+    }
+}
+
 /// The divergent suffixes a party retains for one identifier, against one
 /// [`RetentionBasis`].
 ///
@@ -389,7 +471,7 @@ impl RetentionSet {
     /// moment zero: R9's accepted chain "is the chain the verifier held
     /// before it observed any divergence".
     #[must_use]
-    pub const fn new(basis: RetentionBasis) -> Self {
+    pub(crate) const fn new(basis: RetentionBasis) -> Self {
         Self::with_bounds(basis, Bounds::REGISTERED)
     }
 
@@ -432,6 +514,19 @@ impl RetentionSet {
     #[must_use]
     pub const fn tie_prefix(&self) -> Option<&ValidatedChain> {
         self.tie_prefix.as_ref()
+    }
+
+    /// The verification basis a `Contested` verdict leaves: the shared
+    /// prefix a contested-prefix basis is, or the
+    /// [`tie_prefix`](Self::tie_prefix) beside an accepted basis; `None`
+    /// beside an accepted basis carrying no tie prefix, where the last
+    /// verdict was no `Contested` (`09-security-model.md` §9.7.4.2 R7, R9).
+    #[must_use]
+    pub fn contested_basis(&self) -> Option<ContestedBasis> {
+        match &self.basis {
+            RetentionBasis::ContestedPrefix(prefix) => Some(ContestedBasis::of(prefix)),
+            RetentionBasis::Accepted(_) => self.tie_prefix.as_ref().map(ContestedBasis::of),
+        }
     }
 
     /// Every retained suffix.
@@ -724,7 +819,7 @@ impl RetentionSet {
     /// contested prefix and the set's basis is the accepted chain, and
     /// otherwise the first [`RetentionError`] a re-admission reaches. The set
     /// is then unchanged.
-    pub fn rerank(&mut self, basis: RetentionBasis) -> Result<Rerank, RetentionError> {
+    pub(crate) fn rerank(&mut self, basis: RetentionBasis) -> Result<Rerank, RetentionError> {
         if let (RetentionBasis::Accepted(accepted), RetentionBasis::ContestedPrefix(_)) =
             (&self.basis, &basis)
         {
@@ -901,7 +996,8 @@ impl RetentionSet {
     }
 
     /// Rebuilds a persisted set against `adopted`, the basis the verifier's
-    /// persisted verdict names. The persisted basis must equal it in kind and
+    /// persisted verdict names: the verifier's own persistence path, which
+    /// takes back only what it stored. The persisted basis must equal it in kind and
     /// head, so the persisted bytes never choose the basis. Then one [`validate_entry`] over the
     /// units, and the basis and each suffix the prefix through its head of
     /// the chain holding that head. Every suffix is re-admitted in ascending

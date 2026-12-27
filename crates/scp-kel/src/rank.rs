@@ -454,8 +454,9 @@ mod retention;
 pub use holder::{AcceptedChainHolder, HoldError, HoldOutcome};
 
 pub use retention::{
-    Admission, AdoptedBasis, BasisKind, PersistedBasis, PersistedRetention, PersistedSuffix,
-    Rerank, RestoreError, RetainedSuffix, RetentionBasis, RetentionError, RetentionSet,
+    Admission, AdoptedBasis, BasisKind, ContestedBasis, PersistedBasis, PersistedRetention,
+    PersistedSuffix, Rerank, RestoreError, RetainedSuffix, RetentionBasis, RetentionError,
+    RetentionSet,
 };
 
 #[cfg(test)]
