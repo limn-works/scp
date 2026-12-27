@@ -1107,6 +1107,7 @@
       "status": "pending",
       "files": [
         "crates/scp-protocol/src/context/group_context_extension.rs",
+        "crates/scp-protocol/src/context/running_extension.rs",
         "crates/scp-mls/src/context_extension.rs"
       ],
       "description": "`05-contexts.md` §5.13.3 adds to the `0xFF02` extension the fields a running context owns: `genesis_hash`, `context_leaf_index`, `context_leaf_key`, `join_key_hash`, `operator_set_hash` in its V2 form over the assignments in force, `governance_epoch`, `governance_actor` and `context_update_run`, every 32-byte member as lowercase hex. Rule 11 derives each field after a Commit's leaves, and a member Commit that changes a field rule 11 does not derive is rejected. SCP-338 builds the extension's TTL and promotion-policy fields, which this story extends. Module and file locations named here are indicators.",
@@ -1124,6 +1125,7 @@
       ],
       "blockedBy": [
         "RCTX-004",
+        "RCTX-006",
         "SCP-338"
       ],
       "sources": [
