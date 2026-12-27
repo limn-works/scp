@@ -747,6 +747,67 @@ public extension SCP {
         )
     }
 
+    /// Proposes creating the child context `proposal` describes (spec 05
+    /// section 5.13.3), with `handle`'s context one of its parents.
+    ///
+    /// Forwards the parameter form of `proposal` to ``Scp/governancePropose``
+    /// on ``inner``. The core builds the child's `child_params` from it,
+    /// drawing the child's `context_metadata_key` itself, and derives the
+    /// action's `match_hash` (section 5.9.1 item 7). Hand the response's
+    /// `childParams` to each other parent's proposer, which passes it to
+    /// ``governanceCoProposeChild(handle:proposerDid:childParams:)``.
+    ///
+    /// - Returns: The response's `proposalId`, `childParams` and `matchHash`
+    ///   after ``checkChildProposalResponse(_:)`` checks it. `childParams`
+    ///   holds the child's `context_metadata_key`.
+    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-CTX-2040` when
+    ///   the bridge refuses the form or an identifier, `SCP-CTX-2048` when the
+    ///   child's operators or threshold fail section 5.9.1 check 3, and the
+    ///   code ``contextCreate(identity:params:)`` gives a refused `params`;
+    ///   ``ScpError/Context(msg:code:)`` with `SCP-CTX-2047` when the child's
+    ///   parents omit this context, `SCP-CTX-2029` when the child's ceiling
+    ///   holds a capability this context's ceiling does not cover, and
+    ///   `SCP-GOV-11040` for a response this SDK version cannot read.
+    func governanceProposeChild(
+        handle: ContextHandle,
+        proposerDid: String,
+        proposal: ChildContextProposal
+    ) async throws -> ChildProposalResponse {
+        try await checkChildProposalResponse(
+            inner.governancePropose(
+                handle: handle, proposerDid: proposerDid, actionJson: encodeChildProposal(proposal)
+            )
+        )
+    }
+
+    /// Proposes creating the child whose `child_params` another parent's
+    /// proposer handed over (spec 05 section 5.13.3 step 1), with `handle`'s
+    /// context one more of its parents.
+    ///
+    /// - Parameter childParams: The `childParams` of the other parent's
+    ///   ``governanceProposeChild(handle:proposerDid:proposal:)`` response,
+    ///   lowercase hexadecimal. It holds the child's `context_metadata_key`.
+    /// - Returns: The response's `proposalId`, `childParams` and `matchHash`
+    ///   after ``checkChildProposalResponse(_:)`` checks it.
+    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-CTX-2040` when
+    ///   `childParams` is not hexadecimal and `SCP-CTX-2048` when its bytes
+    ///   fail section 5.9.1 check 3; ``ScpError/Context(msg:code:)`` with
+    ///   `SCP-CTX-2047` when the child's parents omit this context,
+    ///   `SCP-CTX-2029` when the child's ceiling holds a capability this
+    ///   context's ceiling does not cover, and `SCP-GOV-11040` for a response
+    ///   this SDK version cannot read.
+    func governanceCoProposeChild(
+        handle: ContextHandle,
+        proposerDid: String,
+        childParams: String
+    ) async throws -> ChildProposalResponse {
+        try await checkChildProposalResponse(
+            inner.governancePropose(
+                handle: handle, proposerDid: proposerDid, actionJson: encodeCoParentChild(childParams)
+            )
+        )
+    }
+
     /// Forwards to ``Scp/governanceReject`` on ``inner``.
     ///
     /// Returns the bridge's JSON after ``checkProposalResponse(_:)`` checks

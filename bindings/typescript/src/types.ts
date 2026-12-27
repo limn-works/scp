@@ -768,7 +768,9 @@ export function rejectionReasonFromBridge(raw: string): RejectionReason {
  *
  * Propose, approve, reject, and withdraw each return a JSON object
  * `{status, reason?, rejector?}`; propose adds `proposal_id` and
- * `execution_result`. This function parses `status`, the `reason` of a
+ * `execution_result`, and for a child proposal `child_params` and
+ * `match_hash`, which {@link checkChildProposalResponse} reads. This function
+ * parses `status`, the `reason` of a
  * `"Rejected"` status, and a non-null `execution_result`. An `"Invalidated"`
  * status carries free-text `reason`, which must be a string.
  *
@@ -819,6 +821,95 @@ export function checkProposalResponse(raw: string): string {
     governanceActionResultFromBridge(executionResult);
   }
   return raw;
+}
+
+/** One founding operator of a child context and its role (spec 05 §5.13.3). */
+export interface ChildOperator {
+  /** The operator's `scp:` identifier in its 56-byte text form (spec 03 §3.1). */
+  readonly operator: string;
+  /** The role the operator holds in the child. */
+  readonly role: string;
+}
+
+/**
+ * A child context a parent proposes to create (spec 05 §5.13.3), the record
+ * {@link SCP.governanceProposeChild} takes.
+ *
+ * The core builds the child's `child_params` from these fields and draws the
+ * child's `context_metadata_key` itself, as a root creation does, so no field
+ * carries a key. Each parent in `parents` takes the one configuration spec 05
+ * §5.12.3.5 admits at creation. Operators may come in any order: the core
+ * sorts them by identifier bytes, each with its role, and refuses a repeated
+ * identifier.
+ */
+export interface ChildContextProposal {
+  /** The child's parameters, as {@link SCP.contextCreate} takes them. */
+  readonly params: ContextParams;
+  /** The child's creator, an `scp:` identifier in its 56-byte text form. */
+  readonly creator: string;
+  /** How many operators must sign for the child, an integer from 0 to 2^32 − 1. */
+  readonly operatorThreshold: number;
+  /** The child's founding operators. */
+  readonly operators: readonly ChildOperator[];
+  /** The operator that signs the child's first leaf, an `scp:` identifier. */
+  readonly leafOperator: string;
+  /** The context identifier of every parent, this context among them. */
+  readonly parents: readonly string[];
+}
+
+/**
+ * What a child proposal returned: the checked propose response and the
+ * `child_params` and `match_hash` it carries.
+ */
+export interface ChildProposalResponse {
+  /** The proposal's identifier, lowercase hexadecimal. */
+  readonly proposalId: string;
+  /**
+   * The child's `child_params`, lowercase hexadecimal. It holds the child's
+   * `context_metadata_key`: hand it only to another parent's proposer, which
+   * passes it to {@link SCP.governanceCoProposeChild} (spec 05 §5.13.3 step 1).
+   */
+  readonly childParams: string;
+  /** The `match_hash` of `childParams`, 64 lowercase hexadecimal characters. */
+  readonly matchHash: string;
+  /** The bridge's JSON response after {@link checkProposalResponse} checked it. */
+  readonly response: string;
+}
+
+const LOWER_HEX = /^(?:[0-9a-f]{2})+$/;
+
+/**
+ * Checks a child proposal's response as {@link checkProposalResponse} does and
+ * reads its `proposal_id`, `child_params` and `match_hash`.
+ *
+ * @throws {UnknownGovernanceOutcomeError} `SCP-GOV-11040` when
+ *   {@link checkProposalResponse} refuses `raw`, or when `proposal_id`,
+ *   `child_params` or `match_hash` is absent or not lowercase hexadecimal, or
+ *   `match_hash` is not 32 bytes.
+ */
+export function checkChildProposalResponse(raw: string): ChildProposalResponse {
+  checkProposalResponse(raw);
+  const body = JSON.parse(raw) as Record<string, unknown>;
+  const hexField = (name: string): string => {
+    const value = body[name];
+    if (typeof value !== "string" || !LOWER_HEX.test(value)) {
+      throw new UnknownGovernanceOutcomeError(
+        `child proposal response carries no lowercase hexadecimal ${name}`,
+        raw,
+      );
+    }
+    return value;
+  };
+  const proposalId = hexField("proposal_id");
+  const childParams = hexField("child_params");
+  const matchHash = hexField("match_hash");
+  if (matchHash.length !== 64) {
+    throw new UnknownGovernanceOutcomeError(
+      "child proposal response carries a match_hash that is not 32 bytes",
+      raw,
+    );
+  }
+  return { proposalId, childParams, matchHash, response: raw };
 }
 
 // ---------------------------------------------------------------------------

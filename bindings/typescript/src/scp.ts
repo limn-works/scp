@@ -83,6 +83,8 @@ import type {
   ChallengeRequest,
   ChallengeResponse,
   ChallengeVerification,
+  ChildContextProposal,
+  ChildProposalResponse,
   ConsequenceRule,
   ContextParams,
   CreateChallengeConfig,
@@ -101,6 +103,7 @@ import type {
   TrustEvaluation,
 } from "./types";
 import {
+  checkChildProposalResponse,
   checkProposalResponse,
   decodeCaseResults,
   decodeChallengeRequest,
@@ -273,12 +276,15 @@ function identityHandle(method: string, param: string, value: unknown): BridgeId
 }
 
 /**
- * Returns the params JSON `contextCreate` sends to the bridge: `params` with
- * its typed `capabilityRequirements` replaced by the wire-form JSON string
+ * Returns the params object `method` sends to the bridge: `params` with its
+ * typed `capabilityRequirements` replaced by the wire-form JSON string
  * {@link encodeCapabilityRequirements} returns and its typed
  * `outletRegistrationPolicy` replaced by the wire form
  * {@link encodeOutletRegistrationPolicy} returns. Every other member reaches
  * the bridge as written, and the bridge refuses a member it does not read.
+ * `contextCreate` sends it as JSON, and a child proposal as the `params` of
+ * its parameter form (`.docs/standards/sdk-common.md` §Child context
+ * proposals).
  *
  * @throws ValidationError `SCP-VALID-7000` when `params` is not an object or
  *   its outlet registration policy is malformed; `SCP-VALID-7001` when
@@ -286,10 +292,10 @@ function identityHandle(method: string, param: string, value: unknown): BridgeId
  *   form; {@link INVALID_REQUIREMENT_CODE} or `SCP-VALID-7001` for an entry
  *   {@link encodeCapabilityRequirements} refuses.
  */
-function encodeContextParams(params: ContextParams): string {
+function contextParamsWire(params: ContextParams, method: string): Record<string, unknown> {
   if (params === null || typeof params !== "object" || Array.isArray(params)) {
     throw new ValidationError(
-      `contextCreate() params must be a ContextParams object, got ${describeArgument(params)}`,
+      `${method}() params must be a ContextParams object, got ${describeArgument(params)}`,
       "SCP-VALID-7000",
     );
   }
@@ -298,7 +304,7 @@ function encodeContextParams(params: ContextParams): string {
   if (capabilityRequirements !== undefined && capabilityRequirements !== null) {
     if (!Array.isArray(capabilityRequirements)) {
       throw new ValidationError(
-        `contextCreate() params.capabilityRequirements must be a list of CapabilityRequirement, got ${JSON.stringify(capabilityRequirements)}`,
+        `${method}() params.capabilityRequirements must be a list of CapabilityRequirement, got ${JSON.stringify(capabilityRequirements)}`,
         "SCP-VALID-7001",
       );
     }
@@ -307,7 +313,70 @@ function encodeContextParams(params: ContextParams): string {
   if (outletRegistrationPolicy !== undefined && outletRegistrationPolicy !== null) {
     wire.outletRegistrationPolicy = encodeOutletRegistrationPolicy(outletRegistrationPolicy);
   }
-  return JSON.stringify(wire);
+  return wire;
+}
+
+/** The members of a {@link ChildContextProposal}; any other is refused. */
+const CHILD_PROPOSAL_MEMBERS: readonly string[] = [
+  "creator",
+  "leafOperator",
+  "operatorThreshold",
+  "operators",
+  "params",
+  "parents",
+];
+
+/** A `SCP-CTX-2040` refusal of a child proposal record, naming `detail`. */
+function invalidChildProposal(method: string, detail: string): ValidationError {
+  return new ValidationError(
+    `${method}() proposal is not a ChildContextProposal: ${detail}`,
+    "SCP-CTX-2040",
+  );
+}
+
+/**
+ * Returns the parameter form of `proposal`, the JSON the bridge's propose
+ * reads (`.docs/standards/sdk-common.md` §Child context proposals): the outer
+ * members in snake_case and `params` as {@link contextParamsWire} writes it.
+ *
+ * @throws ValidationError `SCP-CTX-2040` when `proposal` is not an object, or
+ *   it or an operator names a member the record does not declare; every error
+ *   of {@link contextParamsWire}.
+ */
+function encodeChildProposal(proposal: ChildContextProposal, method: string): string {
+  if (proposal === null || typeof proposal !== "object" || Array.isArray(proposal)) {
+    throw invalidChildProposal(method, `got ${describeArgument(proposal)}`);
+  }
+  const unknown = Object.keys(proposal).find((key) => !CHILD_PROPOSAL_MEMBERS.includes(key));
+  if (unknown !== undefined) throw invalidChildProposal(method, `unknown member ${unknown}`);
+  if (!Array.isArray(proposal.operators)) {
+    throw invalidChildProposal(method, "operators must be a list of ChildOperator");
+  }
+  const operators = proposal.operators.map((entry, index) => {
+    if (entry === null || typeof entry !== "object") {
+      throw invalidChildProposal(method, `operators[${index}] must be a ChildOperator`);
+    }
+    const extra = Object.keys(entry).find((key) => key !== "operator" && key !== "role");
+    if (extra !== undefined) {
+      throw invalidChildProposal(method, `operators[${index}] has unknown member ${extra}`);
+    }
+    return { operator: entry.operator, role: entry.role };
+  });
+  return JSON.stringify({
+    CreateChildContext: {
+      params: contextParamsWire(proposal.params, method),
+      creator: proposal.creator,
+      operator_threshold: proposal.operatorThreshold,
+      operators,
+      leaf_operator: proposal.leafOperator,
+      parents: proposal.parents,
+    },
+  });
+}
+
+/** Returns the params JSON `contextCreate` sends to the bridge ({@link contextParamsWire}). */
+function encodeContextParams(params: ContextParams): string {
+  return JSON.stringify(contextParamsWire(params, "contextCreate"));
 }
 
 /** Returns the bridge handle of a `TransportManager`, or throws `SCP-VALID-7005`. */
@@ -2718,12 +2787,13 @@ export class SCP {
   }
 
   /**
-   * Proposes a governance action.
+   * Proposes a governance action other than a child context's creation.
    *
-   * @param actionJson A `GovernanceAction`'s JSON, or for a child context
-   *   `{"CreateChildContext": {params, creator, operator_threshold, operators,
-   *   leaf_operator}}`, the child's parameters and founding operators, from
-   *   which the core derives the action's `match_hash` (spec 05 §5.9.1 item 7).
+   * A child context is proposed through {@link governanceProposeChild} or, by
+   * another parent, {@link governanceCoProposeChild}.
+   *
+   * @param actionJson A `GovernanceAction`'s JSON. The bridge refuses a
+   *   `CreateChildContext` with a bare `match_hash` with `SCP-CTX-2040`.
    * @returns The bridge's JSON `{proposal_id, status, reason?, rejector?,
    *   execution_result}` after {@link checkProposalResponse} checks every name
    *   in it. `execution_result` names the action a `single_admin` context
@@ -2741,6 +2811,91 @@ export class SCP {
     return checkProposalResponse(
       await bridge.contextGovernancePropose(handle, actionJson, proposerDid),
     );
+  }
+
+  /**
+   * Proposes creating the child context `proposal` describes (spec 05
+   * §5.13.3), with `context` one of its parents.
+   *
+   * The core builds the child's `child_params` from `proposal`, drawing the
+   * child's `context_metadata_key` itself, and derives the action's
+   * `match_hash` from them (§5.9.1 item 7). Hand the response's `childParams`
+   * to each other parent's proposer, which passes it to
+   * {@link governanceCoProposeChild}.
+   *
+   * @returns The response's `proposalId`, `childParams` and `matchHash`, after
+   *   {@link checkChildProposalResponse} checks it. `childParams` holds the
+   *   child's `context_metadata_key`.
+   * @throws ValidationError `SCP-CTX-2040` when `proposal` names a member the
+   *   record does not declare or the bridge refuses its form or an
+   *   identifier; `SCP-CTX-2048` when the child's operators or threshold fail
+   *   §5.9.1 check 3; the code `contextCreate` gives a refused `params`.
+   * @throws ContextError `SCP-CTX-2047` when the child's `parents` omit this
+   *   context, and `SCP-CTX-2029` when the child's ceiling holds a capability
+   *   this context's ceiling does not cover.
+   * @throws {UnknownGovernanceOutcomeError} `SCP-GOV-11040` when the response
+   *   names a status, reason, or outcome this SDK version does not name.
+   */
+  async governanceProposeChild(
+    context: Context,
+    proposal: ChildContextProposal,
+    proposerDid: string,
+  ): Promise<ChildProposalResponse> {
+    const handle = contextHandle("governanceProposeChild", "context", context);
+    const input = encodeChildProposal(proposal, "governanceProposeChild");
+    return this.#proposeChild(handle, input, proposerDid);
+  }
+
+  /**
+   * Proposes creating the child context whose `child_params` another
+   * parent's proposer handed over (spec 05 §5.13.3 step 1), with `context`
+   * one more of its parents.
+   *
+   * @param childParams The `childParams` of the other parent's
+   *   {@link governanceProposeChild} response, lowercase hexadecimal. It holds
+   *   the child's `context_metadata_key`.
+   * @returns The response's `proposalId`, `childParams` and `matchHash`, after
+   *   {@link checkChildProposalResponse} checks it.
+   * @throws ValidationError `SCP-CTX-2040` when `childParams` is not
+   *   hexadecimal; `SCP-CTX-2048` when its bytes fail §5.9.1 check 3.
+   * @throws ContextError `SCP-CTX-2047` when the child's parents omit this
+   *   context, and `SCP-CTX-2029` when the child's ceiling holds a capability
+   *   this context's ceiling does not cover.
+   * @throws {UnknownGovernanceOutcomeError} `SCP-GOV-11040` when the response
+   *   names a status, reason, or outcome this SDK version does not name.
+   */
+  async governanceCoProposeChild(
+    context: Context,
+    childParams: string,
+    proposerDid: string,
+  ): Promise<ChildProposalResponse> {
+    const handle = contextHandle("governanceCoProposeChild", "context", context);
+    if (typeof childParams !== "string") {
+      throw new ValidationError(
+        `governanceCoProposeChild() childParams must be a hexadecimal string, got ${describeArgument(childParams)}`,
+        "SCP-CTX-2040",
+      );
+    }
+    const input = JSON.stringify({ CreateChildContext: { child_params: childParams } });
+    return this.#proposeChild(handle, input, proposerDid);
+  }
+
+  /** Sends a child proposal's input to the bridge and checks its response. */
+  async #proposeChild(
+    handle: BridgeContextHandle,
+    input: string,
+    proposerDid: string,
+  ): Promise<ChildProposalResponse> {
+    const bridge = await getBridge(this);
+    let raw: string;
+    try {
+      raw = await bridge.contextGovernancePropose(handle, input, proposerDid);
+    } catch (err) {
+      throw mapBridgeError(err);
+    }
+    // Checked outside the try block, so an unknown name is never re-mapped as
+    // a bridge error.
+    return checkChildProposalResponse(raw);
   }
 
   /**

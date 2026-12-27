@@ -42,6 +42,7 @@ from scp_sdk.errors import (
     UcanPermissionError,
     ValidationError,
 )
+from scp_sdk.governance import ChildContextProposal, ChildOperator
 from scp_sdk.outlets import OutletRegistrationPolicy
 from tests.harness_custody import (
     create_in_memory_identity,
@@ -134,6 +135,31 @@ def scp(session_scp: SCP) -> SCP:
     a fresh bridge can construct one inline with ``SCP()``.
     """
     return session_scp
+
+
+#: The child's creator, single admin and one operator, an ``scp:`` identifier.
+_CHILD_ADMIN = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"
+
+
+def _child_proposal(parents: list[str], ceiling: list[str] | None = None) -> ChildContextProposal:
+    """The child a test proposes: one admin and operator, and ``parents``.
+
+    Its params are the dict ``context_create`` takes and hold no key; the core
+    draws the child's metadata key (spec 05 §5.13.3).
+    """
+    return ChildContextProposal(
+        params={
+            "ceiling": ceiling if ceiling is not None else ["messages:read"],
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
+        },
+        creator=_CHILD_ADMIN,
+        operator_threshold=1,
+        operators=[ChildOperator(operator=_CHILD_ADMIN, role="admin")],
+        leaf_operator=_CHILD_ADMIN,
+        parents=parents,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1501,61 +1527,20 @@ class TestTrust:
             json.dumps({"RemoveMember": {"did": member.did, "reason": "participation-test"}}),
         )
         # 3. CreateChildContext: a ChildContextCreated leaf actored by the admin ->
-        #    the admin's context_creation_count increments by one. The input names
-        #    the child's parameters and its founding operator; the core derives
-        #    the action's match_hash from them (spec 05 §5.9.1 item 7). The child's
-        #    creator, admin and one operator is one scp: identifier, and its
-        #    parents list this context, as the parent checks before it executes.
-        child_admin = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"
-        child_params = {
-            "mode": "Encrypted",
-            # The governance arm refuses an empty ceiling, as creation does.
-            "ceiling": ["MessagesRead"],
-            "ceiling_policy": "Immutable",
-            "promotion_policy": "NoPromotion",
-            "roles": [],
-            "outlets": [],
-            "ttl": None,
-            "memory_scope": "Ephemeral",
-            "governance": {"SingleAdmin": {"admin_did": child_admin}},
-            "outlet_registration_policy": {"rules": []},
-            "extensions": [],
-            "stream_seal_idle_secs": 45,
-            "stream_max_duration_secs": 900,
-            "epoch_retention": 8,
-            "context_metadata_key": "5c" * 32,
-            "predecessor_root": None,
-            "parents": [
-                {
-                    "config": {
-                        "can_close_child": False,
-                        "can_evict_members": False,
-                        "can_restrict_ceiling": False,
-                        "requires_approval_for": [],
-                        "on_sever": "PreserveMembership",
-                    },
-                    "context_id": context_id,
-                }
-            ],
-            "template_id": None,
-        }
-        child_input = {
-            "params": child_params,
-            "creator": child_admin,
-            "operator_threshold": 1,
-            "operators": [{"operator": child_admin, "role": "admin"}],
-            "leaf_operator": child_admin,
-        }
-        child = json.loads(
-            scp._native.governance_propose(
-                handle,
-                admin.did,
-                json.dumps({"CreateChildContext": child_input}),
-            )
+        #    the admin's context_creation_count increments by one. The record
+        #    names the child's parameters and its founding operator; the core
+        #    draws the child's metadata key and derives the action's
+        #    match_hash (spec 05 §5.9.1 item 7). The child's parents list this
+        #    context, as the parent checks before it records the proposal.
+        child = await scp.governance_propose_child(
+            Context(handle, identity_did=admin.did, scp=scp),
+            admin.did,
+            _child_proposal([context_id]),
         )
-        assert child["execution_result"] is not None
+        assert json.loads(child.response)["execution_result"] == "ChildContextCreated"
+        assert len(child.match_hash) == 64
         # The action names no match_hash: a caller's is refused.
-        with pytest.raises(ValueError, match="SCP-CTX-2040"):
+        with pytest.raises(_scp_core.ValidationError, match="SCP-CTX-2040"):
             scp._native.governance_propose(
                 handle,
                 admin.did,
@@ -1608,6 +1593,68 @@ class TestTrust:
             == admin_record
         )
         assert evaluated_record.computed_at >= admin_record.computed_at
+
+    async def test_governance_propose_child_refuses_each_parent_check_real_ffi(self, scp: SCP):
+        """A parent refuses a child it could not execute, each with its code.
+
+        A child whose parents omit the proposing context is ``SCP-CTX-2047``
+        and one whose ceiling holds a capability the parent's ceiling does not
+        cover is ``SCP-CTX-2029`` (spec 05 §5.13.2 item 2 (a)). A second
+        parent re-proposes the bytes the first parent's response carried and
+        gets the same ``match_hash``; bytes that are not hexadecimal are
+        ``SCP-CTX-2040`` and bytes that fail §5.9.1 check 3 are
+        ``SCP-CTX-2048``. No path of the typed calls reaches ``SCP-CTX-2010``:
+        the core builds ``child_params`` and ``match_hash`` together.
+        """
+        admin = await create_in_memory_identity(scp)
+
+        def parent() -> tuple[Context, str]:
+            raw = scp._native.context_create(
+                admin.did,
+                {
+                    "ceiling": ["messages:read", "governance:propose", "context:child:create"],
+                    "governance": {"model": "single_admin"},
+                    "epoch_retention": 8,
+                    "outlet_registration_policy": {"rules": []},
+                },
+            )
+            return Context(raw, identity_did=admin.did, scp=scp), raw.context_id
+
+        context, context_id = parent()
+
+        with pytest.raises(ContextError) as unlisted:
+            await scp.governance_propose_child(context, admin.did, _child_proposal(["0" * 64]))
+        assert unlisted.value.code == "SCP-CTX-2047"
+
+        with pytest.raises(ContextError) as wider:
+            await scp.governance_propose_child(
+                context,
+                admin.did,
+                _child_proposal([context_id], ["messages:read", "outlet:register"]),
+            )
+        assert wider.value.code == "SCP-CTX-2029"
+
+        with pytest.raises(ScpError) as not_hex:
+            await scp.governance_co_propose_child(context, admin.did, "not hex")
+        assert not_hex.value.code == "SCP-CTX-2040"
+        with pytest.raises(ScpError) as check_3:
+            await scp.governance_co_propose_child(context, admin.did, "00")
+        assert check_3.value.code == "SCP-CTX-2048"
+
+        other, other_id = parent()
+        first = await scp.governance_propose_child(
+            context, admin.did, _child_proposal([context_id, other_id])
+        )
+        second = await scp.governance_co_propose_child(other, admin.did, first.child_params)
+        assert second.match_hash == first.match_hash
+        assert second.child_params == first.child_params
+
+        only_first = await scp.governance_propose_child(
+            context, admin.did, _child_proposal([context_id])
+        )
+        with pytest.raises(ContextError) as not_listed:
+            await scp.governance_co_propose_child(other, admin.did, only_first.child_params)
+        assert not_listed.value.code == "SCP-CTX-2047"
 
     async def test_evaluate_trust_no_attestations_zero_count_real_ffi(self, scp: SCP):
         """``evaluate_trust`` passes no cached attestations -> attestation_count 0.

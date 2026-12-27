@@ -1150,6 +1150,12 @@ class SCP internal constructor(
     /**
      * Forwards to [NativeScp.governancePropose] on [inner].
      *
+     * [actionJson] is the JSON of a governance action other than a child
+     * context's creation: a child is proposed through [governanceProposeChild]
+     * or, by another parent, [governanceCoProposeChild], and a
+     * `CreateChildContext` with a bare `match_hash` is refused with
+     * `SCP-CTX-2040`.
+     *
      * Returns the bridge's JSON after [checkProposalResponse] checks every
      * name in it.
      *
@@ -1166,6 +1172,72 @@ class SCP internal constructor(
                 handle = handle,
                 proposerDid = proposerDid,
                 actionJson = actionJson,
+            ),
+        )
+
+    /**
+     * Proposes creating the child context [proposal] describes (spec 05
+     * §5.13.3), with [handle]'s context one of its parents.
+     *
+     * Forwards the parameter form of [proposal] to [NativeScp.governancePropose]
+     * on [inner]. The core builds the child's `child_params` from it, drawing
+     * the child's `context_metadata_key` itself, and derives the action's
+     * `match_hash` (§5.9.1 item 7). Hand the response's
+     * [ChildProposalResponse.childParams] to each other parent's proposer,
+     * which passes it to [governanceCoProposeChild].
+     *
+     * @return The response's `proposalId`, `childParams` and `matchHash` after
+     *   [checkChildProposalResponse] checks it. `childParams` holds the
+     *   child's `context_metadata_key`.
+     * @throws ScpException.Validation with `SCP-CTX-2040` when the bridge
+     *   refuses the form or an identifier, `SCP-CTX-2048` when the child's
+     *   operators or threshold fail §5.9.1 check 3, and the code
+     *   [contextCreate] gives a refused `params`.
+     * @throws ScpException.Context with `SCP-CTX-2047` when the child's parents
+     *   omit this context, `SCP-CTX-2029` when the child's ceiling holds a
+     *   capability this context's ceiling does not cover, and `SCP-GOV-11040`
+     *   for a response this SDK version cannot read.
+     */
+    suspend fun governanceProposeChild(
+        handle: ContextHandle,
+        proposerDid: String,
+        proposal: ChildContextProposal,
+    ): ChildProposalResponse =
+        checkChildProposalResponse(
+            inner.governancePropose(
+                handle = handle,
+                proposerDid = proposerDid,
+                actionJson = encodeChildProposal(proposal),
+            ),
+        )
+
+    /**
+     * Proposes creating the child whose `child_params` another parent's
+     * proposer handed over (spec 05 §5.13.3 step 1), with [handle]'s context
+     * one more of its parents.
+     *
+     * @param childParams The [ChildProposalResponse.childParams] of the other
+     *   parent's [governanceProposeChild] response, lowercase hexadecimal. It
+     *   holds the child's `context_metadata_key`.
+     * @return The response's `proposalId`, `childParams` and `matchHash` after
+     *   [checkChildProposalResponse] checks it.
+     * @throws ScpException.Validation with `SCP-CTX-2040` when [childParams] is
+     *   not hexadecimal and `SCP-CTX-2048` when its bytes fail §5.9.1 check 3.
+     * @throws ScpException.Context with `SCP-CTX-2047` when the child's parents
+     *   omit this context, `SCP-CTX-2029` when the child's ceiling holds a
+     *   capability this context's ceiling does not cover, and `SCP-GOV-11040`
+     *   for a response this SDK version cannot read.
+     */
+    suspend fun governanceCoProposeChild(
+        handle: ContextHandle,
+        proposerDid: String,
+        childParams: String,
+    ): ChildProposalResponse =
+        checkChildProposalResponse(
+            inner.governancePropose(
+                handle = handle,
+                proposerDid = proposerDid,
+                actionJson = encodeCoParentChild(childParams),
             ),
         )
 

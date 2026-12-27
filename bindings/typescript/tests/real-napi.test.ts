@@ -20,13 +20,14 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Context } from "../src/context";
-import { ContextError, ScpError } from "../src/errors";
+import { ContextError, mapBridgeError, ScpError, ValidationError } from "../src/errors";
 import type { BridgeContextHandle } from "../src/internal/bridge";
 import { __getNativeScp, SCP } from "../src/scp";
 import type { Relay } from "../src/server";
 import type {
   BehavioralRecord,
   CapabilityRequirement,
+  ChildContextProposal,
   OutletRegistrationPolicy,
   ParticipationProfile,
 } from "../src/types";
@@ -48,53 +49,43 @@ const FIXTURES = "crates/scp-ffi/common/tests/fixtures";
 /** The shared outlet registration policy fixture, in {@link FIXTURES}. */
 const OUTLET_POLICY_FIXTURE = "outlet_registration_policy.json";
 
+/** The child's creator, single admin and one operator, an `scp:` identifier. */
+const CHILD_ADMIN = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq";
+
 /**
- * The child creation input `contextGovernancePropose` takes (spec 05 §5.9.1
- * item 7): the child's parameters and its founding operator, from which the
- * core derives the action's `match_hash`. The child's creator, admin and one
- * operator is one `scp:` identifier, and its parents list `parentContextId`,
- * as the parent checks before it executes (§5.13.2 item 2 (a)).
+ * The child context `governanceProposeChild` takes (spec 05 §5.13.3): its
+ * parameters as `contextCreate` takes them, holding no key (the core draws
+ * the child's metadata key), and its founding operator. Its parents
+ * are `parents`, which must list the proposing context, as that parent checks
+ * before it records the proposal (§5.13.2 item 2 (a)).
  */
-function childCreationInput(parentContextId: string): Record<string, unknown> {
-  const childAdmin = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq";
+function childProposal(
+  parents: readonly string[],
+  ceiling: readonly string[] = ["messages:read"],
+): ChildContextProposal {
   return {
     params: {
-      mode: "Encrypted",
-      // The governance arm refuses an empty ceiling, as creation does.
-      ceiling: ["MessagesRead"],
-      ceiling_policy: "Immutable",
-      promotion_policy: "NoPromotion",
-      roles: [],
-      outlets: [],
-      ttl: null,
-      memory_scope: "Ephemeral",
-      governance: { SingleAdmin: { admin_did: childAdmin } },
-      outlet_registration_policy: { rules: [] },
-      extensions: [],
-      stream_seal_idle_secs: 45,
-      stream_max_duration_secs: 900,
-      epoch_retention: 8,
-      context_metadata_key: "5c".repeat(32),
-      predecessor_root: null,
-      parents: [
-        {
-          config: {
-            can_close_child: false,
-            can_evict_members: false,
-            can_restrict_ceiling: false,
-            requires_approval_for: [],
-            on_sever: "PreserveMembership",
-          },
-          context_id: parentContextId,
-        },
-      ],
-      template_id: null,
+      ceiling,
+      governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
     },
-    creator: childAdmin,
-    operator_threshold: 1,
-    operators: [{ operator: childAdmin, role: "admin" }],
-    leaf_operator: childAdmin,
+    creator: CHILD_ADMIN,
+    operatorThreshold: 1,
+    operators: [{ operator: CHILD_ADMIN, role: "admin" }],
+    leafOperator: CHILD_ADMIN,
+    parents,
   };
+}
+
+/** The code `promise` rejects with, read as the SDK reads a bridge error. */
+async function rejectionCode(promise: Promise<unknown>): Promise<string> {
+  const error = await promise.then(
+    () => undefined,
+    (err: unknown) => err,
+  );
+  expect(error).toBeDefined();
+  return mapBridgeError(error).code;
 }
 
 /**
@@ -1557,22 +1548,25 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       );
       // 3. CreateChildContext: a ChildContextCreated leaf actored by the admin →
       //    the admin's context_creation_count increments by one.
-      const child = JSON.parse(
-        await napi.contextGovernancePropose(
-          ctx,
-          JSON.stringify({ CreateChildContext: childCreationInput(realContextId) }),
-          admin.did,
-        ),
-      ) as { execution_result: unknown };
-      expect(child.execution_result).not.toBeNull();
+      const child = await scpInstance.governanceProposeChild(
+        Context._fromHandle(scpInstance, ctx, admin.did),
+        childProposal([realContextId]),
+        admin.did,
+      );
+      const childBody = JSON.parse(child.response) as { execution_result: unknown };
+      expect(childBody.execution_result).toBe("ChildContextCreated");
+      expect(child.matchHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(child.childParams).toMatch(/^(?:[0-9a-f]{2})+$/);
       // The action names no match_hash: a caller's is refused.
-      await expect(
-        napi.contextGovernancePropose(
-          ctx,
-          JSON.stringify({ CreateChildContext: { match_hash: "00".repeat(32) } }),
-          admin.did,
+      expect(
+        await rejectionCode(
+          napi.contextGovernancePropose(
+            ctx,
+            JSON.stringify({ CreateChildContext: { match_hash: "00".repeat(32) } }),
+            admin.did,
+          ),
         ),
-      ).rejects.toThrow();
+      ).toBe("SCP-CTX-2040");
 
       const adminRecord = await scpInstance.participationRecord(realContextId, admin.did);
       const memberRecord = await scpInstance.participationRecord(realContextId, member.did);
@@ -1660,9 +1654,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         JSON.stringify({ RemoveMember: { did: member.did, reason: "parity" } }),
         admin.did,
       );
-      await napi.contextGovernancePropose(
-        ctx,
-        JSON.stringify({ CreateChildContext: childCreationInput(realContextId) }),
+      await scpInstance.governanceProposeChild(
+        Context._fromHandle(scpInstance, ctx, admin.did),
+        childProposal([realContextId]),
         admin.did,
       );
       const afterSecs = Math.floor(Date.now() / 1000);
@@ -1707,6 +1701,109 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         expect(rec.participationDurationSecs).toBeGreaterThanOrEqual(0);
         expect(rec.participationDurationSecs).toBeLessThanOrEqual(afterSecs - beforeSecs);
       }
+    });
+
+    // A parent refuses to record a child it could not execute (spec 05
+    // §5.13.2 item 2 (a)): one whose parents omit it is SCP-CTX-2047, and one
+    // whose ceiling holds a capability the parent's ceiling does not cover is
+    // SCP-CTX-2029. The co-parent form re-proposes the bytes a response
+    // carried, and refuses bytes that are not hexadecimal (SCP-CTX-2040) or
+    // that fail §5.9.1 check 3 (SCP-CTX-2048). The record refuses a member it
+    // does not declare before any bridge call. No path of the typed calls
+    // reaches SCP-CTX-2010: the core builds `child_params` and `match_hash`
+    // together.
+    test("governanceProposeChild refuses each parent check with its code (real SCP method)", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          ceiling: ["messages:read", "governance:propose", "context:child:create"],
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+        }),
+      );
+      const parentId = (ctx as { readonly contextId: string }).contextId;
+      const context = Context._fromHandle(scpInstance, ctx, admin.did);
+
+      const unlisted = await scpInstance
+        .governanceProposeChild(context, childProposal(["0".repeat(64)]), admin.did)
+        .then(
+          () => undefined,
+          (err: unknown) => err,
+        );
+      expect(unlisted).toBeInstanceOf(ContextError);
+      expect((unlisted as ContextError).code).toBe("SCP-CTX-2047");
+
+      const wider = await scpInstance
+        .governanceProposeChild(
+          context,
+          childProposal([parentId], ["messages:read", "outlet:register"]),
+          admin.did,
+        )
+        .then(
+          () => undefined,
+          (err: unknown) => err,
+        );
+      expect(wider).toBeInstanceOf(ContextError);
+      expect((wider as ContextError).code).toBe("SCP-CTX-2029");
+
+      const stray = { ...childProposal([parentId]), contextMetadataKey: "5c".repeat(32) };
+      const strayError = await scpInstance
+        .governanceProposeChild(context, stray as ChildContextProposal, admin.did)
+        .then(
+          () => undefined,
+          (err: unknown) => err,
+        );
+      expect(strayError).toBeInstanceOf(ValidationError);
+      expect((strayError as ValidationError).code).toBe("SCP-CTX-2040");
+
+      await expect(
+        scpInstance.governanceCoProposeChild(context, "not hex", admin.did),
+      ).rejects.toMatchObject({ code: "SCP-CTX-2040" });
+      await expect(
+        scpInstance.governanceCoProposeChild(context, "00", admin.did),
+      ).rejects.toMatchObject({ code: "SCP-CTX-2048" });
+
+      // A second parent re-proposes the bytes the first parent's response
+      // carried: the same child, so the same match_hash. Bytes whose parents
+      // omit that second parent are SCP-CTX-2047 there.
+      const otherCtx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          ceiling: ["messages:read", "governance:propose", "context:child:create"],
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+        }),
+      );
+      const otherId = (otherCtx as { readonly contextId: string }).contextId;
+      const other = Context._fromHandle(scpInstance, otherCtx, admin.did);
+      const first = await scpInstance.governanceProposeChild(
+        context,
+        childProposal([parentId, otherId]),
+        admin.did,
+      );
+      const second = await scpInstance.governanceCoProposeChild(
+        other,
+        first.childParams,
+        admin.did,
+      );
+      expect(second.matchHash).toBe(first.matchHash);
+      expect(second.childParams).toBe(first.childParams);
+      const onlyFirst = await scpInstance.governanceProposeChild(
+        context,
+        childProposal([parentId]),
+        admin.did,
+      );
+      const notListed = await scpInstance
+        .governanceCoProposeChild(other, onlyFirst.childParams, admin.did)
+        .then(
+          () => undefined,
+          (err: unknown) => err,
+        );
+      expect(notListed).toBeInstanceOf(ContextError);
+      expect((notListed as ContextError).code).toBe("SCP-CTX-2047");
     });
 
     // `evaluateTrust` must remain usable on a context with NO convergent leaves

@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import enum
 import json
+import re
+from dataclasses import dataclass, field
 from typing import Any
 
 from scp_sdk.errors import UnknownGovernanceOutcomeError
@@ -152,7 +154,9 @@ def check_proposal_response(raw: Any) -> Any:
     ``governance_propose``, ``governance_approve``, ``governance_reject``, and
     ``governance_withdraw`` each return a JSON object
     ``{status, reason?, rejector?}``; ``governance_propose`` adds
-    ``proposal_id`` and ``execution_result``. This function parses ``status``
+    ``proposal_id`` and ``execution_result``, and for a child proposal
+    ``child_params`` and ``match_hash``, which
+    :func:`check_child_proposal_response` reads. This function parses ``status``
     into :class:`ProposalStatus`, a ``Rejected`` status's ``reason`` into
     :class:`RejectionReason`, and a non-null ``execution_result`` into
     :class:`GovernanceActionResult`.
@@ -203,9 +207,127 @@ def check_proposal_response(raw: Any) -> Any:
     return raw
 
 
+@dataclass(frozen=True)
+class ChildOperator:
+    """One founding operator of a child context and its role (spec 05 §5.13.3).
+
+    Attributes:
+        operator: The operator's ``scp:`` identifier in its 56-byte text form
+            (spec 03 §3.1).
+        role: The role the operator holds in the child.
+    """
+
+    operator: str
+    role: str
+
+
+@dataclass(frozen=True)
+class ChildContextProposal:
+    """A child context a parent proposes to create (spec 05 §5.13.3).
+
+    :meth:`scp_sdk.SCP.governance_propose_child` takes it. The core builds the
+    child's ``child_params`` from these fields and draws the child's
+    ``context_metadata_key`` itself, as a root creation does, so no field
+    carries a key. Each parent in ``parents`` takes the one configuration
+    spec 05 §5.12.3.5 admits at creation. Operators may come in any order: the
+    core sorts them by identifier bytes, each with its role, and refuses a
+    repeated identifier.
+
+    Attributes:
+        params: The child's parameters, the dict
+            :meth:`scp_sdk.SCP.context_create` takes, except that a child
+            takes no ``template_id``.
+        creator: The child's creator, an ``scp:`` identifier.
+        operator_threshold: How many operators must sign for the child, an
+            ``int`` from 0 to 4294967295.
+        operators: The child's founding operators.
+        leaf_operator: The operator that signs the child's first leaf, an
+            ``scp:`` identifier.
+        parents: The context identifier of every parent, the proposing
+            context among them.
+    """
+
+    params: dict[str, Any]
+    creator: str
+    operator_threshold: int
+    operators: list[ChildOperator]
+    leaf_operator: str
+    parents: list[str]
+
+
+@dataclass(frozen=True)
+class ChildProposalResponse:
+    """What a child proposal returned.
+
+    Attributes:
+        proposal_id: The proposal's identifier, lowercase hexadecimal.
+        child_params: The child's ``child_params``, lowercase hexadecimal. It
+            holds the child's ``context_metadata_key``: hand it only to
+            another parent's proposer, which passes it to
+            :meth:`scp_sdk.SCP.governance_co_propose_child` (spec 05 §5.13.3
+            step 1).
+        match_hash: The ``match_hash`` of ``child_params``, 64 lowercase
+            hexadecimal characters.
+        response: The bridge's JSON response after
+            :func:`check_proposal_response` checked it.
+    """
+
+    proposal_id: str
+    child_params: str = field(repr=False)
+    match_hash: str
+    response: str = field(repr=False)
+
+
+_LOWER_HEX = re.compile(r"(?:[0-9a-f]{2})+")
+
+
+def check_child_proposal_response(raw: Any) -> ChildProposalResponse:
+    """Check a child proposal's response and read its hexadecimal members.
+
+    Runs :func:`check_proposal_response`, then reads ``proposal_id``,
+    ``child_params`` and ``match_hash``.
+
+    Raises:
+        UnknownGovernanceOutcomeError: :func:`check_proposal_response` refuses
+            ``raw``, or ``proposal_id``, ``child_params`` or ``match_hash`` is
+            absent or not lowercase hexadecimal, or ``match_hash`` is not 32
+            bytes (``SCP-GOV-11040``).
+    """
+    check_proposal_response(raw)
+    body = json.loads(raw)
+
+    def hex_member(name: str) -> str:
+        value = body.get(name)
+        if not isinstance(value, str) or _LOWER_HEX.fullmatch(value) is None:
+            raise UnknownGovernanceOutcomeError(
+                f"child proposal response carries no lowercase hexadecimal {name}",
+                raw_outcome=str(raw),
+            )
+        return value
+
+    proposal_id = hex_member("proposal_id")
+    child_params = hex_member("child_params")
+    match_hash = hex_member("match_hash")
+    if len(match_hash) != 64:
+        raise UnknownGovernanceOutcomeError(
+            "child proposal response carries a match_hash that is not 32 bytes",
+            raw_outcome=str(raw),
+        )
+    return ChildProposalResponse(
+        proposal_id=proposal_id,
+        child_params=child_params,
+        match_hash=match_hash,
+        response=str(raw),
+    )
+
+
 __all__ = [
+    "ChildContextProposal",
+    "ChildOperator",
+    "ChildProposalResponse",
     "GovernanceActionResult",
     "ProposalStatus",
     "RejectionReason",
+    "check_child_proposal_response",
     "check_proposal_response",
 ]

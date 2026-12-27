@@ -917,6 +917,22 @@
           "swift": true
         },
         {
+          "name": "propose_child",
+          "python": true,
+          "typescript": true,
+          "kotlin": true,
+          "swift": true,
+          "notes": "The typed child-proposal record (spec 05 §5.13.3; .docs/standards/sdk-common.md §Child context proposals): Python governance_propose_child, TypeScript governanceProposeChild, Kotlin SCP.governanceProposeChild, Swift SCP.governanceProposeChild each take a ChildContextProposal, write its parameter form and call the bridge's governance_propose (PyO3 governance_propose, NAPI context_governance_propose, UniFFI governance_propose). The response adds child_params, which holds the child's context_metadata_key, and match_hash."
+        },
+        {
+          "name": "co_propose_child",
+          "python": true,
+          "typescript": true,
+          "kotlin": true,
+          "swift": true,
+          "notes": "The co-parent form of a child proposal (spec 05 §5.13.3 step 1): Python governance_co_propose_child, TypeScript governanceCoProposeChild, Kotlin SCP.governanceCoProposeChild, Swift SCP.governanceCoProposeChild each send {\"CreateChildContext\": {\"child_params\": hex}} through the bridge's governance_propose."
+        },
+        {
           "name": "approve_proposal",
           "python": true,
           "typescript": true,

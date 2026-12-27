@@ -112,7 +112,14 @@ from scp_sdk.errors import (
 )
 from scp_sdk.event_log import Checkpoint, Event, Proof, SignedCheckpoint
 from scp_sdk.fullstack import FullStackNode
-from scp_sdk.governance import GovernanceActionResult, ProposalStatus, RejectionReason
+from scp_sdk.governance import (
+    ChildContextProposal,
+    ChildOperator,
+    ChildProposalResponse,
+    GovernanceActionResult,
+    ProposalStatus,
+    RejectionReason,
+)
 from scp_sdk.identity import DIDDocument, Identity, IdentityAttestation, RevocationStatus
 from scp_sdk.mcp import (
     McpClient,
@@ -383,6 +390,9 @@ __all__ = [
     "ChallengeVerification",
     "ChallengeVerified",
     "Checkpoint",
+    "ChildContextProposal",
+    "ChildOperator",
+    "ChildProposalResponse",
     "ContainsAll",
     "ContainsNone",
     "Context",
