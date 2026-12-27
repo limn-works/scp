@@ -967,7 +967,7 @@
         "Capability::new('outlet_query:FOO') returns None (case-sensitive regex: lowercase only)",
         "Capability::new('outlet_query:a' \u00d7 129 chars) returns None (length bound)",
         "Bridge/SDK parser conformance: a JSON fixture file tests/conformance/vectors/outlet_capability_parse.json lists positive and negative parse cases; every bridge (PyO3, UniFFI, NAPI) accepts/rejects each fixture identically",
-        "Fuzz target ucan_capability_parse_ffi in fuzz/ is added (or extended) to cover 'outlet_query:' and 'outlet_call:' prefix variants; 1M iterations produce no parser-differential"
+        "The fuzz target fuzz_ucan_capability_parse_ffi in fuzz/ covers the 'outlet_query:' and 'outlet_call:' prefix variants and their display aliases: on every input it compares Capability::new with a reference reading of 05-contexts.md §5.4.2.1 written inside the target (accept or reject, family, outlet id or wildcard) and checks that each parsed capability re-parses from its display form to itself; it has a seed corpus in fuzz/corpus/fuzz_ucan_capability_parse_ffi/ and a row in the fuzz-nightly matrix of .github/workflows/fuzz.yml at 300 seconds a run, where a crash fails the job. Rewritten (the lead's call): no pull request runs a fuzz target, so the 1M-iteration count this criterion first named has no run a pull request can show."
       ],
       "actionItems": [
         "Refactor Capability enum",
