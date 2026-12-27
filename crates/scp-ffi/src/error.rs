@@ -1774,6 +1774,68 @@ mod tests {
         }
     }
 
+    /// A signature a class arm rejects reports `SCP-CRYPTO-4074` (spec 09
+    /// §9.7.1), not a generic code: first a rejection the participation
+    /// verifier returns, then one value of each `ClassArmError` variant, each
+    /// carried as the `ContextError` a runtime verifier returns.
+    #[test]
+    fn class_arm_error_maps_to_crypto_4074() {
+        use scp_core::context::ContextError;
+        use scp_core::crypto::anchored_key::AnchoredKeyError;
+        use scp_core::crypto::class_arm::ClassArmError;
+        use scp_core::trust::participation_p256::{
+            ParticipationProfileP256, sign_participation_p256, verify_participation_p256,
+        };
+        let code_of = |error: ClassArmError| match ScpPyError::from(ContextError::from(error)) {
+            ScpPyError::CryptoError { code, .. } => code,
+            other => panic!("expected CryptoError, got {other:?}"),
+        };
+        let mut profile = ParticipationProfileP256 {
+            subject_did: scp_did::DID::from("scp:subject"),
+            signer_public_key: [0; 33],
+            participation_duration_secs: 1,
+            governance_actions_against: 0,
+            governance_actions_by: 0,
+            outlet_invocation_count: 0,
+            context_creation_count: 0,
+            role_progression_count: 0,
+            attestation_count: 0,
+            updated_at: 1_700_000_000,
+            event_log_root: [0; 32],
+            signature: [0; 64],
+        };
+        sign_participation_p256(&mut profile, &[7; 32], "ctx:a").unwrap();
+        let key = profile.signer_public_key;
+        profile.participation_duration_secs += 1;
+        let rejected = verify_participation_p256(&profile, &key).unwrap_err();
+        assert_eq!(rejected, ClassArmError::SignatureInvalid);
+        assert_eq!(code_of(rejected), "SCP-CRYPTO-4074");
+
+        let variants = [
+            ClassArmError::Key(AnchoredKeyError::HeadNotOnChain),
+            ClassArmError::KeyNotHeld,
+            ClassArmError::SignatureInvalid,
+            ClassArmError::StaleKeyState,
+            ClassArmError::CompromisedWithoutFirstSeen { from: 1 },
+            ClassArmError::AfterBoundary,
+            ClassArmError::PreimageUnencodable,
+        ];
+        for error in variants {
+            // A variant added to `ClassArmError` fails this match, so the
+            // list above names every one.
+            match &error {
+                ClassArmError::Key(_)
+                | ClassArmError::KeyNotHeld
+                | ClassArmError::SignatureInvalid
+                | ClassArmError::StaleKeyState
+                | ClassArmError::CompromisedWithoutFirstSeen { .. }
+                | ClassArmError::AfterBoundary
+                | ClassArmError::PreimageUnencodable => {}
+            }
+            assert_eq!(code_of(error), "SCP-CRYPTO-4074", "{error}");
+        }
+    }
+
     /// Every leaf map store failure, one value of each `LeafMapError`
     /// variant, reports `SCP-CRYPTO-4073` (spec 09 §9.7.1), not the generic
     /// `SCP-CRYPTO-4001`.

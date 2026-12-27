@@ -6,19 +6,21 @@
 pub mod admission;
 pub mod aggregate;
 pub mod attestation;
+pub mod attestation_p256;
 pub mod capability_definition;
 pub mod capability_registry;
 pub mod capability_uri;
+pub mod category_a;
 pub mod caveats;
 pub mod challenge;
 #[cfg(test)]
 mod challenge_fixtures;
 pub mod consequence;
-pub mod custody_violation;
 pub mod device_attestation;
 pub mod identifier;
 mod language_tag;
 pub mod participation;
+pub mod participation_p256;
 pub mod participation_seed;
 pub mod renewal;
 pub mod schema_gate;
@@ -45,6 +47,7 @@ pub use capability_definition::{
 };
 pub use capability_registry::{ChallengeStandard, MinCases};
 pub use capability_uri::{CapabilityUri, CapabilityUriError};
+pub use category_a::{ActionCategory, CategoryARejection, classify_action, enforce_category_a};
 pub use caveats::{
     AttenuationViolation, CAVEAT_MINT_LIMIT_EXCEEDED_CODE, CaveatMintError, CaveatSerError,
     CheckInvocationError, DaysOfWeekMask, HoursOfDayMask, InvocationCaveats,
@@ -71,11 +74,6 @@ pub use challenge::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use challenge::{ChallengeSigner, issue_challenge};
-pub use custody_violation::{
-    ActionCategory, COUNTER_ATTESTATION_DOMAIN, CUSTODY_VIOLATION_DOMAIN, CounterAttestation,
-    CustodyViolationError, CustodyViolationResult, CustodyViolationType,
-    ScpCustodyViolationAttestation, classify_action, enforce_category_a,
-};
 pub use identifier::CanonicalIdentifier;
 #[cfg(any(test, feature = "testing"))]
 pub use participation::produce_participation_profile;

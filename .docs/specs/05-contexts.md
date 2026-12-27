@@ -2285,7 +2285,7 @@ pub struct BroadcastEnvelope {
 }
 ```
 
-**No `content_hash` field.** Content integrity is provided by the AES-256-GCM authentication tag. A cleartext `content_hash` would create a confirmation oracle for low-entropy messages (ADR-038). Omitting it from the signature also enables pre-decryption signature verification — receivers can reject forgeries without touching key material.
+**No `content_hash` field.** The envelope carries no hash of the plaintext: a cleartext plaintext hash would create a confirmation oracle for low-entropy messages (ADR-038). The signature binds `SHA-256(encrypted_content)`, a hash of the already-public ciphertext that a receiver recomputes from the envelope, so it reveals nothing the ciphertext does not and a receiver still verifies the signature before decryption, without touching key material.
 
 **Nonce generation.** The `nonce` field is a random 12-byte value generated via `OsRng` (CSPRNG) per message. Each invocation of `seal_broadcast` generates a fresh nonce. The nonce is a top-level field (not embedded in `content`) so that it participates in the signature and is authenticated independently of AEAD verification. Random nonces are safe because: (1) each broadcast key encrypts at most 2^32 messages before rotation (key epoch advance on block events), well below the 2^48 birthday bound for AES-256-GCM with 96-bit random nonces; (2) no state synchronization is required between sender and receiver; (3) the construction matches the sender key layer (§9.16.1) and the WrappedContent nonce (§9.17.3).
 
@@ -2299,12 +2299,14 @@ Where `context_id` and `author_did` are UTF-8 bytes (4-byte BE length prefix + b
 
 **Signature formula:**
 ```
-P256_ECDSA_sign(active_signing_key_or_agent_signing_key, SHA-256(
-    "SCP-BROADCAST-ENVELOPE-V1:" || version || len(context_id) || context_id || len(author_did) || author_did || sequence || key_epoch || timestamp || nonce || provenance_hash
+P256_ECDSA_sign(active_signing_key, SHA-256(
+    "SCP-BROADCAST-ENVELOPE-V1:" || version || len(context_id) || context_id || len(author_did) || author_did || len(signing_key_id) || signing_key_id || sequence || key_epoch || timestamp || nonce || content_hash || provenance_hash
 ))
 ```
 
 Where:
+- `signing_key_id` is the verification-method fragment the author signed under, `#active` (`09-security-model.md` §9.5.2). It is in the preimage only and never on the wire: a cleartext key reference would tell every node which persona signed each post. Under ADR-063 an identity has no agent key, so a verifier recomputes the preimage with `#active` alone.
+- `content_hash = SHA-256(encrypted_content)`, the hash of the envelope's `ciphertext || auth_tag` exactly as it is carried, 32 bytes raw.
 - `provenance_hash = SHA-256(serialize(provenance))` if present, or `SHA-256(0x00)` if absent (same sentinel as InnerEnvelope, ADR-002). `serialize` is the canonical provenance encoding defined in §24.3.3: positional MessagePack (`rmp_serde::to_vec`) over the `DataProvenance` struct in declaration field order. This is the same encoding used for the event-log provenance-hash leaves, so the value is identical whether computed on the signed broadcast path or the event-log path.
 - Variable-length fields (`context_id`, `author_did`) are 4-byte big-endian length-prefixed.
 - `version` is 2 bytes big-endian.
@@ -2312,15 +2314,15 @@ Where:
 - `nonce` is 12 bytes raw (fixed-size, no length prefix).
 - `provenance_hash` is 32 bytes raw.
 
-The domain separator `"SCP-BROADCAST-ENVELOPE-V1:"` prevents cross-protocol payload confusion. The nonce MUST be included in the signature to bind it to the specific encryption operation — without it, any broadcast key holder could re-encrypt different content under a new nonce while reusing the original author's valid signature.
+The domain separator `"SCP-BROADCAST-ENVELOPE-V1:"` prevents cross-protocol payload confusion. `content_hash` is what binds the signature to the content. The broadcast key is symmetric and every subscriber of an open context holds it (§5.14.4), so a key holder can keep every other signed field byte-identical, nonce included, encrypt chosen plaintext under the same key, nonce and AAD, and compute a valid tag; only a hash of the ciphertext in the preimage makes that envelope fail the author's signature.
 
-**Send path:** validate UCAN (`messages:write`) → assign sequence number → generate random 12-byte nonce → hash provenance → sign (domain-separated hash of version, context_id, author_did, sequence, key_epoch, timestamp, nonce, provenance_hash) → AES-256-GCM encrypt plaintext with author broadcast key using nonce and AAD → serialize BroadcastEnvelope (cleartext metadata + encrypted payload) → submit it inside an authors-group application message of kind 0x02 to the running context (§5.16.5), which appends it and serves it to every subscriber's context link (§5.16.7).
+**Send path:** validate UCAN (`messages:write`) → assign sequence number → generate random 12-byte nonce → AES-256-GCM encrypt plaintext with author broadcast key using nonce and AAD → hash provenance and the ciphertext → sign (the domain-separated hash of version, context_id, author_did, signing_key_id, sequence, key_epoch, timestamp, nonce, content_hash, provenance_hash) → serialize BroadcastEnvelope (cleartext metadata + encrypted payload) → submit it inside an authors-group application message of kind 0x02 to the running context (§5.16.5), which appends it and serves it to every subscriber's context link (§5.16.7).
 
 **Post storage.** A running context stores each envelope it appends, sealed under its storage key (§5.16.2 item 8), and a subscriber reads earlier envelopes through CatchUp frames on its context link (§5.16.7).
 
-**Receive path:** Entry frame on the subscriber's context link → verify the entry's record signatures (§5.16.5, "Acceptance") → deserialize → verify signature against the key the author's key state lists `Current` in the `#active` role (pre-decryption rejection of forgeries) → decrypt with cached author broadcast key for this epoch using envelope nonce and reconstructed AAD → verify author UCAN → replay check (sequence number) → deliver to application layer.
+**Receive path:** Entry frame on the subscriber's context link → verify the entry's record signatures (§5.16.5, "Acceptance") → deserialize → verify the signature (pre-decryption rejection of forgeries) under the author's `#active` key the author's key state lists `Current`, or under a retired author key by the broadcast boundary rule of `09-security-model.md` §9.7.1 "The boundary in a broadcast context": below the step `key_epoch` and at or below the `last_sequence` the author's `BroadcastEpochAdvance` (§5.14.8) records, and `Invalid{NoBoundary}` with no such distribution → decrypt with cached author broadcast key for this epoch using envelope nonce and reconstructed AAD → verify author UCAN → replay check (sequence number) → deliver to application layer.
 
-**No `content_hash` in envelope or signature.** The BroadcastEnvelope does not contain a `content_hash` field, and `content_hash` is not part of the signature formula. Content integrity is provided by the AES-256-GCM authentication tag — a separate `content_hash` is redundant. More importantly, omitting `content_hash` from the signature enables **pre-decryption signature verification**: receivers can reject forged envelopes without accessing the broadcast key, since the signature covers only cleartext metadata fields. Placing a plaintext hash alongside ciphertext would also create a confirmation oracle for low-entropy messages (ADR-038). The cleartext BroadcastEnvelope contains only: `version`, `context_id`, `author_did`, `sequence`, `key_epoch`, `timestamp`, `nonce`, `encrypted_content`, `provenance`, and `signature`.
+**No plaintext hash in envelope or signature.** The BroadcastEnvelope does not contain a `content_hash` field, and the signature's `content_hash` is the hash of the ciphertext, never of the plaintext. A plaintext hash placed alongside ciphertext would create a confirmation oracle for low-entropy messages (ADR-038). Because every signed field, `content_hash` included, is computed from cleartext envelope bytes, receivers keep **pre-decryption signature verification**: they reject forged envelopes without accessing the broadcast key. The cleartext BroadcastEnvelope contains only: `version`, `context_id`, `author_did`, `sequence`, `key_epoch`, `timestamp`, `nonce`, `encrypted_content`, `provenance`, and `signature`.
 
 ### 5.14.6 Routing
 

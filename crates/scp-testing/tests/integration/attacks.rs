@@ -37,11 +37,10 @@ use scp_core::crypto::access_keys::wrapping::{unwrap_cek, wrap_cek};
 use scp_core::crypto::access_keys::{ContentEncryptionKey, generate_access_key};
 use scp_core::crypto::sender_keys::{
     BlockNotification, HandleRequestParams, NonceDedup, SealBroadcastParams, SenderKeyError,
-    SenderKeyRequest, SigningPayloadFields, build_broadcast_signing_payload,
-    compute_provenance_hash, decrypt_sender_layer, encrypt_sender_layer, generate_broadcast_key,
-    generate_broadcast_nonce, generate_sender_key, handle_sender_key_request,
-    open_broadcast_trusted, request_sender_key, seal_broadcast,
-    validate_block_notification_freshness,
+    SenderKeyRequest, SigningPayloadFields, build_broadcast_signing_payload, decrypt_sender_layer,
+    encrypt_broadcast, encrypt_sender_layer, generate_broadcast_key, generate_broadcast_nonce,
+    generate_sender_key, handle_sender_key_request, open_broadcast_trusted, request_sender_key,
+    seal_broadcast, validate_block_notification_freshness,
 };
 use scp_core::crypto::ucan::validate::{
     InMemoryDidResolver, InMemoryProofResolver, InMemoryRevocationChecker, NonceTracker,
@@ -52,7 +51,7 @@ use scp_core::envelope::{
     InnerEnvelopeParams, MessageType, SCP_PROTOCOL_VERSION, SequenceTracker, create_inner_envelope,
     derive_pseudonym,
 };
-use scp_core::trust::custody_violation::{ActionCategory, enforce_category_a};
+use scp_core::trust::category_a::{ActionCategory, enforce_category_a};
 use scp_core::trust::{
     ParticipationFact, ParticipationInput, ParticipationThreshold, RequireParticipation,
     produce_participation_profile, verify_participation_requirements,
@@ -376,7 +375,6 @@ async fn category_a_rejects_agent_key() {
         ActionCategory::CategoryA,
         "did:dht:zViolator",
         "DID document modification",
-        &[0u8; 64],
     );
 
     assert!(
@@ -385,9 +383,8 @@ async fn category_a_rejects_agent_key() {
     );
     let violation = result.unwrap_err();
     assert!(
-        violation.error_message.contains("Category A"),
-        "error should mention Category A: {}",
-        violation.error_message
+        violation.to_string().contains("Category A"),
+        "error should mention Category A: {violation}"
     );
     assert_eq!(violation.signing_key_id, SigningKeyId::Agent);
 
@@ -397,7 +394,6 @@ async fn category_a_rejects_agent_key() {
         ActionCategory::CategoryA,
         "did:dht:zLegitimate",
         "DID document modification",
-        &[0u8; 64],
     );
     assert!(
         active_result.is_ok(),
@@ -815,7 +811,8 @@ async fn broadcast_wrong_key_decryption_fails() {
     let payload = b"encrypted broadcast content";
     let nonce = generate_broadcast_nonce();
 
-    let provenance_hash = compute_provenance_hash(None).unwrap();
+    let encrypted_content =
+        encrypt_broadcast(&correct_bk, payload, &nonce, "ctx-wrong-bk", 1).unwrap();
     let signing_payload = build_broadcast_signing_payload(&SigningPayloadFields {
         version: SCP_PROTOCOL_VERSION,
         context_id: "ctx-wrong-bk",
@@ -824,7 +821,8 @@ async fn broadcast_wrong_key_decryption_fails() {
         key_epoch: 0,
         timestamp: 1_700_000_000_000,
         nonce: &nonce,
-        provenance_hash: &provenance_hash,
+        encrypted_content: &encrypted_content,
+        provenance: None,
     })
     .unwrap();
 
@@ -836,10 +834,10 @@ async fn broadcast_wrong_key_decryption_fails() {
         sequence: 1,
         timestamp: 1_700_000_000_000,
         provenance: None,
-        signature,
+        signature: signature.to_bytes(),
     };
 
-    let envelope = seal_broadcast(&correct_bk, payload, &nonce, &params).unwrap();
+    let envelope = seal_broadcast(&correct_bk, encrypted_content, &nonce, &params).unwrap();
 
     // Decrypt with wrong key -> should fail
     let result = open_broadcast_trusted(&wrong_bk, &envelope);

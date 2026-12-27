@@ -75,6 +75,7 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         // §9.7.1: a KeyPackage that fails validation or attestation, whatever
         // the reason, is one code in every binding.
         ContextError::InvalidKeyPackage(_) => K::Crypto(codes::CRYPTO_4067),
+        ContextError::ClassArm(_) => K::Crypto(codes::CRYPTO_4074),
         ContextError::ActorBusy(_) => K::Context(codes::CTX_2130),
         ContextError::ContextPoisoned(_) => K::Context(codes::CTX_2134),
         ContextError::ActorCrashed(_) => K::Context(codes::CTX_2135),
@@ -371,6 +372,35 @@ mod tests {
                 "{e}"
             );
         }
+    }
+
+    /// A class-arm rejection a real verifier returns keeps `SCP-CRYPTO-4074`
+    /// once it is a `ContextError`.
+    #[test]
+    fn a_class_arm_rejection_carries_crypto_4074() {
+        use scp_protocol::trust::participation_p256::verify_participation_p256;
+        let rejected = verify_participation_p256(
+            &scp_protocol::trust::participation_p256::ParticipationProfileP256 {
+                subject_did: "scp:subject".into(),
+                signer_public_key: [2; 33],
+                participation_duration_secs: 0,
+                governance_actions_against: 0,
+                governance_actions_by: 0,
+                outlet_invocation_count: 0,
+                context_creation_count: 0,
+                role_progression_count: 0,
+                attestation_count: 0,
+                updated_at: 0,
+                event_log_root: [0; 32],
+                signature: [0; 64],
+            },
+            &[3; 33],
+        );
+        let carried = rejected.map_err(ContextError::from);
+        assert_eq!(
+            carried.as_ref().map_err(classify_context_error),
+            Err(ContextErrorClass::Crypto(codes::CRYPTO_4074))
+        );
     }
 
     #[test]

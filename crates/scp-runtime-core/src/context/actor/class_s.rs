@@ -773,6 +773,23 @@ impl<'a> BroadcastContextClassCMut<'a> {
         self.parts.publish_metadata(author_did)
     }
 
+    /// Benign encryption for a publish. Forwards to
+    /// [`BroadcastContextClassCParts::encrypt_publish`].
+    ///
+    /// # Errors
+    ///
+    /// See [`BroadcastContextClassCParts::encrypt_publish`].
+    pub fn encrypt_publish(
+        &self,
+        author_did: &str,
+        payload: &[u8],
+        nonce: &[u8; 12],
+        sequence: u64,
+    ) -> Result<Vec<u8>, ContextError> {
+        self.parts
+            .encrypt_publish(author_did, payload, nonce, sequence)
+    }
+
     /// Benign single-phase publish. Forwards to
     /// [`BroadcastContextClassCParts::publish`].
     ///
@@ -782,14 +799,20 @@ impl<'a> BroadcastContextClassCMut<'a> {
     pub fn publish(
         &mut self,
         author_did: &str,
-        payload: &[u8],
+        encrypted_content: Vec<u8>,
         timestamp: u64,
         signature: ed25519_dalek::Signature,
         nonce: &[u8; 12],
         provenance: Option<scp_protocol::provenance::DataProvenance>,
     ) -> Result<scp_protocol::crypto::sender_keys::BroadcastEnvelope, ContextError> {
-        self.parts
-            .publish(author_did, payload, timestamp, signature, nonce, provenance)
+        self.parts.publish(
+            author_did,
+            encrypted_content,
+            timestamp,
+            signature,
+            nonce,
+            provenance,
+        )
     }
 
     /// Benign phase-1 reservation. Forwards to
@@ -814,12 +837,12 @@ impl<'a> BroadcastContextClassCMut<'a> {
     pub fn apply_reserved_publish(
         &mut self,
         author_did: &str,
-        payload: &[u8],
+        encrypted_content: Vec<u8>,
         nonce: &[u8; 12],
         apply: ReservedPublishApply,
     ) -> Result<scp_protocol::crypto::sender_keys::BroadcastEnvelope, ContextError> {
         self.parts
-            .apply_reserved_publish(author_did, payload, nonce, apply)
+            .apply_reserved_publish(author_did, encrypted_content, nonce, apply)
     }
 
     /// Benign reservation rollback. Forwards to

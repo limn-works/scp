@@ -25,6 +25,12 @@ pub enum ClientError {
     #[error("event log error: {0}")]
     EventLog(#[from] EventLogError),
 
+    /// A signature was rejected under a class arm that reads the signer's
+    /// key state (`09-security-model.md` §9.7.1: attestation, log-anchored,
+    /// content outside the group, or broadcast).
+    #[error("class arm: {0}")]
+    ClassArm(#[from] scp_protocol::crypto::class_arm::ClassArmError),
+
     /// A TLS-codec (de)serialization of an MLS wire object failed.
     #[error("MLS wire codec error: {0}")]
     Codec(String),

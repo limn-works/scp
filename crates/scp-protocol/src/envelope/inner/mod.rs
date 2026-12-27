@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::EnvelopeError;
-use crate::trust::custody_violation::CategoryARejection;
+use crate::trust::category_a::CategoryARejection;
 
 pub mod in_group;
 use scp_did::SigningKeyId;
@@ -429,16 +429,10 @@ pub fn verify_inner_signature(
 /// Call this **after** [`verify_inner_signature`] returns `Ok(true)`. If the
 /// envelope's `signing_key_id` is [`SigningKeyId::Agent`] and the
 /// `action_resource` is a Category A resource (DID document modification),
-/// returns `Err` with a [`CategoryARejection`] that carries both halves ADR-039,
-/// shared-DID human-agent identity model (`.docs/adrs/phase-1.md`),
-/// enforcement-stack layer 3 requires: the rejection a caller surfaces, and the
-/// [`CategoryAViolation`](crate::trust::custody_violation::CustodyViolationType::CategoryAViolation)
-/// record a caller logs, holding `inner.signature` as the observed evidence.
+/// returns `Err` with a [`CategoryARejection`] (ADR-039 enforcement-stack
+/// layer 3).
 ///
 /// For Category B actions or Active-key signatures, returns `Ok(())`.
-///
-/// A caller that only rejects the envelope converts the rejection with
-/// `EnvelopeError::from`, which keeps the message and drops the record.
 ///
 /// # Arguments
 ///
@@ -455,29 +449,20 @@ pub fn enforce_inner_envelope_category_a(
     inner: &InnerEnvelope,
     action_resource: &str,
 ) -> Result<(), CategoryARejection> {
-    use crate::trust::custody_violation::{classify_action, enforce_category_a};
+    use crate::trust::category_a::{classify_action, enforce_category_a};
 
-    let category = classify_action(action_resource);
     enforce_category_a(
         inner.signing_key_id,
-        category,
+        classify_action(action_resource),
         &inner.sender_did,
         &format!("inner envelope action: {action_resource}"),
-        &inner.signature,
     )
-    .map_err(CategoryARejection::from)
 }
 
 impl From<CategoryARejection> for EnvelopeError {
-    /// Keeps the rejection message and drops the violation record.
-    ///
-    /// A caller that logs the record matches on [`CategoryARejection`] before
-    /// converting, because [`EnvelopeError::CategoryAViolation`] carries a
-    /// string and cannot hold a
-    /// [`CategoryAViolation`](crate::trust::custody_violation::CustodyViolationType::CategoryAViolation)
-    /// record.
+    /// Keeps the rejection message.
     fn from(rejection: CategoryARejection) -> Self {
-        Self::CategoryAViolation(rejection.error_message().to_owned())
+        Self::CategoryAViolation(rejection.to_string())
     }
 }
 
@@ -671,37 +656,20 @@ mod tests {
         }
     }
 
-    /// ADR-039, shared-DID human-agent identity model (`.docs/adrs/phase-1.md`),
-    /// enforcement-stack layer 3 requires a verification point to reject a
-    /// Category A action `#agent` signed and to record it. This test pins the
-    /// recording half: the envelope's own signature bytes reach the
-    /// `signature_evidence` field of the record the rejection carries.
+    /// The rejection names the envelope's sender, key and action.
     #[test]
-    fn enforce_rejection_carries_the_envelope_signature_into_a_record() {
-        use crate::trust::custody_violation::CustodyViolationType;
-
-        let envelope = agent_signed_envelope(0xAB);
-        let rejection = enforce_inner_envelope_category_a(&envelope, "did_document")
-            .expect_err("an agent key must be rejected for did_document");
-
-        assert_eq!(rejection.violator_did(), "did:dht:alice");
-        let violation = rejection
-            .recorded_violation()
-            .expect("an envelope signature is 64 bytes, so the record is conformant");
-        match violation {
-            CustodyViolationType::CategoryAViolation {
-                action,
-                signer_key_id,
-                signature_evidence,
-            } => {
-                assert_eq!(action, "inner envelope action: did_document");
-                assert_eq!(*signer_key_id, SigningKeyId::Agent);
-                assert_eq!(signature_evidence.as_slice(), envelope.signature.as_slice());
+    fn enforce_rejection_names_the_sender_key_and_action() {
+        let rejection =
+            enforce_inner_envelope_category_a(&agent_signed_envelope(0xAB), "did_document")
+                .expect_err("an agent key must be rejected for did_document");
+        assert_eq!(
+            rejection,
+            CategoryARejection {
+                violator_did: "did:dht:alice".to_owned(),
+                signing_key_id: SigningKeyId::Agent,
+                action: "inner envelope action: did_document".to_owned(),
             }
-            CustodyViolationType::AttestationMismatch { .. } => {
-                panic!("Category A enforcement must produce a CategoryAViolation")
-            }
-        }
+        );
     }
 
     /// A caller that only rejects the envelope converts the rejection into
@@ -710,7 +678,7 @@ mod tests {
     fn enforce_rejection_converts_into_an_envelope_error() {
         let rejection = enforce_inner_envelope_category_a(&agent_signed_envelope(0xAB), "identity")
             .expect_err("an agent key must be rejected for identity");
-        let message = rejection.error_message().to_owned();
+        let message = rejection.to_string();
 
         match EnvelopeError::from(rejection) {
             EnvelopeError::CategoryAViolation(text) => assert_eq!(text, message),
@@ -718,8 +686,7 @@ mod tests {
         }
     }
 
-    /// A Category B action signed by `#agent` produces no rejection and no
-    /// record.
+    /// A Category B action signed by `#agent` produces no rejection.
     #[test]
     fn enforce_accepts_agent_key_for_a_category_b_action() {
         assert!(

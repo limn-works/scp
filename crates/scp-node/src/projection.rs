@@ -2504,7 +2504,7 @@ pub(crate) mod test_helpers {
     use scp_core::context::broadcast_content::{BroadcastContent, serialize_broadcast_content};
     use scp_core::crypto::sender_keys::{
         SealBroadcastParams, SigningPayloadFields, build_broadcast_signing_payload,
-        compute_provenance_hash, generate_broadcast_nonce, seal_broadcast,
+        encrypt_broadcast, generate_broadcast_nonce, seal_broadcast,
     };
     use scp_transport::native::storage::{BlobStorage, InMemoryBlobStorage};
     use sha2::{Digest, Sha256};
@@ -2513,7 +2513,7 @@ pub(crate) mod test_helpers {
     pub fn test_seal(key: &BroadcastKey, payload: &[u8]) -> BroadcastEnvelope {
         let sk = ed25519_dalek::SigningKey::from_bytes(&[0xAA; 32]);
         let nonce = generate_broadcast_nonce();
-        let provenance_hash = compute_provenance_hash(None).unwrap();
+        let encrypted_content = encrypt_broadcast(key, payload, &nonce, "test-ctx", 1).unwrap();
         let signature = sk.sign(
             &build_broadcast_signing_payload(&SigningPayloadFields {
                 version: scp_core::envelope::SCP_PROTOCOL_VERSION,
@@ -2523,7 +2523,8 @@ pub(crate) mod test_helpers {
                 key_epoch: key.epoch(),
                 timestamp: 1_700_000_000_000,
                 nonce: &nonce,
-                provenance_hash: &provenance_hash,
+                encrypted_content: &encrypted_content,
+                provenance: None,
             })
             .unwrap(),
         );
@@ -2532,9 +2533,9 @@ pub(crate) mod test_helpers {
             sequence: 1,
             timestamp: 1_700_000_000_000,
             provenance: None,
-            signature,
+            signature: signature.to_bytes(),
         };
-        seal_broadcast(key, payload, &nonce, &params).unwrap()
+        seal_broadcast(key, encrypted_content, &nonce, &params).unwrap()
     }
 
     /// Wraps raw `BroadcastEnvelope` bytes in an `OuterEnvelope` for storage,

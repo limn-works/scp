@@ -19,9 +19,7 @@ use std::path::{Path, PathBuf};
 /// Test doubles that must compile only under `test` or `feature = "testing"`.
 ///
 /// `InMemoryFfiTrustStore` forgets every entry when dropped, so trust
-/// aggregation through it reads an empty store. `InMemoryViolationStore`
-/// forgets every custody violation, which ADR-039 requires to be durable.
-/// `NoOpRevocationChecker` reports every attestation as not revoked without
+/// aggregation through it reads an empty store. `NoOpRevocationChecker` reports every attestation as not revoked without
 /// consulting a revocation list. `InMemoryPersistence` forgets every context
 /// snapshot when dropped, so a restart restores nothing.
 /// `InMemoryRevocationChecker` starts empty and so reports every UCAN as not
@@ -40,7 +38,6 @@ use std::path::{Path, PathBuf};
 const GATED_DOUBLES: &[&str] = &[
     "AdversarialNode",
     "InMemoryFfiTrustStore",
-    "InMemoryViolationStore",
     "NoOpRevocationChecker",
     "InMemoryPersistence",
     "InMemoryRevocationChecker",
@@ -327,7 +324,7 @@ fn checker_rejects_each_weakened_gate() {
         // An ungated re-export, in a group, under a rename.
         "pub use a::{b::NoOpRevocationChecker as Checker};",
         // An ungated enclosing module gates nothing.
-        "pub mod m { pub struct InMemoryViolationStore; }",
+        "pub mod m { pub struct InMemoryPersistence; }",
     ];
     for src in weakened {
         let found = mentions_in_source(src);

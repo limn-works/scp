@@ -1586,13 +1586,12 @@ def emit_keypackage_attestation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# §25.25 Custody violation and counter-attestation (§9.5.2, §9.18.2)
+# §25.25 Vectors of two deleted records
 # ---------------------------------------------------------------------------
 
-# §25.25's custody-violation and counter-attestation vectors were deleted on 2026-09-10.
-# The identity-substrate plan's §1 table marks both constructs CUT (Alec's 2026-08-25 Ruling 2,
-# reconfirmed 2026-08-31), and Track U4 owns the teardown of the §9.5.2 preimage tables and the
-# shipped code. Re-signing their preimages onto P-256 would have widened that teardown.
+# §25.25's vectors were deleted on 2026-09-10 with the two records the
+# 2026-08-25 ruling cut (09-security-model.md §9.5.2), so this script builds
+# neither.
 
 
 # ---------------------------------------------------------------------------
@@ -6274,6 +6273,80 @@ def emit_context_records(founding: dict) -> None:
     emit_hex("vector_122.baseline_item_hash", context_item_hash(b"\x04" + body))
 
 
+# ---------------------------------------------------------------------------
+# §25.41 Broadcast envelope and key-destruction signatures (§9.5.2)
+# ---------------------------------------------------------------------------
+
+VECTOR_148_CONTEXT = "ctx:broadcast-vector"
+VECTOR_148_NONCE = bytes(range(12))
+# 24 bytes of ciphertext and a 16-byte tag, as `encrypted_content` carries
+# them; the preimage binds only their SHA-256.
+VECTOR_148_ENCRYPTED_CONTENT = bytes(range(0x20, 0x48))
+VECTOR_149_KEY_STATE_HEAD = sha256(b"SCP test vector key_state_head")
+VECTOR_149_PLATFORM = "android-keystore"
+VECTOR_149_ATTESTATION_DATA = b"\xcd" * 16
+
+
+def emit_broadcast_and_key_destruction() -> None:
+    """Vector 148: the ten-field `"SCP-BROADCAST-ENVELOPE-V1:"` preimage,
+    with `signing_key_id` (`#active`) in the preimage only and the bare
+    absent provenance sentinel. Vector 149: the six-field
+    `"SCP-KEY-DESTRUCTION-V1:"` preimage, with and without a platform
+    attestation proof."""
+    section("§25.41 Vector 148 Broadcast envelope signature")
+    content_hash = sha256(VECTOR_148_ENCRYPTED_CONTENT)
+    emit_hex("vector_148.encrypted_content", VECTOR_148_ENCRYPTED_CONTENT)
+    emit_hex("vector_148.content_hash", content_hash)
+    sign_and_emit(
+        "vector_148",
+        canonical_preimage(
+            "SCP-BROADCAST-ENVELOPE-V1:",
+            u16(0x0100),
+            var_field(VECTOR_148_CONTEXT),
+            var_field(ID_ISSUER),
+            var_field("#active"),
+            u64(7),
+            u64(2),
+            u64(1_700_000_000_000),
+            fixed_field(VECTOR_148_NONCE),
+            fixed_field(content_hash),
+            absent_fixed(),
+        ),
+    )
+
+    section("§25.41 Vector 149 Key-destruction signature")
+    platform = (
+        u32(len(VECTOR_149_PLATFORM))
+        + VECTOR_149_PLATFORM.encode()
+        + VECTOR_149_ATTESTATION_DATA
+    )
+    emit_hex("vector_149.key_state_head", VECTOR_149_KEY_STATE_HEAD)
+    sign_and_emit(
+        "vector_149",
+        canonical_preimage(
+            "SCP-KEY-DESTRUCTION-V1:",
+            var_field("ctx:destroyed"),
+            var_field(ID_SUBJECT),
+            u64(1_700_000_000),
+            fixed_field(VECTOR_149_KEY_STATE_HEAD),
+            u8(0x01),
+            var_field(platform),
+        ),
+    )
+    sign_and_emit(
+        "vector_149.absent",
+        canonical_preimage(
+            "SCP-KEY-DESTRUCTION-V1:",
+            var_field("ctx:destroyed"),
+            var_field(ID_SUBJECT),
+            u64(1_700_000_000),
+            fixed_field(VECTOR_149_KEY_STATE_HEAD),
+            u8(0x00),
+            absent_var(),
+        ),
+    )
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -6320,6 +6393,7 @@ def main() -> int:
     emit_submissions()
     emit_answers_and_address_records()
     emit_headless_backups()
+    emit_broadcast_and_key_destruction()
     print("\n".join(_LINES))
     return 0
 

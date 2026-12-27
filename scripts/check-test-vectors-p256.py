@@ -50,6 +50,13 @@ enforces two inclusions:
    Inclusions 1 and 2 would pass such a field, because the spec could print
    it too.
 
+6. The generator emits the canonical hash and the signature of Vector 148,
+   the ten-field `"SCP-BROADCAST-ENVELOPE-V1:"` preimage, and of Vector 149,
+   the six-field `"SCP-KEY-DESTRUCTION-V1:"` preimage, both forms
+   (`09-security-model.md` §9.5.2). Inclusions 1 and 2 pass a generator run
+   that dropped a vector together with the spec text that printed it; this
+   check names the preimages that must stay pinned.
+
 The check fails when either inclusion finds no candidate at all, so an empty
 generator run or a renamed test file cannot pass it.
 
@@ -239,20 +246,6 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
     "crates/scp-protocol/src/trust/capability_definition.rs": (
         "the protocol-row digests of the 07-trust-validation-and-capabilities.md table",
         frozenset({"79c22d08d2b21756", "a0a19dc74ad3f614"}),
-    ),
-    "crates/scp-protocol/src/trust/custody_violation.rs": (
-        "custody-violation signing vectors; §25.25 records them deleted",
-        frozenset(
-            {
-                "13c257bcdd964579",
-                "1f091ad3bbbc14b1",
-                "21a346bc2ddb011a",
-                "2f6c34b00060e519",
-                "8fc2729503f0f3a8",
-                "97637c7bce05663f",
-                "b35121efde20b8d2",
-            }
-        ),
     ),
     "crates/scp-runtime-messaging/src/pseudonym_rotation_runtime_tests.rs": (
         "Vector 58's pseudonym preimages, which spec 25 states no script generates",
@@ -503,6 +496,25 @@ def node_list_problems(generated: str) -> list[str]:
     ]
 
 
+# The labels that must stay pinned: the §9.5.2 preimages whose byte layout
+# no other vector fixes.
+REQUIRED_LABELS = tuple(
+    f"{vector}.{field}"
+    for vector in ("vector_148", "vector_149", "vector_149.absent")
+    for field in ("canonical_hash", "signature")
+)
+
+
+def required_label_problems(generated: str) -> list[str]:
+    """Names every `REQUIRED_LABELS` entry the generator run does not emit."""
+    emitted = {line.split(" = ", 1)[0] for line in generated.splitlines()}
+    return [
+        f"the generator emits no {label}"
+        for label in REQUIRED_LABELS
+        if label not in emitted
+    ]
+
+
 def plant_node_binding(generated: str) -> str:
     """Adds a withdrawn-layout node binding to Vector 49's first entry, after
     `vector_49.url_0`."""
@@ -728,6 +740,16 @@ def self_test(generated: str) -> int:
             node_list_problems(without_lines(generated, "vector_49.")),
             "emits no vector_49 label",
         ),
+        "a generator run that emits no Vector 148 signature": (
+            required_label_problems(without_lines(generated, "vector_148.signature")),
+            "emits no vector_148.signature",
+        ),
+        "a generator run that emits no absent-form Vector 149 hash": (
+            required_label_problems(
+                without_lines(generated, "vector_149.absent.canonical_hash")
+            ),
+            "emits no vector_149.absent.canonical_hash",
+        ),
     }
     missed = [
         name
@@ -751,6 +773,7 @@ def main(argv: list[str]) -> int:
     found = problems(generated, SPEC.read_text(encoding="utf-8"), load_rust_tests())
     found += bridge_target_problems(generated)
     found += node_list_problems(generated)
+    found += required_label_problems(generated)
     for line in found:
         print(line, file=sys.stderr)
     if found:

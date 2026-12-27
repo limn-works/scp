@@ -488,6 +488,13 @@ pub enum ContextError {
         mls_sender: String,
     },
 
+    /// A signature was rejected under a class arm that reads the signer's
+    /// key state (`09-security-model.md` §9.7.1: attestation, log-anchored,
+    /// content outside the group, or broadcast). The bridges report
+    /// `SCP-CRYPTO-4074`.
+    #[error(transparent)]
+    ClassArm(#[from] crate::crypto::class_arm::ClassArmError),
+
     /// A key custody call failed (`KeyCustody`). The bridges report the code
     /// `scp_ffi_common::error_codes::custody_failure_code` assigns to the failure's kind.
     #[error(transparent)]

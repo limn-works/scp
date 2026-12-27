@@ -16,7 +16,7 @@ use scp_core::context::{
 };
 use scp_core::crypto::sender_keys::{
     BroadcastKeyEpochAdvance, SealBroadcastParams, SigningPayloadFields,
-    build_broadcast_signing_payload, compute_provenance_hash, generate_broadcast_key,
+    build_broadcast_signing_payload, encrypt_broadcast, generate_broadcast_key,
     generate_broadcast_nonce, open_broadcast_trusted, rotate_broadcast_key, seal_broadcast,
 };
 use scp_core::crypto::ucan::UcanError;
@@ -173,7 +173,7 @@ async fn seal_open_roundtrip() {
     let payload = b"Hello, broadcast world!";
     let nonce = generate_broadcast_nonce();
 
-    let provenance_hash = compute_provenance_hash(None).unwrap();
+    let encrypted_content = encrypt_broadcast(&bk, payload, &nonce, "ctx-roundtrip", 1).unwrap();
     let signing_payload = build_broadcast_signing_payload(&SigningPayloadFields {
         version: scp_core::envelope::SCP_PROTOCOL_VERSION,
         context_id: "ctx-roundtrip",
@@ -182,7 +182,8 @@ async fn seal_open_roundtrip() {
         key_epoch: 0,
         timestamp: 1_700_000_000_000,
         nonce: &nonce,
-        provenance_hash: &provenance_hash,
+        encrypted_content: &encrypted_content,
+        provenance: None,
     })
     .unwrap();
 
@@ -195,10 +196,10 @@ async fn seal_open_roundtrip() {
         sequence: 1,
         timestamp: 1_700_000_000_000,
         provenance: None,
-        signature,
+        signature: signature.to_bytes(),
     };
 
-    let envelope = seal_broadcast(&bk, payload, &nonce, &params).unwrap();
+    let envelope = seal_broadcast(&bk, encrypted_content, &nonce, &params).unwrap();
     assert_eq!(envelope.context_id, "ctx-roundtrip");
     assert_eq!(envelope.author_did, author_did);
     assert_eq!(envelope.sequence, 1);
@@ -221,7 +222,7 @@ async fn open_with_wrong_key_fails() {
     let payload = b"secret data";
     let nonce = generate_broadcast_nonce();
 
-    let provenance_hash = compute_provenance_hash(None).unwrap();
+    let encrypted_content = encrypt_broadcast(&bk, payload, &nonce, "ctx-wrong-key", 1).unwrap();
     let signing_payload = build_broadcast_signing_payload(&SigningPayloadFields {
         version: scp_core::envelope::SCP_PROTOCOL_VERSION,
         context_id: "ctx-wrong-key",
@@ -230,7 +231,8 @@ async fn open_with_wrong_key_fails() {
         key_epoch: 0,
         timestamp: 1_700_000_000_000,
         nonce: &nonce,
-        provenance_hash: &provenance_hash,
+        encrypted_content: &encrypted_content,
+        provenance: None,
     })
     .unwrap();
 
@@ -242,10 +244,10 @@ async fn open_with_wrong_key_fails() {
         sequence: 1,
         timestamp: 1_700_000_000_000,
         provenance: None,
-        signature,
+        signature: signature.to_bytes(),
     };
 
-    let envelope = seal_broadcast(&bk, payload, &nonce, &params).unwrap();
+    let envelope = seal_broadcast(&bk, encrypted_content, &nonce, &params).unwrap();
 
     // Try to decrypt with a different key -- should fail
     let result = open_broadcast_trusted(&wrong_bk, &envelope);

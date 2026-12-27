@@ -178,7 +178,9 @@ pub use scp_runtime_types::well_known;
 // --- Modules split across both crates (explicit sub-module merging) ---
 
 pub mod crypto {
+    pub use scp_protocol::crypto::anchored_key;
     pub use scp_protocol::crypto::canonical;
+    pub use scp_protocol::crypto::class_arm;
     pub use scp_protocol::crypto::envelope_seal;
     pub use scp_protocol::crypto::key_continuity;
     pub use scp_protocol::crypto::tofu;
