@@ -112,6 +112,14 @@ def compile_only(line: str) -> list[str] | None:
     None for a line that is no compile. `cargo nextest run` compiles through
     `cargo test --no-run`, so that is what stands in for it here.
     """
+    if match := re.match(r"\s*maturin develop(\s.*)", line):
+        # `develop` installs into a virtual environment, which a snapshot has none of. Both
+        # compile the same units of our libraries. `skip` leaves unrepaired a wheel that
+        # nobody installs.
+        return ["maturin", "build", "--compatibility", "linux", "--auditwheel", "skip", *shlex.split(match[1], comments=True)]
+    if match := re.match(r"\s*bun run build(:wasm:test)?\s*$", line):
+        # `build` also bundles, which needs the package's dependencies.
+        return ["bun", "run", match[1] and "build:wasm:test" or "build:wasm"]
     if re.match(r"\s*(maturin build|bash scripts/(check-standalone-crates|check-examples-compile)\.sh|bindings/swift/build-xcframework\.sh)(\s|$)", line):
         return shlex.split(line, comments=True)
     if not re.match(r"\s*cargo\s", line):
@@ -172,7 +180,13 @@ def leg_commands(workflow: Path, name: str) -> tuple[str, list[Command]]:
                 # A value GitHub computes cannot be known here, and no compile command reads one.
                 environment = tuple((key, str(value)) for key, value in variables.items() if "${{" not in str(value))
                 for line in reader.join_continuations(str(step["run"])).splitlines():
-                    if words := compile_only(line):
+                    words = compile_only(line)
+                    if words and words[:2] == ["bun", "run"]:
+                        # Another package's `build` compiles no wasm and has no such script.
+                        package = workflow.resolve().parents[2] / step.get("working-directory", ".") / "package.json"
+                        if words[2] not in json.loads(package.read_text(encoding="utf-8"))["scripts"]:
+                            continue
+                    if words:
                         commands.append(Command(words, step.get("working-directory", "."), environment))
             found.append((job_id, commands))
     if len(found) != 1 or not found[0][1]:

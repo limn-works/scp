@@ -12,7 +12,7 @@ name: Crate snapshot
 # scripts/tests/ci-crate-snapshot/ fails when a name matches no leg of ci.yml, or when a
 # leg's runner or cache group differs from the one here.
 #
-# The jobs after the first cover legs that restore no rust-cache group, so their archives
+# The jobs from `standalone-crates` on cover legs that restore no rust-cache group, so their archives
 # hold the third-party libraries as well. Those would not fit under the 10 GB GitHub allows
 # the repository's caches, and workflow artifacts are outside that limit.
 #
@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       # Leaves runners free for the merge queue.
-      max-parallel: 12
+      max-parallel: 20
       matrix:
         include:
           - { name: rust-test-testing, group: workspace-debug, os: ubuntu-latest }
@@ -58,37 +58,100 @@ jobs:
           - { name: rust-test-protocol, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-bridge-pyo3, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-bridge-napi, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-bridge-uniffi, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-platform, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-identity, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-network, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-prose, group: workspace-debug, os: ubuntu-latest }
           - { name: uniffi-cdylib-linux, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-build-uniffi-production-lint, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-build-uniffi-production-test, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-workspace, group: workspace-check, os: ubuntu-latest }
           - { name: rust-doctest, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-examples, group: clippy-examples, os: ubuntu-latest }
           - { name: rust-clippy-packages-network, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-platform, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-clippy-packages-blob, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-clippy-packages-cloud, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-push, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-node-lib, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-test-optional-features-node-transport, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-network, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-push, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-node-relay, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-optional-features-transport-local, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-optional-features-transport-wake, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-optional-features-transport-blob, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-optional-features-platform, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-optional-features-testing-sync, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-optional-features-testing-sqlite, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-optional-features-testing-lib, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-macos-transport-local, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-transport-backends, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-transport-network, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-platform, group: apple-transport-platform, os: macos-latest }
           - { name: xcframework, group: apple-uniffi-ci-bridge, os: macos-latest }
+          - { name: pyo3-module-macos, group: apple-parity-ci-bridge, os: macos-latest }
+          - { name: pyo3-module, group: workspace-ci-bridge, os: ubuntu-latest }
+          - { name: typescript-wasm-check, group: wasm32, os: ubuntu-latest }
+          - { name: scaffold-typescript-web-check, group: wasm32, os: ubuntu-latest }
+          - { name: uniffi-cdylib-android, group: android-x86_64-testing, os: ubuntu-latest }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: python
           version: "3.12"
+      # What the job of ci.yml named in each condition installs before it compiles.
+      # These come before the cache, whose key holds the variables they set.
+      - uses: ./.github/actions/pinned-tool
+        if: matrix.name == 'pyo3-module' || matrix.name == 'pyo3-module-macos'
+        with:
+          tool: maturin
+      - uses: ./.github/actions/pinned-tool
+        if: matrix.group == 'wasm32'
+        with:
+          tool: bun
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        if: matrix.group == 'wasm32'
+        with:
+          fallback: none
+          tool: wasm-pack@0.14.0,wasm-bindgen@0.2.114
+      - uses: ./.github/actions/pinned-tool
+        if: matrix.group == 'wasm32'
+        with:
+          tool: wasm-opt
+      - uses: ./.github/actions/android-sdk
+        if: matrix.name == 'uniffi-cdylib-android'
+        with:
+          packages: ndk;27.3.13750724
+      - name: Point cargo at the NDK linker
+        if: matrix.name == 'uniffi-cdylib-android'
+        run: |
+          ndk_bin="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$ndk_bin/x86_64-linux-android21-clang"
+            echo "CC_x86_64_linux_android=$ndk_bin/x86_64-linux-android21-clang"
+            echo "AR_x86_64_linux_android=$ndk_bin/llvm-ar"
+            echo "RANLIB_x86_64_linux_android=$ndk_bin/llvm-ranlib"
+          } >> "$GITHUB_ENV"
       - uses: ./.github/actions/rust-toolchain
         with:
           components: clippy
+          targets: ${{ matrix.group == 'wasm32' && 'wasm32-unknown-unknown' || matrix.group == 'android-x86_64-testing' && 'x86_64-linux-android' || '' }}
       - uses: ./.github/actions/rust-cache
+        if: matrix.group != 'android-x86_64-testing'
         with:
           shared-key: ${{ matrix.group }}
           save-if: false
+      - uses: ./.github/actions/rust-cache
+        if: matrix.group == 'android-x86_64-testing'
+        with:
+          shared-key: android-x86_64-testing
+          save-if: false
+          workspaces: |
+            . -> target
+            tools/uniffi-bindgen -> target
       - uses: ./.github/actions/cargo-fetch
       - run: python3 -m pip install --quiet --require-hashes -r .github/requirements/pyyaml.txt
       - name: Compile the leg's crates and archive their libraries
@@ -104,6 +167,50 @@ jobs:
           path: ${{ runner.temp }}/${{ matrix.name }}.tar.zst
           compression-level: 0
           # Outlasts a quiet week; the next push uploads a new set.
+          retention-days: 14
+          if-no-files-found: error
+
+  # Apart from `snapshot` because its cache key holds RUSTFLAGS, which only a job's `env:` may set.
+  python-wheel-build:
+    name: Snapshot ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - { name: python-wheel-build, group: python-wheel }
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: python3.10
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: |
+            3.10
+            3.12
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: maturin
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: python-wheel
+          save-if: false
+      - uses: ./.github/actions/cargo-fetch
+      - run: python3 -m pip install --quiet --require-hashes -r .github/requirements/pyyaml.txt
+      - name: Compile the leg's crates and archive their libraries
+        env:
+          SNAPSHOT_NAME: ${{ matrix.name }}
+        run: python3 scripts/ci-crate-snapshot.py save --name "$SNAPSHOT_NAME" --archive "$RUNNER_TEMP/snapshot.tar.zst"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crate-snapshot-${{ matrix.name }}
+          path: ${{ runner.temp }}/snapshot.tar.zst
+          compression-level: 0
           retention-days: 14
           if-no-files-found: error
 
