@@ -33,9 +33,10 @@
 # unsealing an `EncryptedStorage` bound that `ProtocolRepository::new` requires).
 # Three `scp-*/allow_unencrypted_storage` rows sat on this allowlist until four
 # shipped FFI-bridge `scp-node` dependency edges that resolved them were removed;
-# `NULLIFIER_CONTROL_FEATURES` now names all three, so an
-# `assert_allowlist_has_no_nullifier` fixture rejects any edit that puts them
-# back.
+# `NULLIFIER_CONTROL_FEATURES` now names all three, the (soundness) fixtures
+# reject each of them against the allowlist, and `registry_classification_offenders`
+# admits a PERMITTED_FEATURE_REGISTRY row only under a `durability-only` or
+# `real-backend` classification.
 #
 # A SECOND DIMENSION: THE LOCAL CRATES EACH ARTIFACT REACHES
 # ----------------------------------------------------------
@@ -82,8 +83,7 @@
 # whitelist is CLOSED BY CONSTRUCTION: anything not explicitly permitted fails,
 # so novel/future nullifier features are caught without ever being named here.
 # The nullifier feature names in NULLIFIER_CONTROL_FEATURES appear ONLY as
-# POSITIVE-CONTROL INPUTS the whitelist must reject, and as the input the
-# allowlist-hygiene fixture scans this allowlist for — never as the mechanism.
+# POSITIVE-CONTROL INPUTS the whitelist must reject — never as the mechanism.
 #
 # CRITICAL: DEV-DEPENDENCIES ARE EXCLUDED (`no-dev`)
 # --------------------------------------------------
@@ -175,10 +175,20 @@ cd "$REPO_ROOT"
 #
 # Durability-only (SCP-CAPSEL-8010/8011) + real-backend features. ZERO nullifier
 # features is a design mandate (ADR-062 §Decision 6; PR #2132), and this list now
-# carries zero — no exceptions, no disclosed residue. An
-# `assert_allowlist_has_no_nullifier` self-test enforces that no
-# NULLIFIER_CONTROL_FEATURES entry is added, so a future edit cannot quietly add
-# a nullifier exception.
+# carries zero — no exceptions, no disclosed residue.
+#
+# THE REGISTRY IS THE LIST. Each PERMITTED_FEATURE_REGISTRY row is
+# `<crate>/<feature><TAB><classification><TAB><reason>`, and PERMITTED_ALLOWLIST
+# is derived from its first column. The classification vocabulary is closed:
+# `durability-only` (SCP-CAPSEL-8010) or `real-backend`. The vocabulary holds no
+# nullifier class, so a nullifier row has to be written under a classification
+# its reason contradicts. The (soundness) fixtures and the positive control still
+# reject each named nullifier feature against PERMITTED_ALLOWLIST.
+# `registry_classification_offenders` fails the real gate (run_gate) and the
+# fixture harness on any row with a field count other than three, a
+# classification outside that vocabulary, a first field that is not
+# `scp-<crate>/<feature>`, an empty reason, or a first field an earlier row
+# already names. The reason states what the row compiles.
 #
 # `scp-platform/filesystem` was a row here until three FFI bridges stopped
 # depending on it: `start_node_local` no longer opens a plaintext
@@ -237,8 +247,9 @@ cd "$REPO_ROOT"
 # edge. The reader reports cargo's RESOLVED list, so every feature a `default`
 # row expands to appears as its own row and meets this ⊆ check on its own —
 # permitting a `default` row therefore admits nothing beyond that row.
-# NULLIFIER_CONTROL_FEATURES names all five bridge/binary `testing` features, so
-# `assert_allowlist_has_no_nullifier` rejects an edit that adds one here.
+# NULLIFIER_CONTROL_FEATURES names all five bridge/binary `testing` features, and
+# `registry_classification_offenders` rejects a row added here without a
+# `durability-only` or `real-backend` classification.
 #
 # Twelve artifact configurations are gated: the three shipped FFI bridges under
 # `--no-default-features --features server`, the same three under their DEFAULT
@@ -251,73 +262,74 @@ cd "$REPO_ROOT"
 # suffices. `cargo tree` DERIVES each artifact's resolved set (never a hand-list);
 # this allowlist is the hand-maintained set of what is PERMITTED.
 # ---------------------------------------------------------------------------
-PERMITTED_ALLOWLIST="$(cat <<'EOF'
-scp-alloc/default
-scp-client-wasm/default
-scp-client/default
-scp-clock/default
-scp-core/default
-scp-crypto/default
-scp-dht/default
-scp-dht/production-dht
-scp-did/default
-scp-event-log/default
-scp-ffi-common/custody
-scp-ffi-common/default
-scp-ffi-common/resolvers
-scp-ffi-common/server
-scp-ffi-napi/default
-scp-ffi-napi/server
-scp-ffi-napi/vendored-openssl
-scp-ffi-uniffi/default
-scp-ffi-uniffi/server
-scp-ffi-uniffi/vendored-openssl
-scp-ffi/default
-scp-ffi/extension-module
-scp-ffi/server
-scp-ffi/vendored-openssl
-scp-identity/default
-scp-identity/production-dht
-scp-kel/default
-scp-mcp/default
-scp-media/default
-scp-mls/default
-scp-node/default
-scp-node/node-bin
-scp-platform/default
-scp-platform/encrypting
-scp-platform/file
-scp-platform/in-memory-storage
-scp-platform/software_platform
-scp-platform/sqlite
-scp-platform/vendored-openssl
-scp-protocol/default
-scp-relay-client/default
-scp-runtime-broadcast/default
-scp-runtime-core/default
-scp-runtime-economy/default
-scp-runtime-governance/default
-scp-runtime-lifecycle-control/default
-scp-runtime-lifecycle/default
-scp-runtime-messaging/default
-scp-runtime-outlets/default
-scp-runtime-push/default
-scp-runtime-queries/default
-scp-runtime-saga/default
-scp-runtime-standing/default
-scp-runtime-trust-recovery/default
-scp-runtime-ttl-close/default
-scp-runtime-types/default
-scp-runtime/default
-scp-sqlite-pools/default
-scp-transport/default
-scp-transport/push-store
-scp-transport/redb-blob
-scp-transport/sqlite-blob
-scp-transport/startup
-scp-transport/webpush
+PERMITTED_FEATURE_REGISTRY="$(cat <<'EOF'
+scp-alloc/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-client-wasm/default	real-backend	an empty `default` list; it compiles nothing
+scp-client/default	real-backend	an empty `default` list; it compiles nothing
+scp-clock/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-core/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-crypto/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-dht/default	real-backend	an empty `default` list; it compiles nothing
+scp-dht/production-dht	real-backend	the mainline DHT client: `dep:mainline`, `dep:reqwest`, `dep:z-base-32`, `dep:tracing`
+scp-did/default	real-backend	an empty `default` list; it compiles nothing
+scp-event-log/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-ffi-common/custody	real-backend	callback-custody byte and string parsing helpers and the custody_file module, which opens the `encrypted_file` custody key file through the production `FileKeyCustody`; forwards `scp-platform/file`
+scp-ffi-common/default	real-backend	`["resolvers"]`; expands only to rows this registry lists
+scp-ffi-common/resolvers	real-backend	the full DID resolver implementations (`BridgeDidResolver`, `IdentityBackedDidResolver`) over scp-core, scp-identity, scp-event-log, scp-transport, scp-platform and scp-mcp
+scp-ffi-common/server	real-backend	the shared relay and node startup path for the bridges: scp-node, scp-transport with its `sqlite-blob` arm, scp-identity, and the three durability-only scp-platform rows; forwards no `testing` edge
+scp-ffi-napi/default	real-backend	`["server"]`; expands only to rows this registry lists
+scp-ffi-napi/server	real-backend	`["scp-ffi-common/server", "dep:scp-node"]`, the real node and relay startup path of the npm addon
+scp-ffi-napi/vendored-openssl	real-backend	forwards `scp-platform/vendored-openssl` for the npm addon
+scp-ffi-uniffi/default	real-backend	`["server"]`; expands only to rows this registry lists
+scp-ffi-uniffi/server	real-backend	`["scp-ffi-common/server", "dep:scp-node"]`, the real node and relay startup path of the uniffi client artifacts
+scp-ffi-uniffi/vendored-openssl	real-backend	forwards `scp-platform/vendored-openssl` for the Android AAR, the XCFramework and the C ABI library
+scp-ffi/default	real-backend	`["server"]`; expands only to rows this registry lists
+scp-ffi/extension-module	real-backend	`["pyo3/extension-module"]`, the pyo3 link mode; activates no SCP-crate feature and no dependency edge
+scp-ffi/server	real-backend	`["scp-ffi-common/server", "dep:scp-node"]`, the real node and relay startup path of the Python wheel
+scp-ffi/vendored-openssl	real-backend	forwards `scp-platform/vendored-openssl` for the PyPI wheel and sdist
+scp-identity/default	real-backend	an empty `default` list; it compiles nothing
+scp-identity/production-dht	real-backend	forwards `scp-dht/production-dht`
+scp-kel/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-mcp/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-media/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-mls/default	real-backend	an empty `default` list; it compiles nothing
+scp-node/default	real-backend	`["node-bin"]`; expands only to rows this registry lists
+scp-node/node-bin	real-backend	Prometheus exporter, startup utilities, redb blob backend; [[bin]] requires it
+scp-platform/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-platform/encrypting	durability-only	`EncryptingAdapter`, AES-256-GCM per-value encryption around any Storage backend, which satisfies the sealed `EncryptedStorage` bound
+scp-platform/file	durability-only	`FileKeyCustody`, encrypted file-backed key custody (Argon2id and AES-256-GCM); forwards `software_platform`
+scp-platform/in-memory-storage	durability-only	`InMemoryStorage`, which loses state on restart and nullifies no security property (SCP-CAPSEL-8010), selected only explicitly (SCP-CAPSEL-8011); pulls no dependency
+scp-platform/software_platform	real-backend	software crypto primitives (ed25519-dalek, rand, hmac, sha2, subtle, uuid) and aes-gcm, argon2 and unicode-normalization for the headless next-set custody's encrypted offline backup
+scp-platform/sqlite	real-backend	the SQLCipher storage adapter through scp-sqlite-pools, with argon2 and rand for passphrase key derivation
+scp-platform/vendored-openssl	real-backend	builds SQLCipher against an OpenSSL compiled from source on a non-Apple target; activates nothing on an Apple target or without `sqlite`
+scp-protocol/default	real-backend	an empty `default` list; it compiles nothing
+scp-relay-client/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-broadcast/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-core/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-economy/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-governance/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-lifecycle-control/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-lifecycle/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-messaging/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-outlets/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-push/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-queries/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-saga/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-standing/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-trust-recovery/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-ttl-close/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime-types/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-runtime/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-sqlite-pools/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-transport/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
+scp-transport/push-store	real-backend	the relay push registration store, whose one shipped arm is SQLite through scp-sqlite-pools (spec 10 §10.7.1)
+scp-transport/redb-blob	real-backend	the redb relay blob backend (`dep:redb`)
+scp-transport/sqlite-blob	real-backend	the SQLite relay blob backend through scp-sqlite-pools
+scp-transport/startup	real-backend	the relay and node binaries' startup utilities (env_or, config_from_env, storage_from_env, init_tracing, health_check) and tracing-subscriber; forwards `push-store`
+scp-transport/webpush	real-backend	the `WebPush` sender, `PushRole::start_with_webpush` and the full-node push loader; forwards `push-store`
 EOF
 )"
+PERMITTED_ALLOWLIST="$(printf '%s\n' "$PERMITTED_FEATURE_REGISTRY" | cut -f1)"
 
 # ---------------------------------------------------------------------------
 # Per-artifact exclusions: `<package>|<crate/feature>` rows. Every ARTIFACTS
@@ -1436,6 +1448,18 @@ run_gate() {
   local failures=0
   echo "G1 shipped-feature-graph gate (ADR-062 §Decision 6) — dev-deps EXCLUDED"
   echo "-------------------------------------------------------------------------"
+  # The allowlist every ⊆ check below reads is the registry's first column, so
+  # the registry's rows are checked before any artifact is.
+  echo ">> every PERMITTED_FEATURE_REGISTRY row is classified durability-only or real-backend"
+  local registry_offenders
+  if registry_offenders="$(registry_classification_offenders "$PERMITTED_FEATURE_REGISTRY")"; then
+    echo "   ok   — $(printf '%s\n' "$PERMITTED_FEATURE_REGISTRY" | wc -l | tr -d ' ') rows, each with one classification and a reason"
+  else
+    echo "   FAIL — PERMITTED_FEATURE_REGISTRY row(s) carry no admissible classification:"
+    printf '%s\n' "$registry_offenders" | sed 's/^/       ✗ /'
+    failures=$((failures + 1))
+  fi
+  echo
   # Prove the resolver still sees the activation class the edge rendering misses
   # BEFORE reading any artifact, so a blind resolver cannot print a run of OK
   # lines ahead of its own failure.
@@ -3429,20 +3453,48 @@ $(printf '%s\n' "$dm_tree" | sed -E -n 's/^(scp-[a-z0-9-]+) v[0-9].*/\1/p')"
   echo "   ok   — every package a shipping file builds is gated, every command a shipping file runs passes for a stated reason, and each declaration names the commands its file runs"
 }
 
-assert_allowlist_has_no_nullifier() {
-  echo ">> fixture: allowlist carries ZERO enumerated control-nullifier features — no NULLIFIER_CONTROL_FEATURES entry (custody/attestation/DHT/did:key/test-harness double, or an allow_unencrypted_storage encryption-at-rest unseal) appears (AC7)"
-  local nf
-  for nf in "${NULLIFIER_CONTROL_FEATURES[@]}"; do
-    # `grep -xF … >/dev/null`, not `grep -qxF`, for a SIGPIPE-under-pipefail
-    # reason documented above tree_names_scp_testing_crate: `grep -q` exits at
-    # its first match, `printf` dies of SIGPIPE, pipefail reports 141, and this
-    # check reads a nullifier ON the allowlist as a nullifier absent from it.
-    if printf '%s\n' "$PERMITTED_ALLOWLIST" | grep -xF "$nf" >/dev/null; then
-      echo "   FAIL — nullifier feature '$nf' is on the allowlist (forbidden exception)"
-      fixture_failures=$((fixture_failures + 1))
+# registry_classification_offenders <registry-text>
+#   Pure. Print one line per offending row of <registry-text> and return 1 when
+#   any row offends, 0 otherwise. A row offends when its field count, split on
+#   TAB, is not 3; when field 2 is not exactly `durability-only` or
+#   `real-backend`; when field 1 does not match `^scp-[a-z0-9-]+/[a-z0-9_-]+$`;
+#   when field 3 is empty; or when field 1 repeats an earlier row's field 1. An
+#   empty <registry-text> is one empty row, which offends.
+#   The rows are split with parameter expansion, not `IFS=$'\t' read`, because
+#   TAB is IFS whitespace and `read` would merge two adjacent TABs into one
+#   separator, reading an empty classification as the reason. The loop reads a
+#   here-string, so no pipeline stage can stop early.
+registry_classification_offenders() {
+  local row name rest class reason tabs why seen=$'\n' offended=0 n=0 tab=$'\t'
+  local name_re='^scp-[a-z0-9-]+/[a-z0-9_-]+$'
+  while IFS= read -r row; do
+    n=$((n + 1))
+    name="${row%%"$tab"*}"
+    tabs="${row//[^$tab]/}"
+    why=""
+    if [[ ${#tabs} -ne 2 ]]; then
+      why="has $((${#tabs} + 1)) TAB-separated field(s), not 3"
+    else
+      rest="${row#*"$tab"}"
+      class="${rest%%"$tab"*}"
+      reason="${rest#*"$tab"}"
+      if [[ $class != durability-only && $class != real-backend ]]; then
+        why="classification '$class' is neither durability-only nor real-backend"
+      elif ! [[ $name =~ $name_re ]]; then
+        why="'$name' is not scp-<crate>/<feature>"
+      elif [[ -z $reason ]]; then
+        why="the reason is empty"
+      elif [[ $seen == *$'\n'"$name"$'\n'* ]]; then
+        why="'$name' repeats an earlier row"
+      fi
     fi
-  done
-  echo "   ok   — no custody/attestation/DHT/did:key/test-harness/encryption-at-rest-unseal nullifier control-feature appears on this allowlist"
+    seen+="$name"$'\n'
+    if [[ -n $why ]]; then
+      printf 'row %s: %s\n' "$n" "$why"
+      offended=1
+    fi
+  done <<< "$1"
+  return "$offended"
 }
 
 # runtime_gating_features_unlisted <cargo-metadata-json>
@@ -4644,7 +4696,29 @@ ROWS
   assert_print_modes_emit_what_this_gate_holds
   assert_permitted_print_modes_emit_the_lists
 
-  assert_allowlist_has_no_nullifier
+  echo ">> fixture: every PERMITTED_FEATURE_REGISTRY row carries a durability-only or real-backend classification and a reason"
+  local registry_first_row
+  registry_first_row="${PERMITTED_FEATURE_REGISTRY%%$'\n'*}"
+  registry_classification_offenders "$PERMITTED_FEATURE_REGISTRY" >/dev/null; rc=$?
+  expect "(registry) this gate's registry is ACCEPTED" "PASS" "$rc"
+  registry_classification_offenders \
+    "$(printf '%s\n%s' "$PERMITTED_FEATURE_REGISTRY" $'scp-platform/testing\tnullifier\tx')" >/dev/null; rc=$?
+  expect "(registry) a row classified nullifier is REJECTED" "FAIL" "$rc"
+  registry_classification_offenders \
+    "$(printf '%s\n%s' "$PERMITTED_FEATURE_REGISTRY" 'scp-platform/testing')" >/dev/null; rc=$?
+  expect "(registry) a row with no classification is REJECTED" "FAIL" "$rc"
+  registry_classification_offenders \
+    "$(printf '%s\n%s' "$PERMITTED_FEATURE_REGISTRY" $'scp-x/y\tdurable\tx')" >/dev/null; rc=$?
+  expect "(registry) an unknown classification is REJECTED" "FAIL" "$rc"
+  registry_classification_offenders \
+    "$(printf '%s\n%s' "$PERMITTED_FEATURE_REGISTRY" $'scp-x/y\treal-backend\t')" >/dev/null; rc=$?
+  expect "(registry) a row with an empty reason is REJECTED" "FAIL" "$rc"
+  registry_classification_offenders \
+    "$(printf '%s\n%s' "$PERMITTED_FEATURE_REGISTRY" "$registry_first_row")" >/dev/null; rc=$?
+  expect "(registry) a duplicated row is REJECTED" "FAIL" "$rc"
+  same_string "$(printf '%s\n' "$PERMITTED_ALLOWLIST" | wc -l | tr -d ' ')" \
+    "$(printf '%s\n' "$PERMITTED_FEATURE_REGISTRY" | wc -l | tr -d ' ')"; rc=$?
+  expect "(registry) the derived allowlist has one line per registry row" "PASS" "$rc"
 
   echo ">> fixture: an scp-runtime* gating feature missing from NULLIFIER_CONTROL_FEATURES is REJECTED"
   runtime_gating_features_unlisted \
