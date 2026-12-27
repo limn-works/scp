@@ -753,10 +753,32 @@ fn accessors_return_built_fields() -> TestResult {
 // `contested_branches` (§5.12.3.1, "Contested branches"; SCP-403)
 // ---------------------------------------------------------------------------
 
+/// `count` one-event key-event frames, each the head event of a distinct
+/// branch of one identity after event 1, in ascending byte order of their
+/// head digests: the order the field gives one position's branches.
+fn ascending_heads(count: u8) -> TestResult<Vec<Vec<u8>>> {
+    let prefix = crate::test_kel::incept(1, 2, 3)?.rotate(10)?;
+    let mut heads = (0..count)
+        .map(|seed| {
+            let branch = prefix.clone().rotate(seed.wrapping_add(40))?;
+            let last = branch.units().len().saturating_sub(1);
+            let unit = branch.units().get(last).ok_or("an empty log")?;
+            let frame = crate::node::key_events::encode_key_event_frame(
+                &branch.identifier,
+                u64::try_from(last)?,
+                &[unit.as_slice()],
+            )?;
+            Ok((branch.head, frame))
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    heads.sort();
+    Ok(heads.into_iter().map(|(_, frame)| frame).collect())
+}
+
 /// Two branches of one identifier, in ascending order of their heads, the
 /// second carrying two frames.
 fn branches() -> TestResult<ContestedBranches> {
-    let heads = crate::context::key_positions::tests::ascending_heads(3)?;
+    let heads = ascending_heads(3)?;
     let [f0, f1, f2] = <[Vec<u8>; 3]>::try_from(heads).map_err(|_| "three frames")?;
     Ok(ContestedBranches::new(vec![(
         Identifier::from_bytes([0x31; 32]),

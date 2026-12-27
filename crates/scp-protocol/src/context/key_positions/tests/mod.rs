@@ -178,7 +178,7 @@ fn identity_x(rotations: u8) -> TestResult<Identity> {
 /// branch of X after event 5, in ascending byte order of their head
 /// digests: the order a `contested_branches` field gives one position's
 /// branches (`05-contexts.md` §5.12.3.1).
-pub(in crate::context) fn ascending_heads(count: u8) -> TestResult<Vec<Vec<u8>>> {
+fn ascending_heads(count: u8) -> TestResult<Vec<Vec<u8>>> {
     let prefix = identity_x(5)?;
     let mut heads = (0..count)
         .map(|seed| {
