@@ -316,6 +316,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_misconduct_attestation"
+path = "fuzz_targets/fuzz_misconduct_attestation.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_governance_state_value"
 path = "fuzz_targets/fuzz_governance_state_value.rs"
 test = false

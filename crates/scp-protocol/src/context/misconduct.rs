@@ -1,0 +1,303 @@
+//! The context misconduct attestation (`07-trust-validation-and-capabilities.md`
+//! §7.4.2, "Context misconduct: bytes and signature").
+//!
+//! A member that re-founds a context posts one attestation per operator its
+//! evidence names (`09-security-model.md` §9.9.3, "Re-founding" step 1). The
+//! attestation is 232 bytes at fixed widths, signed by the issuer's
+//! `#active` key in the log-anchored class (`09-security-model.md` §9.7.1).
+//! A verifier takes it as naming its operator only after its signature
+//! verifies ([`ContextMisconductAttestation::verify`]) and only beside
+//! evidence the evidence verifier accepted
+//! ([`VerifiedMisconductAttestation::names_evidence`]).
+
+use scp_crypto::p256::verify_prehash_strict;
+use scp_did::Identifier;
+use scp_kel::ResolvedState;
+use sha2::{Digest, Sha256};
+
+use super::evidence::VerifiedEvidence;
+use super::first_seen::{FirstSeenMark, FirstSeenSet};
+use super::submission::FirstSeen;
+use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
+
+/// The separator of `misconduct_digest` (`09-security-model.md` §9.18.2).
+pub const MISCONDUCT_TAG: &[u8] = b"SCP-CONTEXT-MISCONDUCT-V1:";
+
+/// The attestation's length: five 32-byte fields, `BE64(issued_at)` and a
+/// 64-byte signature.
+pub const MISCONDUCT_ATTESTATION_LEN: usize = 32 * 5 + 8 + 64;
+
+/// The signed fields of a context misconduct attestation, every field but
+/// `signature`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MisconductAttestationFields {
+    /// The re-founding member's identifier.
+    pub issuer: Identifier,
+    /// The issuer's key-state head at signing.
+    pub key_state_head: [u8; 32],
+    /// The old context's `genesis_hash`, `subject`'s first 32 bytes.
+    pub genesis_hash: [u8; 32],
+    /// The operator the evidence names, `subject`'s last 32 bytes.
+    pub operator: Identifier,
+    /// The evidence's `evidence_hash`, the attestation's `claim`.
+    pub evidence_hash: [u8; 32],
+    /// Unix seconds, read by no check.
+    pub issued_at: u64,
+}
+
+impl MisconductAttestationFields {
+    /// `misconduct_digest`: SHA-256 of [`MISCONDUCT_TAG`] ‖ `issuer` ‖
+    /// `key_state_head` ‖ `genesis_hash` ‖ `operator` ‖ `evidence_hash` ‖
+    /// `BE64(issued_at)`, the prehash the issuer's `#active` key signs.
+    #[must_use]
+    pub fn misconduct_digest(&self) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(MISCONDUCT_TAG)
+            .chain_update(self.issuer.as_bytes())
+            .chain_update(self.key_state_head)
+            .chain_update(self.genesis_hash)
+            .chain_update(self.operator.as_bytes())
+            .chain_update(self.evidence_hash)
+            .chain_update(self.issued_at.to_be_bytes())
+            .finalize()
+            .into()
+    }
+}
+
+/// Why attestation bytes were refused. No variant carries input bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MisconductDecodeError {
+    /// The bytes are not [`MISCONDUCT_ATTESTATION_LEN`] long.
+    #[error("a context misconduct attestation is 232 bytes, not {got}")]
+    Length {
+        /// The length received.
+        got: usize,
+    },
+}
+
+/// Why an attestation's signature was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MisconductVerifyError {
+    /// The issuer's key could not be read at `key_state_head`: the state is
+    /// another identity's, the head is not on its chain, or the state lists
+    /// no single `#active` key there.
+    #[error("the issuer's #active key at key_state_head: {0}")]
+    Key(AnchoredKeyError),
+    /// The issuer's log marks that `#active` key `Compromised`, and the
+    /// verifier holds no first-seen record of this attestation.
+    #[error(
+        "the issuer's #active key is Compromised from {from} and the attestation is not first-seen"
+    )]
+    CompromisedUnrecorded {
+        /// The position the `Compromised` entry names.
+        from: u64,
+    },
+    /// The signature does not verify, in low-S form, under that key.
+    #[error("the attestation's signature does not verify under the issuer's #active key")]
+    Signature,
+}
+
+/// Why a verified attestation names no operator beside the evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NamesEvidenceError {
+    /// `claim` is not the evidence's `evidence_hash`.
+    #[error("the attestation's claim is not the evidence's evidence_hash")]
+    ClaimMismatch,
+    /// `subject`'s `genesis_hash` is not the evidence's.
+    #[error("the attestation's subject names another context than the evidence")]
+    ContextMismatch,
+    /// The evidence does not attribute misconduct to `subject`'s operator.
+    #[error("the evidence names no misconduct by the attestation's operator")]
+    OperatorNotNamed,
+}
+
+/// A context misconduct attestation, read from or built as its 232 bytes.
+///
+/// It has no conversion from any other attestation type; the bytes and the
+/// signed fields are its only inputs:
+///
+/// ```compile_fail,E0277
+/// fn convert(
+///     other: scp_protocol::trust::Attestation,
+/// ) -> scp_protocol::context::misconduct::ContextMisconductAttestation {
+///     other.into()
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextMisconductAttestation {
+    fields: MisconductAttestationFields,
+    signature: [u8; 64],
+}
+
+impl ContextMisconductAttestation {
+    /// The attestation of `fields` with the issuer's `signature` over their
+    /// `misconduct_digest`. Nothing is checked until [`Self::verify`].
+    #[must_use]
+    pub const fn from_parts(fields: MisconductAttestationFields, signature: [u8; 64]) -> Self {
+        Self { fields, signature }
+    }
+
+    /// Reads the 232 bytes of §7.4.2.
+    ///
+    /// # Errors
+    ///
+    /// [`MisconductDecodeError::Length`] for any other length.
+    pub fn decode(bytes: &[u8]) -> Result<Self, MisconductDecodeError> {
+        let Ok(bytes) = <&[u8; MISCONDUCT_ATTESTATION_LEN]>::try_from(bytes) else {
+            return Err(MisconductDecodeError::Length { got: bytes.len() });
+        };
+        let (head, signature) = bytes.split_at(MISCONDUCT_ATTESTATION_LEN - 64);
+        let (fields32, issued_at) = head.split_at(32 * 5);
+        let (chunks, _) = fields32.as_chunks::<32>();
+        let [
+            issuer,
+            key_state_head,
+            genesis_hash,
+            operator,
+            evidence_hash,
+        ] = chunks
+        else {
+            return Err(MisconductDecodeError::Length { got: bytes.len() });
+        };
+        let mut at = [0u8; 8];
+        at.copy_from_slice(issued_at);
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(signature);
+        Ok(Self {
+            fields: MisconductAttestationFields {
+                issuer: Identifier::from_bytes(*issuer),
+                key_state_head: *key_state_head,
+                genesis_hash: *genesis_hash,
+                operator: Identifier::from_bytes(*operator),
+                evidence_hash: *evidence_hash,
+                issued_at: u64::from_be_bytes(at),
+            },
+            signature: sig,
+        })
+    }
+
+    /// The 232 bytes of §7.4.2.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let fields = &self.fields;
+        let mut out = Vec::with_capacity(MISCONDUCT_ATTESTATION_LEN);
+        out.extend_from_slice(fields.issuer.as_bytes());
+        out.extend_from_slice(&fields.key_state_head);
+        out.extend_from_slice(&fields.genesis_hash);
+        out.extend_from_slice(fields.operator.as_bytes());
+        out.extend_from_slice(&fields.evidence_hash);
+        out.extend_from_slice(&fields.issued_at.to_be_bytes());
+        out.extend_from_slice(&self.signature);
+        out
+    }
+
+    /// The signed fields.
+    #[must_use]
+    pub const fn fields(&self) -> &MisconductAttestationFields {
+        &self.fields
+    }
+
+    /// The issuer's signature.
+    #[must_use]
+    pub const fn signature(&self) -> &[u8; 64] {
+        &self.signature
+    }
+
+    /// Verifies the signature in the log-anchored class (§9.7.1): under the
+    /// `#active` key `issuer_state` lists `Current` at `key_state_head`, in
+    /// low-S form, over `misconduct_digest`. Where the issuer's log marks
+    /// that key `Compromised`, the signature verifies only when
+    /// `first_seen` holds this attestation's mark.
+    ///
+    /// # Errors
+    ///
+    /// [`MisconductVerifyError::Key`] when `issuer_state` is another
+    /// identity's or does not list one `#active` key at `key_state_head`;
+    /// [`MisconductVerifyError::CompromisedUnrecorded`];
+    /// [`MisconductVerifyError::Signature`].
+    pub fn verify(
+        &self,
+        issuer_state: &ResolvedState,
+        first_seen: &FirstSeenSet,
+    ) -> Result<VerifiedMisconductAttestation, MisconductVerifyError> {
+        let digest = self.fields.misconduct_digest();
+        let (key, uncompromised) = match active_at(
+            issuer_state,
+            &self.fields.issuer,
+            &self.fields.key_state_head,
+        )
+        .map_err(MisconductVerifyError::Key)?
+        {
+            AnchoredKey::Uncompromised(key) => (key, true),
+            AnchoredKey::Compromised { key, from } => {
+                if first_seen.standing(&digest) == FirstSeen::Unrecorded {
+                    return Err(MisconductVerifyError::CompromisedUnrecorded { from });
+                }
+                (key, false)
+            }
+        };
+        verify_prehash_strict(&key, &digest, &self.signature)
+            .map_err(|_| MisconductVerifyError::Signature)?;
+        Ok(VerifiedMisconductAttestation {
+            attestation: *self,
+            mark: uncompromised.then(|| FirstSeenMark::verified(digest)),
+        })
+    }
+}
+
+/// An attestation whose signature verified under the issuer's key state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedMisconductAttestation {
+    attestation: ContextMisconductAttestation,
+    mark: Option<FirstSeenMark>,
+}
+
+impl VerifiedMisconductAttestation {
+    /// The verified attestation.
+    #[must_use]
+    pub const fn attestation(&self) -> &ContextMisconductAttestation {
+        &self.attestation
+    }
+
+    /// The first-seen mark of this attestation, its `misconduct_digest`,
+    /// when it verified under a key the issuer's log does not list
+    /// `Compromised`; a member that verifies it at first sight records the
+    /// mark in its [`FirstSeenSet`].
+    #[must_use]
+    pub const fn first_seen_mark(&self) -> Option<FirstSeenMark> {
+        self.mark
+    }
+
+    /// The operator the attestation names, when it stands beside `evidence`
+    /// (§7.4.2): `claim` is the evidence's `evidence_hash`, `subject`'s
+    /// `genesis_hash` is the evidence's, and the evidence attributes
+    /// misconduct to `subject`'s operator, which
+    /// [`VerifiedEvidence::named`] lists only for record signatures under a
+    /// host key outside a `Compromised` mark or inside the verifier's own
+    /// first-seen record.
+    ///
+    /// # Errors
+    ///
+    /// [`NamesEvidenceError::ClaimMismatch`],
+    /// [`NamesEvidenceError::ContextMismatch`] and
+    /// [`NamesEvidenceError::OperatorNotNamed`], in that order.
+    pub fn names_evidence(
+        &self,
+        evidence: &VerifiedEvidence,
+    ) -> Result<Identifier, NamesEvidenceError> {
+        let fields = &self.attestation.fields;
+        if fields.evidence_hash != *evidence.evidence_hash() {
+            return Err(NamesEvidenceError::ClaimMismatch);
+        }
+        if fields.genesis_hash != *evidence.genesis_hash() {
+            return Err(NamesEvidenceError::ContextMismatch);
+        }
+        if !evidence.named().contains(&fields.operator) {
+            return Err(NamesEvidenceError::OperatorNotNamed);
+        }
+        Ok(fields.operator)
+    }
+}
+
+#[cfg(test)]
+mod tests;

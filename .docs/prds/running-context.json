@@ -3455,9 +3455,11 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/misconduct.rs",
+        "crates/scp-protocol/src/context/misconduct/tests.rs",
+        "crates/scp-protocol/tests/misconduct_attestation_surface.rs",
         "crates/scp-protocol/src/context/mod.rs",
         ".docs/specs/07-trust-validation-and-capabilities.md",
         ".docs/specs/09-security-model.md",
@@ -3466,6 +3468,8 @@
         "fuzz/Cargo.toml",
         "fuzz/README.md",
         "fuzz/fuzz_targets/fuzz_misconduct_attestation.rs",
+        "fuzz/dicts/misconduct_attestation.dict",
+        "fuzz/corpus/fuzz_misconduct_attestation/",
         ".github/workflows/fuzz.yml"
       ],
       "description": "`07-trust-validation-and-capabilities.md` §7.4.1 and §7.4.2 \"Context misconduct\" define the context misconduct attestation that a re-founding member posts at the old context's head route under `SCP-CONTEXT-MISCONDUCT-SEAL-V1` (`05-contexts.md` §5.16.7, \"Join-time key\"; `09-security-model.md` §9.9.3 step 1). The shipped `trust::Attestation` cannot carry it: its `AttestationType` has no context-misconduct member, its `subject` is a `DID` that cannot hold the 64 bytes `genesis_hash ‖ operator`, its signature is an `Ed25519Signature` where §7.4.1 names `ScpSignature`, and its signed preimage (§9.5.2, \"Attestation\", separator `SCP-ATTESTATION-V1:`) encodes `subject` as identifier text and `claim` as RFC 8785 JSON. This story fixes the attestation's bytes and signed digest in spec 07 §7.4.2, and defines, encodes and verifies the type in `scp-protocol`. RCTX-011 verifies the evidence and names its operators; RCTX-049 signs and posts the attestation through this story's digest; the head-route reader of RCTX-014 returns its raw bytes for this story's decoder. Module and file locations named here are indicators.",

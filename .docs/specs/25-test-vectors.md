@@ -3876,6 +3876,22 @@ SHA-256(contested_branches):
   0xf8f3e7982a9225be19f4da9921fab765ded39a0000211d284f71d3618508b45f
 ```
 
+### Vector 140: a context misconduct attestation
+
+A context misconduct attestation (`07-trust-validation-and-capabilities.md` §7.4.2) over Vector 109's equivocation in Vector 101's context. The issuer is the member operator, at its genesis key-state head, signing with its `#active` key, reference key 2; the subject's operator is the admin operator, whom Vector 109's proof names; `claim` is Vector 109's `evidence_hash`; `issued_at` is 1700086400.
+
+```
+misconduct_digest:
+  0x8b9c53010872ff8fb68c3e6af53dabd826c89676963b14de1c55cbe6a398c765
+signature:
+  0xb92de6dcbe19ca0fe03ff4eee62bcc4467522272e56ed55e0a0bb7e98fe886556e6031a7b08d7ef8640cf96cc2f643678371f8120d75e858d7ffde4827a68985
+attestation (232 bytes):
+  142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd407baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08
+  36fdc5571e7567818d59a3dec5de6ba1465f22322c24af575034b61fd04be9cd441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391
+  0b0af48a1e16cfc7ce8d377b1ed6f272b73e26c9d67cd3f20501ae084379ee3f0000000065554280b92de6dcbe19ca0fe03ff4eee62bcc4467522272e56ed55e
+  0a0bb7e98fe886556e6031a7b08d7ef8640cf96cc2f643678371f8120d75e858d7ffde4827a68985
+```
+
 ## 25.38 Submissions, Record Signatures, Answers and Address Records (`05-contexts.md` §5.16.5, §5.16.7)
 
 Every identifier is a fixture identifier (§25.1), named by its label, and every other 32-byte input named "fixture" is SHA-256 of `"SCP test vector "` followed by the label in quotes, as in §25.37.
