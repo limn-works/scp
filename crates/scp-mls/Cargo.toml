@@ -94,6 +94,9 @@ proptest = "1"
 # The custody signer and in-memory custody the attested-mint tests sign through.
 scp-platform = { path = "../scp-platform", features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
+# The structural test of the check-set (`leaf_checks/tests.rs`) parses
+# `leaf_checks.rs` and refuses a path outside its allowed items.
+syn = { version = "2", features = ["full", "visit"] }
 
 [lints]
 workspace = true

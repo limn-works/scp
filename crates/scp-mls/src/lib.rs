@@ -56,6 +56,9 @@
 //!   a group's own leaf by Update proposal or `UpdatePath`, each leaf carrying
 //!   a ten-field attestation signed through a custody-signer port (§9.7.1
 //!   sites 1 to 3).
+//! - [`leaf_checks`] — The receiver's check-set for an attested leaf at each
+//!   leaf-entry site, its key-state-free checks, and the sender's freshness
+//!   check (§9.7.1).
 //!
 //! See ADR-001 in `.docs/adrs/phase-1.md` for the MLS wrapper design and
 //! ADR-057 for the `scp-mls` extraction.
@@ -81,6 +84,7 @@ pub mod key_package;
 pub mod key_position_commit;
 pub mod keypackage_attestation;
 pub mod leaf_attestation;
+pub mod leaf_checks;
 mod leaf_signer;
 pub mod lifetime;
 pub mod provider;
@@ -120,6 +124,10 @@ pub use keypackage_attestation::{
 };
 pub use leaf_attestation::{
     LeafAttestation, LeafAttestationDecodeError, LeafAttestationField, LeafSignatureInvalid,
+};
+pub use leaf_checks::{
+    AddSite, LeafCheck, LeafCheckError, LeafCheckSite, SenderFreshnessError, check_attested_leaf,
+    check_leaf_key_state_free, check_sender_freshness,
 };
 
 // The MLS signing key pair appears in this crate's public op signatures
