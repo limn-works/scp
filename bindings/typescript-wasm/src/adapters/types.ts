@@ -35,20 +35,13 @@ export interface JsSocket {
 }
 
 /**
- * How a node socket ended, as the embedder reports it through
- * `nodeSocketEnded`: `"closed"` when it closed or failed, `"timeout"` when a
- * page passed the page deadline (`nodePageDeadlineMs`).
- */
-export type NodeSocketEnd = "closed" | "timeout";
-
-/**
  * The embedder's port to the browser's node sockets, which the node-list
  * refresh opens (`09-security-model.md` §9.6.3, "The fetch";
  * `crates/scp-client-wasm/src/node_list.rs`, `JsNodeSocketPort`).
  *
  * The embedder hands every frame the socket opened under `socket` receives
  * to `handleNodeFrame(socket, frame)` — never to `handleRelayFrame` — and
- * reports its end through `nodeSocketEnded(socket, end)`. The browser default
+ * reports its end through `nodeSocketEnded(socket)`. The browser default
  * is {@link WebSocketNodeSocketPort}.
  */
 export interface JsNodeSocketPort {

@@ -70,7 +70,7 @@ use scp_protocol::crypto::hpke::p256::P256Point;
 use wasm_bindgen::prelude::*;
 
 use crate::error::{WASM_INPUT_VALIDATION_CODE, map_err};
-pub use crate::node_list::{WasmNodeList, WasmNodeListRefresh, node_page_deadline_ms};
+pub use crate::node_list::{WasmNodeList, WasmNodeListRefresh};
 
 /// Initializes the browser surface.
 ///
@@ -326,7 +326,8 @@ impl WasmScpClient {
     /// # Errors
     ///
     /// [`ClientError::NodeListRefreshInFlight`] while another refresh runs,
-    /// and [`ClientError::StorageBackend`] when the state cannot be written.
+    /// [`ClientError::ClientClosed`] once the client is closed, and
+    /// [`ClientError::StorageBackend`] when the state cannot be written.
     pub fn refresh_node_list_report(
         &self,
     ) -> impl std::future::Future<Output = Result<Option<WasmNodeListRefresh>, ClientError>> + 'static
@@ -375,7 +376,8 @@ impl WasmScpClient {
             Arc::new(crate::node_list::JsNodeSocketPortAdapter::new(node_sockets));
         // The timer is built here, as the clock is: the cadence runs on the
         // browser's own task queue, never on one a caller injects.
-        let timer: std::rc::Rc<dyn NodeListTimer> = std::rc::Rc::new(crate::node_list::WasmTimer);
+        let timer: std::sync::Arc<dyn NodeListTimer> =
+            std::sync::Arc::new(crate::node_list::WasmTimer);
         Ok(Self {
             inner: map_err(ScpClient::new(ScpClientConfig {
                 signer,
@@ -396,7 +398,8 @@ impl WasmScpClient {
     ///
     /// # Errors
     ///
-    /// Rejects with `[SCP-CTX-2152]` while another refresh runs, and with
+    /// Rejects with `[SCP-CTX-2157]` while another refresh runs, with
+    /// `[SCP-CTX-2158]` once the client is closed, and with
     /// `[SCP-STORAGE-8010]` when the state cannot be written.
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = "refreshNodeList")]
@@ -434,23 +437,23 @@ impl WasmScpClient {
         )
     }
 
-    /// Reports that the node socket opened under `socket` ended: `end` is
-    /// `"closed"` when it closed or failed, and `"timeout"` when a page
-    /// passed `nodePageDeadlineMs`.
-    ///
-    /// # Errors
-    ///
-    /// Throws `[SCP-VALID-7028]` for any other `end`.
+    /// Reports that the node socket opened under `socket` closed or
+    /// failed: the page in flight on it fails, and the next page opens a
+    /// new socket. The SDK reports no deadline here; the client owns every
+    /// deadline (`09-security-model.md` §9.18.17).
     #[wasm_bindgen(js_name = "nodeSocketEnded")]
-    pub fn node_socket_ended(&self, socket: u64, end: String) -> Result<(), JsValue> {
-        let end = crate::node_list::socket_end(&end).ok_or_else(|| {
-            JsValue::from_str(&format!(
-                "[{WASM_INPUT_VALIDATION_CODE}] a node socket end is \"closed\" or \"timeout\""
-            ))
-        })?;
-        self.inner
-            .node_socket_ended(NodeSocketId::from_raw(socket), end);
-        Ok(())
+    pub fn node_socket_ended(&self, socket: u64) {
+        self.inner.node_socket_ended(NodeSocketId::from_raw(socket));
+    }
+
+    /// Closes the client's node-list reading: the refresh cadence ends, a
+    /// refresh in flight rejects with `[SCP-CTX-2158]`, every node socket
+    /// the reader opened is closed through the port, and each later
+    /// refresh rejects with `[SCP-CTX-2158]`. Closing twice does nothing
+    /// more.
+    #[wasm_bindgen(js_name = "close")]
+    pub fn close(&self) {
+        self.inner.close();
     }
 
     /// This participant's DID.
@@ -2039,7 +2042,6 @@ mod pure_wrapper_wasm_tests {
 mod node_list_wasm_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::JsFuture;
     use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -2087,16 +2089,45 @@ mod node_list_wasm_tests {
         .expect("the browser client is built")
     }
 
-    /// `refreshNodeList` resolves to `null` on a build with no pointer, and
-    /// to a report on one that carries a pointer.
+    /// `refreshNodeList` resolves to `null` on a build with no pointer. On
+    /// one that carries a pointer the cadence the client spawned at launch
+    /// may hold the refresh, so the call either resolves to a report or
+    /// rejects with `[SCP-CTX-2157]`, and never resolves to `null`.
     #[wasm_bindgen_test]
     async fn refresh_node_list_resolves_per_the_build() {
         let resolved = JsFuture::from(client().refresh_node_list()).await;
         if scp_protocol::node::NODE_LIST_POINTER.is_none() {
             assert!(resolved.expect("the refresh resolves").is_null());
-        } else {
-            assert!(!resolved.expect("the refresh resolves").is_null());
+            return;
         }
+        match resolved {
+            Ok(report) => assert!(!report.is_null(), "a pointer build reports"),
+            Err(error) => assert!(
+                error
+                    .as_string()
+                    .unwrap_or_default()
+                    .contains("[SCP-CTX-2157]"),
+                "a pointer build rejects only while the cadence refreshes"
+            ),
+        }
+    }
+
+    /// After `close`, `refreshNodeList` rejects with `[SCP-CTX-2158]`
+    /// whatever the build carries.
+    #[wasm_bindgen_test]
+    async fn a_closed_client_rejects_its_refresh() {
+        let client = client();
+        client.close();
+        let error = JsFuture::from(client.refresh_node_list())
+            .await
+            .expect_err("a closed client refreshes nothing");
+        assert!(
+            error
+                .as_string()
+                .unwrap_or_default()
+                .contains("[SCP-CTX-2158]"),
+            "the close is reported"
+        );
     }
 
     /// `nodeList` is `undefined` on a client that has adopted no list.
@@ -2125,35 +2156,9 @@ mod node_list_wasm_tests {
         );
     }
 
-    /// `nodeSocketEnded` takes `"closed"` and `"timeout"`, and refuses any
-    /// other end with `[SCP-VALID-7028]`.
+    /// `nodeSocketEnded` takes a socket id and returns.
     #[wasm_bindgen_test]
-    fn node_socket_ended_takes_two_ends() {
-        let client = client();
-        client
-            .node_socket_ended(3, "closed".to_owned())
-            .expect("closed is taken");
-        client
-            .node_socket_ended(3, "timeout".to_owned())
-            .expect("timeout is taken");
-        let err: JsValue = client
-            .node_socket_ended(3, "bogus".to_owned())
-            .expect_err("bogus is refused");
-        assert!(
-            err.as_string()
-                .unwrap_or_default()
-                .contains("[SCP-VALID-7028]"),
-            "an unknown end fails closed"
-        );
-    }
-
-    /// `nodePageDeadlineMs` is `RESOLUTION_SOURCE_DEADLINE_SECS` in
-    /// milliseconds.
-    #[wasm_bindgen_test]
-    fn node_page_deadline_is_exported() {
-        assert_eq!(
-            u64::from(node_page_deadline_ms()),
-            scp_kel::constants::RESOLUTION_SOURCE_DEADLINE_SECS * 1000
-        );
+    fn node_socket_ended_takes_a_socket() {
+        client().node_socket_ended(3);
     }
 }

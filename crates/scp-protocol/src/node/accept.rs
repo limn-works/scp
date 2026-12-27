@@ -45,8 +45,8 @@ mod walk;
 
 pub use persist::{DecodedListState, PersistedListError};
 pub use refresh::{
-    MAX_REPORTED_REFUSALS_PER_SOURCE, NoPendingPage, OperatorUnresolved, PageRequest, Refresh,
-    RefreshOutcome, RefreshRun, ShortRead,
+    MAX_REPORTED_REFUSALS_PER_SOURCE, NoPendingPage, OperatorUnresolved, PAGE_DEADLINE, PageRead,
+    PageRequest, ReadFailure, Refresh, RefreshOutcome, RefreshRun, ShortRead, WALK_DEADLINE,
 };
 pub use walk::{NodeListSource, PageBlob, PageQuery, PageWalk, SourceWalk};
 

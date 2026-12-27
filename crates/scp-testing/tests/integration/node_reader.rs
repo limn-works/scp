@@ -22,7 +22,7 @@ use scp_protocol::context::host_assignment::{HostAssignment, current_assignment}
 use scp_protocol::context::submission::HeldGenesis;
 use scp_protocol::node::{
     NodeListConfig, NodeListPointer, NodeListPointerConfig, NodeListRecord, NodeListRejection,
-    RefreshOutcome, encode_key_event_frame,
+    ReadFailure, RefreshOutcome, encode_key_event_frame,
 };
 use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key};
 use scp_relay_client::BlobLifetime;
@@ -229,7 +229,7 @@ async fn silent_source_does_not_block_refresh() -> TestResult {
             .iter()
             .any(|read| read.url == silent.url()
                 && read.routing_id == node_list_routing_id(&ctx.genesis_hash())
-                && matches!(read.failure, Some(NodeError::Timeout)))
+                && matches!(read.failure, Some(ReadFailure::Port(NodeError::Timeout))))
     );
     assert_eq!(net.node_list().map(|list| list.sequence()), Some(1));
     Ok(())

@@ -7,7 +7,7 @@ use scp_did::NodeUrl;
 use scp_platform::EncryptedStorage;
 use scp_protocol::node::{
     AcceptedNodeList, DecodedListState, NodeListPointer, NodeListRejection, NodeListSource,
-    NodeListState, PersistedListError, Refresh, RefreshRun, VerifiedServiceRecord,
+    NodeListState, PageRead, PersistedListError, Refresh, RefreshRun, VerifiedServiceRecord,
 };
 
 use super::{HeldList, NodeNetwork};
@@ -143,12 +143,28 @@ where
         let mut state = self.held();
         let mut run = RefreshRun::new(&self.list.pointer, &state);
         while let Some(request) = run.next_request() {
-            let page = self
-                .network
-                .client
-                .query_page(&request.url, request.query)
-                .await;
-            if let Err(error) = run.feed(page) {
+            // The page's deadline runs from the send and nothing extends it;
+            // the run sums each answer's time into the source's walk bound
+            // (`09-security-model.md` §9.18.17, §9.7.4.2 R9).
+            let sent = tokio::time::Instant::now();
+            let answer = tokio::time::timeout(
+                request.deadline,
+                self.network.client.query_page(&request.url, request.query),
+            )
+            .await;
+            let read = if let Ok(page) = answer {
+                PageRead::Answered {
+                    page,
+                    took: sent.elapsed(),
+                }
+            } else {
+                tracing::warn!(
+                    url = request.url.as_str(),
+                    "a node left a node-list page unanswered past its deadline"
+                );
+                PageRead::PastDeadline
+            };
+            if let Err(error) = run.feed(read) {
                 // The run named the page just read, so it takes the answer;
                 // a refusal ends the reads, and finish reports the rest short.
                 tracing::error!(%error, "the node-list refresh refused a page it named");

@@ -38,6 +38,21 @@
 //! starts it. A refresh that ends, or whose future is dropped, closes every
 //! socket it opened and leaves no page in flight.
 //!
+//! **Deadlines.** The reader owns both of a source's time bounds
+//! (`09-security-model.md` §9.18.17, §9.7.4.2 R9): it races each page
+//! against a sleep of the [`NodeListTimer`] for the deadline the
+//! [`RefreshRun`] names, started when the reader sends the query and never
+//! restarted by a frame the socket receives, and it hands the run the time
+//! each answer took, from which the run applies the walk bound. A source
+//! past either bound is dropped for that refresh with a
+//! [`scp_protocol::node::ReadFailure`]. The embedder's socket port holds no
+//! timer.
+//!
+//! **Close.** [`ScpClient::close`](crate::ScpClient::close) closes the
+//! inbox: a refresh in flight fails with [`NodeListReadError::Closed`],
+//! every node socket open is closed through the port, the cadence ends
+//! before its next refresh, and every later refresh fails the same way.
+//!
 //! [`NodeListReader::from_release`] takes no pointer: it reads the build's
 //! `NODE_LIST_POINTER` through [`release_pointer`], so no production caller
 //! chooses the trust root. A build with no pointer gets
@@ -73,7 +88,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime};
@@ -85,8 +99,8 @@ use scp_kel::constants::SELF_OBSERVATION_INTERVAL;
 use scp_protocol::node::address::{AddressRefusal, Nat64Prefixes, check_global};
 use scp_protocol::node::{
     AcceptedNodeList, DecodedListState, NodeListPointer, NodeListPointerError, NodeListRejection,
-    NodeListSource, NodeListState, PageBlob, PageQuery, PersistedListError, Refresh, RefreshRun,
-    release_pointer,
+    NodeListSource, NodeListState, PageBlob, PageQuery, PageRead, PersistedListError, Refresh,
+    RefreshRun, release_pointer,
 };
 use scp_relay_client::{
     ClientMessage, DEFAULT_QUERY_LIMIT, MAX_BLOB_SIZE, NodeEvent, RelayMessage,
@@ -125,10 +139,10 @@ impl NodeSocketId {
 /// The embedder hands every frame the socket opened under a
 /// [`NodeSocketId`] receives to
 /// [`ScpClient::handle_node_frame`](crate::ScpClient::handle_node_frame)
-/// with that id, and reports the socket's end, or a page past the
-/// embedder's deadline, through
+/// with that id, and reports the socket's end through
 /// [`ScpClient::node_socket_ended`](crate::ScpClient::node_socket_ended)
-/// with that id.
+/// with that id. The port holds no timer: the client owns each page's
+/// deadline.
 pub trait NodeSocketPort: Send + Sync {
     /// Opens a socket to `url` under the id `socket`, and returns the sink
     /// that writes to it. The sink MAY buffer frames sent before the socket
@@ -187,26 +201,12 @@ pub enum NodePageError {
         count: u32,
     },
     /// The embedder reported the node's socket closed before the page's
-    /// answer.
+    /// answer, or the client was closed.
     #[error("the node's socket closed")]
     Closed,
-    /// The embedder reported the page past its deadline.
-    #[error("the node did not answer in time")]
-    Timeout,
     /// Another QUERY took the inbox before this page's answer.
     #[error("another QUERY replaced this page before its answer")]
     Superseded,
-}
-
-/// How a node socket ended, as the embedder reports it through
-/// [`ScpClient::node_socket_ended`](crate::ScpClient::node_socket_ended).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NodeSocketEnd {
-    /// The socket closed or failed.
-    Closed,
-    /// The page in flight passed the embedder's deadline; the embedder has
-    /// closed the socket.
-    Timeout,
 }
 
 /// A node socket the client holds: `sink` is `None` from the moment the
@@ -289,6 +289,9 @@ struct InboxState {
     pending: Option<PendingPage>,
     /// Whether a refresh over this inbox is running.
     refreshing: bool,
+    /// Whether the client was closed: no page is sent, and every refresh
+    /// fails, from then on.
+    closed: bool,
     next_ref: u64,
     next_socket: u64,
 }
@@ -390,30 +393,59 @@ impl NodeInbox {
     }
 
     /// Records that the socket `socket` ended: the page in flight on it
-    /// fails with `end`, and the next page to its URL opens a socket again.
-    /// An end for a socket that is not open matches nothing.
-    pub(crate) fn socket_ended(&self, socket: NodeSocketId, end: NodeSocketEnd) {
+    /// fails with [`NodePageError::Closed`], and the next page to its URL
+    /// opens a socket again. An end for a socket that is not open matches
+    /// nothing.
+    pub(crate) fn socket_ended(&self, socket: NodeSocketId) {
         let mut state = self.lock();
         state.open.retain(|_, open| open.id != socket);
-        let failure = match end {
-            NodeSocketEnd::Closed => NodePageError::Closed,
-            NodeSocketEnd::Timeout => NodePageError::Timeout,
-        };
         let waker = state
             .pending
             .as_mut()
             .filter(|page| page.answer.is_none() && page.socket == socket)
-            .and_then(|page| page.settle(Err(failure)));
+            .and_then(|page| page.settle(Err(NodePageError::Closed)));
         drop(state);
         if let Some(waker) = waker {
             waker.wake();
         }
     }
 
-    /// Starts a refresh over this inbox, or reports `false` while one runs.
-    fn begin_refresh(&self) -> bool {
+    /// Closes the inbox for good: the page in flight fails with
+    /// [`NodePageError::Closed`], and the ids of the sockets it held open
+    /// are returned for the port to close.
+    pub(crate) fn close(&self) -> Vec<NodeSocketId> {
         let mut state = self.lock();
-        !std::mem::replace(&mut state.refreshing, true)
+        state.closed = true;
+        let open = std::mem::take(&mut state.open);
+        let waker = state
+            .pending
+            .as_mut()
+            .filter(|page| page.answer.is_none())
+            .and_then(|page| page.settle(Err(NodePageError::Closed)));
+        drop(state);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        open.into_values().map(|socket| socket.id).collect()
+    }
+
+    /// Whether the client was closed.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    /// Starts a refresh over this inbox.
+    fn begin_refresh(&self) -> Result<(), NodeListReadError> {
+        let mut state = self.lock();
+        let refusal = if state.closed {
+            Some(NodeListReadError::Closed)
+        } else if std::mem::replace(&mut state.refreshing, true) {
+            Some(NodeListReadError::RefreshInFlight)
+        } else {
+            None
+        };
+        drop(state);
+        refusal.map_or(Ok(()), Err)
     }
 
     fn end_refresh(&self) {
@@ -539,6 +571,9 @@ impl NodeSocketSource {
     /// Judges `url`, sends the QUERY for `query` on its socket, and returns
     /// the `ref` the page in flight answers to.
     fn send_query(&self, url: &NodeUrl, query: PageQuery) -> Result<String, NodePageError> {
+        if self.inbox.is_closed() {
+            return Err(NodePageError::Closed);
+        }
         self.judge(url)?;
         let (socket, sink) = self.socket(url)?;
         let (ref_id, superseded) = {
@@ -584,6 +619,22 @@ impl NodeSocketSource {
         let open = std::mem::take(&mut self.inbox.lock().open);
         for socket in open.into_values() {
             self.sockets.close(socket.id);
+        }
+    }
+
+    /// Closes the inbox for good and every node socket it held open
+    /// (`ScpClient::close`).
+    pub(crate) fn shut(&self) {
+        for socket in self.inbox.close() {
+            self.sockets.close(socket);
+        }
+    }
+
+    /// The answer to the page `query` names from `url`.
+    fn page(&self, url: &NodeUrl, query: PageQuery) -> PageAnswer {
+        PageAnswer {
+            inbox: self.inbox.clone(),
+            sent: Some(self.send_query(url, query)),
         }
     }
 }
@@ -648,10 +699,30 @@ impl NodeListSource for NodeSocketSource {
         url: &NodeUrl,
         query: PageQuery,
     ) -> impl Future<Output = Result<Vec<PageBlob>, NodePageError>> + MaybeSend {
-        PageAnswer {
-            inbox: self.inbox.clone(),
-            sent: Some(self.send_query(url, query)),
+        self.page(url, query)
+    }
+}
+
+/// A page's answer raced against its deadline: `Some` with the answer, or
+/// `None` once the deadline's sleep completes first. Dropping it abandons
+/// the page.
+struct Deadlined {
+    page: PageAnswer,
+    deadline: TimerFuture,
+}
+
+impl Future for Deadlined {
+    type Output = Option<Result<Vec<PageBlob>, NodePageError>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Poll::Ready(answer) = Pin::new(&mut this.page).poll(cx) {
+            return Poll::Ready(Some(answer));
         }
+        if this.deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
     }
 }
 
@@ -671,6 +742,10 @@ pub enum NodeListReadError {
     /// (§9.6.4).
     #[error("the build's NODE_LIST_POINTER is refused: {0}")]
     ReleasePointerRefused(NodeListPointerError),
+    /// The client was closed; a refresh in flight when it closed fails with
+    /// this, and so does every later one.
+    #[error("the client was closed")]
+    Closed,
 }
 
 /// What [`NodeListReader::from_release`] takes.
@@ -747,18 +822,55 @@ impl AbsentNodeList {
     }
 }
 
+/// The thread bounds of a [`NodeListTimer`]: `Send + Sync` on native
+/// targets, none on wasm32.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait TimerBounds: Send + Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + Sync + ?Sized> TimerBounds for T {}
+/// The thread bounds of a [`NodeListTimer`]: `Send + Sync` on native
+/// targets, none on wasm32.
+#[cfg(target_arch = "wasm32")]
+pub trait TimerBounds {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> TimerBounds for T {}
+
+/// A future a [`NodeListTimer`] returns or runs.
+///
+/// It is `Send` on native targets, where a host or test may drive it from
+/// any thread, and not on wasm32, where a browser promise is not `Send` and
+/// the tab runs one thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub type TimerFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// A future a [`NodeListTimer`] returns or runs.
+///
+/// It is `Send` on native targets, where a host or test may drive it from
+/// any thread, and not on wasm32, where a browser promise is not `Send` and
+/// the tab runs one thread.
+#[cfg(target_arch = "wasm32")]
+pub type TimerFuture = Pin<Box<dyn Future<Output = ()>>>;
+
 /// The embedder's timer, which paces the client's node-list refresh
 /// (`09-security-model.md` §9.6.3 "The fetch").
 ///
-/// A browser implements it over `setTimeout` and its task queue. The client calls it from its own
-/// thread and keeps no handle to it past construction, so neither the timer
-/// nor a future it returns or takes need be `Send`.
-pub trait NodeListTimer {
+/// A browser implements it over `setTimeout`, `performance.now()` and its
+/// task queue. On native targets the timer and its futures are `Send`, and
+/// the timer `Sync`, so the client stays `Send + Sync` there; on wasm32
+/// neither need be, as a browser promise is not `Send` and the tab runs one
+/// thread ([`TimerBounds`]). The reader times each page with it:
+/// [`Self::sleep`] is the page's deadline, and two readings of
+/// [`Self::now`] measure how long its answer took.
+pub trait NodeListTimer: TimerBounds {
     /// A future that completes `duration` after the call.
-    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()>>>;
+    fn sleep(&self, duration: Duration) -> TimerFuture;
+
+    /// Time since a fixed origin of this timer that never goes back and
+    /// that a step of the wall clock does not move; only the difference of
+    /// two readings means anything.
+    fn now(&self) -> Duration;
 
     /// Runs `task` to completion on the embedder's task queue.
-    fn spawn(&self, task: Pin<Box<dyn Future<Output = ()>>>);
+    fn spawn(&self, task: TimerFuture);
 
     /// Receives the failure of a refresh the cadence ran, which no caller
     /// awaits; the reader keeps the state it held, and the next interval
@@ -768,19 +880,21 @@ pub trait NodeListTimer {
 
 /// The client's refresh cadence over `reader`: one refresh now, then one
 /// after each `SELF_OBSERVATION_INTERVAL`, until the client that holds the
-/// reader drops it. A failed refresh reaches `timer`'s
+/// reader drops it or is closed. A failed refresh reaches `timer`'s
 /// [`NodeListTimer::refresh_failed`].
-pub fn cadence(
-    reader: Weak<NodeListReader>,
-    timer: Rc<dyn NodeListTimer>,
-) -> Pin<Box<dyn Future<Output = ()>>> {
+pub fn cadence(reader: Weak<NodeListReader>, timer: Arc<dyn NodeListTimer>) -> TimerFuture {
     Box::pin(async move {
         loop {
             let Some(held) = reader.upgrade() else {
                 return;
             };
-            if let Err(error) = held.refresh_node_list().await {
-                timer.refresh_failed(&error);
+            if held.source.inbox.is_closed() {
+                return;
+            }
+            match held.refresh_node_list(&*timer).await {
+                Ok(_) => {}
+                Err(NodeListReadError::Closed) => return,
+                Err(error) => timer.refresh_failed(&error),
             }
             drop(held);
             timer
@@ -952,7 +1066,8 @@ impl NodeListReader {
     /// Runs one refresh of the node list (`09-security-model.md` §9.6.3,
     /// "The fetch"): reads every bootstrap node and every node of the held
     /// list through the source, one page at a time as a [`RefreshRun`]
-    /// names them, runs the acceptance procedure, closes the node sockets,
+    /// names them, each raced against `timer`'s sleep for the deadline the
+    /// run names, runs the acceptance procedure, closes the node sockets,
     /// and persists the resulting state before the reader acts on it.
     /// [`ScpClient`](crate::ScpClient) runs it on every launch and once per
     /// `SELF_OBSERVATION_INTERVAL`.
@@ -960,21 +1075,35 @@ impl NodeListReader {
     /// # Errors
     ///
     /// [`NodeListReadError::RefreshInFlight`] while another refresh over the
-    /// client's node inbox runs, and [`NodeListReadError::StorageBackend`] when the state
-    /// cannot be written; the reader then keeps the state it held before
-    /// the refresh.
-    pub async fn refresh_node_list(&self) -> Result<Refresh<NodePageError>, NodeListReadError> {
-        if !self.source.inbox.begin_refresh() {
-            return Err(NodeListReadError::RefreshInFlight);
-        }
+    /// client's node inbox runs, [`NodeListReadError::Closed`] once the
+    /// client was closed, a refresh in flight then included, and
+    /// [`NodeListReadError::StorageBackend`] when the state cannot be
+    /// written; the reader then keeps the state it held before the refresh.
+    pub async fn refresh_node_list(
+        &self,
+        timer: &dyn NodeListTimer,
+    ) -> Result<Refresh<NodePageError>, NodeListReadError> {
+        self.source.inbox.begin_refresh()?;
         let _scope = RefreshScope(&self.source);
         let mut state = self.held();
         let mut run = RefreshRun::new(&self.pointer, &state);
         while let Some(request) = run.next_request() {
-            let page = self.source.query_page(&request.url, request.query).await;
+            let sent = timer.now();
+            let answer = Deadlined {
+                page: self.source.page(&request.url, request.query),
+                deadline: timer.sleep(request.deadline),
+            }
+            .await;
+            if self.source.inbox.is_closed() {
+                return Err(NodeListReadError::Closed);
+            }
+            let read = answer.map_or(PageRead::PastDeadline, |page| PageRead::Answered {
+                page,
+                took: timer.now().saturating_sub(sent),
+            });
             // The run named the page just read, so it takes the answer; a
             // refusal ends the reads, and finish reports the rest short.
-            if run.feed(page).is_err() {
+            if run.feed(read).is_err() {
                 break;
             }
         }

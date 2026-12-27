@@ -108,7 +108,7 @@ mod native_host {
             clock,
             relay_sink: sink,
             node_sockets: Arc::new(scp_client::testing::ClosedNodeSockets::default()),
-            timer: std::rc::Rc::new(scp_client::testing::ManualTimer::default()),
+            timer: std::sync::Arc::new(scp_client::testing::ManualTimer::default()),
         })
         .expect("construct fresh surface client");
         (client, conn)
@@ -132,7 +132,7 @@ mod native_host {
             clock,
             relay_sink: sink,
             node_sockets: Arc::new(scp_client::testing::ClosedNodeSockets::default()),
-            timer: std::rc::Rc::new(scp_client::testing::ManualTimer::default()),
+            timer: std::sync::Arc::new(scp_client::testing::ManualTimer::default()),
         })
         .expect("construct/restore surface client");
         (client, conn)

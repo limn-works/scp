@@ -13,7 +13,6 @@ use scp_protocol::crypto::anchored_key::FreshState;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime};
@@ -21,7 +20,7 @@ use std::time::{Duration, SystemTime};
 use scp_client::testing::{ClosedNodeSockets, ManualTimer};
 use scp_client::{
     LocalSigner, MemoryStorage, NodeListReadError, NodeListReader, NodeListReaderTestConfig,
-    NodePageError, NodeSocketEnd, NodeSocketId, NodeSocketPort, NodeSocketSource,
+    NodeListTimer, NodePageError, NodeSocketId, NodeSocketPort, NodeSocketSource,
     NodeSocketSourceConfig, RelaySink, ScpClient, ScpClientConfig, Storage,
 };
 use scp_clock::{Clock, TestClock};
@@ -35,8 +34,8 @@ use scp_protocol::context::submission::HeldGenesis;
 use scp_protocol::node::address::AddressRefusal;
 use scp_protocol::node::{
     NODE_LIST_POINTER, NodeListConfig, NodeListPointer, NodeListPointerConfig, NodeListRecord,
-    NodeListSource, NodeListState, PageBlob, PageQuery, RefreshOutcome, RefreshRun,
-    encode_key_event_frame,
+    NodeListSource, NodeListState, PAGE_DEADLINE, PageBlob, PageQuery, PageRead, ReadFailure,
+    RefreshOutcome, RefreshRun, WALK_DEADLINE, encode_key_event_frame,
 };
 use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key};
 use scp_relay_client::{ClientMessage, NodeEvent, RelayMessage};
@@ -72,6 +71,8 @@ struct Nodes {
     /// The node and routing id of every QUERY a socket took, in order.
     queries: Mutex<Vec<(String, [u8; 32])>>,
     outbox: Mutex<Vec<(NodeSocketId, Vec<u8>)>>,
+    /// The nodes that answer a QUERY with one frame that answers no page.
+    stalled: Mutex<Vec<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -135,6 +136,11 @@ impl Scripted {
     fn take_outbox(&self) -> Vec<(NodeSocketId, Vec<u8>)> {
         std::mem::take(&mut *locked(&self.0.outbox))
     }
+
+    /// Makes `url` answer each QUERY with one frame that answers no page.
+    fn stall(&self, url: &str) {
+        locked(&self.0.stalled).push(url.to_owned());
+    }
 }
 
 /// The sink of one scripted socket: each QUERY it takes queues the node's
@@ -158,6 +164,11 @@ impl RelaySink for ScriptedSocket {
             return Err("the scripted node takes QUERY only".to_owned());
         };
         locked(&self.nodes.0.queries).push((self.url.clone(), routing_id));
+        if locked(&self.nodes.0.stalled).contains(&self.url) {
+            let unrelated = unrelated_frame().map_err(|e| e.to_string())?;
+            locked(&self.nodes.0.outbox).push((self.id, unrelated));
+            return Ok(());
+        }
         let limit = usize::try_from(limit.unwrap_or(100)).unwrap_or(usize::MAX);
         let page = self
             .nodes
@@ -361,7 +372,7 @@ fn browser(
         clock: Arc::new(TestClock::new(NOW_SECS)),
         relay_sink: Arc::new(NoParticipantSocket),
         node_sockets: Arc::new(ClosedNodeSockets::default()),
-        timer: std::rc::Rc::new(ManualTimer::default()),
+        timer: std::sync::Arc::new(ManualTimer::default()),
     })?;
     let reader = reader_over(&client, nodes, storage, pointer, configured)?;
     Ok((client, reader))
@@ -422,7 +433,11 @@ fn native(nodes: &Scripted, pointer: &NodeListPointer) -> TestResult<NodeListSta
         else {
             return Err("the scripted port answers at once".into());
         };
-        if run.feed(page).is_err() {
+        let read = PageRead::Answered {
+            page,
+            took: Duration::ZERO,
+        };
+        if run.feed(read).is_err() {
             break;
         }
     }
@@ -462,7 +477,11 @@ fn browser_port_refresh_adopts() -> TestResult {
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let (client, reader) = browser(&nodes, &storage, pointer.clone(), Vec::new())?;
     assert!(reader.node_list().is_none());
-    let report = drive(reader.refresh_node_list(), &client, &nodes)??;
+    let report = drive(
+        reader.refresh_node_list(&ManualTimer::default()),
+        &client,
+        &nodes,
+    )??;
     assert_eq!(
         report.outcome,
         RefreshOutcome::Adopted {
@@ -513,7 +532,11 @@ fn browser_port_counts_records_not_refused_blobs() -> TestResult {
 
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let (client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
-    let report = drive(reader.refresh_node_list(), &client, &nodes)??;
+    let report = drive(
+        reader.refresh_node_list(&ManualTimer::default()),
+        &client,
+        &nodes,
+    )??;
     assert_eq!(
         report.outcome,
         RefreshOutcome::Adopted {
@@ -567,16 +590,20 @@ fn browser_refuses_literal_before_open() -> TestResult {
         ctx.pointer(&["ws://127.0.0.1:1/scp/v1", "ws://[64:ff9b::a00:5]/scp/v1"])?,
         Vec::new(),
     )?;
-    let report = drive(reader.refresh_node_list(), &client, &nodes)??;
+    let report = drive(
+        reader.refresh_node_list(&ManualTimer::default()),
+        &client,
+        &nodes,
+    )??;
     assert_eq!(
         report.outcome,
         RefreshOutcome::NoneAccepted { dropped: None }
     );
     assert_eq!(report.unexhausted.len(), 2);
-    assert!(
-        report.unexhausted.iter().all(|short| short.failure
-            == Some(NodePageError::Refused(AddressRefusal::NotGloballyReachable)))
-    );
+    assert!(report.unexhausted.iter().all(|short| short.failure
+        == Some(ReadFailure::Port(NodePageError::Refused(
+            AddressRefusal::NotGloballyReachable
+        )))));
     assert!(nodes.opens().is_empty());
     Ok(())
 }
@@ -652,6 +679,12 @@ fn complete_frame(ref_id: &str, count: u32) -> TestResult<Vec<u8>> {
     .to_bytes()?)
 }
 
+/// A `query_complete` EVENT for a `ref` no page carries: a frame the node
+/// socket receives that answers no page.
+fn unrelated_frame() -> TestResult<Vec<u8>> {
+    complete_frame("unrelated", 0)
+}
+
 /// An `ERR` for the page `ref_id`.
 fn err_frame(ref_id: &str) -> TestResult<Vec<u8>> {
     Ok(RelayMessage::Err {
@@ -668,8 +701,8 @@ const QUERY: PageQuery = PageQuery {
 };
 
 /// A socket the embedder reports ended fails the page in flight on it with
-/// the cause the embedder names, and a page the node answers `ERR` fails
-/// with the code; neither is read as an empty page.
+/// `Closed`, and a page the node answers `ERR` fails with the code;
+/// neither is read as an empty page.
 #[test]
 fn ended_socket_and_err_fail_the_page() -> TestResult {
     let nodes = Scripted::default();
@@ -683,16 +716,16 @@ fn ended_socket_and_err_fail_the_page() -> TestResult {
     assert!(page.as_mut().poll(&mut cx).is_pending());
     nodes.take_outbox();
     let first = nodes.last_socket()?;
-    client.node_socket_ended(first, NodeSocketEnd::Timeout);
+    client.node_socket_ended(first);
     assert_eq!(
         page.as_mut().poll(&mut cx),
-        Poll::Ready(Err(NodePageError::Timeout))
+        Poll::Ready(Err(NodePageError::Closed))
     );
 
     let mut page = pin!(reader.source().query_page(&url, QUERY));
     assert!(page.as_mut().poll(&mut cx).is_pending());
     nodes.take_outbox();
-    // The timeout ended the first socket, so the second page opened another.
+    // The end closed the first socket, so the second page opened another.
     let second = nodes.last_socket()?;
     assert_ne!(first, second);
     client.handle_node_frame(second, &err_frame("n1")?)?;
@@ -852,7 +885,7 @@ fn untaken_node_frame_reaches_no_participant_handler() -> TestResult {
     client.handle_node_frame(socket, &stray)?;
     assert!(page.as_mut().poll(&mut cx).is_pending());
     // With no page in flight the frame is dropped too.
-    client.node_socket_ended(socket, NodeSocketEnd::Closed);
+    client.node_socket_ended(socket);
     assert_eq!(
         page.as_mut().poll(&mut cx),
         Poll::Ready(Err(NodePageError::Closed))
@@ -895,7 +928,11 @@ fn a_refresh_over_two_sources_opens_each_once() -> TestResult {
     }
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let (client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE, NODE_B])?, Vec::new())?;
-    let report = drive(reader.refresh_node_list(), &client, &nodes)??;
+    let report = drive(
+        reader.refresh_node_list(&ManualTimer::default()),
+        &client,
+        &nodes,
+    )??;
     assert_eq!(
         report.outcome,
         RefreshOutcome::Adopted {
@@ -959,7 +996,7 @@ fn a_closed_sockets_end_leaves_the_new_socket_alone() -> TestResult {
     nodes.take_outbox();
     let open = nodes.last_socket()?;
     assert_ne!(open, closed);
-    client.node_socket_ended(closed, NodeSocketEnd::Closed);
+    client.node_socket_ended(closed);
     assert!(page.as_mut().poll(&mut cx).is_pending());
     client.handle_node_frame(open, &complete_frame("n1", 0)?)?;
     assert_eq!(page.as_mut().poll(&mut cx), Poll::Ready(Ok(Vec::new())));
@@ -1027,12 +1064,13 @@ fn two_readers_over_one_client_run_one_refresh() -> TestResult {
     let (client, first) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
     let second = reader_over(&client, &nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
     let mut cx = Context::from_waker(Waker::noop());
+    let idle = ManualTimer::default();
 
-    let mut refresh = pin!(first.refresh_node_list());
+    let mut refresh = pin!(first.refresh_node_list(&idle));
     assert!(refresh.as_mut().poll(&mut cx).is_pending());
     let queries = locked(&nodes.0.queries).len();
     assert!(matches!(
-        pin!(second.refresh_node_list()).poll(&mut cx),
+        pin!(second.refresh_node_list(&idle)).poll(&mut cx),
         Poll::Ready(Err(NodeListReadError::RefreshInFlight))
     ));
     assert_eq!(nodes.opens(), vec![NODE.to_owned()]);
@@ -1066,9 +1104,10 @@ fn a_dropped_refresh_closes_its_sockets() -> TestResult {
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let (client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
     let mut cx = Context::from_waker(Waker::noop());
+    let idle = ManualTimer::default();
 
     {
-        let mut refresh = pin!(reader.refresh_node_list());
+        let mut refresh = pin!(reader.refresh_node_list(&idle));
         assert!(refresh.as_mut().poll(&mut cx).is_pending());
     }
     let dropped = nodes.last_socket()?;
@@ -1077,7 +1116,7 @@ fn a_dropped_refresh_closes_its_sockets() -> TestResult {
     let late = nodes.take_outbox();
     assert!(late.len() > 1);
 
-    let mut refresh = pin!(reader.refresh_node_list());
+    let mut refresh = pin!(reader.refresh_node_list(&idle));
     assert!(refresh.as_mut().poll(&mut cx).is_pending());
     for (socket, frame) in late {
         assert_eq!(socket, dropped);
@@ -1110,11 +1149,19 @@ fn a_refused_literal_in_an_adopted_record_reaches_no_socket() -> TestResult {
     serve_node(&nodes, &ctx, &a, &[LOOPBACK, LISTED_A])?;
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let (client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
-    drive(reader.refresh_node_list(), &client, &nodes)??;
+    drive(
+        reader.refresh_node_list(&ManualTimer::default()),
+        &client,
+        &nodes,
+    )??;
     let list = reader.node_list().ok_or("nothing adopted")?;
     assert!(list.urls().iter().any(|url| url.as_str() == LOOPBACK));
 
-    let report = drive(reader.refresh_node_list(), &client, &nodes)??;
+    let report = drive(
+        reader.refresh_node_list(&ManualTimer::default()),
+        &client,
+        &nodes,
+    )??;
     assert!(!nodes.opens().iter().any(|url| url == LOOPBACK));
     assert!(
         report
@@ -1122,7 +1169,9 @@ fn a_refused_literal_in_an_adopted_record_reaches_no_socket() -> TestResult {
             .iter()
             .any(|short| short.url.as_str() == LOOPBACK
                 && short.failure
-                    == Some(NodePageError::Refused(AddressRefusal::NotGloballyReachable)))
+                    == Some(ReadFailure::Port(NodePageError::Refused(
+                        AddressRefusal::NotGloballyReachable
+                    ))))
     );
     Ok(())
 }
@@ -1152,7 +1201,7 @@ impl NodeSocketPort for Misbehaving {
                 let client = locked(&self.client)
                     .clone()
                     .ok_or("no client to report to")?;
-                client.node_socket_ended(socket, NodeSocketEnd::Closed);
+                client.node_socket_ended(socket);
                 Ok(sink)
             }
             Some(FirstOpen::Fails) => Err("the embedder opened no socket".to_owned()),
@@ -1180,7 +1229,7 @@ fn misbehaving(
         clock: Arc::clone(&clock),
         relay_sink: Arc::new(NoParticipantSocket),
         node_sockets: Arc::new(ClosedNodeSockets::default()),
-        timer: std::rc::Rc::new(ManualTimer::default()),
+        timer: std::sync::Arc::new(ManualTimer::default()),
     })?);
     let port = Arc::new(Misbehaving {
         nodes: nodes.clone(),
@@ -1230,7 +1279,11 @@ fn an_end_reported_inside_open_fails_the_page_closed() -> TestResult {
     assert_eq!(nodes.closes(), vec![ended]);
     assert!(locked(&nodes.0.queries).is_empty());
 
-    let report = drive(reader.refresh_node_list(), &client, &nodes)??;
+    let report = drive(
+        reader.refresh_node_list(&ManualTimer::default()),
+        &client,
+        &nodes,
+    )??;
     assert_eq!(
         report.outcome,
         RefreshOutcome::Adopted {
@@ -1275,7 +1328,7 @@ fn an_open_that_fails_leaves_no_entry() -> TestResult {
 /// refresh cadence runs on `timer`.
 fn cadenced(
     nodes: &Scripted,
-    timer: &Rc<ManualTimer>,
+    timer: &Arc<ManualTimer>,
     pointer: NodeListPointer,
 ) -> TestResult<ScpClient> {
     Ok(ScpClient::with_node_list_pointer(
@@ -1285,7 +1338,7 @@ fn cadenced(
             clock: Arc::new(TestClock::new(NOW_SECS)),
             relay_sink: Arc::new(NoParticipantSocket),
             node_sockets: Arc::new(nodes.clone()),
-            timer: Rc::clone(timer) as Rc<dyn scp_client::NodeListTimer>,
+            timer: Arc::clone(timer) as Arc<dyn scp_client::NodeListTimer>,
         },
         pointer,
     )?)
@@ -1319,6 +1372,16 @@ fn list_queries(nodes: &Scripted, ctx: &Ctx) -> usize {
 /// The interval the cadence must sleep between refreshes (§9.18.17).
 const INTERVAL: Duration = Duration::from_secs(scp_kel::constants::SELF_OBSERVATION_INTERVAL);
 
+/// How many sleeps of the interval the cadence asked `timer` for; the
+/// reader's page deadlines are the other sleeps.
+fn interval_sleeps(timer: &ManualTimer) -> usize {
+    timer
+        .sleeps()
+        .into_iter()
+        .filter(|sleep| *sleep == INTERVAL)
+        .count()
+}
+
 /// A client built under a pointer hands its timer one task, which queries
 /// the `scp:nls:` routing id when first polled, before the timer fires,
 /// adopts the list, and then sleeps `SELF_OBSERVATION_INTERVAL`
@@ -1333,13 +1396,13 @@ fn client_refreshes_at_launch() -> TestResult {
     let ctx = Ctx::new(&a)?;
     let nodes = Scripted::default();
     serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
-    let timer = Rc::new(ManualTimer::default());
+    let timer = Arc::new(ManualTimer::default());
     let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
     assert_eq!(timer.spawned(), 1);
     assert_eq!(list_queries(&nodes, &ctx), 0);
     assert_eq!(settle(&timer, &client, &nodes)?, 1);
     assert!(list_queries(&nodes, &ctx) >= 1);
-    assert_eq!(timer.sleeps(), vec![INTERVAL]);
+    assert_eq!(interval_sleeps(&timer), 1);
     assert_eq!(client.node_list().map(|list| list.sequence()), Some(1));
     assert!(timer.failures().is_empty());
     Ok(())
@@ -1356,7 +1419,7 @@ fn client_refreshes_each_interval() -> TestResult {
     let ctx = Ctx::new(&a)?;
     let nodes = Scripted::default();
     serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
-    let timer = Rc::new(ManualTimer::default());
+    let timer = Arc::new(ManualTimer::default());
     let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
     settle(&timer, &client, &nodes)?;
     let launch = list_queries(&nodes, &ctx);
@@ -1371,11 +1434,11 @@ fn client_refreshes_each_interval() -> TestResult {
         launch,
         "no refresh before the timer fires"
     );
-    timer.fire();
+    timer.advance(INTERVAL);
     assert_eq!(settle(&timer, &client, &nodes)?, 1);
     assert!(list_queries(&nodes, &ctx) > launch);
     assert_eq!(client.node_list().map(|list| list.sequence()), Some(2));
-    assert_eq!(timer.sleeps(), vec![INTERVAL, INTERVAL]);
+    assert_eq!(interval_sleeps(&timer), 2);
     Ok(())
 }
 
@@ -1389,13 +1452,13 @@ fn dropped_client_ends_the_cadence() -> TestResult {
     let ctx = Ctx::new(&a)?;
     let nodes = Scripted::default();
     serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
-    let timer = Rc::new(ManualTimer::default());
+    let timer = Arc::new(ManualTimer::default());
     let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
     settle(&timer, &client, &nodes)?;
     let queries = locked(&nodes.0.queries).len();
     let opens = nodes.opens().len();
     drop(client);
-    timer.fire();
+    timer.advance(INTERVAL);
     assert_eq!(timer.run(), 0);
     assert_eq!(locked(&nodes.0.queries).len(), queries);
     assert_eq!(nodes.opens().len(), opens);
@@ -1406,7 +1469,7 @@ fn dropped_client_ends_the_cadence() -> TestResult {
 /// to the timer's `refresh_failed`: with a caller's refresh in flight the
 /// cadence's is refused `RefreshInFlight`, and the cadence still sleeps
 /// the interval. A caller's second refresh meanwhile is refused with
-/// `NodeListRefreshInFlight` (SCP-CTX-2152).
+/// `NodeListRefreshInFlight` (SCP-CTX-2157).
 ///
 /// Mutant: the cadence drops the error.
 #[test]
@@ -1415,7 +1478,7 @@ fn a_cadence_failure_reaches_the_timer() -> TestResult {
     let ctx = Ctx::new(&a)?;
     let nodes = Scripted::default();
     serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
-    let timer = Rc::new(ManualTimer::default());
+    let timer = Arc::new(ManualTimer::default());
     let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
     let mut cx = Context::from_waker(Waker::noop());
     let mut manual = pin!(client.refresh_node_list());
@@ -1426,27 +1489,28 @@ fn a_cadence_failure_reaches_the_timer() -> TestResult {
     ));
     assert_eq!(timer.run(), 1);
     assert_eq!(timer.failures(), vec![NodeListReadError::RefreshInFlight]);
-    assert_eq!(timer.sleeps(), vec![INTERVAL]);
+    assert_eq!(interval_sleeps(&timer), 1);
     Ok(())
 }
 
 /// The production constructor reads the build's pointer: a build with no
 /// pointer spawns no cadence, opens no node socket, holds no list, and its
-/// refresh resolves to `None` (`09-security-model.md` §9.6.4); a build with
-/// one spawns exactly one cadence.
+/// refresh resolves to `None` (`09-security-model.md` §9.6.4) until the
+/// client is closed, and fails with `ClientClosed` after; a build with one
+/// spawns exactly one cadence.
 ///
 /// Mutant: `new` spawns the cadence for the absent state.
 #[test]
 fn absent_pointer_client_opens_no_socket() -> TestResult {
     let nodes = Scripted::default();
-    let timer = Rc::new(ManualTimer::default());
+    let timer = Arc::new(ManualTimer::default());
     let client = ScpClient::new(ScpClientConfig {
         signer: Arc::new(LocalSigner::active(DID)),
         storage: Arc::new(MemoryStorage::new()),
         clock: Arc::new(TestClock::new(NOW_SECS)),
         relay_sink: Arc::new(NoParticipantSocket),
         node_sockets: Arc::new(nodes.clone()),
-        timer: Rc::clone(&timer) as Rc<dyn scp_client::NodeListTimer>,
+        timer: Arc::clone(&timer) as Arc<dyn scp_client::NodeListTimer>,
     })?;
     if NODE_LIST_POINTER.is_some() {
         assert_eq!(timer.spawned(), 1);
@@ -1457,5 +1521,194 @@ fn absent_pointer_client_opens_no_socket() -> TestResult {
     assert!(refreshed.is_none());
     assert!(client.node_list().is_none());
     assert!(nodes.opens().is_empty());
+    client.close();
+    assert!(matches!(
+        drive(client.refresh_node_list(), &client, &nodes)?,
+        Err(scp_client::ClientError::ClientClosed)
+    ));
+    Ok(())
+}
+
+// --- the deadlines and close ---------------------------------------------
+
+/// The time a scripted node takes to answer: just inside the page deadline.
+const SLOW: Duration = Duration::from_secs(29);
+
+/// §9.18.17: a source that sends a frame answering no page inside every
+/// page deadline is dropped at the deadline counted from the send, which
+/// no received frame restarts; the refresh ends, the cadence sleeps its
+/// interval, and the next interval refreshes again.
+///
+/// Mutant: the reader restarts the page's sleep on every frame the socket
+/// receives, so the page never passes its deadline and the cadence never
+/// sleeps.
+#[test]
+fn a_source_chattering_inside_the_deadline_is_dropped_at_it() -> TestResult {
+    let ctx = Ctx::new(&op(0x10)?)?;
+    let nodes = Scripted::default();
+    nodes.stall(NODE);
+    let timer = Arc::new(ManualTimer::default());
+    let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
+    assert_eq!(settle(&timer, &client, &nodes)?, 1);
+    assert_eq!(list_queries(&nodes, &ctx), 1);
+    let socket = nodes.last_socket()?;
+    timer.advance(SLOW);
+    client.handle_node_frame(socket, &unrelated_frame()?)?;
+    timer.run();
+    assert_eq!(interval_sleeps(&timer), 0, "the page is still in flight");
+    timer.advance(PAGE_DEADLINE.saturating_sub(SLOW));
+    client.handle_node_frame(socket, &unrelated_frame()?)?;
+    assert_eq!(settle(&timer, &client, &nodes)?, 1);
+    assert_eq!(interval_sleeps(&timer), 1, "the page passed its deadline");
+    assert!(timer.failures().is_empty());
+    assert!(nodes.closes().contains(&socket));
+    timer.advance(INTERVAL);
+    settle(&timer, &client, &nodes)?;
+    assert_eq!(list_queries(&nodes, &ctx), 2, "the next interval refreshed");
+    Ok(())
+}
+
+/// §9.7.4.2 R9, §9.18.17: a source that answers each page 29 seconds after
+/// it is asked, inside the page deadline, is dropped at the walk deadline:
+/// four pages in, the fifth gets what remains of `WALK_DEADLINE` and passes
+/// it, and the walk ends unexhausted with `WalkDeadline`.
+///
+/// Mutant: the run gives every page the whole page deadline, so the walk
+/// reads every page and ends exhausted.
+#[test]
+fn a_source_slow_inside_the_deadline_is_dropped_at_the_walk_deadline() -> TestResult {
+    let ctx = Ctx::new(&op(0x10)?)?;
+    let nodes = Scripted::default();
+    let list_id = node_list_routing_id(&ctx.genesis_hash());
+    for at in 0u16..700 {
+        nodes.serve(NODE, list_id, at.to_be_bytes().to_vec());
+    }
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let (client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
+    let timer = ManualTimer::default();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut refresh = pin!(reader.refresh_node_list(&timer));
+    let mut answered = 0;
+    let report = loop {
+        if let Poll::Ready(report) = refresh.as_mut().poll(&mut cx) {
+            break report?;
+        }
+        let frames = nodes.take_outbox();
+        timer.advance(SLOW);
+        if let Poll::Ready(report) = refresh.as_mut().poll(&mut cx) {
+            break report?;
+        }
+        for (socket, frame) in frames {
+            client.handle_node_frame(socket, &frame)?;
+        }
+        answered += 1;
+        if answered > 10 {
+            return Err("the walk ran past its deadline".into());
+        }
+    };
+    assert_eq!(answered, 4);
+    assert_eq!(list_queries(&nodes, &ctx), 5);
+    // Four answered pages took 116 s, so the fifth had 4 s of the walk left.
+    assert_eq!(timer.now(), SLOW * 5);
+    assert!(SLOW * 4 < WALK_DEADLINE && SLOW * 5 > WALK_DEADLINE);
+    assert!(
+        report
+            .unexhausted
+            .iter()
+            .any(|short| short.url.as_str() == NODE
+                && short.routing_id == list_id
+                && short.exhaustion == scp_kel::SourceExhaustion::StoppedAtFetchBound
+                && short.failure == Some(ReadFailure::WalkDeadline))
+    );
+    Ok(())
+}
+
+/// `ScpClient::close` during the cadence's refresh: the refresh in flight
+/// fails `Closed`, which ends the cadence's task, the socket it opened is
+/// closed through the port, and no interval refreshes again; a caller's
+/// refresh after the close fails with `ClientClosed`.
+///
+/// Mutant: `close` closes the sockets and leaves the inbox open, so the
+/// cadence's next interval queries the node.
+#[test]
+fn closing_the_client_mid_refresh_ends_the_cadence() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(&a)?;
+    let nodes = Scripted::default();
+    serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
+    let timer = Arc::new(ManualTimer::default());
+    let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
+    assert_eq!(timer.run(), 1);
+    let socket = nodes.last_socket()?;
+    let queries = locked(&nodes.0.queries).len();
+    client.close();
+    assert_eq!(nodes.closes(), vec![socket]);
+    for (socket, frame) in nodes.take_outbox() {
+        client.handle_node_frame(socket, &frame)?;
+    }
+    assert_eq!(timer.run(), 0, "the cadence's task ended");
+    assert!(timer.failures().is_empty());
+    assert_eq!(interval_sleeps(&timer), 0);
+    timer.advance(INTERVAL);
+    assert_eq!(timer.run(), 0);
+    assert_eq!(locked(&nodes.0.queries).len(), queries);
+    assert!(client.node_list().is_none());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        pin!(client.refresh_node_list()).poll(&mut cx),
+        Poll::Ready(Err(scp_client::ClientError::ClientClosed))
+    ));
+    assert_eq!(locked(&nodes.0.queries).len(), queries);
+    Ok(())
+}
+
+/// A caller's refresh in flight when the client closes fails with
+/// `ClientClosed` and persists nothing.
+///
+/// Mutant: the reader reads the close as a failed page and finishes the
+/// refresh.
+#[test]
+fn closing_the_client_fails_a_callers_refresh() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(&a)?;
+    let nodes = Scripted::default();
+    serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
+    let timer = Arc::new(ManualTimer::default());
+    let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut manual = pin!(client.refresh_node_list());
+    assert!(manual.as_mut().poll(&mut cx).is_pending());
+    client.close();
+    assert!(matches!(
+        manual.as_mut().poll(&mut cx),
+        Poll::Ready(Err(scp_client::ClientError::ClientClosed))
+    ));
+    assert!(client.node_list().is_none());
+    assert_eq!(nodes.closes().len(), 1);
+    Ok(())
+}
+
+/// `ScpClient::close` while the cadence sleeps its interval: the interval
+/// passes and the cadence's task ends with no query sent and no socket
+/// opened.
+///
+/// Mutant: the cadence checks no close before its next refresh.
+#[test]
+fn closing_the_client_between_refreshes_ends_the_cadence() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(&a)?;
+    let nodes = Scripted::default();
+    serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
+    let timer = Arc::new(ManualTimer::default());
+    let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
+    assert_eq!(settle(&timer, &client, &nodes)?, 1);
+    let queries = locked(&nodes.0.queries).len();
+    let opens = nodes.opens().len();
+    client.close();
+    timer.advance(INTERVAL);
+    assert_eq!(timer.run(), 0);
+    assert_eq!(locked(&nodes.0.queries).len(), queries);
+    assert_eq!(nodes.opens().len(), opens);
+    assert_eq!(client.node_list().map(|list| list.sequence()), Some(1));
     Ok(())
 }

@@ -40,10 +40,6 @@ scp-clock = { path = "../scp-clock", version = "=0.1.0-beta.2" }
 scp-did = { path = "../scp-did", version = "=0.1.0-beta.2" }
 scp-protocol = { path = "../scp-protocol", version = "=0.1.0-beta.2" }
 scp-event-log = { path = "../scp-event-log", version = "=0.1.0-beta.2" }
-# `RESOLUTION_SOURCE_DEADLINE_SECS`, the node page deadline the TypeScript
-# SDK reads through `nodePageDeadlineMs` (09-security-model.md §9.18.17). A
-# wasm-safe leaf inside the ADR-057 fence.
-scp-kel = { path = "../scp-kel", version = "=0.1.0-beta.2" }
 
 # MessagePack is the codebase's name-tagged, width-/endianness-independent wire
 # form (ADR-057). The surface serializes the adder's event-log stream with it so

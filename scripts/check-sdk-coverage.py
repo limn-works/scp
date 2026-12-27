@@ -1185,9 +1185,7 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
     ("BrowserParticipant", "node_list"): {"typescript-wasm": ["nodeList"]},
     ("BrowserParticipant", "handle_node_frame"): {"typescript-wasm": ["handleNodeFrame"]},
     ("BrowserParticipant", "node_socket_ended"): {"typescript-wasm": ["nodeSocketEnded"]},
-    ("BrowserParticipant", "node_page_deadline_ms"): {
-        "typescript-wasm": ["nodePageDeadlineMs"]
-    },
+    ("BrowserParticipant", "close"): {"typescript-wasm": ["close"]},
 }
 
 

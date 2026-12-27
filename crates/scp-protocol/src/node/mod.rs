@@ -43,9 +43,10 @@ pub mod service_read;
 pub use accept::{
     AcceptedNodeList, AcceptedSigners, AdoptedStates, DecodedListState,
     MAX_REPORTED_REFUSALS_PER_SOURCE, NoPendingPage, NodeListRejection, NodeListSource,
-    NodeListState, OperatorFloor, OperatorUnresolved, PageBlob, PageQuery, PageRequest, PageWalk,
-    PendingOperator, PersistedListError, Refresh, RefreshOutcome, RefreshRun, ShortRead,
-    SignerCheck, SourceWalk, StepTwo, accept_adopted, check_own_signatures,
+    NodeListState, OperatorFloor, OperatorUnresolved, PAGE_DEADLINE, PageBlob, PageQuery, PageRead,
+    PageRequest, PageWalk, PendingOperator, PersistedListError, ReadFailure, Refresh,
+    RefreshOutcome, RefreshRun, ShortRead, SignerCheck, SourceWalk, StepTwo, WALK_DEADLINE,
+    accept_adopted, check_own_signatures,
 };
 pub use frame::{
     FramePrefixError, MAX_RECORD_FRAME_VALUE_LEN, RECORD_FRAME_PREFIX_LEN, join_frame, split_frame,
@@ -58,13 +59,12 @@ pub use kind::{
     KEY_PACKAGE_SET_FRAME_VERSION, NODE_LIST_FRAME_VERSION, NodeRecordKind, classify_node_record,
 };
 pub use list::{
-    MAX_ADDRESS_BRANCHES_PER_OPERATOR, MAX_BOOTSTRAP_NODES, MAX_NODE_LIST_RECORDS_PER_SOURCE,
-    MAX_NODE_URL_BYTES, NodeListConfig, NodeListError, NodeListField, NodeListRecord,
-    ReceivedNodeListRecord,
+    MAX_ADDRESS_BRANCHES_PER_OPERATOR, MAX_NODE_LIST_RECORDS_PER_SOURCE, NodeListConfig,
+    NodeListError, NodeListField, NodeListRecord, ReceivedNodeListRecord,
 };
 pub use pointer::{
     NODE_LIST_POINTER, NodeListPointer, NodeListPointerConfig, NodeListPointerError,
-    ReleasePointer, ReleaseRefusal, check_release, release_pointer,
+    ReleasePointer, ReleaseRefusal, check_release, release_pointer, release_pointer_of,
 };
 pub use resolve::{
     HeadProvenance, ResolutionOutcome, ResolutionQuery, ResolutionSources, ResolveCoreError,

@@ -1,25 +1,20 @@
 //! The browser node-list surface on the native host (`09-security-model.md`
 //! §9.6.3, §9.6.4): the reader arm through `from_client` over a driver under a test pointer, the
 //! report the refresh export resolves to, the held-list getter, the two
-//! node-socket inputs, and the page deadline. A `JsValue` cannot be built
+//! node-socket inputs, and the close. A `JsValue` cannot be built
 //! off wasm32, so the `Err` arms run in `src/lib.rs`'s wasm-bindgen tests.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::future::Future;
 use std::pin::pin;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use scp_client::testing::{ClosedNodeSockets, ManualTimer};
-use scp_client::{
-    LocalSigner, MemoryStorage, NodeSocketEnd, RelaySink, ScpClient, ScpClientConfig,
-};
-use scp_client_wasm::node_list::socket_end;
-use scp_client_wasm::{WasmScpClient, node_page_deadline_ms};
+use scp_client::{ClientError, LocalSigner, MemoryStorage, RelaySink, ScpClient, ScpClientConfig};
+use scp_client_wasm::WasmScpClient;
 use scp_clock::TestClock;
 use scp_did::NodeUrl;
-use scp_kel::constants::RESOLUTION_SOURCE_DEADLINE_SECS;
 use scp_protocol::node::{NodeListPointer, NodeListPointerConfig};
 use scp_relay_client::RelayMessage;
 
@@ -35,7 +30,7 @@ impl RelaySink for NoParticipantSocket {
     }
 }
 
-fn config(sockets: &Arc<ClosedNodeSockets>, timer: &Rc<ManualTimer>) -> ScpClientConfig {
+fn config(sockets: &Arc<ClosedNodeSockets>, timer: &Arc<ManualTimer>) -> ScpClientConfig {
     ScpClientConfig {
         signer: Arc::new(LocalSigner::active(
             "did:key:z6MkNodeListSurfaceFixtureAAAAAAAAAAAAAAAA",
@@ -44,7 +39,7 @@ fn config(sockets: &Arc<ClosedNodeSockets>, timer: &Rc<ManualTimer>) -> ScpClien
         clock: Arc::new(TestClock::new(1_800_000_000)),
         relay_sink: Arc::new(NoParticipantSocket),
         node_sockets: Arc::clone(sockets) as Arc<dyn scp_client::NodeSocketPort>,
-        timer: Rc::clone(timer) as Rc<dyn scp_client::NodeListTimer>,
+        timer: Arc::clone(timer) as Arc<dyn scp_client::NodeListTimer>,
     }
 }
 
@@ -74,7 +69,7 @@ fn ready<F: Future>(future: F) -> TestResult<F::Output> {
 #[test]
 fn the_pointer_arm_reports_its_refresh() -> TestResult {
     let sockets = Arc::new(ClosedNodeSockets::default());
-    let timer = Rc::new(ManualTimer::default());
+    let timer = Arc::new(ManualTimer::default());
     let client = WasmScpClient::from_client(ScpClient::with_node_list_pointer(
         config(&sockets, &timer),
         pointer()?,
@@ -91,38 +86,41 @@ fn the_pointer_arm_reports_its_refresh() -> TestResult {
 }
 
 /// `handleNodeFrame` takes a frame that decodes as a node frame and that
-/// no page awaits, and `nodeSocketEnded` takes `"closed"` for a socket the
-/// client never opened: both return without effect.
+/// no page awaits, and `nodeSocketEnded` takes a socket the client never
+/// opened: both return without effect.
 #[test]
 fn the_node_socket_inputs_take_well_formed_values() -> TestResult {
     let sockets = Arc::new(ClosedNodeSockets::default());
-    let timer = Rc::new(ManualTimer::default());
+    let timer = Arc::new(ManualTimer::default());
     let client = WasmScpClient::from_client(ScpClient::with_node_list_pointer(
         config(&sockets, &timer),
         pointer()?,
     )?);
     let pong = RelayMessage::Pong { ts: 1 }.to_bytes()?;
     assert!(client.handle_node_frame(7, pong).is_ok());
-    assert!(client.node_socket_ended(7, "closed".to_owned()).is_ok());
+    client.node_socket_ended(7);
     assert!(client.node_list().is_none());
     Ok(())
 }
 
-/// The end strings are `"closed"` and `"timeout"` and no other.
+/// `close` on the surface client: the refresh the export runs afterwards
+/// fails with `ClientClosed` (`[SCP-CTX-2158]`) and opens no socket.
+///
+/// Mutant: the export's `close` does not reach `ScpClient::close`.
 #[test]
-fn socket_end_reads_two_strings_only() {
-    assert_eq!(socket_end("closed"), Some(NodeSocketEnd::Closed));
-    assert_eq!(socket_end("timeout"), Some(NodeSocketEnd::Timeout));
-    assert_eq!(socket_end("bogus"), None);
-    assert_eq!(socket_end("Closed"), None);
-}
-
-/// The page deadline the TypeScript SDK reads is
-/// `RESOLUTION_SOURCE_DEADLINE_SECS` in milliseconds.
-#[test]
-fn the_page_deadline_is_the_resolution_source_deadline() {
-    assert_eq!(
-        u64::from(node_page_deadline_ms()),
-        RESOLUTION_SOURCE_DEADLINE_SECS * 1000
-    );
+fn a_closed_surface_client_refreshes_nothing() -> TestResult {
+    let sockets = Arc::new(ClosedNodeSockets::default());
+    let timer = Arc::new(ManualTimer::default());
+    let client = WasmScpClient::from_client(ScpClient::with_node_list_pointer(
+        config(&sockets, &timer),
+        pointer()?,
+    )?);
+    client.close();
+    assert!(matches!(
+        ready(client.refresh_node_list_report())?,
+        Err(ClientError::ClientClosed)
+    ));
+    assert_eq!(sockets.opens(), 0);
+    assert_eq!(timer.run(), 0, "the cadence's task ended");
+    Ok(())
 }

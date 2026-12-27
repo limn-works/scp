@@ -22,7 +22,7 @@ use scp_protocol::context::host_assignment::{HostAssignment, current_assignment}
 use scp_protocol::context::submission::HeldGenesis;
 use scp_protocol::node::{
     NodeListConfig, NodeListError, NodeListPointer, NodeListPointerConfig, NodeListRecord,
-    NodeListRejection, NodeListSource, PageBlob, PageQuery, PersistedListError,
+    NodeListRejection, NodeListSource, PageBlob, PageQuery, PersistedListError, ReadFailure,
     ReceivedNodeListRecord, RefreshOutcome, ShortRead, encode_key_event_frame,
 };
 use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key, point};
@@ -603,21 +603,41 @@ async fn new_holds_the_release_pointer() -> TestResult {
 
 /// A build with no pointer has no fetch view, sends no QUERY while it is
 /// built, holds no list, and a restart over the same store holds none
-/// either (`09-security-model.md` §9.6.4).
+/// either (`09-security-model.md` §9.6.4). The store holds a list a network
+/// under a test pointer adopted, and the source would answer, so a reader
+/// that read the store or sent a query would fail this test.
 ///
-/// Mutant: `from_release` loads a default pointer's state for `None`.
+/// Mutant: `from_release` loads a pointer's state for `None`, or queries
+/// the source while it is built.
 #[tokio::test]
 async fn absent_pointer_fetches_nothing() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
     let source = Source::default();
+    serve_logs(&source, NODE, &[&a])?;
+    serve_frame(
+        &source,
+        NODE,
+        &ctx,
+        ctx.record(1, &[LISTED_A, LISTED_B], &[&a])?,
+    );
     let store = store();
+    let pointed = network(&source, &store, &ctx, 1).await?;
+    fetch(&pointed)?.refresh_node_list().await?;
+    if pointed.node_list().is_none() {
+        return Err("the network under the test pointer adopted no list".into());
+    }
+    drop(pointed);
+    let asked = source.query_count();
+    assert!(asked > 0);
     let net = NodeNetwork::from_release(Arc::clone(&store), source.clone(), None).await?;
     assert!(net.node_list_fetch().is_none());
     assert!(net.node_list().is_none());
-    assert_eq!(source.query_count(), 0);
+    assert_eq!(source.query_count(), asked);
     let restarted = NodeNetwork::from_release(Arc::clone(&store), source.clone(), None).await?;
     assert!(restarted.node_list_fetch().is_none());
     assert!(restarted.node_list().is_none());
-    assert_eq!(source.query_count(), 0);
+    assert_eq!(source.query_count(), asked);
     Ok(())
 }
 
@@ -1430,8 +1450,78 @@ async fn refresh_reports_an_unreachable_source() -> TestResult {
             url: NodeUrl::new(NODE)?,
             routing_id: node_list_routing_id(&ctx.genesis_hash()),
             exhaustion: SourceExhaustion::Failed,
-            failure: Some("the node answered nothing"),
+            failure: Some(ReadFailure::Port("the node answered nothing")),
         }]
+    );
+    Ok(())
+}
+
+/// §9.18.17: a source that never answers a page is dropped at the page
+/// deadline, counted from the send, with `PageDeadline`; the refresh ends
+/// there, and the next refresh runs and is bounded the same way.
+///
+/// Mutant: the reader awaits the page with no deadline, so the refresh
+/// waits out the source's hour.
+#[tokio::test(start_paused = true)]
+async fn a_source_silent_past_the_page_deadline_is_dropped() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Source::default();
+    source.delay(NODE, std::time::Duration::from_secs(3600));
+    let net = network(&source, &store(), &ctx, 1).await?;
+    for _ in 0..2 {
+        let started = tokio::time::Instant::now();
+        let report = fetch(&net)?.refresh_node_list().await?;
+        let took = started.elapsed();
+        assert!(took >= scp_protocol::node::PAGE_DEADLINE, "{took:?}");
+        assert!(took < scp_protocol::node::PAGE_DEADLINE * 2, "{took:?}");
+        assert!(
+            report
+                .unexhausted
+                .iter()
+                .any(|read| read.url.as_str() == NODE
+                    && read.exhaustion == SourceExhaustion::Failed
+                    && read.failure == Some(ReadFailure::PageDeadline))
+        );
+    }
+    Ok(())
+}
+
+/// §9.7.4.2 R9, §9.18.17: a source that answers every page 29 seconds
+/// after it is asked, inside the page deadline, is dropped at the walk
+/// deadline: its walk ends unexhausted with `WalkDeadline`, and the
+/// refresh ends within `SOURCE_WALK_DEADLINE_SECS` of its first query.
+///
+/// Mutant: the run gives every page the whole page deadline, so the walk
+/// reads all its pages and ends exhausted.
+#[tokio::test(start_paused = true)]
+async fn a_source_slow_inside_the_page_deadline_is_dropped_at_the_walk_deadline() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Source::default();
+    let list_id = node_list_routing_id(&ctx.genesis_hash());
+    for at in 0u8..20 {
+        source.serve(NODE, list_id, vec![at]);
+    }
+    source.delay(NODE, std::time::Duration::from_secs(29));
+    let net = network(&source, &store(), &ctx, 1).await?;
+    let started = tokio::time::Instant::now();
+    let report = fetch(&net)?.refresh_node_list().await?;
+    let took = started.elapsed();
+    assert!(took >= scp_protocol::node::WALK_DEADLINE, "{took:?}");
+    assert!(
+        took < scp_protocol::node::WALK_DEADLINE + scp_protocol::node::PAGE_DEADLINE,
+        "{took:?}"
+    );
+    assert_eq!(source.queries_at(list_id), 5);
+    assert!(
+        report
+            .unexhausted
+            .iter()
+            .any(|read| read.url.as_str() == NODE
+                && read.routing_id == list_id
+                && read.exhaustion == SourceExhaustion::StoppedAtFetchBound
+                && read.failure == Some(ReadFailure::WalkDeadline))
     );
     Ok(())
 }

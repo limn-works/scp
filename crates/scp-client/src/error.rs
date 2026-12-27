@@ -207,9 +207,16 @@ pub enum ClientError {
     /// A node-list refresh over this client's node inbox is already running,
     /// from the cadence or from a caller.
     ///
-    /// Surfaced as `SCP-CTX-2152`.
+    /// Surfaced as `SCP-CTX-2157`.
     #[error("a node-list refresh is already running")]
     NodeListRefreshInFlight,
+
+    /// The client was closed (`ScpClient::close`): a node-list refresh in
+    /// flight when it closed, and every later one, fails with this.
+    ///
+    /// Surfaced as `SCP-CTX-2158`.
+    #[error("the client was closed")]
+    ClientClosed,
 }
 
 impl From<NodeListReadError> for ClientError {
@@ -220,6 +227,7 @@ impl From<NodeListReadError> for ClientError {
             NodeListReadError::ReleasePointerRefused(refusal) => {
                 Self::ReleasePointerRefused(refusal)
             }
+            NodeListReadError::Closed => Self::ClientClosed,
         }
     }
 }

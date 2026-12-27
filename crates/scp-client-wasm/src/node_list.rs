@@ -6,11 +6,13 @@
 //! `WebSocket`, and the timer the client's refresh cadence runs on.
 //!
 //! The port and the timer are wasm32-only, as every JS extern in this crate
-//! is. The two report types and the end-string validator are pure, so the
-//! native host tests read them.
+//! is. The two report types are pure, so the native host tests read them.
+//!
+//! The port holds no timer: the client's reader owns each page's deadline
+//! and each source's walk bound, and sleeps for them on [`WasmTimer`]
+//! (`09-security-model.md` §9.18.17).
 
-use scp_client::{NodePageError, NodeSocketEnd};
-use scp_kel::constants::RESOLUTION_SOURCE_DEADLINE_SECS;
+use scp_client::NodePageError;
 use scp_protocol::node::{AcceptedNodeList, Refresh, RefreshOutcome};
 use wasm_bindgen::prelude::*;
 
@@ -138,39 +140,14 @@ impl WasmNodeListRefresh {
     }
 }
 
-/// The end `end` names: `"closed"` or `"timeout"`, and nothing else.
-#[must_use]
-pub fn socket_end(end: &str) -> Option<NodeSocketEnd> {
-    match end {
-        "closed" => Some(NodeSocketEnd::Closed),
-        "timeout" => Some(NodeSocketEnd::Timeout),
-        _ => None,
-    }
-}
-
-// The deadline below fits a `u32` count of milliseconds.
-const _: () = assert!(RESOLUTION_SOURCE_DEADLINE_SECS <= u32::MAX as u64 / 1000);
-
-/// The milliseconds a node socket may take to answer one page before the
-/// embedder reports `"timeout"`.
-///
-/// It is `RESOLUTION_SOURCE_DEADLINE_SECS`
-/// (`09-security-model.md` §9.18.17), so the TypeScript SDK holds no
-/// protocol constant of its own.
-#[must_use]
-#[wasm_bindgen(js_name = "nodePageDeadlineMs")]
-pub fn node_page_deadline_ms() -> u32 {
-    u32::try_from(RESOLUTION_SOURCE_DEADLINE_SECS * 1000).unwrap_or(u32::MAX)
-}
-
 #[cfg(target_arch = "wasm32")]
 mod wasm_impl {
-    use std::future::Future;
-    use std::pin::Pin;
     use std::sync::Arc;
     use std::time::Duration;
 
-    use scp_client::{NodeListReadError, NodeListTimer, NodeSocketId, NodeSocketPort, RelaySink};
+    use scp_client::{
+        NodeListReadError, NodeListTimer, NodeSocketId, NodeSocketPort, RelaySink, TimerFuture,
+    };
     use scp_did::NodeUrl;
     use wasm_bindgen::prelude::*;
     use wasm_bindgen_futures::JsFuture;
@@ -185,7 +162,7 @@ mod wasm_impl {
         /// Opens a `WebSocket` to `url` under the id `socket`, and returns
         /// the socket's send half. The SDK hands every frame that socket
         /// receives to `handleNodeFrame(socket, frame)` and its end to
-        /// `nodeSocketEnded(socket, end)`.
+        /// `nodeSocketEnded(socket)`.
         #[wasm_bindgen(method, catch, js_name = "open")]
         fn open(this: &JsNodeSocketPort, url: String, socket: u64) -> Result<JsSocket, JsValue>;
 
@@ -195,6 +172,11 @@ mod wasm_impl {
 
         #[wasm_bindgen(js_name = "setTimeout")]
         fn set_timeout(handler: &js_sys::Function, millis: f64) -> JsValue;
+
+        /// The global `performance.now()`: milliseconds on a monotonic
+        /// clock, in a window and in a worker alike.
+        #[wasm_bindgen(js_namespace = performance, js_name = "now")]
+        fn performance_now() -> f64;
     }
 
     /// Adapts an injected [`JsNodeSocketPort`] to the client's
@@ -235,15 +217,16 @@ mod wasm_impl {
         }
     }
 
-    /// The browser timer: sleeps over the global `setTimeout`, runs tasks
-    /// with `spawn_local`, and writes a cadence failure to the console
+    /// The browser timer: sleeps over the global `setTimeout`, reads the
+    /// monotonic `performance.now()`, runs tasks with `spawn_local`, and
+    /// writes a cadence failure to the console
     /// with its code. It is built inside wasm, as `WasmClock` is, so no
     /// caller injects it.
     #[derive(Debug, Default)]
     pub struct WasmTimer;
 
     impl NodeListTimer for WasmTimer {
-        fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
+        fn sleep(&self, duration: Duration) -> TimerFuture {
             let millis = duration.as_secs_f64() * 1000.0;
             let promise = js_sys::Promise::new(&mut |resolve, _reject| {
                 drop(set_timeout(&resolve, millis));
@@ -254,7 +237,13 @@ mod wasm_impl {
             })
         }
 
-        fn spawn(&self, task: Pin<Box<dyn Future<Output = ()>>>) {
+        fn now(&self) -> Duration {
+            // `performance.now()` is finite and never negative; `max`
+            // keeps a conversion that cannot fail.
+            Duration::from_secs_f64(performance_now().max(0.0) / 1000.0)
+        }
+
+        fn spawn(&self, task: TimerFuture) {
             wasm_bindgen_futures::spawn_local(task);
         }
 

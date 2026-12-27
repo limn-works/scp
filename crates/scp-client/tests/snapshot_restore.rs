@@ -555,7 +555,7 @@ fn expect_construction_error_as(did: &str, storage: Arc<dyn Storage>) -> ClientE
         clock,
         relay_sink: Arc::new(NullSink),
         node_sockets: Arc::new(common::NoNodeSockets),
-        timer: std::rc::Rc::new(common::NoCadence),
+        timer: std::sync::Arc::new(common::NoCadence),
     }) {
         Ok(_) => panic!("construction must fail closed"),
         Err(e) => e,

@@ -1,4 +1,7 @@
 use super::*;
+use crate::node::address::AddressRefusal;
+use crate::node::governed_list::NodeListPart;
+use scp_did::{DidError, NodeEntryUrlError};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -51,7 +54,7 @@ fn release_pointer_converts_the_constant() -> TestResult {
 fn a_host_name_bootstrap_is_refused() -> TestResult {
     assert_eq!(
         refusal(&["wss://node.example/scp/v1"], 1)?,
-        NodeListPointerError::HostName { index: 0 }
+        NodeListPointerError::Bootstrap(NodeListRuleError::BootstrapHostName { index: 0 })
     );
     Ok(())
 }
@@ -79,26 +82,33 @@ fn a_local_address_bootstrap_is_refused() -> TestResult {
     ] {
         assert_eq!(
             refusal(&[url], 1)?,
-            NodeListPointerError::LocalAddress {
+            NodeListPointerError::Bootstrap(NodeListRuleError::LocalBootstrap {
                 index: 0,
                 refusal: expected
-            },
+            }),
             "{url}"
         );
     }
     Ok(())
 }
 
+/// The bootstrap refusal for a count of `count`.
+const fn count_refusal(count: usize) -> NodeListPointerError {
+    NodeListPointerError::Bootstrap(NodeListRuleError::Count {
+        part: NodeListPart::Bootstrap,
+        count,
+        min: 1,
+        max: 15,
+    })
+}
+
 /// The count rule: none and sixteen are refused, one and fifteen build.
 #[test]
 fn the_bootstrap_count_is_one_to_fifteen() -> TestResult {
-    assert_eq!(refusal(&[], 1)?, NodeListPointerError::NoBootstrap);
+    assert_eq!(refusal(&[], 1)?, count_refusal(0));
     let sixteen = public(16);
     let sixteen: Vec<&str> = sixteen.iter().map(String::as_str).collect();
-    assert_eq!(
-        refusal(&sixteen, 1)?,
-        NodeListPointerError::TooManyBootstrap { count: 16 }
-    );
+    assert_eq!(refusal(&sixteen, 1)?, count_refusal(16));
     let fifteen = public(15);
     let fifteen: Vec<&str> = fifteen.iter().map(String::as_str).collect();
     let pointer = NodeListPointer::new(config(&fifteen, 1)?)?;
@@ -119,7 +129,11 @@ fn a_url_longer_than_the_cap_is_refused() -> TestResult {
     assert_eq!(long.len(), 129);
     assert_eq!(
         refusal(&[&long], 1)?,
-        NodeListPointerError::UrlTooLong { index: 0, len: 129 }
+        NodeListPointerError::Bootstrap(NodeListRuleError::TooLong {
+            part: NodeListPart::Bootstrap,
+            index: 0,
+            len: 129
+        })
     );
     let at_cap = of_len(128);
     assert_eq!(at_cap.len(), 128);
@@ -127,19 +141,57 @@ fn a_url_longer_than_the_cap_is_refused() -> TestResult {
     Ok(())
 }
 
-/// Two URLs out of order, and one URL twice, are each refused at the
-/// second URL.
+/// Two URLs out of order, and one URL twice, are each refused with the
+/// node list's own refusal.
 #[test]
 fn bootstrap_urls_out_of_order_or_repeated_are_refused() -> TestResult {
     assert_eq!(
         refusal(&["ws://8.8.8.9/scp/v1", "ws://8.8.8.8/scp/v1"], 1)?,
-        NodeListPointerError::NotAscending { index: 1 }
+        NodeListPointerError::Bootstrap(NodeListRuleError::Order {
+            part: NodeListPart::Bootstrap
+        })
     );
     assert_eq!(
         refusal(&["ws://8.8.8.8/scp/v1", "ws://8.8.8.8/scp/v1"], 1)?,
-        NodeListPointerError::NotAscending { index: 1 }
+        NodeListPointerError::Bootstrap(NodeListRuleError::Repeated {
+            part: NodeListPart::Bootstrap
+        })
     );
     Ok(())
+}
+
+/// The pointer's bootstrap rules are the node list's: for each bootstrap
+/// set, the pointer refuses exactly where a node list with that `bootstrap`
+/// and valid entries is refused, with the same rule.
+#[test]
+fn the_pointer_applies_the_node_lists_bootstrap_rules() {
+    let entries = [
+        "wss://a.example/scp/v1",
+        "wss://b.example/scp/v1",
+        "wss://c.example/scp/v1",
+    ];
+    let sets: [&[&str]; 6] = [
+        &["ws://8.8.8.8/scp/v1"],
+        &["wss://node.example/scp/v1"],
+        &["ws://127.0.0.1/scp/v1"],
+        &["ws://8.8.8.9/scp/v1", "ws://8.8.8.8/scp/v1"],
+        &["ws://8.8.8.8/scp/v1", "ws://8.8.8.8/scp/v1"],
+        &["ws://[64:ff9b::808:808]/scp/v1", "ws://8.8.8.8/scp/v1"],
+    ];
+    for set in sets {
+        let list = super::super::governed_list::NodeList::new(&entries, set).map(|_| ());
+        let pointer = NodeListPointer::from_release(&ReleasePointer {
+            genesis_hash: GENESIS,
+            bootstrap: set,
+            min_list_sequence: 1,
+        })
+        .map(|_| ());
+        assert_eq!(
+            pointer,
+            list.map_err(NodeListPointerError::Bootstrap),
+            "{set:?}"
+        );
+    }
 }
 
 /// A `min_list_sequence` of 0 is refused; the lowest is 1.
@@ -161,16 +213,27 @@ fn the_literal_form_requires_canonical_node_urls() -> TestResult {
         bootstrap,
         min_list_sequence: 1,
     };
-    assert_eq!(
+    assert!(matches!(
         NodeListPointer::from_release(&literal(&["ws://8.8.8.8/other"])),
-        Err(NodeListPointerError::NotNodeUrl {
-            index: 0,
-            reason: NodeEntryUrlError::PathNotScpV1
-        })
-    );
+        Err(NodeListPointerError::Bootstrap(
+            NodeListRuleError::NotNodeUrl {
+                part: NodeListPart::Bootstrap,
+                index: 0,
+                source: DidError::InvalidNodeUrl {
+                    reason: NodeEntryUrlError::PathNotScpV1,
+                    ..
+                },
+            }
+        ))
+    ));
     assert_eq!(
         NodeListPointer::from_release(&literal(&["WS://8.8.8.8/scp/v1"])),
-        Err(NodeListPointerError::NotCanonical { index: 0 })
+        Err(NodeListPointerError::Bootstrap(
+            NodeListRuleError::NotCanonical {
+                part: NodeListPart::Bootstrap,
+                index: 0
+            }
+        ))
     );
     let pointer = NodeListPointer::from_release(&literal(&["ws://8.8.8.8/scp/v1"]))?;
     assert_eq!(pointer.bootstrap()[0].as_str(), "ws://8.8.8.8/scp/v1");
@@ -189,12 +252,12 @@ fn check_release_refuses_absence_and_a_refused_literal() {
     };
     assert_eq!(
         check_release(Some(&local)),
-        Err(ReleaseRefusal::Pointer(
-            NodeListPointerError::LocalAddress {
+        Err(ReleaseRefusal::Pointer(NodeListPointerError::Bootstrap(
+            NodeListRuleError::LocalBootstrap {
                 index: 0,
                 refusal: AddressRefusal::NotGloballyReachable
             }
-        ))
+        )))
     );
 }
 
@@ -208,7 +271,7 @@ fn with_any_address_skips_only_the_address_rules() -> TestResult {
     assert_eq!(pointer.bootstrap().len(), 2);
     assert_eq!(
         NodeListPointer::with_any_address(config(&[], 1)?),
-        Err(NodeListPointerError::NoBootstrap)
+        Err(count_refusal(0))
     );
     assert_eq!(
         NodeListPointer::with_any_address(config(&["ws://127.0.0.1:9/scp/v1"], 0)?),

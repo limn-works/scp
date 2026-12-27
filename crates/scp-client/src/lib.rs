@@ -110,8 +110,8 @@ pub use error::ClientError;
 pub use node_list::NodeListReaderTestConfig;
 pub use node_list::{
     AbsentNodeList, NodeInbox, NodeListReadError, NodeListReader, NodeListReaderConfig,
-    NodeListReading, NodeListTimer, NodePageError, NodeSocketEnd, NodeSocketId, NodeSocketPort,
-    NodeSocketSource, NodeSocketSourceConfig,
+    NodeListReading, NodeListTimer, NodePageError, NodeSocketId, NodeSocketPort, NodeSocketSource,
+    NodeSocketSourceConfig, TimerBounds, TimerFuture,
 };
 pub use relay_sink::RelaySink;
 pub use signer::{LocalSigner, Signer};

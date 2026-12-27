@@ -4,14 +4,15 @@
  * (`09-security-model.md` §9.6.3, "The fetch").
  *
  * Each socket's inbound frames go to `onFrame` with the id it was opened
- * under, its close or error to `onEnded(id, "closed")`, and a page that waits
- * past the deadline to `onEnded(id, "timeout")` after the port closes the
- * socket. The deadline is the wasm export `nodePageDeadlineMs()`
- * (`RESOLUTION_SOURCE_DEADLINE_SECS`), so this module holds no protocol
- * constant. A socket the client closes through {@link close} reports no end.
+ * under, and its close or error to `onEnded(id)`. The port holds no timer:
+ * the client owns each page's deadline and each source's walk bound
+ * (`09-security-model.md` §9.18.17), and closes a socket through
+ * {@link close} when it drops the source. A socket the client closes
+ * reports no end. {@link closeAll} closes every socket and detaches the
+ * handlers, so a closed port delivers nothing.
  */
 
-import type { JsNodeSocketPort, JsSocket, NodeSocketEnd } from "./types";
+import type { JsNodeSocketPort, JsSocket } from "./types";
 import type { WebSocketLike } from "./websocket-relay-socket";
 
 /** WebSocket `readyState` for an OPEN connection. */
@@ -21,14 +22,12 @@ const WS_OPEN = 1;
 export interface NodeSocketHandlers {
   /** One binary frame the socket opened under `socket` received. */
   readonly onFrame: (socket: bigint, frame: Uint8Array) => void;
-  /** The socket opened under `socket` ended. */
-  readonly onEnded: (socket: bigint, end: NodeSocketEnd) => void;
+  /** The socket opened under `socket` closed or failed. */
+  readonly onEnded: (socket: bigint) => void;
 }
 
 /** Options for {@link WebSocketNodeSocketPort}. */
 export interface WebSocketNodeSocketPortOptions {
-  /** How long a page may wait for its node, in milliseconds (`nodePageDeadlineMs()`). */
-  readonly deadlineMs: number;
   /** Creates a {@link WebSocketLike} for `url`. Defaults to the global `WebSocket`. */
   readonly createWebSocket?: (url: string) => WebSocketLike;
 }
@@ -38,7 +37,6 @@ interface NodeSocketEntry {
   readonly ws: WebSocketLike;
   /** Frames sent before the socket opened, in order. */
   readonly queued: Uint8Array[];
-  deadline: ReturnType<typeof setTimeout> | undefined;
 }
 
 function frameBytes(data: unknown): Uint8Array | undefined {
@@ -60,13 +58,12 @@ function defaultWebSocketFactory(url: string): WebSocketLike {
 }
 
 export class WebSocketNodeSocketPort implements JsNodeSocketPort {
-  readonly #deadlineMs: number;
   readonly #createWebSocket: (url: string) => WebSocketLike;
   readonly #sockets = new Map<bigint, NodeSocketEntry>();
   #handlers: NodeSocketHandlers | undefined;
+  #closed = false;
 
-  constructor(options: WebSocketNodeSocketPortOptions) {
-    this.#deadlineMs = options.deadlineMs;
+  constructor(options: WebSocketNodeSocketPortOptions = {}) {
     this.#createWebSocket = options.createWebSocket ?? defaultWebSocketFactory;
   }
 
@@ -76,13 +73,15 @@ export class WebSocketNodeSocketPort implements JsNodeSocketPort {
   }
 
   open(url: string, socket: bigint): JsSocket {
-    const handlers = this.#handlers;
-    if (!handlers) {
+    if (this.#closed) {
+      throw new Error("WebSocketNodeSocketPort is closed");
+    }
+    if (!this.#handlers) {
       throw new Error("WebSocketNodeSocketPort.open before attach");
     }
     const ws = this.#createWebSocket(url);
     ws.binaryType = "arraybuffer";
-    const entry: NodeSocketEntry = { ws, queued: [], deadline: undefined };
+    const entry: NodeSocketEntry = { ws, queued: [] };
     this.#sockets.set(socket, entry);
     ws.onopen = () => {
       for (const frame of entry.queued.splice(0)) {
@@ -92,14 +91,13 @@ export class WebSocketNodeSocketPort implements JsNodeSocketPort {
     ws.onmessage = (event) => {
       const frame = frameBytes(event.data);
       if (frame && this.#sockets.get(socket) === entry) {
-        this.#arm(socket, entry);
-        handlers.onFrame(socket, frame);
+        this.#handlers?.onFrame(socket, frame);
       }
     };
     const ended = (): void => {
       if (this.#sockets.get(socket) === entry) {
-        this.#forget(socket, entry);
-        handlers.onEnded(socket, "closed");
+        this.#sockets.delete(socket);
+        this.#handlers?.onEnded(socket);
       }
     };
     ws.onclose = ended;
@@ -109,7 +107,6 @@ export class WebSocketNodeSocketPort implements JsNodeSocketPort {
         if (this.#sockets.get(socket) !== entry) {
           throw new Error("the node socket is closed");
         }
-        this.#arm(socket, entry);
         if (ws.readyState === WS_OPEN) {
           ws.send(frame);
         } else {
@@ -122,25 +119,23 @@ export class WebSocketNodeSocketPort implements JsNodeSocketPort {
   close(socket: bigint): void {
     const entry = this.#sockets.get(socket);
     if (entry) {
-      this.#forget(socket, entry);
+      this.#sockets.delete(socket);
       entry.ws.close();
     }
   }
 
-  /** Restarts `entry`'s page deadline. */
-  #arm(socket: bigint, entry: NodeSocketEntry): void {
-    clearTimeout(entry.deadline);
-    entry.deadline = setTimeout(() => {
-      if (this.#sockets.get(socket) === entry) {
-        this.#forget(socket, entry);
-        entry.ws.close();
-        this.#handlers?.onEnded(socket, "timeout");
-      }
-    }, this.#deadlineMs);
-  }
-
-  #forget(socket: bigint, entry: NodeSocketEntry): void {
-    clearTimeout(entry.deadline);
-    this.#sockets.delete(socket);
+  /**
+   * Closes every open socket, detaches the handlers and refuses every later
+   * {@link open}: the port then holds no reference to the client and
+   * delivers no frame or end. Closing twice does nothing more.
+   */
+  closeAll(): void {
+    this.#closed = true;
+    this.#handlers = undefined;
+    const entries = [...this.#sockets.values()];
+    this.#sockets.clear();
+    for (const entry of entries) {
+      entry.ws.close();
+    }
   }
 }

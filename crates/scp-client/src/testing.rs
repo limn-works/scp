@@ -6,8 +6,9 @@
 //!
 //! [`ClosedNodeSockets`] opens no socket: every `open` fails, so a refresh
 //! over it reads no node and reports each source short. [`ManualTimer`]
-//! runs the tasks it is handed only when a test polls them, and completes a
-//! sleep only when a test fires it.
+//! runs the tasks it is handed only when a test polls them, and keeps a
+//! virtual time that moves only when a test advances it: a sleep completes
+//! once that time reaches its end.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -18,7 +19,9 @@ use std::time::Duration;
 
 use scp_did::NodeUrl;
 
-use crate::node_list::{NodeListReadError, NodeListTimer, NodeSocketId, NodeSocketPort};
+use crate::node_list::{
+    NodeListReadError, NodeListTimer, NodeSocketId, NodeSocketPort, TimerFuture,
+};
 use crate::relay_sink::RelaySink;
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -49,7 +52,7 @@ impl NodeSocketPort for ClosedNodeSockets {
 }
 
 /// A spawned task.
-type Task = Pin<Box<dyn Future<Output = ()>>>;
+type Task = TimerFuture;
 
 #[derive(Default)]
 struct TimerState {
@@ -60,11 +63,12 @@ struct TimerState {
 }
 
 /// A timer a test drives: [`Self::run`] polls every task it was handed, and
-/// [`Self::fire`] completes the oldest sleep not yet completed.
+/// [`Self::advance`] moves its virtual time, which [`NodeListTimer::now`]
+/// reads and every sleep completes against.
 #[derive(Default)]
 pub struct ManualTimer {
     state: Mutex<TimerState>,
-    fired: Arc<AtomicUsize>,
+    now: Arc<Mutex<Duration>>,
 }
 
 impl std::fmt::Debug for ManualTimer {
@@ -91,10 +95,11 @@ impl ManualTimer {
         state.tasks.len()
     }
 
-    /// Completes the oldest sleep that has not completed, whether it has
-    /// been asked for yet or not.
-    pub fn fire(&self) {
-        self.fired.fetch_add(1, Ordering::SeqCst);
+    /// Moves the virtual time forward by `by`; every sleep whose end it
+    /// reaches completes when its task is next polled.
+    pub fn advance(&self, by: Duration) {
+        let mut now = locked(&self.now);
+        *now = now.saturating_add(by);
     }
 
     /// How many tasks this timer was handed.
@@ -116,18 +121,18 @@ impl ManualTimer {
     }
 }
 
-/// One sleep of a [`ManualTimer`]: it completes once the timer has fired
-/// as many times as its place in the order of sleeps.
+/// One sleep of a [`ManualTimer`]: it completes once the timer's virtual
+/// time reaches `until`.
 struct ManualSleep {
-    fired: Arc<AtomicUsize>,
-    ticket: usize,
+    now: Arc<Mutex<Duration>>,
+    until: Duration,
 }
 
 impl Future for ManualSleep {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
-        if self.fired.load(Ordering::SeqCst) >= self.ticket {
+        if *locked(&self.now) >= self.until {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -136,19 +141,19 @@ impl Future for ManualSleep {
 }
 
 impl NodeListTimer for ManualTimer {
-    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
-        let ticket = {
-            let mut state = locked(&self.state);
-            state.sleeps.push(duration);
-            state.sleeps.len()
-        };
+    fn sleep(&self, duration: Duration) -> TimerFuture {
+        locked(&self.state).sleeps.push(duration);
         Box::pin(ManualSleep {
-            fired: Arc::clone(&self.fired),
-            ticket,
+            now: Arc::clone(&self.now),
+            until: locked(&self.now).saturating_add(duration),
         })
     }
 
-    fn spawn(&self, task: Pin<Box<dyn Future<Output = ()>>>) {
+    fn now(&self) -> Duration {
+        *locked(&self.now)
+    }
+
+    fn spawn(&self, task: TimerFuture) {
         let mut state = locked(&self.state);
         state.spawned += 1;
         state.tasks.push(task);

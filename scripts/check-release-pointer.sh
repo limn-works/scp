@@ -3,90 +3,49 @@
 # (.docs/specs/09-security-model.md §9.6.4).
 #
 # THE CRITERION: an SDK release carries a pointer, and its literal passes
-# NodeListPointer's constructor (every bootstrap rule of §9.6.3 "The record":
-# 1 to MAX_BOOTSTRAP_NODES URLs in strictly ascending byte order, each written
-# in its canonical form, at most MAX_NODE_URL_BYTES bytes, each host a public
-# address literal, and a min_list_sequence of 1 or more). The judgement is
-# Rust, `check_release` in crates/scp-protocol/src/node/pointer.rs, run by the
-# binary `release_pointer_gate` over the constant this build compiled; this
-# script parses no Rust source.
+# NodeListPointer's constructor (every bootstrap rule of §9.6.3 "The record",
+# which the node list's own `bootstrap_urls` applies, and a min_list_sequence
+# of 1 or more). The judgement is Rust, `check_release` in
+# crates/scp-protocol/src/node/pointer.rs; this script parses no Rust source.
 #
-# Usage:
-#   scripts/check-release-pointer.sh             judge the build's constant;
-#                                                exit 1 when refused.
-#   scripts/check-release-pointer.sh --self-test judge every fixture under
-#                                                scripts/fixtures/release-pointer/
-#                                                and exit 1 when a verdict differs
-#                                                from that case's `expect`
-#                                                (`accepted` or `refused`), or
-#                                                when no case ran.
+# It sets SCP_RELEASE_POINTER_GATE and runs the one test
+# `the_build_pointer_passes_the_release_gate` in
+# crates/scp-protocol/tests/release_pointer.rs, which with that variable set
+# asserts that the pointer this build compiled is present and accepted. The
+# fixtures under scripts/fixtures/release-pointer/ are judged by the test
+# `every_fixture_gets_the_verdict_its_rule_gives` in the same file, which the
+# Rust test job runs on every pull request.
 #
-# On main before the founding ceremony sets the constant (SCP-413), the first
-# form exits 1 with "refused: the build carries no NODE_LIST_POINTER", which
-# is the correct verdict for a build no release may ship.
+# Exit 0 when the test ran and passed; exit 1 when it failed or when the
+# filter matched no test, so a renamed test cannot pass the gate.
+#
+# On main before the founding ceremony sets the constant (SCP-413), the gate
+# exits 1 ("the release gate refuses this build: the build carries no
+# NODE_LIST_POINTER"), the correct verdict for a build no release may ship.
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
-FIXTURES="scripts/fixtures/release-pointer"
+if [[ $# -ne 0 ]]; then
+    echo "usage: $0" >&2
+    exit 2
+fi
 
-build_gate() {
-    cargo build --locked --quiet -p scp-testing --bin release_pointer_gate
-}
+TEST="the_build_pointer_passes_the_release_gate"
 
-gate_binary() {
-    local target_dir
-    target_dir="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
-    echo "$target_dir/debug/release_pointer_gate"
-}
+status=0
+output="$(SCP_RELEASE_POINTER_GATE=1 cargo test --locked -p scp-protocol --test release_pointer \
+    -- --exact "$TEST" 2>&1)" || status=$?
+printf '%s\n' "$output"
 
-case "${1:-}" in
-    "")
-        build_gate
-        exec "$(gate_binary)"
-        ;;
-    --self-test)
-        build_gate
-        gate="$(gate_binary)"
-        ran=0
-        failed=0
-        for case_dir in "$FIXTURES"/*/; do
-            case_name="$(basename "$case_dir")"
-            expect="$(tr -d '[:space:]' < "$case_dir/expect")"
-            status=0
-            verdict="$("$gate" --pointer "$case_dir/pointer.json")" || status=$?
-            case "$status" in
-                0) got="accepted" ;;
-                1) got="refused" ;;
-                *)
-                    echo "FAIL: $case_name: the gate exited $status (a fixture fault)"
-                    failed=$((failed + 1))
-                    ran=$((ran + 1))
-                    continue
-                    ;;
-            esac
-            if [[ "$got" == "$expect" ]]; then
-                echo "ok: $case_name: $verdict"
-            else
-                echo "FAIL: $case_name: expected $expect, got $verdict"
-                failed=$((failed + 1))
-            fi
-            ran=$((ran + 1))
-        done
-        if [[ "$ran" -eq 0 ]]; then
-            echo "FAIL: no fixture under $FIXTURES ran"
-            exit 1
-        fi
-        if [[ "$failed" -ne 0 ]]; then
-            echo "check-release-pointer self-test: $failed of $ran cases failed"
-            exit 1
-        fi
-        echo "check-release-pointer self-test: all $ran cases match their expect file"
-        ;;
-    *)
-        echo "usage: $0 [--self-test]" >&2
-        exit 2
-        ;;
-esac
+if [[ "$status" -ne 0 ]]; then
+    echo "check-release-pointer: FAIL: the release gate refuses this build's NODE_LIST_POINTER"
+    exit 1
+fi
+if ! grep -q "test result: ok. 1 passed" <<<"$output"; then
+    echo "check-release-pointer: FAIL: the filter $TEST ran no test"
+    exit 1
+fi
+echo "check-release-pointer: NODE_LIST_POINTER is present and accepted"

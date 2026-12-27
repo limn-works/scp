@@ -83,19 +83,28 @@ const socket = {
   },
 };
 
-// The node-list refresh opens its own sockets through this port; the browser
-// default needs the page deadline the wasm exports.
-const nodeSockets = new WebSocketNodeSocketPort({ deadlineMs: nodePageDeadlineMs() });
+// The node-list refresh opens its own sockets through this port. The client
+// owns every page deadline, so the port takes no timer.
+const nodeSockets = new WebSocketNodeSocketPort();
 
 const client = ScpBrowserClient.create({ custody, storage, socket, nodeSockets });
+// Hold the client weakly: an open node socket keeps its handlers alive.
+const held = new WeakRef(client);
 nodeSockets.attach({
-  onFrame: (id, frame) => client.handleNodeFrame(id, frame),
-  onEnded: (id, end) => client.nodeSocketEnded(id, end),
+  onFrame: (id, frame) => held.deref()?.handleNodeFrame(id, frame),
+  onEnded: (id) => held.deref()?.nodeSocketEnded(id),
 });
 
 // You own the pump:
 ws.onopen = () => client.resubscribeAll();                  // on EVERY (re)open
 ws.onmessage = (evt) => client.handleRelayFrame(new Uint8Array(evt.data as ArrayBuffer));
+
+// When you are done: the node-list cadence ends, a refresh in flight rejects
+// with SCP-CTX-2158, and the client's node sockets close. Then close the port
+// and your own socket.
+client.close();
+nodeSockets.closeAll();
+ws.close();
 ```
 
 ## Caveats (as-built)

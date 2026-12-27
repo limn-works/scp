@@ -852,22 +852,10 @@ jobs:
     if: github.event_name != 'push'
     name: Error code conformance
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: bash scripts/check-error-codes.sh
-      # The release gate on NODE_LIST_POINTER (spec 09 §9.6.4), run over its
-      # fixtures: the self-test proves the script reads every case under
-      # scripts/fixtures/release-pointer/ and gives each the verdict its
-      # `expect` file names. The release workflow's conformance job runs the
-      # gate itself over the constant. This job runs on every pull request, so
-      # a change to the script, a fixture or pointer.rs reaches it. It restores
-      # no rust-cache group: no cache writer builds scp-testing's binary in this
-      # feature set, so a restored entry would hold none of its units.
-      - uses: ./.github/actions/rust-toolchain
-      - uses: ./.github/actions/cargo-fetch
-      - name: Release pointer gate self-test
-        run: bash scripts/check-release-pointer.sh --self-test
 
   # ── Fail-closed pre-rotation (ADR-062 §Decision 6 / SCP-CAPINJECT-006) ──
   # Runs the production (no-`testing`) identity-creation paths and asserts they

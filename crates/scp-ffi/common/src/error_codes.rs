@@ -409,6 +409,16 @@ pub const IDENT_1100: &str = "SCP-IDENT-1100";
 /// format), at the number the key-event-log workstream allocated for it.
 pub const IDENT_1116: &str = "SCP-IDENT-1116";
 
+/// The build's `NODE_LIST_POINTER` breaks a bootstrap rule of
+/// `09-security-model.md` §9.6.3 "The record", or its `min_list_sequence` is
+/// 0, so the SDK does not start (§9.6.4).
+///
+/// Raised by every native bridge's client construction (`PyO3`, napi-rs,
+/// `UniFFI`) through [`crate::release_pointer::judge_build_release_pointer`],
+/// with the meaning `scp_identity::IdentityError::ReleasePointerRefused` and
+/// the browser client give it.
+pub const IDENT_1137: &str = "SCP-IDENT-1137";
+
 // -------------------------------------------------------------------------
 // Context (SCP-CTX- 2000--2999)
 // -------------------------------------------------------------------------
@@ -2453,5 +2463,6 @@ mod identity_error_code_tests {
         use scp_identity::IdentityError as I;
         assert_eq!(IDENT_1100, I::NoIndependentSubstrate.code());
         assert_eq!(IDENT_1116, I::CustodyRequired.code());
+        assert_eq!(IDENT_1137, I::ReleasePointerRefused.code());
     }
 }

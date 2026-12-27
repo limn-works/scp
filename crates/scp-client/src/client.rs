@@ -28,7 +28,6 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use openmls::prelude::KeyPackageBundle;
@@ -63,7 +62,7 @@ use crate::crypto_state::{ContextCryptoState, Inbound, RecvChannel, SenderKeyDis
 use crate::error::ClientError;
 use crate::node_list::{
     NodeInbox, NodeListReader, NodeListReaderConfig, NodeListReading, NodeListTimer, NodePageError,
-    NodeSocketEnd, NodeSocketId, NodeSocketPort, NodeSocketSource, NodeSocketSourceConfig, cadence,
+    NodeSocketId, NodeSocketPort, NodeSocketSource, NodeSocketSourceConfig, cadence,
 };
 use crate::relay_sink::RelaySink;
 use crate::signer::Signer;
@@ -249,9 +248,9 @@ pub struct ScpClientConfig {
     /// The embedder's port to the browser's node sockets, which the
     /// node-list refresh opens (`09-security-model.md` §9.6.3).
     pub node_sockets: Arc<dyn NodeSocketPort>,
-    /// The embedder's timer, which paces the node-list refresh. An `Rc`,
-    /// since the client hands it only to the cadence on its own thread.
-    pub timer: Rc<dyn NodeListTimer>,
+    /// The embedder's timer, which paces the node-list refresh and times
+    /// each node page against its deadlines.
+    pub timer: Arc<dyn NodeListTimer>,
 }
 
 /// The single-threaded SCP participant driver.
@@ -313,6 +312,9 @@ pub struct ScpClient {
     /// The node list under the build's pointer, or the absent state of a
     /// build that carries none (`09-security-model.md` §9.6.4).
     node_list: NodeListReading,
+    /// The embedder's timer, which times each node-list page and paces the
+    /// cadence.
+    timer: Arc<dyn NodeListTimer>,
 }
 
 impl ScpClient {
@@ -398,13 +400,32 @@ impl ScpClient {
             dropped_undecryptable: 0,
             node_inbox,
             node_list,
+            timer: config.timer,
         };
         client.restore_from_storage()?;
         if let NodeListReading::Pointer(reader) = &client.node_list {
-            let timer = config.timer;
-            timer.spawn(cadence(Arc::downgrade(reader), Rc::clone(&timer)));
+            client
+                .timer
+                .spawn(cadence(Arc::downgrade(reader), Arc::clone(&client.timer)));
         }
         Ok(client)
+    }
+
+    /// Closes the client's node-list reading (`09-security-model.md`
+    /// §9.6.3 "The fetch"): a refresh in flight fails with
+    /// [`ClientError::ClientClosed`], every node socket open is closed
+    /// through the [`crate::NodeSocketPort`], the cadence ends before its
+    /// next refresh, and every later refresh fails with
+    /// [`ClientError::ClientClosed`]. A client whose build carries no
+    /// pointer holds no socket and runs no cadence; its later refreshes
+    /// fail with [`ClientError::ClientClosed`] too. Calling it again
+    /// changes nothing.
+    pub fn close(&self) {
+        match &self.node_list {
+            NodeListReading::Pointer(reader) => reader.source().shut(),
+            // No reader opened a socket on this inbox, so none is returned.
+            NodeListReading::Absent(_) => drop(self.node_inbox.close()),
+        }
     }
 
     /// The node list this client holds, or `None` where it holds none or
@@ -423,8 +444,9 @@ impl ScpClient {
     /// # Errors
     ///
     /// [`ClientError::NodeListRefreshInFlight`] while another refresh runs,
-    /// and [`ClientError::StorageBackend`] when the state cannot be
-    /// written; the client then keeps the list it held.
+    /// [`ClientError::ClientClosed`] once [`Self::close`] ran, and
+    /// [`ClientError::StorageBackend`] when the state cannot be written;
+    /// the client then keeps the list it held.
     pub fn refresh_node_list(
         &self,
     ) -> impl Future<Output = Result<Option<Refresh<NodePageError>>, ClientError>> + 'static {
@@ -432,9 +454,14 @@ impl ScpClient {
             NodeListReading::Pointer(reader) => Some(Arc::clone(reader)),
             NodeListReading::Absent(_) => None,
         };
+        let timer = Arc::clone(&self.timer);
+        let closed = self.node_inbox.is_closed();
         async move {
+            if closed {
+                return Err(ClientError::ClientClosed);
+            }
             match reader {
-                Some(reader) => Ok(Some(reader.refresh_node_list().await?)),
+                Some(reader) => Ok(Some(reader.refresh_node_list(&*timer).await?)),
                 None => Ok(None),
             }
         }
@@ -486,13 +513,13 @@ impl ScpClient {
 
     /// Reports that the node socket opened under `socket` ended: the
     /// node-list page in flight on it fails with
-    /// [`crate::NodePageError::Closed`] or [`crate::NodePageError::Timeout`],
-    /// and the next page to its URL opens a socket again. The embedder calls
-    /// it when the socket closes or fails, and when a page passes the
-    /// embedder's deadline. An end for a socket the client already closed
-    /// matches nothing.
-    pub fn node_socket_ended(&self, socket: NodeSocketId, end: NodeSocketEnd) {
-        self.node_inbox.socket_ended(socket, end);
+    /// [`crate::NodePageError::Closed`], and the next page to its URL opens
+    /// a socket again. The embedder calls it when the socket closes or
+    /// fails; the client owns each page's deadline, so the embedder reports
+    /// no timeout. An end for a socket the client already closed matches
+    /// nothing.
+    pub fn node_socket_ended(&self, socket: NodeSocketId) {
+        self.node_inbox.socket_ended(socket);
     }
 
     /// This participant's DID.
@@ -2550,8 +2577,6 @@ mod received_proposal_tests {
     use scp_mls::ScpCredential;
     use scp_mls::group::{generate_key_package_with_context_params, propose_add_member_bare};
 
-    use std::rc::Rc;
-
     use super::{ScpClient, ScpClientConfig};
     use crate::testing::{ClosedNodeSockets, ManualTimer};
     use crate::{LocalSigner, MemoryStorage, RelaySink};
@@ -2577,7 +2602,7 @@ mod received_proposal_tests {
             clock,
             relay_sink: Arc::new(DroppingSink),
             node_sockets: Arc::new(ClosedNodeSockets::default()),
-            timer: Rc::new(ManualTimer::default()),
+            timer: Arc::new(ManualTimer::default()),
         })
         .expect("construct client")
     }

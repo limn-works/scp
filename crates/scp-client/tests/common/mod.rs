@@ -46,14 +46,16 @@ impl NodeSocketPort for NoNodeSockets {
 pub struct NoCadence;
 
 impl NodeListTimer for NoCadence {
-    fn sleep(
-        &self,
-        _duration: std::time::Duration,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    fn sleep(&self, _duration: std::time::Duration) -> scp_client::TimerFuture {
         Box::pin(std::future::pending())
     }
 
-    fn spawn(&self, _task: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>) {}
+    fn now(&self) -> std::time::Duration {
+        // No sleep ends, so the time never moves.
+        std::time::Duration::ZERO
+    }
+
+    fn spawn(&self, _task: scp_client::TimerFuture) {}
 
     fn refresh_failed(&self, _error: &NodeListReadError) {}
 }
@@ -106,7 +108,7 @@ impl RelayExt for Relay {
             clock,
             relay_sink: sink,
             node_sockets: Arc::new(NoNodeSockets),
-            timer: std::rc::Rc::new(NoCadence),
+            timer: std::sync::Arc::new(NoCadence),
         })
         .expect("construct client");
         Party { client, conn }
@@ -125,7 +127,7 @@ impl RelayExt for Relay {
             clock,
             relay_sink: sink,
             node_sockets: Arc::new(NoNodeSockets),
-            timer: std::rc::Rc::new(NoCadence),
+            timer: std::sync::Arc::new(NoCadence),
         })
         .expect("construct client");
         Party { client, conn }

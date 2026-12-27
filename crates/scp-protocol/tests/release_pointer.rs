@@ -1,23 +1,44 @@
-//! The release gate's fixtures (`scripts/fixtures/release-pointer/`) under
-//! the judgement the gate's binary runs, `check_release`
-//! (`09-security-model.md` §9.6.4).
+//! The release gate (`09-security-model.md` §9.6.4) and its fixtures
+//! (`scripts/fixtures/release-pointer/`), both under one judgement,
+//! `check_release`.
 //!
-//! Each case directory holds a `pointer.json`, the pointer's literal form
-//! or `null` for a build with no pointer, and an `expect` of `accepted` or
-//! `refused`. This test reads every case on every pull request, so a
-//! fixture the gate would misjudge fails here before the gate's own
-//! self-test runs.
+//! [`the_build_pointer_passes_the_release_gate`] is the gate: on every
+//! build it asserts that this build's `NODE_LIST_POINTER` is absent or
+//! accepted, and with [`RELEASE_GATE`] set, as
+//! `scripts/check-release-pointer.sh` sets it in the release workflow, it
+//! asserts that the pointer is present and accepted.
+//!
+//! Each fixture case directory holds a `pointer.json`, the pointer's
+//! literal form or `null` for a build with no pointer, and an `expect` of
+//! `accepted` or `refused`. The fixture test reads every case on every pull
+//! request.
+//!
+//! [`one_pointer_constant_and_no_caller_supplied_pointer`] parses every
+//! Rust source under `crates/` with `syn` and holds the pointer's single
+//! source: `NODE_LIST_POINTER` is declared once, in `node/pointer.rs`, no
+//! other constant or static holds a `ReleasePointer`, and no production
+//! `pub` function or `pub` struct field outside the pointer domain
+//! (`crates/scp-protocol/src/node/`) takes a pointer from its caller
+//! (`03-identity.md` §3.10.10 "Construction", `09-security-model.md`
+//! §9.6.4).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use scp_protocol::node::address::AddressRefusal;
-use scp_protocol::node::{NodeListPointerError, ReleasePointer, ReleaseRefusal, check_release};
+use scp_protocol::node::governed_list::{NodeListPart, NodeListRuleError};
+use scp_protocol::node::{
+    NODE_LIST_POINTER, NodeListPointerError, ReleasePointer, ReleaseRefusal, check_release,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// A fixture's pointer: its three fields, or `None` for `null`.
 type Fixture = Option<([u8; 32], Vec<String>, u64)>;
+
+/// The environment variable `scripts/check-release-pointer.sh` sets: with
+/// it present, the gate asserts that the build carries a pointer.
+const RELEASE_GATE: &str = "SCP_RELEASE_POINTER_GATE";
 
 /// The fixture directory, relative to the repository root.
 const FIXTURES: &str = "scripts/fixtures/release-pointer";
@@ -61,18 +82,17 @@ fn read_pointer(path: &Path) -> TestResult<Fixture> {
 /// What the judgement must give each case. The expectation comes from the
 /// rule each case breaks (§9.6.3 "The record", §9.6.4), not from the code.
 fn expected() -> BTreeMap<&'static str, Result<(), ReleaseRefusal>> {
-    let local = |refusal| {
-        Err(ReleaseRefusal::Pointer(
-            NodeListPointerError::LocalAddress { index: 0, refusal },
-        ))
+    let bootstrap = |rule| {
+        Err(ReleaseRefusal::Pointer(NodeListPointerError::Bootstrap(
+            rule,
+        )))
     };
+    let local = |refusal| bootstrap(NodeListRuleError::LocalBootstrap { index: 0, refusal });
     BTreeMap::from([
         ("absent", Err(ReleaseRefusal::Absent)),
         (
             "host-name",
-            Err(ReleaseRefusal::Pointer(NodeListPointerError::HostName {
-                index: 0,
-            })),
+            bootstrap(NodeListRuleError::BootstrapHostName { index: 0 }),
         ),
         ("loopback", local(AddressRefusal::NotGloballyReachable)),
         ("private-v4", local(AddressRefusal::NotGloballyReachable)),
@@ -82,9 +102,12 @@ fn expected() -> BTreeMap<&'static str, Result<(), ReleaseRefusal>> {
         ),
         (
             "sixteen-urls",
-            Err(ReleaseRefusal::Pointer(
-                NodeListPointerError::TooManyBootstrap { count: 16 },
-            )),
+            bootstrap(NodeListRuleError::Count {
+                part: NodeListPart::Bootstrap,
+                count: 16,
+                min: 1,
+                max: 15,
+            }),
         ),
         ("valid", Ok(())),
     ])
@@ -128,5 +151,270 @@ fn every_fixture_gets_the_verdict_its_rule_gives() -> TestResult {
         let got = check_release(literal.as_ref()).map(|_| ());
         assert_eq!(&got, verdict, "{case}");
     }
+    Ok(())
+}
+
+/// The release gate on this build's `NODE_LIST_POINTER`: absent or
+/// accepted on every build, since a literal the constructor refuses never
+/// reads as absence; present and accepted where [`RELEASE_GATE`] is set,
+/// since an SDK release carries a pointer (§9.6.4).
+#[test]
+fn the_build_pointer_passes_the_release_gate() -> TestResult {
+    let verdict = check_release(NODE_LIST_POINTER.as_ref()).map(|_| ());
+    match verdict {
+        Ok(()) => Ok(()),
+        Err(ReleaseRefusal::Absent) if std::env::var_os(RELEASE_GATE).is_none() => Ok(()),
+        Err(refusal) => Err(format!("the release gate refuses this build: {refusal}").into()),
+    }
+}
+
+// --- the pointer's single source ------------------------------------------
+
+/// The types that carry a pointer.
+const POINTER_TYPES: [&str; 3] = ["NodeListPointer", "NodeListPointerConfig", "ReleasePointer"];
+
+/// The pointer domain, whose functions take the pointer they judge or
+/// accept under.
+const POINTER_DOMAIN: &str = "crates/scp-protocol/src/node/";
+
+/// The one file that declares `NODE_LIST_POINTER`.
+const POINTER_HOME: &str = "crates/scp-protocol/src/node/pointer.rs";
+
+/// Every identifier a syntax node names.
+#[derive(Default)]
+struct Idents(Vec<String>);
+
+impl<'ast> syn::visit::Visit<'ast> for Idents {
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        self.0.push(ident.to_string());
+    }
+}
+
+/// Whether `ty` names a pointer type.
+fn names_pointer(ty: &syn::Type) -> bool {
+    let mut idents = Idents::default();
+    syn::visit::Visit::visit_type(&mut idents, ty);
+    idents
+        .0
+        .iter()
+        .any(|ident| POINTER_TYPES.contains(&ident.as_str()))
+}
+
+/// Whether `attrs` compile the item only for tests: a `cfg` that names
+/// `test` or the `testing` feature and negates nothing.
+fn test_gated(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        let syn::Meta::List(list) = &attr.meta else {
+            return false;
+        };
+        let tokens = list.tokens.to_string();
+        list.path.is_ident("cfg")
+            && !tokens.contains("not")
+            && (tokens
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == "test")
+                || tokens.contains("\"testing\""))
+    })
+}
+
+/// Whether a `fn` signature takes a pointer from its caller.
+fn takes_pointer(sig: &syn::Signature) -> bool {
+    sig.inputs.iter().any(|input| match input {
+        syn::FnArg::Typed(arg) => names_pointer(&arg.ty),
+        syn::FnArg::Receiver(_) => false,
+    })
+}
+
+/// What the scan found: where each `NODE_LIST_POINTER` and other pointer
+/// constant is declared, and each production entry that takes a pointer.
+#[derive(Default)]
+struct Scan {
+    constants: Vec<String>,
+    other_constants: Vec<String>,
+    entries: Vec<String>,
+}
+
+impl Scan {
+    fn constant(&mut self, file: &str, name: &syn::Ident, ty: &syn::Type) {
+        if name == "NODE_LIST_POINTER" {
+            self.constants.push(file.to_owned());
+        } else if names_pointer(ty) {
+            self.other_constants.push(format!("{file}: {name}"));
+        }
+    }
+
+    /// Scans `items` of `file`; `production` is false inside test-gated
+    /// code and in the pointer domain, where only constants are counted.
+    fn items(&mut self, file: &str, items: &[syn::Item], production: bool) {
+        for item in items {
+            match item {
+                syn::Item::Const(item) => self.constant(file, &item.ident, &item.ty),
+                syn::Item::Static(item) => self.constant(file, &item.ident, &item.ty),
+                syn::Item::Fn(item) => {
+                    if production
+                        && !test_gated(&item.attrs)
+                        && matches!(item.vis, syn::Visibility::Public(_))
+                        && takes_pointer(&item.sig)
+                    {
+                        self.entries.push(format!("{file}: fn {}", item.sig.ident));
+                    }
+                }
+                syn::Item::Impl(block) => {
+                    let gated = test_gated(&block.attrs);
+                    let trait_impl = block.trait_.is_some();
+                    for member in &block.items {
+                        match member {
+                            syn::ImplItem::Const(item) => {
+                                self.constant(file, &item.ident, &item.ty);
+                            }
+                            syn::ImplItem::Fn(item) => {
+                                let public =
+                                    trait_impl || matches!(item.vis, syn::Visibility::Public(_));
+                                if production
+                                    && !gated
+                                    && !test_gated(&item.attrs)
+                                    && public
+                                    && takes_pointer(&item.sig)
+                                {
+                                    self.entries
+                                        .push(format!("{file}: method {}", item.sig.ident));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                syn::Item::Trait(item) => {
+                    for member in &item.items {
+                        if let syn::TraitItem::Fn(method) = member
+                            && production
+                            && !test_gated(&item.attrs)
+                            && !test_gated(&method.attrs)
+                            && takes_pointer(&method.sig)
+                        {
+                            self.entries
+                                .push(format!("{file}: trait method {}", method.sig.ident));
+                        }
+                    }
+                }
+                syn::Item::Struct(item) => {
+                    let pointer_field = item.fields.iter().any(|field| {
+                        matches!(field.vis, syn::Visibility::Public(_)) && names_pointer(&field.ty)
+                    });
+                    if production && !test_gated(&item.attrs) && pointer_field {
+                        self.entries.push(format!("{file}: struct {}", item.ident));
+                    }
+                }
+                syn::Item::Mod(module) => {
+                    if let Some((_, inner)) = &module.content {
+                        let inner_production = production && !test_gated(&module.attrs);
+                        self.items(file, inner, inner_production);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Every `.rs` file under `dir`, recursively, in a fixed order.
+fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) -> TestResult {
+    let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(std::fs::DirEntry::path);
+    for entry in entries {
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            if path.file_name().is_some_and(|name| name == "target") {
+                continue;
+            }
+            rust_files(&path, found)?;
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            found.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Whether the file at `relative` is test code as a whole: under a
+/// `tests`, `benches` or `examples` directory, or a `tests.rs` module.
+fn test_file(relative: &str) -> bool {
+    relative
+        .split('/')
+        .any(|part| matches!(part, "tests" | "benches" | "examples" | "tests.rs"))
+}
+
+/// The pointer has one source: `NODE_LIST_POINTER`, declared once in
+/// `node/pointer.rs` and held by no other constant; no production `pub`
+/// function, method, trait method or `pub` field outside the pointer
+/// domain takes a pointer from its caller.
+///
+/// Mutants: a second `pub const NODE_LIST_POINTER` in another crate; a
+/// `pub fn new(storage, client, pointer: NodeListPointer)` outside
+/// `#[cfg(test)]`; a `pub pointer: NodeListPointer` field on a production
+/// config struct. Each one fails the scan.
+#[test]
+fn one_pointer_constant_and_no_caller_supplied_pointer() -> TestResult {
+    let root = workspace_root()?;
+    let mut files = Vec::new();
+    rust_files(&root.join("crates"), &mut files)?;
+    assert!(files.len() > 100, "the scan read {} files", files.len());
+    let mut scan = Scan::default();
+    for path in &files {
+        let relative = path
+            .strip_prefix(&root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let parsed = syn::parse_file(&std::fs::read_to_string(path)?)
+            .map_err(|error| format!("{relative}: {error}"))?;
+        let production = !test_file(&relative) && !relative.starts_with(POINTER_DOMAIN);
+        let production = production && !test_gated(&parsed.attrs);
+        scan.items(&relative, &parsed.items, production);
+    }
+    assert_eq!(scan.constants, vec![POINTER_HOME.to_owned()]);
+    assert!(
+        scan.other_constants.is_empty(),
+        "{:?}",
+        scan.other_constants
+    );
+    assert!(scan.entries.is_empty(), "{:?}", scan.entries);
+    Ok(())
+}
+
+/// The scan's three judgements on sources written to fail them, and one
+/// written to pass: the detector is fed a case that must fail.
+#[test]
+fn the_pointer_scan_refuses_each_mutant() -> TestResult {
+    let mut scan = Scan::default();
+    let mutants = syn::parse_file(
+        "pub const NODE_LIST_POINTER: Option<ReleasePointer<'static>> = None;
+         pub const SECOND: Option<ReleasePointer<'static>> = None;
+         pub fn new(pointer: NodeListPointer) {}
+         pub struct Config { pub pointer: Option<NodeListPointer> }
+         impl Network { pub fn with(&self, config: NodeListPointerConfig) {} }
+         pub trait Build { fn build(pointer: &NodeListPointer); }",
+    )?;
+    scan.items("crates/x/src/lib.rs", &mutants.items, true);
+    assert_eq!(scan.constants, vec!["crates/x/src/lib.rs".to_owned()]);
+    assert_eq!(
+        scan.other_constants,
+        vec!["crates/x/src/lib.rs: SECOND".to_owned()]
+    );
+    assert_eq!(scan.entries.len(), 4, "{:?}", scan.entries);
+
+    let mut clean = Scan::default();
+    let passing = syn::parse_file(
+        "fn load(pointer: NodeListPointer) {}
+         pub(crate) fn under(pointer: Option<NodeListPointer>) {}
+         impl Reader { pub fn pointer(&self) -> &NodeListPointer { todo!() } }
+         #[cfg(any(test, feature = \"testing\"))]
+         pub fn with_pointer(pointer: NodeListPointer) {}
+         #[cfg(test)]
+         mod tests { pub fn fixture(pointer: NodeListPointer) {} }",
+    )?;
+    clean.items("crates/x/src/lib.rs", &passing.items, true);
+    assert!(clean.entries.is_empty(), "{:?}", clean.entries);
+    assert!(test_file("crates/x/src/network/tests.rs"));
+    assert!(test_file("crates/x/tests/it.rs"));
+    assert!(!test_file("crates/x/src/network/list.rs"));
     Ok(())
 }

@@ -181,7 +181,10 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         ClientError::ReleasePointerRefused(_) => "SCP-IDENT-1137",
         // A node-list refresh over this client's node inbox is already
         // running. Browser-owned, free across all five surfaces.
-        ClientError::NodeListRefreshInFlight => "SCP-CTX-2152",
+        ClientError::NodeListRefreshInFlight => "SCP-CTX-2157",
+        // The client was closed (`close`); a node-list refresh in flight
+        // then, and every later one, fails. Browser-owned.
+        ClientError::ClientClosed => "SCP-CTX-2158",
     }
 }
 
@@ -269,7 +272,8 @@ mod tests {
             ClientError::StorageIdentityMismatch(_) => "SCP-STORAGE-8012",
             ClientError::ContextPoisoned { .. } => "SCP-STORAGE-8013",
             ClientError::ReleasePointerRefused(_) => "SCP-IDENT-1137",
-            ClientError::NodeListRefreshInFlight => "SCP-CTX-2152",
+            ClientError::NodeListRefreshInFlight => "SCP-CTX-2157",
+            ClientError::ClientClosed => "SCP-CTX-2158",
         }
     }
 
@@ -302,7 +306,8 @@ mod tests {
             | ClientError::StorageIdentityMismatch(_)
             | ClientError::ContextPoisoned { .. }
             | ClientError::ReleasePointerRefused(_)
-            | ClientError::NodeListRefreshInFlight => {}
+            | ClientError::NodeListRefreshInFlight
+            | ClientError::ClientClosed => {}
         }
         vec![
             // Both `Mls` sub-cases (distinct 4040) plus a generic `Mls` (4041).
@@ -351,6 +356,7 @@ mod tests {
                 scp_protocol::node::NodeListPointerError::MinListSequenceZero,
             ),
             ClientError::NodeListRefreshInFlight,
+            ClientError::ClientClosed,
         ]
     }
 

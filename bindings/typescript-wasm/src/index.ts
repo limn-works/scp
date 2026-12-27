@@ -38,7 +38,6 @@ export type {
   JsNodeSocketPort,
   JsSocket,
   JsStorage,
-  NodeSocketEnd,
 } from "./adapters/types";
 export {
   KeyEventKeyRefusedError,
@@ -64,7 +63,6 @@ export {
   type InitInput,
   initScp,
   isScpInitialized,
-  nodePageDeadlineMs,
   type OutletStreamCreditPreimageParams,
   type OutletStreamSignCreditParams,
   outletStreamComputeCaveatsBinding,

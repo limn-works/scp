@@ -2,15 +2,27 @@
 //! fetch" and "The acceptance procedure"), driven by its caller: the run
 //! names each page to read, the caller reads it through its
 //! [`super::NodeListSource`] and feeds it back, and the run decides.
+//!
+//! The run owns both of a source's time bounds (`09-security-model.md`
+//! §9.18.17, §9.7.4.2 R9): each [`PageRequest`] carries the time its
+//! caller waits for the answer, counted from the moment the caller sends
+//! the query and never extended by a frame it receives, and the run sums
+//! the time each answered page took into the source's walk. A page past
+//! its deadline, or a walk past `SOURCE_WALK_DEADLINE_SECS`, drops the
+//! source for the rest of the refresh with a [`ReadFailure`]. A caller
+//! holds no timer of its own beyond racing each page against
+//! [`PageRequest::deadline`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use scp_did::{Identifier, NodeUrl};
 use scp_kel::{
     ClassifyError, OperatorResolutionInput, ResolutionVerdict, ResolvedState, RoutingKind,
     SourceExhaustion, SourceRead, classify_node_list_operator, node_list_routing_id, routing_id,
 };
+
+use scp_kel::constants::{RESOLUTION_SOURCE_DEADLINE_SECS, SOURCE_WALK_DEADLINE_SECS};
 
 use super::walk::{PageBlob, PageQuery, PageWalk};
 use super::{
@@ -24,6 +36,14 @@ use crate::context::host_assignment::HostAssignment;
 use crate::crypto::anchored_key::FreshState;
 use crate::node::key_events::units_of;
 use crate::node::list::{MAX_NODE_LIST_RECORDS_PER_SOURCE, ReceivedNodeListRecord};
+
+/// `RESOLUTION_SOURCE_DEADLINE_SECS` (`09-security-model.md` §9.18.17): how
+/// long a page may go unanswered from the moment its query is sent.
+pub const PAGE_DEADLINE: Duration = Duration::from_secs(RESOLUTION_SOURCE_DEADLINE_SECS);
+
+/// `SOURCE_WALK_DEADLINE_SECS` (`09-security-model.md` §9.18.17): how long
+/// one source's walk of one routing id may run from its first query.
+pub const WALK_DEADLINE: Duration = Duration::from_secs(SOURCE_WALK_DEADLINE_SECS);
 
 /// The most refused records a refresh report keeps per source.
 ///
@@ -88,8 +108,46 @@ pub struct ShortRead<E> {
     pub routing_id: [u8; 32],
     /// How the walk ended.
     pub exhaustion: SourceExhaustion,
-    /// The port's error where one ended the walk.
-    pub failure: Option<E>,
+    /// What ended the walk, where something did.
+    pub failure: Option<ReadFailure<E>>,
+}
+
+/// What ended one read of one routing id at one source short.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadFailure<E> {
+    /// The port's error.
+    Port(E),
+    /// A page went unanswered for [`PAGE_DEADLINE`] after its query was
+    /// sent; the walk ended as failed, and the run asks the source nothing
+    /// more in this refresh.
+    PageDeadline,
+    /// The walk ran [`WALK_DEADLINE`] from its first query; it ended
+    /// unexhausted, as one stopped at R9's fetch bound, keeping what the
+    /// source served before the deadline (§9.7.4.2 R9), and the run asks
+    /// the source nothing more in this refresh.
+    WalkDeadline,
+}
+
+/// The caller's answer to one [`PageRequest`].
+#[derive(Debug)]
+pub enum PageRead<E> {
+    /// The source answered, with a page or the port's error, `took` after
+    /// the caller sent the query.
+    Answered {
+        /// The page, or the port's error.
+        page: Result<Vec<PageBlob>, E>,
+        /// The time from sending the query to the answer.
+        took: Duration,
+    },
+    /// No answer arrived within [`PageRequest::deadline`].
+    PastDeadline,
+}
+
+/// Which deadline ended the open walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deadline {
+    Page,
+    Walk,
 }
 
 /// Why a refresh holds no adopted state for an operator, so step 2 counts
@@ -250,7 +308,7 @@ fn short_read<E>(
     url: NodeUrl,
     routing_id: [u8; 32],
     exhaustion: SourceExhaustion,
-    failure: Option<E>,
+    failure: Option<ReadFailure<E>>,
 ) -> Option<ShortRead<E>> {
     (exhaustion != SourceExhaustion::Exhausted).then_some(ShortRead {
         url,
@@ -267,6 +325,12 @@ pub struct PageRequest {
     pub url: NodeUrl,
     /// The page.
     pub query: PageQuery,
+    /// How long the caller waits for the answer, counted from the moment
+    /// it sends the query and never extended by a frame it receives:
+    /// [`PAGE_DEADLINE`], or what remains of the walk's [`WALK_DEADLINE`]
+    /// where that is less. Past it the caller feeds
+    /// [`PageRead::PastDeadline`].
+    pub deadline: Duration,
 }
 
 /// [`RefreshRun::feed`] was handed a page after the run named its last.
@@ -325,6 +389,10 @@ pub struct RefreshRun<E> {
     /// The index in `urls` of the source `walk` reads.
     at: usize,
     walk: Option<PageWalk<E>>,
+    /// The time the open walk's answered pages took, summed.
+    walk_spent: Duration,
+    /// The deadline that ended the open walk, where one did.
+    walk_end: Option<Deadline>,
     report: Refresh<E>,
 }
 
@@ -358,6 +426,8 @@ impl<E> RefreshRun<E> {
             phase: Phase::List,
             at: 0,
             walk: None,
+            walk_spent: Duration::ZERO,
+            walk_end: None,
             report: Refresh {
                 outcome: RefreshOutcome::Unchanged,
                 rejected: Vec::new(),
@@ -379,21 +449,43 @@ impl<E> RefreshRun<E> {
         walk.next_query().map(|query| PageRequest {
             url: walk.url().clone(),
             query,
+            deadline: PAGE_DEADLINE.min(WALK_DEADLINE.saturating_sub(self.walk_spent)),
         })
     }
 
-    /// Takes the source's answer to [`Self::next_request`], a page or the
-    /// port's error; the error ends that source's walk, and the report keeps
-    /// it.
+    /// Takes the caller's answer to [`Self::next_request`]: a page or the
+    /// port's error, with the time it took, or the deadline passing. A port
+    /// error ends that source's walk, and the report keeps it. A deadline
+    /// ends the walk, the page deadline as failed and the walk deadline as
+    /// unexhausted, and drops the source for the rest of the refresh; an
+    /// answered page that brings the walk's time to [`WALK_DEADLINE`] ends
+    /// it at the walk deadline after the page is read.
     ///
     /// # Errors
     ///
     /// [`NoPendingPage`] when [`Self::next_request`] names no page.
-    pub fn feed(&mut self, page: Result<Vec<PageBlob>, E>) -> Result<(), NoPendingPage> {
+    pub fn feed(&mut self, read: PageRead<E>) -> Result<(), NoPendingPage> {
         let walk = self.walk.as_mut().ok_or(NoPendingPage)?;
         if walk.next_query().is_none() {
             return Err(NoPendingPage);
         }
+        let page = match read {
+            PageRead::PastDeadline => {
+                if WALK_DEADLINE.saturating_sub(self.walk_spent) <= PAGE_DEADLINE {
+                    walk.stop_at_walk_deadline();
+                    self.walk_end = Some(Deadline::Walk);
+                } else {
+                    walk.fail_at_page_deadline();
+                    self.walk_end = Some(Deadline::Page);
+                }
+                self.next_walk();
+                return Ok(());
+            }
+            PageRead::Answered { page, took } => {
+                self.walk_spent = self.walk_spent.saturating_add(took);
+                page
+            }
+        };
         if self.phase == Phase::List {
             // Step 1 runs as the page is read, so a blob that fails it is
             // dropped here and only records count toward the record bound
@@ -433,12 +525,21 @@ impl<E> RefreshRun<E> {
             walk.feed(page);
         }
         let walk = self.walk.as_mut().ok_or(NoPendingPage)?;
+        if walk.next_query().is_some() && self.walk_spent >= WALK_DEADLINE {
+            walk.stop_at_walk_deadline();
+            self.walk_end = Some(Deadline::Walk);
+        }
         if walk.next_query().is_none() {
-            self.close_walk();
-            self.at += 1;
-            self.open_walk();
+            self.next_walk();
         }
         Ok(())
+    }
+
+    /// Takes the ended walk into the run and opens the next.
+    fn next_walk(&mut self) {
+        self.close_walk();
+        self.at += 1;
+        self.open_walk();
     }
 
     /// Opens the walk at `(phase, at)`, skipping a source that did not
@@ -466,6 +567,8 @@ impl<E> RefreshRun<E> {
                     self.at += 1;
                     continue;
                 }
+                self.walk_spent = Duration::ZERO;
+                self.walk_end = None;
                 self.walk = Some(if self.phase == Phase::List {
                     PageWalk::records(url.clone(), routing_id, MAX_NODE_LIST_RECORDS_PER_SOURCE)
                 } else {
@@ -561,9 +664,15 @@ impl<E> RefreshRun<E> {
             return;
         };
         let walk = walk.finish();
-        if walk.failure.is_some() && !walk.answered {
+        let deadline = self.walk_end.take();
+        if deadline.is_some() || (walk.failure.is_some() && !walk.answered) {
             self.dead.insert(walk.url.as_str().to_owned());
         }
+        let failure = match deadline {
+            Some(Deadline::Page) => Some(ReadFailure::PageDeadline),
+            Some(Deadline::Walk) => Some(ReadFailure::WalkDeadline),
+            None => walk.failure.map(ReadFailure::Port),
+        };
         match self.phase {
             Phase::Done => {}
             Phase::List => {
@@ -572,7 +681,7 @@ impl<E> RefreshRun<E> {
                     walk.url,
                     list_routing_id,
                     walk.exhaustion,
-                    walk.failure,
+                    failure,
                 ));
             }
             Phase::Operator(index) => {
@@ -594,7 +703,7 @@ impl<E> RefreshRun<E> {
                     walk.url,
                     routing_id(RoutingKind::KeyEvents, &operator),
                     walk.exhaustion,
-                    walk.failure,
+                    failure,
                 ));
             }
         }

@@ -666,9 +666,9 @@ EOF
 # holds no prepublish script).
 # `publish-swift-package.sh` copies the Swift sources, a manifest and the license into a
 # limn-works/scp-swift checkout and pushes it with git; it compiles nothing.
-# `check-release-pointer.sh` builds and runs the `release_pointer_gate` binary of
-# scp-testing, which is `publish = false`, to judge NODE_LIST_POINTER; that
-# binary ships in no artifact.
+# `check-release-pointer.sh` runs one test of scp-protocol, `cargo test --locked -p
+# scp-protocol --test release_pointer`, to judge NODE_LIST_POINTER; a test target
+# ships in no artifact.
 # git reads and writes the repository and its tags, and gh creates the release;
 # none of these passes an alias, a `-c` option or an exec option.
 # awk prints fields and the release notes, sed prints a version, tar and zip

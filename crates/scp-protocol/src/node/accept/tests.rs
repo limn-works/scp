@@ -6,7 +6,7 @@ use crate::crypto::anchored_key::{AnchoredKeyError, FreshState, ReadChain};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::{Identifier, KeyCondition, NodeUrl};
@@ -613,6 +613,14 @@ fn read_source_within<S: NodeListSource>(
     )
 }
 
+/// `page` answered at once.
+const fn answered<E>(page: Result<Vec<PageBlob>, E>) -> PageRead<E> {
+    PageRead::Answered {
+        page,
+        took: Duration::ZERO,
+    }
+}
+
 /// One refresh driven over `source` to its end.
 fn refresh<S: NodeListSource>(
     source: &S,
@@ -623,7 +631,7 @@ fn refresh<S: NodeListSource>(
     let mut run = RefreshRun::new(pointer, state);
     while let Some(request) = run.next_request() {
         let page = block_on(source.query_page(&request.url, request.query));
-        if run.feed(page).is_err() {
+        if run.feed(answered(page)).is_err() {
             break;
         }
     }
@@ -1222,9 +1230,11 @@ fn refresh_run_refuses_a_page_after_its_last() -> TestResult {
     let state = NodeListState::default();
     let mut run = RefreshRun::new(&pointer(&ctx, &[NODE], 1)?, &state);
     while let Some(request) = run.next_request() {
-        run.feed(block_on(source.query_page(&request.url, request.query)))?;
+        run.feed(answered(block_on(
+            source.query_page(&request.url, request.query),
+        )))?;
     }
-    assert_eq!(run.feed(Ok(Vec::new())), Err(NoPendingPage));
+    assert_eq!(run.feed(answered(Ok(Vec::new()))), Err(NoPendingPage));
     Ok(())
 }
 
@@ -1246,7 +1256,9 @@ fn refresh_run_stopped_early_reports_every_unread_source() -> TestResult {
     let Some(request) = run.next_request() else {
         return Err("the run named no page".into());
     };
-    run.feed(block_on(source.query_page(&request.url, request.query)))?;
+    run.feed(answered(block_on(
+        source.query_page(&request.url, request.query),
+    )))?;
     let report = run.finish(&mut state, SystemTime::now());
     let short: Vec<[u8; 32]> = report
         .unexhausted
@@ -1616,7 +1628,9 @@ fn seen_holds_no_blob_that_fails_step_one() -> TestResult {
     let state = NodeListState::default();
     let mut run = RefreshRun::new(&pointer(&ctx, &[NODE], 1)?, &state);
     while let Some(request) = run.next_request() {
-        run.feed(block_on(source.query_page(&request.url, request.query)))?;
+        run.feed(answered(block_on(
+            source.query_page(&request.url, request.query),
+        )))?;
     }
     assert_eq!(run.seen().len(), 0);
     assert!(source.queries.load(Ordering::SeqCst) > 39);
@@ -1984,5 +1998,99 @@ fn signer_check_refuses_a_stale_chain() -> TestResult {
         Ok(1)
     );
     assert_eq!(node_reads(past)?.err(), Some(stale));
+    Ok(())
+}
+
+/// §9.18.17: a page unanswered past its deadline ends that source's walk
+/// as failed with `PageDeadline`, and the run asks that source nothing
+/// more in the refresh while it reads the other source to its end.
+///
+/// Mutant: `close_walk` leaves a source a deadline ended out of `dead`, so
+/// the run queries it again at the operator's routing id.
+#[test]
+fn a_page_past_its_deadline_drops_the_source() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Served::default();
+    serve_logs(&source, OTHER_NODE, &[&a])?;
+    let record = ctx.signed_by_all(1, OTHER_NODE, &[&a])?;
+    serve_record(&source, OTHER_NODE, &record)?;
+    let mut state = NodeListState::default();
+    let mut run = RefreshRun::new(&pointer(&ctx, &[OTHER_NODE, NODE], 1)?, &state);
+    let mut silent_asked = 0;
+    while let Some(request) = run.next_request() {
+        assert_eq!(request.deadline, PAGE_DEADLINE);
+        let read = if request.url.as_str() == NODE {
+            silent_asked += 1;
+            PageRead::PastDeadline
+        } else {
+            answered(block_on(source.query_page(&request.url, request.query)))
+        };
+        run.feed(read)?;
+    }
+    assert_eq!(silent_asked, 1);
+    let report = run.finish(&mut state, SystemTime::now());
+    assert!(matches!(
+        report.outcome,
+        RefreshOutcome::Adopted { sequence: 1, .. }
+    ));
+    assert!(
+        report
+            .unexhausted
+            .iter()
+            .any(|read| read.url.as_str() == NODE
+                && read.exhaustion == SourceExhaustion::Failed
+                && read.failure == Some(ReadFailure::PageDeadline))
+    );
+    Ok(())
+}
+
+/// §9.7.4.2 R9, §9.18.17: a source that answers every page just inside the
+/// page deadline is stopped at the walk deadline: the run gives the page
+/// after four such answers only what remains of `WALK_DEADLINE`, and past
+/// that the walk ends unexhausted with `WalkDeadline`.
+///
+/// Mutant: `next_request` gives every page `PAGE_DEADLINE`, so the source
+/// answers all forty pages and the walk ends exhausted.
+#[test]
+fn a_walk_past_its_deadline_ends_unexhausted() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Served {
+        page: 256,
+        ..Served::default()
+    };
+    let url = NodeUrl::new(NODE)?;
+    let list_id = node_list_routing_id(&ctx.genesis_hash());
+    for at in 0u32..10_000 {
+        source.serve(&url, list_id, at.to_be_bytes().to_vec())?;
+    }
+    let slow = PAGE_DEADLINE.saturating_sub(Duration::from_secs(1));
+    let mut state = NodeListState::default();
+    let mut run = RefreshRun::new(&pointer(&ctx, &[NODE], 1)?, &state);
+    let mut answered_pages = 0;
+    while let Some(request) = run.next_request() {
+        let read = if request.deadline > slow {
+            answered_pages += 1;
+            PageRead::Answered {
+                page: block_on(source.query_page(&request.url, request.query)),
+                took: slow,
+            }
+        } else {
+            PageRead::PastDeadline
+        };
+        run.feed(read)?;
+    }
+    assert_eq!(answered_pages, 4);
+    let report = run.finish(&mut state, SystemTime::now());
+    assert!(
+        report
+            .unexhausted
+            .iter()
+            .any(|read| read.url.as_str() == NODE
+                && read.routing_id == list_id
+                && read.exhaustion == SourceExhaustion::StoppedAtFetchBound
+                && read.failure == Some(ReadFailure::WalkDeadline))
+    );
     Ok(())
 }
