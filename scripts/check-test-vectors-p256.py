@@ -121,35 +121,11 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
         "Vector 58's pseudonym preimages, which spec 25 states no script generates",
         frozenset({"4d61919cc6c61257", "66d11a29cd90b328"}),
     ),
-    "crates/scp-crypto/src/mlkem1024p384.rs": (
-        "Vector 154, draft-ietf-hpke-pq-05 Appendix A.6.1 (its test-vectors.json)",
-        frozenset(
-            {
-                "0d434f7ff8a99b5f",
-                "17b4152cc7ea707a",
-                "5d6c5c2b1f655a5e",
-                "7723ae3630d934d5",
-                "cf8c51e9dfc28893",
-                "e5c6724bf704cc20",
-                "e66db3189fb9681a",
-                "f68e85d159b6fbcc",
-                "fbf74221cd974de1",
-            }
-        ),
-    ),
     "crates/scp-crypto/tests/test_vectors.rs": (
-        "Vector 153, RFC 10073 Appendix E (lamps-wg/draft-composite-sigs f0627ab), "
-        "and its low-s forms",
+        "Vector 153, RFC 10073 Appendix E (lamps-wg/draft-composite-sigs f0627ab)",
         frozenset(
             {
-                "14cdded7d1514354",
-                "2b15b38b84751956",
-                "4033cba10e7d20b1",
-                "48d8be70545ede10",
-                "7758cfb50bf7258a",
-                "841757883308ed69",
                 "b14b86bb74590671",
-                "f2e72dc0dcf9166d",
             }
         ),
     ),
@@ -265,7 +241,6 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
                 "5fcca0a2b6895dde",
                 "63e913c7009f85a1",
                 "6919271fd8b8d77e",
-                "756372620e6c57c0",
                 "7881be852e26013a",
                 "86df2919627c8e49",
                 "a31e1fef89895909",
@@ -317,7 +292,7 @@ SPEC_HEX_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{16,})\s*$")
 SPEC_HEX_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z])([0-9a-fA-F]{32,})(?![0-9A-Za-z])")
 SPEC_HEADING_RE = re.compile(r"^#{2,} ")
 # Vector headings whose bytes spec 25 says no script generates.
-NOT_GENERATED = ("### Vector 58:", "### Vector 153:", "### Vector 154:")
+NOT_GENERATED = ("### Vector 58:",)
 WHITESPACE_RE = re.compile(r"\s")
 EMITTED_HEX_RE = re.compile(
     r"^(vector_(?:41|48)\.[\w.]+|push\.bridge_target) = 0x([0-9a-fA-F]+)$",

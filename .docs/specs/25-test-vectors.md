@@ -4329,7 +4329,7 @@ Signature:
 
 ## 25.43 Post-Quantum Primitive Vectors (`09-security-model.md` §9.5)
 
-The composite signature and the MLKEM1024-P384 HPKE suite of §9.5, and the `wrapping_key_id` that names an HPKE public key. Vectors 153 and 154 are the vectors their standards publish, so no script generates their bytes; `scripts/gen-test-vectors-p256.py` recomputes Vector 153's `M'` and generates Vector 155. Each value of 97 bytes or more prints as 32-byte lines with its length and SHA-256.
+The composite signature and the MLKEM1024-P384 HPKE suite of §9.5, and the `wrapping_key_id` that names an HPKE public key. Vectors 153 and 154 are the vectors their standards publish. `scripts/gen-test-vectors-p256.py` holds their published fields, each pinned by its SHA-256, and prints them. It generates the rest: Vector 153's `M'` and its low-`s` forms (the DER of `(r, n − s)` for each published ECDSA part, and the SHA-256 of each signature carrying it), which RFC 10073 does not publish; Vector 154's `skRm`, `key` and `base_nonce`, each checked against the published value; and Vector 155. Vector 154's `pkRm`, `enc`, `shared_secret` and `ct` need ML-KEM-1024 and AES-256-GCM, which the script's standard library lacks, so it prints them as published. Each value of 97 bytes or more prints as 32-byte lines with its length and SHA-256.
 
 ### Vector 153: the RFC 10073 composite signature, `id-MLDSA87-ECDSA-P384-SHA512`
 
