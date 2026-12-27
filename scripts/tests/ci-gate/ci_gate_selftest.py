@@ -13582,7 +13582,7 @@ VERIFIED_DOWNLOAD_LIB = REPO / ".github/actions/lib"
 #
 # NAMED EXCEPTION, fetching nothing: the runner image's own Android SDK packages.
 #   android-sdk keeps a package the runner image already holds at the revision its
-#             pin names (on ubuntu-24.04: platforms;android-35, platform-tools and the
+#             pin names (on ubuntu-24.04: platforms;android-36, platform-tools and the
 #             NDK) and downloads nothing for it, so no digest is checked for it. The
 #             runner image is already trusted, in the same way the toolchain on it is:
 #             the JDK toolcache-setup selects, the keys apt checks against, and the
@@ -15427,7 +15427,7 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
     between = unverified_download_gaps(
         "planted",
         [
-            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "platforms;android-35"}},
+            {"uses": ANDROID_SDK_ACTION, "with": {"packages": "platforms;android-36"}},
             {"uses": f"actions/cache/restore@{'0' * 40}",
              "with": {"path": "/usr/local/lib/android/sdk/ndk", "key": "ndk"}},
             {"uses": ANDROID_SDK_ACTION, "with": {"packages": "ndk;27.3.13750724"}},

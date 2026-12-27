@@ -258,7 +258,7 @@ repositories {
 
 android {
     namespace = "works.limn.scp.android"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         minSdk = 26
@@ -329,8 +329,8 @@ dependencies {
     implementation("com.google.firebase:firebase-messaging:24.1.0")
 
     // SQLCipher — encrypted database storage (ADR-027)
-    implementation("net.zetetic:sqlcipher-android:4.6.1")
-    implementation("androidx.sqlite:sqlite:2.2.0")
+    implementation("net.zetetic:sqlcipher-android:4.22.0")
+    implementation("androidx.sqlite:sqlite:2.7.0")
 
     // AndroidX Security — EncryptedSharedPreferences for key storage fallback (ADR-027)
     implementation("androidx.security:security-crypto:1.1.0-alpha06")

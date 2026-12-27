@@ -4939,7 +4939,7 @@ jobs:
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: platforms;android-35
+          packages: platforms;android-36
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           cache-read-only: true
@@ -5325,7 +5325,7 @@ jobs:
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: platforms;android-35
+          packages: platforms;android-36
       # No entry has the key `none`, so this restores the newest entry job
       # uniffi-cdylib-linux saved on `main`, whatever its inputs were.
       - name: Restore the Kotlin bindings of the last run on main
@@ -5469,7 +5469,7 @@ jobs:
       # before it is unpacked. .github/actions/android-sdk/install.py states why.
       - uses: ./.github/actions/android-sdk
         with:
-          packages: platforms;android-35
+          packages: platforms;android-36
       # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
       # restores `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to the
       # paths the producer wrote them at. A missing artifact fails this step.
@@ -5584,7 +5584,7 @@ jobs:
       - uses: ./.github/actions/android-sdk
         with:
           packages: >-
-            platforms;android-35
+            platforms;android-36
             ndk;27.3.13750724
             platform-tools
             emulator

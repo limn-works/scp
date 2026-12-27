@@ -750,11 +750,11 @@ jobs:
       # A package the runner image already holds at its pinned revision is kept from the
       # image; every other package is downloaded and checked against a pinned SHA-256
       # before it is unpacked. .github/actions/android-sdk/install.py states why. The AAR build
-      # compiles against android-35.
+      # compiles against android-36.
       - name: Install the Android NDK and platform
         uses: ./.github/actions/android-sdk
         with:
-          packages: ndk;27.3.13750724 platforms;android-35
+          packages: ndk;27.3.13750724 platforms;android-36
 
       # cc-rs, which ring's build script and the vendored OpenSSL compile C through,
       # otherwise looks for unversioned `aarch64-linux-android-clang` and

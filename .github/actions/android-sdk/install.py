@@ -17,9 +17,10 @@ attempt fails, the step fails naming the package and its URL.
 WHERE A SHA-256 PIN COMES FROM. Google's manifest,
 https://dl.google.com/android/repository/repository2-3.xml (system images:
 sys-img/android/sys-img2-3.xml), publishes a size and a SHA-1 for each archive and no
-other digest. Each SHA-256 below was computed on 2026-11-04 over the archive downloaded
-from the manifest's URL, whose size and SHA-1 matched the manifest's; the comment above
-each pin keeps that SHA-1. A new pin is made the same way.
+other digest. Each SHA-256 below was computed on 2026-11-04, or on the date its comment
+names, over the archive downloaded from the manifest's URL, whose size and SHA-1 matched
+the manifest's; the comment above each pin keeps that SHA-1. A new pin is made the same
+way.
 
 WHAT MAKES AN UNPACKED ARCHIVE AN INSTALLED PACKAGE. Every pinned archive holds one
 top-level directory with a `source.properties` that names the package revision, and the
@@ -35,7 +36,7 @@ requested package appears at its pinned revision; a later `sdkmanager --install`
 same package downloads nothing.
 
 WHY A PACKAGE ALREADY AT ITS PINNED REVISION IS KEPT. The ubuntu-24.04 runner image
-preinstalls `platforms;android-35`, `platform-tools` 37.0.1 and `ndk;27.3.13750724` (its
+preinstalls `platforms;android-36`, `platform-tools` 37.0.1 and `ndk;27.3.13750724` (its
 default NDK, which is why the repository pins that NDK). A directory whose
 `source.properties` already names the pinned revision came with the image, not from a
 download in this job, so it stays and nothing is fetched for it. The image is trusted as
@@ -86,12 +87,12 @@ class Pin(NamedTuple):
 
 
 PINS: dict[str, Pin] = {
-    # manifest SHA-1 0bb560a90a7a2cbd0dd8348224d518b638fe7949
-    "platforms;android-35": Pin(
+    # Computed on 2026-12-27. manifest SHA-1 2c1a80dd4d9f7d0e6dd336ec603d9b5c55a6f576
+    "platforms;android-36": Pin(
         "2",
-        "platform-35_r02.zip",
-        64273788,
-        "0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0",
+        "platform-36_r02.zip",
+        65878410,
+        "37607369a28c5b640b3a7998868d45898ebcb777565a0e85f9acf36f29631d2e",
     ),
     # NDK r27d. manifest SHA-1 22105e410cf29afcf163760cc95522b9fb981121
     "ndk;27.3.13750724": Pin(

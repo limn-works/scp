@@ -474,8 +474,8 @@ suspend fun SCP.Companion.create(
 dependencies {
     implementation("com.google.android.play:integrity:1.4.0")
     implementation("com.google.firebase:firebase-messaging-ktx:24.1.0")
-    implementation("net.zetetic:android-database-sqlcipher:4.5.4")
-    implementation("androidx.sqlite:sqlite-ktx:2.4.0")
+    implementation("net.zetetic:sqlcipher-android:4.22.0")
+    implementation("androidx.sqlite:sqlite:2.7.0")
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")  // P-256 agreement key for API 26-30
     implementation("androidx.security:security-crypto:1.1.0-alpha06")  // EncryptedSharedPreferences
 }
