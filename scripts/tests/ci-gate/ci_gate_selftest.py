@@ -10072,7 +10072,7 @@ RUST_TEST_SHARDS = (
         "scp-kel -p scp-dht -p scp-identity -p scp-event-log -p "
         "scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p "
         "scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,"
-        "scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,"
+        "scp-crypto/mlkem768,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,"
         "scp-sqlite-pools/testing"
     ),
     (
