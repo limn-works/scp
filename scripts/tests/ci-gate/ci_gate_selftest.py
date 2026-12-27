@@ -3681,14 +3681,14 @@ def check_signing_guard(documents: list[tuple[Path, dict]]) -> None:
 CLIENT_UPLOAD_ACTION = "./.github/actions/upload-client-artifact"
 UPLOAD_ACTION_PREFIX = "actions/upload-artifact"
 DOWNLOAD_ACTION_PREFIX = "actions/download-artifact"
-# The sdist (`dist/*.tar.gz`) and the Swift DocC archive (`swift-docs.tar.gz`) are
-# the only exempt uploads, and both are gzip tar files.
+# The sdist (`dist/*.tar.gz`), the Swift DocC archive (`swift-docs.tar.gz`) and the Swift
+# sources (`swift-sources.tar.gz`) are the only exempt uploads, and all are gzip tar files.
 EXEMPT_UPLOAD_SUFFIXES = (".tar.gz",)
 FEATURE_GRAPH_GATE = REPO / "scripts/check-shipped-feature-graph.sh"
 IRREVERSIBLE_RUN = re.compile(
     r"\bgit\s+push\b|\bcargo\s+publish\b|\b(npm|bun|yarn|pnpm)\s+publish\b|\btwine\s+upload\b"
     r"|\bmaturin\s+(publish|upload)\b|\bgh\s+release\s+(create|upload|edit)\b"
-    r"|\bgradlew\b[^\n]*\bpublish|\bswift\s+package-registry\s+publish\b"
+    r"|\bgradlew\b[^\n]*\bpublish|\bswift\s+package-registry\s+publish\b|\bpublish-swift-package\.sh\b"
 )
 IRREVERSIBLE_USES = ("pypa/gh-action-pypi-publish", "softprops/action-gh-release")
 CONTENT_CHECK_SCRIPT = "assert-no-dynamic-libcrypto.sh"
@@ -4031,6 +4031,7 @@ def check_client_uploads(documents: list[tuple[Path, dict]]) -> None:
     for label, irreversible in (
         ("`git push origin HEAD:main`", {"run": "git commit -m x\ngit push origin HEAD:main"}),
         ("`git push` of a tag", {"run": 'git push origin "scp-swift@1"'}),
+        ("the scp-swift publish script", {"run": "bash ../scripts/publish-swift-package.sh s.tar.gz"}),
         ("`cargo publish`", {"run": "cargo publish -p scp-crypto"}),
         ("`npm publish`", {"run": "npm publish --access public"}),
         ("a PyPI publish action", {"uses": "pypa/gh-action-pypi-publish@x"}),

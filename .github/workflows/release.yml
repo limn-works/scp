@@ -1,6 +1,6 @@
 # SCP Release Pipeline
 #
-# 7-step release checklist enforced by CI:
+# 8-step release checklist enforced by CI:
 #   1. Conformance pass (100% — hard gate)
 #   2. Changelog verification
 #   3. Version tags
@@ -8,6 +8,7 @@
 #   5. Sign artifacts (platform-specific)
 #   6. Publish to registries
 #   7. GitHub Release with binary attachments
+#   8. Swift package published to limn-works/scp-swift
 #
 # Source: .docs/scaffold/shared.md sections "Release Pipeline", "Versioning"
 # Story: SCP-136
@@ -27,6 +28,7 @@
 #   GPG_PASSPHRASE         — Passphrase for GPG private key
 #   MAVEN_USERNAME         — Sonatype OSSRH username (Maven Central)
 #   MAVEN_PASSWORD         — Sonatype OSSRH password
+#   SWIFT_MIRROR_TOKEN     — Token with contents:write on limn-works/scp-swift alone
 #
 # Required repository variables:
 #   (none — all configuration is derived from the version input)
@@ -146,6 +148,18 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # The token's one user, publish-spm, runs after every registry has taken an
+      # upload, so a missing token fails here, before the first tag or upload.
+      - name: Check that SWIFT_MIRROR_TOKEN is set
+        if: ${{ !inputs.dry-run }}
+        env:
+          SWIFT_MIRROR_TOKEN: ${{ secrets.SWIFT_MIRROR_TOKEN }}
+        run: |
+          if [ -z "$SWIFT_MIRROR_TOKEN" ]; then
+            echo "::error::The SWIFT_MIRROR_TOKEN secret is not set, so publish-spm could not push to limn-works/scp-swift"
+            exit 1
+          fi
 
       - name: Check CHANGELOG.md exists and mentions version
         run: |
@@ -1027,6 +1041,8 @@ jobs:
     if: ${{ !inputs.dry-run }}
     runs-on: macos-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     outputs:
       checksum: ${{ steps.xcf.outputs.checksum }}
     steps:
@@ -1184,6 +1200,8 @@ jobs:
     if: ${{ !inputs.dry-run }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
