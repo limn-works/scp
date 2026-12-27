@@ -418,6 +418,18 @@ class SaveAndRestore(unittest.TestCase):
         self.assertIn("the archive of main stays packed, because its build had another job", self.restore(server=self.tree_server))
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
 
+    def test_a_comment_or_a_time_limit_in_the_job_leaves_a_whole_target_directory_usable(self):
+        workflow = self.checkout / "ci.yml"
+        workflow.write_text(workflow.read_text().replace("    steps:", "    # Why.\n    timeout-minutes: 7\n    steps:"))
+        self.assertIn("package(s) differ", self.restore(server=self.tree_server))
+
+    def test_only_an_action_that_can_change_a_c_build_counts(self):
+        steps = "".join(f"      - uses: ./.github/actions/{name}\n" for name in ("rust-toolchain", "cargo-fetch", "pinned-tool"))
+        workflow = self.checkout / "job.yml"
+        workflow.write_text(f"jobs:\n  test:\n    steps:\n{steps}")
+        blobs = {f".github/actions/{name}/action.yml": name for name in ("rust-toolchain", "cargo-fetch", "pinned-tool", "unused")}
+        self.assertEqual(set(snapshot.surroundings(workflow, "test", blobs)["actions"].values()), {"pinned-tool"})
+
     def test_an_edit_to_another_job_leaves_a_whole_target_directory_usable(self):
         with (self.checkout / "ci.yml").open("a") as workflow:
             workflow.write("  other:\n    steps: []\n")

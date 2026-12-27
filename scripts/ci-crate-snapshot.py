@@ -119,6 +119,10 @@ CURRENT = "main compiled every crate of this checkout"
 # Any date before the archive's build serves; this one is recognizable in a listing.
 PAST = 978307200
 ROOT_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
+# Actions that neither compile C nor choose a program or variable a C build reads. rustc's
+# version and each crate's checksum are in cargo's own fingerprints. An edit to one of these
+# made the Windows wheel compile OpenSSL again, 5 to 7 minutes.
+NO_PART_IN_C = {f".github/actions/{name}" for name in ("crate-snapshot", "rust-toolchain", "cargo-fetch")}
 CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
 # The cargo subcommands that compile and take `--message-format`.
 COMPILING = {"build", "b", "check", "c", "clippy", "doc", "run", "r", "rustc", "test", "t"}
@@ -264,10 +268,10 @@ def surroundings(workflow: Path, job: str, blobs: dict[str, str]) -> dict[str, o
     block = re.search(rf"^  {re.escape(job)}:\n(?:(?:   .*)?\n)*", text, re.MULTILINE)
     if not block:
         raise ValueError(f"{workflow} defines no job {job}")
-    # The restoring action compiles nothing, and an edit to it is no reason to compile everything.
-    used = set(re.findall(r"uses: \./(\.github/actions/[^/\s]+)", block[0])) - {ACTION.removeprefix("./")}
+    used = set(re.findall(r"uses: \./(\.github/actions/[^/\s]+)", block[0])) - NO_PART_IN_C
+    decides = [line for line in block[0].splitlines() if not re.match(r"\s*(#|timeout-minutes:|$)", line)]
     return {
-        "job": block[0],
+        "job": decides,
         "actions": {
             path: blob
             for path, blob in blobs.items()
