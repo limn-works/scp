@@ -71,15 +71,23 @@ def git(root: pathlib.Path, *arguments: str) -> None:
 
 class CompileOnly(unittest.TestCase):
     def test_each_command_form(self):
-        json_flag = "--message-format=json"
         for line, expected in {
-            "cargo nextest run --no-tests=fail -p a --lib -E 'test(x) | test(y)'": ["test", "-p", "a", "--lib", "--no-run", json_flag],
-            "  cargo test -p a --features b": ["test", "-p", "a", "--features", "b", "--no-run", json_flag],
-            "cargo test -p a -- --ignored": ["test", "-p", "a", "--no-run", json_flag],
-            "cargo test -p a --doc": ["test", "-p", "a", "--doc", json_flag, "--", "--list"],
-            "cargo clippy -p a -- -D warnings": ["clippy", "-p", "a", json_flag, "--", "-D", "warnings"],
-            "cargo build -p a": ["build", "-p", "a", json_flag],
+            "cargo nextest run --no-tests=fail -p a --lib -E 'test(x) | test(y)'": ["cargo", "test", "-p", "a", "--lib", "--no-run"],
+            "  cargo test -p a --features b": ["cargo", "test", "-p", "a", "--features", "b", "--no-run"],
+            "cargo test -p a -- --ignored": ["cargo", "test", "-p", "a", "--no-run"],
+            "cargo test -p a --doc": ["cargo", "test", "-p", "a", "--doc", "--", "--list"],
+            "cargo clippy -p a -- -D warnings": ["cargo", "clippy", "-p", "a", "--", "-D", "warnings"],
+            "cargo build -p a": ["cargo", "build", "-p", "a"],
             "cargo metadata": None,
+            "maturin build --release": ["maturin", "build", "--release"],
+            "bash scripts/check-standalone-crates.sh --only lint": [
+                "bash",
+                "scripts/check-standalone-crates.sh",
+                "--only",
+                "lint",
+            ],
+            "bash scripts/check-examples-compile.sh": ["bash", "scripts/check-examples-compile.sh"],
+            "bash scripts/tests/standalone-crates/run-tests.sh": None,
             "echo cargo test": None,
             "cargo-deny check": None,
         }.items():
@@ -162,7 +170,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/repos/o/r/actions/artifacts/5/zip":
             self.answer(302, Location=f"{self.server.url}/storage")
         elif self.path.startswith("/repos/o/r/actions/workflows/crate-snapshot.yml/runs?"):
-            self.answer(200, json.dumps({"workflow_runs": [{"id": 3, "head_sha": "abc"}]}).encode())
+            runs = [
+                {"id": 4, "head_sha": "def", "conclusion": "cancelled"},
+                {"id": 3, "head_sha": "abc", "conclusion": "failure"},
+            ]
+            self.answer(200, json.dumps({"workflow_runs": runs}).encode())
         elif self.path.startswith("/repos/o/r/compare/abc...refs/heads/main?"):
             self.answer(200, json.dumps({"status": self.server.position}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/3/artifacts?"):
@@ -177,14 +189,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def run_script(server: GitHub, root: pathlib.Path, *arguments: str) -> subprocess.CompletedProcess:
-    environment = os.environ | {"GITHUB_API_URL": server.url, "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "secret"}
+    environment = os.environ | {"GITHUB_API_URL": server.url, "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "secret", "GITHUB_JOB": "test"}
     return subprocess.run(
         [sys.executable, SCRIPT, *arguments], cwd=root, env=environment, capture_output=True, text=True, check=False
     )
 
 
 class Locate(unittest.TestCase):
-    def test_it_maps_each_live_snapshot_of_a_push_to_main(self):
+    def test_it_maps_each_live_snapshot_of_the_newest_run_not_cancelled(self):
         server = GitHub(None)
         answer = run_script(server, ROOT, "locate")
         self.assertEqual(json.loads(answer.stdout), {"test-app": 5})
@@ -225,20 +237,25 @@ class SaveAndRestore(unittest.TestCase):
         git(cls.origin, "init", "-q")
         git(cls.origin, "add", "-A")
         git(cls.origin, "commit", "-qm", "one")
-        cls.archive = base / "test-app.tar.zst"
         # Each case checks out at this path, because a cargo unit names its absolute path.
         cls.checkout = base / "checkout"
+        cls.archive = cls.save(base / "test-app.tar.zst")
+        cls.server = GitHub(cls.archive)
+        cls.tree_server = GitHub(cls.save(base / "tree.tar.zst", "--tree", "target"))
+
+    @classmethod
+    def save(cls, archive, *options):
+        shutil.rmtree(cls.checkout, ignore_errors=True)
         shutil.copytree(cls.origin, cls.checkout, symlinks=True)
         saved = subprocess.run(
-            [sys.executable, SCRIPT, "save", "--workflow", "ci.yml", "--name", "test-app", "--archive", cls.archive],
+            [sys.executable, SCRIPT, "save", "--workflow", "ci.yml", "--name", "test-app", "--archive", archive, *options],
             cwd=cls.checkout,
             capture_output=True,
             text=True,
             check=False,
         )
         assert saved.returncode == 0, saved.stdout + saved.stderr
-        cls.saved = saved.stdout
-        cls.server = GitHub(cls.archive)
+        return archive
 
     def setUp(self):
         shutil.rmtree(self.checkout)
@@ -268,6 +285,26 @@ class SaveAndRestore(unittest.TestCase):
 
     def test_an_unchanged_checkout_compiles_only_what_the_archive_leaves_out(self):
         self.assertIn("0 package(s) differ", self.restore())
+        self.assertEqual(self.rebuilt(), ALWAYS_BUILT)
+
+    def test_an_archive_of_a_whole_target_directory_restores_the_same_way(self):
+        self.restore(server=self.tree_server)
+        self.assertEqual(self.rebuilt(), ALWAYS_BUILT)
+        self.setUp()
+        (self.checkout / "middle/src/lib.rs").write_text("pub fn value() -> u32 { base::value() + 0 }\n")
+        self.restore(server=self.tree_server)
+        self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"middle"})
+
+    def test_a_whole_target_directory_stays_packed_under_another_job_definition(self):
+        workflow = self.checkout / "ci.yml"
+        workflow.write_text(workflow.read_text().replace("echo ready", "echo changed"))
+        self.assertIn("main's build had another job", self.restore(server=self.tree_server))
+        self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
+
+    def test_an_edit_to_another_job_leaves_a_whole_target_directory_usable(self):
+        with (self.checkout / "ci.yml").open("a") as workflow:
+            workflow.write("  other:\n    steps: []\n")
+        self.restore(server=self.tree_server)
         self.assertEqual(self.rebuilt(), ALWAYS_BUILT)
 
     def test_an_edited_crate_and_the_crates_above_it_compile(self):
@@ -314,7 +351,11 @@ class SaveAndRestore(unittest.TestCase):
         self.assertEqual(set(self.server.tokens_at_storage), {None})
 
     def test_save_archives_each_library_without_a_build_script(self):
-        self.assertIn("test-app: 3 units", self.saved)
+        listing = subprocess.run(
+            ["tar", "--zstd", "-tf", self.archive], check=True, capture_output=True, text=True
+        ).stdout
+        built = {name for name in ("base", "middle", "app", "scripted") if f"lib{name}-" in listing}
+        self.assertEqual(built, {"base", "middle", "app"})
 
     def test_save_refuses_an_unknown_leg_and_one_that_compiles_nothing(self):
         for name in ("test-missing", "test-none"):
@@ -329,7 +370,11 @@ class Workflows(unittest.TestCase):
     def setUpClass(cls):
         cls.ci = yaml.safe_load(CI.read_text(encoding="utf-8"))
         cls.writer = yaml.safe_load(WRITER.read_text(encoding="utf-8"))
-        cls.rows = cls.writer["jobs"]["snapshot"]["strategy"]["matrix"]["include"]
+        cls.rows = [
+            {"os": job["runs-on"], "group": None, "name": job_id} | row
+            for job_id, job in cls.writer["jobs"].items()
+            for row in job.get("strategy", {"matrix": {"include": [{}]}})["matrix"]["include"]
+        ]
 
     def test_both_workflows_compile_under_one_environment(self):
         self.assertEqual(self.writer["env"], self.ci["env"])
@@ -337,7 +382,7 @@ class Workflows(unittest.TestCase):
     def test_every_leg_exists_and_compiles_through_plain_cargo_lines(self):
         for row in self.rows:
             with self.subTest(name=row["name"]):
-                self.assertTrue(snapshot.leg_commands(CI, row["name"]))
+                self.assertTrue(snapshot.leg_commands(CI, row["name"])[1])
 
     def test_every_leg_runs_where_and_from_the_cache_its_snapshot_does(self):
         checker = sys.modules["check_workflow_compile_steps"]
@@ -355,7 +400,7 @@ class Workflows(unittest.TestCase):
                 found["-".join([job_id, *map(str, leg.values())])] = (job["runs-on"], groups)
         for row in self.rows:
             with self.subTest(name=row["name"]):
-                self.assertEqual(found[row["name"]], (row["os"], [row["group"]]))
+                self.assertEqual(found[row["name"]], (row["os"], [row["group"]] if row["group"] else []))
 
     def test_every_restoring_job_may_download_and_gets_the_map(self):
         for job_id, job in self.ci["jobs"].items():

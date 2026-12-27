@@ -1,7 +1,7 @@
 name: Crate snapshot
 
 # Compiles the workspace's own crates on each push to `main`, once per ci.yml job leg named
-# below, and uploads the library units each leg uses. rust-cache keeps third-party crates
+# below, and uploads the units each leg compiles. rust-cache keeps third-party crates
 # only, so without a snapshot every job of every run compiles all of ours again.
 # ./.github/actions/crate-snapshot restores one, and scripts/ci-crate-snapshot.py states
 # what it holds and why cargo still rebuilds everything a change reaches.
@@ -11,6 +11,10 @@ name: Crate snapshot
 # workflows. The commands come from ci.yml itself, so this file names only the legs.
 # scripts/tests/ci-crate-snapshot/ fails when a name matches no leg of ci.yml, or when a
 # leg's runner or cache group differs from the one here.
+#
+# The jobs after the first cover legs that restore no rust-cache group, so their archives
+# hold the third-party libraries as well. Those would not fit under the 10 GB GitHub allows
+# the repository's caches, and workflow artifacts are outside that limit.
 #
 # This is a separate workflow and not part of cache-warm.yml because a cache-warm.yml job
 # compiles nothing when its entry exists, and saves its entry only when the job ends.
@@ -46,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       # Leaves runners free for the merge queue.
-      max-parallel: 9
+      max-parallel: 12
       matrix:
         include:
           - { name: rust-test-testing, group: workspace-debug, os: ubuntu-latest }
@@ -57,9 +61,13 @@ jobs:
           - { name: rust-test-prose, group: workspace-debug, os: ubuntu-latest }
           - { name: uniffi-cdylib-linux, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-workspace, group: workspace-check, os: ubuntu-latest }
+          - { name: rust-doctest, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-clippy-examples, group: clippy-examples, os: ubuntu-latest }
           - { name: rust-clippy-packages-network, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-clippy-packages-platform, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-push, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-node-lib, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-test-optional-features-node-transport, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-network, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-push, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-node-relay, group: optional-features, os: ubuntu-latest }
@@ -67,6 +75,7 @@ jobs:
           - { name: rust-test-macos-transport-backends, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-transport-network, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-platform, group: apple-transport-platform, os: macos-latest }
+          - { name: xcframework, group: apple-uniffi-ci-bridge, os: macos-latest }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -95,5 +104,102 @@ jobs:
           path: ${{ runner.temp }}/${{ matrix.name }}.tar.zst
           compression-level: 0
           # Outlasts a quiet week; the next push uploads a new set.
+          retention-days: 14
+          if-no-files-found: error
+
+  standalone-crates:
+    name: Snapshot ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: standalone-crates-lint }
+          - { name: standalone-crates-test-1-of-2 }
+          - { name: standalone-crates-test-2-of-2 }
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          components: clippy
+      - uses: ./.github/actions/cargo-fetch
+      - run: python -m pip install --quiet --require-hashes -r .github/requirements/pyyaml.txt
+      - name: Compile the leg's crates and archive its target directory
+        env:
+          SNAPSHOT_NAME: ${{ matrix.name }}
+        run: python scripts/ci-crate-snapshot.py save --name "$SNAPSHOT_NAME" --archive "$RUNNER_TEMP/snapshot.tar.zst" --tree target/standalone-crates
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crate-snapshot-${{ matrix.name }}
+          path: ${{ runner.temp }}/snapshot.tar.zst
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  native-c-windows:
+    name: Snapshot native-c-windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: nasm
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: maturin
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/cargo-fetch
+      - run: python -m pip install --quiet --require-hashes -r .github/requirements/pyyaml.txt
+        shell: pwsh
+      - name: Compile the leg's crates and archive its target directory
+        shell: pwsh
+        env:
+          SNAPSHOT_NAME: native-c-windows
+        run: python scripts/ci-crate-snapshot.py save --name $env:SNAPSHOT_NAME --archive "$env:RUNNER_TEMP/snapshot.tar.zst" --tree target
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crate-snapshot-native-c-windows
+          path: ${{ runner.temp }}/snapshot.tar.zst
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
+  native-c-universal2:
+    name: Snapshot native-c-universal2
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: maturin
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+      - uses: ./.github/actions/cargo-fetch
+      - run: python -m pip install --quiet --require-hashes -r .github/requirements/pyyaml.txt
+      - name: Compile the leg's crates and archive its target directory
+        env:
+          SNAPSHOT_NAME: native-c-universal2
+        run: python scripts/ci-crate-snapshot.py save --name "$SNAPSHOT_NAME" --archive "$RUNNER_TEMP/snapshot.tar.zst" --tree target
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crate-snapshot-native-c-universal2
+          path: ${{ runner.temp }}/snapshot.tar.zst
+          compression-level: 0
           retention-days: 14
           if-no-files-found: error
