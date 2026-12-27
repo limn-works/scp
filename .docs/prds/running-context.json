@@ -1255,7 +1255,7 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "in-progress",
       "files": [
         "crates/scp-node/src/host/mod.rs",
         "crates/scp-node/src/host/start.rs",
@@ -1327,7 +1327,7 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "in-progress",
       "files": [
         "crates/scp-protocol/src/crypto/hpke.rs",
         "crates/scp-protocol/src/crypto/hpke/p256.rs",
