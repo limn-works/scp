@@ -58,6 +58,7 @@ subtle = { workspace = true }
 metrics = { workspace = true }
 
 [dev-dependencies]
+scp-clock = { workspace = true, features = ["testing"] }
 scp-crypto = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 scp-dht = { workspace = true, features = ["testing"] }

@@ -4655,6 +4655,12 @@ mod tests {
                 self.inner.publish(identity, document)
             }
 
+            /// This double carries no sequence counter, so it has nothing to
+            /// bootstrap before a publish.
+            async fn initialize_sequence(&self, _did: &str) -> Result<(), IdentityError> {
+                Ok(())
+            }
+
             fn resolve(
                 &self,
                 did_string: &str,
@@ -4751,73 +4757,79 @@ mod tests {
         );
     }
 
+    // A DID method that records whether `publish()` was called, for
+    // `relay_binds_before_did_publish`.
+    struct PublishRecorder {
+        inner: TestDidDht,
+        published: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl DidMethod for PublishRecorder {
+        /// These doubles observe what the builders publish; none of them
+        /// keeps a record alive, so the keep-alive client is the fail-closed
+        /// `DisabledDhtClient` rather than one that would report a false
+        /// publish success.
+        type Dht = scp_dht::DisabledDhtClient;
+
+        fn dht_client(&self) -> Arc<scp_dht::DisabledDhtClient> {
+            Arc::new(scp_dht::DisabledDhtClient)
+        }
+
+        fn create(
+            &self,
+            key_custody: &impl KeyCustody,
+            pre_rotation_custody: &impl scp_platform::PreRotationCustody,
+        ) -> impl std::future::Future<
+            Output = Result<
+                (ScpIdentity, DidDocument, scp_platform::PreRotationKeyHandle),
+                IdentityError,
+            >,
+        > + Send {
+            self.inner.create(key_custody, pre_rotation_custody)
+        }
+
+        fn verify(&self, did_string: &str, public_key: &[u8]) -> bool {
+            self.inner.verify(did_string, public_key)
+        }
+
+        fn publish(
+            &self,
+            identity: &ScpIdentity,
+            document: &DidDocument,
+        ) -> impl std::future::Future<
+            Output = Result<scp_identity::republish::RepublishEntry, IdentityError>,
+        > + Send {
+            self.published
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.inner.publish(identity, document)
+        }
+
+        /// This double carries no sequence counter, so it has nothing to
+        /// bootstrap before a publish.
+        async fn initialize_sequence(&self, _did: &str) -> Result<(), IdentityError> {
+            Ok(())
+        }
+
+        fn resolve(
+            &self,
+            did_string: &str,
+        ) -> impl std::future::Future<Output = Result<DidDocument, IdentityError>> + Send {
+            self.inner.resolve(did_string)
+        }
+
+        fn rotate(
+            &self,
+            identity: &ScpIdentity,
+            key_custody: &impl KeyCustody,
+        ) -> impl std::future::Future<Output = Result<(ScpIdentity, DidDocument), IdentityError>> + Send
+        {
+            self.inner.rotate(identity, key_custody)
+        }
+    }
+
     #[tokio::test]
     async fn relay_binds_before_did_publish() {
         use std::sync::atomic::{AtomicBool, Ordering};
-
-        // A DID method that records whether `publish()` was called.
-        struct PublishRecorder {
-            inner: TestDidDht,
-            published: Arc<AtomicBool>,
-        }
-
-        impl DidMethod for PublishRecorder {
-            /// These doubles observe what the builders publish; none of them
-            /// keeps a record alive, so the keep-alive client is the fail-closed
-            /// `DisabledDhtClient` rather than one that would report a false
-            /// publish success.
-            type Dht = scp_dht::DisabledDhtClient;
-
-            fn dht_client(&self) -> Arc<scp_dht::DisabledDhtClient> {
-                Arc::new(scp_dht::DisabledDhtClient)
-            }
-
-            fn create(
-                &self,
-                key_custody: &impl KeyCustody,
-                pre_rotation_custody: &impl scp_platform::PreRotationCustody,
-            ) -> impl std::future::Future<
-                Output = Result<
-                    (ScpIdentity, DidDocument, scp_platform::PreRotationKeyHandle),
-                    IdentityError,
-                >,
-            > + Send {
-                self.inner.create(key_custody, pre_rotation_custody)
-            }
-
-            fn verify(&self, did_string: &str, public_key: &[u8]) -> bool {
-                self.inner.verify(did_string, public_key)
-            }
-
-            fn publish(
-                &self,
-                identity: &ScpIdentity,
-                document: &DidDocument,
-            ) -> impl std::future::Future<
-                Output = Result<scp_identity::republish::RepublishEntry, IdentityError>,
-            > + Send {
-                self.published.store(true, Ordering::SeqCst);
-                self.inner.publish(identity, document)
-            }
-
-            fn resolve(
-                &self,
-                did_string: &str,
-            ) -> impl std::future::Future<Output = Result<DidDocument, IdentityError>> + Send
-            {
-                self.inner.resolve(did_string)
-            }
-
-            fn rotate(
-                &self,
-                identity: &ScpIdentity,
-                key_custody: &impl KeyCustody,
-            ) -> impl std::future::Future<
-                Output = Result<(ScpIdentity, DidDocument), IdentityError>,
-            > + Send {
-                self.inner.rotate(identity, key_custody)
-            }
-        }
 
         // Starts a domain node whose relay binds `bind_addr`, publishing through
         // a recorder. Returns the start result and whether `publish()` ran.
@@ -5184,6 +5196,12 @@ mod tests {
             std::future::ready(Err(IdentityError::DhtPublishFailed(
                 "simulated Pkarr publish failure (network/timeout/rate-limit)".to_owned(),
             )))
+        }
+
+        /// This double carries no sequence counter, so it has nothing to
+        /// bootstrap before a publish.
+        async fn initialize_sequence(&self, _did: &str) -> Result<(), IdentityError> {
+            Ok(())
         }
 
         fn resolve(
@@ -6157,6 +6175,12 @@ mod tests {
             > + Send {
                 self.publish_count.fetch_add(1, Ordering::SeqCst);
                 self.inner.publish(identity, document)
+            }
+
+            /// This double carries no sequence counter, so it has nothing to
+            /// bootstrap before a publish.
+            async fn initialize_sequence(&self, _did: &str) -> Result<(), IdentityError> {
+                Ok(())
             }
 
             fn resolve(
