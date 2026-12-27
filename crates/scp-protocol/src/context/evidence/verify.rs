@@ -19,7 +19,7 @@ use crate::context::chain::{
     item_hash,
 };
 use crate::context::context_record::ContextRecord;
-use crate::context::first_seen::FirstSeenSet;
+use crate::context::first_seen::{FirstSeenMark, FirstSeenSet};
 use crate::context::founding_region::{
     FoundingRegionError, FoundingRegionInput, founding_region_fields,
 };
@@ -60,6 +60,7 @@ pub struct VerifiedEvidence {
     evidence_hash: [u8; 32],
     genesis_hash: [u8; 32],
     named: Vec<Identifier>,
+    marks: Vec<FirstSeenMark>,
 }
 
 impl VerifiedEvidence {
@@ -90,7 +91,22 @@ impl VerifiedEvidence {
     pub fn named(&self) -> &[Identifier] {
         &self.named
     }
+
+    /// The first-seen mark of each signature the verification counted
+    /// under a key its signer's log does not list `Compromised`: each
+    /// counted record signature, and under founding evidence each
+    /// signature of `g` (`09-security-model.md` §9.7.1). A member that
+    /// verifies the evidence at first sight records these in its
+    /// [`FirstSeenSet`].
+    #[must_use]
+    pub fn first_seen_marks(&self) -> &[FirstSeenMark] {
+        &self.marks
+    }
 }
+
+/// What a verification returns before [`VerifiedEvidence`] wraps it: the
+/// named operators and the first-seen marks of the signatures it counted.
+type Outcome = (Vec<Identifier>, Vec<FirstSeenMark>);
 
 /// Which signed record of the evidence a count is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,7 +254,7 @@ impl Evidence {
         &self,
         check: EvidenceCheck<'_>,
     ) -> Result<VerifiedEvidence, EvidenceVerifyError> {
-        let named = match self {
+        let (named, marks) = match self {
             Self::Equivocation(equivocation) => verify_equivocation(equivocation, &check)?,
             Self::Drop(drop) => verify_drop(drop, &check)?,
             Self::Observation(_) => return Err(EvidenceVerifyError::ObservationNotVerifiable),
@@ -249,6 +265,7 @@ impl Evidence {
             evidence_hash: self.hash()?,
             genesis_hash: *check.genesis.genesis_hash(),
             named,
+            marks,
         })
     }
 }
@@ -267,6 +284,7 @@ struct Counter<'c> {
     assignments: &'c [HostAssignment],
     valid: Vec<bool>,
     used: Vec<bool>,
+    marks: Vec<FirstSeenMark>,
 }
 
 impl<'c> Counter<'c> {
@@ -293,6 +311,7 @@ impl<'c> Counter<'c> {
             assignments,
             valid,
             used: vec![false; assignments.len()],
+            marks: Vec::new(),
         }
     }
 
@@ -318,6 +337,7 @@ impl<'c> Counter<'c> {
                 continue;
             };
             self.used[at] = true;
+            self.marks.extend(verified.first_seen_mark());
             let attributes = verified.standing() == HostKeyStanding::Uncompromised
                 || self.check.first_seen.standing(&verified.first_seen_key())
                     == FirstSeen::Recorded;
@@ -382,7 +402,7 @@ fn count_proof(
     check: &EvidenceCheck<'_>,
     assignments: &[HostAssignment],
     records: [(EvidenceRecord, &dyn SignedRecord, &[ReceivedRecordSig]); 2],
-) -> Result<Vec<Identifier>, EvidenceVerifyError> {
+) -> Result<Outcome, EvidenceVerifyError> {
     let mut signers = Counter::new(check, check.operator_set.operators(), assignments);
     let counts = records.map(|(which, record, sigs)| (which, signers.count(record, sigs)));
     let threshold = check.operator_set.operator_threshold();
@@ -390,13 +410,13 @@ fn count_proof(
         check_threshold(*which, counted, threshold)?;
     }
     signers.check_used()?;
-    Ok(named_on_both(&counts[0].1, &counts[1].1))
+    Ok((named_on_both(&counts[0].1, &counts[1].1), signers.marks))
 }
 
 fn verify_equivocation(
     equivocation: &Equivocation,
     check: &EvidenceCheck<'_>,
-) -> Result<Vec<Identifier>, EvidenceVerifyError> {
+) -> Result<Outcome, EvidenceVerifyError> {
     let (e1, e2) = (
         read_chain_entry(&equivocation.e1)?,
         read_chain_entry(&equivocation.e2)?,
@@ -421,7 +441,7 @@ fn verify_equivocation(
 fn verify_drop(
     drop: &DropEvidence,
     check: &EvidenceCheck<'_>,
-) -> Result<Vec<Identifier>, EvidenceVerifyError> {
+) -> Result<Outcome, EvidenceVerifyError> {
     let entry = read_chain_entry(&drop.e)?;
     if entry.fields().genesis_hash != *check.genesis.genesis_hash() {
         return Err(EvidenceVerifyError::ContextMismatch);
@@ -463,7 +483,7 @@ fn verify_drop(
 fn verify_founding(
     founding: &FoundingEvidence,
     check: &EvidenceCheck<'_>,
-) -> Result<Vec<Identifier>, EvidenceVerifyError> {
+) -> Result<Outcome, EvidenceVerifyError> {
     let params =
         GenesisParams::from_wire(founding.c.clone()).map_err(|_| EvidenceVerifyError::Params)?;
     let genesis = GenesisRecord::decode(&founding.g, params).map_err(|error| match error {
@@ -486,14 +506,16 @@ fn verify_founding(
                 )
             })
             .collect::<Result<Vec<ResolvedState>, _>>()?;
-    genesis
+    let mut marks = genesis
         .clone()
         .verify(GenesisCheck {
             operator_states: &states,
             first_seen: check.first_seen,
             pair: check.pair,
         })
-        .map_err(EvidenceVerifyError::Genesis)?;
+        .map_err(EvidenceVerifyError::Genesis)?
+        .first_seen_marks()
+        .to_vec();
     let bh = read_baseline_hash(&founding.bh)?;
     let g_hash: [u8; 32] = Sha256::digest(&founding.g).into();
     if bh.field_hashes()[0] != g_hash {
@@ -513,7 +535,9 @@ fn verify_founding(
     let start = if founding.si.is_empty() && founding.se.is_empty() {
         None
     } else {
-        Some(verify_start(founding, &genesis, check)?)
+        let (start, start_marks) = verify_start(founding, &genesis, check)?;
+        marks.extend(start_marks);
+        Some(start)
     };
     let bh_assignments = match (&v, &start) {
         (Some(fields), _) => fields.host_assignments.as_slice(),
@@ -560,7 +584,8 @@ fn verify_founding(
         .map(|(operator, _)| operator)
         .collect();
     named.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    Ok(named)
+    marks.extend(signers.marks);
+    Ok((named, marks))
 }
 
 /// The second condition's fields, decoded after their hash checks.
@@ -603,7 +628,7 @@ fn verify_start(
     founding: &FoundingEvidence,
     genesis: &GenesisRecord,
     check: &EvidenceCheck<'_>,
-) -> Result<AssignmentList, EvidenceVerifyError> {
+) -> Result<(AssignmentList, Vec<FirstSeenMark>), EvidenceVerifyError> {
     let genesis_hash = genesis.genesis_hash();
     let se = read_chain_entry(&founding.se)?;
     let si = ItemBytes::new(&founding.si).map_err(|_| EvidenceVerifyError::StartItem)?;
@@ -659,7 +684,8 @@ fn verify_start(
         &counted,
         genesis.operator_set().operator_threshold(),
     )?;
-    Ok(start)
+    let marks = signers.marks;
+    Ok((start, marks))
 }
 
 #[cfg(test)]
