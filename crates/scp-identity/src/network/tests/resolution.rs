@@ -13,7 +13,7 @@ use scp_protocol::node::HeadProvenance;
 
 use super::super::observe::{encode_log, log_key};
 use super::super::resolve::cached_return;
-use super::super::verifier_store::{self, ContactTier, ForkReport, VerifierRecord};
+use super::super::verifier_store::{self, ContactTier, VerifierRecord};
 use super::*;
 
 const LISTED_C: &str = "wss://c.example.com/scp/v1";
@@ -547,36 +547,105 @@ async fn kel_read_reports_fork_once_across_restart() -> TestResult {
     Ok(())
 }
 
-/// Criterion 11, the eviction clause, at the record: a head the set no
-/// longer retains loses its report, and the same head retained again gets
-/// a new untaken one.
+/// Serves, on every listed node and nothing else, `log`'s units and each
+/// of `branches` from sequence 1 on, as one frame each.
+fn serve_branches(source: &Source, log: &Identity, branches: &[&Identity]) -> TestResult {
+    source.clear();
+    for url in LISTED {
+        serve_log(source, url, log, 0)?;
+        for branch in branches {
+            serve_log(source, url, branch, 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// The reports `net` yields for `identifier`, as branch heads.
+async fn taken<T: EncryptedStorage>(
+    net: &NodeNetwork<T, Source>,
+    identifier: &Identifier,
+) -> TestResult<Vec<[u8; 32]>> {
+    Ok(net
+        .take_fork_reports(identifier)
+        .await?
+        .into_iter()
+        .map(|report| report.branch_head)
+        .collect())
+}
+
+/// Criterion 11, the eviction clause, through `resolve` and reads alone.
 ///
-/// Mutant: keep a head's report after it leaves the retained heads.
-#[test]
-fn fork_report_returns_after_eviction() {
-    let mut record = VerifierRecord::default();
-    record.reconcile_reports(&[[7; 32]], [1; 32]);
-    record.reports[0].taken = true;
-    record.reconcile_reports(&[[7; 32]], [1; 32]);
+/// The accepted chain is a rollover at sequence 1 (rank 1), and every
+/// branch is a `KeyState` at sequence 1 (rank 3), which the rollover beats.
+/// Seven branches are retained first and H after them, filling
+/// `MAX_RETAINED_SUFFIXES`, and H is reported. A ninth branch K8 arrives
+/// while H is no longer served: R9 evicts the equal-rank suffix observed
+/// most recently, H, so H leaves `unadopted_heads` and its report is
+/// dropped, and K8 is reported. A node then serves H again while K8 is no
+/// longer served: R9 re-ranks H as new, evicts K8, and `NodeNetwork`
+/// yields one `IdentityForkObserved` naming H (`09-security-model.md`
+/// §9.7.4.2 R9, §9.7.4.3).
+///
+/// Mutant: keep a head's report after its suffix is evicted, so H is not
+/// yielded again.
+#[tokio::test]
+async fn fork_report_returns_after_eviction_and_reserve() -> TestResult {
+    const SEEDS: [u8; 8] = [0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77];
+    let source = Source::default();
+    let log = subject()?;
+    let rolled = log.clone().rollover(0x53)?;
+    let mut branches = Vec::with_capacity(SEEDS.len());
+    for seed in SEEDS {
+        branches.push(log.clone().rotate(seed)?);
+    }
+    let h = log.clone().rotate(0x78)?;
+    let (first_seven, k8) = branches.split_at(7);
+    let k8 = &k8[0];
+    let seven: Vec<&Identity> = std::iter::once(&rolled).chain(first_seven).collect();
+    serve_branches(&source, &log, &seven)?;
+    let net = listed_network(&source, store()).await?;
+    let first = net.resolve(&log.identifier).await?;
     assert_eq!(
-        record.reports,
-        vec![ForkReport {
-            branch_head: [7; 32],
-            adopted_head: [1; 32],
-            taken: true
+        first.verdict,
+        ResolutionVerdict::Adopted {
+            head: rolled.head,
+            baseline_decreased: false
+        }
+    );
+    assert_eq!(first.unadopted_heads.len(), 7);
+    assert_eq!(taken(&net, &log.identifier).await?.len(), 7);
+
+    let with_h: Vec<&Identity> = seven.iter().copied().chain([&h]).collect();
+    serve_branches(&source, &log, &with_h)?;
+    let full = net.resolve(&log.identifier).await?;
+    assert_eq!(
+        full.unadopted_heads.len(),
+        usize::try_from(scp_kel::constants::MAX_RETAINED_SUFFIXES)?
+    );
+    assert!(full.unadopted_heads.contains(&h.head));
+    assert_eq!(taken(&net, &log.identifier).await?, vec![h.head]);
+
+    let with_k8: Vec<&Identity> = seven.iter().copied().chain([k8]).collect();
+    serve_branches(&source, &log, &with_k8)?;
+    let evicted = net.resolve(&log.identifier).await?;
+    assert!(!evicted.unadopted_heads.contains(&h.head));
+    assert!(evicted.unadopted_heads.contains(&k8.head));
+    assert_eq!(taken(&net, &log.identifier).await?, vec![k8.head]);
+
+    serve_branches(&source, &log, &with_h)?;
+    let reserved = net.resolve(&log.identifier).await?;
+    assert!(reserved.unadopted_heads.contains(&h.head));
+    assert!(!reserved.unadopted_heads.contains(&k8.head));
+    assert_eq!(
+        net.take_fork_reports(&log.identifier).await?,
+        vec![IdentityForkObserved {
+            identifier: log.identifier,
+            adopted_head: rolled.head,
+            branch_head: h.head,
         }]
     );
-    record.reconcile_reports(&[], [1; 32]);
-    assert!(record.reports.is_empty());
-    record.reconcile_reports(&[[7; 32]], [2; 32]);
-    assert_eq!(
-        record.reports,
-        vec![ForkReport {
-            branch_head: [7; 32],
-            adopted_head: [2; 32],
-            taken: false
-        }]
-    );
+    assert!(net.take_fork_reports(&log.identifier).await?.is_empty());
+    Ok(())
 }
 
 /// The verifier record round-trips, and the decoder refuses a truncated

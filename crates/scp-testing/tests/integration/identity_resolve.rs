@@ -773,9 +773,14 @@ async fn observe_alerts_on_foreign_a26_without_discard() -> TestResult {
 }
 
 /// Criterion 18: an own `KeyState` E at sequence 1 against a served
-/// rollover at sequence 1, which R6 ranks above it: the pass adopts the
-/// served chain, moves the marker to its head, alerts on the chain, and the
-/// node receives no PUBLISH across this pass and a second one.
+/// rollover at sequence 1, which R6 ranks above it. The pass yields for the
+/// entry one `ChainObservation` with `relation: Diverged`, `alerted` true
+/// and `republished` absent, and `discarded_own` empty, because E failed no
+/// check of R3; the retained log after the pass is the served chain, E
+/// absent, with the marker on its head; and the node receives no PUBLISH
+/// across this pass and a second one.
+///
+/// Mutants: keep E in the persisted log; report E as a `DiscardedOwnEvent`.
 #[tokio::test]
 async fn observe_adopts_higher_ranked_chain() -> TestResult {
     let log = subject()?;
@@ -791,16 +796,21 @@ async fn observe_adopts_higher_ranked_chain() -> TestResult {
     let EntryReach::Answered(chains) = &pass.entries[0].reach else {
         return Err("the entry was not read to exhaustion".into());
     };
+    assert_eq!(pass.entries.len(), 1);
     assert_eq!(chains.len(), 1);
     assert_eq!(chains[0].relation, ChainRelation::Diverged);
     assert_eq!(chains[0].head, Some(rolled.head));
     assert!(chains[0].alerted);
+    assert!(chains[0].republished.is_none());
+    assert!(pass.discarded_own.is_empty());
+    let own_event = own.units().last().ok_or("no own event")?;
     let held = setup
         .net
         .retained_log(&log.identifier)
         .await?
         .ok_or("no retained log")?;
     assert_eq!(held.units, rolled.units().to_vec());
+    assert!(!held.units.contains(own_event));
     assert_eq!(held.marker.event_digest(), rolled.head);
     assert_eq!(held.marker.sequence(), 1);
     let second = setup.net.observe(&log.identifier, &held.units).await?;
@@ -808,6 +818,8 @@ async fn observe_adopts_higher_ranked_chain() -> TestResult {
         return Err("the entry was not read to exhaustion".into());
     };
     assert_eq!(chains[0].relation, ChainRelation::Identical);
+    assert!(chains[0].republished.is_none());
+    assert!(second.discarded_own.is_empty());
     assert_eq!(held_count(&serving, &log).await?, before);
     Ok(())
 }
