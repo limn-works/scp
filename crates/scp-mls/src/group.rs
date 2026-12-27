@@ -51,7 +51,7 @@ pub const SCP_CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMP256_AES128GC
 
 /// Past epochs whose message secrets every SCP group keeps, for the 30-second
 /// sender-key grace window (§9.16.2, §9.7, ADR-001 criterion 6).
-const SCP_MAX_PAST_EPOCHS: usize = 2;
+pub(crate) const SCP_MAX_PAST_EPOCHS: usize = 2;
 
 /// The join configuration SCP gives every group it creates, joins, or loads,
 /// with `padding_size` set to `padding`.
@@ -643,14 +643,14 @@ pub fn create_group_with_raw_context_params(
 /// be present.
 /// The extension types every group requires of every leaf:
 /// `scp_wrapping_key` (`0xFF01`) and `scp_context_params` (`0xFF02`).
-const FOUNDING_REQUIRED_EXTENSION_TYPES: [ExtensionType; 2] = [
+pub(crate) const FOUNDING_REQUIRED_EXTENSION_TYPES: [ExtensionType; 2] = [
     ExtensionType::Unknown(crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE),
     ExtensionType::Unknown(scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID),
 ];
 
 /// The proposal type every group requires of every leaf: `KeyHistoryAdvance`
 /// (`0xF000`, `09-security-model.md` §9.18.7).
-const FOUNDING_REQUIRED_PROPOSAL_TYPES: [ProposalType; 1] = [ProposalType::Custom(
+pub(crate) const FOUNDING_REQUIRED_PROPOSAL_TYPES: [ProposalType; 1] = [ProposalType::Custom(
     scp_protocol::context::key_positions::KEY_HISTORY_ADVANCE_PROPOSAL_TYPE,
 )];
 

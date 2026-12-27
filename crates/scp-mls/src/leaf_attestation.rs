@@ -25,7 +25,6 @@ use openmls::prelude::{Extension, Extensions, LeafNode, UnknownExtension};
 use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
 use scp_did::{Identifier, KeyAlgorithm};
 use scp_protocol::context::key_positions::{AttestedKey, LeafRole};
-use scp_protocol::crypto::canonical::{CanonicalField, canonical_hash_bytes};
 use sha2::{Digest as _, Sha256};
 
 use crate::keypackage_attestation::{
@@ -57,6 +56,18 @@ pub(crate) const fn role_text(role: LeafRole) -> &'static [u8] {
     match role {
         LeafRole::Active => ROLE_ACTIVE,
         LeafRole::Host => ROLE_HOST,
+    }
+}
+
+/// Field 1's `BE32` length prefix: an identifier's text is
+/// [`IDENTIFIER_TEXT_LEN`] bytes.
+const IDENTIFIER_LEN_PREFIX: [u8; 4] = [0, 0, 0, 56];
+
+/// Field 6's `BE32` length prefix for `role`'s text.
+const fn role_len_prefix(role: LeafRole) -> [u8; 4] {
+    match role {
+        LeafRole::Active => [0, 0, 0, 7],
+        LeafRole::Host => [0, 0, 0, 5],
     }
 }
 
@@ -185,31 +196,45 @@ impl LeafAttestation {
         self.identifier.to_string()
     }
 
-    /// The ten fields in §9.5.2 order, encoded by the §9.5.1 builder: `text`
-    /// is field 1's identifier text.
-    fn fields_bytes(&self, domain: &[u8], text: &str) -> Vec<u8> {
-        let algorithm = [self.active_key_algorithm.to_byte()];
-        let fields = [
-            CanonicalField::VarBytes(text.as_bytes()),
-            CanonicalField::RawBytes(&self.leaf_signature_key),
-            CanonicalField::RawBytes(&self.leaf_encryption_key),
-            CanonicalField::RawBytes(&self.init_key),
-            CanonicalField::RawBytes(&self.wrapping_key),
-            CanonicalField::VarBytes(role_text(self.role)),
-            CanonicalField::RawBytes(&self.active_key),
-            CanonicalField::RawBytes(&algorithm),
-            CanonicalField::U64(self.issued_at),
-            CanonicalField::U64(self.expires_at),
-        ];
-        // The builder fails only on a variable field over `u32::MAX` bytes;
-        // the two variable fields here are 56 and at most 7 bytes.
-        canonical_hash_bytes(domain, &fields).unwrap_or_default()
+    /// The ten fields in §9.5.2 order in the §9.5.1 encoding, after
+    /// `domain`: field 1 and field 6 are `BE32(length) ‖ bytes`, fields 2 to
+    /// 5 and 7 raw, field 8 one byte, fields 9 and 10 `BE64`. Every length is
+    /// fixed by a type (an identifier's text is 56 bytes, a role's text 7 or
+    /// 5), so the encoding cannot fail.
+    fn fields_bytes(&self, domain: &[u8]) -> Vec<u8> {
+        let text = self.identifier_text();
+        let role = role_text(self.role);
+        let mut out = Vec::with_capacity(
+            domain.len()
+                + 4
+                + text.len()
+                + 4 * POINT_LEN
+                + 4
+                + role.len()
+                + COMPRESSED_POINT_LEN
+                + 1
+                + 16,
+        );
+        out.extend_from_slice(domain);
+        out.extend_from_slice(&IDENTIFIER_LEN_PREFIX);
+        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(&self.leaf_signature_key);
+        out.extend_from_slice(&self.leaf_encryption_key);
+        out.extend_from_slice(&self.init_key);
+        out.extend_from_slice(&self.wrapping_key);
+        out.extend_from_slice(&role_len_prefix(self.role));
+        out.extend_from_slice(role);
+        out.extend_from_slice(&self.active_key);
+        out.push(self.active_key_algorithm.to_byte());
+        out.extend_from_slice(&self.issued_at.to_be_bytes());
+        out.extend_from_slice(&self.expires_at.to_be_bytes());
+        out
     }
 
     /// The §9.5.1 signing preimage: the separator and the ten fields. Spec
     /// 25 Vector 37's is 411 bytes.
     fn signing_preimage(&self) -> Vec<u8> {
-        self.fields_bytes(SCP_KEYPACKAGE_ATTESTATION_DOMAIN, &self.identifier_text())
+        self.fields_bytes(SCP_KEYPACKAGE_ATTESTATION_DOMAIN)
     }
 
     /// The 32-byte digest the attesting key signs: SHA-256 of the
@@ -225,7 +250,7 @@ impl LeafAttestation {
     /// bytes.
     #[must_use]
     pub fn to_extension_body(&self) -> Vec<u8> {
-        let mut body = self.fields_bytes(b"", &self.identifier_text());
+        let mut body = self.fields_bytes(b"");
         body.extend_from_slice(&self.signature);
         body
     }

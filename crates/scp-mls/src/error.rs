@@ -48,6 +48,17 @@ pub enum MlsError {
     #[error("leaf attestation decode: {0}")]
     LeafAttestationDecode(#[from] crate::leaf_attestation::LeafAttestationDecodeError),
 
+    /// The signer handed to an attested mint does not hold a P-256 key, so
+    /// the leaf's attestation cannot name a compressed P-256 `active_key`
+    /// (§9.5.2 fields 7 and 8). Nothing is minted.
+    #[error("attestation signer does not hold a compressed P-256 key")]
+    AttestationSignerNotP256,
+
+    /// The signer handed to an attested mint failed to sign the leaf's
+    /// attestation. Nothing is minted.
+    #[error("attestation signing failed: {0}")]
+    AttestationSign(scp_crypto::SignError),
+
     /// The signature handed to an attested `KeyPackage` build does not verify
     /// under the attesting key over the attestation's signing hash (§9.7.1,
     /// §9.5.1), so the build refuses it and mints nothing.

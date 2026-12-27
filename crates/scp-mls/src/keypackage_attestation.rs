@@ -776,7 +776,9 @@ pub(crate) fn leaf_public_key(bytes: &[u8]) -> Result<[u8; 65], MlsError> {
 ///
 /// `openmls` exposes no public byte accessor for an `EncryptionKey`, so this
 /// re-encodes it: its TLS encoding is the key as one variable-length vector.
-fn leaf_encryption_key(key: &openmls::treesync::EncryptionKey) -> Result<[u8; 65], MlsError> {
+pub(crate) fn leaf_encryption_key(
+    key: &openmls::treesync::EncryptionKey,
+) -> Result<[u8; 65], MlsError> {
     use tls_codec::{DeserializeBytes as _, Serialize as _};
     let encoded = key
         .tls_serialize_detached()

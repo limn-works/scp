@@ -360,3 +360,22 @@ fn verify_signature_refuses_a_signature_over_another_digest() -> TestResult {
     assert_eq!(attestation.verify_signature(), Ok(()));
     Ok(())
 }
+
+/// The fixed length prefixes the encoder writes equal the lengths of the
+/// texts they precede, for both roles and for an identifier's text.
+#[test]
+fn length_prefixes_match_their_fields() -> TestResult {
+    let text = vector37()?.identifier.to_string();
+    assert_eq!(
+        u32::from_be_bytes(IDENTIFIER_LEN_PREFIX),
+        u32::try_from(text.len())?
+    );
+    assert_eq!(text.len(), IDENTIFIER_TEXT_LEN);
+    for role in [LeafRole::Active, LeafRole::Host] {
+        assert_eq!(
+            u32::from_be_bytes(role_len_prefix(role)),
+            u32::try_from(role_text(role).len())?
+        );
+    }
+    Ok(())
+}

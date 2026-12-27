@@ -173,6 +173,82 @@ impl ScpCredential {
     }
 }
 
+/// The credential of a leaf SCP-405's mint functions build: the identity
+/// the leaf belongs to and the role that attests it (`09-security-model.md`
+/// §9.7.1 checks 9 and 10).
+///
+/// It encodes in the `MessagePack` shape of [`ScpCredential`], the
+/// three-element array `[did, ucan_token, signing_key_id]`, with the
+/// identifier's `scp:` text form as `did`, no UCAN token, and `#active` or
+/// `#host` as `signing_key_id`. It sits beside [`ScpCredential`], which main's
+/// runtime still builds and SCP-406 deletes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeafCredential {
+    /// The identity the leaf belongs to (check 9).
+    pub identifier: scp_did::Identifier,
+    /// The role that attests the leaf: `#active` on a member's leaf,
+    /// `#host` on a context leaf (check 10).
+    pub role: scp_protocol::context::key_positions::LeafRole,
+}
+
+/// The wire form [`LeafCredential`] shares with [`ScpCredential`].
+#[derive(Serialize, Deserialize)]
+struct LeafCredentialWire {
+    did: String,
+    ucan_token: Option<String>,
+    signing_key_id: String,
+}
+
+impl LeafCredential {
+    /// Serializes the credential to the `MessagePack` bytes a leaf's
+    /// `BasicCredential` identity carries.
+    ///
+    /// # Errors
+    ///
+    /// [`MlsError::CredentialSerializationFailed`] when `MessagePack`
+    /// serialization fails.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, MlsError> {
+        let role = core::str::from_utf8(crate::leaf_attestation::role_text(self.role))
+            .map_err(|e| MlsError::CredentialSerializationFailed(e.to_string()))?;
+        rmp_serde::to_vec(&LeafCredentialWire {
+            did: self.identifier.to_string(),
+            ucan_token: None,
+            signing_key_id: role.to_owned(),
+        })
+        .map_err(|e| MlsError::CredentialSerializationFailed(e.to_string()))
+    }
+
+    /// Decodes a leaf credential from `MessagePack` bytes.
+    ///
+    /// # Errors
+    ///
+    /// - [`MlsError::CredentialSerializationFailed`] when the bytes are not
+    ///   the three-element credential array.
+    /// - [`MlsError::InvalidCredential`] when `did` is not the canonical
+    ///   text form of an identifier, a UCAN token is present, or
+    ///   `signing_key_id` is neither `#active` nor `#host`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlsError> {
+        let wire: LeafCredentialWire = rmp_serde::from_slice(bytes)
+            .map_err(|e| MlsError::CredentialSerializationFailed(e.to_string()))?;
+        if wire.ucan_token.is_some() {
+            return Err(MlsError::InvalidCredential(
+                "a leaf credential carries no UCAN token".to_owned(),
+            ));
+        }
+        let identifier = wire
+            .did
+            .parse::<scp_did::Identifier>()
+            .map_err(|e| MlsError::InvalidCredential(format!("leaf credential identifier: {e}")))?;
+        let role = crate::leaf_attestation::role_from_text(wire.signing_key_id.as_bytes())
+            .ok_or_else(|| {
+                MlsError::InvalidCredential(
+                    "leaf credential signing_key_id is neither #active nor #host".to_owned(),
+                )
+            })?;
+        Ok(Self { identifier, role })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,5 +521,72 @@ mod tests {
         let resolved = cred.resolve_signing_key(&doc).unwrap();
         assert_eq!(resolved, active_key);
         assert_ne!(resolved, agent_key);
+    }
+
+    // -----------------------------------------------------------------------
+    // LeafCredential
+    // -----------------------------------------------------------------------
+
+    use scp_protocol::context::key_positions::LeafRole;
+
+    const LEAF_IDENTIFIER: &str = "scp:gomjxlxjt4kesb5fghb6tpykrvhsxdduwwlo3uwgmvh2jhoqvjyq";
+
+    /// A leaf credential of each role decodes to itself, and an `#active`
+    /// one encodes to the bytes of an `ScpCredential` naming the same text
+    /// and `#active`.
+    #[test]
+    fn leaf_credential_round_trips_in_the_scp_credential_shape() -> Result<(), MlsError> {
+        let identifier = LEAF_IDENTIFIER
+            .parse::<scp_did::Identifier>()
+            .map_err(|e| MlsError::InvalidCredential(e.to_string()))?;
+        for role in [LeafRole::Active, LeafRole::Host] {
+            let credential = LeafCredential { identifier, role };
+            assert_eq!(
+                LeafCredential::from_bytes(&credential.to_bytes()?)?,
+                credential
+            );
+        }
+        let active = LeafCredential {
+            identifier,
+            role: LeafRole::Active,
+        };
+        let same_shape = ScpCredential {
+            did: LEAF_IDENTIFIER.to_owned(),
+            ucan_token: None,
+            signing_key_id: SigningKeyId::Active,
+        };
+        assert_eq!(active.to_bytes()?, same_shape.to_bytes()?);
+        Ok(())
+    }
+
+    /// A credential naming a DID, carrying a UCAN token, or naming `#agent`
+    /// is not a leaf credential.
+    #[test]
+    fn leaf_credential_refuses_a_did_a_token_and_another_role() -> Result<(), MlsError> {
+        for (did, token, role) in [
+            (
+                "did:dht:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                None,
+                "#active",
+            ),
+            (LEAF_IDENTIFIER, Some("ucan".to_owned()), "#active"),
+            (LEAF_IDENTIFIER, None, "#agent"),
+            (LEAF_IDENTIFIER, None, "#Host"),
+        ] {
+            let bytes = rmp_serde::to_vec(&LeafCredentialWire {
+                did: did.to_owned(),
+                ucan_token: token,
+                signing_key_id: role.to_owned(),
+            })
+            .map_err(|e| MlsError::CredentialSerializationFailed(e.to_string()))?;
+            assert!(
+                matches!(
+                    LeafCredential::from_bytes(&bytes),
+                    Err(MlsError::InvalidCredential(_))
+                ),
+                "{did} {role}"
+            );
+        }
+        Ok(())
     }
 }
