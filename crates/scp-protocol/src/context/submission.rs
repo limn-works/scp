@@ -36,7 +36,7 @@ mod subscriber;
 use kind::SubmissionPairing;
 pub use kind::{AdKind, CommitClass, ItemKind, SubmissionKind};
 pub use mls_header::{MlsContentType, MlsFraming, MlsHeaderError, MlsMessageHeader, MlsSender};
-pub use side::{CommitSide, RejoinProof, ReseatRequest, SideError, SideField};
+pub use side::{CommitSide, ReseatRequest, SideError, SideField};
 pub use subscriber::{
     SUBSCRIBER_SUBMIT_TAG, SubscriberEnvelope, SubscriberEnvelopeFields, SubscriberSignatureError,
     UnsignedSubscriberEnvelope,

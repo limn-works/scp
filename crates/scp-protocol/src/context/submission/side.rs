@@ -22,6 +22,7 @@ use scp_did::Identifier;
 
 use super::read_var;
 use crate::bytes::{Reader, put_var};
+use crate::context::inclusion_path::{InclusionPath, InclusionPathError};
 
 /// A field of a Commit's `side` or of a re-seat request, named in a
 /// [`SideError`].
@@ -94,63 +95,31 @@ pub enum SideError {
     FieldTooLong(SideField),
 }
 
-/// An RFC 6962 inclusion proof that an Add's joiner is a leaf under
-/// `predecessor_root` (§5.12.3).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RejoinProof {
-    /// The joiner's leaf index in the predecessor's member tree.
-    pub leaf_index: u64,
-    /// The predecessor's member tree size.
-    pub tree_size: u64,
-    /// The audit path, at most 255 hashes.
-    pub path: Vec<[u8; 32]>,
+/// A rejoin proof: the [`InclusionPath`] that an Add's joiner is a leaf
+/// under `predecessor_root` (§5.12.3), read exactly from its
+/// `BE32(len(proof))` frame.
+fn decode_rejoin_proof(bytes: &[u8]) -> Result<InclusionPath, SideError> {
+    let mut reader = Reader::new(bytes);
+    let proof = InclusionPath::read(&mut reader).map_err(|error| match error {
+        InclusionPathError::PathTruncated => SideError::Truncated(SideField::ProofPath),
+        InclusionPathError::Truncated | InclusionPathError::PathTooLong => {
+            SideError::Truncated(SideField::Proof)
+        }
+    })?;
+    if reader.remaining() != 0 {
+        return Err(SideError::TrailingBytes {
+            after: SideField::Proof,
+            count: reader.remaining(),
+        });
+    }
+    Ok(proof)
 }
 
-impl RejoinProof {
-    fn decode(bytes: &[u8]) -> Result<Self, SideError> {
-        let mut reader = Reader::new(bytes);
-        let leaf_index = reader
-            .be64()
-            .ok_or(SideError::Truncated(SideField::Proof))?;
-        let tree_size = reader
-            .be64()
-            .ok_or(SideError::Truncated(SideField::Proof))?;
-        let m = reader
-            .byte()
-            .ok_or(SideError::Truncated(SideField::Proof))?;
-        let mut path = Vec::with_capacity(usize::from(m).min(reader.remaining() / 32));
-        for _ in 0..m {
-            path.push(
-                reader
-                    .array()
-                    .ok_or(SideError::Truncated(SideField::ProofPath))?,
-            );
-        }
-        if reader.remaining() != 0 {
-            return Err(SideError::TrailingBytes {
-                after: SideField::Proof,
-                count: reader.remaining(),
-            });
-        }
-        Ok(Self {
-            leaf_index,
-            tree_size,
-            path,
-        })
-    }
-
-    fn encode(&self) -> Result<Vec<u8>, SideError> {
-        let m = u8::try_from(self.path.len())
-            .map_err(|_| SideError::FieldTooLong(SideField::ProofPath))?;
-        let mut out = Vec::with_capacity(17 + 32 * self.path.len());
-        out.extend_from_slice(&self.leaf_index.to_be_bytes());
-        out.extend_from_slice(&self.tree_size.to_be_bytes());
-        out.push(m);
-        for hash in &self.path {
-            out.extend_from_slice(hash);
-        }
-        Ok(out)
-    }
+/// A rejoin proof's bytes.
+fn encode_rejoin_proof(proof: &InclusionPath) -> Result<Vec<u8>, SideError> {
+    proof
+        .encode()
+        .map_err(|_| SideError::FieldTooLong(SideField::ProofPath))
 }
 
 /// A re-seat request (§5.12.3.4).
@@ -236,7 +205,7 @@ pub struct CommitSide {
     pub reseat_request: Option<ReseatRequest>,
     /// One proof per Add, in Add order, in a class-2 Commit into a
     /// successor that is not a re-seat; empty otherwise.
-    pub rejoin_proofs: Vec<RejoinProof>,
+    pub rejoin_proofs: Vec<InclusionPath>,
 }
 
 impl CommitSide {
@@ -298,7 +267,7 @@ impl CommitSide {
                 .map_err(|_| SideError::FieldTooLong(SideField::RejoinProofs))?;
             proofs.extend_from_slice(&n.to_be_bytes());
             for proof in &self.rejoin_proofs {
-                put_var(&mut proofs, &proof.encode()?)
+                put_var(&mut proofs, &encode_rejoin_proof(proof)?)
                     .ok_or(SideError::FieldTooLong(SideField::Proof))?;
             }
         }
@@ -315,7 +284,7 @@ impl CommitSide {
 /// `rejoin_proofs`: zero bytes, or `BE32(n) ‖ n × (BE32(len) ‖ proof)` with
 /// `n` at least 1. The count is not trusted for allocation: each proof needs
 /// at least its 4-byte prefix, so the vector grows only with bytes present.
-fn decode_rejoin_proofs(bytes: &[u8]) -> Result<Vec<RejoinProof>, SideError> {
+fn decode_rejoin_proofs(bytes: &[u8]) -> Result<Vec<InclusionPath>, SideError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
@@ -333,7 +302,7 @@ fn decode_rejoin_proofs(bytes: &[u8]) -> Result<Vec<RejoinProof>, SideError> {
             SideError::Truncated(SideField::ProofLength),
             SideError::Truncated(SideField::Proof),
         )?;
-        proofs.push(RejoinProof::decode(proof)?);
+        proofs.push(decode_rejoin_proof(proof)?);
     }
     if reader.remaining() != 0 {
         return Err(SideError::TrailingBytes {

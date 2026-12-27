@@ -391,6 +391,26 @@ impl ReceivedChainEntry {
     /// and [`ChainError::FoundingEntry`].
     pub fn decode(bytes: &[u8]) -> Result<Self, ChainError> {
         let mut reader = Reader::new(bytes);
+        let entry = Self::read_parts(&mut reader)?;
+        if reader.remaining() != 0 {
+            return Err(ChainError::TrailingBytes(reader.remaining()));
+        }
+        entry.fields.check_founding()?;
+        Ok(entry)
+    }
+
+    /// Reads one chain entry from `reader`, leaving any later bytes unread:
+    /// the reader of an entry that other bytes follow, such as a join
+    /// bundle's `add_entry` (`05-contexts.md` §5.12.3.1). It runs every
+    /// check of [`Self::decode`] but the refusal of trailing bytes.
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, ChainError> {
+        let entry = Self::read_parts(reader)?;
+        entry.fields.check_founding()?;
+        Ok(entry)
+    }
+
+    /// The header and the record signatures, without the founding check.
+    fn read_parts(reader: &mut Reader<'_>) -> Result<Self, ChainError> {
         let fields = ChainEntryFields {
             genesis_hash: reader
                 .array()
@@ -405,7 +425,7 @@ impl ReceivedChainEntry {
                 .array()
                 .ok_or(ChainError::Truncated(ChainField::PreviousHash))?,
         };
-        let signatures = read_record_sigs(&mut reader).map_err(|e| match e {
+        let signatures = read_record_sigs(reader).map_err(|e| match e {
             RecordSigListError::TruncatedCount => ChainError::Truncated(ChainField::SignatureCount),
             RecordSigListError::TooMany(count) => ChainError::TooManySignatures(count),
             RecordSigListError::TruncatedSignature => {
@@ -415,10 +435,6 @@ impl ReceivedChainEntry {
             RecordSigListError::Order => ChainError::SignatureOrder,
             RecordSigListError::DuplicateOperator => ChainError::DuplicateOperator,
         })?;
-        if reader.remaining() != 0 {
-            return Err(ChainError::TrailingBytes(reader.remaining()));
-        }
-        fields.check_founding()?;
         Ok(Self { fields, signatures })
     }
 

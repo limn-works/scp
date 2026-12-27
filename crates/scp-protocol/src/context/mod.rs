@@ -43,6 +43,8 @@ pub mod context_record;
 pub mod evidence;
 pub mod head_route;
 pub mod host_assignment;
+pub mod inclusion_path;
+pub mod join_bundle;
 pub mod join_key;
 pub mod record_carrier;
 #[cfg(test)]
@@ -117,8 +119,13 @@ pub use host_assignment::{
     HostAssignment, HostAssignmentError, NoCurrentAssignment, NotACompressedPoint,
     VerifiedAssignment, VoidCause, current_assignment, void_cause,
 };
+pub use inclusion_path::InclusionPath;
 pub use invitation_bundle::{
     ActorInvitationBundle, InvitationBundleError, InvitationKeyMaterial, JoinResponse,
+};
+pub use join_bundle::{
+    AddEntry, CheckpointLeaf, FoundingConfirmations, InvitationBundle, InvitationBundleConfig,
+    JoinBundleError, MAX_INVITATION_BUNDLE_BYTES,
 };
 pub use membership::{MemberInfo, MembershipState};
 pub use metadata::{
@@ -152,11 +159,10 @@ pub use submission::{
     CommitSide, ContextCommitItem, ContextLeafCommitAad, FirstSeen, GOVERNANCE_LEAF_BLOCK_LEN,
     HeaderField, HeldGenesis, ItemBuf, ItemBytes, ItemKind, ItemTooLong, MAX_ITEM_BYTES,
     MEMBER_COMMIT_AAD_LEN, MemberCommitAad, MessageAad, MlsContentType, MlsFraming, MlsHeaderError,
-    MlsMessageHeader, MlsSender, ReceiptSubject, RejoinProof, ReseatRequest, SUBMISSION_VERSION,
-    SUBMIT_AD_LEN, SUBMIT_AD_TAG, SUBSCRIBER_SUBMIT_TAG, SenderRole, SideError, SideField,
-    Submission, SubmissionError, SubmissionField, SubmissionKind, SubmitAd, SubmitAdFields,
-    SubscriberEnvelope, SubscriberEnvelopeFields, SubscriberSignatureError,
-    UnsignedSubscriberEnvelope,
+    MlsMessageHeader, MlsSender, ReceiptSubject, ReseatRequest, SUBMISSION_VERSION, SUBMIT_AD_LEN,
+    SUBMIT_AD_TAG, SUBSCRIBER_SUBMIT_TAG, SenderRole, SideError, SideField, Submission,
+    SubmissionError, SubmissionField, SubmissionKind, SubmitAd, SubmitAdFields, SubscriberEnvelope,
+    SubscriberEnvelopeFields, SubscriberSignatureError, UnsignedSubscriberEnvelope,
 };
 pub use templates::{TemplateError, template_params, validate_against_template};
 
