@@ -998,8 +998,13 @@ pub struct NodeUrl(String);
 
 /// The node list a party last accepted (`09-security-model.md` §9.6.3):
 /// its sequence and its URLs in ascending byte order. Only that section's
-/// acceptance procedure constructs it.
-pub struct AcceptedNodeList { pub sequence: u64, pub urls: Vec<NodeUrl> }
+/// acceptance procedure constructs it, so its fields are private.
+pub struct AcceptedNodeList { /* the accepted record and the genesis it was accepted under */ }
+impl AcceptedNodeList {
+    pub fn sequence(&self) -> u64;
+    pub fn urls(&self) -> &[NodeUrl];
+    pub fn node_list_digest(&self) -> [u8; 32];
+}
 
 /// A lock clones share.
 pub struct RecordLock(Arc<tokio::sync::Mutex<()>>);
@@ -1140,9 +1145,13 @@ pub trait IdentityBackend: sealed::Sealed + Send + Sync {
     /// `18-addressability-and-deployment.md` §18.3.3 states for each absent
     /// term. **No variant of `IdentityError` names that condition and none is
     /// added for it**, because a node declaring no policy is the case §18.3.3
-    /// admits by marking `node_config` optional. **Returns
-    /// `IdentityError::NodeUnreachable` where the node answers nothing**,
-    /// because a publisher that segments against defaults it did not read
+    /// admits by marking `node_config` optional. A node that answers the
+    /// request with a status other than success, with a body past the read
+    /// bound, or with a response that is not HTTP serves no
+    /// `.well-known/scp`, so it too returns `None`. **Returns
+    /// `IdentityError::NodeUnreachable` where the node answers nothing**: the
+    /// dial fails or passes its deadline, or the link closes before the
+    /// answer, because a publisher that segments against defaults it did not read
     /// from a node it never reached sends frames the node may refuse.
     fn read_policy(&self, url: &NodeUrl)
         -> impl Future<Output = Result<Option<DeclaredWritePolicy>, IdentityError>> + Send;
