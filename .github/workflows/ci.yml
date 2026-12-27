@@ -3641,11 +3641,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # The lint and the test build share no compiled unit, so one job compiled every
-    # dependency twice in a row: 117 s, then 176 s.
+    # dependency twice in a row: 117 s, then 176 s. The test build of every root took 200 s
+    # on one runner (run 52154818541), so two legs share the roots.
     strategy:
       fail-fast: false
       matrix:
-        half: [lint, test]
+        half: [lint, "test 1/2", "test 2/2"]
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -3661,9 +3662,12 @@ jobs:
       - name: Lint every standalone template and scaffold crate
         if: matrix.half == 'lint'
         run: bash scripts/check-standalone-crates.sh --only lint
-      - name: Test every standalone template and scaffold crate
-        if: matrix.half == 'test'
-        run: bash scripts/check-standalone-crates.sh --only test
+      - name: Test the first part of the standalone template and scaffold crates
+        if: matrix.half == 'test 1/2'
+        run: bash scripts/check-standalone-crates.sh --only test --part 1/2
+      - name: Test the standalone template and scaffold crates the first part leaves out
+        if: matrix.half == 'test 2/2'
+        run: bash scripts/check-standalone-crates.sh --only test --part 2/2
 
   # ── Container image ─────────────────────────────────────────────────
   # Builds the `Dockerfile` that ships `scp-relay` and `scp-node`, and that

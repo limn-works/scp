@@ -16671,9 +16671,45 @@ def run_matrix_axis(inputs: Inputs) -> None:
     check_matrix_axis_controls(workflow)
 
 
+STANDALONE_COMMANDS = {
+    "bash scripts/tests/standalone-crates/run-tests.sh",
+    "bash scripts/check-standalone-crates.sh --only lint",
+    "bash scripts/check-standalone-crates.sh --only test --part 1/2",
+    "bash scripts/check-standalone-crates.sh --only test --part 2/2",
+}
+
+
+def standalone_leg_gaps(doc: dict) -> list[str]:
+    """Each STANDALONE_COMMANDS entry no leg of job standalone-crates runs, or a command beyond them."""
+    job = doc["jobs"]["standalone-crates"]
+    legs = job["strategy"]["matrix"]["half"]
+    ran = [
+        line
+        for step in job["steps"]
+        for leg in legs
+        if " ".join(str(step.get("if") or "").split()) == f"matrix.half == '{leg}'"
+        for line in logical_lines(str(step.get("run") or ""))
+    ]
+    return sorted(STANDALONE_COMMANDS ^ set(ran))
+
+
+def check_standalone_legs(doc: dict) -> None:
+    gaps = standalone_leg_gaps(doc)
+    check("the standalone-crates legs lint every root and test both parts", not gaps, f"{gaps}")
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"]["standalone-crates"]["strategy"]["matrix"]["half"].remove("test 2/2")
+    gaps = standalone_leg_gaps(mutant)
+    check(
+        "a standalone-crates job without its second test leg is reported",
+        gaps == ["bash scripts/check-standalone-crates.sh --only test --part 2/2"],
+        f"{gaps}",
+    )
+
+
 def run_leg_commands(inputs: Inputs) -> None:
     print("leg-commands — each split job's legs run its pinned commands exactly once")
     check_leg_commands(inputs.workflow)
+    check_standalone_legs(inputs.workflow)
 
 
 # Crates whose off-by-default features gate code that only a clippy command
