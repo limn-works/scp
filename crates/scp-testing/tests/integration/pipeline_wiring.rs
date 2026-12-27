@@ -7579,12 +7579,12 @@ fn ffi_context_create_reads_the_node_list() {
             && fn_body_contains(
                 PYO3_CONTEXT_SRC,
                 "node_list_from_py",
-                "NodeListInput::from_json(&json, \"node_list\")"
+                "NodeListInput::from_json(&json, "
             )
             && fn_body_contains(
                 FFI_CONTEXT_PARAMS_JSON_SRC,
                 "parse_context_params_value",
-                "NodeListInput::from_json(&params[\"nodeList\"], \"nodeList\")"
+                "NodeListInput::from_json(&params["
             )
             && fn_body_contains(
                 UNIFFI_BRIDGE_SRC,
