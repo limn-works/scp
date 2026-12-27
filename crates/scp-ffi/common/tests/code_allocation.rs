@@ -65,14 +65,10 @@ fn code_tokens(text: &str) -> Vec<String> {
 /// which the native registry's constants of the same names read, so that file
 /// is read too.
 fn native_codes() -> Result<BTreeMap<String, usize>, String> {
-    let root = workspace_root()?;
     let text = [
-        "crates/scp-ffi/common/src/error_codes.rs",
-        "crates/scp-protocol/src/error_codes.rs",
+        read(&workspace_root()?.join("crates/scp-ffi/common/src/error_codes.rs"))?,
+        read(&workspace_root()?.join("crates/scp-protocol/src/error_codes.rs"))?,
     ]
-    .iter()
-    .map(|path| read(&root.join(path)))
-    .collect::<Result<Vec<String>, String>>()?
     .join("\n");
     let mut codes = BTreeMap::new();
     for line in text.lines() {
