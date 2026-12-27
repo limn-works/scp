@@ -147,6 +147,7 @@ class GitHub(http.server.ThreadingHTTPServer):
         self.tokens_at_storage = []
         self.requests = []
         self.position = "ahead"
+        self.unreadable = "/none"
         if archive:
             buffer = io.BytesIO()
             with zipfile.ZipFile(buffer, "w") as out:
@@ -170,7 +171,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append(self.path)
-        if self.path == "/storage":
+        if self.path.startswith(self.server.unreadable):
+            self.answer(500)
+        elif self.path == "/storage":
             self.server.tokens_at_storage.append(self.headers.get("Authorization"))
             self.answer(200, self.server.zip)
         elif self.path == "/repos/o/r/actions/artifacts/5/zip":
@@ -232,6 +235,12 @@ class Locate(unittest.TestCase):
         answer = run_script(server, ROOT, "locate")
         self.assertEqual((answer.returncode, json.loads(answer.stdout)), (0, {}))
         self.assertIn("::warning::", answer.stderr)
+
+    def test_a_run_that_cannot_be_read_costs_only_its_own_legs(self):
+        server = GitHub(None)
+        server.unreadable = "/repos/o/r/actions/runs/3/artifacts?"
+        answer = run_script(server, ROOT, "locate")
+        self.assertEqual(json.loads(answer.stdout), {"test-app": 5})
 
 
 class SaveAndRestore(unittest.TestCase):
@@ -396,7 +405,7 @@ class CompleteArchive(unittest.TestCase):
             "origin": {
                 "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["app"]\n',
                 ".gitignore": "/target\n",
-                "ci.yml": WORKFLOW,
+                "ci.yml": WORKFLOW.replace("crate-snapshot\n", 'crate-snapshot\n        with: {background: "true"}\n'),
                 "app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n'
                 f'[dependencies]\noutside = {{ git = "{(base / "outside").as_uri()}" }}\n',
                 "app/src/lib.rs": '#[test]\nfn one() { assert_eq!(outside::text(), "1"); }\n',
@@ -498,10 +507,10 @@ class Workflows(unittest.TestCase):
     def test_every_leg_exists_and_compiles_through_plain_cargo_lines(self):
         for row in self.rows:
             with self.subTest(name=row["name"]):
-                self.assertTrue(snapshot.leg_commands(CI, row["name"])[1])
+                self.assertTrue(snapshot.leg_commands(CI, row["name"]).commands)
 
     def test_a_package_without_the_wasm_script_adds_no_command(self):
-        _, commands = snapshot.leg_commands(CI, "scaffold-typescript-web-check")
+        commands = snapshot.leg_commands(CI, "scaffold-typescript-web-check").commands
         self.assertEqual(
             [(command.argv, command.directory) for command in commands],
             [(["bun", "run", "build:wasm"], "bindings/typescript-wasm")],
@@ -524,6 +533,18 @@ class Workflows(unittest.TestCase):
         for row in self.rows:
             with self.subTest(name=row["name"]):
                 self.assertEqual(found[row["name"]], (row["os"], [row["group"]] if row["group"] else []))
+
+    def test_a_background_restore_comes_before_the_fetch_and_any_other_after(self):
+        for job_id, job in self.ci["jobs"].items():
+            uses = [step.get("uses") for step in job.get("steps", ())]
+            if snapshot.ACTION not in uses:
+                continue
+            with self.subTest(job=job_id):
+                restorer = job["steps"][uses.index(snapshot.ACTION)]
+                order = [use for use in uses if use and use.startswith("./.github/actions/")]
+                before = order.index(snapshot.ACTION) < order.index("./.github/actions/cargo-fetch")
+                self.assertEqual(before, restorer["with"].get("background") == "true")
+                self.assertEqual(before, f"{snapshot.ACTION}-finish" in order)
 
     def test_every_restoring_job_may_download_and_gets_the_map(self):
         for job_id, job in self.ci["jobs"].items():

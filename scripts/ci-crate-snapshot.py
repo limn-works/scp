@@ -34,7 +34,8 @@ holds its tests and examples too. rust-cache restored no unit of a workspace cra
 one `save` finds was compiled by the leg's own commands. It takes each leg's commands from ci.yml, so an edited
 command changes the archive without a second edit.
 
-When every command of a leg is a cargo command, its archive is complete: it also holds the
+When a leg restores in the background and every command of it is a cargo command, its
+archive is complete: it also holds the
 third-party units those commands use, which cargo's JSON messages name, and the registry
 files the lockfile needs. The leg then restores no rust-cache group, whose entry holds the
 units of every other leg that shares it: 1.2 GB where one leg needs a fraction of it. A
@@ -78,7 +79,7 @@ ACTION = "./.github/actions/crate-snapshot"
 ARTIFACT_PREFIX = "crate-snapshot-"
 MANIFEST = "ci-crate-snapshot.json"
 # How many runs `locate` reads before it settles for what it found.
-RUNS_SEARCHED = 6
+RUNS_SEARCHED = 10
 # Archive members under this name belong in cargo's home, and every other in the target directory.
 CARGO_HOME = "cargo-home"
 # Starts the last line a restore prints; what follows says whether the archive was complete.
@@ -87,6 +88,8 @@ RESTORED = "restored-complete="
 PAST = 978307200
 CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
 UNIT_PARENTS = {".fingerprint", "build"}
+# Cargo 1.98 and 1.100 name the directory of a unit's fingerprint so.
+UNIT_FINGERPRINTS = {".fingerprint", "fingerprint"}
 
 
 def run(*command: str, cwd: Path) -> str:
@@ -164,8 +167,16 @@ def compile_only(line: str) -> list[str] | None:
     return ["cargo", *before, *after]
 
 
-def leg_commands(workflow: Path, name: str) -> tuple[str, list[Command]]:
-    """The ci.yml job of the one leg that restores the snapshot `name`, and its compiles."""
+class Leg(NamedTuple):
+    """The ci.yml job of one leg, whether it restores in the background, and its compiles."""
+
+    job: str
+    background: bool
+    commands: list[Command]
+
+
+def leg_commands(workflow: Path, name: str) -> Leg:
+    """The one leg that restores the snapshot `name`."""
     checker = Path(__file__).with_name("check-workflow-compile-steps.py")
     spec = importlib.util.spec_from_file_location("check_workflow_compile_steps", checker)
     assert spec is not None and spec.loader is not None
@@ -177,7 +188,8 @@ def leg_commands(workflow: Path, name: str) -> tuple[str, list[Command]]:
     with workflow.open(encoding="utf-8") as handle:
         jobs = reader.load_yaml(handle)["jobs"]
     for job_id, job in jobs.items():
-        if all(step.get("uses") != ACTION for step in job.get("steps", ())):
+        restorer = next((step for step in job.get("steps", ()) if step.get("uses") == ACTION), None)
+        if restorer is None:
             continue
         legs, problem = reader.matrix_legs(job)
         if problem:
@@ -203,8 +215,9 @@ def leg_commands(workflow: Path, name: str) -> tuple[str, list[Command]]:
                             continue
                     if words:
                         commands.append(Command(words, step.get("working-directory", "."), environment))
-            found.append((job_id, commands))
-    if len(found) != 1 or not found[0][1]:
+            background = str((restorer.get("with") or {}).get("background", "")).lower() == "true"
+            found.append(Leg(job_id, background, commands))
+    if len(found) != 1 or not found[0].commands:
         raise SystemExit(
             f"::error::{len(found)} leg(s) of {workflow} restore snapshot {name}, and `save` needs one that "
             "compiles through lines `compile_only` reads"
@@ -331,7 +344,7 @@ def tree_files(tree: Path, scripted: set[str]) -> list[Path]:
 
 
 def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None) -> int:
-    job, commands = leg_commands(workflow, name)
+    job, background, commands = leg_commands(workflow, name)
     target = root.resolve() / "target"
     metadata = json.loads(run("cargo", "metadata", "--no-deps", "--format-version", "1", cwd=root))
     scripted = {
@@ -344,7 +357,9 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
     recorded = {"files": blobs}
     if tree:
         recorded |= {"workflow": workflow.as_posix(), "surroundings": surroundings(workflow, job, blobs)}
-    complete = not tree and all(command.argv[0] == "cargo" for command in commands)
+    # Only a leg that restores before `cargo fetch` may take the registry index from an
+    # archive: afterwards, main's index would replace the one that lists a new version.
+    complete = background and not tree and all(command.argv[0] == "cargo" for command in commands)
     recorded["complete"] = complete
     manifest = json.dumps(recorded).encode()
     hashes = set()
@@ -405,15 +420,20 @@ def locate() -> dict[str, int]:
     listing = get(f"/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&per_page={RUNS_SEARCHED}")
     found = {}
     for run in listing["workflow_runs"]:
-        artifacts = {
-            artifact["name"].removeprefix(ARTIFACT_PREFIX): artifact["id"]
-            for artifact in get(f"/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
-            if artifact["name"].startswith(ARTIFACT_PREFIX) and not artifact["expired"]
-        }
-        if artifacts:
-            compared = get(f"/compare/{run['head_sha']}...refs/heads/main?per_page=1")["status"]
-            if compared not in ("ahead", "identical"):
-                raise ValueError(f"run {run['id']} built {run['head_sha']}, which is not on main")
+        # One failed request costs the legs of one run and not those already found.
+        try:
+            artifacts = {
+                artifact["name"].removeprefix(ARTIFACT_PREFIX): artifact["id"]
+                for artifact in get(f"/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
+                if artifact["name"].startswith(ARTIFACT_PREFIX) and not artifact["expired"]
+            }
+            if artifacts:
+                compared = get(f"/compare/{run['head_sha']}...refs/heads/main?per_page=1")["status"]
+                if compared not in ("ahead", "identical"):
+                    raise ValueError(f"it built {run['head_sha']}, which is not on main")
+        except (OSError, ValueError, KeyError) as error:
+            print(f"::warning::skipped crate-snapshot.yml run {run['id']}: {error}", file=sys.stderr)
+            continue
         found = artifacts | found
         if run["conclusion"] == "success":
             break
@@ -495,13 +515,15 @@ def unpack(archive: Path, root: Path) -> dict | None:
                 source.extract(member, staging, filter="data")
         if unpacker.returncode:
             raise OSError(f"zstd exited {unpacker.returncode} reading {archive.name}")
-        for path in Path(staging).rglob("*"):
-            if path.is_file():
-                member = path.relative_to(staging)
-                at_home = member.parts[0] == CARGO_HOME
-                destination = cargo_home() / Path(*member.parts[1:]) if at_home else target / member
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(path, destination)
+        # A unit without its fingerprint compiles again, so fingerprints go last: a move cut
+        # short leaves no unit that cargo takes for finished.
+        unpacked = [path for path in Path(staging).rglob("*") if path.is_file()]
+        for path in sorted(unpacked, key=lambda path: not UNIT_FINGERPRINTS.isdisjoint(path.parts)):
+            member = path.relative_to(staging)
+            at_home = member.parts[0] == CARGO_HOME
+            destination = cargo_home() / Path(*member.parts[1:]) if at_home else target / member
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(path, destination)
     return manifest
 
 

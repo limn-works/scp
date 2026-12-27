@@ -88,6 +88,7 @@ runs:
         fi
         # Each target is one line of the input, so none holds a newline, and each
         # holds a `/`, so none equals the delimiter.
+        touch "${RUNNER_TEMP:-/tmp}/rust-cache-start"
         {
           echo "digest=${key}"
           echo "targets<<rust_cache_targets"
@@ -134,11 +135,16 @@ runs:
         CACHE_TARGETS: ${{ steps.manifest.outputs.targets }}
       run: |
         set -euo pipefail
+        if [[ ${CRATE_SNAPSHOT_COMPLETE:-} == true ]]; then
+          echo "a complete crate snapshot made a cache entry unnecessary"
+          exit 0
+        fi
         native() { printf '%s\n' "$1"; }
         if [[ ${RUNNER_OS:-} == Windows ]]; then
           native() { cygpath -w "$1"; }
         fi
         cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+        marker="${RUNNER_TEMP:-/tmp}/rust-cache-start"
         paths=()
         for entry in bin .crates.toml .crates2.json registry git; do
           paths+=("$(native "$cargo_home/$entry")")
@@ -146,8 +152,10 @@ runs:
         while IFS= read -r target; do
           [[ -n $target ]] || continue
           target="${target#./}"
-          if [[ -e $GITHUB_WORKSPACE/$target ]]; then
-            echo "$target exists, so rust-cache restored an entry, or a complete crate snapshot made one unnecessary"
+          # A crate snapshot can have written the directory before rust-cache ran.
+          if [[ -e $GITHUB_WORKSPACE/$target ]] &&
+            { [[ ! -e $marker ]] || [[ -n "$(find "$GITHUB_WORKSPACE/$target" -maxdepth 1 -cnewer "$marker")" ]]; }; then
+            echo "$target changed, so rust-cache restored an entry"
             exit 0
           fi
           paths+=("$(native "$GITHUB_WORKSPACE/$target")")
