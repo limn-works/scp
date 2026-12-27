@@ -56,7 +56,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use url::{Host, Url};
 
-use crate::address::{AddressRefusal, Nat64Prefixes, check_global};
+use scp_protocol::node::address::{AddressRefusal, Nat64Prefixes, check_global};
 
 /// The most system name lookups one [`SystemResolver`] runs at once.
 const SYSTEM_LOOKUP_PERMITS: usize = 16;

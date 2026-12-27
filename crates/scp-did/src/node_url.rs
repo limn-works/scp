@@ -151,6 +151,16 @@ impl NodeUrl {
         &self.canonical
     }
 
+    /// The address the host names when the host is an address literal
+    /// under §18.2.1 (an IPv4 dotted quad, or a bracketed IPv6 address),
+    /// or `None` for a host name. A client that resolves no name itself
+    /// judges this address before it connects (`09-security-model.md`
+    /// §9.13, **Dial-time address rule**).
+    #[must_use]
+    pub fn address_literal(&self) -> Option<std::net::IpAddr> {
+        address_literal(self.host())
+    }
+
     /// Whether the scheme is `wss`. The canonical form lowercases the scheme.
     fn is_tls(&self) -> bool {
         self.canonical.starts_with("wss://")
@@ -212,13 +222,28 @@ impl BridgeEndpoint {
 /// bracketed IPv6 address. `2130706433`, `0x7f.1` and `0177.0.0.1`, which some
 /// resolvers read as `127.0.0.1`, are host names.
 fn is_address_literal(host: &str) -> bool {
+    address_literal(host).is_some()
+}
+
+/// The address an address-literal `host` names under §18.2.1, or `None`
+/// for a host name.
+fn address_literal(host: &str) -> Option<std::net::IpAddr> {
     // The standard IPv4 parser takes exactly four decimal octets and refuses
     // a leading zero, the octal spelling `inet_aton` would accept.
     host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .map_or_else(
-            || host.parse::<std::net::Ipv4Addr>().is_ok(),
-            |inner| inner.parse::<std::net::Ipv6Addr>().is_ok(),
+            || {
+                host.parse::<std::net::Ipv4Addr>()
+                    .ok()
+                    .map(std::net::IpAddr::V4)
+            },
+            |inner| {
+                inner
+                    .parse::<std::net::Ipv6Addr>()
+                    .ok()
+                    .map(std::net::IpAddr::V6)
+            },
         )
 }
 
@@ -410,6 +435,25 @@ mod tests {
                 reason: NodeEntryUrlError::PlaintextBridge,
             })
         );
+    }
+
+    /// §9.13: a literal host yields the address it names, IPv6 without its
+    /// brackets, and a host name yields none.
+    #[test]
+    fn address_literal_names_a_literal_host_only() {
+        let literal = |url: &str| NodeUrl::new(url).unwrap().address_literal();
+        assert_eq!(
+            literal("ws://127.0.0.1:1/scp/v1"),
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(
+            literal("wss://[::ffff:10.0.0.5]/scp/v1"),
+            Some(std::net::IpAddr::V6(
+                std::net::Ipv4Addr::new(10, 0, 0, 5).to_ipv6_mapped()
+            ))
+        );
+        assert_eq!(literal("wss://node.example/scp/v1"), None);
+        assert_eq!(literal("wss://127.0.0.1.example/scp/v1"), None);
     }
 
     #[test]

@@ -42,7 +42,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use url::{Host, Url};
 
 use super::push_gate::{LiveRelayUrl, PushReservations};
-use crate::address::{AddressRefusal, Nat64Prefixes, check_global, judged_address};
+use scp_protocol::node::address::{AddressRefusal, Nat64Prefixes, check_global, judged_address};
 
 /// The longest a registration-time or send-time DNS lookup may take
 /// (indicator: 5 s, the connect deadline of every push sender).
@@ -1080,7 +1080,7 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
-    use crate::address::{Nat64Prefix, Nat64PrefixError};
+    use scp_protocol::node::address::{Nat64Prefix, Nat64PrefixError};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
