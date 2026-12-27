@@ -253,7 +253,7 @@ private fun invoke(
         identity = DidOnlyIdentity(CALLER),
         stream = native,
     ).invoke(
-        outletId = "outlet-1",
+        outletId = OutletId("outlet-1"),
         inputJson = """{"q":"x"}""",
         ucanToken = UCAN,
         callerDid = callerDid,
