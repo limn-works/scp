@@ -147,6 +147,7 @@ fn trailing_byte_rejected_each_record_type() -> TestResult {
         ContextRecord::Start(list(ascending(2))?),
         ContextRecord::HostChange(assignment(4)),
         ContextRecord::Move(list(ascending(2))?),
+        ContextRecord::Baseline(Box::new(crate::context::baseline::tests::body()?)),
         ContextRecord::Phase(phase_body(PhasePayload::Commit)),
     ];
     for record in records {

@@ -8,6 +8,7 @@
 //!   0x01 start       : BE32(m) ‖ m × assignment, ascending by operator
 //!   0x02 host-change : assignment
 //!   0x03 move        : BE32(m) ‖ m × assignment, ascending by operator
+//!   0x04 baseline    : baseline_body (§5.16.6, `super::baseline`)
 //!   0x05 phase       : phase_body
 //! phase_body         = saga_id (32) ‖ BE8(phase) ‖ to_genesis_hash (32) ‖ BE64(from_position) ‖ from_entry_digest (32)
 //!                      ‖ previous_phase_digest (32) ‖ BE32(len(payload)) ‖ payload
@@ -18,8 +19,9 @@
 //! ```
 //!
 //! A reader rejects any other `record_type`, any other `phase`, and any bytes
-//! after a body. A phase record's `BE32(len(payload))` passes
-//! `MAX_ITEM_BYTES` before any payload byte is read. The rule that a target
+//! after a body. A phase record's `BE32(len(payload))` and each baseline
+//! field's `BE32(len(f))` pass `MAX_ITEM_BYTES` before any byte they count
+//! is read. The rule that a target
 //! context sends no Abort after its own Prepared reads the saga's earlier
 //! phases, so the saga's reader checks it, not this one-record decoder. The
 //! decoder takes [`ItemBytes`], so an item longer than `MAX_ITEM_BYTES`
@@ -31,6 +33,7 @@ use std::borrow::Cow;
 
 use sha2::{Digest, Sha256};
 
+use super::baseline::{BaselineBody, BaselineError};
 use super::host_assignment::{
     AssignmentList, AssignmentListError, HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError,
 };
@@ -63,6 +66,8 @@ pub enum RecordType {
     HostChange = 0x02,
     /// 0x03: a move record.
     Move = 0x03,
+    /// 0x04: the baseline of a joiner's bundle.
+    Baseline = 0x04,
     /// 0x05: a cross-context saga phase record.
     Phase = 0x05,
 }
@@ -83,6 +88,7 @@ impl TryFrom<u8> for RecordType {
             0x01 => Ok(Self::Start),
             0x02 => Ok(Self::HostChange),
             0x03 => Ok(Self::Move),
+            0x04 => Ok(Self::Baseline),
             0x05 => Ok(Self::Phase),
             other => Err(ContextRecordError::UnknownRecordType(other)),
         }
@@ -149,6 +155,9 @@ pub enum ContextRecordError {
         /// `len(payload)`.
         len: u32,
     },
+    /// A baseline record's body is refused.
+    #[error("baseline: {0}")]
+    Baseline(BaselineError),
 }
 
 impl From<ItemTooLong> for ContextRecordError {
@@ -170,6 +179,8 @@ pub enum ContextRecord {
     HostChange(HostAssignment),
     /// 0x03: every operator's new assignment, ascending by operator.
     Move(AssignmentList),
+    /// 0x04: a baseline body, without its record signatures.
+    Baseline(Box<BaselineBody>),
     /// 0x05: one step of a cross-context saga.
     Phase(PhaseBody),
 }
@@ -182,6 +193,7 @@ impl ContextRecord {
             Self::Start(_) => RecordType::Start,
             Self::HostChange(_) => RecordType::HostChange,
             Self::Move(_) => RecordType::Move,
+            Self::Baseline(_) => RecordType::Baseline,
             Self::Phase(_) => RecordType::Phase,
         }
     }
@@ -197,6 +209,7 @@ impl ContextRecord {
         let body_len = match self {
             Self::Start(list) | Self::Move(list) => list.encoded_len(),
             Self::HostChange(_) => HOST_ASSIGNMENT_LEN,
+            Self::Baseline(body) => body.encoded_len(),
             Self::Phase(body) => PHASE_HEADER_LEN.saturating_add(body.payload.bytes().len()),
         };
         // The total passes `MAX_ITEM_BYTES` before anything is allocated, so
@@ -206,6 +219,7 @@ impl ContextRecord {
         match self {
             Self::Start(list) | Self::Move(list) => list.write(&mut out),
             Self::HostChange(assignment) => out.extend_from_slice(&assignment.encode()),
+            Self::Baseline(body) => body.write(&mut out),
             Self::Phase(body) => body.write(&mut out),
         }
         Ok(ItemBuf::new(out)?)
@@ -242,7 +256,10 @@ impl ContextRecord {
     /// [`ContextRecordError::UnknownPhase`];
     /// [`ContextRecordError::TooLong`] for a `len(payload)` past
     /// `MAX_ITEM_BYTES`, before any payload byte is read;
-    /// [`ContextRecordError::PayloadForPhase`]; and
+    /// [`ContextRecordError::PayloadForPhase`];
+    /// [`ContextRecordError::Baseline`] for a baseline body
+    /// [`BaselineBody::decode`] refuses, each field's length checked against
+    /// `MAX_ITEM_BYTES` before the field is read; and
     /// [`ContextRecordError::TrailingBytes`].
     pub fn decode(item: ItemBytes<'_>) -> Result<Self, ContextRecordError> {
         let mut reader = Reader::new(item.as_slice());
@@ -266,6 +283,9 @@ impl ContextRecord {
             RecordType::Move => Self::Move(
                 AssignmentList::read(&mut reader).map_err(ContextRecordError::Assignments)?,
             ),
+            RecordType::Baseline => Self::Baseline(Box::new(
+                BaselineBody::read(&mut reader).map_err(ContextRecordError::Baseline)?,
+            )),
             RecordType::Phase => Self::Phase(PhaseBody::read(&mut reader)?),
         };
         match reader.remaining() {

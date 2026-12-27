@@ -117,7 +117,7 @@ Highest priority. Raw bytes + dictionary. Any of these panicking is a P0 securit
 | `fuzz_scp_credential` | B2 | Raw bytes | `msgpack_credential.dict` | 32 KiB |
 | `fuzz_record_carrier` | B2 | Raw bytes | `record_carrier.dict` | 256 KiB |
 | `fuzz_head_route_records` | B2 | Raw bytes | `head_route_records.dict` | 256 KiB |
-| `fuzz_context_records` | B2 | Raw bytes after a selector byte, a kind-0x11 context record; one that decodes re-encodes to its input (I1) | `context_records.dict` | 256 KiB |
+| `fuzz_context_records` | B2 | Raw bytes after a selector byte: 0, a kind-0x11 context record; 1, a signed baseline frame; one that decodes re-encodes to its input (I1) | `context_records.dict` | 256 KiB |
 | `fuzz_context_evidence` | B2 | Raw bytes | `context_evidence.dict` | 256 KiB |
 | `fuzz_context_submission` | B1 | Raw bytes | `fuzz_context_submission.dict` | 128 KiB |
 | `fuzz_context_chain` | B1 | Raw bytes | `fuzz_context_chain.dict` | 8 KiB |

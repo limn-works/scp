@@ -37,6 +37,7 @@ pub mod tree_key;
 pub mod acceptance;
 pub mod address_record;
 pub mod answer;
+pub mod baseline;
 pub mod chain;
 pub mod context_record;
 pub mod evidence;
@@ -72,6 +73,10 @@ pub use address_record::{
 pub use answer::{
     AnswerError, AnswerField, RECEIPT_TAG, REFUSAL_TAG, Receipt, ReceiptFields, ReceivedReceipt,
     ReceivedRefusal, Refusal, RefusalDetail, RefusalFields,
+};
+pub use baseline::{
+    BASELINE_FIELD_COUNT, BASELINE_TAG, BaselineBody, BaselineBodyConfig, BaselineError,
+    BaselineField, BaselineFields, BaselineFrame, ReceivedBaselineFrame, baseline_digest,
 };
 pub use broadcast::{
     AuthorState, BroadcastAdmission, BroadcastContext, BroadcastContextSnapshot, KeyRequestDecision,

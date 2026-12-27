@@ -4800,7 +4800,9 @@ def emit_founding_region_and_close() -> dict:
     capabilities.md` §7.3.1.1). Returns Vector 112's `genesis_hash`, its
     position-3 chain entry and that entry's `entry_digest_3`, which Vector
     121's head record carries, and the start item `si` with the assignments
-    it lists, which Vector 122's context records carry."""
+    it lists, which Vector 122's context records carry, and the position-2
+    baseline's nine fields, signed frame and `baseline_digest`, which Vector
+    122 prints in full."""
     section("§25.37 Vectors 111-113 founding region, close notice and founding evidence")
     admin_key = REF_KEY_1
     admin, member = identifier_bytes(CTX_ADMIN), identifier_bytes(CTX_MEMBER)
@@ -5175,6 +5177,9 @@ def emit_founding_region_and_close() -> dict:
         "entry_digest_3": entry_digest_3,
         "si": si,
         "assignments": [assignments[op] for op in order],
+        "baseline_fields": fields,
+        "baseline_frame": honest_frame,
+        "baseline_digest": honest_digest,
     }
 
 
@@ -6085,6 +6090,31 @@ def emit_context_records(founding: dict) -> None:
             chain_entry_digest(genesis[sender], position + 1, item, entry_digest),
         )
         previous = digest
+
+    # Vector 111's signed baseline at position 2, printed in full, with the
+    # SHA-256 of each of its nine fields and the `item_hash` of its 0x04
+    # record, whose body is the frame up to `BE32(k)`.
+    fields = founding["baseline_fields"]
+    frame = founding["baseline_frame"]
+    names = [
+        "genesis_record", "governance_state", "governance_policy", "capability_ceiling",
+        "economic_policy", "key_positions", "open_proposals", "host_assignments", "operator_set",
+    ]
+    assert len(fields) == len(names) == 9
+    body = u64(2) + fixture_digest("founding entry digest 2") + u32(9)
+    body += b"".join(u32(len(f)) + f for f in fields)
+    assert frame[: len(body)] == body and frame[len(body) : len(body) + 4] == u32(2)
+    assert fields[7] == u32(2) + all_assignments
+    assert founding["baseline_digest"] == sha256(
+        b"SCP-CONTEXT-BASELINE-V2:", genesis_hash, u64(2),
+        fixture_digest("founding entry digest 2"), u32(9), *[sha256(f) for f in fields],
+    )
+    emit("vector_122.baseline_frame_len", len(frame))
+    emit("vector_122.baseline_body_len", len(body))
+    emit_hex("vector_122.baseline_frame", frame)
+    for name, field in zip(names, fields):
+        emit_hex(f"vector_122.baseline_field_{name}_sha256", sha256(field))
+    emit_hex("vector_122.baseline_item_hash", context_item_hash(b"\x04" + body))
 
 
 def main() -> int:
