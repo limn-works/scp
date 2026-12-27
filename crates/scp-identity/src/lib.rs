@@ -33,9 +33,11 @@
 //!
 //! See ADR-003 and ADR-039 in `.docs/adrs/phase-1.md` for the full design.
 
+pub mod backend;
 pub mod cache;
 pub mod dht;
 pub mod kel;
+pub mod network;
 pub mod push_verify;
 pub mod republish;
 pub mod resolution;

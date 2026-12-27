@@ -15,12 +15,14 @@ use std::time::{Duration, SystemTime};
 
 use scp_did::{Identifier, KeyState, NodeUrl, StandingCommitment};
 
+use crate::chain_view::{ChainView, sealed};
 use crate::constants::{FIRST_CONTACT_FLOOR, MAX_ATTESTATION_KEY_RESOLUTION_STALENESS};
 use crate::rank::{
     Admission, ChainPairing, NoResolution, Rerank, ResolveError, RetainedSuffix, RetentionBasis,
     RetentionError, RetentionSet, SetResolution, TieClass, pair_chains, resolve_set,
 };
 use crate::validate::{EntryVerdict, ReplayedState, ValidatedChain, replay, validate_entry};
+use scp_did::KeyEntry;
 
 /// [`MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`] as a duration.
 const STALENESS: Duration = Duration::from_secs(MAX_ATTESTATION_KEY_RESOLUTION_STALENESS);
@@ -377,6 +379,51 @@ impl ResolvedState {
     }
 }
 
+impl sealed::Sealed for ResolvedState {}
+
+/// The facts [`ChainView`] reads, over the chain the resolution adopted.
+/// The two void-rule lookups read the chain directly, as the inherent
+/// methods do, so this impl names neither inherent lookup.
+impl ChainView for ResolvedState {
+    fn identifier(&self) -> &Identifier {
+        &self.identifier
+    }
+
+    fn head_sequence(&self) -> u64 {
+        self.head_sequence
+    }
+
+    fn head_keys(&self) -> &[KeyEntry] {
+        &self.replayed.key_state().keys
+    }
+
+    fn keys_at(&self, digest: &[u8; 32]) -> Result<Vec<KeyEntry>, crate::NotOnChain> {
+        crate::key_state_at(&self.chain, digest).map(|state| state.key_state().keys.clone())
+    }
+
+    fn sequence_of(&self, digest: &[u8; 32]) -> Result<u64, crate::NotOnChain> {
+        self.chain
+            .events()
+            .find(|event| event.digest == *digest)
+            .map(|event| event.sequence)
+            .ok_or(crate::NotOnChain { digest: *digest })
+    }
+
+    fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
+        self.chain.compromised_from(key)
+    }
+
+    fn latest_root_recovery(&self) -> Option<u64> {
+        self.chain
+            .latest_root_recovery_at()
+            .map(|recovery| recovery.sequence)
+    }
+
+    fn first_non_current_after(&self, key: &[u8; 33], after: u64) -> Option<u64> {
+        self.chain.first_drop_after(key, after)
+    }
+}
+
 /// Classifies one resolution under R9, R11, R12 and R14.
 ///
 /// 1. Each source's units go through [`validate_entry`]. An inception that
@@ -427,6 +474,49 @@ pub fn classify(input: ResolutionInput<'_>) -> Result<Classification, ClassifyEr
         own_nodes,
         now,
     } = input;
+    classify_under(identifier, held, reads, Some((listed, own_nodes)), now)
+}
+
+/// What [`classify_node_list_operator`] reads: one operator of a node-list
+/// record's `operator_set` and what each source served for it.
+#[derive(Debug, Clone, Copy)]
+pub struct OperatorResolutionInput<'a> {
+    /// The operator resolved.
+    pub identifier: Identifier,
+    /// What each source served: every bootstrap node and every node of the
+    /// list the party holds (`09-security-model.md` §9.6.3 step 2).
+    pub reads: &'a [SourceRead],
+    /// The resolution instant, which a [`ResolvedState`] records.
+    pub now: SystemTime,
+}
+
+/// Resolves one node-list operator under §9.7.4.2 R2 and R3.
+///
+/// It takes the highest settlement across `input.reads`, as [`classify`]
+/// does at a first contact, with R11's first-contact floor not applied: the floor counts
+/// entries of an accepted list, which §9.6.3's acceptance procedure
+/// produces (`09-security-model.md` §9.6.3 step 2). Every other step of
+/// [`classify`] runs unchanged, so an unexhausted source still decides no
+/// verdict alone.
+///
+/// # Errors
+///
+/// As [`classify`].
+pub fn classify_node_list_operator(
+    input: OperatorResolutionInput<'_>,
+) -> Result<Classification, ClassifyError> {
+    classify_under(input.identifier, None, input.reads, None, input.now)
+}
+
+/// [`classify`]'s steps, with R11's floor applied over `floor`'s listed and
+/// own-node sets where `floor` is `Some`.
+fn classify_under(
+    identifier: Identifier,
+    held: Option<&RetentionSet>,
+    reads: &[SourceRead],
+    floor: Option<(&HashSet<NodeUrl>, &HashSet<NodeUrl>)>,
+    now: SystemTime,
+) -> Result<Classification, ClassifyError> {
     if let Some(set) = held {
         let held_identifier = set.basis().chain().identifier();
         if held_identifier != identifier {
@@ -453,7 +543,9 @@ pub fn classify(input: ResolutionInput<'_>) -> Result<Classification, ClassifyEr
         if exhausted.is_empty() {
             return Ok(unchanged(held, served.missing_events(held)));
         }
-        if let Some(cause) = served.below_floor(listed, own_nodes) {
+        if let Some(cause) =
+            floor.and_then(|(listed, own_nodes)| served.below_floor(listed, own_nodes))
+        {
             return Ok(unchanged(held, ResolutionVerdict::Inconclusive { cause }));
         }
     }

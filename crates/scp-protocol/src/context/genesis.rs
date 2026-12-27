@@ -510,6 +510,100 @@ pub(crate) fn check_commitment(
     }
 }
 
+/// A `genesis_hash` recomputed from an operator set and a remainder digest.
+///
+/// It is recomputed under §5.16.6 and equals a hash the holder named: for
+/// a node-list reader, the `genesis_hash` of its `NodeListPointer`
+/// (`09-security-model.md` §9.6.3 step 1).
+///
+/// No genesis record was verified, so it is not a [`HeldGenesis`], and it
+/// reaches neither a submission check nor a log-anchored assignment check:
+///
+/// ```compile_fail,E0308
+/// use scp_protocol::context::genesis::CommittedGenesis;
+/// use scp_protocol::context::{CheckInput, SenderRole, Submission};
+/// fn check(submission: Submission, committed: &CommittedGenesis) {
+///     let _ = submission.check(CheckInput {
+///         genesis: committed,
+///         sender_role: SenderRole::Member,
+///     });
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use scp_protocol::context::genesis::CommittedGenesis;
+/// use scp_protocol::context::HostAssignment;
+/// fn anchored(a: &HostAssignment, committed: &CommittedGenesis, state: &scp_kel::ResolvedState) {
+///     let _ = a.verify_anchored(committed, state);
+/// }
+/// ```
+///
+/// The positive control, a reader's acceptance under it:
+///
+/// ```
+/// use scp_protocol::context::genesis::{CommittedGenesis, ReaderGenesis};
+/// use scp_protocol::context::HostAssignment;
+/// fn current(a: &HostAssignment, committed: &CommittedGenesis, state: &scp_kel::ResolvedState) {
+///     let _ = a.accept_current(ReaderGenesis::Committed(committed), state);
+/// }
+/// ```
+///
+/// [`HeldGenesis`]: super::submission::HeldGenesis
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CommittedGenesis([u8; 32]);
+
+impl CommittedGenesis {
+    /// The value for `authenticated` when `operator_set` and `rest_digest`
+    /// commit to it: the one constructor, which decides through
+    /// [`check_commitment`] and compares no hash itself.
+    ///
+    /// `authenticated` is a hash the caller holds from outside the record,
+    /// never the record's own `genesis_hash` field, which the record's
+    /// decoder checks the same way.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitmentMismatch`] when the recomputed hash is another.
+    pub fn verify(
+        operator_set: &OperatorSet,
+        rest_digest: &[u8; 32],
+        authenticated: &[u8; 32],
+    ) -> Result<Self, CommitmentMismatch> {
+        check_commitment(operator_set, rest_digest, authenticated)?;
+        Ok(Self(*authenticated))
+    }
+
+    /// The `genesis_hash`.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// The genesis a reader decides a host assignment for: a verified genesis
+/// record's [`HeldGenesis`], or a [`CommittedGenesis`] a node-list reader
+/// holds.
+///
+/// [`HeldGenesis`]: super::submission::HeldGenesis
+#[derive(Debug, Clone, Copy)]
+pub enum ReaderGenesis<'a> {
+    /// The `genesis_hash` a verified genesis record gives.
+    Held(&'a super::submission::HeldGenesis),
+    /// The `genesis_hash` an operator set and a remainder digest commit to.
+    Committed(&'a CommittedGenesis),
+}
+
+impl ReaderGenesis<'_> {
+    /// The `genesis_hash`.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> &[u8; 32] {
+        match self {
+            Self::Held(held) => held.genesis_hash(),
+            Self::Committed(committed) => committed.genesis_hash(),
+        }
+    }
+}
+
 /// The bytes of an operator set that lists `count` operators: 40 + 32n.
 fn encoded_len(count: u8) -> usize {
     OPERATOR_SET_PREFIX_LEN + usize::from(count) * IDENTIFIER_LEN + IDENTIFIER_LEN

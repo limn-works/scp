@@ -815,6 +815,15 @@ jobs:
         # scripts/tests/ci-gate/ci_gate_selftest.py rejects pairing scp-identity
         # with a lane whose build turns `testing` back on.
         run: cargo nextest run --no-tests=fail -p scp-identity --lib -E 'test(fails_closed_without_independent_substrate)'
+      - name: scp-identity doctests in the shipped feature set
+        # The `with_pointer` doctest in crates/scp-identity/src/network/mod.rs
+        # is `compile_fail,E0599` without `testing` and compiles with it. The
+        # workspace doctest lane builds scp-identity with `testing` on (the
+        # three manifests the step above names), so only a `-p scp-identity`
+        # doctest build with no features runs the `compile_fail` form, which
+        # fails when `with_pointer` loses its `#[cfg(any(test, feature =
+        # "testing"))]`.
+        run: cargo test -p scp-identity --doc
 
   # ── G1: shipped-feature-graph prove-absence gate (ADR-062 §Decision 6) ──
   # Asserts every shipped FFI bridge and the scp-node/scp-relay binaries' resolved

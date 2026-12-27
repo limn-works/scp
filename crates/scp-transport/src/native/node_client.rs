@@ -425,6 +425,16 @@ impl NodeClient {
         }
     }
 
+    /// This client with `request` as the deadline of one request, so a test
+    /// sees a silent node's [`NodeError::Timeout`] without waiting out
+    /// [`REQUEST_TIMEOUT`].
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub const fn with_request_deadline(mut self, request: Duration) -> Self {
+        self.deadlines.request = request;
+        self
+    }
+
     /// Resolves `url`'s host once, refuses it when the address rule refuses
     /// any returned address (unless `url` is configured), and names every
     /// address with the URL's port.

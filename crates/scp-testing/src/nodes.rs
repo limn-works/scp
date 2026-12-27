@@ -56,7 +56,8 @@ use scp_protocol::node::{
     FrameEvent, KeyEventFrameError, NodeRecordKind, decode_key_event_frame, encode_key_event_frame,
 };
 use scp_relay_client::{
-    ClientMessage, DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT, RelayMessage, RelayProtocolError,
+    ClientMessage, DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT, NodeEvent, RelayMessage,
+    RelayProtocolError,
 };
 use scp_transport::native::public_records::{
     PublicRecordRefusal, PublicRecordStore, PublicRecords, RetainedPublish, blob_message,
@@ -1054,7 +1055,10 @@ struct Item {
 
 /// The page the proxy serves for one QUERY: the node's ERR when the node
 /// refuses the QUERY, otherwise a page of the routing id's served sequence
-/// after the client's cursor, then the node's `query_complete`.
+/// after the client's cursor, then the node's `query_complete` with its
+/// `count` set to the BLOBs the page holds. A node that misbehaves on
+/// purpose sends a count that matches what it sent, so no policy is
+/// visible in the count alone (ADR-004 operation 4).
 async fn answer_query(
     shared: &Shared,
     query_conn: &mut Option<NodeStream>,
@@ -1129,6 +1133,19 @@ async fn answer_query(
         .into_iter()
         .map(blob_message)
         .collect();
+    let end = match end {
+        RelayMessage::Event {
+            ref_id,
+            event: NodeEvent::QueryComplete { .. },
+        } => RelayMessage::Event {
+            ref_id,
+            event: NodeEvent::QueryComplete {
+                count: u32::try_from(answer.len())
+                    .map_err(|_| AdversarialNodeError::ProxyBound("page count"))?,
+            },
+        },
+        other => other,
+    };
     answer.push(end);
     Ok(answer)
 }

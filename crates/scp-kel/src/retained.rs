@@ -17,12 +17,14 @@
 
 use scp_did::{Identifier, KeyState};
 
+use crate::chain_view::{ChainView, sealed};
 use crate::rank::{AcceptedChainHolder, HoldError, HoldOutcome};
 use crate::validate::{
     Discarded, EntryVerdict, InceptionDefect, NotOnChain, ReplayedState, ValidatedChain,
     key_state_at, replay, validate_entry,
 };
 use crate::{EventKind, EventUnit, decode_event};
+use scp_did::KeyEntry;
 
 /// One chain a validating store retains under `09-security-model.md`
 /// §9.7.4.2 R9, accepted or suffix, with the key state replaying it derives
@@ -149,6 +151,51 @@ impl RetainedChain {
     /// [`NotOnChain`] where no event of the retained chain has that digest.
     pub fn key_state_at(&self, digest: &[u8; 32]) -> Result<KeyState, NotOnChain> {
         key_state_at(&self.chain, digest).map(|state| state.key_state().clone())
+    }
+}
+
+impl sealed::Sealed for RetainedChain {}
+
+/// The facts [`ChainView`] reads, over the chain the store retains, so a
+/// node decides `09-security-model.md` §9.6.3 step 2 over that chain with
+/// the function a reader calls over its resolved state.
+impl ChainView for RetainedChain {
+    fn identifier(&self) -> &Identifier {
+        &self.identifier
+    }
+
+    fn head_sequence(&self) -> u64 {
+        self.chain.head_sequence()
+    }
+
+    fn head_keys(&self) -> &[KeyEntry] {
+        &self.replayed.key_state().keys
+    }
+
+    fn keys_at(&self, digest: &[u8; 32]) -> Result<Vec<KeyEntry>, NotOnChain> {
+        key_state_at(&self.chain, digest).map(|state| state.key_state().keys.clone())
+    }
+
+    fn sequence_of(&self, digest: &[u8; 32]) -> Result<u64, NotOnChain> {
+        self.chain
+            .events()
+            .find(|event| event.digest == *digest)
+            .map(|event| event.sequence)
+            .ok_or(NotOnChain { digest: *digest })
+    }
+
+    fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
+        self.chain.compromised_from(key)
+    }
+
+    fn latest_root_recovery(&self) -> Option<u64> {
+        self.chain
+            .latest_root_recovery_at()
+            .map(|recovery| recovery.sequence)
+    }
+
+    fn first_non_current_after(&self, key: &[u8; 33], after: u64) -> Option<u64> {
+        self.chain.first_drop_after(key, after)
     }
 }
 

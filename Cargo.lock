@@ -6107,6 +6107,7 @@ dependencies = [
  "scp-dht",
  "scp-did",
  "scp-identity",
+ "scp-kel",
  "scp-platform",
  "scp-protocol",
  "scp-relay-client",

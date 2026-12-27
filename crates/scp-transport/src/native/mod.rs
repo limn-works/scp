@@ -39,6 +39,7 @@ pub mod combined;
 #[cfg(feature = "local-cache")]
 pub mod local_cache;
 pub mod node_client;
+pub mod node_reader;
 #[cfg(feature = "postgres-blob")]
 pub mod postgres_blob;
 pub mod public_records;

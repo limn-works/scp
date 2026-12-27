@@ -11,15 +11,15 @@
 
 use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::{EntryRole, Identifier, KeyCondition};
-use scp_kel::{ResolvedState, RetainedChain};
+use scp_kel::{ChainView, ResolvedState};
 use sha2::{Digest, Sha256};
 
-use super::chain::{SignedRecord, SignerRule};
+use super::genesis::ReaderGenesis;
 use super::submission::HeldGenesis;
 use crate::bytes::Reader;
 use crate::crypto::anchored_key::{
     AnchoredHost, AnchoredKey, AnchoredKeyError, HostEntry, active_at, current_active,
-    host_entry_at, retained_active_at,
+    host_entry_at,
 };
 
 /// The domain separator of `assignment_digest`.
@@ -106,10 +106,6 @@ pub enum HostAssignmentError {
     /// The assignment is void for this reader.
     #[error("the assignment is void: {0:?}")]
     Void(VoidCause),
-    /// The record does not carry its signers' assignments, or does not
-    /// carry this one.
-    #[error("the record does not carry the assignment")]
-    NotCarried,
 }
 
 impl HostAssignment {
@@ -206,8 +202,20 @@ impl HostAssignment {
     /// when the host entry lists another host wrapping key.
     pub fn accept_current(
         &self,
-        genesis: &HeldGenesis,
+        genesis: ReaderGenesis<'_>,
         operator_state: &ResolvedState,
+    ) -> Result<VerifiedAssignment, HostAssignmentError> {
+        self.accept_current_in(genesis.genesis_hash(), operator_state)
+    }
+
+    /// [`Self::accept_current`] for the context `genesis_hash` over any
+    /// chain a [`ChainView`] reads: the one body a reader's acceptance and a
+    /// node's admission of a node-list record both run
+    /// (`09-security-model.md` §9.6.3 step 2).
+    pub(crate) fn accept_current_in<S: ChainView + ?Sized>(
+        &self,
+        genesis_hash: &[u8; 32],
+        operator_state: &S,
     ) -> Result<VerifiedAssignment, HostAssignmentError> {
         let key = current_active(operator_state, &self.operator)?;
         let sequence = operator_state
@@ -216,12 +224,12 @@ impl HostAssignment {
         if let Some(cause) = void_cause(self, operator_state)? {
             return Err(HostAssignmentError::Void(cause));
         }
-        self.check_signature(&key, genesis.genesis_hash())?;
+        self.check_signature(&key, genesis_hash)?;
         self.listed_pair(operator_state)?;
         Ok(VerifiedAssignment {
             assignment: *self,
             order: (sequence, self.assign_seq),
-            genesis_hash: *genesis.genesis_hash(),
+            genesis_hash: *genesis_hash,
         })
     }
 
@@ -255,43 +263,6 @@ impl HostAssignment {
         })
     }
 
-    /// Verifies, for availability only, an assignment that `record` carries
-    /// (`09-security-model.md` §9.6.3 "What a node keeps"): its signature
-    /// verifies in low-S form over `assignment_digest` of the record's
-    /// `genesis_hash` under the one `#active` key that `chain` lists
-    /// `Current` at `key_state_head`.
-    ///
-    /// A node runs it over a chain it retains for the assignment's operator,
-    /// and no reader's acceptance reads it. A later rotation or
-    /// `Compromised` mark of that `#active` key leaves the answer unchanged,
-    /// because whether the assignment is void is a reader's test, and the
-    /// host pair is not read, because the node checks each record signature
-    /// under its own host key.
-    ///
-    /// # Errors
-    ///
-    /// [`HostAssignmentError::NotCarried`] when `record` does not carry its
-    /// signers' assignments or does not carry this one, before any key is
-    /// read; [`HostAssignmentError::Key`] with
-    /// [`AnchoredKeyError::IdentityMismatch`] for another identity's chain,
-    /// [`AnchoredKeyError::HeadNotOnChain`] for a chain that does not hold
-    /// `key_state_head`, or [`AnchoredKeyError::ActiveKey`]; and
-    /// [`HostAssignmentError::Signature`].
-    pub fn verify_retained(
-        &self,
-        record: &dyn SignedRecord,
-        chain: &RetainedChain,
-    ) -> Result<(), HostAssignmentError> {
-        let SignerRule::Carried(carried) = record.signer_rule() else {
-            return Err(HostAssignmentError::NotCarried);
-        };
-        if !carried.contains(self) {
-            return Err(HostAssignmentError::NotCarried);
-        }
-        let key = retained_active_at(chain, &self.operator, &self.key_state_head)?;
-        self.check_signature(&key, record.genesis_hash())
-    }
-
     /// The one signature check of every verifier: the signature verifies in
     /// low-S form over `assignment_digest` of `genesis_hash` under `key`.
     fn check_signature(
@@ -306,9 +277,9 @@ impl HostAssignment {
     /// The host-role entry of `host_key` at `key_state_head`, when it lists
     /// `host_wrap_key`. A later `Compromised` mark on the host key does not
     /// bear on the assignment; record signatures under that key read it.
-    fn listed_pair(
+    fn listed_pair<S: ChainView + ?Sized>(
         &self,
-        operator_state: &ResolvedState,
+        operator_state: &S,
     ) -> Result<HostEntry, HostAssignmentError> {
         let entry = match host_entry_at(
             operator_state,
@@ -344,24 +315,23 @@ impl HostAssignment {
 ///
 /// [`AnchoredKeyError::IdentityMismatch`] when `operator_state` is another
 /// identity's, checked before any read; it is the only error.
-pub fn void_cause(
+pub fn void_cause<S: ChainView + ?Sized>(
     assignment: &HostAssignment,
-    operator_state: &ResolvedState,
+    operator_state: &S,
 ) -> Result<Option<VoidCause>, AnchoredKeyError> {
     if operator_state.identifier() != &assignment.operator {
         return Err(AnchoredKeyError::IdentityMismatch);
     }
     let head = &assignment.key_state_head;
-    let (Ok(sequence), Ok(state)) = (
+    let (Ok(sequence), Ok(keys)) = (
         operator_state.sequence_of(head),
-        operator_state.key_state_at(head),
+        operator_state.keys_at(head),
     ) else {
         return Ok(Some(VoidCause::HeadNotOnChain));
     };
     // R3 lets a resolved snapshot list one `Current` `#active` key; the
     // earliest drop of any such key voids the assignment.
-    let dropped = state
-        .keys
+    let dropped = keys
         .iter()
         .filter(|entry| entry.role == EntryRole::Active && entry.condition == KeyCondition::Current)
         .filter_map(|entry| operator_state.first_non_current_after(&entry.key, sequence))
@@ -608,16 +578,18 @@ pub enum NoCurrentAssignment {
 /// element; an [`AnchoredAssignment`] does not type-check:
 ///
 /// ```compile_fail,E0308
+/// use scp_protocol::context::genesis::ReaderGenesis;
 /// use scp_protocol::context::{AnchoredAssignment, HeldGenesis, current_assignment};
 /// fn misuse(genesis: &HeldGenesis, anchored: AnchoredAssignment, state: &scp_kel::ResolvedState) {
-///     let _ = current_assignment(genesis, &[anchored], state);
+///     let _ = current_assignment(ReaderGenesis::Held(genesis), &[anchored], state);
 /// }
 /// ```
 ///
 /// ```
+/// use scp_protocol::context::genesis::ReaderGenesis;
 /// use scp_protocol::context::{HeldGenesis, VerifiedAssignment, current_assignment};
 /// fn intended(genesis: &HeldGenesis, verified: VerifiedAssignment, state: &scp_kel::ResolvedState) {
-///     let _ = current_assignment(genesis, &[verified], state);
+///     let _ = current_assignment(ReaderGenesis::Held(genesis), &[verified], state);
 /// }
 /// ```
 ///
@@ -629,9 +601,21 @@ pub enum NoCurrentAssignment {
 /// [`NoCurrentAssignment::Equivocation`] naming the pair; and
 /// [`NoCurrentAssignment::NoneValid`].
 pub fn current_assignment(
-    genesis: &HeldGenesis,
+    genesis: ReaderGenesis<'_>,
     held: &[VerifiedAssignment],
     operator_state: &ResolvedState,
+) -> Result<CurrentAssignment, NoCurrentAssignment> {
+    current_assignment_in(genesis.genesis_hash(), held, operator_state)
+}
+
+/// [`current_assignment`] for the context `genesis_hash` over any chain a
+/// [`ChainView`] reads: the one body a reader's acceptance and a node's
+/// admission of a node-list record both run (`09-security-model.md` §9.6.3
+/// step 2).
+pub(crate) fn current_assignment_in<S: ChainView + ?Sized>(
+    genesis_hash: &[u8; 32],
+    held: &[VerifiedAssignment],
+    operator_state: &S,
 ) -> Result<CurrentAssignment, NoCurrentAssignment> {
     if held
         .iter()
@@ -641,7 +625,7 @@ pub fn current_assignment(
     }
     if held
         .iter()
-        .any(|verified| verified.genesis_hash != *genesis.genesis_hash())
+        .any(|verified| verified.genesis_hash != *genesis_hash)
     {
         return Err(NoCurrentAssignment::ContextMismatch);
     }
@@ -663,7 +647,7 @@ pub fn current_assignment(
             Some(best) if verified.order == best.order => {
                 if !verified
                     .assignment
-                    .is_same_assignment(&best.assignment, genesis.genesis_hash())
+                    .is_same_assignment(&best.assignment, genesis_hash)
                 {
                     rival = Some(*verified);
                 }

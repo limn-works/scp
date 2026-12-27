@@ -77,6 +77,9 @@ scp-sqlite-pools = { path = "../scp-sqlite-pools" }
 # behind `scp-dht/testing`); this dev-dep activates that feature for this
 # crate's own test build (per-crate `cargo test -p scp-identity`).
 scp-dht = { path = "../scp-dht", features = ["testing"] }
+# The `test_kel` key-event-log builder and `HeldGenesis::for_testing`, which
+# the `network` tests sign node-list records with (`testing`-gated).
+scp-protocol = { path = "../scp-protocol", features = ["testing"] }
 ed25519-dalek = { workspace = true }
 # Captures `tracing` output so the §3.10.6 layer-disabled MUST can be asserted
 # mechanically (the warning is unconditional, so no callback observes it).

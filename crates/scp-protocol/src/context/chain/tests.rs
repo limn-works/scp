@@ -6,6 +6,7 @@ use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
 use scp_did::KeyCondition;
 
 use super::*;
+use crate::context::genesis::ReaderGenesis;
 use crate::context::host_assignment::{
     AssignmentInForce, CurrentAssignment, HostAssignment, VoidCause, current_assignment,
 };
@@ -867,8 +868,12 @@ fn current(id: &Identity, assign_seq: u64) -> TestResult<CurrentAssignment> {
         sign_prehash_rfc6979(&key(ACTIVE), &assignment.assignment_digest(&CONTEXT))?;
     let genesis = HeldGenesis::for_testing(CONTEXT);
     let state = id.resolved()?;
-    let verified = assignment.accept_current(&genesis, &state)?;
-    Ok(current_assignment(&genesis, &[verified], &state)?)
+    let verified = assignment.accept_current(ReaderGenesis::Held(&genesis), &state)?;
+    Ok(current_assignment(
+        ReaderGenesis::Held(&genesis),
+        &[verified],
+        &state,
+    )?)
 }
 
 /// A record of `CONTEXT` that carries `assignments`.

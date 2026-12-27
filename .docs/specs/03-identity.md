@@ -998,8 +998,13 @@ pub struct NodeUrl(String);
 
 /// The node list a party last accepted (`09-security-model.md` §9.6.3):
 /// its sequence and its URLs in ascending byte order. Only that section's
-/// acceptance procedure constructs it.
-pub struct AcceptedNodeList { pub sequence: u64, pub urls: Vec<NodeUrl> }
+/// acceptance procedure constructs it, so its fields are private.
+pub struct AcceptedNodeList { /* the accepted record and the genesis it was accepted under */ }
+impl AcceptedNodeList {
+    pub fn sequence(&self) -> u64;
+    pub fn urls(&self) -> &[NodeUrl];
+    pub fn node_list_digest(&self) -> [u8; 32];
+}
 
 /// A lock clones share.
 pub struct RecordLock(Arc<tokio::sync::Mutex<()>>);
@@ -1140,7 +1145,14 @@ pub trait IdentityBackend: sealed::Sealed + Send + Sync {
     /// `18-addressability-and-deployment.md` §18.3.3 states for each absent
     /// term. **No variant of `IdentityError` names that condition and none is
     /// added for it**, because a node declaring no policy is the case §18.3.3
-    /// admits by marking `node_config` optional.
+    /// admits by marking `node_config` optional. A node that answers the
+    /// request with a status other than success, with a body past the read
+    /// bound, or with a response that is not HTTP serves no
+    /// `.well-known/scp`, so it too returns `None`. **Returns
+    /// `IdentityError::NodeUnreachable` where the node answers nothing**: the
+    /// dial fails or passes its deadline, or the link closes before the
+    /// answer, because a publisher that segments against defaults it did not read
+    /// from a node it never reached sends frames the node may refuse.
     fn read_policy(&self, url: &NodeUrl)
         -> impl Future<Output = Result<Option<DeclaredWritePolicy>, IdentityError>> + Send;
 
@@ -1185,7 +1197,7 @@ pub enum WriteProof { FirstWrite { write_key_hash: [u8; 32] }, Key { write_key: 
 
 /// The error half of this trait's ten methods, of the registry and handle
 /// methods and of the recovery entry points `09-security-model.md`
-/// §9.7.4.2 R10 declares. The type carries thirty-one
+/// §9.7.4.2 R10 declares. The type carries thirty-two
 /// variants and no others, and `SCP-IDENT-1105` is reserved and names none. A refusal the protocol mandates carries one of these
 /// variants, so four bindings mint one code rather than four and a caller tells
 /// a custody choice from a network condition. **The identity half's one refusal reaches a caller through
@@ -1360,6 +1372,12 @@ pub enum IdentityError {
     /// and was constructed again after `create` carries a new custody id, so
     /// it gives this code for every member it held.
     NextSetConfigMismatch { member: u8 },
+    /// SCP-IDENT-1136. The node a read named answered nothing: the dial
+    /// failed or passed its deadline, or the link closed before the answer
+    /// (`read_policy`). A node that answers and declares no write policy is
+    /// `Ok(None)`, not this error, so a caller tells a node it could not
+    /// reach from a node that left every term to §18.3.3's defaults.
+    NodeUnreachable,
 }
 
 /// The step of `09-security-model.md` §9.7.4.2 R3's check order at which an

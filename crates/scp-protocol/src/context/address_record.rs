@@ -33,7 +33,7 @@ use super::chain::{
     RECORD_SIG_LEN, ReceivedRecordSig, RecordSig, RecordSigError, RecordSigListError, SignedRecord,
     SignerRule, read_record_sigs, sealed, write_record_sigs,
 };
-use super::genesis::{MAX_OPERATORS, OperatorSet};
+use super::genesis::{MAX_OPERATORS, OperatorSet, ReaderGenesis};
 use super::host_assignment::{
     CurrentAssignment, HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError,
     VerifiedAssignment, current_assignment,
@@ -592,7 +592,7 @@ fn current_over(
     pool: &[VerifiedAssignment],
     state: &scp_kel::ResolvedState,
 ) -> Option<CurrentAssignment> {
-    current_assignment(genesis, pool, state)
+    current_assignment(ReaderGenesis::Held(genesis), pool, state)
         .ok()
         .filter(|current| {
             current
@@ -666,7 +666,7 @@ pub fn accept_address_record(
             .get(&assignment.operator)
             .ok_or(AddressRecordError::NoStateForOperator)?;
         let accepted = assignment
-            .accept_current(input.genesis, state)
+            .accept_current(ReaderGenesis::Held(input.genesis), state)
             .map_err(AddressRecordError::Assignment)?;
         let pool = pool_for(
             &assignment.operator,

@@ -4,10 +4,9 @@ use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::KeyCondition;
 
 use super::*;
-use crate::context::chain::{ChainEntry, ChainEntryFields};
 use crate::context::test_fixtures::{
-    CarryingRecord, VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_ADMIN_DIGEST,
-    VECTOR_111_MEMBER_ASSIGNMENT, VECTOR_111_MEMBER_DIGEST, high_s, vector_101_genesis_hash,
+    VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_ADMIN_DIGEST, VECTOR_111_MEMBER_ASSIGNMENT,
+    VECTOR_111_MEMBER_DIGEST, high_s, vector_101_genesis_hash,
 };
 use crate::test_kel::{Identity, TestResult, incept, key, point};
 use scp_kel::ResolvedState;
@@ -156,13 +155,13 @@ fn assignment_digest_writes_assign_seq_big_endian() -> TestResult {
 fn assignment_rejected_after_active_rotation() -> TestResult {
     let id = operator()?;
     let assignment = at_head(&id, 3, HOST_A)?;
-    let accepted = assignment.accept_current(&genesis(), &id.resolved()?)?;
+    let accepted = assignment.accept_current(ReaderGenesis::Held(&genesis()), &id.resolved()?)?;
     assert_eq!(accepted.order(), (1, 3));
     assert_eq!(accepted.host_key(), &point(HOST_A.0));
     assert_eq!(accepted.host_wrap_key(), &point(HOST_A.1));
     let rotated = id.rotate(ROTATED)?;
     assert_eq!(
-        assignment.accept_current(&genesis(), &rotated.resolved()?),
+        assignment.accept_current(ReaderGenesis::Held(&genesis()), &rotated.resolved()?),
         Err(HostAssignmentError::Void(VoidCause::ActiveKeyDropped {
             at: 2
         }))
@@ -177,7 +176,8 @@ fn assignment_rejected_for_other_operator() -> TestResult {
     let id = operator()?;
     let other = incept(0x41, 0x42, 0x43)?.install_hosts(&[HOST_A])?;
     assert_eq!(
-        at_head(&id, 0, HOST_A)?.accept_current(&genesis(), &other.resolved()?),
+        at_head(&id, 0, HOST_A)?
+            .accept_current(ReaderGenesis::Held(&genesis()), &other.resolved()?),
         Err(HostAssignmentError::Key(AnchoredKeyError::IdentityMismatch))
     );
     Ok(())
@@ -189,7 +189,8 @@ fn assignment_rejected_for_other_operator() -> TestResult {
 fn assignment_rejected_with_head_off_chain() -> TestResult {
     let id = operator()?;
     assert_eq!(
-        signed(&id, ACTIVE, [0x22; 32], 0, HOST_A)?.accept_current(&genesis(), &id.resolved()?),
+        signed(&id, ACTIVE, [0x22; 32], 0, HOST_A)?
+            .accept_current(ReaderGenesis::Held(&genesis()), &id.resolved()?),
         Err(HostAssignmentError::Void(VoidCause::HeadNotOnChain))
     );
     Ok(())
@@ -205,7 +206,7 @@ fn assignment_rejected_high_s() -> TestResult {
     let mut assignment = at_head(&id, 0, HOST_A)?;
     assignment.signature = high_s(&assignment.signature);
     assert_eq!(
-        assignment.accept_current(&genesis(), &id.resolved()?),
+        assignment.accept_current(ReaderGenesis::Held(&genesis()), &id.resolved()?),
         Err(HostAssignmentError::Signature(P256Error::HighS))
     );
     Ok(())
@@ -216,7 +217,8 @@ fn assignment_rejected_high_s() -> TestResult {
 fn assignment_rejects_active_key_as_host_key() -> TestResult {
     let id = operator()?;
     assert_eq!(
-        at_head(&id, 0, (ACTIVE, HOST_A.1))?.accept_current(&genesis(), &id.resolved()?),
+        at_head(&id, 0, (ACTIVE, HOST_A.1))?
+            .accept_current(ReaderGenesis::Held(&genesis()), &id.resolved()?),
         Err(HostAssignmentError::Key(
             AnchoredKeyError::HostKeyNotCurrent
         ))
@@ -232,7 +234,8 @@ fn assignment_rejects_active_key_as_host_key() -> TestResult {
 fn assignment_rejects_wrap_key_of_other_host_entry() -> TestResult {
     let id = operator()?;
     assert_eq!(
-        at_head(&id, 0, (HOST_A.0, HOST_B.1))?.accept_current(&genesis(), &id.resolved()?),
+        at_head(&id, 0, (HOST_A.0, HOST_B.1))?
+            .accept_current(ReaderGenesis::Held(&genesis()), &id.resolved()?),
         Err(HostAssignmentError::HostPairNotListed)
     );
     Ok(())
@@ -246,7 +249,7 @@ fn assignment_rejects_host_key_absent_at_head() -> TestResult {
     let assignment = at_head(&incepted, 0, HOST_A)?;
     let installed = incepted.install_hosts(&[HOST_A])?;
     assert_eq!(
-        assignment.accept_current(&genesis(), &installed.resolved()?),
+        assignment.accept_current(ReaderGenesis::Held(&genesis()), &installed.resolved()?),
         Err(HostAssignmentError::Key(
             AnchoredKeyError::HostKeyNotCurrent
         ))
@@ -266,7 +269,7 @@ fn assignment_host_key_read_in_operators_log_only() -> TestResult {
     let b = incept(0x41, 0x42, 0x43)?.install_hosts(&[HOST_A])?;
     let assignment = at_head(&v, 0, HOST_A)?;
     assert_eq!(
-        assignment.accept_current(&genesis(), &v.resolved()?),
+        assignment.accept_current(ReaderGenesis::Held(&genesis()), &v.resolved()?),
         Err(HostAssignmentError::Key(
             AnchoredKeyError::HostKeyNotCurrent
         ))
@@ -278,7 +281,7 @@ fn assignment_host_key_read_in_operators_log_only() -> TestResult {
         ))
     );
     assert_eq!(
-        assignment.accept_current(&genesis(), &b.resolved()?),
+        assignment.accept_current(ReaderGenesis::Held(&genesis()), &b.resolved()?),
         Err(HostAssignmentError::Key(AnchoredKeyError::IdentityMismatch))
     );
     Ok(())
@@ -329,10 +332,14 @@ fn current_in_every_order(
     held: &[VerifiedAssignment],
     state: &ResolvedState,
 ) -> Result<CurrentAssignment, NoCurrentAssignment> {
-    let first = current_assignment(genesis, held, state);
+    let first = current_assignment(ReaderGenesis::Held(genesis), held, state);
     for order in permutations(held) {
         assert_eq!(
-            unordered(current_assignment(genesis, &order, state)),
+            unordered(current_assignment(
+                ReaderGenesis::Held(genesis),
+                &order,
+                state
+            )),
             unordered(first.clone()),
             "held in the order {:?}",
             order
@@ -355,7 +362,7 @@ fn current(
 
 /// Accepts `assignment` at `id`'s state.
 fn accept(assignment: &HostAssignment, id: &Identity) -> TestResult<VerifiedAssignment> {
-    Ok(assignment.accept_current(&genesis(), &id.resolved()?)?)
+    Ok(assignment.accept_current(ReaderGenesis::Held(&genesis()), &id.resolved()?)?)
 }
 
 /// An assignment at a later key-state head outranks one at an earlier head
@@ -456,7 +463,7 @@ fn assignment_signed_again_is_the_same_assignment() -> TestResult {
     let a = accept(&first, &id)?;
     let b = accept(&again, &id)?;
     for held in [[a, b], [b, a]] {
-        let chosen = current_assignment(&genesis(), &held, &id.resolved()?)?;
+        let chosen = current_assignment(ReaderGenesis::Held(&genesis()), &held, &id.resolved()?)?;
         assert!(chosen.assignment().is_same_assignment(&first, &GENESIS));
     }
     Ok(())
@@ -524,7 +531,7 @@ fn root_recovery_keeping_active_voids() -> TestResult {
         Some(VoidCause::RootRecovered { at: 2 })
     );
     assert_eq!(
-        assignment.accept_current(&genesis(), &recovered.resolved()?),
+        assignment.accept_current(ReaderGenesis::Held(&genesis()), &recovered.resolved()?),
         Err(HostAssignmentError::Void(VoidCause::RootRecovered {
             at: 2
         }))
@@ -686,8 +693,10 @@ fn current_assignment_refuses_mixed_contexts() -> TestResult {
     let mut elsewhere = at_head(&id, 1, HOST_A)?;
     elsewhere.signature =
         sign_prehash_rfc6979(&key(ACTIVE), &elsewhere.assignment_digest(&other_genesis))?;
-    let there =
-        elsewhere.accept_current(&HeldGenesis::for_testing(other_genesis), &id.resolved()?)?;
+    let there = elsewhere.accept_current(
+        ReaderGenesis::Held(&HeldGenesis::for_testing(other_genesis)),
+        &id.resolved()?,
+    )?;
     assert_eq!(
         current(&[here, there], &id)?,
         Err(NoCurrentAssignment::ContextMismatch)
@@ -706,7 +715,10 @@ fn accepted_elsewhere(
     let mut elsewhere = at_head(id, assign_seq, HOST_A)?;
     elsewhere.signature =
         sign_prehash_rfc6979(&key(ACTIVE), &elsewhere.assignment_digest(&other_genesis))?;
-    Ok(elsewhere.accept_current(&HeldGenesis::for_testing(other_genesis), &id.resolved()?)?)
+    Ok(elsewhere.accept_current(
+        ReaderGenesis::Held(&HeldGenesis::for_testing(other_genesis)),
+        &id.resolved()?,
+    )?)
 }
 
 /// A held set made only of another context's assignments gives no current
@@ -757,107 +769,6 @@ fn anchored_assignment_after_active_key_compromised() -> TestResult {
     assert_eq!(
         void_cause(&assignment, &state)?,
         Some(VoidCause::ActiveKeyDropped { at: 2 })
-    );
-    Ok(())
-}
-
-/// A record of `GENESIS` that carries `assignments`.
-fn carrying(assignments: Vec<HostAssignment>) -> CarryingRecord {
-    CarryingRecord {
-        genesis_hash: GENESIS,
-        assignments,
-        digest: [0x5b; 32],
-    }
-}
-
-/// `09-security-model.md` §9.6.3 "What a node keeps": a carried assignment
-/// verifies under the `#active` key a retained chain of its operator lists
-/// at its `key_state_head`.
-#[test]
-fn verify_retained_accepts_the_active_key_at_the_assignments_head() -> TestResult {
-    let id = operator()?;
-    let assignment = at_head(&id, 0, HOST_A)?;
-    assignment.verify_retained(&carrying(vec![assignment]), &id.retained()?)?;
-    Ok(())
-}
-
-/// A later rotation of the signing `#active` key, and a later event that
-/// marks it `Compromised`, leave the check passing: it is for availability
-/// only, and whether the assignment is void is a reader's test.
-///
-/// Mutant (run, then restored): the key read at the chain's head in place
-/// of `key_state_head`.
-#[test]
-fn verify_retained_ignores_a_later_rotation_or_compromise() -> TestResult {
-    let assignment = at_head(&operator()?, 0, HOST_A)?;
-    let record = carrying(vec![assignment]);
-    let rotated = operator()?.rotate(ROTATED)?;
-    assignment.verify_retained(&record, &rotated.retained()?)?;
-    let compromised = operator()?.rotate_dropping(ROTATED, KeyCondition::Compromised)?;
-    assignment.verify_retained(&record, &compromised.retained()?)?;
-    Ok(())
-}
-
-/// Another identity's chain, which lists the same keys under another
-/// identifier, decides nothing.
-#[test]
-fn verify_retained_refuses_another_identitys_chain() -> TestResult {
-    let id = operator()?;
-    let assignment = at_head(&id, 0, HOST_A)?;
-    let other = incept(0x41, ACTIVE, NEXT)?.install_hosts(&[HOST_A, HOST_B])?;
-    assert_eq!(
-        assignment.verify_retained(&carrying(vec![assignment]), &other.retained()?),
-        Err(HostAssignmentError::Key(AnchoredKeyError::IdentityMismatch))
-    );
-    Ok(())
-}
-
-/// A chain that does not hold the assignment's `key_state_head` refuses it.
-#[test]
-fn verify_retained_refuses_a_head_off_the_chain() -> TestResult {
-    let id = operator()?;
-    let assignment = signed(&id, ACTIVE, [0x44; 32], 0, HOST_A)?;
-    assert_eq!(
-        assignment.verify_retained(&carrying(vec![assignment]), &id.retained()?),
-        Err(HostAssignmentError::Key(AnchoredKeyError::HeadNotOnChain))
-    );
-    Ok(())
-}
-
-/// An assignment signed by a key that is not `#active` at its head fails.
-#[test]
-fn verify_retained_refuses_a_signature_by_another_key() -> TestResult {
-    let id = operator()?;
-    let assignment = signed(&id, ROOT, id.head, 0, HOST_A)?;
-    assert_eq!(
-        assignment.verify_retained(&carrying(vec![assignment]), &id.retained()?),
-        Err(HostAssignmentError::Signature(
-            P256Error::VerificationFailed
-        ))
-    );
-    Ok(())
-}
-
-/// A record that does not carry the assignment, and a chain entry, which
-/// carries no assignment, give `NotCarried` before any key is read.
-#[test]
-fn verify_retained_refuses_an_assignment_the_record_does_not_carry() -> TestResult {
-    let id = operator()?;
-    let assignment = at_head(&id, 0, HOST_A)?;
-    let other = at_head(&id, 1, HOST_A)?;
-    assert_eq!(
-        assignment.verify_retained(&carrying(vec![other]), &id.retained()?),
-        Err(HostAssignmentError::NotCarried)
-    );
-    let entry = ChainEntry::new(ChainEntryFields {
-        genesis_hash: GENESIS,
-        position: 1,
-        item_hash: [0x1e; 32],
-        previous_hash: [0x1f; 32],
-    })?;
-    assert_eq!(
-        assignment.verify_retained(&entry, &id.retained()?),
-        Err(HostAssignmentError::NotCarried)
     );
     Ok(())
 }

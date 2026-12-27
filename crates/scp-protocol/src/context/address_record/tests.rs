@@ -483,7 +483,7 @@ fn address_record_rejects_superseded_assignment() -> TestResult {
     let c = ctx()?;
     let higher = c.ops[0]
         .assignment(&c.genesis_hash, 2)?
-        .accept_current(&c.genesis, &c.ops[0].state()?)?;
+        .accept_current(ReaderGenesis::Held(&c.genesis), &c.ops[0].state()?)?;
     assert_eq!(
         c.accept(c.honest(1)?, &c.states()?, &[higher], &[]),
         Err(AddressRecordError::NotCurrent)
@@ -677,7 +677,7 @@ fn address_record_carrying_a_held_assignment_signed_again_accepted() -> TestResu
     let c = ctx()?;
     let states = c.states()?;
     let held_copy = c.ops[0].assignment(&c.genesis_hash, 1)?;
-    let held = [held_copy.accept_current(&c.genesis, &c.ops[0].state()?)?];
+    let held = [held_copy.accept_current(ReaderGenesis::Held(&c.genesis), &c.ops[0].state()?)?];
     let again = HostAssignment {
         signature: scp_crypto::p256::testing::sign_prehash_hedged(
             &key(c.ops[0].active),
@@ -882,7 +882,11 @@ fn assignment_in_rejected_record_counts_for_nothing() -> TestResult {
                 .filter(|v| v.assignment().operator == op.operator())
                 .copied()
                 .collect();
-            Ok(current_assignment(&c.genesis, &pool, &op.state()?)?)
+            Ok(current_assignment(
+                ReaderGenesis::Held(&c.genesis),
+                &pool,
+                &op.state()?,
+            )?)
         })
         .collect::<TestResult<_>>()?;
     assert_eq!(current[0].assignment().assign_seq, 1);

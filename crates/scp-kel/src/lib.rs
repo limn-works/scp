@@ -7,6 +7,7 @@
 #[cfg(test)]
 extern crate self as scp_kel;
 
+mod chain_view;
 mod client_data;
 pub mod constants;
 mod error;
@@ -23,6 +24,7 @@ mod signature;
 mod validate;
 mod verdict;
 
+pub use chain_view::ChainView;
 pub use client_data::ClientDataError;
 #[doc(hidden)]
 pub use client_data::{ClientDataMembers, parse_client_data_json};
@@ -72,6 +74,7 @@ pub use validate::{
     ValidatedChange, key_state_at, replay, validate_entry, validate_inception,
 };
 pub use verdict::{
-    Classification, ClassifyError, InconclusiveCause, ResolutionInput, ResolutionVerdict,
-    ResolvedState, SequenceRange, SourceExhaustion, SourceRead, classify,
+    Classification, ClassifyError, InconclusiveCause, OperatorResolutionInput, ResolutionInput,
+    ResolutionVerdict, ResolvedState, SequenceRange, SourceExhaustion, SourceRead, classify,
+    classify_node_list_operator,
 };

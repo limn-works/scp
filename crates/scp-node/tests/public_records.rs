@@ -1272,9 +1272,9 @@ impl Operator {
     }
 
     /// A key-event frame of a `KeyState` at sequence 1 whose key state is
-    /// the inception's with `added` appended: two calls with different
-    /// entries give two forks.
-    fn extend_frame(&self, added: &[KeyEntry]) -> Vec<u8> {
+    /// the inception's with `added` appended, and the event's preimage
+    /// digest: two calls with different entries give two forks.
+    fn extend_frame(&self, added: &[KeyEntry]) -> (Vec<u8>, [u8; 32]) {
         let mut snapshot = self.snapshot.clone();
         snapshot.keys.extend_from_slice(added);
         let preimage = EventPreimage::key_state(KeyStateFields {
@@ -1285,8 +1285,11 @@ impl Operator {
             key_state: snapshot,
             seals: Vec::new(),
         });
-        let (unit, _, _) = signed_event(&preimage, &self.root);
-        encode_key_event_frame(&self.id, 1, &[unit.as_slice()]).unwrap()
+        let (unit, digest, _) = signed_event(&preimage, &self.root);
+        (
+            encode_key_event_frame(&self.id, 1, &[unit.as_slice()]).unwrap(),
+            digest,
+        )
     }
 
     /// The `Current` host entry of host pair `at`.
@@ -1373,12 +1376,14 @@ impl NodeListContext {
     }
 
     /// `signer`'s assignment of its host pair at its inception, signed by
-    /// `assigning`.
+    /// `assigning`. Its `assign_seq` is the host pair's index, so an
+    /// operator's assignment of a later host pair supersedes its assignment
+    /// of an earlier one (`05-contexts.md` §5.16.5 "Host assignment").
     fn assignment(&self, signer: &Signer<'_>, assigning: &P256SecretKey) -> HostAssignment {
         let (host, wrap) = &signer.operator.hosts[signer.host];
         let mut assignment = HostAssignment {
             operator: signer.operator.id,
-            assign_seq: 0,
+            assign_seq: u64::try_from(signer.host).unwrap(),
             host_key: point(host),
             host_wrap_key: *wrap,
             key_state_head: signer.operator.inception.digest,
@@ -2248,10 +2253,11 @@ async fn nls_two_digests_at_one_sequence_keep_the_first_admitted() {
 
 /// F2: the bound never evicts a branch the node holds. Operator A's log
 /// forks at sequence 1: chain C1 lists host key X (A's lowest host key)
-/// `Current`, and chain C2 lists X and the host keys a, b, c and d. Records
-/// under a, b, c and d fill C2; X's record is kept because C1 has room;
-/// a moves to sequence 2; an unrelated write moves b to sequence 2; and a
-/// still holds its branch, and a later record under a is admitted
+/// `Current`, and chain C2 lists X and the host keys a, b, c and d, which
+/// A assigns in that order, each assignment superseding the one before.
+/// Records under a, b, c and d fill C2; X's record is kept because C1 has
+/// room and X's assignment is A's current one on C1; d's record moves to
+/// sequence 2 and then 3, and every other record keeps its branch
 /// (§9.10.12 "Per-operator branch bound": the node keeps a *new* branch
 /// only when one such chain has room).
 ///
@@ -2272,13 +2278,24 @@ async fn nls_bound_never_evicts_a_held_branch_on_a_forked_log() {
             wrap_key: point(&key(0xE6)),
         },
     );
-    let c1 = a.extend_frame(&[unrelated]);
-    let c2 = a.extend_frame(&(1..5).map(|at| a.host_entry(at)).collect::<Vec<_>>());
+    let (c1, _) = a.extend_frame(&[unrelated]);
+    let (c2, c2_head) = a.extend_frame(&(1..5).map(|at| a.host_entry(at)).collect::<Vec<_>>());
     for fork in [c1, c2] {
         assert_eq!(node.retain(a.did_routing(), fork).await, Reply::Ok);
     }
+    // X's assignment is at the inception; a, b, c and d are listed only on
+    // C2, so their assignments are at C2's head.
     let record = |sequence: u64, host: usize| {
-        context.record(sequence, URL, &[Signer { operator: &a, host }])
+        let signer = Signer { operator: &a, host };
+        let mut assignment = context.assignment(&signer, &a.active);
+        if host > 0 {
+            assignment.key_state_head = c2_head;
+            assignment.signature = sign(
+                &a.active,
+                &assignment.assignment_digest(&context.genesis_hash()),
+            );
+        }
+        context.signed(sequence, URL, vec![assignment], &[signer])
     };
     let routing = context.routing();
     for host in 1..5 {
@@ -2289,29 +2306,20 @@ async fn nls_bound_never_evicts_a_held_branch_on_a_forked_log() {
         );
     }
     assert_eq!(node.retain(routing, record(1, 0)).await, Reply::Ok);
-    assert_eq!(node.retain(routing, record(2, 1)).await, Reply::Ok);
-    assert_eq!(node.retain(routing, record(2, 2)).await, Reply::Ok);
-    assert_eq!(
-        sorted(node.held(routing).await),
-        sorted(vec![
-            record(2, 1),
-            record(2, 2),
-            record(1, 3),
-            record(1, 4),
-            record(1, 0)
-        ])
-    );
-    assert_eq!(node.retain(routing, record(3, 1)).await, Reply::Ok);
-    assert_eq!(
-        sorted(node.held(routing).await),
-        sorted(vec![
-            record(3, 1),
-            record(2, 2),
-            record(1, 3),
-            record(1, 4),
-            record(1, 0)
-        ])
-    );
+    for sequence in [2, 3] {
+        assert_eq!(node.retain(routing, record(sequence, 4)).await, Reply::Ok);
+        assert_eq!(
+            sorted(node.held(routing).await),
+            sorted(vec![
+                record(1, 1),
+                record(1, 2),
+                record(1, 3),
+                record(sequence, 4),
+                record(1, 0)
+            ]),
+            "sequence {sequence}"
+        );
+    }
 }
 
 /// A blob store that counts the queries at a set of routing ids: here, the
@@ -2551,8 +2559,8 @@ impl BoundWorld {
 /// A branch, so its signer holds no branch: each of three repeats, under A's
 /// host keys 4, 5 and 6 at rising sequences, takes B's branch from the one
 /// before, which then holds no branch and is deleted, and A keeps four
-/// branches throughout. A record under A's host key 4 alone is still
-/// refused for the bound (§9.10.12 "Per-operator branch bound": a held
+/// branches throughout. A record under A's host key 6 alone, A's current
+/// assignment, is still refused for the bound (§9.10.12 "Per-operator branch bound": a held
 /// branch is the bound's recorded decision).
 ///
 /// Mutant (run, then restored): the held branches read back from every
@@ -2573,7 +2581,7 @@ async fn nls_a_refused_branch_stays_unheld_across_writes() {
         .store
         .admit(
             &*world.node.storage,
-            publish(world.context.routing(), world.a_record(9, 4)),
+            publish(world.context.routing(), world.a_record(9, 6)),
         )
         .await
         .expect_err("a fifth A branch finds no room");
@@ -2583,8 +2591,8 @@ async fn nls_a_refused_branch_stays_unheld_across_writes() {
 /// G1: the held branches are stored with their records, so a store
 /// restarted over the same blobs, with no log cache, holds the same
 /// branches: a record under a fifth A host key is refused for the bound, and
-/// a record at a higher sequence under A's held host key 0 takes that branch
-/// and leaves every other record in place.
+/// the joint record at a higher sequence takes B's branch, its A branch is
+/// still refused, and every A record stays in place.
 #[tokio::test]
 async fn nls_held_branches_survive_a_restart() {
     let world = BoundWorld::new().await;
@@ -2596,11 +2604,10 @@ async fn nls_held_branches_survive_a_restart() {
         restarted.retain(routing, world.a_record(9, 5)).await,
         Reply::Err(code::DID_RECORD_REJECTED)
     );
-    let moved = world.a_record(2, 0);
+    let moved = world.joint(3, Some(4));
     assert_eq!(restarted.retain(routing, moved.clone()).await, Reply::Ok);
     let mut expected = world.a_four();
-    expected[0] = moved;
-    expected.push(joint);
+    expected.push(moved);
     assert_eq!(sorted(restarted.held(routing).await), sorted(expected));
 }
 
@@ -2725,4 +2732,223 @@ async fn nls_refuses_a_copy_below_the_operator_threshold() {
     let later = world.frame(2, URL, &[0, 1], &[0, 1]);
     assert_eq!(world.retain(later.clone()).await, Reply::Ok);
     assert_eq!(world.held().await, vec![later]);
+}
+
+// ---------------------------------------------------------------------------
+// scp:nls: node admission runs the reader's §9.6.3 step 2
+// ---------------------------------------------------------------------------
+
+/// The refusal `node` answers `blob` with at `routing`.
+async fn refusal_at(node: &Direct, routing: [u8; 32], blob: Vec<u8>) -> String {
+    match node
+        .store
+        .admit(&*node.storage, publish(routing, blob))
+        .await
+    {
+        Ok(_) => panic!("the record was admitted"),
+        Err(refusal) => {
+            assert_eq!(refusal.code(), code::DID_RECORD_REJECTED);
+            refusal.msg().to_owned()
+        }
+    }
+}
+
+/// Step 2 at the node, the rotated-signer trace: record R at sequence 2
+/// carries the assignments of operators 0, 1 and 2, threshold 2, and
+/// operator 2 rotates the host key it signed R with. The copies of R signed
+/// by {0, 2} and by {1, 2} each carry one signature under a host key
+/// `Current` at the node's chains, so the node refuses both, as a reader
+/// does, and the record at sequence 1 stays stored and served.
+///
+/// Mutant (run, then restored): `counts`' check that the host key is
+/// `Current` at the chain's head removed, with the assignment check of
+/// operator 2 passing, so both copies are admitted and displace the record
+/// at sequence 1.
+#[tokio::test]
+async fn nls_refuses_copies_counting_a_rotated_signer() {
+    let world = ThreeOperators::new().await;
+    let earlier = world.frame(1, URL, &[0, 1], &[0, 1]);
+    assert_eq!(world.retain(earlier.clone()).await, Reply::Ok);
+    let copies = [
+        world.frame(2, URL, &[0, 1, 2], &[0, 2]),
+        world.frame(2, URL, &[0, 1, 2], &[1, 2]),
+    ];
+    let rotated = &world.ops[2];
+    assert_eq!(
+        world
+            .node
+            .retain(
+                rotated.did_routing(),
+                rotated.supersede_host_frame(0, &key(0xE1))
+            )
+            .await,
+        Reply::Ok
+    );
+    for copy in copies {
+        assert_eq!(
+            world.retain(copy).await,
+            Reply::Err(code::DID_RECORD_REJECTED)
+        );
+    }
+    assert_eq!(world.held().await, vec![earlier]);
+}
+
+/// Step 2 at the node: operator A assigns host pair 1 after host pair 0, and
+/// the node holds A's record under host pair 1. A later record carrying A's
+/// assignment of host pair 0 is not A's current assignment, and the node
+/// refuses it with the refusal a reader gives,
+/// [`NodeListRejection::NotCurrentAssignment`].
+///
+/// Mutant (run, then restored): the current-assignment check of step 2
+/// skipped, so the record is admitted.
+#[tokio::test]
+async fn nls_refuses_an_assignment_that_is_not_current_as_a_reader_does() {
+    let a = Operator::new(0x50, 2);
+    let context = NodeListContext::new(&[&a]);
+    let node = Direct::new(terms(QuotaLimits::UNBOUNDED));
+    assert_eq!(
+        node.retain(a.did_routing(), a.inception_frame()).await,
+        Reply::Ok
+    );
+    let routing = context.routing();
+    let later = context.record(
+        1,
+        URL,
+        &[Signer {
+            operator: &a,
+            host: 1,
+        }],
+    );
+    assert_eq!(node.retain(routing, later.clone()).await, Reply::Ok);
+    let stale = context.record(
+        2,
+        URL,
+        &[Signer {
+            operator: &a,
+            host: 0,
+        }],
+    );
+    assert_eq!(
+        refusal_at(&node, routing, stale).await,
+        scp_protocol::node::NodeListRejection::NotCurrentAssignment { operator: a.id }.to_string()
+    );
+    assert_eq!(node.held(routing).await, vec![later]);
+}
+
+/// The record at `sequence` over `assignments` carrying the raw `sigs`, as
+/// a party with no operator key cuts it.
+fn frame_with_sigs(
+    context: &NodeListContext,
+    sequence: u64,
+    assignments: Vec<HostAssignment>,
+    mut sigs: Vec<Vec<u8>>,
+) -> Vec<u8> {
+    let record = NodeListRecord::new(NodeListConfig {
+        operator_set: context.operator_set,
+        rest_digest: context.rest_digest,
+        sequence,
+        assignments,
+        urls: vec![NodeUrl::new(URL).unwrap()],
+    })
+    .unwrap();
+    let mut frame = record.encode_frame();
+    frame.truncate(frame.len() - 4);
+    sigs.sort();
+    frame.extend_from_slice(&u32::try_from(sigs.len()).unwrap().to_be_bytes());
+    for sig in sigs {
+        frame.extend_from_slice(&sig);
+    }
+    frame
+}
+
+/// Step 2's order at the node: a four-operator context at threshold 2, and
+/// a frame carrying copies of the two lowest operators' honest assignments
+/// first and forged assignments of the two highest last, each forged one
+/// naming a forger's host key that signs the record. The node checks the
+/// assignments the record signatures name first, so it refuses the frame
+/// after one key-event log read.
+///
+/// Mutant (run, then restored): the assignments checked in frame order, so
+/// the store counts three reads.
+#[tokio::test]
+async fn nls_refuses_copied_honest_and_forged_assignments_after_one_log_read() {
+    let mut operators: Vec<Operator> = (0u8..4).map(|at| Operator::new(0x08 + 9 * at, 1)).collect();
+    operators.sort_by_key(|operator| operator.id);
+    let refs: Vec<&Operator> = operators.iter().collect();
+    let context = NodeListContext::with_threshold(2, &refs);
+    let counting = Arc::new(CountingStorage {
+        inner: InMemoryBlobStorage::with_clock(Arc::new(|| FIXED_NOW)),
+        watched: operators.iter().map(Operator::did_routing).collect(),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let node = Direct::over(counting.clone(), terms(QuotaLimits::UNBOUNDED));
+    for operator in &operators {
+        assert_eq!(
+            node.retain(operator.did_routing(), operator.inception_frame())
+                .await,
+            Reply::Ok
+        );
+    }
+    let restarted = node.restarted();
+    let forger_assigning = key(0xF0);
+    let forger_hosts = [key(0xF1), key(0xF2)];
+    let mut assignments: Vec<HostAssignment> = operators[..2]
+        .iter()
+        .map(|operator| context.assignment(&Signer { operator, host: 0 }, &operator.active))
+        .collect();
+    for (operator, host) in operators[2..].iter().zip(&forger_hosts) {
+        let mut forged = context.assignment(&Signer { operator, host: 0 }, &forger_assigning);
+        forged.host_key = point(host);
+        forged.signature = sign(
+            &forger_assigning,
+            &forged.assignment_digest(&context.genesis_hash()),
+        );
+        assignments.push(forged);
+    }
+    let unsigned = frame_with_sigs(&context, 1, assignments.clone(), Vec::new());
+    let digest = ReceivedNodeListRecord::decode_frame(&unsigned)
+        .unwrap()
+        .node_list_digest();
+    let sigs = operators[2..]
+        .iter()
+        .zip(&forger_hosts)
+        .map(|(operator, host)| record_sig(&digest, operator, host))
+        .collect();
+    let frame = frame_with_sigs(&context, 1, assignments, sigs);
+    let before = counting.reads();
+    assert_eq!(
+        restarted.retain(context.routing(), frame).await,
+        Reply::Err(code::DID_RECORD_REJECTED)
+    );
+    assert_eq!(counting.reads() - before, 1);
+    assert!(restarted.held(context.routing()).await.is_empty());
+}
+
+/// Step 2 has one implementation: node admission runs
+/// `scp_protocol::node::SignerCheck` and keeps no operator-threshold
+/// comparison and no loop over carried assignments of its own.
+///
+/// This substring test is an indicator, not the decision: a step-2 copy
+/// spelled another way survives it. What decides that admission holds no
+/// step 2 of its own is that scp-node cannot name `accept_current_in`,
+/// `current_assignment_in` or `counts`, which the `compile_fail` doctests in
+/// `src/public_records/mod.rs` pin.
+#[test]
+fn nls_admission_holds_no_step_two_of_its_own() {
+    let source = include_str!("../src/public_records/admission.rs");
+    for step in ["SignerCheck::begin(", "check.offer(", "check.finish()"] {
+        assert!(source.contains(step), "admission does not call {step}");
+    }
+    for forbidden in [
+        "operator_threshold",
+        "for assignment in",
+        ".assignments().iter()",
+        "verify_retained",
+        "accept_current",
+    ] {
+        assert!(
+            !source.contains(forbidden),
+            "admission.rs holds `{forbidden}`"
+        );
+    }
 }
