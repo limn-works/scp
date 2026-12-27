@@ -561,7 +561,7 @@
         "`KeyType` declares `CompositeSigning` and `CompositeKeyEvent`, and `grep -rnw 'P256Signing\\|P256KeyEvent' crates/ bindings/` returns 0",
         "`sign` under a `CompositeSigning` handle returns a 4,732-byte field that verifies over the message and context string given, on each shipped custody",
         "`sign` refuses a `CompositeKeyEvent` handle, and `sign_change` refuses a `CompositeSigning` handle, each with the wrong-key-type error",
-        "The encrypted key file writes `0x07` and `0x08` and refuses `0x02` to `0x05`, and the custody record writes `6` and `7` and refuses `2`, `3` and `4` (`17-persistence-and-storage.md` §17.8 and §17.3)",
+        "The encrypted key file writes `0x07` and refuses `0x02` to `0x05` and `0x08`, `FileKeyCustody::generate_key_event_keypair` returns the error for a method the custody does not offer, and the custody record writes `6` and `7` and refuses `2`, `3` and `4` (`17-persistence-and-storage.md` §17.8 and §17.3)",
         "`generate_identity_keypair` mints a `CompositeSigning` key with role `0x01`; `derive_pseudonym` keys the HMAC from that key's seed, matches the vectors `25-test-vectors.md` prints for it, and refuses a `CompositeKeyEvent` handle (`09-security-model.md` §9.10.4.A)",
         "The Swift and Kotlin adapters store each seed encrypted as `17-persistence-and-storage.md` §17.8 states, and the browser client under a non-extractable AES-256-GCM key: a unit test per adapter reads the stored bytes and finds no seed",
         "PyO3, napi and UniFFI each expose the callback under the method name their naming rule gives, and a test per bridge drives it through a host fake",
@@ -618,8 +618,8 @@
         "Two members of one identity receive credentials whose `user.id` values differ and equal `identifier ‖ key_id`",
         "The service record carries at most one `ScpSeedEnvelopes` entry in the form `03-identity.md` §3.10.13 fixes, holds no envelope whose unlock method is `EncryptedOfflineBackup`, and a reader that meets a malformed one keeps the record",
         "A next-set custody seals an SLH-DSA seed, reveals a 48-byte public key and signs `sign_change` and `sign_probe` under `SCP-RECOVERY-SIGNATURE-V1`; `next_set_custody_conformance!()` passes on it",
-        "A credential that reports no PRF support during `Identity::create` makes the SDK compose the inception again with another method and create every credential again under the new identifier: a test asserts that each surviving credential's `user.id` carries the published identifier",
-        "A generated passphrase of the encrypted offline backup is 24 BIP39 words of 32 random bytes",
+        "A credential that reports no PRF support, or returns no PRF output at its first assertion, during `Identity::create` makes the SDK use another method: one test replaces a root member's second method and shows the identifier and the other credentials unchanged, and one replaces a first method with one of another custody type and shows that each surviving credential's `user.id` carries the published identifier",
+        "A generated passphrase of the encrypted offline backup is 24 BIP39 words of 32 random bytes, and Vector 141 of `25-test-vectors.md` is regenerated with one",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
