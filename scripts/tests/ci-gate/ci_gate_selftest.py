@@ -16721,7 +16721,7 @@ def check_standalone_legs(doc: dict) -> None:
     gaps = standalone_leg_gaps(doc)
     check("the standalone-crates legs lint every root and test both parts", not gaps, f"{gaps}")
     mutant = copy.deepcopy(doc)
-    mutant["jobs"]["standalone-crates"]["strategy"]["matrix"]["half"].remove("test 2/2")
+    mutant["jobs"]["standalone-crates"]["strategy"]["matrix"]["half"].remove("test-2-of-2")
     gaps = standalone_leg_gaps(mutant)
     check(
         "a standalone-crates job without its second test leg is reported",

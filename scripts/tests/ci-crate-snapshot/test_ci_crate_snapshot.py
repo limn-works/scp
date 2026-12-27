@@ -73,13 +73,21 @@ class CompileOnly(unittest.TestCase):
     def test_each_command_form(self):
         json_flag = "--message-format=json"
         for line, expected in {
-            "cargo nextest run --no-tests=fail -p a --lib -E 'test(x) | test(y)'": ["test", "-p", "a", "--lib", "--no-run", json_flag],
-            "  cargo test -p a --features b": ["test", "-p", "a", "--features", "b", "--no-run", json_flag],
-            "cargo test -p a -- --ignored": ["test", "-p", "a", "--no-run", json_flag],
-            "cargo test -p a --doc": ["test", "-p", "a", "--doc", json_flag, "--", "--list"],
-            "cargo clippy -p a -- -D warnings": ["clippy", "-p", "a", json_flag, "--", "-D", "warnings"],
-            "cargo build -p a": ["build", "-p", "a", json_flag],
+            "cargo nextest run --no-tests=fail -p a --lib -E 'test(x) | test(y)'": ["cargo", "test", "-p", "a", "--lib", "--no-run", json_flag],
+            "  cargo test -p a --features b": ["cargo", "test", "-p", "a", "--features", "b", "--no-run", json_flag],
+            "cargo test -p a -- --ignored": ["cargo", "test", "-p", "a", "--no-run", json_flag],
+            "cargo test -p a --doc": ["cargo", "test", "-p", "a", "--doc", json_flag, "--", "--list"],
+            "cargo clippy -p a -- -D warnings": ["cargo", "clippy", "-p", "a", json_flag, "--", "-D", "warnings"],
+            "cargo build -p a": ["cargo", "build", "-p", "a", json_flag],
             "cargo metadata": None,
+            "maturin build --release": ["maturin", "build", "--release"],
+            "bash scripts/check-standalone-crates.sh --only lint": [
+                "bash",
+                "scripts/check-standalone-crates.sh",
+                "--only",
+                "lint",
+            ],
+            "bash scripts/tests/standalone-crates/run-tests.sh": None,
             "echo cargo test": None,
             "cargo-deny check": None,
         }.items():
@@ -225,20 +233,25 @@ class SaveAndRestore(unittest.TestCase):
         git(cls.origin, "init", "-q")
         git(cls.origin, "add", "-A")
         git(cls.origin, "commit", "-qm", "one")
-        cls.archive = base / "test-app.tar.zst"
         # Each case checks out at this path, because a cargo unit names its absolute path.
         cls.checkout = base / "checkout"
+        cls.archive = cls.save(base / "test-app.tar.zst")
+        cls.server = GitHub(cls.archive)
+        cls.tree_server = GitHub(cls.save(base / "tree.tar.zst", "--tree", "target"))
+
+    @classmethod
+    def save(cls, archive, *options):
+        shutil.rmtree(cls.checkout, ignore_errors=True)
         shutil.copytree(cls.origin, cls.checkout, symlinks=True)
         saved = subprocess.run(
-            [sys.executable, SCRIPT, "save", "--workflow", "ci.yml", "--name", "test-app", "--archive", cls.archive],
+            [sys.executable, SCRIPT, "save", "--workflow", "ci.yml", "--name", "test-app", "--archive", archive, *options],
             cwd=cls.checkout,
             capture_output=True,
             text=True,
             check=False,
         )
         assert saved.returncode == 0, saved.stdout + saved.stderr
-        cls.saved = saved.stdout
-        cls.server = GitHub(cls.archive)
+        return archive
 
     def setUp(self):
         shutil.rmtree(self.checkout)
@@ -269,6 +282,14 @@ class SaveAndRestore(unittest.TestCase):
     def test_an_unchanged_checkout_compiles_only_what_the_archive_leaves_out(self):
         self.assertIn("0 package(s) differ", self.restore())
         self.assertEqual(self.rebuilt(), ALWAYS_BUILT)
+
+    def test_an_archive_of_a_whole_target_directory_restores_the_same_way(self):
+        self.restore(server=self.tree_server)
+        self.assertEqual(self.rebuilt(), ALWAYS_BUILT)
+        self.setUp()
+        (self.checkout / "middle/src/lib.rs").write_text("pub fn value() -> u32 { base::value() + 0 }\n")
+        self.restore(server=self.tree_server)
+        self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"middle"})
 
     def test_an_edited_crate_and_the_crates_above_it_compile(self):
         (self.checkout / "middle/src/lib.rs").write_text("pub fn value() -> u32 { base::value() + 0 }\n")
@@ -314,7 +335,11 @@ class SaveAndRestore(unittest.TestCase):
         self.assertEqual(set(self.server.tokens_at_storage), {None})
 
     def test_save_archives_each_library_without_a_build_script(self):
-        self.assertIn("test-app: 3 units", self.saved)
+        listing = subprocess.run(
+            ["tar", "--zstd", "-tf", self.archive], check=True, capture_output=True, text=True
+        ).stdout
+        built = {name for name in ("base", "middle", "app", "scripted") if f"lib{name}-" in listing}
+        self.assertEqual(built, {"base", "middle", "app"})
 
     def test_save_refuses_an_unknown_leg_and_one_that_compiles_nothing(self):
         for name in ("test-missing", "test-none"):
@@ -329,7 +354,11 @@ class Workflows(unittest.TestCase):
     def setUpClass(cls):
         cls.ci = yaml.safe_load(CI.read_text(encoding="utf-8"))
         cls.writer = yaml.safe_load(WRITER.read_text(encoding="utf-8"))
-        cls.rows = cls.writer["jobs"]["snapshot"]["strategy"]["matrix"]["include"]
+        cls.rows = [
+            {"os": job["runs-on"], "group": None, "name": job_id} | row
+            for job_id, job in cls.writer["jobs"].items()
+            for row in job.get("strategy", {"matrix": {"include": [{}]}})["matrix"]["include"]
+        ]
 
     def test_both_workflows_compile_under_one_environment(self):
         self.assertEqual(self.writer["env"], self.ci["env"])
@@ -355,7 +384,7 @@ class Workflows(unittest.TestCase):
                 found["-".join([job_id, *map(str, leg.values())])] = (job["runs-on"], groups)
         for row in self.rows:
             with self.subTest(name=row["name"]):
-                self.assertEqual(found[row["name"]], (row["os"], [row["group"]]))
+                self.assertEqual(found[row["name"]], (row["os"], [row["group"]] if row["group"] else []))
 
     def test_every_restoring_job_may_download_and_gets_the_map(self):
         for job_id, job in self.ci["jobs"].items():

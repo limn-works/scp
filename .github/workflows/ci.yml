@@ -3701,18 +3701,22 @@ jobs:
   # RUSTFLAGS sits in the job's `env:`, where the cache-key rule in the header wants
   # an artifact-changing variable, although this job restores no cache.
   standalone-crates:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / standalone template and scaffold crates (${{ matrix.half }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     # The lint and the test build share no compiled unit, so one job compiled every
     # dependency twice in a row: 117 s, then 176 s. The test build of every root took 200 s
     # on one runner (run 52154818541), so two legs share the roots.
     strategy:
       fail-fast: false
       matrix:
-        half: [lint, "test 1/2", "test 2/2"]
+        half: [lint, test-1-of-2, test-2-of-2]
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -3722,6 +3726,9 @@ jobs:
         with:
           components: clippy
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Self-test the standalone-crate gate
         if: matrix.half == 'lint'
         run: bash scripts/tests/standalone-crates/run-tests.sh
@@ -3729,10 +3736,10 @@ jobs:
         if: matrix.half == 'lint'
         run: bash scripts/check-standalone-crates.sh --only lint
       - name: Test the first part of the standalone template and scaffold crates
-        if: matrix.half == 'test 1/2'
+        if: matrix.half == 'test-1-of-2'
         run: bash scripts/check-standalone-crates.sh --only test --part 1/2
       - name: Test the standalone template and scaffold crates the first part leaves out
-        if: matrix.half == 'test 2/2'
+        if: matrix.half == 'test-2-of-2'
         run: bash scripts/check-standalone-crates.sh --only test --part 2/2
 
   # ── Container image ─────────────────────────────────────────────────
@@ -6170,11 +6177,15 @@ jobs:
   # true; a skipped job passes the `ci` aggregate, which evaluates this `if:`. They
   # read no secret and upload nothing, and no signing or publishing job needs them.
   native-c-windows:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
     name: Native C / Python wheel (x86_64-pc-windows-msvc)
     runs-on: windows-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     env:
       RUSTFLAGS: "-D warnings"
     steps:
@@ -6192,6 +6203,9 @@ jobs:
           tool: maturin
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       # pwsh for the reason build-matrix.yml's Build wheel step states: under Git
       # Bash, MSYS perl comes first on PATH and openssl-src's Configure exits 2.
       # native-c-manylinux-aarch64's comment on its own build says why the C sources
@@ -6208,11 +6222,15 @@ jobs:
           --config profile.release.package.ring.opt-level=1
 
   native-c-universal2:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
     name: Native C / Python wheel (universal2-apple-darwin)
     runs-on: macos-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     env:
       RUSTFLAGS: "-D warnings"
     steps:
@@ -6229,6 +6247,9 @@ jobs:
         with:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
       - uses: ./.github/actions/cargo-fetch
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       # The optimization levels are native-c-windows's, for the same reason.
       - name: Build wheel
         working-directory: bindings/python

@@ -27,10 +27,14 @@ Every other file keeps a date later than the archive's build, so its crate and e
 above it compile again. Cargo itself still compares features, profile, compiler, flags and
 dependency versions, and rebuilds a unit whose inputs differ in any of them.
 
-`save` leaves out every package with a build script, because what a script reads is not
-always declared, and every test, example and binary unit, which are large and are the
-units a job links itself. It takes each leg's commands from ci.yml, so an edited command
-changes the archive without a second edit.
+`save` leaves out every workspace package with a build script, because what a script reads
+is not always declared, and every test, example and binary unit, which are large and are
+the units a job links itself. It takes each leg's commands from ci.yml, so an edited
+command changes the archive without a second edit.
+
+With `--tree`, `save` keeps every library under one target directory, third-party ones
+and their build scripts' output included. That is for a leg that restores no rust-cache
+group, whose entry would not fit under the 10 GB GitHub allows the repository's caches.
 """
 
 from __future__ import annotations
@@ -51,7 +55,9 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 ACTION = "./.github/actions/crate-snapshot"
 ARTIFACT_PREFIX = "crate-snapshot-"
@@ -64,6 +70,7 @@ CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
 # `<profile>/build/<package>/<hash>/`.
 SHARED_LAYOUT = re.compile(r"^(?P<profile>.+)/deps/lib(?P<library>\w+)-(?P<hash>[0-9a-f]{16})\.rmeta$")
 UNIT_LAYOUT = re.compile(r"^(?P<unit>.+/build/[^/]+/[0-9a-f]{16})/out/lib\w+-[0-9a-f]{16}\.rmeta$")
+UNIT_PARENTS = {".fingerprint", "build"}
 LIBRARY_KINDS = {"lib", "rlib"}
 
 
@@ -91,12 +98,22 @@ def package_directories(root: Path) -> list[str]:
     return sorted(parents, key=lambda parent: -len(PurePosixPath(parent).parts))
 
 
-def compile_only(line: str) -> list[str] | None:
-    """The cargo arguments that compile what one ci.yml command line compiles.
+class Command(NamedTuple):
+    """One command `save` runs, in the directory and environment its ci.yml step gives it."""
 
-    None for a line that is no cargo compile. `cargo nextest run` compiles through
+    argv: list[str]
+    directory: str = "."
+    environment: tuple[tuple[str, str], ...] = ()
+
+
+def compile_only(line: str) -> list[str] | None:
+    """The command that compiles what one ci.yml command line compiles.
+
+    None for a line that is no compile. `cargo nextest run` compiles through
     `cargo test --no-run`, so that is what stands in for it here.
     """
+    if re.match(r"\s*(maturin build|bash scripts/check-standalone-crates\.sh)\s", line):
+        return shlex.split(line, comments=True)
     if not re.match(r"\s*cargo\s", line):
         return None
     words = shlex.split(line, comments=True)[1:]
@@ -121,10 +138,10 @@ def compile_only(line: str) -> list[str] | None:
             before, after = [*before, "--no-run"], []
     if any("$" in word for word in before):
         raise SystemExit(f"::error::cannot resolve the shell variable in `{line.strip()}`")
-    return [*before, "--message-format=json", *after]
+    return ["cargo", *before, "--message-format=json", *after]
 
 
-def leg_commands(workflow: Path, name: str) -> list[list[str]]:
+def leg_commands(workflow: Path, name: str) -> list[Command]:
     """The compile commands of the one ci.yml leg that restores the snapshot `name`."""
     checker = Path(__file__).with_name("check-workflow-compile-steps.py")
     spec = importlib.util.spec_from_file_location("check_workflow_compile_steps", checker)
@@ -147,15 +164,21 @@ def leg_commands(workflow: Path, name: str) -> list[list[str]]:
             if name != "-".join([job_id, *map(str, leg.values())]):
                 continue
             context = {f"matrix.{axis}": value for axis, value in leg.items()}
-            scripts = [
-                str(step["run"]) for step in job["steps"] if "run" in step and reader.may_run(step.get("if"), context)
-            ]
-            lines = reader.join_continuations("\n".join(scripts)).splitlines()
-            found.append([words for line in lines if (words := compile_only(line))])
+            commands = []
+            for step in job["steps"]:
+                if "run" not in step or not reader.may_run(step.get("if"), context):
+                    continue
+                variables = {**(job.get("env") or {}), **(step.get("env") or {})}
+                # A value GitHub computes cannot be known here, and no compile command reads one.
+                environment = tuple((key, str(value)) for key, value in variables.items() if "${{" not in str(value))
+                for line in reader.join_continuations(str(step["run"])).splitlines():
+                    if words := compile_only(line):
+                        commands.append(Command(words, step.get("working-directory", "."), environment))
+            found.append(commands)
     if len(found) != 1 or not found[0]:
         raise SystemExit(
             f"::error::{len(found)} leg(s) of {workflow} restore snapshot {name}, and `save` needs one that "
-            "compiles through plain cargo lines"
+            "compiles through lines `compile_only` reads"
         )
     return found[0]
 
@@ -205,29 +228,60 @@ def write_archive(archive: Path, manifest: bytes, target: Path, files: list[Path
         raise SystemExit(f"::error::zstd exited {packer.returncode} writing {archive}")
 
 
-def save(root: Path, workflow: Path, name: str, archive: Path) -> int:
+def tree_files(tree: Path, scripted: set[str]) -> list[Path]:
+    """Every file under a target directory but incremental state, programs, and the units
+    of the workspace packages in `scripted`."""
+    kept = []
+    for path in sorted(tree.rglob("*")):
+        parts = path.relative_to(tree).parts
+        # Cargo 1.98 names a unit's directories `.fingerprint/<package>-<hash>` and
+        # `build/<package>-<hash>`; 1.100 names its one directory `build/<package>`.
+        owners = {re.sub(r"-[0-9a-f]{16}$", "", after) for before, after in pairwise(parts) if before in UNIT_PARENTS}
+        if "incremental" in parts or owners & scripted or path.is_symlink() or not path.is_file():
+            continue
+        # A build script's own `out` directory has no `fingerprint` beside it in either.
+        linked = path.parent.name == "deps" or (path.parent.name == "out" and (path.parents[1] / "fingerprint").is_dir())
+        if linked and (path.suffix in (".exe", ".pdb") or (not path.suffix and path.stat().st_mode & 0o111)):
+            continue
+        kept.append(path)
+    return kept
+
+
+def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None) -> int:
     commands = leg_commands(workflow, name)
     target = root.resolve() / "target"
     metadata = json.loads(run("cargo", "metadata", "--no-deps", "--format-version", "1", cwd=root))
-    members = {
-        package["id"]
+    scripted = {
+        package["name"]: package["id"]
         for package in metadata["packages"]
-        if not any("custom-build" in built["kind"] for built in package["targets"])
+        if any("custom-build" in built["kind"] for built in package["targets"])
     }
+    members = set(metadata["workspace_members"]) - set(scripted.values())
     manifest = json.dumps({"files": tracked_blobs(root)}).encode()
     units: set[str] = set()
-    for arguments in commands:
-        print("+ cargo", shlex.join(arguments), flush=True)
-        built = subprocess.run(["cargo", *arguments], cwd=root, stdout=subprocess.PIPE, text=True, check=False)
+    for command in commands:
+        print("+", shlex.join(command.argv), flush=True)
+        built = subprocess.run(
+            command.argv,
+            cwd=root / command.directory,
+            env=os.environ | dict(command.environment),
+            stdout=None if tree else subprocess.PIPE,
+            text=True,
+            check=False,
+        )
         if built.returncode:
-            print(f"::error::cargo exited {built.returncode}")
+            print(f"::error::{command.argv[0]} exited {built.returncode}")
             return 1
-        units |= library_metadata(built.stdout, members)
-    if not units:
-        print(f"::error::the commands of {name} build no library of a workspace crate")
+        units |= library_metadata(built.stdout or "", members)
+    if tree:
+        files = tree_files((root / tree).resolve(), set(scripted))
+    else:
+        files = [path for unit in sorted(units) for path in unit_files(unit)]
+    if not files:
+        print(f"::error::the commands of {name} build no library `save` keeps")
         return 1
-    write_archive(archive, manifest, target, [path for unit in sorted(units) for path in unit_files(unit)])
-    print(f"{name}: {len(units)} units, {archive.stat().st_size / 1e6:.0f} MB")
+    write_archive(archive, manifest, target, files)
+    print(f"{name}: {len(files)} files, {archive.stat().st_size / 1e6:.0f} MB")
     return 0
 
 
@@ -382,6 +436,7 @@ def main() -> int:
     saver = commands.add_parser("save")
     saver.add_argument("--name", required=True)
     saver.add_argument("--archive", type=Path, required=True)
+    saver.add_argument("--tree", type=Path, help="keep every library under this directory")
     saver.add_argument("--workflow", type=Path, default=Path(".github/workflows/ci.yml"))
     commands.add_parser("locate")
     restorer = commands.add_parser("restore")
@@ -389,7 +444,7 @@ def main() -> int:
     restorer.add_argument("--name", required=True)
     args = parser.parse_args()
     if args.command == "save":
-        return save(args.root, args.workflow, args.name, args.archive)
+        return save(args.root, args.workflow, args.name, args.archive, args.tree)
     if args.command == "restore":
         return restore(args.root, args.artifacts, args.name)
     try:
