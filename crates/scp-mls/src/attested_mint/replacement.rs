@@ -1,7 +1,7 @@
 //! The replacement mints: a member's Update-proposal leaf and a committer's
 //! `UpdatePath` leaf (`09-security-model.md` §9.7.1 site 3), each carrying a
 //! ten-field [`LeafAttestation`] signed through an [`AttestationSigner`],
-//! and the merge that installs the `UpdatePath` leaf's signer. A running
+//! and the merge of the `UpdatePath` mint's Commit. A running
 //! context replaces its context leaf by the same `UpdatePath` mint
 //! (`05-contexts.md` §5.16.3, "Replacement").
 //!
@@ -31,9 +31,14 @@
 //!    then installs the second copy's group and storage in place of the
 //!    caller's. A refusal leaves the caller's group as it was.
 //!
-//! The group keeps signing with its old signer: a built Commit is pending,
-//! and [`merge_attested_commit`] merges it and then replaces the signer. A
-//! Commit cleared instead of merged leaves the old signer in place.
+//! The group, not the caller, holds the new leaf's signer, and keeps signing
+//! with its old signer until a merge puts the new leaf in its tree: the
+//! merge of the Commit [`merge_attested_commit`] merges, or of another
+//! member's Commit that carries the Update proposal. Every merge selects the
+//! signer whose public key the merged own leaf carries and drops the other
+//! pending signers (`crate::leaf_signer`); the group's state snapshot carries
+//! the pending signers. A Commit cleared instead of merged leaves the old
+//! signer in place and drops the cleared Commit's.
 //!
 //! No production path calls these functions; SCP-406 wires them.
 
@@ -76,32 +81,14 @@ pub struct ReplacementMint<'a, S> {
     pub signer: &'a S,
 }
 
-/// The new leaf signer a replacement mint drew, held until the group signs
-/// with it.
-///
-/// It holds a private key, so it has no `Debug` and no `Clone`, and its key
-/// zeroizes on drop.
-pub struct PendingLeafSigner {
-    signer: SignatureKeyPair,
-}
-
-impl PendingLeafSigner {
-    /// The new leaf's 65-byte uncompressed `signature_key`.
-    #[must_use]
-    pub fn signature_key(&self) -> &[u8] {
-        self.signer.public()
-    }
-}
-
 /// A minted Update proposal.
 pub struct AttestedUpdate {
     /// The framed Update proposal, TLS-serialized, for the other members.
     pub message: Vec<u8>,
-    /// The attestation the new leaf carries in `0xFF03`.
+    /// The attestation the new leaf carries in `0xFF03`. Its
+    /// `leaf_signature_key` is the key the group signs under once a Commit
+    /// that carries this proposal merges.
     pub attestation: LeafAttestation,
-    /// The new leaf's signer. The group signs with it once a Commit that
-    /// carries this proposal merges.
-    pub pending: PendingLeafSigner,
 }
 
 /// A minted Commit whose `UpdatePath` leaf carries a new attestation. The
@@ -113,9 +100,6 @@ pub struct AttestedCommit {
     pub welcome: Option<Vec<u8>>,
     /// The attestation the `UpdatePath` leaf carries in `0xFF03`.
     pub attestation: LeafAttestation,
-    /// The `UpdatePath` leaf's signer, which [`merge_attested_commit`]
-    /// installs.
-    pub pending: PendingLeafSigner,
 }
 
 /// Mints an Update proposal that replaces this member's own leaf with a
@@ -125,8 +109,9 @@ pub struct AttestedCommit {
 /// attestation, declares [`scp_leaf_capabilities`], and carries `0xFF01` and
 /// `0xFF03`; its credential is a [`LeafCredential`] naming the same identity
 /// and role. The attestation's `init_key` is the leaf's encryption key
-/// (§9.5.2 field 4). The proposal is queued in the group, and the group
-/// keeps signing with its old signer.
+/// (§9.5.2 field 4). The proposal is queued in the group, which holds the
+/// new leaf's signer and keeps signing with its old one until a Commit that
+/// carries the proposal merges.
 ///
 /// # Errors
 ///
@@ -199,10 +184,19 @@ where
 }
 
 /// Merges the group's pending Commit, which a [`commit_with_attested_path`]
-/// built, and then makes `pending` the group's signer.
+/// built, and makes the `UpdatePath` leaf's signer, which the group holds,
+/// the group's signer.
 ///
 /// The signer changes only after the merge succeeds; on any error the group
-/// keeps its signer.
+/// keeps its signer and its pending Commit.
+///
+/// It runs no SCP admission on the Commit, unlike every other own-Commit
+/// path in this crate, because admission reads each leaf as an
+/// `ScpCredential` and refuses the `#host` context leaf. SCP-406's criterion
+/// "Attested own Commits and path leaves" makes this merge run that
+/// admission and return its `CommitAdmission`. Until then a Commit whose
+/// proposals a receiver's admission refuses still merges here, and the
+/// committer moves to an epoch its receivers do not.
 ///
 /// # Errors
 ///
@@ -210,29 +204,21 @@ where
 /// - [`MlsError::CommitProcessingFailed`] if the group holds no pending
 ///   Commit, or the pending Commit has no `UpdatePath`.
 /// - [`MlsError::InvalidSigner`] with [`SignerDefect::LeafKeyMismatch`] if
-///   `pending` is not the signer of the pending Commit's `UpdatePath` leaf.
+///   the group holds no key pair for the `UpdatePath` leaf's key.
 /// - [`MlsError::MergePendingCommitFailed`] if `openmls` fails the merge.
-pub fn merge_attested_commit(
-    group: &mut ScpMlsGroup,
-    pending: PendingLeafSigner,
-) -> Result<(), MlsError> {
+pub fn merge_attested_commit(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
     if group.signer.is_none() {
         return Err(MlsError::GroupDestroyed);
     }
-    let g = group.group.as_mut().ok_or(MlsError::GroupDestroyed)?;
-    let staged = g.pending_commit().ok_or_else(|| {
+    let staged = group.inner()?.pending_commit().ok_or_else(|| {
         MlsError::CommitProcessingFailed("the group holds no pending commit".to_owned())
     })?;
-    let path_leaf = staged.update_path_leaf_node().ok_or_else(|| {
-        MlsError::CommitProcessingFailed("the pending commit has no UpdatePath".to_owned())
-    })?;
-    if path_leaf.signature_key().as_slice() != pending.signer.public() {
-        return Err(MlsError::InvalidSigner(SignerDefect::LeafKeyMismatch));
+    if staged.update_path_leaf_node().is_none() {
+        return Err(MlsError::CommitProcessingFailed(
+            "the pending commit has no UpdatePath".to_owned(),
+        ));
     }
-    g.merge_pending_commit(&group.provider)
-        .map_err(|e| MlsError::MergePendingCommitFailed(e.to_string()))?;
-    group.signer = Some(pending.signer);
-    Ok(())
+    crate::leaf_signer::merge_own_pending(group)
 }
 
 /// The new leaf's signer, credential and wrapping key.
@@ -318,12 +304,13 @@ fn scratch_copy(group: &ScpMlsGroup) -> Result<ScpMlsGroup, MlsError> {
     ScpMlsGroup::deserialize_state(&group.serialize_state()?)
 }
 
-/// Puts `built`'s group and storage in place of `group`'s; `built` then
-/// holds the old state, which zeroizes when it drops here. The signer is
-/// not moved.
-fn install(group: &mut ScpMlsGroup, mut built: ScpMlsGroup) {
+/// Puts `built`'s group and storage in place of `group`'s, and holds
+/// `signer`, the new leaf's, in `group`; `built` then holds the old state,
+/// which zeroizes when it drops here. The group's signer is not moved.
+fn install(group: &mut ScpMlsGroup, mut built: ScpMlsGroup, signer: SignatureKeyPair) {
     core::mem::swap(&mut group.group, &mut built.group);
     core::mem::swap(&mut group.provider, &mut built.provider);
+    group.pending_signers.hold(signer);
 }
 
 /// The leaf parameters of the new leaf: SCP's capabilities, `0xFF01`, and
@@ -450,13 +437,10 @@ fn finish_update(
         return Err(MlsError::KeyPackageMintNonDeterministic);
     }
     let message = serialize_out(&message, "attested update proposal")?;
-    install(group, copy);
+    install(group, copy, draft.leaf.signer);
     Ok(AttestedUpdate {
         message,
         attestation,
-        pending: PendingLeafSigner {
-            signer: draft.leaf.signer,
-        },
     })
 }
 
@@ -566,14 +550,11 @@ where
         .as_ref()
         .map(|welcome| serialize_out(welcome, "attested path welcome"))
         .transpose()?;
-    install(group, copy);
+    install(group, copy, draft.leaf.signer);
     Ok(AttestedCommit {
         commit,
         welcome,
         attestation,
-        pending: PendingLeafSigner {
-            signer: draft.leaf.signer,
-        },
     })
 }
 

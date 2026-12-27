@@ -114,12 +114,9 @@ pub(crate) fn build_own_commit<T>(
         Ok(()) => outcome,
         Err(restore) => match outcome {
             Ok(_) => {
-                g.clear_pending_commit(group.provider.storage())
-                    .map_err(|e| {
-                        MlsError::CommitPadding(format!(
-                            "{restore}; clearing the built commit: {e}"
-                        ))
-                    })?;
+                crate::leaf_signer::clear_own_pending(group).map_err(|e| {
+                    MlsError::CommitPadding(format!("{restore}; clearing the built commit: {e}"))
+                })?;
                 Err(restore)
             }
             Err(build_error) => Err(MlsError::CommitPadding(format!(
@@ -290,6 +287,10 @@ pub struct ScpMlsGroup {
     /// signer out wipes the key material at destruction rather than when the
     /// wrapper is dropped.
     pub(crate) signer: Option<SignatureKeyPair>,
+    /// The leaf signers a replacement mint drew for a leaf that a pending own
+    /// Commit or Update proposal carries (`crate::leaf_signer`). Every merge
+    /// selects the signer from `signer` and these, and drops the rest.
+    pub(crate) pending_signers: crate::leaf_signer::PendingSigners,
     /// Whether the group has been destroyed.
     pub(crate) destroyed: bool,
 }
@@ -437,6 +438,7 @@ impl ScpMlsGroup {
             group: Some(group),
             provider,
             signer: Some(signer),
+            pending_signers: crate::leaf_signer::PendingSigners::none(),
             destroyed: false,
         }
     }
@@ -747,6 +749,7 @@ fn create_group_inner(
         group: Some(group),
         provider,
         signer: Some(signer),
+        pending_signers: crate::leaf_signer::PendingSigners::none(),
         destroyed: false,
     })
 }
@@ -927,13 +930,15 @@ pub(crate) fn add_member_with_aad(
 ///
 /// Any admission or `before_merge` error (after the pending Commit is cleared),
 /// [`MlsError::CommitProcessingFailed`] if openmls holds no pending Commit or
-/// cannot clear a refused one, or [`MlsError::MergePendingCommitFailed`].
+/// cannot clear a refused one, [`MlsError::InvalidSigner`] if the Commit's
+/// `UpdatePath` leaf carries a key the group holds no key pair for
+/// (`crate::leaf_signer`), or [`MlsError::MergePendingCommitFailed`].
 pub(crate) fn admit_and_merge_own_commit<T>(
     group: &mut ScpMlsGroup,
     clock: &dyn Clock,
     before_merge: impl FnOnce() -> Result<T, MlsError>,
 ) -> Result<(crate::admission::CommitAdmission, T), MlsError> {
-    let g = group.group.as_mut().ok_or(MlsError::GroupDestroyed)?;
+    let g = group.group.as_ref().ok_or(MlsError::GroupDestroyed)?;
     let admission = {
         let staged = g.pending_commit().ok_or_else(|| {
             MlsError::CommitProcessingFailed("openmls staged no pending commit".to_owned())
@@ -947,15 +952,13 @@ pub(crate) fn admit_and_merge_own_commit<T>(
     };
     match admission.and_then(|a| before_merge().map(|t| (a, t))) {
         Ok(admitted) => {
-            g.merge_pending_commit(&group.provider)
-                .map_err(|e| MlsError::MergePendingCommitFailed(e.to_string()))?;
+            crate::leaf_signer::merge_own_pending(group)?;
             Ok(admitted)
         }
         Err(refusal) => {
-            g.clear_pending_commit(group.provider.storage())
-                .map_err(|e| {
-                    MlsError::CommitProcessingFailed(format!("clearing a refused commit: {e}"))
-                })?;
+            crate::leaf_signer::clear_own_pending(group).map_err(|e| {
+                MlsError::CommitProcessingFailed(format!("clearing a refused commit: {e}"))
+            })?;
             Err(refusal)
         }
     }
@@ -1328,6 +1331,7 @@ pub fn destroy_group(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
     //   - SignatureKeyPair: P-256 private scalar, zeroized on drop by `SecretVLBytes`
     drop(group.group.take());
     drop(group.signer.take());
+    group.pending_signers.clear();
 
     // The provider's storage holds HPKE key pairs, epoch and message secrets,
     // and key packages. Replacing the provider with a fresh empty one drops the
@@ -3157,6 +3161,7 @@ mod tests {
             group: Some(group),
             provider,
             signer: Some(signer),
+            pending_signers: crate::leaf_signer::PendingSigners::none(),
             destroyed: false,
         };
         let (welcome, bob_signer, bob_provider) = welcome_without_update(&mut alice, "bob")?;

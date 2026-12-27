@@ -506,12 +506,9 @@ fn decrypt_protocol_message_with_sender_did(
 
             // Merge the staged commit to advance the group epoch. Without
             // this call, process_message has consumed the message but the
-            // group state is not updated, corrupting the MLS group.
-            let g = group.group.as_mut().ok_or(MlsError::GroupDestroyed)?;
-            g.merge_staged_commit(&group.provider, *staged_commit)
-                .map_err(|e| {
-                    MlsError::CommitProcessingFailed(format!("merging staged commit: {e}"))
-                })?;
+            // group state is not updated, corrupting the MLS group. The merge
+            // selects the group's signer for its own leaf (`leaf_signer`).
+            crate::leaf_signer::merge_staged(group, *staged_commit)?;
             Ok(DecryptedContent::Commit {
                 sender_did,
                 members: admission.members,
@@ -920,11 +917,7 @@ pub fn decrypt_with_membership_changes(
             // Add is supported — merge the staged commit to advance the group
             // epoch (mirrors decrypt_with_sender_did — without this the group is
             // corrupted).
-            let g = group.group.as_mut().ok_or(MlsError::GroupDestroyed)?;
-            g.merge_staged_commit(&group.provider, *staged_commit)
-                .map_err(|e| {
-                    MlsError::CommitProcessingFailed(format!("merging staged commit: {e}"))
-                })?;
+            crate::leaf_signer::merge_staged(group, *staged_commit)?;
 
             Ok(InboundChange::Commit {
                 sender_did,
@@ -1248,6 +1241,7 @@ mod tests {
             group: Some(group),
             provider,
             signer: Some(signer),
+            pending_signers: crate::leaf_signer::PendingSigners::none(),
             destroyed: false,
         }
     }

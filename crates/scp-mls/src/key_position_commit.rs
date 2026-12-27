@@ -340,8 +340,10 @@ fn frame(
 
 /// Clears the group's pending Commit, leaving it in its epoch.
 fn clear_pending_commit(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
-    let g = group.group.as_mut().ok_or(MlsError::GroupDestroyed)?;
-    g.clear_pending_commit(group.provider.storage())
+    if group.group.is_none() {
+        return Err(MlsError::GroupDestroyed);
+    }
+    crate::leaf_signer::clear_own_pending(group)
         .map_err(|e| MlsError::StorageError(format!("clearing the pending commit: {e}")))
 }
 

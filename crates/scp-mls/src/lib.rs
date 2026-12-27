@@ -81,6 +81,7 @@ pub mod key_package;
 pub mod key_position_commit;
 pub mod keypackage_attestation;
 pub mod leaf_attestation;
+mod leaf_signer;
 pub mod lifetime;
 pub mod provider;
 pub mod ratchet;
@@ -92,9 +93,8 @@ pub mod wrapping_extension;
 pub use admission::{AdmittedLeaf, LeafAdmissionRejection, MAX_LEAVES_PER_DID, MemberLeaves};
 pub use attested_mint::{
     AttestationSigner, AttestedCommit, AttestedUpdate, ContextLeafFounding, KeyPackageMint,
-    MintedKeyPackage, PendingLeafSigner, ReplacementMint, commit_with_attested_path,
-    found_attested_group, merge_attested_commit, mint_attested_key_package,
-    propose_attested_update,
+    MintedKeyPackage, ReplacementMint, commit_with_attested_path, found_attested_group,
+    merge_attested_commit, mint_attested_key_package, propose_attested_update,
 };
 pub use capabilities::scp_leaf_capabilities;
 pub use capability_checks::{

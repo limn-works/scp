@@ -80,10 +80,7 @@ async fn add(
     key_package: &KeyPackage,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let AttestedCommit {
-        commit,
-        welcome,
-        pending,
-        ..
+        commit, welcome, ..
     } = commit_with_attested_path(
         &mut committer.group,
         &BLOCK,
@@ -91,9 +88,9 @@ async fn add(
         |builder| builder.propose_adds([key_package.clone()]),
     )
     .await?;
-    merge_attested_commit(&mut committer.group, pending)?;
+    merge_attested_commit(&mut committer.group)?;
     for other in others {
-        receive_commit(other, &commit)?;
+        process_and_merge_commit(other, &commit)?;
     }
     welcome.ok_or_else(|| "the Add made no Welcome".into())
 }
@@ -132,15 +129,39 @@ async fn pair() -> Result<(Member, Member), Box<dyn std::error::Error>> {
     Ok((a, b))
 }
 
-fn receive_commit(group: &mut ScpMlsGroup, bytes: &[u8]) -> TestResult {
+/// Has `group` process the Commit `bytes` through `openmls` and merge it
+/// through the crate's signer-selecting merge, the one both receive paths in
+/// `encrypt.rs` call (`crate::leaf_signer::merge_staged`).
+///
+/// It decides that `openmls` processes and merges the Commit, and runs no SCP
+/// admission. A production receiver refuses every Commit of a group
+/// `found_attested_group` founded until SCP-406 moves admission to
+/// `LeafCredential`, because admission reads the founder's `#host` leaf as
+/// an `ScpCredential`.
+fn process_and_merge_commit(group: &mut ScpMlsGroup, bytes: &[u8]) -> TestResult {
     let message = crate::wire::parse_mls_message_in(bytes)?.try_into_protocol_message()?;
     let g = group.group.as_mut().ok_or("destroyed")?;
     let processed = process_inbound(g, &group.provider, message)?;
     let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
         return Err("not a commit".into());
     };
-    g.merge_staged_commit(&group.provider, *staged)?;
+    crate::leaf_signer::merge_staged(group, *staged)?;
     Ok(())
+}
+
+/// The public keys of the pending leaf signers `group` holds.
+fn pending_keys(group: &ScpMlsGroup) -> Vec<Vec<u8>> {
+    group
+        .pending_signers
+        .as_slice()
+        .iter()
+        .map(|signer| signer.public().to_vec())
+        .collect()
+}
+
+/// The public key of the signer `group` signs with.
+fn signer_key_of(group: &ScpMlsGroup) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    Ok(group.signer_key_pair()?.public().to_vec())
 }
 
 fn receive_proposal(group: &mut ScpMlsGroup, bytes: &[u8]) -> TestResult {
@@ -366,59 +387,193 @@ async fn replacement_mints_refuse_a_port_that_is_not_p256() -> TestResult {
     Ok(())
 }
 
+/// The uncompressed `signature_key` an attestation binds, as a leaf carries
+/// it.
+fn attested_signature_key(attestation: &LeafAttestation) -> Vec<u8> {
+    attestation.leaf_signature_key.to_vec()
+}
+
+/// A restored copy of `group` from its state snapshot.
+fn restored(group: &ScpMlsGroup) -> Result<ScpMlsGroup, Box<dyn std::error::Error>> {
+    Ok(ScpMlsGroup::deserialize_state(&group.serialize_state()?)?)
+}
+
 /// Criterion 3, the Update half of the mint: the Update leaf's
-/// `signature_key` is new, and once a Commit carrying the proposal merges,
-/// both members' trees hold the new key at the member's leaf.
+/// `signature_key` is new and the group holds its signer while it signs with
+/// the old one. Once a Commit carrying the proposal merges, both members'
+/// trees hold the new key at the member's leaf, and the member signs with it
+/// and holds no pending signer.
 #[tokio::test]
 async fn update_mint_draws_a_new_signature_key() -> TestResult {
     let (mut a, mut b) = pair().await?;
     let old = own_signature_key(&b.group)?;
     let index = b.group.own_leaf_index()?;
     let update = propose_attested_update(&mut b.group, mint_of(&b.port)).await?;
-    let new = update.pending.signature_key().to_vec();
+    let new = attested_signature_key(&update.attestation);
     assert_ne!(new, old);
-    assert_eq!(
-        update.attestation.leaf_signature_key.as_slice(),
-        new.as_slice()
-    );
-    // The group keeps signing with its old signer.
-    assert_eq!(b.group.signer_key_pair()?.public(), old.as_slice());
+    assert_eq!(signer_key_of(&b.group)?, old);
+    assert_eq!(pending_keys(&b.group), vec![new.clone()]);
     receive_proposal(&mut a.group, &update.message)?;
     let commit =
         commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
-    merge_attested_commit(&mut a.group, commit.pending)?;
-    receive_commit(&mut b.group, &commit.commit)?;
+    merge_attested_commit(&mut a.group)?;
+    process_and_merge_commit(&mut b.group, &commit.commit)?;
     for group in [&a.group, &b.group] {
         assert_eq!(
             leaf_at(group, index)?.signature_key().as_slice(),
             new.as_slice()
         );
     }
+    assert_eq!(signer_key_of(&b.group)?, new);
+    assert!(pending_keys(&b.group).is_empty());
     Ok(())
 }
 
 /// Criterion 3, the `UpdatePath` half of the mint: the path leaf's
 /// `signature_key` is new; the group signs with the old key until
-/// `merge_attested_commit`, then with the new one, and a receiver accepts
-/// the next Commit under it.
+/// `merge_attested_commit`, then with the new one, and a second member
+/// processes and merges, through `openmls`, the next Commit, which the new
+/// key signs.
 #[tokio::test]
 async fn path_mint_draws_a_new_signature_key() -> TestResult {
     let (mut a, mut b) = pair().await?;
     let old = own_signature_key(&a.group)?;
     let commit =
         commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
-    let new = commit.pending.signature_key().to_vec();
+    let new = attested_signature_key(&commit.attestation);
     assert_ne!(new, old);
-    assert_eq!(a.group.signer_key_pair()?.public(), old.as_slice());
-    merge_attested_commit(&mut a.group, commit.pending)?;
-    assert_eq!(a.group.signer_key_pair()?.public(), new.as_slice());
+    assert_eq!(signer_key_of(&a.group)?, old);
+    merge_attested_commit(&mut a.group)?;
+    assert_eq!(signer_key_of(&a.group)?, new);
     assert_eq!(own_signature_key(&a.group)?, new);
-    receive_commit(&mut b.group, &commit.commit)?;
+    assert!(pending_keys(&a.group).is_empty());
+    process_and_merge_commit(&mut b.group, &commit.commit)?;
     let next =
         commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
-    merge_attested_commit(&mut a.group, next.pending)?;
-    receive_commit(&mut b.group, &next.commit)?;
+    merge_attested_commit(&mut a.group)?;
+    process_and_merge_commit(&mut b.group, &next.commit)?;
     assert_eq!(b.group.epoch()?, a.group.epoch()?);
+    Ok(())
+}
+
+/// The proposer of an Update, after the founder's Commit merges it,
+/// round-trips its state snapshot, mints again, and sends a Commit the
+/// founder processes and merges through `openmls`: the receive merge put the
+/// new key in the proposer's signer, so the snapshot's own-leaf check passes
+/// and the next Commit verifies under the tree's key.
+#[tokio::test]
+async fn update_proposer_signs_with_the_new_key_after_the_merge() -> TestResult {
+    let (mut a, mut b) = pair().await?;
+    let update = propose_attested_update(&mut b.group, mint_of(&b.port)).await?;
+    receive_proposal(&mut a.group, &update.message)?;
+    let commit =
+        commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
+    merge_attested_commit(&mut a.group)?;
+    process_and_merge_commit(&mut b.group, &commit.commit)?;
+    b.group = restored(&b.group)?;
+    assert_eq!(
+        signer_key_of(&b.group)?,
+        attested_signature_key(&update.attestation)
+    );
+    let next =
+        commit_with_attested_path(&mut b.group, &BLOCK, mint_of(&b.port), stage_nothing).await?;
+    merge_attested_commit(&mut b.group)?;
+    process_and_merge_commit(&mut a.group, &next.commit)?;
+    assert_eq!(a.group.epoch()?, b.group.epoch()?);
+    Ok(())
+}
+
+/// A snapshot taken between the Update proposal and the founder's Commit
+/// carries the pending signer: the restored group merges that Commit, signs
+/// with the new key, and sends a Commit the founder processes and merges.
+#[tokio::test]
+async fn snapshot_between_update_and_commit_keeps_the_pending_signer() -> TestResult {
+    let (mut a, mut b) = pair().await?;
+    let update = propose_attested_update(&mut b.group, mint_of(&b.port)).await?;
+    let new = attested_signature_key(&update.attestation);
+    b.group = restored(&b.group)?;
+    assert_eq!(pending_keys(&b.group), vec![new.clone()]);
+    receive_proposal(&mut a.group, &update.message)?;
+    let commit =
+        commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
+    merge_attested_commit(&mut a.group)?;
+    process_and_merge_commit(&mut b.group, &commit.commit)?;
+    assert_eq!(signer_key_of(&b.group)?, new);
+    let next =
+        commit_with_attested_path(&mut b.group, &BLOCK, mint_of(&b.port), stage_nothing).await?;
+    merge_attested_commit(&mut b.group)?;
+    process_and_merge_commit(&mut a.group, &next.commit)?;
+    Ok(())
+}
+
+/// A snapshot taken between `commit_with_attested_path` and
+/// `merge_attested_commit` carries the path leaf's signer: the restored group
+/// merges its pending Commit and signs with the new key.
+#[tokio::test]
+async fn snapshot_between_path_commit_and_merge_keeps_the_pending_signer() -> TestResult {
+    let (mut a, mut b) = pair().await?;
+    let commit =
+        commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
+    let new = attested_signature_key(&commit.attestation);
+    a.group = restored(&a.group)?;
+    merge_attested_commit(&mut a.group)?;
+    assert_eq!(signer_key_of(&a.group)?, new);
+    assert!(pending_keys(&a.group).is_empty());
+    process_and_merge_commit(&mut b.group, &commit.commit)?;
+    Ok(())
+}
+
+/// Two queued own Updates: the founder's Commit keeps one of them, and the
+/// proposer ends with that Update's signer and no other held key.
+#[tokio::test]
+async fn two_queued_updates_keep_only_the_committed_signer() -> TestResult {
+    let (mut a, mut b) = pair().await?;
+    let index = b.group.own_leaf_index()?;
+    let first = propose_attested_update(&mut b.group, mint_of(&b.port)).await?;
+    let second = propose_attested_update(&mut b.group, mint_of(&b.port)).await?;
+    assert_eq!(pending_keys(&b.group).len(), 2);
+    receive_proposal(&mut a.group, &first.message)?;
+    receive_proposal(&mut a.group, &second.message)?;
+    let commit =
+        commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
+    merge_attested_commit(&mut a.group)?;
+    process_and_merge_commit(&mut b.group, &commit.commit)?;
+    let kept = leaf_at(&a.group, index)?
+        .signature_key()
+        .as_slice()
+        .to_vec();
+    assert!(
+        kept == attested_signature_key(&first.attestation)
+            || kept == attested_signature_key(&second.attestation)
+    );
+    assert_eq!(signer_key_of(&b.group)?, kept);
+    assert!(pending_keys(&b.group).is_empty());
+    Ok(())
+}
+
+/// A receive merge of a Commit that carries this member's Update, when the
+/// group holds no key pair for that Update's leaf, is refused before the
+/// merge: the group stays in its epoch with its signer.
+#[tokio::test]
+async fn receive_merge_refuses_an_own_update_with_no_held_signer() -> TestResult {
+    let (mut a, mut b) = pair().await?;
+    let old = signer_key_of(&b.group)?;
+    let epoch = b.group.epoch()?;
+    let update = propose_attested_update(&mut b.group, mint_of(&b.port)).await?;
+    b.group.pending_signers.clear();
+    receive_proposal(&mut a.group, &update.message)?;
+    let commit =
+        commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
+    merge_attested_commit(&mut a.group)?;
+    let refused = process_and_merge_commit(&mut b.group, &commit.commit)
+        .err()
+        .ok_or("the merge was not refused")?;
+    assert!(matches!(
+        refused.downcast_ref::<MlsError>(),
+        Some(MlsError::InvalidSigner(SignerDefect::LeafKeyMismatch))
+    ));
+    assert_eq!(b.group.epoch()?, epoch);
+    assert_eq!(signer_key_of(&b.group)?, old);
     Ok(())
 }
 
@@ -436,7 +591,7 @@ async fn replacement_mint_copies_identifier_and_role() -> TestResult {
         commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
     assert_eq!(commit.attestation.identifier, a.identifier);
     assert_eq!(commit.attestation.role, LeafRole::Host);
-    merge_attested_commit(&mut a.group, commit.pending)?;
+    merge_attested_commit(&mut a.group)?;
     let own = a
         .group
         .inner()?
@@ -447,50 +602,47 @@ async fn replacement_mint_copies_identifier_and_role() -> TestResult {
     Ok(())
 }
 
-/// A Commit cleared instead of merged leaves the old signer, which still
-/// signs Commits a receiver accepts; the pending signer cannot be installed
-/// without its Commit.
+/// A Commit cleared instead of merged leaves the old signer and drops the
+/// cleared Commit's pending signer; the old signer still signs a Commit a
+/// second member processes and merges through `openmls`.
 #[tokio::test]
 async fn cleared_commit_keeps_the_old_signer() -> TestResult {
     let (mut a, mut b) = pair().await?;
     let old = own_signature_key(&a.group)?;
-    let commit =
+    let _cleared =
         commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
-    {
-        let g = a.group.group.as_mut().ok_or("destroyed")?;
-        g.clear_pending_commit(a.group.provider.storage())?;
-    }
-    assert_eq!(a.group.signer_key_pair()?.public(), old.as_slice());
+    assert_eq!(pending_keys(&a.group).len(), 1);
+    crate::leaf_signer::clear_own_pending(&mut a.group)?;
+    assert_eq!(signer_key_of(&a.group)?, old);
+    assert!(pending_keys(&a.group).is_empty());
     assert!(matches!(
-        merge_attested_commit(&mut a.group, commit.pending),
+        merge_attested_commit(&mut a.group),
         Err(MlsError::CommitProcessingFailed(_))
     ));
-    assert_eq!(a.group.signer_key_pair()?.public(), old.as_slice());
+    assert_eq!(signer_key_of(&a.group)?, old);
     let next =
         commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
-    merge_attested_commit(&mut a.group, next.pending)?;
-    receive_commit(&mut b.group, &next.commit)?;
+    merge_attested_commit(&mut a.group)?;
+    process_and_merge_commit(&mut b.group, &next.commit)?;
     Ok(())
 }
 
-/// `merge_attested_commit` refuses a signer that is not the pending
-/// `UpdatePath` leaf's and keeps the group's signer and pending Commit.
+/// `merge_attested_commit` refuses a pending Commit whose `UpdatePath` leaf
+/// carries a key the group holds no key pair for, before the merge, and
+/// keeps the group's signer and pending Commit.
 #[tokio::test]
-async fn merge_refuses_a_signer_of_another_leaf() -> TestResult {
+async fn merge_refuses_a_path_leaf_with_no_held_signer() -> TestResult {
     let (mut a, _b) = pair().await?;
-    let old = own_signature_key(&a.group)?;
-    let commit =
+    let old = signer_key_of(&a.group)?;
+    let _commit =
         commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
-    let stranger = PendingLeafSigner {
-        signer: SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())?,
-    };
+    a.group.pending_signers.clear();
     assert!(matches!(
-        merge_attested_commit(&mut a.group, stranger),
+        merge_attested_commit(&mut a.group),
         Err(MlsError::InvalidSigner(SignerDefect::LeafKeyMismatch))
     ));
-    assert_eq!(a.group.signer_key_pair()?.public(), old.as_slice());
+    assert_eq!(signer_key_of(&a.group)?, old);
     assert!(a.group.inner()?.pending_commit().is_some());
-    merge_attested_commit(&mut a.group, commit.pending)?;
     Ok(())
 }
 
@@ -559,7 +711,7 @@ async fn replacement_keeps_or_replaces_the_wrapping_key() -> TestResult {
     )
     .await?;
     assert_eq!(commit.attestation.wrapping_key, replacement);
-    merge_attested_commit(&mut c.group, commit.pending)?;
+    merge_attested_commit(&mut c.group)?;
     let own = c
         .group
         .inner()?

@@ -79,7 +79,7 @@ use crate::wrapping_extension::make_wrapping_key_extension;
 mod replacement;
 
 pub use replacement::{
-    AttestedCommit, AttestedUpdate, PendingLeafSigner, ReplacementMint, commit_with_attested_path,
+    AttestedCommit, AttestedUpdate, ReplacementMint, commit_with_attested_path,
     merge_attested_commit, propose_attested_update,
 };
 
