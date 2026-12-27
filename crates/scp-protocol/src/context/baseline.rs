@@ -35,8 +35,9 @@ use std::borrow::Cow;
 use sha2::{Digest, Sha256};
 
 use super::chain::{
-    PushRecordSigError, ReceivedRecordSig, RecordSig, RecordSigError, RecordSigListError,
-    SignedRecord, SignerRule, push_record_sig, read_record_sigs, sealed, write_record_sigs,
+    CarriedRecordSigError, PushRecordSigError, ReceivedRecordSig, RecordSig, RecordSigError,
+    RecordSigListError, SignedRecord, SignerRule, push_carried_record_sig, read_record_sigs,
+    sealed, write_record_sigs,
 };
 use super::genesis::{GenesisError, OperatorSet};
 use super::governance::state::{GovernanceStateValue, GovernanceStateValueError};
@@ -224,21 +225,40 @@ impl BaselineBody {
         if count != BASELINE_FIELD_COUNT {
             return Err(BaselineError::FieldCount(count));
         }
-        let genesis_record = read_field(reader, BaselineField::GenesisRecord)?.to_vec();
-        let governance_state =
-            GovernanceStateValue::decode(read_field(reader, BaselineField::GovernanceState)?)
-                .map_err(BaselineError::GovernanceState)?;
-        let governance_policy = read_field(reader, BaselineField::GovernancePolicy)?.to_vec();
-        let capability_ceiling = read_field(reader, BaselineField::CapabilityCeiling)?.to_vec();
-        let economic_policy = read_field(reader, BaselineField::EconomicPolicy)?.to_vec();
-        let key_positions = read_field(reader, BaselineField::KeyPositions)?.to_vec();
-        let open_proposals = read_field(reader, BaselineField::OpenProposals)?.to_vec();
-        let host_assignments =
-            AssignmentList::decode_exact(read_field(reader, BaselineField::HostAssignments)?)
-                .map_err(BaselineError::HostAssignments)?;
-        let operator_set =
-            OperatorSet::decode_exact(read_field(reader, BaselineField::OperatorSet)?)
-                .map_err(BaselineError::OperatorSet)?;
+        // The 0x04 item so far: the record-type byte and the header, then
+        // each field as its length is read, so a body past the bound is
+        // refused before the field that crosses it is copied or parsed.
+        let mut item_len = 1 + BODY_HEADER_LEN;
+        let genesis_record =
+            read_field(reader, &mut item_len, BaselineField::GenesisRecord)?.to_vec();
+        let governance_state = GovernanceStateValue::decode(read_field(
+            reader,
+            &mut item_len,
+            BaselineField::GovernanceState,
+        )?)
+        .map_err(BaselineError::GovernanceState)?;
+        let governance_policy =
+            read_field(reader, &mut item_len, BaselineField::GovernancePolicy)?.to_vec();
+        let capability_ceiling =
+            read_field(reader, &mut item_len, BaselineField::CapabilityCeiling)?.to_vec();
+        let economic_policy =
+            read_field(reader, &mut item_len, BaselineField::EconomicPolicy)?.to_vec();
+        let key_positions =
+            read_field(reader, &mut item_len, BaselineField::KeyPositions)?.to_vec();
+        let open_proposals =
+            read_field(reader, &mut item_len, BaselineField::OpenProposals)?.to_vec();
+        let host_assignments = AssignmentList::decode_exact(read_field(
+            reader,
+            &mut item_len,
+            BaselineField::HostAssignments,
+        )?)
+        .map_err(BaselineError::HostAssignments)?;
+        let operator_set = OperatorSet::decode_exact(read_field(
+            reader,
+            &mut item_len,
+            BaselineField::OperatorSet,
+        )?)
+        .map_err(BaselineError::OperatorSet)?;
         Self::new(BaselineBodyConfig {
             p_add,
             entry_digest,
@@ -446,14 +466,31 @@ impl BaselineFrame {
     /// # Errors
     ///
     /// [`BaselineError::SignatureForOtherRecord`] when `sig` covers another
-    /// digest than this baseline's `baseline_digest`,
-    /// [`BaselineError::DuplicateOperator`] when its operator already
-    /// signed, and [`BaselineError::TooManySignatures`] past `MAX_OPERATORS`.
+    /// digest than this baseline's `baseline_digest`;
+    /// [`BaselineError::SignerNotCarried`] when no assignment of the body's
+    /// `host_assignments` names `sig`'s operator and host key, because a
+    /// joiner verifies the signatures under those assignments (§5.16.6
+    /// check 6); [`BaselineError::DuplicateOperator`] when its operator
+    /// already signed; and [`BaselineError::TooManySignatures`] past
+    /// `MAX_OPERATORS`.
     pub fn push_signature(&mut self, sig: RecordSig) -> Result<(), BaselineError> {
-        push_record_sig(&mut self.signatures, &self.digest, sig).map_err(|error| match error {
-            PushRecordSigError::OtherRecord => BaselineError::SignatureForOtherRecord,
-            PushRecordSigError::DuplicateOperator => BaselineError::DuplicateOperator,
-            PushRecordSigError::TooMany(count) => BaselineError::TooManySignatures(count),
+        push_carried_record_sig(
+            &mut self.signatures,
+            &self.digest,
+            self.body.fields.host_assignments.as_slice(),
+            sig,
+        )
+        .map_err(|error| match error {
+            CarriedRecordSigError::NotCarried => BaselineError::SignerNotCarried,
+            CarriedRecordSigError::Push(PushRecordSigError::OtherRecord) => {
+                BaselineError::SignatureForOtherRecord
+            }
+            CarriedRecordSigError::Push(PushRecordSigError::DuplicateOperator) => {
+                BaselineError::DuplicateOperator
+            }
+            CarriedRecordSigError::Push(PushRecordSigError::TooMany(count)) => {
+                BaselineError::TooManySignatures(count)
+            }
         })
     }
 
@@ -591,16 +628,20 @@ fn encode_frame(
     out
 }
 
-/// One field's `BE32(len(f)) ‖ f`; the length passes `MAX_ITEM_BYTES`
-/// before any byte of the field is read.
+/// One field's `BE32(len(f)) ‖ f`. Before any byte of the field is read,
+/// the length passes `MAX_ITEM_BYTES`, and so does `item_len`, the 0x04
+/// item's length up to the end of this field, which the call advances.
 fn read_field<'a>(
     reader: &mut Reader<'a>,
+    item_len: &mut usize,
     field: BaselineField,
 ) -> Result<&'a [u8], BaselineError> {
     let len = reader.be32().ok_or(BaselineError::Truncated(field))?;
     // A length that does not fit a `usize` is past the bound too.
     let len = usize::try_from(len).unwrap_or(usize::MAX);
     check_item_len(len).map_err(|_| BaselineError::FieldTooLong { field, len })?;
+    *item_len = item_len.saturating_add(4).saturating_add(len);
+    check_item_len(*item_len).map_err(|_| BaselineError::TooLong(*item_len))?;
     reader.take(len).ok_or(BaselineError::Truncated(field))
 }
 
@@ -699,4 +740,8 @@ pub enum BaselineError {
     /// A record signature covers another record than this baseline.
     #[error("the record signature covers another record")]
     SignatureForOtherRecord,
+    /// No assignment of the body's `host_assignments` names the record
+    /// signature's operator and host key.
+    #[error("no baseline host assignment names the signer and its host key")]
+    SignerNotCarried,
 }

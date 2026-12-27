@@ -7,7 +7,7 @@ use scp_did::Identifier;
 use super::*;
 use crate::context::chain::RECORD_SIG_LEN;
 use crate::context::context_record::{ContextRecord, ContextRecordError};
-use crate::context::host_assignment::HostAssignment;
+use crate::context::host_assignment::{CompressedPoint, HostAssignment};
 use crate::context::submission::{ItemBytes, MAX_ITEM_BYTES};
 use crate::context::test_fixtures::{spec_block, vector_101_genesis_hash, vector_111_signers};
 use crate::test_kel::{TestResult, host_point};
@@ -134,6 +134,34 @@ fn signed_frame() -> TestResult<BaselineFrame> {
         frame.push_signature(sig)?;
     }
     Ok(frame)
+}
+
+/// Fields of 16 operators, the 32 bytes 1 to 16 each, whose assignments all
+/// name Vector 111's admin host key, so [`sig_by`] signs as a carried
+/// signer of each.
+fn wide_fields() -> TestResult<BaselineFields> {
+    let (signers, _) = operators()?;
+    let host_key = CompressedPoint::from(&signers[1].1.public_key());
+    let assignments: Vec<HostAssignment> = (1..=16u8)
+        .map(|operator| HostAssignment {
+            operator: Identifier::from_bytes([operator; 32]),
+            assign_seq: 0,
+            host_key,
+            host_wrap_key: host_point(2),
+            key_state_head: [0x5e; 32],
+            signature: [0x11; SIGNATURE_LEN],
+        })
+        .collect();
+    let ids: Vec<Identifier> = assignments.iter().map(|a| a.operator).collect();
+    let mut wide = fields()?;
+    wide.host_assignments = AssignmentList::new(assignments)?;
+    wide.operator_set = OperatorSet::new(1, &ids, ids[0])?;
+    Ok(wide)
+}
+
+/// The body of [`wide_fields`].
+fn wide_body() -> TestResult<BaselineBody> {
+    Ok(body_of(wide_fields()?)?)
 }
 
 /// A record signature over `frame` by the operator of 32 bytes `operator`,
@@ -284,13 +312,13 @@ fn baseline_frame_round_trips() -> TestResult {
 /// comparison.
 #[test]
 fn baseline_signature_for_other_record_rejected() -> TestResult {
-    let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, body()?);
+    let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, wide_body()?);
     let other = BaselineFrame::new(
         vector_101_genesis_hash()?,
         BaselineBody::new(BaselineBodyConfig {
             p_add: P_ADD + 1,
             entry_digest: ENTRY_DIGEST,
-            fields: fields()?,
+            fields: wide_fields()?,
         })?,
     );
     assert_eq!(
@@ -305,12 +333,12 @@ fn baseline_signature_for_other_record_rejected() -> TestResult {
 /// reader; the writer puts each in its place.
 #[test]
 fn baseline_signature_order_rejected() -> TestResult {
-    let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, body()?);
-    let (high, low) = (sig_by(&frame, 0x20)?, sig_by(&frame, 0x10)?);
+    let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, wide_body()?);
+    let (high, low) = (sig_by(&frame, 0x10)?, sig_by(&frame, 0x0c)?);
     frame.push_signature(high)?;
     frame.push_signature(low)?;
     assert_eq!(frame.signatures(), [low, high]);
-    let mut bytes = body()?.encode();
+    let mut bytes = wide_body()?.encode();
     bytes.extend_from_slice(&2u32.to_be_bytes());
     bytes.extend_from_slice(&high.encode());
     bytes.extend_from_slice(&low.encode());
@@ -324,14 +352,14 @@ fn baseline_signature_order_rejected() -> TestResult {
 /// One operator twice is refused by the writer and by the reader.
 #[test]
 fn baseline_operator_twice_rejected() -> TestResult {
-    let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, body()?);
+    let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, wide_body()?);
     let sig = sig_by(&frame, 0x10)?;
     frame.push_signature(sig)?;
     assert_eq!(
         frame.push_signature(sig),
         Err(BaselineError::DuplicateOperator)
     );
-    let mut bytes = body()?.encode();
+    let mut bytes = wide_body()?.encode();
     bytes.extend_from_slice(&2u32.to_be_bytes());
     bytes.extend_from_slice(&sig.encode());
     bytes.extend_from_slice(&sig.encode());
@@ -342,16 +370,62 @@ fn baseline_operator_twice_rejected() -> TestResult {
     Ok(())
 }
 
-/// Table 3.1, `k` against `MAX_OPERATORS`: 15 and 16 signatures accepted by
-/// the writer and the reader; a 17th refused as `TooManySignatures(17)` by
-/// the writer, and by the reader given only the count.
+/// The writer takes a record signature only from a signer the body's
+/// `host_assignments` names, under the host key that assignment names,
+/// because a joiner verifies the signatures under those assignments
+/// (§5.16.6 check 6): a listed operator under another operator's host key
+/// and an unlisted operator are refused; each listed pair is accepted.
 ///
-/// Mutant (run, then restored): `push_record_sig` refuses only past 16
-/// held signatures.
+/// Mutant (run, then restored): the carried-signer check dropped.
+#[test]
+fn baseline_signature_by_uncarried_signer_rejected() -> TestResult {
+    let (signers, _) = operators()?;
+    let [(member, member_host), (admin, admin_host)] = &signers;
+    let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, body()?);
+    let other_key =
+        RecordSig::sign_for_testing(&frame, member.operator, admin_host, member.key_state_head)?;
+    assert_eq!(
+        frame.push_signature(other_key),
+        Err(BaselineError::SignerNotCarried)
+    );
+    let unlisted = RecordSig::sign_for_testing(
+        &frame,
+        Identifier::from_bytes([0x10; 32]),
+        admin_host,
+        admin.key_state_head,
+    )?;
+    assert_eq!(
+        frame.push_signature(unlisted),
+        Err(BaselineError::SignerNotCarried)
+    );
+    assert!(frame.signatures().is_empty());
+    frame.push_signature(RecordSig::sign_for_testing(
+        &frame,
+        member.operator,
+        member_host,
+        member.key_state_head,
+    )?)?;
+    frame.push_signature(RecordSig::sign_for_testing(
+        &frame,
+        admin.operator,
+        admin_host,
+        admin.key_state_head,
+    )?)?;
+    assert_eq!(frame.signatures().len(), 2);
+    Ok(())
+}
+
+/// Table 3.1, `k` against `MAX_OPERATORS`: 15 and 16 signatures accepted by
+/// the writer and the reader over a body of 16 operators; a 17th refused by
+/// the writer, which names no 17th operator, as `SignerNotCarried`, and by
+/// the reader given only the count as `TooManySignatures(17)`.
+///
+/// Mutant (run, then restored): the reader's count check refuses only past
+/// 17 signatures.
 #[test]
 fn baseline_signature_count_at_max_operators() -> TestResult {
     let genesis_hash = vector_101_genesis_hash()?;
-    let mut frame = BaselineFrame::new(genesis_hash, body()?);
+    let mut frame = BaselineFrame::new(genesis_hash, wide_body()?);
     for operator in 1..=16 {
         frame.push_signature(sig_by(&frame, operator)?)?;
         if operator >= 15 {
@@ -361,11 +435,12 @@ fn baseline_signature_count_at_max_operators() -> TestResult {
             assert_eq!(read.encode(), bytes);
         }
     }
+    // The body names 16 operators, so a 17th signer is no carried signer.
     assert_eq!(
         frame.push_signature(sig_by(&frame, 17)?),
-        Err(BaselineError::TooManySignatures(17))
+        Err(BaselineError::SignerNotCarried)
     );
-    let mut bytes = body()?.encode();
+    let mut bytes = wide_body()?.encode();
     bytes.extend_from_slice(&17u32.to_be_bytes());
     assert_eq!(
         ReceivedBaselineFrame::decode(genesis_hash, &bytes),
@@ -540,13 +615,16 @@ fn baseline_truncated_in_each_part() -> TestResult {
 }
 
 /// Table 3.2, the nine field prefixes: a body valid up to field `i` whose
-/// `BE32(len)` at field `i` is one under, at and one past `MAX_ITEM_BYTES`,
-/// then 10 bytes, through the body reader and the record reader (each row
-/// checks both), and field 0 through the frame reader. Past the bound is
-/// refused before any byte of the field is read.
+/// `BE32(len)` at field `i` makes the 0x04 item one under, at and one past
+/// `MAX_ITEM_BYTES`, then 10 bytes, through the body reader and the record
+/// reader (each row checks both), and field 0 through the frame reader. The
+/// first two read as `Truncated`; one past the item bound is `TooLong`, and
+/// a field length past `MAX_ITEM_BYTES` itself is `FieldTooLong`, each
+/// before any byte of the field is read.
 ///
-/// Mutant (run, then restored): the field prefix check removed, so
-/// `MAX + 1` reads as `Truncated`.
+/// Mutants (run, then restored): the field prefix check removed, so
+/// `MAX + 1` reads as `TooLong`; the running item-length check removed, so
+/// one past the item bound reads as `Truncated`.
 #[test]
 fn baseline_field_length_checked_before_read() -> TestResult {
     let fields = field_bytes()?;
@@ -555,9 +633,12 @@ fn baseline_field_length_checked_before_read() -> TestResult {
         let mut prefix = raw_body(9, &before)?;
         let at = prefix.len();
         prefix.extend_from_slice(&[0u8; 4 + 10]);
+        // The field length that makes the 0x04 item exactly MAX_ITEM_BYTES.
+        let at_bound = MAX_ITEM_BYTES - (1 + at + 4);
         for (len, expected) in [
-            (MAX_ITEM_BYTES - 1, BaselineError::Truncated(*field)),
-            (MAX_ITEM_BYTES, BaselineError::Truncated(*field)),
+            (at_bound - 1, BaselineError::Truncated(*field)),
+            (at_bound, BaselineError::Truncated(*field)),
+            (at_bound + 1, BaselineError::TooLong(MAX_ITEM_BYTES + 1)),
             (
                 MAX_ITEM_BYTES + 1,
                 BaselineError::FieldTooLong {
@@ -581,6 +662,31 @@ fn baseline_field_length_checked_before_read() -> TestResult {
             }
         }
     }
+    Ok(())
+}
+
+/// A body whose fields each pass `MAX_ITEM_BYTES` but whose 0x04 item does
+/// not is refused at the field that crosses the bound, before that field
+/// is parsed: field 1 here is `MAX_ITEM_BYTES` bytes of spaces, no
+/// governance-state value at all, and the reader returns `TooLong`, not the
+/// `GovernanceState` error parsing it would give.
+///
+/// Mutant (run, then restored): the running item-length check moved back
+/// to the end of the body.
+#[test]
+fn baseline_body_over_item_bound_refused_before_parse() -> TestResult {
+    let mut bytes = raw_body(9, &[b""])?;
+    bytes.extend_from_slice(&u32::try_from(MAX_ITEM_BYTES)?.to_be_bytes());
+    let total = 1 + bytes.len() + MAX_ITEM_BYTES;
+    bytes.resize(bytes.len() + MAX_ITEM_BYTES, b' ');
+    assert_eq!(
+        BaselineBody::decode(&bytes),
+        Err(BaselineError::TooLong(total))
+    );
+    assert_eq!(
+        ReceivedBaselineFrame::decode(vector_101_genesis_hash()?, &bytes),
+        Err(BaselineError::TooLong(total))
+    );
     Ok(())
 }
 

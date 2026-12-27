@@ -3,13 +3,13 @@
 //! output, so a refused item never costs a second copy of its fields.
 //!
 //! This binary installs an allocator that records the largest block
-//! requested while a test watches. An integration test is its own binary,
+//! requested on a test's own thread while it watches, so a block another
+//! test allocates on its thread meanwhile is never counted. An integration test is its own binary,
 //! so this `#[global_allocator]` replaces no shipped one
 //! (`scripts/check-wiping-allocator.sh` rule 6).
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use scp_crypto::p256::{P256SecretKey, SIGNATURE_LEN};
 use scp_did::Identifier;
@@ -22,25 +22,31 @@ use scp_protocol::context::{
     Submission, SubmissionError, SubmissionKind,
 };
 
-/// Forwards to `System`, recording the largest block size requested while
-/// `WATCHING` is set.
+/// Forwards to `System`, recording the largest block size the current
+/// thread requests while its `WATCH` is set.
 struct Largest;
 
-static WATCHING: AtomicBool = AtomicBool::new(false);
-static LARGEST: AtomicUsize = AtomicUsize::new(0);
-static SERIAL: Mutex<()> = Mutex::new(());
+thread_local! {
+    /// The largest block this thread requested since its watch began, or
+    /// `None` while it does not watch. A `const` initializer with no
+    /// destructor, so reading it allocates nothing.
+    static WATCH: Cell<Option<usize>> = const { Cell::new(None) };
+}
 
 impl Largest {
     fn record(size: usize) {
-        if WATCHING.load(Ordering::SeqCst) {
-            LARGEST.fetch_max(size, Ordering::SeqCst);
-        }
+        // A thread past its locals' teardown records nothing.
+        let _ = WATCH.try_with(|watch| {
+            if let Some(largest) = watch.get() {
+                watch.set(Some(largest.max(size)));
+            }
+        });
     }
 }
 
 // SAFETY: every method forwards unchanged to `System`, whose contract the
-// caller upholds; recording a size touches only atomics and allocates
-// nothing.
+// caller upholds; recording a size touches only a const thread-local and
+// allocates nothing.
 unsafe impl GlobalAlloc for Largest {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         Self::record(layout.size());
@@ -69,16 +75,12 @@ unsafe impl GlobalAlloc for Largest {
 #[global_allocator]
 static ALLOCATOR: Largest = Largest;
 
-/// The largest block `run` requests, with its result.
+/// The largest block `run` requests on this thread, with its result.
 fn largest_during<T>(run: impl FnOnce() -> T) -> (T, usize) {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    LARGEST.store(0, Ordering::SeqCst);
-    WATCHING.store(true, Ordering::SeqCst);
+    WATCH.with(|watch| watch.set(Some(0)));
     let result = run();
-    WATCHING.store(false, Ordering::SeqCst);
-    (result, LARGEST.load(Ordering::SeqCst))
+    let largest = WATCH.with(|watch| watch.replace(None)).unwrap_or(0);
+    (result, largest)
 }
 
 /// A submission whose `side` alone is `MAX_ITEM_BYTES` bytes is refused
@@ -180,7 +182,7 @@ fn baseline_body_new_refuses_before_allocating() -> Result<(), Box<dyn std::erro
 }
 
 /// Positive control: an encoding under the bound allocates its output, so
-/// the allocator records the block the three tests above assert is absent.
+/// the allocator records the block the four tests above assert is absent.
 #[test]
 fn encode_under_the_bound_allocates_its_output() {
     let item = ContextCommitItem {

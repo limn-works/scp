@@ -1,7 +1,9 @@
 # Context records (kind 0x11) and their phase bodies (05-contexts.md §5.16.3),
 # and the signed baseline (§5.16.6).
 # Selector 0, then record_type 0x01 start, 0x02 host-change, 0x03 move,
-# 0x04 baseline, 0x05 phase.
+# 0x04 baseline, 0x05 phase. Selector 1 reads the rest as a signed
+# baseline frame (0x06); the baseline body's BE32(9), and the BE32(m) and
+# BE32(k) counts 2, 16 and 17, serve both selectors.
 "\x00\x01"
 "\x00\x02"
 "\x00\x03"
@@ -9,7 +11,7 @@
 "\x00\x05"
 # BE32(9), the baseline's field count.
 "\x00\x00\x00\x09"
-# BE32(m): 1, 2, 16 and 17 assignments.
+# BE32(m) assignments and BE32(k) record signatures: 1, 2, 16 and 17.
 "\x00\x00\x00\x01"
 "\x00\x00\x00\x02"
 "\x00\x00\x00\x10"

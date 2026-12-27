@@ -861,10 +861,22 @@ pub(crate) enum PushRecordSigError {
     TooMany(u32),
 }
 
+/// Why [`push_carried_record_sig`] refused a record signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CarriedRecordSigError {
+    /// No carried assignment names the signature's operator and host key.
+    NotCarried,
+    /// A rule of [`push_record_sig`].
+    Push(PushRecordSigError),
+}
+
 /// Adds `sig` over `digest` to `signatures` in its place in ascending byte
-/// order of operators (`05-contexts.md` §5.16.5 "Record signature"), the
-/// one writer-side rule of every record a running context signs: a chain
-/// entry's, a receipt's, a refusal's and a signed baseline's.
+/// order of operators (`05-contexts.md` §5.16.5 "Record signature"): the
+/// one writer-side rule of every record a running context signs. A chain
+/// entry, a receipt and a refusal carry no assignments and call this; a
+/// record that carries the assignments its signers sign under (an address
+/// record, a node-list record and a signed baseline) calls
+/// [`push_carried_record_sig`], which adds one check before the same rule.
 ///
 /// # Errors
 ///
@@ -880,6 +892,45 @@ pub(crate) fn push_record_sig(
     if sig.record_digest != *digest {
         return Err(PushRecordSigError::OtherRecord);
     }
+    insert_record_sig(signatures, sig)
+}
+
+/// [`push_record_sig`] for a record that carries its signers' assignments:
+/// after the digest comparison, `sig` must be by an operator that an
+/// assignment of `carried` names, under the host key that assignment
+/// names, because a reader verifies the record's signatures under those
+/// assignments.
+///
+/// # Errors
+///
+/// [`CarriedRecordSigError::Push`] of [`PushRecordSigError::OtherRecord`]
+/// when `sig` covers another digest; [`CarriedRecordSigError::NotCarried`]
+/// when no assignment of `carried` names its operator and host key; and the
+/// rest of [`push_record_sig`]'s errors; checked in that order, before
+/// anything changes.
+pub(crate) fn push_carried_record_sig(
+    signatures: &mut Vec<RecordSig>,
+    digest: &[u8; 32],
+    carried: &[HostAssignment],
+    sig: RecordSig,
+) -> Result<(), CarriedRecordSigError> {
+    if sig.record_digest != *digest {
+        return Err(CarriedRecordSigError::Push(PushRecordSigError::OtherRecord));
+    }
+    if !carried.iter().any(|assignment| {
+        assignment.operator == sig.operator && assignment.host_key == sig.host_key
+    }) {
+        return Err(CarriedRecordSigError::NotCarried);
+    }
+    insert_record_sig(signatures, sig).map_err(CarriedRecordSigError::Push)
+}
+
+/// The duplicate-operator and count rules and the ascending insert that
+/// both writers share.
+fn insert_record_sig(
+    signatures: &mut Vec<RecordSig>,
+    sig: RecordSig,
+) -> Result<(), PushRecordSigError> {
     let Err(at) =
         signatures.binary_search_by(|held| held.operator.as_bytes().cmp(sig.operator.as_bytes()))
     else {

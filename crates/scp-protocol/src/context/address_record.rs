@@ -30,8 +30,9 @@ use super::acceptance::{
     accept_live,
 };
 use super::chain::{
-    RECORD_SIG_LEN, ReceivedRecordSig, RecordSig, RecordSigError, RecordSigListError, SignedRecord,
-    SignerRule, read_record_sigs, sealed, write_record_sigs,
+    CarriedRecordSigError, PushRecordSigError, RECORD_SIG_LEN, ReceivedRecordSig, RecordSig,
+    RecordSigError, RecordSigListError, SignedRecord, SignerRule, push_carried_record_sig,
+    read_record_sigs, sealed, write_record_sigs,
 };
 use super::genesis::{OperatorSet, ReaderGenesis};
 use super::host_assignment::{
@@ -288,22 +289,24 @@ impl AddressRecord {
     /// [`AddressRecordError::DuplicateOperator`] when the record holds a
     /// signature of `sig`'s operator.
     pub fn push_signature(&mut self, sig: RecordSig) -> Result<(), AddressRecordError> {
-        if *sig.record_digest() != self.fields.digest {
-            return Err(AddressRecordError::SignatureForOtherRecord);
-        }
-        if !self.fields.assignments.as_slice().iter().any(|assignment| {
-            assignment.operator == *sig.operator() && assignment.host_key == *sig.host_key()
-        }) {
-            return Err(AddressRecordError::SignerNotCarried);
-        }
-        let Err(at) = self
-            .record_sigs
-            .binary_search_by(|held| held.operator().as_bytes().cmp(sig.operator().as_bytes()))
-        else {
-            return Err(AddressRecordError::DuplicateOperator);
-        };
-        self.record_sigs.insert(at, sig);
-        Ok(())
+        push_carried_record_sig(
+            &mut self.record_sigs,
+            &self.fields.digest,
+            self.fields.assignments.as_slice(),
+            sig,
+        )
+        .map_err(|error| match error {
+            CarriedRecordSigError::NotCarried => AddressRecordError::SignerNotCarried,
+            CarriedRecordSigError::Push(PushRecordSigError::OtherRecord) => {
+                AddressRecordError::SignatureForOtherRecord
+            }
+            CarriedRecordSigError::Push(PushRecordSigError::DuplicateOperator) => {
+                AddressRecordError::DuplicateOperator
+            }
+            CarriedRecordSigError::Push(PushRecordSigError::TooMany(count)) => {
+                AddressRecordError::TooManySignatures(count)
+            }
+        })
     }
 
     /// The record's bytes.
