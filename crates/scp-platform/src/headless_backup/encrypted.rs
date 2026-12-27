@@ -152,12 +152,19 @@ fn field<const N: usize>(backup: &[u8; ENCRYPTED_BACKUP_BYTES], at: usize) -> [u
 ///
 /// [`NextSetCustodyError::Unavailable`] when the CSPRNG fails.
 pub fn generate_passphrase() -> Result<Zeroizing<String>, NextSetCustodyError> {
+    let entropy = passphrase_entropy()?;
+    super::bip39::encode_16(&entropy)
+        .ok_or_else(|| NextSetCustodyError::Unavailable("the BIP39 word list".into()))
+}
+
+/// The 16 bytes [`generate_passphrase`] encodes, from the operating system's
+/// CSPRNG.
+pub(super) fn passphrase_entropy() -> Result<Zeroizing<[u8; 16]>, NextSetCustodyError> {
     let mut entropy = Zeroizing::new([0u8; 16]);
     rand::rngs::OsRng
         .try_fill_bytes(entropy.as_mut())
         .map_err(|e| NextSetCustodyError::Unavailable(e.to_string()))?;
-    super::bip39::encode_16(&entropy)
-        .ok_or_else(|| NextSetCustodyError::Unavailable("the BIP39 word list".into()))
+    Ok(entropy)
 }
 
 /// The AES-256-GCM cipher under the Argon2id key of `passphrase` and `salt`.

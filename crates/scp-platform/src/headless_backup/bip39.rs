@@ -336,6 +336,20 @@ mod tests {
         Ok(())
     }
 
+    /// 20,000 draws of the bytes a generated passphrase encodes are pairwise
+    /// distinct, so a source of about 25 bits of randomness or fewer repeats.
+    /// Encoding is what makes a passphrase slow to draw, so this test draws
+    /// the bytes alone.
+    #[test]
+    fn passphrase_entropy_does_not_repeat() -> TestResult {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..20_000 {
+            let entropy = crate::headless_backup::encrypted::passphrase_entropy()?;
+            assert!(seen.insert(*entropy), "a repeated draw");
+        }
+        Ok(())
+    }
+
     #[test]
     fn word_at_reads_the_first_and_last_word() -> TestResult {
         for (index, expected) in [(0, "abandon"), (LIST_LEN - 1, "zoo")] {
