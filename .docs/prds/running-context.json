@@ -1591,7 +1591,8 @@
         "After finalizing, the running context delivers the join bundle with one Welcome from the Add's `side`.",
         "A submission from an unadmitted sender is refused.",
         "The joiner's access key is generated at the Add (09 §9.17.2 item 1).",
-        "`pipeline_wiring.rs` asserts that the admission step reaches join-bundle delivery."
+        "`pipeline_wiring.rs` asserts that the admission step reaches join-bundle delivery.",
+        "The running context builds the delivered bundle's `metadata_snapshot.structural` with `StructuralMetadata::derive` over its genesis record and the baseline at `p_add` (`05-contexts.md` §5.12.3.1), and a test shows that the delivered snapshot equals `derive` over the bundle's own `genesis_record` and `baseline` (`delivered_structural_snapshot_is_derived`)."
       ],
       "actionItems": [
         "Add Add finalization with the admission, KeyPackage and leaf-cap checks.",
@@ -2182,7 +2183,9 @@
         "The joiner installs governance state, ceiling, policies, key positions and open proposals from the baseline, and `member_since`, `change_seq`, `reset_counter_floor`, the executed-proposal set, `recorded_proposals` and `read_bans` from the checkpoint snapshot and leaves its join bundle carries, and rejects a bundle whose baseline `governance_state`, `governance_policy`, `capability_ceiling`, `economic_policy`, `key_positions` or `open_proposals` differs from the value it computes from them (`baseline_hash_mismatch_rejected`, `joiner_rejects_genesis_not_matching_ff02`, `baseline_assignment_signature_checked`, `baseline_disagreeing_with_snapshot_rejected`).",
         "After catching up to the head, the joiner reruns its consent check and leaves when it fails.",
         "A held-group Welcome installs only under the rule after check 11.",
-        "A joiner grants no right in the context when a leaf of its bundle fails its RFC 6962 inclusion proof against the Welcome's `scp_event_log_head` root, when its bundle lacks a leaf from the latest `Checkpoint` leaf at or before `p_add` (or from sequence 0 when no such leaf exists) through `p_add`, or when its bundle's leaves show a `Checkpoint` leaf at or before `p_add` and its `checkpoint` is empty (`bundle_missing_leaf_grants_no_right`, `bundle_without_required_snapshot_grants_no_right`)."
+        "A joiner grants no right in the context when a leaf of its bundle fails its RFC 6962 inclusion proof against the Welcome's `scp_event_log_head` root, when its bundle lacks a leaf from the latest `Checkpoint` leaf at or before `p_add` (or from sequence 0 when no such leaf exists) through `p_add`, or when its bundle's leaves show a `Checkpoint` leaf at or before `p_add` and its `checkpoint` is empty (`bundle_missing_leaf_grants_no_right`, `bundle_without_required_snapshot_grants_no_right`).",
+        "`05-contexts.md` §5.12.3.1 step 2: the joiner rejects a bundle whose carried `metadata_snapshot.structural` differs from `StructuralMetadata::derive` over the bundle's verified genesis record and baseline, and installs nothing; one test per field class: a field fixed at genesis from `c`, a governed field from the baseline, the genesis operator set, and the current operator set (`carried_structural_snapshot_differing_from_derive_rejected`).",
+        "`05-contexts.md` §5.12.3.1 step 3: the joiner evaluates its auto-accept policy (§5.12.2) against the `StructuralMetadata` step 2 verified, and a policy that refuses that metadata leaves the joiner with nothing installed (`auto_accept_reads_verified_structural_metadata`)."
       ],
       "actionItems": [
         "Add join checks 1 to 8 and install from the baseline.",

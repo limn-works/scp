@@ -3430,7 +3430,7 @@ leaf_hash:
   0x06e56f919810a3187c202f33d3aa2a17a83265fce7138ff771848f88b0da8788
 ```
 
-## 25.39 Join-Time Keys, Head Routes, Large Records, Context Records and Proofs (`05-contexts.md` §5.16.3, §5.16.6, §5.16.7; `09-security-model.md` §9.5, §9.9.3, §9.18.11)
+## 25.39 Join-Time Keys, Head Routes, Large Records, Context Records and Proofs (`05-contexts.md` §5.12.3.1, §5.16.3, §5.16.6, §5.16.7; `09-security-model.md` §9.5, §9.9.3, §9.18.11)
 
 Its vectors use §25.37's context. `genesis_hash` is Vector 101's, `join_key` is the fixture "join key" that Vector 111 commits, and every other 32-byte input named "fixture" is SHA-256 of `"SCP test vector "` followed by the label in quotes. The generator computes `genesis_hash`, the genesis record and `c` by calling Vector 101's and Vector 111's own functions, so a change to the genesis construction reaches every vector here.
 
