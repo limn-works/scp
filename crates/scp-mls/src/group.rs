@@ -864,7 +864,9 @@ pub fn add_member(
     block: &GovernanceLeafBlockInput<'_>,
     clock: &dyn Clock,
 ) -> Result<AddMemberResult, MlsError> {
-    add_member_with_aad(group, key_package, clock, |group| seal_block(group, block))
+    add_member_with_aad(group, key_package, clock, OwnCommitEnd::Merge, |group| {
+        seal_block(group, block)
+    })
 }
 
 /// [`add_member`] with the Commit's `authenticated_data` produced by `aad`,
@@ -873,6 +875,7 @@ pub(crate) fn add_member_with_aad(
     group: &mut ScpMlsGroup,
     key_package: KeyPackageIn,
     clock: &dyn Clock,
+    end: OwnCommitEnd,
     aad: impl FnOnce(&ScpMlsGroup) -> Result<Vec<u8>, MlsError>,
 ) -> Result<AddMemberResult, MlsError> {
     // Validate the key package.
@@ -907,7 +910,7 @@ pub(crate) fn add_member_with_aad(
     // Both messages are serialized while the Commit is still pending, so
     // nothing after the merge can fail.
     let (admission, (commit_bytes, welcome_bytes, group_info_bytes)) =
-        admit_and_merge_own_commit(group, clock, || {
+        admit_own_commit(group, clock, end, || {
             Ok((
                 serialize_out(&commit, "commit")?,
                 serialize_out(&welcome, "welcome")?,
@@ -954,6 +957,35 @@ pub(crate) fn admit_and_merge_own_commit<T>(
     clock: &dyn Clock,
     before_merge: impl FnOnce() -> Result<T, MlsError>,
 ) -> Result<(crate::admission::CommitAdmission, T), MlsError> {
+    admit_own_commit(group, clock, OwnCommitEnd::Merge, before_merge)
+}
+
+/// What a committer does with its own Commit once it passes admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnCommitEnd {
+    /// Merge it now.
+    Merge,
+    /// Keep it staged and unmerged until its chain position
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 "The committer";
+    /// [`staged_commit`]).
+    Stage,
+}
+
+/// Admits this member's own pending Commit, as
+/// [`admit_and_merge_own_commit`] does, and then merges it or leaves it
+/// staged as `end` says. A refusal or a `before` error clears the pending
+/// Commit under either end.
+///
+/// # Errors
+///
+/// The errors of [`admit_and_merge_own_commit`]; under
+/// [`OwnCommitEnd::Stage`] no merge error can occur.
+pub(crate) fn admit_own_commit<T>(
+    group: &mut ScpMlsGroup,
+    clock: &dyn Clock,
+    end: OwnCommitEnd,
+    before_merge: impl FnOnce() -> Result<T, MlsError>,
+) -> Result<(crate::admission::CommitAdmission, T), MlsError> {
     let g = group.group.as_ref().ok_or(MlsError::GroupDestroyed)?;
     let admission = {
         let staged = g.pending_commit().ok_or_else(|| {
@@ -968,7 +1000,9 @@ pub(crate) fn admit_and_merge_own_commit<T>(
     };
     match admission.and_then(|a| before_merge().map(|t| (a, t))) {
         Ok(admitted) => {
-            crate::leaf_signer::merge_own_pending(group)?;
+            if end == OwnCommitEnd::Merge {
+                crate::leaf_signer::merge_own_pending(group)?;
+            }
             Ok(admitted)
         }
         Err(refusal) => {
@@ -1036,7 +1070,7 @@ pub fn add_member_with_convergent_timestamp(
     clock: &dyn Clock,
     timestamp_secs: u64,
 ) -> Result<AddMemberResult, MlsError> {
-    add_member_with_aad(group, key_package, clock, |_| {
+    add_member_with_aad(group, key_package, clock, OwnCommitEnd::Merge, |_| {
         Ok(encode_convergent_timestamp_aad(timestamp_secs).to_vec())
     })
 }
@@ -1168,6 +1202,17 @@ pub fn remove_member(
     block: &GovernanceLeafBlockInput<'_>,
     clock: &dyn Clock,
 ) -> Result<RemoveMemberResult, MlsError> {
+    remove_member_with_end(group, leaf_index, block, clock, OwnCommitEnd::Merge)
+}
+
+/// [`remove_member`], merging the Commit or leaving it staged as `end` says.
+pub(crate) fn remove_member_with_end(
+    group: &mut ScpMlsGroup,
+    leaf_index: LeafNodeIndex,
+    block: &GovernanceLeafBlockInput<'_>,
+    clock: &dyn Clock,
+    end: OwnCommitEnd,
+) -> Result<RemoveMemberResult, MlsError> {
     let aad = seal_block(group, block)?;
 
     // Remove the member. Returns (commit, optional_welcome, group_info).
@@ -1179,7 +1224,7 @@ pub fn remove_member(
     // Admit the pending commit on the tree after it, then merge it to advance
     // the group epoch locally.
     let (admission, (commit_bytes, group_info_bytes)) =
-        admit_and_merge_own_commit(group, clock, || {
+        admit_own_commit(group, clock, end, || {
             Ok((
                 serialize_out(&commit, "remove commit")?,
                 group_info
@@ -1950,6 +1995,8 @@ pub fn propose_add_member_bare(
 
 #[cfg(test)]
 mod high_s_tests;
+
+pub mod staged_commit;
 
 #[cfg(test)]
 mod tests {

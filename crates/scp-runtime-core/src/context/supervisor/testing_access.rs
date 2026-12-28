@@ -232,6 +232,19 @@ impl Supervisor {
         self.crash_now_ms(a0, a1)
     }
 
+    /// Installs a crypto provider and a clock on a supervisor built by
+    /// [`Supervisor::new`], leaving every other provider slot (the key
+    /// resolver among them) empty, so a test can show which missing provider
+    /// an operation refuses on. A slot already set keeps its value.
+    pub fn install_crypto_and_clock_for_test(
+        &self,
+        crypto: Arc<crate::crypto::mls::provider::NodeMlsFactory>,
+        clock: Arc<dyn Clock>,
+    ) {
+        let _ = self.crypto.set(crypto);
+        let _ = self.clock.set(clock);
+    }
+
     /// Test access to `Self::crypto_ref` (ADR-070 §6.2).
     pub fn crypto_ref_for_test(
         &self,

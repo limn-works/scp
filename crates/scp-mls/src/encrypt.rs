@@ -2030,11 +2030,14 @@ mod tests {
         .unwrap();
         let carol_kp: KeyPackageIn = carol_kp_bundle.key_package().clone().into();
         // Empty AAD: binds NO convergent-timestamp blob.
-        let add_carol =
-            crate::group::add_member_with_aad(&mut alice_group, carol_kp, &SystemClock, |_| {
-                Ok(Vec::new())
-            })
-            .unwrap();
+        let add_carol = crate::group::add_member_with_aad(
+            &mut alice_group,
+            carol_kp,
+            &SystemClock,
+            crate::group::OwnCommitEnd::Merge,
+            |_| Ok(Vec::new()),
+        )
+        .unwrap();
         let commit_bytes = add_carol.commit.tls_serialize_detached().unwrap();
 
         let err = decrypt_with_membership_changes(&mut bob_group, &commit_bytes).unwrap_err();
