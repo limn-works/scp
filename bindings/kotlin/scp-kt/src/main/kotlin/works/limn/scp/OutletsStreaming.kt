@@ -19,7 +19,7 @@
 // re-drives the stream on each `collect`. Once the shared drain has reached its
 // terminal, a subsequent `collect` emits nothing (the stream is already
 // drained), and a second CONCURRENT driver fails loud with an
-// [OutletProtocolException] rather than silently splitting the chunk sequence.
+// [OutletProtocolError] rather than silently splitting the chunk sequence.
 //
 // Provenance: spec §5.4.5 (progressive output / streaming), SCP-OUT-006 (single
 // public verb), SCP-OUT-038 (InvocationHandle control plane + per-language
@@ -48,80 +48,6 @@ import uniffi.scp.ScpException
 import java.util.concurrent.atomic.AtomicBoolean
 
 // ---------------------------------------------------------------------------
-// Protocol-class exception hierarchy (mirrors the Python OutletError ->
-// ProtocolError -> InvalidGrant / StreamAlreadyClosed chain).
-// ---------------------------------------------------------------------------
-
-/**
- * A protocol-class outlet failure (`OutletErrorClass::Protocol`, §5.4.4) raised
- * by the SDK's own stream-lifecycle logic — NOT propagated from the bridge.
- *
- * This is the common parent for every SDK-synthesized protocol-class condition
- * (a concurrent-drain violation, a stream that closed without an `End` chunk,
- * an invalid credit grant, a control-plane call after terminal) so a single
- * `catch` branch can handle them all. It is a hand-written sibling of the
- * generated [uniffi.scp.ScpException] hierarchy (which is a `sealed` type this
- * SDK cannot extend); data-plane bridge rejections still surface as their
- * generated [ScpException] variant, exactly like the rest of the Kotlin SDK.
- *
- * Mirrors Python's `ProtocolError` (a subclass of `OutletError`); its default
- * code is the §5.4.4 Protocol sub-range anchor `SCP-OUTLET-6100`.
- */
-public open class OutletProtocolException(
-    message: String,
-    public val code: String = "SCP-OUTLET-6100",
-) : Exception(message)
-
-/**
- * A stream-credit grant value outside the valid non-zero `u32` range (§5.4.5).
- *
- * Raised at [Credit] construction. The FFI boundary is a Kotlin [UInt], which
- * already excludes negatives and values `>= 2^32` by construction — so only `0`
- * can reach the constructor as an invalid value, and only `0` is rejected here.
- * (Python / TypeScript additionally reject negatives, `>= 2**32`, and non-ints
- * because their surface accepts a wider numeric type; Kotlin's [UInt] makes
- * those cases unrepresentable.) Matches the SCP-OUT-031 round-6 uniform
- * `InvalidGrant` rule: never a bare `IllegalArgumentException`.
- */
-public class InvalidGrant(
-    message: String,
-    code: String = "SCP-OUTLET-6100",
-) : OutletProtocolException(message, code)
-
-/**
- * A control-plane call ([InvocationHandle.grantCredit] / [InvocationHandle.cancel])
- * on a handle whose stream already reached a terminal chunk — the §5.4.5
- * InvocationHandle lifecycle guard (SCP-OUT-038). Mirrors Python's
- * `StreamAlreadyClosed`.
- */
-public class StreamAlreadyClosed(
-    message: String,
-    code: String = "SCP-OUTLET-6100",
-) : OutletProtocolException(message, code)
-
-/**
- * A gap (missing sequence) in an outlet stream's chunk sequence (§5.4.5).
- *
- * Sequence values are strictly monotonic per `request_id`; a receiver that
- * observes a gap (a missing or regressed sequence) MUST cancel the stream and
- * surface this error (spec §5.4.5 "Ordering and gaps",
- * `OutletErrorClass::Execution::StreamGap`). The SDK [InvocationHandle] drain is
- * that receiver: it tracks the expected next sequence and, on any non-contiguous
- * chunk, signs an `OutletCancel` through the bridge and throws this. A
- * same-context stream flows over a lossless ordered channel so a gap never
- * occurs in production — this is a defense-in-depth monotonicity check mirroring
- * the §5.4.5 receiver-side recheck posture.
- *
- * A protocol-class sibling of [InvalidGrant] / [StreamAlreadyClosed] under
- * [OutletProtocolException], carrying the execution-class code `SCP-OUTLET-6131`
- * (`execution.stream-gap`).
- */
-public class StreamGap(
-    message: String,
-    code: String = "SCP-OUTLET-6131",
-) : OutletProtocolException(message, code)
-
-// ---------------------------------------------------------------------------
 // Credit — a validated, non-zero u32 stream-credit grant (§5.4.5).
 // ---------------------------------------------------------------------------
 
@@ -129,7 +55,8 @@ public class StreamGap(
  * A validated, non-zero `u32` stream-credit grant (§5.4.5).
  *
  * Construct with `Credit(n)` where `n` is a [UInt] in `[1, 2^32)`. `Credit(0u)`
- * raises [InvalidGrant] at construction (the SCP-OUT-031 round-6 uniform rule).
+ * raises [InvalidGrant] (code `SCP-OUTLET-6120`, slug `input.invalid-grant`) at
+ * construction, the SCP-OUT-031 rule.
  * The validated magnitude is read through [value].
  *
  * [InvocationHandle.grantCredit] consumes a `Credit`, never a raw [UInt] — the
@@ -147,7 +74,7 @@ public value class Credit(
 ) {
     init {
         if (value == 0u) {
-            throw InvalidGrant("Credit must be a non-zero u32 in [1, 2^32), got 0")
+            throw InvalidGrant(value)
         }
     }
 }
@@ -193,8 +120,8 @@ public data class OutletStreamChunk(
         /**
          * Parses the JSON-serialized `OutletStreamChunk` bytes returned by
          * `outletStreamPollNext`. A malformed frame is a bridge/transport
-         * invariant violation, surfaced as [ScpException.Outlet] (mirroring
-         * Python's `OutletError`, code `SCP-OUTLET-6100`).
+         * invariant violation, surfaced as [OutletProtocolError] `SCP-OUTLET-6100`
+         * `protocol.violation`.
          */
         fun fromBridgeBytes(raw: ByteArray): OutletStreamChunk = parseChunk(raw) ?: throw malformed()
 
@@ -219,11 +146,9 @@ public data class OutletStreamChunk(
             )
         }
 
-        private fun malformed(): ScpException.Outlet =
-            ScpException.Outlet(
-                msg = "malformed outlet stream chunk from bridge: invalid frame",
-                code = "SCP-OUTLET-6100",
-            )
+        private fun malformed(): OutletProtocolError {
+            return sdkProtocolViolation("malformed outlet stream chunk from bridge: invalid frame")
+        }
 
         /**
          * Renders a `serde_bytes` field — a JSON array of `u8` under
@@ -358,8 +283,9 @@ internal data class StreamOpenParams(
  *
  * - **[aggregate]** — the explicit PRIMARY drain verb. Drains the stream to its
  *   terminal and returns the [Aggregate] built from the `End` chunk. A terminal
- *   `Error` chunk raises the typed [ScpException.Outlet] it carried; a stream
- *   that ends without an `End` chunk raises [OutletProtocolException].
+ *   `Error` chunk raises the outlet error it carried (the [OutletError] child
+ *   when its code and message name one, otherwise [ScpException.Outlet]); a
+ *   stream that ends without an `End` chunk raises [OutletProtocolError].
  * - **[asFlow]** — a [Flow] backed by the SAME shared drain. Collecting it emits
  *   each [OutletStreamChunk] (`Data` and `Progress` included) up to and
  *   including the terminal chunk. It does NOT re-open or re-drive the stream on
@@ -376,7 +302,7 @@ internal data class StreamOpenParams(
  * 3. **partial-collect then aggregate** — [aggregate] drains the REMAINING
  *    chunks to the terminal and returns the executor's `End.aggregate`.
  *
- * Draining from two coroutines concurrently raises [OutletProtocolException] on
+ * Draining from two coroutines concurrently raises [OutletProtocolError] on
  * the second driver rather than silently splitting the chunk sequence.
  *
  * Two control-plane methods extend the handle: [grantCredit] and [cancel]. Both
@@ -414,7 +340,7 @@ public class InvocationHandle internal constructor(
 
     /** Captured terminal `Error`, re-thrown by [aggregate]. */
     @Volatile
-    private var terminalError: ScpException? = null
+    private var terminalError: Exception? = null
 
     /** Captured [StreamGap] terminal, re-thrown by a re-[aggregate] after a gap. */
     @Volatile
@@ -435,16 +361,18 @@ public class InvocationHandle internal constructor(
         openMutex.withLock {
             handleId?.let { return it }
             val id =
-                native.outletStreamOpen(
-                    outletId = params.outletId,
-                    inputJson = params.inputJson,
-                    callerDid = params.callerDid,
-                    ucanToken = params.ucanToken,
-                    proofTokens = params.proofTokens,
-                    spendingUcan = params.spendingUcan,
-                    timeoutMs = params.timeoutMs,
-                    estimatedChunkCount = params.estimatedChunkCount,
-                )
+                mapOutletBridgeErrors {
+                    native.outletStreamOpen(
+                        outletId = params.outletId,
+                        inputJson = params.inputJson,
+                        callerDid = params.callerDid,
+                        ucanToken = params.ucanToken,
+                        proofTokens = params.proofTokens,
+                        spendingUcan = params.spendingUcan,
+                        timeoutMs = params.timeoutMs,
+                        estimatedChunkCount = params.estimatedChunkCount,
+                    )
+                }
             handleId = id
             return id
         }
@@ -460,14 +388,14 @@ public class InvocationHandle internal constructor(
             return null
         }
         if (!draining.compareAndSet(false, true)) {
-            throw OutletProtocolException(
+            throw sdkProtocolViolation(
                 "InvocationHandle is already being drained by another consumer; an outlet stream has a " +
                     "single shared drain — do not collect or aggregate it from two coroutines concurrently",
             )
         }
         try {
             val id = ensureOpen()
-            val raw = native.outletStreamPollNext(id)
+            val raw = mapOutletBridgeErrors { native.outletStreamPollNext(id) }
             if (raw == null) {
                 // Abnormal terminal: the sender dropped without a terminal chunk.
                 closed = true
@@ -502,9 +430,9 @@ public class InvocationHandle internal constructor(
                     "end" -> aggregateResult = Aggregate.fromEndPayload(chunk.payload)
                     "error" ->
                         terminalError =
-                            ScpException.Outlet(
-                                msg = chunk.payload["message"]?.jsonPrimitive?.contentOrNull ?: "outlet stream error",
+                            outletBridgeError(
                                 code = chunk.payload["code"]?.jsonPrimitive?.contentOrNull ?: "SCP-OUTLET-6000",
+                                msg = chunk.payload["message"]?.jsonPrimitive?.contentOrNull ?: "outlet stream error",
                             )
                 }
             }
@@ -521,8 +449,10 @@ public class InvocationHandle internal constructor(
      *
      * Idempotent: if the stream has already been drained (by [asFlow] or a prior
      * [aggregate]), the captured [Aggregate] is returned without re-draining. A
-     * terminal `Error` chunk raises the typed [ScpException.Outlet] it carried;
-     * a stream that ends without an `End` chunk raises [OutletProtocolException].
+     * terminal `Error` chunk raises the outlet error it carried (the
+     * [OutletError] child when its code and message name one, otherwise
+     * [ScpException.Outlet]); a stream that ends without an `End` chunk raises
+     * [OutletProtocolError].
      */
     public suspend fun aggregate(): Aggregate {
         while (!closed) {
@@ -534,7 +464,7 @@ public class InvocationHandle internal constructor(
         // re-thrown here on a re-aggregate (a single throw keeps ThrowsCount≤2).
         (streamGapError ?: terminalError)?.let { throw it }
         return aggregateResult
-            ?: throw OutletProtocolException("outlet stream closed without an End chunk")
+            ?: throw sdkProtocolViolation("outlet stream closed without an End chunk")
     }
 
     /**
@@ -544,7 +474,7 @@ public class InvocationHandle internal constructor(
      * NOT re-open or re-drive the stream. `Progress` chunks are surfaced. Once
      * the shared drain reaches its terminal, a subsequent `collect` emits
      * nothing (the stream is already drained), and a second CONCURRENT collector
-     * raises [OutletProtocolException] on its first pull.
+     * raises [OutletProtocolError] on its first pull.
      */
     public fun asFlow(): Flow<OutletStreamChunk> =
         flow {
@@ -562,14 +492,15 @@ public class InvocationHandle internal constructor(
      * monotonic sequence (ADR-006) — the SDK passes only the [Credit] magnitude.
      *
      * @throws StreamAlreadyClosed if the stream has already reached a terminal
-     *   chunk; otherwise propagates any bridge rejection as its [ScpException].
+     *   chunk; otherwise raises a bridge rejection as its [ScpException], or as
+     *   the [OutletError] child an `SCP-OUTLET-6100..6179` outlet error maps to.
      */
     public suspend fun grantCredit(credit: Credit) {
         if (closed) {
             throw StreamAlreadyClosed("cannot grant credit: the outlet stream has already closed")
         }
         val id = ensureOpen()
-        native.outletStreamGrantCredit(id, params.callerDid, credit.value)
+        mapOutletBridgeErrors { native.outletStreamGrantCredit(id, params.callerDid, credit.value) }
     }
 
     /**
@@ -582,7 +513,8 @@ public class InvocationHandle internal constructor(
      * reserves escrow / an admission slot just to tear the stream down.
      *
      * @throws StreamAlreadyClosed if the stream has already reached a terminal
-     *   chunk; otherwise propagates any bridge rejection as its [ScpException].
+     *   chunk; otherwise raises a bridge rejection as its [ScpException], or as
+     *   the [OutletError] child an `SCP-OUTLET-6100..6179` outlet error maps to.
      */
     public suspend fun cancel() {
         if (closed) {
@@ -603,7 +535,7 @@ public class InvocationHandle internal constructor(
      * [StreamGap] teardown, so both cancel through the identical signed path.
      */
     private suspend fun sendCancel(id: String) {
-        native.outletStreamCancel(id, params.callerDid)
+        mapOutletBridgeErrors { native.outletStreamCancel(id, params.callerDid) }
     }
 }
 
@@ -751,8 +683,9 @@ internal data class StreamingSagaOpenParams(
  *   touch (`outletStreamingSagaOpen` returns the durable `sagaId` PROMPTLY at the
  *   Commit-transition, NOT block-until-terminal), drains to the terminal, and
  *   returns the [Aggregate] from the `End` chunk. A terminal `Error` chunk raises
- *   the typed [ScpException.Outlet] it carried; a stream that ends without an
- *   `End` chunk raises [OutletProtocolException].
+ *   the outlet error it carried (the [OutletError] child when its code and
+ *   message name one, otherwise [ScpException.Outlet]); a stream that ends
+ *   without an `End` chunk raises [OutletProtocolError].
  * - **[asFlow]** — a [Flow] backed by the SAME shared drain. Collecting emits
  *   each [OutletStreamChunk] up to and including the terminal. It does NOT re-open
  *   or re-drive the saga on each `collect`.
@@ -766,7 +699,7 @@ internal data class StreamingSagaOpenParams(
  *
  * The handle is single-consumer: a concurrent second drive is DETECTED and
  * rejected on the common path (the `draining` guard is held across the poll)
- * with [OutletProtocolException]. Callers MUST NOT share a handle across
+ * with [OutletProtocolError]. Callers MUST NOT share a handle across
  * coroutines — the guard is released between chunks, so this reliably catches the
  * common concurrent-drive footgun but is not a hard concurrency barrier.
  */
@@ -797,7 +730,7 @@ public class StreamingSagaHandle internal constructor(
 
     /** Captured terminal `Error`, re-thrown by [aggregate]. */
     @Volatile
-    private var terminalError: ScpException? = null
+    private var terminalError: Exception? = null
 
     /** Captured [StreamGap] terminal, re-thrown by a re-[aggregate] after a gap. */
     @Volatile
@@ -819,19 +752,21 @@ public class StreamingSagaHandle internal constructor(
         openMutex.withLock {
             sagaId?.let { return it }
             val id =
-                native.outletStreamingSagaOpen(
-                    callerDid = params.callerDid,
-                    outletRegistrationId = params.outletRegistrationId,
-                    inputJson = params.inputJson,
-                    assertedNonceHex = params.assertedNonceHex,
-                    timestampMs = params.timestampMs,
-                    chainDepth = params.chainDepth,
-                    ucanToken = params.ucanToken,
-                    proofTokens = params.proofTokens,
-                    ucanProofId = params.ucanProofId,
-                    timeoutMs = params.timeoutMs,
-                    estimatedChunkCount = params.estimatedChunkCount,
-                )
+                mapOutletBridgeErrors {
+                    native.outletStreamingSagaOpen(
+                        callerDid = params.callerDid,
+                        outletRegistrationId = params.outletRegistrationId,
+                        inputJson = params.inputJson,
+                        assertedNonceHex = params.assertedNonceHex,
+                        timestampMs = params.timestampMs,
+                        chainDepth = params.chainDepth,
+                        ucanToken = params.ucanToken,
+                        proofTokens = params.proofTokens,
+                        ucanProofId = params.ucanProofId,
+                        timeoutMs = params.timeoutMs,
+                        estimatedChunkCount = params.estimatedChunkCount,
+                    )
+                }
             sagaId = id
             return id
         }
@@ -847,7 +782,7 @@ public class StreamingSagaHandle internal constructor(
             return null
         }
         if (!draining.compareAndSet(false, true)) {
-            throw OutletProtocolException(
+            throw sdkProtocolViolation(
                 "StreamingSagaHandle is already being drained by another consumer; a cross-context " +
                     "streaming saga has a single shared drain — do not collect or aggregate it from two " +
                     "coroutines concurrently",
@@ -855,7 +790,7 @@ public class StreamingSagaHandle internal constructor(
         }
         try {
             val id = ensureOpen()
-            val raw = native.outletStreamingSagaPollNext(id)
+            val raw = mapOutletBridgeErrors { native.outletStreamingSagaPollNext(id) }
             if (raw == null) {
                 // Abnormal terminal: the sender dropped without a terminal chunk.
                 closed = true
@@ -886,9 +821,9 @@ public class StreamingSagaHandle internal constructor(
                     "end" -> aggregateResult = Aggregate.fromEndPayload(chunk.payload)
                     "error" ->
                         terminalError =
-                            ScpException.Outlet(
-                                msg = chunk.payload["message"]?.jsonPrimitive?.contentOrNull ?: "outlet stream error",
+                            outletBridgeError(
                                 code = chunk.payload["code"]?.jsonPrimitive?.contentOrNull ?: "SCP-OUTLET-6000",
+                                msg = chunk.payload["message"]?.jsonPrimitive?.contentOrNull ?: "outlet stream error",
                             )
                 }
             }
@@ -904,8 +839,10 @@ public class StreamingSagaHandle internal constructor(
      *
      * Idempotent: if the stream has already been drained (by [asFlow] or a prior
      * [aggregate]), the captured [Aggregate] is returned without re-draining. A
-     * terminal `Error` chunk raises the typed [ScpException.Outlet] it carried; a
-     * stream that ends without an `End` chunk raises [OutletProtocolException].
+     * terminal `Error` chunk raises the outlet error it carried (the
+     * [OutletError] child when its code and message name one, otherwise
+     * [ScpException.Outlet]); a stream that ends without an `End` chunk raises
+     * [OutletProtocolError].
      */
     public suspend fun aggregate(): Aggregate {
         while (!closed) {
@@ -917,7 +854,7 @@ public class StreamingSagaHandle internal constructor(
         // re-thrown here on a re-aggregate (a single throw keeps ThrowsCount≤2).
         (streamGapError ?: terminalError)?.let { throw it }
         return aggregateResult
-            ?: throw OutletProtocolException("cross-context streaming saga closed without an End chunk")
+            ?: throw sdkProtocolViolation("cross-context streaming saga closed without an End chunk")
     }
 
     /**
@@ -926,7 +863,7 @@ public class StreamingSagaHandle internal constructor(
      * Collecting pulls from the one shared drain cursor via [nextChunk]: it does
      * NOT re-open or re-drive the saga. Once the shared drain reaches its terminal,
      * a subsequent `collect` emits nothing, and a second CONCURRENT collector
-     * raises [OutletProtocolException] on its first pull.
+     * raises [OutletProtocolError] on its first pull.
      */
     public fun asFlow(): Flow<OutletStreamChunk> =
         flow {

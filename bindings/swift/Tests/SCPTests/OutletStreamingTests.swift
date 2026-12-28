@@ -28,8 +28,8 @@ final class OutletStreamingTests: XCTestCase {
 
     func testZeroThrowsInvalidGrant() {
         XCTAssertThrowsError(try Credit(0)) { error in
-            guard case OutletError.invalidGrant = error else {
-                return XCTFail("expected OutletError.invalidGrant, got \(error)")
+            guard case OutletError.outletInputError(.invalidGrant) = error else {
+                return XCTFail("expected OutletInputFailure.invalidGrant, got \(error)")
             }
         }
         // Negative / >= 2**32 are unrepresentable as UInt32 — the type rejects
@@ -189,8 +189,9 @@ final class OutletStreamingTests: XCTestCase {
         do {
             _ = try await handle.aggregate()
             XCTFail("expected protocolViolation for a stream without End")
-        } catch let OutletError.protocolViolation(_, code) {
-            XCTAssertEqual(code, "SCP-OUTLET-6100")
+        } catch let OutletError.outletProtocolError(info) {
+            XCTAssertEqual(info.code, "SCP-OUTLET-6100")
+            XCTAssertEqual(info.slug, "protocol.violation")
         }
     }
 
@@ -292,8 +293,8 @@ extension OutletStreamingTests {
         do {
             try await handle.grantCredit(Credit(10))
             XCTFail("expected streamAlreadyClosed")
-        } catch let OutletError.streamAlreadyClosed(_, code) {
-            XCTAssertEqual(code, "SCP-OUTLET-6100")
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {
+            XCTAssertEqual(info.code, "SCP-OUTLET-6101")
         }
         let grantCalls = await native.grantCalls
         XCTAssertTrue(grantCalls.isEmpty)
@@ -306,7 +307,7 @@ extension OutletStreamingTests {
         do {
             try await handle.cancel()
             XCTFail("expected streamAlreadyClosed")
-        } catch OutletError.streamAlreadyClosed {
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {
             // ok
         }
         let cancelCalls = await native.cancelCalls
@@ -326,7 +327,7 @@ extension OutletStreamingTests {
         do {
             try await handle.grantCredit(Credit(10))
             XCTFail("expected streamAlreadyClosed")
-        } catch OutletError.streamAlreadyClosed {
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {
             // ok
         }
     }
@@ -338,7 +339,7 @@ extension OutletStreamingTests {
         do {
             try await handle.cancel()
             XCTFail("expected streamAlreadyClosed")
-        } catch OutletError.streamAlreadyClosed {
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {
             // ok
         }
     }
@@ -405,7 +406,7 @@ extension OutletStreamingTests {
         do {
             _ = try await secondIterator.next()
             XCTFail("expected protocolViolation from the second concurrent driver")
-        } catch OutletError.protocolViolation {
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.violation" {
             // ok
         }
 
@@ -431,11 +432,11 @@ extension OutletStreamingTests {
         do {
             try await handle.cancel()
             XCTFail("expected streamAlreadyClosed")
-        } catch OutletError.streamAlreadyClosed {}
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {}
         do {
             try await handle.grantCredit(Credit(1))
             XCTFail("expected streamAlreadyClosed")
-        } catch OutletError.streamAlreadyClosed {}
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {}
     }
 
     func testGrantCreditBeforeOpenOpensStream() async throws {
@@ -454,7 +455,7 @@ extension OutletStreamingTests {
 
     func testMalformedChunkThrowsProtocolViolation() {
         XCTAssertThrowsError(try OutletStreamChunk.parse(Data("not json".utf8))) { error in
-            guard case OutletError.protocolViolation = error else {
+            guard case let OutletError.outletProtocolError(info) = error, info.slug == "protocol.violation" else {
                 return XCTFail("expected protocolViolation, got \(error)")
             }
         }
@@ -630,8 +631,9 @@ extension OutletStreamingTests {
         do {
             _ = try await handle.aggregate()
             XCTFail("expected a streamGap throw")
-        } catch let OutletError.streamGap(_, code) {
-            XCTAssertEqual(code, "SCP-OUTLET-6131")
+        } catch let OutletError.outletExecutionError(info) {
+            XCTAssertEqual(info.code, "SCP-OUTLET-6131")
+            XCTAssertEqual(info.slug, "execution.stream-gap")
         }
         // The SDK ITSELF signed the receiver cancel (not fed by the mock).
         let cancelCalls = await native.cancelCalls
@@ -640,11 +642,11 @@ extension OutletStreamingTests {
         do {
             _ = try await handle.aggregate()
             XCTFail("expected cached streamGap")
-        } catch OutletError.streamGap {}
+        } catch let OutletError.outletExecutionError(info) where info.slug == "execution.stream-gap" {}
         do {
             try await handle.grantCredit(Credit(1))
             XCTFail("expected streamAlreadyClosed")
-        } catch OutletError.streamAlreadyClosed {}
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.stream-already-closed" {}
     }
 }
 

@@ -387,7 +387,9 @@ protocol OutletNamespaceNative: Sendable {
 /// A write refuses with ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`) when
 /// the context's cached state is not active, as the context's other write
 /// entry points do; the reads go to the bridge, which answers for the
-/// context's state.
+/// context's state. Every bridge call runs through
+/// `translatingOutletErrors`, so a bridge refusal coded
+/// `SCP-OUTLET-6100..6179` reaches the caller as an ``OutletError``.
 struct ContextOutletBridge: OutletNamespaceNative {
     let context: Context
 
@@ -399,96 +401,124 @@ struct ContextOutletBridge: OutletNamespaceNative {
 
     func register(definition: OutletDefinition) async throws -> String {
         try await requireActive()
-        return try await context.scp.outletRegister(handle: context.handle, definition: definition)
+        return try await translatingOutletErrors {
+            try await context.scp.outletRegister(handle: context.handle, definition: definition)
+        }
     }
 
     func update(definition: OutletDefinition) async throws -> String {
         try await requireActive()
-        return try await context.scp.outletUpdate(handle: context.handle, definition: definition)
+        return try await translatingOutletErrors {
+            try await context.scp.outletUpdate(handle: context.handle, definition: definition)
+        }
     }
 
     func deregister(outletId: String) async throws {
         try await requireActive()
-        try await context.scp.outletDeregister(handle: context.handle, outletId: outletId)
+        try await translatingOutletErrors {
+            try await context.scp.outletDeregister(handle: context.handle, outletId: outletId)
+        }
     }
 
     func get(outletId: String) async throws -> String {
-        try await context.scp.outletGet(handle: context.handle, outletId: outletId)
+        try await translatingOutletErrors {
+            try await context.scp.outletGet(handle: context.handle, outletId: outletId)
+        }
     }
 
     func list() async throws -> [String] {
-        try await context.scp.outletList(handle: context.handle)
+        try await translatingOutletErrors {
+            try await context.scp.outletList(handle: context.handle)
+        }
     }
 
     func verify(outletId: String) async throws -> OutletVerificationResult {
         try await requireActive()
-        return try await context.scp.outletVerify(handle: context.handle, outletId: outletId)
+        return try await translatingOutletErrors {
+            try await context.scp.outletVerify(handle: context.handle, outletId: outletId)
+        }
     }
 
     func invokeCrossContextSaga(options: InvokeCrossContextSagaOptions, callerDid: String) async throws -> SagaResult {
         try await requireActive()
-        return try await context.scp.outletInvokeCrossContextSaga(
-            sourceHandle: context.handle,
-            targetContextId: options.target.raw,
-            callerDid: callerDid,
-            outletRegistrationId: options.outletId.raw,
-            inputJson: options.inputJson,
-            assertedNonceHex: options.assertedNonceHex,
-            timestampMs: options.timestampMs,
-            chainDepth: options.chainDepth,
-            ucanProofId: options.ucanProofId
-        )
+        return try await translatingOutletErrors {
+            try await context.scp.outletInvokeCrossContextSaga(
+                sourceHandle: context.handle,
+                targetContextId: options.target.raw,
+                callerDid: callerDid,
+                outletRegistrationId: options.outletId.raw,
+                inputJson: options.inputJson,
+                assertedNonceHex: options.assertedNonceHex,
+                timestampMs: options.timestampMs,
+                chainDepth: options.chainDepth,
+                ucanProofId: options.ucanProofId
+            )
+        }
     }
 
     func sessionCreate(outletId: String, sourceContextId: String, ttlSeconds: UInt64?) async throws -> String {
         try await requireActive()
-        return try await context.scp.outletSessionCreate(
-            handle: context.handle,
-            outletId: outletId,
-            sourceContextId: sourceContextId,
-            ttlSeconds: ttlSeconds
-        )
+        return try await translatingOutletErrors {
+            try await context.scp.outletSessionCreate(
+                handle: context.handle,
+                outletId: outletId,
+                sourceContextId: sourceContextId,
+                ttlSeconds: ttlSeconds
+            )
+        }
     }
 
     func sessionInvoke(sessionId: String, inputJson: String, ucanToken: String, proofTokens: [String]?) async throws -> String {
         try await requireActive()
-        return try await context.scp.outletSessionInvoke(
-            handle: context.handle,
-            sessionId: sessionId,
-            inputJson: inputJson,
-            identity: context.identity,
-            ucanToken: ucanToken,
-            proofTokens: proofTokens
-        )
+        return try await translatingOutletErrors {
+            try await context.scp.outletSessionInvoke(
+                handle: context.handle,
+                sessionId: sessionId,
+                inputJson: inputJson,
+                identity: context.identity,
+                ucanToken: ucanToken,
+                proofTokens: proofTokens
+            )
+        }
     }
 
     func sessionClose(sessionId: String) async throws {
         try await requireActive()
-        try await context.scp.outletSessionClose(handle: context.handle, sessionId: sessionId)
+        try await translatingOutletErrors {
+            try await context.scp.outletSessionClose(handle: context.handle, sessionId: sessionId)
+        }
     }
 
     func interfaceExpose(outletId: String, targetContextId: String, rateLimitJson: String?) async throws -> String {
         try await requireActive()
-        return try await context.scp.outletInterfaceExpose(
-            handle: context.handle,
-            outletId: outletId,
-            targetContextId: targetContextId,
-            rateLimitJson: rateLimitJson
-        )
+        return try await translatingOutletErrors {
+            try await context.scp.outletInterfaceExpose(
+                handle: context.handle,
+                outletId: outletId,
+                targetContextId: targetContextId,
+                rateLimitJson: rateLimitJson
+            )
+        }
     }
 
     func interfaceAccept(interfaceJson: String) async throws -> String {
         try await requireActive()
-        return try await context.scp.outletInterfaceAccept(handle: context.handle, interfaceJson: interfaceJson)
+        return try await translatingOutletErrors {
+            try await context.scp.outletInterfaceAccept(handle: context.handle, interfaceJson: interfaceJson)
+        }
     }
 
     func interfaceRevoke(interfaceIdHex: String) async throws -> String {
         try await requireActive()
-        return try await context.scp.outletInterfaceRevoke(handle: context.handle, interfaceIdHex: interfaceIdHex)
+        return try await translatingOutletErrors {
+            try await context.scp.outletInterfaceRevoke(handle: context.handle, interfaceIdHex: interfaceIdHex)
+        }
     }
 
     func interfaceList() async throws -> [String] {
-        try await context.scp.outletInterfaceList(handle: context.handle)
+        try await translatingOutletErrors {
+            try await context.scp.outletInterfaceList(handle: context.handle)
+        }
     }
 }
 
@@ -690,9 +720,10 @@ public struct SessionsNamespace: Sendable {
     ///   - ucanToken: The UCAN authorizing the call.
     ///   - proofTokens: UCAN delegation-chain proof tokens, if any.
     /// - Returns: The outlet's output JSON.
-    /// - Throws: the bridge's ``ScpError/Outlet(msg:code:)`` for an expired or
-    ///   unknown session; ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`)
-    ///   when the context is not active.
+    /// - Throws: the bridge's refusal for an expired or unknown session, as an
+    ///   ``OutletError`` when its code lies in `SCP-OUTLET-6100..6179` and as
+    ///   ``ScpError/Outlet(msg:code:)`` otherwise; ``ScpError/Context(msg:code:)``
+    ///   (`SCP-CTX-2001`) when the context is not active.
     public func invoke(
         sessionId: SessionId,
         inputJson: String,

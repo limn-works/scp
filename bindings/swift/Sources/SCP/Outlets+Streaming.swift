@@ -65,57 +65,6 @@ public extension JSONValue {
     }
 }
 
-// MARK: - OutletError — the SDK-surface protocol-class outlet errors
-
-/// Outlet-streaming errors RAISED BY THE SDK layer itself.
-///
-/// These are distinct from the bridge-raised ``ScpError`` (UniFFI already throws
-/// typed ``ScpError`` cases for data-plane / control-plane rejections, so the
-/// streaming wrapper lets those propagate untranslated — mirroring the sibling
-/// saga wrapper). ``OutletError`` covers only the conditions the SDK generates
-/// locally: an invalid ``Credit``, a control call on an already-terminal stream,
-/// generic protocol-class violations (a concurrent second consumer, or a stream
-/// that closed without an `End` chunk), and a receiver-detected stream gap.
-///
-/// Three of the four cases are Protocol-class (§5.4.4
-/// `OutletErrorClass::Protocol`, code `SCP-OUTLET-6100`), mirroring the Python
-/// `ProtocolError` hierarchy: `InvalidGrant` and `StreamAlreadyClosed` are
-/// protocol-class siblings. The fourth, ``streamGap(msg:code:)``, is an
-/// Execution-class member (§5.4.4 `OutletErrorClass::Execution::StreamGap`, code
-/// `SCP-OUTLET-6131`) — the SDK-drain receiver gap check (§5.4.5 "Ordering and
-/// gaps"). Swift enums are flat, so all four conditions are cases at the SAME
-/// depth (the SCP-OUT-038 round-5 same-depth rule); the Execution-class
-/// `streamGap` is surfaced at the same enum depth as the protocol-class cases —
-/// mirroring how Python/TS/Kotlin document surfacing this execution code under
-/// the shared outlet-error base — so a single `catch OutletError` handles the
-/// whole family, exactly as `except ProtocolError` (plus its `StreamGap`
-/// sibling) does in Python.
-public enum OutletError: Error, Sendable, Equatable {
-    /// A ``Credit`` grant outside the valid `u32` range (§5.4.5). The
-    /// ``Credit`` initializer rejects `0`; the `UInt32` type rejects
-    /// negative / `>= 2**32` values by construction.
-    case invalidGrant(msg: String, code: String)
-
-    /// A control-plane call (`grantCredit` / `cancel`) on a handle whose stream
-    /// has already reached a terminal chunk (§5.4.5 InvocationHandle lifecycle
-    /// guard).
-    case streamAlreadyClosed(msg: String, code: String)
-
-    /// A generic protocol-class condition: a second concurrent consumer on the
-    /// single shared drain, a stream that closed without an `End` chunk, or a
-    /// malformed chunk from the bridge.
-    case protocolViolation(msg: String, code: String)
-
-    /// A gap (missing sequence) in the stream's chunk sequence (§5.4.5
-    /// "Ordering and gaps", `OutletErrorClass::Execution::StreamGap`). Sequence
-    /// values are strictly monotonic per `request_id`; the drain tracks the
-    /// expected next sequence and, on any non-contiguous chunk, cancels the
-    /// stream through the bridge and throws this — a defense-in-depth
-    /// monotonicity check (a same-context stream never gaps over its lossless
-    /// ordered channel). Carries the execution-class code `SCP-OUTLET-6131`.
-    case streamGap(msg: String, code: String)
-}
-
 // MARK: - Credit — a validated non-zero u32 stream-credit grant (§5.4.5)
 
 /// A validated, non-zero `u32` stream-credit grant (§5.4.5).
@@ -140,14 +89,11 @@ public struct Credit: Sendable, Hashable {
 
     /// Constructs a ``Credit``, rejecting `0`.
     ///
-    /// - Throws: ``OutletError/invalidGrant(msg:code:)`` if `value` is `0`
+    /// - Throws: ``OutletInputFailure/invalidGrant(_:)`` if `value` is `0`
     ///   (the SCP-OUT-031 round-6 uniform `InvalidGrant` rule).
     public init(_ value: UInt32) throws {
         guard value != 0 else {
-            throw OutletError.invalidGrant(
-                msg: "Credit must be a non-zero u32 grant (§5.4.5), got 0",
-                code: "SCP-OUTLET-6100"
-            )
+            throw OutletError.localInvalidGrant(grant: value)
         }
         self.value = value
     }
@@ -216,22 +162,20 @@ public struct OutletStreamChunk: Sendable, Equatable {
     /// Parses the JSON-serialized ``OutletStreamChunk`` returned by
     /// `outletStreamPollNext`.
     ///
-    /// - Throws: ``OutletError/protocolViolation(msg:code:)`` if the bytes are
+    /// - Throws: ``OutletError/outletProtocolError(_:)`` (`protocol.violation`) if the bytes are
     ///   not a well-formed chunk (a bridge / transport invariant violation).
     static func parse(_ data: Data) throws -> OutletStreamChunk {
         let envelope: OutletStreamChunkEnvelope
         do {
             envelope = try JSONDecoder().decode(OutletStreamChunkEnvelope.self, from: data)
         } catch {
-            throw OutletError.protocolViolation(
-                msg: "malformed outlet stream chunk from bridge: \(error)",
-                code: "SCP-OUTLET-6100"
+            throw OutletError.localProtocolViolation(
+                "malformed outlet stream chunk from bridge: \(error)"
             )
         }
         guard let typeTag = envelope.payload["@type"]?.stringValue else {
-            throw OutletError.protocolViolation(
-                msg: "malformed outlet stream chunk from bridge: missing payload/@type",
-                code: "SCP-OUTLET-6100"
+            throw OutletError.localProtocolViolation(
+                "malformed outlet stream chunk from bridge: missing payload/@type"
             )
         }
         var variant = envelope.payload
@@ -350,29 +294,37 @@ struct ContextStreamBridge: OutletStreamNative {
         timeoutMs: UInt32?,
         estimatedChunkCount: UInt32?
     ) async throws -> String {
-        try await scp.inner.outletStreamOpen(
-            handle: handle,
-            outletId: outletId,
-            inputJson: inputJson,
-            callerDid: callerDid,
-            ucanToken: ucanToken,
-            proofTokens: proofTokens,
-            spendingUcan: spendingUcan,
-            timeoutMs: timeoutMs,
-            estimatedChunkCount: estimatedChunkCount
-        )
+        try await translatingOutletErrors {
+            try await scp.inner.outletStreamOpen(
+                handle: handle,
+                outletId: outletId,
+                inputJson: inputJson,
+                callerDid: callerDid,
+                ucanToken: ucanToken,
+                proofTokens: proofTokens,
+                spendingUcan: spendingUcan,
+                timeoutMs: timeoutMs,
+                estimatedChunkCount: estimatedChunkCount
+            )
+        }
     }
 
     func pollNext(handleId: String) async throws -> Data? {
-        try await scp.inner.outletStreamPollNext(handleId: handleId)
+        try await translatingOutletErrors {
+            try await scp.inner.outletStreamPollNext(handleId: handleId)
+        }
     }
 
     func grantCredit(handleId: String, callerDid: String, grant: UInt32) async throws {
-        try await scp.inner.outletStreamGrantCredit(handleId: handleId, callerDid: callerDid, grant: grant)
+        try await translatingOutletErrors {
+            try await scp.inner.outletStreamGrantCredit(handleId: handleId, callerDid: callerDid, grant: grant)
+        }
     }
 
     func cancel(handleId: String, callerDid: String) async throws {
-        try await scp.inner.outletStreamCancel(handleId: handleId, callerDid: callerDid)
+        try await translatingOutletErrors {
+            try await scp.inner.outletStreamCancel(handleId: handleId, callerDid: callerDid)
+        }
     }
 }
 
@@ -446,7 +398,7 @@ extension OutletStreamOpenParams: CustomStringConvertible, CustomDebugStringConv
 ///    chunks to the terminal and returns the executor's `End.aggregate`.
 ///
 /// A stream has a single consumer: driving it from two tasks concurrently throws
-/// ``OutletError/protocolViolation(msg:code:)`` on the second driver rather than
+/// ``OutletError/outletProtocolError(_:)`` (`protocol.violation`) on the second driver rather than
 /// silently splitting the chunk sequence between them. The handle is an `actor`,
 /// so the shared drain is serialized and the terminal cache is race-free.
 ///
@@ -455,8 +407,10 @@ extension OutletStreamOpenParams: CustomStringConvertible, CustomDebugStringConv
 /// first iteration, ``aggregate()``, or ``grantCredit(_:)`` (a grant needs a
 /// live stream). ``cancel()`` on a never-opened handle is a local no-op close —
 /// it does NOT open the stream (no escrow reservation / admission slot) just to
-/// cancel it. Open-time and mid-drain bridge rejections surface as the matching
-/// typed ``ScpError`` on the first await / iteration / control call.
+/// cancel it. Open-time and mid-drain bridge rejections surface on the first
+/// await / iteration / control call: a rejection coded `SCP-OUTLET-6100..6179`
+/// as the matching ``OutletError`` case, every other one as the bridge's typed
+/// ``ScpError``.
 public actor InvocationHandle {
     private let bridge: any OutletStreamNative
     private let params: OutletStreamOpenParams
@@ -476,12 +430,12 @@ public actor InvocationHandle {
     /// Captured terminal state, read back by ``aggregate()``.
     private var aggregateResult: Aggregate?
     private var terminalError: ScpError?
-    /// Captured ``OutletError/streamGap(msg:code:)`` terminal, re-thrown by a
+    /// Captured ``OutletError/outletExecutionError(_:)`` (`execution.stream-gap`) terminal, re-thrown by a
     /// re-``aggregate()`` after a gap closed the drain.
     private var streamGapError: OutletError?
     /// §5.4.5 receiver-side monotonicity cursor: the sequence the NEXT chunk
     /// must carry. Strictly monotonic per `request_id`, starting at 0; a chunk
-    /// whose sequence differs is a ``OutletError/streamGap(msg:code:)``
+    /// whose sequence differs is a ``OutletError/outletExecutionError(_:)`` (`execution.stream-gap`)
     /// (defense-in-depth — same-context streams never gap over their lossless
     /// ordered channel).
     private var expectedSequence: UInt64 = 0
@@ -539,11 +493,10 @@ public actor InvocationHandle {
             return nil
         }
         if draining {
-            throw OutletError.protocolViolation(
-                msg: "InvocationHandle is already being drained by another consumer; "
+            throw OutletError.localProtocolViolation(
+                "InvocationHandle is already being drained by another consumer; "
                     + "an outlet stream has a single shared drain — do not iterate or "
-                    + "aggregate it from two tasks concurrently",
-                code: "SCP-OUTLET-6100"
+                    + "aggregate it from two tasks concurrently"
             )
         }
         draining = true
@@ -565,10 +518,9 @@ public actor InvocationHandle {
             // The check spans all chunk kinds (Data/Progress/End/Error) since
             // sequences are strictly monotonic across them.
             closed = true
-            let gap = OutletError.streamGap(
-                msg: "outlet stream sequence gap: expected \(expectedSequence), "
-                    + "got \(chunk.sequence) (§5.4.5)",
-                code: "SCP-OUTLET-6131"
+            let gap = OutletError.localStreamGap(
+                "outlet stream sequence gap: expected \(expectedSequence), "
+                    + "got \(chunk.sequence) (§5.4.5)"
             )
             streamGapError = gap
             // Best-effort receiver cancel: the StreamGap is the reported
@@ -601,7 +553,7 @@ public actor InvocationHandle {
     /// the captured ``Aggregate`` is returned without re-draining. A terminal
     /// `Error` chunk throws the typed ``ScpError/Outlet(msg:code:)`` it carried;
     /// a stream that ends without an `End` chunk throws
-    /// ``OutletError/protocolViolation(msg:code:)``.
+    /// ``OutletError/outletProtocolError(_:)`` (`protocol.violation`).
     ///
     /// The returned `value` matches the outlet's `aggregate_schema`: conformance
     /// is enforced executor-side at `End` emission (§5.4.5), so the SDK surfaces
@@ -618,9 +570,8 @@ public actor InvocationHandle {
             throw terminalError
         }
         guard let aggregateResult else {
-            throw OutletError.protocolViolation(
-                msg: "outlet stream closed without an End chunk",
-                code: "SCP-OUTLET-6100"
+            throw OutletError.localProtocolViolation(
+                "outlet stream closed without an End chunk"
             )
         }
         return aggregateResult
@@ -639,15 +590,16 @@ public actor InvocationHandle {
     /// Opens the stream first if it is not yet open (a grant needs a live
     /// stream).
     ///
-    /// - Throws: ``OutletError/streamAlreadyClosed(msg:code:)`` if the stream
-    ///   has already reached a terminal chunk; otherwise the bridge's typed
-    ///   ``ScpError`` (e.g. `SCP-PERM-3001` for a non-invoker caller, or an
-    ///   escrow `InsufficientFunds` / `EscrowOverflow`).
+    /// - Throws: ``OutletError/outletProtocolError(_:)`` (`protocol.stream-already-closed`) if the stream
+    ///   has already reached a terminal chunk; otherwise the bridge's
+    ///   rejection, as an ``OutletError`` for a code in `SCP-OUTLET-6100..6179`
+    ///   (an escrow `economic.insufficient-funds` or `economic.escrow-overflow`
+    ///   is ``OutletError/outletEconomicError(_:)``) and as the typed
+    ///   ``ScpError`` otherwise (`SCP-PERM-3001` for a non-invoker caller).
     public func grantCredit(_ credit: Credit) async throws {
         if closed {
-            throw OutletError.streamAlreadyClosed(
-                msg: "cannot grant credit: the outlet stream has already closed",
-                code: "SCP-OUTLET-6100"
+            throw OutletError.localStreamAlreadyClosed(
+                "cannot grant credit: the outlet stream has already closed"
             )
         }
         let id = try await ensureOpen()
@@ -666,14 +618,13 @@ public actor InvocationHandle {
     /// reserves escrow / an admission slot (and never surfaces an open-time
     /// rejection) just to tear the stream down.
     ///
-    /// - Throws: ``OutletError/streamAlreadyClosed(msg:code:)`` if the stream
+    /// - Throws: ``OutletError/outletProtocolError(_:)`` (`protocol.stream-already-closed`) if the stream
     ///   has already reached a terminal chunk; otherwise the bridge's typed
     ///   ``ScpError`` (e.g. `SCP-PERM-3001` for a non-invoker caller).
     public func cancel() async throws {
         if closed {
-            throw OutletError.streamAlreadyClosed(
-                msg: "cannot cancel: the outlet stream has already closed",
-                code: "SCP-OUTLET-6100"
+            throw OutletError.localStreamAlreadyClosed(
+                "cannot cancel: the outlet stream has already closed"
             )
         }
         guard let id = handleId else {
@@ -686,7 +637,7 @@ public actor InvocationHandle {
 
     /// Signs and sends an `OutletCancel` through the bridge (§5.4.5). The single
     /// bridge cancel round-trip shared by the public ``cancel()`` and the
-    /// drain's ``OutletError/streamGap(msg:code:)`` teardown, so both cancel
+    /// drain's ``OutletError/outletExecutionError(_:)`` (`execution.stream-gap`) teardown, so both cancel
     /// through the identical signed path.
     private func sendCancel(_ id: String) async throws {
         try await bridge.cancel(handleId: id, callerDid: params.callerDid)
@@ -701,7 +652,7 @@ extension InvocationHandle: AsyncSequence {
     /// A single-consumer async iterator over the SHARED drain. Every iterator
     /// created from a handle drives the same underlying stream (there is no
     /// cold, re-executing sequence) — draining from two of them concurrently
-    /// throws ``OutletError/protocolViolation(msg:code:)`` on the second driver.
+    /// throws ``OutletError/outletProtocolError(_:)`` (`protocol.violation`) on the second driver.
     public struct AsyncIterator: AsyncIteratorProtocol {
         let handle: InvocationHandle
 
@@ -856,25 +807,29 @@ struct ContextSagaStreamBridge: StreamingSagaNative {
     let sourceHandle: ContextHandle
 
     func openSaga(_ params: StreamingSagaOpenParams) async throws -> String {
-        try await scp.outletStreamingSagaOpen(
-            sourceHandle: sourceHandle,
-            targetContextId: params.targetContextId,
-            callerDid: params.callerDid,
-            outletRegistrationId: params.outletId,
-            inputJson: params.inputJson,
-            assertedNonceHex: params.assertedNonceHex,
-            timestampMs: params.timestampMs,
-            chainDepth: params.chainDepth,
-            ucanToken: params.ucanToken,
-            proofTokens: params.proofTokens,
-            ucanProofId: params.ucanProofId,
-            timeoutMs: params.timeoutMs,
-            estimatedChunkCount: params.estimatedChunkCount
-        )
+        try await translatingOutletErrors {
+            try await scp.outletStreamingSagaOpen(
+                sourceHandle: sourceHandle,
+                targetContextId: params.targetContextId,
+                callerDid: params.callerDid,
+                outletRegistrationId: params.outletId,
+                inputJson: params.inputJson,
+                assertedNonceHex: params.assertedNonceHex,
+                timestampMs: params.timestampMs,
+                chainDepth: params.chainDepth,
+                ucanToken: params.ucanToken,
+                proofTokens: params.proofTokens,
+                ucanProofId: params.ucanProofId,
+                timeoutMs: params.timeoutMs,
+                estimatedChunkCount: params.estimatedChunkCount
+            )
+        }
     }
 
     func pollNext(sagaId: String) async throws -> Data? {
-        try await scp.outletStreamingSagaPollNext(sagaId: sagaId)
+        try await translatingOutletErrors {
+            try await scp.outletStreamingSagaPollNext(sagaId: sagaId)
+        }
     }
 }
 
@@ -971,7 +926,7 @@ extension StreamingSagaOpenParams: CustomStringConvertible, CustomDebugStringCon
 ///
 /// The handle is single-consumer: a concurrent second drive is DETECTED and
 /// rejected on the common path (the `draining` guard is held across the poll
-/// await) with ``OutletError/protocolViolation(msg:code:)``. Callers MUST NOT
+/// await) with ``OutletError/outletProtocolError(_:)`` (`protocol.violation`). Callers MUST NOT
 /// share a handle across tasks — the guard is released between chunks, so this
 /// reliably catches the common concurrent-drive footgun but is not a hard
 /// concurrency barrier. The handle is an `actor`, so each drain step and the
@@ -995,13 +950,13 @@ public actor StreamingSagaHandle {
     /// Captured terminal state, read back by ``aggregate()``.
     private var aggregateResult: Aggregate?
     private var terminalError: ScpError?
-    /// Captured ``OutletError/streamGap(msg:code:)`` terminal, re-thrown by a
+    /// Captured ``OutletError/outletExecutionError(_:)`` (`execution.stream-gap`) terminal, re-thrown by a
     /// re-``aggregate()`` after a gap closed the drain.
     private var streamGapError: OutletError?
     /// §5.4.5 receiver-side monotonicity cursor: the sequence the NEXT chunk must
     /// carry. The bridge forwards A's operator-signed chunks VERBATIM over a
     /// lossless ordered channel (no re-sequencing), so a non-contiguous sequence
-    /// is a ``OutletError/streamGap(msg:code:)`` (defense-in-depth). There is no
+    /// is a ``OutletError/outletExecutionError(_:)`` (`execution.stream-gap`) (defense-in-depth). There is no
     /// live cancel plane, so the gap is a purely local terminal — the SDK does
     /// NOT sign a receiver cancel (unlike the same-context handle).
     private var expectedSequence: UInt64 = 0
@@ -1052,11 +1007,10 @@ public actor StreamingSagaHandle {
             return nil
         }
         if draining {
-            throw OutletError.protocolViolation(
-                msg: "StreamingSagaHandle is already being drained by another consumer; a "
+            throw OutletError.localProtocolViolation(
+                "StreamingSagaHandle is already being drained by another consumer; a "
                     + "cross-context streaming saga has a single shared drain — do not iterate "
-                    + "or aggregate it from two tasks concurrently",
-                code: "SCP-OUTLET-6100"
+                    + "or aggregate it from two tasks concurrently"
             )
         }
         draining = true
@@ -1077,10 +1031,9 @@ public actor StreamingSagaHandle {
             // — mark closed and throw WITHOUT returning the offending chunk and
             // WITHOUT a bridge cancel round-trip.
             closed = true
-            let gap = OutletError.streamGap(
-                msg: "cross-context streaming-saga sequence gap: expected \(expectedSequence), "
-                    + "got \(chunk.sequence) (§5.4.5)",
-                code: "SCP-OUTLET-6131"
+            let gap = OutletError.localStreamGap(
+                "cross-context streaming-saga sequence gap: expected \(expectedSequence), "
+                    + "got \(chunk.sequence) (§5.4.5)"
             )
             streamGapError = gap
             throw gap
@@ -1109,7 +1062,7 @@ public actor StreamingSagaHandle {
     /// the captured ``Aggregate`` is returned without re-draining. A terminal
     /// `Error` chunk throws the typed ``ScpError/Outlet(msg:code:)`` it carried;
     /// a stream that ends without an `End` chunk throws
-    /// ``OutletError/protocolViolation(msg:code:)``.
+    /// ``OutletError/outletProtocolError(_:)`` (`protocol.violation`).
     public func aggregate() async throws -> Aggregate {
         while !closed {
             _ = try await drainNext()
@@ -1121,9 +1074,8 @@ public actor StreamingSagaHandle {
             throw terminalError
         }
         guard let aggregateResult else {
-            throw OutletError.protocolViolation(
-                msg: "cross-context streaming saga closed without an End chunk",
-                code: "SCP-OUTLET-6100"
+            throw OutletError.localProtocolViolation(
+                "cross-context streaming saga closed without an End chunk"
             )
         }
         return aggregateResult
@@ -1137,7 +1089,7 @@ extension StreamingSagaHandle: AsyncSequence {
 
     /// A single-consumer async iterator over the SHARED drain. Every iterator
     /// created from a handle drives the same underlying saga stream — draining
-    /// from two concurrently throws ``OutletError/protocolViolation(msg:code:)``
+    /// from two concurrently throws ``OutletError/outletProtocolError(_:)`` (`protocol.violation`)
     /// on the second driver.
     public struct AsyncIterator: AsyncIteratorProtocol {
         let handle: StreamingSagaHandle
@@ -1191,6 +1143,9 @@ public extension Context {
     ///
     /// - Spec section 6.2.4 / §5.4.5, ADR-049 §3a (SCP-OUT-047)
     func recoverStreamingSagaTruncatedClose(sagaId: String, callerDid: String) async throws {
-        try await scp.outletStreamingSagaRecoverTruncatedClose(sagaId: sagaId, callerDid: callerDid)
+        let scp = scp
+        try await translatingOutletErrors {
+            try await scp.outletStreamingSagaRecoverTruncatedClose(sagaId: sagaId, callerDid: callerDid)
+        }
     }
 }

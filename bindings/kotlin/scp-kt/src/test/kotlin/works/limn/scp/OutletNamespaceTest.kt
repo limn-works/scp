@@ -40,7 +40,7 @@ class OutletNamespaceTest {
             val bound = BoundNamespace(OutletRecordingNativeScp(returnedId = ""))
 
             val error =
-                assertFailsWith<ScpException.Outlet> {
+                assertFailsWith<OutletProtocolError> {
                     bound.outlets.register(outletDefinition(name = "weather", kind = OutletKind.QUERY))
                 }
 
@@ -84,7 +84,7 @@ class OutletNamespaceTest {
             val bound = BoundNamespace(OutletRecordingNativeScp(registered = malformed))
 
             for (outletId in malformed.keys) {
-                val error = assertFailsWith<ScpException.Outlet> { bound.outlets.get(OutletId(outletId)) }
+                val error = assertFailsWith<OutletProtocolError> { bound.outlets.get(OutletId(outletId)) }
                 assertEquals("SCP-OUTLET-6100", error.code, outletId)
             }
         }
@@ -96,7 +96,7 @@ class OutletNamespaceTest {
         assertEquals(ULong.MAX_VALUE, RegisteredOutlet.parseRegisteredAt("18446744073709551615"))
         val refused = listOf("", "-1", "+1", "01", "00", "1.5", "1e3", " 1", "1 ", "18446744073709551616", "\u0661")
         for (value in refused) {
-            val error = assertFailsWith<ScpException.Outlet>(value) { RegisteredOutlet.parseRegisteredAt(value) }
+            val error = assertFailsWith<OutletProtocolError>(value) { RegisteredOutlet.parseRegisteredAt(value) }
             assertEquals("SCP-OUTLET-6100", error.code, value)
         }
     }
@@ -143,7 +143,7 @@ class OutletNamespaceTest {
             val bound =
                 BoundNamespace(OutletRecordingNativeScp(listed = listOf(termsObject("outlet-1").toString(), "{}")))
 
-            val error = assertFailsWith<ScpException.Outlet> { bound.outlets.list() }
+            val error = assertFailsWith<OutletProtocolError> { bound.outlets.list() }
 
             assertEquals("SCP-OUTLET-6100", error.code)
         }

@@ -10,7 +10,6 @@
 package works.limn.scp
 
 import kotlinx.coroutines.test.runTest
-import uniffi.scp.ScpException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -53,7 +52,7 @@ class OutletSubNamespacesTest {
             val bound = BoundNamespace(OutletRecordingNativeScp(returnedId = ""))
 
             val error =
-                assertFailsWith<ScpException.Outlet> {
+                assertFailsWith<OutletProtocolError> {
                     bound.outlets.sessions.open(OutletId("outlet-1"), ContextId("ctx-source"))
                 }
 

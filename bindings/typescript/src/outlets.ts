@@ -19,7 +19,7 @@ import {
   mapBridgeError,
   mapSagaError,
   OutletError,
-  ProtocolError,
+  OutletProtocolError,
   StreamAlreadyClosed,
   StreamGap,
   ValidationError,
@@ -34,6 +34,20 @@ import type {
   SagaResult,
   TestVector,
 } from "./types";
+
+/**
+ * The Protocol-class `SCP-OUTLET-6100` `protocol.violation` error (spec 05
+ * §5.4.4) the SDK raises for a bridge reply or a stream drain that breaks the
+ * outlet protocol.
+ */
+function protocolViolation(message: string): OutletProtocolError {
+  return new OutletProtocolError({
+    message,
+    code: "SCP-OUTLET-6100",
+    slug: "protocol.violation",
+    retry: { policy: "Never" },
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Outlet definition builder
@@ -310,16 +324,12 @@ export class OutletStreamChunk {
     try {
       obj = JSON.parse(new TextDecoder().decode(raw));
     } catch (cause) {
-      throw new OutletError(
+      throw protocolViolation(
         `malformed outlet stream chunk from bridge: ${(cause as Error)?.message ?? String(cause)}`,
-        "SCP-OUTLET-6100",
       );
     }
     if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
-      throw new OutletError(
-        "malformed outlet stream chunk from bridge: expected an object",
-        "SCP-OUTLET-6100",
-      );
+      throw protocolViolation("malformed outlet stream chunk from bridge: expected an object");
     }
     const record = obj as Record<string, unknown>;
     const payload = record.payload;
@@ -329,10 +339,7 @@ export class OutletStreamChunk {
       Array.isArray(payload) ||
       !("@type" in payload)
     ) {
-      throw new OutletError(
-        "malformed outlet stream chunk from bridge: missing payload/@type",
-        "SCP-OUTLET-6100",
-      );
+      throw protocolViolation("malformed outlet stream chunk from bridge: missing payload/@type");
     }
     const payloadRecord = payload as Record<string, unknown>;
     const variant: Record<string, unknown> = {};
@@ -403,7 +410,7 @@ interface StreamOpenParams {
  *
  * A stream has a single consumer: driving it from two async contexts
  * concurrently (two `for await` loops, or `await` racing iteration) rejects
- * with {@link ProtocolError} on the second driver rather than silently
+ * with {@link OutletProtocolError} on the second driver rather than silently
  * splitting the chunk sequence between them.
  *
  * Two control-plane methods extend the handle: {@link grantCredit} and
@@ -494,7 +501,7 @@ export class InvocationHandle implements PromiseLike<Aggregate>, AsyncIterable<O
       return { done: true, value: undefined };
     }
     if (this.#draining) {
-      throw new ProtocolError(
+      throw protocolViolation(
         "InvocationHandle is already being drained by another consumer; an outlet " +
           "stream has a single shared drain — do not iterate or await it from two " +
           "async contexts concurrently",
@@ -581,7 +588,7 @@ export class InvocationHandle implements PromiseLike<Aggregate>, AsyncIterable<O
    * iteration), the captured `Aggregate` is returned without re-draining. A
    * terminal `Error` chunk rejects with the typed {@link OutletError} it
    * carried; a stream that ends without an `End` chunk rejects with
-   * {@link ProtocolError}.
+   * {@link OutletProtocolError}.
    *
    * The resolved `value` matches the outlet's `aggregate_schema`: conformance
    * is enforced executor-side at `End` emission (§5.4.5), so the SDK surfaces
@@ -599,7 +606,7 @@ export class InvocationHandle implements PromiseLike<Aggregate>, AsyncIterable<O
       throw this.#error;
     }
     if (this.#aggregate === null) {
-      throw new ProtocolError("outlet stream closed without an End chunk");
+      throw protocolViolation("outlet stream closed without an End chunk");
     }
     return this.#aggregate;
   }
@@ -784,13 +791,45 @@ export function sessionId(raw: string): SessionId {
   return requireIdText("SessionId", raw) as SessionId;
 }
 
+/**
+ * A message-catalog key (spec 05 §5.4.4; Rust `CatalogKey`). A branded
+ * `string`: the compiler refuses a raw string where a `CatalogKey` belongs.
+ * Build one with {@link catalogKey}.
+ */
+export type CatalogKey = string & { readonly __brand: "CatalogKey" };
+
+/** The catalog-key regex of Rust `CatalogKey::try_new`. */
+const CATALOG_KEY_PATTERN = /^[a-z][a-z0-9-]{0,63}(\.[a-z][a-z0-9-]{0,63})*$/;
+
+/** Rust `CATALOG_KEY_MAX_BYTES`: the byte cap on a catalog key of any segment count. */
+const CATALOG_KEY_MAX_BYTES = 256;
+
+/**
+ * Wraps `raw` as a {@link CatalogKey}, accepting exactly what Rust
+ * `CatalogKey::try_new` accepts: the regex
+ * `^[a-z][a-z0-9-]{0,63}(\.[a-z][a-z0-9-]{0,63})*$` and at most 256 bytes.
+ * The regex admits only ASCII, so the string length is the byte length.
+ *
+ * @throws {ValidationError} `SCP-VALID-7001` for any other value.
+ */
+export function catalogKey(raw: string): CatalogKey {
+  if (
+    typeof raw !== "string" ||
+    raw.length > CATALOG_KEY_MAX_BYTES ||
+    !CATALOG_KEY_PATTERN.test(raw)
+  ) {
+    throw new ValidationError(
+      `CatalogKey must match ^[a-z][a-z0-9-]{0,63}(\\.[a-z][a-z0-9-]{0,63})*$ and be at most ${CATALOG_KEY_MAX_BYTES} bytes, got ${JSON.stringify(String(raw)).slice(0, 80)}`,
+      "SCP-VALID-7001",
+    );
+  }
+  return raw as CatalogKey;
+}
+
 /** Refuses a bridge-returned id that is not a non-empty string with `SCP-OUTLET-6100`. */
 function bridgeIdText(kind: string, raw: unknown): string {
   if (typeof raw !== "string" || raw.length === 0) {
-    throw new OutletError(
-      `malformed ${kind} from bridge: expected a non-empty string`,
-      "SCP-OUTLET-6100",
-    );
+    throw protocolViolation(`malformed ${kind} from bridge: expected a non-empty string`);
   }
   return raw;
 }
@@ -1005,10 +1044,7 @@ export interface RegisteredOutlet {
 
 /** Builds the error a malformed terms object from the bridge raises. */
 function malformedTerms(detail: string): OutletError {
-  return new OutletError(
-    `malformed outlet registration terms from bridge: ${detail}`,
-    "SCP-OUTLET-6100",
-  );
+  return protocolViolation(`malformed outlet registration terms from bridge: ${detail}`);
 }
 
 /** Reads a string field of `terms`, refusing a missing or mistyped one. */
@@ -1594,7 +1630,7 @@ interface StreamingSagaOpenParams {
  *
  * The handle is single-consumer: a concurrent second drive is DETECTED and
  * rejected on the common path (the `#draining` guard is held across the poll)
- * with {@link ProtocolError}. Callers MUST NOT share a handle across async
+ * with {@link OutletProtocolError}. Callers MUST NOT share a handle across async
  * contexts — the guard is released between chunks, so this reliably catches the
  * common concurrent-drive footgun but is not a hard concurrency barrier.
  *
@@ -1691,7 +1727,7 @@ export class StreamingSagaHandle
       return { done: true, value: undefined };
     }
     if (this.#draining) {
-      throw new ProtocolError(
+      throw protocolViolation(
         "StreamingSagaHandle is already being drained by another consumer; a " +
           "cross-context streaming saga has a single shared drain — do not iterate " +
           "or await it from two async contexts concurrently",
@@ -1767,7 +1803,7 @@ export class StreamingSagaHandle
    * Idempotent: if the stream has already been drained (by `await` or by full
    * iteration), the captured `Aggregate` is returned without re-draining. A
    * terminal `Error` chunk rejects with the typed {@link OutletError} it carried;
-   * a stream that ends without an `End` chunk rejects with {@link ProtocolError}.
+   * a stream that ends without an `End` chunk rejects with {@link OutletProtocolError}.
    */
   async aggregate(): Promise<Aggregate> {
     while (!this.#closed) {
@@ -1780,7 +1816,7 @@ export class StreamingSagaHandle
       throw this.#error;
     }
     if (this.#aggregate === null) {
-      throw new ProtocolError("cross-context streaming saga closed without an End chunk");
+      throw protocolViolation("cross-context streaming saga closed without an End chunk");
     }
     return this.#aggregate;
   }

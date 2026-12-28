@@ -137,8 +137,9 @@ final class OutletStreamingSagaTests: XCTestCase {
         do {
             _ = try await handle.aggregate()
             XCTFail("expected a StreamGap for a non-contiguous sequence")
-        } catch let OutletError.streamGap(_, code) {
-            XCTAssertEqual(code, "SCP-OUTLET-6131")
+        } catch let OutletError.outletExecutionError(info) {
+            XCTAssertEqual(info.code, "SCP-OUTLET-6131")
+            XCTAssertEqual(info.slug, "execution.stream-gap")
         }
     }
 
@@ -148,8 +149,9 @@ final class OutletStreamingSagaTests: XCTestCase {
         do {
             _ = try await handle.aggregate()
             XCTFail("expected protocolViolation for a stream that closed without End")
-        } catch let OutletError.protocolViolation(_, code) {
-            XCTAssertEqual(code, "SCP-OUTLET-6100")
+        } catch let OutletError.outletProtocolError(info) {
+            XCTAssertEqual(info.code, "SCP-OUTLET-6100")
+            XCTAssertEqual(info.slug, "protocol.violation")
         }
     }
 
@@ -194,7 +196,7 @@ final class OutletStreamingSagaTests: XCTestCase {
         do {
             _ = try await handle.aggregate()
             XCTFail("expected a concurrent second drain to throw protocolViolation")
-        } catch OutletError.protocolViolation {
+        } catch let OutletError.outletProtocolError(info) where info.slug == "protocol.violation" {
             // expected
         }
         await gate.release()
