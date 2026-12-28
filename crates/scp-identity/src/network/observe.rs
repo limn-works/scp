@@ -40,6 +40,11 @@ pub struct SelfObservation {
     /// Every event of the controller's own retained log that R3's check
     /// order discards. The SDK alerted on each and republishes none of them.
     pub discarded_own: Vec<DiscardedOwnEvent>,
+    /// The error that stopped the pass's re-publication, such as a store
+    /// record that cannot be read or written; the entries observed before
+    /// it stay in `entries`, and a chain the re-publication did not reach
+    /// keeps `republished` absent. `observe` alone always leaves it `None`.
+    pub republish_failure: Option<IdentityError>,
 }
 
 /// An event of the controller's own retained log that R3's check order
@@ -656,6 +661,7 @@ where
         Ok(SelfObservation {
             entries,
             discarded_own,
+            republish_failure: None,
         })
     }
 }

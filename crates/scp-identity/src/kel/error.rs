@@ -1,10 +1,10 @@
 //! The identity error of the key-event-log identity model
 //! (`03-identity.md` §3.10.10).
 //!
-//! The type carries twenty-seven variants and no others. Their codes take
+//! The type carries twenty-eight variants and no others. Their codes take
 //! `SCP-IDENT-1100` through `SCP-IDENT-1122`, where `SCP-IDENT-1105` is
 //! reserved and names no variant, `SCP-IDENT-1133` through
-//! `SCP-IDENT-1136`, and `SCP-IDENT-1138`. `SCP-IDENT-1123` through
+//! `SCP-IDENT-1136`, and `SCP-IDENT-1138` and `SCP-IDENT-1139`. `SCP-IDENT-1123` through
 //! `SCP-IDENT-1126` are retired and never reused, and `SCP-IDENT-1127`
 //! through `SCP-IDENT-1132` and `SCP-IDENT-1137` belong to variants other
 //! stories add. The superseded `did:dht` model's error is
@@ -276,6 +276,21 @@ pub enum IdentityError {
     /// the SDK does not start (`09-security-model.md` §9.6.4).
     #[error("the build's NODE_LIST_POINTER breaks a bootstrap rule; no node network is built")]
     ReleasePointerRefused,
+
+    /// SCP-IDENT-1139. `publish_service_record` was handed a record whose
+    /// sequence `offered` is below the retained record's `held`, or equals
+    /// it with other bytes, which readers would refuse as an equivocation,
+    /// so the SDK retained and published nothing (`03-identity.md`
+    /// §3.10.10).
+    #[error(
+        "the service record at sequence {offered} is not newer than the retained one at {held}"
+    )]
+    ServiceRecordNotNewer {
+        /// The retained record's sequence.
+        held: u64,
+        /// The handed record's sequence.
+        offered: u64,
+    },
 }
 
 /// Why [`Identity::create`](super::Identity::create) failed
@@ -406,6 +421,7 @@ impl IdentityError {
             Self::NextSetConfigMismatch { .. } => "SCP-IDENT-1135",
             Self::NodeUnreachable => "SCP-IDENT-1136",
             Self::ReleasePointerRefused => "SCP-IDENT-1138",
+            Self::ServiceRecordNotNewer { .. } => "SCP-IDENT-1139",
         }
     }
 }
@@ -458,6 +474,10 @@ mod tests {
             IdentityError::NextSetConfigMismatch { member: 1 },
             IdentityError::NodeUnreachable,
             IdentityError::ReleasePointerRefused,
+            IdentityError::ServiceRecordNotNewer {
+                held: 2,
+                offered: 1,
+            },
         ]
     }
 
@@ -489,12 +509,13 @@ mod tests {
             | IdentityError::BackupNotConfirmed { .. }
             | IdentityError::NextSetConfigMismatch { .. }
             | IdentityError::NodeUnreachable
-            | IdentityError::ReleasePointerRefused => 27,
+            | IdentityError::ReleasePointerRefused
+            | IdentityError::ServiceRecordNotNewer { .. } => 28,
         }
     }
 
     /// The codes are 1100 to 1122 without the reserved 1105, 1133 to 1136,
-    /// and 1138; the codes between belong to variants other stories add.
+    /// 1138 and 1139; the codes between belong to variants other stories add.
     #[test]
     fn codes_are_the_registered_set() {
         let variants = every_variant();
@@ -504,7 +525,7 @@ mod tests {
         let expected: Vec<String> = (1100..=1122)
             .filter(|n| *n != 1105)
             .chain(1133..=1136)
-            .chain(std::iter::once(1138))
+            .chain(1138..=1139)
             .map(|n| format!("SCP-IDENT-{n}"))
             .collect();
         assert_eq!(codes, expected);

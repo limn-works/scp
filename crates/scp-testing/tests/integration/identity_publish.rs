@@ -15,9 +15,10 @@ use scp_did::{
     CustodyType, DID, EntryRole, Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole, NodeUrl,
 };
 use scp_identity::backend::IdentityBackend;
+use scp_identity::kel::IdentityError;
 use scp_identity::network::{
-    ChainRelation, EntryReach, EntryResult, NodeNetwork, NotSentReason, PublishOutcome,
-    WellKnownSource, publish_until_accepted,
+    ChainRelation, EntryReach, EntryResult, NodeNetwork, NotSentReason, PublishDeadlines,
+    PublishOutcome, WellKnownSource, publish_until_accepted,
 };
 use scp_kel::constants::MAX_EVENTS_PER_FRAME;
 use scp_kel::{
@@ -25,6 +26,7 @@ use scp_kel::{
     SignerGroup, encode_preimage, node_list_routing_id, routing_id,
 };
 use scp_node::public_records::PublicRecordTerms;
+use scp_platform::Storage;
 use scp_platform::encrypting_adapter::EncryptingAdapter;
 use scp_platform::in_memory::InMemoryStorage;
 use scp_protocol::context::chain::{RecordSigRequest, RecordSigRequestConfig, SigningAssignment};
@@ -34,15 +36,15 @@ use scp_protocol::context::submission::HeldGenesis;
 use scp_protocol::crypto::anchored_key::FreshState;
 use scp_protocol::identity::attestation::{
     ATTESTATION_TYPE_IDENTITY_LINK, AttestationClaim, AttestationEvidence, IdentityLinkAttestation,
-    VerificationMethod,
+    registry_verification_method,
 };
-use scp_protocol::identity::attestation_p256::{identity_link_digest, verify_identity_link_p256};
+use scp_protocol::identity::attestation_p256::identity_link_digest;
 use scp_protocol::node::{
-    IDENTITY_LINK_ATTESTATION_TYPE, NodeListConfig, NodeListPointer, NodeListPointerConfig,
-    NodeListRecord, NodeListSource, NodePublisher, PageBlob, PageQuery, PublishAnswer, RetryTimer,
-    ServiceEntry, ServiceRecord, ServiceRecordVerdict, SignedServiceRecord, decode_key_event_frame,
-    encode_key_event_frame, encode_service_record, encode_service_record_frame,
-    identity_link_entries,
+    IDENTITY_LINK_ATTESTATION_TYPE, IdentityLinkError, NodeListConfig, NodeListPointer,
+    NodeListPointerConfig, NodeListRecord, NodeListSource, NodePublisher, PageBlob, PageQuery,
+    PublishAnswer, RetryTimer, ServiceEntry, ServiceRecord, ServiceRecordVerdict,
+    SignedServiceRecord, decode_key_event_frame, encode_key_event_frame, encode_service_record,
+    encode_service_record_frame, identity_link_entries, verify_identity_link_entry,
 };
 use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key, point};
 use scp_protocol::trust::attestation::RevocationStatus;
@@ -206,12 +208,17 @@ fn did_routing(log: &Identity) -> [u8; 32] {
 /// The `.well-known/scp` documents a test declares per node URL.
 type Documents = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
+/// The wait a test puts before each PUBLISH to a node URL.
+type Delays = Arc<Mutex<HashMap<String, Duration>>>;
+
 /// `NodeReader` as the network's three ports, with the `.well-known/scp`
 /// document of a node a test names replaced, because a loopback `ws` node
-/// serves none.
+/// serves none, and each PUBLISH to a node a test slows sent after its
+/// wait.
 struct Port {
     reader: NodeReader,
     documents: Documents,
+    delays: Delays,
 }
 
 impl NodeListSource for Port {
@@ -258,7 +265,19 @@ impl NodePublisher for Port {
         routing_id: [u8; 32],
         blob: Vec<u8>,
     ) -> impl Future<Output = Result<PublishAnswer, Self::PublishError>> + Send {
-        self.reader.publish_retained(url, routing_id, blob)
+        let delay = self
+            .delays
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(url.as_str())
+            .copied();
+        let publish = self.reader.publish_retained(url, routing_id, blob);
+        async move {
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            publish.await
+        }
     }
 }
 
@@ -271,7 +290,9 @@ struct Setup {
     bootstrap: AdversarialNode,
     ctx: Ctx,
     net: Network,
+    store: Store,
     documents: Documents,
+    delays: Delays,
     pointer: NodeListPointer,
     configured: Vec<NodeUrl>,
 }
@@ -316,6 +337,14 @@ impl Setup {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(url.as_str().to_owned(), document.as_bytes().to_vec());
     }
+
+    /// Puts `delay` before each PUBLISH the network sends `url`.
+    fn slow(&self, url: &NodeUrl, delay: Duration) {
+        self.delays
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(url.as_str().to_owned(), delay);
+    }
 }
 
 async fn network(configured: &[NodeUrl], pointer: NodeListPointer) -> TestResult<Network> {
@@ -328,6 +357,7 @@ async fn network(configured: &[NodeUrl], pointer: NodeListPointer) -> TestResult
         Port {
             reader: NodeReader::new(client(configured.to_vec())),
             documents: Arc::new(Mutex::new(HashMap::new())),
+            delays: Arc::new(Mutex::new(HashMap::new())),
         },
         pointer,
     )
@@ -354,11 +384,13 @@ async fn setup(listed: &[NodeUrl], unlisted: &[NodeUrl]) -> TestResult<Setup> {
         Zeroizing::new([3; 32]),
     ));
     let documents: Documents = Arc::new(Mutex::new(HashMap::new()));
+    let delays: Delays = Arc::new(Mutex::new(HashMap::new()));
     let net = NodeNetwork::with_pointer(
-        store,
+        Arc::clone(&store),
         Port {
             reader: NodeReader::new(client(configured.clone())),
             documents: Arc::clone(&documents),
+            delays: Arc::clone(&delays),
         },
         pointer.clone(),
     )
@@ -367,7 +399,9 @@ async fn setup(listed: &[NodeUrl], unlisted: &[NodeUrl]) -> TestResult<Setup> {
         bootstrap,
         ctx,
         net,
+        store,
         documents,
+        delays,
         pointer,
         configured,
     };
@@ -463,9 +497,12 @@ async fn publish_segments_the_chain_to_every_entry() -> TestResult {
 /// A `KeyState` the operational key signed, which R3 discards because the
 /// root signs every establishment event: the node answers `4044`, the
 /// publisher's own check discards it, and the entry is not recorded
-/// non-conforming, so a later cycle sends it again.
+/// non-conforming. The discard is terminal (§3.10.5): the next cycle sends
+/// nothing, reads `NotSent { OwnEventDiscarded }` and reports the event
+/// again, and the retry driver returns on its first cycle without waiting.
 ///
-/// Mutant: record a node non-conforming on every `4044`.
+/// Mutants: record a node non-conforming on every `4044`; re-send a
+/// discarded own event; retry a cycle that reports one.
 #[tokio::test]
 async fn publish_reports_an_event_the_operational_key_signed() -> TestResult {
     let log = subject()?;
@@ -491,10 +528,41 @@ async fn publish_reports_an_event_the_operational_key_signed() -> TestResult {
     let again = setup.net.publish(&log.identifier, &chain).await?;
     assert_eq!(
         result_of(&again, &serving.url()),
-        Some(EntryResult::Failed { code: 4044 })
+        Some(EntryResult::NotSent {
+            reason: NotSentReason::OwnEventDiscarded
+        })
     );
-    assert_eq!(serving.publishes_received(), before + 1);
+    assert_eq!(again.discarded_own, outcome.discarded_own);
+    assert_eq!(serving.publishes_received(), before);
+    let timer = Waits::default();
+    let driven =
+        publish_until_accepted(&setup.net, &log.identifier, &chain, &timer, |_| {}).await?;
+    assert_eq!(driven.discarded_own, outcome.discarded_own);
+    assert!(
+        timer
+            .waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    );
+    assert_eq!(serving.publishes_received(), before);
     Ok(())
+}
+
+/// A timer that records each wait and returns at once.
+#[derive(Default)]
+struct Waits {
+    waits: Mutex<Vec<Duration>>,
+}
+
+impl RetryTimer for Waits {
+    fn wait(&self, delay: Duration) -> impl Future<Output = ()> + Send {
+        self.waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(delay);
+        std::future::ready(())
+    }
 }
 
 /// A chain whose second unit carries sequence 2 is refused before any
@@ -661,6 +729,45 @@ async fn publish_sends_nothing_past_a_declared_ceiling() -> TestResult {
         result_of(&outcome, &open.url()),
         Some(EntryResult::Accepted)
     );
+    Ok(())
+}
+
+/// An entry declaring a one-event frame ceiling that answers each PUBLISH
+/// just inside the request deadline passes the entry deadline before its
+/// sixth frame and reads `Unreachable`, while the other entry of the same
+/// cycle accepts the chain (§3.10.5).
+///
+/// Mutant: bound each frame and leave the entry's run unbounded.
+#[tokio::test]
+async fn a_slow_entry_ends_unreachable_at_the_entry_deadline() -> TestResult {
+    let log = rotated(5)?;
+    let slow = node(NodePolicy::Honest).await?;
+    let honest = node(NodePolicy::Honest).await?;
+    let mut setup = setup(&[slow.url(), honest.url()], &[]).await?;
+    setup.net = setup.net.with_publish_deadlines(PublishDeadlines {
+        request: Duration::from_millis(1_500),
+        entry: Duration::from_secs(4),
+    });
+    let widest = log.units().iter().map(Vec::len).max().ok_or("no event")?;
+    let ceiling = scp_protocol::node::KEY_EVENT_FRAME_OVERHEAD + widest;
+    setup.declare(
+        &slow.url(),
+        &format!(r#"{{"node_config":{{"max_blob_size":{ceiling}}}}}"#),
+    );
+    setup.slow(&slow.url(), Duration::from_millis(1_000));
+    let started = std::time::Instant::now();
+    let outcome = setup.net.publish(&log.identifier, log.units()).await?;
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert_eq!(
+        result_of(&outcome, &slow.url()),
+        Some(EntryResult::Unreachable)
+    );
+    assert!(slow.publishes_received() < 6);
+    assert_eq!(
+        result_of(&outcome, &honest.url()),
+        Some(EntryResult::Accepted)
+    );
+    assert_eq!(held_frames(&honest, &log).await?.len(), 1);
     Ok(())
 }
 
@@ -862,7 +969,7 @@ fn link(log: &Identity, platform: &str, handle: &str) -> TestResult<IdentityLink
         expires_at: None,
         claim: AttestationClaim::new(platform.to_owned(), handle.to_owned(), None),
         evidence: AttestationEvidence {
-            method: VerificationMethod::Oauth,
+            method: registry_verification_method(platform).ok_or("an unregistered platform")?,
             proof: "proof".to_owned(),
             verified_at: 1_000,
             verifier_did: None,
@@ -880,11 +987,15 @@ fn link(log: &Identity, platform: &str, handle: &str) -> TestResult<IdentityLink
 
 /// The record carrying the subject's identity links reaches every entry at
 /// `scp:svc:` with `retain`; a second party reads it from the nodes, finds
-/// one `ScpIdentityLinkAttestation` entry per attestation, and verifies
-/// each attestation the entry names against the `#active` key of the
-/// `ResolvedState` it resolved.
+/// one `ScpIdentityLinkAttestation` entry per attestation, and binds each
+/// entry to the attestation it names under the `ResolvedState` it
+/// resolved (§3.5.3): an entry handed another platform's attestation is
+/// refused, and `read_identity_links` accepts no entry while the
+/// attestation store is absent.
 ///
-/// Mutants: publish the record under a TTL; carry no identity-link entry.
+/// Mutants: publish the record under a TTL; carry no identity-link entry;
+/// bind an entry to any attestation that verifies; accept an entry the
+/// reader fetched no attestation for.
 #[tokio::test]
 async fn service_record_carries_verifiable_identity_links() -> TestResult {
     let log = subject()?;
@@ -901,7 +1012,12 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
         link(&log, "github", "octocat")?,
         link(&log, "mastodon", "a")?,
     ];
-    let record = signed_record(&log, 1, identity_link_entries(&log.identifier, &links)?)?;
+    let now = SystemTime::now();
+    let record = signed_record(
+        &log,
+        1,
+        identity_link_entries(&log.identifier, &log.resolved()?, &links, now)?,
+    )?;
     let outcome = setup
         .net
         .publish_service_record(&log.identifier, &record)
@@ -937,17 +1053,98 @@ async fn service_record_carries_verifiable_identity_links() -> TestResult {
         .filter(|entry| entry.entry_type == IDENTITY_LINK_ATTESTATION_TYPE)
         .collect();
     assert_eq!(entries.len(), links.len());
-    for entry in entries {
+    for entry in &entries {
         let attestation = links
             .iter()
             .find(|attestation| attestation.id == entry.service_endpoint)
             .ok_or("an entry names no published attestation")?;
         // Stub — see PQ-014: verified under the P-256 `#active` key.
         assert_eq!(
-            verify_identity_link_p256(attestation, &state, SystemTime::now()),
+            verify_identity_link_entry(&read, entry, attestation, &state, now),
             Ok(())
         );
+        let other = links
+            .iter()
+            .find(|other| other.id != attestation.id)
+            .ok_or("one attestation")?;
+        assert_eq!(
+            verify_identity_link_entry(&read, entry, other, &state, now),
+            Err(IdentityLinkError::EntryUnbound)
+        );
     }
+    let reads = reader
+        .read_identity_links(&log.identifier)
+        .await?
+        .ok_or("the reader adopted no record")?;
+    assert_eq!(reads.len(), links.len());
+    assert!(
+        reads
+            .iter()
+            .all(|read| read.verdict == Err(IdentityLinkError::AttestationStoreAbsent))
+    );
+    Ok(())
+}
+
+/// A record at a sequence below the retained one, or at the same sequence
+/// with other bytes, is refused before any write: the store keeps the
+/// retained record and no node receives a PUBLISH. The same record again
+/// publishes without a store write.
+///
+/// Mutant: overwrite the retained record whatever its sequence.
+#[tokio::test]
+async fn an_older_service_record_is_refused() -> TestResult {
+    let log = subject()?;
+    let serving = node(NodePolicy::Honest).await?;
+    let setup = setup(&[serving.url()], &[]).await?;
+    let newer = signed_record(&log, 2, Vec::new())?;
+    setup
+        .net
+        .publish_service_record(&log.identifier, &newer)
+        .await?;
+    let sent = serving.publishes_received();
+    let older = signed_record(&log, 1, Vec::new())?;
+    assert_eq!(
+        setup
+            .net
+            .publish_service_record(&log.identifier, &older)
+            .await,
+        Err(IdentityError::ServiceRecordNotNewer {
+            held: 2,
+            offered: 1
+        })
+    );
+    let other = signed_record(
+        &log,
+        2,
+        vec![ServiceEntry::scp_node(
+            format!("{}#node", log.identifier),
+            &serving.url(),
+        )],
+    )?;
+    assert_eq!(
+        setup
+            .net
+            .publish_service_record(&log.identifier, &other)
+            .await,
+        Err(IdentityError::ServiceRecordNotNewer {
+            held: 2,
+            offered: 2
+        })
+    );
+    assert_eq!(serving.publishes_received(), sent);
+    let again = setup
+        .net
+        .publish_service_record(&log.identifier, &newer)
+        .await?;
+    assert_eq!(
+        result_of(&again, &serving.url()),
+        Some(EntryResult::Accepted)
+    );
+    assert_eq!(serving.publishes_received(), sent);
+    let svc = routing_id(RoutingKind::ServiceRecord, &log.identifier);
+    let held = serving.held(&svc).await?;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].blob, newer.frame());
     Ok(())
 }
 
@@ -1030,6 +1227,39 @@ async fn observe_self_republishes_where_r10_names() -> TestResult {
             .iter()
             .any(|(first, count, _)| (*first, *count) == (1, 2))
     );
+    Ok(())
+}
+
+/// A store record the re-publication cannot read leaves the pass whole:
+/// the observation names its entry and the relation it read, and carries
+/// the error in `republish_failure` instead of failing the pass.
+///
+/// Mutant: return the re-publication's error from `observe_self`.
+#[tokio::test]
+async fn a_republication_store_error_keeps_the_observation() -> TestResult {
+    let log = subject()?;
+    let own = log.clone().rollover(0x4a)?;
+    let behind = node(NodePolicy::Honest).await?;
+    seed_log(&behind, &log, 1).await?;
+    let setup = setup(&[behind.url()], &[]).await?;
+    setup
+        .store
+        .store(
+            &format!(
+                "identity/{}/non_conforming",
+                hex::encode(log.identifier.as_bytes())
+            ),
+            b"not a record",
+        )
+        .await?;
+    let pass = setup.net.observe_self(&log.identifier, own.units()).await?;
+    assert_eq!(pass.republish_failure, Some(IdentityError::PersistFailed));
+    assert_eq!(pass.entries.len(), 1);
+    let EntryReach::Answered(chains) = &pass.entries[0].reach else {
+        return Err("the entry was not read to exhaustion".into());
+    };
+    assert_eq!(chains[0].relation, ChainRelation::Superseded);
+    assert_eq!(chains[0].republished, None);
     Ok(())
 }
 

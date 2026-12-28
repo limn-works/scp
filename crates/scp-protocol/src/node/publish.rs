@@ -96,6 +96,10 @@ pub enum NotSentReason {
     /// a non-conforming node for that frame and sends it there in no later
     /// cycle (`09-security-model.md` §9.7.4.2 R10).
     NonConforming,
+    /// The entry lacks an own event the publisher's check discarded in this
+    /// cycle or an earlier one, and the publisher frames no event from that
+    /// one on (`03-identity.md` §3.10.5).
+    OwnEventDiscarded,
 }
 
 /// ADR-004's `4020` `RATE_LIMITED`.
@@ -103,6 +107,21 @@ pub const RATE_LIMITED: u16 = 4020;
 
 /// ADR-004's `4044` `KEY_EVENT_ILLEGAL`.
 pub const KEY_EVENT_ILLEGAL: u16 = 4044;
+
+/// How long one entry's run, its walk, its `read_policy` read and every
+/// frame, may take before the entry is `Unreachable` (`03-identity.md`
+/// §3.10.5).
+pub const PUBLISH_ENTRY_DEADLINE_SECS: u64 = 300;
+
+/// How long a non-conforming record holds before the publisher sends that
+/// frame to that entry once more (`03-identity.md` §3.10.5).
+pub const NON_CONFORMING_RETENTION_SECS: u64 = 604_800;
+
+/// The most refusal keys the publisher keeps for one entry of one identity.
+pub const MAX_REFUSALS_PER_ENTRY: usize = 64;
+
+/// The most refusal keys the publisher keeps for one identity.
+pub const MAX_REFUSALS_PER_IDENTITY: usize = 4_096;
 
 /// The `rate_limit_publish` a node that declares none runs under
 /// (`18-addressability-and-deployment.md` §18.3.3).
@@ -176,22 +195,29 @@ pub fn chain_digests(chain: &[&[u8]]) -> Result<Vec<[u8; 32]>, ChainShapeError> 
         .collect()
 }
 
-/// The digest of every event the key-event frames of `identifier` among
-/// `served` carry. A blob that is not such a frame holds no event of the
-/// chain.
+/// The digests among `chain` of the events `blob` carries, where `blob` is
+/// a key-event frame of `identifier`; nothing for any other blob.
+///
+/// A publisher folds each served page through this and keeps no blob
+/// (`03-identity.md` §3.10.5), so what it holds for one entry is bounded by
+/// the chain, 32 bytes per event, and never by what the entry serves.
 #[must_use]
-pub fn held_digests(identifier: &Identifier, served: &[Vec<u8>]) -> HashSet<[u8; 32]> {
-    served
-        .iter()
-        .filter_map(|blob| decode_key_event_frame(blob).ok())
+pub fn own_digests_in<H: BuildHasher>(
+    identifier: &Identifier,
+    blob: &[u8],
+    chain: &HashSet<[u8; 32], H>,
+) -> Vec<[u8; 32]> {
+    decode_key_event_frame(blob)
+        .ok()
         .filter(|frame| frame.identifier() == *identifier)
-        .flat_map(|frame| {
+        .map(|frame| {
             frame
                 .events()
                 .map(super::key_events::FrameEvent::digest)
-                .collect::<Vec<_>>()
+                .filter(|digest| chain.contains(digest))
+                .collect()
         })
-        .collect()
+        .unwrap_or_default()
 }
 
 /// The position of the first event of the chain whose digest `held` lacks.
@@ -272,8 +298,15 @@ pub enum EntryPlan {
     /// The publisher sends the entry nothing.
     NotSent(NotSentReason),
     /// The frames to send, in sequence order, each with its refusal key
-    /// ([`frame_refusal_key`]).
-    Send(Vec<PlannedFrame>),
+    /// ([`frame_refusal_key`]), and why the plan stops short of the chain's
+    /// head where it does: the entry's result is that reason once it stored
+    /// every frame.
+    Send {
+        /// The frames.
+        frames: Vec<PlannedFrame>,
+        /// Why the frames end before the chain's head, if they do.
+        short: Option<NotSentReason>,
+    },
 }
 
 /// One frame a plan sends, and the key a `4044` to it is recorded under.
@@ -296,8 +329,15 @@ pub struct EntryFacts<'a> {
     pub url: &'a NodeUrl,
     /// The routing id the chain is published at.
     pub routing_id: [u8; 32],
-    /// The digest of every event the entry served.
+    /// The digest of every chain event the entry served.
     pub held: &'a HashSet<[u8; 32]>,
+    /// Whether the entry's walk read it to exhaustion; where it did not, the
+    /// held set is partial and the plan frames from the event after the last
+    /// one the entry served (`03-identity.md` §3.10.5).
+    pub exhausted: bool,
+    /// The own events the publisher's check discarded, which no frame
+    /// carries (`03-identity.md` §3.10.5).
+    pub discarded: &'a HashSet<[u8; 32]>,
     /// The entry's declared `max_blob_size`.
     pub declared_ceiling: Option<u64>,
     /// The refusal keys the publisher recorded this entry as non-conforming
@@ -307,9 +347,10 @@ pub struct EntryFacts<'a> {
 
 /// What a publisher sends the entry `facts` describes.
 ///
-/// It plans for `chain` and the digests [`chain_digests`] returned for it.
-/// The frames open at the first
-/// event the entry lacks; where a frame's refusal key is one the entry was
+/// It plans for `chain` and the digests [`chain_digests`] returned for it,
+/// up to the first event in `facts.discarded`. The frames open at the first
+/// event the entry lacks, or, after an unexhausted walk, at the event after
+/// the last one it served; where a frame's refusal key is one the entry was
 /// recorded non-conforming for, the plan ends before it, and where that is
 /// the first frame the entry receives nothing.
 ///
@@ -322,13 +363,25 @@ pub fn plan_entry(
     digests: &[[u8; 32]],
     facts: &EntryFacts<'_>,
 ) -> Result<EntryPlan, KeyEventFrameError> {
-    let from = first_lacking(digests, facts.held);
-    if from == chain.len() {
-        return Ok(EntryPlan::Held);
+    let stop = digests
+        .iter()
+        .position(|digest| facts.discarded.contains(digest))
+        .unwrap_or(chain.len());
+    let from = if facts.exhausted {
+        first_lacking(digests, facts.held)
+    } else {
+        digests
+            .iter()
+            .rposition(|digest| facts.held.contains(digest))
+            .map_or(0, |last| last + 1)
+    };
+    let short_of_head = (stop < chain.len()).then_some(NotSentReason::OwnEventDiscarded);
+    if from >= stop {
+        return Ok(short_of_head.map_or(EntryPlan::Held, EntryPlan::NotSent));
     }
     let frames = match segment(
         identifier,
-        chain,
+        &chain[..stop],
         from,
         frame_ceiling(facts.declared_ceiling),
     ) {
@@ -339,10 +392,12 @@ pub fn plan_entry(
         Err(SegmentError::Frame(error)) => return Err(error),
     };
     let mut planned = Vec::with_capacity(frames.len());
+    let mut short = short_of_head;
     let mut first = from;
     for frame in frames {
         let refusal_key = frame_refusal_key(facts.url, &facts.routing_id, &frame);
         if facts.non_conforming.contains(&refusal_key) {
+            short = Some(NotSentReason::NonConforming);
             break;
         }
         let events = decode_key_event_frame(&frame)?.event_count();
@@ -357,7 +412,10 @@ pub fn plan_entry(
     if planned.is_empty() {
         return Ok(EntryPlan::NotSent(NotSentReason::NonConforming));
     }
-    Ok(EntryPlan::Send(planned))
+    Ok(EntryPlan::Send {
+        frames: planned,
+        short,
+    })
 }
 
 /// The key a `4044` to `frame` at `url` is recorded under:
