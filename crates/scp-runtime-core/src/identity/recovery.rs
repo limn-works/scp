@@ -2331,4 +2331,45 @@ mod tests {
             "a 32-byte key is not an MLKEM1024-P384 key"
         );
     }
+
+    /// PQ-007 criterion 3: each device key in the params' wire form is
+    /// 1,665 bytes, and a 1,664- or 1,666-byte key, enrolled or compromised,
+    /// is refused on decode with the length read named. The positive control
+    /// writes the valid key through the same path.
+    #[test]
+    fn psk_rotation_params_refuse_a_kem_field_of_another_length() {
+        let params = PskRotationParams {
+            did: "did:dht:zPskTest".to_owned(),
+            enrolled_device_pubkeys: vec![device_key(1)],
+            compromised_device_pubkey: Some(device_key(2)),
+        };
+        let encoded = serde_json::to_value(&params).expect("encode");
+        let valid = device_key(3).as_bytes().to_vec();
+        assert_eq!(valid.len(), 1665);
+        let with_key = |field: &str, bytes: &[u8]| {
+            let mut json = encoded.clone();
+            json[field] = if field == "enrolled_device_pubkeys" {
+                serde_json::json!([bytes])
+            } else {
+                serde_json::json!(bytes)
+            };
+            serde_json::from_value::<PskRotationParams>(json)
+        };
+        let decoded = with_key("enrolled_device_pubkeys", &valid[..]).expect("a 1,665-byte key");
+        assert_eq!(decoded.enrolled_device_pubkeys, vec![device_key(3)]);
+        let decoded = with_key("compromised_device_pubkey", &valid[..]).expect("a 1,665-byte key");
+        assert_eq!(decoded.compromised_device_pubkey, Some(device_key(3)));
+        for field in ["enrolled_device_pubkeys", "compromised_device_pubkey"] {
+            for bad in [valid[..1664].to_vec(), [valid.as_slice(), &[0]].concat()] {
+                let len = bad.len();
+                let err = with_key(field, &bad[..]).expect_err("a key of another length");
+                assert!(
+                    err.to_string().contains(&format!(
+                        "1,665-byte MLKEM1024-P384 public key, got {len} bytes"
+                    )),
+                    "{field}, {len}: {err}"
+                );
+            }
+        }
+    }
 }

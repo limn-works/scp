@@ -67,3 +67,54 @@ func scpErrorCode(_ body: () async throws -> Void) async -> String {
         return "non-ScpError: \(error)"
     }
 }
+
+/// Test-harness custody of key-event keys whose seeds stay in Rust memory.
+///
+/// A production host-callback custody holds no key-event key (spec section
+/// 17.8), so a harness that signs a key event goes through the bridge's
+/// `testing`-only export (PQ-013): each key is a UniFFI
+/// `TestingKeyEventSeed`, which keeps its seed in Rust memory and wipes it on
+/// drop, and ``signKeyEvent(_:preimage:context:)`` signs through
+/// `testingSignKeyEvent`. Swift never sees a seed byte. A release
+/// XCFramework has neither export, so a test that uses this class fails to
+/// build against it.
+final class KeyEventHarnessCustody {
+    private var seeds: [String: TestingKeyEventSeed] = [:]
+
+    /// Mints a `"composite"` or `"recovery"` key-event key and returns its id.
+    func generate(kind: String) throws -> String {
+        let seed = try testingKeyEventSeedGenerate(kind: kind)
+        let keyId = String(seeds.count + 1)
+        seeds[keyId] = seed
+        return keyId
+    }
+
+    /// `"composite"` or `"recovery"`.
+    func kind(_ keyId: String) throws -> String {
+        try seed(keyId).kind()
+    }
+
+    /// 2,689 bytes for a composite key, 48 for a recovery key.
+    func publicKey(_ keyId: String) throws -> Data {
+        try seed(keyId).publicKey()
+    }
+
+    /// Signs a whole section 9.5.1 key-event `preimage` under the section 9.5
+    /// `context`: the 4,732-byte signature field for a composite key, the
+    /// 16,224-byte SLH-DSA signature for a recovery key.
+    func signKeyEvent(_ keyId: String, preimage: Data, context: String) throws -> Data {
+        try testingSignKeyEvent(seed: seed(keyId), preimage: preimage, context: context)
+    }
+
+    private func seed(_ keyId: String) throws -> TestingKeyEventSeed {
+        guard let seed = seeds[keyId] else {
+            throw KeyEventHarnessError.unknownKey(keyId)
+        }
+        return seed
+    }
+}
+
+/// A key id ``KeyEventHarnessCustody`` never minted.
+enum KeyEventHarnessError: Error {
+    case unknownKey(String)
+}

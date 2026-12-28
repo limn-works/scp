@@ -23,9 +23,12 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use scp_crypto::composite::CompositePublicKey;
+use scp_crypto::signature_field::ScpSignature;
 use scp_crypto::signer::SignError;
 use scp_did::{Identifier, NodeUrl};
 use scp_kel::{ResolutionVerdict, ResolvedState};
+use scp_protocol::crypto::canonical::SignedPreimage;
 
 /// A future a member-client port returns.
 ///
@@ -42,17 +45,14 @@ pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
 pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
-// Stub — see PQ-014: a member signs in main's form, a 64-byte low-`s`
-// ECDSA P-256 signature over a 32-byte digest under a SEC1 compressed key;
-// PQ-014 moves the `#active` families to the composite signature of
-// `09-security-model.md` §9.5.
-/// Signs under the member's identity keys, which stay in their custody.
+/// Signs under the member's `#active` key, which stays in its custody.
 ///
-/// A bridge implements it over its key custody, and the browser over
-/// `JsKeyCustody`, so no key enters the member client.
+/// A bridge implements it over its key custody's composite signing, and the
+/// browser over `JsKeyCustody`, so no key enters the member client.
 pub trait MemberSigner: Send + Sync {
-    /// Signs `digest` under the key whose SEC1 compressed public half is
-    /// `key`, and returns the low-`s` `r ‖ s` signature.
+    /// Signs `preimage` whole under the composite key whose public half is
+    /// `key`, in the `#active` signature context (`09-security-model.md`
+    /// §9.5), and returns the signature field holding it.
     ///
     /// # Errors
     ///
@@ -60,24 +60,24 @@ pub trait MemberSigner: Send + Sync {
     /// [`SignError::Custody`] or [`SignError::Backend`] when it cannot sign.
     fn sign<'a>(
         &'a self,
-        key: &'a [u8; 33],
-        digest: &'a [u8; 32],
-    ) -> PortFuture<'a, Result<[u8; 64], SignError>>;
+        key: &'a CompositePublicKey,
+        preimage: &'a SignedPreimage,
+    ) -> PortFuture<'a, Result<ScpSignature, SignError>>;
 }
 
 /// What a log-anchored signature of the member names
 /// (`09-security-model.md` §9.7.4.2 R10, "Every device that signs a
 /// log-anchored artifact persists a `HeldHeadMarker`").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SigningAnchor {
     /// The member's identifier.
     pub identifier: Identifier,
     /// The preimage digest of the latest state-carrying event at or before
     /// the head the member's `HeldHeadMarker` names.
     pub key_state_head: [u8; 32],
-    /// The SEC1 compressed key that event's key state lists `Current` in
-    /// the `#active` role, the one key the member signs under.
-    pub signing_key: [u8; 33],
+    /// The composite key that event's key state lists `Current` in the
+    /// `#active` role, the one key the member signs under (§9.5).
+    pub signing_key: CompositePublicKey,
 }
 
 /// Why a [`SigningAnchorSource`] named no anchor.

@@ -1162,6 +1162,503 @@ async fn an_inception_from_the_testing_custodies_validates_and_verifies() -> Tes
     Ok(())
 }
 
+// PQ-013 criterion 11: an identity `create` composes over custodies that hold
+// key-event seeds extends past its inception, and validation accepts the
+// whole chain. `scp-identity` has no composer of a later event yet (SCP-008
+// composes the `KeyState`, SCP-400 the `CommitmentRollover`), so these tests
+// assemble each later preimage with `scp-kel`'s constructors. Every
+// signature still comes from a custody's `sign_change`, over the
+// `SigningChange` that R10's signing rule hands out at the head the device
+// holds (`09-security-model.md` §9.7.4.2 R10).
+
+/// A next-set custody a test still reaches after `create` takes its slot.
+/// Every call goes to `inner`, and the custody reports `kind`.
+struct SharedNextSet<N> {
+    inner: Arc<N>,
+    kind: PreRotationCustodyKind,
+}
+
+impl<N: NextSetCustody + 'static> KeyEventSigner for SharedNextSet<N> {
+    type Member = NextSetKeyHandle;
+
+    async fn sign_change(
+        &self,
+        member: &NextSetKeyHandle,
+        change: &SigningChange,
+        context: SignatureContext,
+    ) -> Result<IndexedSignature, KeyEventSignError> {
+        self.inner.sign_change(member, change, context).await
+    }
+
+    async fn sign_probe(
+        &self,
+        member: &NextSetKeyHandle,
+        probe: &CustodyProbe,
+    ) -> Result<ProbeSignature, KeyEventSignError> {
+        self.inner.sign_probe(member, probe).await
+    }
+}
+
+impl<N: NextSetCustody + 'static> NextSetCustody for SharedNextSet<N> {
+    async fn generate(&self) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+        self.inner.generate().await
+    }
+
+    async fn reveal_public_key(
+        &self,
+        handle: &NextSetKeyHandle,
+    ) -> Result<SlhDsaPublicKey, NextSetCustodyError> {
+        self.inner.reveal_public_key(handle).await
+    }
+
+    async fn destroy(&self, handle: &NextSetKeyHandle) -> Result<(), NextSetCustodyError> {
+        self.inner.destroy(handle).await
+    }
+
+    async fn seal_backup(
+        &self,
+        handle: &NextSetKeyHandle,
+        request: BackupRequest,
+    ) -> Result<BackupArtifact, NextSetCustodyError> {
+        self.inner.seal_backup(handle, request).await
+    }
+
+    async fn restore(
+        &self,
+        material: RestoreMaterial,
+        expected_commitment: [u8; 32],
+        purpose: RestorePurpose,
+    ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+        self.inner
+            .restore(material, expected_commitment, purpose)
+            .await
+    }
+
+    fn custody_kind(&self) -> PreRotationCustodyKind {
+        self.kind
+    }
+
+    fn copyable_declaration(&self) -> CopyableDeclaration {
+        self.inner.copyable_declaration()
+    }
+
+    fn custody_id(&self) -> [u8; 16] {
+        self.inner.custody_id()
+    }
+}
+
+/// A paper ceremony that keeps a copy of each word list it hands back, so a
+/// test can restore the sealed member for a reveal.
+struct KeepingCeremony {
+    words: Arc<Mutex<Vec<Zeroizing<String>>>>,
+}
+
+impl BackupCeremony for KeepingCeremony {
+    fn request(&self) -> BackupRequest {
+        BackupRequest::Paper
+    }
+
+    async fn hand_over(
+        &self,
+        artifact: BackupArtifact,
+    ) -> Result<RestoreMaterial, BackupCeremonyError> {
+        match artifact {
+            BackupArtifact::Paper { words } => {
+                lock(&self.words).push(words.clone());
+                Ok(RestoreMaterial::Paper { words })
+            }
+            other => Err(BackupCeremonyError::Failed(format!(
+                "a paper ceremony received {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Root index 0 alone, at the composite (§9.7.4.2 definitions).
+fn root_signer() -> scp_kel::SignerGroup {
+    scp_kel::SignerGroup {
+        indices: vec![0],
+        algorithms: vec![COMPOSITE],
+    }
+}
+
+/// The reveal group over commitment indices `0..count`, each at
+/// SLH-DSA-SHA2-192s (§9.7.4.2 definitions).
+fn reveal_signers(count: u8) -> scp_kel::SignerGroup {
+    scp_kel::SignerGroup {
+        indices: (0..count).collect(),
+        algorithms: vec![SigningAlgorithm::SlhDsaSha2_192s; usize::from(count)],
+    }
+}
+
+/// `BE32(len) ‖ signed preimage ‖ each indexed signature in group order`
+/// (§9.7.4.2, "Indexed signature").
+fn event_unit(
+    signed: &[u8],
+    signatures: &[IndexedSignature],
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut unit = u32::try_from(signed.len())?.to_be_bytes().to_vec();
+    unit.extend_from_slice(signed);
+    for signature in signatures {
+        unit.extend_from_slice(signature.as_bytes());
+    }
+    Ok(unit)
+}
+
+/// R10's signing rule for `signed` at `chain`'s head, held as a device that
+/// adopted that head holds it.
+fn change_at(chain: &scp_kel::ValidatedChain, signed: &[u8]) -> Result<SigningChange, String> {
+    let marker = scp_kel::HeldHeadMarker::adopt(chain, scp_kel::MarkerMode::Any);
+    scp_kel::HeldHead::from_marker(&marker)
+        .check_next(chain, signed)
+        .map_err(|refusal| format!("{refusal:?}"))
+}
+
+/// The one chain `validate_entry` accepts over `units`, which discards none
+/// of them.
+fn accepted(identifier: &Identifier, units: &[&[u8]]) -> Result<scp_kel::ValidatedChain, String> {
+    let validation = scp_kel::validate_entry(identifier, units);
+    if !validation.discarded.is_empty() {
+        return Err(format!("discarded: {:?}", validation.discarded));
+    }
+    match validation.verdict {
+        scp_kel::EntryVerdict::Valid { chains } => chains
+            .single()
+            .cloned()
+            .ok_or_else(|| "the log forks".to_owned()),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+/// The inception `create` composed, signed by root member `root` through
+/// `custody`'s `sign_change`, with the chain validation accepts over it and
+/// the decoded preimage.
+async fn signed_inception(
+    custody: &InMemoryKeyCustody,
+    root: &KeyHandle,
+    pending: &PendingEvent,
+) -> Result<(Vec<u8>, scp_kel::ValidatedChain, scp_kel::EventPreimage), Box<dyn std::error::Error>>
+{
+    let change =
+        SigningChange::inception(&pending.preimage).map_err(|refusal| format!("{refusal:?}"))?;
+    let signature = custody
+        .sign_change(root, &change, SignatureContext::Root)
+        .await?;
+    let unit = event_unit(change.signed_preimage(), &[signature])?;
+    let chain = accepted(&pending.identifier, &[unit.as_slice()])?;
+    let fields = pending
+        .preimage
+        .strip_prefix(SEPARATOR)
+        .ok_or("no separator")?;
+    Ok((unit, chain, decode_preimage(fields)?.into_preimage()))
+}
+
+/// The commitment list `inception` fixes.
+fn fixed_by(inception: &scp_kel::EventPreimage) -> Result<FixedCommitment, String> {
+    match &inception.continuation {
+        Some(Continuation::FixesCommitment(fixed)) => Ok(fixed.clone()),
+        other => Err(format!("the inception fixes no commitment: {other:?}")),
+    }
+}
+
+/// `entry` with its commitment moved to `public`'s, the entry of a fresh key
+/// in the same custody.
+fn recommitted(
+    entry: Option<&scp_did::CommitmentEntry>,
+    public: &SlhDsaPublicKey,
+) -> Result<scp_did::CommitmentEntry, String> {
+    let entry = entry.ok_or("the inception commits fewer members")?;
+    Ok(scp_did::CommitmentEntry {
+        commitment: scp_kel::prerotation_commitment(public),
+        ..*entry
+    })
+}
+
+/// `standing` after a rotation of `#active`: the entries it keeps `Current`
+/// in their order, then `key` `Current` as `#active` at `custody_type`, then
+/// each replaced `#active` entry `Superseded` (§9.7.4.2 definitions).
+fn rotated(
+    standing: scp_kel::KeyStateSnapshot,
+    key: &CompositePublicKey,
+    custody_type: CustodyType,
+) -> scp_kel::KeyStateSnapshot {
+    let (replaced, mut keys): (Vec<_>, Vec<_>) = standing
+        .keys
+        .into_iter()
+        .partition(|entry| entry.role == EntryRole::Active);
+    keys.push(current_entry(key, EntryRole::Active, custody_type));
+    keys.extend(replaced.into_iter().map(|entry| scp_kel::SnapshotEntry {
+        condition: KeyCondition::Superseded,
+        ..entry
+    }));
+    scp_kel::KeyStateSnapshot { keys, ..standing }
+}
+
+/// The `CommitmentRollover` after `chain`'s head that reveals
+/// `revealed_keys` at commitment indices `0..len`, co-signed by root index 0,
+/// and continues with `continuation`.
+fn rollover_after(
+    chain: &scp_kel::ValidatedChain,
+    revealed_keys: Vec<SlhDsaPublicKey>,
+    continuation: Continuation,
+) -> Result<scp_kel::EncodedPreimage, Box<dyn std::error::Error>> {
+    let reveal_group = reveal_signers(u8::try_from(revealed_keys.len())?);
+    Ok(scp_kel::encode_preimage(
+        &scp_kel::EventPreimage::commitment_rollover(scp_kel::CommitmentRolloverFields {
+            identifier: chain.identifier(),
+            sequence: chain.head_sequence() + 1,
+            predecessor_digest: chain.head_digest(),
+            reveal_group,
+            standing_root_group: root_signer(),
+            revealed_keys,
+            continuation,
+        }),
+    )?)
+}
+
+/// A config over `next_set` at `next_threshold` on `profile` whose key
+/// custody records into `rec` and signs with `custody`.
+fn shared_config(
+    rec: &Arc<Rec>,
+    custody: &Arc<InMemoryKeyCustody>,
+    next_set: Vec<NextSetCustodySlot>,
+    next_threshold: u32,
+    profile: CustodyProfile,
+) -> IdentityConfig<Store> {
+    let mut config = set_config(rec, next_set, next_threshold, profile);
+    config.custody = KeyCustodySlot::custom(RecordingKeyCustody {
+        inner: Arc::clone(custody),
+        rec: Arc::clone(rec),
+    });
+    config
+}
+
+/// The next-set member at `index` the device record holds.
+fn held_member(
+    device: &super::super::device_record::DeviceRecord,
+    index: u8,
+) -> Result<super::super::device_record::NextSetEntry, String> {
+    device
+        .next
+        .iter()
+        .find(|entry| entry.member == index)
+        .copied()
+        .ok_or_else(|| format!("the device holds no member {index}"))
+}
+
+/// A headless-backup custody of the paper method over a fresh store.
+async fn paper_custody() -> Result<
+    Arc<scp_platform::headless_backup::HeadlessBackupCustody<Store>>,
+    scp_platform::headless_backup::HeadlessBackupError,
+> {
+    use scp_platform::headless_backup::{
+        HeadlessBackupConfig, HeadlessBackupCustody, HeadlessRecord, NextSetCustodyClaims,
+    };
+    let custody = HeadlessBackupCustody::open(HeadlessBackupConfig {
+        profile: CustodyProfile::Headless,
+        method: CopyableMethod::Paper {
+            custodian: PaperCustodian::Human,
+        },
+        store: store(),
+        claims: NextSetCustodyClaims::new(),
+        record: HeadlessRecord::Create,
+        runtime: tokio::runtime::Handle::current(),
+    })
+    .await?;
+    Ok(Arc::new(custody))
+}
+
+// PQ-013 criterion 11: over the testing key custody and the testing next-set
+// custody, `create`'s inception extends by a `KeyState` that rotates
+// `#active` (the root member signs) and a `CommitmentRollover` (the next-set
+// member reveals and signs, and the root co-signs), and `validate_entry`
+// accepts the three units as one chain ending at the rollover.
+#[tokio::test]
+async fn the_testing_custodies_sign_a_key_state_and_a_rollover_that_validate() -> TestResult {
+    let rec = Arc::new(Rec::default());
+    let custody = Arc::new(InMemoryKeyCustody::new());
+    let next = Arc::new(InMemoryNextSetCustody::new());
+    let slot = NextSetCustodySlot::custom(SharedNextSet {
+        inner: Arc::clone(&next),
+        kind: PreRotationCustodyKind::PlatformCloudKeyStore,
+    });
+    let config = shared_config(&rec, &custody, vec![slot], 1, CustodyProfile::Desktop);
+    let persistence = config.persistence.clone();
+    let (identity, pending) = created(config).await?;
+    let identifier = pending.identifier;
+    let root = identity.scp_identity().identity_key;
+    let (inception_unit, chain, inception) = signed_inception(&custody, &root, &pending).await?;
+    let fixed = fixed_by(&inception)?;
+    let standing = inception
+        .key_state
+        .ok_or("the inception carries no key state")?;
+
+    // Sequence 1: a `KeyState` that installs a fresh `#active` and lists the
+    // replaced one `Superseded`.
+    let fresh_active = custody.generate_keypair(KeyType::CompositeSigning).await?;
+    let active_key =
+        CompositePublicKey::from_bytes(custody.public_key(&fresh_active).await?.as_bytes())?;
+    let active_custody = KeyCustody::custody_type(custody.as_ref(), &fresh_active);
+    let key_state = scp_kel::encode_preimage(&scp_kel::EventPreimage::key_state(
+        scp_kel::KeyStateFields {
+            identifier,
+            sequence: 1,
+            predecessor_digest: chain.head_digest(),
+            root_group: root_signer(),
+            key_state: rotated(
+                standing,
+                &active_key,
+                active_custody.key_entry_custody_type(),
+            ),
+            seals: Vec::new(),
+            installed_keys: vec![active_key],
+        },
+    ))?;
+    let signed = key_state.signed_preimage();
+    let change = change_at(&chain, &signed)?;
+    let by_root = custody
+        .sign_change(&root, &change, SignatureContext::Root)
+        .await?;
+    let key_state_unit = event_unit(&signed, &[by_root])?;
+    let chain = chain
+        .extend(&key_state_unit)
+        .map_err(|(_, discarded)| format!("{discarded:?}"))?;
+
+    // Sequence 2: a `CommitmentRollover` that reveals the member `create`
+    // committed and commits a fresh key in the same custody.
+    let device = read_device_record(&persistence, &identifier)
+        .await?
+        .ok_or("no device record")?;
+    let member = held_member(&device, 0)?.handle;
+    let fresh = next.generate().await?;
+    let continuation = Continuation::FixesCommitment(FixedCommitment {
+        commitments: vec![recommitted(
+            fixed.commitments.first(),
+            &next.reveal_public_key(&fresh).await?,
+        )?],
+        next_threshold: 1,
+    });
+    let revealed_keys = vec![next.reveal_public_key(&member).await?];
+    let rollover = rollover_after(&chain, revealed_keys, continuation)?;
+    let signed = rollover.signed_preimage();
+    let change = change_at(&chain, &signed)?;
+    let revealed = next
+        .sign_change(&member, &change, SignatureContext::Recovery)
+        .await?;
+    assert_eq!(revealed.algorithm(), SigningAlgorithm::SlhDsaSha2_192s);
+    let by_root = custody
+        .sign_change(&root, &change, SignatureContext::Root)
+        .await?;
+    let rollover_unit = event_unit(&signed, &[revealed, by_root])?;
+
+    let units = [
+        inception_unit.as_slice(),
+        key_state_unit.as_slice(),
+        rollover_unit.as_slice(),
+    ];
+    let validated = accepted(&identifier, &units)?;
+    assert_eq!(validated.identifier(), identifier);
+    assert_eq!(validated.head_sequence(), 2);
+    assert_eq!(validated.head_digest(), rollover.event_digest());
+    assert_eq!(validated.digest_at(1), Some(key_state.event_digest()));
+    Ok(())
+}
+
+// PQ-013 criterion 11: on `Headless`, over the testing key custody, the floor
+// in the testing next-set custody and a paper member in the headless-backup
+// custody at 2-of-2, `create`'s inception extends by a `CommitmentRollover`
+// that both members reveal and sign (the paper member from a `Rotation`
+// restore of its words) and the root co-signs, and `validate_entry` accepts
+// the two units as one chain.
+#[tokio::test]
+async fn the_headless_backup_custody_signs_a_rollover_that_validates() -> TestResult {
+    let rec = Arc::new(Rec::default());
+    let custody = Arc::new(InMemoryKeyCustody::new());
+    let floor = Arc::new(InMemoryNextSetCustody::new());
+    let paper = paper_custody().await?;
+    let words = Arc::new(Mutex::new(Vec::new()));
+    let set = vec![
+        NextSetCustodySlot::custom(SharedNextSet {
+            inner: Arc::clone(&floor),
+            kind: PreRotationCustodyKind::IndependentPrincipalBackend,
+        }),
+        NextSetCustodySlot::copyable(
+            SharedNextSet {
+                inner: Arc::clone(&paper),
+                kind: PreRotationCustodyKind::PaperBackupBip39,
+            },
+            KeepingCeremony {
+                words: Arc::clone(&words),
+            },
+        ),
+    ];
+    let config = shared_config(&rec, &custody, set, 2, CustodyProfile::Headless);
+    let persistence = config.persistence.clone();
+    let (identity, pending) = created(config).await?;
+    let identifier = pending.identifier;
+    let root = identity.scp_identity().identity_key;
+    let (inception_unit, chain, inception) = signed_inception(&custody, &root, &pending).await?;
+    let fixed = fixed_by(&inception)?;
+
+    let device = read_device_record(&persistence, &identifier)
+        .await?
+        .ok_or("no device record")?;
+    let (floor_member, paper_member) = (held_member(&device, 0)?, held_member(&device, 1)?);
+    let kept = lock(&words)
+        .first()
+        .cloned()
+        .ok_or("the ceremony kept no words")?;
+    let restored = paper
+        .restore(
+            RestoreMaterial::Paper { words: kept },
+            paper_member.commitment,
+            RestorePurpose::Rotation,
+        )
+        .await?;
+    let fresh_floor = floor.generate().await?;
+    let fresh_paper = paper.generate().await?;
+    // A headless key reveals its public key only once sealed (§9.7.4.1).
+    let _sealed = paper
+        .seal_backup(&fresh_paper, BackupRequest::Paper)
+        .await?;
+    let continuation = Continuation::FixesCommitment(FixedCommitment {
+        commitments: vec![
+            recommitted(
+                fixed.commitments.first(),
+                &floor.reveal_public_key(&fresh_floor).await?,
+            )?,
+            recommitted(
+                fixed.commitments.get(1),
+                &paper.reveal_public_key(&fresh_paper).await?,
+            )?,
+        ],
+        next_threshold: 2,
+    });
+    let revealed_keys = vec![
+        floor.reveal_public_key(&floor_member.handle).await?,
+        paper.reveal_public_key(&paper_member.handle).await?,
+    ];
+    let rollover = rollover_after(&chain, revealed_keys, continuation)?;
+    let signed = rollover.signed_preimage();
+    let change = change_at(&chain, &signed)?;
+    let by_floor = floor
+        .sign_change(&floor_member.handle, &change, SignatureContext::Recovery)
+        .await?;
+    let by_paper = paper
+        .sign_change(&restored, &change, SignatureContext::Recovery)
+        .await?;
+    let by_root = custody
+        .sign_change(&root, &change, SignatureContext::Root)
+        .await?;
+    let rollover_unit = event_unit(&signed, &[by_floor, by_paper, by_root])?;
+
+    let units = [inception_unit.as_slice(), rollover_unit.as_slice()];
+    let validated = accepted(&identifier, &units)?;
+    assert_eq!(validated.head_sequence(), 1);
+    assert_eq!(validated.head_digest(), rollover.event_digest());
+    Ok(())
+}
+
 // PQ-013 criterion: a key file holds no key-event key (§17.8), so creation
 // over `FileKeyCustody` stops at `#0` with the custody's refusal.
 #[tokio::test]

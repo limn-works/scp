@@ -2080,9 +2080,11 @@ pub struct WelcomeJoinRequest {
     pub creator_did: DID,
     /// RFC 9180 HPKE encapsulated key (`enc`) of the sealed invitation
     /// bundle: the 1,665-byte MLKEM1024-P384 encapsulation (§9.16.2). The
-    /// join checks its length and P-384 point before any custody call; any
-    /// other form is [`ContextError::InvitationEncMalformed`].
-    pub sealed_bundle_enc: Vec<u8>,
+    /// type holds only a 1,665-byte `enc` with a valid P-384 point, so the
+    /// join never reaches a custody call with another form; a bridge that
+    /// takes `enc` as host bytes refuses another form as
+    /// [`ContextError::InvitationEncMalformed`].
+    pub sealed_bundle_enc: scp_crypto::mlkem1024p384::MlKem1024P384Enc,
     /// RFC 9180 HPKE ciphertext (`ct`) of the MessagePack-serialized
     /// [`ActorInvitationBundle`](scp_protocol::context::ActorInvitationBundle).
     pub sealed_bundle_ct: Vec<u8>,
@@ -17294,7 +17296,7 @@ impl Supervisor {
             let sealed = scp_runtime_types::context::invitation_helpers::SealedInvitation {
                 context_id: context_id.clone(),
                 creator_did: creator_did.clone(),
-                enc: enc.as_bytes().to_vec(),
+                enc,
                 ciphertext,
             };
             let payload = sealed.to_wire_bytes().map_err(|e| {
@@ -17500,7 +17502,7 @@ impl Supervisor {
         let WelcomeJoinRequest {
             context_id: hint_context_id,
             creator_did: hint_creator_did,
-            sealed_bundle_enc,
+            sealed_bundle_enc: enc,
             sealed_bundle_ct,
             reservation_id,
             local_pseudonym,
@@ -17520,12 +17522,10 @@ impl Supervisor {
         // custody budget (`SIGN_TIMEOUT`, ADR-049 Decision 7a); a failure here
         // has consumed nothing.
         //
-        // 1. The enc is checked before any custody call (§9.16.2 Open step
-        //    1): an encapsulation of another length or with an invalid P-384
-        //    point is rejected without touching the wrapping key or the
-        //    reservation.
-        let enc = scp_crypto::mlkem1024p384::MlKem1024P384Enc::from_bytes(&sealed_bundle_enc)
-            .map_err(|e| ContextError::InvitationEncMalformed(e.to_string()))?;
+        // 1. The enc was checked before the request existed (§9.16.2 Open
+        //    step 1): `MlKem1024P384Enc` holds only a 1,665-byte enc with a
+        //    valid P-384 point, so no other form reaches the wrapping key or
+        //    the reservation.
         // 2. The joiner's wrapping key, loaded from its custody handle record.
         let wrapping_key = self.load_wrapping_key(&owning_did).await?;
         // 3. The `0xFF01` the inviter sealed to: the reserved KeyPackage's own.

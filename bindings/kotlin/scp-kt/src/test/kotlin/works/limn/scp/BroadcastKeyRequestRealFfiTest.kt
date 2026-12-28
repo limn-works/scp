@@ -109,12 +109,13 @@ class BroadcastKeyRequestRealFfiTest {
                 val valid = uniffi.scp.mlkem1024p384PublicKey(ByteArray(32) { 0x5A })
                 assertEquals(PUBLIC_KEY_BYTES, valid.size)
                 val untagged = valid.copyOf().also { it[POINT_OFFSET] = 0x02 }
-                val cases = mapOf(
-                    "one byte short" to valid.copyOf(PUBLIC_KEY_BYTES - 1),
-                    "one byte long" to valid + byteArrayOf(0),
-                    "P-384 tag" to untagged,
-                    "65 bytes" to ByteArray(65) { 0x04 },
-                )
+                val cases =
+                    mapOf(
+                        "one byte short" to valid.copyOf(PUBLIC_KEY_BYTES - 1),
+                        "one byte long" to valid + byteArrayOf(0),
+                        "P-384 tag" to untagged,
+                        "65 bytes" to ByteArray(65) { 0x04 },
+                    )
                 for ((case, key) in cases) {
                     val error =
                         assertFailsWith<ScpException.Validation>(case) {

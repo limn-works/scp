@@ -2253,7 +2253,7 @@ impl InviteMemberOutcome {
                 bundle: SealedInvitation {
                     context_id: bundle.context_id,
                     creator_did: bundle.creator_did.to_string(),
-                    enc: bundle.enc,
+                    enc: bundle.enc.as_bytes().to_vec(),
                     ciphertext: bundle.ciphertext,
                 },
                 delivered,
@@ -11576,6 +11576,15 @@ impl Scp {
                 validate_did(&identity.did)?;
                 validate_did(&creator_did)?;
                 validate_context_id(&context_id)?;
+                // Spec 09 §9.16.2 Open step 1: the host's `enc` bytes become the
+                // 1,665-byte MLKEM1024-P384 `enc` here, before any custody call or
+                // registry change; another form is `SCP-VALID-7005`.
+                let enc =
+                    scp_crypto::mlkem1024p384::MlKem1024P384Enc::from_bytes(&enc).map_err(|e| {
+                        ScpError::from(scp_core::context::ContextError::InvitationEncMalformed(
+                            e.to_string(),
+                        ))
+                    })?;
 
                 // NOTE: the old up-front broadcast-mode check is gone — there are no
                 // caller `params` to inspect. A broadcast bundle (which carries no
@@ -21241,16 +21250,13 @@ mod tests {
         );
     }
 
-    /// Spec 09 §9.16.2 Open step 1: the join validates the HPKE `enc` as a
-    /// valid 1,665-byte MLKEM1024-P384 encapsulation before any custody call or the
-    /// irreversible `KeyPackage` consume. The bridge passes `enc` through
-    /// unchanged; the runtime's rejection reaches the caller and the failed
-    /// join leaves no bridge state.
+    /// Spec 09 §9.16.2 Open step 1: the bridge converts the host's HPKE `enc`
+    /// bytes to a 1,665-byte MLKEM1024-P384 encapsulation before any custody
+    /// call or the irreversible `KeyPackage` consume. Another form is
+    /// `SCP-VALID-7005` and the failed join leaves no bridge state.
     ///
     /// Each §9.5 must-fail form is driven through the real entry point with a
-    /// locally-custodied joiner, so the custody gate passes. Were the runtime
-    /// check removed, every row would instead fail at the bogus reservation
-    /// with a different message, not "invitation enc".
+    /// locally-custodied joiner.
     #[test]
     #[cfg(feature = "testing")]
     fn context_join_from_welcome_rejects_a_malformed_enc() {
@@ -21288,7 +21294,7 @@ mod tests {
                     &result,
                     Err(ScpError::Validation { code, .. }) if code == codes::VALID_7005
                 ),
-                "{name}: expected the runtime's enc rejection as SCP-VALID-7005, got: {result:?}"
+                "{name}: expected the bridge's enc refusal as SCP-VALID-7005, got: {result:?}"
             );
             assert!(
                 !context_handle_registry(&scp.inner).contains_key(&context_id),

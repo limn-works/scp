@@ -141,3 +141,55 @@ fn decoder_refuses_a_64_byte_signature() -> TestResult {
     assert!(rmp_serde::from_slice::<CompositeSubscriberRegistration>(&bytes).is_err());
     Ok(())
 }
+
+/// `value`'s named `MessagePack` map with `field` replaced by a `bin` of
+/// `bytes`.
+fn with_wire_field(
+    value: &impl serde::Serialize,
+    field: &str,
+    bytes: &[u8],
+) -> TestResult<Vec<u8>> {
+    let encoded = rmp_serde::to_vec_named(value)?;
+    let mut map = rmpv::decode::read_value(&mut encoded.as_slice())?;
+    let rmpv::Value::Map(entries) = &mut map else {
+        return Err("a named struct encodes as a map".into());
+    };
+    let entry = entries
+        .iter_mut()
+        .find(|(key, _)| key.as_str() == Some(field))
+        .ok_or("the map has no such field")?;
+    entry.1 = rmpv::Value::Binary(bytes.to_vec());
+    let mut out = Vec::new();
+    rmpv::encode::write_value(&mut out, &map)?;
+    Ok(out)
+}
+
+/// PQ-007 criterion 3: the registration's `wrapping_pubkey` is 1,665 bytes,
+/// and the decoder refuses a 1,664- or 1,666-byte key, naming the length
+/// read. The positive control writes the valid key through the same path.
+#[test]
+fn composite_subscriber_registration_refuses_a_kem_field_of_another_length() -> TestResult {
+    let signed = registration(&subscriber()?)?;
+    let valid = signed.wrapping_pubkey.as_bytes().to_vec();
+    assert_eq!(valid.len(), 1665);
+    let decoded: CompositeSubscriberRegistration =
+        rmp_serde::from_slice(&with_wire_field(&signed, "wrapping_pubkey", &valid)?)?;
+    assert_eq!(decoded.wrapping_pubkey, signed.wrapping_pubkey);
+    for bad in [valid[..1664].to_vec(), [valid.as_slice(), &[0]].concat()] {
+        let len = bad.len();
+        let Err(err) = rmp_serde::from_slice::<CompositeSubscriberRegistration>(&with_wire_field(
+            &signed,
+            "wrapping_pubkey",
+            &bad,
+        )?) else {
+            return Err(format!("a {len}-byte wrapping key decoded").into());
+        };
+        assert!(
+            err.to_string().contains(&format!(
+                "1,665-byte MLKEM1024-P384 public key, got {len} bytes"
+            )),
+            "{len}: {err}"
+        );
+    }
+    Ok(())
+}

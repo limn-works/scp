@@ -1617,7 +1617,7 @@ pub fn close_for_reopen<T>(slot: &mut Option<Arc<T>>) -> Result<(), ReopenRefusa
 ///
 /// It stores each composite and MLKEM1024-P384 key as its seed and answers
 /// through the Rust helpers a host with no signer or KEM of its own calls
-/// ([`super::composite_sign_for_host`]); reports an unknown key id
+/// ([`composite_sign_for_host`]); reports an unknown key id
 /// as [`PlatformError::KeyNotFound`], which each bridge's test provider turns
 /// into that bridge's typed not-found; and counts every call by method.
 #[cfg(any(test, feature = "testing"))]

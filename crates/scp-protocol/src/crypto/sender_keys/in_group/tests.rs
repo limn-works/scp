@@ -563,3 +563,67 @@ fn composite_forms_round_trip_through_messagepack() -> TestResult {
     verify_block_notification_in_group(&decoded, &maps, at, CONTEXT)?;
     Ok(())
 }
+
+/// `value`'s named `MessagePack` map with `field` replaced by a `bin` of
+/// `bytes`.
+fn with_wire_field(
+    value: &impl serde::Serialize,
+    field: &str,
+    bytes: &[u8],
+) -> TestResult<Vec<u8>> {
+    let encoded = rmp_serde::to_vec_named(value)?;
+    let mut map = rmpv::decode::read_value(&mut encoded.as_slice())?;
+    let rmpv::Value::Map(entries) = &mut map else {
+        return Err("a named struct encodes as a map".into());
+    };
+    let entry = entries
+        .iter_mut()
+        .find(|(key, _)| key.as_str() == Some(field))
+        .ok_or("the map has no such field")?;
+    entry.1 = rmpv::Value::Binary(bytes.to_vec());
+    let mut out = Vec::new();
+    rmpv::encode::write_value(&mut out, &map)?;
+    Ok(out)
+}
+
+/// PQ-007 criterion 3: a composite key request's `wrapping_pubkey` is
+/// 1,665 bytes, and the decoder refuses a 1,664- or 1,666-byte key, naming
+/// the length read. The positive control writes the valid key through the
+/// same path.
+#[test]
+fn composite_key_request_refuses_a_kem_field_of_another_length() -> TestResult {
+    let request = CompositeKeyRequest {
+        requester_did: "scp:requester".to_owned(),
+        sender_did: "scp:holder".to_owned(),
+        epoch: E,
+        wrapping_pubkey: scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey::from_seed(
+            &zeroize::Zeroizing::new([0x09; 32]),
+        )?
+        .public_key(),
+        nonce: [0x6B; REQUEST_NONCE_SIZE],
+        timestamp: 1_700_000_000,
+        signature: sign_active(&key(2)?, b"composite key request")?,
+    };
+    let valid = request.wrapping_pubkey.as_bytes().to_vec();
+    assert_eq!(valid.len(), 1665);
+    let decoded: CompositeKeyRequest =
+        rmp_serde::from_slice(&with_wire_field(&request, "wrapping_pubkey", &valid)?)?;
+    assert_eq!(decoded.wrapping_pubkey, request.wrapping_pubkey);
+    for bad in [valid[..1664].to_vec(), [valid.as_slice(), &[0]].concat()] {
+        let len = bad.len();
+        let Err(err) = rmp_serde::from_slice::<CompositeKeyRequest>(&with_wire_field(
+            &request,
+            "wrapping_pubkey",
+            &bad,
+        )?) else {
+            return Err(format!("a {len}-byte wrapping key decoded").into());
+        };
+        assert!(
+            err.to_string().contains(&format!(
+                "1,665-byte MLKEM1024-P384 public key, got {len} bytes"
+            )),
+            "{len}: {err}"
+        );
+    }
+    Ok(())
+}

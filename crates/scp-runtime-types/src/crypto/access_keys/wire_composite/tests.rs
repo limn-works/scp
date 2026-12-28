@@ -182,6 +182,39 @@ fn composite_access_key_request_json_round_trips() -> TestResult {
     Ok(())
 }
 
+/// PQ-007 criterion 3: the request's `wrapping_pubkey` is 1,665 bytes, and
+/// the JSON decoder refuses a 1,664- or 1,666-byte key, naming the length
+/// read. The positive control writes the valid key through the same path.
+#[test]
+fn composite_access_key_request_refuses_a_kem_field_of_another_length() -> TestResult {
+    let request = current_request(&requester()?)?;
+    let encoded = serde_json::to_value(&request)?;
+    let valid = request.wrapping_pubkey.as_bytes().to_vec();
+    assert_eq!(valid.len(), 1665);
+    let with_key = |bytes: &[u8]| {
+        let mut json = encoded.clone();
+        json["wrapping_pubkey"] = serde_json::json!(bytes);
+        serde_json::from_value::<CompositeAccessKeyRequest>(json)
+    };
+    assert_eq!(
+        with_key(&valid[..])?.wrapping_pubkey,
+        request.wrapping_pubkey
+    );
+    for bad in [valid[..1664].to_vec(), [valid.as_slice(), &[0]].concat()] {
+        let len = bad.len();
+        let Err(err) = with_key(&bad[..]) else {
+            return Err(format!("a {len}-byte wrapping key decoded").into());
+        };
+        assert!(
+            err.to_string().contains(&format!(
+                "1,665-byte MLKEM1024-P384 public key, got {len} bytes"
+            )),
+            "{len}: {err}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn composite_request_freshness_window() -> TestResult {
     let requester = requester()?;

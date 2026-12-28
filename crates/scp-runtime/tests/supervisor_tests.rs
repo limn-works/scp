@@ -13563,7 +13563,7 @@ async fn drive_join_open_before_spawn_lock(
             WelcomeJoinRequest {
                 context_id: join_ctx,
                 creator_did: DID(creator.to_owned()),
-                sealed_bundle_enc: enc.as_bytes().to_vec(),
+                sealed_bundle_enc: enc,
                 sealed_bundle_ct: ct,
                 reservation_id: ReservationId::new_random(),
                 local_pseudonym: None,

@@ -766,12 +766,19 @@ mod tests {
         Ok(())
     }
 
+    /// PQ-007 criterion 3: the grant is `enc` (1,665) ‖ `ct` (48), so 1,712
+    /// and 1,714 bytes put `enc` at 1,664 and 1,666 bytes and are refused;
+    /// the positive control reads the 1,713-byte grant's `enc`.
     #[test]
     fn grant_rejects_other_length() -> TestResult {
         let joiner = joiner_key()?;
         let key = fixture_key();
         let info = grant_inputs();
         let grant = seal_join_key_grant(&joiner.point, &info, &key)?;
+        assert_eq!(
+            join_key_grant_enc(&grant)?.as_bytes().as_slice(),
+            &grant[..hpke_kem::ENC_LEN]
+        );
         let mut longer = grant.to_vec();
         longer.push(0);
         for (bytes, len) in [

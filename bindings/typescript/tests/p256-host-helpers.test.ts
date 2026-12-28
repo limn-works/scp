@@ -6,16 +6,15 @@
  * point directly. A wrong-length input or a negative epoch is rejected with
  * `SCP-VALID-7005`.
  *
- * Skips when the native addon is not installed (the wiping tests at the end
- * stub the native function and always run).
+ * Skips when the native addon is not installed. The wipe these helpers route
+ * through is tested in `invoke-wiping-bytes.test.ts`.
  */
 
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 
 import { type ScpError, ValidationError } from "../src/errors";
 import { p256PseudonymPoint, p256SoftwarePseudonymPoint } from "../src/index";
 import { loadNativeAddon } from "../src/internal/native";
-import { __p256HostInvokeForTests } from "../src/scp";
 import { napiSuite } from "./napi-guard";
 
 const suite = await napiSuite(() => {
@@ -91,54 +90,5 @@ suite.describe("P-256 host helpers", () => {
     }
     expect(caught).toBeInstanceOf(ValidationError);
     expect((caught as ScpError).code).toBe("SCP-VALID-7005");
-  });
-});
-
-describe("P-256 host call wiping (stubbed native function)", () => {
-  const seed = new Uint8Array(32).fill(0x11);
-  const contextId = new Uint8Array(32).fill(0x22);
-
-  test("passes number[] copies of the arguments, then wipes them and leaves the caller's seed intact", () => {
-    let passed: number[][] = [];
-    let valuesAtCall: number[][] = [];
-    __p256HostInvokeForTests(
-      (...a) => {
-        passed = a;
-        valuesAtCall = a.map((r) => r.slice());
-        return new Array<number>(32).fill(0x33);
-      },
-      [seed, contextId],
-    );
-    expect(valuesAtCall).toEqual([Array.from(seed), Array.from(contextId)]);
-    expect(passed.length).toBe(2);
-    for (const r of passed) {
-      expect(r).toEqual(new Array<number>(32).fill(0));
-    }
-    expect(seed.every((b) => b === 0x11)).toBe(true);
-  });
-
-  test("copies a number[] result into the returned Uint8Array, then wipes the number[]", () => {
-    const result = new Array<number>(32).fill(0x44);
-    const out = __p256HostInvokeForTests(() => result, [seed]);
-    expect(out).toBeInstanceOf(Uint8Array);
-    expect(Array.from(out)).toEqual(new Array<number>(32).fill(0x44));
-    expect(result).toEqual(new Array<number>(32).fill(0));
-  });
-
-  test("wipes the argument copies when the native function throws", () => {
-    let passed: number[][] = [];
-    expect(() =>
-      __p256HostInvokeForTests(
-        (...a) => {
-          passed = a;
-          throw new Error("boom");
-        },
-        [seed, contextId],
-      ),
-    ).toThrow();
-    expect(passed.length).toBe(2);
-    for (const r of passed) {
-      expect(r).toEqual(new Array<number>(32).fill(0));
-    }
   });
 });

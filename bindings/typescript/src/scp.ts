@@ -614,11 +614,13 @@ export function clampShutdownMillis(timeoutSecs: number): number {
  *
  * NAPI `Vec<u8>` parameters and returns are `number[]` in JS. The
  * `number[]` copies of the arguments, and the `number[]` result once it is
- * copied into the returned `Uint8Array`, are wiped with `fill(0)`.
+ * copied into the returned `Uint8Array`, are wiped with `fill(0)`. Every
+ * custody-host helper below routes its seeds through this one function, so
+ * it is the only wipe of their `number[]` copies on the JavaScript heap.
  *
  * @internal
  */
-export function __p256HostInvokeForTests(
+export function invokeWipingBytes(
   fn: (...a: number[][]) => number[],
   args: readonly Uint8Array[],
 ): Uint8Array {
@@ -1069,10 +1071,9 @@ export interface KeyCustodyProvider {
  * @throws {ValidationError} `SCP-VALID-7005` when `contextSeed` is not 32 bytes.
  */
 export function p256PseudonymPoint(contextSeed: Uint8Array): Uint8Array {
-  return __p256HostInvokeForTests(
-    nativeFreeFn<(...a: number[][]) => number[]>("p256PseudonymPoint"),
-    [contextSeed],
-  );
+  return invokeWipingBytes(nativeFreeFn<(...a: number[][]) => number[]>("p256PseudonymPoint"), [
+    contextSeed,
+  ]);
 }
 
 /**
@@ -1094,7 +1095,7 @@ export function p256SoftwarePseudonymPoint(
   const native = nativeFreeFn<(i: number[], c: number[], e?: bigint) => number[]>(
     "p256SoftwarePseudonymPoint",
   );
-  return __p256HostInvokeForTests((i, c) => native(i, c, epoch), [ikm, contextId]);
+  return invokeWipingBytes((i, c) => native(i, c, epoch), [ikm, contextId]);
 }
 
 /**
@@ -1107,10 +1108,9 @@ export function p256SoftwarePseudonymPoint(
  *   all zero.
  */
 export function compositePublicKey(seed: Uint8Array): Uint8Array {
-  return __p256HostInvokeForTests(
-    nativeFreeFn<(...a: number[][]) => number[]>("compositePublicKey"),
-    [seed],
-  );
+  return invokeWipingBytes(nativeFreeFn<(...a: number[][]) => number[]>("compositePublicKey"), [
+    seed,
+  ]);
 }
 
 /**
@@ -1131,7 +1131,7 @@ export function signWithCompositeSeed(
 ): Uint8Array {
   const native =
     nativeFreeFn<(s: number[], m: number[], c: string) => number[]>("signWithCompositeSeed");
-  return __p256HostInvokeForTests((s, m) => native(s, m, context), [seed, message]);
+  return invokeWipingBytes((s, m) => native(s, m, context), [seed, message]);
 }
 
 /**
@@ -1142,10 +1142,9 @@ export function signWithCompositeSeed(
  * @throws {ValidationError} `SCP-VALID-7005` when `seed` is not 32 bytes.
  */
 export function mlkem1024p384PublicKey(seed: Uint8Array): Uint8Array {
-  return __p256HostInvokeForTests(
-    nativeFreeFn<(...a: number[][]) => number[]>("mlkem1024p384PublicKey"),
-    [seed],
-  );
+  return invokeWipingBytes(nativeFreeFn<(...a: number[][]) => number[]>("mlkem1024p384PublicKey"), [
+    seed,
+  ]);
 }
 
 /**
@@ -1158,7 +1157,7 @@ export function mlkem1024p384PublicKey(seed: Uint8Array): Uint8Array {
  * @throws {ValidationError} `SCP-VALID-7005` when `seed` is not 32 bytes.
  */
 export function mlkem1024p384Decapsulate(seed: Uint8Array, enc: Uint8Array): Uint8Array {
-  return __p256HostInvokeForTests(
+  return invokeWipingBytes(
     nativeFreeFn<(...a: number[][]) => number[]>("mlkem1024p384Decapsulate"),
     [seed, enc],
   );

@@ -305,9 +305,13 @@ mod tests {
 
     /// The P-256 body (a 33-byte key, 65 bytes in all), the body that
     /// carried `via` ahead of the target (97 and 1,729 bytes), and one byte
-    /// either side of 1,697 are lengths §9.5.2 names for no body.
+    /// either side of 1,697 are lengths §9.5.2 names for no body. 1,696 and
+    /// 1,698 put the wrapping key at 1,664 and 1,666 bytes (PQ-007
+    /// criterion 3); the positive control decodes the 1,697-byte body.
     #[test]
     fn node_address_rejects_other_bridge_lengths() -> TestResult {
+        let node = bridged()?;
+        assert_eq!(NodeAddress::from_bytes(&node.to_bytes()?)?, node);
         let url = b"wss://bridge.example.com/scp/v1";
         for len in [65usize, 97, 1696, 1698, 1729] {
             let body = vec![0x55; len];

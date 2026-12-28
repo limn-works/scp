@@ -539,7 +539,7 @@ pub struct RestoredFloors {
 ///
 /// # Wrapping keypair
 ///
-/// The factory holds no DHKEM(P-256) wrapping keypair. That keypair is one per
+/// The factory holds no MLKEM1024-P384 wrapping keypair. That keypair is one per
 /// identity (spec 09 §9.16.1; spec 10 §10.8.1(4)) and its only owner is the
 /// supervisor's per-identity map; every method here that publishes or opens
 /// with it takes it as a parameter.

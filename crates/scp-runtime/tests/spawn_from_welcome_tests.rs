@@ -200,7 +200,7 @@ fn seal_bundle(
     WelcomeJoinRequest {
         context_id: hint_ctx.to_owned(),
         creator_did: hint_creator.clone(),
-        sealed_bundle_enc: enc.as_bytes().to_vec(),
+        sealed_bundle_enc: enc,
         sealed_bundle_ct: ct,
         reservation_id,
         local_pseudonym,
@@ -2346,7 +2346,7 @@ async fn assert_join_refuses_signers(seed: u8, good: [&str; 2], bad: [&str; 2], 
         WelcomeJoinRequest {
             context_id: ctx_id.clone(),
             creator_did: DID::from(ALICE_DID),
-            sealed_bundle_enc: enc.as_bytes().to_vec(),
+            sealed_bundle_enc: enc,
             sealed_bundle_ct: ct,
             reservation_id: reservation_id.clone(),
             local_pseudonym: some_pseudonym(),
@@ -3416,8 +3416,6 @@ async fn invite_member_round_trip_stands_up_a_bidirectional_joiner() {
     // (the runtime `WelcomeJoinRequest` reads its `enc`/`ciphertext` straight off
     // the bundle). The enc is a 1,665-byte MLKEM1024-P384 enc (§9.16.2).
     let InviteMemberOutcome::Sealed { bundle, .. } = outcome;
-    scp_crypto::mlkem1024p384::MlKem1024P384Enc::from_bytes(&bundle.enc)
-        .expect("the sealed enc is a 1,665-byte MLKEM1024-P384 enc");
     let enc = bundle.enc;
     let ciphertext = bundle.ciphertext;
 
@@ -6130,14 +6128,6 @@ async fn invite_member_seals_to_the_invitee_key_package_wrapping_key() {
         "the KeyPackage's 0xFF01 is bob's wrapping key"
     );
 
-    assert_eq!(
-        req.sealed_bundle_enc.len(),
-        scp_crypto::mlkem1024p384::ENC_LEN,
-        "the enc is an MLKEM1024-P384 enc"
-    );
-    scp_crypto::mlkem1024p384::MlKem1024P384Enc::from_bytes(&req.sealed_bundle_enc)
-        .expect("the enc's P-384 part is on the curve");
-
     let custody = bob_sup
         .testing_wrapping_custody()
         .expect("the test supervisor's in-memory wrapping custody");
@@ -6151,7 +6141,10 @@ async fn invite_member_seals_to_the_invitee_key_package_wrapping_key() {
     };
 
     let shared = custody
-        .decapsulate(wrapping_key.handle_for_test(), &req.sealed_bundle_enc)
+        .decapsulate(
+            wrapping_key.handle_for_test(),
+            req.sealed_bundle_enc.as_bytes(),
+        )
         .await
         .expect("the wrapping handle decapsulates");
     let wire = open_with(&shared).expect("the wrapping key opens the invitation");
@@ -6164,7 +6157,7 @@ async fn invite_member_seals_to_the_invitee_key_package_wrapping_key() {
         .await
         .expect("a second MLKEM1024-P384 key");
     let other_shared = custody
-        .decapsulate(&other, &req.sealed_bundle_enc)
+        .decapsulate(&other, req.sealed_bundle_enc.as_bytes())
         .await
         .expect("the other handle decapsulates");
     assert!(
@@ -6658,86 +6651,6 @@ async fn join_after_restart_with_a_custody_that_lost_the_wrapping_key_fails_befo
         reservation_is_live(&recovered, &bob, &reservation_id).await,
         "the failed join left the reservation live"
     );
-}
-
-/// Every malformed enc form fails the join as `InvitationEncMalformed`
-/// before any custody call of any kind, so the reservation stays live; the
-/// well-formed enc then joins.
-#[tokio::test]
-async fn join_rejects_a_malformed_enc_before_keypackage_consumption() {
-    use scp_crypto::mlkem1024p384::{ENC_LEN, MLKEM1024_CIPHERTEXT_LEN};
-    let ctx_id = ctx_hex(0xe9);
-    let bob = DID::from(BOB_DID);
-    let custody =
-        Arc::new(scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody::new());
-    let bob_sup = bob_supervisor_over(None, fresh_mls_storage(), &custody);
-    let (reservation_id, _, req) = alice_invites_bob(&ctx_id, &bob_sup).await;
-    let good = req.sealed_bundle_enc.clone();
-    assert_eq!(
-        good.len(),
-        ENC_LEN,
-        "the invitation carries a 1,665-byte enc"
-    );
-
-    // The enc is the ML-KEM-1024 ciphertext followed by an uncompressed
-    // P-384 point `0x04 || x || y`; `point` is the offset of its tag byte.
-    let point = MLKEM1024_CIPHERTEXT_LEN;
-    // p, the P-384 field prime.
-    let p = hex::decode(
-        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
-    )
-    .expect("the P-384 field prime is hex");
-    let with = |edit: &dyn Fn(&mut [u8])| {
-        let mut enc = good.clone();
-        edit(&mut enc);
-        enc
-    };
-    let compressed = |tag: u8| [&good[..point], &[tag][..], &good[point + 1..point + 49]].concat();
-    let cases: Vec<(&str, Vec<u8>)> = vec![
-        ("one byte short", good[..ENC_LEN - 1].to_vec()),
-        ("one byte long", [good.as_slice(), &[0]].concat()),
-        ("a 65-byte P-256 enc", good[..65].to_vec()),
-        ("a single 0x00", vec![0x00]),
-        ("the point led by 0x00", with(&|e| e[point] = 0x00)),
-        ("a 0x02 compressed point", compressed(0x02)),
-        ("a 0x03 compressed point", compressed(0x03)),
-        (
-            "x = p",
-            with(&|e| e[point + 1..point + 49].copy_from_slice(&p)),
-        ),
-        (
-            "y = p",
-            with(&|e| e[point + 49..point + 97].copy_from_slice(&p)),
-        ),
-        ("off the curve", with(&|e| e[ENC_LEN - 1] ^= 0x01)),
-    ];
-    let calls_before = custody.calls();
-    for (name, enc) in cases {
-        let mut malformed = copy_request(&req);
-        malformed.sealed_bundle_enc = enc;
-        let err = bob_sup
-            .spawn_actor_from_welcome(bob.clone(), malformed)
-            .await
-            .expect_err("a malformed enc fails the join");
-        assert!(
-            matches!(
-                err,
-                scp_protocol::context::ContextError::InvitationEncMalformed(_)
-            ),
-            "{name}: expected InvitationEncMalformed, got {err:?}"
-        );
-        assert_eq!(
-            custody.calls(),
-            calls_before,
-            "{name}: the join made no custody call"
-        );
-        assert_join_left_no_trace(&bob_sup, &bob, &reservation_id, &ctx_id).await;
-    }
-
-    bob_sup
-        .spawn_actor_from_welcome(bob, req)
-        .await
-        .expect("the well-formed enc joins");
 }
 
 /// The join sends its `ConfirmConsume` while it holds `bootstrap_spawn_lock`.

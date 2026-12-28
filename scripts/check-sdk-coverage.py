@@ -134,6 +134,18 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
         "typescript": ["mlkem1024p384Decapsulate"],
         "swift": ["mlkem1024p384Decapsulate"],
     },
+    # Composite signing custody-host helpers (§9.5, §17.8) are free functions
+    # named without a domain prefix in every SDK.
+    ("Crypto", "composite_public_key"): {
+        "python": ["composite_public_key"],
+        "typescript": ["compositePublicKey"],
+        "swift": ["compositePublicKey"],
+    },
+    ("Crypto", "sign_with_composite_seed"): {
+        "python": ["sign_with_composite_seed"],
+        "typescript": ["signWithCompositeSeed"],
+        "swift": ["signWithCompositeSeed"],
+    },
     # Identity attestations carry the "Link" infix across all SDKs.
     ("Identity", "create_attestation"): {
         "python": ["create_identity_link_attestation"],

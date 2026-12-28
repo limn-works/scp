@@ -45,8 +45,10 @@ regex-syntax = "0.8"
 [features]
 default = []
 # Makes InMemoryNonceTracker public for cross-crate test use.
-# Forwards to scp-did/testing and scp-event-log/testing for did:key: support.
-testing = ["scp-did/testing", "scp-event-log/testing"]
+# Forwards to scp-did/testing and scp-event-log/testing for did:key: support,
+# and to scp-crypto/testing for the published-vector constructors the
+# forgeries module calls.
+testing = ["scp-crypto/testing", "scp-did/testing", "scp-event-log/testing"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

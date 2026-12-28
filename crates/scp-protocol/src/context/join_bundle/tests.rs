@@ -656,8 +656,13 @@ fn add_entry_runs_chain_entry_codec() -> TestResult {
     Ok(())
 }
 
+/// PQ-007 criterion 3: the seal is `enc` (1,665) ‖ `ct` (48), so one byte
+/// either side of 1,713 puts `enc` at 1,664 or 1,666 bytes and is refused;
+/// the positive control builds the bundle with its 1,713-byte seal.
 #[test]
 fn join_key_seal_wrong_length_rejected() -> TestResult {
+    let accepted = InvitationBundle::new(config()?)?;
+    assert_eq!(accepted.join_key_seal().len(), JOIN_KEY_GRANT_LEN);
     for len in [JOIN_KEY_GRANT_LEN - 1, JOIN_KEY_GRANT_LEN + 1] {
         let mut config = config()?;
         config.join_key_seal = vec![0; len];

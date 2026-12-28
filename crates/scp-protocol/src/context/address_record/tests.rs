@@ -404,6 +404,26 @@ fn address_record_with_malformed_assignment_or_wrap_key_rejected() -> TestResult
     Ok(())
 }
 
+/// PQ-007 criterion 3: the record's `host_wrap_key` is 1,665 bytes with no
+/// length prefix, so a 1,664-byte key (its last byte cut) or a 1,666-byte key
+/// (a byte added after it) shifts every later field and the record is
+/// refused. The unmodified record, its key at 1,665 bytes, decodes.
+#[test]
+fn address_record_refuses_a_kem_field_of_another_length() -> TestResult {
+    let bytes = direct_bytes()?;
+    assert_eq!(HOST_WRAP_KEY_LEN, 1665);
+    ReceivedAddressRecord::decode(&bytes)?;
+    let short = [&bytes[..ROUTE_AT - 1], &bytes[ROUTE_AT..]].concat();
+    let long = [&bytes[..ROUTE_AT], &[0x04][..], &bytes[ROUTE_AT..]].concat();
+    for (len, record) in [(1664, short), (1666, long)] {
+        assert!(
+            ReceivedAddressRecord::decode(&record).is_err(),
+            "a {len}-byte host_wrap_key decoded"
+        );
+    }
+    Ok(())
+}
+
 /// D4: a `len(route_field)` of `u32::MAX` past the end is refused with no
 /// route byte copied; a bridge beside a `ws` URL is refused as the route.
 #[test]

@@ -24,18 +24,9 @@
 //! - I1: `set_checked` must never panic.
 //! - I5: After accepting epoch N, set_checked with any M ≤ N MUST return Err.
 
-use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
+use scp_fuzz::EpochOp;
 use scp_protocol::crypto::sender_keys::{SenderKey, SenderKeyStore};
-
-/// One epoch-advance operation.
-#[derive(Debug, Arbitrary)]
-struct EpochOp {
-    /// The epoch to attempt.
-    epoch: u64,
-    /// 32-byte key material.
-    key_bytes: [u8; 32],
-}
 
 fuzz_target!(|ops: [EpochOp; 16]| {
     let mut store = SenderKeyStore::new();

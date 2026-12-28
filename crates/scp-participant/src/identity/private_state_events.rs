@@ -599,6 +599,11 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(key.len(), 1665);
+        // The positive control: the 1,665-byte key decodes.
+        assert_eq!(
+            serde_json::from_value::<IdentityPrivateStateEvent>(json.clone()).unwrap(),
+            event
+        );
         let mut longer = key.clone();
         longer.push(serde_json::json!(0));
         for (case, bytes) in [

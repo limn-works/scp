@@ -459,6 +459,7 @@ mod tests {
         let host = host()?;
         let wrap = wrap_as(&host, 2)?;
         let bytes = wrap.to_bytes();
+        assert_eq!(StorageKeyWrap::from_bytes(&bytes)?, wrap);
         for len in [0, 113, 1712, 6444] {
             assert!(matches!(
                 StorageKeyWrap::from_bytes(&bytes[..len]),
@@ -472,12 +473,19 @@ mod tests {
             Err(StateWrapError::Length(6446))
         ));
         let seal = wrap.seal.to_bytes();
+        assert_eq!(StorageKeySeal::from_bytes(&seal)?, wrap.seal);
         for len in [48 + 65, 1712] {
             assert!(matches!(
                 StorageKeySeal::from_bytes(&seal[..len]),
                 Err(StateWrapError::Length(n)) if n == len
             ));
         }
+        // PQ-007 criterion 3: `enc` at 1,666 bytes, before a 48-byte `ct`.
+        let longer_seal = [seal.as_slice(), &[0]].concat();
+        assert!(matches!(
+            StorageKeySeal::from_bytes(&longer_seal),
+            Err(StateWrapError::Length(1714))
+        ));
         let mut bad_enc = seal;
         bad_enc[hpke_kem::ENC_LEN - 1] ^= 0x01;
         assert!(matches!(

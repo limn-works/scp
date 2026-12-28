@@ -1604,7 +1604,7 @@ impl PyInviteMemberOutcome {
                 bundle: PySealedInvitation {
                     context_id: bundle.context_id,
                     creator_did: bundle.creator_did.to_string(),
-                    enc: bundle.enc,
+                    enc: bundle.enc.as_bytes().to_vec(),
                     ciphertext: bundle.ciphertext,
                 },
                 delivered,
@@ -3608,6 +3608,16 @@ impl crate::scp::PyScp {
         validate::validate_did(&owning_did)?;
         validate::validate_did(&sealed.creator_did)?;
         validate::validate_context_id(&sealed.context_id)?;
+        // Spec 09 §9.16.2 Open step 1: the host's `enc` bytes become the
+        // 1,665-byte MLKEM1024-P384 `enc` here, before any custody call or
+        // registry change; another form raises `SCP-VALID-7005`.
+        let sealed_bundle_enc =
+            scp_crypto::mlkem1024p384::MlKem1024P384Enc::from_bytes(&sealed.enc).map_err(|e| {
+                typed_supervisor_failure(
+                    "context_join_from_welcome",
+                    &scp_core::context::ContextError::InvitationEncMalformed(e.to_string()),
+                )
+            })?;
 
         // NOTE: the joiner no longer supplies `params`/`welcome_bytes`. The
         // authoritative params + Welcome now travel INSIDE the signed, sealed
@@ -3658,7 +3668,7 @@ impl crate::scp::PyScp {
         let req = scp_core::context::supervisor::WelcomeJoinRequest {
             creator_did: scp_did::DID(sealed.creator_did.clone()),
             context_id: sealed.context_id.clone(),
-            sealed_bundle_enc: sealed.enc.clone(),
+            sealed_bundle_enc,
             sealed_bundle_ct: sealed.ciphertext.clone(),
             reservation_id: reservation,
             local_pseudonym: Some(local_pseudonym),
@@ -7407,16 +7417,13 @@ mod tests {
         });
     }
 
-    /// Spec 09 §9.16.2 Open step 1: the join validates the HPKE `enc` as a
-    /// valid 1,665-byte MLKEM1024-P384 encapsulation before any custody call or the
-    /// irreversible `KeyPackage` consume. The bridge passes `enc` through
-    /// unchanged; the runtime's rejection reaches the caller and the failed
-    /// join leaves no FFI state.
+    /// Spec 09 §9.16.2 Open step 1: the bridge converts the host's HPKE `enc`
+    /// bytes to a 1,665-byte MLKEM1024-P384 encapsulation before any custody
+    /// call or the irreversible `KeyPackage` consume. Another form raises
+    /// `SCP-VALID-7005` and the failed join leaves no FFI state.
     ///
     /// Each §9.5 must-fail form is driven through the real entry point with a
-    /// locally-custodied joiner, so the custody gate passes. Were the runtime
-    /// check removed, every row would instead fail at the bogus reservation
-    /// with a different message, not "invitation enc".
+    /// locally-custodied joiner.
     #[test]
     #[cfg(feature = "testing")]
     fn context_join_from_welcome_rejects_a_malformed_enc() {
@@ -7461,7 +7468,7 @@ mod tests {
                     .to_string();
                 assert!(
                     err.contains("SCP-VALID-7005"),
-                    "{name}: expected the runtime's enc rejection as SCP-VALID-7005, got: {err}"
+                    "{name}: expected the bridge's enc refusal as SCP-VALID-7005, got: {err}"
                 );
                 assert!(
                     crate::runtime::with_ffi_state(&bi, &ctx_id, |_| Ok(())).is_err(),

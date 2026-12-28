@@ -47,12 +47,11 @@
 
 use std::collections::HashSet;
 
-use arbitrary::Arbitrary;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signer, SigningKey};
 use libfuzzer_sys::fuzz_target;
-use scp_fuzz::FixedClock;
+use scp_fuzz::{FixedClock, FuzzChainInput};
 use scp_clock::Clock as _;
 use sha2::{Digest, Sha256};
 use scp_protocol::crypto::ucan::capability::CapabilityUri;
@@ -151,21 +150,6 @@ fn build_token(
 fn proof_cid(token: &UcanToken) -> String {
     let hash = Sha256::digest(token.encoded.as_bytes());
     hex::encode(hash)
-}
-
-// ---------------------------------------------------------------------------
-// Fuzz input
-// ---------------------------------------------------------------------------
-
-/// Fuzz-controlled parameters.
-#[derive(Debug, Arbitrary)]
-struct FuzzChainInput {
-    /// Number of intermediate hops (0 = root→leaf directly, capped at 5).
-    intermediate_hops: u8,
-    /// Whether to use an out-of-ceiling capability on the leaf token.
-    out_of_ceiling: bool,
-    /// Whether the intermediate tokens should be expired.
-    expire_intermediates: bool,
 }
 
 fuzz_target!(|input: FuzzChainInput| {

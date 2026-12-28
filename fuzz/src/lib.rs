@@ -178,6 +178,58 @@ pub struct ArbCanonicalHashInput {
 }
 
 // ---------------------------------------------------------------------------
+// Inputs of the structured targets, here so the seed check decodes them
+// ---------------------------------------------------------------------------
+
+/// One epoch-advance operation of `fuzz_epoch_monotonicity`.
+#[derive(Debug, Arbitrary)]
+pub struct EpochOp {
+    /// The epoch to attempt.
+    pub epoch: u64,
+    /// 32-byte key material.
+    pub key_bytes: [u8; 32],
+}
+
+/// One nonce operation of `fuzz_nonce_replay`.
+#[derive(Debug, Arbitrary)]
+pub struct NonceOp {
+    /// Signed offset (milliseconds) added to wall-time before formatting.
+    /// Positive → future; negative → past. Range mapped to ±600_000 ms (10 min).
+    pub ts_offset_ms: i32,
+    /// 16 raw bytes used as the hex suffix (lowercase hex, 32 chars).
+    pub hex_bytes: [u8; 16],
+    /// If `Some(idx)`, replay the accepted nonce at position `idx % accepted.len()`.
+    /// Ignored if `accepted` is empty.
+    pub reuse_index: Option<u8>,
+}
+
+/// The fuzz-controlled parameters of `fuzz_ucan_chain_deep`.
+#[derive(Debug, Arbitrary)]
+pub struct FuzzChainInput {
+    /// Number of intermediate hops (0 = root→leaf directly, capped at 5).
+    pub intermediate_hops: u8,
+    /// Whether to use an out-of-ceiling capability on the leaf token.
+    pub out_of_ceiling: bool,
+    /// Whether the intermediate tokens should be expired.
+    pub expire_intermediates: bool,
+}
+
+/// The fuzz-controlled validation parameters of `fuzz_validate_ucan_deep`.
+///
+/// The token is always correctly signed; only the context (clock, ceiling,
+/// revocation) is fuzzed. This exercises the validation pipeline gates.
+#[derive(Debug, Arbitrary)]
+pub struct FuzzValidationInput {
+    /// Whether the token should appear to be expired
+    /// (`exp + skew_tolerance <= now`).
+    pub expired: bool,
+    /// Lifetime of the token in seconds (capped to 24h for validity).
+    pub lifetime_secs: u8,
+    /// Whether to mark the token as revoked.
+    pub revoked: bool,
+}
+
+// ---------------------------------------------------------------------------
 // Compile-time discriminant alignment check
 // ---------------------------------------------------------------------------
 
