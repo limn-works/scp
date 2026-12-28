@@ -233,7 +233,7 @@ cd "$REPO_ROOT"
 #     triple, is set; and it activates nothing when `sqlite` is off.
 #   - `scp-client-wasm/default` — an EMPTY feature list. Cargo reports `default`
 #     as enabled on that default member and it activates nothing.
-#   - `scp-node/node-bin` — what `scp-node/default` expands to, which the
+#   - `scp-node/node-bin` — one of the two features `scp-node/default` expands to, which the
 #     default-feature `scp-node` ARTIFACTS entry resolves. It is
 #     `["dep:metrics", "dep:metrics-exporter-prometheus",
 #     "scp-transport/startup", "scp-transport/redb-blob"]`: the binary's
@@ -245,7 +245,8 @@ cd "$REPO_ROOT"
 #     `["node-bin", "acme"]`, and the one `scp-ffi-common/server` forwards to
 #     every bridge. It is `["dep:instant-acme"]`, the ACME client behind
 #     `TlsMode::Acme` on a `Reach::Domain`, a real production backend; a build
-#     without it refuses `TlsMode::Acme` at start (SCP-CAPSEL-8001).
+#     without it refuses `TlsMode::Acme` at start (SCP-CAPSEL-8001). The
+#     project owner approved the `scp-node/acme` registry row on 2026-12-27.
 # The `scp-ffi|--features extension-module,vendored-openssl` ARTIFACTS entry, the
 # PyPI wheel's configuration read from `[tool.maturin]`, resolves the two
 # `scp-ffi` rows above that no other entry reaches. This gate does not read which
@@ -301,7 +302,7 @@ scp-mcp/default	real-backend	the crate declares no `default` feature; cargo name
 scp-media/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
 scp-mls/default	real-backend	an empty `default` list; it compiles nothing
 scp-node/acme	real-backend	instant-acme ACME client for Reach::Domain TlsMode::Acme; default on
-scp-node/default	real-backend	`["node-bin"]`; expands only to rows this registry lists
+scp-node/default	real-backend	`["node-bin", "acme"]`; expands only to rows this registry lists
 scp-node/node-bin	real-backend	Prometheus exporter, startup utilities, redb blob backend; [[bin]] requires it
 scp-platform/default	real-backend	the crate declares no `default` feature; cargo names this edge for a dependency taken with default features, and it compiles nothing
 scp-platform/encrypting	real-backend	`EncryptingAdapter`, AES-256-GCM per-value encryption around any Storage backend, which satisfies the sealed `EncryptedStorage` bound

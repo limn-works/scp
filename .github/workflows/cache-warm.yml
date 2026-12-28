@@ -94,6 +94,7 @@ jobs:
         run: |
           cargo nextest run --no-run -p scp-node --lib
           cargo nextest run --no-run -p scp-node --test run_mode_selection
+          cargo nextest run --no-run -p scp-node --no-default-features --lib
           cargo nextest run --no-run -p scp-identity --lib
           cargo test -p scp-identity --doc -- --list
           cargo nextest run --no-run -p scp-testing --features openmls_basic_credential/test-utils,serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --test ffi_conformance --test trust
