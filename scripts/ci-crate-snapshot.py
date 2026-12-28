@@ -96,7 +96,7 @@ ARTIFACT_PREFIX = "crate-snapshot-"
 MANIFEST = "ci-crate-snapshot.json"
 # How many runs `locate` reads before it settles for what it found.
 # Up to five queue entries build at once, and each failure starts the later ones again.
-RUNS_SEARCHED = 25
+RUNS_SEARCHED = 12
 PULL_REQUEST_RUNS_SEARCHED = 4
 # Runs whose archives `locate` lists side by side. The first batch usually holds a complete one.
 RUNS_AT_ONCE = 6
@@ -105,6 +105,9 @@ DOWNLOAD_PART = 8 * 1024 * 1024
 # The two sources of an archive, as `locate` names them.
 MAIN = "main"
 PULL_REQUEST = "pull request"
+# The third key of what `locate` prints: storage URLs by archive name.
+LINKS = "links"
+TOOLCHAIN_PREFIX = "toolchain-"
 # Archive members under this name belong in cargo's home, and every other in the target directory.
 CARGO_HOME = "cargo-home"
 # Members under this name belong in the repository, outside its target directory.
@@ -417,9 +420,10 @@ def recording_cargo(directory: Path) -> tuple[dict[str, str], Path]:
     program.parent.mkdir()
     program.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).resolve()}" cargo "$@"\n')
     program.chmod(0o755)
-    # wasm-pack runs it after cargo, for 40 s on a hosted runner, and no archive holds what it writes.
+    # A wasm build runs it after cargo, for 40 s on a hosted runner, and no archive holds what
+    # it writes. build-wasm.ts names one file as input and output, which cp refuses.
     optimizer = program.with_name("wasm-opt")
-    optimizer.write_text('#!/bin/sh\ninput=$1\nwhile [ "$1" != -o ]; do shift; done\nexec cp "$input" "$2"\n')
+    optimizer.write_text('#!/bin/sh\ninput=$1\nwhile [ "$1" != -o ]; do shift; done\n[ "$input" -ef "$2" ] || exec cp "$input" "$2"\n')
     optimizer.chmod(0o755)
     messages.touch()
     return {
@@ -629,7 +633,25 @@ def locate() -> dict[str, dict[str, int]]:
     # Every job that compiles waits for this. One request at a time took 12 to 23 s.
     sources = {MAIN: main_archives, PULL_REQUEST: pull_request_archives}
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        return dict(zip(sources, pool.map(search, sources, sources.values()), strict=True))
+        found = dict(zip(sources, pool.map(search, sources, sources.values()), strict=True))
+    return found | {LINKS: toolchain_links(found[MAIN])}
+
+
+def toolchain_links(archives: dict[str, int]) -> dict[str, str]:
+    """The storage URL of each toolchain archive, which every compiling job of the run reads.
+
+    The repository's API requests are limited per hour across all its runs, and one run's
+    hundred jobs each asked for the same URL. GitHub signs one for ten minutes and the
+    artifact is public, so a later job asks for its own.
+    """
+    links = {}
+    for name, artifact in archives.items():
+        if name.startswith(TOOLCHAIN_PREFIX):
+            try:
+                links[name] = storage_url(artifact)
+            except OSError as error:
+                print(f"::warning::cannot link {name}: {error}", file=sys.stderr)
+    return links
 
 
 def unchanged_files(
@@ -684,22 +706,31 @@ def transfer(location: str, packed: Path) -> None:
         list(pool.map(part, range(DOWNLOAD_PART, size, DOWNLOAD_PART)))
 
 
-def download(artifact: int, into: Path) -> Path:
-    """Fetch an artifact and extract the one archive it holds.
-
-    GitHub redirects to a storage URL that needs no token, so the token stays with GitHub.
-    zipfile compares the extracted bytes with the checksum the artifact records and raises
-    on a mismatch, so a cut transfer never reaches the target directory.
-    """
+def storage_url(artifact: int) -> str:
+    """Where GitHub redirects an artifact's download, a URL that needs no token."""
     try:
         urllib.request.build_opener(NoRedirect).open(api_request(f"/actions/artifacts/{artifact}/zip"), timeout=30)
         raise OSError("GitHub answered an artifact download without a redirect")
     except urllib.error.HTTPError as answer:
         if answer.code != 302:
             raise
-        location = answer.headers["Location"]
+        return answer.headers["Location"]
+
+
+def download(artifact: int, into: Path, link: str | None = None) -> Path:
+    """Fetch an artifact, from `link` while that still serves it, and extract the one archive it holds.
+
+    zipfile compares the extracted bytes with the checksum the artifact records and raises
+    on a mismatch, so a cut transfer never reaches the target directory.
+    """
     packed = into / "artifact.zip"
-    transfer(location, packed)
+    try:
+        transfer(link or storage_url(artifact), packed)
+    except OSError as error:
+        if link is None:
+            raise
+        print(f"asking GitHub for the artifact again: {error}")
+        transfer(storage_url(artifact), packed)
     with zipfile.ZipFile(packed) as listing:
         (entry,) = listing.namelist()
         return Path(listing.extract(entry, into))
@@ -853,7 +884,7 @@ def restore(root: Path, artifacts: str, name: str) -> bool:
     started = time.monotonic()
     try:
         located = json.loads(artifacts or "{}")
-        wanted = {source: int(ids[name]) for source, ids in located.items() if name in ids}
+        wanted = {source: int(ids[name]) for source, ids in located.items() if source != LINKS and name in ids}
         if not wanted:
             print(f"no archive named {name} exists")
             return False
@@ -898,7 +929,7 @@ def restore(root: Path, artifacts: str, name: str) -> bool:
 def toolchain_name(root: Path, pinned_by: str) -> str:
     """The archive of the toolchain the file `pinned_by` names, for this runner's system."""
     pin = tomllib.loads((root / pinned_by).read_text(encoding="utf-8"))["toolchain"]["channel"]
-    return f"toolchain-{pin}-{os.environ['RUNNER_OS']}-{os.environ['RUNNER_ARCH']}"
+    return f"{TOOLCHAIN_PREFIX}{pin}-{os.environ['RUNNER_OS']}-{os.environ['RUNNER_ARCH']}"
 
 
 def save_toolchain(root: Path, archive: Path) -> int:
@@ -921,14 +952,15 @@ def restore_toolchain(root: Path, artifacts: str, pinned_by: str) -> None:
     started = time.monotonic()
     try:
         name = toolchain_name(root, pinned_by)
-        artifact = json.loads(artifacts or "{}").get(MAIN, {}).get(name)
+        located = json.loads(artifacts or "{}")
+        artifact = located.get(MAIN, {}).get(name)
         if artifact is None:
             print(f"no archive named {name} exists")
             return
         home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
         (home / "toolchains").mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=home) as scratch:
-            archive = download(int(artifact), Path(scratch))
+            archive = download(int(artifact), Path(scratch), located.get(LINKS, {}).get(name))
             downloaded = time.monotonic()
             unpacked = Path(scratch, "unpacked")
             unpacked.mkdir()
