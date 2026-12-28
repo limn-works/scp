@@ -88,8 +88,8 @@ jobs:
             bindings/swift/ScpFFI.xcframework
             bindings/swift/Headers
             bindings/swift/Sources/SCP/Internal/ScpBindings.swift
-          key: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-none
-          restore-keys: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-
+          key: bridge-artifact-v1-xcframework-Linux-X64-none
+          restore-keys: bridge-artifact-v1-xcframework-Linux-X64-
       - name: Date the Swift sources by content
         run: python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Sources bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Package.swift
       # The Swift sources and the runner image, whose Xcode compiles them, decide what the

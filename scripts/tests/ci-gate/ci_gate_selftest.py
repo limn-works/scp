@@ -544,7 +544,6 @@ SLOW_WARM_JOBS = frozenset(
         "native-c-universal2",
         "native-c-windows",
         "swift-build-test",
-        "xcframework",
     )
 )
 COLD_BUDGET = re.compile(
@@ -8570,10 +8569,14 @@ ARTIFACT_KEY_FILE_INPUTS = (
 ARTIFACT_KEY_JOB_FILE_INPUTS = {
     "pyo3-module": (("bindings/python/pyproject.toml", "the [tool.maturin] features"),),
     "pyo3-module-macos": (
-        ("bindings/python/pyproject.toml", "the [tool.maturin] features"),
+        ("scripts/macos-python-module.sh", "the script that runs the build"),
+        ("scripts/apple-cross/**", "the C compiler the build runs"),
     ),
     "xcframework": (
         ("bindings/swift/build-xcframework.sh", "the script that runs the build"),
+        ("scripts/apple-cross/**", "the C compiler the build runs"),
+        ("scripts/uniffi-bindgen.sh", "the script that generates the Swift bindings"),
+        ("tools/uniffi-bindgen/**", "the generator that script builds"),
     ),
     "uniffi-cdylib-linux": (
         (

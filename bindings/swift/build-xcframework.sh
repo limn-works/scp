@@ -171,13 +171,8 @@ if [ "$(uname -s)" = Darwin ]; then
     command -v lipo >/dev/null 2>&1 || die "lipo not found. Install Xcode command-line outlets."
 elif [ "$DEV_MODE" = true ] && [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
     ON_MAC=false
-    export CC_aarch64_apple_darwin="$REPO_ROOT/scripts/apple-cross/cc"
-    export AR_aarch64_apple_darwin="$REPO_ROOT/scripts/apple-cross/ar"
-    # The cc crate asks xcrun for this path unless it is set. zig brings its own headers.
-    export SDKROOT="$REPO_ROOT/scripts/apple-cross"
-    # The build script of libsqlite3-sys picks CommonCrypto only on a Mac, so this names it.
-    # The second flag leaves out the copy of SQLCipher's log that goes to os_log.
-    export CFLAGS_aarch64_apple_darwin="-DSQLCIPHER_CRYPTO_CC -DSQLCIPHER_OMIT_LOG_DEVICE"
+    # shellcheck source=../../scripts/apple-cross/env.sh
+    source "$REPO_ROOT/scripts/apple-cross/env.sh"
 else
     die "the full build needs a Mac, and --dev a Mac or Linux x64"
 fi

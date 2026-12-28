@@ -23,9 +23,10 @@
 # `generate` must name `--language kotlin` or `--language swift`, and `--out-dir`.
 # uniffi-bindgen exits 0 and writes nothing when the library holds no UniFFI metadata
 # symbols (a stripped `.symtab`), so this script deletes `<out-dir>/uniffi/scp/scp.kt`, or
-# `<out-dir>/scp.swift`, before the tool runs and fails unless the tool wrote it again, non-empty. It then prints the file's SHA-256,
-# as a `::notice` under GitHub Actions, where the annotations API serves it without a
-# token, so two jobs' bindings can be compared byte for byte.
+# `<out-dir>/scp.swift`, before the tool runs and fails unless the tool wrote it again,
+# non-empty. It then prints the file's SHA-256, as a `::notice` under GitHub Actions,
+# where the annotations API serves it without a token, so two jobs' bindings can be
+# compared byte for byte.
 #
 # Exit codes: the tool's own when the tool fails; otherwise 1 when an argument check, a
 # lock file, the lock check, the build or the output check fails; 0 when all pass.
