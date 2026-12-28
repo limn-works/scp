@@ -21,8 +21,7 @@
 //!
 //! - [`ContextSnapshot`] — Authoritative context state at a point in time.
 //! - [`SnapshotDelta`] — Differences between two snapshots.
-//! - [`DeltaSyncEngine`] — Async trait for fetching snapshots and deltas from a
-//!   provider (relay, peer, or local storage).
+//! - [`RelayBackedDeltaSyncEngine`] — Fetches snapshots and deltas from a relay.
 //! - [`compute_delta`] — Computes the delta between two snapshots.
 //! - [`apply_delta`] — Applies a delta to a local snapshot, producing the
 //!   updated state.
@@ -512,48 +511,6 @@ pub enum DaysOfflineError {
 }
 
 // ---------------------------------------------------------------------------
-// DeltaSyncEngine (trait)
-// ---------------------------------------------------------------------------
-
-/// Async interface for fetching snapshots and deltas from a sync provider.
-///
-/// The sync provider may be a relay, a peer, or local storage. Implementations
-/// are responsible for transport, authentication, and retry logic. The trait
-/// Note: uses `async fn in trait` which is NOT object-safe (cannot use
-/// `dyn DeltaSyncEngine`). If dyn-dispatch is needed in the future, convert
-/// to `BoxFuture` return types per the `TransportAdapter` pattern.
-///
-/// See ADR-029 section 1 (Tier 2 strategy).
-#[allow(async_fn_in_trait)]
-pub trait DeltaSyncEngine: Send + Sync {
-    /// Fetches the most recent snapshot for a context.
-    ///
-    /// Returns `None` if no snapshot is available (e.g., context was just
-    /// created and no snapshot has been taken yet).
-    async fn fetch_snapshot(
-        &self,
-        context_id: &str,
-    ) -> Result<Option<ContextSnapshot>, DaysOfflineError>;
-
-    /// Fetches a delta between two snapshot sequences for a context.
-    ///
-    /// The provider computes the delta between `from_sequence` and the
-    /// latest snapshot. Returns `None` if the provider cannot compute the
-    /// delta (e.g., the `from_sequence` snapshot has been pruned).
-    async fn fetch_delta(
-        &self,
-        context_id: &str,
-        from_sequence: u64,
-    ) -> Result<Option<SnapshotDelta>, DaysOfflineError>;
-
-    /// Publishes a snapshot to the sync provider.
-    ///
-    /// Called after local snapshot creation so other members and devices can
-    /// retrieve it for delta computation.
-    async fn publish_snapshot(&self, snapshot: &ContextSnapshot) -> Result<(), DaysOfflineError>;
-}
-
-// ---------------------------------------------------------------------------
 // compute_delta
 // ---------------------------------------------------------------------------
 
@@ -910,7 +867,7 @@ pub fn equivocation_alert_from_divergence(
 /// deals in raw bytes — serialization is handled by the engine.
 ///
 /// Note: uses `async fn in trait` which is NOT object-safe. This matches the
-/// pattern of [`DeltaSyncEngine`] and [`scp_runtime_types::sync::weeks_offline::ReJoinExecutor`].
+/// pattern of [`scp_runtime_types::sync::weeks_offline::ReJoinExecutor`].
 ///
 /// See ADR-029 section 1 (Tier 2 strategy).
 #[allow(async_fn_in_trait)]
@@ -935,7 +892,7 @@ pub trait SnapshotTransport: Send + Sync {
 // RelayBackedDeltaSyncEngine
 // ---------------------------------------------------------------------------
 
-/// A [`DeltaSyncEngine`] implementation backed by relay transport.
+/// Fetches snapshots and deltas from a relay, and publishes snapshots to it.
 ///
 /// Uses a [`SnapshotTransport`] to fetch and publish snapshots. Delta
 /// computation is performed locally by comparing the fetched snapshot against
@@ -981,8 +938,15 @@ impl<T: SnapshotTransport> RelayBackedDeltaSyncEngine<T> {
     }
 }
 
-impl<T: SnapshotTransport> DeltaSyncEngine for RelayBackedDeltaSyncEngine<T> {
-    async fn fetch_snapshot(
+impl<T: SnapshotTransport> RelayBackedDeltaSyncEngine<T> {
+    /// Fetches the most recent snapshot for a context, or `None` if none was
+    /// published yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaysOfflineError`] if the transport fails, or the snapshot does not
+    /// decode or belongs to another context.
+    pub async fn fetch_snapshot(
         &self,
         context_id: &str,
     ) -> Result<Option<ContextSnapshot>, DaysOfflineError> {
@@ -1007,7 +971,14 @@ impl<T: SnapshotTransport> DeltaSyncEngine for RelayBackedDeltaSyncEngine<T> {
         Ok(Some(snapshot))
     }
 
-    async fn fetch_delta(
+    /// Computes the delta between `from_sequence` and the latest snapshot, or `None`
+    /// when no snapshot is available or the local checkpoint has another sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaysOfflineError`] if the latest snapshot cannot be fetched or the
+    /// delta cannot be computed.
+    pub async fn fetch_delta(
         &self,
         context_id: &str,
         from_sequence: u64,
@@ -1031,7 +1002,16 @@ impl<T: SnapshotTransport> DeltaSyncEngine for RelayBackedDeltaSyncEngine<T> {
         Ok(Some(delta))
     }
 
-    async fn publish_snapshot(&self, snapshot: &ContextSnapshot) -> Result<(), DaysOfflineError> {
+    /// Publishes a snapshot, so that other members and devices can fetch it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaysOfflineError`] if the snapshot does not encode or the transport
+    /// fails.
+    pub async fn publish_snapshot(
+        &self,
+        snapshot: &ContextSnapshot,
+    ) -> Result<(), DaysOfflineError> {
         let data = rmp_serde::to_vec_named(snapshot).map_err(|e| {
             DaysOfflineError::SnapshotCodecFailed {
                 context_id: snapshot.context_id.clone(),

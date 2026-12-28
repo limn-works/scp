@@ -180,6 +180,10 @@ impl std::fmt::Debug for AdapterCredential {
 // AdapterCredentialStore trait
 // ---------------------------------------------------------------------------
 
+/// The boxed future of an [`AdapterCredentialStore`] method.
+pub type CredentialFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 /// Storage interface for adapter credentials.
 ///
 /// Adapter credentials are identity-private state. They follow the key
@@ -197,7 +201,7 @@ pub trait AdapterCredentialStore: Send + Sync {
     fn store_adapter_credential(
         &self,
         credential: &AdapterCredential,
-    ) -> impl std::future::Future<Output = Result<(), CredentialError>> + Send;
+    ) -> CredentialFuture<'_, Result<(), CredentialError>>;
 
     /// Loads an adapter credential for an identity and adapter.
     ///
@@ -206,7 +210,7 @@ pub trait AdapterCredentialStore: Send + Sync {
         &self,
         identity: &DID,
         adapter_id: &str,
-    ) -> impl std::future::Future<Output = Result<Option<AdapterCredential>, CredentialError>> + Send;
+    ) -> CredentialFuture<'_, Result<Option<AdapterCredential>, CredentialError>>;
 
     /// Lists all configured adapter IDs for an identity.
     ///
@@ -216,7 +220,7 @@ pub trait AdapterCredentialStore: Send + Sync {
     fn list_adapter_credentials(
         &self,
         identity: &DID,
-    ) -> impl std::future::Future<Output = Result<Vec<String>, CredentialError>> + Send;
+    ) -> CredentialFuture<'_, Result<Vec<String>, CredentialError>>;
 
     /// Removes an adapter credential for an identity.
     ///
@@ -225,7 +229,7 @@ pub trait AdapterCredentialStore: Send + Sync {
         &self,
         identity: &DID,
         adapter_id: &str,
-    ) -> impl std::future::Future<Output = Result<(), CredentialError>> + Send;
+    ) -> CredentialFuture<'_, Result<(), CredentialError>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -393,32 +397,30 @@ mod tests {
         fn store_adapter_credential(
             &self,
             credential: &AdapterCredential,
-        ) -> impl std::future::Future<Output = Result<(), CredentialError>> + Send {
+        ) -> CredentialFuture<'_, Result<(), CredentialError>> {
             let credential = credential.clone();
-            async move {
+            Box::pin(async move {
                 let key = (credential.identity.0.clone(), credential.adapter_id.clone());
                 self.data.lock().await.insert(key, credential);
                 Ok(())
-            }
+            })
         }
 
         fn load_adapter_credential(
             &self,
             identity: &DID,
             adapter_id: &str,
-        ) -> impl std::future::Future<Output = Result<Option<AdapterCredential>, CredentialError>> + Send
-        {
+        ) -> CredentialFuture<'_, Result<Option<AdapterCredential>, CredentialError>> {
             let key = (identity.0.clone(), adapter_id.to_owned());
-            async move { Ok(self.data.lock().await.get(&key).cloned()) }
+            Box::pin(async move { Ok(self.data.lock().await.get(&key).cloned()) })
         }
 
         fn list_adapter_credentials(
             &self,
             identity: &DID,
-        ) -> impl std::future::Future<Output = Result<Vec<String>, CredentialError>> + Send
-        {
+        ) -> CredentialFuture<'_, Result<Vec<String>, CredentialError>> {
             let did_str = identity.0.clone();
-            async move {
+            Box::pin(async move {
                 let data = self.data.lock().await;
                 let mut ids: Vec<String> = data
                     .keys()
@@ -427,19 +429,19 @@ mod tests {
                     .collect();
                 ids.sort();
                 Ok(ids)
-            }
+            })
         }
 
         fn remove_adapter_credential(
             &self,
             identity: &DID,
             adapter_id: &str,
-        ) -> impl std::future::Future<Output = Result<(), CredentialError>> + Send {
+        ) -> CredentialFuture<'_, Result<(), CredentialError>> {
             let key = (identity.0.clone(), adapter_id.to_owned());
-            async move {
+            Box::pin(async move {
                 self.data.lock().await.remove(&key);
                 Ok(())
-            }
+            })
         }
     }
 

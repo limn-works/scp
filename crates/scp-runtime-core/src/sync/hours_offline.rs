@@ -988,7 +988,7 @@ impl ReconnectionCoordinator {
     /// Contexts classified as Tier 1 (Short) run the full 6-phase protocol.
     /// Contexts classified as Tier 2 (Extended) or Tier 3 (Long) are included
     /// in the report but their execution is delegated to the caller via the
-    /// appropriate tier-specific mechanisms (`DeltaSyncEngine`, `ReJoinExecutor`).
+    /// appropriate tier-specific mechanisms (`RelayBackedDeltaSyncEngine`, `ReJoinExecutor`).
     ///
     /// The six phases per Tier 1 context (ADR-029 section 2):
     /// 1. Relay catch-up
@@ -1032,7 +1032,7 @@ impl ReconnectionCoordinator {
                 OfflineTier::Extended | OfflineTier::Long => {
                     // Tier 2 and Tier 3 contexts are reported with their
                     // classification but not executed here — the caller
-                    // drives them via DeltaSyncEngine / ReJoinExecutor.
+                    // drives them via RelayBackedDeltaSyncEngine / ReJoinExecutor.
                     ContextSyncResult {
                         context_id: ctx_id.clone(),
                         tier,
@@ -1042,7 +1042,7 @@ impl ReconnectionCoordinator {
                         mls_update_issued: false,
                         outcome: match tier {
                             OfflineTier::Extended => SyncOutcome::Failed {
-                                reason: "requires DeltaSyncEngine (Tier 2)".to_owned(),
+                                reason: "requires RelayBackedDeltaSyncEngine (Tier 2)".to_owned(),
                             },
                             OfflineTier::Long => SyncOutcome::Reset,
                             OfflineTier::Short => SyncOutcome::FullyCaughtUp,

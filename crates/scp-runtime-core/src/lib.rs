@@ -8,6 +8,13 @@
 //! assembly crate `scp-runtime` builds, so no core module names a domain crate.
 //!
 //! See `.docs/architecture.md` for the full crate layout and build phases.
+//!
+//! No impl here is of a trait with an `async fn` or an `-> impl Future` method; a trait
+//! of this crate's own impls returns boxed futures instead. rustc asks which items of the
+//! crate are reachable when it checks such an impl, before it type-checks bodies on
+//! several threads. The answer needs the hidden type of every public `async fn`, so one
+//! thread then type-checks most of the crate. On four threads that made every dependent
+//! wait 9.2 s for this crate instead of 7.5 s.
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]

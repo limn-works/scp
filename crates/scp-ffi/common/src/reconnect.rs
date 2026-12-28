@@ -922,7 +922,7 @@ pub const fn catch_up_is_terminal(status: &CatchUpStatus) -> bool {
 // Bridge-facing orchestration
 // ---------------------------------------------------------------------------
 
-use scp_core::sync::days_offline::{DeltaSyncEngine, RelayBackedDeltaSyncEngine};
+use scp_core::sync::days_offline::RelayBackedDeltaSyncEngine;
 use scp_core::sync::hours_offline::ReconnectionCoordinator;
 use scp_core::sync::weeks_offline::{ReJoinExecutor, RelayBackedReJoinExecutor};
 use scp_protocol::sync::OfflineTier;
