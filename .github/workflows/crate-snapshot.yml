@@ -364,7 +364,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - { name: python-wheel-build, group: python-wheel }
+          - { name: python-wheel-build-3.10, group: python-wheel }
+          - { name: python-wheel-build-3.12, group: python-wheel }
     env:
       RUSTFLAGS: "-D warnings"
     steps:

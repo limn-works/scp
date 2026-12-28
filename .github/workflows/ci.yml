@@ -5274,9 +5274,14 @@ jobs:
       github.event_name != 'push' &&
       (needs.changes.outputs.rust == 'true' ||
       needs.changes.outputs.python == 'true')
-    name: Python / wheel (vendored OpenSSL)
+    name: Python / wheel (vendored OpenSSL, CPython ${{ matrix.python }})
     runs-on: ubuntu-latest
     timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
+    # pyo3 and scp-ffi compile again for each interpreter, so one runner took 111 s for both.
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -5314,10 +5319,10 @@ jobs:
       # No --features, no --manifest-path and no --release: maturin reads the
       # features and the manifest from the `[tool.maturin]` table of
       # bindings/python/pyproject.toml and builds the dev profile.
-      - name: Build a debug wheel for CPython 3.10 and 3.12
+      - name: Build a debug wheel
         working-directory: bindings/python
-        run: maturin build --out dist -i python3.10 python3.12 --locked
-      - name: Install each wheel, import every scp_sdk module, and read the extension's NEEDED entries
+        run: maturin build --out dist -i python${{ matrix.python }} --locked
+      - name: Install the wheel, import every scp_sdk module, and read the extension's NEEDED entries
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/import_every_module.py" <<'PY'
@@ -5342,29 +5347,28 @@ jobs:
           print(f"imported {len(installed)} modules: {', '.join(sorted(installed))}", file=sys.stderr)
           print(core.__file__)
           PY
-          for py in python3.10 python3.12; do
-            venv="$RUNNER_TEMP/venv-$py"
-            "$py" -m venv "$venv"
-            "$venv/bin/pip" install --no-index --find-links "$GITHUB_WORKSPACE/bindings/python/dist" scp-python
-            # Run from outside the checkout, so `import scp_sdk` resolves to the
-            # installed wheel and not to bindings/python/scp_sdk.
-            so="$(cd "$RUNNER_TEMP" && "$venv/bin/python" import_every_module.py "$GITHUB_WORKSPACE/bindings/python/scp_sdk")"
-            echo "$py imported $so"
-            # Captured before any grep, so a readelf failure stops the step under
-            # `set -e` instead of reading as an empty dependency list.
-            dynamic="$(readelf -d "$so")"
-            needed="$(printf '%s\n' "$dynamic" | grep -F '(NEEDED)' || true)"
-            if [ -z "$needed" ]; then
-              echo "::error::readelf lists no NEEDED entry for $so"
-              exit 1
-            fi
-            printf '%s\n' "$needed"
-            if printf '%s\n' "$needed" | grep -E 'lib(crypto|ssl)'; then
-              echo "::error::$so links OpenSSL dynamically"
-              exit 1
-            fi
-            echo "$py: no NEEDED entry names libcrypto or libssl"
-          done
+          py="python${{ matrix.python }}"
+          venv="$RUNNER_TEMP/venv-$py"
+          "$py" -m venv "$venv"
+          "$venv/bin/pip" install --no-index --find-links "$GITHUB_WORKSPACE/bindings/python/dist" scp-python
+          # Run from outside the checkout, so `import scp_sdk` resolves to the
+          # installed wheel and not to bindings/python/scp_sdk.
+          so="$(cd "$RUNNER_TEMP" && "$venv/bin/python" import_every_module.py "$GITHUB_WORKSPACE/bindings/python/scp_sdk")"
+          echo "$py imported $so"
+          # Captured before any grep, so a readelf failure stops the step under
+          # `set -e` instead of reading as an empty dependency list.
+          dynamic="$(readelf -d "$so")"
+          needed="$(printf '%s\n' "$dynamic" | grep -F '(NEEDED)' || true)"
+          if [ -z "$needed" ]; then
+            echo "::error::readelf lists no NEEDED entry for $so"
+            exit 1
+          fi
+          printf '%s\n' "$needed"
+          if printf '%s\n' "$needed" | grep -E 'lib(crypto|ssl)'; then
+            echo "::error::$so links OpenSSL dynamically"
+            exit 1
+          fi
+          echo "$py: no NEEDED entry names libcrypto or libssl"
       - uses: ./.github/actions/crate-snapshot-save
 
   # ── TypeScript ──────────────────────────────────────────────────────

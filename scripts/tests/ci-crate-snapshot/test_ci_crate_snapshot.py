@@ -107,12 +107,6 @@ class CompileOnly(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(snapshot.compile_only(line), expected)
 
-    def test_a_repeated_build_names_only_the_last_interpreter(self):
-        built = ["maturin", "build", "-i", "python3.10", "python3.12", "--locked"]
-        self.assertEqual(snapshot.last_interpreter(built), ["maturin", "build", "-i", "python3.12", "--locked"])
-        self.assertEqual(snapshot.last_interpreter(built[:5]), built[:3] + ["python3.12"])
-        self.assertEqual(snapshot.last_interpreter(["cargo", "build"]), ["cargo", "build"])
-
     def test_an_unresolved_variable_is_refused(self):
         with self.assertRaises(SystemExit):
             snapshot.compile_only('cargo build --features "${FEATURES}"')

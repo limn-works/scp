@@ -409,18 +409,6 @@ def tree_files(tree: Path, scripted: set[str]) -> list[Path]:
     return kept
 
 
-def last_interpreter(argv: list[str]) -> list[str]:
-    """A command with only the last of the interpreters `-i` names.
-
-    maturin builds pyo3 for each in turn, so the last one's units are those the job left.
-    """
-    if "-i" not in argv:
-        return argv
-    start = argv.index("-i") + 1
-    end = next((at for at in range(start, len(argv)) if argv[at].startswith("-")), len(argv))
-    return [*argv[:start], *argv[end - 1 :]]
-
-
 def recording_cargo(directory: Path) -> tuple[dict[str, str], Path]:
     """The environment in which every cargo a command starts logs its JSON messages, and the log.
 
@@ -535,8 +523,6 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
     # archive: afterwards, main's index would replace the one that lists a new version.
     complete = background and not tree
     recorded["complete"] = complete and not ours_only
-    if ours_only:
-        commands = [command._replace(argv=last_interpreter(command.argv)) for command in commands]
     with tempfile.TemporaryDirectory() as scratch:
         recording, messages = recording_cargo(Path(scratch)) if complete else ({}, None)
         # `maturin develop` installs into the job's virtual environment and tells pyo3's build
