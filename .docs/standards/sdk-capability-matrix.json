@@ -1850,7 +1850,7 @@
           "typescript": false,
           "kotlin": false,
           "swift": false,
-          "notes": "Internal: drain_and_deliver_sender_keys (crates/scp-runtime/src/context/lifecycle_helpers.rs) drains pending HPKE (DHKEM(P-256), §9.5) wrapped sender-key distributions and delivers them through transport. Invoked transitively from join_context and create_context after MLS commits.",
+          "notes": "Internal: drain_and_deliver_sender_keys (crates/scp-runtime/src/context/lifecycle_helpers.rs) drains pending HPKE (MLKEM1024-P384, §9.5) wrapped sender-key distributions and delivers them through transport. Invoked transitively from join_context and create_context after MLS commits.",
           "exemptions": {
             "python": "internal sender-key delivery loop, not a standalone SDK operation",
             "typescript": "internal sender-key delivery loop, not a standalone SDK operation",
@@ -1900,6 +1900,28 @@
           "notes": "Custody-host helper (ADR-073 decision 7, §17.8): the 32-byte KEM shared secret of a 1,665-byte enc under a 32-byte HPKE key seed, which a host's decapsulate callback returns. One implementation in scp_ffi_common::mlkem1024p384_host, exported by PyO3, napi-rs and UniFFI.",
           "exemptions": {
             "kotlin": "Kotlin hosts call the UniFFI-generated uniffi.scp.mlkem1024p384Decapsulate directly (scp-kt-android's AndroidKeyCustody calls it); the generated Kotlin is built, not committed, so the scanned scp-kt sources hold no symbol for it."
+          }
+        },
+        {
+          "name": "composite_public_key",
+          "python": true,
+          "typescript": true,
+          "kotlin": false,
+          "swift": true,
+          "notes": "Custody-host helper (09-security-model.md §9.5 \"Keys from seeds\", §17.8): the 2,689-byte composite ML-DSA-87 + ECDSA P-384 public key of a 32-byte composite signing seed, which a host whose key store runs no composite signer holds under its platform store and answers get_public_key with. One implementation in scp_ffi_common::callback_custody::composite_public_key_for_host, exported by PyO3, napi-rs and UniFFI.",
+          "exemptions": {
+            "kotlin": "Kotlin hosts call the UniFFI-generated uniffi.scp.compositePublicKey directly (scp-kt-android's SeedKeys calls it); the generated Kotlin is built, not committed, so the scanned scp-kt sources hold no symbol for it."
+          }
+        },
+        {
+          "name": "sign_with_composite_seed",
+          "python": true,
+          "typescript": true,
+          "kotlin": false,
+          "swift": true,
+          "notes": "Custody-host helper (09-security-model.md §9.5 \"Composite signature\", §9.5.1, §17.8): the 4,732-byte signature field of a 32-byte composite signing seed over a whole message under a §9.5 context string, which a host's sign_composite callback returns; the recovery context is refused. One implementation in scp_ffi_common::callback_custody::composite_sign_for_host, exported by PyO3, napi-rs and UniFFI.",
+          "exemptions": {
+            "kotlin": "Kotlin hosts call the UniFFI-generated uniffi.scp.signWithCompositeSeed directly (scp-kt-android's SeedKeys calls it); the generated Kotlin is built, not committed, so the scanned scp-kt sources hold no symbol for it."
           }
         }
       ]

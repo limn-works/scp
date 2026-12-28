@@ -718,7 +718,7 @@ Five frames support node bridging: `BRIDGE_REGISTER` (self-hosted node → bridg
 ```
 BRIDGE_REGISTER {
     routing_id: [u8; 32],            // Routing ID to register
-    public_key: [u8; 2689],          // composite public key (09 §9.5)
+    identifier: [u8; 32],            // registrant's inception-derived identifier (09 §9.7.4.2 R13)
     signature: [u8; 4732],           // composite signature field (SCP-247, 09 §9.5, see below)
     timestamp: u64,                  // Unix timestamp included in signed payload
     target_node_hint: Option<String> // URL hint for reaching this node directly
@@ -786,10 +786,10 @@ BRIDGE_SESSION_CLOSE (either direction, on either leg) {
 
 **Authentication (SCP-247):**
 
-`BRIDGE_REGISTER` requires a composite-signature ownership proof to prevent unauthorized routing ID claims. The signature covers the domain-separated payload `"SCP-BRIDGE-REGISTER-V1:" || identifier || public_key || routing_id || big-endian-u64(timestamp)` (2,784 bytes): the registrant's 32-byte inception-derived identifier (`09-security-model.md` §9.7.4.2 R13), its 2,689-byte composite public key, the 32-byte routing id, and the timestamp. **The preimage binds `public_key` and `identifier`** so that the signed bytes name the claimant; a preimage over the routing id and the timestamp alone is a signature any party makes under any key it chose, and it narrows the claimant to nobody. The bridge verifies:
+`BRIDGE_REGISTER` requires a composite-signature ownership proof to prevent unauthorized routing ID claims. The signature covers the domain-separated payload `"SCP-BRIDGE-REGISTER-V1:" || identifier || routing_id || big-endian-u64(timestamp)` (95 bytes): the registrant's 32-byte inception-derived identifier (`09-security-model.md` §9.7.4.2 R13), the 32-byte routing id, and the timestamp. **The preimage binds `identifier`** so that the signed bytes name the claimant; a preimage over the routing id and the timestamp alone is a signature any party makes under any key it chose, and it narrows the claimant to nobody. **The frame carries no public key.** The bridge reads the key from the identifier's key state, so a key the registrant supplied would be one more value to check against that state and nothing else would read it. The bridge verifies:
 
-1. The composite signature is valid for the provided `public_key`.
-2. `SHA-256("scp:did:" || identifier)` equals the claimed `routing_id` (`09-security-model.md` §9.7.4.2 R13), **and** `public_key` is the key that identifier's key-event log lists `Current` in the `#active` role, resolved and verified under `09-security-model.md` §9.7.4.2 R2, R3 and R8. **No function maps a public key to an identifier**, because the identifier is the inception event's digest and encodes no key (R13), so the registrant supplies the identifier and the bridge recomputes the routing id from it.
+1. The composite signature is valid under the key that identifier's key-event log lists `Current` in the `#active` role, resolved and verified under `09-security-model.md` §9.7.4.2 R2, R3 and R8, from a resolution that is fresh at the server's current time (§9.7.1, §9.18.7). A signature under any other key fails, a key the log lists in another role or no longer lists `Current` included. **No function maps a public key to an identifier**, because the identifier is the inception event's digest and encodes no key (R13), so the registrant supplies the identifier and the bridge resolves its key state from it.
+2. `SHA-256("scp:did:" || identifier)` equals the claimed `routing_id` (`09-security-model.md` §9.7.4.2 R13).
 3. The `timestamp` is within 60 seconds of the server's current time (replay window).
 
 
