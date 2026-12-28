@@ -720,7 +720,7 @@ A verifier rebuilds the preimage from these sources, so a value that differs fro
 - `did` is the leaf's `ScpCredential.did`, `leaf_signature_key` and `leaf_encryption_key` are the LeafNode's `signature_key` and `encryption_key`, and `wrapping_key` is the value of the leaf's `scp_wrapping_key` (`0xFF01`) extension.
 - Field 4, `init_key`, enters the preimage as the 32 bytes `SHA-256(init_key)`, because a member that reads the leaf in the tree after the join no longer holds the KeyPackage. On a `key_package` leaf `init_key_binding` is `0x01` and `init_key_hash` carries that value; at Add and Welcome time a verifier also checks that it equals the SHA-256 of the KeyPackage's own `init_key` (§9.7.1 checks 7 and 8). On an `update` or `commit` leaf `init_key_binding` is `0x00`, `init_key_hash` is absent, and field 4 is the SHA-256 of `leaf_encryption_key`. A verifier rejects a binding byte that does not match the leaf's `leaf_node_source`.
 
-`signing_key_id` carries a 4-byte big-endian length prefix, and no other field does. A `key_package` leaf's body whose role is `#active` is 11 + 2,689 + 1 + 8 + 8 + 1 + 32 + 4,732 = 7,482 bytes. The domain separator appears only in the signed preimage. `25-test-vectors.md` §25.23 (Vector 37) prints the superseded P-256 form until the story that changes the code replaces it.
+`signing_key_id` carries a 4-byte big-endian length prefix, and no other field does. A `key_package` leaf's body whose role is `#active` is 11 + 2,689 + 1 + 8 + 8 + 1 + 32 + 4,732 = 7,482 bytes. The domain separator appears only in the signed preimage. `25-test-vectors.md` §25.23 (Vector 37) prints this preimage and body.
 
 **ParticipationProfile** — domain: `"SCP-PARTICIPATION-PROFILE-V1:"`
 

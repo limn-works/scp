@@ -1588,65 +1588,55 @@ All rows cite §6.2.4 / §6.2.5 / ADR-061. The harness reuses the SCP-OUT-039 sh
 
 Domain: `"SCP-KEYPACKAGE-ATTESTATION-V1:"`
 
-### Vector 37: KeyPackage Attestation Signature + `0xFF03` Extension Body
+### Vector 37: the composite KeyPackage attestation preimage and `0xFF03` body
 
-The `KeyPackageAttestation` (§9.5.2) binds **all four** of the leaf's public keys — the ephemeral MLS leaf `signature_key`, and three **distinct** DHKEM(P-256) HPKE keys: the LeafNode ratchet-tree `encryption_key`, the KeyPackage `init_key` (the Welcome-seal key), and the `scp_wrapping_key` (`0xFF01`) extension `wrapping_key` — to a DID. It is **context-agnostic** — ten fields, no `context_id`. All four are 65-byte uncompressed SEC1 P-256 points, in the encodings RFC 9420 §5.1.2 and RFC 9180 §7.1 fix and §9.5.2 states in place. The canonical hash uses the §9.5.1 construction; the P-256 signature is computed over the 32-byte hash with the reference key (§25.2). The attestation also names the key that signs it, `active_key`, with its algorithm byte `active_key_algorithm` (§9.5.2 fields 7 and 8; ADR-066 decision 40); here that is the reference key, compressed. The `scp_keypackage_attestation` (`0xFF03`) LeafNode extension body is the ten fields in preimage order (deterministic length-prefixed binary — NOT MessagePack/JCS) followed by the raw 64-byte signature.
+The `KeyPackageAttestation` (§9.5.2) of a `key_package` leaf whose role is `#active` binds the leaf's four public keys to its identifier under the composite `#active` key. Fields 1 to 5 of its ten-field preimage come from the leaf and the `KeyPackage` that hold the body: the identifier, the 2,689-byte leaf `signature_key`, the 1,665-byte ratchet-tree `encryption_key`, SHA-256 of the 1,665-byte `init_key`, and the 1,665-byte `0xFF01` wrapping key. The body carries only fields 6 to 10, the `init_key_binding` byte `0x01` with `init_key_hash`, and the 4,732-byte signature field, so it repeats no key the leaf carries: 11 + 2,689 + 1 + 8 + 8 + 1 + 32 + 4,732 = 7,482 bytes.
 
-This vector is fully regenerable from the inputs below. `leaf_signature_key` is the §25.2 secondary key in its uncompressed form, standing in for the ephemeral leaf `signature_key` being bound. The three HPKE keys each derive from a **fixed, documented 32-byte seed** under the §25.2 seed-to-scalar rule: `leaf_encryption_key` from `0x33×32`, `init_key` from `0x11×32`, `wrapping_key` from `0x22×32`. These are distinct keys by construction — `init_key != encryption_key` (RFC 9420: the Welcome's `EncryptedGroupSecrets` is HPKE-sealed to the KeyPackage `init_key`, NOT the LeafNode `encryption_key`), and `wrapping_key` is the separate §9.16.1 stable wrapping key.
-
-Before 2026-09-10 the `leaf_encryption_key` seed was the §25.2 secondary seed. On P-256 that seed yields the same scalar as `leaf_signature_key`, which would make two of the four bound keys identical and destroy the distinctness this vector exists to demonstrate, so `leaf_encryption_key` now carries its own seed `0x33×32`.
+The leaf `signature_key` and `active_key` are composite public keys from the 32-byte seeds `0x44×32` and `0x55×32` under Vector 158's derivation. The three HPKE keys are fixture bytes standing in for MLKEM1024-P384 public keys, since the preimage and the body place them and no step here decodes them: each is the first 1,665 bytes of SHA-256(`SCP test vector <name>` ‖ BE32(i)) for i = 0, 1, …, with the names `leaf encryption key`, `init key` and `wrapping key`. The signature is the composite signature under `active_key`, context `SCP-ACTIVE-SIGNATURE-V1` (§9.5), over SHA-256 of the preimage. The composite signs with fresh randomness, so no signature bytes are printed: a verifier checks the signature field it reads against the preimage hash below, and the body is the 2,750-byte head below followed by that 4,732-byte field.
 
 ```
 Input:
-  signing key:         reference P-256 key (§25.2, seed 0x9d61b1…7f60)
-  did:                 "scp:gomjxlxjt4kesb5fghb6tpykrvhsxdduwwlo3uwgmvh2jhoqvjyq"
-                       (the fixture identifier leaf attester, §25.1; 56 bytes)
-  leaf_signature_key:  0x0423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da6   (65 bytes, §25.2 secondary public key, uncompressed)
-  leaf_encryption_key: 0x04bb9fe4749210aad657fb3937fa97a0d79c976c442c54176ccce88477e1b32f304661cb77defd365843a4d43584afc760fed0d9a889d9cb3dd155986b446f4550   (65 bytes, from fixed seed 0x33×32 — LeafNode ratchet-tree HPKE key)
-  init_key:            0x041f75a6a31cc4516a2eb0b28511c45160b976b44e8c31ec377b0c2cb67b05f0ad3195794c4fc38b105bd5f5e1239a3c73feb58bd815cbfd2fe049c084f7f88a8a   (65 bytes, from fixed seed 0x11×32 — KeyPackage Welcome-seal HPKE key)
-  wrapping_key:        0x04ff08966117691da4f3f0a3bbc4a63cab7193008d316127821b1e09b9e2aef925eaa5de2932cc294a2cc58f36e31a9a245f67404ad14d142d0e423901aa44cac3   (65 bytes, from fixed seed 0x22×32 — scp_wrapping_key 0xFF01 §9.16.1 stable wrapping key)
-  signing_key_id:      "#active"                               (7 bytes)
-  active_key:          0x033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027   (33 bytes, the reference public key, compressed)
-  active_key_algorithm: 0x01                                   (KEY_ALGORITHM_ECDSA_P256_SHA256, §9.18.17)
-  issued_at:           1700000000                              (== leaf Lifetime.not_before)
-  expires_at:          1700086400                              (== leaf Lifetime.not_after; issued_at + 86400)
+  did:                  "scp:gomjxlxjt4kesb5fghb6tpykrvhsxdduwwlo3uwgmvh2jhoqvjyq"
+                        (the fixture identifier leaf attester, §25.1; 56 bytes)
+  leaf_signature_key:   composite key of seed 0x44×32 (2,689 bytes), SHA-256
+                        0xb9cc25fcd33dab30b8bc227bbcf82334d74e68e90918291e4216b9310c005ae3
+  leaf_encryption_key:  fixture "leaf encryption key" (1,665 bytes), SHA-256
+                        0x953ab463fc04ed9703a2747813967e797ba7255d2a08afad7d4bad992a52979f
+  init_key:             fixture "init key" (1,665 bytes); init_key_hash = SHA-256(init_key)
+                        0xf453703d3dc1cfc32f763b67400f59f2c98da1bce9fcefacf3259bb429fb9a5a
+  wrapping_key:         fixture "wrapping key" (1,665 bytes), SHA-256
+                        0x3af651d256352d514227886ee3bd7c950fc18daf6893fb9c968d075765ae9d2a
+  signing_key_id:       "#active" (7 bytes)
+  active_key:           composite key of seed 0x55×32 (2,689 bytes), SHA-256
+                        0xd18abbd6e2438dbe70d62703de680f0853c3d83cb2dd8214a098a4741b254e6d
+  active_key_algorithm: 0x01 (the composite, §9.18.17)
+  issued_at:            1700000000
+  expires_at:           1700086400
 
-Canonical hash input (per §9.5.1 / §9.5.2 KeyPackageAttestation):
-  "SCP-KEYPACKAGE-ATTESTATION-V1:"                 (30 bytes, no length prefix)
-  || BE32(56) || did                              (4 + 56 = 60 bytes — did)
-  || leaf_signature_key                            (65 bytes, fixed-length, no length prefix)
-  || leaf_encryption_key                           (65 bytes, fixed-length, no length prefix)
-  || init_key                                      (65 bytes, fixed-length, no length prefix)
-  || wrapping_key                                  (65 bytes, fixed-length, no length prefix)
-  || BE32(7)  || "#active"                         (4 + 7 = 11 bytes — signing_key_id)
-  || active_key                                    (33 bytes, fixed-length, no length prefix)
-  || 0x01                                          (1 byte — active_key_algorithm)
-  || BE64(1700000000)                              (8 bytes — issued_at)
-  || BE64(1700086400)                              (8 bytes — expires_at)
+Preimage (§9.5.1, §9.5.2):
+  "SCP-KEYPACKAGE-ATTESTATION-V1:"    (30 bytes, no length prefix)
+  || BE32(56) || did                   (60 bytes)
+  || leaf_signature_key                (2,689 bytes)
+  || leaf_encryption_key               (1,665 bytes)
+  || init_key_hash                     (32 bytes)
+  || wrapping_key                      (1,665 bytes)
+  || BE32(7) || "#active"              (11 bytes)
+  || active_key                        (2,689 bytes)
+  || 0x01                              (1 byte)
+  || BE64(1700000000)                  (8 bytes)
+  || BE64(1700086400)                  (8 bytes)
+  = 8858 bytes, SHA-256 (the hash the signature covers)
+  0x2a8fae23a2c4a50615925f1f069bf8695080fe6e02faf772b5f7d6aaea9c9c53
 
-Total preimage: 30 + 60 + 65 + 65 + 65 + 65 + 11 + 33 + 1 + 8 + 8 = 411 bytes
-
-Preimage (hex, 411 bytes):
-  0x5343502d4b45595041434b4147452d4154544553544154494f4e2d56313a000000387363703a676f6d6a786c786a74346b6573623566676862367470796b727668737864647577776c6f337577676d7668326a686f71766a79710423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da604bb9fe4749210aad657fb3937fa97a0d79c976c442c54176ccce88477e1b32f304661cb77defd365843a4d43584afc760fed0d9a889d9cb3dd155986b446f4550041f75a6a31cc4516a2eb0b28511c45160b976b44e8c31ec377b0c2cb67b05f0ad3195794c4fc38b105bd5f5e1239a3c73feb58bd815cbfd2fe049c084f7f88a8a04ff08966117691da4f3f0a3bbc4a63cab7193008d316127821b1e09b9e2aef925eaa5de2932cc294a2cc58f36e31a9a245f67404ad14d142d0e423901aa44cac30000000723616374697665033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f302701000000006553f1000000000065554280
-
-Canonical hash SHA-256(preimage) (32 bytes):
-  0x905f5919a0949568521c739c2c1eb0db86667fbcabf07b0e154fb60c7d6611fd
-
-RFC 6979 signature over the canonical hash, reference key, 64-byte raw r || s:
-  0x07b4dd953e21ef014867b39e032cb3b6580239475da6f98692a8cb2445c8b4ed79639b807851d279256498ea4653122d38c2c4caa3bd6553cc9c4ad7c9b48418
-
-scp_keypackage_attestation (0xFF03) extension body = 10 fields in preimage order
-(NO domain separator) || 64-byte signature (381 + 64 = 445 bytes):
-  0x000000387363703a676f6d6a786c786a74346b6573623566676862367470796b727668737864647577776c6f337577676d7668326a686f71766a79710423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da604bb9fe4749210aad657fb3937fa97a0d79c976c442c54176ccce88477e1b32f304661cb77defd365843a4d43584afc760fed0d9a889d9cb3dd155986b446f4550041f75a6a31cc4516a2eb0b28511c45160b976b44e8c31ec377b0c2cb67b05f0ad3195794c4fc38b105bd5f5e1239a3c73feb58bd815cbfd2fe049c084f7f88a8a04ff08966117691da4f3f0a3bbc4a63cab7193008d316127821b1e09b9e2aef925eaa5de2932cc294a2cc58f36e31a9a245f67404ad14d142d0e423901aa44cac30000000723616374697665033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f302701000000006553f100000000006555428007b4dd953e21ef014867b39e032cb3b6580239475da6f98692a8cb2445c8b4ed79639b807851d279256498ea4653122d38c2c4caa3bd6553cc9c4ad7c9b48418
-
-Verification vector:
-  public key: 0x033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027
-  digest:     the canonical hash above
-  signature:  the 64 bytes above
-  verdict:    accept
+0xFF03 body head, BE32(7) || "#active" || active_key || 0x01 || BE64(issued_at)
+|| BE64(expires_at) || 0x01 || init_key_hash: 2750 bytes, SHA-256
+  0xbca6edbc1ba714fa5710a93b9d1d1f4a397b7a736480e8c416a3e70dcc6be37b
+its last 60 bytes:
+  55c86371a370a81eaa1701000000006553f100000000006555428001f453703d3dc1cfc32f763b67400f59f2c98da1bce9fcefacf3259bb429fb9a5a
+body: the head || the 4,732-byte signature field = 7482 bytes
 ```
 
-A software signer under RFC 6979 reproduces these exact signature bytes on every run; a hardware signer or a platform signer (§9.5) produces different bytes and is checked against the verification vector instead (§25.4). Note the extension body omits the domain separator (present only in the signed preimage) and shares the ten fields byte-for-byte with the preimage's post-domain portion.
+`vector_37_preimage_and_body_match_spec_25` in `crates/scp-mls/src/keypackage_attestation/composite/tests.rs` builds the preimage and the body from these inputs, checks both hashes, signs under `active_key`, verifies, and decodes the body back.
 
 ### Vector 80: key positions, a `KeyHistoryAdvance` body and `KeyPositionRecorded` (§9.7.1, §9.10.12; §5.13.3 "Key positions")
 
@@ -3589,7 +3579,7 @@ SHA-256: 0x5246e269b85deb30df452534d93d4a743f30c00741521a8d3831d7f641f520a4
 
 ### Vector 112: a close notice
 
-Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key the first 16 bytes of SHA-256(`SCP test vector governance leaf key`) in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The notice travels in one blob, so it is sealed as `0x00 ‖ notice` (`05-contexts.md` §5.16.7, "Records larger than one blob"), and the replay reads the notice after that form byte. The seal's salt is the fixture "close notice seal salt". A notice longer than one blob seals each chunk under CLOSE-CHUNK (`SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1`); the vector pins that label with its seal key under the salt fixture "close notice chunk seal salt". The block body and the chain entry are printed in full, so an implementation rebuilds the item from them and the fixtures.
+Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key SHA-256(`SCP test vector governance leaf key`), all 32 bytes, in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The notice travels in one blob, so it is sealed as `0x00 ‖ notice` (`05-contexts.md` §5.16.7, "Records larger than one blob"), and the replay reads the notice after that form byte. The seal's salt is the fixture "close notice seal salt". A notice longer than one blob seals each chunk under CLOSE-CHUNK (`SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1`); the vector pins that label with its seal key under the salt fixture "close notice chunk seal salt". The block body and the chain entry are printed in full, so an implementation rebuilds the item from them and the fixtures.
 
 A vector built from the Rust implementation must cover what this one cannot: a TTL-close Commit of a group its context leaf founded, processed by a second member, with the governance-leaf key taken from that group's MLS exporter before the merge and the notice built from that member's state; and the founding Commit's item at position 2, whose `entry_digest_2` replaces Vector 103's fixture.
 
@@ -3611,30 +3601,30 @@ block body (265 bytes):
 block additional data:
   534350470100000020e8956c44dc29827edd260f9db2661d0b3cd5a4358dc867b7810a4b383b5a61a3000000000000000100000000
 governance block: 32805 bytes, SHA-256
-  0x748793585585a40c4d3c7bb3d2adab6f986a0a1746fb44cfd813e06ecdbb844c
+  0xe890c00a94c83a6a29a7dd1adabcbca1685fb6d3728a6e1258072fa03b75e76f
 mls: 32954 bytes; item: 32975 bytes
 item_hash:
-  0xb853b3c143a3a94613bdf6dce0b248a72b0d1b0303f491573553f3eea5665b07
+  0x43cbed597bf2c3c84bbc7067d3816acccfd3a0ad31260b363a82e9a029ea32a1
 entry_digest_3:
-  0x2a4f1f1e65c4b838d93b2d62c63364d86229de2db5000d25ff0e203560d5a67a
+  0x214185b9004f2fa4da943bb56adaef871474dcb2a06c8c99728ebd87da3a5ead
 chain entry: 430 bytes, SHA-256
-  0x142be34bc6496671166ba5f74771311628d6d590cff308e6637f290245b34ace
+  0x70d9df3851b65a0d9a4a31b89dd5b3fcf9ce7a782b8e6304e2ee292ffc716bb9
 chain entry (430 bytes):
-  e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e120000000000000003b853b3c143a3a94613bdf6dce0b248a72b0d1b0303f49157
-  3553f3eea5665b07e44033964f27d0246091c804c8a851cd71f911fa6b1ca4ee762f61297f66aac100000002142516f4db11b332ec8b26c5c241726e66993f9e
+  e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e12000000000000000343cbed597bf2c3c84bbc7067d3816acccfd3a0ad31260b36
+  3a82e9a029ea32a1e44033964f27d0246091c804c8a851cd71f911fa6b1ca4ee762f61297f66aac100000002142516f4db11b332ec8b26c5c241726e66993f9e
   473589bcd0bfff073143cd4003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c97baa60666438799244bdc285f830059f419b35
-  a0918eb77771e493217b2fbc085fe400b616ed152a6124a1a6f151a87edff8862e1f6e84d69046ea448bca15aa41872f112ac320fccdf6ccfe67ac10776c3513
-  2dbe7c3a7845ee89c75f7c3c6d441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cb
-  cb385e485ce12908de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db147627199d51917c4765683e3ea91bfbe2142
-  b3d6abe6e0b99ca276b3f8060c5a28d23ba74e6ef59b7a6604ce154453b583b127659cf8ae1d36e441f2d08781e4
-notice: 33841 bytes, SHA-256
-  0x624e5821d8ca623829baaa6066478628868cca6030b7604fa20f61f434d49252
+  a0918eb77771e493217b2fbc08092c7ecf5ed10bae74f195fafc8a83f10ede87d8c54c84389d4073be6711b1202ce6cb67d85a56022b79355ef4082b3686ae3b
+  13f0103b4b91f5f666a29f2995441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cb
+  cb385e485ce12908de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1a772a25727c8e633fb14af3a784416964c96
+  5fec6623f487647dda249bca6ee47577441f51fda25fc7a42f6099c81aa58409027219bacaad6dcdeb60d527f764
+notice: 33857 bytes, SHA-256
+  0x2f75a08106057da89f9c856b85303090166ef76d8bd53a14bb6c4d9d223ca773
 seal key:
   0xc9647da5d8394e33a8a24f86346978596cba87393925ae47f11b14fb3c9eb195
 CLOSE-CHUNK seal key:
   0xa5b4383147abe0ba3379d0239028edb734f1627bb5359039d7074b780d7501e2
-sealed notice 0x00 ‖ notice: 33890 bytes, SHA-256
-  0x86052e087d2476878c483a0bb19b2adfae7af6968b9b113bc5cfa1b3fa35aa3d
+sealed notice 0x00 ‖ notice: 33906 bytes, SHA-256
+  0xcd857b19e84be5479a2b09349bbf65f8224a057bd958854ae655d67ef9747efc
 ```
 
 ### Vector 113: founding evidence over an off-shape baseline
@@ -3796,41 +3786,41 @@ The head record (`05-contexts.md` §5.16.7, "Heads") names position 3 of Vector 
 
 ```
 head record head_digest:
-  0x05b0648423f5dcc5057697530286113b198cfee8c9b013826d89b80934436792
+  0xd3ea0d36ffb5d336257ef4e3ba6113a58936308006516e327cb9d8e2908fb354
 head record signature:
-  9d773f9114b2107c5b1c10b786d3b59c5823d9ed62ea3850b163d897848366722501e0ebf6fcdae7d1f4a9599d04a42b3ad79dec391b13946ed310be8f13fd68
+  3123da41a8013e1651b577fbab2ac1d91e4d50a59b0d381e92bc120345c74c0f0413431eed0e1c0207564ac852efb8c0484b2c1568237d5aac87cfedfa58e9b7
 head record (614 bytes):
-  00000000000000032a4f1f1e65c4b838d93b2d62c63364d86229de2db5000d25ff0e203560d5a67a0000000000000007142516f4db11b332ec8b26c5c241726e
-  66993f9e473589bcd0bfff073143cd40000000017baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc089d773f9114b2107c5b1c10b7
-  86d3b59c5823d9ed62ea3850b163d897848366722501e0ebf6fcdae7d1f4a9599d04a42b3ad79dec391b13946ed310be8f13fd68000001aee84534c48028487a
-  f2f57f52b971aef3cb6e4c45cd2ac366679da24403105e120000000000000003b853b3c143a3a94613bdf6dce0b248a72b0d1b0303f491573553f3eea5665b07
+  0000000000000003214185b9004f2fa4da943bb56adaef871474dcb2a06c8c99728ebd87da3a5ead0000000000000007142516f4db11b332ec8b26c5c241726e
+  66993f9e473589bcd0bfff073143cd40000000017baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc083123da41a8013e1651b577fb
+  ab2ac1d91e4d50a59b0d381e92bc120345c74c0f0413431eed0e1c0207564ac852efb8c0484b2c1568237d5aac87cfedfa58e9b7000001aee84534c48028487a
+  f2f57f52b971aef3cb6e4c45cd2ac366679da24403105e12000000000000000343cbed597bf2c3c84bbc7067d3816acccfd3a0ad31260b363a82e9a029ea32a1
   e44033964f27d0246091c804c8a851cd71f911fa6b1ca4ee762f61297f66aac100000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff07
   3143cd4003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c97baa60666438799244bdc285f830059f419b35a0918eb77771e493
-  217b2fbc085fe400b616ed152a6124a1a6f151a87edff8862e1f6e84d69046ea448bca15aa41872f112ac320fccdf6ccfe67ac10776c35132dbe7c3a7845ee89
-  c75f7c3c6d441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908
-  de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db147627199d51917c4765683e3ea91bfbe2142b3d6abe6e0b99ca2
-  76b3f8060c5a28d23ba74e6ef59b7a6604ce154453b583b127659cf8ae1d36e441f2d08781e4
+  217b2fbc08092c7ecf5ed10bae74f195fafc8a83f10ede87d8c54c84389d4073be6711b1202ce6cb67d85a56022b79355ef4082b3686ae3b13f0103b4b91f5f6
+  66a29f2995441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908
+  de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1a772a25727c8e633fb14af3a784416964c965fec6623f487647d
+  da249bca6ee47577441f51fda25fc7a42f6099c81aa58409027219bacaad6dcdeb60d527f764
 head record sealed under HEAD (663 bytes):
-  3af879e7a98b6ea854bda2f3d065c4e8268922349d6bf20d31627febb3ecae138340a153186e634371f0645bf5aae888de927eca2bf940e5459957deaf3f653f
-  a69e3b3ec8f92f6c8798b8406048294406ae7078bf9ce0a5ad7f89de790545d4a5c2b568657d7a101dc4abb953ee5d5fd49be33ae4309523fd36b900e3255585
-  bc6a032838dbaf329ccc09e54001119aac7b25442dabf578f417d61b3a333be6a7e7ba86cd3dda09000f85d0be0c61afcbd14f198d25b0da81e4a7c51398224c
-  545f9e39f5582df80a71258d9ce2a02313b979d19e4e8fc878bbea0372fe36163313e4e47fe3787602044dab531fe87de47f78354485466fd0da91a14f5ed82e
-  223f6ea2f169dca70ebcd349ad0b09dc568d7c46aa78e5ce55bda09bc1274db189a7223394519651b80de45417b55f4918344c72c1799cec79476de0dbf3ebff
+  3af879e7a98b6ea854bda2f3d065c4e8268922349d6bf20d31627febb3ecae138340a153186e634371fb6ac152cf631f4291d1dcfc55a96e1aef0adc302a09be
+  1a13bba37a43c0945098b8406048294406ae7078bf9ce0a5ad7f89de790545d4a5c2b568657d7a101dc4abb953ee5d5fd49be33ae4309523fd36b900e3255585
+  bc6a032838dbaf329ccc09e54001119aac7b25442d07a19d24ab653550399281ebca43f2887bb48048f662d0f02fbe655f100b33f004a27974ff5503f64e80af
+  c59075251e2ab149f3201de35220f4fc40cc32c5414e8fc878bbea0372fe36163313e4e47fe3787602044dab531fe87de47f78354485466fd0da91a14f5ed82e
+  22c4f6fc69518dcd80e4d2cf16383afe3d69a2fd044a375434b271818fabc1d82fa7223394519651b80de45417b55f4918344c72c1799cec79476de0dbf3ebff
   8bdd70375b00ee6e90bbe12783b272bf8f3d069deba6e8ee72d2970f48f151e31b945db508437bfe51681ea62b0b1f7234a2e509b7e524df9ef34496a8d9268b
-  6cecb3753b735a7f62f1a49c44b3acb8541dae5ec765951d80d20cddf7e2157e6e68f4259a0d49929470bae31994b5b021743617675c95c99d65c1fa6cca5e76
-  2fad4e4b43661c396c2d24ab75b2df311ef7b7abf33fa3b2008375c6686fa8688f655091dc0ba448e9031d0d369ee46e7d75d7480ace80d2e7b95edc3c32191f
+  6cecb3753b735a7f62f1a49c44b3acb8541dae5ec765951d80d20cddf7e2157e6e68f4259a0d1f5aea09f2df0710a06515283bcc4cd344ef9c931bd86c245370
+  b657a290e7ec7158885bd632034c39bee757240fc87e492928bd3baa695c7c73f0c4ad72c9f3a448e9031d0d369ee46e7d75d7480ace80d2e7b95edc3c32191f
   47a25d92ee02b445b94591a9de62c394c47e6138eecbf8db0e0e3118f6c12bc804ec2e5a0b1b605d4820d2c11c09fb470fcbca382c688e900049fb819484dd32
-  9018f4c75e3b99f628bb0ea766fca0e161c2070d99aa473e33e6912ce8efca0d9e83e5987562619ad00ed32a4af1f61f907dfc0642ab298f4943e77b01374b02
-  538a551f30ae19ab6c837a2c4e17f6dc738f7dfd04e9b0
+  9018f4c75e3b99163868c055b70d576c23eede9f4c036f53e70aabe12dfbf4f5412f72fbb900dfc775716b35d9a632a25256528acee23988f166f0fe4353fb59
+  7a20c71a90d899f0b10fd3b0052c7fc981d61c800ccb62
 divergence post sealed under DIVERGENCE (483 bytes):
   eff40322c358fae15b318517a76b601b5e886f104dc856cbe269293c63dbd166207d4fe4fefd4d660a0cbfb0a95d3400cbfe95129e7cef03ae5f107d112fc580
-  ae508bdea5eb6e764968cc9a9e515151d2723e5de00e65f95ef43d35e2b3c16e00eb13eeca5bd0a6a2ab360374317cae9f8f115ec042e28af077214722482d91
+  ae508bdea5eb6e764968cc9a9eaac90f4a4a6f376e56647fe5c70e1789571fd5aed9c174ab5401bcec27ba6ad2317cae9f8f115ec042e28af077214722482d91
   12ace4205685498c8d17fb839b9b8c8fcd7d9e477e20108bb2def84d8c78b58a0ce3aff6fc8f3628684201d53770195609d9047fb4856dc0d5a2b9cf343bc5fe
-  e0efddb0ac0b99d5c030e4e7ca7371da75c4c39d2e798db106f3e5e14c1730e637f5dca931f7bc4a087a3c219063e00622b816d13e749c584defa9e1b1093972
-  14e5f0531b9719cc90549624860e72c8e3f7f78ead9d7a696add07dfb4cafa6ddb5f7a0406f5c264cd71619e95e12742476e9bfa2c14f508583107d900b37a01
+  e0efddb0ac0b99d5c030e4e7ca7371da75c4c39d2e798db106f3e5e14c1730e637f5dca931f7bc4a087a3c219063e00622b84019400dd464536bbc34855534a9
+  3f6a21751a61c3ee90ba9b221ff49e13477d9aef49eb88f01c23e1504d6a69c9e01e909f2ecb8c08cc42b585ea40daa152969bfa2c14f508583107d900b37a01
   95f2738d77d61cc7dc2e7cf802c3207f299c772f877d89890013b50bf3b2eb14fe1fe036b00f86fc991c72af7cffc0752da28e433825eb24800c735de3085068
-  25088c68813586f54e57679922b98c64990ae51a3522136419434f91a41e8249c716c942fc726bfb3adacaf18cbb17947a626e521e5ee5ae3e27936efcc35987
-  7946489674af12a97b355bc92d5c6d6e2a94a3468d06dc8b2643da897f44e6a9731716
+  25088c68813586f54e57679922b98c64990ae5fa25f1dd96c8b2b81ce6325bdb12bfe12f289e5136ffcef409531780f7b600d00fbb215db1ad7057d33ee8f70b
+  f50f5891cc8a052c3951eb9204f6ff6b8ae22321cb342c502530fbafb8b2560c8bfb07
 ```
 
 ### Vector 122: context records
