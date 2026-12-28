@@ -140,6 +140,7 @@ struct Commit {
     group: CommitGroup,
     leaf_count: Option<u64>,
     reseat: Option<Identifier>,
+    committer_update: Option<LeafStatus>,
 }
 
 impl Commit {
@@ -172,6 +173,7 @@ impl Commit {
             group: CommitGroup::Context,
             leaf_count: None,
             reseat: None,
+            committer_update: None,
         })
     }
 
@@ -190,6 +192,7 @@ impl Commit {
             group: CommitGroup::Context,
             leaf_count: None,
             reseat: None,
+            committer_update: None,
         })
     }
 
@@ -231,6 +234,7 @@ impl Commit {
             promotion_policy: self.promotion,
             group: self.group,
             reseat: self.reseat,
+            committer_update: self.committer_update,
         })
     }
 }
@@ -586,7 +590,13 @@ fn a_member_authored_leaf_returns_the_verifiers_refusal() -> TestResult {
         leaves: bytes(&[leaf]),
         reset_requests: Vec::new(),
     });
-    commit.removes = vec![world.at(3)?.leaf_index];
+    let removed = world.at(3)?.leaf_index;
+    commit.removes = vec![removed];
+    // Member 3's own current leaf sends the Remove of its last leaf, so
+    // step 2's `MemberLeft` rule passes and the verifier decides.
+    commit.senders = vec![CommitCommitter::Member {
+        leaf_index: removed,
+    }];
     commit.plaintext = Some(
         CommitSignatures {
             votes: Vec::new(),
@@ -600,6 +610,35 @@ fn a_member_authored_leaf_returns_the_verifiers_refusal() -> TestResult {
             index: 0,
             source: TreeKeyError::ActiveSignaturePending
         }
+    );
+    Ok(())
+}
+
+/// A member with no capability removes every leaf of another member: the
+/// `MemberLeft` rule refuses it before the member-leaf signature check, so
+/// the refusal holds whatever that check accepts.
+#[test]
+fn a_remove_of_another_members_last_leaf_not_sent_by_it_is_rejected() -> TestResult {
+    let world = roster(majority())?;
+    assert!(!world.state.holds(&text(4), &Capability::MemberRemove));
+    let (leaf, field) = member_leaf(&world, 4, 0x5A)?;
+    let mut commit = Commit::empty(&world, 4)?;
+    commit.body = Some(GovernanceBody::NoProposal {
+        leaves: bytes(&[leaf]),
+        reset_requests: Vec::new(),
+    });
+    let removed = world.at(3)?.leaf_index;
+    commit.removes = vec![removed];
+    commit.plaintext = Some(
+        CommitSignatures {
+            votes: Vec::new(),
+            signatures: vec![field],
+        }
+        .encode_plaintext()?,
+    );
+    assert_rejects!(
+        commit.check(&world),
+        CommitCheckError::RemoveNotAuthorized { leaf_index } if leaf_index == removed
     );
     Ok(())
 }
@@ -1495,6 +1534,43 @@ fn a_remove_by_a_committer_holding_member_remove_is_authorized() -> TestResult {
     commit.removes = vec![second];
     let authorized = commit.check(&world)?;
     assert!(authorized.leaves().is_empty());
+    Ok(())
+}
+
+/// A cut-off committer's Commit whose only change is an `UpdatePath` to a
+/// current leaf of its own is authorized and changes no state.
+#[test]
+fn a_cut_off_committer_replacing_its_own_leaf_by_a_current_one_is_authorized() -> TestResult {
+    let mut world = roster(majority())?;
+    world.set_status(3, LeafStatus::Stale)?;
+    let mut commit = Commit::empty(&world, 3)?;
+    commit.committer_update = Some(LeafStatus::Current);
+    let authorized = commit.check(&world)?;
+    assert!(authorized.leaves().is_empty());
+    assert_eq!(authorized.state(), &world.state);
+    Ok(())
+}
+
+/// The same Commit is refused when the new leaf is not current, or when it
+/// also carries a Remove.
+#[test]
+fn a_cut_off_committers_update_to_a_non_current_leaf_or_with_a_remove_is_rejected() -> TestResult {
+    let (mut world, second) = second_leaf_of_three()?;
+    world.set_status(3, LeafStatus::Stale)?;
+    let committer = world.at(3)?.leaf_index;
+    let mut stale = Commit::empty(&world, 3)?;
+    stale.committer_update = Some(LeafStatus::Stale);
+    assert_rejects!(
+        stale.check(&world),
+        CommitCheckError::CommitterNotCurrent { leaf_index } if leaf_index == committer
+    );
+    let mut with_remove = Commit::empty(&world, 3)?;
+    with_remove.committer_update = Some(LeafStatus::Current);
+    with_remove.removes = vec![second];
+    assert_rejects!(
+        with_remove.check(&world),
+        CommitCheckError::CommitterNotCurrent { leaf_index } if leaf_index == committer
+    );
     Ok(())
 }
 

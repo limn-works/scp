@@ -134,6 +134,12 @@ pub struct CommitCheckInput<'a> {
     /// The identity whose re-seat request the Commit's `side` carries, when
     /// it carries one (step 1.6, "With a re-seat").
     pub reseat: Option<Identifier>,
+    /// When the Commit's `UpdatePath` replaces the committer's own leaf, the
+    /// standing the key positions after the Commit give the new leaf
+    /// (`MergedPositions::leaf_standing`, `09-security-model.md` §9.7.1,
+    /// "Current"), as scp-mls fills a leaf map entry's standing. A caller
+    /// takes the `UpdatePath` and its sender from the MLS framing.
+    pub committer_update: Option<LeafStatus>,
 }
 
 /// A Commit the check authorizes: its verified leaves and the state after.
@@ -176,6 +182,27 @@ enum Basis {
     Reseat,
     /// The committer and the leaves that proposed each Remove.
     Committer,
+}
+
+/// The leaves [`View::authorize`] folds: leaves already verified, or
+/// member-authored leaves it verifies after step 2's rules.
+enum Leaves<'s> {
+    /// Leaves the check derived and verified.
+    Verified(Vec<Event>),
+    /// Member-authored leaves, with the signatures beside the block.
+    Member {
+        received: Vec<ReceivedLeaf>,
+        signatures: &'s CommitSignatures,
+    },
+}
+
+impl Leaves<'_> {
+    const fn is_empty(&self) -> bool {
+        match self {
+            Self::Verified(leaves) => leaves.is_empty(),
+            Self::Member { received, .. } => received.is_empty(),
+        }
+    }
 }
 
 /// What a Commit's Add and Remove proposals do that its block does not
@@ -704,7 +731,13 @@ impl View<'_> {
                 if !signatures.votes.is_empty() {
                     return Err(CommitCheckError::RecordingCarriesVote);
                 }
-                self.verify_member_leaves(received, signatures)
+                self.authorize(
+                    Leaves::Member {
+                        received,
+                        signatures,
+                    },
+                    Basis::Committer,
+                )
             }
         }
     }
@@ -1042,7 +1075,7 @@ impl View<'_> {
             sequence = sequence.saturating_add(1);
             leaves.push(event);
         }
-        self.authorize(leaves, Basis::Action)
+        self.authorize(Leaves::Verified(leaves), Basis::Action)
     }
 
     /// Hands each member-authored leaf, with the signature its digest names,
@@ -1051,7 +1084,7 @@ impl View<'_> {
         &self,
         received: Vec<ReceivedLeaf>,
         signatures: &CommitSignatures,
-    ) -> Result<Authorized, CommitCheckError> {
+    ) -> Result<Vec<Event>, CommitCheckError> {
         let CommitCommitter::Member { leaf_index } = self.input.committer else {
             return Err(CommitCheckError::RecorderIsContextLeaf);
         };
@@ -1072,31 +1105,38 @@ impl View<'_> {
                 .map_err(|source| CommitCheckError::MemberLeaf { index, source })?;
             leaves.push(event);
         }
-        self.authorize(leaves, Basis::Committer)
+        Ok(leaves)
     }
 
-    /// Step 2's committer and Remove rules, then step 3: the state after the
-    /// verified leaves, by the function `GovernanceState::from_leaves` folds
-    /// them with. Every path that authorizes a Commit ends here.
+    /// Step 2's committer and Remove rules, then the member-leaf signature
+    /// check, then step 3: the state after the verified leaves, by the
+    /// function `GovernanceState::from_leaves` folds them with. Every path
+    /// that authorizes a Commit ends here, and step 2's rules run before the
+    /// signature check, so they hold whatever that check accepts.
     ///
     /// A member committer whose epoch-`E` leaf is closed or not `Current` may
     /// only replace its own leaf by a current one and carry
-    /// `KeyHistoryAdvance`s, a key-position Commit whose checks are the key
-    /// positions' (`09-security-model.md` §9.7.1, "Authority from current
-    /// leaves"), so this check refuses every Commit it sends. Under
-    /// [`Basis::Committer`], a Remove after which its member still holds a
-    /// leaf is authorized only when the removed leaf proposed it and is
-    /// current at `E`, when the Commit is an own-device Commit, or when the
-    /// committer holds `MemberRemove`.
-    fn authorize(&self, leaves: Vec<Event>, basis: Basis) -> Result<Authorized, CommitCheckError> {
+    /// `KeyHistoryAdvance`s (`09-security-model.md` §9.7.1, "Authority from
+    /// current leaves"). A Commit with advances is the key-position class,
+    /// which this check does not decide; any other Commit from it passes
+    /// only when it carries the empty block, no Add, no Remove and no
+    /// re-seat, and its `UpdatePath` gives the committer a leaf the key
+    /// positions after the Commit hold current.
+    fn authorize(&self, leaves: Leaves<'_>, basis: Basis) -> Result<Authorized, CommitCheckError> {
         if let CommitCommitter::Member { leaf_index } = self.input.committer
             && !self.is_current(leaf_index)
+            && !self.replaces_own_leaf_only(&leaves, basis)
         {
             return Err(CommitCheckError::CommitterNotCurrent { leaf_index });
         }
-        if basis == Basis::Committer {
-            self.check_removes()?;
-        }
+        self.check_removes(basis)?;
+        let leaves = match leaves {
+            Leaves::Verified(leaves) => leaves,
+            Leaves::Member {
+                received,
+                signatures,
+            } => self.verify_member_leaves(received, signatures)?,
+        };
         let mut state = self.input.state.clone();
         for leaf in &leaves {
             match classify_leaf(leaf) {
@@ -1117,29 +1157,69 @@ impl View<'_> {
             .is_some_and(|entry| !entry.closed && entry.status == LeafStatus::Current)
     }
 
-    /// Step 2's rule for a Remove after which its member still holds a leaf.
-    fn check_removes(&self) -> Result<(), CommitCheckError> {
-        if self.is_own_device() {
-            return Ok(());
-        }
+    /// Whether the Commit's one change is the committer's `UpdatePath` to a
+    /// leaf the key positions after the Commit hold current.
+    fn replaces_own_leaf_only(&self, leaves: &Leaves<'_>, basis: Basis) -> bool {
+        basis == Basis::Committer
+            && self.input.committer_update == Some(LeafStatus::Current)
+            && self.input.body.is_none()
+            && leaves.is_empty()
+            && self.input.adds.is_empty()
+            && self.input.removes.is_empty()
+            && self.input.reseat.is_none()
+    }
+
+    /// Step 2's rules for the Commit's Removes. Every Remove is decided by
+    /// the rule its basis and its member's state after the Commit select:
+    ///
+    /// | Basis | The member keeps a leaf | The member keeps none |
+    /// |---|---|---|
+    /// | [`Basis::Action`] | The executed action, whose derivation (step 1.6) fixed the Removes | The same |
+    /// | [`Basis::Reseat`] | The member is the re-seat's requester | Refused |
+    /// | [`Basis::Committer`] | An own-device Commit, the removed leaf's own Remove while current at `E`, or a committer holding `MemberRemove` | A leaf of the member, current at `E`, sent the Remove (the `MemberLeft` rule) |
+    ///
+    /// Each Remove's sender is its MLS sender ([`RemoveProposal::sender`]).
+    fn check_removes(&self, basis: Basis) -> Result<(), CommitCheckError> {
+        let own_device = self.is_own_device();
         let may_remove = self.committer.is_some_and(|committer| {
             self.input
                 .state
                 .holds(&committer.to_string(), &Capability::MemberRemove)
         });
         for (remove, member) in self.input.removes.iter().zip(&self.removed) {
-            let self_proposed = remove.sender
-                == CommitCommitter::Member {
-                    leaf_index: remove.leaf_index,
+            let authorized = match (basis, self.holds_leaf_after(member)) {
+                (Basis::Action, _) => true,
+                (Basis::Reseat, true) => self.input.reseat == Some(*member),
+                (Basis::Reseat, false) => false,
+                (Basis::Committer, true) => {
+                    own_device
+                        || may_remove
+                        || (remove.sender
+                            == CommitCommitter::Member {
+                                leaf_index: remove.leaf_index,
+                            }
+                            && self.is_current(remove.leaf_index))
                 }
-                && self.is_current(remove.leaf_index);
-            if self.holds_leaf_after(member) && !self_proposed && !may_remove {
+                (Basis::Committer, false) => self.sent_by_current_leaf_of(remove.sender, member),
+            };
+            if !authorized {
                 return Err(CommitCheckError::RemoveNotAuthorized {
                     leaf_index: remove.leaf_index,
                 });
             }
         }
         Ok(())
+    }
+
+    /// Whether `sender` is a leaf of `member` that is current at `E`.
+    fn sent_by_current_leaf_of(&self, sender: CommitCommitter, member: &Identifier) -> bool {
+        let CommitCommitter::Member { leaf_index } = sender else {
+            return false;
+        };
+        self.map
+            .entry(leaf_index)
+            .is_some_and(|entry| entry.identifier == *member)
+            && self.is_current(leaf_index)
     }
 
     /// Whether `member` holds a leaf after the Commit's Removes and Adds.
@@ -1185,7 +1265,7 @@ impl View<'_> {
         }
         if self.is_own_device() {
             return if received.is_empty() && reset_requests == 0 {
-                self.authorize(Vec::new(), Basis::Committer)
+                self.authorize(Leaves::Verified(Vec::new()), Basis::Committer)
             } else {
                 Err(CommitCheckError::LeafCount {
                     derived: 0,
@@ -1201,9 +1281,15 @@ impl View<'_> {
             });
         }
         if received.is_empty() {
-            return self.authorize(Vec::new(), Basis::Committer);
+            return self.authorize(Leaves::Verified(Vec::new()), Basis::Committer);
         }
-        self.verify_member_leaves(received, signatures)
+        self.authorize(
+            Leaves::Member {
+                received,
+                signatures,
+            },
+            Basis::Committer,
+        )
     }
 
     /// Whether the Commit carries no Add, no Remove and no leaf.
@@ -1230,7 +1316,7 @@ impl View<'_> {
             return Err(CommitCheckError::ProposalsDiffer(ProposalShape::Removes));
         }
         self.require_adds(&[*requester])?;
-        self.authorize(Vec::new(), Basis::Reseat)
+        self.authorize(Leaves::Verified(Vec::new()), Basis::Reseat)
     }
 
     /// Whether the Commit is an own-device Commit: a member commits it, and
