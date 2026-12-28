@@ -3108,23 +3108,24 @@ jobs:
         with:
           tool: nextest
           fallback: none
+      # Not named `.tar.zst`, because scripts/ci-await-artifact.py would unpack it.
       - name: Compile the scp-transport tests under local storage features
         if: matrix.leg == 'transport-local'
         run: |
-          export MACOS_TESTS=target/mac-tests.tar.zst
+          export MACOS_TESTS=target/mac-tests.archive
           bash scripts/macos-tests.sh -p scp-transport --features combined,local-cache
       # The features scp-node and scp-relay turn on for scp-transport.
       - name: Compile the scp-transport tests under the node and relay storage features
         if: matrix.leg == 'transport-backends'
         run: |
-          export MACOS_TESTS=target/mac-tests.tar.zst
+          export MACOS_TESTS=target/mac-tests.archive
           bash scripts/macos-tests.sh -p scp-transport --features sqlite-blob,redb-blob,startup
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mac-tests-${{ matrix.leg }}
-          path: target/mac-tests.tar.zst
+          path: target/mac-tests.archive
           compression-level: 0
-          retention-days: 3
+          retention-days: 30
           if-no-files-found: error
       - uses: ./.github/actions/crate-snapshot-save
 
@@ -3170,7 +3171,7 @@ jobs:
       # `cargo nextest` would ask for the Rust toolchain, which this job does without.
       - name: Run the scp-transport tests
         run: |
-          cargo-nextest nextest run --no-tests=fail --archive-file target/mac-tests/mac-tests.tar.zst --workspace-remap .
+          cargo-nextest nextest run --no-tests=fail --archive-file target/mac-tests/mac-tests.archive --archive-format tar-zst --workspace-remap .
 
   # Exercises the napi bridge in its PRODUCTION configuration: default features
   # (`server` on) but WITHOUT `testing` / `scp-core/testing` /

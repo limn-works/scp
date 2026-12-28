@@ -15,7 +15,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 source scripts/apple-cross/env.sh
 export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$PWD/scripts/apple-cross/link"
 if [[ -n ${MACOS_TESTS:-} ]]; then
-    cargo nextest archive --target aarch64-apple-darwin "$@" --archive-file "$MACOS_TESTS"
+    cargo nextest archive --target aarch64-apple-darwin "$@" --archive-file "$MACOS_TESTS" --archive-format tar-zst
 else
     cargo test --no-run --target aarch64-apple-darwin "$@"
 fi
