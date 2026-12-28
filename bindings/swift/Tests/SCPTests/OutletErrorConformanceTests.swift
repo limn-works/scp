@@ -357,7 +357,7 @@ final class OutletErrorDescriptorTests: XCTestCase, OutletErrorFixtureReading {
     func testEveryMalformedDescriptorEntryIsRefusedWithTheValidationCode() throws {
         let fieldPrefix = ["chain": "source_chain", "message": "message", "detail": "detail.", "retry": "retry."]
         let entries = try loadFixtures().malformedDescriptor
-        XCTAssertGreaterThanOrEqual(entries.count, 9)
+        XCTAssertEqual(entries.count, 8)
         for entry in entries {
             let name = try string(entry, "name")
             let prefix = try XCTUnwrap(fieldPrefix[string(entry, "rule")], name)

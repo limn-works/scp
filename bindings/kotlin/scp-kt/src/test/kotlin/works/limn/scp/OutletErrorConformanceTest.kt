@@ -235,7 +235,8 @@ class OutletErrorDescriptorRefusalTest {
         assertEquals(setOf("chain", "message", "detail", "retry"), entries.map { it.text("rule") }.toSet())
         for (descriptor in entries) {
             val name = descriptor.text("name")
-            val field = refusalOf(descriptor).field
+            // `rule` labels the fixture's broken cap; it is not a descriptor key.
+            val field = refusalOf(JsonObject(descriptor.filterKeys { it != "rule" })).field
             val expectedPrefix =
                 when (val rule = descriptor.text("rule")) {
                     "chain" -> "source_chain"

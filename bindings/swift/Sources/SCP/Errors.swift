@@ -583,10 +583,10 @@ public extension OutletError {
             return nil
         }
         let prefix = "[\(code)] \(errorClass.rawValue): "
-        guard msg.utf8.starts(with: prefix.utf8) else {
-            return nil
-        }
-        guard let slug = String(msg.utf8.dropFirst(prefix.utf8.count)), isValidCatalogKey(slug) else {
+        guard msg.utf8.starts(with: prefix.utf8),
+              let slug = String(msg.utf8.dropFirst(prefix.utf8.count)),
+              isValidCatalogKey(slug)
+        else {
             return nil
         }
         return make(OutletErrorInfo(
