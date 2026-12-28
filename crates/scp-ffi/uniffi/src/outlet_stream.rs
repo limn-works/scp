@@ -1357,7 +1357,6 @@ pub(crate) async fn outlet_streaming_saga_open_impl(
             .resolve_caveats(&invocation_ucan)
             .unwrap_or_else(scp_core::trust::caveats::InvocationCaveats::empty)
     };
-    let has_caveats = caveats != scp_core::trust::caveats::InvocationCaveats::empty();
 
     // §5.4.5 caveats binding — the runtime RECOMPUTES this at open and rejects a
     // mismatch (identical to the same-context open).
@@ -1436,23 +1435,16 @@ pub(crate) async fn outlet_streaming_saga_open_impl(
         reserved_escrow: scp_core::economy::Amount::new(0),
         declared_estimated_chunk_count: estimated_chunk_count,
         credit_window: 0,
-        caveats: caveats.clone(),
+        caveats,
         invoker_pk,
         operator_signer,
         stream_credit_stall_secs: 0,
         stream_cancel_ack_secs: 0,
         stream_ucan_recheck_secs: 0,
-        ucan_cid: ucan_cid.clone(),
+        ucan_cid,
         request_id,
         revocation_checker,
         economic_policy_snapshot: None,
-    };
-
-    // §7.3.8 value-caveat binding — `Some` iff the token carries caveats.
-    let value_caveat_binding = if has_caveats {
-        Some(scp_core::context::outlets::InvocationCaveatBinding { caveats, ucan_cid })
-    } else {
-        None
     };
 
     // ----- (d) signing keys: each co-resident context's Active Signing Key ----
@@ -1490,7 +1482,6 @@ pub(crate) async fn outlet_streaming_saga_open_impl(
             timestamp_ms,
             timeout_ms,
             executor,
-            value_caveat_binding,
             scp_core::context::supervisor::SagaSigners {
                 target: target_signer,
                 caller: caller_signer,

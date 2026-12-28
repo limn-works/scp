@@ -80,10 +80,10 @@ holds `13050-13099`, so the two layers never contend for the same number.
 | `SCP-SAGA-13002` | protocol | Malformed P-256 verifying key |
 | `SCP-SAGA-13010` | handler | Caller lacks `outlet:interface` capability (outbound) |
 | `SCP-SAGA-13011` | handler | Caller not in outbound `allowed_callers` |
-| `SCP-SAGA-13012` | handler | `ucan_proof_id` not resolvable in target proof store |
+| `SCP-SAGA-13012` | handler | `ucan_proof_id` not resolvable in target proof store, or `null` for an outlet whose registration declares a capability |
 | `SCP-SAGA-13013` | handler | UCAN re-validation failed (confused-deputy re-bind) |
 | `SCP-SAGA-13014` | handler | `target_context_id` mismatch |
-| `SCP-SAGA-13015` | handler | Inbound policy requires a spending UCAN but none was presented |
+| `SCP-SAGA-13015` | handler | Inbound policy requires a spending UCAN; the saga envelope carries no §19.5 spending capability, so every saga invocation of such an interface is refused |
 | `SCP-SAGA-13016` | handler | Tool not found in target registry |
 | `SCP-SAGA-13017` | handler | Input schema specificity floor not met |
 | `SCP-SAGA-13018` | handler | Invocation timestamp outside §9.14 skew tolerance |
@@ -123,6 +123,10 @@ holds `13050-13099`, so the two layers never contend for the same number.
 | `SCP-SAGA-13066` | supervisor | `Busy` terminal — participant context set overlaps an in-flight saga (per-participant-context-set gating, §5.15.4) |
 | `SCP-SAGA-13067` | supervisor | Generic saga terminal abort with no specific sub-code (e.g. Prepare-phase 30s timeout, journal I/O failure) — the message string carries the specific cause |
 | `SCP-SAGA-13068` | supervisor | `ParticipantUnavailable` — Prepare-phase abort: participant actor unavailable to complete the Prepare exchange — inbox closed/terminated (transient, retryable) |
+| `SCP-SAGA-13069` | handler | Prepare-B (unary or streaming) — the invocation guard's caveat layer denied the call (time-box, value caveat or caveat counter) on the token the target resolved |
+| `SCP-SAGA-13070` | handler | Prepare-A (unary or streaming) — the request input's canonical encoding exceeds `OutboundPolicy.max_payload_bytes`, or the input has no canonical encoding |
+| `SCP-SAGA-13071` | handler | Commit-B — the response's canonical encoding exceeds `InboundPolicy.max_response_bytes` (the saga aborts; escrow voided, no leaf); in a stream, the terminal chunk code of the first chunk that would take the canonical bytes of every payload the target forwards (data values, the end aggregate, progress notes, error messages) past the limit. The message carries the limit, not the refused length |
+| `SCP-SAGA-13072` | handler | Commit-B — `OutboundPolicy.require_provenance` is set and the target cannot produce a receipt that verifies (the saga aborts; escrow voided, no leaf); in a stream, the terminal chunk code of a chunk whose signature does not verify under the operator key |
 
 ### Registered SCP-OUTLET- codes: the 6100-6199 sub-block (outlet error taxonomy, §5.4.4)
 

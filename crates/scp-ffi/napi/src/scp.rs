@@ -2851,40 +2851,6 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::run_outlet_invoke_cross_context`].
-    #[allow(clippy::too_many_arguments)]
-    #[napi(js_name = "outletInvokeCrossContext")]
-    pub fn outlet_invoke_cross_context<'env>(
-        &self,
-        env: &'env napi::Env,
-        source_handle: &NapiContextHandle,
-        target_context_id: String,
-        outlet_id: String,
-        input_json: String,
-        invoker_did: String,
-        ucan_token: String,
-        chain_depth: u8,
-        proof_tokens: Option<Vec<String>>,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
-        let this = self.clone();
-        let source_handle = source_handle.clone();
-        env.spawn_future(async move {
-            crate::napi_check_handle!(&this.inner.core, &source_handle);
-
-            this.run_outlet_invoke_cross_context(
-                &source_handle,
-                target_context_id,
-                outlet_id,
-                input_json,
-                invoker_did,
-                ucan_token,
-                chain_depth,
-                proof_tokens,
-            )
-            .await
-        })
-    }
-
     /// The JS entry point of [`Self::run_outlet_invoke_cross_context_saga`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "outletInvokeCrossContextSaga")]
@@ -5783,40 +5749,13 @@ impl Scp {
         .await
     }
 
-    /// Per-instance equivalent of the free-function `outlet_invoke_cross_context`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn run_outlet_invoke_cross_context(
-        &self,
-        source_handle: &NapiContextHandle,
-        target_context_id: String,
-        outlet_id: String,
-        input_json: String,
-        invoker_did: String,
-        ucan_token: String,
-        chain_depth: u8,
-        proof_tokens: Option<Vec<String>>,
-    ) -> napi::Result<String> {
-        crate::outlets::outlet_invoke_cross_context_on(
-            &self.inner,
-            source_handle,
-            target_context_id,
-            outlet_id,
-            input_json,
-            invoker_did,
-            ucan_token,
-            chain_depth,
-            proof_tokens,
-        )
-        .await
-    }
-
     /// Invokes an outlet across context boundaries as an atomic two-phase saga
     /// (spec §6.2.4, ADR-049 §3a).
     ///
-    /// Unlike [`Self::outlet_invoke_cross_context`] (the synchronous,
-    /// single-context-side path), this drives the full §6.2.4 cross-context
-    /// outlet-invocation saga over the two CO-RESIDENT participant contexts
-    /// (caller = `source_handle`, target = `target_context_id`): Prepare-A /
+    /// This is the one cross-context unary invocation: it drives the full
+    /// §6.2.4 cross-context outlet-invocation saga, whose Prepare-A and
+    /// Prepare-B run the spec 07 §7.3.8 invocation guard, over the two
+    /// CO-RESIDENT participant contexts (caller = `source_handle`, target = `target_context_id`): Prepare-A /
     /// Prepare-B authorize and stage both sides, the outlet executes EXACTLY ONCE
     /// supervisor-side at Commit-B, and each side records its own event-log
     /// entry. Both contexts MUST be co-resident in this bridge instance.

@@ -38,7 +38,7 @@
 //! * The budget-rejection test passes a spending UCAN carrying a covering
 //!   `SpendingCapability` (`max_per_action` ≥ cost). The only UCAN check that
 //!   runs before the budget gate is the pre-budget capability-field check
-//!   (`economy_pre_check` → `check_outlet_spending_capability` →
+//!   (`reserve_outlet_economy` → the guard's spending layer →
 //!   `check_spending_capability`), which validates capability FIELDS only —
 //!   presence for a paid action and the `max_per_action` per-action limit — and
 //!   NOT the Ed25519 signature. Cryptographic signature validation
