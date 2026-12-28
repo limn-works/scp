@@ -996,7 +996,9 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "rust-fmt",
     "rust-shipped-napi-addon",
     "rust-test",
+    "mac-test-programs",
     "rust-test-macos",
+    "rust-test-macos-prebuilt",
     "rust-test-napi-production",
     "rust-test-optional-features",
     "rust-test-prose-protocol",
@@ -1069,7 +1071,9 @@ RUST_ONLY_RUNS = {
     "rust-test-prose-protocol": False,
     "rust-test-prose-testing": False,
     "rust-test-optional-features": True,
+    "mac-test-programs": True,
     "rust-test-macos": True,
+    "rust-test-macos-prebuilt": True,
     "rust-shipped-napi-addon": True,
     "rust-test-napi-production": True,
     "scaffold-typescript-web-check": False,
@@ -8558,7 +8562,7 @@ def step_paths(step: dict) -> list[str]:
 # Producers that build on every run and restore no earlier artifact, so no key of theirs
 # can omit an input. check_always_building_producers fails one that gains an
 # `actions/cache` step, which must then leave this set and satisfy artifact_cache_key_gaps.
-ALWAYS_BUILDING_PRODUCERS = frozenset({"scaffold-typescript-web-check", "uniffi-cdylib-android"})
+ALWAYS_BUILDING_PRODUCERS = frozenset({"mac-test-programs", "scaffold-typescript-web-check", "uniffi-cdylib-android"})
 
 
 def bridge_producers(doc: dict) -> list[str]:
@@ -10167,10 +10171,17 @@ RUST_TEST_SHARDS = (
 LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
     (("rust-test",), ("merge_group", "pull_request"), RUST_TEST_SHARDS),
     (
+        ("mac-test-programs",),
+        ("merge_group", "pull_request"),
+        (
+            "bash scripts/macos-tests.sh -p scp-transport --features combined,local-cache",
+            "bash scripts/macos-tests.sh -p scp-transport --features sqlite-blob,redb-blob,startup",
+        ),
+    ),
+    (
         ("rust-test-macos",),
         ("merge_group", "pull_request"),
         (
-            "cargo test -p scp-transport --features combined,local-cache",
             (
                 f"{NEXTEST} -p scp-transport --features {TRANSPORT_FEATURES} -E "
                 "'not (binary(nostr_roundtrip) | binary(webrtc_roundtrip) | "
@@ -10186,7 +10197,6 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
                 f"{NEXTEST} -p scp-transport --features {TRANSPORT_FEATURES} --lib "
                 "-E 'test(/^webrtc::/)'"
             ),
-            f"{NEXTEST} -p scp-transport --features sqlite-blob,redb-blob,startup",
             f"{NEXTEST} -p scp-platform --features {APPLE_FEATURES} --lib -E 'test(/^apple::/)'",
             (
                 f"{NEXTEST} -p scp-platform --features {APPLE_FEATURES} --lib "

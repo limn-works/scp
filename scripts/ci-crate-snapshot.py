@@ -202,7 +202,7 @@ def compile_only(line: str) -> list[str] | None:
     if match := re.match(r"\s*bun run build(:wasm:test)?\s*$", line):
         # `build` also bundles, which needs the package's dependencies.
         return ["bun", "run", match[1] and "build:wasm:test" or "build:wasm"]
-    if re.match(r"\s*(maturin (build|develop)|bash scripts/(check-standalone-crates|check-examples-compile|macos-python-module)\.sh|bindings/swift/build-xcframework\.sh)(\s|$)", line):
+    if re.match(r"\s*(maturin (build|develop)|bash scripts/(check-standalone-crates|check-examples-compile|macos-python-module|macos-tests)\.sh|bindings/swift/build-xcframework\.sh)(\s|$)", line):
         if "${{" in line:
             raise SystemExit(f"::error::cannot resolve the expression in `{line.strip()}`")
         return shlex.split(line, comments=True)

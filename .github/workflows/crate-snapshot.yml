@@ -161,8 +161,8 @@ jobs:
           - { name: rust-test-optional-features-testing-sync, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-testing-sqlite, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-testing-lib, group: optional-features, os: ubuntu-latest }
-          - { name: rust-test-macos-transport-local, group: apple-transport-platform, os: macos-latest }
-          - { name: rust-test-macos-transport-backends, group: apple-transport-platform, os: macos-latest }
+          - { name: mac-test-programs-transport-local, group: apple-tests, os: ubuntu-latest }
+          - { name: mac-test-programs-transport-backends, group: apple-tests, os: ubuntu-latest }
           - { name: rust-test-macos-transport-network, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-platform, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-sqlite-pools, group: apple-transport-platform, os: macos-latest }
@@ -283,7 +283,7 @@ jobs:
           toolchain-file: ${{ matrix.toolchain-file || 'rust-toolchain.toml' }}
           directory: .
           components: clippy
-          targets: ${{ matrix.group == 'wasm32' && 'wasm32-unknown-unknown' || matrix.group == 'android-x86_64-testing' && 'x86_64-linux-android' || (matrix.name == 'xcframework' || matrix.name == 'pyo3-module-macos') && 'aarch64-apple-darwin' || '' }}
+          targets: ${{ matrix.group == 'wasm32' && 'wasm32-unknown-unknown' || matrix.group == 'android-x86_64-testing' && 'x86_64-linux-android' || (matrix.group == 'apple-tests' || matrix.name == 'xcframework' || matrix.name == 'pyo3-module-macos') && 'aarch64-apple-darwin' || '' }}
       - uses: ./.github/actions/rust-cache
         # rust-test's legs restore no entry: none holds what their nightly compiled.
         if: matrix.group != 'android-x86_64-testing' && matrix.group != 'apple-uniffi-ci-bridge' && !matrix.toolchain-file

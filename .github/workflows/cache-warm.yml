@@ -683,8 +683,6 @@ jobs:
       - name: Compile every scp-transport and scp-platform feature set the macOS legs test
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          cargo test --no-run -p scp-transport --features combined,local-cache
-          cargo nextest run --no-run -p scp-transport --features sqlite-blob,redb-blob,startup
           cargo nextest run --no-run -p scp-transport --features quic,http3,udp,coap,nostr,webrtc
           cargo nextest run --no-run -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test nostr_roundtrip
           cargo nextest run --no-run -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test webrtc_roundtrip
@@ -692,6 +690,36 @@ jobs:
           cargo nextest run --no-run -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --lib
           cargo nextest run --no-run -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing
           cargo nextest run --no-run -p scp-sqlite-pools
+
+  apple-tests:
+    name: Warm apple-tests
+    runs-on: ubuntu-latest
+    concurrency:
+      group: cache-warm-apple-tests-${{ github.ref }}
+      cancel-in-progress: false
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: aarch64-apple-darwin
+      - id: cache
+        uses: ./.github/actions/rust-cache
+        with:
+          shared-key: apple-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/cargo-fetch
+      # mac-test-programs's legs.
+      - name: Compile every feature set of scp-transport whose tests Linux compiles for a Mac
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          bash scripts/macos-tests.sh -p scp-transport --features combined,local-cache
+          bash scripts/macos-tests.sh -p scp-transport --features sqlite-blob,redb-blob,startup
 
   apple-uniffi-ci-bridge:
     name: Warm apple-uniffi-ci-bridge
