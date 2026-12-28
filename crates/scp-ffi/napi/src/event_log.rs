@@ -544,7 +544,7 @@ mod tests {
         let Err(err) = event_log_checkpoint_on(&bi, &handle, &identity, 1.0) else {
             panic!("checkpoint without retained custody must fail")
         };
-        let reason = err.reason.clone();
+        let reason = err.reason;
         assert!(
             reason.contains("SCP-IDENT-1017"),
             "expected SCP-IDENT-1017, got: {reason}"

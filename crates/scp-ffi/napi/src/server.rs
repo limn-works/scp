@@ -1057,7 +1057,7 @@ mod tests {
                 node.shutdown();
                 panic!("{label}: node_start must fail");
             }
-            Err(e) => e.reason.clone(),
+            Err(e) => e.reason,
         }
     }
 
@@ -1171,7 +1171,7 @@ mod tests {
         };
         let reason = match check() {
             Ok(()) => panic!("foreign operator handle: the handle check must refuse"),
-            Err(e) => e.reason.clone(),
+            Err(e) => e.reason,
         };
         assert_coded(
             &reason,
@@ -1271,9 +1271,7 @@ mod tests {
             assert_coded(&server_err(e).reason, class, code, &label);
         }
 
-        let reason = node_err(NodeError::InvalidConfig("/secret/path/data.db".into()))
-            .reason
-            .clone();
+        let reason = node_err(NodeError::InvalidConfig("/secret/path/data.db".into())).reason;
         assert_eq!(
             reason,
             format!(
@@ -1541,7 +1539,7 @@ mod tests {
                 node.shutdown();
                 panic!("{label}: a start while a running node holds the binding must fail");
             }
-            Err(e) => e.reason.clone(),
+            Err(e) => e.reason,
         };
         assert_coded(&reason, "transport", codes::TRANS_5056, label);
         let step = scp_ffi_common::server::SupervisorWiringError::NodeAlreadyBound.user_message();

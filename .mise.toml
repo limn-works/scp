@@ -49,7 +49,7 @@ min_version = "2026.9.15"
 
 [tools]
 java = "zulu-21.54.201.0"
-bun = "1.4.5"
+bun = "1.5.0"
 python = "3.12.12"
 kotlin = "2.5.0"
 gradle = "9.9.4"
@@ -60,7 +60,7 @@ gradle = "9.9.4"
 # wasm-pack builds the `@limn-works/scp-ts-wasm` browser SDK's wasm artifact
 # (ADR-057 Slice 3). Pinned so the release-only build guard has a reproducible
 # toolchain (`wasm-pack build --release --target web`, never `--dev`).
-"cargo:wasm-pack" = "0.14.0"
+"cargo:wasm-pack" = "0.15.2"
 "npm:@napi-rs/cli" = "latest"
 
 # mise installs every `npm:` tool above through bun, because this repository uses bun and

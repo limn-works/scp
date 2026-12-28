@@ -8,7 +8,7 @@ retried, and the step fails naming the tool and URL when every attempt mismatche
 only then unpacks it.
 
 WHY NOT THE UPSTREAM SETUP ACTIONS. oven-sh/setup-bun@v2 (src/action.ts:182-183),
-ilammy/setup-nasm@v1 (index.js:65-76), wasm-pack 0.14.0 (src/install/mod.rs:121-162
+ilammy/setup-nasm@v1 (index.js:65-76), wasm-pack 0.15.2 (src/install/mod.rs:121-163
 fetches wasm-opt and, at a version PATH lacks, wasm-bindgen), PyO3/maturin-action@v1 (src/index.ts:550-556),
 actions/setup-python@v5 (src/install-python.ts:133-139) and github/codeql-action/init
 (src/tools-download.ts:117 at v4) each unpack what `@actions/tool-cache`'s downloadTool
@@ -96,15 +96,16 @@ class Archive(NamedTuple):
 
 # Bun 1.3.9's wasm interpreter corrupts a running module on Linux x64 about once in 350
 # runs of the browser client's exchange and smoke tests: a trap the module cannot raise,
-# or a segfault (oven-sh/bun#17841). 1.4.5 failed none of 3,766 such runs. `.mise.toml`
+# or a segfault (oven-sh/bun#17841). 1.5.0 failed none of 1688 such runs. `.mise.toml`
 # names the same version.
-BUN_VERSION = "1.4.5"
+BUN_VERSION = "1.5.0"
 NASM_VERSION = "2.16.01"
 MATURIN_VERSION = "1.16.0"
 MATURIN_URL = f"https://github.com/PyO3/maturin/releases/download/v{MATURIN_VERSION}/"
 PYTHON_VERSIONS_URL = "https://github.com/actions/python-versions/releases/download/"
-# The binaryen release wasm-pack 0.14.0 downloads for wasm-opt (src/install/mod.rs:206).
-BINARYEN_VERSION = "version_117"
+# wasm-pack runs this wasm-opt in place of the binaryen version_130 it would download
+# (src/install/mod.rs:218 at 0.15.2).
+BINARYEN_VERSION = "version_133"
 CODEQL_URL = "https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.4/"
 # The `Swift / lint + format` job in ci.yml lints with these. A formatter or linter
 # release can add a rule that fails unchanged code, so the job runs the pinned
@@ -116,16 +117,16 @@ SWIFTLINT_VERSION = "0.65.1"
 PINS: dict[tuple[str, str, str], Archive] = {
     ("bun", "Linux", "X64"): Archive(
         f"https://github.com/oven-sh/bun/releases/download/bun-v{BUN_VERSION}/bun-linux-x64.zip",
-        51336055,
-        "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb",
+        79855488,
+        "a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e",
         ("bun-linux-x64/bun",),
     ),
     # The build for x64 CPUs without AVX2; select() picks it the way setup-bun did
     # (src/utils.ts:106-111 at v2: no `avx2` in /proc/cpuinfo).
     ("bun", "Linux", "X64-baseline"): Archive(
         f"https://github.com/oven-sh/bun/releases/download/bun-v{BUN_VERSION}/bun-linux-x64-baseline.zip",
-        51336091,
-        "dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463",
+        79855524,
+        "95e57eecbe15d4570b0353bad0e9eee33656c8a4e533aee867781adbe2da701d",
         ("bun-linux-x64-baseline/bun",),
     ),
     ("nasm", "Windows", "X64"): Archive(
@@ -166,19 +167,19 @@ PINS: dict[tuple[str, str, str], Archive] = {
         "ca9fa03d2b37bbfc2851a62a787f1b6948b33ebd9cc6856376244a340377961b",
         ("maturin.exe",),
     ),
-    # wasm-pack runs the first wasm-opt on PATH (src/wasm_opt.rs at 0.14.0), so with this
+    # wasm-pack runs the first wasm-opt on PATH (src/wasm_opt.rs at 0.15.2), so with this
     # one there it downloads none. The Linux binary is static.
     ("wasm-opt", "Linux", "X64"): Archive(
         f"https://github.com/WebAssembly/binaryen/releases/download/{BINARYEN_VERSION}/"
         f"binaryen-{BINARYEN_VERSION}-x86_64-linux.tar.gz",
-        91090107,
-        "3dc677006555b355ea2da5e82602065a161d5e83eaefd3f759afa00b96e83212",
+        111200018,
+        "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489",
         (f"binaryen-{BINARYEN_VERSION}/bin/wasm-opt",),
     ),
     ("cargo-shear", "Linux", "X64"): Archive(
-        "https://github.com/Boshen/cargo-shear/releases/download/v1.14.0/cargo-shear-x86_64-unknown-linux-gnu.tar.gz",
-        1514719,
-        "1d7d860fdbd0d95857ff1f2643cc70d20c5d31236159ad51be7ce436eb3e5bf4",
+        "https://github.com/Boshen/cargo-shear/releases/download/v1.14.1/cargo-shear-x86_64-unknown-linux-gnu.tar.gz",
+        1527599,
+        "282df08ba38e7fb2156d4e40bfd70bb9269c9c0563431d7865594ffcd422bb91",
         ("cargo-shear",),
     ),
     # Universal macOS binaries.

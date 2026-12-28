@@ -1915,7 +1915,7 @@ mod tests {
         let Err(err) = result else {
             panic!("mint without retained custody must fail")
         };
-        let reason = err.reason.clone();
+        let reason = err.reason;
         assert!(
             reason.contains("SCP-IDENT-1017"),
             "expected SCP-IDENT-1017, got: {reason}"

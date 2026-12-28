@@ -8316,7 +8316,7 @@ mod tests {
         let rotation = |json: &str| {
             super::parse_context_params(json, &scp_did::DID::from("did:dht:creator"))
                 .map(|p| p.core.pseudonym_rotation)
-                .map_err(|e| e.reason.clone())
+                .map_err(|e| e.reason)
         };
         assert_eq!(
             rotation(
@@ -9783,7 +9783,7 @@ mod tests {
         let Err(err) = result else {
             panic!("broadcast publish without retained custody must fail")
         };
-        let reason = err.reason.clone();
+        let reason = err.reason;
         assert!(
             reason.contains("SCP-IDENT-1017"),
             "expected SCP-IDENT-1017, got: {reason}"
