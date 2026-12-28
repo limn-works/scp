@@ -91,38 +91,46 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: base, set: "CI_RUSTC_THREADS=4" }
-          - { name: threads-1, set: "CI_RUSTC_THREADS=1" }
-          - { name: nostrip, set: "CI_RUSTC_THREADS=4 CARGO_PROFILE_DEV_STRIP=none" }
-          - { name: cgu16, set: "CI_RUSTC_THREADS=4 CARGO_PROFILE_DEV_CODEGEN_UNITS=16" }
-          - { name: nostrip-cgu64, set: "CI_RUSTC_THREADS=4 CARGO_PROFILE_DEV_STRIP=none CARGO_PROFILE_DEV_CODEGEN_UNITS=64" }
+          - { name: shape, set: "" }
+          - { name: nostrip, set: "CARGO_PROFILE_DEV_STRIP=none" }
+          - { name: cgu16, set: "CARGO_PROFILE_DEV_CODEGEN_UNITS=16" }
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       RUSTUP_AUTO_INSTALL: "0"
       CARGO_INCREMENTAL: 0
+      CI_RUSTC_THREADS: "4"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: python
           version: "3.12"
-      - run: tr ' ' '\n' <<< "${{ matrix.set }}" >> "$GITHUB_ENV"
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/cargo-fetch
       - run: |
-          build() { /usr/bin/time -p cargo test --no-run -p scp-transport --features "$@"; }
-          net=quic,http3,udp,coap,nostr,webrtc
-          build $net
-          for round in 1 2; do
-            echo "// round $round" >> crates/scp-crypto/src/lib.rs
-            rm -rf target/cargo-timings
-            echo "== round $round"
-            build $net --timings
-            python3 scripts/summarize-cargo-timings.py target/cargo-timings 3
-          done
-          echo "// lib" >> crates/scp-crypto/src/lib.rs
-          echo "== lib tests alone"
-          build $net --lib
-          echo "// tests" >> crates/scp-crypto/src/lib.rs
-          echo "== integration tests alone"
-          build $net --test '*'
+          build() { /usr/bin/time -p cargo test --no-run -p scp-transport --features quic,http3,udp,coap,nostr,webrtc "$@" 2>&1 | grep -E '^(real|user|error)' | tr '\n' ' '; echo; }
+          other() { env ${{ matrix.set }} CARGO_TARGET_DIR=target/other bash -c "$(declare -f build); build"; }
+          edit() { echo "// $1" >> crates/scp-crypto/src/lib.rs; }
+          build
+          if [ "${{ matrix.name }}" = shape ]; then
+            for round in 1 2; do
+              edit "$round"; rm -rf target/cargo-timings; echo "== round $round"
+              build --timings
+              mkdir -p t/all; cp target/cargo-timings/cargo-timing-*.html t/all/timing.html
+              python3 scripts/summarize-cargo-timings.py t 3
+              python3 - <<'P'
+          import re, json
+          for u in sorted(json.loads(re.search(r"UNIT_DATA = (\[.*?\]);", open("t/all/timing.html").read(), re.S)[1]), key=lambda u: u["start"]):
+              print(u["name"], u.get("target"), "start", u["start"], "took", u["duration"], "rmeta", u.get("rmeta_time"))
+          P
+            done
+            for round in 1 2; do
+              edit "l$round"; echo "== lib alone"; build --lib
+              edit "t$round"; echo "== integration tests alone"; build --test '*'
+            done
+          else
+            other
+            for round in 1 2 3 4; do
+              edit "$round"; echo "== base"; build; echo "== ${{ matrix.name }}"; other
+            done
+          fi
