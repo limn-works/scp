@@ -243,7 +243,8 @@
         "SCP-324",
         "SCP-325",
         "SCP-326",
-        "SCP-327"
+        "SCP-327",
+        "SCP-419"
       ]
     },
     {
@@ -353,7 +354,10 @@
         "SCP-412",
         "SCP-413",
         "SCP-414",
-        "SCP-415"
+        "SCP-415",
+        "SCP-418",
+        "SCP-420",
+        "SCP-421"
       ]
     },
     {
@@ -11194,17 +11198,16 @@
         "crates/scp-testing/tests/integration/pipeline_wiring.rs",
         ".gitignore",
         "bindings/kotlin/AGENTS.md",
-        "bindings/kotlin/scp-kt-android/src/androidTest/kotlin/works/limn/scp/android/platform/AndroidKeyCustodyP256InstrumentedTest.kt",
-        "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/platform/KeyRecords.kt",
+        "bindings/kotlin/scp-kt-android/src/androidTest/kotlin/works/limn/scp/android/platform/AndroidKeyCustodyCompositeInstrumentedTest.kt",
+        "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/platform/CustodyShared.kt",
         "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/platform/KeyRoles.kt",
-        "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/platform/P256Keys.kt",
+        "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/platform/SeedKeys.kt",
         "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/platform/PlatformAdapter.kt",
         "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/platform/UniffiKeyCustody.kt",
-        "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/platform/AndroidKeyCustodyP256Test.kt",
+        "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/platform/AndroidKeyCustodyCompositeTest.kt",
         "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/platform/JcaFakeKeystoreKeys.kt",
         "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/platform/UniffiKeyCustodyJoinTest.kt",
-        "bindings/swift/Tests/SCPTests/Platform/AppleKeyCustodyP256SweepTests.swift",
-        "bindings/swift/Tests/SCPTests/Platform/AppleKeyCustodyP256Tests.swift",
+        "bindings/swift/Tests/SCPTests/Platform/AppleKeyCustodyCompositeTests.swift",
         "bindings/swift/Tests/SCPTests/Platform/KeyIdRecorder.swift",
         "bindings/typescript-wasm/src/adapters/types.ts",
         "crates/scp-ffi/common/src/challenge_tests.rs",
@@ -11333,7 +11336,7 @@
         },
         {
           "file": ".docs/specs/25-test-vectors.md",
-          "section": "## 25.26 Key-Event Preimage and Indexed-Signature Vectors (§9.7.4.2 definitions, §9.5)"
+          "section": "## 25.26 Post-Quantum Key-Event Vectors (§9.7.4.2 definitions, §9.5, §9.18.17)"
         },
         {
           "file": ".docs/adrs/ADR-063-inception-derived-identity-key-event-log.md",
@@ -12327,7 +12330,7 @@
         "crates/scp-mls/src/group.rs",
         "crates/scp-identity/src/dht.rs"
       ],
-      "description": "Criteria 1 and 2 of SCP-315 and the wiring of its in-group signatures criterion, cut out with the wiring they force, and the wiring of the key-position checks SCP-401 to SCP-403 build (`09-security-model.md` §9.7.1, ADR-066 decision 40). ADR-063 states that did:dht is not SCP's method and that the Mainline distributed hash table is removed. Every runtime and bridge path that names a member identity uses the key-event identifier (`03-identity.md` §3.1). Every runtime minter calls SCP-405's mint functions through the identity's custody. The receive path runs SCP-405's check-set. Every `#active` signing and verifying call site calls SCP-407's functions. The key-position checks run on their dispatch paths, the sender path calls SCP-401's `0xF000` committer, and founding passes the creator's key position. It is one change, because no part of it leaves invites, envelopes or votes verifying. A script converts the test fixtures. The pull request body carries that script and the count of lines it wrote, and the script is not checked in. A capability with no real backend returns a typed error, and no stand-in reaches a production path. The coder lists every file the change touches. File locations and function names are indicators.",
+      "description": "Criteria 1 and 2 of SCP-315 and the wiring of its in-group signatures criterion, cut out with the wiring they force, and the wiring of the key-position checks SCP-401 to SCP-403 build (`09-security-model.md` §9.7.1, ADR-066 decision 40). ADR-063 states that did:dht is not SCP's method and that the Mainline distributed hash table is removed. Every runtime and bridge path that names a member identity uses the key-event identifier (`03-identity.md` §3.1). Every runtime minter calls SCP-405's mint functions through the identity's custody. The receive path runs SCP-405's check-set. Every `#active` signing and verifying call site calls SCP-407's functions. The key-position checks run on their dispatch paths, the sender path calls SCP-401's `0xF000` committer, and founding passes the creator's key position. It is one change, because no part of it leaves invites, envelopes or votes verifying. A script converts the test fixtures. The pull request body carries that script and the count of lines it wrote, and the script is not checked in. A capability with no real backend returns a typed error, and no stand-in reaches a production path. The coder lists every file the change touches. File locations and function names are indicators. PQ-014 leaves main's Ed25519 production identity path whole and builds each such family's composite form beside it; this story swaps those call sites and deletes the Ed25519 forms, and takes the identity mint and the UCAN `EdDSA` refusal from PQ-011 and PQ-014.",
       "acceptanceCriteria": [
         "The `scp-dht` crate is deleted, and `grep -rn 'scp-dht\\|scp_dht' Cargo.toml crates/*/Cargo.toml` prints nothing (ADR-063, what the identifier replaces)",
         "`DualLayerResolver`, `RepublishManager`, `DidRecordV1` and `DidSlotRegistry` are absent: `grep -rn` for each name under `crates/` prints nothing, and `git grep -n SCP-241 -- crates` prints nothing",
@@ -12348,7 +12351,10 @@
         "A cut-off leaf's self-Remove derives nothing (`09-security-model.md` §9.7.1 'Authority from current leaves', `07-trust-validation-and-capabilities.md` §7.3.1.1 step 2): in a `SingleAdmin` context whose admin is X, a member commits the self-Remove of X's leaf L after X's `RootRecovery` cut L off, and a test on the Commit dispatch path, at the layer that derives `MemberLeft`, shows both receivers reject the Commit, derive no `MemberLeft` for X, and keep X as admin.",
         "Attested own Commits and path leaves (`09-security-model.md` §9.7.1, 'at every leaf-creation site'). (a) Merging an own Commit that SCP-405's `commit_with_attested_path` built runs the admission every other own-Commit path runs (`admit_and_merge_own_commit`) and returns its `CommitAdmission`. Test: a staged Add that receivers refuse is cleared, and the committer stays in its epoch. Mutant: merge without admission. (b) `remove_member` and `swap_members` build their path leaf through `commit_with_attested_path`, and `build_own_commit` refuses a Commit whose UpdatePath leaf's `0xFF03` does not attest that leaf's `signature_key` and `encryption_key`. Test: a Remove Commit whose path leaf keeps the replaced leaf's `0xFF03` is refused before it leaves the member, and the group holds no pending Commit. Mutant: drop that refusal from `build_own_commit`. (c) The pull request names the runtime path that sends a standalone Update proposal through `propose_attested_update`, with `pipeline_wiring.rs` asserting the step, or states that no runtime path does and why the function stays.",
         "Sender obligations (`09-security-model.md` §9.7.1 checks 2 and 13a, which \"bind the adder and the device minting its own leaf\"): the adder at `invite_member`, and every runtime path that sends an own Update proposal or an own UpdatePath leaf, calls SCP-405's `check_sender_freshness` with the sender's clock before it sends, and takes the key position it relies on from a key-event log resolution that is fresh under `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` (§9.18.7), staging any newer event first. `pipeline_wiring.rs` asserts both steps on each path. Tests: a sender refuses an expired attestation with `Expired` and one whose `issued_at` is more than 300 s ahead with `IssuedInFuture`, and a receiver accepts both.",
-        "From SCP-378's former description and criterion 23, verbatim: The DHT resolution path in `scp-identity` is deleted with its tests. `crates/scp-identity/src/dht.rs` and the DHT path of `resolver.rs` are deleted with their tests: `git grep -i mainline -- crates/scp-identity` prints nothing"
+        "From SCP-378's former description and criterion 23, verbatim: The DHT resolution path in `scp-identity` is deleted with its tests. `crates/scp-identity/src/dht.rs` and the DHT path of `resolver.rs` are deleted with their tests: `git grep -i mainline -- crates/scp-identity` prints nothing",
+        "From PQ-011 (criterion 5): `generate_identity_keypair` mints a `CompositeSigning` key with role `0x01`; `derive_pseudonym` keys the HMAC from that key's seed, matches the vectors `25-test-vectors.md` prints for it, and refuses a `CompositeKeyEvent` handle (`09-security-model.md` §9.10.4.A). The Ed25519 identity key type, `KeyCustody::sign`'s Ed25519 signing, `scp_crypto::ScpSigner` with `SigAlg::Ed25519`, `LocalEd25519Signer` and the Ed25519 form of `CustodySigner` are deleted, and every caller signs through `sign_composite` and `CompositeSigner`",
+        "From PQ-014 (criterion 2): `validate_ucan` verifies the composite signature with `alg` `SCP-MLDSA87-ES384` and refuses a token whose header names `ES256` or `EdDSA` before it reads the signature",
+        "From PQ-014 (the families whose production call site is Ed25519): each production call site of these families signs and verifies through the composite structure PQ-014 built beside it, and the Ed25519 structure is deleted: `IdentityLinkAttestation` (beside it `CompositeIdentityLinkAttestation`), `trust::Attestation` (`CompositeAttestation`), `SenderKeyEpochAdvance`, `SenderKeyRequest` and `BlockNotification` (their `Composite*` types), `AccessKeyRequest` (`CompositeAccessKeyRequest`), `BroadcastEnvelope`'s 64-byte signature (`broadcast_envelope_preimage` and `verify_broadcast_envelope`), `InnerEnvelope`'s Ed25519 signature (`CompositeInnerEnvelope`), the outlet stream chunk, credit and cancel signatures (their `Composite*` types), `ScpIdResponse` (`CompositeScpIdResponse`), `ChallengeRequest`, `ChallengeResponse`, `ChallengeVerification` and `SignedCapabilityDefinition` (their `Composite*` types in `trust/challenge_composite.rs`), `SubscriberRegistration` (`CompositeSubscriberRegistration`) and the Ed25519 `BRIDGE_REGISTER` (`CompositeBridgeRegistration`). A test per family runs the production call site against the composite structure"
       ],
       "actionItems": [
         "Delete scp-dht and the DHT resolver symbols; switch every runtime identity path to key-event identifiers; call SCP-405's mint functions and check-set and SCP-407's signers and verifiers from every call site; wire the key-position checks, the sender path, the founding position and the leaf map; convert the fixtures by a script carried in the PR body; all in one change.",
@@ -15347,7 +15353,8 @@
         "`pipeline_wiring.rs` asserts that the replenish path in `key_package_actor.rs` reaches `IdentityBackend::publish_key_packages`",
         "`NodePolicy::Refuse` on this class answers the write past `bound` with `5001`: a test against `AdversarialNode`",
         "No `unwrap()` or `expect()` in library code",
-        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+        "CI-feature `cargo clippy` over the touched crates and their tests passes",
+        "A KeyPackage set is signed and verified under the composite of `09-security-model.md` §9.5 with the context string §9.5 names for its signer, and its verifier refuses a signature over the SHA-256 of the preimage, one made under another context string, and one whose P-384 part alone verifies: three tests (PQ-014, the families with no signed form in code)"
       ],
       "actionItems": [
         "Add `KeyPackageSet` and the `0x07` frame codec.",
@@ -15356,7 +15363,8 @@
       ],
       "blockedBy": [
         "SCP-371",
-        "PQ-006"
+        "PQ-006",
+        "PQ-014"
       ],
       "sources": [
         {
@@ -16797,7 +16805,8 @@
         "The running context executes only with approvals from `operator_threshold` distinct operators over the action's `approval_digest`; the executing Commit carries a `NodeListApproved` leaf after the `GovernanceActionExecuted` leaf; every member rejects a Commit whose leaf holds fewer valid approvals: a test each.",
         "The leaf array of an executing Commit with an 8,192-byte action and 16 approvals is at most 15,616 bytes: a test asserts its size.",
         "Each binding's `GovernanceAction` type gains `SetNodeList`, dispatched through the existing propose and execute entry points, and the capability matrix gains its row.",
-        "No `unwrap()` or `expect()` in library code; CI-feature `cargo clippy` over the touched crates passes."
+        "No `unwrap()` or `expect()` in library code; CI-feature `cargo clippy` over the touched crates passes.",
+        "A node-list approval is signed and verified under the composite of `09-security-model.md` §9.5 with the context string §9.5 names for its signer, and its verifier refuses a signature over the SHA-256 of the preimage, one made under another context string, and one whose P-384 part alone verifies: three tests (PQ-014, the families with no signed form in code)"
       ],
       "actionItems": [
         "Extend `NodeListRecord` with bootstrap URLs and `list_approval`s, and add `approval_digest` under `SCP-NODE-LIST-APPROVAL-V1:`.",
@@ -16808,7 +16817,8 @@
       ],
       "blockedBy": [
         "SCP-410",
-        "RCTX-058"
+        "RCTX-058",
+        "PQ-014"
       ],
       "sources": [
         {
@@ -17074,6 +17084,139 @@
         {
           "file": ".docs/standards/sdk-common.md",
           "section": "### A node list in the create params"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-418",
+      "title": "Sign and verify hole-punch requests and responses",
+      "gate": "gate-kel",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-transport/src/nat/mod.rs",
+        "crates/scp-transport/src/nat/types.rs"
+      ],
+      "description": "`10-infrastructure-and-self-hosting.md` §10.12.3 defines a hole-punch request and response, each carrying an `ScpSignature` over `\"SCP-HOLE-PUNCH-V1:\" || requester_address || target_routing_id || nonce || timestamp` (request) and `\"SCP-HOLE-PUNCH-V1:\" || responder_address || requester_did || nonce || timestamp` (response). No hole-punch message exists in code today: `crates/scp-transport/src/nat/types.rs:45` (`is_hole_punchable`) classifies a NAT, and nothing builds, signs or checks the messages. PQ-014 moved every signer that existed and left this message to the story that builds it (PQ-014 description). This story builds the two messages, their composite signing under the signer's `#active` key and their verification. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "A hole-punch request and a response encode with the fields §10.12.3 lists and a 4,732-byte `ScpSignature` over the preimage §10.12.3 states, signed under the composite of `09-security-model.md` §9.5, and its verifier refuses a signature over the SHA-256 of the preimage, one made under another context string, and one whose P-384 part alone verifies: three tests",
+        "The party that receives a request or a response refuses one that is unsigned or wrongly signed with a typed error on its production path before it acts on it, and a test drives each refusal through that path",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Add the request and response types and their preimage builders",
+        "Sign and verify under the composite",
+        "Refuse unsigned and wrongly signed messages on the receive path"
+      ],
+      "blockedBy": [
+        "PQ-014"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/10-infrastructure-and-self-hosting.md",
+          "section": "### 10.12.3 Tier 2: STUN Hole Punching"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-419",
+      "title": "Sign and verify handle and scope outlet requests",
+      "gate": "gate-addr",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/discovery/handles.rs",
+        "crates/scp-protocol/src/discovery/scope.rs"
+      ],
+      "description": "`22-human-readable-addressing.md` §22.3.1 signs each handle and scope outlet request over `\"SCP-HANDLE-OUTLET-V1:\" || outlet_name || \":\" || canonical_json_bytes`, where `outlet_name` is one of `handle_register`, `handle_lookup`, `handle_deregister`, `scope_register`, `scope_lookup` and `scope_deregister`. The request types in code carry no signature today: `crates/scp-protocol/src/discovery/handles.rs:104` (the `handle_lookup` input) and its siblings, and `crates/scp-protocol/src/discovery/scope.rs:32`. PQ-014 moved every signer that existed and left these requests to the story that builds their signed form (PQ-014 description). File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "Each of the six outlet requests carries a 4,732-byte `ScpSignature` over the §22.3.1 preimage with its own `outlet_name`, signed under the composite of `09-security-model.md` §9.5, and its verifier refuses a signature over the SHA-256 of the preimage, one made under another context string, and one whose P-384 part alone verifies: three tests per outlet, plus one that a signature over one outlet's request is refused for another outlet",
+        "The context that serves a handle or scope outlet refuses a request that is unsigned or wrongly signed with a typed error on its production path before it reads the request, and a test drives each refusal through that path",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Add the signed request form and its preimage builder",
+        "Sign and verify under the composite",
+        "Refuse unsigned and wrongly signed requests where the outlet runs"
+      ],
+      "blockedBy": [
+        "PQ-014"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/22-human-readable-addressing.md",
+          "section": "### 22.3.1 Handle Outlets"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-420",
+      "title": "Sign and verify EphemeralDeletionRequest",
+      "gate": "gate-kel",
+      "priority": "P2",
+      "severity": "moderate",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/memory_scope.rs"
+      ],
+      "description": "`05-contexts.md` §5.11 defines an `EphemeralDeletionRequest` signed by the requester's `#active` key. No such type exists in code: `crates/scp-protocol/src/context/memory_scope.rs:107` defines `RelayDeletionRequest`, which carries no signature. PQ-014 moved every signer that existed and left this request to the story that builds it (PQ-014 description). Who may delete is open. `00-open-questions.md`, \"Deleting a closed context's stored content\", reads: \"Until this is settled, a node deletes no blobs on an `EphemeralDeletionRequest` and an SDK sends none (§5.11).\" This story builds only what §5.11 states: the request's signed form, its signing and its verification. A node deletes no blob on it and an SDK sends none, until the open question is settled. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "An `EphemeralDeletionRequest` encodes with the fields §5.11 lists and a 4,732-byte `ScpSignature`, signed under the composite of `09-security-model.md` §9.5, and its verifier refuses a signature over the SHA-256 of the preimage, one made under another context string, and one whose P-384 part alone verifies: three tests",
+        "A node that receives an `EphemeralDeletionRequest` refuses one that is unsigned or wrongly signed with a typed error on its production path, and deletes no blob for a validly signed one, as §5.11 states while the open question stands: a test for each",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Add the request type and its preimage builder",
+        "Sign and verify under the composite",
+        "Refuse unsigned and wrongly signed requests at the node, and delete nothing"
+      ],
+      "blockedBy": [
+        "PQ-014"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "## 5.11 Memory Scope"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-421",
+      "title": "Define and sign the context metadata record under the composite",
+      "gate": "gate-kel",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/metadata.rs",
+        ".docs/specs/05-contexts.md",
+        ".docs/specs/09-security-model.md"
+      ],
+      "description": "`05-contexts.md` §5.7.2 \"Metadata record format\" signs a context's metadata record with `composite_sign(active_signing_key, SHA-256(context_id || sequence || signer_did || timestamp || serialize(structural) || serialize(operational)))`. That formula leaves `serialize` undefined, gives no length prefixes or integer encoding, signs a digest where `09-security-model.md` §9.5 signs the full preimage, and has no domain separator in the §9.18.2 registry. In code, `MetadataRecord` (`crates/scp-protocol/src/context/metadata.rs`) carries a 64-byte `signature` field that no function builds, signs or verifies; the bindings check only that a caller's hex signature is 64 bytes. PQ-014 moved every signer that existed and left this record to the story that builds its signed form (PQ-014 description). This story fixes the spec first (spec, then code): a separator in §9.18.2, an exact encoding of every field, and the full preimage signed under the composite. Then it builds the signer and the verifier on the production path. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "`05-contexts.md` §5.7.2 states the metadata record's signed bytes exactly: a domain separator registered in `09-security-model.md` §9.18.2, the encoding of each field with its length prefix or fixed width, and the full preimage signed under the composite with no SHA-256 step (§9.5)",
+        "A metadata record carries a 4,732-byte `ScpSignature` over that preimage under its signer's composite `#active` key, and its verifier refuses a signature over the SHA-256 of the preimage, one made under another context string, and one whose P-384 part alone verifies: three tests",
+        "A reader of a metadata record on the production path (the SDK metadata fetch and every binding that accepts one) refuses an unsigned or wrongly signed record with a typed error, and a test drives each refusal through that path",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Fix §5.7.2 and register its separator in §9.18.2",
+        "Build the preimage, signer and verifier",
+        "Verify on the production read path and refuse unsigned records"
+      ],
+      "blockedBy": [
+        "PQ-014"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "## 5.7 Metadata"
         }
       ],
       "details": {}
