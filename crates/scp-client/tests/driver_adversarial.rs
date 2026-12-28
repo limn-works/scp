@@ -375,6 +375,19 @@ fn out_of_order_event_log_replay_is_rejected_fail_closed() {
 
 #[test]
 fn receive_buffer_evicts_oldest_at_capacity_without_corrupting_state() {
+    receive_buffer_evicts_oldest(1..EVENT_BUFFER_CAP);
+}
+
+/// The same with every message sent, encrypted and received over the relay.
+#[test]
+fn receive_buffer_evicts_oldest_when_every_message_is_received() {
+    receive_buffer_evicts_oldest(1..1);
+}
+
+/// Floods Bob's buffer with `EVENT_BUFFER_CAP` messages and a few more. The
+/// messages in `direct` go straight into the buffer, because each receive writes
+/// the whole buffer to storage; the rest arrive over the relay.
+fn receive_buffer_evicts_oldest(direct: std::ops::Range<usize>) {
     // The pull-based receive buffer is FIFO-capped at EVENT_BUFFER_CAP so a slow
     // drainer cannot grow memory without bound. Overflowing it must evict the
     // OLDEST event, hold exactly CAP events, and leave the canonical convergent
@@ -390,8 +403,6 @@ fn receive_buffer_evicts_oldest_at_capacity_without_corrupting_state() {
     let root_before = bob.client.event_log_root(CTX).expect("root");
 
     // Bob receives every message but NEVER drains, so the buffer must self-cap.
-    // Each receive writes the whole buffer to storage, so only the first message
-    // and those past the cap arrive over the relay; the rest are buffered directly.
     let payload = |i: usize| format!("msg-{i}").into_bytes();
     let mut receive = |bob: &mut Party, i: usize| {
         alice
@@ -411,13 +422,13 @@ fn receive_buffer_evicts_oldest_at_capacity_without_corrupting_state() {
     bob.client
         .buffer_events_for_testing(
             CTX,
-            (1..cap).map(|i| ContextEvent::MessageReceived {
+            direct.clone().map(|i| ContextEvent::MessageReceived {
                 sender_did: ALICE_DID.to_owned().into(),
                 payload: payload(i),
             }),
         )
         .expect("bob holds the context");
-    for i in cap..cap + EXTRA {
+    for i in direct.end..cap + EXTRA {
         receive(&mut bob, i);
     }
 

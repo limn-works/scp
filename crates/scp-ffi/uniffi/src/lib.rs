@@ -74,6 +74,7 @@
 use scp_alloc as _;
 
 use scp_ffi_common::error_codes as codes;
+use std::pin::Pin;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -207,7 +208,7 @@ uniffi::include_scaffolding!("scp");
 ///
 /// Stored in a `OnceLock` for thread-safe lazy initialization. All async
 /// bridge functions access this runtime via [`runtime()`].
-static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static RUNTIME: OnceLock<BridgeRuntime> = OnceLock::new();
 
 // ---------------------------------------------------------------------------
 // Handle reference counter — shutdown ordering
@@ -260,6 +261,33 @@ pub(crate) fn decrement_handle_count() {
 // on the caller-owned `Scp` handle, which drives its own
 // `UniffiBridgeInstance::shutdown` without touching shared global state.
 
+/// The shared tokio runtime, with a [`spawn`](Self::spawn) of its own.
+pub(crate) struct BridgeRuntime(tokio::runtime::Runtime);
+
+impl BridgeRuntime {
+    /// Spawns one bridge operation.
+    ///
+    /// The future is boxed as a trait object, so tokio's task code compiles once
+    /// for each output type. Spawned directly, it compiles once for each
+    /// operation, and that was a fifth of the code this crate generates.
+    pub(crate) fn spawn<T, F>(&self, operation: F) -> tokio::task::JoinHandle<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
+        let operation: Pin<Box<dyn Future<Output = T> + Send>> = Box::pin(operation);
+        self.0.spawn(operation)
+    }
+}
+
+impl std::ops::Deref for BridgeRuntime {
+    type Target = tokio::runtime::Runtime;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Returns a handle to the shared tokio runtime, initializing it on first call.
 ///
 /// Uses `OnceLock::get_or_init` for thread-safe lazy initialization. All async
@@ -272,14 +300,14 @@ pub(crate) fn decrement_handle_count() {
 /// initialization failure in an FFI context — returning a degraded `Option`
 /// or `Result` would cause all subsequent FFI calls to fail in opaque ways
 /// rather than surfacing the root cause immediately.
-pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static BridgeRuntime {
     RUNTIME.get_or_init(|| {
         match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("scp-ffi-uniffi-worker")
             .build()
         {
-            Ok(rt) => rt,
+            Ok(rt) => BridgeRuntime(rt),
             Err(e) => {
                 // Abort is the correct response to a fatal FFI init failure.
                 // tracing::error! is used to surface the error before
@@ -304,10 +332,9 @@ pub(crate) fn block_on_shared<F>(fut: F) -> Result<F::Output, bridge::ScpError>
 where
     F: std::future::Future,
 {
-    Ok(scp_ffi_common::bridge_wait::bridge_block_on(
-        || Ok(runtime()),
-        fut,
-    )?)
+    // One function type for every `F`, so the wait compiles once per output type.
+    const SHARED: fn() -> Result<&'static tokio::runtime::Runtime, String> = || Ok(runtime());
+    Ok(scp_ffi_common::bridge_wait::bridge_block_on(SHARED, fut)?)
 }
 
 // ---------------------------------------------------------------------------

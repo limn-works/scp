@@ -217,10 +217,9 @@ pub(crate) fn block_on_shared<F>(fut: F) -> Result<F::Output, crate::error::ScpN
 where
     F: std::future::Future,
 {
-    Ok(scp_ffi_common::bridge_wait::bridge_block_on(
-        || Ok(runtime()),
-        fut,
-    )?)
+    // One function type for every `F`, so the wait compiles once per output type.
+    const SHARED: fn() -> Result<&'static tokio::runtime::Runtime, String> = || Ok(runtime());
+    Ok(scp_ffi_common::bridge_wait::bridge_block_on(SHARED, fut)?)
 }
 
 // ---------------------------------------------------------------------------
