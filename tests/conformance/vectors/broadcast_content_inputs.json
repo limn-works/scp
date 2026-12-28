@@ -1,0 +1,407 @@
+{
+  "description": "Inputs every SDK's client-side ContentPath, MimeType and deploy_id validator must accept or refuse before any bridge or network call (story SCP-297). Each validator applies the rule 18-addressability-and-deployment.md section 18.11.9 gives the node, so scp-protocol's ContentPath::new, MimeType::new and validate_deploy_id give the same verdict on every case. An SDK refuses an invalid input with the code under codes for its field.",
+  "spec": "18-addressability-and-deployment.md section 18.11.9",
+  "codes": {
+    "content_path": "SCP-VALID-7500",
+    "mime_type": "SCP-VALID-7501",
+    "deploy_id": "SCP-VALID-7502"
+  },
+  "content_path": [
+    {
+      "input": "/",
+      "valid": true
+    },
+    {
+      "input": "/index.html",
+      "valid": true
+    },
+    {
+      "input": "/assets/css/main.css",
+      "valid": true
+    },
+    {
+      "input": "/.well-known/acme-challenge/token",
+      "valid": true
+    },
+    {
+      "input": "/cafe\u0301",
+      "valid": true
+    },
+    {
+      "input": "/\u65e5\u672c\u8a9e/\u30da\u30fc\u30b8",
+      "valid": true
+    },
+    {
+      "input": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true
+    },
+    {
+      "input": "/a..b",
+      "valid": true
+    },
+    {
+      "input": "/...",
+      "valid": true
+    },
+    {
+      "input": "/Case/Sensitive",
+      "valid": true
+    },
+    {
+      "input": "/a/\u0301",
+      "valid": true
+    },
+    {
+      "input": "",
+      "valid": false
+    },
+    {
+      "input": "index.html",
+      "valid": false
+    },
+    {
+      "input": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": false
+    },
+    {
+      "input": "/\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+      "valid": false
+    },
+    {
+      "input": "/path\\file",
+      "valid": false
+    },
+    {
+      "input": "/path%20file",
+      "valid": false
+    },
+    {
+      "input": "/path?key=value",
+      "valid": false
+    },
+    {
+      "input": "/path#section",
+      "valid": false
+    },
+    {
+      "input": "/path\u0000file",
+      "valid": false
+    },
+    {
+      "input": "/path\u0001file",
+      "valid": false
+    },
+    {
+      "input": "/path\u001ffile",
+      "valid": false
+    },
+    {
+      "input": "/path\u007ffile",
+      "valid": false
+    },
+    {
+      "input": "/path\u0085file",
+      "valid": false
+    },
+    {
+      "input": "/path\u00a0file",
+      "valid": false
+    },
+    {
+      "input": "/path\u1680file",
+      "valid": false
+    },
+    {
+      "input": "/path\u2003file",
+      "valid": false
+    },
+    {
+      "input": "/path\u200bfile",
+      "valid": false
+    },
+    {
+      "input": "/path\u2028file",
+      "valid": false
+    },
+    {
+      "input": "/path\u202efile",
+      "valid": false
+    },
+    {
+      "input": "/path\u202ffile",
+      "valid": false
+    },
+    {
+      "input": "/path\u2060file",
+      "valid": false
+    },
+    {
+      "input": "/path\u3000file",
+      "valid": false
+    },
+    {
+      "input": "/path\ufefffile",
+      "valid": false
+    },
+    {
+      "input": "/path\uffff",
+      "valid": false
+    },
+    {
+      "input": "/path//file",
+      "valid": false
+    },
+    {
+      "input": "//",
+      "valid": false
+    },
+    {
+      "input": "/path/",
+      "valid": false
+    },
+    {
+      "input": "/path/./file",
+      "valid": false
+    },
+    {
+      "input": "/path/../etc/passwd",
+      "valid": false
+    },
+    {
+      "input": "/..",
+      "valid": false
+    },
+    {
+      "input": "/.",
+      "valid": false
+    },
+    {
+      "input": "/path\\\u0301",
+      "valid": false
+    },
+    {
+      "input": "/path?\u0301",
+      "valid": false
+    },
+    {
+      "input": "/path%\u0301",
+      "valid": false
+    },
+    {
+      "input": "/path#\u0301",
+      "valid": false
+    },
+    {
+      "input": "/a//\u0301",
+      "valid": false
+    }
+  ],
+  "mime_type": [
+    {
+      "input": "text/html",
+      "valid": true
+    },
+    {
+      "input": "application/json",
+      "valid": true
+    },
+    {
+      "input": "image/svg+xml",
+      "valid": true
+    },
+    {
+      "input": "application/vnd.api+json",
+      "valid": true
+    },
+    {
+      "input": "application/x-www-form-urlencoded",
+      "valid": true
+    },
+    {
+      "input": "a/b",
+      "valid": true
+    },
+    {
+      "input": "!#$&'*+-.^_`|~/!#$&'*+-.^_`|~",
+      "valid": true
+    },
+    {
+      "input": "",
+      "valid": false
+    },
+    {
+      "input": "texthtml",
+      "valid": false
+    },
+    {
+      "input": "text/html/extra",
+      "valid": false
+    },
+    {
+      "input": "/html",
+      "valid": false
+    },
+    {
+      "input": "text/",
+      "valid": false
+    },
+    {
+      "input": "/",
+      "valid": false
+    },
+    {
+      "input": "text/html; charset=utf-8",
+      "valid": false
+    },
+    {
+      "input": "text/html;charset=utf-8",
+      "valid": false
+    },
+    {
+      "input": "text/html\r\nX-Injected: 1",
+      "valid": false
+    },
+    {
+      "input": "text/html\r",
+      "valid": false
+    },
+    {
+      "input": "text/html\n",
+      "valid": false
+    },
+    {
+      "input": "text/ht\u0000ml",
+      "valid": false
+    },
+    {
+      "input": "text/ht\u007fml",
+      "valid": false
+    },
+    {
+      "input": "text/ht\u0085ml",
+      "valid": false
+    },
+    {
+      "input": "text /html",
+      "valid": false
+    },
+    {
+      "input": "text/ht ml",
+      "valid": false
+    },
+    {
+      "input": "text/ht%6Dl",
+      "valid": false
+    },
+    {
+      "input": "text/ht\"ml",
+      "valid": false
+    },
+    {
+      "input": "text/ht(ml)",
+      "valid": false
+    },
+    {
+      "input": "text/ht@ml",
+      "valid": false
+    },
+    {
+      "input": "text/ht\u00e9",
+      "valid": false
+    },
+    {
+      "input": "text/ht,ml",
+      "valid": false
+    },
+    {
+      "input": "text/ht:ml",
+      "valid": false
+    },
+    {
+      "input": "text/\u0301html",
+      "valid": false
+    }
+  ],
+  "deploy_id": [
+    {
+      "input": "a",
+      "valid": true
+    },
+    {
+      "input": "deploy-1",
+      "valid": true
+    },
+    {
+      "input": "deploy_v2_final",
+      "valid": true
+    },
+    {
+      "input": "ABC123",
+      "valid": true
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true
+    },
+    {
+      "input": "-",
+      "valid": true
+    },
+    {
+      "input": "_",
+      "valid": true
+    },
+    {
+      "input": "0",
+      "valid": true
+    },
+    {
+      "input": "",
+      "valid": false
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": false
+    },
+    {
+      "input": "deploy 1",
+      "valid": false
+    },
+    {
+      "input": "deploy/1",
+      "valid": false
+    },
+    {
+      "input": "deploy.1",
+      "valid": false
+    },
+    {
+      "input": "deploy\u00001",
+      "valid": false
+    },
+    {
+      "input": "d\u00e9ploy",
+      "valid": false
+    },
+    {
+      "input": "deploy\u0661",
+      "valid": false
+    },
+    {
+      "input": "\uff44eploy",
+      "valid": false
+    },
+    {
+      "input": "deploy!",
+      "valid": false
+    },
+    {
+      "input": "deploy\n",
+      "valid": false
+    },
+    {
+      "input": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+      "valid": false
+    }
+  ]
+}

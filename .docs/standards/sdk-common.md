@@ -235,7 +235,9 @@ identical on native + Swift + Kotlin + ts-native + this surface.
 This is NOT a claim that *every* SCP code has one meaning across all surfaces:
 pre-existing cross-language overlaps predate and are out of scope for #2144 (e.g.
 `SCP-VALID-7010`/`7011`/`7012` mean UCAN-validation in the native registry but
-are reused by the Swift/ts-native SDKs for their own validation conditions, and
+are reused by the ts-native SDK's outlet guards for their own validation
+conditions; the content path, MIME type and deploy ID validators of every SDK
+moved to `SCP-VALID-7500`/`7501`/`7502`, and
 `SCP-CTX-2003` is overloaded — see below). #2144 fixes only the browser
 participant's own allocations so they stop colliding; the broader cross-language
 reconciliation — auditing the full cross-surface namespace and strengthening the
@@ -339,8 +341,11 @@ constant).
 | `SCP-TRANS-5105` | native FFI-common registry (`PyO3`, napi-rs, `UniFFI`) | Push not enabled: `push_handle_wake` was called on an instance that holds no enabled push platform, so it called no `handle_notification`, checked no payload and opened no relay connection (`WakeError::NotEnabled`; ADR-025 acceptance criterion 4, ADR-027 acceptance criterion 10) |
 | `SCP-TRANS-5106` | `scp-client-wasm` (browser participant) | A page of the reconnect catch-up of one routing ID ended in an error, and the error names the routing ID: the node answered the page's `QUERY` with `ERR`, or the page held more blobs than its `limit` or fewer distinct (`stored_at`, `blob_id`) pairs above the previous cursor than its `query_complete` `count` (`09-security-model.md` §9.10.2, "The page walk"; `ClientError::CatchUpPageFailed`) |
 | `SCP-TRANS-5010` | native FFI-common registry (also Kotlin SDK) | Transport subscription error — native meaning; NOT emitted by `scp-client-wasm` |
-| `SCP-VALID-7010` | native FFI-common registry (**pre-existing cross-language overlap**: reused by Swift/Kotlin/ts-native SDKs for their own validation conditions) | UCAN token validation error — native meaning; NOT emitted by `scp-client-wasm` |
-| `SCP-VALID-7011` | native FFI-common registry (**pre-existing cross-language overlap** with Swift/Kotlin/ts-native) | UCAN mint validation error — native meaning; NOT emitted by `scp-client-wasm` |
+| `SCP-VALID-7010` | native FFI-common registry (**pre-existing cross-language overlap**: reused by the ts-native SDK's outlet guards for their own validation conditions) | UCAN token validation error — native meaning; NOT emitted by `scp-client-wasm` |
+| `SCP-VALID-7011` | native FFI-common registry (**pre-existing cross-language overlap** with the ts-native SDK's outlet guards) | UCAN mint validation error — native meaning; NOT emitted by `scp-client-wasm` |
+| `SCP-VALID-7500` | SDK-wrapper content guard (**one meaning in every SDK**; never minted by a bridge). Swift SDK: `Governance.swift`. Kotlin SDK: `Types.kt`. Python SDK: `scp_sdk/context.py`. ts-native SDK: `src/context.ts` | A content path breaks the spec 18 §18.11.9 rule `ContentPath::new` applies; raised before any bridge call by the asset publishes and the site projection's `index_path` (SCP-297). The message names the rule |
+| `SCP-VALID-7501` | SDK-wrapper content guard (**one meaning in every SDK**; never minted by a bridge). Swift SDK: `Governance.swift`. Kotlin SDK: `Types.kt`. Python SDK: `scp_sdk/context.py`. ts-native SDK: `src/context.ts` | A MIME type breaks the spec 18 §18.11.9 rule `MimeType::new` applies; raised before any bridge call by the asset publishes (SCP-297). The message names the rule |
+| `SCP-VALID-7502` | SDK-wrapper content guard (**one meaning in every SDK**; never minted by a bridge). Swift SDK: `Governance.swift`. Kotlin SDK: `Types.kt`. Python SDK: `scp_sdk/context.py`. ts-native SDK: `src/context.ts` | A deploy ID breaks the spec 18 §18.11.9 rule `validate_deploy_id` applies; raised before any bridge call by the asset publishes, the deploy commit and the deploy rollback (SCP-297). The message names the rule |
 | `SCP-VALID-7028` | `scp-client-wasm` (browser participant) | Browser participant wire/input (de)serialization or byte-shape validation failure — `ClientError::Codec` (MLS wire codec) plus the wasm free-function input validators (`requestId`/`operatorPk`/`caveatsBinding` length, `OutletStreamChunk` decode, event-log & wrapping-key MessagePack serde). Emitted via the shared `WASM_INPUT_VALIDATION_CODE` constant |
 | `SCP-VALID-7029` | `scp-client-wasm` (browser participant) | Frame content type did not match its relay channel — §9.10.4 mis-routed frame, defense-in-depth (`ClientError::ChannelContentMismatch`) |
 | `SCP-VALID-7025` | `@limn-works/scp-ts-wasm` (browser SDK wrapper) | wasm module not initialized — `initScp()` (or `ScpBrowserClient.connect`) must be awaited before constructing/using a client |

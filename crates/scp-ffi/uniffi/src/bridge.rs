@@ -33277,6 +33277,38 @@ mod tests {
         assert_eq!(identity.custody_type(), "os_keystore");
     }
 
+    /// Row 3 of spec 03 §3.2.2: the custody factory answers a
+    /// `KeyCustodyProvider` passed with any request other than `os_keystore`
+    /// with `SCP-IDENT-1005`, builds no custody, and names both accepted
+    /// values. No public entry point pairs a provider with a string, so the
+    /// test calls the factory `identity_create_with_custody` shares with the
+    /// string entry points.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn custody_factory_rejects_a_provider_with_another_value_with_ident_1005() {
+        let scp = scp_persistent_test();
+        for custody in ["encrypted_file", "in_memory", "platform", "callback", ""] {
+            let outcome = decide_custody_for_create(
+                custody,
+                Some(Box::new(ProdLikeCustody::new())),
+                None,
+                scp.inner.protocol_repository(),
+                scp.inner.core.custody_namespaces(),
+            );
+            match outcome {
+                Err(ScpError::Identity { code, msg }) => {
+                    assert_eq!(code, codes::IDENT_1005, "{custody:?}: {msg}");
+                    assert!(
+                        msg.contains(scp_ffi_common::custody_request::ACCEPTED_CUSTODY),
+                        "{custody:?}: {msg}"
+                    );
+                }
+                Err(other) => panic!("{custody:?}: expected SCP-IDENT-1005, got {other:?}"),
+                Ok(_) => panic!("{custody:?}: a provider with another value built a custody"),
+            }
+        }
+    }
+
     /// An identity created over a `KeyCustodyProvider` holds that provider in
     /// its one `custody` field as `UniffiKeyCustody::Callback`, the per-instance
     /// identity registry holds the same `Arc`, and a signature produced through
