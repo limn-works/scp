@@ -15,7 +15,7 @@
 
 use subtle::ConstantTimeEq;
 
-use super::{Event, EventLog, EventLogError, LeafForm};
+use super::{Event, EventLog, EventLogError, LeafForm, LogHead};
 use crate::tree;
 
 // ---------------------------------------------------------------------------
@@ -217,25 +217,28 @@ pub fn prove_absence(
 
 /// Verifies that `event` is not a leaf of the log at the caller's head.
 ///
-/// The head is `tree_size` leaves and Merkle root `root` of a log of leaf
-/// form `form`, all of which the caller supplies from a head it trusts
-/// (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence").
+/// The [`LogHead`] is the leaf form, the leaf count and the Merkle root of
+/// one log, which the caller supplies from a head it trusts; the form comes
+/// with the head, never apart from it, because the root does not commit it
+/// (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence" and
+/// "The form of E").
 ///
-/// Accepts only when `event` is canonical in `form` ([`claim_sequence`]),
-/// and then either that event's `sequence` is `tree_size` or more and the
+/// Accepts only when `event` is canonical in the head's form
+/// ([`claim_sequence`]), and then either that event's `sequence` is the
+/// head's `tree_size` or more and the
 /// proof is empty, or the occupant's leaf index is that `sequence`, it
 /// verifies at the head ([`verify_inclusion`]), and its leaf hash differs
 /// from `SHA-256(0x00 ‖ event)`.
 ///
 /// See ADR-011 criterion 4.
 #[must_use]
-pub fn verify_absence(
-    form: LeafForm,
-    event: &[u8],
-    proof: &AbsenceProof,
-    tree_size: u64,
-    root: &[u8; 32],
-) -> bool {
+pub fn verify_absence(head: &LogHead, event: &[u8], proof: &AbsenceProof) -> bool {
+    let LogHead {
+        form,
+        tree_size,
+        root,
+    } = *head;
+    let root = &root;
     let Ok(sequence) = claim_sequence(form, event) else {
         return false;
     };
@@ -395,6 +398,8 @@ impl<'a> TreeNodes<'a> {
 ///
 /// # Errors
 ///
+/// Returns [`EventLogError::LogRenumberedByPrune`] if a renumbering prune
+/// produced the log (`07-trust-validation-and-capabilities.md` §7.3.1).
 /// Returns [`EventLogError::EmptyLog`] if the log is empty.
 /// Returns [`EventLogError::LeafIndexOutOfBounds`] if `old_size` is 0,
 /// `old_size > new_size`, or `new_size` exceeds the log size.
@@ -403,6 +408,7 @@ pub fn prove_consistency(
     old_size: u64,
     new_size: u64,
 ) -> Result<ConsistencyProof, EventLogError> {
+    refuse_renumbered(log)?;
     let total = tree::event_count(log);
 
     if total == 0 {
@@ -1055,7 +1061,15 @@ mod absence_tests {
             .ok_or("E1's proof has an occupant")?;
         assert_eq!(occupant.leaf_index, 3);
         assert_eq!(occupant.leaf_hash, leaves[3]);
-        assert!(verify_absence(LeafForm::Retired, &e1, &proof, 7, &root));
+        assert!(verify_absence(
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 7,
+                root
+            },
+            &e1,
+            &proof
+        ));
         Ok(())
     }
 
@@ -1066,16 +1080,40 @@ mod absence_tests {
         let e2 = event_bytes(&v163_event(9, 1_700_000_009, leaves[6]))?;
         let proof = prove_absence(&log, &e2, 7)?;
         assert_eq!(proof, AbsenceProof { occupant: None });
-        assert!(verify_absence(LeafForm::Retired, &e2, &proof, 7, &root));
+        assert!(verify_absence(
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 7,
+                root
+            },
+            &e2,
+            &proof
+        ));
         // E.sequence equal to the tree size also has the empty proof.
         let at_n = event_bytes(&v163_event(7, 1_700_000_007, leaves[6]))?;
         assert_eq!(prove_absence(&log, &at_n, 7)?.occupant, None);
-        assert!(verify_absence(LeafForm::Retired, &at_n, &proof, 7, &root));
+        assert!(verify_absence(
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 7,
+                root
+            },
+            &at_n,
+            &proof
+        ));
         // The same claim with an occupant attached fails.
         let attached = AbsenceProof {
             occupant: Some(prove_inclusion(&log, 6, 7)?),
         };
-        assert!(!verify_absence(LeafForm::Retired, &e2, &attached, 7, &root));
+        assert!(!verify_absence(
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 7,
+                root
+            },
+            &e2,
+            &attached
+        ));
         Ok(())
     }
 
@@ -1087,11 +1125,13 @@ mod absence_tests {
         assert_eq!(proof.occupant, None);
         let empty_root: [u8; 32] = Sha256::digest(b"").into();
         assert!(verify_absence(
-            LeafForm::Retired,
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 0,
+                root: empty_root
+            },
             &event,
-            &proof,
-            0,
-            &empty_root
+            &proof
         ));
         Ok(())
     }
@@ -1139,11 +1179,13 @@ mod absence_tests {
                 occupant: Some(neighbour),
             };
             assert!(!verify_absence(
-                LeafForm::Retired,
+                &LogHead {
+                    form: LeafForm::Retired,
+                    tree_size: 7,
+                    root
+                },
                 &events[3],
-                &forged,
-                7,
-                &root
+                &forged
             ));
         }
         Ok(())
@@ -1159,11 +1201,13 @@ mod absence_tests {
             occupant: Some(relabelled),
         };
         assert!(!verify_absence(
-            LeafForm::Retired,
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 7,
+                root
+            },
             &events[3],
-            &forged,
-            7,
-            &root
+            &forged
         ));
         Ok(())
     }
@@ -1195,20 +1239,32 @@ mod absence_tests {
         let occupant = AbsenceProof {
             occupant: Some(prove_inclusion(&log, 3, 7)?),
         };
-        assert!(!verify_absence(LeafForm::Retired, &e3, &occupant, 7, &root));
         assert!(!verify_absence(
-            LeafForm::Retired,
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 7,
+                root
+            },
             &e3,
-            &AbsenceProof { occupant: None },
-            3,
-            &root
+            &occupant
         ));
         assert!(!verify_absence(
-            LeafForm::Retired,
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 3,
+                root
+            },
+            &e3,
+            &AbsenceProof { occupant: None }
+        ));
+        assert!(!verify_absence(
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 0,
+                root
+            },
             b"\xc0",
-            &AbsenceProof { occupant: None },
-            0,
-            &root
+            &AbsenceProof { occupant: None }
         ));
         Ok(())
     }
@@ -1256,11 +1312,13 @@ mod absence_tests {
             occupant: Some(honest),
         };
         assert!(!verify_absence(
-            LeafForm::Current,
+            &LogHead {
+                form: LeafForm::Current,
+                tree_size: 5,
+                root: tree::root(&log)
+            },
             leaves[2].encode(),
             &as_absence,
-            5,
-            &tree::root(&log),
         ));
         Ok(())
     }
@@ -1282,21 +1340,25 @@ mod absence_tests {
         })?;
         let proof = prove_absence(&log, shifted.encode(), 5)?;
         assert!(verify_absence(
-            LeafForm::Current,
+            &LogHead {
+                form: LeafForm::Current,
+                tree_size: 5,
+                root
+            },
             shifted.encode(),
-            &proof,
-            5,
-            &root
+            &proof
         ));
         let beyond = crate::test_helpers::context_leaf_at(9, [7; 32]);
         let empty = prove_absence(&log, beyond.encode(), 5)?;
         assert_eq!(empty.occupant, None);
         assert!(verify_absence(
-            LeafForm::Current,
+            &LogHead {
+                form: LeafForm::Current,
+                tree_size: 5,
+                root
+            },
             beyond.encode(),
-            &empty,
-            5,
-            &root
+            &empty
         ));
         Ok(())
     }
@@ -1322,11 +1384,13 @@ mod absence_tests {
             occupant: Some(occupant),
         };
         assert!(!verify_absence(
-            LeafForm::Current,
+            &LogHead {
+                form: LeafForm::Current,
+                tree_size: 5,
+                root
+            },
             &retired,
-            &proof,
-            5,
-            &root
+            &proof
         ));
 
         let (retired_log, _, _) = v163_log()?;
@@ -1361,7 +1425,12 @@ mod absence_tests {
     fn renumbered_log_refuses_every_proof() -> TestResult {
         let (mut log, events, _) = v163_log()?;
         assert!(prove_inclusion(&log, 0, 7).is_ok(), "control");
+        assert!(prove_consistency(&log, 3, 7).is_ok(), "control");
         log.mark_renumbered_by_prune();
+        assert!(matches!(
+            prove_consistency(&log, 3, 7),
+            Err(EventLogError::LogRenumberedByPrune)
+        ));
         assert!(matches!(
             prove_inclusion(&log, 0, 7),
             Err(EventLogError::LogRenumberedByPrune)
@@ -1379,33 +1448,41 @@ mod absence_tests {
         let e1 = v163_e1(&leaves)?;
         let proof = prove_absence(&log, &e1, 7)?;
         assert!(verify_absence(
-            LeafForm::Retired,
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 7,
+                root: tree::root(&log)
+            },
             &e1,
             &proof,
-            7,
-            &tree::root(&log)
         ));
         assert!(!verify_absence(
-            LeafForm::Retired,
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 7,
+                root: reference_root(&leaves[..6])
+            },
             &e1,
             &proof,
-            7,
-            &reference_root(&leaves[..6])
         ));
         assert!(!verify_absence(
-            LeafForm::Retired,
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 7,
+                root: [0x42; 32]
+            },
             &e1,
-            &proof,
-            7,
-            &[0x42; 32]
+            &proof
         ));
         // The same proof checked against a head of another count fails.
         assert!(!verify_absence(
-            LeafForm::Retired,
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 6,
+                root: reference_root(&leaves[..6])
+            },
             &e1,
             &proof,
-            6,
-            &reference_root(&leaves[..6])
         ));
         Ok(())
     }
@@ -1562,7 +1639,15 @@ mod absence_tests {
                 path,
             }
         );
-        assert!(verify_absence(LeafForm::Retired, &e1, &proof, 7, &root));
+        assert!(verify_absence(
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 7,
+                root
+            },
+            &e1,
+            &proof
+        ));
 
         let e2 = event_bytes(&v163_event(9, 1_700_000_009, leaves[6]))?;
         assert_eq!(
@@ -1571,7 +1656,15 @@ mod absence_tests {
         );
         let proof = prove_absence(&log, &e2, 7)?;
         assert_eq!(proof.occupant, None);
-        assert!(verify_absence(LeafForm::Retired, &e2, &proof, 7, &root));
+        assert!(verify_absence(
+            &LogHead {
+                form: LeafForm::Retired,
+                tree_size: 7,
+                root
+            },
+            &e2,
+            &proof
+        ));
         Ok(())
     }
 }

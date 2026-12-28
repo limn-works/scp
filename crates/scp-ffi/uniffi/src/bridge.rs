@@ -16442,10 +16442,21 @@ impl Scp {
                             )
                         })?;
                     if let Some(entries) = entries {
+                        // Read after the entries (`Supervisor::event_log_numbering`).
+                        let numbering = bi
+                            .context_manager_or_error()?
+                            .event_log_numbering(&ctx_id_bytes)
+                            .map_err(|e| {
+                                ScpError::from_context_error(
+                                    format!("reading the event log failed: {e}"),
+                                    &e,
+                                )
+                            })?;
                         bi.with_ucan_state(&handle.context_id, |ucan_state| {
                             scp_ffi_common::event_log::sync_leaves_from_entries(
                                 &mut ucan_state.event_log,
                                 &entries,
+                                numbering,
                             )
                         })
                         .ok_or_else(|| ScpError::Context {
@@ -27721,8 +27732,12 @@ mod tests {
             .expect("the supervisor log reads")
             .expect("the supervisor log is loaded");
         let mut head = scp_event_log::EventLog::new(handle.context_id.clone());
-        scp_ffi_common::event_log::sync_leaves_from_entries(&mut head, &entries)
-            .expect("the supervisor leaves hash");
+        scp_ffi_common::event_log::sync_leaves_from_entries(
+            &mut head,
+            &entries,
+            scp_event_log::LogNumbering::Original,
+        )
+        .expect("the supervisor leaves hash");
         let claim = serde_json::json!({
             "type": "inclusion",
             "leaf_index": 0,

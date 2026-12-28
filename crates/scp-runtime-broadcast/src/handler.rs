@@ -4027,14 +4027,17 @@ mod tests {
             &self,
             _context_id: &str,
             _entries: &[scp_event_log::Event],
+            _numbering: scp_event_log::LogNumbering,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
         async fn load_entries(
             &self,
             _context_id: &str,
-        ) -> Result<Option<Vec<scp_event_log::Event>>, Box<dyn std::error::Error + Send + Sync>>
-        {
+        ) -> Result<
+            Option<scp_runtime_core::context::providers::event_log::StoredEventLog>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
             Ok(None)
         }
         async fn delete_entries(

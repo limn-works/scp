@@ -533,12 +533,20 @@ impl TruncatedEventLog {
     ///
     /// # Errors
     ///
+    /// Returns [`EventLogError::LogRenumberedByPrune`] if a renumbering prune
+    /// produced `log`, because every proof the truncated log gives would then
+    /// rest on renumbered leaves (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1, "A log a renumbering prune produced").
     /// Returns [`EventLogError::EmptyLog`] if the log has fewer events than
     /// the checkpoint claims.
     pub fn from_log_and_checkpoint(
         log: &EventLog,
         checkpoint: ConsistencyCheckpoint,
     ) -> Result<Self, EventLogError> {
+        // Stub — see SCP-337
+        if log.renumbered_by_prune() {
+            return Err(EventLogError::LogRenumberedByPrune);
+        }
         let total_events = tree::event_count(log);
         let checkpoint_count = checkpoint.event_count;
 
@@ -719,27 +727,6 @@ pub fn verify_pruned_inclusion(
             event_count,
             merkle_root,
         )
-}
-
-/// Verifies a checkpointed proof (pruned proof + checkpoint).
-///
-/// Verifies the pruned proof at the head the checkpoint states, its
-/// `event_count` and `merkle_root` ([`verify_pruned_inclusion`]).
-///
-/// Note: Checkpoint *signature* verification requires the signer's public
-/// key, which is a separate concern. This function verifies structural
-/// consistency only.
-///
-/// See ADR-030 §4c in `.docs/adrs/phase-6.md`.
-#[must_use]
-pub fn verify_checkpointed_proof(proof: &CheckpointedProof) -> bool {
-    // The head is the checkpoint's `event_count` and `merkle_root`, never the
-    // pruned proof's own fields (ADR-011 criterion 5).
-    verify_pruned_inclusion(
-        &proof.pruned_proof,
-        proof.checkpoint.event_count,
-        &proof.checkpoint.merkle_root,
-    )
 }
 
 /// Verifies the Ed25519 signature on a consistency checkpoint (M17).
@@ -2142,23 +2129,6 @@ mod tests {
     // ===================================================================
 
     // -------------------------------------------------------------------
-    // 14. Checkpointed proof verifies correctly
-    // -------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn checkpointed_proof_verifies_correctly() {
-        let (log, _, did) = build_log(8);
-        let signer = TestSigner::new();
-
-        let checkpoint = generate_checkpoint(&log, &did, 1, &signer).await.unwrap();
-
-        let truncated = TruncatedEventLog::from_log_and_checkpoint(&log, checkpoint).unwrap();
-
-        let proof = truncated.prove_checkpointed(4).unwrap();
-        assert!(verify_checkpointed_proof(&proof));
-    }
-
-    // -------------------------------------------------------------------
     // 14a. A proof relabelled to a smaller tree fails at the caller's head
     // -------------------------------------------------------------------
 
@@ -2178,7 +2148,7 @@ mod tests {
 
         let honest = truncated.prove_checkpointed(6).unwrap();
         assert!(
-            verify_checkpointed_proof(&honest),
+            verify_pruned_inclusion(&honest.pruned_proof, 7, &root),
             "control: leaf 6 at (7, root)"
         );
         let mut forged = honest;
@@ -2197,7 +2167,6 @@ mod tests {
 
         assert!(!proof::verify_inclusion(&relabelled, 7, &root));
         assert!(!verify_pruned_inclusion(&forged.pruned_proof, 7, &root));
-        assert!(!verify_checkpointed_proof(&forged));
         let compact = crate::pruning::CompactProof {
             leaf_hash: forged.pruned_proof.leaf_hash,
             leaf_index: 3,
@@ -2208,28 +2177,28 @@ mod tests {
         assert!(!crate::pruning::verify_compact_proof(&compact, 7, &root));
     }
 
-    // -------------------------------------------------------------------
-    // 15. Checkpointed proof fails with mismatched checkpoint root
-    // -------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn checkpointed_proof_fails_with_mismatched_root() {
-        let (log, _, did) = build_log(8);
-        let signer = TestSigner::new();
-
-        let checkpoint = generate_checkpoint(&log, &did, 1, &signer).await.unwrap();
-
-        let truncated = TruncatedEventLog::from_log_and_checkpoint(&log, checkpoint).unwrap();
-
-        let mut proof = truncated.prove_checkpointed(4).unwrap();
-        // Tamper with the checkpoint's Merkle root.
-        proof.checkpoint.merkle_root = [0xBB; 32];
-        assert!(!verify_checkpointed_proof(&proof));
-    }
-
     // ===================================================================
     // Phase 6 tests — TruncatedEventLog
     // ===================================================================
+
+    /// A truncated log is never built over a log a renumbering prune
+    /// produced, so neither its pruned nor its tail proofs answer there
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1).
+    #[tokio::test]
+    async fn truncated_log_refuses_a_renumbered_log() {
+        let (mut log, _, did) = build_log(8);
+        let signer = TestSigner::new();
+        let checkpoint = generate_checkpoint(&log, &did, 1, &signer).await.unwrap();
+        assert!(
+            TruncatedEventLog::from_log_and_checkpoint(&log, checkpoint.clone()).is_ok(),
+            "control"
+        );
+        log.mark_renumbered_by_prune();
+        assert!(matches!(
+            TruncatedEventLog::from_log_and_checkpoint(&log, checkpoint),
+            Err(EventLogError::LogRenumberedByPrune)
+        ));
+    }
 
     // -------------------------------------------------------------------
     // 16. Truncated log counts are correct

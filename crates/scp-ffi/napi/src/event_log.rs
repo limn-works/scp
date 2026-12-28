@@ -288,11 +288,24 @@ pub(crate) fn event_log_verify_on(
         None
     };
     if let Some(entries) = manager_entries {
+        // Read after the entries (`Supervisor::event_log_numbering`).
+        let numbering = crate::runtime::supervisor(bi)?
+            .event_log_numbering(&ctx_id_bytes)
+            .map_err(|e| {
+                napi::Error::from(ScpNapiError::from_context_error(
+                    format!("reading the event log failed: {e}"),
+                    &e,
+                ))
+            })?;
         crate::runtime::with_context(bi, &context_id, |rt| {
-            scp_ffi_common::event_log::sync_leaves_from_entries(&mut rt.core.event_log, &entries)
-                .map_err(|e| {
-                    ScpNapiError::event_log_failure(format!("event leaf hash failed: {e}"), &e)
-                })
+            scp_ffi_common::event_log::sync_leaves_from_entries(
+                &mut rt.core.event_log,
+                &entries,
+                numbering,
+            )
+            .map_err(|e| {
+                ScpNapiError::event_log_failure(format!("event leaf hash failed: {e}"), &e)
+            })
         })
         .map_err(napi::Error::from)?;
     }

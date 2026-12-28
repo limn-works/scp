@@ -567,6 +567,27 @@ pub trait ContextEventLogProvider: Send + Sync {
         Ok(None)
     }
 
+    /// Returns whether a prune renumbered the context's log
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1, "A log a
+    /// renumbering prune produced").
+    ///
+    /// The default answers [`scp_event_log::LogNumbering::Original`]: the
+    /// default [`Self::prune_before_checkpoint`] removes nothing, so a
+    /// provider that keeps it never renumbers. A provider that overrides the
+    /// prune overrides this too, answering from the record its prune writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider's [`ContextError`] when the record cannot be read.
+    // Stub — see SCP-337
+    fn event_log_numbering(
+        &self,
+        context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, ContextError> {
+        let _ = context_id;
+        Ok(scp_event_log::LogNumbering::Original)
+    }
+
     // -- Merkle proofs (ADR-011) ---------------------------------------------
 
     /// Returns an RFC 6962 inclusion proof for the event at `leaf_index`.
@@ -591,7 +612,7 @@ pub trait ContextEventLogProvider: Send + Sync {
         let log = self.rebuild_event_log_for_proof(context_id)?;
         let tree_size = scp_event_log::tree::event_count(&log);
         scp_event_log::proof::prove_inclusion(&log, leaf_index, tree_size)
-            .map_err(|e| ContextError::EventLogFailed(e.to_string()))
+            .map_err(ContextError::EventLog)
     }
 
     /// Returns an RFC 6962 consistency proof between the tree at `old_size`
@@ -613,7 +634,7 @@ pub trait ContextEventLogProvider: Send + Sync {
         let log = self.rebuild_event_log_for_proof(context_id)?;
         let current_size = scp_event_log::tree::event_count(&log);
         scp_event_log::proof::prove_consistency(&log, old_size, current_size)
-            .map_err(|e| ContextError::EventLogFailed(e.to_string()))
+            .map_err(ContextError::EventLog)
     }
 
     /// Reconstructs the canonical [`scp_event_log::EventLog`] for a context by
@@ -636,8 +657,12 @@ pub trait ContextEventLogProvider: Send + Sync {
                 hex::encode(context_id)
             ))
         })?;
-        scp_event_log::EventLog::from_running_context_entries(hex::encode(context_id), &entries)
-            .map_err(|e| ContextError::EventLogFailed(format!("event log chain broken: {e}")))
+        scp_event_log::EventLog::from_stored_entries(
+            hex::encode(context_id),
+            &entries,
+            self.event_log_numbering(context_id)?,
+        )
+        .map_err(|e| ContextError::EventLogFailed(format!("event log chain broken: {e}")))
     }
 }
 

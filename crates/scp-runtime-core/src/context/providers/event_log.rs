@@ -62,7 +62,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use scp_did::DID;
-use scp_event_log::{Event, EventLog, EventPayload, EventType};
+use scp_event_log::{Event, EventLog, EventPayload, EventType, LogNumbering};
 
 use crate::context::builder::{ContextEventLogProvider, EventLogRestore};
 use scp_protocol::context::builder::ContextCreationError;
@@ -191,6 +191,18 @@ impl ContextLog {
 // EventLogPersistence trait (#636)
 // ---------------------------------------------------------------------------
 
+/// A context's stored log: its entries and the record of whether a prune
+/// renumbered them (`17-persistence-and-storage.md` §17.3, "Merkle event log
+/// entries").
+#[derive(Debug, Clone)]
+pub struct StoredEventLog {
+    /// The stored entries, in sequence order.
+    pub entries: Vec<Event>,
+    /// Whether a prune renumbered the entries.
+    // Stub — see SCP-337
+    pub numbering: LogNumbering,
+}
+
 /// Persistence adapter for `MerkleEventLogProvider` events.
 ///
 /// Mirrors the [`ContextPersistence`](crate::context::persistence::ContextPersistence)
@@ -228,10 +240,13 @@ pub trait EventLogPersistence: Send + Sync {
         entries: &[Event],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Replaces a context's whole stored log with `entries`.
+    /// Replaces a context's whole stored log with `entries` and records
+    /// `numbering` beside them in the same commit
+    /// (`17-persistence-and-storage.md` §17.3, "Merkle event log entries").
     ///
     /// Called by init, prune, and import. After an error, a load returns
-    /// either exactly the old log or exactly `entries`.
+    /// either exactly the old log and numbering or exactly `entries` and
+    /// `numbering`. A [`Self::persist_unit`] keeps the recorded numbering.
     ///
     /// # Errors
     ///
@@ -241,9 +256,10 @@ pub trait EventLogPersistence: Send + Sync {
         &self,
         context_id: &str,
         entries: &[Event],
+        numbering: LogNumbering,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-    /// Loads a context's stored log.
+    /// Loads a context's stored log and the [`LogNumbering`] recorded with it.
     ///
     /// Returns `None` when storage holds no log for the context: no `head`
     /// key, whatever units remain. Otherwise reads the units of the
@@ -265,7 +281,7 @@ pub trait EventLogPersistence: Send + Sync {
     async fn load_entries(
         &self,
         context_id: &str,
-    ) -> Result<Option<Vec<Event>>, Box<dyn std::error::Error + Send + Sync>>;
+    ) -> Result<Option<StoredEventLog>, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Deletes persisted events for a context.
     ///
@@ -403,11 +419,19 @@ impl MerkleEventLogProvider {
     /// # Errors
     ///
     /// Returns [`ContextCreationError::EventLogFailed`] if no log exists for
-    /// the context or serialization fails.
+    /// the context, a renumbering prune produced the log (an export carries
+    /// no numbering; §7.3.1, "A log a renumbering prune produced"), or
+    /// serialization fails.
     pub fn export_event_log_entries(
         &self,
         context_id: &[u8; 32],
     ) -> Result<Vec<u8>, ContextCreationError> {
+        // Stub — see SCP-337
+        if self.with_log(context_id, EventLog::renumbered_by_prune) == Some(true) {
+            return Err(ContextCreationError::EventLogFailed(
+                scp_event_log::EventLogError::LogRenumberedByPrune.to_string(),
+            ));
+        }
         let entries = self.entries(context_id).ok_or_else(|| {
             ContextCreationError::EventLogFailed(format!(
                 "no event log for context {}",
@@ -441,11 +465,16 @@ impl MerkleEventLogProvider {
             ContextCreationError::EventLogFailed(format!("failed to deserialize event log: {e}"))
         })?;
 
-        let log = rebuild_log_from_events(context_id, &entries)?;
+        // An export of a renumbered log is refused (§7.3.1), so an imported
+        // log keeps its numbering.
+        let log = rebuild_log_from_events(context_id, &entries, LogNumbering::Original)?;
 
         let write = self.lock_write_gate(context_id).await?;
         // Store the imported events (one replace) before memory takes them.
-        if let Err(e) = self.replace_stored(context_id, &entries).await {
+        if let Err(e) = self
+            .replace_stored(context_id, &entries, LogNumbering::Original)
+            .await
+        {
             self.settle_write(context_id, write, false);
             return Err(e);
         }
@@ -525,8 +554,8 @@ impl MerkleEventLogProvider {
                 })?,
         };
         Ok(match stored {
-            Some(entries) => (
-                rebuild_log_from_events(context_id, &entries)?,
+            Some(StoredEventLog { entries, numbering }) => (
+                rebuild_log_from_events(context_id, &entries, numbering)?,
                 EventLogRestore::Loaded {
                     entries: entries.len(),
                 },
@@ -630,8 +659,12 @@ impl MerkleEventLogProvider {
             (prune_count, pruned_log)
         };
 
-        // Store the pruned log (one replace with renumbered sequences).
-        if let Err(e) = self.replace_stored(context_id, pruned_log.events()).await {
+        // Store the pruned log (one replace with renumbered sequences), with
+        // the record that it is renumbered in the same commit (§17.3).
+        if let Err(e) = self
+            .replace_stored(context_id, pruned_log.events(), pruned_log.numbering())
+            .await
+        {
             self.settle_write(context_id, write, false);
             return Err(e);
         }
@@ -734,9 +767,9 @@ impl MerkleEventLogProvider {
             })
     }
 
-    /// Replaces the whole stored log with `entries`. Used by init, prune,
-    /// import, and a write over a diverged stored log. Succeeds without a
-    /// write when no backend is configured.
+    /// Replaces the whole stored log with `entries` and their `numbering`.
+    /// Used by init, prune, import, and a write over a diverged stored log.
+    /// Succeeds without a write when no backend is configured.
     ///
     /// # Errors
     ///
@@ -746,13 +779,14 @@ impl MerkleEventLogProvider {
         &self,
         context_id: &[u8; 32],
         entries: &[Event],
+        numbering: LogNumbering,
     ) -> Result<(), ContextCreationError> {
         let Some(ref persistence) = self.persistence else {
             return Ok(());
         };
         let context_id_hex = hex::encode(context_id);
         persistence
-            .replace(&context_id_hex, entries)
+            .replace(&context_id_hex, entries, numbering)
             .await
             .map_err(|e| {
                 ContextCreationError::EventLogFailed(format!(
@@ -876,7 +910,7 @@ impl MerkleEventLogProvider {
         &self,
         context_id: &[u8; 32],
         event: &Event,
-        log_with_event: Option<Vec<Event>>,
+        log_with_event: Option<(Vec<Event>, LogNumbering)>,
     ) -> Result<(), ContextCreationError> {
         match log_with_event {
             // O(1) persist: a one-entry unit holding only the new event.
@@ -884,7 +918,9 @@ impl MerkleEventLogProvider {
                 self.persist_unit(context_id, event.sequence, std::slice::from_ref(event))
                     .await
             }
-            Some(entries) => self.replace_stored(context_id, &entries).await,
+            Some((entries, numbering)) => {
+                self.replace_stored(context_id, &entries, numbering).await
+            }
         }
     }
 }
@@ -905,10 +941,11 @@ impl Default for MerkleEventLogProvider {
 fn rebuild_log_from_events(
     context_id: &[u8; 32],
     entries: &[Event],
+    numbering: LogNumbering,
 ) -> Result<EventLog, ContextCreationError> {
-    // A log whose first entry is not `ContextCreated` is one a renumbering
-    // prune produced, and the rebuilt log keeps refusing proofs on it.
-    EventLog::from_running_context_entries(hex::encode(context_id), entries)
+    // The stored numbering, never the entries, says whether a prune
+    // renumbered the log (§7.3.1, "A log a renumbering prune produced").
+    EventLog::from_stored_entries(hex::encode(context_id), entries, numbering)
         .map_err(|e| ContextCreationError::EventLogFailed(format!("event log chain broken: {e}")))
 }
 
@@ -1045,7 +1082,10 @@ impl ContextEventLogProvider for MerkleEventLogProvider {
         // Store the empty event set first to establish the context in storage
         // (replaces any stored log from a previous incarnation); memory takes
         // the new log only after storage does.
-        if let Err(e) = self.replace_stored(context_id, &[]).await {
+        if let Err(e) = self
+            .replace_stored(context_id, &[], LogNumbering::Original)
+            .await
+        {
             self.settle_write(context_id, write, false);
             return Err(e);
         }
@@ -1080,7 +1120,7 @@ impl ContextEventLogProvider for MerkleEventLogProvider {
                 let log_with_event = log.storage_diverged.then(|| {
                     let mut entries = log.log.events().to_vec();
                     entries.push(event.clone());
-                    entries
+                    (entries, log.log.numbering())
                 });
                 (event, log_with_event)
             })
@@ -1137,7 +1177,9 @@ impl ContextEventLogProvider for MerkleEventLogProvider {
             logs.get_mut(context_id).map(|log| {
                 let event = log.prepare(event_type, actor_did, payload, timestamp_secs);
                 log.commit(&event)?;
-                let log_with_event = log.storage_diverged.then(|| log.log.events().to_vec());
+                let log_with_event = log
+                    .storage_diverged
+                    .then(|| (log.log.events().to_vec(), log.log.numbering()));
                 Ok::<_, ContextCreationError>((event, log_with_event))
             })
         };
@@ -1219,10 +1261,42 @@ impl ContextEventLogProvider for MerkleEventLogProvider {
         Ok(None)
     }
 
+    fn event_log_numbering(
+        &self,
+        context_id: &[u8; 32],
+    ) -> Result<LogNumbering, scp_protocol::context::ContextError> {
+        let logs = self
+            .logs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(log) = logs.get(context_id) {
+            return Ok(log.log.numbering());
+        }
+        if logs.is_released(context_id) {
+            return Err(scp_protocol::context::ContextError::ContextNotRegistered(
+                format!(
+                    "the event log of context {} is released and not loaded",
+                    hex::encode(context_id)
+                ),
+            ));
+        }
+        // No log: no prune ever ran on it.
+        Ok(LogNumbering::Original)
+    }
+
     fn export_event_log_data(
         &self,
         context_id: &[u8; 32],
     ) -> Result<Vec<u8>, scp_protocol::context::ContextError> {
+        // An export carries no numbering, so a renumbered log is not exported
+        // until SCP-337 keeps the root (§7.3.1, "A log a renumbering prune
+        // produced"), and an import never receives one.
+        // Stub — see SCP-337
+        if self.event_log_numbering(context_id)? == LogNumbering::RenumberedByPrune {
+            return Err(scp_protocol::context::ContextError::EventLog(
+                scp_event_log::EventLogError::LogRenumberedByPrune,
+            ));
+        }
         self.export_event_log_entries(context_id)
             .map_err(|e| scp_protocol::context::ContextError::EventLogFailed(e.to_string()))
     }
@@ -1310,7 +1384,7 @@ impl ContextEventLogProvider for MerkleEventLogProvider {
         self.with_log(context_id, |log| {
             let tree_size = scp_event_log::tree::event_count(log);
             scp_event_log::proof::prove_inclusion(log, leaf_index, tree_size)
-                .map_err(|e| scp_protocol::context::ContextError::EventLogFailed(e.to_string()))
+                .map_err(scp_protocol::context::ContextError::EventLog)
         })
         .unwrap_or_else(|| {
             Err(scp_protocol::context::ContextError::EventLogFailed(
@@ -1327,7 +1401,7 @@ impl ContextEventLogProvider for MerkleEventLogProvider {
         self.with_log(context_id, |log| {
             let current_size = scp_event_log::tree::event_count(log);
             scp_event_log::proof::prove_consistency(log, old_size, current_size)
-                .map_err(|e| scp_protocol::context::ContextError::EventLogFailed(e.to_string()))
+                .map_err(scp_protocol::context::ContextError::EventLog)
         })
         .unwrap_or_else(|| {
             Err(scp_protocol::context::ContextError::EventLogFailed(
@@ -1927,7 +2001,7 @@ mod tests {
             clippy::disallowed_types,
             reason = "Test-only mock state; actor refactor does not migrate test scaffolding. See ADR-049 §'Disallowed types / methods via clippy.toml'."
         )]
-        store: Mutex<HashMap<String, Vec<Event>>>,
+        store: Mutex<HashMap<String, StoredEventLog>>,
     }
 
     #[allow(
@@ -1952,15 +2026,20 @@ mod tests {
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let base = usize::try_from(base_seq)?;
             let mut store = self.store.lock().unwrap();
-            let stored = store.entry(context_id.to_owned()).or_default();
-            if base != stored.len() {
+            let stored = store
+                .entry(context_id.to_owned())
+                .or_insert_with(|| StoredEventLog {
+                    entries: Vec::new(),
+                    numbering: LogNumbering::Original,
+                });
+            if base != stored.entries.len() {
                 return Err(format!(
                     "unit at {base} does not follow {} stored entries",
-                    stored.len()
+                    stored.entries.len()
                 )
                 .into());
             }
-            stored.extend_from_slice(entries);
+            stored.entries.extend_from_slice(entries);
             Ok(())
         }
 
@@ -1968,18 +2047,22 @@ mod tests {
             &self,
             context_id: &str,
             entries: &[Event],
+            numbering: LogNumbering,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.store
-                .lock()
-                .unwrap()
-                .insert(context_id.to_owned(), entries.to_vec());
+            self.store.lock().unwrap().insert(
+                context_id.to_owned(),
+                StoredEventLog {
+                    entries: entries.to_vec(),
+                    numbering,
+                },
+            );
             Ok(())
         }
 
         async fn load_entries(
             &self,
             context_id: &str,
-        ) -> Result<Option<Vec<Event>>, Box<dyn std::error::Error + Send + Sync>> {
+        ) -> Result<Option<StoredEventLog>, Box<dyn std::error::Error + Send + Sync>> {
             Ok(self.store.lock().unwrap().get(context_id).cloned())
         }
 
@@ -2021,7 +2104,12 @@ mod tests {
             .await
             .unwrap();
 
-        let persisted = persistence.load_entries(&ctx_hex).await.unwrap().unwrap();
+        let persisted = persistence
+            .load_entries(&ctx_hex)
+            .await
+            .unwrap()
+            .unwrap()
+            .entries;
         assert_eq!(persisted.len(), 2);
         assert_eq!(persisted[0].event_type, EventType::ContextCreated);
         assert_eq!(persisted[1].event_type, EventType::MemberJoined);
@@ -2073,6 +2161,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap()
+                    .entries
                     .len(),
                 3
             );
@@ -2298,6 +2387,7 @@ mod tests {
             &self,
             _context_id: &str,
             _entries: &[Event],
+            _numbering: LogNumbering,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             self.enter_and_park().await;
             Ok(())
@@ -2306,7 +2396,7 @@ mod tests {
         async fn load_entries(
             &self,
             _context_id: &str,
-        ) -> Result<Option<Vec<Event>>, Box<dyn std::error::Error + Send + Sync>> {
+        ) -> Result<Option<StoredEventLog>, Box<dyn std::error::Error + Send + Sync>> {
             Ok(None)
         }
 
@@ -2466,7 +2556,8 @@ mod tests {
             .load_entries(&hex::encode(ctx_id))
             .await
             .unwrap_or_else(|e| panic!("{case}: the stored log does not load: {e}"))
-            .unwrap_or_else(|| panic!("{case}: storage holds no log"));
+            .unwrap_or_else(|| panic!("{case}: storage holds no log"))
+            .entries;
         assert!(
             log_bytes(&stored) == log_bytes(old) || log_bytes(&stored) == log_bytes(new),
             "{case}: storage holds {} entries, neither the old log ({}) nor the new one ({})",
@@ -2794,32 +2885,110 @@ mod tests {
                 .unwrap(),
             Some(5)
         );
-        let refuses_every_proof = |provider: &MerkleEventLogProvider, case: &str| {
-            provider
-                .with_log(&ctx_id, |log| {
-                    assert_eq!(scp_event_log::tree::event_count(log), 5, "{case}");
-                    assert!(
-                        matches!(
-                            scp_event_log::proof::prove_absence(log, &event_7, 5),
-                            Err(scp_event_log::EventLogError::LogRenumberedByPrune)
-                        ),
-                        "{case}: the absence claim is refused"
-                    );
-                    assert!(
-                        matches!(
-                            scp_event_log::proof::prove_inclusion(log, 2, 5),
-                            Err(scp_event_log::EventLogError::LogRenumberedByPrune)
-                        ),
-                        "{case}: the inclusion proof is refused"
-                    );
-                })
-                .unwrap();
-        };
-        refuses_every_proof(&provider, "before the restart");
+        assert_refuses_every_proof(&provider, &ctx_id, &event_7, "before the restart");
 
         let restarted = MerkleEventLogProvider::with_persistence(persistence);
         restarted.restore_event_log(&ctx_id).await.unwrap();
-        refuses_every_proof(&restarted, "after the restart");
+        assert_refuses_every_proof(&restarted, &ctx_id, &event_7, "after the restart");
+    }
+
+    /// Asserts that `provider` refuses every proof on `ctx_id`'s 5-event
+    /// renumbered log, at the prover and on the runtime proof seam, and
+    /// reports the log renumbered (§7.3.1).
+    fn assert_refuses_every_proof(
+        provider: &MerkleEventLogProvider,
+        ctx_id: &[u8; 32],
+        event_7: &[u8],
+        case: &str,
+    ) {
+        provider
+            .with_log(ctx_id, |log| {
+                assert_eq!(scp_event_log::tree::event_count(log), 5, "{case}");
+                assert!(
+                    matches!(
+                        scp_event_log::proof::prove_absence(log, event_7, 5),
+                        Err(scp_event_log::EventLogError::LogRenumberedByPrune)
+                    ),
+                    "{case}: the absence claim is refused"
+                );
+                assert!(
+                    matches!(
+                        scp_event_log::proof::prove_inclusion(log, 2, 5),
+                        Err(scp_event_log::EventLogError::LogRenumberedByPrune)
+                    ),
+                    "{case}: the inclusion proof is refused"
+                );
+                assert!(
+                    matches!(
+                        scp_event_log::proof::prove_consistency(log, 2, 5),
+                        Err(scp_event_log::EventLogError::LogRenumberedByPrune)
+                    ),
+                    "{case}: the consistency proof is refused"
+                );
+            })
+            .unwrap();
+        // The runtime proof seam keeps the typed refusal, so every bridge
+        // reports `SCP-CTX-2160` (§7.3.1).
+        for refused in [
+            ContextEventLogProvider::prove_event_inclusion(provider, ctx_id, 2).map(|_| ()),
+            ContextEventLogProvider::prove_event_consistency(provider, ctx_id, 2).map(|_| ()),
+            ContextEventLogProvider::export_event_log_data(provider, ctx_id).map(|_| ()),
+        ] {
+            let err = refused.expect_err(case);
+            assert!(
+                matches!(
+                    err,
+                    scp_protocol::context::ContextError::EventLog(
+                        scp_event_log::EventLogError::LogRenumberedByPrune
+                    )
+                ),
+                "{case}: {err:?}"
+            );
+        }
+        assert_eq!(
+            ContextEventLogProvider::event_log_numbering(provider, ctx_id).unwrap(),
+            LogNumbering::RenumberedByPrune,
+            "{case}"
+        );
+    }
+
+    /// The record of a renumbering prune is the stored numbering, never the
+    /// log's first entry: a log that starts with another event and that no
+    /// prune touched proves, before a restart and after it
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1).
+    #[tokio::test]
+    async fn a_never_pruned_log_starting_with_another_event_is_not_refused() {
+        let ctx_id = [62u8; 32];
+        let persistence: std::sync::Arc<dyn EventLogPersistence> =
+            std::sync::Arc::new(MockEventLogPersistence::new());
+        let provider =
+            MerkleEventLogProvider::with_persistence(std::sync::Arc::clone(&persistence));
+        provider.init_event_log(&ctx_id).await.unwrap();
+        append_n(&provider, &ctx_id, 0xC1, 4).await;
+        let proves = |provider: &MerkleEventLogProvider, case: &str| {
+            assert_eq!(
+                provider.entries(&ctx_id).unwrap()[0].event_type,
+                EventType::MemberJoined,
+                "{case}"
+            );
+            assert_eq!(
+                ContextEventLogProvider::event_log_numbering(provider, &ctx_id).unwrap(),
+                LogNumbering::Original,
+                "{case}"
+            );
+            assert!(
+                ContextEventLogProvider::prove_event_inclusion(provider, &ctx_id, 1).is_ok(),
+                "{case}"
+            );
+            assert!(
+                ContextEventLogProvider::prove_event_consistency(provider, &ctx_id, 2).is_ok(),
+                "{case}"
+            );
+        };
+        proves(&provider, "before the restart");
+        let restarted = MerkleEventLogProvider::with_persistence(persistence);
+        restarted.restore_event_log(&ctx_id).await.unwrap();
+        proves(&restarted, "after the restart");
     }
 
     async fn append_n(provider: &MerkleEventLogProvider, ctx_id: &[u8; 32], tag: u8, n: u8) {

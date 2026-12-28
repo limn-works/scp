@@ -659,19 +659,39 @@ pub enum LeafForm {
     Retired,
 }
 
-/// Returns whether `entries`, a running context's loaded log, is a log that a
-/// renumbering prune produced.
-///
-/// A running context's log starts with `ContextCreated` at
-/// sequence 0 (`05-contexts.md` §5.16.6), and only a prune removes that entry
+/// Whether a prune renumbered a log's retained events
 /// (`07-trust-validation-and-capabilities.md` §7.3.1, "A log a renumbering
 /// prune produced").
+///
+/// The prune that renumbers writes [`Self::RenumberedByPrune`] in the stored
+/// log's `head` in the put that commits the pruned log, and a load reads it
+/// back (`17-persistence-and-storage.md` §17.3, "Merkle event log entries");
+/// it is never inferred from the entries.
 // Stub — see SCP-337
-#[must_use]
-pub fn entries_show_renumbering_prune(entries: &[Event]) -> bool {
-    entries
-        .first()
-        .is_some_and(|first| first.event_type != EventType::ContextCreated)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum LogNumbering {
+    /// No prune renumbered the log: every entry keeps its `sequence`.
+    #[default]
+    Original,
+    /// A prune renumbered and re-chained the retained events, so every
+    /// proof on the log is refused with [`EventLogError::LogRenumberedByPrune`].
+    RenumberedByPrune,
+}
+
+/// The head a verifier checks a proof against: the leaf form, the leaf count
+/// and the RFC 6962 root of one log (`07-trust-validation-and-capabilities.md`
+/// §7.3.1, "The form of E").
+///
+/// The root does not commit the form, so the form travels in the head and a
+/// verifier never takes it from a separate argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogHead {
+    /// The form of the log's leaves.
+    pub form: LeafForm,
+    /// The number of leaves at the head.
+    pub tree_size: u64,
+    /// The RFC 6962 Merkle root over those leaves.
+    pub root: [u8; 32],
 }
 
 // ---------------------------------------------------------------------------
@@ -693,9 +713,9 @@ pub fn entries_show_renumbering_prune(entries: &[Event]) -> bool {
 pub struct EventLog {
     /// The leaf form every leaf of the log takes.
     leaf_form: LeafForm,
-    /// Set on a log that a prune renumbering the retained events produced.
+    /// Whether a prune renumbered the log's retained events.
     // Stub — see SCP-337
-    renumbered_by_prune: bool,
+    numbering: LogNumbering,
     /// SHA-256 hashes of serialized events, in append order.
     leaves: Vec<[u8; 32]>,
     /// Interior node layers. `tree[0]` is the first interior layer above
@@ -716,7 +736,7 @@ impl EventLog {
     pub const fn new(context_id: ContextId) -> Self {
         Self {
             leaf_form: LeafForm::Retired,
-            renumbered_by_prune: false,
+            numbering: LogNumbering::Original,
             leaves: Vec::new(),
             tree: Vec::new(),
             context_id,
@@ -730,7 +750,7 @@ impl EventLog {
     pub const fn new_current_form(context_id: ContextId) -> Self {
         Self {
             leaf_form: LeafForm::Current,
-            renumbered_by_prune: false,
+            numbering: LogNumbering::Original,
             leaves: Vec::new(),
             tree: Vec::new(),
             context_id,
@@ -738,27 +758,26 @@ impl EventLog {
         }
     }
 
-    /// Rebuilds a running context's loaded log from its entries, appending
-    /// each through [`tree::append_unsigned_event`], and marks it renumbered
-    /// when [`entries_show_renumbering_prune`] holds, so the refusal of
-    /// proofs survives a restart (`07-trust-validation-and-capabilities.md`
-    /// §7.3.1, "A log a renumbering prune produced").
+    /// Rebuilds a log from its stored entries, appending each through
+    /// [`tree::append_unsigned_event`], with the [`LogNumbering`] the store
+    /// recorded beside them, so the refusal of proofs on a renumbered log
+    /// survives a restart (`07-trust-validation-and-capabilities.md` §7.3.1,
+    /// "A log a renumbering prune produced").
     ///
     /// # Errors
     ///
     /// Returns the first error [`tree::append_unsigned_event`] returns: an
     /// entry whose `sequence` or `prev_hash` breaks the chain.
-    pub fn from_running_context_entries(
+    pub fn from_stored_entries(
         context_id: ContextId,
         entries: &[Event],
+        numbering: LogNumbering,
     ) -> Result<Self, EventLogError> {
         let mut log = Self::new(context_id);
         for event in entries {
             tree::append_unsigned_event(&mut log, event)?;
         }
-        if entries_show_renumbering_prune(entries) {
-            log.mark_renumbered_by_prune();
-        }
+        log.numbering = numbering;
         Ok(log)
     }
 
@@ -768,12 +787,19 @@ impl EventLog {
         self.leaf_form
     }
 
+    /// Returns whether a prune renumbered the log's retained events.
+    // Stub — see SCP-337
+    #[must_use]
+    pub const fn numbering(&self) -> LogNumbering {
+        self.numbering
+    }
+
     /// Returns whether a prune that renumbered the retained events produced
     /// this log.
     // Stub — see SCP-337
     #[must_use]
     pub const fn renumbered_by_prune(&self) -> bool {
-        self.renumbered_by_prune
+        matches!(self.numbering, LogNumbering::RenumberedByPrune)
     }
 
     /// Records that a prune renumbering the retained events produced this log,
@@ -781,7 +807,7 @@ impl EventLog {
     /// [`EventLogError::LogRenumberedByPrune`].
     // Stub — see SCP-337
     pub const fn mark_renumbered_by_prune(&mut self) {
-        self.renumbered_by_prune = true;
+        self.numbering = LogNumbering::RenumberedByPrune;
     }
 
     /// Returns the context ID this event log belongs to.

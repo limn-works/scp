@@ -34,7 +34,10 @@ use scp_event_log::{Event, EventLog, EventLogError};
 /// inclusion or absence proof covers the context's log of record.
 ///
 /// Every leaf hash is computed before `log` changes, so a failure leaves
-/// `log` as it was. When `log`'s leaves are a prefix of `entries`' leaves,
+/// `log` as it was. `numbering` is the supervisor log's record of a
+/// renumbering prune (`17-persistence-and-storage.md` §17.3), which the
+/// bridge tree takes so it refuses every proof the prover refuses
+/// (`07-trust-validation-and-capabilities.md` §7.3.1). When `log`'s leaves are a prefix of `entries`' leaves,
 /// the missing leaves are appended; when they diverge (a re-import), `log`
 /// is rebuilt from `entries`. Leaves `log` holds past the end of `entries`
 /// are kept.
@@ -46,6 +49,7 @@ use scp_event_log::{Event, EventLog, EventLogError};
 pub fn sync_leaves_from_entries(
     log: &mut EventLog,
     entries: &[Event],
+    numbering: scp_event_log::LogNumbering,
 ) -> Result<(), EventLogError> {
     let hashes = entries
         .iter()
@@ -65,11 +69,8 @@ pub fn sync_leaves_from_entries(
     for hash in hashes.iter().skip(keep) {
         log.push_leaf_raw(*hash);
     }
-    // The supervisor's log records a renumbering prune in its first entry;
-    // the bridge tree then refuses every proof, as the prover does
-    // (`07-trust-validation-and-capabilities.md` §7.3.1).
     // Stub — see SCP-337
-    if scp_event_log::entries_show_renumbering_prune(entries) {
+    if numbering == scp_event_log::LogNumbering::RenumberedByPrune {
         log.mark_renumbered_by_prune();
     }
     Ok(())
@@ -207,8 +208,15 @@ pub fn verify_claim(log: &EventLog, claim: &VerifyClaim) -> Result<VerifyOutcome
             tree_size,
             root,
         } => {
+            // The claim's head names this log, so the head's leaf form is the
+            // log's (§7.3.1, "The form of E").
+            let head = scp_event_log::LogHead {
+                form: log.leaf_form(),
+                tree_size: *tree_size,
+                root: *root,
+            };
             let proof = scp_event_log::proof::prove_absence(log, event, *tree_size)?;
-            let sequence = scp_event_log::proof::claim_sequence(log.leaf_form(), event)?;
+            let sequence = scp_event_log::proof::claim_sequence(head.form, event)?;
             let occupant = proof.occupant.as_ref().map(|o| {
                 serde_json::json!({
                     "leaf_index": o.leaf_index,
@@ -217,13 +225,7 @@ pub fn verify_claim(log: &EventLog, claim: &VerifyClaim) -> Result<VerifyOutcome
                 })
             });
             Ok(VerifyOutcome {
-                verified: scp_event_log::proof::verify_absence(
-                    log.leaf_form(),
-                    event,
-                    &proof,
-                    *tree_size,
-                    root,
-                ),
+                verified: scp_event_log::proof::verify_absence(&head, event, &proof),
                 proof_type: "absence",
                 details: serde_json::json!({
                     "sequence": sequence,
@@ -473,7 +475,8 @@ mod tests {
     /// The log of `corpus()` and its head (leaf count and root).
     fn corpus_log() -> (EventLog, u64, String) {
         let mut log = EventLog::new("ctx".to_owned());
-        sync_leaves_from_entries(&mut log, &corpus()).expect("sync");
+        sync_leaves_from_entries(&mut log, &corpus(), scp_event_log::LogNumbering::Original)
+            .expect("sync");
         let size = scp_event_log::tree::event_count(&log);
         let root = hex::encode(scp_event_log::tree::root(&log));
         (log, size, root)
@@ -649,19 +652,27 @@ mod tests {
 
         let mut prefix = EventLog::new("ctx".to_owned());
         prefix.push_leaf_raw(expected[0]);
-        sync_leaves_from_entries(&mut prefix, &entries).expect("sync");
+        sync_leaves_from_entries(&mut prefix, &entries, scp_event_log::LogNumbering::Original)
+            .expect("sync");
         assert_eq!(prefix.leaves(), expected.as_slice());
 
         let mut divergent = EventLog::new("ctx".to_owned());
         divergent.push_leaf_raw([0xEE; 32]);
         divergent.push_leaf_raw([0xEF; 32]);
-        sync_leaves_from_entries(&mut divergent, &entries).expect("sync");
+        sync_leaves_from_entries(
+            &mut divergent,
+            &entries,
+            scp_event_log::LogNumbering::Original,
+        )
+        .expect("sync");
         assert_eq!(divergent.leaves(), expected.as_slice());
         assert_eq!(divergent.context_id(), "ctx");
 
         let mut synced = EventLog::new("ctx".to_owned());
-        sync_leaves_from_entries(&mut synced, &entries).expect("sync");
-        sync_leaves_from_entries(&mut synced, &entries).expect("a second sync");
+        sync_leaves_from_entries(&mut synced, &entries, scp_event_log::LogNumbering::Original)
+            .expect("sync");
+        sync_leaves_from_entries(&mut synced, &entries, scp_event_log::LogNumbering::Original)
+            .expect("a second sync");
         assert_eq!(
             synced.leaves(),
             expected.as_slice(),
@@ -669,17 +680,32 @@ mod tests {
         );
     }
 
-    /// Entries whose first event is not `ContextCreated` are a log a
-    /// renumbering prune produced: the synced bridge tree refuses every
-    /// claim with `LogRenumberedByPrune`, which every bridge reports as
-    /// `SCP-CTX-2160` (`07-trust-validation-and-capabilities.md` §7.3.1, "A
-    /// log a renumbering prune produced").
+    /// A supervisor log the store records as renumbered by a prune makes the
+    /// synced bridge tree refuse every claim with `LogRenumberedByPrune`,
+    /// which every bridge reports as `SCP-CTX-2160`; the same entries
+    /// recorded `Original` are not refused, whatever event they start with
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1, "A log a
+    /// renumbering prune produced").
     #[test]
     fn a_renumbered_supervisor_log_refuses_every_claim() {
         let (_, size, root) = corpus_log();
         let retained: Vec<Event> = corpus().into_iter().skip(1).collect();
+        let mut original = EventLog::new("ctx".to_owned());
+        sync_leaves_from_entries(
+            &mut original,
+            &retained,
+            scp_event_log::LogNumbering::Original,
+        )
+        .expect("sync");
+        assert!(!original.renumbered_by_prune(), "no record, no refusal");
+        assert!(scp_event_log::proof::prove_inclusion(&original, 0, 1).is_ok());
         let mut log = EventLog::new("ctx".to_owned());
-        sync_leaves_from_entries(&mut log, &retained).expect("sync");
+        sync_leaves_from_entries(
+            &mut log,
+            &retained,
+            scp_event_log::LogNumbering::RenumberedByPrune,
+        )
+        .expect("sync");
         assert!(log.renumbered_by_prune());
         let root_bytes = <[u8; 32]>::try_from(hex::decode(&root).expect("hex")).expect("32");
         for claim in [

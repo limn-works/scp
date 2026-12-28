@@ -603,11 +603,21 @@ fn event_log_verify_impl(
                 ScpPyError::from_context_error(format!("reading the event log failed: {e}"), &e)
             })?;
         if let Some(entries) = entries {
+            // Read after the entries (`Supervisor::event_log_numbering`).
+            let numbering = crate::runtime::supervisor(bi)?
+                .event_log_numbering(&ctx_id_bytes)
+                .map_err(|e| {
+                    ScpPyError::from_context_error(format!("reading the event log failed: {e}"), &e)
+                })?;
             crate::runtime::with_context(bi, context_id, |rt| {
-                scp_ffi_common::event_log::sync_leaves_from_entries(&mut rt.event_log, &entries)
-                    .map_err(|e| {
-                        ScpPyError::event_log_failure(format!("event leaf hash failed: {e}"), &e)
-                    })
+                scp_ffi_common::event_log::sync_leaves_from_entries(
+                    &mut rt.event_log,
+                    &entries,
+                    numbering,
+                )
+                .map_err(|e| {
+                    ScpPyError::event_log_failure(format!("event leaf hash failed: {e}"), &e)
+                })
             })?;
         }
     }
@@ -984,7 +994,12 @@ mod manager_read_tests {
                 .unwrap()
                 .unwrap();
             let mut head = scp_event_log::EventLog::new(ctx_id.clone());
-            scp_ffi_common::event_log::sync_leaves_from_entries(&mut head, &entries).unwrap();
+            scp_ffi_common::event_log::sync_leaves_from_entries(
+                &mut head,
+                &entries,
+                scp_event_log::LogNumbering::Original,
+            )
+            .unwrap();
             claim.set_item("type", "inclusion").unwrap();
             claim.set_item("leaf_index", 0).unwrap();
             claim
