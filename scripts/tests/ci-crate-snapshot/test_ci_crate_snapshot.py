@@ -118,6 +118,7 @@ class CompileOnly(unittest.TestCase):
             "cargo nextest run -p a --partition count:1/2": ["cargo", "test", "-p", "a", "--no-run"],
             "cargo nextest run -p a --partition=count:1/2": ["cargo", "test", "-p", "a", "--no-run"],
             "  cargo test -p a --features b": ["cargo", "test", "-p", "a", "--features", "b", "--no-run"],
+            "cargo nextest run -p a --test b &": ["cargo", "test", "-p", "a", "--test", "b", "--no-run"],
             "cargo test -p a -- --ignored": ["cargo", "test", "-p", "a", "--no-run"],
             "cargo test -p a --doc": ["cargo", "test", "-p", "a", "--doc", "--", "--list"],
             "cargo clippy -p a -- -D warnings": ["cargo", "clippy", "-p", "a", "--", "-D", "warnings"],
@@ -767,7 +768,8 @@ class CompiledArchive(unittest.TestCase):
 EDITED = 'pub const EDITED: &str = "edited text";\n#[test]\nfn two() { assert_ne!(outside::text(), "2"); }\n'
 # With it set, crate-snapshot-save uploads nothing.
 MAIN_HAS_ALL = "CRATE_SNAPSHOT_CURRENT=true\n"
-FRESH = {"app", "outside", "build-script-build"}
+TRAITS = '[package]\nname = "traits"\nversion = "0.1.0"\nedition = "2021"\n'
+FRESH = {"app", "outside", "traits", "build-script-build"}
 
 
 class CompleteArchive(unittest.TestCase):
@@ -781,12 +783,17 @@ class CompleteArchive(unittest.TestCase):
         cls.home, cls.checkout = base / "home", base / "checkout"
         for repository, files in {
             "outside": {
-                "Cargo.toml": '[package]\nname = "outside"\nversion = "0.1.0"\nedition = "2021"\n',
+                "Cargo.toml": '[package]\nname = "outside"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\ntraits = { path = "traits" }\n',
+                "traits/Cargo.toml": TRAITS,
+                "traits/src/lib.rs": "",
                 "build.rs": 'fn main() { std::fs::write(std::env::var("OUT_DIR").unwrap() + "/n", "1").unwrap(); }\n',
                 "src/lib.rs": 'pub fn text() -> &\'static str { include_str!(concat!(env!("OUT_DIR"), "/n")) }\n',
             },
             "origin": {
-                "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["app"]\n',
+                "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["app"]\nexclude = ["copy"]\n'
+                f'[patch."{(base / "outside").as_uri()}"]\ntraits = {{ path = "copy/traits" }}\n',
+                "copy/traits/Cargo.toml": TRAITS,
+                "copy/traits/src/lib.rs": 'pub const COPY: &str = "first";\n',
                 ".gitignore": "/target\n",
                 "ci.yml": WORKFLOW.replace("crate-snapshot\n", 'crate-snapshot\n        with: {background: "true"}\n'),
                 "app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n'
@@ -873,11 +880,13 @@ class CompleteArchive(unittest.TestCase):
 
     def test_only_this_legs_third_party_units_are_archived(self):
         self.assertIn("liboutside-", self.listing)
+        self.assertIn("libtraits-", self.listing)
         self.assertNotIn("stray", self.listing)
 
     def test_a_pull_requests_archive_holds_only_our_units_its_leg_used(self):
         self.assertIn("libapp-", self.own_listing)
         self.assertNotIn("outside", self.own_listing)
+        self.assertNotIn("traits", self.own_listing)
         self.assertNotIn("0123456789abcdef", self.own_listing)
         self.assertNotIn("cargo-home", self.own_listing)
 
@@ -897,6 +906,21 @@ class CompleteArchive(unittest.TestCase):
         self.assertEqual(self.fresh_after(EDITED, "0 package(s) differ from the build of pull request"), FRESH)
         self.assertNotIn(MAIN_HAS_ALL, self.variables.read_text())
         self.assertEqual(self.edited_library(), [True])
+
+    def test_a_patched_crate_that_differs_from_mains_compiles_with_what_uses_it(self):
+        """Also when the pull request's own archive, which holds no unit of it, records the same text."""
+        (self.checkout / "copy/traits/src/lib.rs").write_text('pub const COPY: &str = "second";\n')
+        self.assertEqual(self.fresh_after(EDITED, "of pull request"), {"build-script-build"})
+        recorded = {"copy/traits/src/lib.rs": "1", "app/src/lib.rs": "2"}
+        with unittest.mock.patch.object(snapshot, "tracked_blobs", return_value=dict(recorded)):
+            past = snapshot.PAST
+            for path in recorded:
+                os.utime(self.checkout / path, (past, past))
+            snapshot.date_patched(self.checkout, recorded)
+            self.assertEqual({(self.checkout / path).stat().st_mtime for path in recorded}, {past})
+            snapshot.date_patched(self.checkout, {"copy/traits/src/lib.rs": "0", "app/src/lib.rs": "0"})
+        self.assertGreater((self.checkout / "copy/traits/src/lib.rs").stat().st_mtime, past)
+        self.assertEqual((self.checkout / "app/src/lib.rs").stat().st_mtime, past)
 
     def test_the_pull_requests_units_serve_over_newer_third_party_ones(self):
         self.assertEqual(self.fresh_after(EDITED, "of pull request", main=7), FRESH)
@@ -1105,7 +1129,9 @@ class Workflows(unittest.TestCase):
         ]
 
     def test_both_workflows_compile_under_one_environment(self):
-        self.assertEqual(self.writer["env"], self.ci["env"])
+        # crate-snapshot.yml runs no Gradle, and cargo reads no variable of Gradle's.
+        env = {key: value for key, value in self.ci["env"].items() if key != "GRADLE_OPTS"}
+        self.assertEqual(self.writer["env"], env)
 
     def test_every_leg_exists_and_compiles_through_plain_cargo_lines(self):
         for row in self.rows:
@@ -1160,6 +1186,21 @@ class Workflows(unittest.TestCase):
             with self.subTest(name=row["name"]):
                 job_id = snapshot.leg_commands(CI, row["name"]).job
                 self.assertEqual(row.get("toolchain-file"), found[job_id])
+
+    def test_the_second_half_of_a_pair_restores_an_archive_of_what_it_compiles(self):
+        steps = self.ci["jobs"]["rust-test"]["steps"]
+        restorer = next(step for step in steps if step.get("uses") == snapshot.ACTION)
+        pairs = json.loads(restorer["with"]["pairs"])
+        legs = self.ci["jobs"]["rust-test"]["strategy"]["matrix"]["leg"]
+        self.assertEqual(set(pairs), {name for name in legs if name.endswith("-2")})
+        may_run = sys.modules["check_workflow_compile_steps"].may_run
+        kept = {name for name in legs if may_run(steps[-1]["if"], {"matrix.leg": name})}
+        self.assertEqual(kept, set(legs) - set(pairs))
+        written = {row["name"] for row in self.rows}
+        for second, first in pairs.items():
+            with self.subTest(leg=second):
+                self.assertIn(f"rust-test-{first}", written)
+                self.assertEqual(*(snapshot.leg_commands(CI, f"rust-test-{name}") for name in (second, first)))
 
     def test_a_background_restore_comes_before_the_fetch_and_any_other_after(self):
         for job_id, job in self.ci["jobs"].items():

@@ -1462,14 +1462,13 @@ fn release_admission(
 pub struct StreamCounterReservation {
     /// The durable per-(context, ucan) caveat counter store.
     pub counter_store: Arc<dyn crate::trust::CaveatCounterApi>,
-    /// The VALIDATED-NARROWED effective caveats (the same set bound at open).
+    /// The opening token's binding: its VALIDATED-NARROWED effective caveats
+    /// (the same set bound at open), its CID keying its counter record, and
+    /// the ancestors in its chain that carry a counter-bearing cap, whose
+    /// counters the open charges too (spec 07 §7.3.8 "Caveat counters").
     /// Only the counter-bearing fields (`max_calls`, `amount_max_cumulative`,
     /// `rate_window`) are consulted here.
-    pub caveats: scp_protocol::trust::caveats::InvocationCaveats,
-    /// The ancestors in the token's chain that carry a counter-bearing cap;
-    /// the open charges their counters too (spec 07 §7.3.8 "Caveat
-    /// counters").
-    pub ancestors: Vec<scp_protocol::trust::caveat_counters::ChainCounterCap>,
+    pub binding: scp_protocol::trust::caveats::InvocationCaveatBinding,
 }
 
 /// Outcome of committing the durable counter reservation at the final gate.
@@ -1516,11 +1515,10 @@ struct CounterCommitOutcome {
 async fn commit_counter_reservation(
     reservation: &StreamCounterReservation,
     context_id: &str,
-    ucan_cid: &str,
     cost_per_chunk: Amount,
     estimated_chunk_count: u32,
 ) -> Result<CounterCommitOutcome, OpenStreamRejection> {
-    let caveats = &reservation.caveats;
+    let caveats = reservation.binding.caveats();
     // amount_max_cumulative — RESERVE the WORST-CASE billable spend, NOT the
     // invoker-declared `estimated_chunk_count`, which the invoker may set as
     // low as 1 even when `max_calls = 50` to evade the cap cross-stream.
@@ -1530,13 +1528,7 @@ async fn commit_counter_reservation(
         cumulative_reserve_amount(cost_per_chunk, caveats).unwrap_or(0);
     reservation
         .counter_store
-        .reserve_chain(
-            context_id,
-            ucan_cid,
-            caveats,
-            &reservation.ancestors,
-            amount_cumulative_reserved,
-        )
+        .reserve_chain(context_id, &reservation.binding, amount_cumulative_reserved)
         .await
         .map_err(|err| counter_error_to_open_rejection(&err))?;
     Ok(CounterCommitOutcome {
@@ -1559,14 +1551,12 @@ async fn commit_counter_reservation(
 pub async fn commit_counter_reservation_for_test(
     reservation: &StreamCounterReservation,
     context_id: &str,
-    ucan_cid: &str,
     cost_per_chunk: Amount,
     estimated_chunk_count: u32,
 ) -> Result<(u64, u32), OpenStreamRejection> {
     let outcome = commit_counter_reservation(
         reservation,
         context_id,
-        ucan_cid,
         cost_per_chunk,
         estimated_chunk_count,
     )
@@ -2376,7 +2366,6 @@ where
         Some(reservation) => commit_counter_reservation(
             reservation,
             context.context_id(),
-            &params.ucan_cid,
             params.cost_per_chunk,
             estimated_chunk_count,
         )
@@ -2411,11 +2400,19 @@ where
     // R4 HIGH-1 — bundle the open-time cumulative reserve so the pump's
     // close-time settlement can release the unspent portion back to the
     // durable counter. Captured before `params` fields are consumed by the
-    // spawn below.
+    // spawn below. The release keys by the record the reserve charged: the
+    // reservation's own binding when the open reserved, so a settlement can
+    // never return capacity to another token's record.
+    let counter_cid = counter_reservation
+        .as_ref()
+        .map_or(params.ucan_cid.as_str(), |reservation| {
+            reservation.binding.ucan_cid()
+        })
+        .to_owned();
     let counter_reserve = CounterReserveSettlement {
         amount_cumulative_reserved: counter_commit.amount_cumulative_reserved,
         reserved_chunks: counter_commit.reserved_chunks,
-        ucan_cid: params.ucan_cid.clone(),
+        ucan_cid: counter_cid.clone(),
         cost_per_chunk: params.cost_per_chunk,
     };
 
@@ -2452,7 +2449,7 @@ where
     {
         let record = super::invoke::StreamReservationRecord {
             invoker_did: invoker_did.clone(),
-            ucan_cid: params.ucan_cid.clone(),
+            ucan_cid: counter_cid,
             cost_per_chunk: params.cost_per_chunk,
             amount_cumulative_reserved: counter_commit.amount_cumulative_reserved,
             reserved_escrow: params.reserved_escrow,

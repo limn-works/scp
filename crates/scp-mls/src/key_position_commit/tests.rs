@@ -879,6 +879,7 @@ fn the_key_position_side_is_the_empty_commit_side() -> TestResult {
         welcome: Vec::new(),
         reseat_request: None,
         rejoin_proofs: Vec::new(),
+        signatures: Vec::new(),
     }
     .encode()?;
     assert_eq!(side, KEY_POSITION_SIDE);

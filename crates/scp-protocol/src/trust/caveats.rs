@@ -2409,17 +2409,23 @@ impl CheckInvocationError {
 /// none), `ucan_cid` its revocation CID, and `ancestors` every token in its
 /// validated chain whose signed `nb` carries a counter-bearing cap (spec 07
 /// §7.3.8 "Caveat counters": a cap bounds its token's subtree).
-/// [`Self::of_token`] is the one way to derive them.
+/// [`Self::of_token`] is the one way to derive them: the fields are
+/// private, so code outside this module cannot pair caveats with another
+/// token's key or drop the chain's ancestors.
+///
+/// ```compile_fail,E0451
+/// use scp_protocol::trust::caveats::{InvocationCaveatBinding, InvocationCaveats};
+/// let _ = InvocationCaveatBinding {
+///     caveats: InvocationCaveats::empty(),
+///     ucan_cid: String::new(),
+///     ancestors: Vec::new(),
+/// };
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvocationCaveatBinding {
-    /// The validated, narrowed effective invocation caveats (the leaf `nb`).
-    pub caveats: InvocationCaveats,
-    /// Revocation CID of the invocation UCAN, the key of its caveat-counter
-    /// record.
-    pub ucan_cid: String,
-    /// The chain's ancestors that carry a counter-bearing cap, from
-    /// [`crate::crypto::ucan::validate::ancestor_counter_caps`].
-    pub ancestors: Vec<crate::trust::caveat_counters::ChainCounterCap>,
+    caveats: InvocationCaveats,
+    ucan_cid: String,
+    ancestors: Vec<crate::trust::caveat_counters::ChainCounterCap>,
 }
 
 impl InvocationCaveatBinding {
@@ -2447,6 +2453,96 @@ impl InvocationCaveatBinding {
             ucan_cid: crate::crypto::ucan::revoke::compute_revocation_cid(&token.encoded),
             ancestors: crate::crypto::ucan::validate::ancestor_counter_caps(token, proof_resolver)?,
         })
+    }
+
+    /// The validated, narrowed effective invocation caveats (the leaf `nb`).
+    #[must_use]
+    pub const fn caveats(&self) -> &InvocationCaveats {
+        &self.caveats
+    }
+
+    /// The invocation UCAN's revocation CID, the key of its caveat-counter
+    /// record.
+    #[must_use]
+    pub fn ucan_cid(&self) -> &str {
+        &self.ucan_cid
+    }
+
+    /// The chain's ancestors that carry a counter-bearing cap, from
+    /// [`crate::crypto::ucan::validate::ancestor_counter_caps`].
+    #[must_use]
+    pub fn ancestors(&self) -> &[crate::trust::caveat_counters::ChainCounterCap] {
+        &self.ancestors
+    }
+}
+
+/// Bindings for tests, derived through [`InvocationCaveatBinding::of_token`].
+///
+/// Each comes from unsigned tokens whose `nb` and `prf` the test sets, so a
+/// test binding has its token's own CID and the ancestors its chain walk
+/// finds.
+#[cfg(any(test, feature = "testing"))]
+pub mod test_binding {
+    use super::{InvocationCaveatBinding, InvocationCaveats};
+    use crate::crypto::ucan::validate::InMemoryProofResolver;
+    use crate::crypto::ucan::{UcanHeader, UcanPayload, UcanToken};
+
+    fn token(name: &str, nb: InvocationCaveats, prf: Vec<String>) -> UcanToken {
+        UcanToken {
+            header: UcanHeader::new(),
+            payload: UcanPayload {
+                iss: format!("did:example:{name}-issuer"),
+                aud: format!("did:example:{name}-audience"),
+                exp: u64::MAX,
+                nbf: None,
+                nnc: name.to_owned(),
+                att: Vec::new(),
+                prf,
+                fct: None,
+                nb: Some(nb),
+            },
+            signature: Vec::new(),
+            encoded: encoded(name),
+        }
+    }
+
+    fn encoded(name: &str) -> String {
+        format!("test-token.{name}")
+    }
+
+    /// The counter key of the token [`binding`] builds for `name`: its
+    /// revocation CID.
+    #[must_use]
+    pub fn cid_of(name: &str) -> String {
+        crate::crypto::ucan::revoke::compute_revocation_cid(&encoded(name))
+    }
+
+    /// The binding of a token `name` carrying `caveats`, delegated from the
+    /// chain `ancestors` (nearest parent first), each named and carrying its
+    /// own caveats.
+    ///
+    /// # Errors
+    ///
+    /// The chain walk's error ([`InvocationCaveatBinding::of_token`]).
+    pub fn binding(
+        name: &str,
+        caveats: InvocationCaveats,
+        ancestors: &[(&str, InvocationCaveats)],
+    ) -> Result<InvocationCaveatBinding, crate::crypto::ucan::UcanError> {
+        let mut resolver = InMemoryProofResolver::new();
+        let mut parent: Option<String> = None;
+        for (ancestor, ancestor_caveats) in ancestors.iter().rev() {
+            let proof = token(
+                ancestor,
+                ancestor_caveats.clone(),
+                parent.into_iter().collect(),
+            );
+            let cid = format!("proof-{ancestor}");
+            resolver.proofs.insert(cid.clone(), proof);
+            parent = Some(cid);
+        }
+        let leaf = token(name, caveats, parent.into_iter().collect());
+        InvocationCaveatBinding::of_token(&leaf, &resolver)
     }
 }
 

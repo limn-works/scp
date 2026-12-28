@@ -14,6 +14,7 @@ use super::tests::{
     public_message,
 };
 use super::*;
+use crate::context::governance::wire::MAX_SIGNATURES_FIELD_BYTES;
 use crate::context::inclusion_path::InclusionPath;
 
 const SENDER: [u8; 32] = [0x33; 32];
@@ -23,12 +24,23 @@ const RESUBMITTER: [u8; 32] = [0x55; 32];
 /// wire format (2), a one-byte size and 5-byte `group_id`, and epoch (8).
 const CONTENT_TYPE_AT: usize = 18;
 
-/// A Commit `side`: three length-prefixed fields.
+/// A Commit `side` with an empty `signatures`: four length-prefixed fields.
 fn side_wire(welcome: &[u8], reseat_request: &[u8], rejoin_proofs: &[u8]) -> Vec<u8> {
+    side_wire_signed(welcome, reseat_request, rejoin_proofs, b"")
+}
+
+/// A Commit `side` whose `signatures` field is `signatures`.
+fn side_wire_signed(
+    welcome: &[u8],
+    reseat_request: &[u8],
+    rejoin_proofs: &[u8],
+    signatures: &[u8],
+) -> Vec<u8> {
     [
         prefixed(welcome),
         prefixed(reseat_request),
         prefixed(rejoin_proofs),
+        prefixed(signatures),
     ]
     .concat()
 }
@@ -520,8 +532,14 @@ fn reseat_request_truncated_or_trailing_rejected() {
 fn side_decodes_each_field() -> Result<(), SideError> {
     let path = [[0x0a; 32], [0x0b; 32]];
     let proofs = proofs_wire(&[proof_wire(3, 8, &path), proof_wire(0, 1, &[])]);
-    let side = CommitSide::decode(&side_wire(b"w", &reseat_wire(SENDER, 4), &proofs))?;
+    let side = CommitSide::decode(&side_wire_signed(
+        b"w",
+        &reseat_wire(SENDER, 4),
+        &proofs,
+        b"sealed",
+    ))?;
     assert_eq!(side.welcome, b"w");
+    assert_eq!(side.signatures, b"sealed");
     assert_eq!(
         side.reseat_request.as_ref().map(|r| r.identifier),
         Some(Identifier::from_bytes(SENDER))
@@ -542,11 +560,12 @@ fn side_decodes_each_field() -> Result<(), SideError> {
         ]
     );
     assert_eq!(
-        CommitSide::decode(&[0; 12])?,
+        CommitSide::decode(&[0; 16])?,
         CommitSide {
             welcome: Vec::new(),
             reseat_request: None,
             rejoin_proofs: Vec::new(),
+            signatures: Vec::new(),
         }
     );
     Ok(())
@@ -554,13 +573,17 @@ fn side_decodes_each_field() -> Result<(), SideError> {
 
 #[test]
 fn side_cut_in_each_length_or_field_names_it() {
-    let bytes = side_wire(b"ww", b"", &proofs_wire(&[proof_wire(1, 2, &[])]));
+    let proofs = proofs_wire(&[proof_wire(1, 2, &[])]);
+    let bytes = side_wire_signed(b"ww", b"", &proofs, b"sig");
+    let proofs_end = 14 + proofs.len();
     let fields = [
         (4, SideField::WelcomeLength),
         (6, SideField::Welcome),
         (10, SideField::ReseatRequestLength),
         (14, SideField::RejoinProofsLength),
-        (bytes.len(), SideField::RejoinProofs),
+        (proofs_end, SideField::RejoinProofs),
+        (proofs_end + 4, SideField::SignaturesLength),
+        (bytes.len(), SideField::Signatures),
     ];
     let mut start = 0;
     for (end, field) in fields {
@@ -591,8 +614,8 @@ fn side_with_trailing_byte_rejected() {
 #[test]
 fn side_length_prefix_past_input_rejected_before_read() {
     let mut bytes = u32::MAX.to_be_bytes().to_vec();
-    bytes.extend_from_slice(&[0; 8]);
-    assert_eq!(bytes.len(), 12);
+    bytes.extend_from_slice(&[0; 12]);
+    assert_eq!(bytes.len(), 16);
     assert_eq!(
         CommitSide::decode(&bytes),
         Err(SideError::Truncated(SideField::Welcome))
@@ -602,6 +625,79 @@ fn side_length_prefix_past_input_rejected_before_read() {
         CommitSide::decode(&side_wire(b"", b"", &proofs)),
         Err(SideError::Truncated(SideField::ProofLength))
     );
+}
+
+/// `signatures` is at most `MAX_SIGNATURES_FIELD_BYTES` (502,532) bytes,
+/// refused from its prefix before the field is read: a prefix one over the
+/// bound with no byte behind it is refused as too long, not as truncated.
+#[test]
+fn side_signatures_over_bound_rejected_before_read() {
+    let over = MAX_SIGNATURES_FIELD_BYTES + 1;
+    let mut bytes = side_wire(b"", b"", b"");
+    bytes.truncate(12);
+    bytes.extend_from_slice(&u32::try_from(over).unwrap_or(u32::MAX).to_be_bytes());
+    assert_eq!(
+        CommitSide::decode(&bytes),
+        Err(SideError::SignaturesTooLong { len: 502_533 })
+    );
+    let mut max = bytes.clone();
+    max[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(
+        CommitSide::decode(&max),
+        Err(SideError::SignaturesTooLong {
+            len: u64::from(u32::MAX)
+        })
+    );
+    bytes.resize(16 + over, 0x5a);
+    assert_eq!(
+        CommitSide::decode(&bytes),
+        Err(SideError::SignaturesTooLong { len: 502_533 })
+    );
+}
+
+/// A `signatures` field at the bound decodes and keeps its bytes.
+#[test]
+fn side_signatures_at_bound_accepted() -> Result<(), SideError> {
+    let field = vec![0x5a; MAX_SIGNATURES_FIELD_BYTES];
+    let bytes = side_wire_signed(b"", b"", b"", &field);
+    let side = CommitSide::decode(&bytes)?;
+    assert_eq!(side.signatures, field);
+    assert_eq!(side.encode()?, bytes);
+    Ok(())
+}
+
+/// The encoder refuses a `signatures` field over the bound.
+#[test]
+fn side_encode_refuses_signatures_over_bound() {
+    let side = CommitSide {
+        welcome: Vec::new(),
+        reseat_request: None,
+        rejoin_proofs: Vec::new(),
+        signatures: vec![0; MAX_SIGNATURES_FIELD_BYTES + 1],
+    };
+    assert_eq!(
+        side.encode(),
+        Err(SideError::SignaturesTooLong { len: 502_533 })
+    );
+}
+
+/// A side that stops after `rejoin_proofs`, the form before `signatures`
+/// joined it, is refused.
+#[test]
+fn side_without_signatures_length_rejected() {
+    let mut bytes = side_wire(b"w", b"", b"");
+    bytes.truncate(bytes.len() - 4);
+    assert_eq!(
+        CommitSide::decode(&bytes),
+        Err(SideError::Truncated(SideField::SignaturesLength))
+    );
+}
+
+/// A malformed `signatures` is reason 11.
+#[test]
+fn signatures_too_long_maps_to_reason_11() {
+    let error = SubmissionError::from(SideError::SignaturesTooLong { len: 502_533 });
+    assert_eq!(error.refusal_reason().code(), 11);
 }
 
 #[test]
@@ -794,10 +890,11 @@ fn malformed_side_maps_to_reason_11() {
 /// The encoders write the bytes the decoders read.
 #[test]
 fn side_and_reseat_request_encode_back() -> Result<(), SideError> {
-    let bytes = side_wire(
+    let bytes = side_wire_signed(
         b"welcome",
         &reseat_wire(SENDER, 9),
         &proofs_wire(&[proof_wire(5, 6, &[[0x0d; 32]])]),
+        b"signatures",
     );
     assert_eq!(CommitSide::decode(&bytes)?.encode()?, bytes);
     let request = reseat_wire(SENDER, 9);

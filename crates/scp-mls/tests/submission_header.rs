@@ -7,19 +7,30 @@
 //! application message after it, parse each with openmls, and check that
 //! the hand reader returns the framing, `content_type`, `group_id`, `epoch`
 //! and `authenticated_data` openmls reads.
+//!
+//! A Commit's `side` carries the `signatures` field
+//! (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Signatures beside
+//! the block"); the last test seals one through scp-mls, carries it in a
+//! `side`, and opens what scp-protocol's `side` reader hands back.
 
 use openmls::prelude::{ContentType, KeyPackageIn, MlsMessageBodyIn};
 use scp_clock::SystemClock;
 use scp_crypto::p256::testing::uncompressed_point_for;
-use scp_did::SigningKeyId;
+use scp_crypto::signature_field::ScpSignature;
+use scp_did::{Identifier, SigningKeyId};
 use scp_mls::encrypt::{encrypt, serialize_ciphertext};
+use scp_mls::governance_signatures::{open_signatures, seal_signatures};
 use scp_mls::ratchet::serialize_mls_message;
 use scp_mls::wire::parse_mls_message_in;
 use scp_mls::{
     GovernanceLeafBlockInput, ScpCredential, add_member, create_group, generate_key_package,
 };
+use scp_protocol::context::governance::wire::{
+    ApprovalRecord, CommitSignatures, LeafSignature, NamedDigests,
+};
 use scp_protocol::context::{
-    ContextLeafCommitAad, GOVERNANCE_LEAF_BLOCK_LEN, MlsContentType, MlsFraming, MlsMessageHeader,
+    CommitSide, ContextLeafCommitAad, GOVERNANCE_LEAF_BLOCK_LEN, MlsContentType, MlsFraming,
+    MlsMessageHeader,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -99,5 +110,53 @@ fn mls_header_reads_openmls_bytes() -> TestResult {
     assert_eq!(message_header.epoch, message_epoch);
     assert_eq!(message_epoch, epoch + 1);
     assert_eq!(message_header.authenticated_data, aad.as_slice());
+    Ok(())
+}
+
+/// RCTX-007 criterion 3: the `side` reader keeps a `signatures` field within
+/// its bound as the committer sealed it, and PQ-008's decoder opens those
+/// bytes against the digests the block names. One vote record and one
+/// signature field, sealed by `seal_signatures` in a real group, survive the
+/// `side` round trip and open to the records sealed.
+#[test]
+fn side_hands_signatures_to_the_governance_decoder() -> TestResult {
+    let group = create_group(&credential(A)?, &uncompressed_point_for(A), &SystemClock)?;
+    let mut field = vec![0u8; 4_732];
+    field[..4].copy_from_slice(&[0, 2, 0x41, 0x41]);
+    let signatures = CommitSignatures {
+        votes: vec![ApprovalRecord {
+            voter_did: Identifier::from_bytes([0x31; 32]),
+            leaf_key_hash: [0x32; 32],
+            expires_epoch: 9,
+            signature: LeafSignature::new(vec![0x33; 4_730])?,
+        }],
+        signatures: vec![ScpSignature::decode(&field)?],
+    };
+    let sealed = seal_signatures(&group, "ctx-side", &signatures)?;
+    let side = CommitSide {
+        welcome: Vec::new(),
+        reseat_request: None,
+        rejoin_proofs: Vec::new(),
+        signatures: sealed.clone(),
+    }
+    .encode()?;
+    let read = CommitSide::decode(&side)?;
+    assert_eq!(read.signatures, sealed);
+    let votes = signatures.vote_digests()?;
+    let sigs = signatures.signature_digests();
+    let own = group.own_leaf_index()?.u32();
+    assert_eq!(
+        open_signatures(
+            &group,
+            "ctx-side",
+            own,
+            &read.signatures,
+            NamedDigests {
+                votes: &votes,
+                signatures: &sigs,
+            },
+        )?,
+        signatures
+    );
     Ok(())
 }

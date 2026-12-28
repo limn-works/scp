@@ -9618,8 +9618,9 @@ def leg_commands(job: dict, axis: str | None, value: object) -> list[str] | None
     Each command is a logical line of the `run:` script of a step leg_steps finds
     the leg running that starts with one of LEG_COMMAND_PREFIXES, with every
     `${{ matrix.<axis> }}` replaced by the leg's value, so two legs whose step text
-    is the same but whose matrix value differs run two different commands. Returns
-    None when leg_steps does.
+    is the same but whose matrix value differs run two different commands. A command
+    that runs in the background keeps its `&`, which no pinned command has, unless the
+    step waits for it. Returns None when leg_steps does.
     """
     steps = leg_steps(job, axis, value)
     if steps is None:
@@ -9627,7 +9628,11 @@ def leg_commands(job: dict, axis: str | None, value: object) -> list[str] | None
     placeholder = leg_placeholder(axis)
     commands: list[str] = []
     for step in steps:
-        for line in logical_lines(step.get("run") or ""):
+        lines = logical_lines(step.get("run") or "")
+        for line, after in zip(lines, [*lines[1:], ""]):
+            # A command left running fails its step only when a loop waits for its id.
+            if after == 'pids+=("$!")' and 'for pid in "${pids[@]}"; do wait "$pid"; done' in lines:
+                line = line.removesuffix(" &")
             if line.startswith(LEG_COMMAND_PREFIXES):
                 commands.append(placeholder.sub(str(value), line) if placeholder else line)
     return commands
@@ -10054,7 +10059,16 @@ RUST_TEST_SHARDS = (
         "serde_json/raw_value,serde_json/unbounded_depth,tracing/log,"
         "scp-runtime/outlet-capability-test-grant,scp-dht/production-dht,"
         "scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,"
-        "scp-runtime-core/context-store,tokio-util/codec,tokio-util/io"
+        "scp-runtime-core/context-store,tokio-util/codec,tokio-util/io --partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-runtime -p scp-core --features scp-core/testing,"
+        "scp-core/allow_unencrypted_storage,scp-runtime/testing,"
+        "scp-runtime/saga-witness-test-mint,scp-core/outlet-capability-test-grant,"
+        "serde_json/raw_value,serde_json/unbounded_depth,tracing/log,"
+        "scp-runtime/outlet-capability-test-grant,scp-dht/production-dht,"
+        "scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,"
+        "scp-runtime-core/context-store,tokio-util/codec,tokio-util/io --partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-runtime-types -p scp-runtime-core -p "
@@ -10069,7 +10083,22 @@ RUST_TEST_SHARDS = (
         "scp-runtime-core/testing,scp-runtime-core/context-store,"
         "scp-runtime-core/outlet-capability-test-grant,"
         "scp-runtime-core/saga-witness-test-mint,"
-        "scp-runtime-messaging/outlet-capability-test-grant"
+        "scp-runtime-messaging/outlet-capability-test-grant --partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-runtime-types -p scp-runtime-core -p "
+        "scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p "
+        "scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p "
+        "scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p "
+        "scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p "
+        "scp-runtime-trust-recovery -p scp-runtime-ttl-close --features "
+        "serde_json/raw_value,serde_json/unbounded_depth,tracing/log,"
+        "scp-dht/production-dht,scp-identity/production-dht,scp-platform/file,"
+        "scp-platform/sqlite,tokio-util/codec,tokio-util/io,"
+        "scp-runtime-core/testing,scp-runtime-core/context-store,"
+        "scp-runtime-core/outlet-capability-test-grant,"
+        "scp-runtime-core/saga-witness-test-mint,"
+        "scp-runtime-messaging/outlet-capability-test-grant --partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-testing --features openmls_basic_credential/test-utils,"
@@ -10185,7 +10214,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
                 "--all-targets -- -D warnings"
             ),
             (
-                "cargo clippy -p scp-node --features quic,http3,udp,coap,upnp,testing --all-targets "
+                "cargo clippy -p scp-node --features quic,http3,upnp,testing --all-targets "
                 "-- -D warnings"
             ),
             (
@@ -10251,8 +10280,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
             'cargo nextest run --no-tests=fail -p scp-transport --features push-store --lib store_without_testing_has_only_the_sqlite_arm',
             'cargo nextest run --no-tests=fail -p scp-node --features quic,testing --test quic_listener',
             'cargo nextest run --no-tests=fail -p scp-node --features quic,testing --test quic_cross_transport',
-            "cargo nextest run --no-tests=fail -p scp-node --features http3,udp,testing --lib -E 'test(=well_known::tests::advertised_transports_includes_webtransport_with_feature)'",
-            "cargo nextest run --no-tests=fail -p scp-node --features http3,udp,testing --lib -E 'test(=well_known::tests::advertised_transports_includes_udp_dtls_with_feature)'",
+            "cargo nextest run --no-tests=fail -p scp-node --features http3,testing --lib -E 'test(=well_known::tests::advertised_transports_without_running_listeners_is_websocket_only)'",
             "cargo nextest run --no-tests=fail -p scp-node --features http3,testing --lib -E 'test(=http::tests::http3_well_known_carries_the_key_and_cors_star)'",
             'cargo nextest run --no-tests=fail -p scp-node --features cloud-blobs,testing --test storage_backend_selection',
             'cargo nextest run --no-tests=fail -p scp-relay --features cloud-blobs --test storage_backend',

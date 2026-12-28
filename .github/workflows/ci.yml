@@ -67,6 +67,14 @@ env:
   CI_RUSTC_THREADS: "4"
   # bindings/typescript-wasm/scripts/build-wasm.ts reads it and states what it saves.
   SCP_WASM_OPT_LEVEL: "-O1"
+  # The JVMs of Gradle and the Kotlin compiler live for a minute or two here, which is too
+  # short to earn back what the JVM's second compiler (C2) spends on them. Without it, and
+  # with the parallel collector, building the Android test APKs after a Kotlin edit took 45
+  # to 55 s in place of 60 to 68 s (run 52222783559, two warm builds on each of two
+  # machines). Test JVMs keep their defaults. This value replaces `org.gradle.jvmargs` of
+  # bindings/kotlin/gradle.properties, so it repeats the arguments there. The android-sdk
+  # action adds to it.
+  GRADLE_OPTS: '"-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8 -XX:+UseParallelGC -XX:TieredStopAtLevel=1"'
   # rustup installs nothing on first use, so a cargo or rustc call that no
   # `./.github/actions/rust-toolchain` step covers fails with "toolchain '1.98.0' is not
   # installed" in place of a one-attempt download of every target and component
@@ -1955,13 +1963,13 @@ jobs:
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # Job rust-test-optional-features also runs code behind four more
           # feature sets that no other command of this job activates: scp-node's quic test
-          # files and its http3/udp well_known arms (linted here), scp-platform's
+          # files and its http3 build (linted here), scp-platform's
           # `apple` SQLCipher adapter and `sync` storage module, and scp-testing's
           # persistence_advanced tests (each linted by a step below). That job
           # denies no warnings, so these commands are the only lint those builds get.
-          # scp-node's `coap` well_known arm and `upnp` port mapping compile only
-          # under their own features, so this command enables them as well.
-          cargo clippy -p scp-node --features quic,http3,udp,coap,upnp,testing --all-targets -- -D warnings
+          # scp-node's `upnp` port mapping compiles only under its own feature,
+          # so this command enables it as well.
+          cargo clippy -p scp-node --features quic,http3,upnp,testing --all-targets -- -D warnings
       - name: Run clippy over scp-platform's feature set
         if: matrix.leg == 'packages-platform'
         run: |
@@ -2098,8 +2106,9 @@ jobs:
   # 3.81 on 4 cores), so a leg finishes sooner only when it compiles less.
   #
   # Each leg now selects a set of packages with `-p`, so it compiles only the
-  # graph those packages need, and still runs every test of each package it
-  # selects. scp-testing depends on no bridge crate, so the `testing` leg never
+  # graph those packages need. The leg, or the pair of legs that share one command
+  # under `--partition`, still runs every test of each package it selects.
+  # scp-testing depends on no bridge crate, so the `testing` leg never
   # compiles scp-ffi, scp-ffi-napi or scp-ffi-uniffi, the largest test units.
   # scp-platform has the `platform` leg to itself because its passphrase-KDF tests
   # take 126 s of summed test time in a debug build.
@@ -2139,7 +2148,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["bridge-pyo3", "bridge-napi", "bridge-uniffi", "runtime", "runtime-parts", "testing", "testing-2", "platform", "protocol", "protocol-2", "identity", "identity-2", "transport", "network"]
+        leg: ["bridge-pyo3", "bridge-napi", "bridge-uniffi", "runtime", "runtime-2", "runtime-parts", "runtime-parts-2", "testing", "testing-2", "platform", "protocol", "protocol-2", "identity", "identity-2", "transport", "network"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -2177,6 +2186,8 @@ jobs:
         with:
           background: "true"
           artifacts: ${{ needs.changes.outputs.found }}
+          # Both halves of a pair compile the same crates, so the second restores the first's.
+          pairs: '{"runtime-2":"runtime","runtime-parts-2":"runtime-parts","testing-2":"testing","protocol-2":"protocol","identity-2":"identity"}'
           toolchain-file: .github/ci-nightly/rust-toolchain.toml
       # A dated nightly, which compiles scp-runtime and its tests in 74 s where the shipping
       # compiler takes 92. toolchain-parity.yml runs every leg of this job on both and fails
@@ -2221,14 +2232,24 @@ jobs:
           # run. Mobile production builds (iOS XCFramework, Android .aar) MUST
           # NOT enable this feature. See GitHub issue #88.
           cargo nextest run --no-tests=fail -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing
-      - name: Run scp-runtime and scp-core tests
+      # In merge-queue run 52224652012 these 1,045 tests ran for 72 s and the 2,341 of the next
+      # pair of legs for 31 s, after compiles of 40 and 49 s.
+      - name: Run the first half of scp-runtime's and scp-core's tests
         if: matrix.leg == 'runtime'
         run: |
-          cargo nextest run --no-tests=fail -p scp-runtime -p scp-core --features scp-core/testing,scp-core/allow_unencrypted_storage,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-core/outlet-capability-test-grant,serde_json/raw_value,serde_json/unbounded_depth,tracing/log,scp-runtime/outlet-capability-test-grant,scp-dht/production-dht,scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,scp-runtime-core/context-store,tokio-util/codec,tokio-util/io
-      - name: Run the tests of the crates scp-runtime is assembled from
+          cargo nextest run --no-tests=fail -p scp-runtime -p scp-core --features scp-core/testing,scp-core/allow_unencrypted_storage,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-core/outlet-capability-test-grant,serde_json/raw_value,serde_json/unbounded_depth,tracing/log,scp-runtime/outlet-capability-test-grant,scp-dht/production-dht,scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,scp-runtime-core/context-store,tokio-util/codec,tokio-util/io --partition count:1/2
+      - name: Run the second half of scp-runtime's and scp-core's tests
+        if: matrix.leg == 'runtime-2'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-runtime -p scp-core --features scp-core/testing,scp-core/allow_unencrypted_storage,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-core/outlet-capability-test-grant,serde_json/raw_value,serde_json/unbounded_depth,tracing/log,scp-runtime/outlet-capability-test-grant,scp-dht/production-dht,scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,scp-runtime-core/context-store,tokio-util/codec,tokio-util/io --partition count:2/2
+      - name: Run the first half of the tests of the crates scp-runtime is assembled from
         if: matrix.leg == 'runtime-parts'
         run: |
-          cargo nextest run --no-tests=fail -p scp-runtime-types -p scp-runtime-core -p scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close --features serde_json/raw_value,serde_json/unbounded_depth,tracing/log,scp-dht/production-dht,scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,tokio-util/codec,tokio-util/io,scp-runtime-core/testing,scp-runtime-core/context-store,scp-runtime-core/outlet-capability-test-grant,scp-runtime-core/saga-witness-test-mint,scp-runtime-messaging/outlet-capability-test-grant
+          cargo nextest run --no-tests=fail -p scp-runtime-types -p scp-runtime-core -p scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close --features serde_json/raw_value,serde_json/unbounded_depth,tracing/log,scp-dht/production-dht,scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,tokio-util/codec,tokio-util/io,scp-runtime-core/testing,scp-runtime-core/context-store,scp-runtime-core/outlet-capability-test-grant,scp-runtime-core/saga-witness-test-mint,scp-runtime-messaging/outlet-capability-test-grant --partition count:1/2
+      - name: Run the second half of the tests of the crates scp-runtime is assembled from
+        if: matrix.leg == 'runtime-parts-2'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-runtime-types -p scp-runtime-core -p scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close --features serde_json/raw_value,serde_json/unbounded_depth,tracing/log,scp-dht/production-dht,scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,tokio-util/codec,tokio-util/io,scp-runtime-core/testing,scp-runtime-core/context-store,scp-runtime-core/outlet-capability-test-grant,scp-runtime-core/saga-witness-test-mint,scp-runtime-messaging/outlet-capability-test-grant --partition count:2/2
       # The crate's 1,258 tests ran for 36 s after a 68 s compile, so each leg compiles them
       # all and runs half.
       - name: Run the first half of scp-testing's tests
@@ -2272,6 +2293,7 @@ jobs:
         run: |
           cargo nextest run --no-tests=fail -p scp-mcp -p scp-node -p scp-relay --features serde_json/unbounded_depth,rustix/net,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-node/allow_unencrypted_storage,scp-node/testing
       - uses: ./.github/actions/crate-snapshot-save
+        if: matrix.leg == 'bridge-pyo3' || matrix.leg == 'bridge-napi' || matrix.leg == 'bridge-uniffi' || matrix.leg == 'runtime' || matrix.leg == 'runtime-parts' || matrix.leg == 'testing' || matrix.leg == 'platform' || matrix.leg == 'protocol' || matrix.leg == 'identity' || matrix.leg == 'transport' || matrix.leg == 'network'
 
   # ── Checks that read prose ──────────────────────────────────────────
   # Every check a prose file can turn red, on every change, in one job. No paths filter
@@ -2794,26 +2816,24 @@ jobs:
           # this lane.
           cargo nextest run --no-tests=fail -p scp-node --features quic,testing --test quic_listener
           cargo nextest run --no-tests=fail -p scp-node --features quic,testing --test quic_cross_transport
-      - name: Run the node's HTTP/3 and UDP tests
+      - name: Run the node's HTTP/3 tests
         if: matrix.group == 'node-http3'
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          # scp-node's well_known module asserts its advertised-transport
-          # list twice per transport: once for a feature-off arm and once for a
-          # feature-on arm. --workspace activates neither http3 nor udp, so only
-          # those off arms ran.
+          # scp-node's well_known module asserts that a node with no QUIC
+          # listener running advertises websocket alone. --workspace does not
+          # activate http3, so this run is the one that proves the http3 feature
+          # adds no transport to `.well-known/scp`.
           #
-          # One nextest run per feature-on arm, each selecting that one test by
-          # its exact path, with `--no-tests=fail`: a filter that selects nothing
-          # exits 0 under `cargo test`, while `--no-tests=fail` exits 4. Because
-          # each expression names exactly one test, renaming the module, deleting
-          # that arm, or re-gating it behind another feature selects nothing and
-          # fails this lane. A substring filter such as `test(well_known)` would
-          # not: it also selects well_known-named tests in http.rs and lib.rs, so
-          # it keeps selecting tests after both arms are gone.
-          cargo nextest run --no-tests=fail -p scp-node --features http3,udp,testing --lib -E 'test(=well_known::tests::advertised_transports_includes_webtransport_with_feature)'
-          cargo nextest run --no-tests=fail -p scp-node --features http3,udp,testing --lib -E 'test(=well_known::tests::advertised_transports_includes_udp_dtls_with_feature)'
+          # The run selects that one test by its exact path, with
+          # `--no-tests=fail`: a filter that selects nothing exits 0 under
+          # `cargo test`, while `--no-tests=fail` exits 4. Because the expression
+          # names exactly one test, renaming the module, deleting the test, or
+          # gating it behind another feature selects nothing and fails this lane.
+          # A substring filter such as `test(well_known)` would not: it also
+          # selects well_known-named tests in http.rs and lib.rs.
+          cargo nextest run --no-tests=fail -p scp-node --features http3,testing --lib -E 'test(=well_known::tests::advertised_transports_without_running_listeners_is_websocket_only)'
           # The HTTP/3 `.well-known/scp` handler's VAPID key and CORS `*` test
           # compiles only under `http3`, so it runs on this exact path alone.
           cargo nextest run --no-tests=fail -p scp-node --features http3,testing --lib -E 'test(=http::tests::http3_well_known_carries_the_key_and_cors_star)'
@@ -3007,10 +3027,17 @@ jobs:
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export DYLD_LIBRARY_PATH="${LIBDIR}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
           cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc -E 'not (binary(nostr_roundtrip) | binary(webrtc_roundtrip) | test(/^nostr::/) | test(/^webrtc::/))'
-          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test nostr_roundtrip
-          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test webrtc_roundtrip
-          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --lib -E 'test(/^nostr::/)'
-          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --lib -E 'test(/^webrtc::/)'
+          # Each selects little and spends 2 s starting, so they run at once.
+          pids=()
+          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test nostr_roundtrip &
+          pids+=("$!")
+          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test webrtc_roundtrip &
+          pids+=("$!")
+          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --lib -E 'test(/^nostr::/)' &
+          pids+=("$!")
+          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --lib -E 'test(/^webrtc::/)' &
+          pids+=("$!")
+          for pid in "${pids[@]}"; do wait "$pid"; done
       - name: Run scp-platform tests
         if: matrix.leg == 'platform'
         run: |

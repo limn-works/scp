@@ -1849,7 +1849,7 @@ pub async fn create_context(
                 Arc::clone(&deps.clock),
             ),
             // §7.3.8 value-caveat counters: fresh on create.
-            caveat_counters: HashMap::new(),
+            caveat_counters: scp_protocol::trust::caveat_counters::CaveatCounterLedger::default(),
             // Fix-D streaming reservation recovery records: fresh on create.
             stream_reservations: HashMap::new(),
             // §9.10.4.1: the creator stamps T0 and follows the schedule from it.
@@ -2576,7 +2576,7 @@ pub async fn import_context(
                 Arc::clone(&deps.clock),
             ),
             // §7.3.8 value-caveat counters: fresh on create.
-            caveat_counters: HashMap::new(),
+            caveat_counters: scp_protocol::trust::caveat_counters::CaveatCounterLedger::default(),
             // Fix-D streaming reservation recovery records: fresh on create.
             stream_reservations: HashMap::new(),
             // §9.10.4.1: rotation state is local to the member that rotated; the
@@ -3316,7 +3316,9 @@ pub async fn restore_context(
                 // ring buffer runs lazily on the next consume against the restored
                 // wall clock, so a restart can only ever DROP stale timestamps —
                 // never widen a window. Cross-node public export strips this map.
-                caveat_counters: ctx_snapshot.caveat_counters,
+                caveat_counters: scp_protocol::trust::caveat_counters::CaveatCounterLedger::restore(
+                    ctx_snapshot.caveat_counters,
+                ),
                 // Fix-D Class S: same-node restore REHYDRATES the streaming
                 // reservation recovery records so the post-restore reconcile sweep
                 // can RELEASE the escrow hold + cumulative counter reserve of any

@@ -57,14 +57,14 @@ const RESUBMISSION_REFUSAL_HASH: &str =
     "2917e0fce15cf6f73472edcffe1dc1d3c5a77eae26b74adc841775b6d44c9d8d";
 const COMMIT_SIDE: &str = concat!(
     "00000017534350207465737420766563746f722077656c636f6d650000000000",
-    "000000",
+    "00000000000000",
 );
-const COMMIT_SIDE_HASH: &str = "b742dba4902efa035ed9771ba34e5b74074e043f07ea43ce0d616f66dfb9f793";
+const COMMIT_SIDE_HASH: &str = "8ec4f66611246034a3e15317c3ad2aadd37f23a03f66bfe68f290e4b33230c5f";
 const COMMIT_AD: &str = concat!(
     "5343502d5355424d49542d41442d56313a0103000000000000000263f1791118",
     "1dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000",
-    "000001b742dba4902efa035ed9771ba34e5b74074e043f07ea43ce0d616f66df",
-    "b9f793",
+    "0000018ec4f66611246034a3e15317c3ad2aadd37f23a03f66bfe68f290e4b33",
+    "230c5f",
 );
 const SUBSCRIBER: &str = "d89962024d727b23e778fec4c92de1bb62ec37ce42fe270f268620446cd7dc8f";
 const KEY_STATE_HEAD: &str = "df196cccc5ddebee9c43ddabbfb7a385147e526cec39f8c256c61fc51a2ad838";
@@ -182,6 +182,7 @@ fn commit_side_matches_vector_115() -> TestResult {
         welcome: b"SCP test vector welcome".to_vec(),
         reseat_request: None,
         rejoin_proofs: Vec::new(),
+        signatures: Vec::new(),
     };
     assert_eq!(side.encode()?, bytes(COMMIT_SIDE)?);
     assert_eq!(CommitSide::decode(&bytes(COMMIT_SIDE)?)?, side);

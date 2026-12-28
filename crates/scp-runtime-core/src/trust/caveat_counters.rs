@@ -51,8 +51,8 @@ pub enum CounterError {
 /// across executors (napi, uniffi, etc.).
 pub trait CaveatCounterApi: Send + Sync {
     /// Atomically reserves one streaming open against the counter of the
-    /// invocation token (`ucan_cid`, `caveats`) and of every ancestor in
-    /// `ancestors`, each against its own signed cap: one call against
+    /// invocation token `binding` names and of every ancestor in its chain,
+    /// each against its own signed cap: one call against
     /// `max_calls`, `amount` against `amount_max_cumulative`, one entry
     /// against `rate_window` (spec 07 §7.3.8 "Caveat counters"). A refusal at
     /// any level consumes nothing at any level. Returns
@@ -61,9 +61,7 @@ pub trait CaveatCounterApi: Send + Sync {
     fn reserve_chain<'a>(
         &'a self,
         context_id: &'a str,
-        ucan_cid: &'a str,
-        caveats: &'a scp_protocol::trust::caveats::InvocationCaveats,
-        ancestors: &'a [scp_protocol::trust::caveat_counters::ChainCounterCap],
+        binding: &'a scp_protocol::trust::caveats::InvocationCaveatBinding,
         amount: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CounterError>> + Send + 'a>>;
 
@@ -71,7 +69,7 @@ pub trait CaveatCounterApi: Send + Sync {
     /// close-time settlement (SCP R4 HIGH-1). Decrements the
     /// `(context_id, ucan_cid, kind)` counter and the counter of every
     /// ancestor the reservation charged by `amount`
-    /// ([`scp_protocol::trust::caveat_counters::release_chain`]).
+    /// ([`scp_protocol::trust::caveat_counters::CaveatCounterLedger::release_chain`]).
     fn release<'a>(
         &'a self,
         context_id: &'a str,

@@ -35,6 +35,7 @@ use scp_protocol::economy::types::{Amount, CostSchedule, CurrencyCode, EconomicP
 use scp_protocol::trust::caveats::InvocationCaveats;
 
 use scp_protocol::trust::caveats::InvocationCaveatBinding;
+use scp_protocol::trust::caveats::test_binding::{binding as test_binding, cid_of};
 use scp_runtime_core::context::actor::commands::SagaPhaseMessage;
 use scp_runtime_core::context::actor::state::PerContextState;
 use scp_runtime_core::context::outlets::dispatch::OpenStreamParams;
@@ -511,7 +512,7 @@ fn ss_stream_params_for(
     caveats.amount_max_cumulative = Some(Amount::new(100_000));
     let caveats_jcs = caveats.to_canonical_json_bytes().expect("jcs");
     let caveats_binding = compute_caveats_binding(
-        SS_UCAN_CID.as_bytes(),
+        cid_of(SS_UCAN_CID).as_bytes(),
         &request_id,
         &ss_invoker().0,
         SS_ESTIMATE,
@@ -546,7 +547,7 @@ fn ss_stream_params_for(
         stream_credit_stall_secs: 999,
         stream_cancel_ack_secs: 999,
         stream_ucan_recheck_secs: 999,
-        ucan_cid: SS_UCAN_CID.to_owned(),
+        ucan_cid: cid_of(SS_UCAN_CID),
         request_id,
         revocation_checker: Arc::new(
             scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
@@ -555,11 +556,7 @@ fn ss_stream_params_for(
             policy: ss_policy(),
         }),
     };
-    let binding = InvocationCaveatBinding {
-        caveats,
-        ucan_cid: SS_UCAN_CID.to_owned(),
-        ancestors: Vec::new(),
-    };
+    let binding = test_binding(SS_UCAN_CID, caveats, &[]).expect("the test chain resolves");
     (params, binding)
 }
 

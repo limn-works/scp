@@ -163,9 +163,16 @@ pub fn commit_key_positions(
 
 /// A key-position Commit's `side` (`05-contexts.md` §5.16.5 "Submission"):
 /// it adds no leaf, so its `welcome` is empty; it is no re-seat, so it
-/// carries no re-seat request; and it carries no Add, so it carries no
-/// re-join proof. Each of the three fields is a zero `BE32` length.
-const KEY_POSITION_SIDE: [u8; 12] = [0; 12];
+/// carries no re-seat request; it carries no Add, so it carries no re-join
+/// proof; and its `signatures` field is empty. Each of the four fields is a
+/// zero `BE32` length.
+///
+/// A block whose `KeyPositionRecorded` leaves name signature digests needs
+/// those signatures in `signatures` (`07-trust-validation-and-capabilities.md`
+/// §7.3.1.1, "Signatures beside the block"), and a receiver refuses the
+/// Commit without them; the member-leaf signer that produces them does not
+/// exist until PQ-014, so this committer carries none.
+const KEY_POSITION_SIDE: [u8; 16] = [0; 16];
 
 /// Each advance's `KeyHistoryAdvance` body, refusing an oversized body and
 /// a frame that repeats an earlier one.
