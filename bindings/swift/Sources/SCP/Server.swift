@@ -265,7 +265,10 @@ public struct Node: Sendable {
     ///   - config: ``SiteConfig`` with hostname, index path, and deploy limits.
     ///   - broadcastKeyHex: 32-byte AES-256 broadcast key as a 64-char hex string, or `nil` for auto-lookup.
     ///   - authorDid: DID of the broadcast key owner, or `nil` for auto-lookup.
-    /// - Throws: ``ScpError`` if parameters are invalid or operation fails.
+    /// - Throws: ``ScpError`` if parameters are invalid or operation fails;
+    ///   ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7500` before any
+    ///   bridge call when `config.indexPath` is not a valid content path
+    ///   (spec §18.11.9).
     public func enableSiteProjection(
         contextId: String,
         admission: String,
@@ -274,6 +277,7 @@ public struct Node: Sendable {
         authorDid: String? = nil
     ) async throws {
         try validateAdmission(admission)
+        try validateContentPath(config.indexPath)
         if broadcastKeyHex != nil, authorDid == nil {
             throw ScpError.Validation(
                 msg: "broadcastKeyHex requires authorDid -- provide the DID of the broadcast key owner, or omit both for auto-resolve",
@@ -308,11 +312,14 @@ public struct Node: Sendable {
     ///   - contextId: The projected context ID.
     ///   - deployId: The deploy identifier (hex, from publish).
     /// - Returns: The number of assets in the committed deploy.
-    /// - Throws: ``ScpError`` if the context is not projected or commit fails.
+    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7502`
+    ///   before any bridge call when `deployId` is invalid (spec §18.11.9);
+    ///   ``ScpError`` if the context is not projected or commit fails.
     public func commitDeploy(
         contextId: String,
         deployId: String
     ) async throws -> Int {
+        try validateDeployId(deployId)
         let count = try await handle.commitDeploy(contextId: contextId, deployId: deployId)
         return Int(count)
     }
@@ -324,11 +331,14 @@ public struct Node: Sendable {
     /// - Parameters:
     ///   - contextId: The projected context ID.
     ///   - deployId: The deploy identifier to roll back to.
-    /// - Throws: ``ScpError`` if the context is not projected or deploy not found.
+    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7502`
+    ///   before any bridge call when `deployId` is invalid (spec §18.11.9);
+    ///   ``ScpError`` if the context is not projected or deploy not found.
     public func rollbackDeploy(
         contextId: String,
         deployId: String
     ) async throws {
+        try validateDeployId(deployId)
         try await handle.rollbackDeploy(contextId: contextId, deployId: deployId)
     }
 

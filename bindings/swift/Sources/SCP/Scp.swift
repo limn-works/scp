@@ -362,14 +362,36 @@ public extension SCP {
         try await inner.broadcastPublish(handle: handle, identity: identity, payload: payload)
     }
 
-    /// Forwards to ``Scp/broadcastPublishAsset`` on ``inner``.
+    /// Validates the asset's path and content type and the deploy ID (spec
+    /// §18.11.9, SCP-297), then forwards to ``Scp/broadcastPublishAsset`` on
+    /// ``inner``.
+    ///
+    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7500`,
+    ///   `SCP-VALID-7501` or `SCP-VALID-7502` before any bridge call when the
+    ///   path, the content type or the deploy ID is invalid.
     func broadcastPublishAsset(handle: ContextHandle, identity: Identity, asset: AssetEntry, deployId: String?) async throws -> PublishResult {
-        try await inner.broadcastPublishAsset(handle: handle, identity: identity, asset: asset, deployId: deployId)
+        try validateAsset(asset)
+        if let deployId {
+            try validateDeployId(deployId)
+        }
+        return try await inner.broadcastPublishAsset(handle: handle, identity: identity, asset: asset, deployId: deployId)
     }
 
-    /// Forwards to ``Scp/broadcastPublishAssets`` on ``inner``.
+    /// Validates every asset's path and content type and the deploy ID (spec
+    /// §18.11.9, SCP-297), then forwards to ``Scp/broadcastPublishAssets`` on
+    /// ``inner``.
+    ///
+    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7500`,
+    ///   `SCP-VALID-7501` or `SCP-VALID-7502` before any bridge call when a
+    ///   path, a content type or the deploy ID is invalid.
     func broadcastPublishAssets(handle: ContextHandle, identity: Identity, assets: [AssetEntry], deployId: String?) async throws -> BatchPublishResult {
-        try await inner.broadcastPublishAssets(handle: handle, identity: identity, assets: assets, deployId: deployId)
+        for asset in assets {
+            try validateAsset(asset)
+        }
+        if let deployId {
+            try validateDeployId(deployId)
+        }
+        return try await inner.broadcastPublishAssets(handle: handle, identity: identity, assets: assets, deployId: deployId)
     }
 
     /// Forwards to ``Scp/broadcastSubscribe`` on ``inner``.

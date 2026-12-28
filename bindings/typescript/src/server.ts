@@ -21,6 +21,7 @@
  * @packageDocumentation
  */
 
+import { _validateContentPath, _validateDeployId } from "./context";
 import { StorageError, ValidationError } from "./errors";
 import { Identity } from "./identity";
 import type { SCP } from "./scp";
@@ -568,6 +569,8 @@ export class Node implements AsyncDisposable {
    * @param broadcastKeyHex - 32-byte AES-256 broadcast key as a 64-char hex string, or omit for auto-lookup.
    * @param authorDid - DID of the broadcast key owner, or omit for auto-lookup.
    * @throws {Error} If parameters are invalid.
+   * @throws {ValidationError} With `SCP-VALID-7500` before any bridge call
+   *   when `config.indexPath` is not a valid content path (spec §18.11.9).
    */
   async enableSiteProjection(
     contextId: string,
@@ -586,6 +589,7 @@ export class Node implements AsyncDisposable {
       validateBroadcastKeyHex(broadcastKeyHex);
     }
     validateSiteConfig(config);
+    if (config.indexPath !== undefined) _validateContentPath(config.indexPath);
     await this.#handle.enableSiteProjection(
       contextId,
       admission,
@@ -609,9 +613,12 @@ export class Node implements AsyncDisposable {
    * @param contextId - The projected context ID.
    * @param deployId - The deploy identifier (hex, from publish).
    * @returns The number of assets in the committed deploy.
+   * @throws {ValidationError} With `SCP-VALID-7502` before any bridge call
+   *   when `deployId` is invalid (spec §18.11.9).
    * @throws {Error} If the context is not projected or commit fails.
    */
   async commitDeploy(contextId: string, deployId: string): Promise<number> {
+    _validateDeployId(deployId);
     return this.#handle.commitDeploy(contextId, deployId);
   }
 
@@ -622,9 +629,12 @@ export class Node implements AsyncDisposable {
    *
    * @param contextId - The projected context ID.
    * @param deployId - The deploy identifier to roll back to.
+   * @throws {ValidationError} With `SCP-VALID-7502` before any bridge call
+   *   when `deployId` is invalid (spec §18.11.9).
    * @throws {Error} If the context is not projected or deploy not found.
    */
   async rollbackDeploy(contextId: string, deployId: string): Promise<void> {
+    _validateDeployId(deployId);
     await this.#handle.rollbackDeploy(contextId, deployId);
   }
 

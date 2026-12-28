@@ -60,7 +60,12 @@ from typing import (
 )
 
 from scp_sdk._extension import EXTENSION_LOAD_FAILED_CODE, mapped_native, native_module
-from scp_sdk.context import Context
+from scp_sdk.context import (
+    Context,
+    validate_content_path,
+    validate_deploy_id,
+    validate_mime_type,
+)
 from scp_sdk.errors import (
     IdentityError,
     ScpError,
@@ -2302,7 +2307,17 @@ class SCP:
         body: bytes,
         deploy_id: str | None = None,
     ) -> Any:
-        """Delegate to ``_scp_core.SCP.broadcast_publish_asset``."""
+        """Validate the asset, then delegate to ``_scp_core.SCP.broadcast_publish_asset``.
+
+        Raises:
+            ValidationError: With ``SCP-VALID-7500``, ``SCP-VALID-7501`` or
+                ``SCP-VALID-7502`` before any bridge call when ``path``,
+                ``content_type`` or ``deploy_id`` is invalid (spec §18.11.9).
+        """
+        validate_content_path(path)
+        validate_mime_type(content_type)
+        if deploy_id is not None:
+            validate_deploy_id(deploy_id)
         native_handle = _unwrap_handle(handle, Context, "broadcast_publish_asset", "handle")
         return await asyncio.to_thread(
             self._native.broadcast_publish_asset,
@@ -2321,7 +2336,22 @@ class SCP:
         assets: list[tuple[str, str, bytes]],
         deploy_id: str | None = None,
     ) -> Any:
-        """Delegate to ``_scp_core.SCP.broadcast_publish_assets``."""
+        """Validate every asset, then delegate to ``_scp_core.SCP.broadcast_publish_assets``.
+
+        ``assets`` holds ``(path, content_type, body)`` tuples.
+
+        Raises:
+            ValidationError: With ``SCP-VALID-7500``, ``SCP-VALID-7501`` or
+                ``SCP-VALID-7502`` before any bridge call when a path, a
+                content type or ``deploy_id`` is invalid (spec §18.11.9).
+        """
+        for asset in assets:
+            # A malformed entry is the bridge's to refuse, with its own code.
+            if isinstance(asset, tuple) and len(asset) == 3:
+                validate_content_path(asset[0])
+                validate_mime_type(asset[1])
+        if deploy_id is not None:
+            validate_deploy_id(deploy_id)
         native_handle = _unwrap_handle(handle, Context, "broadcast_publish_assets", "handle")
         return await asyncio.to_thread(
             self._native.broadcast_publish_assets, native_handle, author_did, assets, deploy_id

@@ -510,6 +510,42 @@ fun validateBroadcastKeyHex(broadcastKeyHex: String) {
 // ---------------------------------------------------------------------------
 // Client-side Validation (SCP-297, spec §18.11.9)
 // ---------------------------------------------------------------------------
+//
+// Each validator applies the rule spec §18.11.9 gives the node's
+// `ContentPath::new`, `MimeType::new` and `validate_deploy_id`. The cases in
+// `tests/conformance/vectors/broadcast_content_inputs.json` pin the verdicts.
+
+/** The code a refused content path throws (`.docs/standards/sdk-common.md`). */
+const val CONTENT_PATH_ERROR_CODE: String = "SCP-VALID-7500"
+
+/** The code a refused MIME type throws (`.docs/standards/sdk-common.md`). */
+const val MIME_TYPE_ERROR_CODE: String = "SCP-VALID-7501"
+
+/** The code a refused deploy ID throws (`.docs/standards/sdk-common.md`). */
+const val DEPLOY_ID_ERROR_CODE: String = "SCP-VALID-7502"
+
+/**
+ * Returns an error message naming [field] when [value] holds a UTF-16
+ * surrogate with no partner. Such a string has no UTF-8 form, so the bridge
+ * would receive a replacement character in its place.
+ */
+private fun loneSurrogateError(
+    value: String,
+    field: String,
+): String? {
+    var i = 0
+    while (i < value.length) {
+        val ch = value[i]
+        if (Character.isHighSurrogate(ch) && i + 1 < value.length && Character.isLowSurrogate(value[i + 1])) {
+            i += 2
+        } else if (Character.isSurrogate(ch)) {
+            return "$field must be valid UTF-8, but it holds the unpaired surrogate U+${"%04X".format(ch.code)}"
+        } else {
+            i += 1
+        }
+    }
+    return null
+}
 
 /** Maximum content path length in bytes. */
 private const val MAX_CONTENT_PATH_BYTES = 1024
@@ -584,20 +620,25 @@ private fun contentPathStructureError(path: String): String? =
     }
 
 /**
- * Validates a content path before FFI crossing (SCP-297).
+ * Validates a content path before any bridge call (SCP-297).
  *
- * Mirrors the Rust `ContentPath::new` validation from
- * `crates/scp-core/src/context/broadcast_content.rs`.
+ * Applies the rule spec §18.11.9 gives the node's `ContentPath::new`, after
+ * the same NFC normalization.
  *
  * @param path The content path to validate.
- * @throws BridgeException if the path is invalid.
+ * @throws BridgeException with [CONTENT_PATH_ERROR_CODE] if the path is
+ *   invalid, naming the rule it breaks.
  */
 fun validateContentPath(path: String) {
-    // NFC-normalize before validation
-    val normalized = Normalizer.normalize(path, Normalizer.Form.NFC)
-    val error = contentPathStructureError(normalized) ?: contentPathCharError(normalized)
-    if (error != null) throw BridgeException(error, "SCP-VALID-7010")
+    contentPathRefusal(path)?.let { throw BridgeException(it, CONTENT_PATH_ERROR_CODE) }
 }
+
+/** The rule [path] breaks as a content path, or null when it is valid. */
+internal fun contentPathRefusal(path: String): String? =
+    loneSurrogateError(path, "ContentPath") ?: run {
+        val normalized = Normalizer.normalize(path, Normalizer.Form.NFC)
+        contentPathStructureError(normalized) ?: contentPathCharError(normalized)
+    }
 
 /** Checks for control characters in a MIME type string. */
 private fun mimeTypeControlCharError(contentType: String): String? {
@@ -630,19 +671,26 @@ private fun mimeTypeStructureError(contentType: String): String? =
     }
 
 /**
- * Validates a MIME type before FFI crossing (SCP-297).
+ * Validates a MIME type before any bridge call (SCP-297).
  *
- * Mirrors the Rust `MimeType::new` validation from
- * `crates/scp-core/src/context/broadcast_content.rs`.
+ * Applies the rule spec §18.11.9 gives the node's `MimeType::new`: exactly
+ * `type/subtype`, each part RFC 7230 token characters, no parameters, no
+ * control characters.
  *
  * @param contentType The MIME type to validate.
- * @throws BridgeException if the MIME type is invalid.
+ * @throws BridgeException with [MIME_TYPE_ERROR_CODE] if the MIME type is
+ *   invalid, naming the rule it breaks.
  */
 fun validateMimeType(contentType: String) {
-    // Control char check before structure — matches Rust validation order.
-    val error = mimeTypeControlCharError(contentType) ?: mimeTypeStructureError(contentType)
-    if (error != null) throw BridgeException(error, "SCP-VALID-7011")
+    mimeTypeRefusal(contentType)?.let { throw BridgeException(it, MIME_TYPE_ERROR_CODE) }
 }
+
+/** The rule [contentType] breaks as a MIME type, or null when it is valid. */
+internal fun mimeTypeRefusal(contentType: String): String? =
+    // Control char check before structure — matches Rust validation order.
+    loneSurrogateError(contentType, "MimeType")
+        ?: mimeTypeControlCharError(contentType)
+        ?: mimeTypeStructureError(contentType)
 
 /** Returns an error message if the deploy ID is invalid, null otherwise. */
 private fun deployIdError(deployId: String): String? =
@@ -656,16 +704,23 @@ private fun deployIdError(deployId: String): String? =
     }
 
 /**
- * Validates a deploy ID before FFI crossing (SCP-297).
+ * Validates a deploy ID before any bridge call (SCP-297).
  *
- * Mirrors the Rust `validate_deploy_id` from
- * `crates/scp-core/src/context/broadcast_content.rs`.
+ * Applies the rule spec §18.11.9 gives the node's `validate_deploy_id`: 1 to
+ * 128 bytes of ASCII letters, digits, `-` and `_`.
  *
  * @param deployId The deploy ID to validate.
- * @throws BridgeException if the deploy ID is invalid.
+ * @throws BridgeException with [DEPLOY_ID_ERROR_CODE] if the deploy ID is
+ *   invalid, naming the rule it breaks.
  */
 fun validateDeployId(deployId: String) {
-    deployIdError(deployId)?.let { throw BridgeException(it, "SCP-VALID-7012") }
+    deployIdRefusal(deployId)?.let { throw BridgeException(it, DEPLOY_ID_ERROR_CODE) }
+}
+
+/** The rule [deployId] breaks as a deploy ID, or null when it is valid. */
+internal fun deployIdRefusal(deployId: String): String? {
+    val surrogate = loneSurrogateError(deployId, "deploy_id")
+    return surrogate ?: deployIdError(deployId)
 }
 
 // ---------------------------------------------------------------------------
