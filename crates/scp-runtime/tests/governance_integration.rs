@@ -4321,22 +4321,23 @@ async fn block_broadcast_subscriber_counter() {
 
 // =========================================================================
 // §5.14.10 / §9.9.3: unsubscribe_broadcast with rotate_keys=true must bump
-// checkpoint_events_since by 1 (MemberLeft) + N (one KeyEpochAdvance per
-// rotated broadcast author).  Two authors (alice + seeded bob); subscriber
-// carol unsubscribes; expected delta = 1 + 2 = 3.
+// checkpoint_events_since by N (one KeyEpochAdvance per rotated broadcast
+// author) and append no MemberLeft, because a subscriber's departure is no
+// log record.  Two authors (alice + seeded bob); subscriber carol
+// unsubscribes; expected delta = 2.
 // =========================================================================
 
 /// Verify that `unsubscribe_broadcast` with `rotate_keys = true` on a
 /// broadcast context with N registered authors bumps
-/// `checkpoint_events_since` by exactly 1 (for `MemberLeft`) + N (one
-/// `KeyEpochAdvance` per rotated author).
+/// `checkpoint_events_since` by exactly N (one `KeyEpochAdvance` per rotated
+/// author), with no `MemberLeft` leaf (spec 05 §5.14.10).
 ///
 /// Two authors are registered: alice (auto-registered at context creation)
 /// and bob (seeded via `Supervisor::seed_broadcast_author`). Carol is
 /// subscribed so there is a subscriber to unsubscribe. Carol's voluntary
 /// unsubscribe with `rotate_keys = true` triggers key rotation for BOTH
-/// authors, emitting 2 `KeyEpochAdvance` leaves plus 1 `MemberLeft` leaf.
-/// The total leaf delta must therefore be 1 + 2 = 3.
+/// authors, emitting 2 `KeyEpochAdvance` leaves. The total leaf delta must
+/// therefore be 2.
 #[tokio::test]
 async fn unsubscribe_broadcast_counter_with_kea() {
     let manager = new_manager_with_real_event_log();
@@ -4385,9 +4386,8 @@ async fn unsubscribe_broadcast_counter_with_kea() {
         .len();
     let counter_before = manager.checkpoint_events_since(ctx_id).await.unwrap();
 
-    // Carol unsubscribes with rotate_keys=true.  The handler appends:
-    //   - 1 MemberLeft leaf (fail-closed)
-    //   - N KeyEpochAdvance leaves, one per rotated author (best-effort)
+    // Carol unsubscribes with rotate_keys=true.  The handler appends N
+    // KeyEpochAdvance leaves, one per rotated author (best-effort).
     let (tx, rx) = tokio::sync::oneshot::channel();
     let cmd = BroadcastCommand::UnsubscribeBroadcast {
         payload: Box::new(UnsubscribeBroadcastPayload {
@@ -4422,8 +4422,8 @@ async fn unsubscribe_broadcast_counter_with_kea() {
         .count();
 
     assert_eq!(
-        member_left_count, 1,
-        "unsubscribe_broadcast must emit exactly 1 MemberLeft leaf"
+        member_left_count, 0,
+        "unsubscribe_broadcast must emit no MemberLeft leaf"
     );
     assert_eq!(
         kea_count, num_authors,
@@ -4431,14 +4431,12 @@ async fn unsubscribe_broadcast_counter_with_kea() {
          ({num_authors} authors)"
     );
 
-    // Total leaf delta = 1 (MemberLeft) + num_authors (KEA).
+    // Total leaf delta = num_authors (KEA).
     // This mirrors the checkpoint_events_since increment.
     let total_delta = entries.len() - baseline;
     assert_eq!(
-        total_delta,
-        1 + num_authors,
-        "checkpoint_events_since delta must be 1 + num_authors \
-         (MemberLeft + KEA per author)"
+        total_delta, num_authors,
+        "checkpoint_events_since delta must be num_authors (one KEA per author)"
     );
 
     // §9.9.3: the counter must advance by exactly one per durable leaf.

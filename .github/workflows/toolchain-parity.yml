@@ -1,12 +1,16 @@
 # Runs every Rust test shard on the shipping compiler and on the CI nightly, and fails
 # unless each test has the same outcome on both.
 #
-# WHY IT EXISTS. CI test jobs may compile on the nightly `.github/ci-nightly/` names,
-# because it builds faster. Releases ship what `rust-toolchain.toml` pins. Without this comparison a release could go out on test
-# results its own compiler never produced.
+# WHY IT EXISTS. The Linux test jobs of ci.yml compile on the nightly
+# `.github/ci-nightly/` names, with several rustc threads, because that builds faster.
+# Releases ship what `rust-toolchain.toml` pins. Without this comparison a release could go
+# out on test results its own compiler never produced.
+#
+# The nightly's Cranelift backend is left out: tests of what happens when code panics fail on
+# it, such as scp-mls's provider_drop_zeroizes, which aborts (parity run 52187606276).
 #
 # WHEN IT RUNS. `release.yml` calls it, and every job that tags or publishes needs it. It
-# also runs on a pull request that edits either compiler pin, the wrapper, the nextest
+# also runs on a pull request that edits either compiler pin, how CI starts the compiler, the nextest
 # configuration or this comparison, so a new compiler is compared before it merges.
 #
 # WHAT IT COMPARES. For each `rust-test` shard of ci.yml, the full list of tests in the
@@ -21,6 +25,7 @@ on:
   pull_request:
     paths:
       - ".config/nextest.toml"
+      - ".github/actions/rust-toolchain/**"
       - ".github/ci-nightly/**"
       - ".github/workflows/toolchain-parity.yml"
       - "rust-toolchain.toml"
@@ -50,6 +55,41 @@ jobs:
     outputs:
       legs: ${{ steps.legs.outputs.legs }}
     steps:
+      - &bounded-git
+        name: Bound the checkout's git fetch
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          # Git's own low-speed limit starts only once a connection is up, so a checkout
+          # whose connection never comes up waits about a minute. This stands in for git
+          # until that fetch ends: it stops a silent one, tries again, and lets a third
+          # attempt run unbounded. A shallow fetch takes under 13 s here, a full one 28 s.
+          BOUNDED_GIT: |
+            #!/bin/bash
+            read -r real < "$0.real"
+            case " $* " in
+              *" fetch "*"--no-recurse-submodules "*) ;;
+              *) exec "$real" "$@" ;;
+            esac
+            limit=45
+            case " $* " in *" --depth="*) limit=15 ;; esac
+            # Every later git call in this job goes straight to the real one.
+            ln -sf "$real" "$0"
+            for _ in 1 2; do
+              timeout -k 5 "$limit" "$real" "$@"
+              status=$?
+              case $status in 124 | 137) ;; *) exit "$status" ;; esac
+              echo "::warning::git fetch did not finish in $limit s, so it was stopped and started again"
+            done
+            exec "$real" "$@"
+        run: |
+          [ "$RUNNER_OS" = Linux ] || exit 0
+          mkdir -p "$RUNNER_TEMP/bounded-git"
+          command -v git > "$RUNNER_TEMP/bounded-git/git.real"
+          # The copy is there for its executable mode; the script replaces its content.
+          cp "$(command -v git)" "$RUNNER_TEMP/bounded-git/git"
+          printf '%s' "$BOUNDED_GIT" > "$RUNNER_TEMP/bounded-git/git"
+          echo "$RUNNER_TEMP/bounded-git" >> "$GITHUB_PATH"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
@@ -82,7 +122,11 @@ jobs:
       LEG: ${{ matrix.leg }}
       # .config/nextest.toml: the default profile, with a report of every outcome.
       NEXTEST_PROFILE: parity
+      # The rust-toolchain action reads it. The nightly compiles as ci.yml's test jobs do,
+      # and the shipping compiler runs as a release runs it, on one thread.
+      CI_RUSTC_THREADS: ${{ matrix.toolchain == 'nightly' && '4' || '' }}
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
@@ -96,15 +140,7 @@ jobs:
         uses: ./.github/actions/rust-toolchain
         with:
           toolchain-file: .github/ci-nightly/rust-toolchain.toml
-      # The action sets the nightly for the directory its toolchain file sits in. The
-      # build runs from the root, which `rust-toolchain.toml` would give the shipping pin.
-      - name: Compile the workspace on the CI nightly
-        if: matrix.toolchain == 'nightly'
-        run: |
-          set -euo pipefail
-          channel=$(sed -nE 's/^channel = "([^"]+)"$/\1/p' .github/ci-nightly/rust-toolchain.toml)
-          rustup override set "$channel" --path "$GITHUB_WORKSPACE"
-          echo "RUSTC_WORKSPACE_WRAPPER=$GITHUB_WORKSPACE/.github/ci-nightly/rustc-wrapper.sh" >> "$GITHUB_ENV"
+          directory: .
       - name: Report the compiler
         run: rustc -vV
       - uses: ./.github/actions/cargo-fetch
@@ -149,6 +185,7 @@ jobs:
     env:
       LEGS: ${{ needs.legs.outputs.legs }}
     steps:
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:

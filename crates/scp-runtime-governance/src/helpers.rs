@@ -625,9 +625,8 @@ pub async fn execute_suspend_member(
         }
 
         let state = view.rest_mut();
-        // The role state refuses a DID it does not hold as a member (a
-        // broadcast subscriber is in `membership` only), before any write, so
-        // no suspension reaches a record that restore refuses.
+        // The role state refuses a DID it does not hold as a member, before
+        // any write, so no suspension reaches a record that restore refuses.
         state
             .role_state
             .suspend_capabilities(did.as_ref(), capabilities.iter().cloned())
@@ -708,7 +707,7 @@ pub async fn execute_revoke(
     // (§5.14.8 block-before-serve). The post-persist external work (event-log
     // append, sender-key rotation, the coalesced `checkpoint_events_since` bump)
     // is UNCHANGED and runs after.
-    let (rotated_authors, needs_sender_key_rotation) = cell
+    let (rotated_authors, needs_sender_key_rotation, removed_author_role) = cell
         .commit_class_s_keep(deps, context_id, |mut view| {
             let state = view.rest_mut();
             require_active(&state.handle)?;
@@ -718,15 +717,27 @@ pub async fn execute_revoke(
                     "member:ban (MemberBan) capability not in ceiling".to_owned(),
                 ));
             }
-            if !state.membership.contains(did) {
+            // A broadcast subscriber holds no roster entry: its registration
+            // lives in the author's own subscriber registry (spec 05 §5.14.3),
+            // and a ban names it there (§5.14.8).
+            let registered_subscriber = state
+                .broadcast_context
+                .as_ref()
+                .is_some_and(|bc| bc.is_subscriber(did.as_ref()));
+            if !state.membership.contains(did) && !registered_subscriber {
                 return Err(ContextError::MemberNotFound(did.to_string()));
             }
 
             let mut rotated_authors: Vec<AuthorKeyRotation> = Vec::new();
+            // The role an author held before a Write or Both revoke removed it
+            // from the authors group (spec 05 §5.14.8, §5.14.13 "Authors join
+            // and leave by governance"); `None` when the revoke removed no
+            // author.
+            let mut removed_author_role: Option<String> = None;
 
             // Write revocation.
             // A suspension is written only for a DID the role state holds as a
-            // member: a broadcast subscriber is in `membership` only, holds no
+            // member: a broadcast subscriber holds no role (§5.6.1) and no
             // role capability to suspend, and its revocation is the author
             // block, the ban and the read exclusion below. Writing one for it
             // would store an entry that restore refuses.
@@ -739,12 +750,14 @@ pub async fn execute_revoke(
                         .map_err(|_| ContextError::MemberNotFound(did.to_string()))?;
                 }
 
-                if let Some(ref mut bc) = state.broadcast_context {
-                    match bc.block_author(&did.0) {
-                        Ok(_) | Err(ContextError::MemberNotFound(_)) => {}
+                let blocked_author = match state.broadcast_context {
+                    Some(ref mut bc) => match bc.block_author(&did.0) {
+                        Ok(_) => true,
+                        Err(ContextError::MemberNotFound(_)) => false,
                         Err(e) => return Err(e),
-                    }
-                }
+                    },
+                    None => false,
+                };
 
                 emit(
                     state,
@@ -752,9 +765,37 @@ pub async fn execute_revoke(
                     context_id,
                     deps,
                 );
+
+                // §5.14.13: a Write or Both revoke of an author removes the
+                // author's leaf from the authors group, so the author leaves
+                // the member list, which holds authors only (§5.6.1); the
+                // `MemberLeft` leaf below records the departure before the
+                // `GovernanceActionExecuted` leaf.
+                if blocked_author && state.membership.contains(did) {
+                    removed_author_role = state
+                        .membership
+                        .get(did.as_ref())
+                        .map(|info| info.role_name.clone());
+                    state.remove_member_state(context_id, did);
+                    scp_runtime_core::context::actor::pseudonym_rotation::note_member_removed(
+                        state,
+                        deps.crypto.local_did(),
+                        did.as_ref(),
+                    );
+                    emit(
+                        state,
+                        ContextEvent::MemberLeft {
+                            member_did: did.clone(),
+                        },
+                        context_id,
+                        deps,
+                    );
+                }
             }
 
-            // Read revocation.
+            // Read revocation. An author the Write arm removed holds no role
+            // left to suspend.
+            let role_member = role_member && removed_author_role.is_none();
             if matches!(access, AccessScope::Read | AccessScope::Both) {
                 if role_member {
                     state
@@ -815,9 +856,34 @@ pub async fn execute_revoke(
                 state.mark_sender_key_rotation_pending()?;
             }
 
-            Ok((rotated_authors, needs_sender_key_rotation))
+            Ok((
+                rotated_authors,
+                needs_sender_key_rotation,
+                removed_author_role,
+            ))
         })
         .await?;
+
+    // The author's departure leaf, after the fail-closed persist and before
+    // the `AccessRevoked` leaf; `execute_governance_action` appends the
+    // `GovernanceActionExecuted` leaf after this dispatch returns, so every
+    // replica that executes the revoke writes `MemberLeft` first (§5.14.8).
+    if let Some(role_name) = removed_author_role {
+        deps.event_log
+            .append_membership_change_leaf(
+                scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
+                &context_id_bytes,
+                scp_event_log::EventType::MemberLeft,
+                actor_did,
+                &scp_event_log::payload::MembershipChangePayload {
+                    subject_did: did.as_ref().to_owned(),
+                    role_name,
+                },
+                timestamp_secs,
+            )
+            .await?;
+        *cell.class_c_view().checkpoint_events_since_mut() += 1;
+    }
 
     let access_revoked_payload =
         scp_event_log::payload::encode_payload(&scp_event_log::payload::AccessRevokedPayload {

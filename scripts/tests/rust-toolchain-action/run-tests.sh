@@ -342,7 +342,7 @@ report "a thread count that is no number is refused" $? "rc=$RC out: $OUT"
 
 # A published artifact comes out of an unmodified stable compiler.
 OUT=$(cd "$REPO_ROOT" && command grep -lE '^\s*CI_RUSTC_THREADS:' .github/workflows/*.yml | tr '\n' ' ')
-[[ $OUT == ".github/workflows/cache-warm.yml .github/workflows/ci.yml .github/workflows/crate-snapshot.yml " ]]
+[[ $OUT == ".github/workflows/cache-warm.yml .github/workflows/ci.yml .github/workflows/crate-snapshot.yml .github/workflows/toolchain-parity.yml " ]]
 report "only the workflows that publish nothing set CI_RUSTC_THREADS" $? "set in: $OUT"
 
 echo ""

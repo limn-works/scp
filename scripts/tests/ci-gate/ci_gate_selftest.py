@@ -888,8 +888,6 @@ class Scenario(NamedTuple):
 # until someone records that job's answer.
 RUST_ONLY = {
     "rust": "true",
-    # The `rust` output before `changes` clears it for files a green run already tested.
-    "rust-changed": "true",
     "python": "false",
     "typescript": "false",
     "typescript-wasm": "false",
@@ -1130,17 +1128,15 @@ RUST_ONLY_RUNS = {
     RUST_NATIVE_C_JOBS, True
 ) | dict.fromkeys(SQLITE_EXIT_JOBS, False)
 DOCS_ONLY_RUNS = dict.fromkeys(RUST_ONLY_RUNS, False)
-# A Rust-only pull request skips the four macOS bridge jobs, while a Rust-only
-# merge_group run runs all four and a Rust-only push runs the two producers among
-# them, xcframework and pyo3-module-macos. MACOS_BRIDGE_PATH_CASES below states the
-# same rule per changed path.
+# A Rust-only pull request and a Rust-only merge_group run each run the four macOS
+# bridge jobs, and a Rust-only push runs the two producers among them, xcframework and
+# pyo3-module-macos. MACOS_BRIDGE_PATH_CASES below states the same rule per changed path.
 MACOS_BRIDGE_JOBS = (
     "bridge-parity-swift",
     "pyo3-module-macos",
     "swift-build-test",
     "xcframework",
 )
-RUST_ONLY_PR_RUNS = RUST_ONLY_RUNS | dict.fromkeys(MACOS_BRIDGE_JOBS, False)
 PYTHON_ONLY = DOCS_ONLY | {"python": "true", "code": "true"}
 PYTHON_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(
     (
@@ -1208,11 +1204,10 @@ FUZZ_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys
 # Each output starts its own job and not the other.
 RUST_PROSE_ONLY = {kind: DOCS_ONLY | {f"rust-prose-{kind}": "true"} for kind in ("testing", "protocol")}
 RUST_PROSE_ONLY_RUNS = {kind: DOCS_ONLY_RUNS | {f"rust-test-prose-{kind}": True} for kind in RUST_PROSE_ONLY}
-# A merge-queue run whose pull request's own green run tested the same Rust files: `rust`
-# is false and `rust-changed` true. Only the jobs that skip on a Rust-only pull request
-# run, because that run left them out.
-RUST_TESTED = DOCS_ONLY | {"rust-changed": "true"}
-RUST_TESTED_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(MACOS_BRIDGE_JOBS, True)
+# A merge-queue run whose pull request's own green run tested the same Rust files: `changes`
+# clears `rust`, so no job that run already passed runs again, the macOS bridge jobs included.
+RUST_TESTED = DOCS_ONLY
+RUST_TESTED_RUNS = DOCS_ONLY_RUNS
 # A change to Rust code and to prose its tests read: rust-test runs every target the
 # rust-test-prose jobs would, so dropping the `rust` clause from either job's `if:`
 # changes this scenario's answer.
@@ -1240,7 +1235,7 @@ SCENARIOS = {
         name="rust-only, pull_request",
         filters=RUST_ONLY,
         event="pull_request",
-        runs=on_event(RUST_ONLY_PR_RUNS, "pull_request"),
+        runs=on_event(RUST_ONLY_RUNS, "pull_request"),
     ),
     "docs-only, pull_request": Scenario(
         name="docs-only, pull_request",
@@ -1319,7 +1314,7 @@ SCENARIOS = {
         name=f"rust-and-prose, {event}",
         filters=RUST_AND_PROSE,
         event=event,
-        runs=on_event(RUST_ONLY_PR_RUNS if event == "pull_request" else RUST_ONLY_RUNS, event),
+        runs=on_event(RUST_ONLY_RUNS, event),
     )
     for event in ("pull_request", "merge_group", "push")
 } | {
@@ -1336,8 +1331,7 @@ SCENARIOS = {
         filters=SQLITE_EXIT_ONLY,
         event=event,
         runs=on_event(
-            (RUST_ONLY_PR_RUNS if event == "pull_request" else RUST_ONLY_RUNS)
-            | SQLITE_EXIT_JOB_RUNS,
+            RUST_ONLY_RUNS | SQLITE_EXIT_JOB_RUNS,
             event,
         ),
     )
@@ -11442,13 +11436,11 @@ def check_push_writer_mutants(live: dict) -> None:
 
 
 # CRITERION for macos_bridge_gaps: on a pull_request event, each of the four macOS
-# bridge jobs runs only when the `changes` job's `swift` output or `python` output is
-# true; those outputs read the `swift` and `python` filters, which between them hold
-# bindings/swift/**, bindings/python/**, crates/scp-ffi/uniffi/**,
-# crates/scp-ffi/common/** and crates/scp-ffi/src/**, and each ORs in the
-# `toolchain` filter; on a
-# merge_group event each also runs on the `rust` output; on a push the two producers
-# also run on `rust`, because each writes a cache.
+# bridge jobs runs on every change its merge_group run would run it on, so that the
+# merge queue may skip it when the pull request's green run tested the same files: on
+# the `changes` job's `swift`, `python` and `rust` outputs, swift-build-test without
+# `python`. On a push the two producers run on the same outputs, because each writes a
+# cache.
 #
 # INDICATORS, not the criterion: each case below names one file a pull request in
 # that path group would touch. A case maps an event to the jobs that run; every job
@@ -11462,7 +11454,7 @@ MACOS_BRIDGE_PATH_CASES = (
     (
         "crates-only",
         "crates/scp-runtime/src/lib.rs",
-        {"pull_request": frozenset(), "merge_group": MACOS_ALL, "push": MACOS_PRODUCERS},
+        {"pull_request": MACOS_ALL, "merge_group": MACOS_ALL, "push": MACOS_PRODUCERS},
     ),
     (
         "swift",
@@ -11491,7 +11483,7 @@ MACOS_BRIDGE_PATH_CASES = (
     (
         "pyo3",
         "crates/scp-ffi/src/lib.rs",
-        {"pull_request": MACOS_PYTHON, "merge_group": MACOS_ALL, "push": MACOS_PRODUCERS},
+        {"pull_request": MACOS_ALL, "merge_group": MACOS_ALL, "push": MACOS_PRODUCERS},
     ),
 )
 
@@ -11545,8 +11537,8 @@ def check_macos_bridges_follow_their_paths(doc: dict) -> None:
         check(f"ci.yml defines macOS bridge job {job_id}", job_id in doc["jobs"])
     gaps = macos_bridge_gaps(doc)
     check(
-        "ci.yml: a pull request runs the macOS bridge jobs only on their paths, the "
-        "merge queue on Rust too, and a push runs both producers on Rust",
+        "ci.yml: a pull request and the merge queue run the macOS bridge jobs on the same "
+        "paths, Rust included, and a push runs both producers on them",
         not gaps,
         "; ".join(gaps),
     )
@@ -11571,7 +11563,6 @@ TESTED_EXCEPTIONS = {
     "fuzz": "${{ steps.filter.outputs.fuzz == 'true' && steps.untested.outputs.changes != '[]' }}",
 }
 UNCLEARED_OUTPUTS = {
-    "rust-changed": "${{ steps.filter.outputs.rust == 'true' || steps.filter.outputs.toolchain == 'true' }}",
     "toolchain": "${{ steps.filter.outputs.toolchain }}",
     "cold": "${{ steps.filter.outputs.toolchain == 'true' || steps.filter.outputs.lock == 'true' }}",
     "native-c": "${{ steps.native-c.outputs.changed == 'true' || steps.filter.outputs.toolchain == 'true' }}",
@@ -11601,7 +11592,7 @@ def untested_gaps(doc: dict) -> list[str]:
         gaps.append("the paths-filter steps read different filters")
     outputs = list(changes["outputs"])
     for chosen in [(name,) for name in outputs] + list(itertools.combinations(outputs, 2)):
-        true = set(chosen) | ({"rust-changed"} if "rust" in chosen else set())
+        true = set(chosen)
         selected = {name: "true" if name in true else "false" for name in outputs}
         cleared = {
             name: value if name in UNCLEARED_OUTPUTS else "false" for name, value in selected.items()
@@ -11636,7 +11627,11 @@ def check_untested_outputs(doc: dict) -> None:
 
 def check_macos_bridge_mutants(doc: dict) -> None:
     """Each way of breaking the macOS bridge rule is reported."""
-    guard = "(github.event_name != 'pull_request' && needs.changes.outputs.rust-changed == 'true')"
+    guard = "|| needs.changes.outputs.rust == 'true'"
+
+    def except_on(event: str) -> str:
+        return f"|| (github.event_name != '{event}' && needs.changes.outputs.rust == 'true')"
+
     crates_only = "crates-only (crates/scp-runtime/src/lib.rs)"
 
     def with_condition(job_id: str, old: str, new: str) -> dict:
@@ -11651,32 +11646,33 @@ def check_macos_bridge_mutants(doc: dict) -> None:
         return any(fragment in gap for gap in gaps), "; ".join(gaps) or "no gap reported"
 
     for job_id in MACOS_BRIDGE_JOBS:
-        # The `rust` clause read on pull requests too, as it was before this rule.
-        mutant = with_condition(job_id, guard, "needs.changes.outputs.rust-changed == 'true'")
+        # The `rust` clause left out on pull requests, so the merge queue runs the job first.
+        mutant = with_condition(job_id, guard, except_on("pull_request"))
         found, detail = reported(mutant, f"{crates_only}, pull_request")
-        check(f"{job_id} running on a crates-only pull request is reported", found, detail)
+        check(f"{job_id} skipping a crates-only pull request is reported", found, detail)
         check(
-            f"{job_id} running on a crates-only pull request disagrees with SCENARIOS",
+            f"{job_id} skipping a crates-only pull request disagrees with SCENARIOS",
             any(
-                f"rust-only, pull_request: {job_id} runs" in line
+                line.startswith(f"rust-only, pull_request: {job_id} ")
                 for line in scenario_disagreements(mutant)
             ),
             f"{scenario_disagreements(mutant)}",
         )
-        # The `rust` clause dropped from the merge queue as well.
-        mutant = with_condition(
-            job_id, guard, "(github.event_name == 'push' && needs.changes.outputs.rust-changed == 'true')"
+        # A green pull request run would then excuse a job that run left out.
+        gaps = untested_gaps(mutant)
+        check(
+            f"{job_id} running on `rust` in the queue alone is reported",
+            any(gap.startswith(f"{job_id} ") for gap in gaps),
+            f"{gaps}",
         )
+        # The `rust` clause dropped from the merge queue.
+        mutant = with_condition(job_id, guard, except_on("merge_group"))
         found, detail = reported(mutant, f"{crates_only}, merge_group")
         check(f"{job_id} skipping a crates-only merge_group run is reported", found, detail)
 
     for job_id in sorted(MACOS_PRODUCERS):
         # The `rust` clause dropped from push, which leaves the producer's cache stale.
-        mutant = with_condition(
-            job_id,
-            guard,
-            "(github.event_name == 'merge_group' && needs.changes.outputs.rust-changed == 'true')",
-        )
+        mutant = with_condition(job_id, guard, except_on("push"))
         found, detail = reported(mutant, f"{crates_only}, push")
         check(f"{job_id} skipping a crates-only push is reported", found, detail)
         check(
@@ -11684,13 +11680,6 @@ def check_macos_bridge_mutants(doc: dict) -> None:
             any(gap.startswith(f"{job_id} writes") for gap in push_writer_gaps(mutant)),
             f"{push_writer_gaps(mutant)}",
         )
-
-    # The `rust` clause read as `changes` clears it, so a merge-queue run whose pull
-    # request already tested the Rust files would skip a job that run never ran.
-    for job_id in MACOS_BRIDGE_JOBS:
-        mutant = with_condition(job_id, "outputs.rust-changed ==", "outputs.rust ==")
-        found = [gap for gap in untested_gaps(mutant) if gap.startswith(f"{job_id} ")]
-        check(f"{job_id} reading `rust` in the queue alone is reported", bool(found), f"{untested_gaps(mutant)}")
 
     # Each path group, dropped from the clause that routes it.
     python_pr = "python (bindings/python/pyproject.toml), pull_request"
@@ -11708,28 +11697,14 @@ def check_macos_bridge_mutants(doc: dict) -> None:
         found, detail = reported(mutant, fragment)
         check(f"{job_id} without its {clause} clause is reported", found, detail)
 
-    # Each path group, dropped from the filter that routes it.
+    # Each path group, dropped from the filter that routes it. `rust` selects every crate, so
+    # only the paths outside crates/ depend on the other two filters.
     for label, patterns, fragment in (
-        (
-            "the uniffi path dropped from the swift filter",
-            {"swift": "crates/scp-ffi/uniffi/**"},
-            "uniffi (crates/scp-ffi/uniffi/src/lib.rs), pull_request",
-        ),
-        (
-            "the common path dropped from the swift and python filters",
-            {"swift": "crates/scp-ffi/common/**", "python": "crates/scp-ffi/common/**"},
-            "common (crates/scp-ffi/common/src/lib.rs), pull_request",
-        ),
         ("bindings/swift dropped from the swift filter", {"swift": "bindings/swift/**"}, swift_pr),
         (
             "bindings/python dropped from the python filter",
             {"python": "bindings/python/**"},
             python_pr,
-        ),
-        (
-            "the PyO3 bridge path dropped from the python filter",
-            {"python": "crates/scp-ffi/src/**"},
-            "pyo3 (crates/scp-ffi/src/lib.rs), pull_request",
         ),
     ):
         mutant = copy.deepcopy(doc)
@@ -16952,9 +16927,95 @@ def run_uniffi_bindgen_script(inputs: Inputs) -> None:
     check_uniffi_bindgen_script()
 
 
+# The workflows a pull request or the merge queue waits for.
+BOUNDED_GIT_WORKFLOWS = {
+    "ci.yml",
+    "docs.yml",
+    "crate-snapshot.yml",
+    "codeql.yml",
+    "toolchain-parity.yml",
+}
+BOUNDED_GIT_STEP = "Bound the checkout's git fetch"
+
+
+def check_bounded_git(documents: list[tuple[Path, dict]]) -> None:
+    """Every Linux checkout has its fetch bounded, and the bound retries a silent fetch."""
+    scripts = set()
+    for path, doc in documents:
+        if path.name not in BOUNDED_GIT_WORKFLOWS:
+            continue
+        unbounded = []
+        for job_id, job in sorted(doc["jobs"].items()):
+            if re.match(r"macos|windows", str(job.get("runs-on", ""))):
+                continue
+            steps = job.get("steps", [])
+            for index, step in enumerate(steps):
+                if not str(step.get("uses", "")).startswith("actions/checkout@"):
+                    continue
+                before = steps[index - 1] if index else {}
+                if before.get("name") == BOUNDED_GIT_STEP:
+                    scripts.add((before["run"], before["env"]["BOUNDED_GIT"]))
+                else:
+                    unbounded.append(job_id)
+        check(
+            f"{path.name} bounds the git fetch of every Linux checkout",
+            not unbounded,
+            f"no `*bounded-git` step directly before the checkout in {unbounded}",
+        )
+    check("the workflows share one bounded-git script", len(scripts) == 1, str(len(scripts)))
+    if len(scripts) != 1:
+        return
+    # A stub git that hangs for its first $HANGS fetches, and a limit of 1 s for 15.
+    install, wrapper_text = scripts.pop()
+    stub = (
+        "#!/bin/bash\n"
+        '[ "$1" = version ] && exit 0\n'
+        'echo "$*" >> "$CALLS"\n'
+        '[ "$(wc -l < "$CALLS")" -gt "$HANGS" ] || exec sleep 3\n'
+        'exit "$STATUS"\n'
+    )
+    shallow = ["fetch", "--no-recurse-submodules", "--depth=1", "origin"]
+    for label, hangs, status, arguments, calls, expected in (
+        ("runs a healthy fetch once", 0, 0, shallow, 1, 0),
+        ("starts a silent fetch again", 1, 0, shallow, 2, 0),
+        ("lets the third attempt run unbounded", 3, 0, shallow, 3, 0),
+        ("passes a failed fetch's status on", 0, 128, shallow, 1, 128),
+        ("leaves other git commands unbounded", 1, 0, ["fetch", "origin"], 1, 0),
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            (root / "bin/git").write_text(stub, encoding="utf-8")
+            (root / "bin/git").chmod(0o755)
+            environment = {
+                "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+                "BOUNDED_GIT": wrapper_text.replace("limit=15", "limit=1"),
+                "RUNNER_OS": "Linux",
+                "RUNNER_TEMP": directory,
+                "GITHUB_PATH": str(root / "path"),
+                "CALLS": str(root / "calls"),
+                "HANGS": str(hangs),
+                "STATUS": str(status),
+            }
+            subprocess.run(["bash", "-e", "-c", install], env=environment, check=True)
+            wrapper = Path((root / "path").read_text(encoding="utf-8").strip()) / "git"
+            subprocess.run([wrapper, "version"], env=environment, check=True)
+            result = subprocess.run(
+                [wrapper, *arguments], env=environment, capture_output=True, text=True
+            )
+            made = len((root / "calls").read_text(encoding="utf-8").splitlines())
+            check(
+                f"bounded-git {label}",
+                (result.returncode, made) == (expected, calls)
+                and wrapper.is_symlink() == (arguments == shallow),
+                f"exit {result.returncode}, {made} fetches, {result.stderr!r}",
+            )
+
+
 def run_timeout(inputs: Inputs) -> None:
     documents = inputs.documents
     print("timeout — every job in every workflow bounds its own runtime")
+    check_bounded_git(documents)
     for path, doc in documents:
         # .github/actions/rust-cache digests cache-warm.yml into every cargo cache key, so
         # adding the two lines there would make every cache compile again.
@@ -17508,7 +17569,7 @@ def run_main_only_writers(inputs: Inputs) -> None:
 
 def run_macos_bridges(inputs: Inputs) -> None:
     workflow = inputs.workflow
-    print("macos-bridges — a pull request runs the macOS bridge jobs only on their paths")
+    print("macos-bridges — a pull request runs every macOS bridge job its queue run would")
     check_untested_outputs(workflow)
     check_macos_bridges_follow_their_paths(workflow)
     check_macos_bridge_mutants(workflow)
@@ -17849,19 +17910,16 @@ def run_zero_test(inputs: Inputs) -> None:
 def run_rust_fanout(inputs: Inputs) -> None:
     jobs = inputs.jobs
     rust_pr = SCENARIOS["rust-only, pull_request"]
-    rust_merge = SCENARIOS["rust-only, merge_group"]
     print("rust-fanout — a Rust-only change runs binding test jobs")
     # SCENARIOS says each job below runs on a Rust-only change, so reporting it
     # `skipped` must reach an aggregate as one named failure. Narrowing that
     # job's `if:` in ci.yml back to its own binding directory makes an aggregate
-    # accept that skip, which drops this assertion's exit code to 0. A Rust-only
-    # pull request skips swift-build-test, so its case reads the merge_group run,
-    # where the `rust` clause still selects it.
+    # accept that skip, which drops this assertion's exit code to 0.
     for job_id, scenario in (
         ("python-test", rust_pr),
         ("typescript-check", rust_pr),
         ("kotlin-test", rust_pr),
-        ("swift-build-test", rust_merge),
+        ("swift-build-test", rust_pr),
     ):
         needs = build_needs(jobs, scenario)
         needs[job_id]["result"] = "skipped"
@@ -17879,20 +17937,22 @@ def run_macos_bridge_verdicts(inputs: Inputs) -> None:
     rust_merge = SCENARIOS["rust-only, merge_group"]
     python_pr = SCENARIOS["python-only, pull_request"]
     print("macos-bridges — the aggregate judges a macOS bridge skip by event and path")
-    # A Rust-only pull request skips the four macOS bridge jobs and passes. The
-    # same skip fails a Rust-only merge_group run and a swift pull request, and
-    # the python pull request fails on a skip of each of its three; each failure
-    # names the job, so a verdict reached for another reason does not satisfy it.
-    needs = build_needs(jobs, rust_pr)
+    # A skip of any of the four fails a Rust-only pull request, a Rust-only merge_group run
+    # and a swift pull request, and the python pull request fails on a skip of each of its
+    # three; each failure names the job, so a verdict reached for another reason does not
+    # satisfy it. A merge_group run whose files a green run tested passes without them.
+    tested = SCENARIOS["rust-tested, merge_group"]
+    needs = build_needs(jobs, tested)
     check(
-        "Rust-only pull request reports every macOS bridge job skipped",
+        "a tested Rust-only merge_group run reports every macOS bridge job skipped",
         all(needs[job_id]["result"] == "skipped" for job_id in MACOS_BRIDGE_JOBS),
         f"{ {job_id: needs[job_id] for job_id in MACOS_BRIDGE_JOBS} }",
     )
-    code, out = run_aggregate(needs, rust_pr.event)
-    check("Rust-only pull request, macOS bridge jobs skipped -> exit 0", code == 0, out)
+    code, out = run_aggregate(needs, tested.event)
+    check("a tested Rust-only merge_group run, macOS bridge jobs skipped -> exit 0", code == 0, out)
     swift_pr = SCENARIOS["swift-and-typescript, pull_request"]
     for scenario, selected in (
+        (rust_pr, MACOS_BRIDGE_JOBS),
         (rust_merge, MACOS_BRIDGE_JOBS),
         (swift_pr, MACOS_BRIDGE_JOBS),
         (python_pr, ("bridge-parity-swift", "pyo3-module-macos", "xcframework")),

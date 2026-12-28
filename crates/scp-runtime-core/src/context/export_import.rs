@@ -3007,7 +3007,7 @@ mod tests {
     /// re-open the spend / rate window the counter exists to close.
     #[test]
     fn caveat_counters_persistence_roundtrips_value_stable() {
-        use crate::trust::caveat_counters::CaveatCounters;
+        use scp_protocol::trust::caveat_counters::CaveatCounters;
 
         let mut snapshot = test_snapshot("ctx-caveat-counters-roundtrip");
         snapshot.caveat_counters.insert(
@@ -3045,7 +3045,7 @@ mod tests {
     /// caller's consumed-capacity accounting to a pre-join observer.
     #[test]
     fn strip_snapshot_for_public_drops_caveat_counters() {
-        use crate::trust::caveat_counters::CaveatCounters;
+        use scp_protocol::trust::caveat_counters::CaveatCounters;
 
         let mut snapshot = test_snapshot("ctx-caveat-counters-strip");
         snapshot.caveat_counters.insert(

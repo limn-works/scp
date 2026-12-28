@@ -1737,6 +1737,26 @@ impl ScpClient {
         Ok(events)
     }
 
+    /// Buffers `events` as if this client had received them, so a test reaches a
+    /// full receive buffer without a message for every event in it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::UnknownContext`] when this client holds no context
+    /// `context_id`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn buffer_events_for_testing(
+        &mut self,
+        context_id: &str,
+        events: impl IntoIterator<Item = ContextEvent>,
+    ) -> Result<(), ClientError> {
+        let context = self.context_mut(context_id)?;
+        for event in events {
+            context.push_event(event);
+        }
+        Ok(())
+    }
+
     /// Closes and removes `context_id`, destroying its crypto state.
     ///
     /// Destroying the MLS group releases the group key schedule, after which no

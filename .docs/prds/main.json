@@ -2179,18 +2179,18 @@
         "`OutletInterface` struct with fields: source_context (ContextId — context exposing the outlet), target_context (ContextId — context consuming the outlet), outlet_id (OutletId — which outlet is exposed), rate_limit (Option<RateLimit> — calls per time window), approved_by_source (bool — source context opted in), approved_by_target (bool — target context opted in)",
         "`expose_outlet(context: &ContextHandle, outlet_id: &OutletId, to_context: &ContextId) -> Result<OutletInterface, OutletError>` initiates a outlet interface proposal from the source context; requires admin capability",
         "`accept_outlet_interface(context: &ContextHandle, interface: &OutletInterface) -> Result<(), OutletError>` target context accepts the interface; requires admin capability; both approved_by_source and approved_by_target must be true before calls are permitted",
-        "`invoke_cross_context(source_context: &ContextHandle, interface: &OutletInterface, input: serde_json::Value, invoker_did: &DID) -> Result<serde_json::Value, OutletError>` invokes a outlet across context boundaries; source context governance checks outbound; target context governance checks inbound; both event logs record the call with provenance",
+        "A cross-context outlet call runs only as the cross-context saga (`Supervisor::start_cross_context_outlet_invocation_saga`, `Supervisor::start_cross_context_streaming_outlet_invocation_saga`; spec 06 §6.2.4): source context governance checks outbound at Prepare-A; target context governance checks inbound at Prepare-B; both event logs record the call with provenance",
         "Rate limiting enforced per interface",
         "Unit test: expose_outlet requires admin capability",
-        "Unit test: invoke_cross_context fails when only one side has approved",
-        "Unit test: rate limiting rejects calls beyond limit",
-        "Unit test: both event logs record the cross-context call with provenance"
+        "Test: a cross-context saga over an interface the target never accepted is refused before any reservation (`xctx_streaming_saga_refuses_an_interface_the_target_never_accepted`)",
+        "Test: rate limiting rejects calls beyond limit (`prepare_a_rejects_when_per_interface_rate_budget_exhausted`)",
+        "Test: both event logs record the cross-context call with provenance (`xctx_streaming_saga_paid_drive_ac1_ac3_ac5_ac6`)"
       ],
       "actionItems": [
         "Create `crates/scp-core/context/outlets/interface.rs` with OutletInterface struct, RateLimit type",
         "Implement expose_outlet: admin capability check, interface proposal creation with approved_by_source = true",
         "Implement accept_outlet_interface: admin capability check on target, set approved_by_target = true",
-        "Implement invoke_cross_context: bidirectional governance check, outlet invocation, dual event log recording with provenance",
+        "Run cross-context calls as the cross-context saga: bidirectional governance check, outlet invocation, dual event log recording with provenance",
         "Implement per-interface rate limiting with time-window tracking",
         "Write unit tests for bidirectional approval, rate limiting, and dual event logging"
       ],
@@ -6599,11 +6599,16 @@
       "gate": "gate-6",
       "priority": "P2",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
-        "bindings/kotlin/src/main/kotlin/works/limn/scp/lifecycle/LifecycleManager.kt"
+        "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/ContextLifecycle.kt",
+        "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/ScpViewModel.kt",
+        "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/ContextLifecycleTest.kt",
+        "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/ScpViewModelTest.kt",
+        "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/ScpViewModelShutdownTest.kt",
+        "bindings/kotlin/README.md"
       ],
-      "description": "Implement LifecycleOwner-aware cleanup of SCP resources for the Kotlin SDK. SCP connections, MLS state, and streaming subscriptions must be tied to Android lifecycle events to prevent resource leaks when activities/fragments are destroyed.",
+      "description": "Implement LifecycleOwner-aware cleanup of SCP resources for the Kotlin SDK. SCP connections, MLS state, and streaming subscriptions must be tied to Android lifecycle events to prevent resource leaks when activities/fragments are destroyed.\n\nCorrection: the story named one `lifecycle/LifecycleManager.kt` LifecycleObserver under `bindings/kotlin/src/`, a path the two-module layout does not have. ADR-028's Decision places Android lifecycle integration in the `scp-kt-android` artifact as two pieces, and the files list now names them: `asLifecycleFlow(owner, minActiveState)` in `ContextLifecycle.kt` scopes a stream's collection to a `LifecycleOwner` through `flowWithLifecycle`, which cancels the collection below `minActiveState` and ends it at `DESTROYED`, so a `callbackFlow` subscription is released then; `ScpViewModel` in `ScpViewModel.kt` leaves every tracked context and then shuts down the `SCP` instance it holds in `scpInstance` when the ViewModel is cleared, which Android does when its Activity or Fragment is destroyed and not recreated. The ON_STOP behavior is configured by `minActiveState`: `STARTED`, the default, releases a stream's subscription at ON_STOP and opens a new one at ON_START, and `CREATED` keeps it through ON_STOP.",
       "acceptanceCriteria": [
         "SCP resources (connections, streams, subscriptions) tied to LifecycleOwner",
         "Resources cleaned up automatically on lifecycle ON_DESTROY",
@@ -6649,11 +6654,12 @@
       "gate": "gate-6",
       "priority": "P2",
       "severity": "minor",
-      "status": "pending",
+      "status": "done",
       "files": [
-        "bindings/kotlin/src/main/kotlin/works/limn/scp/compose/StateHolders.kt"
+        "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/compose/StateHolders.kt",
+        "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/compose/StateHoldersTest.kt"
       ],
-      "description": "Implement Jetpack Compose integration for the Kotlin SDK. State holders and remember patterns that expose SCP state as Compose-observable state. Mirrors SwiftUI integration patterns from ADR-026.",
+      "description": "Implement Jetpack Compose integration for the Kotlin SDK. State holders and remember patterns that expose SCP state as Compose-observable state. Mirrors SwiftUI integration patterns from ADR-026.\n\nCorrection: the story named `compose/StateHolders.kt` under `bindings/kotlin/src/`, a path the two-module layout does not have; ADR-028 places the Compose state holders in the `scp-kt-android` artifact, at the path the files list now names.",
       "acceptanceCriteria": [
         "Compose state holders expose SCP context state as observable State<T>",
         "remember-based patterns for SCP resource scoping within Composable functions",
@@ -10320,11 +10326,21 @@
         "SCP-224"
       ],
       "files": [
-        "crates/scp-core/src/context/broadcast.rs",
-        "crates/scp-core/src/context/mod.rs",
         "crates/scp-protocol/src/context/broadcast/mod.rs",
-        "crates/scp-runtime-broadcast/src/helpers.rs",
         "crates/scp-protocol/src/context/roles.rs",
+        "crates/scp-protocol/src/context/params/wire/tests.rs",
+        "crates/scp-runtime-broadcast/src/helpers.rs",
+        "crates/scp-runtime-broadcast/src/handler.rs",
+        "crates/scp-runtime-core/src/context/actor/class_s.rs",
+        "crates/scp-runtime-governance/src/helpers.rs",
+        "crates/scp-runtime/tests/event_log_leaves.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-runtime-core/src/context/actor/mod.rs",
+        "crates/scp-runtime/tests/governance_integration.rs",
+        "crates/scp-runtime/tests/supervisor_tests.rs",
+        "crates/scp-runtime/tests/class_s_tests.rs",
+        "crates/scp-testing/tests/integration/context_lifecycle.rs",
+        "crates/scp-event-log/src/payload.rs",
         "bindings/python/scp_sdk/types.py",
         "bindings/swift/Sources/SCP/Governance.swift",
         "bindings/typescript/src/types.ts",
@@ -10333,13 +10349,13 @@
         "bindings/swift/Tests/SCPTests/TypesTests.swift",
         "bindings/typescript/tests/types.test.ts"
       ],
-      "description": "With broadcast key lifecycle implemented (SCP-224), this story adds subscriber registration (§5.14.3), open vs. gated admission (§5.14.4), broadcast-specific blocking via sender key revocation (§5.14.8), broadcast capabilities and routing (§5.14.6, §5.14.9), and an integration test proving end-to-end: author publishes, N subscribers receive. Module-level implementation is complete: subscribe, unsubscribe, publish with capability enforcement, block, key request, and integration tests all pass. ContextManager wiring is in progress (separate PR). Registration follows `05-contexts.md` §5.14.3: a subscriber sends an identity-signed `SubscriberRegistration`, published to the context's `routing_id`; author SDKs process registrations and respond with the current broadcast key through the pull-based key protocol; and each author records the registration in its own subscriber registry, which no event-log leaf and no authors-group Commit records. A running context accepts a subscriber link (`05-contexts.md` §5.16.7, mode 0x03) only for an admitted subscriber; the specs do not say which party admits a subscriber or how a running context learns of the admission, so this story asserts neither, and `00-open-questions.md` \"Who admits a broadcast subscriber\" holds both.",
+      "description": "With broadcast key lifecycle implemented (SCP-224), this story adds subscriber registration (§5.14.3), open vs. gated admission (§5.14.4), broadcast-specific blocking via sender key revocation (§5.14.8), broadcast capabilities and routing (§5.14.6, §5.14.9), and an integration test proving end-to-end: author publishes, N subscribers receive. Module-level implementation is complete: subscribe, unsubscribe, publish with capability enforcement, block, key request, and integration tests all pass. The Supervisor reaches subscribe, unsubscribe, block and key request through `dispatch_broadcast_command`, the actor mailbox and `crates/scp-runtime-broadcast/src/handler.rs`. Registration follows `05-contexts.md` §5.14.3: a subscriber sends an identity-signed `SubscriberRegistration`, published to the context's `routing_id`; author SDKs process registrations and respond with the current broadcast key through the pull-based key protocol; and each author records the registration in its own subscriber registry, which no event-log leaf and no authors-group Commit records. A running context accepts a subscriber link (`05-contexts.md` §5.16.7, mode 0x03) only for an admitted subscriber; the specs do not say which party admits a subscriber or how a running context learns of the admission, so this story asserts neither, and `00-open-questions.md` \"Who admits a broadcast subscriber\" holds both. Open: the first criterion's subscriber side. The subscriber that signs and publishes a `SubscriberRegistration` holds no context actor, and no client on main publishes a non-member's record at a context's `routing_id`; until that client exists, the author side records a registration its SDK hands it and answers key requests through `broadcast_handle_key_request`.",
       "acceptanceCriteria": [
         "`subscribe_broadcast(context_id, subscriber_did)` publishes an identity-signed `SubscriberRegistration` (`subscriber_did`, `wrapping_pubkey`, `ucan` for a gated context, `timestamp`, `signature`) to the context's `routing_id`; an author SDK that processes it records it in its own subscriber registry and responds with its current broadcast key through the pull-based key protocol, and returns the current author key epoch (`05-contexts.md` §5.14.3)",
         "No subscriber leaf (`05-contexts.md` §5.14.3 and §5.14.10, ADR-066 decision 38 amendment): `subscribe_broadcast` emits no `MemberJoined` event with role `subscriber` and returns no event for the caller to append; `SubscriptionResult` carries no `event` field; registration is recorded in the author's own subscriber registry, which the author reads before it answers a key request; the test that asserts a `MemberJoined` with role `subscriber` is replaced by one asserting that a subscription appends no event-log leaf and adds the subscriber to the author's registry",
         "Open broadcast: any identifier can subscribe without UCAN per §5.14.4",
         "Gated broadcast: subscription requires valid UCAN with MessagesRead capability per §5.14.4",
-        "block_broadcast_author(author_did) revokes sender key, preventing decryption of future messages per §5.14.8",
+        "`BroadcastContext::block_author(author_did)`, reached through a governance `RevokeAccess { did, access: Write }` because no standalone API removes an author (`05-contexts.md` §5.14.8, \"Author removal\"), removes the author from the member list and records `MemberLeft [did, the role before the Commit]` before the action's `GovernanceActionExecuted` leaf (`05-contexts.md` §5.14.13, \"Authors join and leave by governance\"), and destroys the author's broadcast key, so `publish` returns `PermissionDenied` and subscribers decrypt no message from that author after the block",
         "Broadcast capabilities enforce MessagesWrite restricted to authors, MessagesRead open to subscribers per §5.14.9",
         "Integration test: author publishes message, 3 subscribers receive and decrypt successfully",
         "Integration test: blocked author's subsequent messages are undecryptable by subscribers",
@@ -10359,9 +10375,9 @@
         "Implement subscribe_broadcast(context_id, subscriber_did) that registers subscriber and returns current author key epoch",
         "Implement open vs. gated admission logic per §5.14.4 (UCAN MessagesRead check for gated mode)",
         "Implement unsubscribe_broadcast(context_id, subscriber_did) that removes subscriber",
-        "Implement block_broadcast_author(author_did) that revokes sender key per §5.14.8",
+        "Remove an author through governance `RevokeAccess { did, access: Write }`, which calls `BroadcastContext::block_author`, destroys the author's broadcast key, removes the author from the member list and writes its `MemberLeft` leaf before `GovernanceActionExecuted` per §5.14.8",
         "Enforce MessagesWrite restricted to authors, MessagesRead open to subscribers per §5.14.9",
-        "Wire ContextManager integration for subscribe/unsubscribe/block operations",
+        "Wire Supervisor `dispatch_broadcast_command` for subscribe/unsubscribe/block operations",
         "Add integration test: author publishes, 3 subscribers receive and decrypt",
         "Add integration test: blocked author's subsequent messages are undecryptable"
       ],

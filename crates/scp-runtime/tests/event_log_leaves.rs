@@ -194,6 +194,86 @@ async fn subscribe_bob(manager: &Arc<Supervisor>, ctx_id: &str) {
         .expect("subscribe bob succeeds");
 }
 
+/// Whether the author's registry in `ctx_id` holds bob.
+async fn bob_is_registered(manager: &Arc<Supervisor>, ctx_id: &str) -> bool {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    manager
+        .dispatch_broadcast_command(BroadcastCommand::IsBroadcastSubscriber {
+            context_id: ctx_id.to_owned(),
+            did: bob().0,
+            reply: tx,
+        })
+        .await
+        .expect("dispatch IsBroadcastSubscriber");
+    rx.await
+        .expect("is-subscriber reply")
+        .expect("is-subscriber succeeds")
+}
+
+// ===========================================================================
+// Test 0: a subscription is recorded in the author's registry only
+// ===========================================================================
+
+/// A broadcast subscribe appends no event-log leaf and adds bob to the
+/// author's own subscriber registry, and neither it nor the unsubscribe puts
+/// bob on the roster or assigns him a role (spec 05 §5.14.3, §5.14.10,
+/// §5.6.1; ADR-066 decision 38 amendment). The production path runs:
+/// supervisor dispatch, actor mailbox, broadcast handler.
+#[tokio::test]
+async fn subscribe_and_unsubscribe_append_no_leaf_and_assign_no_role() {
+    let manager = new_manager();
+    let ctx_id = "subscribe-appends-no-leaf";
+
+    manager
+        .create_context(ctx_id.into(), broadcast_params(), alice(), None, Vec::new())
+        .await
+        .expect("create broadcast context");
+    let ctx_bytes = scp_protocol::context::context_id_bytes(ctx_id);
+    let leaf_count = || {
+        manager
+            .event_log_entries(&ctx_bytes)
+            .expect("event_log_entries Ok")
+            .expect("event log exists for active context")
+            .len()
+    };
+    let before = leaf_count();
+
+    subscribe_bob(&manager, ctx_id).await;
+    assert_eq!(leaf_count(), before, "a subscription appends no leaf");
+    assert!(
+        bob_is_registered(&manager, ctx_id).await,
+        "the author's registry holds bob"
+    );
+    assert!(
+        !manager.is_member(ctx_id, bob().as_ref()).await,
+        "a subscriber takes no roster entry"
+    );
+    assert!(
+        manager.member_role(ctx_id, bob().as_ref()).await.is_none(),
+        "a subscriber holds no role"
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    manager
+        .dispatch_broadcast_command(BroadcastCommand::UnsubscribeBroadcast {
+            payload: Box::new(UnsubscribeBroadcastPayload {
+                context_id: ctx_id.to_owned(),
+                subscriber_did: bob(),
+                rotate_keys: false,
+            }),
+            reply: tx,
+        })
+        .await
+        .expect("dispatch UnsubscribeBroadcast");
+    rx.await
+        .expect("unsubscribe reply")
+        .expect("unsubscribe succeeds");
+    assert_eq!(leaf_count(), before, "an unsubscribe appends no leaf");
+    assert!(!bob_is_registered(&manager, ctx_id).await);
+    assert!(!manager.is_member(ctx_id, bob().as_ref()).await);
+    assert!(manager.member_role(ctx_id, bob().as_ref()).await.is_none());
+}
+
 // ===========================================================================
 // Test 1: block_broadcast_subscriber emits MemberBlocked + KeyEpochAdvance
 // ===========================================================================
@@ -298,8 +378,9 @@ async fn block_subscriber_emits_key_epoch_advance_leaf() {
 /// Unsubscribing with `rotate_keys = true` rotates every author's broadcast
 /// key (forward secrecy: the departing subscriber cannot decrypt future
 /// broadcasts).  Each rotation produces one `KeyEpochAdvance` leaf.  This
-/// test asserts a `MemberLeft` leaf AND at least one `KeyEpochAdvance` leaf
-/// are appended by `unsubscribe_broadcast`.
+/// test asserts that `unsubscribe_broadcast` appends at least one
+/// `KeyEpochAdvance` leaf and no `MemberLeft` leaf: a subscriber's departure
+/// is no log record (spec 05 §5.14.10).
 #[tokio::test]
 async fn unsubscribe_with_key_rotation_emits_key_epoch_advance_leaf() {
     let manager = new_manager();
@@ -313,7 +394,7 @@ async fn unsubscribe_with_key_rotation_emits_key_epoch_advance_leaf() {
     subscribe_bob(&manager, ctx_id).await;
 
     // Bob unsubscribes with key rotation requested.  The handler appends
-    // MemberLeft then one KeyEpochAdvance per rotated author.
+    // one KeyEpochAdvance per rotated author.
     let (tx, rx) = tokio::sync::oneshot::channel();
     let cmd = BroadcastCommand::UnsubscribeBroadcast {
         payload: Box::new(UnsubscribeBroadcastPayload {
@@ -347,12 +428,12 @@ async fn unsubscribe_with_key_rotation_emits_key_epoch_advance_leaf() {
         .expect("event_log_entries Ok")
         .expect("event log exists for active context");
 
-    // Assert MemberLeft leaf.
+    // A subscriber's departure is no log record (spec 05 §5.14.10).
     assert!(
-        entries
+        !entries
             .iter()
             .any(|e| e.event_type == EventType::MemberLeft),
-        "REGRESSION: MemberLeft leaf missing after unsubscribe_broadcast"
+        "unsubscribe_broadcast must append no MemberLeft leaf"
     );
 
     // Assert KeyEpochAdvance leaf — the best-effort append that must not
@@ -391,6 +472,88 @@ async fn unsubscribe_with_key_rotation_emits_key_epoch_advance_leaf() {
 }
 
 // ===========================================================================
+// Author removal: RevokeAccess { Write } of an author writes MemberLeft
+// ===========================================================================
+
+/// A governance `RevokeAccess { access: Write }` of a broadcast author
+/// removes the author from the authors group: the author leaves the member
+/// list, and the log holds `MemberLeft [did, the role before]` before the
+/// action's `GovernanceActionExecuted` leaf (spec 05 §5.14.8 "Author
+/// removal", §5.14.13 "Authors join and leave by governance").
+#[tokio::test]
+async fn author_removal_writes_member_left_before_the_executed_leaf() {
+    let manager = new_manager();
+    let ctx_id = "author-removal-member-left";
+    manager
+        .create_context(
+            ctx_id.into(),
+            broadcast_params_with_ban(),
+            alice(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("create broadcast context with MemberBan");
+    manager
+        .test_insert_member(ctx_id, bob(), "author")
+        .await
+        .expect("bob joins with the author role");
+    manager
+        .seed_broadcast_author(ctx_id, bob())
+        .await
+        .expect("bob holds a broadcast key");
+
+    let sk_alice = signing_key_for_did(&alice());
+    let (proposal, _events, _) = manager
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            GovernanceAction::RevokeAccess {
+                did: bob(),
+                access: AccessScope::Write,
+            }
+            .try_into()
+            .expect("a plain action"),
+            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice),
+        )
+        .await
+        .expect("propose RevokeAccess");
+    assert_eq!(
+        proposal.status,
+        scp_protocol::context::governance::ProposalStatus::Approved,
+        "SingleAdmin RevokeAccess must auto-execute"
+    );
+    assert!(!manager.is_member(ctx_id, bob().as_ref()).await);
+
+    let ctx_bytes = scp_protocol::context::context_id_bytes(ctx_id);
+    let entries = manager
+        .event_log_entries(&ctx_bytes)
+        .expect("event_log_entries Ok")
+        .expect("event log exists for active context");
+    let left: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.event_type == EventType::MemberLeft)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(left.len(), 1, "one MemberLeft leaf");
+    let payload = scp_event_log::payload::decode_payload::<
+        scp_event_log::payload::MembershipChangePayload,
+    >(&entries[left[0]].payload)
+    .expect("MembershipChangePayload decodes");
+    assert_eq!(payload.subject_did, bob().0);
+    assert_eq!(payload.role_name, "author");
+    let executed = entries
+        .iter()
+        .rposition(|e| e.event_type == EventType::GovernanceActionExecuted)
+        .expect("the executed leaf");
+    assert!(
+        left[0] < executed,
+        "MemberLeft precedes GovernanceActionExecuted"
+    );
+}
+
+// ===========================================================================
 // Test 3: execute_revoke (governance ban) emits KeyEpochAdvance per author
 // ===========================================================================
 
@@ -417,7 +580,8 @@ async fn governance_ban_emits_key_epoch_advance_per_author() {
         .await
         .expect("create broadcast context with MemberBan");
 
-    // Subscribe bob: execute_revoke checks membership, so bob must be a member.
+    // Subscribe bob: execute_revoke admits a DID the author's registry holds,
+    // although a subscriber takes no roster entry (spec 05 §5.14.3).
     subscribe_bob(&manager, ctx_id).await;
 
     // Alice proposes RevokeAccess for bob.  In SingleAdmin mode this
