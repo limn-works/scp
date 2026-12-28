@@ -10725,7 +10725,13 @@ def check_push_writer_mutants(live: dict) -> None:
                 )
         return rebuilt
 
-    test_writer = with_push_leg(doc, "rust-test", "all")
+    # rust-test itself restores no cargo cache, because nothing writes one its nightly
+    # reads, so its controls run against a copy with the step its Linux legs once had.
+    cached_test = copy.deepcopy(doc)
+    cached_test["jobs"]["rust-test"]["steps"].append(
+        {"uses": RUST_CACHE_ACTION, "with": {"shared-key": "workspace-debug", "save-if": False}}
+    )
+    test_writer = with_push_leg(cached_test, "rust-test", "all")
     macos_writer = with_push_leg(doc, "rust-test-macos", "all")
     clippy_writer = with_push_leg(
         doc,
@@ -10858,7 +10864,7 @@ def check_push_writer_mutants(live: dict) -> None:
 
     # An actions/cache key splits by `runs-on` only when it names the platform.
     for key, split in (("deps-${{ runner.os }}-v1", True), ("deps-v1", False)):
-        cached = with_os_axis(doc, "rust-test")
+        cached = with_os_axis(cached_test, "rust-test")
         job = cached["jobs"]["rust-test"]
         job["strategy"]["matrix"]["os"] = (
             "${{ fromJSON(github.event_name == 'push' && '[\"ubuntu-latest\"]' "

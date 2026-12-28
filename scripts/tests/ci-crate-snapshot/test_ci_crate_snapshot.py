@@ -222,7 +222,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 {"id": 5, "head_sha": "def", "conclusion": "cancelled"},
                 {"id": 4, "head_sha": "abc", "conclusion": None},
                 {"id": 3, "head_sha": "abc", "conclusion": "success", "event": "merge_group"},
-                {"id": 2, "head_sha": "old", "conclusion": "success"},
+                *({"id": older, "head_sha": "abc", "conclusion": "success"} for older in (2, *range(100, 110))),
             ]
             self.answer(200, json.dumps({"workflow_runs": runs}).encode())
         elif self.path.startswith("/repos/o/r/compare/abc...refs/heads/main?"):
@@ -231,6 +231,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(200, json.dumps({"artifacts": []}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/4/artifacts?"):
             uploaded = {"name": "crate-snapshot-test-app", "id": 5, "expired": False}
+            self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
+        elif self.path.startswith("/repos/o/r/actions/runs/2/artifacts?"):
+            uploaded = {"name": "crate-snapshot-retired", "id": 2, "expired": False}
             self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/3/artifacts?"):
             artifacts = [
@@ -297,7 +300,9 @@ class Locate(unittest.TestCase):
         server = GitHub(None)
         answer = run_script(server, ROOT, "locate")
         self.assertEqual(json.loads(answer.stdout), {"main": {"test-app": 5, "slow": 9}, "pull request": {}})
-        self.assertFalse([path for path in server.requests if "/runs/2/" in path])
+        # Run 3 uploaded every leg, so run 2 beside it gives nothing and no later batch is read.
+        self.assertIn("/repos/o/r/actions/runs/2/artifacts?per_page=100", server.requests)
+        self.assertFalse([path for path in server.requests if "/runs/109/" in path])
         self.assertIn("event=merge_group", server.requests[0])
 
     def test_a_run_of_a_commit_outside_main_is_refused(self):
@@ -319,7 +324,7 @@ class Locate(unittest.TestCase):
         server = GitHub(None)
         server.unreadable = "/repos/o/r/actions/runs/3/artifacts?"
         answer = run_script(server, ROOT, "locate")
-        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5}})
+        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "retired": 2}})
 
     def test_a_pull_request_and_its_queue_run_find_its_own_runs_archives(self):
         for ref in ("refs/pull/12/merge", "refs/heads/gh-readonly-queue/main/pr-12-0123abcd"):

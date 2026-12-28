@@ -98,6 +98,8 @@ MANIFEST = "ci-crate-snapshot.json"
 # Up to five queue entries build at once, and each failure starts the later ones again.
 RUNS_SEARCHED = 25
 PULL_REQUEST_RUNS_SEARCHED = 4
+# Runs whose archives `locate` lists side by side. The first batch usually holds a complete one.
+RUNS_AT_ONCE = 6
 DOWNLOAD_CONNECTIONS = 8
 DOWNLOAD_PART = 8 * 1024 * 1024
 # The two sources of an archive, as `locate` names them.
@@ -544,8 +546,8 @@ def newest_archives(runs: list[dict], accept: Callable[[dict], bool]) -> dict[st
     The search ends at a run whose every leg uploaded, which a crate-snapshot.yml run did
     when it succeeded; a ci.yml run uploads for the legs its change reached.
     """
-    found = {}
-    for run in runs:
+
+    def archives(run: dict) -> dict[str, int]:
         # One failed request costs the legs of one run and not those already found.
         try:
             artifacts = {
@@ -557,10 +559,17 @@ def newest_archives(runs: list[dict], accept: Callable[[dict], bool]) -> dict[st
                 raise ValueError(f"it built {run['head_sha']}, which this run may not reuse")
         except (OSError, ValueError, KeyError) as error:
             print(f"::warning::skipped workflow run {run['id']}: {error}", file=sys.stderr)
-            continue
-        found = artifacts | found
-        if run["conclusion"] == "success" and run.get("event") == "merge_group":
-            break
+            return {}
+        return artifacts
+
+    found: dict[str, int] = {}
+    with concurrent.futures.ThreadPoolExecutor(RUNS_AT_ONCE) as pool:
+        for first in range(0, len(runs), RUNS_AT_ONCE):
+            batch = runs[first : first + RUNS_AT_ONCE]
+            for run, artifacts in zip(batch, pool.map(archives, batch), strict=True):
+                found = artifacts | found
+                if artifacts and run["conclusion"] == "success" and run.get("event") == "merge_group":
+                    return found
     return found
 
 
@@ -598,11 +607,9 @@ def pull_request_archives() -> dict[str, int]:
     branch = urllib.parse.quote(head["ref"], safe="")
     query = f"runs?branch={branch}&event=pull_request&per_page={PULL_REQUEST_RUNS_SEARCHED}"
     # crate-snapshot.yml compiles for a pull request what ci.yml compiles only in the queue.
-    runs = [
-        run
-        for workflow in ("ci.yml", "crate-snapshot.yml")
-        for run in get(f"/actions/workflows/{workflow}/{query}")["workflow_runs"]
-    ]
+    paths = [f"/actions/workflows/{workflow}/{query}" for workflow in ("ci.yml", "crate-snapshot.yml")]
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        runs = [run for listed in pool.map(get, paths) for run in listed["workflow_runs"]]
     return newest_archives(
         sorted(runs, key=lambda run: run["created_at"], reverse=True),
         lambda run: (run["head_repository"] or {}).get("full_name") == repository,
@@ -611,14 +618,18 @@ def pull_request_archives() -> dict[str, int]:
 
 def locate() -> dict[str, dict[str, int]]:
     """The artifact id of each leg's archive from `main`, and from the pull request being tested."""
-    found = {}
-    for source, search in {MAIN: main_archives, PULL_REQUEST: pull_request_archives}.items():
+
+    def search(source: str, archives: Callable[[], dict[str, int]]) -> dict[str, int]:
         try:
-            found[source] = search()
+            return archives()
         except (OSError, ValueError, KeyError) as error:
             print(f"::warning::cannot list the compiled crates of {source}: {error}", file=sys.stderr)
-            found[source] = {}
-    return found
+            return {}
+
+    # Every job that compiles waits for this. One request at a time took 12 to 23 s.
+    sources = {MAIN: main_archives, PULL_REQUEST: pull_request_archives}
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        return dict(zip(sources, pool.map(search, sources, sources.values()), strict=True))
 
 
 def unchanged_files(
