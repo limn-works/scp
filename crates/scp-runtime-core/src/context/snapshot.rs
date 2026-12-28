@@ -148,7 +148,7 @@ pub fn persist_state_best_effort<'d, 'c>(
                 return;
             }
         };
-        if let Err(e) = deps.snapshot_writer.write(context_id, snapshot).await {
+        if let Err(e) = SnapshotWriter::write(deps, context_id, snapshot).await {
             scp_runtime_types::metrics::record_persistence_failure();
             tracing::warn!(
                 context_id = %context_id,
@@ -161,70 +161,56 @@ pub fn persist_state_best_effort<'d, 'c>(
 
 /// One actor's snapshot writer (ADR-049 §9).
 ///
-/// A task of its own writes each snapshot through the context persistence,
-/// one at a time, in the order the actor sent them, so the writes of one
-/// context never overtake each other. A caller that drops its future during a
-/// write does not cut that write off: it lands, and the actor's next write
-/// lands after it. Clones share the one task.
+/// Writes take one turn at a time, in the order callers asked for it (a
+/// one-permit FIFO semaphore), so the writes of one context never overtake
+/// each other. Each write runs on a task that holds the turn until the write
+/// returns, so a caller that drops its future during a write does not cut that
+/// write off: it lands, and the next write starts after it. A caller dropped
+/// before its turn writes nothing. The writer holds no store: each write
+/// goes to the actor's `ActorDeps::persistence`, so the two cannot name
+/// different stores, and no task outlives its write. Clones share the turn.
 #[derive(Clone)]
 pub struct SnapshotWriter {
-    requests: tokio::sync::mpsc::Sender<SnapshotWrite>,
+    turn: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
-/// One queued write and the channel its outcome goes back on.
-struct SnapshotWrite {
-    context_id: String,
-    snapshot: Box<crate::context::state::ContextSnapshot>,
-    landed: tokio::sync::oneshot::Sender<Result<(), String>>,
+impl Default for SnapshotWriter {
+    fn default() -> Self {
+        Self {
+            turn: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
 }
-
-/// Writes a [`SnapshotWriter`] queues before its sender waits.
-const SNAPSHOT_WRITE_QUEUE: usize = 16;
 
 impl SnapshotWriter {
-    /// Starts the writer task over `persistence`. It ends when the last
-    /// clone is dropped and the queue is drained.
-    #[must_use]
-    pub fn spawn(
-        persistence: std::sync::Arc<dyn crate::context::persistence::ContextPersistence>,
-    ) -> Self {
-        let (requests, mut queue) =
-            tokio::sync::mpsc::channel::<SnapshotWrite>(SNAPSHOT_WRITE_QUEUE);
-        tokio::spawn(async move {
-            while let Some(write) = queue.recv().await {
-                let landed = persistence
-                    .persist_context(&write.context_id, &write.snapshot)
-                    .await
-                    .map_err(|e| e.to_string());
-                let _ = write.landed.send(landed);
-            }
-        });
-        Self { requests }
-    }
-
-    /// Queues `snapshot` behind every earlier write and waits for it to land.
+    /// Waits for every earlier write to land, then writes `snapshot` of the
+    /// actor whose deps are `deps`.
     ///
     /// # Errors
     ///
-    /// The persistence error's text, or the writer's own when its task has
-    /// stopped.
+    /// The persistence error's text, or the writer's own when its write task
+    /// failed.
     pub async fn write(
-        &self,
+        deps: &ActorDeps,
         context_id: &str,
         snapshot: Box<crate::context::state::ContextSnapshot>,
     ) -> Result<(), String> {
-        let (landed, outcome) = tokio::sync::oneshot::channel();
-        self.requests
-            .send(SnapshotWrite {
-                context_id: context_id.to_owned(),
-                snapshot,
-                landed,
-            })
+        let turn = std::sync::Arc::clone(&deps.snapshot_writer.turn)
+            .acquire_owned()
             .await
-            .map_err(|_| "the snapshot writer has stopped".to_owned())?;
-        outcome
-            .await
-            .map_err(|_| "the snapshot writer stopped before the write finished".to_owned())?
+            .map_err(|_| "the snapshot writer is closed".to_owned())?;
+        let persistence = std::sync::Arc::clone(&deps.persistence);
+        let context_id = context_id.to_owned();
+        tokio::spawn(async move {
+            let landed = persistence
+                .persist_context(&context_id, &snapshot)
+                .await
+                .map_err(|e| e.to_string());
+            drop(turn);
+            landed
+        })
+        .await
+        .map_err(|e| format!("the snapshot write task failed: {e}"))?
     }
 }
 
@@ -299,8 +285,7 @@ async fn fail_closed_write(
     deps: &ActorDeps,
     context_id: &str,
 ) -> Result<(), ContextError> {
-    deps.snapshot_writer
-        .write(context_id, snapshot)
+    SnapshotWriter::write(deps, context_id, snapshot)
         .await
         .map_err(|e| {
             scp_runtime_types::metrics::record_persistence_failure();

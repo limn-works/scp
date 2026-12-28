@@ -248,9 +248,9 @@ async fn handle_subscribe_broadcast(
         }
         Err(_elapsed) => {
             // The timeout dropped a gated admission's persist, and the drop
-            // ran its compensation, so memory lists no subscriber. The write
-            // the persist started keeps running in the actor's one snapshot
-            // writer and lists the subscriber; this write lands after it
+            // ran its compensation, so memory lists no subscriber. A write the
+            // persist started keeps running in the actor's one snapshot writer
+            // and lists the subscriber; this write takes the next turn
             // (`ActorDeps::snapshot_writer`) and stores the compensated state, so
             // the stored snapshot a restore reads lists no subscriber. When
             // this write does not land, the refusal says so.

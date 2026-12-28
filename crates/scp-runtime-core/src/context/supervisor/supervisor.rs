@@ -4481,9 +4481,7 @@ impl Supervisor {
             mls,
             mls_storage,
             clock,
-            snapshot_writer: crate::context::snapshot::SnapshotWriter::spawn(Arc::clone(
-                &self.persistence,
-            )),
+            snapshot_writer: crate::context::snapshot::SnapshotWriter::default(),
             event_tx: self.event_tx_ref().cloned(),
             key_resolver,
             payment_adapter: self.payment_adapter_ref().map(Arc::clone),

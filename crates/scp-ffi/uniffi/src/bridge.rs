@@ -30084,7 +30084,12 @@ mod tests {
                     .encoded,
             );
         }
-        let required = "scp:ctx:ctx-test/outlet:call:calculator".to_owned();
+        let required = scp_core::context::outlets::invoke::outlet_invocation_capability(
+            "ctx-test",
+            "calculator",
+            scp_core::context::outlets::OutletKind::Action,
+        )
+        .to_string();
         let provider_with = |token: &str| McpUniFfiBridgeProvider {
             bi: Arc::downgrade(&bi),
             agent_did: agent.to_owned(),

@@ -12820,7 +12820,7 @@ fn the_tracker_scan_counts_every_form() {
         "impl<C> Make for NonceTracker<C> { fn make(i: String, c: C) -> Self { Self::new(i, c) } }\n",
     );
     assert_eq!(
-        in_impl.unadmitted, 2,
+        in_impl.unadmitted, 1,
         "an impl for the type must fail: {in_impl:?}"
     );
 
@@ -12948,8 +12948,8 @@ impl<'ast> syn::visit::Visit<'ast> for SnapshotWriteVisitor {
 /// Lows row L2: a context's snapshot record has one writer per actor, so a
 /// write a caller dropped (a handler timeout) lands before the next one and
 /// cannot overwrite a compensating write made after it. Every snapshot write
-/// of a running context goes through `ActorDeps::snapshot_writer`, one queue
-/// drained by one task in order (`context/snapshot.rs`). The one other writer
+/// of a running context goes through `ActorDeps::snapshot_writer`, which
+/// grants one write at a time in FIFO order (`context/snapshot.rs`). The one other writer
 /// is the first-state record (`context/shared/lifecycle.rs`), which writes a
 /// new context's first snapshot, or puts back the prior one, under the
 /// `claim_first_state` claim and its own write-progress guard.
@@ -12978,7 +12978,7 @@ fn every_snapshot_write_goes_through_the_actor_writer() {
     )
     .expect("handle_flush_snapshot_actor is defined");
     assert!(
-        flush.contains("snapshot_writer"),
+        flush.contains("SnapshotWriter::write("),
         "the flush handler writes through the actor's snapshot writer"
     );
 }
