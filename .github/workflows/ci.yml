@@ -722,6 +722,9 @@ jobs:
               # and every parity job, the Swift one included, starts on this filter.
               - 'tests/conformance/vectors/outlet_capability_parse.json'
             typescript:
+              # Jobs typescript-check and bridge-parity wait for their bridges with this script.
+              - 'scripts/ci-await-artifact.py'
+              - '.github/actions/artifact-service/**'
               - 'bindings/typescript/**'
               - 'crates/scp-ffi/napi/**'
               # scp-alloc is linked into every shipped artifact (its crate root
