@@ -40,10 +40,11 @@
 //! ADR-037 in `.docs/adrs/phase-2.md`.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
 
+use crate::delete_token::DeleteTokenStore;
 use crate::discovery::RelayTransportDiscovery;
 use crate::error::TransportError;
 use crate::heartbeat::SuppressionSuspected;
@@ -76,7 +77,7 @@ const QUIC_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3
 /// a dead/blocked QUIC port is not re-probed on every reconnect (spec §10.14.3
 /// item 4). The decision is internal — callers always receive a
 /// `Box<dyn TransportAdapter>`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TransportSelector {
     /// Relay URLs whose QUIC probe failed; QUIC is suppressed for these until
     /// [`clear_suppression`](Self::clear_suppression) is called (on the next
@@ -88,16 +89,22 @@ pub struct TransportSelector {
     /// `.well-known/scp` fetch (a discovery *refresh*) is exactly the point at
     /// which QUIC suppression for the relay is cleared (spec §10.14.3 item 4).
     discovery: RelayTransportDiscovery,
+    /// Where every adapter this selector connects keeps the delete token of
+    /// each PUBLISH it sends (ADR-004 operations 1 and 5).
+    delete_tokens: Arc<dyn DeleteTokenStore>,
 }
 
 impl TransportSelector {
     /// Creates a selector with no suppressed relays and an empty discovery
-    /// cache.
+    /// cache. Every adapter it connects, QUIC or WebSocket, keeps its delete
+    /// tokens in `delete_tokens`, whose production implementation persists
+    /// in the instance's storage.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(delete_tokens: Arc<dyn DeleteTokenStore>) -> Self {
         Self {
             quic_suppressed: Mutex::new(HashSet::new()),
             discovery: RelayTransportDiscovery::new(),
+            delete_tokens,
         }
     }
 
@@ -113,6 +120,7 @@ impl TransportSelector {
         Self {
             quic_suppressed: Mutex::new(HashSet::new()),
             discovery,
+            delete_tokens: Arc::new(crate::delete_token::TestDeleteTokenStore::new()),
         }
     }
 
@@ -226,6 +234,7 @@ impl TransportSelector {
             sourced,
             profile,
             crate::native::adapter::CoverTraffic::FromProfile,
+            Arc::clone(&self.delete_tokens),
         )
         .await?;
         let suppression = ws.take_suppression_receiver();
@@ -329,6 +338,7 @@ impl TransportSelector {
             bearer_token,
             profile,
             crate::native::adapter::CoverTraffic::FromProfile,
+            Arc::clone(&self.delete_tokens),
         )
         .await?;
         Ok(Box::new(ws))
@@ -386,7 +396,8 @@ impl TransportSelector {
             let lifecycle_profile = profile.copied().unwrap_or(TransportProfile::Desktop);
             let lifecycle = QuicLifecycleManager::new(lifecycle_profile, SessionTicketStore::new());
 
-            let connect = QuicAdapter::connect_url(relay_url, lifecycle);
+            let connect =
+                QuicAdapter::connect_url(relay_url, lifecycle, Arc::clone(&self.delete_tokens));
             match tokio::time::timeout(QUIC_PROBE_TIMEOUT, connect).await {
                 Ok(Ok(adapter)) => return Some(Box::new(adapter)),
                 Ok(Err(e)) => {
@@ -454,14 +465,16 @@ mod tests {
 
     #[test]
     fn no_advertised_transports_means_no_quic() {
-        let selector = TransportSelector::new();
+        let selector =
+            TransportSelector::new(Arc::new(crate::delete_token::TestDeleteTokenStore::new()));
         let s = sourced("wss://relay.example.com/scp/v1", RelayUrlSource::WellKnown);
         assert!(!selector.should_try_quic(&s, None));
     }
 
     #[test]
     fn advertised_without_quic_means_no_quic() {
-        let selector = TransportSelector::new();
+        let selector =
+            TransportSelector::new(Arc::new(crate::delete_token::TestDeleteTokenStore::new()));
         let s = sourced("wss://relay.example.com/scp/v1", RelayUrlSource::WellKnown);
         let list = vec!["websocket".to_owned(), "webtransport".to_owned()];
         assert!(!selector.should_try_quic(&s, Some(&list)));
@@ -469,7 +482,8 @@ mod tests {
 
     #[test]
     fn advertised_with_quic_on_tls_url_tries_quic() {
-        let selector = TransportSelector::new();
+        let selector =
+            TransportSelector::new(Arc::new(crate::delete_token::TestDeleteTokenStore::new()));
         let s = sourced("wss://relay.example.com/scp/v1", RelayUrlSource::WellKnown);
         let list = vec!["websocket".to_owned(), "quic".to_owned()];
         assert!(selector.should_try_quic(&s, Some(&list)));
@@ -477,7 +491,8 @@ mod tests {
 
     #[test]
     fn advertised_quic_case_insensitive() {
-        let selector = TransportSelector::new();
+        let selector =
+            TransportSelector::new(Arc::new(crate::delete_token::TestDeleteTokenStore::new()));
         let s = sourced("wss://relay.example.com/scp/v1", RelayUrlSource::WellKnown);
         let list = vec!["WebSocket".to_owned(), "QUIC".to_owned()];
         assert!(selector.should_try_quic(&s, Some(&list)));
@@ -485,7 +500,8 @@ mod tests {
 
     #[test]
     fn quic_advertised_but_plaintext_url_stays_websocket() {
-        let selector = TransportSelector::new();
+        let selector =
+            TransportSelector::new(Arc::new(crate::delete_token::TestDeleteTokenStore::new()));
         // ws:// (plaintext) cannot use QUIC even if advertised.
         let s = sourced("ws://127.0.0.1:9000/scp/v1", RelayUrlSource::DhtResolved);
         let list = vec!["websocket".to_owned(), "quic".to_owned()];
@@ -494,7 +510,8 @@ mod tests {
 
     #[test]
     fn suppressed_relay_skips_quic() {
-        let selector = TransportSelector::new();
+        let selector =
+            TransportSelector::new(Arc::new(crate::delete_token::TestDeleteTokenStore::new()));
         let s = sourced("wss://relay.example.com/scp/v1", RelayUrlSource::WellKnown);
         let list = vec!["websocket".to_owned(), "quic".to_owned()];
 
@@ -532,7 +549,8 @@ mod tests {
         let (_handle, addr) = server.start().await.unwrap();
         let url = format!("ws://{addr}/scp/v1");
 
-        let selector = TransportSelector::new();
+        let selector =
+            TransportSelector::new(Arc::new(crate::delete_token::TestDeleteTokenStore::new()));
         let s = sourced(&url, RelayUrlSource::DhtResolved);
 
         // No advertised transports → WebSocket only, no QUIC probe.
@@ -583,7 +601,8 @@ mod tests {
         // and asserting suppression via the probe helper directly below.
         let dead_quic_url = format!("wss://127.0.0.1:{}/scp/v1", ws_addr.port());
 
-        let selector = TransportSelector::new();
+        let selector =
+            TransportSelector::new(Arc::new(crate::delete_token::TestDeleteTokenStore::new()));
 
         // Drive the probe directly to assert the 3s-bounded fallback + the
         // suppression side effect without depending on a wss:// WS listener.

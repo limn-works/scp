@@ -101,6 +101,7 @@ async fn bound_publisher(relays: &[&Relay]) -> Result<Arc<TransportPushPublisher
             },
             None,
             CoverTraffic::Off,
+            scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
         )
         .await?;
         publisher.bind(relay.url, Arc::new(adapter))?;

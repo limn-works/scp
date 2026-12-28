@@ -943,7 +943,7 @@ mod tests {
 
     #[test]
     fn petname_map_insert_retrieve_reset() {
-        let core = CoreFields::new();
+        let core = CoreFields::new(crate::bridge_instance::tests::test_delete_tokens());
         let owner = "did:dht:zsingleton-pm-test";
 
         // Insert a petname map entry.
@@ -971,7 +971,7 @@ mod tests {
 
     #[test]
     fn handle_registry_insert_retrieve_reset() {
-        let core = CoreFields::new();
+        let core = CoreFields::new(crate::bridge_instance::tests::test_delete_tokens());
         let ctx = "singleton-hr-test-ctx";
 
         // Insert a handle.
@@ -1019,7 +1019,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_handle_querier_lookup_returns_results() {
-        let core = CoreFields::new();
+        let core = CoreFields::new(crate::bridge_instance::tests::test_delete_tokens());
         let ctx = "lhq-test-ctx-returns";
 
         // Register a handle.
@@ -1057,7 +1057,7 @@ mod tests {
     /// that a registry answered and held no entry.
     #[tokio::test]
     async fn local_handle_querier_reports_unavailable_when_context_not_found() {
-        let core = CoreFields::new();
+        let core = CoreFields::new(crate::bridge_instance::tests::test_delete_tokens());
         let querier = LocalHandleQuerier::new(&core);
         let error = querier
             .lookup_handle(&"nonexistent-ctx-xyz".to_owned(), "anyone", None)
@@ -1073,7 +1073,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_handle_querier_type_filter() {
-        let core = CoreFields::new();
+        let core = CoreFields::new(crate::bridge_instance::tests::test_delete_tokens());
         let ctx = "lhq-filter-test-ctx";
 
         // Register an identity handle.
@@ -1115,7 +1115,7 @@ mod tests {
     /// from an empty result vector meaning "nobody registered that handle".
     #[tokio::test]
     async fn local_handle_querier_domain_and_attestation_report_unavailable() {
-        let core = CoreFields::new();
+        let core = CoreFields::new(crate::bridge_instance::tests::test_delete_tokens());
         let querier = LocalHandleQuerier::new(&core);
 
         let domain_error = querier

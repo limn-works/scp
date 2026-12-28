@@ -13,6 +13,9 @@ took 43 s of a docs-only run, and running every test beside the few that read a 
         `passed=true` for `$GITHUB_OUTPUT` when every job's tests passed, and those jobs
         then skip. It exits 1 when one failed. It prints `passed=false` when a job has no
         archive or one cannot be fetched, and the jobs then compile and run their commands.
+        A job whose tests read none of the files the change edits has nothing to run, by the
+        filter that would select that job: `ci_gate_selftest.py` holds each filter to what
+        the tests read.
 
 SAME FILES. An archive's name holds a digest of the path, mode and git blob of every
 tracked file outside prose, so a change to a source, a manifest, the compiler pin, a
@@ -209,13 +212,30 @@ def fetched(name: str, into: Path) -> list[Program]:
         return []
 
 
-def run(root: Path, jobs: list[str]) -> int:
+def reads_a_change(workflow: Path, job: str, changed: list[str]) -> bool:
+    """Whether the ci.yml filter that selects the job lists one of the changed paths."""
+    import yaml  # noqa: PLC0415  `save` and `name` run where it is not installed
+
+    steps = yaml.safe_load(workflow.read_text())["jobs"]["changes"]["steps"]
+    filters = yaml.safe_load(next(step for step in steps if step.get("id") == "filter")["with"]["filters"])
+    for entry in filters[job.replace("rust-test-", "rust-", 1)]:
+        directory = entry.removesuffix("**")
+        if "*" in directory:
+            raise SystemExit(f"::error::cannot read the filter entry {entry}")
+        if any(path.startswith(directory) if entry != directory else path == entry for path in changed):
+            return True
+    return False
+
+
+def run(root: Path, workflow: Path, jobs: list[str]) -> int:
     root = root.resolve()
     started = time.monotonic()
+    changed = snapshot.changed_paths(root)
     # A change to anything else has no archive yet, and each lookup spends an API request.
-    if not snapshot.prose_only(root):
+    if changed is None or not all(map(is_prose, changed)):
         print("passed=false")
         return 0
+    jobs = [job for job in jobs if reads_a_change(workflow, job, changed)]
     names = [artifact_name(root, job) for job in jobs]
     with tempfile.TemporaryDirectory() as scratch, concurrent.futures.ThreadPoolExecutor() as pool:
         archives = list(pool.map(fetched, names, [Path(scratch, job) for job in jobs]))
@@ -231,7 +251,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("--root", type=Path, default=Path("."))
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("run").add_argument("--job", action="append", required=True, dest="jobs")
+    command = commands.add_parser("run")
+    command.add_argument("--job", action="append", required=True, dest="jobs")
+    command.add_argument("--workflow", type=Path, default=Path(".github/workflows/ci.yml"))
     for name in ("save", "name"):
         command = commands.add_parser(name)
         command.add_argument("--job", required=True)
@@ -244,7 +266,7 @@ def main() -> int:
     if given.command == "name":
         print(f"name={artifact_name(given.root, given.job)}")
         return 0
-    return run(given.root, given.jobs)
+    return run(given.root, given.workflow, given.jobs)
 
 
 if __name__ == "__main__":

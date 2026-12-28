@@ -25,7 +25,8 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use super::storage::{
-    BlobStorage, LifetimeFilter, QueryCursor, StorageError, StoredBlob, StoredLifetime,
+    BlobStorage, ClaimRedemption, ClaimedStore, LifetimeFilter, QueryCursor, StorageError,
+    StoredBlob, StoredLifetime,
 };
 
 /// Clock function type for timestamp injection (testing).
@@ -93,6 +94,23 @@ impl<S: BlobStorage + Clone> Clone for LocalBlobCache<S> {
 }
 
 impl<S: BlobStorage> LocalBlobCache<S> {
+    /// Tracks the row a store wrote, by its `blob_id`: a retained row is
+    /// not evictable, so a `blob_id` whose newest row is retained leaves
+    /// tracking. Then evicts while over the limit.
+    async fn track(&self, stored: &StoredBlob) -> Result<(), StorageError> {
+        {
+            let mut entries = self.entries.lock().await;
+            entries.retain(|e| e.blob_id != stored.blob_id);
+            if matches!(stored.lifetime, StoredLifetime::Ttl(_)) {
+                entries.push(CacheEntry {
+                    blob_id: stored.blob_id,
+                    stored_at: stored.stored_at,
+                });
+            }
+        }
+        self.evict_if_needed().await
+    }
+
     /// Creates a new `LocalBlobCache` wrapping the given storage with the
     /// specified maximum cache size.
     ///
@@ -187,23 +205,27 @@ impl<S: BlobStorage> BlobStorage for LocalBlobCache<S> {
             .store(routing_id, blob_id, recipient_hint, lifetime, blob)
             .await?;
 
-        // Update tracking: only a TTL blob is evictable.
-        {
-            let mut entries = self.entries.lock().await;
-            // Remove any existing entry with the same blob_id (overwrite case).
-            entries.retain(|e| e.blob_id != blob_id);
-            if matches!(lifetime, StoredLifetime::Ttl(_)) {
-                entries.push(CacheEntry {
-                    blob_id,
-                    stored_at: stored.stored_at,
-                });
-            }
-        }
-
-        // Evict if over the limit.
-        self.evict_if_needed().await?;
-
+        self.track(&stored).await?;
         Ok(stored)
+    }
+
+    async fn store_claimed(
+        &self,
+        routing_id: [u8; 32],
+        blob_id: [u8; 32],
+        recipient_hint: Option<[u8; 32]>,
+        ttl: u32,
+        blob: Vec<u8>,
+        claim: [u8; 32],
+    ) -> Result<ClaimedStore, StorageError> {
+        let claimed = self
+            .inner
+            .store_claimed(routing_id, blob_id, recipient_hint, ttl, blob, claim)
+            .await?;
+        if let ClaimedStore::Stored(row) = &claimed {
+            self.track(row).await?;
+        }
+        Ok(claimed)
     }
 
     async fn get(&self, blob_id: &[u8; 32]) -> Result<Option<StoredBlob>, StorageError> {
@@ -231,6 +253,28 @@ impl<S: BlobStorage> BlobStorage for LocalBlobCache<S> {
 
     async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
         self.inner.set_branches(blob_id, branches).await
+    }
+
+    async fn redeem_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: &[u8; 32],
+    ) -> Result<ClaimRedemption, StorageError> {
+        let redemption = self.inner.redeem_delete_claim(blob_id, claim).await?;
+        if redemption == ClaimRedemption::Deleted && self.inner.get(blob_id).await?.is_none() {
+            // The inner store deleted the last row of the blob with its last
+            // claim, so it leaves tracking as a `delete` does.
+            self.entries.lock().await.retain(|e| &e.blob_id != blob_id);
+        }
+        Ok(redemption)
+    }
+
+    async fn delete_claims(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StorageError> {
+        self.inner.delete_claims(routing_id, blob_id).await
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

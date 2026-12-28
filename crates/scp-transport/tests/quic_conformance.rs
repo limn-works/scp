@@ -12,9 +12,13 @@
 //! generated `#[tokio::test]`), but QUIC setup is inherently async, so the
 //! helper drives listener+client bring-up on a dedicated background runtime and
 //! hands back a connected adapter. See `test_support` for the full rationale.
+//! Each adapter keeps its delete tokens in a fresh in-memory store, so the
+//! `delete_removes_blob` step deletes the blob the adapter sent.
 
 #![cfg(feature = "quic")]
 
 use scp_transport::quic::test_support::conformance_quic_adapter;
 
-scp_testing::transport_conformance!(conformance_quic_adapter());
+scp_testing::transport_conformance!(conformance_quic_adapter(
+    scp_testing::delete_tokens::MemoryDeleteTokenStore::shared()
+));

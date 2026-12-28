@@ -587,3 +587,225 @@ async fn invoke_outlet_with_economy_rejects_insufficient_budget() {
         "Phase-1 budget rejection must roll back the velocity entry — got {v}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 3: an ancestor's amount_max_cumulative bounds every leaf beneath it.
+// ---------------------------------------------------------------------------
+
+const CHAIN_ROOT_ISSUER: &str = "did:dht:z6MkChainCounterRootIssuer";
+const CHAIN_INTERIOR: &str = "did:dht:z6MkChainCounterInterior";
+const CHAIN_AGENT: &str = "did:dht:z6MkChainCounterAgent";
+
+/// The signing keys of the three issuers in a root -> interior -> leaf chain.
+struct ChainKeys {
+    custody: scp_platform::testing::InMemoryKeyCustody,
+    root: scp_platform::traits::KeyHandle,
+    interior: scp_platform::traits::KeyHandle,
+    agent: scp_platform::traits::KeyHandle,
+}
+
+async fn chain_keys() -> ChainKeys {
+    use scp_platform::traits::{KeyCustody as _, KeyType};
+    let custody = scp_platform::testing::InMemoryKeyCustody::new();
+    let mut handles = Vec::with_capacity(3);
+    for _ in 0..3 {
+        handles.push(
+            custody
+                .generate_keypair(KeyType::Ed25519)
+                .await
+                .expect("an Ed25519 key"),
+        );
+    }
+    let [root, interior, agent]: [scp_platform::traits::KeyHandle; 3] =
+        handles.try_into().expect("three keys");
+    ChainKeys {
+        custody,
+        root,
+        interior,
+        agent,
+    }
+}
+
+/// A root `outlet_call:*` token carrying `caveats` (issuer -> interior) and
+/// its delegation (interior -> agent), both from the real mint and delegate.
+async fn capped_chain(
+    keys: &ChainKeys,
+    context_id: &str,
+    caveats: scp_core::trust::caveats::InvocationCaveats,
+) -> (
+    scp_core::crypto::ucan::UcanToken,
+    scp_core::crypto::ucan::UcanToken,
+) {
+    use scp_runtime_types::crypto::ucan::mint::{
+        DelegateParams, MintParams, delegate_ucan, mint_ucan,
+    };
+    let root = mint_ucan(
+        &MintParams {
+            issuer_did: CHAIN_ROOT_ISSUER,
+            issuer_key: &keys.root,
+            audience_did: CHAIN_INTERIOR,
+            context_id,
+            capabilities: &["outlet_call:*".to_owned()],
+            lifetime_secs: 3600,
+            not_before: None,
+            proofs: vec![],
+            facts: None,
+            key_scope: None,
+            signing_key_id: None,
+            ceiling: None,
+            caveats: Some(caveats),
+        },
+        &keys.custody,
+        &scp_clock::SystemClock,
+    )
+    .await
+    .expect("capped root mint");
+    let interior = delegate_ucan(
+        &DelegateParams {
+            parent_token: &root,
+            delegator_did: CHAIN_INTERIOR,
+            delegator_key: &keys.interior,
+            delegatee_did: CHAIN_AGENT,
+            attenuated_capabilities: &root.payload.att,
+            lifetime_secs: 1800,
+            facts: None,
+            key_scope: None,
+            signing_key_id: None,
+            ceiling: None,
+            caveats: None,
+        },
+        &keys.custody,
+        &scp_clock::SystemClock,
+    )
+    .await
+    .expect("interior delegation");
+    (root, interior)
+}
+
+/// Delegates a fresh leaf (agent -> `invoker`) under `interior` and invokes
+/// `echo` with it, building the caveat binding the way every bridge does:
+/// the leaf's own `nb` through `TokenNbCaveatResolver`, and its ancestors
+/// through `scp_ffi_common::invocation_caveat_binding` over the two proofs.
+async fn invoke_with_a_fresh_leaf(
+    sup: &Arc<Supervisor>,
+    context_id: &str,
+    keys: &ChainKeys,
+    invoker: &DID,
+    chain: &(
+        scp_core::crypto::ucan::UcanToken,
+        scp_core::crypto::ucan::UcanToken,
+    ),
+) -> Result<(), scp_protocol::context::ContextError> {
+    use scp_core::crypto::ucan::validate::CaveatResolver as _;
+    let (root, interior) = chain;
+    let leaf = scp_runtime_types::crypto::ucan::mint::delegate_ucan(
+        &scp_runtime_types::crypto::ucan::mint::DelegateParams {
+            parent_token: interior,
+            delegator_did: CHAIN_AGENT,
+            delegator_key: &keys.agent,
+            delegatee_did: invoker.as_ref(),
+            attenuated_capabilities: &interior.payload.att,
+            lifetime_secs: 900,
+            facts: None,
+            key_scope: None,
+            signing_key_id: None,
+            ceiling: None,
+            caveats: None,
+        },
+        &keys.custody,
+        &scp_clock::SystemClock,
+    )
+    .await
+    .expect("leaf delegation");
+    let caveats = scp_core::crypto::ucan::validate::TokenNbCaveatResolver
+        .resolve_caveats(&leaf)
+        .expect("the leaf inherits the root's caveats");
+    let binding = scp_ffi_common::invocation_caveat_binding(
+        &leaf,
+        caveats,
+        Some(&[root.encoded.clone(), interior.encoded.clone()]),
+    )
+    .expect("the chain resolves through its proofs");
+    let mut registry = OutletRegistry::new();
+    registry.insert(echo_outlet());
+    sup.invoke_outlet_with_economy(
+        context_id,
+        &registry,
+        &OutletId::from("echo"),
+        serde_json::json!({}),
+        invoker,
+        Some(&signed_spending_ucan_for(invoker)),
+        Some(binding),
+        None,
+        |input: serde_json::Value| async move { Ok::<serde_json::Value, String>(input) },
+    )
+    .await
+    .map(drop)
+}
+
+/// Spec 07 §7.3.8 "Caveat counters": a root's `amount_max_cumulative` bounds
+/// every token delegated beneath it, on the paid reserve.
+///
+/// Each call costs 7 and the root caps the cumulative amount at 10. Every
+/// call presents a fresh leaf (each with its own counter, which inherits the
+/// cap of 10), so the first call admits and a second and a third leaf, never
+/// presented before, would admit under a reserve that counted only the
+/// presented token; both refuse with `authorization.cumulative-exceeded`. A
+/// leaf of a second root admits afterwards, so the refusals are the first
+/// root's counter and not the invoker's budget or rate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ancestor_amount_max_cumulative_bounds_every_leaf_beneath_it() {
+    use scp_protocol::context::outlets::error_codes::{
+        CODE_AUTHORIZATION_DENIED, SLUG_AUTHORIZATION_CUMULATIVE_EXCEEDED,
+    };
+    let invoker = DID::from("did:dht:z6MkOutletChainCounterInvoker");
+    let sup = build_supervisor(invoker.as_ref(), mock_key_resolver());
+    sup.register_local_did(invoker.clone()).await;
+    let context_id = "ctx-chain-counter-amount";
+    let mut params = governance_params_with_outlets(&invoker);
+    params.economic_policy = Some(priced_policy(7));
+    sup.create_context(
+        context_id.to_owned(),
+        params,
+        invoker.clone(),
+        None,
+        Vec::new(),
+    )
+    .await
+    .expect("create_context");
+    grant_budget(
+        &sup,
+        context_id,
+        &invoker,
+        &signing_key_for_did(&invoker),
+        &invoker,
+        Amount::new(1_000),
+    )
+    .await;
+
+    let keys = chain_keys().await;
+    let capped = scp_core::trust::caveats::InvocationCaveats {
+        amount_max_cumulative: Some(Amount::new(10)),
+        ..scp_core::trust::caveats::InvocationCaveats::empty()
+    };
+    let chain = capped_chain(&keys, context_id, capped.clone()).await;
+    invoke_with_a_fresh_leaf(&sup, context_id, &keys, &invoker, &chain)
+        .await
+        .expect("7 of the root's 10 fits");
+    for leaf in ["second", "third"] {
+        let err = invoke_with_a_fresh_leaf(&sup, context_id, &keys, &invoker, &chain)
+            .await
+            .expect_err("a second 7 exceeds the root's 10, whichever leaf presents");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(CODE_AUTHORIZATION_DENIED)
+                && msg.contains(SLUG_AUTHORIZATION_CUMULATIVE_EXCEEDED),
+            "the {leaf} leaf must refuse with {CODE_AUTHORIZATION_DENIED} \
+             {SLUG_AUTHORIZATION_CUMULATIVE_EXCEEDED}: {msg}"
+        );
+    }
+    let other_chain = capped_chain(&keys, context_id, capped).await;
+    invoke_with_a_fresh_leaf(&sup, context_id, &keys, &invoker, &other_chain)
+        .await
+        .expect("a leaf of a second root has its own root's 10");
+}

@@ -1415,8 +1415,11 @@ impl ScpClient {
                 routing_id,
                 recipient_hint: None,
                 lifetime: scp_relay_client::BlobLifetime::Ttl(publish_ttl),
+                // Every TTL PUBLISH carries a claim (ADR-004 operation 1). This
+                // client sends no DELETE, so it draws a fresh token for each
+                // PUBLISH and discards it, and the row stays until its TTL.
+                delete_token_hash: Some(scp_protocol::node::delete_claim::discarded_claim(&blob)),
                 blob: blob.clone(),
-                delete_token_hash: None,
                 write_key: None,
             }
             .to_bytes()
@@ -1511,12 +1514,15 @@ impl ScpClient {
                     None => Err(ClientError::Transport(reason)),
                 }
             }
-            // OK / EVENT / PONG / BridgeData: control acknowledgements with no
-            // driver state to advance in the participant message path.
+            // OK / EVENT / PONG and the bridge session frames: no driver
+            // state to advance in the participant message path.
             RelayMessage::Ok { .. }
             | RelayMessage::Event { .. }
             | RelayMessage::Pong { .. }
-            | RelayMessage::BridgeData { .. } => Ok(()),
+            | RelayMessage::BridgeSessionOpen { .. }
+            | RelayMessage::BridgeData { .. }
+            | RelayMessage::BridgeSessionCredit { .. }
+            | RelayMessage::BridgeSessionClose { .. } => Ok(()),
         }
     }
 

@@ -2269,7 +2269,7 @@ def push_command_problem(
         return push_command_problem(args, cwd, repo_root, depth)
     if program == "command" and args and args[0] in ("-v", "-V"):
         return None
-    if program == "git" and args and args[0] == "ls-files":
+    if program == "git" and args and args[0] in ("ls-files", "update-ref"):
         return None
     if program == "xcrun" and "--show-sdk-version" in args:
         return None

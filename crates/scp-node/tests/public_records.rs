@@ -45,11 +45,11 @@ use scp_protocol::node::{
 };
 use scp_relay_client::{BlobLifetime, ClientMessage, RelayMessage, code};
 use scp_transport::native::public_records::{
-    PublicRecordStore, PublicRecords, RetainedPublish, admit_publish,
+    DeletionKeys, PublicRecordStore, PublicRecords, RetainedPublish, admit_publish,
 };
 use scp_transport::native::storage::{
-    BlobStorage, BlobStorageBackend, InMemoryBlobStorage, LifetimeFilter, QueryCursor,
-    StorageError, StoredBlob, StoredLifetime,
+    BlobStorage, BlobStorageBackend, ClaimRedemption, ClaimedStore, InMemoryBlobStorage,
+    LifetimeFilter, QueryCursor, StorageError, StoredBlob, StoredLifetime,
 };
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
@@ -380,7 +380,7 @@ impl Client {
             recipient_hint: None,
             lifetime,
             blob,
-            delete_token_hash: None,
+            delete_token_hash: lifetime.ttl().map(|_| [0xDC; 32]),
             write_key: None,
         })
         .await;
@@ -857,7 +857,7 @@ async fn admit_retained(
         routing_id,
         None,
         BlobLifetime::Retained,
-        None,
+        DeletionKeys::NONE,
         blob,
     )
     .await
@@ -2403,6 +2403,36 @@ impl BlobStorage for CountingStorage {
 
     async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
         self.inner.set_branches(blob_id, branches).await
+    }
+
+    async fn store_claimed(
+        &self,
+        routing_id: [u8; 32],
+        blob_id: [u8; 32],
+        recipient_hint: Option<[u8; 32]>,
+        ttl: u32,
+        blob: Vec<u8>,
+        claim: [u8; 32],
+    ) -> Result<ClaimedStore, StorageError> {
+        self.inner
+            .store_claimed(routing_id, blob_id, recipient_hint, ttl, blob, claim)
+            .await
+    }
+
+    async fn redeem_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: &[u8; 32],
+    ) -> Result<ClaimRedemption, StorageError> {
+        self.inner.redeem_delete_claim(blob_id, claim).await
+    }
+
+    async fn delete_claims(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StorageError> {
+        self.inner.delete_claims(routing_id, blob_id).await
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

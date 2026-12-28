@@ -619,20 +619,7 @@ impl NativeRelayClient {
                 // 2. Plausibility check: warn if relay timestamp deviates
                 //    significantly from local wall-clock time. Independent of
                 //    dedup; runs whether or not the routing_id is subscribed.
-                {
-                    let local_now = scp_clock::SystemClock.now_secs();
-                    let deviation = local_now.abs_diff(*stored_at);
-                    if deviation > RELAY_TIMESTAMP_DEVIATION_THRESHOLD_SECS {
-                        tracing::warn!(
-                            relay_stored_at = *stored_at,
-                            local_time = local_now,
-                            deviation_secs = deviation,
-                            "relay stored_at deviates from local time by more \
-                             than {RELAY_TIMESTAMP_DEVIATION_THRESHOLD_SECS}s; \
-                             possible malicious relay"
-                        );
-                    }
-                }
+                warn_if_stored_at_implausible(*stored_at);
 
                 // 3. Mutate subscription state and clone its sender. If no
                 //    subscription exists for this routing_id, return WITHOUT
@@ -703,10 +690,12 @@ impl NativeRelayClient {
                 }
             }
 
-            // PONG is handled silently (keepalive acknowledged).
-            // BRIDGE_DATA is forwarded to the bridge service layer (if present);
-            // the native relay client does not handle bridge data directly.
-            RelayMessage::Pong { .. } | RelayMessage::BridgeData { .. } => {}
+            // PONG acknowledges keepalive; this client opens no bridge session.
+            RelayMessage::Pong { .. }
+            | RelayMessage::BridgeSessionOpen { .. }
+            | RelayMessage::BridgeData { .. }
+            | RelayMessage::BridgeSessionCredit { .. }
+            | RelayMessage::BridgeSessionClose { .. } => {}
         }
     }
 
@@ -1127,8 +1116,10 @@ impl NativeRelayClient {
             routing_id: *routing_id,
             recipient_hint: None,
             lifetime: scp_relay_client::BlobLifetime::Ttl(blob_ttl),
+            // A public record is not this client's to delete: its token is
+            // discarded (ADR-004 operation 1).
+            delete_token_hash: Some(scp_protocol::node::delete_claim::discarded_claim(&blob)),
             blob,
-            delete_token_hash: None,
             write_key: None,
         };
 
@@ -1516,8 +1507,10 @@ impl NativeRelayClient {
             routing_id,
             recipient_hint: None,
             lifetime: scp_relay_client::BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
+            // Cover traffic is never deleted: its token is discarded
+            // (ADR-004 operation 1).
+            delete_token_hash: Some(scp_protocol::node::delete_claim::discarded_claim(&payload)),
             blob: payload,
-            delete_token_hash: None,
             write_key: None,
         };
 
@@ -1533,6 +1526,23 @@ impl NativeRelayClient {
     }
 }
 
+/// Warns when a node's `stored_at` deviates from local wall-clock time by
+/// more than [`RELAY_TIMESTAMP_DEVIATION_THRESHOLD_SECS`].
+fn warn_if_stored_at_implausible(stored_at: u64) {
+    let local_now = scp_clock::SystemClock.now_secs();
+    let deviation = local_now.abs_diff(stored_at);
+    if deviation > RELAY_TIMESTAMP_DEVIATION_THRESHOLD_SECS {
+        tracing::warn!(
+            relay_stored_at = stored_at,
+            local_time = local_now,
+            deviation_secs = deviation,
+            "relay stored_at deviates from local time by more \
+             than {RELAY_TIMESTAMP_DEVIATION_THRESHOLD_SECS}s; \
+             possible malicious relay"
+        );
+    }
+}
+
 /// Assigns a `ref_id` to a [`ClientMessage`] for request-response correlation.
 fn assign_ref_id(msg: &mut ClientMessage, ref_id: &str) {
     match msg {
@@ -1542,7 +1552,10 @@ fn assign_ref_id(msg: &mut ClientMessage, ref_id: &str) {
         | ClientMessage::Query { ref_id: r, .. }
         | ClientMessage::Delete { ref_id: r, .. }
         | ClientMessage::BridgeRegister { ref_id: r, .. }
-        | ClientMessage::BridgeData { ref_id: r, .. } => {
+        | ClientMessage::BridgeSessionOpen { ref_id: r, .. }
+        | ClientMessage::BridgeData { ref_id: r, .. }
+        | ClientMessage::BridgeSessionCredit { ref_id: r, .. }
+        | ClientMessage::BridgeSessionClose { ref_id: r, .. } => {
             *r = Some(ref_id.to_string());
         }
         ClientMessage::Ack { .. } | ClientMessage::Ping { .. } => {
@@ -1566,7 +1579,7 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0x01],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         assign_ref_id(&mut msg, "test-1");
@@ -2094,7 +2107,7 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0x01],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
 
@@ -2131,7 +2144,7 @@ mod tests {
                     3600,
                 >()),
                 blob: vec![i],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             };
 
@@ -2186,7 +2199,7 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0xDE, 0xAD],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
 

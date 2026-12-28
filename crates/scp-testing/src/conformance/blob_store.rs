@@ -27,9 +27,22 @@
 //! Beside those 19 it checks the retained record and the query of §17.7: a
 //! retained record survives every purge and keeps its admission counter,
 //! `after_blob` cursors at tied seconds, out-of-order stores served in query
-//! order, the lifetime filter applied before the limit, an overwrite that
-//! leaves no index entry of the blob it replaces, and a branch mark that
-//! round-trips and that `set_branches` rewrites.
+//! order, the lifetime filter applied before the limit, rows at two
+//! routing ids that stay two rows, and a branch mark that round-trips and
+//! that `set_branches` rewrites.
+//!
+//! It checks the delete claims of ADR-004 operations 1 and 5: a PUBLISH
+//! stores its row with its claim, and a copy at the same pair adds its claim
+//! in order; a duplicate, a 17th claim, and a claim on a retained row or a
+//! row stored with no claim are refused; an expired row is replaced with
+//! only the new claim; a PUBLISH at another routing id stores a row of its
+//! own and changes nothing at the first; a redemption removes its claim from
+//! every row that holds it and deletes each row with its last; two
+//! concurrent redemptions of one claim remove it once; interleaved and
+//! concurrent `PUBLISH`es and redemptions lose no claim; and a store, a delete
+//! or a purge leaves the row it writes or drops with no claim. [`assert_claims_survive_reopen`] checks that a
+//! persistent backend keeps claims across closing and reopening its store;
+//! each persistent backend's conformance file calls it.
 //!
 //! See spec section 17.11 "Extension Points", subsection "Custom `BlobStore`
 //! Adapters", which lists the same tests.
@@ -1237,13 +1250,13 @@ macro_rules! blob_store_conformance {
                 );
             }
 
-            /// §17.7: an overwrite of a `blob_id` leaves no index entry of
-            /// the blob it replaces. A TTL blob overwritten at another routing
-            /// id as a retained record answers no query at the first routing
-            /// id, and a purge past the first blob's expiry keeps the record
-            /// and counts nothing.
+            /// ADR-004 operation 1: a row is keyed by its routing id and
+            /// `blob_id` together, so the same bytes stored at a second
+            /// routing id are a second row and leave the first as it was:
+            /// each routing id still serves its own row, a purge removes only
+            /// the expired TTL row, and `get` then answers the retained one.
             #[tokio::test]
-            async fn overwrite_leaves_no_index_of_the_replaced_blob() {
+            async fn rows_at_two_routing_ids_are_two_rows() {
                 use scp_transport::native::storage::{LifetimeFilter, StoredLifetime};
                 let (store, clock) = $factory;
                 let first = [0xE3; 32];
@@ -1271,25 +1284,32 @@ macro_rules! blob_store_conformance {
                     data.clone(),
                 )
                 .await;
-                assert!(
-                    filtered(&store, &first, LifetimeFilter::Any, 100)
-                        .await
-                        .is_empty()
+                assert_eq!(
+                    filtered(&store, &first, LifetimeFilter::Any, 100).await,
+                    vec![id],
+                    "a store at another routing id moves no row"
                 );
                 assert_eq!(
                     filtered(&store, &second, LifetimeFilter::Retained, 100).await,
                     vec![id]
                 );
+                assert_eq!(store.count().await.expect("count should succeed"), 2);
                 clock.store(base + 100, Ordering::Relaxed);
                 assert_eq!(
                     store.purge_expired().await.expect("purge should succeed"),
-                    0
+                    1,
+                    "the purge removes the expired TTL row alone"
+                );
+                assert!(
+                    filtered(&store, &first, LifetimeFilter::Any, 100)
+                        .await
+                        .is_empty()
                 );
                 let held = store
                     .get(&id)
                     .await
                     .expect("get should succeed")
-                    .expect("the retained overwrite survives the purge");
+                    .expect("the retained row survives the purge");
                 assert_eq!(held.routing_id, second);
                 assert_eq!(
                     held.lifetime,
@@ -1402,8 +1422,541 @@ macro_rules! blob_store_conformance {
                     "no record has that blob_id"
                 );
             }
+
+            /// The delete claims of the row at (`routing_id`, `blob_id`).
+            async fn claims_of<B: BlobStorage>(
+                store: &B,
+                routing_id: &[u8; 32],
+                blob_id: &[u8; 32],
+            ) -> Vec<[u8; 32]> {
+                store
+                    .delete_claims(routing_id, blob_id)
+                    .await
+                    .expect("delete_claims should succeed")
+            }
+
+            /// A TTL PUBLISH of `data` at `routing_id` carrying `claim`,
+            /// with the clock at `at`.
+            async fn publish<B: BlobStorage>(
+                store: &B,
+                clock: &AtomicU64,
+                at: u64,
+                routing_id: [u8; 32],
+                data: &[u8],
+                claim: [u8; 32],
+            ) -> scp_transport::native::storage::ClaimedStore {
+                clock.store(at, Ordering::Relaxed);
+                store
+                    .store_claimed(
+                        routing_id,
+                        sha256_blob_id(data),
+                        None,
+                        3600,
+                        data.to_vec(),
+                        claim,
+                    )
+                    .await
+                    .expect("store_claimed should succeed")
+            }
+
+            /// The name of what `store_claimed` did, for an assertion.
+            fn outcome(claimed: &scp_transport::native::storage::ClaimedStore) -> &'static str {
+                use scp_transport::native::storage::ClaimedStore;
+                match claimed {
+                    ClaimedStore::Stored(_) => "stored",
+                    ClaimedStore::Added(_) => "added",
+                    ClaimedStore::Unchanged(_) => "unchanged",
+                    ClaimedStore::Unclaimable(_) => "unclaimable",
+                }
+            }
+
+            /// Redeems `claim` against `blob_id`.
+            async fn redeem<B: BlobStorage>(
+                store: &B,
+                blob_id: &[u8; 32],
+                claim: &[u8; 32],
+            ) -> scp_transport::native::storage::ClaimRedemption {
+                store
+                    .redeem_delete_claim(blob_id, claim)
+                    .await
+                    .expect("redeem_delete_claim should succeed")
+            }
+
+            /// ADR-004 operation 1: the first PUBLISH stores the row with its
+            /// claim, each later one at the same pair adds its claim in
+            /// order, a held claim and a 17th change nothing.
+            #[tokio::test]
+            async fn claims_list_in_order_and_refuse_a_duplicate_and_a_seventeenth() {
+                use scp_transport::native::storage::MAX_DELETE_CLAIMS;
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let (routing, data) = ([0xC1; 32], vec![0xC1; 8]);
+                let id = sha256_blob_id(&data);
+                // Descending bytes, so a backend that sorts its claims fails.
+                let claims: Vec<[u8; 32]> = (1..=16_u8).rev().map(|n| [n; 32]).collect();
+                assert_eq!(claims.len(), MAX_DELETE_CLAIMS);
+                let first = publish(&store, &clock, base, routing, &data, claims[0]).await;
+                assert_eq!(outcome(&first), "stored");
+                assert_eq!(first.row().stored_at, base);
+                let second = publish(&store, &clock, base + 1, routing, &data, claims[1]).await;
+                assert_eq!(outcome(&second), "added");
+                assert_eq!(second.row().stored_at, base, "a copy changes nothing else");
+                assert_eq!(
+                    outcome(&publish(&store, &clock, base + 1, routing, &data, claims[0]).await),
+                    "unchanged",
+                    "a held claim is refused"
+                );
+                assert_eq!(claims_of(&store, &routing, &id).await, claims[..2].to_vec());
+                for claim in &claims[2..] {
+                    assert_eq!(
+                        outcome(&publish(&store, &clock, base + 1, routing, &data, *claim).await),
+                        "added"
+                    );
+                }
+                assert_eq!(claims_of(&store, &routing, &id).await, claims);
+                assert_eq!(
+                    outcome(&publish(&store, &clock, base + 1, routing, &data, [0xFF; 32]).await),
+                    "unchanged",
+                    "a row holding 16 claims adds none"
+                );
+                assert_eq!(claims_of(&store, &routing, &id).await, claims);
+                assert_eq!(store.count().await.expect("count should succeed"), 1);
+            }
+
+            /// ADR-004 operation 5: a claim the row does not hold matches
+            /// nothing and changes nothing; redeeming one of two claims
+            /// removes it and keeps the row; redeeming the last deletes the
+            /// row, after which the claim matches nothing.
+            #[tokio::test]
+            async fn redemption_removes_one_claim_and_deletes_with_the_last() {
+                use scp_transport::native::storage::ClaimRedemption;
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let (routing, data) = ([0xC2; 32], vec![0xC2; 8]);
+                let id = sha256_blob_id(&data);
+                let (first, second) = ([0x11; 32], [0x22; 32]);
+                publish(&store, &clock, base, routing, &data, first).await;
+                publish(&store, &clock, base, routing, &data, second).await;
+                assert_eq!(
+                    redeem(&store, &id, &[0x33; 32]).await,
+                    ClaimRedemption::NoMatch
+                );
+                assert_eq!(claims_of(&store, &routing, &id).await, vec![first, second]);
+                assert_eq!(redeem(&store, &id, &first).await, ClaimRedemption::Removed);
+                assert!(
+                    store.get(&id).await.expect("get should succeed").is_some(),
+                    "a claim remains, so the row stays"
+                );
+                assert_eq!(claims_of(&store, &routing, &id).await, vec![second]);
+                assert_eq!(redeem(&store, &id, &second).await, ClaimRedemption::Deleted);
+                assert!(
+                    store.get(&id).await.expect("get should succeed").is_none(),
+                    "the last claim deletes the row"
+                );
+                assert!(
+                    queried(
+                        &store,
+                        &routing,
+                        scp_transport::native::storage::QueryCursor::All
+                    )
+                    .await
+                    .is_empty(),
+                    "the deleted row leaves no index entry"
+                );
+                assert!(claims_of(&store, &routing, &id).await.is_empty());
+                assert_eq!(redeem(&store, &id, &second).await, ClaimRedemption::NoMatch);
+            }
+
+            /// ADR-004 operation 5, "two `DELETE`s that present the same
+            /// token remove one claim": of two concurrent redemptions of one
+            /// claim, one removes it and the other matches nothing.
+            #[tokio::test]
+            async fn concurrent_redemptions_of_one_claim_remove_it_once() {
+                use scp_transport::native::storage::ClaimRedemption;
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let (routing, data) = ([0xC3; 32], vec![0xC3; 8]);
+                let id = sha256_blob_id(&data);
+                let (raced, kept) = ([0x44; 32], [0x55; 32]);
+                publish(&store, &clock, base, routing, &data, raced).await;
+                publish(&store, &clock, base, routing, &data, kept).await;
+                let mut outcomes: [ClaimRedemption; 2] =
+                    tokio::join!(redeem(&store, &id, &raced), redeem(&store, &id, &raced)).into();
+                outcomes.sort_by_key(|outcome| *outcome == ClaimRedemption::Removed);
+                assert_eq!(
+                    outcomes,
+                    [ClaimRedemption::NoMatch, ClaimRedemption::Removed]
+                );
+                assert_eq!(claims_of(&store, &routing, &id).await, vec![kept]);
+            }
+
+            /// ADR-004 operation 1: a retained row and a row `store` wrote
+            /// with no claim accept no claim from a later PUBLISH, so no
+            /// redemption deletes either; an absent row matches nothing.
+            #[tokio::test]
+            async fn retained_and_unclaimed_rows_accept_no_claim() {
+                use scp_transport::native::storage::{ClaimRedemption, StoredLifetime};
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let (retained_at, retained_data) = ([0xC4; 32], vec![0xC4; 8]);
+                let retained = store_lifetime(
+                    &store,
+                    &clock,
+                    base,
+                    retained_at,
+                    StoredLifetime::Retained {
+                        admission: 1,
+                        branches: 0,
+                    },
+                    retained_data.clone(),
+                )
+                .await;
+                let (unclaimed_at, unclaimed_data) = ([0xC9; 32], vec![0xC9; 8]);
+                let unclaimed =
+                    store_at(&store, &clock, base, unclaimed_at, unclaimed_data.clone()).await;
+                for (routing, data, id) in [
+                    (retained_at, &retained_data, retained),
+                    (unclaimed_at, &unclaimed_data, unclaimed),
+                ] {
+                    assert_eq!(
+                        outcome(&publish(&store, &clock, base, routing, data, [0x66; 32]).await),
+                        "unclaimable"
+                    );
+                    assert!(claims_of(&store, &routing, &id).await.is_empty());
+                    assert_eq!(
+                        redeem(&store, &id, &[0x66; 32]).await,
+                        ClaimRedemption::NoMatch
+                    );
+                    assert!(
+                        store.get(&id).await.expect("get should succeed").is_some(),
+                        "no redemption deletes a row that holds no claim"
+                    );
+                }
+                assert_eq!(
+                    redeem(&store, &[0xC5; 32], &[0x66; 32]).await,
+                    ClaimRedemption::NoMatch
+                );
+            }
+
+            /// A claim belongs to the row it was added to: a store over the
+            /// row writes it with no claim, so the old claim matches nothing,
+            /// the row stays, and a later PUBLISH adds no claim to it.
+            #[tokio::test]
+            async fn store_over_a_row_clears_its_claims() {
+                use scp_transport::native::storage::ClaimRedemption;
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let (routing, data) = ([0xC6; 32], vec![0xC6; 8]);
+                publish(&store, &clock, base, routing, &data, [0x77; 32]).await;
+                let id = store_at(&store, &clock, base + 1, routing, data.clone()).await;
+                assert!(claims_of(&store, &routing, &id).await.is_empty());
+                assert_eq!(
+                    redeem(&store, &id, &[0x77; 32]).await,
+                    ClaimRedemption::NoMatch
+                );
+                assert!(store.get(&id).await.expect("get should succeed").is_some());
+                assert_eq!(
+                    outcome(&publish(&store, &clock, base + 2, routing, &data, [0x78; 32]).await),
+                    "unclaimable"
+                );
+            }
+
+            /// An expired row accepts no claim and matches none: a PUBLISH
+            /// at its pair stores a new row with only its own claim, and a
+            /// purge drops expired claims with their row.
+            #[tokio::test]
+            async fn an_expired_row_is_replaced_with_only_the_new_claim() {
+                use scp_transport::native::storage::ClaimRedemption;
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let (routing, data) = ([0xC7; 32], vec![0xC7; 8]);
+                let id = sha256_blob_id(&data);
+                publish(&store, &clock, base, routing, &data, [0x88; 32]).await;
+                clock.store(base + 3600, Ordering::Relaxed);
+                assert!(claims_of(&store, &routing, &id).await.is_empty());
+                assert_eq!(
+                    redeem(&store, &id, &[0x88; 32]).await,
+                    ClaimRedemption::NoMatch
+                );
+                let renewed =
+                    publish(&store, &clock, base + 3600, routing, &data, [0x99; 32]).await;
+                assert_eq!(outcome(&renewed), "stored");
+                assert_eq!(renewed.row().stored_at, base + 3600);
+                assert_eq!(claims_of(&store, &routing, &id).await, vec![[0x99; 32]]);
+                assert_eq!(
+                    redeem(&store, &id, &[0x88; 32]).await,
+                    ClaimRedemption::NoMatch
+                );
+                let (gone_at, gone) = ([0xCA; 32], vec![0xCA; 8]);
+                publish(&store, &clock, base + 3600, gone_at, &gone, [0x89; 32]).await;
+                clock.store(base + 7200, Ordering::Relaxed);
+                assert!(
+                    store.purge_expired().await.expect("purge should succeed") >= 1,
+                    "the purge drops the expired rows"
+                );
+                assert_eq!(
+                    redeem(&store, &sha256_blob_id(&gone), &[0x89; 32]).await,
+                    ClaimRedemption::NoMatch
+                );
+            }
+
+            /// ADR-004 operation 1 (a PUBLISH at one routing id changes
+            /// nothing at another): whichever of a publisher's PUBLISH at R
+            /// and another party's PUBLISH of the same bytes at R' comes
+            /// first, each stores a row of its own with its own claim, R
+            /// serves the blob, and the publisher's token deletes the row at
+            /// R alone while the other party's deletes the row at R' alone.
+            #[tokio::test]
+            async fn a_publish_at_another_routing_id_changes_nothing_here() {
+                use scp_transport::native::storage::ClaimRedemption;
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let (publisher, other) = ([0xD1; 32], [0xD2; 32]);
+                let (own, theirs) = ([0x1A; 32], [0x2B; 32]);
+                for (data, other_first) in [(vec![0xD3; 8], true), (vec![0xD4; 8], false)] {
+                    let id = sha256_blob_id(&data);
+                    let order = if other_first {
+                        [(other, theirs), (publisher, own)]
+                    } else {
+                        [(publisher, own), (other, theirs)]
+                    };
+                    for (routing, claim) in order {
+                        assert_eq!(
+                            outcome(&publish(&store, &clock, base, routing, &data, claim).await),
+                            "stored",
+                            "each routing id stores a row of its own"
+                        );
+                    }
+                    let all = scp_transport::native::storage::QueryCursor::All;
+                    assert_eq!(queried(&store, &publisher, all).await, vec![id]);
+                    assert_eq!(queried(&store, &other, all).await, vec![id]);
+                    assert_eq!(claims_of(&store, &publisher, &id).await, vec![own]);
+                    assert_eq!(claims_of(&store, &other, &id).await, vec![theirs]);
+                    assert_eq!(redeem(&store, &id, &theirs).await, ClaimRedemption::Deleted);
+                    assert_eq!(
+                        queried(&store, &publisher, all).await,
+                        vec![id],
+                        "the other party's token leaves the publisher's row"
+                    );
+                    assert!(queried(&store, &other, all).await.is_empty());
+                    assert_eq!(redeem(&store, &id, &own).await, ClaimRedemption::Deleted);
+                    assert!(queried(&store, &publisher, all).await.is_empty());
+                    assert!(store.get(&id).await.expect("get should succeed").is_none());
+                }
+            }
+
+            /// ADR-004 operation 5: a token whose claim two rows of one
+            /// `blob_id` hold is redeemed in both, and each row that holds
+            /// another claim stays.
+            #[tokio::test]
+            async fn a_redemption_reaches_every_row_that_holds_the_claim() {
+                use scp_transport::native::storage::ClaimRedemption;
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let (first, second) = ([0xD5; 32], [0xD6; 32]);
+                let data = vec![0xD7; 8];
+                let id = sha256_blob_id(&data);
+                let (shared, kept) = ([0x3C; 32], [0x4D; 32]);
+                publish(&store, &clock, base, first, &data, shared).await;
+                publish(&store, &clock, base, second, &data, kept).await;
+                publish(&store, &clock, base, second, &data, shared).await;
+                assert_eq!(redeem(&store, &id, &shared).await, ClaimRedemption::Deleted);
+                let all = scp_transport::native::storage::QueryCursor::All;
+                assert!(queried(&store, &first, all).await.is_empty());
+                assert_eq!(queried(&store, &second, all).await, vec![id]);
+                assert_eq!(claims_of(&store, &second, &id).await, vec![kept]);
+            }
+
+            /// Storing a row with its claim and adding a claim are one atomic
+            /// step: with two handles on one store, calls in a fixed order
+            /// and concurrent calls lose no claim, and no redemption deletes
+            /// a row while another claim on it stands.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn interleaved_publishes_and_deletes_lose_no_claim() {
+                use scp_transport::native::storage::ClaimRedemption;
+                let (store, clock) = $factory;
+                let (one, two) = (&store, &store);
+                let base = clock.load(Ordering::Relaxed);
+                let routing = [0xD8; 32];
+                let data = vec![0xD9; 8];
+                let id = sha256_blob_id(&data);
+                let (c1, c2, c3) = ([0x61; 32], [0x62; 32], [0x63; 32]);
+                assert_eq!(
+                    outcome(&publish(one, &clock, base, routing, &data, c1).await),
+                    "stored"
+                );
+                assert_eq!(
+                    outcome(&publish(two, &clock, base, routing, &data, c2).await),
+                    "added"
+                );
+                assert_eq!(redeem(one, &id, &c2).await, ClaimRedemption::Removed);
+                assert_eq!(
+                    outcome(&publish(two, &clock, base, routing, &data, c3).await),
+                    "added"
+                );
+                assert_eq!(redeem(one, &id, &c1).await, ClaimRedemption::Removed);
+                assert_eq!(claims_of(two, &routing, &id).await, vec![c3]);
+                assert_eq!(redeem(two, &id, &c3).await, ClaimRedemption::Deleted);
+
+                // Two first PUBLISHes released together by a barrier on two
+                // worker threads, so both enter the backend at once, and a
+                // DELETE of a row's last claim released together with a
+                // PUBLISH of it, each over 32 rounds of fresh bytes. A
+                // store-with-claim split into a store and a later add leaves
+                // a window in which the other call finds a row with no
+                // claim: the second first PUBLISH then answers
+                // `unclaimable`, or the DELETE removes the row the PUBLISH
+                // just claimed.
+                for round in 0u8..32 {
+                    let raced = vec![0xDA, round];
+                    let raced_id = sha256_blob_id(&raced);
+                    let racer = |barrier: &Arc<tokio::sync::Barrier>, claim: [u8; 32]| {
+                        let (store, clock) = (store.clone(), Arc::clone(&clock));
+                        let (barrier, raced) = (Arc::clone(barrier), raced.clone());
+                        tokio::spawn(async move {
+                            barrier.wait().await;
+                            outcome(&publish(&store, &clock, base, routing, &raced, claim).await)
+                        })
+                    };
+                    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                    let (a, b) = (racer(&barrier, c1), racer(&barrier, c2));
+                    let mut outcomes = [
+                        a.await.expect("a racing PUBLISH should not panic"),
+                        b.await.expect("a racing PUBLISH should not panic"),
+                    ];
+                    outcomes.sort_unstable();
+                    assert_eq!(outcomes, ["added", "stored"], "round {round}");
+                    let mut held = claims_of(one, &routing, &raced_id).await;
+                    held.sort_unstable();
+                    assert_eq!(held, vec![c1, c2], "round {round}");
+
+                    assert_eq!(redeem(one, &raced_id, &c1).await, ClaimRedemption::Removed);
+                    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+                    let deleter = {
+                        let (store, barrier) = (store.clone(), Arc::clone(&barrier));
+                        tokio::spawn(async move {
+                            barrier.wait().await;
+                            redeem(&store, &raced_id, &c2).await
+                        })
+                    };
+                    let publisher = racer(&barrier, c3);
+                    let redeemed = deleter.await.expect("the racing DELETE should not panic");
+                    let published = publisher
+                        .await
+                        .expect("the racing PUBLISH should not panic");
+                    assert_ne!(redeemed, ClaimRedemption::NoMatch, "round {round}");
+                    assert!(matches!(published, "added" | "stored"), "round {round}");
+                    assert_eq!(
+                        claims_of(one, &routing, &raced_id).await,
+                        vec![c3],
+                        "round {round}"
+                    );
+                    assert!(
+                        store
+                            .get(&raced_id)
+                            .await
+                            .expect("get should succeed")
+                            .is_some(),
+                        "round {round}: the row that carries c3 stays"
+                    );
+                    assert_eq!(redeem(one, &raced_id, &c3).await, ClaimRedemption::Deleted);
+                }
+            }
         }
     };
+}
+
+/// Checks that a persistent backend keeps delete claims across closing and
+/// reopening its store (ADR-004 operation 1, story SCP-343 criterion 4).
+///
+/// `store` gets a TTL row with two claims, `reopen` drops it and opens the
+/// store again over the same file, database or bucket, and the reopened
+/// store lists both claims in order, redeems the first keeping the row,
+/// and, reopened once more, redeems the second deleting it.
+///
+/// # Errors
+///
+/// The first operation that failed, or the first answer that differs from
+/// the expected one, as text.
+pub async fn assert_claims_survive_reopen<B, F, Fut>(store: B, mut reopen: F) -> Result<(), String>
+where
+    B: scp_transport::native::storage::BlobStorage,
+    F: FnMut(B) -> Fut,
+    Fut: std::future::Future<Output = B>,
+{
+    use scp_transport::native::storage::{ClaimRedemption, ClaimedStore};
+    use sha2::{Digest, Sha256};
+
+    let data = b"claims survive a reopen".to_vec();
+    let blob_id: [u8; 32] = Sha256::digest(&data).into();
+    let routing_id = [0xC8; 32];
+    let (first, second) = ([0x5A; 32], [0x3C; 32]);
+    for (claim, expected) in [(first, "stored"), (second, "added")] {
+        let claimed = store
+            .store_claimed(routing_id, blob_id, None, 3600, data.clone(), claim)
+            .await
+            .map_err(|e| format!("store_claimed failed: {e}"))?;
+        let got = match claimed {
+            ClaimedStore::Stored(_) => "stored",
+            ClaimedStore::Added(_) => "added",
+            ClaimedStore::Unchanged(_) => "unchanged",
+            ClaimedStore::Unclaimable(_) => "unclaimable",
+        };
+        if got != expected {
+            return Err(format!("store_claimed answered {got}, not {expected}"));
+        }
+    }
+    let store = reopen(store).await;
+    let held = store
+        .delete_claims(&routing_id, &blob_id)
+        .await
+        .map_err(|e| format!("delete_claims failed: {e}"))?;
+    if held != vec![first, second] {
+        return Err(format!(
+            "the reopened store lists {} claims, not the two in order",
+            held.len()
+        ));
+    }
+    let redeemed = store
+        .redeem_delete_claim(&blob_id, &first)
+        .await
+        .map_err(|e| format!("redeem_delete_claim failed: {e}"))?;
+    if redeemed != ClaimRedemption::Removed {
+        return Err(format!("the first redemption answered {redeemed:?}"));
+    }
+    if store
+        .get(&blob_id)
+        .await
+        .map_err(|e| format!("get failed: {e}"))?
+        .is_none()
+    {
+        return Err("a claim remains, but the row is gone".to_owned());
+    }
+    let store = reopen(store).await;
+    if store
+        .delete_claims(&routing_id, &blob_id)
+        .await
+        .map_err(|e| format!("delete_claims failed: {e}"))?
+        != vec![second]
+    {
+        return Err("the redemption did not persist".to_owned());
+    }
+    let redeemed = store
+        .redeem_delete_claim(&blob_id, &second)
+        .await
+        .map_err(|e| format!("redeem_delete_claim failed: {e}"))?;
+    if redeemed != ClaimRedemption::Deleted {
+        return Err(format!("the last redemption answered {redeemed:?}"));
+    }
+    if store
+        .get(&blob_id)
+        .await
+        .map_err(|e| format!("get failed: {e}"))?
+        .is_some()
+    {
+        return Err("the last claim did not delete the row".to_owned());
+    }
+    Ok(())
 }
 
 /// Helper functions used by the conformance test macro.

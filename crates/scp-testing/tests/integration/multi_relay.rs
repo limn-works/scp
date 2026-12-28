@@ -79,7 +79,7 @@ fn ws_url(addr: SocketAddr) -> String {
 /// the URL so a later `resume()` knows what to re-connect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn add_relay_url_accumulates_two_urls() {
-    let core = CoreFields::new();
+    let core = CoreFields::new(scp_testing::delete_tokens::MemoryDeleteTokenStore::shared());
     core.add_relay_url("ws://relay1.example.com/scp/v1".to_owned());
     core.add_relay_url("ws://relay2.example.com/scp/v1".to_owned());
 
@@ -101,7 +101,7 @@ async fn add_relay_url_accumulates_two_urls() {
 /// connection loop would accumulate stale URLs unbounded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn add_relay_url_deduplicates() {
-    let core = CoreFields::new();
+    let core = CoreFields::new(scp_testing::delete_tokens::MemoryDeleteTokenStore::shared());
     core.add_relay_url("ws://relay.example.com/scp/v1".to_owned());
     core.add_relay_url("ws://relay.example.com/scp/v1".to_owned());
     core.add_relay_url("ws://relay.example.com/scp/v1".to_owned());
@@ -116,7 +116,7 @@ async fn add_relay_url_deduplicates() {
 /// `remove_relay_url` drops a single entry without affecting the rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remove_relay_url_removes_one_entry() {
-    let core = CoreFields::new();
+    let core = CoreFields::new(scp_testing::delete_tokens::MemoryDeleteTokenStore::shared());
     core.add_relay_url("ws://relay1.example.com/scp/v1".to_owned());
     core.add_relay_url("ws://relay2.example.com/scp/v1".to_owned());
     core.remove_relay_url("ws://relay1.example.com/scp/v1");
@@ -155,7 +155,7 @@ async fn reconnect_transport_if_pending_against_two_relays() {
         "ephemeral relays must bind distinct ports"
     );
 
-    let core = CoreFields::new();
+    let core = CoreFields::new(scp_testing::delete_tokens::MemoryDeleteTokenStore::shared());
     core.add_relay_url(r1_url.clone());
     core.add_relay_url(r2_url.clone());
 
@@ -215,7 +215,7 @@ async fn partial_reconnect_records_only_reconnected_relays() {
     // 127.0.0.1:1 is unlikely to have an SCP relay listening.
     let dead_url = "ws://127.0.0.1:1/scp/v1".to_owned();
 
-    let core = CoreFields::new();
+    let core = CoreFields::new(scp_testing::delete_tokens::MemoryDeleteTokenStore::shared());
     core.add_relay_url(live_url.clone());
     core.add_relay_url(dead_url.clone());
 
@@ -246,7 +246,7 @@ async fn partial_reconnect_records_only_reconnected_relays() {
 /// `transport_connect` calls yet has no URLs to replay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_transport_if_pending_empty_set_is_noop() {
-    let core = CoreFields::new();
+    let core = CoreFields::new(scp_testing::delete_tokens::MemoryDeleteTokenStore::shared());
     assert!(!core.has_pending_relay_urls());
     core.reconnect_transport_if_pending()
         .await
@@ -262,7 +262,7 @@ async fn reconnect_transport_if_pending_empty_set_is_noop() {
 /// resume cycle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_transport_if_pending_reports_unreachable_relay() {
-    let core = CoreFields::new();
+    let core = CoreFields::new(scp_testing::delete_tokens::MemoryDeleteTokenStore::shared());
     // 127.0.0.1:1 is unlikely to have an SCP relay listening.
     core.add_relay_url("ws://127.0.0.1:1/scp/v1".to_owned());
 
@@ -291,7 +291,7 @@ async fn reconnect_transport_if_pending_reports_unreachable_relay() {
 /// for a retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn suspend_resume_preserves_pending_urls() {
-    let core = CoreFields::new();
+    let core = CoreFields::new(scp_testing::delete_tokens::MemoryDeleteTokenStore::shared());
     // Ports 1 and 2 on loopback have no SCP relay listening.
     core.add_relay_url("ws://127.0.0.1:1/scp/v1".to_owned());
     core.add_relay_url("ws://127.0.0.1:2/scp/v1".to_owned());

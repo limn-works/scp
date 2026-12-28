@@ -66,7 +66,9 @@ const DEFAULT_BLOB_TTL: u32 = 3600;
 /// use scp_transport::native::adapter::{CoverTraffic, NativeRelayAdapter};
 /// use scp_transport::provider::RelayTransportProvider;
 ///
-/// let adapter = NativeRelayAdapter::connect_sourced(&sourced_url, None, CoverTraffic::Off).await?;
+/// let adapter =
+///     NativeRelayAdapter::connect_sourced(&sourced_url, None, CoverTraffic::Off, delete_tokens)
+///         .await?;
 /// let transport = RelayTransportProvider::new(adapter);
 /// let manager = ContextManager::new(
 ///     Box::new(crypto),
