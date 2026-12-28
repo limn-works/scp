@@ -2843,6 +2843,7 @@ mod tests {
             cors_origins: None,
             projection_rate_limiter: scp_transport::relay::rate_limit::PublishRateLimiter::new(
                 rate_limit,
+                scp_transport::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
             ),
             projection_ucan_cache: std::sync::RwLock::new(ProjectionUcanCache::new()),
             tls_config: None,
@@ -2853,7 +2854,10 @@ mod tests {
             hostname_index: RwLock::new(HashMap::new()),
             default_site_routing_id: std::sync::RwLock::new(None),
             #[cfg(feature = "quic")]
-            publish_rate_limiter: scp_transport::relay::rate_limit::PublishRateLimiter::new(100),
+            publish_rate_limiter: scp_transport::relay::rate_limit::PublishRateLimiter::new(
+                100,
+                scp_transport::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
+            ),
             #[cfg(feature = "quic")]
             quic_server_config: None,
             #[cfg(feature = "quic")]
@@ -4075,7 +4079,10 @@ mod tests {
     #[tokio::test]
     async fn rate_limit_allows_different_ips() {
         // Verify the limiter uses per-IP buckets via the PublishRateLimiter API directly.
-        let limiter = scp_transport::relay::rate_limit::PublishRateLimiter::new(1);
+        let limiter = scp_transport::relay::rate_limit::PublishRateLimiter::new(
+            1,
+            scp_transport::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
+        );
         let ip_a: std::net::IpAddr = "10.0.0.1".parse().unwrap();
         let ip_b: std::net::IpAddr = "10.0.0.2".parse().unwrap();
 

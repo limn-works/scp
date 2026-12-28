@@ -48,6 +48,7 @@ pub mod outcome;
 pub mod pseudonym_rotation;
 pub mod signer;
 pub mod state;
+pub mod ucan_gate;
 
 pub use commands::{
     BroadcastCommand, ContextCommand, EconomyCommand, GovernanceCommand, LifecycleCommand,

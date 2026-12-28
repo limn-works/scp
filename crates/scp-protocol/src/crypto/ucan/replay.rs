@@ -67,6 +67,49 @@ pub enum ReplayDefense<'a> {
     CrossContextStoredProof(CrossContextEnvelopeFresh),
 }
 
+/// The read-only step-9 check [`super::validate::evaluate_ucan`] runs (spec 07
+/// §7.2.4).
+///
+/// It holds the context's tracker by shared reference, so an evaluation can
+/// report whether the token's nonce is spendable and cannot record it.
+pub enum ReplayProbe<'a> {
+    /// Step 9 is probed: the token's `nnc` is checked against this tracker
+    /// for format, freshness and replay.
+    Tracked(&'a dyn NonceTracker),
+    /// The boundary spec 07 §7.2.1 exempts from step 9: no nonce check runs,
+    /// so `nonce_valid` and every later field stay `false`.
+    CrossContextStoredProof,
+}
+
+/// A step-9 replay defense whose replay check can run without recording.
+pub trait ReplayCheck {
+    /// The step-9 replay check on `nonce`, or `None` at the boundary spec 07
+    /// §7.2.1 exempts from step 9. Records nothing.
+    ///
+    /// # Errors
+    ///
+    /// Inside the `Some`: the tracker's refusal of the nonce.
+    fn probe(&self, nonce: &str, token_expiry: u64) -> Option<Result<(), super::UcanError>>;
+}
+
+impl ReplayCheck for ReplayDefense<'_> {
+    fn probe(&self, nonce: &str, token_expiry: u64) -> Option<Result<(), super::UcanError>> {
+        match self {
+            Self::Tracked(tracker) => Some(tracker.check_replay(nonce, token_expiry)),
+            Self::CrossContextStoredProof(_) => None,
+        }
+    }
+}
+
+impl ReplayCheck for ReplayProbe<'_> {
+    fn probe(&self, nonce: &str, token_expiry: u64) -> Option<Result<(), super::UcanError>> {
+        match self {
+            Self::Tracked(tracker) => Some(tracker.check_replay(nonce, token_expiry)),
+            Self::CrossContextStoredProof => None,
+        }
+    }
+}
+
 /// Proof that one `CrossContextOutletInvoke` envelope passed the §6.2.4 check.
 ///
 /// The §6.2.4 *Freshness / anti-replay* check found the envelope's

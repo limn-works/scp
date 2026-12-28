@@ -17,8 +17,9 @@ class DateByContent(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.root = pathlib.Path(scratch.name)
 
-    def date(self, *paths: str) -> int:
-        command = [sys.executable, str(SCRIPT), *(str(self.root / path) for path in paths)]
+    def date(self, *paths: str, form: tuple[str, ...] = ()) -> int:
+        options = [form[0], str(self.root / form[1])] if form else []
+        command = [sys.executable, str(SCRIPT), *options, *(str(self.root / path) for path in paths)]
         return subprocess.run(command, capture_output=True, check=False).returncode
 
     def write(self, name: str, content: bytes) -> pathlib.Path:
@@ -50,6 +51,30 @@ class DateByContent(unittest.TestCase):
     def test_fails_on_a_path_that_does_not_exist(self):
         self.assertEqual(self.date("missing"), 1)
         self.assertEqual(self.date(), 2)
+
+
+    def test_a_header_is_dated_by_content_only_when_the_saved_build_read_that_content(self):
+        same, edited = self.write("Headers/A.h", b"1"), self.write("Headers/B.h", b"2")
+        (self.root / "build").mkdir()
+        self.assertEqual(self.date("Headers", form=("--save", "build/headers.json")), 0)
+        times = same.stat().st_mtime_ns, edited.stat().st_mtime_ns
+        self.assertLess(max(times), (time.time() - 86400) * 1e9)
+
+        # Another run generates both again, with an older date than the build has.
+        edited.write_bytes(b"3")
+        added = self.write("Headers/C.h", b"1")
+        for path in (same, edited, added):
+            os.utime(path, (1000, 1000))
+        self.assertEqual(self.date("Headers", form=("--match", "build/headers.json")), 0)
+        self.assertEqual(same.stat().st_mtime_ns, times[0])
+        for path in (edited, added):
+            self.assertGreater(path.stat().st_mtime, time.time() - 600)
+
+    def test_no_record_dates_every_header_now(self):
+        header = self.write("Headers/A.h", b"1")
+        os.utime(header, (1000, 1000))
+        self.assertEqual(self.date("Headers", form=("--match", "build/headers.json")), 0)
+        self.assertGreater(header.stat().st_mtime, time.time() - 600)
 
 
 if __name__ == "__main__":

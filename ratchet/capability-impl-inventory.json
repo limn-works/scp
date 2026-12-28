@@ -143,6 +143,24 @@
   "impl_macros": [],
   "impls": [
     {
+      "classification": "real-backend",
+      "file": "crates/scp-client/src/storage.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "claim",
+        "delete",
+        "get",
+        "list_keys",
+        "put",
+        "put_if",
+        "release"
+      ],
+      "reason": "forwards each read and write to the store its client holds, only while that client holds it, so it is as real as that store; it claims and releases nothing",
+      "trait": "Storage",
+      "type": "HeldView"
+    },
+    {
       "classification": "durability-only",
       "file": "crates/scp-client/src/storage.rs",
       "gating": "production",
@@ -454,32 +472,6 @@
       "gating": "production",
       "impl_count": 1,
       "methods": [
-        "check_replay",
-        "record"
-      ],
-      "reason": "delegates every method to nonce::NonceTracker, and reports each accepted record for the bridge's persist",
-      "trait": "NonceTracker",
-      "type": "BridgeNonceTracker<'_, C>"
-    },
-    {
-      "classification": "real-backend",
-      "file": "crates/scp-ffi/common/src/resolvers.rs",
-      "gating": "production",
-      "impl_count": 1,
-      "methods": [
-        "check_replay",
-        "record"
-      ],
-      "reason": "delegates every method to nonce::NonceTracker; a probe check runs the tracker's replay check in place of the record",
-      "trait": "NonceTracker",
-      "type": "OutletGrantNonceTracker<'_, C>"
-    },
-    {
-      "classification": "real-backend",
-      "file": "crates/scp-ffi/common/src/resolvers.rs",
-      "gating": "production",
-      "impl_count": 1,
-      "methods": [
         "resolve_proof"
       ],
       "reason": "a proof-CID map; a miss returns DelegationChainBroken",
@@ -512,6 +504,19 @@
       ],
       "trait": "TrustProtocolRepository",
       "type": "InMemoryFfiTrustStore"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-ffi/common/src/ucan_gate.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "resolve_public_key",
+        "resolve_public_key_by_kid"
+      ],
+      "reason": "an owned DispatchDidResolver: the bridge's IdentityBackedDidResolver when an identity call attached one, else BridgeDidResolver",
+      "trait": "DidResolver",
+      "type": "OwnedDispatchDidResolver"
     },
     {
       "classification": "real-backend",
@@ -1673,6 +1678,19 @@
       "type": "NoOpRevocationChecker"
     },
     {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-core/src/context/actor/ucan_gate.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "resolve_public_key",
+        "resolve_public_key_by_kid"
+      ],
+      "reason": "delegates every method to the resolver the presenting bridge passed with the token",
+      "trait": "DidResolver",
+      "type": "SharedDidResolver<'_>"
+    },
+    {
       "file": "crates/scp-runtime-core/src/context/persistence.rs",
       "gating": "testing-gated",
       "impl_count": 1,
@@ -1880,6 +1898,18 @@
       "reason": "blocks on the ProtocolRepository trust methods over the injected Storage",
       "trait": "TrustProtocolRepository",
       "type": "ProtocolRepositoryTrustBridge<S>"
+    },
+    {
+      "classification": "real-backend",
+      "file": "crates/scp-runtime-governance/src/helpers/ucan_gate.rs",
+      "gating": "production",
+      "impl_count": 1,
+      "methods": [
+        "is_revoked"
+      ],
+      "reason": "refuses a CID the bridge's RevocationList or the context's UCAN revocation set names",
+      "trait": "RevocationChecker",
+      "type": "EitherRevocation<'_>"
     },
     {
       "classification": "real-backend",

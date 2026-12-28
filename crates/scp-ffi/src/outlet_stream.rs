@@ -435,7 +435,7 @@ fn outlet_stream_open_impl(
     // pipeline reads the role state, so a context no actor serves refuses with
     // the same withheld text as every other non-`Active` state — see
     // `crate::outlets::active_outlet_role_state`.
-    let role_state = crate::outlets::active_outlet_role_state(
+    crate::outlets::active_outlet_role_state(
         py,
         bi,
         context_id,
@@ -448,8 +448,8 @@ fn outlet_stream_open_impl(
     // The stream is validated ONCE at open (§5.4.5 "UCAN check locus");
     // chunks do not re-present.
     crate::outlets::validate_outlet_ucan(
+        py,
         bi,
-        &role_state,
         context_id,
         outlet_id,
         ucan_token,
@@ -1311,12 +1311,12 @@ fn outlet_streaming_saga_open_impl(
     // ----- (c) validate the invocation UCAN against the TARGET context --------
     //
     // The outlet lives in the operating context B, so its registered kind +
-    // per-context UCAN state (revocation list, nonce tracker, ceiling, proof
-    // chain) are B's — IDENTICAL to `outlet_stream_open_impl`, just rebased onto
+    // per-context UCAN state (revocation list, ceiling, proof
+    // chain, nonce record) are B's — IDENTICAL to `outlet_stream_open_impl`, just rebased onto
     // `target_context_id`. Validated ONCE at open (§5.4.5 "UCAN check locus").
     crate::outlets::validate_outlet_ucan(
+        py,
         bi,
-        &target_role,
         target_context_id,
         outlet_registration_id,
         ucan_token,

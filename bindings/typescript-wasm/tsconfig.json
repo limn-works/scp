@@ -14,7 +14,6 @@
     "sourceMap": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "baseUrl": ".",
     "paths": {
       "@scp-core/errors": ["../typescript/src/errors"]
     },

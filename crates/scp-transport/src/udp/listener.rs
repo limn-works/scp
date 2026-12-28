@@ -477,7 +477,7 @@ impl Drop for RouteGuard {
 /// let relay_url = LiveRelayUrl::new(PushReservation::new("wss://relay.example")?);
 /// let relay_config = RelayConfig::defaults(relay_url);
 /// let storage = Arc::new(InMemoryBlobStorage::new());
-/// let rate_limiter = PublishRateLimiter::new(100);
+/// let rate_limiter = PublishRateLimiter::new(100, scp_transport::relay::source_prefix::Ipv6SourcePrefix::DEFAULT);
 /// let conn_tracker = rate_limit::new_connection_tracker();
 /// let listener = UdpDtlsListener::new(
 ///     config, relay_config, storage, rate_limiter, conn_tracker,
@@ -1585,7 +1585,7 @@ mod tests {
             listener_config,
             relay_config,
             Arc::clone(&storage),
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             Arc::clone(&conn_tracker),
         )
         .unwrap();
@@ -1994,7 +1994,7 @@ mod tests {
             config,
             relay_config,
             storage,
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             rate_limit::new_connection_tracker(),
         );
         assert!(listener.is_ok());
@@ -2642,7 +2642,10 @@ mod tests {
                 config,
                 test_relay_config(),
                 Arc::new(InMemoryBlobStorage::new()),
-                PublishRateLimiter::new(100),
+                PublishRateLimiter::new(
+                    100,
+                    crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
+                ),
                 rate_limit::new_connection_tracker(),
             );
             assert!(created.is_err(), "{max_pending_handshakes} was accepted");

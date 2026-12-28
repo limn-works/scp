@@ -598,10 +598,27 @@ class SaveAndRestore(unittest.TestCase):
         self.assertIn("the archive of main stays packed, because its build had another job", self.restore(server=self.tree_server))
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
 
-    def test_a_comment_or_a_time_limit_in_the_job_leaves_a_whole_target_directory_usable(self):
+    def test_a_line_that_no_c_compiler_can_see_leaves_a_whole_target_directory_usable(self):
         workflow = self.checkout / "ci.yml"
-        workflow.write_text(workflow.read_text().replace("    steps:", "    # Why.\n    timeout-minutes: 7\n    steps:"))
+        added = "    # Why.\n    timeout-minutes: 7\n    needs: changes\n    if: github.event_name != 'push'\n    name: Other\n"
+        workflow.write_text(workflow.read_text().replace("    steps:", f"{added}    steps:"))
         self.assertIn("package(s) differ", self.restore(server=self.tree_server))
+
+    def test_a_step_counts_with_its_condition_and_without_its_name(self):
+        lines = ["    steps:", "      - name: Build", "        if: matrix.leg == 'one'", "        run: make"]
+        self.assertEqual(snapshot.deciding_lines(lines), [lines[0], "      - name:", *lines[2:]])
+
+    def test_a_whole_target_directory_can_come_from_an_earlier_step(self):
+        def compiled(archive):
+            with snapshot.opened(archive, whole=True) as (manifest, source):
+                return manifest, sorted(source.getnames())
+
+        first = compiled(self.save(pathlib.Path(self.scratch.name) / "ran.tar.zst", "--tree", "target"))
+        archive = pathlib.Path(self.scratch.name) / "compiled.tar.zst"
+        command = ["save", "--compiled", "--workflow", "ci.yml", "--name", "test", "--archive", archive, "--tree", "target"]
+        saved = subprocess.run([sys.executable, SCRIPT, *command], cwd=self.checkout, capture_output=True, text=True, check=False)
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertEqual(compiled(archive), first)
 
     def test_only_an_action_that_can_change_a_c_build_counts(self):
         steps = "".join(f"      - uses: ./.github/actions/{name}\n" for name in ("rust-toolchain", "cargo-fetch", "pinned-tool"))
@@ -1112,6 +1129,8 @@ class Toolchain(unittest.TestCase):
 
 # Its commands run inside `docker build`, so no plain cargo line names them.
 IMAGE_JOB = "docker-image"
+# It compiles in a container too, but as a job of one leg on the pinned toolchain.
+CONTAINER_JOB = "native-c-manylinux-aarch64"
 
 
 class Workflows(unittest.TestCase):
@@ -1135,8 +1154,18 @@ class Workflows(unittest.TestCase):
 
     def test_every_leg_exists_and_compiles_through_plain_cargo_lines(self):
         for row in self.rows:
+            if row["name"] == CONTAINER_JOB:
+                continue
             with self.subTest(name=row["name"]):
                 self.assertTrue(snapshot.leg_commands(CI, row["name"]).commands)
+
+    def test_the_container_job_builds_its_archive_the_way_it_uses_it(self):
+        def job(workflow):
+            job = workflow["jobs"][CONTAINER_JOB]
+            steps = {step["name"]: step for step in job["steps"] if "name" in step}
+            return job["env"], [steps[name] for name in ("Pull the manylinux image", "Build wheel")]
+
+        self.assertEqual(job(self.writer), job(self.ci))
 
     def test_a_command_names_the_matrix_value_of_its_leg(self):
         (command,) = snapshot.leg_commands(CI, "python-wheel-build-3.10").commands

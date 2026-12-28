@@ -404,53 +404,8 @@ impl ProtocolRepoVariant {
         }
     }
 
-    /// Writes the nonce a UCAN-validation run recorded to whichever `Storage`
-    /// backend this repository wraps, through
-    /// [`persist_recorded_nonce`](crate::ucan_durable_state::persist_recorded_nonce),
-    /// so a nonce seen now is still refused after the bridge instance is
-    /// rebuilt. The write is the one nonce's own key; when the record pruned
-    /// the tracker, expired nonce keys are deleted too.
-    ///
-    /// The napi-rs and `UniFFI` bridges call this after a UCAN-validation
-    /// pipeline run whose nonce adapter reported `recorded`; the `PyO3` bridge
-    /// calls the same function directly against its `StorageProvider`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`UcanDurableStateError`](crate::ucan_durable_state::UcanDurableStateError)
-    /// if the context id is not a safe key component, the tracker does not
-    /// hold the nonce, a value cannot be encoded or decoded, or a storage call
-    /// fails.
-    pub async fn persist_ucan_recorded_nonce<C: scp_clock::Clock>(
-        &self,
-        context_id: &str,
-        tracker: &scp_core::crypto::ucan::nonce::NonceTracker<C>,
-        recorded: crate::resolvers::NonceRecorded,
-    ) -> Result<(), crate::ucan_durable_state::UcanDurableStateError> {
-        match self {
-            Self::InMemory(repo) => {
-                crate::ucan_durable_state::persist_recorded_nonce(
-                    repo.storage(),
-                    context_id,
-                    tracker,
-                    recorded,
-                )
-                .await
-            }
-            Self::Sqlite(repo) => {
-                crate::ucan_durable_state::persist_recorded_nonce(
-                    repo.storage(),
-                    context_id,
-                    tracker,
-                    recorded,
-                )
-                .await
-            }
-        }
-    }
-
     /// Builds a context's [`UcanContextStateCore`] from the durable revocation
-    /// and nonce records held by this repository's backend, through
+    /// record held by this repository's backend, through
     /// [`crate::ucan_durable_state::load_core`].
     ///
     /// The napi-rs and `UniFFI` bridges call this at the point where they insert
@@ -461,7 +416,7 @@ impl ProtocolRepoVariant {
     /// # Errors
     ///
     /// Returns [`UcanDurableStateError`](crate::ucan_durable_state::UcanDurableStateError)
-    /// if either storage read fails or either persisted value cannot be decoded.
+    /// if the storage read fails or the persisted value cannot be decoded.
     /// The caller fails closed rather than answering validations from an
     /// empty revocation list.
     pub async fn load_ucan_state(
@@ -485,9 +440,9 @@ impl ProtocolRepoVariant {
 
 /// Core per-context UCAN validation state.
 ///
-/// Retains the `RevocationList` and `NonceTracker` needed by the UCAN
-/// validation pipeline (ADR-016). These are NOT duplicates of `ContextManager`
-/// state — the manager does not track UCAN revocation or nonces.
+/// Retains the bridge's `RevocationList`, which every bridge gate hands to the
+/// context actor's UCAN gate (ADR-016 step 10). It holds no nonce record: a
+/// context keeps one, in its actor ([`crate::ucan_gate`]).
 ///
 /// The NAPI bridge extends this with bridge-specific fields
 /// (`outlet_registry`, `outlet_handlers`, `session_store`). The `UniFFI` bridge
@@ -497,8 +452,6 @@ impl ProtocolRepoVariant {
 pub struct UcanContextStateCore {
     /// UCAN revocation list for this context.
     pub revocation_list: scp_core::crypto::ucan::revoke::RevocationList,
-    /// UCAN nonce tracker for replay prevention (ADR-016 step 9).
-    pub nonce_tracker: scp_core::crypto::ucan::nonce::NonceTracker<scp_clock::SystemClock>,
     /// Event log (Merkle tree) for this context.
     pub event_log: scp_event_log::EventLog,
 }

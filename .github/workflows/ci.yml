@@ -2150,7 +2150,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["bridge-pyo3", "bridge-napi", "bridge-uniffi", "runtime", "runtime-2", "runtime-parts", "runtime-parts-2", "testing", "testing-2", "platform", "protocol", "protocol-2", "identity", "identity-2", "transport", "network"]
+        leg: ["bridge-pyo3", "bridge-pyo3-2", "bridge-napi", "bridge-uniffi", "bridge-uniffi-2", "runtime", "runtime-2", "runtime-parts", "runtime-parts-2", "testing", "testing-2", "platform", "protocol", "protocol-2", "identity", "identity-2", "transport", "network"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -2189,7 +2189,7 @@ jobs:
           background: "true"
           artifacts: ${{ needs.changes.outputs.found }}
           # Both halves of a pair compile the same crates, so the second restores the first's.
-          pairs: '{"runtime-2":"runtime","runtime-parts-2":"runtime-parts","testing-2":"testing","protocol-2":"protocol","identity-2":"identity"}'
+          pairs: '{"bridge-pyo3-2":"bridge-pyo3","bridge-uniffi-2":"bridge-uniffi","runtime-2":"runtime","runtime-parts-2":"runtime-parts","testing-2":"testing","protocol-2":"protocol","identity-2":"identity"}'
           toolchain-file: .github/ci-nightly/rust-toolchain.toml
       # A dated nightly, which compiles scp-runtime and its tests in 74 s where the shipping
       # compiler takes 92. toolchain-parity.yml runs every leg of this job on both and fails
@@ -2219,21 +2219,31 @@ jobs:
       # `--no-tests=fail` on each leg: a leg whose package list selects no test
       # must fail rather than report success over zero assertions, which is the
       # zero-test defect scripts/tests/ci-gate/ci_gate_selftest.py records.
-      - name: Run the PyO3 bridge's and the shared bridge crate's tests
+      # In merge-queue run 52227378094 the PyO3 leg compiled for 75 s and then ran its 1,583
+      # tests for 29 s, and the UniFFI leg compiled for 58 s and ran its 520 tests for 21 s.
+      - name: Run the first half of the PyO3 bridge's and the shared bridge crate's tests
         if: matrix.leg == 'bridge-pyo3'
         run: |
-          cargo nextest run --no-tests=fail -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing
+          cargo nextest run --no-tests=fail -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing --partition count:1/2
+      - name: Run the second half of the PyO3 bridge's and the shared bridge crate's tests
+        if: matrix.leg == 'bridge-pyo3-2'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing --partition count:2/2
       - name: Run the napi bridge's tests
         if: matrix.leg == 'bridge-napi'
         run: |
           cargo nextest run --no-tests=fail -p scp-ffi-napi -p scp-ffi-napi-test-stubs --features scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing
-      - name: Run the UniFFI bridge's tests
+      - name: Run the first half of the UniFFI bridge's tests
         if: matrix.leg == 'bridge-uniffi'
         run: |
           # Enable testing for scp-ffi-uniffi so that in-memory custody tests
           # run. Mobile production builds (iOS XCFramework, Android .aar) MUST
           # NOT enable this feature. See GitHub issue #88.
-          cargo nextest run --no-tests=fail -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing
+          cargo nextest run --no-tests=fail -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing --partition count:1/2
+      - name: Run the second half of the UniFFI bridge's tests
+        if: matrix.leg == 'bridge-uniffi-2'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing --partition count:2/2
       # In merge-queue run 52224652012 these 1,045 tests ran for 72 s and the 2,341 of the next
       # pair of legs for 31 s, after compiles of 40 and 49 s.
       - name: Run the first half of scp-runtime's and scp-core's tests
@@ -2344,7 +2354,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git show refs/cached/main:scripts/ci-tested-commit.py > "$RUNNER_TEMP/ci-tested-commit.py"
-          python3.12 "$RUNNER_TEMP/ci-tested-commit.py" --docs >> "$GITHUB_OUTPUT"
+          python3 "$RUNNER_TEMP/ci-tested-commit.py" --docs >> "$GITHUB_OUTPUT"
       # Fetching what changed since the copy takes about 0.6 s here and 3 s in
       # actions/checkout, which does the work when there is no copy or this fails.
       # ci-prose-tests.py compares the commit with its parent, hence two commits.
@@ -6819,6 +6829,11 @@ jobs:
           restore-keys: swift-build-v1-package-${{ runner.os }}-${{ runner.arch }}-
       - name: Date the Swift sources by content
         run: python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Sources bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Package.swift
+      # Every run generates the headers of the bridge library again, and one newer than the
+      # restored build makes the compiler start over. Those that build read are older.
+      - name: Date the bridge library's headers by content
+        if: steps.previous.outputs.cache-matched-key != ''
+        run: python3 scripts/ci-date-by-content.py --match bindings/swift/.build/bridge-headers.json bindings/swift/Headers bindings/swift/ScpFFI.xcframework/macos-arm64/Headers
       # `--build-tests` compiles the library and the test bundle in one pass. A plain
       # `swift build` first left `swift test` to plan again and recompile the module.
       #
@@ -6987,6 +7002,10 @@ jobs:
     name: Native C / Python wheel (manylinux_2_28 aarch64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 90 || 14 }}
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     env:
       RUSTFLAGS: "-D warnings"
     steps:
@@ -7002,6 +7021,11 @@ jobs:
         with:
           # The build below mounts the cargo home read-only, so it cannot unpack a package.
           unpack: all
+      # With nothing restored the build below took 141 to 225 s, and this job ended last in
+      # most pull requests that changed Rust. crate-snapshot.yml runs the same command.
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          artifacts: ${{ needs.changes.outputs.found }}
       - name: Pull the manylinux image
         uses: ./.github/actions/pull-image
         with:
@@ -7577,6 +7601,11 @@ jobs:
           restore-keys: swift-build-v1-parity-runner-${{ runner.os }}-${{ runner.arch }}-
       - name: Date the Swift sources by content
         run: python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Sources bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Package.swift
+      # Every run generates the headers of the bridge library again, and one newer than the
+      # restored build makes the compiler start over. Those that build read are older.
+      - name: Date the bridge library's headers by content
+        if: steps.previous.outputs.cache-matched-key != ''
+        run: python3 scripts/ci-date-by-content.py --match bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/.build/bridge-headers.json bindings/swift/Headers bindings/swift/ScpFFI.xcframework/macos-arm64/Headers
       # A failure here says nothing about this change: the bindings are another
       # commit's. The build after the wait is the one that decides.
       - name: Compile the runner against the last run's XCFramework while this run's is built
@@ -7858,13 +7887,10 @@ jobs:
           sparse-checkout: |
             .github
             scripts
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      # Pinned to a compatible range so a breaking upstream release cannot red
-      # one required status check, matching a pytest pin in source-checks.
-      - run: pip install --require-hashes -r .github/requirements/pyyaml.txt
+      # A merge waits for this job last of all, so it uses the runner image's own Python. In merge-queue
+      # runs 52228818706 and 52228562333 toolcache-setup took 3 and 13 s here.
+      - name: Install PyYAML when the runner image has none
+        run: python3 -c 'import yaml' || pip install --user --break-system-packages --require-hashes -r .github/requirements/pyyaml.txt
       - name: Check job results
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}

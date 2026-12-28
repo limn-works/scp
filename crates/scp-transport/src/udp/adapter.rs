@@ -541,7 +541,10 @@ mod tests {
             },
             crate::native::server::RelayConfig::defaults(crate::relay::push_gate::test_relay_url()),
             Arc::clone(&storage),
-            crate::relay::rate_limit::PublishRateLimiter::new(100),
+            crate::relay::rate_limit::PublishRateLimiter::new(
+                100,
+                crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT,
+            ),
             crate::relay::rate_limit::new_connection_tracker(),
         )
         .unwrap();

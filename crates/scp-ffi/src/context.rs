@@ -148,7 +148,7 @@ fn close_context_on(
     // the dispatch runs BEFORE removal. Restoring an already-
     // removed `FfiBridgeState` is not viable: it holds non-reconstructible
     // live state (channel senders, registered outlet handlers, sessions,
-    // the accumulated event log, nonce tracker, revocation list) that
+    // the accumulated event log, revocation list) that
     // `register_ffi_state` cannot rebuild.
     //
     // The receive channel lives inside the `FfiBridgeState`, so capture
@@ -6909,6 +6909,101 @@ mod tests {
         });
     }
 
+    /// One grant is spent once across the bridge gate and the actor's gated
+    /// broadcast admission (spec 07 §7.2.1): both consult and write the
+    /// context's one UCAN nonce record. A grant `ucan_validate` accepted is
+    /// refused at admission, and a grant admission spent is refused by
+    /// `ucan_validate`, each as a nonce reuse.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn one_grant_is_spent_once_across_the_bridge_gate_and_admission() {
+        pyo3::prepare_freethreaded_python();
+        crate::init_runtime().ok();
+        let scp = crate::scp::PyScp::new_in_memory_for_test();
+        let bi = Arc::clone(&scp.inner);
+        let creator = Python::with_gil(|py| {
+            scp.identity_create(py, "in_memory", None)
+                .expect("identity_create should succeed")
+                .did()
+                .to_owned()
+        });
+        // The gated broadcast template's own params: a create must match its
+        // template (spec 05 §5.12.1).
+        let context_id = "a1".repeat(32);
+        crate::runtime::init_context_manager_for_test(&bi)
+            .expect("the test supervisor initializes");
+        crate::runtime::create_supervisor_context_with_params_for_test(
+            &bi,
+            &context_id,
+            &creator,
+            scp_core::context::templates::template_params(
+                &scp_core::context::params::TemplateId::GatedBroadcast,
+                &scp_did::DID::from(creator.as_str()),
+                std::num::NonZeroU32::MIN,
+                scp_core::context::params::ContextMetadataKey::random(),
+            ),
+        );
+        crate::runtime::register_context(&bi, &context_id, &creator, &[])
+            .expect("the bridge registers the context's UCAN state");
+        Python::with_gil(|py| {
+            let dict = PyDict::new(py);
+            dict.set_item("mode", "broadcast").unwrap();
+            dict.set_item("ceiling", vec!["messages:read"]).unwrap();
+            dict.set_item(
+                "governance",
+                crate::runtime::single_admin_governance_for_test(py),
+            )
+            .unwrap();
+            crate::runtime::set_creation_members_for_test(&dict).unwrap();
+            dict.set_item("memory_scope", "full").unwrap();
+            let handle = PyContextHandle::new(
+                &bi,
+                context_id.clone(),
+                creator.clone(),
+                PyContextParams::from_py_dict(&dict).unwrap(),
+            );
+            *handle.state.lock().unwrap() = "active".to_owned();
+            let subscriber = "did:dht:z6MkPyo3OneRecordSubscriber";
+            let capability = format!("scp:ctx:{context_id}/messages:read");
+            let grants: Vec<String> = (0..2)
+                .map(|_| {
+                    scp.ucan_mint(
+                        py,
+                        &context_id,
+                        subscriber,
+                        vec!["messages:read".to_owned()],
+                        None,
+                        None,
+                    )
+                    .expect("a messages:read grant inside the ceiling")
+                    .encoded
+                })
+                .collect();
+
+            scp.ucan_validate(py, &context_id, &grants[0], &capability, subscriber, None)
+                .expect("the bridge gate accepts a fresh grant");
+            let refused = scp
+                .broadcast_subscribe(py, &handle, subscriber, Some(&grants[0]))
+                .expect_err("admission must refuse a grant the bridge gate spent")
+                .to_string();
+            assert!(
+                refused.contains("nonce reused"),
+                "admission refuses the spent grant as a nonce reuse: {refused}"
+            );
+
+            scp.broadcast_subscribe(py, &handle, subscriber, Some(&grants[1]))
+                .expect("admission accepts a fresh grant");
+            let refused = scp
+                .ucan_validate(py, &context_id, &grants[1], &capability, subscriber, None)
+                .expect_err("the bridge gate must refuse a grant admission spent")
+                .to_string();
+            assert!(
+                refused.contains("nonce reused"),
+                "the bridge gate refuses the spent grant as a nonce reuse: {refused}"
+            );
+        });
+    }
+
     /// Creates a broadcast context, then destroys its creator's `#active` key
     /// in custody. Returns the bridge, the creator DID and the context id.
     #[cfg(feature = "testing")]
@@ -10689,7 +10784,7 @@ class SlowAgreeCustody(P256Custody):
     /// happened. It then skipped the `CloseContext` dispatch, which carries
     /// the only `ContextClose` capability check on this path, released the
     /// `FfiBridgeState` — the outlet handlers, the receive-channel sender, the
-    /// event log, the nonce tracker, the revocation list — for every identity
+    /// event log, the revocation list — for every identity
     /// sharing the bridge instance, and returned success while the supervisor
     /// still served the context as `Active`.
     #[test]

@@ -10040,7 +10040,12 @@ RUST_TEST_SHARDS = (
     (
         f"{NEXTEST} -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,"
         "scp-ffi/outlet-capability-test-grant,scp-platform/filesystem,"
-        "scp-testing/testing"
+        "scp-testing/testing --partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,"
+        "scp-ffi/outlet-capability-test-grant,scp-platform/filesystem,"
+        "scp-testing/testing --partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-ffi-napi -p scp-ffi-napi-test-stubs --features scp-ffi-napi/testing,"
@@ -10050,7 +10055,12 @@ RUST_TEST_SHARDS = (
     (
         f"{NEXTEST} -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,"
         "scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,"
-        "scp-testing/testing"
+        "scp-testing/testing --partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,"
+        "scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,"
+        "scp-testing/testing --partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-runtime -p scp-core --features scp-core/testing,"

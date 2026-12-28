@@ -2464,7 +2464,7 @@ fn scan_items_for_pure_helpers(
                 // trait dictates the signature, not the FFI author.
                 // `Drop::drop(&mut self)`, `Display::fmt(&self, …)`, and the
                 // bridge-adapter traits (`BridgeDidResolver`,
-                // `BridgeNonceTracker`, `ContextProvider`, …) all require
+                // `BridgeProofResolver`, `ContextProvider`, …) all require
                 // `self`-shaped methods even when the impl body delegates to a
                 // free fn. ADR-048 §1 is about INHERENT impls that the binding
                 // tooling actually exports as methods on the language-level SCP

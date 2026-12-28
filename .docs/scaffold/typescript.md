@@ -99,9 +99,10 @@ Produces a `.node` native addon loaded at runtime, with direct memory access.
     "bun": ">=1.0"
   },
   "devDependencies": {
-    "typescript": "^5.7.0",
-    "@biomejs/biome": "latest",
-    "tsup": "latest"
+    "typescript": "npm:@typescript/typescript6@6.0.2",
+    "typescript-7": "npm:typescript@7.1.2",
+    "@biomejs/biome": "2.6.11",
+    "tsup": "9.0.0"
   }
 }
 ```

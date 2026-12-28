@@ -39,6 +39,85 @@ pub fn next_owner_id() -> u64 {
     NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Why a [`FrameSink`] took no frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FrameSinkError {
+    /// The subscriber's queue holds all it may; the frame is dropped.
+    #[error("the subscriber's queue is full")]
+    Full,
+    /// The subscriber is gone.
+    #[error("the subscriber is closed")]
+    Closed,
+}
+
+/// A writer that counts the bytes of every frame it takes, as a bridged
+/// session's does (`10-infrastructure-and-self-hosting.md` §10.12.4
+/// **Backpressure**).
+#[async_trait::async_trait]
+pub trait CountedSink: Send + Sync {
+    /// Takes `msg` now, or refuses it. A refusal at a bound closes the
+    /// session the sink writes to.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameSinkError::Full`] at a bound, [`FrameSinkError::Closed`] once
+    /// the session is gone.
+    fn try_write(&self, msg: RelayMessage) -> Result<(), FrameSinkError>;
+
+    /// Takes `msg`, waiting while the frames already written fill the room
+    /// the sink allows a waiting writer.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameSinkError::Closed`] once the session is gone.
+    async fn write(&self, msg: RelayMessage) -> Result<(), FrameSinkError>;
+}
+
+/// Where a connection's or a bridged session's answers and deliveries go.
+#[derive(Clone)]
+pub enum FrameSink {
+    /// A connection's writer queue.
+    Channel(mpsc::Sender<RelayMessage>),
+    /// A bridged session's writer, which counts bytes as it takes frames.
+    Counted(Arc<dyn CountedSink>),
+}
+
+impl FrameSink {
+    /// Takes `msg` without waiting, as a delivery does.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameSinkError::Full`] when the queue or a bound is full, and
+    /// [`FrameSinkError::Closed`] once the subscriber is gone.
+    pub fn try_send(&self, msg: RelayMessage) -> Result<(), FrameSinkError> {
+        match self {
+            Self::Channel(tx) => tx.try_send(msg).map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => FrameSinkError::Full,
+                mpsc::error::TrySendError::Closed(_) => FrameSinkError::Closed,
+            }),
+            Self::Counted(sink) => sink.try_write(msg),
+        }
+    }
+
+    /// Takes `msg`, waiting for room, as an answer does.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameSinkError::Closed`] once the subscriber is gone.
+    pub async fn send(&self, msg: RelayMessage) -> Result<(), FrameSinkError> {
+        match self {
+            Self::Channel(tx) => tx.send(msg).await.map_err(|_| FrameSinkError::Closed),
+            Self::Counted(sink) => sink.write(msg).await,
+        }
+    }
+}
+
+impl From<mpsc::Sender<RelayMessage>> for FrameSink {
+    fn from(tx: mpsc::Sender<RelayMessage>) -> Self {
+        Self::Channel(tx)
+    }
+}
+
 /// An entry in the subscription registry.
 ///
 /// Each entry represents a single subscriber (connection or session) that
@@ -46,8 +125,8 @@ pub fn next_owner_id() -> u64 {
 pub struct SubscriberEntry {
     /// Unique ID for this connection/session (allows targeted removal on teardown).
     pub owner_id: u64,
-    /// Channel for pushing relay messages to this subscriber.
-    pub tx: mpsc::Sender<RelayMessage>,
+    /// Where this subscriber's deliveries go.
+    pub tx: FrameSink,
 }
 
 /// The subscription registry: `routing_id -> Vec<SubscriberEntry>`.
@@ -91,10 +170,10 @@ pub async fn register_subscriber(
     registry: &SubscriptionRegistry,
     routing_id: [u8; 32],
     owner_id: u64,
-    tx: mpsc::Sender<RelayMessage>,
+    tx: impl Into<FrameSink>,
 ) -> Result<(), String> {
     let mut reg = registry.write().await;
-    register_subscriber_inner(&mut reg, routing_id, owner_id, tx)
+    register_subscriber_inner(&mut reg, routing_id, owner_id, tx.into())
 }
 
 /// Inner implementation: operates on an already-locked registry.
@@ -102,7 +181,7 @@ fn register_subscriber_inner(
     reg: &mut HashMap<[u8; 32], Vec<SubscriberEntry>>,
     routing_id: [u8; 32],
     owner_id: u64,
-    tx: mpsc::Sender<RelayMessage>,
+    tx: FrameSink,
 ) -> Result<(), String> {
     // Check total subscription count across all routing IDs.
     let total: usize = reg.values().map(Vec::len).sum();
@@ -151,7 +230,7 @@ pub async fn deliver_to_subscribers(
     let Some(entries) = registry.get(&stored.routing_id) else {
         return 0;
     };
-    let entries_snapshot: Vec<(u64, mpsc::Sender<RelayMessage>)> =
+    let entries_snapshot: Vec<(u64, FrameSink)> =
         entries.iter().map(|e| (e.owner_id, e.tx.clone())).collect();
     drop(registry);
 

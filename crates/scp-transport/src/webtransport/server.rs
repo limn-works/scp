@@ -247,7 +247,8 @@ mod tests {
     fn make_listener() -> WebTransportListener<InMemoryBlobStorage> {
         let storage = Arc::new(InMemoryBlobStorage::new());
         let subscriptions = crate::relay::subscription::new_registry();
-        let rate_limiter = PublishRateLimiter::new(100);
+        let rate_limiter =
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT);
         let conn_tracker = crate::relay::rate_limit::new_connection_tracker();
 
         WebTransportListener::new(
@@ -314,7 +315,7 @@ mod tests {
             config,
             Arc::clone(&storage),
             crate::relay::subscription::new_registry(),
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             crate::relay::rate_limit::new_connection_tracker(),
         );
         let mut session =
@@ -378,7 +379,7 @@ mod tests {
             config,
             Arc::new(InMemoryBlobStorage::new()),
             crate::relay::subscription::new_registry(),
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             crate::relay::rate_limit::new_connection_tracker(),
         );
         let rid = fixture.entry_a.push_routing_id();
@@ -473,7 +474,7 @@ mod tests {
             config,
             Arc::clone(&storage),
             crate::relay::subscription::new_registry(),
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             crate::relay::rate_limit::new_connection_tracker(),
         );
         let mut session =
@@ -566,7 +567,7 @@ mod tests {
             config,
             Arc::clone(&storage),
             crate::relay::subscription::new_registry(),
-            PublishRateLimiter::new(100),
+            PublishRateLimiter::new(100, crate::relay::source_prefix::Ipv6SourcePrefix::DEFAULT),
             crate::relay::rate_limit::new_connection_tracker(),
         );
         let mut session =
