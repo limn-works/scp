@@ -741,6 +741,9 @@ jobs:
               - 'bindings/typescript-wasm/**'
             kotlin:
               - 'bindings/kotlin/**'
+              # Every Kotlin job installs its Android packages or its JDK with these.
+              - '.github/actions/android-sdk/**'
+              - '.github/actions/toolcache-setup/**'
               - 'crates/scp-ffi/uniffi/**'
               # scp-alloc is linked into every shipped artifact (its crate root
               # carries `use scp_alloc as _;`), so a change there changes what
@@ -5752,6 +5755,7 @@ jobs:
             sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
             df -h /
           fi
+      - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
@@ -6666,11 +6670,15 @@ jobs:
           set -euo pipefail
           log="$RUNNER_TEMP/emulator.log"
           emulator_pid=$(cat "$RUNNER_TEMP/emulator.pid")
-          trap 'adb -s emulator-5554 emu kill || kill "$emulator_pid" 2>/dev/null || true' EXIT
+          # Printed as it is written, so a run cancelled at its time limit shows how far
+          # the install and the boot came.
+          tail -n +1 -F "$log" &
+          tail_pid=$!
+          trap 'kill "$tail_pid" 2>/dev/null || true; adb -s emulator-5554 emu kill || kill "$emulator_pid" 2>/dev/null || true' EXIT
           booted=""
           for _ in $(seq 300); do
             if ! kill -0 "$emulator_pid" 2>/dev/null; then
-              cat "$log"
+              sleep 1.5
               echo "::error::the emulator exited before it booted; its log is above"
               exit 1
             fi
@@ -6681,10 +6689,14 @@ jobs:
             sleep 2
           done
           if [ -z "$booted" ]; then
-            cat "$log"
-            echo "::error::the emulator did not set sys.boot_completed within 600 seconds"
+            if [ -s "$RUNNER_TEMP/android-sdk-install.status" ]; then
+              echo "::error::the emulator did not set sys.boot_completed within 600 seconds"
+            else
+              echo "::error::the emulator packages were still installing after 600 seconds"
+            fi
             exit 1
           fi
+          kill "$tail_pid"
           adb -s emulator-5554 shell input keyevent 82
           adb -s emulator-5554 shell settings put global window_animation_scale 0.0
           adb -s emulator-5554 shell settings put global transition_animation_scale 0.0
