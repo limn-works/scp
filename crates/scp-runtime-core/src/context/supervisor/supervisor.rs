@@ -18216,7 +18216,7 @@ impl Supervisor {
         let params = &params;
 
         // NOTE: the reversible legible-param validations
-        // (`check_version_compatibility` / `validate_governance_model`) are run by
+        // (`check_version_compatibility` / `check_genesis_signers`) are run by
         // the `spawn_actor_from_welcome` entrypoint BEFORE the irreversible
         // KeyPackage consume (BLACK-2J-02) — not here, after the group is already
         // joined and installed.

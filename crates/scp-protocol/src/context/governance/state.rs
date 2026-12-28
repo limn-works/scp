@@ -579,6 +579,19 @@ pub fn economic_policy_hash(state: &GovernanceState) -> [u8; 32] {
     Sha256::digest(state.economic_policy_value()).into()
 }
 
+/// Checks that `policy` has a form under the general rules of
+/// `05-contexts.md` §5.12.3.5, the check §5.9.1 check 3 runs on a
+/// `SetEconomicPolicy` proposal.
+///
+/// # Errors
+///
+/// The [`EconomicPolicyFormError`] of the first rule `policy` breaks.
+pub(crate) fn check_economic_policy_form(
+    policy: &EconomicPolicy,
+) -> Result<(), EconomicPolicyFormError> {
+    economic_policy_form(policy).map(drop)
+}
+
 /// The RFC 8785 bytes of `policy` under the general rules of
 /// `05-contexts.md` §5.12.3.5: a `CurrencyCode` is its 3 or 4 characters, an
 /// `Amount` or a `Coefficient` its ADR-060 string, the payee an identifier,
@@ -1283,6 +1296,54 @@ impl GovernanceState {
     #[must_use]
     pub const fn node_list(&self) -> Option<&NodeList> {
         self.node_list.as_ref()
+    }
+
+    /// Whether an earlier Commit recorded the proposal `proposal_id`: an
+    /// entry of `recorded_proposals` names it (`05-contexts.md` §5.9
+    /// invariant 5).
+    #[must_use]
+    pub fn is_recorded(&self, proposal_id: &ProposalId) -> bool {
+        self.recorded_proposals
+            .values()
+            .any(|entry| entry.proposal_id == *proposal_id)
+    }
+
+    /// The membership, roles, signers, suspensions, blocks, ceiling and
+    /// policy this state would hold after `action` executed, for the checks
+    /// that read the state after an action: the voter and member limits of
+    /// `05-contexts.md` §5.9 invariant 4 and the `SingleAdmin` proposer rule
+    /// of `07-trust-validation-and-capabilities.md` §7.3.1.1 step 2.
+    ///
+    /// An `AddMember` adds its member with its role and a `RemoveMember`
+    /// removes its member, the changes their `MemberJoined` and `MemberLeft`
+    /// leaves make; every other action applies as its executed leaf does.
+    /// The projection is not a state any leaf produced: its join points,
+    /// conflict keys, executed set and §5.13.3 value are those of `self`.
+    ///
+    /// # Errors
+    ///
+    /// The [`GovernanceStateError`] the action's state change refuses with,
+    /// such as a role no definition names or a target that is not a member.
+    pub fn after_action(&self, action: &GovernanceAction) -> Result<Self, GovernanceStateError> {
+        let mut next = self.clone();
+        match action {
+            GovernanceAction::AddMember { did, role } => {
+                let member = identifier_text("did", did.as_ref())?;
+                next.defined_role(role)?;
+                if next.members.contains_key(&member) {
+                    return Err(GovernanceStateError::AlreadyAMember(member));
+                }
+                next.members.insert(member, role.clone());
+            }
+            GovernanceAction::RemoveMember { did, .. } => {
+                let member = next.member("did", did.as_ref())?;
+                next.members.remove(&member);
+                next.suspended.remove(&member);
+                next.blocked.remove(&member);
+            }
+            _ => next.apply_action(action, &[0; 32], u64::MAX)?,
+        }
+        Ok(next)
     }
 
     const fn held(&self) -> HeldCapabilities<'_, GovernanceRoster<'_>> {

@@ -9,8 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::DID;
-use scp_event_log::leaf::{Actor, ContextLeafInputs, Event};
+use scp_event_log::leaf::{Actor, ContextLeafInputs, Event, MemberLeafInputs};
 use scp_event_log::payload::{
     ContextExpiredPayload, GovernanceActionExecutedPayload, MemberResetPayload,
     MembershipChangePayload, OutletRemovedPayload, TtlExtendedPayload, encode_payload,
@@ -206,22 +207,29 @@ fn reset(sequence: u64, member: &str) -> BoxResult<Event> {
 
 /// The `MemberReset` leaf of a requested reset, which carries the request's
 /// `reset_counter`. A member who commits the request authors that leaf (spec
-/// 07 step 1.6 "Without a proposal"); `leaf::Event` gains the member
-/// constructor in SCP-335's Commit check, whose criterion 20 rebuilds this
-/// leaf with `leaf::Event::member`. Until then the leaf is built with
-/// `leaf::Event::context_leaf`, which gives it another author; the state
-/// reads no author.
+/// 07 step 1.6 "Without a proposal"), so it is built with
+/// `leaf::Event::member_leaf` and names a signature field by digest; the
+/// state reads no author and no signature.
 fn requested_reset(sequence: u64, member: &str, reset_counter: u64) -> BoxResult<Event> {
-    leaf(
-        EventType::MemberReset,
-        sequence,
-        encode_payload(&MemberResetPayload {
-            subject_did: member.to_owned(),
-            last_known_epoch: Some(3),
-            reset_counter: Some(reset_counter),
-            reason: "Corrupted".to_owned(),
-        })?,
-    )
+    let mut field = vec![0u8; 4732];
+    field[..3].copy_from_slice(&[0, 1, 0x5A]);
+    Ok(Event::member_leaf(
+        MemberLeafInputs {
+            event_type: EventType::MemberReset,
+            actor: A.parse()?,
+            timestamp: TIMESTAMP,
+            sequence,
+            payload: encode_payload(&MemberResetPayload {
+                subject_did: member.to_owned(),
+                last_known_epoch: Some(3),
+                reset_counter: Some(reset_counter),
+                reason: "Corrupted".to_owned(),
+            })?,
+            prev_hash: [0; 32],
+            key_state_head: [0x0B; 32],
+        },
+        &ScpSignature::decode(&field)?,
+    )?)
 }
 
 fn ttl_extended(sequence: u64, old: u64, new: u64) -> BoxResult<Event> {
@@ -2497,7 +2505,7 @@ leaf_outcomes! {
     ProvenanceReceived => Unchanged,
     AdminTransferred => NotDerived,
     CeilingModified => NotDerived,
-    CeilingModificationPending => Unapplied,
+    GovernanceProposalRecorded => Unapplied,
     ThresholdModified => NotDerived,
     SignerAdded => NotDerived,
     SignerRemoved => NotDerived,

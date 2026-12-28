@@ -254,10 +254,10 @@ pub enum EventType {
     AdminTransferred,
     /// A spending ceiling modification was applied (`ModifyCeiling`).
     CeilingModified,
-    /// A ceiling modification entered its delay window. The tag stays
-    /// assigned (spec 25 Vector 32); no code appends it since ADR-066
-    /// decision 18 removed the delay.
-    CeilingModificationPending,
+    /// A recording Commit recorded a `ModifyCeiling` or `SetEconomicPolicy`
+    /// proposal before its execution (`05-contexts.md` §5.3.2 and §5.9
+    /// invariant 5, ADR-066 decisions 20 and 21). Tag 38.
+    GovernanceProposalRecorded,
     /// A governance threshold was modified (`ModifyThreshold` §4b).
     ThresholdModified,
     /// A governance signer was added (`AddSigner` §4b).
@@ -971,7 +971,7 @@ mod tests {
             ProvenanceReceived,
             AdminTransferred,
             CeilingModified,
-            CeilingModificationPending,
+            GovernanceProposalRecorded,
             ThresholdModified,
             SignerAdded,
             SignerRemoved,

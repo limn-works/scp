@@ -64,6 +64,11 @@ pub const MAX_GOVERNANCE_ACTION_BYTES: usize = 8_192;
 /// §7.3.1.1, "The approval cap").
 pub const MAX_GOVERNANCE_APPROVALS: usize = 96;
 
+/// The most orphan votes, votes whose proposal has not arrived, one party's
+/// intake holds per context; the oldest drops first (`05-contexts.md`
+/// §5.9.1, "Receive path").
+pub const MAX_GOVERNANCE_ORPHAN_VOTES: usize = 256;
+
 /// The most leaves one body carries (`07-trust-validation-and-capabilities.md`
 /// §7.3.1.1, "Body" item 3).
 pub const MAX_GOVERNANCE_LEAVES_PER_COMMIT: usize = 16;
@@ -544,7 +549,7 @@ pub fn leaf_key_hash(
 }
 
 /// A vote record's choice (`05-contexts.md` §5.9.1, vote record item 2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum VoteChoice {
     /// `0`: approve the proposal.
     Approve,
@@ -564,6 +569,16 @@ impl VoteChoice {
             Self::Reject => 1,
             Self::Withdraw => 2,
         }
+    }
+}
+
+impl fmt::Display for VoteChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Approve => "Approve",
+            Self::Reject => "Reject",
+            Self::Withdraw => "Withdraw",
+        })
     }
 }
 
@@ -2873,7 +2888,7 @@ fn payload_signature_digests(
         | EventType::ProvenanceReceived
         | EventType::AdminTransferred
         | EventType::CeilingModified
-        | EventType::CeilingModificationPending
+        | EventType::GovernanceProposalRecorded
         | EventType::ThresholdModified
         | EventType::SignerAdded
         | EventType::SignerRemoved

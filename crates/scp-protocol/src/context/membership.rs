@@ -455,11 +455,28 @@ pub enum ContextEvent {
         /// Whether the `ContextExpired` event was logged.
         event_logged: bool,
     },
-    /// A governance vote was withdrawn (ADR-031 §5).
+    /// A governance proposal was accepted (`05-contexts.md` §5.9.1, "Receive
+    /// path"): a local record, never a canonical leaf.
+    GovernanceProposalCreated {
+        /// The `"SCP-PROPOSAL-V2:"` proposal ID.
+        proposal_id: [u8; 32],
+        /// The proposer.
+        proposer_did: DID,
+    },
+    /// A governance vote was accepted and counted (`05-contexts.md` §5.9.1).
+    GovernanceVoteCast {
+        /// The proposal the vote is for.
+        proposal_id: [u8; 32],
+        /// The voter.
+        voter_did: DID,
+        /// The choice, `Approve` or `Reject`.
+        vote: crate::context::governance::wire::VoteChoice,
+    },
+    /// A governance vote was withdrawn (`05-contexts.md` §5.9.1, ADR-031 §5).
     ///
-    /// Emitted when a voter's vote is removed from a pending proposal,
-    /// typically due to voter departure from the context.
-    VoteWithdrawn {
+    /// Emitted when a voter's `Withdraw` removes its vote from a pending
+    /// proposal, or when its vote is removed because it left the context.
+    GovernanceVoteWithdrawn {
         /// The proposal ID the vote was withdrawn from.
         proposal_id: [u8; 32],
         /// The DID of the voter whose vote was withdrawn.
@@ -902,7 +919,9 @@ impl ContextEvent {
             Self::GovernanceActionExecuted { .. } => "GovernanceActionExecuted",
             Self::Expired => "Expired",
             Self::ExpiryFailed { .. } => "ExpiryFailed",
-            Self::VoteWithdrawn { .. } => "VoteWithdrawn",
+            Self::GovernanceProposalCreated { .. } => "GovernanceProposalCreated",
+            Self::GovernanceVoteCast { .. } => "GovernanceVoteCast",
+            Self::GovernanceVoteWithdrawn { .. } => "GovernanceVoteWithdrawn",
             Self::ProposalTimedOut { .. } => "ProposalTimedOut",
             Self::DeadlockDetected { .. } => "DeadlockDetected",
             Self::AppBound { .. } => "AppBound",

@@ -38,7 +38,7 @@ use scp_protocol::context::membership::{
 };
 use scp_protocol::context::outlets::interface::OutletInterface;
 use scp_protocol::context::params::OutletRegistrationTerms;
-use scp_protocol::context::roles::{Capability, ContextRoleState, RoleStateError};
+use scp_protocol::context::roles::{Capability, RoleStateError};
 use scp_protocol::context::{ContextError, ContextParams, ContextState, GenesisParams};
 use scp_protocol::economy::budget::MemberBudgetTracker;
 use scp_protocol::economy::types::EconomicPolicy;
@@ -593,7 +593,7 @@ pub struct ContextSnapshot {
     /// The stored role state: ceiling, assignments, members, signer set,
     /// suspensions and blocks. Role definitions are not stored; import and
     /// restore derive them from `context_params` through
-    /// [`ContextRoleState::from_record`], which refuses a record that breaks a
+    /// [`ContextRoleState::from_record`](scp_protocol::context::roles::ContextRoleState::from_record), which refuses a record that breaks a
     /// rule of the genesis params or the governance model.
     pub role_state: scp_protocol::context::roles::RoleStateRecord,
     /// Merkle root of the exported event log, bound into the **signed**
@@ -1846,7 +1846,9 @@ pub fn strip_event_payload(event: &ContextEvent) -> ContextEvent {
         | ContextEvent::GovernanceActionExecuted { .. }
         | ContextEvent::Expired
         | ContextEvent::ExpiryFailed { .. }
-        | ContextEvent::VoteWithdrawn { .. }
+        | ContextEvent::GovernanceProposalCreated { .. }
+        | ContextEvent::GovernanceVoteCast { .. }
+        | ContextEvent::GovernanceVoteWithdrawn { .. }
         | ContextEvent::ProposalTimedOut { .. }
         | ContextEvent::DeadlockDetected { .. }
         | ContextEvent::AppBound { .. }
@@ -2060,7 +2062,7 @@ pub fn install_registered_outlet_for_test(
 ///
 /// The quorum value is derived from `params.governance` here (zero for
 /// non-`Threshold` models); the signer set is the role state's, which
-/// [`ContextRoleState::from_genesis`] seeds.
+/// [`ContextRoleState::from_genesis`](scp_protocol::context::roles::ContextRoleState::from_genesis) seeds.
 pub fn fresh_governance_state(
     engine: GovernanceEngines,
     params: &ContextParams,
@@ -2292,31 +2294,6 @@ pub fn restore_governance_engine_from_snapshot(
             _,
         ) => Err(differs("model")),
     }
-}
-
-/// Validates a governance policy at context creation time.
-///
-/// Rejects policies that would make governance impossible or that a later
-/// restore would refuse: `Threshold` signers and threshold that break
-/// [`ContextRoleState::check_genesis_signers`], the rule set import and
-/// restore apply (a repeated signer, no signer or more than
-/// [`MAX_SIGNERS`](scp_protocol::context::roles::MAX_SIGNERS), or a threshold
-/// outside `1..=` the signer count), and signers out of the ascending order
-/// spec 05 §5.13.3 fixes. A voting window or participation floor out of range
-/// fails when the engine is built. `Majority` and `Unanimity` name no voters:
-/// the voters are the members holding `GovernanceVote` (§5.13.3).
-///
-/// # Errors
-///
-/// Returns [`ContextCreationError::CreationFailed`] with a descriptive message.
-pub(crate) fn validate_governance_model(
-    model: &GovernanceModelConfig,
-) -> Result<(), ContextCreationError> {
-    ContextRoleState::check_genesis_signers(model)
-        .map_err(|e| ContextCreationError::CreationFailed(e.to_string()))?;
-    model
-        .check_signer_order()
-        .map_err(|e| ContextCreationError::CreationFailed(e.to_string()))
 }
 
 /// Returns [`ContextError::ContextNotActive`] unless the handle's cached

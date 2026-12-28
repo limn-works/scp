@@ -104,7 +104,7 @@ fn every_event_type() -> Vec<EventType> {
         ProvenanceReceived,
         AdminTransferred,
         CeilingModified,
-        CeilingModificationPending,
+        GovernanceProposalRecorded,
         ThresholdModified,
         SignerAdded,
         SignerRemoved,
