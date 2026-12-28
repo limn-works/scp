@@ -478,6 +478,11 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # Drive C: of a Windows runner is slow, and unpacking the packages there took 45 to 53 s.
+      # The archive of this job's crates records the path, so ci.yml sets the same one.
+      - name: Keep the cargo home on the fast drive
+        shell: bash
+        run: echo "CARGO_HOME=$RUNNER_TEMP\\cargo" >> "$GITHUB_ENV"
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: python
