@@ -484,6 +484,7 @@ import ast
 import copy
 import functools
 import hashlib
+import importlib.util
 import itertools
 import json
 import os
@@ -499,6 +500,7 @@ import tomllib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import ModuleType
 from typing import NamedTuple
 
 import yaml
@@ -11956,6 +11958,29 @@ def _rust_read_sites(text: str) -> list[tuple[int, str]]:
     return sites
 
 
+def _prose_tests_script() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("ci_prose_tests", REPO / "scripts" / "ci-prose-tests.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+PROSE_TESTS = _prose_tests_script()
+
+
+# A docs-only change runs test programs compiled on `main` (scripts/ci-prose-tests.py), and
+# text a program includes at compile time is `main`'s, not the change's.
+def baked_prose(sources: dict[str, str], routed: set[str]) -> list[str]:
+    """Each source that includes a `routed` path with `include_str!` or its like."""
+    return [
+        f"{source}: {literal}"
+        for source, raw in sorted(sources.items())
+        for literal in RUST_INCLUDE_LITERAL.findall(_rust_code(raw))
+        if posixpath.normpath(posixpath.join(posixpath.dirname(source), literal)) in routed
+    ]
+
+
 def rust_prose_reader_targets(
     sources: dict[str, str], paths: list[str], routed: set[str]
 ) -> tuple[set[tuple[str, str]], list[str]]:
@@ -12067,6 +12092,10 @@ def check_rust_prose_readers(doc: dict, paths: list[str], sources: dict[str, str
             listed and all(is_prose(path) for path in listed),
             f"{sorted(p for p in listed if not is_prose(p))[:10]}",
         )
+        outside = sorted(path for path in listed if not path.startswith(f"{PROSE_TESTS.PROSE_ROOT}/"))
+        check(f"`{output}` selects only paths scripts/ci-prose-tests.py hides to find their readers", not outside, f"{outside}")
+        baked = baked_prose(sources, listed)
+        check(f"no Rust source includes a `{output}` file at compile time", not baked, f"{baked}")
         derived, found = rust_prose_reader_targets(sources, paths, listed)
         check(f"every Rust reader of `{output}` files is test code", not found, f"{found[:10]}")
         runs = rust_prose_job_targets(doc, name)
@@ -12077,6 +12106,8 @@ def check_rust_prose_readers(doc: dict, paths: list[str], sources: dict[str, str
         )
         for target in sorted(expected[output]):
             check(f"the reader scan derives {target[0]} {target[1]} from `{output}`", target in derived)
+    differ = [path for path in paths if PROSE_TESTS.is_prose(path) != is_prose(path)]
+    check("scripts/ci-prose-tests.py calls the same paths prose", not differ, f"{differ[:10]}")
     # Must fail: a file listed under the output whose job does not run its readers.
     moved, _ = rust_prose_reader_targets(sources, paths, files["rust-prose-testing"] | files["rust-prose-protocol"])
     check(
@@ -12095,6 +12126,7 @@ def check_rust_prose_readers(doc: dict, paths: list[str], sources: dict[str, str
         "crates/scp-kel/src/planted.rs": f'const S: &str = include_str!("{climb}");\n',
         "crates/scp-kel/tests/kel/planted.rs": f'const S: &str = include_str!("../{climb}");\n',
     }
+    check("a compile-time include of routed prose is reported", len(baked_prose(planted, routed)) == 2)
     _, reported = rust_prose_reader_targets(planted, paths, routed)
     check(
         "a library read outside #[cfg(test)] and a test-target submodule read are each reported",
@@ -12897,6 +12929,7 @@ SCRIPT_READS_ROUTED_ELSEWHERE = {
 # A (script, token) pair that names a path the script creates in a scratch repository.
 SCRIPT_FIXTURE_TOKENS = {
     ("scripts/tests/toolchain-wiring/run-tests.sh", "README.md"): "the extra root file of a scratch repository",
+    ("scripts/tests/ci-prose-tests/test_ci_prose_tests.py", "AGENTS.md"): "a prose edit in a scratch repository",
 }
 
 

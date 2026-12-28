@@ -210,6 +210,26 @@ jobs:
           # Outlasts a quiet week; the next merge queue commit uploads a new set.
           retention-days: 14
           if-no-files-found: error
+      # The tests a docs-only change runs, compiled, so that its run compiles nothing.
+      # scripts/ci-prose-tests.py says what the archive holds and when a run may use it.
+      - name: Archive the compiled tests that read prose
+        id: prose-tests
+        if: startsWith(matrix.name, 'rust-test-prose-')
+        env:
+          SNAPSHOT_NAME: ${{ matrix.name }}
+        run: |
+          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          python3 scripts/ci-prose-tests.py save --job "$SNAPSHOT_NAME" --archive "$RUNNER_TEMP/prose-tests.tar.zst"
+          python3 scripts/ci-prose-tests.py name --job "$SNAPSHOT_NAME" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: startsWith(matrix.name, 'rust-test-prose-')
+        with:
+          name: ${{ steps.prose-tests.outputs.name }}
+          path: ${{ runner.temp }}/prose-tests.tar.zst
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
 
   # Every job that restores an archive in the background restores this one too, in place of
   # the 8 to 10 s rustup takes. clippy is in it so that one archive serves all of them.
