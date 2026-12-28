@@ -2770,6 +2770,8 @@ struct WorkspaceMetadata {
     /// The sorted names of the workspace packages with a procedural-macro
     /// target, whose output the walk does not read.
     proc_macro_crates: Vec<String>,
+    /// The names of the workspace's own packages.
+    members: BTreeSet<String>,
 }
 
 /// Reads [`WorkspaceMetadata`] from `cargo metadata`. A permitted crate with
@@ -2930,7 +2932,16 @@ fn workspace_metadata(crates: &[String]) -> Result<WorkspaceMetadata, String> {
         roots,
         foreign: ForeignCrates(foreign),
         proc_macro_crates: proc_macro_crates.into_iter().collect(),
+        members: package_names(packages),
     })
+}
+
+/// The names of `packages`, `cargo metadata` package objects.
+fn package_names(packages: &[serde_json::Value]) -> BTreeSet<String> {
+    packages
+        .iter()
+        .filter_map(|package| package["name"].as_str().map(ToOwned::to_owned))
+        .collect()
 }
 
 /// Resolves an out-of-line `mod` declaration to its file.
@@ -2971,6 +2982,9 @@ struct WorkspaceScan {
     permitted_crates: Vec<String>,
     crates_walked: BTreeSet<String>,
     proc_macro_crates: Vec<String>,
+    /// Each registered trait name a workspace package defines outside the
+    /// packages its registry entry lists, as `name in package`.
+    redefined_in_workspace: Vec<String>,
 }
 
 impl WorkspaceScan {
@@ -3047,8 +3061,10 @@ fn scan_workspace() -> Result<WorkspaceScan, String> {
         permitted_crates,
         crates_walked: BTreeSet::new(),
         proc_macro_crates: metadata.proc_macro_crates.clone(),
+        redefined_in_workspace: Vec::new(),
     };
     let scopes = crate_scopes(&metadata.roots, &registry)?;
+    scan.redefined_in_workspace = redefined_in_workspace(&scopes, &metadata.members);
     let context = WalkContext {
         registry: &registry,
         foreign: &metadata.foreign,
@@ -3075,6 +3091,28 @@ fn scan_workspace() -> Result<WorkspaceScan, String> {
         scan.crates_walked.insert(crate_name);
     }
     Ok(scan)
+}
+
+/// Each registered trait name a package in `members`, the workspace's own
+/// packages, defines as a trait the registry does not attribute to it, as
+/// `name in package`. The walk would treat such a trait as a different one
+/// and skip its impls, so the gate fails on each: a same-named trait is
+/// permitted only in a package outside the workspace, such as the carried
+/// `openmls_traits`.
+fn redefined_in_workspace(
+    scopes: &BTreeMap<String, CrateScope>,
+    members: &BTreeSet<String>,
+) -> Vec<String> {
+    scopes
+        .values()
+        .filter(|scope| members.contains(&scope.name))
+        .flat_map(|scope| {
+            scope
+                .shadowed
+                .iter()
+                .map(move |name| format!("{name} in {}", scope.name))
+        })
+        .collect()
 }
 
 /// Each package's scope: the registered names it defines as a trait of its
@@ -3226,6 +3264,13 @@ fn the_scanned_tree_passes_every_gate() -> Result<(), String> {
     registry_resolves_in_the_scanned_tree(&scan)?;
     detector_fires_on_the_testing_gated_no_op_impls_in_the_tree(&scan);
     no_capability_trait_impl_is_a_security_nullifier(&scan);
+    assert!(
+        scan.redefined_in_workspace.is_empty(),
+        "workspace packages define a trait named as a registered trait outside the packages \
+         its CAPABILITY_TRAITS entry lists, so the walk would skip their impls; rename the \
+         trait or list the package in the entry's `crates`: {:?}",
+        scan.redefined_in_workspace
+    );
     Ok(())
 }
 
@@ -4243,6 +4288,51 @@ fn walk_flags_a_no_op_impl_of_the_registered_trait_beside_a_same_named_one() -> 
         .collect();
     assert_eq!(traits, vec!["StorageProvider"]);
     assert_eq!(scanned.findings.len(), 1);
+    Ok(())
+}
+
+/// A package directory in a fresh temporary directory holding `files`, each
+/// a path relative to it and its source, and the `lib.rs` path of its root.
+fn package_dir(files: &[(&str, &str)]) -> Result<(tempfile::TempDir, PathBuf), String> {
+    let dir = tempfile::tempdir().map_err(|err| format!("cannot make a directory: {err}"))?;
+    let src = dir.path().join("src");
+    for (path, source) in files {
+        let at = src.join(path);
+        if let Some(parent) = at.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("cannot make {}: {err}", parent.display()))?;
+        }
+        std::fs::write(&at, source)
+            .map_err(|err| format!("cannot write {}: {err}", at.display()))?;
+    }
+    let root = src.join("lib.rs");
+    Ok((dir, root))
+}
+
+/// A workspace package that defines a trait named as a registered trait it
+/// is not listed for is reported, even in a file no module declares; the same
+/// definition in a package outside the workspace, as the carried
+/// `openmls_traits` is, is not.
+#[test]
+fn a_workspace_package_redefining_a_registered_trait_is_reported() -> Result<(), String> {
+    let (_dir, root) = package_dir(&[
+        ("lib.rs", "pub fn open() {}"),
+        (
+            "custody/extra.rs",
+            "pub trait KeyCustody { fn sign(&self); }",
+        ),
+    ])?;
+    let registry = Registry::load()?;
+    let roots = vec![
+        ("scp-new".to_owned(), root.clone()),
+        ("openmls_traits".to_owned(), root),
+    ];
+    let scopes = crate_scopes(&roots, &registry)?;
+    let members = BTreeSet::from(["scp-new".to_owned(), "scp-platform".to_owned()]);
+    assert_eq!(
+        redefined_in_workspace(&scopes, &members),
+        vec!["KeyCustody in scp-new".to_owned()]
+    );
     Ok(())
 }
 
