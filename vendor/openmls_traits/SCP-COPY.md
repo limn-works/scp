@@ -1,8 +1,12 @@
 # SCP's copy of `openmls_traits`
 
-This directory is `openmls_traits` 0.6.0 from the `traits/` directory of <https://github.com/openmls/openmls> at commit `be248d4b1306d87a641ce24ed0ffcab2b27967f6`, the commit the root `Cargo.toml` pins for `openmls`. The root `Cargo.toml` patches both the crates.io and the git source of `openmls_traits` to this path, so every crate in the graph, `openmls` included, compiles this copy.
+This directory is `openmls_traits` 0.6.0 from the `traits/` directory of <https://github.com/openmls/openmls> at commit `be248d4b1306d87a641ce24ed0ffcab2b27967f6`, the commit the root `Cargo.toml` pins for `openmls`. Every Cargo root patches both the crates.io and the git source of `openmls_traits` to this path, so every crate in the graph, `openmls` included, compiles this copy.
 
-SCP copies the crate because OpenMLS lists its suites, signature schemes and HPKE KEMs as closed enums here, and SCP's MLS suite `SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384` (`0xF014`, ADR-073 decision 10; `09-security-model.md` §9.5) needs one added row in each. The copy changes no behaviour of `openmls_traits` beyond those rows and what they force. No `openmls` source is changed.
+SCP copies the crate because OpenMLS lists its suites, signature schemes and HPKE KEMs as closed enums here, and SCP's MLS suite `SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384` (`0xF014`) needs one added row in each (ADR-073 decision 10 and Consequences; `09-security-model.md` §9.5). The copy changes no behaviour of `openmls_traits` beyond those rows and what they force. No `openmls` source is changed.
+
+## When the copy goes
+
+The copy stays until an `openmls_traits` release lists the suite `0xF014`, the signature scheme `0xFE14` and the `MlKem1024P384` KEM without a draft feature. A release that moves openmls off the pinned git commit drops the openmls git entries of the `[patch]` tables and keeps their `openmls_traits` path entries.
 
 ## Upstream checksums
 
@@ -10,10 +14,29 @@ SHA-256 of the upstream files this copy changes:
 
 | File | Upstream SHA-256 | Copy SHA-256 |
 |------|------------------|--------------|
-| `Cargo.toml` | `6309594dd440188db1624fee289f7232f0136aad91e8c5c94a1e26b88cb3c785` | `7eef43f2bc0e9555b6a42ad5896e3a60ec607d99943e7f9ccdbcb20a604762be` |
+| `Cargo.toml` | `6309594dd440188db1624fee289f7232f0136aad91e8c5c94a1e26b88cb3c785` | `408097411b7d82924ba5621f490acc67e536cbe97f9fc588811ec76586bcb9b0` |
 | `src/types.rs` | `343e5c1a0215e6f0299a40292049bf57254f4ba2a8f209af475e191ef76d5d38` | `ea644e3dd256441b94017dac72126fa4b9cd6a96c7bb5d621b26701b5ee66f4d` |
 
-`LICENSE` is upstream's root `LICENSE` (SHA-256 `43e5e3c4b5cca67f9ea912f7e1929702a848aa765d3b3e14f25d3838a5a5565d`), which the crate's `license = "MIT"` names. Every other file is byte-identical to upstream.
+`LICENSE` is upstream's root `LICENSE`, which the crate's `license = "MIT"` names. Every other file is byte-identical to upstream.
+
+## Every file
+
+SHA-256 of every file of the copy but this one. `scripts/check-vendor-copy.py` fails when a file is missing, extra, or differs from its row.
+
+| File | SHA-256 |
+|------|---------|
+| `CHANGELOG.md` | `cc1a311d83c9bd3da394a9eac43e070f965dcc84b0913ee32f2c47183ec4ce53` |
+| `Cargo.toml` | `408097411b7d82924ba5621f490acc67e536cbe97f9fc588811ec76586bcb9b0` |
+| `LICENSE` | `43e5e3c4b5cca67f9ea912f7e1929702a848aa765d3b3e14f25d3838a5a5565d` |
+| `README.md` | `b31ddda54f76bbb22c2a63900b8b1496192663706b55d1cdd992810e16f8861b` |
+| `src/crypto.rs` | `4e7c601b3de8685752f17efb7f761a15ad52c0b4da32216472f0c9486b34eb30` |
+| `src/grease.rs` | `cece2887be5c0ff5c72dfcead178a22caccec44ec85fb88b012d563eb7d94df1` |
+| `src/public_storage.rs` | `fb2cab2755e53755eece687be7dfafa1c3dca8b869da750d8e330b77e80d8100` |
+| `src/random.rs` | `c4eaeb6155b4a82a9806ba808d2801ab7b9b12feca779ee7eb11837e31fb7021` |
+| `src/signatures.rs` | `f8490ffc5ce6998b3d0b2ac67acaf05ca4a73f2f619fcec6831fc9f468425945` |
+| `src/storage.rs` | `300d4c62fb40ce02964ea28cc4aa10d81090df1b563e5bc3f5f16bef51e2b1a6` |
+| `src/traits.rs` | `20923b8e93656a9057cbf8795d0f54e5168a09b2a2c379fe30657045e5e4b296` |
+| `src/types.rs` | `ea644e3dd256441b94017dac72126fa4b9cd6a96c7bb5d621b26701b5ee66f4d` |
 
 ## The whole difference
 
@@ -31,7 +54,7 @@ SHA-256 of the upstream files this copy changes:
 +# `SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384` (`0xF014`), the TLS
 +# signature scheme `MLDSA87_ECDSA_P384` (`0xFE14`) that suite signs with, and
 +# lists the `MlKem1024P384` HPKE KEM (`0x0051`) without the draft feature
-+# (ADR-073 decision 10; `09-security-model.md` §9.5). This file writes out the
++# (ADR-073 decision 10 and Consequences; `09-security-model.md` §9.5). This file writes out the
 +# four values upstream inherits from its workspace, and `LICENSE` is upstream's
 +# root licence. `SCP-COPY.md` names the upstream checksums and holds the whole
 +# difference. The root `[workspace]` excludes `vendor/`, so this crate inherits

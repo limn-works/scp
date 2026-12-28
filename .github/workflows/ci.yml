@@ -1744,6 +1744,30 @@ jobs:
       - name: Bridge block_on whitelist + caller list
         run: python3.12 scripts/check-bridge-block-on.py
 
+  # SCP's copy of openmls_traits (ADR-073 decision 10 and Consequences) matches the
+  # SHA-256 table of `vendor/openmls_traits/SCP-COPY.md`, file by file. `cargo fmt` and
+  # clippy skip the copy, so this is the one check that sees an edit to it. It runs on
+  # every pull request, without a paths filter, because the `ci` aggregator counts a
+  # skipped job as a pass.
+  vendor-copy:
+    needs: check-draft
+    if: github.event_name != 'push'
+    name: Vendor / openmls_traits copy matches SCP-COPY.md
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      # Self-test first: it plants a changed, an extra and a missing file and a
+      # missing table, and asserts each fails.
+      - name: Self-test copy checker
+        run: python3.12 scripts/check-vendor-copy.py --self-test
+      - name: Real check
+        run: python3.12 scripts/check-vendor-copy.py
+
   deleted-primitives:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
@@ -7811,6 +7835,7 @@ jobs:
       - no-panic-abort
       - handler-no-panic
       - saga-gating-granularity
+      - vendor-copy
       - deleted-primitives
       - bridge-instance-lifecycle
       - toolchain-wiring-cases

@@ -530,10 +530,14 @@ opt-level = 3
 # `fuzz/Cargo.toml`, `scaffolds/relay`, `scaffolds/rust-client`,
 # `templates/cross-context-bridge` and `templates/personal-relay`. Each has its own
 # `[workspace]`, so a patch here does not reach them.
-# Release swap: once an openmls release carries the RustCrypto 0.14 move, delete
-# this block from all six Cargo roots and the openmls `allow-git` entry in
-# `deny.toml`, and raise the openmls requirements if that release changes their
-# versions (openmls 0.10, openmls_traits 0.7).
+# Release swap: once an openmls release carries the RustCrypto 0.14 move, drop
+# the openmls git entries of this block from all six Cargo roots and the openmls
+# `allow-git` entry in `deny.toml`, and raise the openmls requirements if that
+# release changes their versions (openmls 0.10, openmls_traits 0.7). Keep the
+# `openmls_traits` path entries in both `[patch]` tables: SCP's suite `0xF014` and
+# scheme `0xFE14` exist only in the copy (ADR-073 decision 10 and Consequences),
+# until an upstream release lists them; `vendor/openmls_traits/SCP-COPY.md` states
+# that exit condition.
 [patch.crates-io]
 openmls = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
 openmls_traits = { path = "vendor/openmls_traits" }
@@ -543,6 +547,7 @@ openmls_serialization_helpers = { git = "https://github.com/openmls/openmls", re
 
 # openmls's crates name `openmls_traits` by path inside their own repository, so
 # cargo resolves that edge in the git source; this block points it at SCP's copy
-# as well, so one `openmls_traits` exists in the graph (ADR-073 decision 10).
+# as well, so one `openmls_traits` exists in the graph (ADR-073 decision 10 and
+# Consequences).
 [patch."https://github.com/openmls/openmls"]
 openmls_traits = { path = "vendor/openmls_traits" }

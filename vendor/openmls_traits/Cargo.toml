@@ -4,7 +4,7 @@
 # `SCP_256_MLKEM1024P384_AES256GCM_SHA384_MLDSA87P384` (`0xF014`), the TLS
 # signature scheme `MLDSA87_ECDSA_P384` (`0xFE14`) that suite signs with, and
 # lists the `MlKem1024P384` HPKE KEM (`0x0051`) without the draft feature
-# (ADR-073 decision 10; `09-security-model.md` §9.5). This file writes out the
+# (ADR-073 decision 10 and Consequences; `09-security-model.md` §9.5). This file writes out the
 # four values upstream inherits from its workspace, and `LICENSE` is upstream's
 # root licence. `SCP-COPY.md` names the upstream checksums and holds the whole
 # difference. The root `[workspace]` excludes `vendor/`, so this crate inherits

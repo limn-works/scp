@@ -975,7 +975,7 @@ PUSH_ONLY_FILTER_JOBS = ("docker-image-cache",)
 # Jobs whose `if:` reads the event and the draft state and no filter output. None of
 # these writes a cache, so each runs on every pull_request and merge_group run and
 # skips on every push.
-NOT_ON_PUSH_JOBS = ("docs-checks",)
+NOT_ON_PUSH_JOBS = ("docs-checks", "vendor-copy")
 
 # Jobs a `changes` filter output selects whose `if:` also reads
 # `github.event_name != 'push' && …`. The filter jobs absent from this list (the five
