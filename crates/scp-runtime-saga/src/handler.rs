@@ -1768,7 +1768,7 @@ fn validate_ucan_rebind(
 
     let mut ctx = ValidationContext {
         did_resolver: &did_resolver,
-        nonce_tracker: &mut nonce_tracker,
+        replay: scp_protocol::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
         revocation_checker: &revocation_checker,
         // B's store doubles as the delegation-chain proof resolver.
         proof_resolver: &state.xctx_ucan_proofs,

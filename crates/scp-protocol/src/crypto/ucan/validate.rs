@@ -35,6 +35,7 @@ use scp_clock::Clock;
 use scp_did::SigningKeyId;
 
 use super::capability::{CapabilityUri, check_capability_match, verify_ceiling_compliance};
+use super::replay::ReplayDefense;
 use super::revoke::compute_revocation_cid;
 use super::{UcanError, UcanHeader, UcanPayload, UcanToken};
 
@@ -746,13 +747,16 @@ fn parse_granted_caps(token: &UcanToken) -> Result<Vec<CapabilityUri>, UcanError
 /// 11-step pipeline.
 ///
 /// Each field corresponds to a validation step that requires external state:
-/// DID resolution, nonce tracking, revocation checking, proof resolution,
-/// capability ceiling, context creator DID, and presenting agent DID.
-pub struct ValidationContext<'a, D, N, R, P, S: BuildHasher> {
+/// DID resolution, the step-9 replay defense, revocation checking, proof
+/// resolution, capability ceiling, context creator DID, and presenting agent
+/// DID.
+pub struct ValidationContext<'a, D, R, P, S: BuildHasher> {
     /// DID resolver for public key lookup (steps 2, 3).
     pub did_resolver: &'a D,
-    /// Nonce tracker for replay prevention (step 9).
-    pub nonce_tracker: &'a mut N,
+    /// How step 9 runs (spec 07 §7.2.1): against the context's nonce tracker,
+    /// or, at cross-context outlet invocation only, not at all, under a
+    /// witness that the §6.2.4 envelope check ran.
+    pub replay: ReplayDefense<'a>,
     /// Revocation checker (step 10).
     pub revocation_checker: &'a R,
     /// Proof resolver for delegation chains (step 3).
@@ -788,8 +792,9 @@ pub struct ValidationContext<'a, D, N, R, P, S: BuildHasher> {
     /// check after Step 11.
     ///
     /// Stored as `&dyn CaveatResolver` so the field is type-erased — the
-    /// generic parameters of `ValidationContext` track the four other
-    /// resolvers, and adding a fifth generic for the caveat resolver would
+    /// generic parameters of `ValidationContext` track the three other
+    /// resolvers and the ceiling hasher, and adding a generic for the caveat
+    /// resolver would
     /// be a wide breaking change for every test rig that constructs a
     /// `ValidationContext`. Type erasure here is local to the validation
     /// pipeline.
@@ -826,14 +831,13 @@ pub struct ValidationContext<'a, D, N, R, P, S: BuildHasher> {
 /// Returns a specific [`UcanError`] variant indicating which step failed.
 ///
 /// See ADR-016 acceptance criterion 2.
-pub fn validate_ucan<D, N, R, P, S>(
+pub fn validate_ucan<D, R, P, S>(
     token: &UcanToken,
     required_capability: &CapabilityUri,
-    ctx: &mut ValidationContext<'_, D, N, R, P, S>,
+    ctx: &mut ValidationContext<'_, D, R, P, S>,
 ) -> Result<(), UcanError>
 where
     D: DidResolver,
-    N: NonceTracker,
     R: RevocationChecker,
     P: ProofResolver,
     S: BuildHasher,
@@ -908,9 +912,15 @@ where
     // `granted_caps` is the full parsed `att` set built in step 6.
     verify_ceiling_compliance(&granted_caps, ctx.ceiling)?;
 
-    // Step 9: Nonce — validate format, freshness, uniqueness.
-    ctx.nonce_tracker
-        .check_and_record(&token.payload.nnc, token.payload.exp)?;
+    // Step 9: Nonce — validate format, freshness, uniqueness, and record.
+    // The one boundary spec 07 §7.2.1 exempts carries a witness that the
+    // §6.2.4 envelope check ran, and checks no nonce of the stored proof.
+    match &mut ctx.replay {
+        ReplayDefense::Tracked(tracker) => {
+            tracker.check_and_record(&token.payload.nnc, token.payload.exp)?;
+        }
+        ReplayDefense::CrossContextStoredProof(_) => {}
+    }
 
     // Step 10: Revocation — verify token CID not revoked.
     // Uses the revocation CID (SHA-256 of the raw encoded JWT) to match
@@ -1126,14 +1136,13 @@ impl CapabilityValidation {
 /// for a token that fails every check. A token that cannot be parsed into the
 /// required inputs yields `tokens_valid: false` with all later fields `false`.
 #[must_use]
-pub fn evaluate_ucan<D, N, R, P, S>(
+pub fn evaluate_ucan<D, R, P, S>(
     token: &UcanToken,
     required_capability: Option<&CapabilityUri>,
-    ctx: &ValidationContext<'_, D, N, R, P, S>,
+    ctx: &ValidationContext<'_, D, R, P, S>,
 ) -> CapabilityValidation
 where
     D: DidResolver,
-    N: NonceTracker,
     R: RevocationChecker,
     P: ProofResolver,
     S: BuildHasher,
@@ -1221,9 +1230,13 @@ where
     result.within_ceiling = true;
 
     // Step 9: nonce — READ-ONLY probe. This must never record the nonce, so
-    // evaluate_ucan is safe to call repeatedly on the same token.
-    if ctx
-        .nonce_tracker
+    // evaluate_ucan is safe to call repeatedly on the same token. At the
+    // boundary spec 07 §7.2.1 exempts from step 9 no nonce check runs, so
+    // `nonce_valid` and every later field stay `false` (§7.2.4).
+    let ReplayDefense::Tracked(tracker) = &ctx.replay else {
+        return result;
+    };
+    if tracker
         .check_replay(&token.payload.nnc, token.payload.exp)
         .is_err()
     {
@@ -3563,5 +3576,279 @@ mod tests {
     fn chain_parent_signed_under_unknown_kid_is_refused() {
         assert_parent_kid_refused("#agent");
         assert_parent_kid_refused("#unknown");
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 9: the replay defense (spec 07 §7.2.1, §6.2.4)
+    // -----------------------------------------------------------------------
+
+    use crate::crypto::sender_keys::key_protocol_verify::NonceDedup;
+    use crate::crypto::ucan::replay::{
+        CrossContextEnvelopeError, CrossContextEnvelopeFresh, ReplayDefense,
+    };
+    use std::sync::Arc;
+
+    const GATE_NOW_SECS: u64 = 1_800_000_000;
+    const GATE_NOW_MS: u64 = GATE_NOW_SECS * 1000;
+    const GATE_CONTEXT: &str = "ctx-replay";
+    const GATE_ISSUER: &str = "did:example:creator";
+    const GATE_AUDIENCE: &str = "did:example:reader";
+
+    /// The state a signed `messages:read` token needs to pass every step of
+    /// the gate but step 9, at `GATE_NOW_SECS`.
+    struct GateRig {
+        signing_key: ed25519_dalek::SigningKey,
+        did_resolver: InMemoryDidResolver,
+        revocation_checker: InMemoryRevocationChecker,
+        proof_resolver: InMemoryProofResolver,
+        ceiling: HashSet<String>,
+        clock: Arc<scp_clock::TestClock>,
+    }
+
+    impl GateRig {
+        fn new() -> Self {
+            let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+            let mut keys = std::collections::HashMap::new();
+            keys.insert(
+                GATE_ISSUER.to_owned(),
+                signing_key.verifying_key().to_bytes(),
+            );
+            Self {
+                signing_key,
+                did_resolver: InMemoryDidResolver::from_keys(keys),
+                revocation_checker: InMemoryRevocationChecker::new(),
+                proof_resolver: InMemoryProofResolver::new(),
+                ceiling: std::iter::once("messages:read".to_owned()).collect(),
+                clock: Arc::new(scp_clock::TestClock::new(GATE_NOW_SECS)),
+            }
+        }
+
+        /// A root `messages:read` token from the creator to the reader whose
+        /// nonce timestamp is `nonce_ms`, valid for an hour from now.
+        fn token(&self, nonce_ms: u64) -> UcanToken {
+            use ed25519_dalek::Signer;
+            let header = UcanHeader::new();
+            let payload = UcanPayload {
+                iss: GATE_ISSUER.to_owned(),
+                aud: GATE_AUDIENCE.to_owned(),
+                exp: GATE_NOW_SECS + 3600,
+                nbf: None,
+                nnc: format!("{nonce_ms}-0123456789abcdef0123456789abcdef"),
+                att: vec![Attenuation {
+                    with: format!("scp:ctx:{GATE_CONTEXT}/messages:read"),
+                    can: "read".to_owned(),
+                }],
+                prf: vec![],
+                fct: None,
+                nb: None,
+            };
+            let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+            let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+            let signing_input = format!("{header_b64}.{payload_b64}");
+            let signature = self.signing_key.sign(signing_input.as_bytes()).to_bytes();
+            let encoded = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature));
+            UcanToken {
+                header,
+                payload,
+                signature: signature.to_vec(),
+                encoded,
+            }
+        }
+
+        fn tracker(&self) -> super::super::nonce::NonceTracker<Arc<scp_clock::TestClock>> {
+            super::super::nonce::NonceTracker::new(GATE_CONTEXT.to_owned(), Arc::clone(&self.clock))
+        }
+
+        fn ctx<'a>(
+            &'a self,
+            replay: ReplayDefense<'a>,
+        ) -> ValidationContext<
+            'a,
+            InMemoryDidResolver,
+            InMemoryRevocationChecker,
+            InMemoryProofResolver,
+            std::collections::hash_map::RandomState,
+        > {
+            ValidationContext {
+                did_resolver: &self.did_resolver,
+                replay,
+                revocation_checker: &self.revocation_checker,
+                proof_resolver: &self.proof_resolver,
+                ceiling: &self.ceiling,
+                context_creator_did: GATE_ISSUER,
+                presenting_agent_did: GATE_AUDIENCE,
+                clock_skew_tolerance_secs: DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
+                clock: &*self.clock,
+                caveat_resolver: &TokenNbCaveatResolver,
+            }
+        }
+
+        /// The witness for an envelope with `nonce`, stamped now, checked
+        /// against an empty dedup cache.
+        fn fresh_envelope(nonce: [u8; 16]) -> CrossContextEnvelopeFresh {
+            CrossContextEnvelopeFresh::check(
+                &NonceDedup::new(),
+                &nonce,
+                GATE_NOW_MS,
+                GATE_NOW_MS,
+                GATE_NOW_SECS,
+                DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
+            )
+            .expect("a fresh envelope with an unseen nonce passes")
+        }
+    }
+
+    fn read_capability() -> CapabilityUri {
+        CapabilityUri::new(GATE_CONTEXT, "messages", "read")
+    }
+
+    /// Step 9 under `Tracked` records the nonce, so the same token presented
+    /// a second time to the same tracker fails as a replay.
+    #[test]
+    fn tracked_replay_defense_rejects_second_presentation() {
+        let rig = GateRig::new();
+        let token = rig.token(GATE_NOW_MS);
+        let mut tracker = rig.tracker();
+        validate_ucan(
+            &token,
+            &read_capability(),
+            &mut rig.ctx(ReplayDefense::Tracked(&mut tracker)),
+        )
+        .expect("the first presentation passes");
+        let err = validate_ucan(
+            &token,
+            &read_capability(),
+            &mut rig.ctx(ReplayDefense::Tracked(&mut tracker)),
+        )
+        .expect_err("the second presentation must fail");
+        assert!(matches!(err, UcanError::NonceReused(_)), "{err:?}");
+    }
+
+    /// Step 9 under `Tracked` refuses a token whose nonce timestamp is older
+    /// than the 300-second freshness tolerance, though its `exp` is an hour
+    /// away.
+    #[test]
+    fn tracked_replay_defense_rejects_nonce_past_freshness() {
+        let rig = GateRig::new();
+        let token = rig.token(GATE_NOW_MS - 301_000);
+        let mut tracker = rig.tracker();
+        let err = validate_ucan(
+            &token,
+            &read_capability(),
+            &mut rig.ctx(ReplayDefense::Tracked(&mut tracker)),
+        )
+        .expect_err("a nonce 301 s old must fail");
+        assert!(matches!(err, UcanError::NonceTooOld(_)), "{err:?}");
+    }
+
+    /// The exempt arm checks no nonce: a stored proof whose nonce is an hour
+    /// old passes twice, each time under the witness of a distinct fresh
+    /// envelope. The tracked arm refuses the same token (previous test), so
+    /// the pair shows the arms differ.
+    #[test]
+    fn stored_proof_arm_admits_the_same_token_twice() {
+        let rig = GateRig::new();
+        let token = rig.token(GATE_NOW_MS - 3_600_000);
+        for envelope_nonce in [[1u8; 16], [2u8; 16]] {
+            validate_ucan(
+                &token,
+                &read_capability(),
+                &mut rig.ctx(ReplayDefense::CrossContextStoredProof(
+                    GateRig::fresh_envelope(envelope_nonce),
+                )),
+            )
+            .expect("the stored proof passes under each fresh envelope");
+        }
+    }
+
+    /// The witness is refused for an envelope nonce the dedup cache holds.
+    #[test]
+    fn envelope_fresh_refuses_a_recorded_nonce() {
+        let mut dedup = NonceDedup::new();
+        dedup.record([9u8; 16], GATE_NOW_SECS);
+        let result = CrossContextEnvelopeFresh::check(
+            &dedup,
+            &[9u8; 16],
+            GATE_NOW_MS,
+            GATE_NOW_MS,
+            GATE_NOW_SECS,
+            DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
+        );
+        assert_eq!(result, Err(CrossContextEnvelopeError::Replayed));
+        let other = CrossContextEnvelopeFresh::check(
+            &dedup,
+            &[8u8; 16],
+            GATE_NOW_MS,
+            GATE_NOW_MS,
+            GATE_NOW_SECS,
+            DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
+        )
+        .expect("an unseen nonce passes");
+        assert_eq!(other.nonce(), &[8u8; 16]);
+    }
+
+    /// The witness is refused for a timestamp more than the skew tolerance
+    /// (300 s) before or after the target's clock, and built within it.
+    #[test]
+    fn envelope_fresh_refuses_a_stale_timestamp() {
+        let dedup = NonceDedup::new();
+        let check = |asserted_ms: u64| {
+            CrossContextEnvelopeFresh::check(
+                &dedup,
+                &[3u8; 16],
+                asserted_ms,
+                GATE_NOW_MS,
+                GATE_NOW_SECS,
+                DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
+            )
+        };
+        for asserted_ms in [GATE_NOW_MS - 301_000, GATE_NOW_MS + 301_000] {
+            assert!(
+                matches!(
+                    check(asserted_ms),
+                    Err(CrossContextEnvelopeError::Stale {
+                        delta_ms: 301_000,
+                        skew_ms: 300_000
+                    })
+                ),
+                "an envelope 301 s off the clock must be stale"
+            );
+        }
+        check(GATE_NOW_MS - 299_000).expect("an envelope 299 s old is fresh");
+    }
+
+    /// The diagnostic at the exempt boundary checks no nonce, so it reports
+    /// `nonce_valid: false` and every later stage `false` (§7.2.4), while the
+    /// stages before step 9 report what they found.
+    #[test]
+    fn evaluate_under_stored_proof_arm_reports_no_nonce_check() {
+        let rig = GateRig::new();
+        let token = rig.token(GATE_NOW_MS);
+        let result = evaluate_ucan(
+            &token,
+            Some(&read_capability()),
+            &rig.ctx(ReplayDefense::CrossContextStoredProof(
+                GateRig::fresh_envelope([4u8; 16]),
+            )),
+        );
+        assert_eq!(
+            result,
+            CapabilityValidation {
+                tokens_valid: true,
+                signatures_valid: true,
+                within_ceiling: true,
+                nonce_valid: false,
+                not_revoked: false,
+                time_bounds_valid: false,
+            }
+        );
+        // Control: the same token under a tracker reports every stage true.
+        let mut tracker = rig.tracker();
+        let tracked = evaluate_ucan(
+            &token,
+            Some(&read_capability()),
+            &rig.ctx(ReplayDefense::Tracked(&mut tracker)),
+        );
+        assert!(tracked.nonce_valid && tracked.not_revoked && tracked.time_bounds_valid);
     }
 }

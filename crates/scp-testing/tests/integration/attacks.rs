@@ -86,7 +86,6 @@ fn subscribe_open(
 ) -> Result<SubscriptionResult, ContextError> {
     ctx.subscribe::<
         InMemoryDidResolver,
-        StubNonceTracker,
         InMemoryRevocationChecker,
         InMemoryProofResolver,
         RandomState,
@@ -868,7 +867,7 @@ async fn ucan_expired_token_rejected() {
     let required_cap = CapabilityUri::new(context_id, "messages", "write");
     let mut ctx = ValidationContext {
         did_resolver: &did_resolver,
-        nonce_tracker: &mut nonce_tracker,
+        replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
         revocation_checker: &revocation_checker,
         proof_resolver: &proof_resolver,
         ceiling: &ceiling,
@@ -971,7 +970,7 @@ async fn ucan_nonce_replay_rejected() {
     {
         let mut ctx = ValidationContext {
             did_resolver: &did_resolver,
-            nonce_tracker: &mut nonce_tracker,
+            replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
             revocation_checker: &revocation_checker,
             proof_resolver: &proof_resolver,
             ceiling: &ceiling,
@@ -992,7 +991,7 @@ async fn ucan_nonce_replay_rejected() {
     {
         let mut ctx = ValidationContext {
             did_resolver: &did_resolver,
-            nonce_tracker: &mut nonce_tracker,
+            replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
             revocation_checker: &revocation_checker,
             proof_resolver: &proof_resolver,
             ceiling: &ceiling,
@@ -1535,7 +1534,7 @@ async fn ucan_kid_scope_mismatch_rejected() {
 
     let mut ctx = ValidationContext {
         did_resolver: &did_resolver,
-        nonce_tracker: &mut nonce_tracker,
+        replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
         revocation_checker: &revocation_checker,
         proof_resolver: &proof_resolver,
         ceiling: &ceiling,
@@ -1595,7 +1594,7 @@ async fn ucan_kid_scope_mismatch_rejected() {
 
     let mut ctx_2 = ValidationContext {
         did_resolver: &did_resolver_2,
-        nonce_tracker: &mut nonce_tracker_2,
+        replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker_2),
         revocation_checker: &revocation_checker_2,
         proof_resolver: &proof_resolver_2,
         ceiling: &ceiling,

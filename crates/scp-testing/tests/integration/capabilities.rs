@@ -154,7 +154,7 @@ async fn mint_validate_roundtrip() {
     let required = CapabilityUri::new("ctx-test-001", "messages", "write");
     let mut ctx = ValidationContext {
         did_resolver: &resolver,
-        nonce_tracker: &mut nonce_tracker,
+        replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
         revocation_checker: &revocation_checker,
         proof_resolver: &proof_resolver,
         ceiling: &ceiling,
@@ -490,7 +490,7 @@ async fn delegation_chain() {
     // presenting_agent_did must match token's audience (leaf_did).
     let mut ctx = ValidationContext {
         did_resolver: &resolver,
-        nonce_tracker: &mut nonce_tracker,
+        replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
         revocation_checker: &revocation_checker,
         proof_resolver: &proof_resolver,
         ceiling: &ceiling,
@@ -600,7 +600,7 @@ async fn broken_delegation_chain() {
 
     let mut ctx = ValidationContext {
         did_resolver: &resolver,
-        nonce_tracker: &mut nonce_tracker,
+        replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
         revocation_checker: &revocation_checker,
         proof_resolver: &proof_resolver,
         ceiling: &ceiling,

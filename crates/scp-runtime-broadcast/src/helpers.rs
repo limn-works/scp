@@ -31,7 +31,7 @@ use scp_protocol::context::roles::Capability;
 use scp_protocol::crypto::sender_keys::BroadcastEnvelope;
 use scp_protocol::crypto::ucan::UcanToken;
 use scp_protocol::crypto::ucan::validate::{
-    DidResolver, NonceTracker, ProofResolver, RevocationChecker, ValidationContext,
+    DidResolver, ProofResolver, RevocationChecker, ValidationContext,
 };
 
 use scp_runtime_core::context::actor::class_s::ClassSCell;
@@ -59,18 +59,17 @@ use scp_runtime_core::context::state::{context_id_to_bytes, require_active, stri
 ///   context or the subscriber is already registered.
 /// - [`ContextError::PermissionDenied`] if the context is gated and no valid
 ///   `messagesRead` UCAN is supplied.
-pub async fn subscribe_broadcast<D, N, R, P, S>(
+pub async fn subscribe_broadcast<D, R, P, S>(
     cell: &mut ClassSCell,
     deps: &ActorDeps,
     context_id: &str,
     subscriber_did: &DID,
     ucan: Option<&UcanToken>,
     timestamp: u64,
-    validation_ctx: Option<&mut ValidationContext<'_, D, N, R, P, S>>,
+    validation_ctx: Option<&mut ValidationContext<'_, D, R, P, S>>,
 ) -> Result<SubscriptionResult, ContextError>
 where
     D: DidResolver + Send + Sync,
-    N: NonceTracker + Send + Sync,
     R: RevocationChecker + Send + Sync,
     P: ProofResolver + Send + Sync,
     S: BuildHasher + Send + Sync,

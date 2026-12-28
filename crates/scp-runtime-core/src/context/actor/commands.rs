@@ -1650,7 +1650,7 @@ pub enum BroadcastCommand {
     /// `broadcast_helpers::subscribe_broadcast`.
     ///
     /// The validation-context-generic form of that helper carries a
-    /// `ValidationContext<'_, D, N, R, P, S>` parameter. The
+    /// `ValidationContext<'_, D, R, P, S>` parameter. The
     /// `handle_subscribe_broadcast` handler builds a REAL `ValidationContext`
     /// from actor-owned state (`KeyResolverDidResolver`,
     /// `ContextRevocationChecker`, an owned snapshot of the per-context proof

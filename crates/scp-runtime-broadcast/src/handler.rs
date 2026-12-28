@@ -217,7 +217,7 @@ async fn handle_subscribe_broadcast(
 
     let mut validation_ctx = ValidationContext {
         did_resolver: &did_resolver,
-        nonce_tracker: &mut nonce_tracker,
+        replay: scp_protocol::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
         revocation_checker: &revocation_checker,
         proof_resolver: &proof_resolver,
         ceiling: &ceiling,

@@ -19,26 +19,9 @@ use scp_core::crypto::sender_keys::{
     build_broadcast_signing_payload, encrypt_broadcast, generate_broadcast_key,
     generate_broadcast_nonce, open_broadcast_trusted, rotate_broadcast_key, seal_broadcast,
 };
-use scp_core::crypto::ucan::UcanError;
 use scp_core::crypto::ucan::validate::{
-    InMemoryDidResolver, InMemoryProofResolver, InMemoryRevocationChecker, NonceTracker,
+    InMemoryDidResolver, InMemoryProofResolver, InMemoryRevocationChecker,
 };
-
-// ---------------------------------------------------------------------------
-// Stub NonceTracker for integration tests (the in-memory one is cfg(test))
-// ---------------------------------------------------------------------------
-
-struct StubNonceTracker;
-
-impl NonceTracker for StubNonceTracker {
-    fn check_replay(&self, _nonce: &str, _token_expiry: u64) -> Result<(), UcanError> {
-        Ok(())
-    }
-
-    fn record(&mut self, _nonce: &str, _token_expiry: u64) -> Result<(), UcanError> {
-        Ok(())
-    }
-}
 
 /// Helper to subscribe on open contexts without a validation context.
 fn subscribe_open(
@@ -48,7 +31,6 @@ fn subscribe_open(
 ) -> Result<SubscriptionResult, ContextError> {
     ctx.subscribe::<
         InMemoryDidResolver,
-        StubNonceTracker,
         InMemoryRevocationChecker,
         InMemoryProofResolver,
         RandomState,

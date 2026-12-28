@@ -712,18 +712,17 @@ impl<'a> BroadcastContextClassCMut<'a> {
     /// # Errors
     ///
     /// See [`BroadcastContextClassCParts::subscribe`].
-    pub fn subscribe<D, N, R, P, S>(
+    pub fn subscribe<D, R, P, S>(
         &mut self,
         subscriber_did: &str,
         ucan: Option<&scp_protocol::crypto::ucan::UcanToken>,
         timestamp: u64,
         validation_ctx: Option<
-            &mut scp_protocol::crypto::ucan::validate::ValidationContext<'_, D, N, R, P, S>,
+            &mut scp_protocol::crypto::ucan::validate::ValidationContext<'_, D, R, P, S>,
         >,
     ) -> Result<SubscriptionResult, ContextError>
     where
         D: scp_protocol::crypto::ucan::validate::DidResolver,
-        N: scp_protocol::crypto::ucan::validate::NonceTracker,
         R: scp_protocol::crypto::ucan::validate::RevocationChecker,
         P: scp_protocol::crypto::ucan::validate::ProofResolver,
         S: std::hash::BuildHasher,

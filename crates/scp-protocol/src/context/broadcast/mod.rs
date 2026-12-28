@@ -25,7 +25,7 @@ use crate::crypto::sender_keys::{
 use crate::crypto::ucan::UcanToken;
 use crate::crypto::ucan::capability::CapabilityUri;
 use crate::crypto::ucan::validate::{
-    DidResolver, NonceTracker, ProofResolver, RevocationChecker, ValidationContext, validate_ucan,
+    DidResolver, ProofResolver, RevocationChecker, ValidationContext, validate_ucan,
 };
 use scp_did::DID;
 
@@ -724,16 +724,15 @@ impl BroadcastContextClassCParts<'_> {
     /// # Errors
     ///
     /// See [`BroadcastContext::subscribe`].
-    pub fn subscribe<D, N, R, P, S>(
+    pub fn subscribe<D, R, P, S>(
         &mut self,
         subscriber_did: &str,
         ucan: Option<&UcanToken>,
         timestamp: u64,
-        validation_ctx: Option<&mut ValidationContext<'_, D, N, R, P, S>>,
+        validation_ctx: Option<&mut ValidationContext<'_, D, R, P, S>>,
     ) -> Result<SubscriptionResult, ContextError>
     where
         D: DidResolver,
-        N: NonceTracker,
         R: RevocationChecker,
         P: ProofResolver,
         S: BuildHasher,
@@ -1279,14 +1278,13 @@ impl BroadcastContext {
     /// - [`ContextError::PermissionDenied`] if wrapping key has invalid length.
     /// - All errors from [`subscribe()`](Self::subscribe) (gated UCAN
     ///   validation, duplicate subscriber, etc.).
-    pub fn register_subscriber<D, N, R, P, S>(
+    pub fn register_subscriber<D, R, P, S>(
         &mut self,
         registration: &SubscriberRegistration,
-        validation_ctx: Option<&mut ValidationContext<'_, D, N, R, P, S>>,
+        validation_ctx: Option<&mut ValidationContext<'_, D, R, P, S>>,
     ) -> Result<SubscriptionResult, ContextError>
     where
         D: DidResolver,
-        N: NonceTracker,
         R: RevocationChecker,
         P: ProofResolver,
         S: BuildHasher,
@@ -1338,16 +1336,15 @@ impl BroadcastContext {
     ///   expiry, revocation, capability match, etc.).
     /// - [`ContextError::MembershipFailed`] if the subscriber is already
     ///   registered.
-    pub fn subscribe<D, N, R, P, S>(
+    pub fn subscribe<D, R, P, S>(
         &mut self,
         subscriber_did: &str,
         ucan: Option<&UcanToken>,
         timestamp: u64,
-        validation_ctx: Option<&mut ValidationContext<'_, D, N, R, P, S>>,
+        validation_ctx: Option<&mut ValidationContext<'_, D, R, P, S>>,
     ) -> Result<SubscriptionResult, ContextError>
     where
         D: DidResolver,
-        N: NonceTracker,
         R: RevocationChecker,
         P: ProofResolver,
         S: BuildHasher,
@@ -2338,14 +2335,13 @@ pub struct AuthorStateSnapshot {
 /// subscriber, (6) capability match for `messages:read`, (7) attenuation
 /// narrowing, (8) ceiling compliance, (9) nonce freshness + uniqueness,
 /// (10) revocation check, (11) expiry + not-before bounds.
-fn validate_messages_read_ucan<D, N, R, P, S>(
+fn validate_messages_read_ucan<D, R, P, S>(
     token: &UcanToken,
     context_id: &str,
-    ctx: &mut ValidationContext<'_, D, N, R, P, S>,
+    ctx: &mut ValidationContext<'_, D, R, P, S>,
 ) -> Result<(), ContextError>
 where
     D: DidResolver,
-    N: NonceTracker,
     R: RevocationChecker,
     P: ProofResolver,
     S: BuildHasher,
@@ -2469,6 +2465,7 @@ mod tests {
     use crate::crypto::sender_keys::{
         decrypt_sender_layer, encrypt_sender_layer, open_broadcast_trusted,
     };
+    use crate::crypto::ucan::replay::ReplayDefense;
     use crate::crypto::ucan::validate::{
         DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, InMemoryDidResolver, InMemoryNonceTracker,
         InMemoryProofResolver, InMemoryRevocationChecker, TokenNbCaveatResolver,
@@ -2497,7 +2494,6 @@ mod tests {
     ) -> Result<SubscriptionResult, ContextError> {
         ctx.subscribe::<
             InMemoryDidResolver,
-            InMemoryNonceTracker,
             InMemoryRevocationChecker,
             InMemoryProofResolver,
             RandomState,
@@ -2799,7 +2795,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -2844,7 +2840,7 @@ mod tests {
         {
             let mut val_ctx = ValidationContext {
                 did_resolver: &setup.did_resolver,
-                nonce_tracker: &mut setup.nonce_tracker,
+                replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
                 revocation_checker: &setup.revocation_checker,
                 proof_resolver: &setup.proof_resolver,
                 ceiling: &setup.ceiling,
@@ -2866,7 +2862,7 @@ mod tests {
         {
             let mut val_ctx = ValidationContext {
                 did_resolver: &setup.did_resolver,
-                nonce_tracker: &mut setup.nonce_tracker,
+                replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
                 revocation_checker: &setup.revocation_checker,
                 proof_resolver: &setup.proof_resolver,
                 ceiling: &setup.ceiling,
@@ -2897,7 +2893,7 @@ mod tests {
             );
             let mut val_ctx = ValidationContext {
                 did_resolver: &setup.did_resolver,
-                nonce_tracker: &mut setup.nonce_tracker,
+                replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
                 revocation_checker: &setup.revocation_checker,
                 proof_resolver: &setup.proof_resolver,
                 ceiling: &setup.ceiling,
@@ -2927,7 +2923,7 @@ mod tests {
         {
             let mut val_ctx = ValidationContext {
                 did_resolver: &setup.did_resolver,
-                nonce_tracker: &mut setup.nonce_tracker,
+                replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
                 revocation_checker: &setup.revocation_checker,
                 proof_resolver: &setup.proof_resolver,
                 ceiling: &setup.ceiling,
@@ -2957,7 +2953,7 @@ mod tests {
         let mut restored = restored;
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3003,7 +2999,7 @@ mod tests {
         {
             let mut val_ctx = ValidationContext {
                 did_resolver: &setup.did_resolver,
-                nonce_tracker: &mut setup.nonce_tracker,
+                replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
                 revocation_checker: &setup.revocation_checker,
                 proof_resolver: &setup.proof_resolver,
                 ceiling: &setup.ceiling,
@@ -3033,7 +3029,7 @@ mod tests {
         let ucan2 = setup.make_ucan("ctx-gated-1", "did:example:bob");
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3060,7 +3056,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3127,7 +3123,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3152,7 +3148,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3609,7 +3605,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3707,7 +3703,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3780,7 +3776,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -4766,7 +4762,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -5856,7 +5852,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -5898,7 +5894,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -5973,7 +5969,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -6020,7 +6016,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -6103,7 +6099,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -6145,7 +6141,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,

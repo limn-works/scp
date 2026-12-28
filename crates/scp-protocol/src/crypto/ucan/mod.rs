@@ -42,6 +42,7 @@
 pub mod capability;
 pub mod es256;
 pub mod nonce;
+pub mod replay;
 pub mod revoke;
 pub mod spending;
 pub mod validate;
