@@ -4242,6 +4242,7 @@ jobs:
         with:
           background: "true"
           leg: ${{ matrix.binary }}
+          toolchain-file: ""
           artifacts: ${{ needs.crate-snapshots.outputs.found }}
       # setup-buildx-action's docker-container driver pulls the buildkit image once and,
       # when that pull fails, starts buildkit from the copy already in the runner's image
@@ -4283,7 +4284,6 @@ jobs:
         env:
           # The build record and its summary took 2 s, and the log shows every step.
           DOCKER_BUILD_SUMMARY: "false"
-          DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
           context: .
           push: false
@@ -4348,12 +4348,10 @@ jobs:
         with:
           context: .
           push: false
-          build-args: |
-            CARGO_PROFILE_RELEASE_OPT_LEVEL=0
-          # `mode=max` keeps the toolchain stage, which the final stage does not hold. It
-          # keeps the builder stages too; job `docker-image` seeds its build with compiled
-          # crates, so it reads none of those. `image-manifest=true` stores the cache as an
-          # OCI image manifest.
+          # The one stage job `docker-image` takes from the cache. It seeds its builders with
+          # compiled crates, so exporting those stages would compile both binaries for nothing.
+          target: toolchain
+          # `image-manifest=true` stores the cache as an OCI image manifest.
           # A missing or unreadable cache only makes buildkit warn and build every layer.
           cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:docker-image
           cache-to: type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:docker-image,mode=max,image-manifest=true,oci-mediatypes=true

@@ -24,7 +24,7 @@ inputs:
     required: false
     default: "false"
   toolchain-file:
-    description: The file that names the toolchain ./.github/actions/rust-toolchain installs next.
+    description: The file that names the toolchain ./.github/actions/rust-toolchain installs next. Empty when the job installs none.
     required: false
     default: rust-toolchain.toml
 runs:

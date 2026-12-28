@@ -526,7 +526,9 @@ class CompiledArchive(unittest.TestCase):
             path = cls.origin / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
-        shutil.copy(ROOT / "rust-toolchain.toml", cls.origin)
+        # The toolchain this machine runs, because this repository's own pin may not be installed.
+        active = subprocess.run(["rustup", "show", "active-toolchain"], cwd=base, check=True, capture_output=True, text=True)
+        (cls.origin / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel = "{active.stdout.split()[0]}"\n')
         (cls.origin / "link.txt").symlink_to("notes.txt")
         subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=cls.origin, check=True, capture_output=True)
         git(cls.origin, "init", "-q")
@@ -966,7 +968,8 @@ class Workflows(unittest.TestCase):
 
         found = {}
         for job_id, job in self.ci["jobs"].items():
-            if any(step.get("uses") == snapshot.ACTION for step in job.get("steps", ())):
+            # The image installs its own toolchain, and `Dockerfile` asserts which.
+            if job_id != IMAGE_JOB and any(step.get("uses") == snapshot.ACTION for step in job.get("steps", ())):
                 found[job_id] = pinned_by(job["steps"])
                 with self.subTest(job=job_id):
                     self.assertEqual(found[job_id], pinned_by(job["steps"], snapshot.ACTION))

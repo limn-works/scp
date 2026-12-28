@@ -491,11 +491,12 @@ def save_compiled(root: Path, name: str, archive: Path, *, ours_only: bool) -> i
         raise SystemExit(f"::error::CARGO_HOME is {home}, and the image keeps it under {target}")
     members, scripted = workspace_packages(root)
     blobs = tracked_blobs(root)
+    # A unit of ours that no archive carries, a procedural macro's among them, is built again.
     ours = [path for member in members for path in unit_files(target, member)]
     # A file directly in a profile directory is a program cargo links again, or a list of its sources.
     theirs = [
         path
-        for path in tree_files(target, scripted)
+        for path in tree_files(target, scripted | set(members))
         if not path.is_relative_to(home) and len(path.relative_to(target).parts) > 2
     ]
     if not ours:
@@ -507,7 +508,7 @@ def save_compiled(root: Path, name: str, archive: Path, *, ours_only: bool) -> i
         "image": {path: blobs[path] for path in IMAGE_INPUTS},
         "ours": [member_name(root, path) for path in ours],
     }
-    files = ours if ours_only else [*ours, *sorted(set(theirs) - set(ours)), *registry_files(home)]
+    files = ours if ours_only else [*ours, *theirs, *registry_files(home)]
     write_archive(archive, json.dumps(recorded).encode(), root, files)
     print(f"{name}: {len(files)} files, {archive.stat().st_size / 1e6:.0f} MB")
     return 0
@@ -1051,8 +1052,10 @@ def detach(log: Path, *arguments: str) -> None:
 
 
 def start(root: Path, artifacts: str, name: str, pinned_by: str) -> int:
-    """Restore the leg's archive and the toolchain in the background, each in its own process."""
+    """Restore the leg's archive in the background, and the toolchain `pinned_by` names if it names one."""
     detach(background_log(), "--root", str(root), "restore", "--name", name, "--artifacts", artifacts)
+    if not pinned_by:
+        return 0
     detach(
         background_log("-toolchain"),
         *("--root", str(root), "restore-toolchain", "--artifacts", artifacts, "--toolchain-file", pinned_by),
