@@ -59,11 +59,78 @@ private val ALLOCATED_OUTLET_CODES =
         "SCP-OUTLET-6170",
     )
 
-/** An email address, the SCP-OUT-031 redaction pattern. */
-private val EMAIL = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
-
-/** A DID, `did:<method>:<method-specific id>`, the SCP-OUT-031 identifier redaction pattern. */
+/**
+ * A DID, `did:<method>:<method-specific id>`, the SCP-OUT-031 identifier
+ * redaction pattern. Linear in the text: a match starts only at a `did:`
+ * literal, the method run holds no `:` so it ends before the next `did:`
+ * begins, and a match consumes its id run.
+ */
 private val DID = Regex("did:[a-z0-9]+:[A-Za-z0-9._:%-]+")
+
+/** `[A-Za-z]`. */
+private fun isAsciiLetter(c: Char): Boolean = c in 'A'..'Z' || c in 'a'..'z'
+
+/** `[A-Za-z0-9.-]`, a character of an email's domain. */
+private fun isEmailDomainChar(c: Char): Boolean = isAsciiLetter(c) || c in '0'..'9' || c == '.' || c == '-'
+
+/** `[A-Za-z0-9._%+-]`, a character of an email's local part. */
+private fun isEmailLocalChar(c: Char): Boolean = isEmailDomainChar(c) || c == '_' || c == '%' || c == '+'
+
+/**
+ * The end of the email whose domain starts at [start] (just after its `@`),
+ * or `-1`. The domain is the longest `[A-Za-z0-9.-]+\.[A-Za-z]{2,}` prefix of
+ * the run of domain characters at [start]: the run's last `.` that has a
+ * character before it in the run and two letters after it, then every letter
+ * that follows. One backward pass over the run.
+ */
+private fun emailDomainEnd(
+    text: String,
+    start: Int,
+): Int {
+    var run = start
+    while (run < text.length && isEmailDomainChar(text[run])) {
+        run++
+    }
+    val dot =
+        (run - 3 downTo start + 1).firstOrNull {
+            text[it] == '.' && isAsciiLetter(text[it + 1]) && isAsciiLetter(text[it + 2])
+        } ?: return -1
+    var end = dot + 1
+    while (end < run && isAsciiLetter(text[end])) {
+        end++
+    }
+    return end
+}
+
+/**
+ * [text] with every match of the SCP-OUT-031 email pattern
+ * `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}` replaced by [PII_REDACTED],
+ * leftmost first, as the regular expression replaces them. One forward pass,
+ * so the time is linear in the length of [text]: the regular expression itself
+ * backtracks over every start in a long run of local-part characters.
+ */
+private fun redactEmails(text: String): String {
+    val out = StringBuilder(text.length)
+    var kept = 0
+    var i = 0
+    while (i < text.length) {
+        if (!isEmailLocalChar(text[i])) {
+            i++
+            continue
+        }
+        val localStart = i
+        while (i < text.length && isEmailLocalChar(text[i])) {
+            i++
+        }
+        val end = if (i < text.length && text[i] == '@') emailDomainEnd(text, i + 1) else -1
+        if (end >= 0) {
+            out.append(text, kept, localStart).append(PII_REDACTED)
+            kept = end
+            i = end
+        }
+    }
+    return out.append(text, kept, text.length).toString()
+}
 
 /**
  * The surface every bridge gives an outlet error, the display of the Rust
@@ -104,7 +171,7 @@ private const val PANIC_LOCATION_HASH_LEN = 32
  * `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`, and a DID matches
  * `did:[a-z0-9]+:[A-Za-z0-9._:%-]+`.
  */
-public fun redactPii(text: String): String = DID.replace(EMAIL.replace(text, PII_REDACTED), PII_REDACTED)
+public fun redactPii(text: String): String = DID.replace(redactEmails(text), PII_REDACTED)
 
 /** `true` when [raw] matches the §5.4.4 catalog-key regex and is at most [CATALOG_KEY_MAX_BYTES] bytes. */
 internal fun isCatalogKey(raw: String): Boolean {

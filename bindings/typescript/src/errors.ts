@@ -265,12 +265,89 @@ export interface OutletErrorInit {
   readonly registrationEventId?: Uint8Array;
 }
 
-/** Every email address, by the regex SCP-OUT-031 names. */
-const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-/** Every DID, `did:<method>:<id>`. */
+/**
+ * Every DID, `did:<method>:<id>`. Linear in the text: a match can start only
+ * at a `did:` literal, the method run holds no `:` so it ends before the next
+ * `did:` begins, and a match consumes its id run.
+ */
 const DID_PATTERN = /did:[a-z0-9]+:[A-Za-z0-9._:%-]+/g;
 /** The replacement for each redacted span. */
 const REDACTED = "[redacted]";
+
+/** `[A-Za-z]`. */
+function isAsciiLetter(c: number): boolean {
+  return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
+}
+
+/** `[A-Za-z0-9.-]`, a character of an email's domain. */
+function isEmailDomainChar(c: number): boolean {
+  return isAsciiLetter(c) || (c >= 0x30 && c <= 0x39) || c === 0x2e || c === 0x2d;
+}
+
+/** `[A-Za-z0-9._%+-]`, a character of an email's local part. */
+function isEmailLocalChar(c: number): boolean {
+  return isEmailDomainChar(c) || c === 0x5f || c === 0x25 || c === 0x2b;
+}
+
+/**
+ * The end of the email whose domain starts at `start` (just after its `@`),
+ * or `-1`. The domain is the longest `[A-Za-z0-9.-]+\.[A-Za-z]{2,}` prefix of
+ * the run of domain characters at `start`: the run's last `.` that has a
+ * character before it in the run and two letters after it, then every letter
+ * that follows. One backward pass over the run.
+ */
+function emailDomainEnd(text: string, start: number): number {
+  let run = start;
+  while (run < text.length && isEmailDomainChar(text.charCodeAt(run))) {
+    run += 1;
+  }
+  for (let dot = run - 3; dot > start; dot -= 1) {
+    if (
+      text.charCodeAt(dot) === 0x2e &&
+      isAsciiLetter(text.charCodeAt(dot + 1)) &&
+      isAsciiLetter(text.charCodeAt(dot + 2))
+    ) {
+      let end = dot + 1;
+      while (end < run && isAsciiLetter(text.charCodeAt(end))) {
+        end += 1;
+      }
+      return end;
+    }
+  }
+  return -1;
+}
+
+/**
+ * `text` with every match of the SCP-OUT-031 email pattern
+ * `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}` replaced by `[redacted]`,
+ * leftmost first, as the regular expression replaces them. One forward pass,
+ * so the time is linear in the length of `text`: the regular expression
+ * itself backtracks over every start in a long run of local-part characters.
+ */
+function redactEmails(text: string): string {
+  let out = "";
+  let kept = 0;
+  let i = 0;
+  while (i < text.length) {
+    if (!isEmailLocalChar(text.charCodeAt(i))) {
+      i += 1;
+      continue;
+    }
+    const localStart = i;
+    while (i < text.length && isEmailLocalChar(text.charCodeAt(i))) {
+      i += 1;
+    }
+    if (text.charCodeAt(i) === 0x40) {
+      const end = emailDomainEnd(text, i + 1);
+      if (end >= 0) {
+        out += text.slice(kept, localStart) + REDACTED;
+        kept = end;
+        i = end;
+      }
+    }
+  }
+  return out + text.slice(kept);
+}
 
 /**
  * Replaces every email address and every DID in `text` with `[redacted]`.
@@ -280,7 +357,7 @@ const REDACTED = "[redacted]";
  * address and no identifier (SCP-OUT-031, the PII redaction criterion).
  */
 export function redactPii(text: string): string {
-  return text.replace(EMAIL_PATTERN, REDACTED).replace(DID_PATTERN, REDACTED);
+  return redactEmails(text).replace(DID_PATTERN, REDACTED);
 }
 
 /** The §5.4.4 slug regex, which is also the catalog-key regex. */

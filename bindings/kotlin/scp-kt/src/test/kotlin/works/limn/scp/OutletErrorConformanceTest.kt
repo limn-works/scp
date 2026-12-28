@@ -585,6 +585,25 @@ class OutletErrorRedactionTest {
     }
 
     @Test
+    fun `redactPii gives every fixture redaction result`() {
+        val cases = section("redaction")
+        assertTrue(cases.size > 20, "too few redaction cases")
+        for (case in cases) {
+            val text = case.text("text")
+            assertEquals(case.text("redacted"), redactPii(text), text)
+        }
+    }
+
+    @Test
+    fun `redactPii is linear on a million percent signs`() {
+        // A backtracking email pattern tries every start in the run, which is
+        // quadratic: at this length the call would not return.
+        val percents = "%".repeat(1_000_000)
+        assertEquals(percents, redactPii(percents))
+        assertEquals("$percents@", redactPii("$percents@"))
+    }
+
+    @Test
     fun `redactPii replaces every email and every DID`() {
         assertEquals(
             "mail [redacted], then [redacted] and [redacted] end",

@@ -647,13 +647,97 @@ public extension OutletError {
     ///
     /// Story SCP-OUT-031 requires each SDK to apply this pass to the
     /// developer-facing message before a log line prints it.
+    ///
+    /// Emails are found in one forward pass, so the time is linear in the
+    /// length of `message`; the email regular expression backtracks over
+    /// every start in a long run of local-part characters. The DID pattern is
+    /// linear as a regular expression: a match starts only at a `did:`
+    /// literal, the method run holds no `:` so it ends before the next `did:`
+    /// begins, and a match consumes its id run.
     static func redact(_ message: String) -> String {
-        let email = #/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/#
         let did = #/did:[a-z0-9]+:[A-Za-z0-9._:%-]+/#
-        return message
-            .replacing(email, with: redactionMarker)
-            .replacing(did, with: redactionMarker)
+        return redactEmails(message).replacing(did, with: redactionMarker)
     }
+}
+
+/// `[A-Za-z]`.
+private func isAsciiLetter(_ byte: UInt8) -> Bool {
+    (0x41 ... 0x5A).contains(byte) || (0x61 ... 0x7A).contains(byte)
+}
+
+/// `[A-Za-z0-9.-]`, a character of an email's domain.
+private func isEmailDomainByte(_ byte: UInt8) -> Bool {
+    isAsciiLetter(byte) || (0x30 ... 0x39).contains(byte) || byte == 0x2E || byte == 0x2D
+}
+
+/// `[A-Za-z0-9._%+-]`, a character of an email's local part.
+private func isEmailLocalByte(_ byte: UInt8) -> Bool {
+    isEmailDomainByte(byte) || byte == 0x5F || byte == 0x25 || byte == 0x2B
+}
+
+/// The end of the email whose domain starts at `start` (just after its
+/// `@`), or `nil`. The domain is the longest `[A-Za-z0-9.-]+\.[A-Za-z]{2,}`
+/// prefix of the run of domain bytes at `start`: the run's last `.` that has
+/// a byte before it in the run and two letters after it, then every letter
+/// that follows. One backward pass over the run.
+private func emailDomainEnd(_ bytes: [UInt8], from start: Int) -> Int? {
+    var run = start
+    while run < bytes.count, isEmailDomainByte(bytes[run]) {
+        run += 1
+    }
+    guard let dot = stride(from: run - 3, to: start, by: -1).first(where: {
+        bytes[$0] == 0x2E && isAsciiLetter(bytes[$0 + 1]) && isAsciiLetter(bytes[$0 + 2])
+    }) else {
+        return nil
+    }
+    var end = dot + 1
+    while end < run, isAsciiLetter(bytes[end]) {
+        end += 1
+    }
+    return end
+}
+
+/// `text` with every match of the SCP-OUT-031 email pattern
+/// `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}` replaced by
+/// ``OutletError/redactionMarker``, leftmost first, in one forward pass over
+/// the UTF-8 bytes. Every byte the pattern names is ASCII, so a span always
+/// starts and ends on a character boundary.
+private func redactEmails(_ text: String) -> String {
+    let bytes = Array(text.utf8)
+    let utf8 = text.utf8
+    // Every offset this function asks for is at or after the last one, so the
+    // cursor walks the text once.
+    var cursor = (offset: 0, index: utf8.startIndex)
+    func utf8Index(at offset: Int) -> String.Index {
+        cursor = (offset, utf8.index(cursor.index, offsetBy: offset - cursor.offset))
+        return cursor.index
+    }
+    func slice(from start: Int, to end: Int) -> Substring {
+        let lower = utf8Index(at: start)
+        return Substring(utf8[lower ..< utf8Index(at: end)])
+    }
+    var out = ""
+    out.reserveCapacity(bytes.count)
+    var kept = 0
+    var position = 0
+    while position < bytes.count {
+        guard isEmailLocalByte(bytes[position]) else {
+            position += 1
+            continue
+        }
+        let localStart = position
+        while position < bytes.count, isEmailLocalByte(bytes[position]) {
+            position += 1
+        }
+        if position < bytes.count, bytes[position] == 0x40, let end = emailDomainEnd(bytes, from: position + 1) {
+            out += slice(from: kept, to: localStart)
+            out += OutletError.redactionMarker
+            kept = end
+            position = end
+        }
+    }
+    out += slice(from: kept, to: bytes.count)
+    return out
 }
 
 // MARK: - Descriptor reader and writer

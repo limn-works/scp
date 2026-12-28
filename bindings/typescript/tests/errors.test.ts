@@ -665,6 +665,7 @@ interface FixtureFile {
   malformed_descriptor: (FixtureEntry & { rule: string })[];
   bridge_messages: BridgeMessageEntry[];
   bridge_envelopes: { napi: string; pyo3: string };
+  redaction: { text: string; redacted: string }[];
 }
 
 /**
@@ -1024,6 +1025,27 @@ describe("an outlet refusal that crossed the napi-rs bridge", () => {
 
 describe("outlet error PII redaction", () => {
   const PII_FIXTURE = "scp-outlet-6110--authorization.denied";
+
+  it("redacts every fixture redaction text as the email and DID patterns do", () => {
+    expect(FIXTURE_FILE.redaction.length).toBeGreaterThan(20);
+    for (const { text, redacted } of FIXTURE_FILE.redaction) {
+      expect([text, redactPii(text)]).toEqual([text, redacted]);
+    }
+  });
+
+  it("parses and redacts a million repeated percent signs in linear time", () => {
+    // A backtracking email pattern tries every start in the run, which is
+    // quadratic: at this length the test would time out.
+    const percents = "%".repeat(1_000_000);
+    expect(redactPii(percents)).toBe(percents);
+    expect(redactPii(`${percents}@`)).toBe(`${percents}@`);
+    for (const message of [percents, `[SCP-OUTLET-6110] authorization: ${percents}`]) {
+      const err = mapBridgeError(napiRaised("SCP-OUTLET-6110", message));
+      expect(err.constructor).toBe(OutletError);
+      expect(err.code).toBe("SCP-OUTLET-6110");
+      expect(err.message.endsWith(percents)).toBe(true);
+    }
+  }, 5000);
 
   it("redacts every email and every DID", () => {
     expect(

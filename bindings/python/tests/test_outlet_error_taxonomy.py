@@ -562,6 +562,17 @@ class TestDescriptorRefusal:
 
 
 class TestRedaction:
+    @pytest.mark.parametrize("case", _entries("redaction"), ids=lambda case: repr(case["text"]))
+    def test_redact_pii_gives_the_fixture_result(self, case: dict[str, str]) -> None:
+        assert redact_pii(case["text"]) == case["redacted"]
+
+    def test_redact_pii_is_linear_on_a_million_percent_signs(self) -> None:
+        # A backtracking email pattern tries every start in the run, which is
+        # quadratic: at this length the call would run for hours.
+        percents = "%" * 1_000_000
+        assert redact_pii(percents) == percents
+        assert redact_pii(percents + "@") == percents + "@"
+
     def test_redact_pii_replaces_emails_and_dids(self) -> None:
         text = "mail bob.smith+x@mail.example.org as did:dht:abc123 or did:web:a.b%3A8080:p"
         assert redact_pii(text) == f"mail {REDACTED} as {REDACTED} or {REDACTED}"

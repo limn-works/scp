@@ -42,6 +42,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import re
+import string
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import ClassVar, Final, TypeAlias, TypeVar, final
@@ -217,11 +218,68 @@ _U32_MAX: Final = 2**32 - 1
 _U64_MAX: Final = 2**64 - 1
 _NANOS_PER_SEC: Final = 1_000_000_000
 
-#: The email pattern SCP-OUT-031 names for message redaction.
-_EMAIL_RE: Final = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+#: The characters of an email's domain, ``[A-Za-z0-9.-]``.
+_EMAIL_DOMAIN_CHARS: Final = frozenset(string.ascii_letters + string.digits + ".-")
+#: The characters of an email's local part, ``[A-Za-z0-9._%+-]``.
+_EMAIL_LOCAL_CHARS: Final = _EMAIL_DOMAIN_CHARS | frozenset("_%+")
+_ASCII_LETTERS: Final = frozenset(string.ascii_letters)
 
-#: A DID: ``did:<method>:<method-specific id>``.
+#: A DID: ``did:<method>:<method-specific id>``. Linear in the text: a match
+#: starts only at a ``did:`` literal, the method run holds no ``:`` so it ends
+#: before the next ``did:`` begins, and a match consumes its id run.
 _DID_RE: Final = re.compile(r"did:[a-z0-9]+:[A-Za-z0-9._:%-]+")
+
+
+def _email_domain_end(text: str, start: int) -> int:
+    """Return the end of the email whose domain starts at ``start`` (just
+    after its ``@``), or ``-1``.
+
+    The domain is the longest ``[A-Za-z0-9.-]+\\.[A-Za-z]{2,}`` prefix of the
+    run of domain characters at ``start``: the run's last ``.`` that has a
+    character before it in the run and two letters after it, then every
+    letter that follows. One backward pass over the run.
+    """
+    run = start
+    while run < len(text) and text[run] in _EMAIL_DOMAIN_CHARS:
+        run += 1
+    for dot in range(run - 3, start, -1):
+        if text[dot] == "." and text[dot + 1] in _ASCII_LETTERS and text[dot + 2] in _ASCII_LETTERS:
+            end = dot + 1
+            while end < run and text[end] in _ASCII_LETTERS:
+                end += 1
+            return end
+    return -1
+
+
+def _redact_emails(text: str) -> str:
+    """Return ``text`` with every match of the SCP-OUT-031 email pattern
+    ``[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}`` replaced by
+    ``[redacted]``, leftmost first, as the regular expression replaces them.
+
+    One forward pass, so the time is linear in the length of ``text``: the
+    regular expression itself backtracks over every start in a long run of
+    local-part characters.
+    """
+    parts: list[str] = []
+    kept = 0
+    i = 0
+    while i < len(text):
+        if text[i] not in _EMAIL_LOCAL_CHARS:
+            i += 1
+            continue
+        local_start = i
+        while i < len(text) and text[i] in _EMAIL_LOCAL_CHARS:
+            i += 1
+        if i < len(text) and text[i] == "@":
+            end = _email_domain_end(text, i + 1)
+            if end >= 0:
+                parts.append(text[kept:local_start])
+                parts.append(REDACTED)
+                kept = end
+                i = end
+    parts.append(text[kept:])
+    return "".join(parts)
+
 
 #: The text that replaces each redacted email and identifier.
 REDACTED: Final = "[redacted]"
@@ -236,7 +294,7 @@ def redact_pii(text: str) -> str:
     it for every outlet error and saga terminal, so ``str(err)``, ``repr(err)``,
     ``err.message`` and ``err.args`` carry the redacted text.
     """
-    return _DID_RE.sub(REDACTED, _EMAIL_RE.sub(REDACTED, text))
+    return _DID_RE.sub(REDACTED, _redact_emails(text))
 
 
 def _outlet_class_for_code(code: str) -> OutletErrorClass | None:

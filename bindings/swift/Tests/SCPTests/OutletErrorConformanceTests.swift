@@ -12,13 +12,14 @@ struct FixtureFormatError: Error {
     let reason: String
 }
 
-/// The five entry arrays of the fixture file.
+/// The six entry arrays of the fixture file.
 struct FixtureFile {
     let fixtures: [JSONValue]
     let malformed: [JSONValue]
     let supplementary: [JSONValue]
     let malformedDescriptor: [JSONValue]
     let bridgeMessages: [JSONValue]
+    let redaction: [JSONValue]
 }
 
 /// The repository root, five levels above this file
@@ -45,7 +46,8 @@ extension OutletErrorFixtureReading {
             malformed: array("malformed"),
             supplementary: array("supplementary"),
             malformedDescriptor: array("malformed_descriptor"),
-            bridgeMessages: array("bridge_messages")
+            bridgeMessages: array("bridge_messages"),
+            redaction: array("redaction")
         )
     }
 
@@ -690,6 +692,26 @@ final class OutletErrorRedactionAndKeyTests: XCTestCase, OutletErrorFixtureReadi
         default:
             XCTFail("\(refusal) crossed as another case: \(error)")
         }
+    }
+
+    /// Every `redaction` entry of the fixture file redacts to the result the
+    /// email and DID patterns give.
+    func testRedactGivesEveryFixtureResult() throws {
+        let cases = try loadFixtures().redaction
+        XCTAssertGreaterThan(cases.count, 20)
+        for entry in cases {
+            let text = try string(entry, "text")
+            XCTAssertEqual(OutletError.redact(text), try string(entry, "redacted"), text)
+        }
+    }
+
+    /// A backtracking email pattern tries every start in a run of local-part
+    /// characters, which is quadratic: on a million percent signs it would
+    /// not return.
+    func testRedactIsLinearOnAMillionPercentSigns() {
+        let percents = String(repeating: "%", count: 1_000_000)
+        XCTAssertEqual(OutletError.redact(percents), percents)
+        XCTAssertEqual(OutletError.redact(percents + "@"), percents + "@")
     }
 
     func testRedactReplacesEveryEmailAndEveryDid() {
