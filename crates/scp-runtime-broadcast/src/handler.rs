@@ -1387,7 +1387,7 @@ mod tests {
     /// and its caller goes away; the successor then records a nonce and
     /// writes at once. Without the shared turn the stale write would land last
     /// and the stored snapshot would lose the nonce.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_predecessor_actors_write_lands_before_its_successors_write() {
         let persistence = TestPersistence::default();
         let stored = Arc::clone(&persistence.stored);
@@ -1430,6 +1430,9 @@ mod tests {
         )
         .await
         .expect("the successor's presentation passes");
+        // Outlast the predecessor's write, so that a write outside the shared turn has
+        // landed by the time the snapshot is read.
+        tokio::time::sleep(HANDLER_TIMEOUT * 2).await;
 
         let snapshot = stored
             .read()
