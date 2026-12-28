@@ -197,66 +197,41 @@ pub(crate) fn economy_evaluate_formula_on(
 }
 
 /// Per-bridge-instance implementation of `economy_budget_remaining`.
-pub(crate) fn economy_budget_remaining_on(
+///
+/// Returns the budget `did` has left in the context's governance budget
+/// tracker (spec §19.5): what executed `ApproveSpend` actions granted it, less
+/// what its paid actions reserved, read through
+/// [`read_budget_remaining`](scp_ffi_common::economy_budget::read_budget_remaining)
+/// from the context's actor. Budget is granted only by a governance
+/// `ApproveSpend` proposal (`contextGovernancePropose`).
+///
+/// # Errors
+///
+/// `SCP-PERM-3030` for a handle of another instance, a validation error for a
+/// malformed `did`, and the typed error of the `ContextError` the read
+/// returns: `ContextNotRegistered` for a context this instance does not
+/// serve, `ContextNotActive` (`SCP-CTX-2001`) for a context that is not
+/// `Active`, and `PermissionDenied` (`SCP-PERM-3001`) for a `did` that is not
+/// a member.
+pub(crate) async fn economy_budget_remaining_on(
     bi: &NapiBridgeInstance,
-    context_id: String,
+    handle: &crate::context::NapiContextHandle,
     did: String,
 ) -> napi::Result<BigInt> {
-    if context_id.is_empty() {
-        return Err(validation_error("context_id must not be empty"));
-    }
-    if did.is_empty() {
-        return Err(validation_error("DID must not be empty"));
-    }
+    crate::napi_check_handle!(&bi.core, handle);
+    scp_ffi_common::validate::validate_did(&did)
+        .map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
+    let supervisor = crate::runtime::supervisor(bi)?;
     let member_did = scp_did::DID::from(did.as_str());
-    let remaining = bi
-        .core
-        .with_economy_budget(&context_id, |tracker| tracker.remaining(&member_did));
+    let remaining = scp_ffi_common::economy_budget::read_budget_remaining(
+        supervisor,
+        &handle.context_id(),
+        &member_did,
+    )
+    .await
+    .map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
     // Remaining budget is a monetary `Amount` (`u64`) as a JS `bigint`.
     Ok(BigInt::from(remaining.value()))
-}
-
-/// Per-bridge-instance implementation of `economy_budget_grant`.
-pub(crate) fn economy_budget_grant_on(
-    bi: &NapiBridgeInstance,
-    context_id: String,
-    did: String,
-    amount: BigInt,
-) -> napi::Result<()> {
-    if context_id.is_empty() {
-        return Err(validation_error("context_id must not be empty"));
-    }
-    if did.is_empty() {
-        return Err(validation_error("DID must not be empty"));
-    }
-    let amount = amount_u64_from_bigint(&amount, "amount")?;
-    let member_did = scp_did::DID::from(did.as_str());
-    bi.core.with_economy_budget_mut(&context_id, |tracker| {
-        tracker.grant(&member_did, scp_core::economy::Amount::new(amount));
-    });
-    Ok(())
-}
-
-/// Per-bridge-instance implementation of `economy_budget_record_spend`.
-pub(crate) fn economy_budget_record_spend_on(
-    bi: &NapiBridgeInstance,
-    context_id: String,
-    did: String,
-    amount: BigInt,
-) -> napi::Result<()> {
-    if context_id.is_empty() {
-        return Err(validation_error("context_id must not be empty"));
-    }
-    if did.is_empty() {
-        return Err(validation_error("DID must not be empty"));
-    }
-    let amount = amount_u64_from_bigint(&amount, "amount")?;
-    let member_did = scp_did::DID::from(did.as_str());
-    bi.core.with_economy_budget_mut(&context_id, |tracker| {
-        tracker
-            .record_spend(&member_did, scp_core::economy::Amount::new(amount))
-            .map_err(|e| validation_error(&format!("{e}")))
-    })
 }
 
 /// Per-bridge-instance implementation of `economy_antispam_record`.
@@ -500,48 +475,6 @@ mod tests {
     }
 
     #[test]
-    fn budget_remaining_empty_context_returns_zero() {
-        let bi = test_bi();
-        let result =
-            economy_budget_remaining_on(&bi, "test-ctx".to_owned(), "did:key:test".to_owned());
-        assert_eq!(bigint_i64(result.unwrap()), 0);
-    }
-
-    #[test]
-    fn budget_grant_and_spend() {
-        let bi = test_bi();
-        economy_budget_grant_on(
-            &bi,
-            "napi-econ-ctx".to_owned(),
-            "did:key:alice".to_owned(),
-            BigInt::from(1000_u64),
-        )
-        .unwrap();
-        let r = economy_budget_remaining_on(
-            &bi,
-            "napi-econ-ctx".to_owned(),
-            "did:key:alice".to_owned(),
-        )
-        .unwrap();
-        assert_eq!(bigint_i64(r), 1000);
-
-        economy_budget_record_spend_on(
-            &bi,
-            "napi-econ-ctx".to_owned(),
-            "did:key:alice".to_owned(),
-            BigInt::from(400_u64),
-        )
-        .unwrap();
-        let r = economy_budget_remaining_on(
-            &bi,
-            "napi-econ-ctx".to_owned(),
-            "did:key:alice".to_owned(),
-        )
-        .unwrap();
-        assert_eq!(bigint_i64(r), 600);
-    }
-
-    #[test]
     fn antispam_velocity_starts_at_zero() {
         let bi = test_bi();
         let v = economy_antispam_velocity_on(
@@ -551,29 +484,6 @@ mod tests {
             1000,
         );
         assert_eq!(v.unwrap(), 0);
-    }
-
-    #[test]
-    fn budget_validates_empty_inputs() {
-        let bi = test_bi();
-        assert!(economy_budget_remaining_on(&bi, String::new(), "did:key:x".to_owned()).is_err());
-        assert!(economy_budget_remaining_on(&bi, "ctx".to_owned(), String::new()).is_err());
-    }
-
-    #[test]
-    fn budget_grant_rejects_negative_amount() {
-        let bi = test_bi();
-        let err = economy_budget_grant_on(
-            &bi,
-            "ctx".to_owned(),
-            "did:key:alice".to_owned(),
-            BigInt::from(-1_i64),
-        )
-        .unwrap_err();
-        assert!(
-            err.reason.contains("non-negative"),
-            "error should mention 'non-negative': {err:?}"
-        );
     }
 
     #[tokio::test]
@@ -643,22 +553,6 @@ mod tests {
         assert!(
             err.reason.contains("receipt batch too large"),
             "error should mention 'receipt batch too large': {err:?}"
-        );
-    }
-
-    #[test]
-    fn budget_record_spend_rejects_negative_amount() {
-        let bi = test_bi();
-        let err = economy_budget_record_spend_on(
-            &bi,
-            "ctx".to_owned(),
-            "did:key:alice".to_owned(),
-            BigInt::from(-100_i64),
-        )
-        .unwrap_err();
-        assert!(
-            err.reason.contains("non-negative"),
-            "error should mention 'non-negative': {err:?}"
         );
     }
 

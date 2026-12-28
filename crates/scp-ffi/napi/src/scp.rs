@@ -3428,42 +3428,23 @@ impl Scp {
         crate::economy::economy_evaluate_formula_on(&self.inner, formula_json, metrics_json)
     }
 
-    /// Per-instance equivalent of the free-function `economy_budget_remaining`.
+    /// The JS entry point of [`Self::run_economy_budget_remaining`].
+    ///
+    /// Resolves to the budget `did` has left in the context's governance
+    /// budget tracker, a JS `bigint` (ADR-060 SDK-surface rule).
     #[napi(js_name = "economyBudgetRemaining")]
-    pub fn economy_budget_remaining(
+    pub fn economy_budget_remaining<'env>(
         &self,
-        context_id: String,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
         did: String,
-    ) -> napi::Result<napi::bindgen_prelude::BigInt> {
-        crate::economy::economy_budget_remaining_on(&self.inner, context_id, did)
-    }
-
-    /// Per-instance equivalent of the free-function `economy_budget_grant`.
-    ///
-    /// `amount` is a JS `bigint` so a full `u64` monetary amount round-trips
-    /// exactly (ADR-060 SDK-surface rule).
-    #[napi(js_name = "economyBudgetGrant")]
-    pub fn economy_budget_grant(
-        &self,
-        context_id: String,
-        did: String,
-        amount: napi::bindgen_prelude::BigInt,
-    ) -> napi::Result<()> {
-        crate::economy::economy_budget_grant_on(&self.inner, context_id, did, amount)
-    }
-
-    /// Per-instance equivalent of the free-function `economy_budget_record_spend`.
-    ///
-    /// `amount` is a JS `bigint` so a full `u64` monetary amount round-trips
-    /// exactly (ADR-060 SDK-surface rule).
-    #[napi(js_name = "economyBudgetRecordSpend")]
-    pub fn economy_budget_record_spend(
-        &self,
-        context_id: String,
-        did: String,
-        amount: napi::bindgen_prelude::BigInt,
-    ) -> napi::Result<()> {
-        crate::economy::economy_budget_record_spend_on(&self.inner, context_id, did, amount)
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, napi::bindgen_prelude::BigInt>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_economy_budget_remaining(&handle, did).await
+        })
     }
 
     /// Per-instance equivalent of the free-function `economy_antispam_record`.
@@ -4992,6 +4973,17 @@ impl Scp {
         handle: &NapiContextHandle,
     ) -> napi::Result<crate::context::NapiContextNodeLists> {
         crate::context::context_node_list_on(&self.inner, handle).await
+    }
+
+    /// The budget `did` has left in the context's governance budget tracker
+    /// (spec §19.5), read through
+    /// [`crate::economy::economy_budget_remaining_on`].
+    pub async fn run_economy_budget_remaining(
+        &self,
+        handle: &NapiContextHandle,
+        did: String,
+    ) -> napi::Result<napi::bindgen_prelude::BigInt> {
+        crate::economy::economy_budget_remaining_on(&self.inner, handle, did).await
     }
 
     /// Per-instance equivalent of the free-function `context_member_role`.

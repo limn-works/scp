@@ -288,6 +288,16 @@ pub async fn dispatch(cell: &mut ClassSCell, deps: &ActorDeps, cmd: QueriesComma
             Outcome::ok(())
         }
 
+        QueriesCommand::BudgetRemaining {
+            context_id: _,
+            did,
+            reply,
+        } => {
+            // The helper checks `Active` and membership in this same turn.
+            let _ = reply.send(helpers::budget_remaining(state, &did));
+            Outcome::ok(())
+        }
+
         #[cfg(feature = "testing")]
         QueriesCommand::GetAccessKey {
             context_id,

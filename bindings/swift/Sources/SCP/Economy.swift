@@ -5,9 +5,8 @@ import Foundation
 /// Economic governance pure helpers for SCP contexts.
 ///
 /// These are the pure/stateless cost-estimation and policy-validation
-/// helpers. Stateful budget and antispam operations have migrated to the
+/// helpers. The budget read and the antispam operations live on the
 /// ``SCP`` instance (ADR-048) — use ``SCP/economyBudgetRemaining``,
-/// ``SCP/economyBudgetGrant``, ``SCP/economyBudgetRecordSpend``,
 /// ``SCP/economyAntispamRecord``, ``SCP/economyAntispamVelocity``,
 /// ``SCP/economyAntispamEscalatedCost``,
 /// ``SCP/economyVerifyPaymentReceipts``.

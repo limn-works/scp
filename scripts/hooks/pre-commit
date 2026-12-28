@@ -193,35 +193,50 @@ if $HAS_PYTHON; then
   ) > "$TMPDIR/python.log" 2>&1 && touch "$TMPDIR/python.ok" &
 fi
 
-# `bun run check` runs the two tsc commands below in series and from scratch, as CI does. The
-# hook runs them, and the lint, side by side, and `--incremental` lets tsc reuse its last
-# run's results for files no edit reaches. A TypeScript commit went from 4.4 s to 2.1 s.
-# Their build info lives in the ignored `node_modules/`.
+# The hook checks types with TypeScript 7, whose native compiler takes 0.3 s where
+# TypeScript 5 takes 3.6 s, and runs both projects and the lint side by side. The package
+# still builds with TypeScript 5, and CI's `bun run check` uses it. An install that predates
+# the `typescript-7` dependency falls back to that script.
 if $HAS_TS; then
   (
     echo "▸ TypeScript: biome lint + tsc check"
     cd bindings/typescript
-    CACHE=node_modules/.cache/pre-commit
-    mkdir -p "$CACHE"
-    bun run lint > "$TMPDIR/ts-lint.log" 2>&1 & LINT_PID=$!
-    node_modules/.bin/tsc --noEmit --incremental --tsBuildInfoFile "$CACHE/src.tsbuildinfo" \
-      > "$TMPDIR/ts-src.log" 2>&1 & SRC_PID=$!
-    node_modules/.bin/tsc --noEmit -p tsconfig.test.json --incremental \
-      --tsBuildInfoFile "$CACHE/test.tsbuildinfo" > "$TMPDIR/ts-test.log" 2>&1 & TEST_PID=$!
+    TSC=node_modules/typescript-7/bin/tsc
     TS_FAILED=false
+    bun run lint > "$TMPDIR/ts-lint.log" 2>&1 & LINT_PID=$!
+    if [ -f "$TSC" ]; then
+      "$TSC" --noEmit > "$TMPDIR/ts-src.log" 2>&1 & SRC_PID=$!
+      "$TSC" --noEmit -p tsconfig.test.json > "$TMPDIR/ts-test.log" 2>&1 & TEST_PID=$!
+      wait "$SRC_PID" || { cat "$TMPDIR/ts-src.log"; echo "  ✗ tsc check failed"; TS_FAILED=true; }
+      wait "$TEST_PID" || { cat "$TMPDIR/ts-test.log"; echo "  ✗ tsc check of the tests failed"; TS_FAILED=true; }
+    else
+      bun run check 2>&1 || { echo "  ✗ tsc check failed"; TS_FAILED=true; }
+    fi
     wait "$LINT_PID" || { cat "$TMPDIR/ts-lint.log"; echo "  ✗ biome lint failed"; TS_FAILED=true; }
-    wait "$SRC_PID" || { cat "$TMPDIR/ts-src.log"; echo "  ✗ tsc check failed"; TS_FAILED=true; }
-    wait "$TEST_PID" || { cat "$TMPDIR/ts-test.log"; echo "  ✗ tsc check of the tests failed"; TS_FAILED=true; }
     if $TS_FAILED; then exit 1; fi
   ) > "$TMPDIR/ts.log" 2>&1 && touch "$TMPDIR/ts.ok" &
 fi
 
+# detekt reads only the changed `.kt` files, unless the commit changes another file under
+# `bindings/kotlin`, such as `detekt.yml` or a build script, that can change the findings in
+# every file. A deleted file has nothing to read.
 if $HAS_KOTLIN; then
   (
     echo "▸ Kotlin: detekt"
+    SCP_DETEKT_FILES=""
+    DETEKT_ARGS=(-I "$PWD/scripts/hooks/detekt-changed.init.gradle")
+    while IFS= read -r -d '' f; do
+      case "$f" in
+        bindings/*.md) ;;
+        bindings/kotlin/*.kt) if [ -f "$f" ]; then SCP_DETEKT_FILES+="$PWD/$f"$'\n'; fi ;;
+        bindings/kotlin/*) DETEKT_ARGS=() ;;
+      esac
+    done < "$TMPDIR/changed-after-format"
+    if [ "${#DETEKT_ARGS[@]}" -gt 0 ] && [ -z "$SCP_DETEKT_FILES" ]; then exit 0; fi
+    export SCP_DETEKT_FILES
     eval "$(mise env)" 2>/dev/null || true
     cd bindings/kotlin
-    ./gradlew detekt 2>&1 || { echo "  ✗ detekt failed"; exit 1; }
+    ./gradlew ${DETEKT_ARGS[@]+"${DETEKT_ARGS[@]}"} detekt 2>&1 || { echo "  ✗ detekt failed"; exit 1; }
   ) > "$TMPDIR/kotlin.log" 2>&1 && touch "$TMPDIR/kotlin.ok" &
 fi
 

@@ -1,6 +1,6 @@
 """Economic governance for the SCP Python SDK.
 
-Provides cost estimation, budget tracking, antispam velocity checking, and
+Provides cost estimation, the budget read, antispam velocity checking, and
 pricing policy evaluation. All monetary values are in the smallest currency
 unit (e.g., cents for USD, satoshis for BTC).
 
@@ -82,7 +82,7 @@ def _bridge() -> Any:
     """Return the ``_scp_core`` extension module, imported lazily.
 
     Used for pure economy helpers (policy parsing, formula evaluation)
-    that do not require an :class:`SCP` instance. Stateful budget and
+    that do not require an :class:`SCP` instance. The budget read and
     antispam tracking take an explicit :class:`scp_sdk.SCP` and dispatch
     on its ``_native`` handle.
     """

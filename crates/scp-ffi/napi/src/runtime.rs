@@ -2986,8 +2986,10 @@ impl ContextPersistence for ArcContextPersistence {
 // Economy state registries
 // ---------------------------------------------------------------------------
 
-// Economy state is owned by NapiBridgeInstance. Callers access it via
-// `bi.core.with_economy_budget(...)` etc. on an explicit bridge.
+// Antispam state is owned by NapiBridgeInstance. Callers access it via
+// `bi.core.with_economy_antispam(...)` on an explicit bridge. A member's
+// budget lives in the context actor's governance budget tracker, read through
+// `scp_ffi_common::economy_budget::read_budget_remaining`.
 
 // ---------------------------------------------------------------------------
 // Tests

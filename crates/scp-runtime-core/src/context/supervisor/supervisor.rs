@@ -6133,7 +6133,8 @@ impl Supervisor {
             | QueriesCommand::GetBroadcastKeyForLocalAuthor { ref context_id, .. }
             | QueriesCommand::GetCapabilityRequirements { ref context_id, .. }
             | QueriesCommand::RegisteredOutlets { ref context_id, .. }
-            | QueriesCommand::OutletInterfaces { ref context_id, .. } => {
+            | QueriesCommand::OutletInterfaces { ref context_id, .. }
+            | QueriesCommand::BudgetRemaining { ref context_id, .. } => {
                 let err = self
                     .lookup_miss_error(context_id, format!("context not registered: {context_id}"));
                 reply_with_error(cmd, err);
@@ -19928,7 +19929,8 @@ impl Supervisor {
             | QueriesCommand::CommitFault { context_id, .. }
             | QueriesCommand::LocalMlsEpoch { context_id, .. }
             | QueriesCommand::NeedsReconnect { context_id, .. }
-            | QueriesCommand::PaymentHistory { context_id, .. } => Some(context_id.as_str()),
+            | QueriesCommand::PaymentHistory { context_id, .. }
+            | QueriesCommand::BudgetRemaining { context_id, .. } => Some(context_id.as_str()),
             QueriesCommand::EventLogEntries { .. } => None,
             #[cfg(feature = "testing")]
             QueriesCommand::GetAccessKey { context_id, .. }
@@ -20247,6 +20249,19 @@ impl SagaJournal for NoOpSagaJournal {
 // query variant when no per-context actor is registered.
 // ---------------------------------------------------------------------------
 
+/// Fails closed on a hard-error query variant that reached the soft-default
+/// path: no soft default exists for it, so the caller gets
+/// `ContextNotRegistered` rather than a value that claims an empty context.
+fn reply_misrouted_hard_error<T>(
+    reply: tokio::sync::oneshot::Sender<Result<T, ContextError>>,
+    context_id: &str,
+) {
+    debug_assert!(false, "hard-error variant routed through soft-default path");
+    let _ = reply.send(Err(ContextError::ContextNotRegistered(format!(
+        "context not registered: {context_id}"
+    ))));
+}
+
 /// Send the "context unknown" soft-default reply on a query variant's
 /// oneshot when the context isn't registered. Synthesises the documented
 /// unknown-context return value for each query variant.
@@ -20273,28 +20288,22 @@ fn reply_with_soft_default(cmd: QueriesCommand) {
         | QueriesCommand::GetBroadcastKeyForLocalAuthor { .. } => {
             debug_assert!(false, "hard-error variant routed through soft-default path");
         }
-        // No soft default exists: an empty requirements list would admit
-        // every member, so a misrouted read fails closed.
+        // No soft default exists for these reads, so a misrouted one fails
+        // closed: an empty requirements list would admit every member, an
+        // empty list would claim the context holds no outlet or interface,
+        // and a zero budget would claim governance granted the member nothing.
         QueriesCommand::GetCapabilityRequirements { reply, context_id } => {
-            debug_assert!(false, "hard-error variant routed through soft-default path");
-            let _ = reply.send(Err(ContextError::ContextNotRegistered(format!(
-                "context not registered: {context_id}"
-            ))));
+            reply_misrouted_hard_error(reply, &context_id);
         }
-        // No soft default exists: an empty list would claim the context holds
-        // no outlet or interface, so a misrouted read fails closed.
         QueriesCommand::RegisteredOutlets { reply, context_id } => {
-            debug_assert!(false, "hard-error variant routed through soft-default path");
-            let _ = reply.send(Err(ContextError::ContextNotRegistered(format!(
-                "context not registered: {context_id}"
-            ))));
+            reply_misrouted_hard_error(reply, &context_id);
         }
         QueriesCommand::OutletInterfaces { reply, context_id } => {
-            debug_assert!(false, "hard-error variant routed through soft-default path");
-            let _ = reply.send(Err(ContextError::ContextNotRegistered(format!(
-                "context not registered: {context_id}"
-            ))));
+            reply_misrouted_hard_error(reply, &context_id);
         }
+        QueriesCommand::BudgetRemaining {
+            reply, context_id, ..
+        } => reply_misrouted_hard_error(reply, &context_id),
         // Legacy `member_count` returns `None` on unknown context.
         QueriesCommand::MemberCount { reply, .. } => {
             let _ = reply.send(Ok(None));
@@ -20406,6 +20415,9 @@ fn reply_with_error(cmd: QueriesCommand, err: ContextError) {
             let _ = reply.send(Err(err));
         }
         QueriesCommand::OutletInterfaces { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        QueriesCommand::BudgetRemaining { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         #[cfg(feature = "testing")]

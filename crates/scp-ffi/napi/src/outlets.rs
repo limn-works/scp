@@ -2435,6 +2435,208 @@ mod tests {
                 .expect("publish into the resolver-visible store");
         }
 
+        /// A context priced at 7 per outlet call (spec §19.3), owned by a
+        /// single admin, with `holder` a member holding `outlet_call:*`. Returns
+        /// the bridge instance, the context handle, the owner DID and the
+        /// holder's identity.
+        async fn priced_context_with_member(
+            scp: &crate::scp::Scp,
+        ) -> (
+            std::sync::Arc<crate::runtime::NapiBridgeInstance>,
+            crate::context::NapiContextHandle,
+            String,
+            crate::identity::NapiIdentity,
+        ) {
+            let bi = std::sync::Arc::clone(&scp.inner);
+            let resolver_dht = install_seedable_resolver(&bi);
+            let owner_identity = scp
+                .run_identity_create("in_memory".to_owned(), None)
+                .await
+                .expect("identity_create should succeed");
+            let owner = owner_identity.inner.did.clone();
+            seed_owner_document_into_resolver(&owner_identity, &resolver_dht).await;
+            let holder_identity = scp
+                .run_identity_create("in_memory".to_owned(), None)
+                .await
+                .expect("identity_create should succeed");
+            seed_owner_document_into_resolver(&holder_identity, &resolver_dht).await;
+            let policy = scp_core::economy::EconomicPolicy {
+                locked: false,
+                cost_schedule: scp_core::economy::CostSchedule {
+                    currency: scp_core::economy::CurrencyCode::from_code("USD").unwrap(),
+                    per_message: None,
+                    per_outlet_call: Some(scp_core::economy::Amount::new(7)),
+                    per_join: None,
+                    per_period: None,
+                    per_byte_stored: None,
+                },
+                payment_adapters: Vec::new(),
+                pricing_formula: None,
+                payee: scp_did::DID(owner.clone()),
+            };
+            let params = serde_json::json!({
+                "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
+                "ceiling": [
+                    "governance:propose",
+                    "outlet:register",
+                    "outlet:call:*",
+                    "context:close",
+                    "messages:read",
+                    "messages:write"
+                ],
+                "memoryScope": "ephemeral",
+                "economicPolicy": serde_json::to_string(&policy).unwrap(),
+            })
+            .to_string();
+            let handle = crate::context::context_create_on(&bi, &owner_identity, params)
+                .await
+                .expect("context_create should succeed");
+            let ctx = handle.context_id();
+            let holder = scp_did::DID(holder_identity.inner.did.clone());
+            let sup = crate::runtime::supervisor(&bi).expect("the bridge holds a supervisor");
+            sup.test_insert_member(&ctx, holder.clone(), "member")
+                .await
+                .expect("test_insert_member seeds the holder as a member");
+            sup.test_grant_member_capability(&ctx, holder, "outlet_call:*")
+                .await
+                .expect("grant OutletCallAll to the member holder");
+            (bi, handle, owner, holder_identity)
+        }
+
+        /// `economy_budget_remaining_on` reads the context actor's governance
+        /// budget tracker: zero before any grant, the amount a governance
+        /// `ApproveSpend` granted, and that amount less the 7 a paid outlet call
+        /// reserved against it (spec §19.5).
+        #[cfg(feature = "outlet-capability-test-grant")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn budget_remaining_reads_a_governance_grant_less_a_paid_outlet_call() {
+            let scp = crate::scp::Scp::new_in_memory_for_test();
+            let (bi, handle, owner, holder_identity) = priced_context_with_member(&scp).await;
+            let holder = holder_identity.inner.did.clone();
+
+            let before = crate::economy::economy_budget_remaining_on(&bi, &handle, holder.clone())
+                .await
+                .expect("a member's budget reads");
+            assert_eq!(before.get_u64().1, 0, "no budget before a grant");
+
+            let grant = serde_json::json!({
+                "ApproveSpend": {"spender": holder, "amount": "1000", "purpose": "outlet calls"}
+            })
+            .to_string();
+            crate::context::context_governance_propose_on(&bi, &handle, grant, owner.clone())
+                .await
+                .expect("ApproveSpend must auto-execute under single_admin");
+            let granted = crate::economy::economy_budget_remaining_on(&bi, &handle, holder.clone())
+                .await
+                .expect("a member's budget reads");
+            assert_eq!(granted.get_u64().1, 1000, "the grant reaches the tracker");
+
+            let outlet_name = "budget_paid_outlet";
+            let outlet_id = outlet_register_for_test_on(
+                &bi,
+                &handle,
+                build_napi_outlet_def(outlet_name, &owner),
+            )
+            .await
+            .expect("FFI outlet_register should succeed");
+            let handler: crate::runtime::OutletHandler =
+                std::sync::Arc::new(|_input: serde_json::Value| {
+                    Ok(serde_json::json!({"sum": 42, "ok": 1}))
+                });
+            crate::runtime::register_outlet_handler(&bi, &handle.context_id(), &outlet_id, handler)
+                .expect("register_outlet_handler should succeed");
+            let token = crate::ucan::ucan_mint_on(
+                &bi,
+                &handle,
+                holder.clone(),
+                vec!["outlet_call:*".to_owned()],
+                None,
+                None,
+            )
+            .await
+            .expect("the ceiling carries outlet_call:*")
+            .encoded();
+            let custody = holder_identity
+                .inner
+                .custody
+                .as_ref()
+                .expect("in-memory holder retains its custody");
+            let active_key = &holder_identity
+                .inner
+                .scp_identity
+                .as_ref()
+                .expect("in-memory holder retains its ScpIdentity")
+                .active_signing_key;
+            let spending = scp_ffi_common::test_helpers::signed_spending_ucan_jwt(
+                custody.as_ref(),
+                active_key,
+                &holder,
+                "USD",
+            )
+            .await
+            .expect("the holder signs its spending UCAN");
+
+            outlet_invoke_on(
+                &bi,
+                &handle,
+                outlet_id,
+                r#"{"a":"x","b":"y"}"#.to_owned(),
+                holder.clone(),
+                token,
+                None,
+                Some(spending),
+            )
+            .await
+            .expect("a paid call within the granted budget succeeds");
+
+            let after = crate::economy::economy_budget_remaining_on(&bi, &handle, holder)
+                .await
+                .expect("a member's budget reads");
+            assert_eq!(
+                after.get_u64().1,
+                993,
+                "the paid call reserved its 7 against the governance grant"
+            );
+        }
+
+        /// `economy_budget_remaining_on` refuses a DID that is not a member of
+        /// the context with `SCP-PERM-3001`, and a closed context with
+        /// `SCP-CTX-2001`.
+        #[cfg(feature = "outlet-capability-test-grant")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn budget_remaining_refuses_a_non_member_and_a_closed_context() {
+            let scp = crate::scp::Scp::new_in_memory_for_test();
+            let (bi, handle, owner, _holder) = priced_context_with_member(&scp).await;
+            let outsider = scp
+                .run_identity_create("in_memory".to_owned(), None)
+                .await
+                .expect("identity_create should succeed")
+                .inner
+                .did
+                .clone();
+
+            let err = crate::economy::economy_budget_remaining_on(&bi, &handle, outsider)
+                .await
+                .expect_err("a non-member's budget read must refuse");
+            assert!(
+                err.to_string().contains(codes::PERM_3001),
+                "a non-member read refuses with SCP-PERM-3001: {err}"
+            );
+
+            crate::context::context_close_on(&bi, &handle, owner.clone())
+                .await
+                .expect("the owner closes the context");
+            let err = crate::economy::economy_budget_remaining_on(&bi, &handle, owner)
+                .await
+                .expect_err("a closed context's budget read must refuse");
+            assert!(
+                err.to_string().contains(codes::CTX_2001),
+                "a closed context's read refuses with SCP-CTX-2001: {err}"
+            );
+        }
+
         /// `outlet_list_on`, `outlet_get_on` and `outlet_interface_list_on` read
         /// the context actor's governance state. A new context lists no outlet
         /// and no interface; once the actor holds an outlet and an established

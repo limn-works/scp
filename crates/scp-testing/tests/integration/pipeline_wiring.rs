@@ -324,6 +324,15 @@ const FFI_CONTEXT_PARAMS_JSON_SRC: &str =
 // The read every bridge's `context_node_list` export calls (spec 05
 // §5.12.3.5, §5.13.3).
 const FFI_NODE_LIST_SRC: &str = include_str!("../../../../crates/scp-ffi/common/src/node_list.rs");
+// The read every bridge's `economy_budget_remaining` export calls (spec
+// §19.5), each bridge's economy source, and the queries domain helpers whose
+// `budget_remaining` reads the governance budget tracker.
+const FFI_ECONOMY_BUDGET_SRC: &str =
+    include_str!("../../../../crates/scp-ffi/common/src/economy_budget.rs");
+const PYO3_ECONOMY_SRC: &str = include_str!("../../../../crates/scp-ffi/src/economy.rs");
+const NAPI_ECONOMY_SRC: &str = include_str!("../../../../crates/scp-ffi/napi/src/economy.rs");
+const QUERIES_HELPERS_SRC: &str =
+    include_str!("../../../../crates/scp-runtime-queries/src/helpers.rs");
 const NAPI_SCP_SRC: &str = include_str!("../../../../crates/scp-ffi/napi/src/scp.rs");
 // Each bridge's `node_start` (construction.md §"Node start — `NodeStartConfig`"):
 // PyO3's and napi-rs's bodies live in `node_start_on` in their `server.rs`,
@@ -398,7 +407,11 @@ const UNIFFI_SERVER_SRC: &str = include_str!("../../../../crates/scp-ffi/uniffi/
 // Raised 91 -> 92 when the `0xFF02` extension began committing `T0` (spec 05
 // §5.13.3 rule 9): one assertion pins the Welcome join, import, and restore to
 // the binding check that returns the committed `T0`.
-const MIN_ACTIVE_PIPELINE_ASSERTIONS: usize = 92;
+// Raised 92 -> 93 when each bridge's `economy_budget_remaining` began reading
+// the context actor's governance budget tracker (spec §19.5): one assertion
+// pins the three exports to the shared read, the read to the queries dispatch,
+// the actor arm to its helper, and the helper to the tracker.
+const MIN_ACTIVE_PIPELINE_ASSERTIONS: usize = 93;
 
 // ---------------------------------------------------------------------------
 // Function body extraction — brace-matching parser
@@ -8094,6 +8107,81 @@ fn ffi_context_node_list_reaches_the_shared_read() {
         "read_context_node_lists must read the genesis member, the list in force and \
          params_hash from the context's actor, and refuse a context it does not serve"
     );
+}
+
+/// Each bridge's `economy_budget_remaining` export reaches the shared read,
+/// which dispatches `QueriesCommand::BudgetRemaining` to the context's actor;
+/// the actor's queries arm answers through `budget_remaining`, which reads the
+/// governance budget tracker a paid action reserves against (spec §19.5) only
+/// for a member of an `Active` context. No bridge keeps a budget of its own.
+#[test]
+fn ffi_economy_budget_remaining_reads_the_governance_tracker() {
+    const SHARED: &str = "scp_ffi_common::economy_budget::read_budget_remaining(";
+    assert!(
+        fn_body_contains(PYO3_ECONOMY_SRC, "economy_budget_remaining", SHARED)
+            && fn_body_contains(
+                NAPI_SCP_SRC,
+                "economy_budget_remaining",
+                "run_economy_budget_remaining("
+            )
+            && fn_body_contains(
+                NAPI_SCP_SRC,
+                "run_economy_budget_remaining",
+                "economy_budget_remaining_on("
+            )
+            && fn_body_contains(NAPI_ECONOMY_SRC, "economy_budget_remaining_on", SHARED)
+            && fn_body_contains(UNIFFI_BRIDGE_SRC, "economy_budget_remaining", SHARED),
+        "every bridge's economy_budget_remaining must reach read_budget_remaining"
+    );
+    assert!(
+        fn_body_contains(
+            FFI_ECONOMY_BUDGET_SRC,
+            "read_budget_remaining",
+            "QueriesCommand::BudgetRemaining"
+        ) && fn_body_contains(
+            FFI_ECONOMY_BUDGET_SRC,
+            "read_budget_remaining",
+            ".dispatch_query("
+        ),
+        "read_budget_remaining must read through the supervisor's query dispatch"
+    );
+    assert!(
+        fn_body_contains(
+            HANDLERS_QUERIES_SRC,
+            "dispatch",
+            "helpers::budget_remaining(state, &did)"
+        ),
+        "the actor's BudgetRemaining arm must answer through budget_remaining"
+    );
+    assert!(
+        fn_body_contains(
+            QUERIES_HELPERS_SRC,
+            "budget_remaining",
+            "budget_tracker.remaining(did)"
+        ) && fn_body_contains(
+            QUERIES_HELPERS_SRC,
+            "budget_remaining",
+            "state.membership.contains("
+        ) && fn_body_contains(
+            QUERIES_HELPERS_SRC,
+            "budget_remaining",
+            "ContextState::Active"
+        ),
+        "budget_remaining must read the governance budget tracker for a member of an \
+         Active context"
+    );
+    for (bridge, src) in [
+        ("PyO3", PYO3_ECONOMY_SRC),
+        ("napi-rs", NAPI_ECONOMY_SRC),
+        ("UniFFI", UNIFFI_BRIDGE_SRC),
+    ] {
+        let code = strip_non_code(src);
+        assert!(
+            !code.contains("economy_budget_grant") && !code.contains("economy_budget_record_spend"),
+            "{bridge} must export no budget grant or caller-recorded spend: budget is granted \
+             only by a governance ApproveSpend and spent only by a paid action's reserve"
+        );
+    }
 }
 
 // ===========================================================================
