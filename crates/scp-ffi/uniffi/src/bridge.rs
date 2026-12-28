@@ -6657,13 +6657,14 @@ impl McpUniFfiBridgeProvider {
 
         // §7.3.8 value caveats come from the agent's invocation UCAN, the token
         // the server's Probe check validated and the Invoke check below
-        // validates again; a missing token was refused there.
+        // validates again. A missing token is refused here, before the check
+        // runs, with the refusal the check gives for it; nothing is spent.
         let Some(jwt) = self.agent_ucan_token.as_deref() else {
-            return Err(
-                "UCAN token required for outlet invocation — no token provided"
-                    .to_owned()
-                    .into(),
-            );
+            return Err(scp_mcp::server::OutletInvokeError::Refused(
+                scp_mcp::server::AccessRefusal::Denied(
+                    "UCAN token required for outlet invocation — no token provided".to_owned(),
+                ),
+            ));
         };
         let token = scp_core::crypto::ucan::validate::parse_ucan(jwt)
             .map_err(|e| format!("invalid invocation UCAN for outlet '{outlet_name}': {e}"))?;

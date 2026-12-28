@@ -990,9 +990,19 @@ fn reserve_outlet_economy_enforces_value_caveats() {
         "reserve_outlet_economy must consume the counter-bearing §7.3.8 caveats \
          (consume_caveat_counters)"
     );
+    // The counter-bearing kinds are consumed by the guard's counter verdict,
+    // which writes into the owned record through `CaveatCounters::try_consume`.
     assert!(
-        fn_body_contains(MANAGER_SRC, "consume_caveat_counters", "try_consume"),
-        "consume_caveat_counters must call CaveatCounters::try_consume"
+        fn_body_contains(
+            MANAGER_SRC,
+            "consume_caveat_counters",
+            "CounterVerdict::consume_on"
+        ),
+        "consume_caveat_counters must consume through CounterVerdict::consume_on"
+    );
+    assert!(
+        fn_body_contains(OUTLET_GUARD_SRC, "consume_on", "try_consume"),
+        "CounterVerdict::consume_on must call CaveatCounters::try_consume"
     );
     // The counter consume rides a fail-closed KEEP combinator on BOTH the paid
     // path (folded into commit_class_s_keep_compensating) and the free path

@@ -1054,12 +1054,14 @@ impl FfiBridgeProvider {
                         },
                     )
             }
+            // A missing token is refused before the Invoke check runs, with the
+            // refusal the check gives for it; nothing is spent.
             None => {
-                return Err(
-                    "UCAN token required for outlet invocation — no token provided"
-                        .to_owned()
-                        .into(),
-                );
+                return Err(scp_mcp::server::OutletInvokeError::Refused(
+                    scp_mcp::server::AccessRefusal::Denied(
+                        "UCAN token required for outlet invocation — no token provided".to_owned(),
+                    ),
+                ));
             }
         };
 
@@ -3568,15 +3570,13 @@ mod tests {
         crate::runtime::remove_context(&bi, &ctx_id);
     }
 
-    /// A refused capability check runs no outlet and appends no event, and the
-    /// trait's `invoke_outlet` passes its capability check as `authorize`: with
-    /// no UCAN token, `outlet_grant` refuses before any other step. The check
-    /// kind never matters on this path;
+    /// A refused capability check runs no outlet and appends no event.
+    /// `run_outlet` asks the check only after the token parse and the
+    /// invocation guard admit, so its half presents a token. With no UCAN
+    /// token, the trait's `invoke_outlet` is refused before the check, with
+    /// the refusal the check gives for a missing token, and nothing is spent;
     /// `invoke_outlet_records_the_token_nonce_and_refuses_its_replay` proves
     /// that `invoke_outlet` passes the Invoke check.
-    ///
-    /// `run_outlet` asks the check only after the token parse and the
-    /// invocation guard admit, so its half presents a token.
     #[test]
     #[cfg(feature = "testing")]
     fn refused_invoke_check_runs_no_outlet() {
@@ -3612,7 +3612,7 @@ mod tests {
                     scp_mcp::server::AccessRefusal::Denied(msg)
                 )) if msg.contains("UCAN token required")
             ),
-            "the Invoke check must refuse for the missing token: {refused:?}"
+            "a missing token must be refused as the Invoke check refuses it: {refused:?}"
         );
         assert_eq!(event_count(&bi, &ctx_id), 0, "no outlet may have run");
         crate::runtime::remove_context(&bi, &ctx_id);
