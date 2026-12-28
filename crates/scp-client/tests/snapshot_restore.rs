@@ -546,7 +546,9 @@ impl Storage for GatedFailOnPut {
         expected: Option<&[u8; 32]>,
         value: Option<Vec<u8>>,
     ) -> Result<PutIf, String> {
-        if self.fail.load(Ordering::SeqCst) {
+        // The gate fails writes of a value; a conditional delete passes, as
+        // `delete` does.
+        if value.is_some() && self.fail.load(Ordering::SeqCst) {
             return Err("injected backend write failure".to_owned());
         }
         self.inner.put_if(key, expected, value)

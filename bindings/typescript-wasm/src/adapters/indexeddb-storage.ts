@@ -125,8 +125,8 @@ type WriteOp =
 
 /** A held Web Locks lock. */
 interface LockHold {
-  /** Ends the hold. */
-  release(): void;
+  /** Ends the hold; resolves once the lock manager has let the lock go. */
+  release(): Promise<void>;
   /** Runs `handler` once if another context steals the lock. */
   onLost(handler: (reason: unknown) => void): void;
 }
@@ -142,33 +142,40 @@ function lockName(dbName: string): string {
  */
 function takeLock(locks: LockManager, name: string): Promise<LockHold | undefined> {
   return new Promise((resolve, reject) => {
-    let release: () => void = () => {};
-    const kept = new Promise<void>((done) => {
-      release = done;
+    let done: () => void = () => {};
+    const kept = new Promise<void>((resolveKept) => {
+      done = resolveKept;
     });
     let granted = false;
     let lost: { reason: unknown } | undefined;
     let lostHandler: ((reason: unknown) => void) | undefined;
-    locks
-      .request(name, { mode: "exclusive", ifAvailable: true }, (lock) => {
-        if (lock === null) {
-          resolve(undefined);
-          return undefined;
-        }
-        granted = true;
-        resolve({
-          release,
-          onLost(handler) {
-            lostHandler = handler;
-            if (lost !== undefined) {
-              handler(lost.reason);
-            }
-          },
-        });
-        // The lock is held until this promise settles.
-        return kept;
-      })
-      .then(undefined, (reason: unknown) => {
+    // Settles when the lock manager lets the lock go: after `kept` resolves, or
+    // when another context steals it. A release waits for it, so an open that
+    // follows a close finds the lock free.
+    const request = locks.request(name, { mode: "exclusive", ifAvailable: true }, (lock) => {
+      if (lock === null) {
+        resolve(undefined);
+        return undefined;
+      }
+      granted = true;
+      resolve({
+        release() {
+          done();
+          return settled;
+        },
+        onLost(handler) {
+          lostHandler = handler;
+          if (lost !== undefined) {
+            handler(lost.reason);
+          }
+        },
+      });
+      // The lock is held until this promise settles.
+      return kept;
+    });
+    const settled: Promise<void> = request.then(
+      () => undefined,
+      (reason: unknown) => {
         if (!granted) {
           reject(reason);
           return;
@@ -176,7 +183,8 @@ function takeLock(locks: LockManager, name: string): Promise<LockHold | undefine
         // A granted request rejects only when another context stole the lock.
         lost = { reason };
         lostHandler?.(reason);
-      });
+      },
+    );
   });
 }
 
@@ -272,7 +280,7 @@ export class IndexedDbStorage implements JsStorage {
       lock.onLost(() => storage.#lostLock(dbName));
       return storage;
     } catch (e) {
-      lock.release();
+      await lock.release();
       throw e;
     }
   }
@@ -290,7 +298,7 @@ export class IndexedDbStorage implements JsStorage {
     // The chain never rejects: a fault is captured, not thrown.
     await this.#flushChain;
     this.#db.close();
-    this.#lock.release();
+    await this.#lock.release();
   }
 
   /** Another context stole the lock: fail closed, and flush nothing more. */
