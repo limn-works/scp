@@ -1150,3 +1150,106 @@ fn a_second_holder_of_one_store_sends_nothing() {
         ]
     );
 }
+
+/// A store that breaks the one-holder rule: its claim admits every holder.
+/// Only the conditional write then stands between two holders' records.
+struct AdmitsEveryHolder(MemoryStorage);
+
+impl Storage for AdmitsEveryHolder {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.0.get(key)
+    }
+    fn put(&self, key: &str, value: Vec<u8>) -> Result<(), String> {
+        self.0.put(key, value)
+    }
+    fn put_if(
+        &self,
+        key: &str,
+        expected: Option<&[u8; 32]>,
+        value: Option<Vec<u8>>,
+    ) -> Result<PutIf, String> {
+        self.0.put_if(key, expected, value)
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.0.delete(key)
+    }
+    fn list_keys(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.0.list_keys(prefix)
+    }
+    fn claim(&self) -> Result<Claim, String> {
+        Ok(Claim::Taken)
+    }
+    fn release(&self) {}
+}
+
+/// Over a store that admits two holders (`17-persistence-and-storage.md`
+/// §17.6, "Browser Clients Run Storage In-Process"), the pending-join write
+/// and the deletes of `close_context` land only over the record the writing
+/// holder last read or wrote. The second holder's `KeyPackage` write is refused
+/// with `StorageSuperseded`, returns no `KeyPackage`, and leaves the first
+/// holder's pending join in place; a holder that read an older snapshot
+/// cannot delete the newer one by closing the context, and the refusal
+/// poisons its copy.
+///
+/// Mutant: `generate_key_package_for_join` or `close_context` writes with
+/// `put` and `delete`; the second holder overwrites the first's pending
+/// private key, or the stale close deletes the newer snapshot.
+#[test]
+fn a_holder_writes_and_deletes_only_over_what_it_read() {
+    let relay = Relay::new();
+    let pending_store: Arc<dyn Storage> = Arc::new(AdmitsEveryHolder(MemoryStorage::new()));
+    let mut first = client_over(&relay, BOB_DID, Arc::clone(&pending_store), seed(100));
+    let mut second = client_over(&relay, BOB_DID, Arc::clone(&pending_store), seed(100));
+    let pending_key = format!("scp-client/pending/{CTX}");
+    first
+        .generate_key_package_for_join(CTX)
+        .expect("the first holder writes its pending join");
+    let pending = pending_store.get(&pending_key).expect("the store reads");
+    assert!(pending.is_some());
+    assert!(
+        matches!(
+            second.generate_key_package_for_join(CTX),
+            Err(ClientError::StorageSuperseded { .. })
+        ),
+        "the second holder's pending join is refused"
+    );
+    assert_eq!(
+        pending_store.get(&pending_key).expect("the store reads"),
+        pending,
+        "the first holder's pending private key stays"
+    );
+
+    let shared: Arc<dyn Storage> = Arc::new(AdmitsEveryHolder(MemoryStorage::new()));
+    let (mut alice, mut bob) = converge(
+        &relay,
+        Arc::clone(&shared),
+        seed(0),
+        Arc::new(MemoryStorage::new()),
+        seed(100),
+    );
+    let mut stale = party_over(&relay, ALICE_DID, Arc::clone(&shared), seed(1));
+    alice
+        .client
+        .send_message(CTX, b"advances the snapshot")
+        .expect("alice sends");
+    let ciphertext = last_app_ciphertext(&relay, alice.conn, CTX);
+    bob.client
+        .receive_message(CTX, &ciphertext)
+        .expect("bob receives");
+    let key = format!("scp-client/ctx/{CTX}");
+    let advanced = shared.get(&key).expect("the store reads");
+    assert!(advanced.is_some());
+    assert!(
+        matches!(
+            stale.client.close_context(CTX),
+            Err(ClientError::StorageSuperseded { .. })
+        ),
+        "the stale holder's delete is refused"
+    );
+    assert_eq!(
+        shared.get(&key).expect("the store reads"),
+        advanced,
+        "the newer snapshot stays"
+    );
+    assert_eq!(stale.client.context_status(CTX), ContextStatus::Poisoned);
+}
