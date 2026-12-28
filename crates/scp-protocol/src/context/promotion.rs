@@ -20,10 +20,10 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use super::MemoryScope;
+use super::memory_scope::ContextId;
+use super::params::PromotionPolicy;
 use scp_did::DID;
-use scp_protocol::context::MemoryScope;
-use scp_protocol::context::memory_scope::ContextId;
-use scp_protocol::context::params::PromotionPolicy;
 
 // ---------------------------------------------------------------------------
 // PromotionError

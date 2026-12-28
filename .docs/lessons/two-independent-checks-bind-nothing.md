@@ -59,14 +59,14 @@ public key returns `Rejected{KeyIdMismatch}`.
 The reader in `scp-protocol`'s `trust::device_attestation` module makes each
 cross-part comparison its own named check with a test that builds the hybrid.
 `hybrid_chain_a_cred_id_b_key_id_mismatch` in
-`crates/scp-protocol-ext/src/trust/device_attestation/app_attest/tests.rs` builds
+`crates/scp-participant/src/trust/device_attestation/app_attest/tests.rs` builds
 the hybrid above: a credential certificate for key A whose nonce covers an
 `authData` carrying key B's credential ID, which check 6 rejects with
 `KeyIdMismatch`. Play Integrity has the same shape: an entry carries a token
 and a verdict, and a reader that checked the verdict's signature without
 recomputing the token's digest would accept any token beside any genuine
 verdict. `token_b_with_verdict_over_token_a` in
-`crates/scp-protocol-ext/src/trust/device_attestation/tests/play_integrity.rs`
+`crates/scp-participant/src/trust/device_attestation/tests/play_integrity.rs`
 pairs token B with a verdict signed over token A, and check 6 rejects it with
 `VerdictSignatureInvalid`. Each test also reruns the hybrid with its check
 removed and asserts the rejection is gone, so the test fails if the comparison

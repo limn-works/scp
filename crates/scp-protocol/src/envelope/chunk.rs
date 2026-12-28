@@ -17,15 +17,15 @@
 //! envelope's payload. The receiver deserializes the `ChunkEnvelope`, buffers
 //! it, and reassembles when all chunks have arrived.
 //!
-//! [`InnerEnvelope`]: scp_protocol::envelope::inner::InnerEnvelope
-//! [`MessageType::Content`]: scp_protocol::envelope::inner::MessageType::Content
+//! [`InnerEnvelope`]: super::inner::InnerEnvelope
+//! [`MessageType::Content`]: super::inner::MessageType::Content
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use scp_protocol::envelope::EnvelopeError;
-use scp_protocol::envelope::padding::BUCKET_SIZES;
+use super::EnvelopeError;
+use super::padding::BUCKET_SIZES;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -64,13 +64,13 @@ pub const MAX_TOTAL_CHUNKS: u32 = 262_144;
 ///   enabling integrity verification after reassembly.
 /// - `data` — The chunk's payload bytes (at most [`MAX_CHUNK_PAYLOAD_SIZE`]).
 ///
-/// [`InnerEnvelope`]: scp_protocol::envelope::inner::InnerEnvelope
-/// [`OuterEnvelope`]: scp_protocol::envelope::outer::OuterEnvelope
+/// [`InnerEnvelope`]: super::inner::InnerEnvelope
+/// [`OuterEnvelope`]: super::outer::OuterEnvelope
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkEnvelope {
     /// Unique identifier for the complete message. All chunks of the same
     /// message share this value. 32 bytes, derived via SHA-256.
-    #[serde(with = "scp_protocol::serde_util::serde_hash_32")]
+    #[serde(with = "crate::serde_util::serde_hash_32")]
     pub message_id: [u8; 32],
 
     /// Zero-based index of this chunk within the complete message.
@@ -82,12 +82,12 @@ pub struct ChunkEnvelope {
 
     /// SHA-256 hash of the complete (pre-chunked) payload. Used by the
     /// receiver to verify integrity after reassembly.
-    #[serde(with = "scp_protocol::serde_util::serde_hash_32")]
+    #[serde(with = "crate::serde_util::serde_hash_32")]
     pub payload_hash: [u8; 32],
 
     /// The chunk's payload bytes. At most [`MAX_CHUNK_PAYLOAD_SIZE`] bytes.
     /// Uses `serde_bytes` for efficient `MessagePack` binary encoding.
-    #[serde(with = "scp_protocol::serde_util::serde_bounded_bytes")]
+    #[serde(with = "crate::serde_util::serde_bounded_bytes")]
     pub data: Vec<u8>,
 }
 

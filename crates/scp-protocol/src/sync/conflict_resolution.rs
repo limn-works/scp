@@ -31,9 +31,9 @@
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
+use super::ContextId;
+use crate::context::governance::{GovernanceAction, GovernanceModelConfig, ProposalId};
 use scp_did::DID;
-use scp_protocol::context::governance::{GovernanceAction, GovernanceModelConfig, ProposalId};
-use scp_protocol::sync::ContextId;
 
 // ---------------------------------------------------------------------------
 // MerkleRoot type alias
@@ -160,7 +160,7 @@ pub struct OfflineConflict {
 /// A lightweight snapshot of a governance proposal for conflict detection.
 ///
 /// Contains only the fields needed for conflict resolution -- not the full
-/// [`scp_protocol::context::governance::GovernanceProposal`] with its vote tracking.
+/// [`crate::context::governance::GovernanceProposal`] with its vote tracking.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GovernanceProposalSnapshot {
     /// Unique proposal identifier.
@@ -261,7 +261,7 @@ pub enum ConflictResolutionError {
 /// Checks whether two governance actions are conflicting.
 ///
 /// Delegates to the canonical implementation in
-/// [`scp_protocol::context::governance::actions_conflict`]. See ADR-031 section 7
+/// [`crate::context::governance::actions_conflict`]. See ADR-031 section 7
 /// for the conflict taxonomy.
 #[must_use]
 pub fn actions_conflict(
@@ -270,7 +270,7 @@ pub fn actions_conflict(
     b: &GovernanceAction,
     b_proposer: &DID,
 ) -> bool {
-    scp_protocol::context::governance::actions_conflict(a, a_proposer, b, b_proposer)
+    crate::context::governance::actions_conflict(a, a_proposer, b, b_proposer)
 }
 
 // ---------------------------------------------------------------------------
@@ -682,7 +682,7 @@ fn generate_fork_id(
     original_context_id: &str,
     fork_point: &MerkleRoot,
 ) -> Result<String, ConflictResolutionError> {
-    use scp_protocol::crypto::canonical::{CanonicalField, canonical_hash};
+    use crate::crypto::canonical::{CanonicalField, canonical_hash};
 
     let hash = canonical_hash(
         "SCP-FORK-ID-V1:",
@@ -712,7 +712,7 @@ fn generate_fork_id(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use scp_protocol::context::governance::AccessScope;
+    use crate::context::governance::AccessScope;
 
     // Helper: create a DID from a string.
     fn did(s: &str) -> DID {
@@ -1036,7 +1036,7 @@ mod tests {
 
     #[test]
     fn conflicting_revoke_and_restore_access_same_did() {
-        use scp_protocol::context::params::Capability;
+        use crate::context::params::Capability;
         let revoke = GovernanceAction::RevokeAccess {
             did: did("did:dht:alice"),
             access: AccessScope::Both,
@@ -1063,7 +1063,7 @@ mod tests {
 
     #[test]
     fn non_conflicting_revoke_and_restore_access_different_dids() {
-        use scp_protocol::context::params::Capability;
+        use crate::context::params::Capability;
         let revoke = GovernanceAction::RevokeAccess {
             did: did("did:dht:alice"),
             access: AccessScope::Write,
@@ -1082,7 +1082,7 @@ mod tests {
 
     #[test]
     fn conflicting_restore_access_same_did() {
-        use scp_protocol::context::params::Capability;
+        use crate::context::params::Capability;
         // Two concurrent restore proposals for the same member conflict
         // (concurrent modification of the same member's access state — ADR-031 §7).
         let a = GovernanceAction::RestoreAccess {
@@ -1103,7 +1103,7 @@ mod tests {
 
     #[test]
     fn non_conflicting_restore_access_different_dids() {
-        use scp_protocol::context::params::Capability;
+        use crate::context::params::Capability;
         let a = GovernanceAction::RestoreAccess {
             did: did("did:dht:alice"),
             capabilities: vec![Capability::MessagesRead],
@@ -1122,7 +1122,7 @@ mod tests {
 
     #[test]
     fn conflicting_suspend_member_same_did() {
-        use scp_protocol::context::params::Capability;
+        use crate::context::params::Capability;
         let a = GovernanceAction::SuspendCapability {
             did: did("did:dht:alice"),
             capabilities: vec![Capability::MessagesWrite],
@@ -1141,7 +1141,7 @@ mod tests {
 
     #[test]
     fn non_conflicting_suspend_member_different_dids() {
-        use scp_protocol::context::params::Capability;
+        use crate::context::params::Capability;
         let a = GovernanceAction::SuspendCapability {
             did: did("did:dht:alice"),
             capabilities: vec![Capability::MessagesWrite],

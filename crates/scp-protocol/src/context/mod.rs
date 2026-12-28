@@ -7,6 +7,7 @@
 pub mod broadcast;
 pub mod broadcast_content;
 pub mod builder;
+pub mod close;
 pub mod export;
 pub mod genesis;
 pub mod governance;
@@ -22,6 +23,7 @@ pub mod node_address;
 pub mod outlets;
 pub mod params;
 pub mod policy;
+pub mod promotion;
 pub mod pseudonym;
 pub mod refusal_reason;
 pub mod roles;

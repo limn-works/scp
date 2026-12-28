@@ -58,7 +58,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"
 scp-dht = { workspace = true, features = ["testing"] }
 scp-mls = { workspace = true, features = ["testing"] }
 scp-protocol = { workspace = true, features = ["testing"] }
-scp-protocol-ext = { workspace = true }
+scp-participant = { workspace = true }
 scp-platform = { workspace = true, features = ["testing", "encrypting"] }
 scp-event-log = { workspace = true, features = ["testing"] }
 tempfile = "3"

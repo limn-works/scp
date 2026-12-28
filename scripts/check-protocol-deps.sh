@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Verify scp-protocol and scp-protocol-ext have no async runtime dependencies in
+# Verify scp-protocol and scp-participant have no async runtime dependencies in
 # production.
 set -euo pipefail
 
 # The crates that hold the pure protocol logic (ADR-070 §1, ADR-074). Every check
 # below that names scp-protocol runs over each of them.
-PROTOCOL_CRATES="scp-protocol scp-protocol-ext"
+PROTOCOL_CRATES="scp-protocol scp-participant"
 
 # network_crates_in LISTING prints, one per line and sorted, the network
 # crates named in LISTING, a `cargo tree --prefix none --format '{p}'` listing
@@ -320,7 +320,7 @@ jsonschema_has_no_resolve_features() {
 }
 jsonschema_has_no_resolve_features
 
-# protocol_has_no_network_crates: scp-protocol-ext verifies device
+# protocol_has_no_network_crates: scp-participant verifies device
 # attestations offline from the bytes a candidate presents (spec 09 §9.3.1), and
 # both protocol crates build for wasm32, so their production graphs hold no HTTP client, HTTP or TLS stack,
 # or async runtime. Every target's edges are resolved, so a cfg-gated edge

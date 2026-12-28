@@ -39,9 +39,9 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use super::memory_scope::{ContextId, KeyDestructionLevel};
+use super::{ContextError, MemoryScope};
 use scp_did::DID;
-use scp_protocol::context::memory_scope::{ContextId, KeyDestructionLevel};
-use scp_protocol::context::{ContextError, MemoryScope};
 
 // ---------------------------------------------------------------------------
 // IncompleteVerificationPolicy
@@ -50,7 +50,7 @@ use scp_protocol::context::{ContextError, MemoryScope};
 /// Policy controlling what happens when the summary verification window TTL
 /// expires before all members have verified.
 ///
-/// Set at context creation in [`scp_protocol::context::params::ContextParams`] and consumed by the close
+/// Set at context creation in [`super::params::ContextParams`] and consumed by the close
 /// orchestrator. Defaults to [`Proceed`](IncompleteVerificationPolicy::Proceed)
 /// if not specified.
 ///

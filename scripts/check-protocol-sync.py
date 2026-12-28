@@ -1,5 +1,5 @@
 #!/usr/bin/env python3.12
-"""Verify scp-protocol and scp-protocol-ext contain zero async fn in production code.
+"""Verify scp-protocol and scp-participant contain zero async fn in production code.
 
 Uses tree-sitter to parse Rust files and detect async functions outside
 #[cfg(test)] modules. Fails CI if any are found.
@@ -13,7 +13,7 @@ from tree_sitter import Language, Parser
 RUST_LANG = Language(ts_rust.language())
 parser = Parser(RUST_LANG)
 
-PROTO_SRCS = ["crates/scp-protocol/src", "crates/scp-protocol-ext/src"]
+PROTO_SRCS = ["crates/scp-protocol/src", "crates/scp-participant/src"]
 violations = []
 
 

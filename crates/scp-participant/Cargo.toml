@@ -1,7 +1,7 @@
 [package]
-name = "scp-protocol-ext"
+name = "scp-participant"
 version = "0.1.0-beta.2"
-description = "Pure sync SCP protocol logic that the runtime's core crates do not use"
+description = "One SCP participant's own judgments and private records, pure and sync"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -21,7 +21,6 @@ sha2 = { workspace = true }
 hkdf = { workspace = true }
 hex = { workspace = true }
 base64 = { workspace = true }
-subtle = { workspace = true }
 # Strict DER parsing of the App Attest certificates' `tbsCertificate`
 # (09-security-model.md §9.3.1 check 3). No default features: the reader needs
 # neither alloc-backed types nor OID helpers, and compares OID bytes directly.

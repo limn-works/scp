@@ -155,7 +155,7 @@ fi
 
 # Each protocol check runs when the commit changes a file that check reads, and CI runs both
 # on every pull request: `check-protocol-sync.py` parses `crates/scp-protocol/src` and
-# `crates/scp-protocol-ext/src` for `async fn`, so a changed file there that does not hold
+# `crates/scp-participant/src` for `async fn`, so a changed file there that does not hold
 # the word `async` cannot fail it, and `check-protocol-deps.sh` asks cargo for dependency
 # trees, which the manifests, the lockfile, and cargo's configuration decide and no `.rs`
 # file does. The paths are read again here because the format step can stage more files.
@@ -164,7 +164,7 @@ RUN_DEPS=false
 changed_paths > "$TMPDIR/changed-after-format"
 while IFS= read -r -d '' f; do
   case "$f" in
-    crates/scp-protocol/src/* | crates/scp-protocol-ext/src/*) if grep -qs async -- "$f"; then RUN_SYNC=true; fi ;;
+    crates/scp-protocol/src/* | crates/scp-participant/src/*) if grep -qs async -- "$f"; then RUN_SYNC=true; fi ;;
     scripts/check-protocol-sync.py) RUN_SYNC=true ;;
     Cargo.toml | */Cargo.toml | Cargo.lock | */Cargo.lock) RUN_DEPS=true ;;
     .cargo/* | rust-toolchain | rust-toolchain.toml) RUN_DEPS=true ;;

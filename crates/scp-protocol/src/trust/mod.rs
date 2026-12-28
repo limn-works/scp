@@ -23,6 +23,7 @@ pub mod participation;
 pub mod participation_p256;
 pub mod participation_seed;
 pub mod schema_gate;
+pub mod ucan;
 
 // Re-exports for backward compatibility.
 pub use admission::{
@@ -84,6 +85,7 @@ pub use participation_seed::{
     seal_participation_seed,
 };
 pub use schema_gate::{SchemaGate, SchemaVerdict};
+pub use ucan::outlet_kind_for_stem;
 
 use std::collections::HashMap;
 

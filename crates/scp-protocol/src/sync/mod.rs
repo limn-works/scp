@@ -18,7 +18,7 @@
 //!
 //! # Module layout
 //!
-//! - `conflict_resolution` (in `scp-protocol-ext`) — Offline conflict resolution for concurrent
+//! - [`conflict_resolution`] — Offline conflict resolution for concurrent
 //!   governance changes: metadata first-writer-wins, governance Merkle-ordered
 //!   resolution, deadlock detection, and context fork (SCP-124).
 //! - `hours_offline` (in `scp-runtime`) — Tier 1 hours-scale offline recovery: relay message
@@ -32,6 +32,8 @@
 //!   handling, and bilateral context recovery (SCP-123).
 //!
 //! See ADR-029 in `.docs/adrs/phase-6.md`.
+
+pub mod conflict_resolution;
 
 use std::time::Duration;
 

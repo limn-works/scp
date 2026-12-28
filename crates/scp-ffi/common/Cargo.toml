@@ -85,7 +85,7 @@ server = ["resolvers", "dep:scp-transport", "dep:scp-node", "dep:scp-platform", 
 scp-core = { path = "../../scp-core", optional = true }
 scp-mcp = { path = "../../scp-mcp", optional = true }
 scp-protocol = { path = "../../scp-protocol" }
-scp-protocol-ext = { path = "../../scp-protocol-ext" }
+scp-participant = { path = "../../scp-participant" }
 scp-clock = { path = "../../scp-clock" }
 scp-did = { path = "../../scp-did" }
 # `ResolvedState`, the challenger's key state `respond_to_challenge_p256`

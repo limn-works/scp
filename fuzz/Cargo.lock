@@ -2570,7 +2570,6 @@ dependencies = [
  "scp-kel",
  "scp-mls",
  "scp-protocol",
- "scp-protocol-ext",
  "scp-relay-client",
  "scp-runtime-core",
  "serde",
@@ -2714,27 +2713,6 @@ dependencies = [
  "unicode-normalization",
  "uuid",
  "zeroize",
-]
-
-[[package]]
-name = "scp-protocol-ext"
-version = "0.1.0-beta.2"
-dependencies = [
- "base64",
- "der",
- "hex",
- "hkdf 0.12.4",
- "scp-clock",
- "scp-crypto",
- "scp-did",
- "scp-kel",
- "scp-protocol",
- "serde",
- "serde_bytes",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "thiserror",
 ]
 
 [[package]]

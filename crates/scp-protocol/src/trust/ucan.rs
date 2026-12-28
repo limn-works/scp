@@ -3,12 +3,12 @@
 //!
 //! The protocol's typed UCAN surface is split between three modules:
 //!
-//! - [`scp_protocol::crypto::ucan`] — the historic, signature/CID-side UCAN
+//! - [`crate::crypto::ucan`] — the historic, signature/CID-side UCAN
 //!   primitives (token format, attenuation rules for raw capability strings,
 //!   spending caps, revocation, validation).
-//! - [`scp_protocol::context::roles::Capability`] — the structural enum of
+//! - [`crate::context::roles::Capability`] — the structural enum of
 //!   capabilities that may be referenced inside a UCAN's `att` block.
-//! - [`scp_protocol::trust::caveats`] — the typed `InvocationCaveats` record that
+//! - [`crate::trust::caveats`] — the typed `InvocationCaveats` record that
 //!   travels in a UCAN's `nb` field and attenuates outlet-targeted
 //!   capabilities (§7.3.8).
 //!
@@ -21,14 +21,14 @@
 //! See `.docs/specs/07-trust-validation-and-capabilities.md` §7.3.8 and
 //! `.docs/adrs/ADR-049-outlet-redesign.md` §3.
 
-use scp_protocol::context::outlets::OutletKind;
-use scp_protocol::context::roles::Capability;
+use crate::context::outlets::OutletKind;
+use crate::context::roles::Capability;
 
 // Re-export the caveat types under the `trust::ucan::` path so a UCAN
 // library that imports `scp_protocol::trust::ucan::*` finds the typed
 // caveat surface in the place a UCAN library would expect it. The
 // canonical home is `trust::caveats`; this is a convenience alias only.
-pub use scp_protocol::trust::caveats::{
+pub use crate::trust::caveats::{
     AttenuationViolation, CAVEAT_MINT_LIMIT_EXCEEDED_CODE, CaveatField, CaveatMintError,
     CaveatSerError, CheckInvocationError, DaysOfWeekMask, HoursOfDayMask, InvocationCaveats,
     JSON_SCHEMA_NARROWING_WHITELIST, MAX_INPUT_SCHEMA_BYTES, MAX_INPUT_SCHEMA_DEPTH,
@@ -49,7 +49,7 @@ pub use scp_protocol::trust::caveats::{
 /// Returns `None` for any other capability — the caller decides whether the
 /// non-outlet stem is a separate concern or an error.
 ///
-/// Used by [`InvocationCaveats::try_new_for_root`] (in [`scp_protocol::trust::caveats`])
+/// Used by [`InvocationCaveats::try_new_for_root`] (in [`super::caveats`])
 /// to enforce the §7.3.8 root-UCAN single-kind invariant.
 #[must_use]
 pub const fn outlet_kind_for_stem(stem: &Capability) -> Option<OutletKind> {
