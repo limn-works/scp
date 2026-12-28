@@ -22835,7 +22835,9 @@ mod tests {
         let agent = identity();
         let caller = identity();
         let mut params = closable_test_params();
-        params.ceiling.push("outlet_call:*".to_owned());
+        params
+            .ceiling
+            .extend(["outlet_call:*".to_owned(), "outlet:register".to_owned()]);
         let handle = rt
             .block_on(scp.context_create(Arc::clone(&creator), params))
             .expect("context_create should succeed");
