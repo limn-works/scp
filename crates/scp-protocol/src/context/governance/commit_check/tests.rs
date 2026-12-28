@@ -747,7 +747,7 @@ fn a_modify_ceiling_giving_governance_vote_past_the_voter_limit_is_rejected() ->
         members.extend(World::many(2, over, "voter"));
         let mut world = World::new(model, false, &members)?;
         world.execute(&ceiling_change(false), [0x63; 32])?;
-        assert!(world.state.voters().is_empty());
+        assert_eq!(world.state.voters(), [] as [&str; 0]);
         let record = proposal(1, &ceiling_change(true), world.next_seq)?;
         assert_voter_limit(&world, &record)?;
     }
@@ -1511,7 +1511,7 @@ fn a_remove_its_own_current_leaf_proposed_is_authorized() -> TestResult {
     commit.removes = vec![second];
     commit.senders = vec![CommitCommitter::Member { leaf_index: second }];
     let authorized = commit.check(&world)?;
-    assert!(authorized.leaves().is_empty());
+    assert_eq!(authorized.leaves(), []);
     assert_eq!(authorized.state(), &world.state);
     Ok(())
 }
@@ -1522,7 +1522,7 @@ fn an_own_device_remove_is_authorized() -> TestResult {
     let mut commit = Commit::empty(&world, 3)?;
     commit.removes = vec![second];
     let authorized = commit.check(&world)?;
-    assert!(authorized.leaves().is_empty());
+    assert_eq!(authorized.leaves(), []);
     Ok(())
 }
 
@@ -1533,7 +1533,7 @@ fn a_remove_by_a_committer_holding_member_remove_is_authorized() -> TestResult {
     let mut commit = Commit::empty(&world, 1)?;
     commit.removes = vec![second];
     let authorized = commit.check(&world)?;
-    assert!(authorized.leaves().is_empty());
+    assert_eq!(authorized.leaves(), []);
     Ok(())
 }
 
@@ -1546,7 +1546,7 @@ fn a_cut_off_committer_replacing_its_own_leaf_by_a_current_one_is_authorized() -
     let mut commit = Commit::empty(&world, 3)?;
     commit.committer_update = Some(LeafStatus::Current);
     let authorized = commit.check(&world)?;
-    assert!(authorized.leaves().is_empty());
+    assert_eq!(authorized.leaves(), []);
     assert_eq!(authorized.state(), &world.state);
     Ok(())
 }
@@ -1611,7 +1611,7 @@ fn an_empty_block_re_seating_a_requester_is_authorized() -> TestResult {
     commit.adds = vec![id(3)];
     commit.reseat = Some(id(3));
     let authorized = commit.check(&world)?;
-    assert!(authorized.leaves.is_empty());
+    assert_eq!(authorized.leaves(), []);
     assert_eq!(authorized.state, world.state);
     commit.reseat = Some(id(4));
     assert_rejects!(
@@ -1625,7 +1625,7 @@ fn an_empty_block_re_seating_a_requester_is_authorized() -> TestResult {
 fn an_empty_block_with_no_proposals_is_authorized_and_changes_nothing() -> TestResult {
     let world = roster(majority())?;
     let authorized = Commit::empty(&world, 1)?.check(&world)?;
-    assert!(authorized.leaves.is_empty());
+    assert_eq!(authorized.leaves(), []);
     assert_eq!(authorized.state, world.state);
     Ok(())
 }

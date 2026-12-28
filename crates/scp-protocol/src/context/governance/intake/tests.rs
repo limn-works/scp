@@ -639,7 +639,10 @@ fn an_orphan_vote_counts_once_its_proposal_arrives() -> TestResult {
     let record = proposal(1, &rotate(1), 0)?;
     let pid = proposal_id(&record)?;
     let held = cast(&mut intake, &world, 2, &pid, VoteChoice::Approve)??;
-    assert!(held.events.is_empty());
+    assert_eq!(
+        held.events,
+        [] as [crate::context::membership::ContextEvent; 0]
+    );
     assert_eq!(intake.orphans().count(), 1);
     let outcome = submit(&mut intake, &world, 1, &record)??;
     assert_eq!(outcome.events.len(), 2);
@@ -1304,7 +1307,10 @@ fn no_resend_after_a_commit_without_an_add() -> TestResult {
         added: &[],
         own: Some(id(1)),
     });
-    assert!(resent.is_empty());
+    assert_eq!(
+        resent,
+        [] as [crate::context::governance::wire::ProposalRecord; 0]
+    );
     Ok(())
 }
 
@@ -1341,7 +1347,10 @@ fn single_admin_executes_with_no_approval_when_the_proposer_holds_the_capability
         &proposal(1, &add_member(50, "member"), 0)?,
     )?;
     let executable = intake.executable(&pid, &world.view())?;
-    assert!(executable.approvals.is_empty());
+    assert_eq!(
+        executable.approvals,
+        [] as [crate::context::governance::wire::ApprovalRecord; 0]
+    );
     Ok(())
 }
 
