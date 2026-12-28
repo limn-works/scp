@@ -10158,18 +10158,8 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("merge_group", "pull_request"),
         (
             "cargo test -p scp-transport --features combined,local-cache",
-            f"cargo test -p scp-transport --features {TRANSPORT_FEATURES}",
-            f"{NEXTEST} -p scp-transport --features {TRANSPORT_FEATURES} --test nostr_roundtrip",
-            f"{NEXTEST} -p scp-transport --features {TRANSPORT_FEATURES} --test webrtc_roundtrip",
-            (
-                f"{NEXTEST} -p scp-transport --features {TRANSPORT_FEATURES} --lib "
-                "-E 'test(/^nostr::/)'"
-            ),
-            (
-                f"{NEXTEST} -p scp-transport --features {TRANSPORT_FEATURES} --lib "
-                "-E 'test(/^webrtc::/)'"
-            ),
-            "cargo test -p scp-transport --features sqlite-blob,redb-blob,startup",
+            f"cargo test -p scp-transport --features {TRANSPORT_FEATURES} --lib --tests",
+            "cargo test -p scp-transport --features sqlite-blob,redb-blob,startup --lib --tests",
             f"{NEXTEST} -p scp-platform --features {APPLE_FEATURES} --lib -E 'test(/^apple::/)'",
             (
                 f"{NEXTEST} -p scp-platform --features {APPLE_FEATURES} --lib "
