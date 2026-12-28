@@ -17,7 +17,7 @@
 //!   [`Storage`](crate::Storage) port, and a [`scp_clock::Clock`].
 //!
 //! Every port that may wait on custody, storage or a network returns a
-//! [`PortFuture`]. Test ports live in [`crate::testing`], which a build
+//! [`PortFuture`]. Test ports live in the `testing` module, which a build
 //! without the `testing` feature cannot name.
 
 use std::future::Future;
