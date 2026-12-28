@@ -2215,6 +2215,7 @@ PUSH_SCRIPTS = {
     "scripts/compile-examples.sh": "compiles every example target, asserting nothing",
     "scripts/gen-test-vectors-p256.py": "prints the test vectors the step then caches",
     "scripts/generate-uniffi-kotlin.sh": "builds the UniFFI library and generates Kotlin",
+    "scripts/macos-tests.sh": "compiles tests for macOS and runs none",
     "scripts/macos-python-module.sh": "compiles the Python module's library for macOS",
     "scripts/uniffi-bindgen.sh": "builds tools/uniffi-bindgen and generates bindings with it",
     "bindings/swift/build-xcframework.sh": "builds the XCFramework and its Swift bindings",

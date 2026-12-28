@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Link a test program for Apple silicon on Linux x64, in the place of Apple's `cc`.
+
+scripts/macos-tests.sh names this as cargo's linker, and the lld inside the Rust toolchain
+does the work. No Apple library or SDK is needed: a file written here names each library and
+framework, and the Mac that starts the program finds every symbol in them. A symbol that none
+of them has stops the program as it starts, so its tests fail there and none is skipped.
+No program a release ships is linked here.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+LIBRARY = """--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-macos ]
+install-name:    '{path}'
+exports:
+  - targets:     [ arm64-macos ]
+    symbols:     [ {symbols} ]
+...
+"""
+# Where a Mac holds the libraries whose file is not named after the argument.
+PATHS = {"c++": "libc++.1", "iconv": "libiconv.2", "objc": "libobjc.A"}
+# Every one of these is part of libSystem.
+SYSTEM = {"-lSystem", "-lc", "-lm"}
+# libsqlite3-sys names OpenSSL because it runs on Linux. scripts/apple-cross/env.sh has
+# SQLCipher use CommonCrypto, which is part of libSystem.
+UNUSED = {"-lcrypto", "-nodefaultlibs"}
+
+
+def arguments(words: list[str], libraries: Path) -> list[str]:
+    """lld's arguments for what rustc passes to `cc`, with the libraries written to a directory."""
+
+    def library(name: str, path: str, symbols: str = "") -> None:
+        file = libraries / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(LIBRARY.format(path=path, symbols=symbols))
+
+    # The linker itself looks for this one symbol, so the file has to name it.
+    library("libSystem.tbd", "/usr/lib/libSystem.B.dylib", "__tlv_bootstrap")
+    linked = ["-undefined", "dynamic_lookup", "-adhoc_codesign", f"-F{libraries}", f"-L{libraries}", "-lSystem"]
+    rest = iter(words)
+    for word in rest:
+        if word in SYSTEM or word in UNUSED:
+            continue
+        if word == "-dynamiclib":
+            linked.append("-dylib")
+        elif word.startswith("-mmacosx-version-min="):
+            linked += ["-platform_version", "macos", word.partition("=")[2], "15.0"]
+        elif word.startswith("-Wl,"):
+            linked += word.split(",")[1:]
+        elif word == "-framework":
+            name = next(rest)
+            library(f"{name}.framework/{name}.tbd", f"/System/Library/Frameworks/{name}.framework/Versions/A/{name}")
+            linked += [word, name]
+        else:
+            if word.startswith("-l"):
+                library(f"lib{word[2:]}.tbd", f"/usr/lib/{PATHS.get(word[2:], f'lib{word[2:]}')}.dylib")
+            linked.append(word)
+    return linked
+
+
+def main() -> int:
+    words = []
+    for word in sys.argv[1:]:
+        # rustc moves a long command line to a file, one argument to a line.
+        words += Path(word[1:]).read_text().splitlines() if word.startswith("@") else [word]
+    output = Path(words[words.index("-o") + 1])
+    sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip()
+    lld = f"{sysroot}/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+    linked = arguments(words, output.with_name(f"{output.name}.libraries"))
+    return subprocess.run([lld, "-flavor", "darwin", *linked]).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
