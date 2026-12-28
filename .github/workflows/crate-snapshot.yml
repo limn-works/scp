@@ -259,7 +259,7 @@ jobs:
         if: matrix.group == 'wasm32'
         with:
           fallback: none
-          tool: wasm-pack@0.15.2,wasm-bindgen@0.2.130
+          tool: wasm-pack@0.15.2,wasm-bindgen@0.2.118
       - uses: ./.github/actions/pinned-tool
         if: matrix.group == 'wasm32'
         with:
