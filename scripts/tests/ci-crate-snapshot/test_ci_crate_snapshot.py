@@ -1127,6 +1127,22 @@ class Workflows(unittest.TestCase):
                 job_id = snapshot.leg_commands(CI, row["name"]).job
                 self.assertEqual(row.get("toolchain-file"), found[job_id])
 
+    def test_the_second_half_of_a_pair_restores_an_archive_of_what_it_compiles(self):
+        steps = self.ci["jobs"]["rust-test"]["steps"]
+        leg = next(step for step in steps if step.get("uses") == snapshot.ACTION)["with"]["leg"]
+        pairs = json.loads(re.search(r"fromJSON\('(.*?)'\)", leg)[1])
+        self.assertEqual(leg, f"${{{{ fromJSON('{json.dumps(pairs, separators=(',', ':'))}')[matrix.leg] || matrix.leg }}}}")
+        legs = self.ci["jobs"]["rust-test"]["strategy"]["matrix"]["leg"]
+        self.assertEqual(set(pairs), {name for name in legs if name.endswith("-2")})
+        may_run = sys.modules["check_workflow_compile_steps"].may_run
+        kept = {name for name in legs if may_run(steps[-1]["if"], {"matrix.leg": name})}
+        self.assertEqual(kept, set(legs) - set(pairs))
+        written = {row["name"] for row in self.rows}
+        for second, first in pairs.items():
+            with self.subTest(leg=second):
+                self.assertIn(f"rust-test-{first}", written)
+                self.assertEqual(*(snapshot.leg_commands(CI, f"rust-test-{name}") for name in (second, first)))
+
     def test_a_background_restore_comes_before_the_fetch_and_any_other_after(self):
         for job_id, job in self.ci["jobs"].items():
             uses = [step.get("uses") for step in job.get("steps", ())]
