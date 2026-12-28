@@ -50,12 +50,13 @@ test("the unwired signing SEAMs fail closed (no driver call site this slice)", a
   expect(() => custody.sign("k", data)).toThrow(
     /WebCryptoCustody\.sign is an unwired custody SEAM/,
   );
-  await expect(custody.generateKeypair("ed25519")).rejects.toThrow(
-    /WebCryptoCustody\.generateKeypair is an unwired custody SEAM/,
-  );
-  expect(() => custody.dhAgree("k", data)).toThrow(
-    /WebCryptoCustody\.dhAgree is an unwired custody SEAM/,
-  );
+  // The browser's composite signing key lives in scp-mls, so this custody
+  // mints no signing key of either type.
+  for (const keyType of ["ed25519", "composite-signing"] as const) {
+    await expect(custody.generateKeypair(keyType)).rejects.toThrow(
+      /WebCryptoCustody\.generateKeypair is an unwired custody SEAM/,
+    );
+  }
 });
 
 test("destroyKey of an unknown key resolves, and is idempotent", async () => {
@@ -82,8 +83,8 @@ test("generateKeypair refuses a key-event key with the typed refusal, not the un
   const custody = WebCryptoCustody.create({ did: DID });
   let thrown: unknown;
   try {
-    // @ts-expect-error "p256-key-event" is not a CustodyKeyType; the runtime check refuses it.
-    await custody.generateKeypair("p256-key-event");
+    // @ts-expect-error "composite-key-event" is not a CustodyKeyType; the runtime check refuses it.
+    await custody.generateKeypair("composite-key-event");
   } catch (e) {
     thrown = e;
   }
@@ -92,7 +93,7 @@ test("generateKeypair refuses a key-event key with the typed refusal, not the un
   expect(thrown).toBeInstanceOf(ScpError);
   const refusal = thrown as KeyEventKeyRefusedError;
   expect(refusal.code).toBe("SCP-CRYPTO-4060");
-  expect(refusal.keyType).toBe("p256-key-event");
+  expect(refusal.keyType).toBe("composite-key-event");
   expect(refusal.message).toMatch(/^\[SCP-CRYPTO-4060\] /);
   expect(refusal.message).not.toMatch(/unwired custody SEAM/);
   // mapBridgeError passes the typed refusal through, and classifies its message
@@ -104,11 +105,11 @@ test("generateKeypair refuses a key-event key with the typed refusal, not the un
 });
 
 test("CustodyKeyType does not admit the key-event key type", () => {
-  // `bun run check` type-checks this file: adding "p256-key-event" to
+  // `bun run check` type-checks this file: adding "composite-key-event" to
   // CustodyKeyType leaves the directive unused and fails the check.
-  // @ts-expect-error "p256-key-event" is not a CustodyKeyType.
-  const t: CustodyKeyType = "p256-key-event";
-  expect(t as string).toBe("p256-key-event");
+  // @ts-expect-error "composite-key-event" is not a CustodyKeyType.
+  const t: CustodyKeyType = "composite-key-event";
+  expect(t as string).toBe("composite-key-event");
 });
 
 /** The test build's MLKEM1024-P384 seal oracle (`testingMlkem1024p384Seal`/`Open`). */

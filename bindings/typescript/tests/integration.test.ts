@@ -54,7 +54,12 @@ import {
 } from "../src/errors";
 import { IdentityAttestation, RevocationStatus } from "../src/identity";
 import { outletId } from "../src/outlets";
-import { SCP, SHUTDOWN_FLUSH_FAILED_CODE, SUSPEND_FLUSH_FAILED_CODE } from "../src/scp";
+import {
+  mlkem1024p384PublicKey,
+  SCP,
+  SHUTDOWN_FLUSH_FAILED_CODE,
+  SUSPEND_FLUSH_FAILED_CODE,
+} from "../src/scp";
 import type { Relay } from "../src/server";
 import type {
   ConsequenceRule as ConsequenceRuleTypeAlias,
@@ -67,24 +72,14 @@ import { createMockNativeScp, mockContext, mountMockScp } from "./mock-bridge";
 import { napiSuite } from "./napi-guard";
 
 /**
- * Generates a DHKEM(P-256) wrapping keypair (32-byte secret scalar + 65-byte
- * uncompressed public point, spec §9.5) for broadcast key-distribution tests.
- * Uses WebCrypto ECDH P-256: the public key is exported raw (65 bytes) and the
- * scalar is the JWK `d` field — no third-party dependency.
+ * Generates an MLKEM1024-P384 wrapping keypair (a random 32-byte seed and its
+ * 1,665-byte public key, spec §9.5) for broadcast key-distribution tests. The
+ * SDK's `mlkem1024p384PublicKey` helper derives the public key, so the test
+ * needs no third-party dependency.
  */
-async function generateP256WrappingKeyPair(): Promise<{
-  secret: Uint8Array;
-  publicKey: Uint8Array;
-}> {
-  const pair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
-    "deriveBits",
-  ])) as CryptoKeyPair;
-  const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
-  return {
-    publicKey,
-    secret: new Uint8Array(Buffer.from(jwk.d as string, "base64url")),
-  };
+function generateWrappingKeyPair(): { secret: Uint8Array; publicKey: Uint8Array } {
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  return { secret, publicKey: mlkem1024p384PublicKey(secret) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1639,7 +1634,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const { ctx, identity } = await makeBroadcast();
       const subscriber = await createInMemoryIdentity(scp);
       await scp.broadcastSubscribe(ctx, subscriber.did);
-      const { secret, publicKey } = await generateP256WrappingKeyPair();
+      const { secret, publicKey } = generateWrappingKeyPair();
       const sealedJson = await scp.broadcastHandleKeyRequest(
         ctx,
         identity.did,
@@ -1649,7 +1644,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       expect(sealedJson).not.toBeNull();
       expect(typeof sealedJson).toBe("string");
       expect((sealedJson as string).length).toBeGreaterThan(0);
-      // Subscriber opens the sealed key with the matching P-256 scalar.
+      // Subscriber opens the sealed key with the matching MLKEM1024-P384 seed.
       const key = await scp.broadcastOpenKey(sealedJson as string, secret);
       expect(key.length).toBe(32);
     });
@@ -1657,7 +1652,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
     it("scp.broadcastHandleKeyRequest returns null for a non-subscriber", async () => {
       const { ctx, identity } = await makeBroadcast();
       const stranger = await createInMemoryIdentity(scp);
-      const { publicKey } = await generateP256WrappingKeyPair();
+      const { publicKey } = generateWrappingKeyPair();
       const decision = await scp.broadcastHandleKeyRequest(
         ctx,
         identity.did,

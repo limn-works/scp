@@ -204,9 +204,9 @@ function requireCustody(method: string, custody: unknown): void {
 const PROVIDER_METHODS = [
   "generateKeypair",
   "sign",
+  "signComposite",
   "getPublicKey",
   "destroyKey",
-  "dhAgree",
   "decapsulate",
   "derivePseudonym",
   "deriveRotatablePseudonym",
@@ -427,6 +427,9 @@ type NativeAddon = RawNativeAddon & {
   // MLKEM1024-P384 custody-host helpers (ADR-073 decision 7).
   mlkem1024p384PublicKey?: unknown;
   mlkem1024p384Decapsulate?: unknown;
+  // Composite signing custody-host helpers (§9.5, §17.8).
+  compositePublicKey?: unknown;
+  signWithCompositeSeed?: unknown;
 };
 
 /**
@@ -606,7 +609,7 @@ export function clampShutdownMillis(timeoutSecs: number): number {
 }
 
 /**
- * Passes `args` to the native P-256 helper `fn` and returns its result as
+ * Passes `args` to the native custody-host helper `fn` and returns its result as
  * the one `Uint8Array` the host owns.
  *
  * NAPI `Vec<u8>` parameters and returns are `number[]` in JS. The
@@ -869,14 +872,12 @@ export interface KeyPackageReservation {
 }
 
 /**
- * The type of a custody key: Ed25519, `"p256"` (ECDSA P-256 signing),
- * `"hpke-p256"` (P-256 ECDH for HPKE), `"p256-key-event"` (ECDSA P-256
- * that signs only key-event-log changes and custody probes, spec §9.7.4.1)
- * or `"hpke-mlkem1024-p384"` (the MLKEM1024-P384 HPKE KEM, ADR-073
- * decision 7).
+ * The type of a custody key: Ed25519, `"composite-signing"` (the composite
+ * ML-DSA-87 + ECDSA P-384 signing key of spec 09 §9.5) or
+ * `"hpke-mlkem1024-p384"` (the MLKEM1024-P384 HPKE KEM, ADR-073 decision 7).
+ * A host holds no key-event key (spec §17.8), so the bridge never names one.
  */
-export type CustodyKeyType =
-  "ed25519" | "p256" | "hpke-p256" | "p256-key-event" | "hpke-mlkem1024-p384";
+export type CustodyKeyType = "ed25519" | "composite-signing" | "hpke-mlkem1024-p384";
 
 /**
  * The role a custody key was minted in: `"identity"` (the only source a
@@ -955,22 +956,32 @@ export interface KeyCustodyProvider {
    */
   generateKeypair(keyType: CustodyKeyType, role: CustodyKeyRole): string;
   /**
-   * Sign `message` under `keyId`. An Ed25519 key returns the 64-byte
-   * signature. A `"p256"` or `"p256-key-event"` key receives a 32-byte digest
-   * (§9.5.1, no second hash) and returns raw `r || s` (64 bytes) or DER; the bridge normalises
-   * it to low-s and verifies it strictly against the key's public key, and
-   * any mismatch is an error. A software implementation MUST derive the
-   * ECDSA nonce by RFC 6979 with SHA-256; a hardware keystore may use a
-   * random nonce.
+   * Sign `message` under `keyId`. Only an Ed25519 key signs here: it returns
+   * the 64-byte signature, which the bridge verifies strictly against the
+   * key's public key; any mismatch is an error. A `"composite-signing"` key
+   * signs through {@link signComposite}.
    */
   sign(keyId: string, message: Uint8Array): Uint8Array;
   /**
+   * Sign the whole `message` under the `"composite-signing"` key `keyId` and
+   * return the 4,732-byte composite ML-DSA-87 + ECDSA P-384 signature field
+   * (spec 09 §9.5) under `context`, the §9.5 registered context string (`""`
+   * for MLS content, `"SCP-ACTIVE-SIGNATURE-V1"` and the like). The bridge
+   * verifies it under the key's public key before it uses it, and any
+   * mismatch is an error. No other key type reaches this method.
+   *
+   * No platform key store runs this composite, so an implementation stores
+   * the key's 32-byte seed under its platform store, encrypted (spec §17.8),
+   * and answers through {@link compositePublicKey} and
+   * {@link signWithCompositeSeed}.
+   */
+  signComposite(keyId: string, message: Uint8Array, context: string): Uint8Array;
+  /**
    * Return the type, public key and role of `keyId`. `keyType` is the type
    * the key was generated with.
-   * `publicKey` is 32 bytes for Ed25519, the 33-byte compressed
-   * SEC1 point for `"p256"` and `"p256-key-event"`, the 65-byte
-   * uncompressed SEC1 point for `"hpke-p256"`, and the 1,665-byte KEM
-   * encoding for `"hpke-mlkem1024-p384"`. The bridge rejects a length
+   * `publicKey` is 32 bytes for Ed25519, the 2,689-byte composite public
+   * key for `"composite-signing"`, and the 1,665-byte KEM encoding for
+   * `"hpke-mlkem1024-p384"`. The bridge rejects a length
    * that does not match the stated type. A provider that holds no key
    * for `keyId` throws a `KeyNotFoundError` (or any error whose `code` is
    * `"SCP-CRYPTO-4006"`), which callers receive as key-not-found.
@@ -989,13 +1000,6 @@ export interface KeyCustodyProvider {
    * throws key-not-found `SCP-CRYPTO-4006` (spec §9.10.4.A).
    */
   destroyKey(keyId: string): void;
-  /**
-   * Return the 32-byte shared secret with `peerPublic`. Only an
-   * `"hpke-p256"` key agrees: it receives the 65-byte uncompressed SEC1 peer
-   * point, already validated on the curve, and returns the ECDH
-   * x-coordinate.
-   */
-  dhAgree(keyId: string, peerPublic: Uint8Array): Uint8Array;
   /**
    * Return the 32-byte KEM shared secret of `enc` (ADR-073 decision 7). Only
    * an `"hpke-mlkem1024-p384"` key decapsulates: it receives the 1,665-byte
@@ -1050,7 +1054,7 @@ export interface KeyCustodyProvider {
 }
 
 // ---------------------------------------------------------------------------
-// P-256 custody-host helpers
+// Custody-host helpers
 // ---------------------------------------------------------------------------
 
 /**
@@ -1091,6 +1095,43 @@ export function p256SoftwarePseudonymPoint(
     "p256SoftwarePseudonymPoint",
   );
   return __p256HostInvokeForTests((i, c) => native(i, c, epoch), [ikm, contextId]);
+}
+
+/**
+ * Returns the 2,689-byte composite public key of a 32-byte composite signing
+ * key `seed`, for a provider's {@link KeyCustodyProvider.getPublicKey} on a
+ * `"composite-signing"` key (spec 09 §9.5 "Keys from seeds", spec §17.8). The
+ * `number[]` copy of `seed` is wiped.
+ *
+ * @throws {CryptoError} `SCP-CRYPTO-4060` when `seed` is not 32 bytes or is
+ *   all zero.
+ */
+export function compositePublicKey(seed: Uint8Array): Uint8Array {
+  return __p256HostInvokeForTests(
+    nativeFreeFn<(...a: number[][]) => number[]>("compositePublicKey"),
+    [seed],
+  );
+}
+
+/**
+ * Returns the 4,732-byte composite signature field of the composite signing
+ * key `seed` over the whole `message` under the §9.5 registered context string
+ * `context`, for a provider's {@link KeyCustodyProvider.signComposite} (spec
+ * 09 §9.5.1). The expanded key lives only for this call, and the `number[]`
+ * copies of `seed` and `message` are wiped.
+ *
+ * @throws {CryptoError} `SCP-CRYPTO-4060` for a malformed seed, a context
+ *   string §9.5 does not register, or the recovery context, which belongs to
+ *   SLH-DSA.
+ */
+export function signWithCompositeSeed(
+  seed: Uint8Array,
+  message: Uint8Array,
+  context: string,
+): Uint8Array {
+  const native =
+    nativeFreeFn<(s: number[], m: number[], c: string) => number[]>("signWithCompositeSeed");
+  return __p256HostInvokeForTests((s, m) => native(s, m, context), [seed, message]);
 }
 
 /**
@@ -2694,20 +2735,20 @@ export class SCP {
 
   /**
    * Seals the author's current broadcast key to the requester's
-   * `wrappingPubkey`, a 65-byte uncompressed DHKEM(P-256) point (HPKE, spec
-   * §5.14.2, §9.5). Any other length or an invalid point is rejected with a
+   * `wrappingPubkey`, a 1,665-byte MLKEM1024-P384 public key (HPKE, spec
+   * §5.14.2, §9.5). Any other length or an invalid key is rejected with a
    * validation error.
    *
    * On grant, returns a JSON string encoding the sealed broadcast key; feed
-   * that exact string into {@link broadcastOpenKey} together with the P-256
-   * `wrappingSecret` scalar matching the `wrappingPubkey` presented here to recover
+   * that exact string into {@link broadcastOpenKey} together with the 32-byte
+   * MLKEM1024-P384 `wrappingSecret` seed matching the `wrappingPubkey` presented here to recover
    * the raw key. On deny (§5.14.8 — a blocked, unregistered, or unauthorized
    * requester), returns `null` and no key material is produced. The raw
    * AES-256 broadcast key never crosses the FFI boundary; only sealed material
    * is returned.
    *
-   * @param wrappingPubkey - the requester's 65-byte uncompressed DHKEM(P-256)
-   *   public key.
+   * @param wrappingPubkey - the requester's 1,665-byte MLKEM1024-P384 public
+   *   key.
    */
   async broadcastHandleKeyRequest(
     context: Context,
@@ -2734,7 +2775,7 @@ export class SCP {
 
   /**
    * Opens an HPKE-sealed broadcast key (spec §5.14.2) using the subscriber's
-   * 32-byte DHKEM(P-256) `wrappingSecret` scalar, returning the raw 32-byte AES-256
+   * 32-byte MLKEM1024-P384 `wrappingSecret` seed, returning the raw 32-byte AES-256
    * broadcast key.
    *
    * `sealedJson` is the JSON string returned by
@@ -2743,7 +2784,7 @@ export class SCP {
    * state.
    *
    * @param sealedJson - the sealed-key JSON from `broadcastHandleKeyRequest`.
-   * @param wrappingSecret - the subscriber's 32-byte DHKEM(P-256) scalar.
+   * @param wrappingSecret - the subscriber's 32-byte MLKEM1024-P384 seed.
    */
   // why: `broadcastOpenKey` is a module-level NAPI free function
   // (`#[napi] pub fn broadcast_open_key`), not an SCP-class method, so it

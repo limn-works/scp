@@ -982,7 +982,7 @@ public extension Context {
     /// Handles a broadcast key request from a subscriber.
     ///
     /// Seals the author's current broadcast key to the requester's
-    /// ``wrappingPubkey``, a 65-byte uncompressed DHKEM(P-256) point (HPKE,
+    /// ``wrappingPubkey``, a 1,665-byte MLKEM1024-P384 public key (HPKE,
     /// §5.14.2, §9.5). Returns the JSON of a sealed
     /// broadcast key on grant, or `nil` on deny (§5.14.8 — a denied requester
     /// receives no key material). The subscriber opens the returned JSON with
@@ -991,11 +991,11 @@ public extension Context {
     /// - Parameters:
     ///   - authorDid: The DID of the author handling the request.
     ///   - requesterDid: The DID of the requester.
-    ///   - wrappingPubkey: The requester's 65-byte uncompressed DHKEM(P-256)
-    ///     public key.
+    ///   - wrappingPubkey: The requester's 1,665-byte MLKEM1024-P384 public
+    ///     key.
     /// - Returns: The sealed-broadcast-key JSON on grant, or `nil` on deny.
     /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7007` if
-    ///   `wrappingPubkey` is not a 65-byte uncompressed P-256 point, or
+    ///   `wrappingPubkey` is not a valid MLKEM1024-P384 public key, or
     ///   ``ScpError/Context(msg:code:)`` if the context is not active or the
     ///   operation fails.
     func broadcastHandleKeyRequest(
@@ -1016,13 +1016,13 @@ public extension Context {
     ///
     /// Pure crypto: opens the sealed key returned by
     /// ``broadcastHandleKeyRequest(authorDid:requesterDid:wrappingPubkey:)`` on
-    /// grant, using the subscriber's 32-byte DHKEM(P-256) ``wrappingSecret``
-    /// scalar, and
+    /// grant, using the subscriber's 32-byte MLKEM1024-P384 ``wrappingSecret``
+    /// seed, and
     /// returns the raw 32-byte AES-256 broadcast key.
     ///
     /// - Parameters:
     ///   - sealedJson: The sealed-broadcast-key JSON from a granted request.
-    ///   - wrappingSecret: The subscriber's 32-byte DHKEM(P-256) scalar.
+    ///   - wrappingSecret: The subscriber's 32-byte MLKEM1024-P384 seed.
     /// - Returns: The raw 32-byte AES-256 broadcast key.
     /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7002` if
     ///   `sealedJson` is malformed or `SCP-VALID-7007` if `wrappingSecret` is

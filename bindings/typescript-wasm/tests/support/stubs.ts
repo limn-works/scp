@@ -3,7 +3,7 @@
  *
  * The custody double implements the {@link JsKeyCustody} contract but only its
  * one wired method, `did()`, is exercised by the driver in this slice — exactly
- * the surface a real embedder custody exposes today (the sign/dhAgree seams are
+ * the surface a real embedder custody exposes today (the sign/decapsulate seams are
  * unwired SEAMs). Storage/socket use the real production adapters.
  */
 
@@ -24,7 +24,6 @@ export function stubCustody(did: string): JsKeyCustody {
     getPublicKey: seam,
     generateKeypair: seam,
     destroyKey: async () => {},
-    dhAgree: seam,
     decapsulate: seam,
   };
 }

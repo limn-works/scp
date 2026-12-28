@@ -1784,8 +1784,8 @@ public protocol ScpProtocol: AnyObject, Sendable {
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s. `wrapping_pubkey` is the
-     * requester's 65-byte uncompressed DHKEM(P-256) public key (§5.14.2, §9.5);
-     * any other length or an invalid point returns `ScpError::Validation`.
+     * requester's 1,665-byte MLKEM1024-P384 public key (§5.14.2, 09 §9.5); a
+     * key that fails §9.5 key validation returns `ScpError::Validation`.
      */
     func broadcastHandleKeyRequest(handle: ContextHandle, authorDid: String, requesterDid: String, wrappingPubkey: Data) async throws  -> String?
     
@@ -2058,7 +2058,7 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * a custody error (`SCP-CRYPTO-4006`) if the joiner's custody cannot
      * use its wrapping key, or `ScpError::Context` if the reservation id is
      * malformed, the context id already collides on this instance, or the
-     * spawn fails (an `enc` that is not a 65-byte P-256 point, bad/forged/
+     * spawn fails (an `enc` that is not a 1,665-byte MLKEM1024-P384 encapsulation, bad/forged/
      * duplicate bundle, non-encrypted context, single-use replay,
      * first-writer-wins collision, or fail-closed persist failure).
      */
@@ -2982,8 +2982,8 @@ public protocol ScpProtocol: AnyObject, Sendable {
      *
      * This is the one cross-context unary invocation: it drives the full
      * §6.2.4 cross-context outlet-invocation saga, whose Prepare-A and
-     * Prepare-B run the spec 07 §7.3.8 invocation guard, over the two CO-RESIDENT participant contexts
-     * (caller + target): Prepare-A / Prepare-B authorize and stage both sides,
+     * Prepare-B run the spec 07 §7.3.8 invocation guard, over the two
+     * CO-RESIDENT participant contexts (caller + target): Prepare-A / Prepare-B authorize and stage both sides,
      * the outlet executes EXACTLY ONCE supervisor-side at Commit-B, and each
      * side records its own event-log entry. Both contexts MUST be co-resident
      * in this bridge instance (the cross-node child-bridge transport is
@@ -3794,8 +3794,13 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * Signs each delegation with `delegator_did`'s own key, read from this
      * instance's identity custody registry. A `delegator_did` that this
      * instance has not registered returns `SCP-IDENT-1001`.
+     *
+     * `caveats` is the child's invocation caveats overlay
+     * (`07-trust-validation-and-capabilities.md` §7.3.8, "Caller-supplied
+     * caveats at mint" rule 2): each field it carries replaces the parent's
+     * value and must narrow it, each field it omits inherits the parent's.
      */
-    func ucanDelegate(handle: ContextHandle, delegatorDid: String, delegateeDid: String, parentToken: String, capabilities: [String]) async throws  -> UcanToken
+    func ucanDelegate(handle: ContextHandle, delegatorDid: String, delegateeDid: String, parentToken: String, capabilities: [String], caveats: InvocationCaveats?) async throws  -> UcanToken
     
     /**
      * Diagnostic, read-only evaluation of a UCAN token.
@@ -3830,8 +3835,13 @@ public protocol ScpProtocol: AnyObject, Sendable {
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s.
+     *
+     * `caveats` is the invocation caveat set the root token signs into its
+     * `nb` (`07-trust-validation-and-capabilities.md` §7.3.8,
+     * "Caller-supplied caveats at mint"); a mint-limit violation refuses
+     * with `SCP-OUTLET-6114`.
      */
-    func ucanMint(handle: ContextHandle, memberDid: String, capabilities: [String], proofs: [String]?) async throws  -> UcanToken
+    func ucanMint(handle: ContextHandle, memberDid: String, capabilities: [String], proofs: [String]?, caveats: InvocationCaveats?) async throws  -> UcanToken
     
     /**
      * Per-instance equivalent of the free-function `ucan_revoke`.
@@ -4171,8 +4181,8 @@ open func broadcastBlockSubscriber(handle: ContextHandle, subscriberDid: String,
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s. `wrapping_pubkey` is the
-     * requester's 65-byte uncompressed DHKEM(P-256) public key (§5.14.2, §9.5);
-     * any other length or an invalid point returns `ScpError::Validation`.
+     * requester's 1,665-byte MLKEM1024-P384 public key (§5.14.2, 09 §9.5); a
+     * key that fails §9.5 key validation returns `ScpError::Validation`.
      */
 open func broadcastHandleKeyRequest(handle: ContextHandle, authorDid: String, requesterDid: String, wrappingPubkey: Data)async throws  -> String?  {
     return
@@ -4739,7 +4749,7 @@ open func contextJoin(handle: ContextHandle, identity: Identity, spendingUcanJwt
      * a custody error (`SCP-CRYPTO-4006`) if the joiner's custody cannot
      * use its wrapping key, or `ScpError::Context` if the reservation id is
      * malformed, the context id already collides on this instance, or the
-     * spawn fails (an `enc` that is not a 65-byte P-256 point, bad/forged/
+     * spawn fails (an `enc` that is not a 1,665-byte MLKEM1024-P384 encapsulation, bad/forged/
      * duplicate bundle, non-encrypted context, single-use replay,
      * first-writer-wins collision, or fail-closed persist failure).
      */
@@ -6623,8 +6633,8 @@ open func outletInvoke(handle: ContextHandle, outletId: String, inputJson: Strin
      *
      * This is the one cross-context unary invocation: it drives the full
      * §6.2.4 cross-context outlet-invocation saga, whose Prepare-A and
-     * Prepare-B run the spec 07 §7.3.8 invocation guard, over the two CO-RESIDENT participant contexts
-     * (caller + target): Prepare-A / Prepare-B authorize and stage both sides,
+     * Prepare-B run the spec 07 §7.3.8 invocation guard, over the two
+     * CO-RESIDENT participant contexts (caller + target): Prepare-A / Prepare-B authorize and stage both sides,
      * the outlet executes EXACTLY ONCE supervisor-side at Commit-B, and each
      * side records its own event-log entry. Both contexts MUST be co-resident
      * in this bridge instance (the cross-node child-bridge transport is
@@ -8168,14 +8178,19 @@ open func trustVerifyAttestation(contextId: String, attestationJson: String)asyn
      * Signs each delegation with `delegator_did`'s own key, read from this
      * instance's identity custody registry. A `delegator_did` that this
      * instance has not registered returns `SCP-IDENT-1001`.
+     *
+     * `caveats` is the child's invocation caveats overlay
+     * (`07-trust-validation-and-capabilities.md` §7.3.8, "Caller-supplied
+     * caveats at mint" rule 2): each field it carries replaces the parent's
+     * value and must narrow it, each field it omits inherits the parent's.
      */
-open func ucanDelegate(handle: ContextHandle, delegatorDid: String, delegateeDid: String, parentToken: String, capabilities: [String])async throws  -> UcanToken  {
+open func ucanDelegate(handle: ContextHandle, delegatorDid: String, delegateeDid: String, parentToken: String, capabilities: [String], caveats: InvocationCaveats?)async throws  -> UcanToken  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_scp_ffi_uniffi_fn_method_scp_ucan_delegate(
                     self.uniffiClonePointer(),
-                    FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(delegatorDid),FfiConverterString.lower(delegateeDid),FfiConverterString.lower(parentToken),FfiConverterSequenceString.lower(capabilities)
+                    FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(delegatorDid),FfiConverterString.lower(delegateeDid),FfiConverterString.lower(parentToken),FfiConverterSequenceString.lower(capabilities),FfiConverterOptionTypeInvocationCaveats.lower(caveats)
                 )
             },
             pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_pointer,
@@ -8234,14 +8249,19 @@ open func ucanEvaluate(handle: ContextHandle, token: String, capability: String?
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s.
+     *
+     * `caveats` is the invocation caveat set the root token signs into its
+     * `nb` (`07-trust-validation-and-capabilities.md` §7.3.8,
+     * "Caller-supplied caveats at mint"); a mint-limit violation refuses
+     * with `SCP-OUTLET-6114`.
      */
-open func ucanMint(handle: ContextHandle, memberDid: String, capabilities: [String], proofs: [String]?)async throws  -> UcanToken  {
+open func ucanMint(handle: ContextHandle, memberDid: String, capabilities: [String], proofs: [String]?, caveats: InvocationCaveats?)async throws  -> UcanToken  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_scp_ffi_uniffi_fn_method_scp_ucan_mint(
                     self.uniffiClonePointer(),
-                    FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(memberDid),FfiConverterSequenceString.lower(capabilities),FfiConverterOptionSequenceString.lower(proofs)
+                    FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(memberDid),FfiConverterSequenceString.lower(capabilities),FfiConverterOptionSequenceString.lower(proofs),FfiConverterOptionTypeInvocationCaveats.lower(caveats)
                 )
             },
             pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_pointer,
@@ -8384,8 +8404,8 @@ public func FfiConverterTypeScp_lower(_ value: Scp) -> UnsafeMutableRawPointer {
  *
  * Each method runs the production adapter's `KeyCustody` operation, so the
  * bridge's checks run as they do for `identity_create_with_custody`: key
- * type and role binding, public key length and point validation, the P-256
- * signature's low-`s` normalisation and strict verification, and the HPKE
+ * type and role binding, public key length and point validation, the
+ * verification of every Ed25519 and composite host signature, and the HPKE
  * peer's validation before the host is called. Errors carry the codes
  * production reports.
  */
@@ -8422,16 +8442,6 @@ public protocol TestingCallbackCustodyProtocol: AnyObject, Sendable {
     func destroyKey(keyId: String) async throws 
     
     /**
-     * Runs the adapter's `dh_agree` for `key_id` against `peer_public` and
-     * returns the 32-byte shared secret the bridge read from the host.
-     *
-     * # Errors
-     *
-     * The custody error production reports.
-     */
-    func dhAgree(keyId: String, peerPublic: Data) async throws  -> Data
-    
-    /**
      * Generates an operational key of `key_type` through the adapter, as
      * `KeyCustody::generate_keypair` does in production: the host is asked
      * for `(key_type, Operational)` and must report that type and role.
@@ -8444,8 +8454,8 @@ public protocol TestingCallbackCustodyProtocol: AnyObject, Sendable {
     
     /**
      * The public key the adapter holds for `key_id`: 32 bytes (Ed25519),
-     * the 33-byte compressed point (P-256 signing) or the 65-byte
-     * uncompressed point (HPKE P-256).
+     * 2,689 bytes (composite signing), the 65-byte uncompressed point (HPKE
+     * P-256) or 1,665 bytes (HPKE MLKEM1024-P384).
      *
      * # Errors
      *
@@ -8469,15 +8479,26 @@ public protocol TestingCallbackCustodyProtocol: AnyObject, Sendable {
     func reopen(provider: KeyCustodyProvider) throws  -> TestingCallbackCustody
     
     /**
-     * Signs `data` with `key_id` through the adapter and returns what the
-     * bridge returns: for a P-256 key, the 64-byte low-`s` signature that
-     * verified strictly over the 32-byte digest `data`.
+     * Signs `data` with the Ed25519 key `key_id` through the adapter and
+     * returns the 64-byte signature that verified strictly under the key.
      *
      * # Errors
      *
      * The custody error production reports.
      */
     func sign(keyId: String, data: Data) async throws  -> Data
+    
+    /**
+     * Signs the whole `message` with the composite key `key_id` under the
+     * §9.5 context string `context` through the adapter, and returns the
+     * 4,732-byte signature field that verified under the key.
+     *
+     * # Errors
+     *
+     * The custody error production reports, which includes a context
+     * string §9.5 does not register.
+     */
+    func signComposite(keyId: String, message: Data, context: String) async throws  -> Data
     
 }
 /**
@@ -8486,8 +8507,8 @@ public protocol TestingCallbackCustodyProtocol: AnyObject, Sendable {
  *
  * Each method runs the production adapter's `KeyCustody` operation, so the
  * bridge's checks run as they do for `identity_create_with_custody`: key
- * type and role binding, public key length and point validation, the P-256
- * signature's low-`s` normalisation and strict verification, and the HPKE
+ * type and role binding, public key length and point validation, the
+ * verification of every Ed25519 and composite host signature, and the HPKE
  * peer's validation before the host is called. Errors carry the codes
  * production reports.
  */
@@ -8623,31 +8644,6 @@ open func destroyKey(keyId: String)async throws   {
 }
     
     /**
-     * Runs the adapter's `dh_agree` for `key_id` against `peer_public` and
-     * returns the 32-byte shared secret the bridge read from the host.
-     *
-     * # Errors
-     *
-     * The custody error production reports.
-     */
-open func dhAgree(keyId: String, peerPublic: Data)async throws  -> Data  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_scp_ffi_uniffi_fn_method_testingcallbackcustody_dh_agree(
-                    self.uniffiClonePointer(),
-                    FfiConverterString.lower(keyId),FfiConverterData.lower(peerPublic)
-                )
-            },
-            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
-            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
-            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterData.lift,
-            errorHandler: FfiConverterTypeScpError_lift
-        )
-}
-    
-    /**
      * Generates an operational key of `key_type` through the adapter, as
      * `KeyCustody::generate_keypair` does in production: the host is asked
      * for `(key_type, Operational)` and must report that type and role.
@@ -8675,8 +8671,8 @@ open func generateKeypair(keyType: CustodyKeyType)async throws  -> String  {
     
     /**
      * The public key the adapter holds for `key_id`: 32 bytes (Ed25519),
-     * the 33-byte compressed point (P-256 signing) or the 65-byte
-     * uncompressed point (HPKE P-256).
+     * 2,689 bytes (composite signing), the 65-byte uncompressed point (HPKE
+     * P-256) or 1,665 bytes (HPKE MLKEM1024-P384).
      *
      * # Errors
      *
@@ -8721,9 +8717,8 @@ open func reopen(provider: KeyCustodyProvider)throws  -> TestingCallbackCustody 
 }
     
     /**
-     * Signs `data` with `key_id` through the adapter and returns what the
-     * bridge returns: for a P-256 key, the 64-byte low-`s` signature that
-     * verified strictly over the 32-byte digest `data`.
+     * Signs `data` with the Ed25519 key `key_id` through the adapter and
+     * returns the 64-byte signature that verified strictly under the key.
      *
      * # Errors
      *
@@ -8736,6 +8731,33 @@ open func sign(keyId: String, data: Data)async throws  -> Data  {
                 uniffi_scp_ffi_uniffi_fn_method_testingcallbackcustody_sign(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(keyId),FfiConverterData.lower(data)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterData.lift,
+            errorHandler: FfiConverterTypeScpError_lift
+        )
+}
+    
+    /**
+     * Signs the whole `message` with the composite key `key_id` under the
+     * §9.5 context string `context` through the adapter, and returns the
+     * 4,732-byte signature field that verified under the key.
+     *
+     * # Errors
+     *
+     * The custody error production reports, which includes a context
+     * string §9.5 does not register.
+     */
+open func signComposite(keyId: String, message: Data, context: String)async throws  -> Data  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_testingcallbackcustody_sign_composite(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(keyId),FfiConverterData.lower(message),FfiConverterString.lower(context)
                 )
             },
             pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
@@ -8797,6 +8819,159 @@ public func FfiConverterTypeTestingCallbackCustody_lift(_ pointer: UnsafeMutable
 #endif
 public func FfiConverterTypeTestingCallbackCustody_lower(_ value: TestingCallbackCustody) -> UnsafeMutableRawPointer {
     return FfiConverterTypeTestingCallbackCustody.lower(value)
+}
+
+
+
+
+
+
+/**
+ * A key-event seed held in Rust memory, which an SDK test harness signs key
+ * events with. A test facility: absent from a production build, where a
+ * host-callback custody holds no key-event key (§17.8).
+ */
+public protocol TestingKeyEventSeedProtocol: AnyObject, Sendable {
+    
+    /**
+     * `"composite"` or `"recovery"`.
+     */
+    func kind()  -> String
+    
+    /**
+     * The public key: 2,689 bytes (composite) or 48 (recovery).
+     */
+    func publicKey()  -> Data
+    
+}
+/**
+ * A key-event seed held in Rust memory, which an SDK test harness signs key
+ * events with. A test facility: absent from a production build, where a
+ * host-callback custody holds no key-event key (§17.8).
+ */
+open class TestingKeyEventSeed: TestingKeyEventSeedProtocol, @unchecked Sendable {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_scp_ffi_uniffi_fn_clone_testingkeyeventseed(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_scp_ffi_uniffi_fn_free_testingkeyeventseed(pointer, $0) }
+    }
+
+    
+
+    
+    /**
+     * `"composite"` or `"recovery"`.
+     */
+open func kind() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_scp_ffi_uniffi_fn_method_testingkeyeventseed_kind(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * The public key: 2,689 bytes (composite) or 48 (recovery).
+     */
+open func publicKey() -> Data  {
+    return try!  FfiConverterData.lift(try! rustCall() {
+    uniffi_scp_ffi_uniffi_fn_method_testingkeyeventseed_public_key(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTestingKeyEventSeed: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = TestingKeyEventSeed
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> TestingKeyEventSeed {
+        return TestingKeyEventSeed(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: TestingKeyEventSeed) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TestingKeyEventSeed {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: TestingKeyEventSeed, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTestingKeyEventSeed_lift(_ pointer: UnsafeMutableRawPointer) throws -> TestingKeyEventSeed {
+    return try FfiConverterTypeTestingKeyEventSeed.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTestingKeyEventSeed_lower(_ value: TestingKeyEventSeed) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeTestingKeyEventSeed.lower(value)
 }
 
 
@@ -11757,6 +11932,242 @@ public func FfiConverterTypeEvent_lower(_ value: Event) -> RustBuffer {
 
 
 /**
+ * The invocation caveats a UCAN mint or delegation signs into the token's
+ * `nb` (`07-trust-validation-and-capabilities.md` §7.3.8, "Caller-supplied
+ * caveats at mint").
+ *
+ * Every field defaults to absent. An absent field is absent from a root's
+ * `nb` and inherits the parent's value in a delegation. Swift exposes it as
+ * a struct and Kotlin as a data class, each with every field optional. The
+ * bridge converts it through `scp_ffi_common::caveats::invocation_caveats`,
+ * so the masks, the schema text and the target DIDs refuse exactly as on the
+ * other bridges.
+ */
+public struct InvocationCaveats {
+    /**
+     * Per-invocation economic ceiling, in the smallest currency unit.
+     */
+    public var amountMaxPerCall: UInt64?
+    /**
+     * Cumulative ceiling across invocations, in the smallest currency unit.
+     */
+    public var amountMaxCumulative: UInt64?
+    /**
+     * Unix seconds before which the token is not valid.
+     */
+    public var validFrom: UInt64?
+    /**
+     * Unix seconds after which the token is not valid.
+     */
+    public var validUntil: UInt64?
+    /**
+     * 24-bit UTC-hour mask; a bit at 24 or above refuses with `SCP-OUTLET-6114`.
+     */
+    public var hoursOfDay: UInt32?
+    /**
+     * 7-bit weekday mask, bit 0 Sunday; a bit at 7 or above refuses with
+     * `SCP-OUTLET-6114`.
+     */
+    public var daysOfWeek: UInt32?
+    /**
+     * Absolute invocation cap.
+     */
+    public var maxCalls: UInt64?
+    /**
+     * Sliding-window rate cap.
+     */
+    public var rateWindow: RateWindow?
+    /**
+     * The JSON text of a JSON Schema narrowing the parent's `input_schema`.
+     */
+    public var inputSchema: String?
+    /**
+     * Payment adapter identifiers the invocation may use.
+     */
+    public var allowedAdapters: [String]?
+    /**
+     * Peer DIDs a cross-context invocation may target.
+     */
+    public var allowedTargetDids: [String]?
+    /**
+     * The Query/Action amplification pin.
+     */
+    public var originKind: OutletKind?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Per-invocation economic ceiling, in the smallest currency unit.
+         */amountMaxPerCall: UInt64? = nil, 
+        /**
+         * Cumulative ceiling across invocations, in the smallest currency unit.
+         */amountMaxCumulative: UInt64? = nil, 
+        /**
+         * Unix seconds before which the token is not valid.
+         */validFrom: UInt64? = nil, 
+        /**
+         * Unix seconds after which the token is not valid.
+         */validUntil: UInt64? = nil, 
+        /**
+         * 24-bit UTC-hour mask; a bit at 24 or above refuses with `SCP-OUTLET-6114`.
+         */hoursOfDay: UInt32? = nil, 
+        /**
+         * 7-bit weekday mask, bit 0 Sunday; a bit at 7 or above refuses with
+         * `SCP-OUTLET-6114`.
+         */daysOfWeek: UInt32? = nil, 
+        /**
+         * Absolute invocation cap.
+         */maxCalls: UInt64? = nil, 
+        /**
+         * Sliding-window rate cap.
+         */rateWindow: RateWindow? = nil, 
+        /**
+         * The JSON text of a JSON Schema narrowing the parent's `input_schema`.
+         */inputSchema: String? = nil, 
+        /**
+         * Payment adapter identifiers the invocation may use.
+         */allowedAdapters: [String]? = nil, 
+        /**
+         * Peer DIDs a cross-context invocation may target.
+         */allowedTargetDids: [String]? = nil, 
+        /**
+         * The Query/Action amplification pin.
+         */originKind: OutletKind? = nil) {
+        self.amountMaxPerCall = amountMaxPerCall
+        self.amountMaxCumulative = amountMaxCumulative
+        self.validFrom = validFrom
+        self.validUntil = validUntil
+        self.hoursOfDay = hoursOfDay
+        self.daysOfWeek = daysOfWeek
+        self.maxCalls = maxCalls
+        self.rateWindow = rateWindow
+        self.inputSchema = inputSchema
+        self.allowedAdapters = allowedAdapters
+        self.allowedTargetDids = allowedTargetDids
+        self.originKind = originKind
+    }
+}
+
+#if compiler(>=6)
+extension InvocationCaveats: Sendable {}
+#endif
+
+
+extension InvocationCaveats: Equatable, Hashable {
+    public static func ==(lhs: InvocationCaveats, rhs: InvocationCaveats) -> Bool {
+        if lhs.amountMaxPerCall != rhs.amountMaxPerCall {
+            return false
+        }
+        if lhs.amountMaxCumulative != rhs.amountMaxCumulative {
+            return false
+        }
+        if lhs.validFrom != rhs.validFrom {
+            return false
+        }
+        if lhs.validUntil != rhs.validUntil {
+            return false
+        }
+        if lhs.hoursOfDay != rhs.hoursOfDay {
+            return false
+        }
+        if lhs.daysOfWeek != rhs.daysOfWeek {
+            return false
+        }
+        if lhs.maxCalls != rhs.maxCalls {
+            return false
+        }
+        if lhs.rateWindow != rhs.rateWindow {
+            return false
+        }
+        if lhs.inputSchema != rhs.inputSchema {
+            return false
+        }
+        if lhs.allowedAdapters != rhs.allowedAdapters {
+            return false
+        }
+        if lhs.allowedTargetDids != rhs.allowedTargetDids {
+            return false
+        }
+        if lhs.originKind != rhs.originKind {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(amountMaxPerCall)
+        hasher.combine(amountMaxCumulative)
+        hasher.combine(validFrom)
+        hasher.combine(validUntil)
+        hasher.combine(hoursOfDay)
+        hasher.combine(daysOfWeek)
+        hasher.combine(maxCalls)
+        hasher.combine(rateWindow)
+        hasher.combine(inputSchema)
+        hasher.combine(allowedAdapters)
+        hasher.combine(allowedTargetDids)
+        hasher.combine(originKind)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeInvocationCaveats: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> InvocationCaveats {
+        return
+            try InvocationCaveats(
+                amountMaxPerCall: FfiConverterOptionUInt64.read(from: &buf), 
+                amountMaxCumulative: FfiConverterOptionUInt64.read(from: &buf), 
+                validFrom: FfiConverterOptionUInt64.read(from: &buf), 
+                validUntil: FfiConverterOptionUInt64.read(from: &buf), 
+                hoursOfDay: FfiConverterOptionUInt32.read(from: &buf), 
+                daysOfWeek: FfiConverterOptionUInt32.read(from: &buf), 
+                maxCalls: FfiConverterOptionUInt64.read(from: &buf), 
+                rateWindow: FfiConverterOptionTypeRateWindow.read(from: &buf), 
+                inputSchema: FfiConverterOptionString.read(from: &buf), 
+                allowedAdapters: FfiConverterOptionSequenceString.read(from: &buf), 
+                allowedTargetDids: FfiConverterOptionSequenceString.read(from: &buf), 
+                originKind: FfiConverterOptionTypeOutletKind.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: InvocationCaveats, into buf: inout [UInt8]) {
+        FfiConverterOptionUInt64.write(value.amountMaxPerCall, into: &buf)
+        FfiConverterOptionUInt64.write(value.amountMaxCumulative, into: &buf)
+        FfiConverterOptionUInt64.write(value.validFrom, into: &buf)
+        FfiConverterOptionUInt64.write(value.validUntil, into: &buf)
+        FfiConverterOptionUInt32.write(value.hoursOfDay, into: &buf)
+        FfiConverterOptionUInt32.write(value.daysOfWeek, into: &buf)
+        FfiConverterOptionUInt64.write(value.maxCalls, into: &buf)
+        FfiConverterOptionTypeRateWindow.write(value.rateWindow, into: &buf)
+        FfiConverterOptionString.write(value.inputSchema, into: &buf)
+        FfiConverterOptionSequenceString.write(value.allowedAdapters, into: &buf)
+        FfiConverterOptionSequenceString.write(value.allowedTargetDids, into: &buf)
+        FfiConverterOptionTypeOutletKind.write(value.originKind, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeInvocationCaveats_lift(_ buf: RustBuffer) throws -> InvocationCaveats {
+    return try FfiConverterTypeInvocationCaveats.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeInvocationCaveats_lower(_ value: InvocationCaveats) -> RustBuffer {
+    return FfiConverterTypeInvocationCaveats.lower(value)
+}
+
+
+/**
  * Snapshot of the current stdio allowlist state.
  */
 public struct McpAllowlistState {
@@ -14325,6 +14736,92 @@ public func FfiConverterTypePushRelayResult_lower(_ value: PushRelayResult) -> R
 
 
 /**
+ * A sliding-window rate cap (`07-trust-validation-and-capabilities.md`
+ * §7.3.8 `RateWindow`).
+ */
+public struct RateWindow {
+    /**
+     * Maximum calls within the window.
+     */
+    public var max: UInt32
+    /**
+     * Sliding window length in seconds, in `[1, 86400]`.
+     */
+    public var windowSecs: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Maximum calls within the window.
+         */max: UInt32, 
+        /**
+         * Sliding window length in seconds, in `[1, 86400]`.
+         */windowSecs: UInt32) {
+        self.max = max
+        self.windowSecs = windowSecs
+    }
+}
+
+#if compiler(>=6)
+extension RateWindow: Sendable {}
+#endif
+
+
+extension RateWindow: Equatable, Hashable {
+    public static func ==(lhs: RateWindow, rhs: RateWindow) -> Bool {
+        if lhs.max != rhs.max {
+            return false
+        }
+        if lhs.windowSecs != rhs.windowSecs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(max)
+        hasher.combine(windowSecs)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRateWindow: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RateWindow {
+        return
+            try RateWindow(
+                max: FfiConverterUInt32.read(from: &buf), 
+                windowSecs: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RateWindow, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.max, into: &buf)
+        FfiConverterUInt32.write(value.windowSecs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRateWindow_lift(_ buf: RustBuffer) throws -> RateWindow {
+    return try FfiConverterTypeRateWindow.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRateWindow_lower(_ value: RateWindow) -> RustBuffer {
+    return FfiConverterTypeRateWindow.lower(value)
+}
+
+
+/**
  * Aggregate reconnection report (ADR-029).
  *
  * Flat mirror of [`scp_ffi_common::reconnect::ReconnectReport`].
@@ -14833,7 +15330,7 @@ public func FfiConverterTypeSagaResult_lower(_ value: SagaResult) -> RustBuffer 
  * footgun. Peer of [`ReservedKeyPackage`] on the join handshake. Mirrors the
  * runtime wire type
  * [`SealedInvitation`](scp_core::context::invitation_helpers::SealedInvitation):
- * `enc` is the RFC 9180 DHKEM(P-256) encapsulated key (65 bytes) and `ciphertext` is
+ * `enc` is the 1,665-byte MLKEM1024-P384 encapsulated key (09 §9.5) and `ciphertext` is
  * the HPKE ciphertext (`ct = ciphertext || tag`) of the serialized, signed
  * `ActorInvitationBundle`. Both are opaque bytes — the joiner does not interpret
  * them; the runtime opens the bundle and authenticates it.
@@ -14848,8 +15345,8 @@ public struct SealedInvitation {
      */
     public var creatorDid: String
     /**
-     * RFC 9180 DHKEM(P-256) encapsulated key (`enc`): a 65-byte
-     * uncompressed point. The join validates it before any custody call
+     * HPKE encapsulated key (`enc`): the 1,665-byte MLKEM1024-P384
+     * encapsulation (09 §9.5). The join validates it before any custody call
      * (spec 09 §9.16.2, fail-closed).
      */
     public var enc: Data
@@ -14868,8 +15365,8 @@ public struct SealedInvitation {
          * Binding hint: the creator DID the bundle was sealed by.
          */creatorDid: String, 
         /**
-         * RFC 9180 DHKEM(P-256) encapsulated key (`enc`): a 65-byte
-         * uncompressed point. The join validates it before any custody call
+         * HPKE encapsulated key (`enc`): the 1,665-byte MLKEM1024-P384
+         * encapsulation (09 §9.5). The join validates it before any custody call
          * (spec 09 §9.16.2, fail-closed).
          */enc: Data, 
         /**
@@ -16811,18 +17308,9 @@ public enum CustodyKeyType {
      */
     case ed25519
     /**
-     * A P-256 (ECDSA) signing key.
+     * A composite ML-DSA-87 + ECDSA P-384 signing key (§9.5).
      */
-    case p256
-    /**
-     * A P-256 ECDH key for HPKE.
-     */
-    case hpkeP256
-    /**
-     * A P-256 key-event key, which signs only key-event-log changes and
-     * custody probes (spec 09 §9.7.4.1, SCP-345).
-     */
-    case p256KeyEvent
+    case compositeSigning
     /**
      * An MLKEM1024-P384 HPKE key-encapsulation key (ADR-073 decision 7).
      */
@@ -16846,13 +17334,9 @@ public struct FfiConverterTypeCustodyKeyType: FfiConverterRustBuffer {
         
         case 1: return .ed25519
         
-        case 2: return .p256
+        case 2: return .compositeSigning
         
-        case 3: return .hpkeP256
-        
-        case 4: return .p256KeyEvent
-        
-        case 5: return .hpkeMlKem1024P384
+        case 3: return .hpkeMlKem1024P384
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -16866,20 +17350,12 @@ public struct FfiConverterTypeCustodyKeyType: FfiConverterRustBuffer {
             writeInt(&buf, Int32(1))
         
         
-        case .p256:
+        case .compositeSigning:
             writeInt(&buf, Int32(2))
         
         
-        case .hpkeP256:
-            writeInt(&buf, Int32(3))
-        
-        
-        case .p256KeyEvent:
-            writeInt(&buf, Int32(4))
-        
-        
         case .hpkeMlKem1024P384:
-            writeInt(&buf, Int32(5))
+            writeInt(&buf, Int32(3))
         
         }
     }
@@ -19801,6 +20277,9 @@ public func FfiConverterCallbackInterfaceDeviceAttestationProvider_lower(_ v: De
  * stores no pseudonym key and signs with none, so `sign`, `get_public_key`
  * and `destroy_key` never receive a pseudonym.
  *
+ * A host holds no key-event key: the bridge refuses every key-event
+ * operation before any callback (`17-persistence-and-storage.md` §17.8).
+ *
  * # SAFETY: Thread execution context
  *
  * `UniFFI` callbacks execute on Rust tokio threads, NOT the Swift/Kotlin main
@@ -19816,25 +20295,36 @@ public func FfiConverterCallbackInterfaceDeviceAttestationProvider_lower(_ v: De
 public protocol KeyCustodyProvider: AnyObject, Sendable {
     
     /**
-     * Sign `message` bytes with the key identified by `key_id`.
-     *
-     * For an Ed25519 key, returns the raw 64-byte signature. For a P-256 signing
-     * key, `message` is a 32-byte prehash (§9.5.1, no second hash) and the
-     * result is raw `r || s` (64 bytes) or DER (`SecKeyCreateSignature` /
-     * `java.security.Signature` output); the bridge normalises it to low-s
-     * and verifies it strictly against the key's registered public key, and
-     * any mismatch is an error. A software host MUST derive the ECDSA nonce
-     * by RFC 6979 with SHA-256; a hardware host (Secure Enclave,
-     * `StrongBox`/TEE) may use a random nonce.
+     * Sign `message` bytes with the Ed25519 key identified by `key_id`, and
+     * return the raw 64-byte signature. The bridge verifies it strictly
+     * against the key's registered public key, and any mismatch is an
+     * error. Any other key type signs through
+     * [`sign_composite`](Self::sign_composite) or not at all.
      */
     func sign(keyId: String, message: Data) async throws  -> Data
+    
+    /**
+     * Sign the whole `message` with the composite signing key `key_id`
+     * under `context`, the §9.5 registered context string (`""` for MLS
+     * content, `"SCP-ACTIVE-SIGNATURE-V1"` and the like), and return the
+     * 4,732-byte composite ML-DSA-87 + ECDSA P-384 signature field
+     * (`09-security-model.md` §9.5.1). The bridge verifies it against the
+     * key's registered public key, and any mismatch is an error. No other
+     * key type reaches this callback. No platform secure element runs
+     * ML-DSA-87, so a host stores the key's 32-byte seed encrypted and
+     * answers through
+     * [`sign_with_composite_seed`](crate::bridge::sign_with_composite_seed)
+     * and [`composite_public_key`](crate::bridge::composite_public_key)
+     * (§17.8).
+     */
+    func signComposite(keyId: String, message: Data, context: String) async throws  -> Data
     
     /**
      * Return the type and public key of `key_id` as a [`CustodyPublicKey`].
      *
      * The bridge types the key by `key_type` alone and requires exactly that
-     * type's length: 32 bytes (`"ed25519"`), the 33-byte
-     * compressed SEC1 point (P-256 signing and key event), the 65-byte
+     * type's length: 32 bytes (`"ed25519"`), the 2,689-byte composite
+     * encoding (composite signing), the 65-byte
      * uncompressed SEC1 point (HPKE P-256), or the 1,665-byte KEM encoding
      * (HPKE MLKEM1024-P384). A length that does not match the stated type,
      * or an invalid point, is an error, and the bridge binds nothing. The bridge asks this for every key id it has not yet
@@ -19868,18 +20358,6 @@ public protocol KeyCustodyProvider: AnyObject, Sendable {
      * that key is destroyed.
      */
     func generateKeypair(keyType: CustodyKeyType, role: CustodyKeyRole) async throws  -> String
-    
-    /**
-     * Perform Diffie-Hellman key agreement.
-     *
-     * `key_id` — the HPKE P-256 key handle.
-     * `peer_public` — the 65-byte uncompressed SEC1 peer point (validated
-     * on-curve by the bridge before this call).
-     *
-     * Returns the 32-byte shared secret. The private key never leaves the
-     * custody boundary.
-     */
-    func dhAgree(keyId: String, peerPublic: Data) async throws  -> Data
     
     /**
      * Decapsulate an MLKEM1024-P384 `enc` (ADR-073 decision 7).
@@ -20021,6 +20499,53 @@ fileprivate struct UniffiCallbackInterfaceKeyCustodyProvider {
             )
             uniffiOutReturn.pointee = uniffiForeignFuture
         },
+        signComposite: { (
+            uniffiHandle: UInt64,
+            keyId: RustBuffer,
+            message: RustBuffer,
+            context: RustBuffer,
+            uniffiFutureCallback: @escaping UniffiForeignFutureCompleteRustBuffer,
+            uniffiCallbackData: UInt64,
+            uniffiOutReturn: UnsafeMutablePointer<UniffiForeignFuture>
+        ) in
+            let makeCall = {
+                () async throws -> Data in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceKeyCustodyProvider.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try await uniffiObj.signComposite(
+                     keyId: try FfiConverterString.lift(keyId),
+                     message: try FfiConverterData.lift(message),
+                     context: try FfiConverterString.lift(context)
+                )
+            }
+
+            let uniffiHandleSuccess = { (returnValue: Data) in
+                uniffiFutureCallback(
+                    uniffiCallbackData,
+                    UniffiForeignFutureStructRustBuffer(
+                        returnValue: FfiConverterData.lower(returnValue),
+                        callStatus: RustCallStatus()
+                    )
+                )
+            }
+            let uniffiHandleError = { (statusCode, errorBuf) in
+                uniffiFutureCallback(
+                    uniffiCallbackData,
+                    UniffiForeignFutureStructRustBuffer(
+                        returnValue: RustBuffer.empty(),
+                        callStatus: RustCallStatus(code: statusCode, errorBuf: errorBuf)
+                    )
+                )
+            }
+            let uniffiForeignFuture = uniffiTraitInterfaceCallAsyncWithError(
+                makeCall: makeCall,
+                handleSuccess: uniffiHandleSuccess,
+                handleError: uniffiHandleError,
+                lowerError: FfiConverterTypeScpError_lower
+            )
+            uniffiOutReturn.pointee = uniffiForeignFuture
+        },
         getPublicKey: { (
             uniffiHandle: UInt64,
             keyId: RustBuffer,
@@ -20129,51 +20654,6 @@ fileprivate struct UniffiCallbackInterfaceKeyCustodyProvider {
                     uniffiCallbackData,
                     UniffiForeignFutureStructRustBuffer(
                         returnValue: FfiConverterString.lower(returnValue),
-                        callStatus: RustCallStatus()
-                    )
-                )
-            }
-            let uniffiHandleError = { (statusCode, errorBuf) in
-                uniffiFutureCallback(
-                    uniffiCallbackData,
-                    UniffiForeignFutureStructRustBuffer(
-                        returnValue: RustBuffer.empty(),
-                        callStatus: RustCallStatus(code: statusCode, errorBuf: errorBuf)
-                    )
-                )
-            }
-            let uniffiForeignFuture = uniffiTraitInterfaceCallAsyncWithError(
-                makeCall: makeCall,
-                handleSuccess: uniffiHandleSuccess,
-                handleError: uniffiHandleError,
-                lowerError: FfiConverterTypeScpError_lower
-            )
-            uniffiOutReturn.pointee = uniffiForeignFuture
-        },
-        dhAgree: { (
-            uniffiHandle: UInt64,
-            keyId: RustBuffer,
-            peerPublic: RustBuffer,
-            uniffiFutureCallback: @escaping UniffiForeignFutureCompleteRustBuffer,
-            uniffiCallbackData: UInt64,
-            uniffiOutReturn: UnsafeMutablePointer<UniffiForeignFuture>
-        ) in
-            let makeCall = {
-                () async throws -> Data in
-                guard let uniffiObj = try? FfiConverterCallbackInterfaceKeyCustodyProvider.handleMap.get(handle: uniffiHandle) else {
-                    throw UniffiInternalError.unexpectedStaleHandle
-                }
-                return try await uniffiObj.dhAgree(
-                     keyId: try FfiConverterString.lift(keyId),
-                     peerPublic: try FfiConverterData.lift(peerPublic)
-                )
-            }
-
-            let uniffiHandleSuccess = { (returnValue: Data) in
-                uniffiFutureCallback(
-                    uniffiCallbackData,
-                    UniffiForeignFutureStructRustBuffer(
-                        returnValue: FfiConverterData.lower(returnValue),
                         callStatus: RustCallStatus()
                     )
                 )
@@ -21703,6 +22183,30 @@ fileprivate struct FfiConverterOptionTypeDataProvenance: FfiConverterRustBuffer 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeInvocationCaveats: FfiConverterRustBuffer {
+    typealias SwiftType = InvocationCaveats?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeInvocationCaveats.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeInvocationCaveats.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeOutletCostDefinition: FfiConverterRustBuffer {
     typealias SwiftType = OutletCostDefinition?
 
@@ -21799,6 +22303,30 @@ fileprivate struct FfiConverterOptionTypePushRelayFailure: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeRateWindow: FfiConverterRustBuffer {
+    typealias SwiftType = RateWindow?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeRateWindow.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeRateWindow.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeReliabilityScoreRecord: FfiConverterRustBuffer {
     typealias SwiftType = ReliabilityScoreRecord?
 
@@ -21863,6 +22391,30 @@ fileprivate struct FfiConverterOptionTypeFfiNat: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiNat.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeOutletKind: FfiConverterRustBuffer {
+    typealias SwiftType = OutletKind?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeOutletKind.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeOutletKind.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -22422,7 +22974,7 @@ public func uniffiForeignFutureHandleCountScp() -> Int {
 }
 /**
  * Opens an HPKE-sealed broadcast key (§5.14.2) using a software-held 32-byte
- * DHKEM(P-256) wrapping scalar, returning the raw 32-byte AES-256 broadcast key.
+ * MLKEM1024-P384 wrapping seed, returning the raw 32-byte AES-256 broadcast key.
  *
  * Pure crypto — no `SCP` instance state. `sealed_json` is the JSON returned by
  * [`Scp::broadcast_handle_key_request`] on grant; `wrapping_secret` is the
@@ -22439,6 +22991,26 @@ public func broadcastOpenKey(sealedJson: String, wrappingSecret: Data)throws  ->
     uniffi_scp_ffi_uniffi_fn_func_broadcast_open_key(
         FfiConverterString.lower(sealedJson),
         FfiConverterData.lower(wrappingSecret),$0
+    )
+})
+}
+/**
+ * The 2,689-byte public key of the composite signing key whose 32-byte seed
+ * is `seed`.
+ *
+ * A host that stores the seed answers `get_public_key` with it
+ * (`17-persistence-and-storage.md` §17.8). Wraps
+ * `scp_ffi_common::callback_custody::composite_public_key_for_host`, as the
+ * `PyO3` and napi-rs exports of the same name do.
+ *
+ * # Errors
+ *
+ * A custody error when `seed` is not 32 bytes or is all zero.
+ */
+public func compositePublicKey(seed: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
+    uniffi_scp_ffi_uniffi_fn_func_composite_public_key(
+        FfiConverterData.lower(seed),$0
     )
 })
 }
@@ -23074,6 +23646,27 @@ public func scpidChallenge(audience: String, ttlSeconds: UInt64)throws  -> Strin
 })
 }
 /**
+ * The 4,732-byte signature field of the composite key whose seed is `seed`
+ * over the whole `message` under the §9.5 context string `context`.
+ *
+ * A host with no composite signer answers `sign_composite` with it
+ * (`09-security-model.md` §9.5.1).
+ *
+ * # Errors
+ *
+ * A custody error for a malformed seed, a context string §9.5 does not
+ * register, or the recovery context.
+ */
+public func signWithCompositeSeed(seed: Data, message: Data, context: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
+    uniffi_scp_ffi_uniffi_fn_func_sign_with_composite_seed(
+        FfiConverterData.lower(seed),
+        FfiConverterData.lower(message),
+        FfiConverterString.lower(context),$0
+    )
+})
+}
+/**
  * Classifies an offline duration into the appropriate recovery tier.
  *
  * Returns `"short"`, `"extended"`, or `"long"`.
@@ -23135,6 +23728,42 @@ public func templateGetParams(templateId: String, creatorDid: String, epochReten
 })
 }
 /**
+ * Whether `signature` is a 4,732-byte composite signature field over
+ * `message` under the §9.5 context string `context` and the 2,689-byte
+ * composite `public_key` (`09-security-model.md` §9.5.1).
+ *
+ * # Errors
+ *
+ * `SCP-VALID-7005` when `public_key` is not a composite public key,
+ * `context` is not a registered context string, or `signature` is not a
+ * signature field.
+ */
+public func testingCompositeVerify(publicKey: Data, message: Data, context: String, signature: Data)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
+    uniffi_scp_ffi_uniffi_fn_func_testing_composite_verify(
+        FfiConverterData.lower(publicKey),
+        FfiConverterData.lower(message),
+        FfiConverterString.lower(context),
+        FfiConverterData.lower(signature),$0
+    )
+})
+}
+/**
+ * A fresh key-event seed of `kind` (`"composite"` or `"recovery"`), held in
+ * Rust memory.
+ *
+ * # Errors
+ *
+ * A custody error for an unknown kind or a failed random source.
+ */
+public func testingKeyEventSeedGenerate(kind: String)throws  -> TestingKeyEventSeed  {
+    return try  FfiConverterTypeTestingKeyEventSeed_lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
+    uniffi_scp_ffi_uniffi_fn_func_testing_key_event_seed_generate(
+        FfiConverterString.lower(kind),$0
+    )
+})
+}
+/**
  * Encapsulates a fresh shared secret to the 1,665-byte MLKEM1024-P384
  * `host_public` (ADR-073 decision 7), so a test checks a host's
  * `decapsulate` against an oracle that is not the host's own helper.
@@ -23147,46 +23776,6 @@ public func testingMlkem1024p384Encapsulate(hostPublic: Data)throws  -> TestingM
     return try  FfiConverterTypeTestingMlKemEncapsulation_lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
     uniffi_scp_ffi_uniffi_fn_func_testing_mlkem1024p384_encapsulate(
         FfiConverterData.lower(hostPublic),$0
-    )
-})
-}
-/**
- * The P-256 ECDH shared secret of `peer_scalar` and `host_public`.
- *
- * It is the 32-byte x-coordinate of the private scalar `peer_scalar` times
- * the 65-byte uncompressed point `host_public`: the value a host's
- * `dh_agree` must return when handed `peer_scalar`'s public point
- * (RFC 9180 §7.1.1 `DH`).
- *
- * # Errors
- *
- * `SCP-VALID-7005` when `peer_scalar` is not a 32-byte scalar in
- * `[1, n − 1]` or `host_public` is not a valid 65-byte uncompressed point.
- */
-public func testingP256Ecdh(peerScalar: Data, hostPublic: Data)throws  -> Data  {
-    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
-    uniffi_scp_ffi_uniffi_fn_func_testing_p256_ecdh(
-        FfiConverterData.lower(peerScalar),
-        FfiConverterData.lower(hostPublic),$0
-    )
-})
-}
-/**
- * Whether `signature` is a §9.5.1 signature over the 32-byte `digest` under
- * `public_key` (33- or 65-byte SEC1): exactly 64 bytes, low `s`, and a valid
- * ECDSA equation with no second hash.
- *
- * # Errors
- *
- * `SCP-VALID-7005` when `public_key` is not a valid P-256 point or `digest`
- * is not 32 bytes.
- */
-public func testingP256VerifyStrict(publicKey: Data, digest: Data, signature: Data)throws  -> Bool  {
-    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
-    uniffi_scp_ffi_uniffi_fn_func_testing_p256_verify_strict(
-        FfiConverterData.lower(publicKey),
-        FfiConverterData.lower(digest),
-        FfiConverterData.lower(signature),$0
     )
 })
 }
@@ -23213,6 +23802,24 @@ public func testingShareDidResolver(source: Scp, target: Scp)throws   {try rustC
         FfiConverterTypeScp_lower(target),$0
     )
 }
+}
+/**
+ * The signature of `seed` over the whole §9.5.1 `preimage` under the §9.5
+ * context string `context`.
+ *
+ * # Errors
+ *
+ * A custody error for an unregistered context or one the seed's kind does
+ * not sign under.
+ */
+public func testingSignKeyEvent(seed: TestingKeyEventSeed, preimage: Data, context: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
+    uniffi_scp_ffi_uniffi_fn_func_testing_sign_key_event(
+        FfiConverterTypeTestingKeyEventSeed_lower(seed),
+        FfiConverterData.lower(preimage),
+        FfiConverterString.lower(context),$0
+    )
+})
 }
 /**
  * Queries a trust score for the given DID in the given context.
@@ -23298,7 +23905,10 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_func_broadcast_open_key() != 2915) {
+    if (uniffi_scp_ffi_uniffi_checksum_func_broadcast_open_key() != 7894) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_func_composite_public_key() != 28660) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_func_configure_sqlite_page_cache() != 10064) {
@@ -23385,7 +23995,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_func_metadata_record_to_json() != 58960) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_func_mlkem1024p384_decapsulate() != 33367) {
+    if (uniffi_scp_ffi_uniffi_checksum_func_mlkem1024p384_decapsulate() != 30956) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_func_mlkem1024p384_public_key() != 10924) {
@@ -23418,6 +24028,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_func_scpid_challenge() != 19241) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_scp_ffi_uniffi_checksum_func_sign_with_composite_seed() != 58702) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_scp_ffi_uniffi_checksum_func_sync_classify_offline() != 59370) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23430,16 +24043,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_func_template_get_params() != 33281) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_scp_ffi_uniffi_checksum_func_testing_composite_verify() != 58661) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_func_testing_key_event_seed_generate() != 22504) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_scp_ffi_uniffi_checksum_func_testing_mlkem1024p384_encapsulate() != 15239) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_func_testing_p256_ecdh() != 58120) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_scp_ffi_uniffi_checksum_func_testing_p256_verify_strict() != 11979) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_scp_ffi_uniffi_checksum_func_testing_share_did_resolver() != 47411) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_func_testing_sign_key_event() != 9428) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_func_trust_query_score() != 58685) {
@@ -23547,7 +24163,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_broadcast_block_subscriber() != 22466) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_broadcast_handle_key_request() != 41519) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_broadcast_handle_key_request() != 24485) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_broadcast_is_subscriber() != 4444) {
@@ -23607,7 +24223,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_join() != 13120) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_join_from_welcome() != 18752) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_join_from_welcome() != 54674) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_leave() != 21568) {
@@ -23832,7 +24448,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke() != 47804) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke_cross_context_saga() != 63936) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke_cross_context_saga() != 61416) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_list() != 24583) {
@@ -24006,13 +24622,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_trust_verify_attestation() != 54259) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_delegate() != 59265) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_delegate() != 53522) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_evaluate() != 17617) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_mint() != 2465) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_mint() != 58321) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_revoke() != 47372) {
@@ -24030,19 +24646,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_testingcallbackcustody_destroy_key() != 53206) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_testingcallbackcustody_dh_agree() != 50852) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_scp_ffi_uniffi_checksum_method_testingcallbackcustody_generate_keypair() != 1434) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_testingcallbackcustody_public_key() != 64484) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_testingcallbackcustody_public_key() != 32190) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_testingcallbackcustody_reopen() != 60486) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_testingcallbackcustody_sign() != 17590) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_testingcallbackcustody_sign() != 17464) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_method_testingcallbackcustody_sign_composite() != 61768) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_method_testingkeyeventseed_kind() != 36076) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_method_testingkeyeventseed_public_key() != 42518) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_transportmanager_adapter_count() != 31835) {
@@ -24102,19 +24724,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_deviceattestationprovider_assert_request() != 50940) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_sign() != 25409) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_sign() != 32978) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_get_public_key() != 27053) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_sign_composite() != 45850) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_destroy_key() != 48628) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_get_public_key() != 23186) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_generate_keypair() != 28522) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_destroy_key() != 59607) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_dh_agree() != 28036) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_generate_keypair() != 54594) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_decapsulate() != 21487) {

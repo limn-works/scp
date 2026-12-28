@@ -29,6 +29,7 @@ import uniffi.scp.CustodyKeyRole
 import uniffi.scp.CustodyKeyType
 import uniffi.scp.KeyCustodyProvider as BridgeProvider
 import uniffi.scp.ScpException as BridgeException
+import uniffi.scp.testingCompositeVerify
 import uniffi.scp.testingMlkem1024p384Encapsulate
 
 /** Decodes lowercase hex. */
@@ -36,6 +37,12 @@ private fun unhex(text: String): ByteArray =
     ByteArray(text.length / 2) { text.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 
 private fun ByteArray.hex(): String = joinToString("") { "%02x".format(it) }
+
+/** Whether [needle] occurs as a contiguous run in this array. */
+private fun ByteArray.containsRun(needle: ByteArray): Boolean =
+    needle.isNotEmpty() && (0..size - needle.size).any { start ->
+        needle.indices.all { this[start + it] == needle[it] }
+    }
 
 /** The `uniffi.scp.ScpException.Crypto` [block] throws; fails when it throws nothing else. */
 private suspend fun cryptoError(block: suspend () -> Unit): BridgeException.Crypto {
@@ -119,7 +126,7 @@ class UniffiKeyCustodyTest {
     fun `generateKeypair returns canonical decimal u64 ids`() {
         runTest {
             repeat(16) {
-                for (type in listOf(CustodyKeyType.ED25519, CustodyKeyType.HPKE_P256)) {
+                for (type in CustodyKeyType.entries) {
                     val id = provider.generateKeypair(type, CustodyKeyRole.OPERATIONAL)
                     assertEquals(id, id.toULong().toString(), "id $id is not canonical decimal u64")
                 }
@@ -148,19 +155,130 @@ class UniffiKeyCustodyTest {
         }
     }
 
+    /**
+     * A composite signing key reports its type, role and 2,689-byte public key, signs the whole
+     * message into a 4,732-byte field that the bridge's verifier accepts under that key and the
+     * context given (and refuses under another message or context), keeps only its seed sealed
+     * under its own Keystore key across a new custody instance, and is gone, Keystore key
+     * included, after destroy. Fails if the adapter signs with another key, drops the context,
+     * stores the seed unsealed, or keeps its seed or Keystore key after destroy.
+     */
     @Test
-    fun `operational HPKE P-256 keys report their role and agree`() {
+    fun `a composite key signs a verifiable field, survives a new instance and is destroyed`() {
         runTest {
-            val alice = provider.generateKeypair(CustodyKeyType.HPKE_P256, CustodyKeyRole.OPERATIONAL)
-            val bob = provider.generateKeypair(CustodyKeyType.HPKE_P256, CustodyKeyRole.OPERATIONAL)
-            val alicePublic = provider.getPublicKey(alice)
-            val bobPublic = provider.getPublicKey(bob)
-            assertEquals(CustodyKeyType.HPKE_P256, alicePublic.keyType)
-            assertEquals(CustodyKeyRole.OPERATIONAL, alicePublic.role)
+            val id = provider.generateKeypair(CustodyKeyType.COMPOSITE_SIGNING, CustodyKeyRole.IDENTITY)
+            val reported = provider.getPublicKey(id)
+            assertEquals(CustodyKeyType.COMPOSITE_SIGNING, reported.keyType)
+            assertEquals(CustodyKeyRole.IDENTITY, reported.role)
+            assertEquals(2689, reported.publicKey.size)
+            assertEquals("software", provider.custodyType(id))
+            val stored = prefs.getString("scp.composite-signing.$id", null)
+            assertEquals(12 + 32 + 16, java.util.Base64.getDecoder().decode(stored).size)
+            assertTrue(keystore.containsAlias("scp.composite-signing.$id"))
 
-            val aliceShared = provider.dhAgree(alice, bobPublic.publicKey)
-            assertArrayEquals(aliceShared, provider.dhAgree(bob, alicePublic.publicKey))
-            assertEquals(32, aliceShared.size)
+            val message = "composite custody round trip".toByteArray()
+            for (context in listOf("", "SCP-ACTIVE-SIGNATURE-V1", "SCP-HOST-SIGNATURE-V1")) {
+                val field = provider.signComposite(id, message, context)
+                assertEquals(4732, field.size)
+                assertTrue(testingCompositeVerify(reported.publicKey, message, context, field), context)
+                assertFalse(testingCompositeVerify(reported.publicKey, message + 0, context, field), context)
+            }
+            val active = provider.signComposite(id, message, "SCP-ACTIVE-SIGNATURE-V1")
+            assertFalse(testingCompositeVerify(reported.publicKey, message, "SCP-HOST-SIGNATURE-V1", active))
+
+            val reopened = UniffiKeyCustody(AndroidKeyCustody.create(prefs, keystore))
+            assertEquals(CustodyKeyRole.IDENTITY, reopened.getPublicKey(id).role)
+            assertArrayEquals(reported.publicKey, reopened.getPublicKey(id).publicKey)
+            val afterRestart = reopened.signComposite(id, message, "SCP-ACTIVE-SIGNATURE-V1")
+            assertTrue(testingCompositeVerify(reported.publicKey, message, "SCP-ACTIVE-SIGNATURE-V1", afterRestart))
+
+            provider.destroyKey(id)
+            assertFalse(prefs.contains("scp.composite-signing.$id"))
+            assertFalse(keystore.containsAlias("scp.composite-signing.$id"))
+            assertEquals(
+                "SCP-CRYPTO-4006",
+                cryptoError { provider.signComposite(id, message, "SCP-ACTIVE-SIGNATURE-V1") }.code,
+            )
+            assertEquals("SCP-CRYPTO-4006", cryptoError { provider.getPublicKey(id) }.code)
+            assertEquals("in_memory", provider.custodyType(id))
+        }
+    }
+
+    /**
+     * The bridge's callback custody mints a composite key through the adapter and signs through
+     * `signComposite`; the bridge checks each field under the key the adapter reported before it
+     * returns it, and a bridge reopened around a new adapter over the same stores still signs.
+     */
+    @Test
+    fun `the bridge mints and signs with a composite key through the adapter, also after a reopen`() {
+        runTest {
+            val bridge = uniffi.scp.TestingCallbackCustody(provider)
+            val id = bridge.generateKeypair(CustodyKeyType.COMPOSITE_SIGNING)
+            val publicKey = bridge.publicKey(id)
+            assertArrayEquals(provider.getPublicKey(id).publicKey, publicKey)
+            val message = "through the bridge".toByteArray()
+            val field = bridge.signComposite(id, message, "SCP-ACTIVE-SIGNATURE-V1")
+            assertTrue(testingCompositeVerify(publicKey, message, "SCP-ACTIVE-SIGNATURE-V1", field))
+
+            val reopened = bridge.reopen(UniffiKeyCustody(AndroidKeyCustody.create(prefs, keystore)))
+            val again = reopened.signComposite(id, message, "")
+            assertTrue(testingCompositeVerify(publicKey, message, "", again))
+            reopened.destroyKey(id)
+            assertFalse(prefs.contains("scp.composite-signing.$id"))
+        }
+    }
+
+    /**
+     * A context string §9.5 does not register is refused by the bridge helper with its typed
+     * error, and no field is returned.
+     */
+    @Test
+    fun `signComposite refuses an unregistered context`() {
+        runTest {
+            val id = provider.generateKeypair(CustodyKeyType.COMPOSITE_SIGNING, CustodyKeyRole.OPERATIONAL)
+            val error = cryptoError { provider.signComposite(id, byteArrayOf(1), "SCP-NOT-A-CONTEXT") }
+            assertTrue(error.code.startsWith("SCP-"), error.code)
+            assertFalse(error.code == "SCP-CRYPTO-4006", "the key exists; the context is what is refused")
+        }
+    }
+
+    /**
+     * PQ-011 criterion 6 for the Android adapter. A composite key's preference entry holds its
+     * seed sealed under its own Keystore AES key: the test opens the entry with that key and
+     * the key's additional data to prove it is the seal of the seed behind the reported public
+     * key, then reads every preference entry the adapter wrote and finds the seed in none, in
+     * raw, Base64 or hex form. Fails if the adapter stores the seed unsealed, or beside its seal.
+     */
+    @Test
+    fun `no stored preference of a composite key holds its seed`() {
+        runTest {
+            val id = provider.generateKeypair(CustodyKeyType.COMPOSITE_SIGNING, CustodyKeyRole.OPERATIONAL)
+            val publicKey = provider.getPublicKey(id).publicKey
+            val name = "scp.composite-signing.$id"
+            val sealed = java.util.Base64.getDecoder().decode(prefs.getString(name, null))
+            val seed = checkNotNull(
+                keystore.openAesGcm(name, "scp-android-custody/composite-signing/$id".toByteArray(), sealed),
+            )
+            assertEquals(32, seed.size)
+            assertArrayEquals(publicKey, uniffi.scp.compositePublicKey(seed), "the entry seals the key's seed")
+
+            val forms = listOf(
+                seed,
+                java.util.Base64.getEncoder().encodeToString(seed).toByteArray(),
+                seed.hex().toByteArray(),
+            )
+            for ((key, value) in prefs.all) {
+                val bytes = listOfNotNull(
+                    (value as? String)?.toByteArray(),
+                    (value as? String)?.let { runCatching { java.util.Base64.getDecoder().decode(it) }.getOrNull() },
+                )
+                for (stored in bytes) {
+                    for (form in forms) {
+                        assertFalse(stored.containsRun(form), "preference $key holds the seed")
+                    }
+                }
+            }
+            seed.fill(0)
         }
     }
 
@@ -204,7 +322,7 @@ class UniffiKeyCustodyTest {
         runTest {
             val id = provider.generateKeypair(CustodyKeyType.HPKE_ML_KEM1024_P384, CustodyKeyRole.OPERATIONAL)
             val enc = testingMlkem1024p384Encapsulate(provider.getPublicKey(id).publicKey).enc
-            for (type in listOf(CustodyKeyType.ED25519, CustodyKeyType.HPKE_P256, CustodyKeyType.P256)) {
+            for (type in listOf(CustodyKeyType.ED25519, CustodyKeyType.COMPOSITE_SIGNING)) {
                 val other = provider.generateKeypair(type, CustodyKeyRole.OPERATIONAL)
                 val error = cryptoError { provider.decapsulate(other, enc) }
                 assertEquals("SCP-CRYPTO-4060", error.code, "$type")
@@ -219,19 +337,20 @@ class UniffiKeyCustodyTest {
             // malformed enc is still SCP-CRYPTO-4076, not SCP-CRYPTO-4006.
             assertEquals("SCP-CRYPTO-4076", cryptoError { provider.decapsulate("12345", untagged) }.code)
             assertEquals("SCP-CRYPTO-4060", cryptoError { provider.sign(id, ByteArray(32)) }.code)
-            assertEquals("SCP-CRYPTO-4060", cryptoError { provider.dhAgree(id, ByteArray(65)) }.code)
+            assertEquals(
+                "SCP-CRYPTO-4060",
+                cryptoError { provider.signComposite(id, ByteArray(32), "SCP-ACTIVE-SIGNATURE-V1") }.code,
+            )
             assertEquals("SCP-CRYPTO-4060", cryptoError { provider.derivePseudonym(id, byteArrayOf(1)) }.code)
         }
     }
 
     @Test
-    fun `dhAgree on an Ed25519 key is refused with SCP-CRYPTO-4060`() {
+    fun `signComposite on an Ed25519 key is refused with SCP-CRYPTO-4060`() {
         runTest {
-            // An Ed25519 key never agrees; the refusal keeps its code across the bridge.
+            // An Ed25519 key never signs a composite field; the refusal keeps its code across the bridge.
             val id = installSeed(unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
-            val error = cryptoError {
-                provider.dhAgree(id, unhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
-            }
+            val error = cryptoError { provider.signComposite(id, byteArrayOf(1), "SCP-ACTIVE-SIGNATURE-V1") }
             assertEquals("SCP-CRYPTO-4060", error.code)
         }
     }
@@ -279,12 +398,11 @@ class UniffiKeyCustodyTest {
     fun `every keyed member throws SCP-CRYPTO-4006 for an unknown id`() {
         runTest {
             val unknown = "12345"
-            val peer = ByteArray(32) { 9 }
             val calls: List<Pair<String, suspend () -> Unit>> = listOf(
                 "sign" to { provider.sign(unknown, byteArrayOf(1)) },
                 "getPublicKey" to { provider.getPublicKey(unknown) },
                 "destroyKey" to { provider.destroyKey(unknown) },
-                "dhAgree" to { provider.dhAgree(unknown, peer) },
+                "signComposite" to { provider.signComposite(unknown, byteArrayOf(1), "SCP-ACTIVE-SIGNATURE-V1") },
                 // A well-formed tag, so the enc passes the pre-check and the key lookup refuses.
                 "decapsulate" to { provider.decapsulate(unknown, ByteArray(1665).also { it[1568] = 0x04 }) },
                 "derivePseudonym" to { provider.derivePseudonym(unknown, byteArrayOf(1)) },
@@ -313,7 +431,7 @@ class UniffiKeyCustodyTest {
     @Test
     fun `an Android error keeps its code and cause`() {
         runTest {
-            val id = provider.generateKeypair(CustodyKeyType.HPKE_P256, CustodyKeyRole.OPERATIONAL)
+            val id = provider.generateKeypair(CustodyKeyType.COMPOSITE_SIGNING, CustodyKeyRole.OPERATIONAL)
             val error = cryptoError { provider.sign(id, byteArrayOf(1)) }
             assertEquals("SCP-CRYPTO-4060", error.code)
             assertTrue(error.cause is ScpException)

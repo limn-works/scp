@@ -31,12 +31,12 @@ import type {
 } from "../src/scp";
 import { p256SoftwarePseudonymPoint, SCP } from "../src/scp";
 import {
-  ECDH_VECTOR_PUBLIC_I,
-  ECDH_VECTOR_PUBLIC_R,
-  ECDH_VECTOR_SCALAR_I,
-  ECDH_VECTOR_SHARED_X,
-  HpkeP256Keys,
-} from "./hpke-p256-keys";
+  COMPOSITE_PUBLIC_KEY_LEN,
+  COMPOSITE_SIGNATURE_LEN,
+  COMPOSITE_VECTOR_PUBLIC_SHA256,
+  COMPOSITE_VECTOR_SEED,
+  CompositeKeys,
+} from "./host-seed-keys";
 import { napiSuite } from "./napi-guard";
 
 // ---------------------------------------------------------------------------
@@ -74,7 +74,8 @@ async function rejectionCode(p: Promise<unknown>): Promise<string | undefined> {
 }
 
 // ---------------------------------------------------------------------------
-// Real-Ed25519 and real-P-256 custody provider backed by node:crypto
+// Real-Ed25519 custody provider backed by node:crypto, with composite keys
+// held as seeds the SDK helpers run
 // ---------------------------------------------------------------------------
 
 /** A host fault the fixture can inject into its pseudonym results. */
@@ -83,8 +84,8 @@ type PseudonymFault = "legacy32" | "deriveKeyNotFound";
 class CryptoKeychain implements KeyCustodyProvider {
   /** Ed25519 identity seeds. */
   #seeds = new Map<string, Uint8Array>();
-  /** HPKE P-256 keys (the identity wrapping key). */
-  #hpke = new HpkeP256Keys();
+  /** Composite signing keys, held as seeds (spec §17.8). */
+  #composite = new CompositeKeys();
   // Key id -> the role generateKeypair minted it in.
   #roles = new Map<string, CustodyKeyRole>();
   #next = 1;
@@ -95,13 +96,13 @@ class CryptoKeychain implements KeyCustodyProvider {
   }
 
   generateKeypair(keyType: CustodyKeyType, role: CustodyKeyRole): string {
-    if (keyType !== "ed25519" && keyType !== "hpke-p256") {
-      throw new Error(`this keychain holds ed25519 and hpke-p256 keys, not ${keyType}`);
+    if (keyType !== "ed25519" && keyType !== "composite-signing") {
+      throw new Error(`this keychain holds ed25519 and composite-signing keys, not ${keyType}`);
     }
     const kid = String(this.#next++);
     this.#roles.set(kid, role);
-    if (keyType === "hpke-p256") {
-      this.#hpke.generate(kid);
+    if (keyType === "composite-signing") {
+      this.#composite.generate(kid);
       return kid;
     }
     const { privateKey } = crypto.generateKeyPairSync("ed25519");
@@ -132,11 +133,22 @@ class CryptoKeychain implements KeyCustodyProvider {
     return new Uint8Array(crypto.sign(null, Buffer.from(message), this.#keyObject(keyId)));
   }
 
+  signComposite(keyId: string, message: Uint8Array, context: string): Uint8Array {
+    if (this.#composite.has(keyId)) return this.#composite.sign(keyId, message, context);
+    if (this.#seeds.has(keyId)) throw new Error(`key ${keyId} is not a composite-signing key`);
+    throw new KeyNotFoundError(`unknown key id: ${keyId}`);
+  }
+
+  /** Overwrites the seed of composite key `keyId`, as a test pins a vector seed. */
+  pinCompositeSeed(keyId: string, seed: Uint8Array): void {
+    this.#composite.setSeed(keyId, seed);
+  }
+
   getPublicKey(keyId: string): CustodyPublicKey {
-    if (this.#hpke.has(keyId)) {
+    if (this.#composite.has(keyId)) {
       return {
-        keyType: "hpke-p256",
-        publicKey: this.#hpke.publicKey(keyId),
+        keyType: "composite-signing",
+        publicKey: this.#composite.publicKey(keyId),
         role: this.#role(keyId),
       };
     }
@@ -157,20 +169,12 @@ class CryptoKeychain implements KeyCustodyProvider {
 
   destroyKey(keyId: string): void {
     this.#seeds.delete(keyId);
-    this.#hpke.delete(keyId);
+    this.#composite.delete(keyId);
     this.#roles.delete(keyId);
   }
 
-  dhAgree(keyId: string, peerPublic: Uint8Array): Uint8Array {
-    if (!this.#hpke.has(keyId)) {
-      if (this.#seeds.has(keyId)) throw new Error(`key ${keyId} is ed25519; it cannot agree`);
-      throw new KeyNotFoundError(`unknown key id: ${keyId}`);
-    }
-    return this.#hpke.agree(keyId, peerPublic);
-  }
-
   decapsulate(keyId: string): Uint8Array {
-    if (this.#seeds.has(keyId) || this.#hpke.has(keyId)) {
+    if (this.#seeds.has(keyId) || this.#composite.has(keyId)) {
       throw new Error(`key ${keyId} is not an MLKEM1024-P384 key`);
     }
     throw new KeyNotFoundError(`unknown key id: ${keyId}`);
@@ -216,52 +220,54 @@ class CryptoKeychain implements KeyCustodyProvider {
 // Tests
 // ---------------------------------------------------------------------------
 
-// The keychain's hpke-p256 keys are real P-256: agreement is symmetric, and
-// the ECDH it runs reproduces the RFC 5903 §8.1 vector `scp_crypto` pins.
-describe("CryptoKeychain hpke-p256", () => {
-  test("agrees symmetrically and matches the pinned ECDH vector", () => {
-    const keychain = new CryptoKeychain();
-    const a = keychain.generateKeypair("hpke-p256", "operational");
-    const b = keychain.generateKeypair("hpke-p256", "operational");
-    const aPub = keychain.getPublicKey(a);
-    const bPub = keychain.getPublicKey(b);
-    expect(aPub.keyType).toBe("hpke-p256");
-    expect(aPub.publicKey.length).toBe(65);
-    expect(Buffer.from(keychain.dhAgree(a, bPub.publicKey)).toString("hex")).toBe(
-      Buffer.from(keychain.dhAgree(b, aPub.publicKey)).toString("hex"),
-    );
+// The keychain's composite-signing keys are seeds the SDK helpers run: a
+// generated key's public key is its seed's 2,689-byte composite key, §25
+// Vector 158's seed gives that vector's key, and a signature is the 4,732-byte
+// field. These call the native helpers, so they run only with the addon.
+suite.describe("CryptoKeychain composite-signing", () => {
+  describe("CryptoKeychain composite-signing", () => {
+    test("matches §25 Vector 158 and signs a 4,732-byte signature field", () => {
+      const keychain = new CryptoKeychain();
+      const key = keychain.generateKeypair("composite-signing", "operational");
+      const generated = keychain.getPublicKey(key);
+      expect(generated.keyType).toBe("composite-signing");
+      expect(generated.role).toBe("operational");
+      expect(generated.publicKey.length).toBe(COMPOSITE_PUBLIC_KEY_LEN);
 
-    const ecdh = crypto.createECDH("prime256v1");
-    ecdh.setPrivateKey(Buffer.from(ECDH_VECTOR_SCALAR_I, "hex"));
-    expect(ecdh.getPublicKey("hex")).toBe(ECDH_VECTOR_PUBLIC_I);
-    expect(ecdh.computeSecret(Buffer.from(ECDH_VECTOR_PUBLIC_R, "hex")).toString("hex")).toBe(
-      ECDH_VECTOR_SHARED_X,
-    );
-    // The keychain's agreement with the vector's point is the one the
-    // vector's scalar computes against the keychain's point.
-    expect(
-      Buffer.from(keychain.dhAgree(a, Buffer.from(ECDH_VECTOR_PUBLIC_I, "hex"))).toString("hex"),
-    ).toBe(ecdh.computeSecret(Buffer.from(aPub.publicKey)).toString("hex"));
-  });
+      keychain.pinCompositeSeed(key, Buffer.from(COMPOSITE_VECTOR_SEED, "hex"));
+      const vectorPublic = keychain.getPublicKey(key).publicKey;
+      expect(crypto.createHash("sha256").update(vectorPublic).digest("hex")).toBe(
+        COMPOSITE_VECTOR_PUBLIC_SHA256,
+      );
+      const field = keychain.signComposite(
+        key,
+        new Uint8Array(Buffer.from("preimage")),
+        "SCP-ACTIVE-SIGNATURE-V1",
+      );
+      expect(field.length).toBe(COMPOSITE_SIGNATURE_LEN);
+    });
 
-  test("refuses a peer that is not a 65-byte curve point, and an ed25519 key", () => {
-    const keychain = new CryptoKeychain();
-    const a = keychain.generateKeypair("hpke-p256", "operational");
-    const point = Buffer.from(ECDH_VECTOR_PUBLIC_I, "hex");
-    const offCurve = Buffer.from(point);
-    offCurve[64] = (offCurve[64] ?? 0) ^ 1;
-    const bad = [
-      point.subarray(1, 33),
-      point.subarray(1),
-      Buffer.concat([point, Buffer.alloc(1)]),
-      offCurve,
-      Buffer.alloc(65),
-    ];
-    for (const peer of bad) {
-      expect(() => keychain.dhAgree(a, peer)).toThrow();
-    }
-    const ed = keychain.generateKeypair("ed25519", "identity");
-    expect(() => keychain.dhAgree(ed, point)).toThrow();
+    test("refuses an ed25519 key, an unregistered context, and a destroyed key", () => {
+      const keychain = new CryptoKeychain();
+      const key = keychain.generateKeypair("composite-signing", "operational");
+      const ed = keychain.generateKeypair("ed25519", "identity");
+      const message = new Uint8Array(Buffer.from("preimage"));
+      expect(() => keychain.signComposite(ed, message, "SCP-ACTIVE-SIGNATURE-V1")).toThrow(
+        "not a composite-signing key",
+      );
+      let unregistered: unknown;
+      try {
+        keychain.signComposite(key, message, "SCP-NOT-A-REGISTERED-CONTEXT");
+      } catch (err) {
+        unregistered = err;
+      }
+      expect(unregistered).toBeInstanceOf(CryptoError);
+      expect((unregistered as CryptoError).code).toBe("SCP-CRYPTO-4060");
+      keychain.destroyKey(key);
+      expect(() => keychain.signComposite(key, message, "SCP-ACTIVE-SIGNATURE-V1")).toThrow(
+        KeyNotFoundError,
+      );
+    });
   });
 });
 

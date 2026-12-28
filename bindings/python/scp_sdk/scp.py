@@ -134,17 +134,23 @@ __all__ = [
     "SealedInvitation",
     "SqliteStorage",
     "StorageConfig",
+    "composite_public_key",
     "mlkem1024p384_decapsulate",
     "mlkem1024p384_public_key",
     "p256_pseudonym_point",
     "p256_software_pseudonym_point",
+    "sign_with_composite_seed",
 ]
 
 
-CustodyKeyType = Literal["ed25519", "p256", "hpke-p256", "p256-key-event", "hpke-mlkem1024-p384"]
-"""The type of a custody key: Ed25519, ``"p256"`` (ECDSA P-256 signing),
-``"hpke-p256"`` (P-256 ECDH for HPKE), ``"p256-key-event"`` (ECDSA P-256
-that signs only key-event-log changes and custody probes, spec §9.7.4.1) or
+CustodyKeyType = Literal[
+    "ed25519", "composite-signing", "composite-key-event", "hpke-mlkem1024-p384"
+]
+"""The type of a custody key: Ed25519, ``"composite-signing"`` (the composite
+ML-DSA-87 + ECDSA P-384 signing key of ``09-security-model.md`` §9.5),
+``"composite-key-event"`` (a composite key that signs only key events and
+custody probes, §9.7.4.2; a host provider never holds one, and the bridge
+refuses every key-event operation before any host call) or
 ``"hpke-mlkem1024-p384"`` (the MLKEM1024-P384 HPKE KEM, ADR-073 decision 7)."""
 
 CustodyKeyRole = Literal["identity", "operational"]
@@ -233,13 +239,27 @@ class KeyCustodyProvider(Protocol):
     def sign(self, key_id: str, message: bytes) -> bytes:
         """Sign ``message`` under ``key_id``.
 
-        An Ed25519 key returns the 64-byte signature. A ``"p256"`` or
-        ``"p256-key-event"`` key receives a 32-byte digest (§9.5.1, no second
-        hash) and returns raw
-        ``r || s`` (64 bytes) or DER; the bridge normalises it to low-s and
-        verifies it strictly against the key's public key, and any mismatch
-        is an error. A software implementation MUST derive the ECDSA nonce by
-        RFC 6979 with SHA-256; a hardware keystore may use a random nonce.
+        Only an Ed25519 key signs here: it returns the 64-byte signature,
+        which the bridge verifies strictly against the key's public key; any
+        mismatch is an error. A ``"composite-signing"`` key signs through
+        :meth:`sign_composite`.
+        """
+        ...
+
+    def sign_composite(self, key_id: str, message: bytes, context: str) -> bytes:
+        """Sign the whole ``message`` under the ``"composite-signing"`` key ``key_id``.
+
+        Returns the 4,732-byte composite ML-DSA-87 + ECDSA P-384 signature
+        field (``09-security-model.md`` §9.5) over ``message`` under
+        ``context``, the §9.5 registered context string (``""`` for MLS
+        content, ``"SCP-ACTIVE-SIGNATURE-V1"`` and the like). The bridge
+        verifies it under the key's public key before it uses it, and any
+        mismatch is an error. No other key type reaches this method.
+
+        No platform key store runs this composite, so an implementation
+        stores the key's 32-byte seed under its platform store, encrypted
+        (``17-persistence-and-storage.md`` §17.8), and answers through
+        :func:`composite_public_key` and :func:`sign_with_composite_seed`.
         """
         ...
 
@@ -247,9 +267,8 @@ class KeyCustodyProvider(Protocol):
         """Return the :class:`CustodyPublicKey` of ``key_id``.
 
         ``public_key`` is 32
-        bytes for Ed25519, the 33-byte compressed SEC1 point for
-        ``"p256"`` and ``"p256-key-event"``, the 65-byte uncompressed
-        SEC1 point for ``"hpke-p256"``, and the 1,665-byte KEM encoding for
+        bytes for Ed25519, the 2,689-byte composite public key for
+        ``"composite-signing"``, and the 1,665-byte KEM encoding for
         ``"hpke-mlkem1024-p384"``. The bridge rejects a length that does
         not match the stated type. A provider that holds no
         key for ``key_id`` raises :class:`~scp_sdk.errors.KeyNotFoundError`
@@ -272,15 +291,6 @@ class KeyCustodyProvider(Protocol):
         That includes pseudonym derivation under a destroyed identity key,
         which raises key-not-found ``SCP-CRYPTO-4006``
         (``09-security-model.md`` §9.10.4.A).
-        """
-        ...
-
-    def dh_agree(self, key_id: str, peer_public: bytes) -> bytes:
-        """Return the 32-byte shared secret with ``peer_public``.
-
-        Only an ``"hpke-p256"`` key agrees. It receives the 65-byte
-        uncompressed SEC1 peer point, already validated on the curve, and
-        returns the ECDH x-coordinate.
         """
         ...
 
@@ -434,9 +444,10 @@ class SealedInvitation:
     Attributes:
         context_id: Binding hint — the context id the bundle was sealed for.
         creator_did: Binding hint — the creator DID the bundle was sealed by.
-        enc: RFC 9180 HPKE encapsulated key: a 65-byte uncompressed
-            DHKEM(P-256) point (spec 05 §5.12.3.1). The join rejects any other
-            form before it makes a custody call or consumes the KeyPackage.
+        enc: HPKE encapsulated key: the 1,665-byte MLKEM1024-P384
+            encapsulation (spec 09 §9.5, spec 05 §5.12.3.1). The join rejects
+            any other form before it makes a custody call or consumes the
+            KeyPackage.
         ciphertext: RFC 9180 HPKE ciphertext (``ct = ciphertext || tag``) of
             the serialized, signed ``ActorInvitationBundle``. Opaque bytes.
     """
@@ -529,6 +540,46 @@ def p256_software_pseudonym_point(
         return fn(ikm, context_id, epoch)
     except OverflowError:
         raise
+    except Exception as exc:
+        raise _coded_bridge_error(exc) from _bridge_cause(exc)
+
+
+def composite_public_key(seed: bytes | bytearray) -> bytes:
+    """Return the 2,689-byte composite public key of a 32-byte composite signing key ``seed``.
+
+    For a custody provider's :meth:`KeyCustodyProvider.get_public_key` on a
+    ``"composite-signing"`` key (``09-security-model.md`` §9.5 "Keys from
+    seeds", ``17-persistence-and-storage.md`` §17.8). A host that must wipe
+    ``seed`` passes it as a ``bytearray`` and clears it after the call.
+
+    Raises:
+        CryptoError: ``SCP-CRYPTO-4060`` when ``seed`` is not 32 bytes or is
+            all zero.
+    """
+    fn = _native_mod().composite_public_key
+    try:
+        return fn(seed)
+    except Exception as exc:
+        raise _coded_bridge_error(exc) from _bridge_cause(exc)
+
+
+def sign_with_composite_seed(seed: bytes | bytearray, message: bytes, context: str) -> bytes:
+    """Return the 4,732-byte composite signature field of ``seed`` over ``message``.
+
+    For a custody provider's :meth:`KeyCustodyProvider.sign_composite`
+    (``09-security-model.md`` §9.5.1): the whole ``message`` is signed under
+    the §9.5 registered context string ``context``. The expanded key lives
+    only for this call. A host that must wipe ``seed`` passes it as a
+    ``bytearray`` and clears it after the call.
+
+    Raises:
+        CryptoError: ``SCP-CRYPTO-4060`` for a malformed seed, a context
+            string §9.5 does not register, or the recovery context, which
+            belongs to SLH-DSA.
+    """
+    fn = _native_mod().sign_with_composite_seed
+    try:
+        return fn(seed, message, context)
     except Exception as exc:
         raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
@@ -1828,8 +1879,8 @@ class SCP:
 
         Raises:
             Exception: If the joiner is not locally custodied, the sealed bundle
-                fails to open or authenticate, the ``enc`` is not a 65-byte
-                uncompressed P-256 point, the
+                fails to open or authenticate, the ``enc`` is not a 1,665-byte
+                MLKEM1024-P384 encapsulation, the
                 reservation id is malformed, or the spawn fails (bad/duplicate
                 Welcome, single-use replay, first-writer-wins collision, or
                 fail-closed persist failure).
@@ -2280,8 +2331,8 @@ class SCP:
         """Delegate to ``_scp_core.SCP.broadcast_handle_key_request``.
 
         Seals the author's current broadcast key to the requester's
-        ``wrapping_pubkey``, a 65-byte uncompressed DHKEM(P-256) point (HPKE,
-        spec §5.14.2, §9.5); any other length or an invalid point raises
+        ``wrapping_pubkey``, a 1,665-byte MLKEM1024-P384 public key (HPKE,
+        spec §5.14.2, §9.5); any other length or an invalid key raises
         ``ValidationError`` with code ``SCP-VALID-7007``. Returns the JSON of a
         sealed broadcast key on grant, or ``None`` on deny (§5.14.8 — a denied
         requester receives no key material). The subscriber opens the returned
@@ -2300,12 +2351,13 @@ class SCP:
         """Delegate to ``_scp_core.SCP.broadcast_open_key``.
 
         Opens an HPKE-sealed broadcast key (spec §5.14.2) using the
-        subscriber's 32-byte DHKEM(P-256) ``wrapping_secret`` scalar, returning the raw
+        subscriber's 32-byte MLKEM1024-P384 ``wrapping_secret`` seed, returning the raw
         32-byte AES-256 broadcast key. ``sealed_json`` is the JSON returned by
         :meth:`broadcast_handle_key_request` on grant. Pure crypto — invoked as
         a static method on the native ``SCP`` class via the instance handle.
         Raises ``ValidationError`` with ``SCP-VALID-7002`` for malformed JSON or
-        ``SCP-VALID-7007`` for a secret that is not 32 bytes, and
+        ``SCP-VALID-7007`` for a seed that is not 32 bytes or that §9.5
+        refuses, and
         ``ContextError`` with ``SCP-CTX-2023`` if the HPKE open fails.
         """
         return await asyncio.to_thread(

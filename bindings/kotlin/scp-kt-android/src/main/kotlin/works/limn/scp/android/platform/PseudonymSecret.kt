@@ -1,29 +1,18 @@
 // PseudonymSecret.kt — the §9.10.4.A pseudonym secret and §9.10.4 context seed for
 // AndroidKeyCustody, and the Android Keystore operations AndroidKeyCustody uses.
 //
-// Provenance: spec §9.10.4 (context seed), §9.10.4.A (pseudonym secret), spec 09 §9.5 (P-256
-// keys), ADR-027.
+// Provenance: spec §9.10.4 (context seed), §9.10.4.A (pseudonym secret), spec 17 §17.8 (sealed
+// seeds), ADR-027.
 
 package works.limn.scp.android.platform
 
-import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
-import androidx.annotation.RequiresApi
-import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
-import java.security.KeyStoreException
-import java.security.PrivateKey
-import java.security.PublicKey
-import java.security.Signature
-import java.security.interfaces.ECPublicKey
-import java.security.spec.ECGenParameterSpec
 import java.security.spec.NamedParameterSpec
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
-import javax.crypto.KeyAgreement
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
@@ -63,8 +52,8 @@ internal object PseudonymSecret {
 
 /**
  * The Android Keystore operations [AndroidKeyCustody] uses: the Ed25519 identity key and its
- * HMAC-SHA256 pseudonym secret, the P-256 signing and agreement keys, and the AES-256-GCM key
- * that seals each MLKEM1024-P384 seed. [androidKeystoreKeys]
+ * HMAC-SHA256 pseudonym secret, and the AES-256-GCM key that seals each composite signing and
+ * MLKEM1024-P384 seed (spec 17 §17.8). [androidKeystoreKeys]
  * returns the production implementation; JVM tests substitute a fake to run those paths without
  * a device. A member lets a Keystore failure escape as the original exception, and
  * [AndroidKeyCustody] reports it as `SCP-CRYPTO-4060`.
@@ -87,36 +76,6 @@ internal interface KeystoreKeys {
 
     /** Deletes the entry at [alias]; a missing entry is not an error. */
     fun deleteEntry(alias: String)
-
-    /**
-     * Generates a non-exportable P-256 signing key at [alias], authorised for `DIGEST_NONE` so
-     * that it signs the bridge's 32-byte digest as given, usable without user authentication.
-     */
-    fun generateP256Signing(alias: String)
-
-    /** Generates a non-exportable P-256 key-agreement key (`PURPOSE_AGREE_KEY`, API 31+) at [alias]. */
-    fun generateP256Agreement(alias: String)
-
-    /** The public key of the P-256 key at [alias], from its certificate, or `null` when [alias] is absent. */
-    fun p256PublicKey(alias: String): ECPublicKey?
-
-    /**
-     * The `NONEwithECDSA` signature of the P-256 key at [alias] over [digest], DER-encoded as
-     * Keystore returns it, or `null` when [alias] is absent.
-     */
-    fun signP256Digest(alias: String, digest: ByteArray): ByteArray?
-
-    /**
-     * The ECDH shared secret (the agreed point's x-coordinate) of the P-256 key at [alias] and
-     * [peer], or `null` when [alias] is absent.
-     */
-    fun agreeP256(alias: String, peer: PublicKey): ByteArray?
-
-    /**
-     * Whether `KeyInfo` places the key at [alias] in secure hardware, as [isSecureLevel] decides.
-     * A missing alias or an unreadable `KeyInfo` throws; it never reads as either answer.
-     */
-    fun insideSecureHardware(alias: String): Boolean
 
     /**
      * Generates a non-exportable AES-256-GCM key at [alias], usable without user authentication,
@@ -183,64 +142,6 @@ private class AndroidKeystoreKeys : KeystoreKeys {
 
     override fun deleteEntry(alias: String) = keyStore().deleteEntry(alias)
 
-    override fun generateP256Signing(alias: String) {
-        val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
-            .setAlgorithmParameterSpec(ECGenParameterSpec(P256_CURVE))
-            // The bridge passes the 32-byte SHA-256 digest; DIGEST_NONE signs it as given, where
-            // DIGEST_SHA256 would hash it a second time.
-            .setDigests(KeyProperties.DIGEST_NONE)
-            .setUserAuthenticationRequired(false) // SCP signs in the background
-            .build()
-        KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER).apply {
-            initialize(spec)
-            generateKeyPair()
-        }
-    }
-
-    @RequiresApi(Build.VERSION_CODES.S)
-    override fun generateP256Agreement(alias: String) {
-        val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_AGREE_KEY)
-            .setAlgorithmParameterSpec(ECGenParameterSpec(P256_CURVE))
-            .setUserAuthenticationRequired(false) // SCP agrees in the background
-            .build()
-        KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, PROVIDER).apply {
-            initialize(spec)
-            generateKeyPair()
-        }
-    }
-
-    override fun p256PublicKey(alias: String): ECPublicKey? =
-        keyStore().getCertificate(alias)?.publicKey as? ECPublicKey
-
-    override fun signP256Digest(alias: String, digest: ByteArray): ByteArray? {
-        val key = keyStore().getKey(alias, null) as? PrivateKey ?: return null
-        return Signature.getInstance("NONEwithECDSA").run {
-            initSign(key)
-            update(digest)
-            sign()
-        }
-    }
-
-    override fun agreeP256(alias: String, peer: PublicKey): ByteArray? {
-        val key = keyStore().getKey(alias, null) as? PrivateKey ?: return null
-        return KeyAgreement.getInstance("ECDH", PROVIDER).run {
-            init(key)
-            doPhase(peer, true)
-            generateSecret()
-        }
-    }
-
-    override fun insideSecureHardware(alias: String): Boolean {
-        val key = keyStore().getKey(alias, null) as? PrivateKey
-            ?: throw KeyStoreException("No private key at $alias")
-        val info = KeyFactory.getInstance(key.algorithm, PROVIDER).getKeySpec(key, KeyInfo::class.java)
-        val sdk = Build.VERSION.SDK_INT
-        // securityLevel exists from API 31 only; below it isSecureLevel reads isInsideSecureHardware.
-        val level = if (sdk >= Build.VERSION_CODES.S) info.securityLevel else KeyProperties.SECURITY_LEVEL_SOFTWARE
-        @Suppress("DEPRECATION") // the only security-level reading below API 31
-        return isSecureLevel(level, info.isInsideSecureHardware, sdk)
-    }
-
     override fun sealUnderNewAesKey(alias: String, aad: ByteArray, plaintext: ByteArray): ByteArray {
         val spec = KeyGenParameterSpec.Builder(
             alias,
@@ -249,7 +150,7 @@ private class AndroidKeystoreKeys : KeystoreKeys {
             .setKeySize(SECRET_BITS)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setUserAuthenticationRequired(false) // SCP decapsulates in the background
+            .setUserAuthenticationRequired(false) // SCP signs and decapsulates in the background
             .build()
         val key = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER).run {
             init(spec)
@@ -276,7 +177,6 @@ private class AndroidKeystoreKeys : KeystoreKeys {
         const val PROVIDER = "AndroidKeyStore"
         const val HMAC = "HmacSHA256"
         const val SECRET_BITS = 256
-        const val P256_CURVE = "secp256r1"
         const val AES_GCM = "AES/GCM/NoPadding"
         const val GCM_NONCE_BYTES = 12
         const val GCM_TAG_BITS = 128

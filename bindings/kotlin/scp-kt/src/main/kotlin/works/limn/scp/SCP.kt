@@ -505,8 +505,8 @@ class SCP internal constructor(
 
     /**
      * Forwards to [NativeScp.broadcastHandleKeyRequest].
-     * [wrappingPubkey] is the requester's 65-byte uncompressed DHKEM(P-256)
-     * public key (§5.14.2, §9.5); any other length or an invalid point throws
+     * [wrappingPubkey] is the requester's 1,665-byte MLKEM1024-P384
+     * public key (§5.14.2, §9.5); any other length or an invalid key throws
      * [uniffi.scp.ScpException.Validation] with code `SCP-VALID-7007`.
      */
     suspend fun broadcastHandleKeyRequest(
@@ -526,7 +526,7 @@ class SCP internal constructor(
 
     /**
      * Opens an HPKE-sealed broadcast key (§5.14.2) using the subscriber's
-     * 32-byte DHKEM(P-256) [wrappingSecret] scalar, returning the raw 32-byte AES-256
+     * 32-byte MLKEM1024-P384 [wrappingSecret] seed, returning the raw 32-byte AES-256
      * broadcast key. [sealedJson] is the JSON returned by
      * [broadcastHandleKeyRequest] on grant. Delegates to the generated
      * module-level `broadcastOpenKey` UniFFI free function (fully qualified to

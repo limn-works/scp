@@ -3,8 +3,9 @@
 // The UniFFI KeyCustodyProvider contract (crates/scp-ffi/uniffi/src/lib.rs) requires a host to
 // record the role generate_keypair names and report it from get_public_key for the key's
 // lifetime, across sessions. Every key AndroidKeyCustody holds survives process death (a Keystore
-// Ed25519 key, a software Ed25519 key whose seed it persists, or a P-256 or HPKE P-256 key), so
-// each has its role persisted beside it.
+// Ed25519 key, a software Ed25519 key whose seed it persists, or a composite signing or
+// MLKEM1024-P384 key whose sealed seed it persists), so each has its role persisted beside it.
+// PersistedIds, the id index the roles are read through, lives here with its one user.
 //
 // Provenance: ADR-027 (Android Platform Adapter), ADR-006 (Platform Abstraction Layer).
 
@@ -104,5 +105,37 @@ internal class KeyRoles(private val prefs: SharedPreferences) {
     private companion object {
         const val PREFS_KEY_PREFIX = "scp.role."
         const val INDEX_KEY = "scp.role.ids"
+    }
+}
+
+/**
+ * A set of key ids persisted in [prefs] under [indexKey] as one space-separated string, so a
+ * reader fetches each entry it needs with `getString` instead of `getAll`, which would decrypt
+ * every value in an EncryptedSharedPreferences file, private key material included.
+ *
+ * Every change runs under one process-wide lock: each production [AndroidKeyCustody] opens its
+ * own EncryptedSharedPreferences over the same file, so an instance lock would let two
+ * instances' read-modify-write of the index lose an id.
+ */
+internal class PersistedIds(private val prefs: SharedPreferences, private val indexKey: String) {
+    /** The persisted ids. */
+    fun read(): Set<String> =
+        prefs.getString(indexKey, null)?.split(' ')?.filter { it.isNotEmpty() }?.toSet().orEmpty()
+
+    /**
+     * Applies [change] and adds [id] to the index ([present]) or removes it, in one editor, and
+     * returns what `commit()` returned.
+     */
+    fun commit(id: String, present: Boolean, change: (SharedPreferences.Editor) -> Unit): Boolean =
+        synchronized(LOCK) {
+            val ids = if (present) read() + id else read() - id
+            val editor = prefs.edit()
+            change(editor)
+            if (ids.isEmpty()) editor.remove(indexKey) else editor.putString(indexKey, ids.sorted().joinToString(" "))
+            editor.commit()
+        }
+
+    private companion object {
+        val LOCK = Any()
     }
 }

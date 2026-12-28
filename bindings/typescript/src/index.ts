@@ -257,6 +257,7 @@ export type {
   StorageConfig,
 } from "./scp";
 export {
+  compositePublicKey,
   mlkem1024p384Decapsulate,
   mlkem1024p384PublicKey,
   p256PseudonymPoint,
@@ -264,6 +265,7 @@ export {
   SCP,
   SHUTDOWN_FLUSH_FAILED_CODE,
   SUSPEND_FLUSH_FAILED_CODE,
+  signWithCompositeSeed,
 } from "./scp";
 
 // ---------------------------------------------------------------------------

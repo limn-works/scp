@@ -22,11 +22,13 @@
  * driver needs today, so this custody binds the DID and nothing else.
  *
  * On-device **signing lands with the MLS-signing-key → WebCrypto move**. Until
- * then the MLS signing key lives in `scp-mls`, so `sign` / `dhAgree`, and
- * `generateKeypair` for every signing or P-256 type, are typed custody SEAMS with
+ * then the MLS signing key lives in `scp-mls`, so `sign`, and
+ * `generateKeypair` for every signing type, are typed custody SEAMS with
  * NO driver call site. They FAIL CLOSED with a clear unwired-SEAM message rather
  * than fabricate a signature/secret: an honest "not yet wired" absence, never a
- * stand-in that masks a missing backend.
+ * stand-in that masks a missing backend. That MLS signing key is the browser's
+ * composite `LeafSigner`, held in wasm linear memory, so this custody holds no
+ * composite seed: the store below seals MLKEM1024-P384 seeds only.
  *
  * ## The MLKEM1024-P384 HPKE key (ADR-073 decision 7)
  *
@@ -109,8 +111,8 @@ function unwiredSeam(method: string): Error {
   );
 }
 
-/** The key type the native SDKs mint only through `generate_key_event_keypair` (SCP-345). */
-const KEY_EVENT_KEY_TYPE = "p256-key-event";
+/** The key type the native SDKs mint only through `generate_key_event_keypair` (spec 09 §9.7.4.2). */
+const KEY_EVENT_KEY_TYPE = "composite-key-event";
 
 /** The one key type this custody generates and holds (ADR-073 decision 7). */
 const KEM_KEY_TYPE = "hpke-mlkem1024-p384";
@@ -167,19 +169,19 @@ interface StoredKemKey {
 }
 
 /**
- * Thrown by {@link WebCryptoCustody.generateKeypair} for `"p256-key-event"`: the
+ * Thrown by {@link WebCryptoCustody.generateKeypair} for `"composite-key-event"`: the
  * browser client never mints a key-event key through `generateKeypair`, and that
  * type is not a `CustodyKeyType`. SCP-392 criterion 1 and SCP-312 own the browser's
  * key-event signer (SCP-345 AC19). It is a {@link CryptoError} with code
  * `SCP-CRYPTO-4060`, the code the native SDKs report for a wrong key type.
  */
 export class KeyEventKeyRefusedError extends CryptoError {
-  /** The refused key type, always `"p256-key-event"`. */
+  /** The refused key type, always `"composite-key-event"`. */
   readonly keyType: typeof KEY_EVENT_KEY_TYPE = KEY_EVENT_KEY_TYPE;
 
   constructor() {
     super(
-      `[${WRONG_KEY_TYPE_CODE}] WebCryptoCustody.generateKeypair refuses "p256-key-event": ` +
+      `[${WRONG_KEY_TYPE_CODE}] WebCryptoCustody.generateKeypair refuses "${KEY_EVENT_KEY_TYPE}": ` +
         "a key-event key is never minted through generateKeypair; the key-event signer " +
         "owns it (fails closed).",
       WRONG_KEY_TYPE_CODE,
@@ -419,7 +421,7 @@ export class WebCryptoCustody implements JsKeyCustody {
   /**
    * Generates an `"hpke-mlkem1024-p384"` key: a fresh 32-byte seed sealed
    * under the key store's AES-256-GCM key (spec §17.8), and resolves to its
-   * key id. Refuses `"p256-key-event"` with {@link KeyEventKeyRefusedError}
+   * key id. Refuses `"composite-key-event"` with {@link KeyEventKeyRefusedError}
    * before any other branch; every other type reaches the unwired custody SEAM
    * and fails closed. The check runs at runtime because a JS caller or the wasm
    * seam passes any string, whatever the declared {@link CustodyKeyType}.
@@ -458,11 +460,6 @@ export class WebCryptoCustody implements JsKeyCustody {
   #freshKeyId(): string {
     const [id] = this.#crypto.getRandomValues(new BigUint64Array(1));
     return String(id ?? 0n);
-  }
-
-  /** Unwired custody SEAM — no driver call site this slice; fails closed. */
-  dhAgree(_keyId: string, _peerPublic: Uint8Array): Uint8Array {
-    throw unwiredSeam("dhAgree");
   }
 
   /**

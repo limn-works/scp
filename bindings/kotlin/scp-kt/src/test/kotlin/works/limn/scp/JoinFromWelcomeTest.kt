@@ -62,12 +62,14 @@ class JoinFromWelcomeTest {
         private const val MISSING_KEY_MATERIAL_CODE = "SCP-IDENT-1054"
 
         /**
-         * Length in bytes of an RFC 9180 HPKE encapsulated key under
-         * DHKEM(P-256, HKDF-SHA256), the KEM that seals an invitation to the
-         * invitee KeyPackage's wrapping key (spec 05 §5.12.3.1): an
-         * uncompressed SEC1 point.
+         * Length in bytes of an MLKEM1024-P384 HPKE encapsulation, the KEM that
+         * seals an invitation to the invitee KeyPackage's wrapping key (spec 09
+         * §9.5): 1,568 ML-KEM bytes, then an uncompressed P-384 point.
          */
-        private const val HPKE_ENCAPSULATED_KEY_BYTES = 65
+        private const val HPKE_ENCAPSULATED_KEY_BYTES = 1665
+
+        /** The offset of the encapsulation's P-384 point. */
+        private const val ENC_POINT_OFFSET = 1568
 
         /** The SEC1 tag of an uncompressed point. */
         private const val SEC1_UNCOMPRESSED_TAG: Byte = 0x04
@@ -236,17 +238,17 @@ class JoinFromWelcomeTest {
                     sealed.creatorDid,
                     "the sealed bundle must name the inviting creator's DID",
                 )
-                // The bundle is sealed to the invitee's DHKEM(P-256) wrapping
-                // key, so `enc` is a 65-byte uncompressed point.
+                // The bundle is sealed to the invitee's MLKEM1024-P384 wrapping
+                // key, so `enc` is 1,665 bytes ending in an uncompressed point.
                 assertEquals(
                     HPKE_ENCAPSULATED_KEY_BYTES,
                     sealed.enc.size,
-                    "the HPKE encapsulated key must be 65 bytes (RFC 9180 DHKEM(P-256))",
+                    "the HPKE encapsulated key must be 1,665 bytes (MLKEM1024-P384)",
                 )
                 assertEquals(
                     SEC1_UNCOMPRESSED_TAG,
-                    sealed.enc[0],
-                    "the HPKE encapsulated key must be an uncompressed point",
+                    sealed.enc[ENC_POINT_OFFSET],
+                    "the encapsulation's P-384 part must be an uncompressed point",
                 )
                 // `ct = ciphertext || tag`, so real sealing never yields an
                 // empty ciphertext.

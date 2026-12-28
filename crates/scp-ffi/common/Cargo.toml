@@ -89,8 +89,8 @@ scp-protocol = { path = "../../scp-protocol" }
 scp-participant = { path = "../../scp-participant" }
 scp-clock = { path = "../../scp-clock" }
 scp-did = { path = "../../scp-did" }
-# `ResolvedState`, the challenger's key state `respond_to_challenge_p256`
-# verifies a request under (SCP-407 criterion 6).
+# `ResolvedState`, the challenger's key state `respond_to_challenge_composite`
+# verifies a request under (07 §7.3.4, 09 §9.7.1).
 scp-kel = { path = "../../scp-kel" }
 scp-event-log = { path = "../../scp-event-log", optional = true }
 scp-identity = { path = "../../scp-identity", optional = true }
@@ -163,8 +163,8 @@ rmp-serde = { workspace = true }
 # artifact fails that gate whatever spelling the edge uses.
 scp-identity = { path = "../../scp-identity", features = ["testing"] }
 scp-platform = { path = "../../scp-platform", features = ["testing"] }
-# `p256::testing::invalid_point_encodings`, the shared table of invalid P-256
-# wire encodings the broadcast wrapping-key tests run over.
+# `mlkem1024p384::testing`, the known-answer values the MLKEM1024-P384 host
+# tests check against.
 scp-crypto = { path = "../../scp-crypto", features = ["testing"] }
 # The crate's own tests (resolvers.rs, dht_capability_injection.rs) construct
 # `InMemoryDhtClient`; activate `scp-dht/testing` for this crate's test build.
