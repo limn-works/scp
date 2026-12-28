@@ -352,6 +352,7 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
         "python": ["event_log_query"],
         "typescript": ["eventLogQuery"],
         "kotlin": ["eventLogQuery"],
+        "swift": ["eventLogQuery"],
     },
     ("EventLog", "verify"): {
         "python": ["event_log_verify"],
