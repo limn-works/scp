@@ -3067,7 +3067,8 @@ fn scan_workspace() -> Result<WorkspaceScan, String> {
         proc_macro_crates: metadata.proc_macro_crates.clone(),
         redefined_in_workspace: Vec::new(),
     };
-    let scopes = crate_scopes(&metadata.roots, &registry)?;
+    let mut parsed = ParsedFiles::new();
+    let scopes = crate_scopes(&metadata.roots, &registry, &mut parsed)?;
     scan.redefined_in_workspace = redefined_in_workspace(&scopes, &metadata.members);
     let context = WalkContext {
         registry: &registry,
@@ -3085,7 +3086,7 @@ fn scan_workspace() -> Result<WorkspaceScan, String> {
                 owns_directory,
                 crate_name: &crate_name,
             };
-            let pending = walk_file(&mut scan, &mut visited, &context, &file)?;
+            let pending = walk_file(&mut scan, &mut visited, &mut parsed, &context, &file)?;
             for module in pending {
                 let child =
                     resolve_module(&module).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -3125,10 +3126,12 @@ fn redefined_in_workspace(
 /// superset of the module tree the walk reaches, so a local path to such a
 /// name in that package is never filed under the registered trait. Every
 /// `.rs` file under the directory is parsed, a fixture or a file no module
-/// declares included, and one that `syn` cannot parse fails the check.
+/// declares included, and one that `syn` cannot parse fails the check. Each
+/// parsed file goes into `parsed_files` for the walk.
 fn crate_scopes(
     roots: &[(String, PathBuf)],
     registry: &Registry,
+    parsed_files: &mut ParsedFiles,
 ) -> Result<BTreeMap<String, CrateScope>, String> {
     struct TraitNames(BTreeSet<String>);
     impl syn::visit::Visit<'_> for TraitNames {
@@ -3159,6 +3162,10 @@ fn crate_scopes(
                     let parsed = syn::parse_file(&src)
                         .map_err(|err| format!("syn cannot parse {}: {err}", path.display()))?;
                     syn::visit::Visit::visit_file(&mut names, &parsed);
+                    let canonical = path
+                        .canonicalize()
+                        .map_err(|err| format!("cannot resolve {}: {err}", path.display()))?;
+                    parsed_files.insert(canonical, parsed);
                 }
             }
         }
@@ -3177,6 +3184,12 @@ fn crate_scopes(
     }
     Ok(scopes)
 }
+
+/// The files [`crate_scopes`] parsed, by canonical path. Parsing is most of the
+/// scan's time, so the walk takes each file from here and parses only what is
+/// missing: a file outside every root's directory, or one it reaches again under
+/// a wider gate.
+type ParsedFiles = BTreeMap<PathBuf, syn::File>;
 
 /// What every file's walk shares.
 struct WalkContext<'a> {
@@ -3203,6 +3216,7 @@ struct FileToWalk<'a> {
 fn walk_file(
     scan: &mut WorkspaceScan,
     visited: &mut BTreeMap<PathBuf, Gating>,
+    parsed_files: &mut ParsedFiles,
     context: &WalkContext<'_>,
     file: &FileToWalk<'_>,
 ) -> Result<Vec<PendingMod>, String> {
@@ -3217,10 +3231,14 @@ fn walk_file(
         return Ok(Vec::new());
     }
     visited.insert(canonical.clone(), file.gating);
-    let src = std::fs::read_to_string(path)
-        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-    let parsed = syn::parse_file(&src)
-        .map_err(|err| format!("syn cannot parse {}: {err}", path.display()))?;
+    let parsed = if let Some(parsed) = parsed_files.remove(&canonical) {
+        parsed
+    } else {
+        let src = std::fs::read_to_string(path)
+            .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        syn::parse_file(&src)
+            .map_err(|err| format!("syn cannot parse {}: {err}", path.display()))?
+    };
     let file_gating = file.gating.min(attrs_gating(&parsed.attrs));
     if file_gating == Gating::TestOnly {
         scan.files.remove(&canonical);
@@ -4333,7 +4351,7 @@ fn a_workspace_package_redefining_a_registered_trait_is_reported() -> Result<(),
         ("scp-new".to_owned(), root.clone()),
         ("openmls_traits".to_owned(), root),
     ];
-    let scopes = crate_scopes(&roots, &registry)?;
+    let scopes = crate_scopes(&roots, &registry, &mut ParsedFiles::new())?;
     let members = BTreeSet::from(["scp-new".to_owned(), "scp-platform".to_owned()]);
     assert_eq!(
         redefined_in_workspace(&scopes, &members),
@@ -4351,7 +4369,11 @@ fn an_unparsable_file_under_a_package_fails_the_check() -> Result<(), String> {
         ("fixtures/broken.rs", "pub fn open( {"),
     ])?;
     let registry = Registry::load()?;
-    let refused = crate_scopes(&[("scp-new".to_owned(), root)], &registry);
+    let refused = crate_scopes(
+        &[("scp-new".to_owned(), root)],
+        &registry,
+        &mut ParsedFiles::new(),
+    );
     assert!(
         refused
             .as_ref()
