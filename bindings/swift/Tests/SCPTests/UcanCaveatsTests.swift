@@ -151,4 +151,21 @@ final class UcanCaveatsTests: XCTestCase {
         }
         XCTAssertEqual(nonOutlet, "SCP-PERM-3001")
     }
+
+    /// `daysOfWeek` is a `UInt32`, so a bit above the seven weekday bits
+    /// reaches the bridge, and the mask check refuses it with
+    /// SCP-OUTLET-6114 instead of the integer conversion truncating it.
+    func testUcanMintRefusesADaysOfWeekBitAboveTheWeek() async throws {
+        let (context, holder) = try await outletContext()
+        let code = await refusalCode {
+            try await self.scp.ucanMint(
+                handle: context,
+                memberDid: holder,
+                capabilities: ["outlet_call:*"],
+                proofs: nil,
+                caveats: InvocationCaveats(daysOfWeek: 0x0100)
+            )
+        }
+        XCTAssertEqual(code, "SCP-OUTLET-6114")
+    }
 }
