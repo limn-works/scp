@@ -76,10 +76,12 @@ Usage, from the repository root:
 
     python3.12 scripts/check-test-vectors-p256.py              # real scan
     python3.12 scripts/check-test-vectors-p256.py --self-test  # must-fail cases
+    python3.12 scripts/check-test-vectors-p256.py --self-test --scan  # both, on one generator run
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import pathlib
 import re
@@ -425,15 +427,22 @@ def problems(generated: str, spec: str, rust_tests: dict[str, str]) -> list[str]
     return found
 
 
+@functools.lru_cache(maxsize=None)
+def cites_spec_25(source: str) -> bool:
+    return CITES_SPEC_25_RE.search(source) is not None
+
+
 def rust_vector_files(rust_tests: dict[str, str]) -> dict[str, str]:
     """Returns the Rust files that cite spec 25, which check 3 scans."""
     return {
         path: source
         for path, source in rust_tests.items()
-        if CITES_SPEC_25_RE.search(source)
+        if cites_spec_25(source)
     }
 
 
+# Cached because the self-test reads every Rust file again for each planted case.
+@functools.lru_cache(maxsize=None)
 def rust_hex_literals(source: str) -> list[tuple[int, str]]:
     """Returns (line, lowercase hex) for each hex string literal of 32 or more
     characters, joining `\\`-continued lines and the pieces of one `concat!`."""
@@ -881,12 +890,14 @@ def self_test(generated: str) -> int:
 
 
 def main(argv: list[str]) -> int:
-    generated = run_generator()
-    if argv[1:] == ["--self-test"]:
-        return self_test(generated)
-    if argv[1:]:
+    if argv[1:] not in ([], ["--self-test"], ["--self-test", "--scan"]):
         print(__doc__, file=sys.stderr)
         return 2
+    generated = run_generator()
+    if argv[1:]:
+        status = self_test(generated)
+        if status or argv[-1] == "--self-test":
+            return status
     found = problems(generated, SPEC.read_text(encoding="utf-8"), load_rust_tests())
     found += bridge_target_problems(generated)
     found += node_list_problems(generated)

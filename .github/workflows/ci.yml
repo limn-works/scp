@@ -845,8 +845,8 @@ jobs:
 
   # ── Error codes ───────────────────────────────────────────────────
   error-codes:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Error code conformance
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1092,8 +1092,8 @@ jobs:
 
   # ── Cross-layer ──────────────────────────────────────────────────────
   cross-layer:
-    needs: check-draft
-    if: github.event_name == 'pull_request'
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
     name: Cross-layer check
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1127,8 +1127,8 @@ jobs:
   # .docs/adrs/ADR-047-bridge-symmetry-enforcement.md for rationale,
   # alternatives considered, and enforcement invariants.
   bridge-symmetry:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Bridge symmetry
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1160,10 +1160,27 @@ jobs:
           version: "3.12"
       # gates.in says why each package is pinned where it is.
       - run: pip install --require-hashes -r .github/requirements/gates.txt
-      - name: Gate self-tests (extractor null-safety)
-        run: python3.12 -m pytest scripts/test_check_sdk_coverage.py -v
       - run: python3.12 scripts/check-sdk-coverage.py
       - run: python3.12 scripts/check-call-invariants.py
+
+  # The unit tests of the two checks above and of one script. Each builds its own matrix
+  # and sources, so a prose-only change alters no answer, while the checks themselves
+  # read `.docs/standards/` and run on every change.
+  sdk-coverage-selftest:
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
+    name: SDK capability matrix / self-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - run: pip install --require-hashes -r .github/requirements/gates.txt
+      - name: Gate self-tests (extractor null-safety)
+        run: python3.12 -m pytest scripts/test_check_sdk_coverage.py -v
       - name: cfg-walker unit tests (regression guard for MAJOR-1/MINOR-1/MINOR-2)
         run: python3.12 -m pytest scripts/tests/call-invariants/ -v
       - name: summarize-cargo-timings unit tests
@@ -1171,8 +1188,8 @@ jobs:
 
   # ── Protocol enforcement ─────────────────────────────────────────────
   protocol-sync:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Protocol sync check
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1187,8 +1204,8 @@ jobs:
 
   # ── Python stub parity ───────────────────────────────────────────────
   pyi-generated:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Python stub signature parity
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1210,8 +1227,8 @@ jobs:
 
   # ── Construction pattern (ADR-052) ──────────────────────────────────────
   construction-pattern:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Construction pattern (ADR-052)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1276,8 +1293,8 @@ jobs:
 
   # ── FFI singleton enforcement (ADR-048, #1549 Phase 4) ──────────────────
   bridge-globals:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: FFI / no-bridge-globals + OnceLock ratchet
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1290,8 +1307,8 @@ jobs:
       - run: bash scripts/check-no-bridge-globals.sh
 
   fallback-registry:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: FFI / no-fallback-registry regression
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1300,8 +1317,8 @@ jobs:
       - run: bash scripts/check-no-fallback-registry.sh
 
   handle-affinity:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: FFI / handle-affinity check
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1454,12 +1471,9 @@ jobs:
   # `scripts/`, which `code` selects. Case 3's verdict can still turn on prose,
   # because it runs the runner's gates over this checkout, but only through a
   # gate whose own job runs on every pull request (doc-citations, doc-includes,
-  # agent-verdict-criterion, error-codes, sdk-coverage and toolchain-wiring among
-  # them). The gates in that list whose jobs the `code` output guards
-  # (examples-typecheck, protocol-deps, no-shim-reexports, shipped-feature-graph,
-  # vendored-openssl-scope, wiping-allocator, workflow-compile-steps) open no
-  # prose file, so a prose change still reaches
-  # every gate that reads it.
+  # agent-verdict-criterion, sdk-coverage and toolchain-wiring among them). The gates
+  # in that list whose jobs the `code` output guards open no prose file, so a prose
+  # change still reaches every gate that reads it.
   fix-round-check-selftest:
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
@@ -1536,8 +1550,8 @@ jobs:
   #
   # One job per language to keep failure attribution obvious.
   no-mutable-globals-rust:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: enforcement / no-mutable-globals (rust workspace)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1546,8 +1560,8 @@ jobs:
       - run: bash scripts/check-no-mutable-globals.sh
 
   no-mutable-globals-python:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: enforcement / no-mutable-module-globals (python sdk)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1560,8 +1574,8 @@ jobs:
       - run: python3.12 scripts/check-no-mutable-module-globals.py
 
   no-mutable-globals-ts:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: enforcement / no-mutable-globals (typescript sdk)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1570,8 +1584,8 @@ jobs:
       - run: bash scripts/check-no-ts-mutable-globals.sh
 
   no-mutable-globals-kotlin:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: enforcement / no-mutable-globals (kotlin sdk)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1590,8 +1604,8 @@ jobs:
   # for the bigger picture.
 
   block-in-place:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Actor / block-in-place AST check + ratchet
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1664,10 +1678,8 @@ jobs:
       # Self-test MUST run first: it plants a changed digit in spec 25 and in a Rust
       # vector test and asserts the check names each one, so a green real scan means the
       # check compared the files rather than that it can no longer fail.
-      - name: Self-test vector check
-        run: python3.12 scripts/check-test-vectors-p256.py --self-test
-      - name: Real check
-        run: python3.12 scripts/check-test-vectors-p256.py
+      - name: Self-test vector check, then the real check
+        run: python3.12 scripts/check-test-vectors-p256.py --self-test --scan
 
   # A `[mirror]` site of the identity-substrate plan carries an include directive and
   # the Owner's bytes, and this job re-runs the resolver into a temporary tree and
@@ -1715,8 +1727,8 @@ jobs:
         run: bash scripts/tests/agent-verdict-criterion/run-tests.sh
 
   deleted-primitives:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Actor / deleted primitives ban
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1735,8 +1747,8 @@ jobs:
       - run: bash scripts/check-runtime-clippy-config.sh
 
   handler-no-panic:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Actor / handler panic-family ban (ADR-049 §10)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1745,8 +1757,8 @@ jobs:
       - run: bash scripts/check-handler-no-panic.sh
 
   no-panic-abort:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: FFI / no panic=abort in cdylib profiles
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1779,8 +1791,8 @@ jobs:
         run: bash scripts/check-noop-spelling.sh
 
   saga-gating-granularity:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Actor / saga gating granularity (ADR-049 §3a)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1796,8 +1808,8 @@ jobs:
         run: bash scripts/check-saga-gating-granularity.sh
 
   bridge-instance-lifecycle:
-    needs: check-draft
-    if: github.event_name != 'push'
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
     name: Actor / BridgeInstance lifecycle drift
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -7380,6 +7392,7 @@ jobs:
       - cross-layer
       - bridge-symmetry
       - sdk-coverage
+      - sdk-coverage-selftest
       - protocol-sync
       - pyi-generated
       - construction-pattern

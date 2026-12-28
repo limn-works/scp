@@ -109,7 +109,7 @@ def _jac_to_affine(pt: tuple[int, int, int]) -> Point:
     x, y, z = pt
     if z == 0:
         return None
-    zinv = pow(z, P - 2, P)
+    zinv = pow(z, -1, P)
     zinv2 = (zinv * zinv) % P
     return ((x * zinv2) % P, (y * zinv2 * zinv) % P)
 
@@ -145,9 +145,9 @@ def _affine_add(p1: Point, p2: Point) -> Point:
     if x1 == x2 and (y1 + y2) % P == 0:
         return None
     if p1 == p2:
-        lam = (3 * x1 * x1 + A) * pow(2 * y1, P - 2, P) % P
+        lam = (3 * x1 * x1 + A) * pow(2 * y1, -1, P) % P
     else:
-        lam = (y2 - y1) * pow(x2 - x1, P - 2, P) % P
+        lam = (y2 - y1) * pow(x2 - x1, -1, P) % P
     x3 = (lam * lam - x1 - x2) % P
     y3 = (lam * (x1 - x3) - y1) % P
     return (x3, y3)
@@ -378,7 +378,7 @@ def ecdsa_sign(d: int, digest: bytes, *, low_s: bool = True) -> bytes:
         r = point[0] % N
         if r == 0:
             continue
-        s = (pow(k, N - 2, N) * (e + r * d)) % N
+        s = (pow(k, -1, N) * (e + r * d)) % N
         if s == 0:
             continue
         if low_s and s > HALF_N:
@@ -397,7 +397,7 @@ def ecdsa_verify(public: Point, digest: bytes, signature: bytes) -> bool:
     if s > HALF_N:
         return False
     e = _bits2int(digest)
-    w = pow(s, N - 2, N)
+    w = pow(s, -1, N)
     u1 = (e * w) % N
     u2 = (r * w) % N
     point = _affine_add(scalar_mult_jacobian(u1, G), scalar_mult_jacobian(u2, public))
@@ -2706,26 +2706,42 @@ def _aes256_expand(key: bytes) -> list[list[int]]:
     return [[b for w in words[r * 4 : r * 4 + 4] for b in w] for r in range(15)]
 
 
+def _aes_round_tables() -> list[list[int]]:
+    """SubBytes, ShiftRows and MixColumns of one state byte, by its row, as the
+    big-endian column it adds to. One lookup per byte replaces the arithmetic, which
+    took half of this script's run."""
+    tables: list[list[int]] = [[], [], [], []]
+    for s in _AES_SBOX:
+        twice = _xtime(s)
+        column = [twice, s, s, twice ^ s]
+        for row in range(4):
+            shifted = column[4 - row :] + column[: 4 - row]
+            tables[row].append(int.from_bytes(bytes(shifted), "big"))
+    return tables
+
+
+_AES_T0, _AES_T1, _AES_T2, _AES_T3 = _aes_round_tables()
+
+
 def aes128_encrypt_block(round_keys: list[list[int]], block: bytes) -> bytes:
     """One AES block under an expanded schedule; 11 round keys run AES-128 and
     15 run AES-256."""
-    rounds = len(round_keys) - 1
-    s = [b ^ k for b, k in zip(block, round_keys[0])]
-    for rnd in range(1, rounds + 1):
-        s = [_AES_SBOX[b] for b in s]
-        # ShiftRows on the column-major state.
-        s = [s[(i + 4 * (i % 4)) % 16] for i in range(16)]
-        if rnd != rounds:
-            mixed = []
-            for c in range(4):
-                a = s[4 * c : 4 * c + 4]
-                total = a[0] ^ a[1] ^ a[2] ^ a[3]
-                mixed += [
-                    a[j] ^ total ^ _xtime(a[j] ^ a[(j + 1) % 4]) for j in range(4)
-                ]
-            s = mixed
-        s = [b ^ k for b, k in zip(s, round_keys[rnd])]
-    return bytes(s)
+    keys = [int.from_bytes(bytes(key), "big") for key in round_keys]
+    s = (int.from_bytes(block, "big") ^ keys[0]).to_bytes(16, "big")
+    for key in keys[1:-1]:
+        state = 0
+        for c in (0, 4, 8, 12):
+            state = (
+                state << 32
+                | _AES_T0[s[c]]
+                ^ _AES_T1[s[(c + 5) % 16]]
+                ^ _AES_T2[s[(c + 10) % 16]]
+                ^ _AES_T3[s[(c + 15) % 16]]
+            )
+        s = (state ^ key).to_bytes(16, "big")
+    # The last round has no MixColumns.
+    last = bytes(_AES_SBOX[s[(i + 4 * (i % 4)) % 16]] for i in range(16))
+    return (int.from_bytes(last, "big") ^ keys[-1]).to_bytes(16, "big")
 
 
 def _gf128_mul(x: int, y: int) -> int:
