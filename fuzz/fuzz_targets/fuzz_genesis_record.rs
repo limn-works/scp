@@ -48,7 +48,7 @@ fuzz_target!(|data: &[u8]| {
             nonce: record.nonce(),
         })
         .unwrap()
-        .into_record(record.signatures().to_vec(), record.consent().copied())
+        .into_record(record.signatures().to_vec(), record.consent().cloned())
         .unwrap();
         assert_eq!(rebuilt.encode(), data);
         assert_eq!(rebuilt, record);

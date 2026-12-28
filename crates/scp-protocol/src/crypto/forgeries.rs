@@ -1,6 +1,8 @@
-//! Test support: an `#active` composite signature over a §9.5.1 preimage,
-//! and the three signatures PQ-014 criterion 1 has every family's verifier
-//! refuse (`09-security-model.md` §9.5, "Composite signature").
+//! Test support: composite signatures and the three forgeries.
+//!
+//! It signs a §9.5.1 preimage under `#active`, and it makes the three
+//! signatures PQ-014 criterion 1 has every family's verifier refuse
+//! (`09-security-model.md` §9.5, "Composite signature"):
 //!
 //! - [`Forgery::OverDigest`]: the key signs `SHA-256(preimage)`, the P-256
 //!   construction §9.5 retired ("the signature adds no SHA-256 step of its
@@ -31,7 +33,7 @@ pub enum Forgery {
 
 impl Forgery {
     /// The three forgeries.
-    pub(crate) const ALL: [Self; 3] = [Self::OverDigest, Self::OtherContext, Self::P384Only];
+    pub const ALL: [Self; 3] = [Self::OverDigest, Self::OtherContext, Self::P384Only];
 
     /// This forgery of `key`'s signature over `message`, signed under
     /// `context` where it signs at all.
@@ -39,7 +41,7 @@ impl Forgery {
     /// # Errors
     ///
     /// A signing or field error.
-    pub(crate) fn sign(
+    pub fn sign(
         self,
         key: &CompositeSigningKey,
         message: &[u8],

@@ -123,7 +123,7 @@ fn check_submission(data: &[u8], submission: &Submission) {
             Err(SubmissionError::SubscriberSignature(SubscriberSignatureError::Key(_))) => {
                 note(&SUBSCRIBER_KEY, "refused at the subscriber key lookup");
             }
-            Err(SubmissionError::SubscriberSignature(SubscriberSignatureError::Signature(_))) => {
+            Err(SubmissionError::SubscriberSignature(SubscriberSignatureError::Signature)) => {
                 note(&SUBSCRIBER_SIGNATURE, "refused at the subscriber signature");
             }
             Err(SubmissionError::SubscriberSignature(

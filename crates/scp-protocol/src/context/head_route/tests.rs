@@ -1592,7 +1592,7 @@ fn close_notice_chunk_opens_under_no_head_route_label() -> TestResult {
 
 /// Spec 25 Vector 112's `entry_digest_3`.
 const VECTOR_112_ENTRY_DIGEST_3: &str =
-    "801f9020b4252eb4f9d0b2c4e6051c9f15401e1ca020ed2f01427c41562eee3f";
+    "0c86181bac62da26555bfa0dc4cf27640b237e21f4e3622f1a3bcbc4dd38c823";
 
 /// Spec 25 Vector 101's member operator, "genesis operator member".
 const VECTOR_101_MEMBER: &str = "142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40";
@@ -1634,7 +1634,7 @@ fn head_digest_matches_vector_121() -> TestResult {
     };
     assert_eq!(
         hex::encode(fields.head_digest()),
-        "b6b080c6fb0ab644216ef130bc6710260034a9223002d48672ab090c4ad139d6"
+        "4bb04d07cc0d6d4231abfd6fce615edf64d75e3da466d36cc90f2be352973a50"
     );
     Ok(())
 }
@@ -1770,7 +1770,7 @@ fn close_notice_matches_vector_112() -> TestResult {
     item_preimage.extend_from_slice(&item);
     assert_eq!(
         hex::encode(Sha256::digest(&item_preimage)),
-        "0bb3d6ec2346177aad9a0bc5d0472cd9827d57ca2a9ba36f7da395fb6bef9142"
+        "23ea9c3bfc5c0bcc56691ce7b2cc384c70f3154a16d84b9d58312e9dd62ab034"
     );
     let entry = entry(vector_101_genesis_hash()?, 3, 2)?;
     let assignments = vec![fake_assignment(0x10)?, fake_assignment(0x20)?];
@@ -1786,7 +1786,7 @@ fn close_notice_matches_vector_112() -> TestResult {
         bytes.len(),
         4 + entry.encode().len() + 4 + 32_979 + 32 + 4 + 4 + 2 * HOST_ASSIGNMENT_LEN
     );
-    // Vector 112's notice, around its 9,764-byte chain entry, is 52,523
+    // Vector 112's notice, around its 9,764-byte chain entry, is 52,527
     // bytes; its signatures are randomized, so the vector fixes its length
     // here and its bytes only in the generator.
     assert_eq!(

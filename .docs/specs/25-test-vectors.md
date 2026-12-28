@@ -25,7 +25,7 @@ Composite signature fixture:
   path:    tests/conformance/vectors/composite_signatures.json
   entries: 67
   SHA-256 of the file:
-    0xfddbd8475adfe1af8cca9fef800d6b26998f9deb2b9ce953b2fb4d380c5d2fa1
+    0x462421e68d5fd789b3ada2ec60d1b7d6972ba87d7cb43d29d5e054615dcdaf4c
 ```
 
 ## 25.2 Reference Key Material
@@ -3806,7 +3806,7 @@ SHA-256: 0x6f7bb7d103a743f71bf17c22d426adb27089771a1fc245eecefcc3ffc36a5993
 
 ### Vector 112: a close notice
 
-Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key SHA-256(`SCP test vector governance leaf key`), all 32 bytes, in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The notice travels in one blob, so it is sealed as `0x00 ‖ notice` (`05-contexts.md` §5.16.7, "Records larger than one blob"), and the replay reads the notice after that form byte. The seal's salt is the fixture "close notice seal salt". A notice longer than one blob seals each chunk under CLOSE-CHUNK (`SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1`); the vector pins that label with its seal key under the salt fixture "close notice chunk seal salt". The block body is printed in full and the chain entry as its record signatures, length and SHA-256, so an implementation rebuilds the item from them and the fixtures.
+Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key SHA-256(`SCP test vector governance leaf key`), all 32 bytes, in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The notice travels in one blob, so it is sealed as `0x00 ‖ notice` (`05-contexts.md` §5.16.7, "Records larger than one blob"), and the replay reads the notice after that form byte. The seal's salt is the fixture "close notice seal salt". A notice longer than one blob seals each chunk under CLOSE-CHUNK (`SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1`); the vector pins that label with its seal key under the salt fixture "close notice chunk seal salt". The item's `side` is 16 zero bytes, an empty `welcome`, `reseat_request`, `rejoin_proofs` and `signatures` (`05-contexts.md` §5.16.5, "Submission"). The block body is printed in full and the chain entry as its record signatures, length and SHA-256, so an implementation rebuilds the item from them and the fixtures.
 
 A vector built from the Rust implementation must cover what this one cannot: a TTL-close Commit of a group its context leaf founded, processed by a second member, with the governance-leaf key taken from that group's MLS exporter before the merge and the notice built from that member's state; and the founding Commit's item at position 2, whose `entry_digest_2` replaces Vector 103's fixture.
 
@@ -3827,41 +3827,41 @@ block additional data:
   534350470100000020de694bac97e7eaf5d4959e477a17149cda6b5e78e3197171a53a163d45d7bbd1000000000000000100000000
 governance block: 32805 bytes, SHA-256
   0xa8d6aa2c6aa7ef1af55cac00622ecad061ba378112b5a21be52782b7adca6519
-mls: 32954 bytes; item: 32975 bytes
+mls: 32954 bytes; item: 32979 bytes
 item_hash:
-  0x0bb3d6ec2346177aad9a0bc5d0472cd9827d57ca2a9ba36f7da395fb6bef9142
+  0x23ea9c3bfc5c0bcc56691ce7b2cc384c70f3154a16d84b9d58312e9dd62ab034
 entry_digest_3:
-  0x801f9020b4252eb4f9d0b2c4e6051c9f15401e1ca020ed2f01427c41562eee3f
+  0x0c86181bac62da26555bfa0dc4cf27640b237e21f4e3622f1a3bcbc4dd38c823
 Composite signature, the member operator's host key, context SCP-HOST-SIGNATURE-V1, over the record-signature preimage over entry_digest_3
 (ML-DSA-87 rnd = SHA-256("SCP test vector rnd vector_112.entry_member")):
   signature length: 4730 bytes
   P-384 part, DER (103 bytes):
-    3065023100a84f84b519bdb014760b0e5e3fb9190da59b95b95462e53317ff42
-    3988825d8a1dbf5fc70cbda3efaabea815d8ee187c02306b986827ad004f46f4
-    be83b65012277652c3c993a018fc04e9d942b91fe636a14117c6ddf25ea92d4f
-    8ef75c18d0ef32
+    3065023100ae8bceaf23a28e2f0bc672a352676c416f948afbef5b18daa58884
+    bf9b5f1f8b66d8a029a6364c804242ea31c53fb3da02305acc1db553888e3b0c
+    8a32d3916c8ddbd81c1da395a9e4be756ecfef8c81608524718b5364f53663d3
+    491e83f36fbdf4
   SHA-256 of the 4,732-byte signature field, fixture entry "vector_112.entry_member":
-    f3a8a3d80aa3b8e246380d941ca0f348f4039e04aa46dd1b12a8611b3ca02170
+    ffdff839f124e8f357eedfd7f02c67e7503579a847bfbbd4f36eba55aae75e63
 Composite signature, the admin operator's host key, context SCP-HOST-SIGNATURE-V1, over the record-signature preimage over entry_digest_3
 (ML-DSA-87 rnd = SHA-256("SCP test vector rnd vector_112.entry_admin")):
   signature length: 4729 bytes
   P-384 part, DER (102 bytes):
-    306402306e7ab61992770c05744b4b299aab35c340c11e6259229f03fc224e82
-    380a6eb659b9e786de3a466349df0bcfd8f5b996023052c7304e2365fa34709e
-    5bc7bd0bd784c111a62dcb2a981b7c7ee90b3ae24d932e92940c871bbc4f5b44
-    34b9a3b8027b
+    306402302b37163a5d115ecc844eadcf073e052a79c69d9ba2cd654b8d445aa8
+    67c685efbdd08ea793a753aa78fa83e1bf025ee5023042855776f55d98bb0008
+    08b60a5fc62d725c148c264b1a18b616c07768c46d9658517b80a4bbad0aceeb
+    b890e86261d7
   SHA-256 of the 4,732-byte signature field, fixture entry "vector_112.entry_admin":
-    89fbd6cae15d2cd3ce0738051148bcf76b79da293c2465cc192d2a83a7f8e52a
+    3273f17cafc9ec5d78ef29d8e2d3a4e5631d558c2c5acf564ec5555b9470715e
 chain entry: 9764 bytes, SHA-256
-  0xccb469bce5c730e34e29d85fd0b20b40979b7f619572da765b6713cbdd3bd68b
-notice: 52523 bytes, SHA-256
-  0xefcaba9eac1f41bb03ef48c3031907faa60ed924207603fb15c7ff26c3108bfd
+  0xdca6e500aa12c47963828248c8d7b80e6468be68d6c5ef1f821f2675553c1754
+notice: 52527 bytes, SHA-256
+  0x31adb22cc331ad2eb3981fa9e3628086a20e1766352adad5243df38c6c0d9a08
 seal key:
   0xc9647da5d8394e33a8a24f86346978596cba87393925ae47f11b14fb3c9eb195
 CLOSE-CHUNK seal key:
   0xa5b4383147abe0ba3379d0239028edb734f1627bb5359039d7074b780d7501e2
-sealed notice 0x00 ‖ notice: 52572 bytes, SHA-256
-  0xb7cba2c545de89996bb5a988e190ada1441de8f71d95ae362b9782117fa3358c
+sealed notice 0x00 ‖ notice: 52576 bytes, SHA-256
+  0x046dfd898d4bcc93984b4bbdc36874bc5ef386bf8ad3464d7ed8cb2ae517689b
 ```
 
 ### Vector 113: founding evidence over an off-shape baseline
@@ -4062,30 +4062,30 @@ The head record (`05-contexts.md` §5.16.7, "Heads") names position 3 of Vector 
 
 ```
 head preimage (168 bytes):
-  5343502d434f4e544558542d484541442d56313ab846d8f0ac7611fa67bd69717e95e5e944e9096d11f18a693001ea6f1d198ce90000000000000003801f9020
-  b4252eb4f9d0b2c4e6051c9f15401e1ca020ed2f01427c41562eee3f0000000000000007142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff07
+  5343502d434f4e544558542d484541442d56313ab846d8f0ac7611fa67bd69717e95e5e944e9096d11f18a693001ea6f1d198ce900000000000000030c86181b
+  ac62da26555bfa0dc4cf27640b237e21f4e3622f1a3bcbc4dd38c8230000000000000007142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff07
   3143cd40000000017baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08
 head_digest:
-  0xb6b080c6fb0ab644216ef130bc6710260034a9223002d48672ab090c4ad139d6
+  0x4bb04d07cc0d6d4231abfd6fce615edf64d75e3da466d36cc90f2be352973a50
 Composite signature, the member operator's #active key (§25.2 secondary), context SCP-ACTIVE-SIGNATURE-V1, over the head preimage above
 (ML-DSA-87 rnd = SHA-256("SCP test vector rnd vector_121.head")):
-  signature length: 4729 bytes
-  P-384 part, DER (102 bytes):
-    3064023038a8f12781a53f57a92be09fefe86fd0b0d64938c6cdcd90cddae64a
-    3d301f6d92ec6c7006375d903909bd541ea7aefc02307853eacc3c8990996cfb
-    f663762af82f6ae4b56c60bcc3a44171ec30001a6f54b4790aa6af4c6b6b530d
-    514814c04bfc
+  signature length: 4730 bytes
+  P-384 part, DER (103 bytes):
+    3065023100c6bf3f56a605848f8f839a964203e420750f29236e1766e068c0e5
+    7902799d90d01f1e1dde7473f4b6ee38ff63991d0f02300961af492a1f71642a
+    8c85974ff674077826ad430af2663a33bd215717a6b86be88ae3f6aeffd6cd6f
+    ca78d5cddb21ca
   SHA-256 of the 4,732-byte signature field, fixture entry "vector_121.head":
-    69aaa4459888ac6b86c700267d40805444b0541a032668d31bba432b810438b5
+    5de4f366691afe88d6fdafb80bf32e6108b97bf7155bd053b4302c6c70d94da9
 head record (14616 bytes), up to its signature:
-  0000000000000003801f9020b4252eb4f9d0b2c4e6051c9f15401e1ca020ed2f01427c41562eee3f0000000000000007142516f4db11b332ec8b26c5c241726e
+  00000000000000030c86181bac62da26555bfa0dc4cf27640b237e21f4e3622f1a3bcbc4dd38c8230000000000000007142516f4db11b332ec8b26c5c241726e
   66993f9e473589bcd0bfff073143cd40000000017baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08
 head record SHA-256:
-  0x1b83f0c5ca69e1a3c387d2d46fa84538a60f1731f7aafaa01332adf7c6d92d18
+  0x27b28b09119e6154be72c492ed746a170dea69f113e15d411a38235c985ead83
 head record sealed under HEAD: 14665 bytes, SHA-256
-  0x795bb095c76b61b90412221d6f5b88208cffdc8b38c6519d170e794d16808f62
+  0xc53d15d7c7f5f5f21c43ad6e86e05457f1f2ebc4aa8a2e05d13d6aa3bcad2680
 divergence post sealed under DIVERGENCE: 9817 bytes, SHA-256
-  0xe9cb6d44cc4c5976372c72df9a0e9eea2eff1d55ba77c73d5b44aa439a364171
+  0x7fffbcc0170e51ba2b6f914082f2670100f7605319525a526256e92b5c7b478f
 ```
 
 ### Vector 122: context records
@@ -4358,7 +4358,7 @@ The application message is kind 0x02, class 0, from the member operator's leaf 1
 
 The resubmission is kind 0x05 (`05-contexts.md` §5.16.5): the admin operator's leaf 0 resubmits the application message, with `class` and `sender_seq` 0, an empty `mls`, and the application message's submission bytes whole as its `side`. A refusal of it names its own `submission_hash`; a receipt names the inner one, the application message's `submission_hash`.
 
-The Commit is kind 0x01, class 3, `sender_seq` 1. Its `side` carries the 23-byte ASCII `welcome` `SCP test vector welcome`, an empty `reseat_request` and an empty `rejoin_proofs`.
+The Commit is kind 0x01, class 3, `sender_seq` 1. Its `side` carries the 23-byte ASCII `welcome` `SCP test vector welcome`, an empty `reseat_request`, an empty `rejoin_proofs` and an empty `signatures`, because its block names no digest.
 
 ```
 genesis_hash:
@@ -4394,13 +4394,13 @@ resubmission submission_hash, which a refusal names:
   0xca7422ddf060d475b964e9d3113516dc90616560a09cce79f3775c66c2e5c67f
 inner submission_hash, which a receipt names:
   0x43138a7e02396827218abf8acc7f4f5b87300724a062effcee13309d6e34b7a3
-Commit side (35 bytes):
-  00000017534350207465737420766563746f722077656c636f6d650000000000000000
+Commit side (39 bytes):
+  00000017534350207465737420766563746f722077656c636f6d65000000000000000000000000
 Commit side_hash:
-  0xb742dba4902efa035ed9771ba34e5b74074e043f07ea43ce0d616f66dfb9f793
+  0x8ec4f66611246034a3e15317c3ad2aadd37f23a03f66bfe68f290e4b33230c5f
 Commit ad (99 bytes):
   5343502d5355424d49542d41442d56313a0103000000000000000263f17911181dfb60f9dc80475018164d8645729d67e26c3dac98251d4283f5350000000000
-  000001b742dba4902efa035ed9771ba34e5b74074e043f07ea43ce0d616f66dfb9f793
+  0000018ec4f66611246034a3e15317c3ad2aadd37f23a03f66bfe68f290e4b33230c5f
 ```
 
 ### Vector 116: a subscriber envelope

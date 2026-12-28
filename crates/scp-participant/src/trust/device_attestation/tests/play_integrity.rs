@@ -28,8 +28,6 @@ use super::{
     parse_play_integrity_verifier_entry, read_play_integrity, run, run_play_integrity_checks,
     verify_under_current_active,
 };
-use scp_protocol::crypto::forgeries::{Forgery, sign_active};
-use scp_protocol::test_kel::{self, incept, key};
 use crate::trust::device_attestation::test_ca::{BoxResult, DAY, T0, TestResult};
 use crate::trust::device_attestation::{
     DeviceAttestationPlatform, DeviceAttestationRejection as R, DeviceAttestationUnverifiable as U,
@@ -37,6 +35,8 @@ use crate::trust::device_attestation::{
 };
 use crate::trust::sybil::{AcceptedAndroidPackage, ContextSybilPolicy};
 use scp_protocol::crypto::anchored_key::FreshState;
+use scp_protocol::crypto::forgeries::{Forgery, sign_active};
+use scp_protocol::test_kel::{self, incept, key};
 
 // ── Spec 25 §25.35 Vector 87 ────────────────────────────────────────────────
 

@@ -29,7 +29,7 @@ use libfuzzer_sys::fuzz_target;
 use scp_fuzz::FixedClock;
 use scp_clock::Clock;
 use scp_protocol::crypto::ucan::capability::CapabilityUri;
-use scp_protocol::crypto::ucan::revoke::compute_revocation_cid;
+use scp_protocol::crypto::ucan::revoke::ucan_identifier;
 use scp_protocol::crypto::ucan::replay::ReplayDefense;
 use scp_protocol::crypto::ucan::validate::{
     DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, InMemoryDidResolver, InMemoryNonceTracker,
@@ -179,10 +179,10 @@ fuzz_target!(|input: FuzzValidationInput| {
     let mut nonce_tracker = InMemoryNonceTracker::new();
 
     // Optionally mark the token as revoked.
-    // `compute_revocation_cid` produces bare hex SHA-256 — no prefix.
+    // `ucan_identifier` produces bare hex SHA-256 of the signing input — no prefix.
     let mut rev_checker = InMemoryRevocationChecker::new();
     if input.revoked {
-        let cid = compute_revocation_cid(&token.encoded);
+        let cid = ucan_identifier(&token.encoded);
         rev_checker.revoked.insert(cid);
     }
 

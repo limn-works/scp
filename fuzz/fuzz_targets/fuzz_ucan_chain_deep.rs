@@ -146,8 +146,8 @@ fn build_token(
     }
 }
 
-/// Compute a synthetic proof CID for a token (simplified — mirrors production
-/// `compute_revocation_cid` but used as a stable handle for proof lookup).
+/// Compute a synthetic proof CID for a token: a stable handle for proof
+/// lookup, the SHA-256 of the whole token, not production `ucan_identifier`.
 fn proof_cid(token: &UcanToken) -> String {
     let hash = Sha256::digest(token.encoded.as_bytes());
     hex::encode(hash)

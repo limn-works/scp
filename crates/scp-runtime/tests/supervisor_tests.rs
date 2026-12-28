@@ -403,9 +403,10 @@ async fn verify_key_package_attestation_without_a_key_resolver_is_not_initialize
         clock,
     );
     assert!(s.crypto_ref_for_test().is_some() && s.clock_ref_for_test().is_some());
-    let refused = s
-        .verify_key_package_attestation(&DID::from("did:dht:z6MkInvitee"), b"not a key package")
-        .await;
+    let refused = Box::pin(
+        s.verify_key_package_attestation(&DID::from("did:dht:z6MkInvitee"), b"not a key package"),
+    )
+    .await;
     assert!(
         matches!(refused, Err(ContextError::NotInitialized(_))),
         "a supervisor with no key resolver must not verify an attestation, got {refused:?}"
