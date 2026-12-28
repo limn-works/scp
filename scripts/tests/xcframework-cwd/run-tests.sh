@@ -44,7 +44,7 @@ case "\$1" in
   metadata)
     printf '{"packages":[],"target_directory":"%s","version":1}\n' "$TARGET"
     ;;
-  build)
+  build | rustc)
     target=""; profile=debug; target_dir="$TARGET"
     while [ "\$#" -gt 0 ]; do
       case "\$1" in
@@ -69,6 +69,8 @@ done
 if [ -n "\$out" ]; then
   mkdir -p "\$out/uniffi/scp"
   echo "package uniffi.scp" > "\$out/uniffi/scp/scp.kt"
+  echo "import Foundation" > "\$out/scp.swift"
+  touch "\$out/scpFFI.h" "\$out/scpFFI.modulemap"
 fi
 exit 0
 TOOL
@@ -111,8 +113,8 @@ STUB
 cat > "$STUBS/uname" <<'STUB'
 #!/usr/bin/env bash
 case "${1:-}" in
-  -m) echo arm64 ;;
-  *) echo Darwin ;;
+  -m) echo "${STUB_MACHINE:-arm64}" ;;
+  *) echo "${STUB_SYSTEM:-Darwin}" ;;
 esac
 STUB
 
@@ -122,6 +124,7 @@ export PATH="$STUBS:$PATH"
 # The files scripts/uniffi-bindgen.sh reads besides itself: the two locks it compares.
 BINDGEN_FILES=(scripts/uniffi-bindgen.sh Cargo.lock tools/uniffi-bindgen/Cargo.lock)
 KOTLIN_BINDINGS=bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt
+SWIFT_BINDINGS=bindings/swift/Sources/SCP/Internal/ScpBindings.swift
 
 # run_case <name> <script path relative to the repository root> [script arguments...]
 run_case() {
@@ -131,8 +134,16 @@ run_case() {
     rm -rf "$repo" "$WORK/elsewhere" "$TARGET"
     mkdir -p "$repo/$(dirname "$script")" "$repo/crates/scp-ffi/uniffi" "$WORK/elsewhere"
     cp "$REPO_ROOT/$script" "$repo/$script"
-    local generates=false file
-    if [ "$script" = "$KOTLIN" ]; then
+    # On Linux build-xcframework.sh generates through scripts/uniffi-bindgen.sh too, in two
+    # calls: one builds the tool beside the library.
+    local generates=false file bindings="$KOTLIN_BINDINGS" tool_runs=1
+    if [ "${STUB_SYSTEM:-}" = Linux ]; then
+        bindings="$SWIFT_BINDINGS"
+        tool_runs=2
+        mkdir -p "$repo/scripts" "$repo/$(dirname "$SWIFT_BINDINGS")"
+        cp -R "$REPO_ROOT/scripts/apple-cross" "$repo/scripts/apple-cross"
+    fi
+    if [ "$script" = "$KOTLIN" ] || [ "$tool_runs" -eq 2 ]; then
         generates=true
         for file in "${BINDGEN_FILES[@]}"; do
             mkdir -p "$repo/$(dirname "$file")"
@@ -156,11 +167,11 @@ run_case() {
     if [ "$calls" -eq 0 ]; then
         echo "FAIL $name: the script ran no cargo command"
         FAILED=$((FAILED + 1))
-    elif [ "$generates" = true ] && [ "$(wc -l < "$TOOL_LOG" | tr -d ' ')" -ne 1 ]; then
-        echo "FAIL $name: scripts/uniffi-bindgen.sh's tool ran $(wc -l < "$TOOL_LOG" | tr -d ' ') times, not once"
+    elif [ "$generates" = true ] && [ "$(wc -l < "$TOOL_LOG" | tr -d ' ')" -ne "$tool_runs" ]; then
+        echo "FAIL $name: scripts/uniffi-bindgen.sh's tool ran $(wc -l < "$TOOL_LOG" | tr -d ' ') times, not $tool_runs"
         FAILED=$((FAILED + 1))
-    elif [ "$generates" = true ] && [ ! -s "$repo/$KOTLIN_BINDINGS" ]; then
-        echo "FAIL $name: no $KOTLIN_BINDINGS was written"
+    elif [ "$generates" = true ] && [ ! -s "$repo/$bindings" ]; then
+        echo "FAIL $name: no $bindings was written"
         FAILED=$((FAILED + 1))
     elif [ -n "$wrong" ]; then
         echo "FAIL $name: cargo ran outside the repository root $repo:"
@@ -176,6 +187,8 @@ XCFRAMEWORK=bindings/swift/build-xcframework.sh
 KOTLIN=scripts/generate-uniffi-kotlin.sh
 run_case "xcframework dev build started outside the checkout" "$XCFRAMEWORK" --dev
 run_case "xcframework full build started outside the checkout" "$XCFRAMEWORK"
+STUB_SYSTEM=Linux STUB_MACHINE=x86_64 \
+    run_case "xcframework dev build on Linux started outside the checkout" "$XCFRAMEWORK" --dev
 run_case "kotlin bindings debug build started outside the checkout" "$KOTLIN"
 run_case "kotlin bindings release build started outside the checkout" "$KOTLIN" --release
 

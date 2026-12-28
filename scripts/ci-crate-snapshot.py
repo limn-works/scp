@@ -190,7 +190,7 @@ def compile_only(line: str) -> list[str] | None:
     if match := re.match(r"\s*bun run build(:wasm:test)?\s*$", line):
         # `build` also bundles, which needs the package's dependencies.
         return ["bun", "run", match[1] and "build:wasm:test" or "build:wasm"]
-    if re.match(r"\s*(maturin (build|develop)|bash scripts/(check-standalone-crates|check-examples-compile)\.sh|bindings/swift/build-xcframework\.sh)(\s|$)", line):
+    if re.match(r"\s*(maturin (build|develop)|bash scripts/(check-standalone-crates|check-examples-compile|macos-python-module)\.sh|bindings/swift/build-xcframework\.sh)(\s|$)", line):
         return shlex.split(line, comments=True)
     if not re.match(r"\s*cargo\s", line):
         return None
@@ -456,7 +456,8 @@ def record_cargo(arguments: list[str]) -> int:
         arguments = [*arguments[: verb + 1], "--message-format=json-render-diagnostics", *arguments[verb + 1 :]]
     with (
         subprocess.Popen([cargo, *arguments], stdout=subprocess.PIPE) as built,
-        Path(os.environ["SNAPSHOT_MESSAGES"]).open("ab") as log,
+        # Unbuffered, because a script can run two cargos at once, and each line is then one append.
+        Path(os.environ["SNAPSHOT_MESSAGES"]).open("ab", buffering=0) as log,
     ):
         assert built.stdout is not None
         for line in built.stdout:

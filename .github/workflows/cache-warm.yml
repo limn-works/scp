@@ -694,7 +694,7 @@ jobs:
 
   apple-uniffi-ci-bridge:
     name: Warm apple-uniffi-ci-bridge
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     concurrency:
       group: cache-warm-apple-uniffi-ci-bridge-${{ github.ref }}
       cancel-in-progress: false
@@ -702,11 +702,16 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: aarch64-apple-darwin
       - id: cache
         uses: ./.github/actions/rust-cache
         with:
           shared-key: apple-uniffi-ci-bridge
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            tools/uniffi-bindgen -> target
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/cargo-fetch
       # xcframework.
@@ -716,18 +721,16 @@ jobs:
 
   apple-parity-ci-bridge:
     name: Warm apple-parity-ci-bridge
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     concurrency:
       group: cache-warm-apple-parity-ci-bridge-${{ github.ref }}
       cancel-in-progress: false
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
       - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: aarch64-apple-darwin
       - id: cache
         uses: ./.github/actions/rust-cache
         with:
@@ -736,14 +739,9 @@ jobs:
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/cargo-fetch
       # pyo3-module-macos.
-      - name: Build the PyO3 module under the ci-bridge profile
+      - name: Compile the PyO3 module's library under the ci-bridge profile
         if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          python -m venv .venv
-          source .venv/bin/activate
-          pip install --require-hashes -r .github/requirements/maturin.txt
-          cd bindings/python
-          maturin develop --profile ci-bridge --features testing
+        run: bash scripts/macos-python-module.sh compile
 
   sqlite-exit-windows:
     name: Warm sqlite-exit-windows
