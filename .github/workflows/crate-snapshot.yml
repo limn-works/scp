@@ -115,6 +115,7 @@ jobs:
           - { name: rust-test-bridge-uniffi, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-platform, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-identity, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-identity-2, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-network, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-transport, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-prose-testing, group: workspace-debug, os: ubuntu-latest }
@@ -123,6 +124,7 @@ jobs:
           - { name: rust-build-uniffi-production-lint, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-uniffi-production-test, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-workspace, group: workspace-check, os: ubuntu-latest }
+          - { name: rust-clippy-workspace-runtime, group: workspace-check, os: ubuntu-latest }
           - { name: rust-clippy-workspace-ffi, group: workspace-check, os: ubuntu-latest }
           - { name: rust-clippy-workspace-bridges, group: workspace-check, os: ubuntu-latest }
           - { name: rust-doctest-workspace, group: workspace-debug, os: ubuntu-latest }
