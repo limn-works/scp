@@ -1195,7 +1195,7 @@ jobs:
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: nextest
           fallback: none
@@ -1732,15 +1732,15 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
       # wasm-pack downloads wasm-bindgen from GitHub unchecked unless PATH holds the
       # version Cargo.lock names, and wasm-opt unless PATH holds one
-      # (src/install/mod.rs:55-90 and src/wasm_opt.rs at 0.14.0). taiki-e checks both
+      # (src/install/mod.rs:55-90 and src/wasm_opt.rs at 0.15.2). taiki-e checks both
       # binaries against its manifest's SHA-256 and pinned-tool checks wasm-opt, so
       # wasm-pack downloads nothing. Check `verified-download` of
       # scripts/tests/ci-gate/ci_gate_selftest.py holds every wasm-pack install to this.
       - name: Install wasm-pack and wasm-bindgen
-        uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           fallback: none
-          tool: wasm-pack@0.14.0,wasm-bindgen@0.2.114
+          tool: wasm-pack@0.15.2,wasm-bindgen@0.2.130
       - name: Install wasm-opt
         uses: ./.github/actions/pinned-tool
         with:
@@ -2202,7 +2202,7 @@ jobs:
           directory: .
       - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/cargo-fetch
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: nextest
           fallback: none
@@ -2507,7 +2507,7 @@ jobs:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: nextest
           fallback: none
@@ -2551,7 +2551,7 @@ jobs:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: nextest
           fallback: none
@@ -2683,7 +2683,7 @@ jobs:
           shared-key: optional-features
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: nextest
           fallback: none
@@ -3016,7 +3016,7 @@ jobs:
           shared-key: apple-transport-platform
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: nextest
           fallback: none
@@ -3116,7 +3116,7 @@ jobs:
           fi
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: nextest
           fallback: none
@@ -3469,7 +3469,7 @@ jobs:
           fi
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: nextest
           fallback: none
@@ -3620,7 +3620,7 @@ jobs:
           fi
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: nextest
           fallback: none
@@ -3985,16 +3985,15 @@ jobs:
       # pulls from Docker Hub.
       #
       # The command below is the one that action's `entrypoint.sh` ran with its default
-      # inputs (`--log-level warn --manifest-path ./Cargo.toml --all-features check`),
-      # and 0.20.2 is the cargo-deny version its v2 Dockerfile installed, so the job
-      # checks advisories, bans, licenses and sources against `deny.toml` exactly as it
+      # inputs (`--log-level warn --manifest-path ./Cargo.toml --all-features check`), so
+      # the job checks advisories, bans, licenses and sources against `deny.toml` as it
       # did. cargo-deny's `cargo metadata` runs on the pin the toolchain step below
       # installs, as every other Rust job does. To move the version, change it here;
       # install-action fails on a version its manifest does not list.
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           fallback: none
-          tool: cargo-deny@0.20.2
+          tool: cargo-deny@0.22.3
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/cargo-fetch
       # `cargo deny check` fetches the RustSec advisory database from github.com itself,
@@ -4065,11 +4064,11 @@ jobs:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # The comment on rust-deny's install step says why cargo-deny comes from this action
-      # and why 0.20.2. Move both versions together.
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      # and how to move its version. Move both versions together.
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           fallback: none
-          tool: cargo-deny@0.20.2
+          tool: cargo-deny@0.22.3
       - uses: ./.github/actions/rust-toolchain
       - uses: ./.github/actions/rust-toolchain
         with:
@@ -5459,15 +5458,15 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
       # wasm-pack downloads wasm-bindgen from GitHub unchecked unless PATH holds the
       # version Cargo.lock names, and wasm-opt unless PATH holds one
-      # (src/install/mod.rs:55-90 and src/wasm_opt.rs at 0.14.0). taiki-e checks both
+      # (src/install/mod.rs:55-90 and src/wasm_opt.rs at 0.15.2). taiki-e checks both
       # binaries against its manifest's SHA-256 and pinned-tool checks wasm-opt, so
       # wasm-pack downloads nothing. Check `verified-download` of
       # scripts/tests/ci-gate/ci_gate_selftest.py holds every wasm-pack install to this.
       - name: Install wasm-pack and wasm-bindgen
-        uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           fallback: none
-          tool: wasm-pack@0.14.0,wasm-bindgen@0.2.114
+          tool: wasm-pack@0.15.2,wasm-bindgen@0.2.130
       - name: Install wasm-opt
         uses: ./.github/actions/pinned-tool
         with:
@@ -5570,15 +5569,15 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
       # wasm-pack downloads wasm-bindgen from GitHub unchecked unless PATH holds the
       # version Cargo.lock names, and wasm-opt unless PATH holds one
-      # (src/install/mod.rs:55-90 and src/wasm_opt.rs at 0.14.0). taiki-e checks both
+      # (src/install/mod.rs:55-90 and src/wasm_opt.rs at 0.15.2). taiki-e checks both
       # binaries against its manifest's SHA-256 and pinned-tool checks wasm-opt, so
       # wasm-pack downloads nothing. Check `verified-download` of
       # scripts/tests/ci-gate/ci_gate_selftest.py holds every wasm-pack install to this.
       - name: Install wasm-pack and wasm-bindgen
-        uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           fallback: none
-          tool: wasm-pack@0.14.0,wasm-bindgen@0.2.114
+          tool: wasm-pack@0.15.2,wasm-bindgen@0.2.130
       - name: Install wasm-opt
         uses: ./.github/actions/pinned-tool
         with:
@@ -7177,7 +7176,7 @@ jobs:
       # test by its exact path with `--no-tests=fail`, so renaming, deleting,
       # or cfg-gating it selects nothing and fails the step, whatever other
       # library tests the crate gains.
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: nextest
           fallback: none

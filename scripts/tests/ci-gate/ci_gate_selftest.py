@@ -15897,17 +15897,17 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
             {"uses": taiki, "with": {"tool": "x", "fallback": "none", "checksum": "false"}}
         ],
         "wasm-pack without wasm-bindgen": [
-            {"uses": taiki, "with": {"tool": "wasm-pack@0.14.0", "fallback": "none"}},
+            {"uses": taiki, "with": {"tool": "wasm-pack@0.15.2", "fallback": "none"}},
             wasm_opt,
         ],
         "wasm-pack with another wasm-bindgen": [
             {"uses": taiki,
-             "with": {"tool": "wasm-pack@0.14.0,wasm-bindgen@0.0.1", "fallback": "none"}},
+             "with": {"tool": "wasm-pack@0.15.2,wasm-bindgen@0.0.1", "fallback": "none"}},
             wasm_opt,
         ],
         "wasm-pack without wasm-opt": [
             {"uses": taiki,
-             "with": {"tool": f"wasm-pack@0.14.0,wasm-bindgen@{bindgen}", "fallback": "none"}}
+             "with": {"tool": f"wasm-pack@0.15.2,wasm-bindgen@{bindgen}", "fallback": "none"}}
         ],
         "setup-buildx with a tagged buildkit": [
             {"uses": f"docker/setup-buildx-action@{sha}",
@@ -16111,7 +16111,7 @@ def check_verified_downloads(documents: list[tuple[Path, dict]]) -> None:
         ],
         "wasm-pack with the locked wasm-bindgen and wasm-opt": [
             {"uses": taiki,
-             "with": {"tool": f"wasm-pack@0.14.0,wasm-bindgen@{bindgen}", "fallback": "none"}},
+             "with": {"tool": f"wasm-pack@0.15.2,wasm-bindgen@{bindgen}", "fallback": "none"}},
             wasm_opt,
         ],
         "setup-buildx with a buildkit named by digest": [
