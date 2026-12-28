@@ -807,7 +807,6 @@ enum class GovernanceActionResult(
     CHILD_CONTEXT_CREATED("ChildContextCreated"),
     OUTLET_INTERFACE_ESTABLISHED("OutletInterfaceEstablished"),
     MEMBER_RESET("MemberReset"),
-    CONFLICT_RESOLVED("ConflictResolved"),
     CONTEXT_PROMOTED("ContextPromoted"),
     MEMBER_SUSPENDED("MemberSuspended"),
     ACCESS_REVOKED("AccessRevoked"),

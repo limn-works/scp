@@ -2544,10 +2544,10 @@ mod tests {
         proposal_id
     }
 
-    /// Seed the conflict-tracking entry `detect_and_handle_conflicts` inserts
-    /// for an approved proposal, so a test can assert that execution consumes
-    /// it. `seed_approved_proposal` seeds only the engine.
-    fn seed_conflict_tracking_entry(
+    /// Seed the `approved_proposals` entry an approval inserts for an
+    /// approved proposal, so a test can assert that execution consumes it.
+    /// `seed_approved_proposal` seeds only the engine.
+    fn seed_approved_pending_entry(
         state: &mut PerContextState,
         proposal_id: &scp_protocol::context::governance::ProposalId,
     ) {
@@ -2878,7 +2878,7 @@ mod tests {
                 access: AccessScope::Read,
             },
         );
-        seed_conflict_tracking_entry(&mut state, &proposal_id);
+        seed_approved_pending_entry(&mut state, &proposal_id);
         let mut cell = ClassSCell::new_for_test(state);
         dispatch_subscribe(&mut cell, &deps, &ctx_hex, None)
             .await
@@ -2920,8 +2920,8 @@ mod tests {
                 .approved_proposals
                 .contains_key(&proposal_id),
             "a consumed proposal must leave `approved_proposals`: the kept marker \
-             blocks its re-execution, so an entry that stayed would make every \
-             later conflicting proposal lose to a proposal that can never run"
+             blocks its re-execution, so an entry that stayed would outlive a \
+             proposal that can never run"
         );
         let landed_after_first = appends.load(Ordering::SeqCst);
         assert_eq!(
@@ -2956,93 +2956,6 @@ mod tests {
             landed_after_first,
             "the refused replay must append no leaf: a second run would rotate \
              every author again and write a second AccessRevoked leaf"
-        );
-    }
-
-    /// A later proposal that conflicts with a consumed one (a same-DID
-    /// `RevokeAccess`, per `actions_conflict`) must be admitted once the
-    /// consumed proposal's post-effect failure has removed it from
-    /// `approved_proposals`. Before the fix, `detect_and_handle_conflicts`
-    /// found the consumed entry, saw the later proposal's higher sequence,
-    /// returned `ConflictResolved` with the later proposal as loser, and never
-    /// inserted it, so no conflicting action could be approved again in that
-    /// context while the consumed entry itself could never run.
-    #[tokio::test]
-    async fn consumed_proposal_no_longer_wins_conflicts_against_later_proposals() {
-        use scp_protocol::context::governance::{AccessScope, GovernanceAction};
-
-        let (mut deps, _appends) = build_deps().await;
-        let (mut state, ctx_hex) =
-            build_broadcast_state_with_authors(BroadcastAdmission::Open, &AUTHORS_3);
-        let proposal_id = seed_approved_proposal(
-            &mut state,
-            &ctx_hex,
-            GovernanceAction::RevokeAccess {
-                did: DID(SUBSCRIBER_DID.to_owned()),
-                access: AccessScope::Read,
-            },
-        );
-        seed_conflict_tracking_entry(&mut state, &proposal_id);
-        let mut cell = ClassSCell::new_for_test(state);
-        dispatch_subscribe(&mut cell, &deps, &ctx_hex, None)
-            .await
-            .expect("open subscribe");
-        cell.class_c_view().membership_class_c_mut().add_member(
-            DID(SUBSCRIBER_DID.to_owned()),
-            "member".to_owned(),
-            vec![],
-        );
-        let _appends = inject_failing_log(&mut deps, scp_event_log::EventType::AccessRevoked, 0);
-        let first = scp_runtime_governance::testing_access::execute_governance_action(
-            &mut cell,
-            &deps,
-            &ctx_hex,
-            &proposal_id,
-            Some(&DID(CREATOR_DID.to_owned())),
-            None,
-            None,
-        )
-        .await;
-        assert!(
-            matches!(first, Err(ContextError::EventLogFailed(_))),
-            "the fixture's anchor-leaf failure must be post-effect; got {first:?}"
-        );
-        assert!(
-            cell.governance()
-                .class_s
-                .executed_proposals
-                .contains_key(&proposal_id),
-            "the fixture consumes the proposal: the replay marker is kept"
-        );
-
-        // The later same-DID `RevokeAccess` carries a different scope, so its
-        // deterministic id differs from the consumed proposal's.
-        let (mut scratch, _) =
-            build_broadcast_state_with_authors(BroadcastAdmission::Open, &AUTHORS_3);
-        let later_id = seed_approved_proposal(
-            &mut scratch,
-            &ctx_hex,
-            GovernanceAction::RevokeAccess {
-                did: DID(SUBSCRIBER_DID.to_owned()),
-                access: AccessScope::Write,
-            },
-        );
-        let later = scratch
-            .governance()
-            .engine
-            .get_proposal(&later_id)
-            .cloned()
-            .expect("the later proposal is engine-tracked");
-        let events = scp_runtime_governance::testing_access::detect_and_handle_conflicts(
-            &mut cell, &deps, &later,
-        );
-        assert!(
-            events.is_empty(),
-            "no conflict may be reported against a consumed proposal; got {events:?}"
-        );
-        assert!(
-            cell.governance().approved_proposals.contains_key(&later_id),
-            "the later conflicting proposal must be tracked for execution"
         );
     }
 
@@ -3409,8 +3322,8 @@ mod tests {
     }
 
     /// The broadcast context of [`assert_tampered_action_refused_at_entry`]:
-    /// an approved `RevokeAccess` of the subscriber (with a conflict-tracking
-    /// entry when `tracked`) whose engine-stored action reads `Write` in place
+    /// an approved `RevokeAccess` of the subscriber (with an
+    /// `approved_proposals` entry when `tracked`) whose engine-stored action reads `Write` in place
     /// of the `Read` its id was computed over, the subscriber subscribed and a
     /// member, and no leaf recorded yet.
     async fn tampered_revoke_cell(
@@ -3437,7 +3350,7 @@ mod tests {
             },
         );
         if tracked {
-            seed_conflict_tracking_entry(&mut state, &proposal_id);
+            seed_approved_pending_entry(&mut state, &proposal_id);
         }
         let mut tampered = state
             .governance()
@@ -3477,7 +3390,7 @@ mod tests {
     /// the typed `ProposalIdMismatch`, no replay marker, no leaf, the
     /// subscriber still a member and not banned, and the proposal out of
     /// `approved_proposals`. The engine marks the proposal `Invalidated` and
-    /// the conflict-tracking entry, when `tracked` seeded one, is removed in the
+    /// the `approved_proposals` entry, when `tracked` seeded one, is removed in the
     /// one fail-closed commit the refusal makes, so `mutation_epoch` advances
     /// by exactly one either way. `executed_leaf_carries_the_full_action_bytes_the_proposal_id_commits_to`
     /// is the positive control: the same proposal untampered executes and
@@ -3539,7 +3452,7 @@ mod tests {
                 .governance()
                 .approved_proposals
                 .contains_key(&proposal_id),
-            "a refused proposal leaves the conflict-tracking set"
+            "a refused proposal leaves `approved_proposals`"
         );
         assert!(
             cell.governance()
@@ -3553,23 +3466,22 @@ mod tests {
         assert_eq!(
             cell.mutation_epoch(),
             epoch_before.wrapping_add(1),
-            "the invalidation and the conflict-tracking removal commit once"
+            "the invalidation and the `approved_proposals` removal commit once"
         );
     }
 
     /// Spec 07 §7.3.1.1 "The action, once"; ADR-031 acceptance criterion 7,
-    /// as ADR-066 amends it: a proposal with no conflict-tracking entry is
+    /// as ADR-066 amends it: a proposal with no `approved_proposals` entry is
     /// refused at the execute entry with no effect but its invalidation.
     #[tokio::test]
     async fn execute_refuses_a_tampered_action_with_no_effect() {
         assert_tampered_action_refused_at_entry(false).await;
     }
 
-    /// The same refusal removes the proposal's conflict-tracking entry,
-    /// fail-closed, so no later conflicting proposal loses to one that can
-    /// never run.
+    /// The same refusal removes the proposal's `approved_proposals` entry,
+    /// fail-closed, so the set never holds a proposal that can never run.
     #[tokio::test]
-    async fn execute_refusal_of_a_tampered_action_removes_its_conflict_tracking_entry() {
+    async fn execute_refusal_of_a_tampered_action_removes_its_approved_pending_entry() {
         assert_tampered_action_refused_at_entry(true).await;
     }
 
@@ -3594,7 +3506,7 @@ mod tests {
                 access: AccessScope::Read,
             },
         );
-        seed_conflict_tracking_entry(&mut state, &proposal_id);
+        seed_approved_pending_entry(&mut state, &proposal_id);
         let mut cell = ClassSCell::new_for_test(state);
         dispatch_subscribe(&mut cell, &deps, &ctx_hex, None)
             .await
@@ -4151,16 +4063,15 @@ mod tests {
         );
     }
 
-    /// The freeze gate and the governance engine's proposer check both run
-    /// before the empty-ceiling check, so a refused proposer of an
-    /// empty-ceiling migration learns why it is refused, not how the payload
-    /// would be validated. On the unchecked path a member the `SingleAdmin`
-    /// engine refuses (not the admin) gets `GovernanceFailed`; in a frozen
-    /// context the admin gets the freeze refusal. Neither records a proposal.
+    /// The governance engine's proposer check runs before the empty-ceiling
+    /// check, so a refused proposer of an empty-ceiling migration learns why
+    /// it is refused, not how the payload would be validated. On the
+    /// unchecked path a member the `SingleAdmin` engine refuses (not the
+    /// admin) gets `GovernanceFailed` and records no proposal.
     /// `migration_proposal_with_an_empty_destination_ceiling_is_refused` is the
-    /// partner: the admin of an unfrozen context gets `CeilingRequired(Empty)`.
+    /// partner: the admin gets `CeilingRequired(Empty)`.
     #[tokio::test]
-    async fn migration_proposal_checks_engine_and_freeze_before_the_ceiling() {
+    async fn migration_proposal_checks_engine_before_the_ceiling() {
         use scp_protocol::context::governance::GovernanceAction;
 
         let (deps, _appends) = build_deps().await;
@@ -4192,29 +4103,9 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(&non_admin, Err(ContextError::GovernanceFailed(msg)) if !msg.contains("frozen")),
+            matches!(&non_admin, Err(ContextError::GovernanceFailed(_))),
             "a proposer the engine refuses must get the engine's refusal before the ceiling \
              is validated; got {non_admin:?}"
-        );
-
-        *cell.class_c_view().governance_class_c_mut().freeze_mut() =
-            Some(([1u8; 32], [2u8; 32], deps.clock.now_secs()));
-        let frozen = scp_runtime_governance::testing_access::propose_governance_action_inner(
-            &mut cell,
-            &deps,
-            &ctx_hex,
-            &DID(CREATOR_DID.to_owned()),
-            scp_protocol::context::governance::ProposalInput::try_from(empty_migration())
-                .expect("not a CreateChildContext"),
-            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key().clone()),
-            false,
-            None,
-        )
-        .await;
-        assert!(
-            matches!(&frozen, Err(ContextError::GovernanceFailed(msg)) if msg.contains("frozen")),
-            "a frozen context must report its freeze before the ceiling is validated; \
-             got {frozen:?}"
         );
         assert!(
             scp_runtime_governance::testing_access::list_proposals(&cell).is_empty(),
@@ -4893,32 +4784,53 @@ mod tests {
         proposal
     }
 
-    /// Sets a governance freeze, which holds every approved proposal back
-    /// from execution (ADR-031 §7), or lifts it with `None`.
-    fn set_freeze(cell: &mut ClassSCell, freeze: Option<([u8; 32], [u8; 32], u64)>) {
-        *cell.class_c_view().governance_class_c_mut().freeze_mut() = freeze;
-    }
-
-    /// The creator proposes an `ExtendTtl` and, under a freeze, the second
-    /// member completes its approval set: the proposal is `Approved`, has not
-    /// executed, and holds both approvals. The freeze is lifted on return.
+    /// The creator proposes an `ExtendTtl` and the second member's signed
+    /// approval completes its approval set in the engine alone, outside the
+    /// vote path that would execute it: the proposal is `Approved`, has not
+    /// executed, and holds both approvals.
     async fn approved_unexecuted_extension(
         cell: &mut ClassSCell,
         fixture: &MerkleFixture,
         ctx_hex: &str,
     ) -> scp_protocol::context::governance::ProposalId {
+        use scp_protocol::context::governance::{VoteIntent, VoteType, signed_vote};
         let id = propose_extension(cell, &fixture.deps, ctx_hex, EXTENSION_SECS)
             .await
             .proposal_id;
-        set_freeze(cell, Some(([0xF1; 32], [0xF2; 32], u64::MAX)));
-        assert_eq!(
-            second_member_approves(cell, &fixture.deps, ctx_hex, &id)
-                .await
-                .ok(),
-            Some(ProposalStatus::Approved)
-        );
-        set_freeze(cell, None);
-        assert!(fixture.ttl_extended().is_empty(), "the freeze held it back");
+        let voter = DID(SECOND_MEMBER_DID.to_owned());
+        let gov_ctx = scp_protocol::context::governance::GovernanceContext {
+            context_id: cell.handle.context_id().to_owned(),
+            quorum: cell.governance_roster(),
+            members: cell
+                .membership
+                .members()
+                .map(|m| (m.did.clone(), m.role_name.clone()))
+                .collect(),
+            current_epoch: Some(cell.epoch().mls_epoch),
+            now: fixture.deps.clock.now_secs(),
+        };
+        let VoteIntent::Sign { timestamp, digest } = cell
+            .class_c_view()
+            .governance_class_c_mut()
+            .engine_mut()
+            .precheck_vote(&id, &voter, &VoteType::Approve, &gov_ctx)
+            .expect("the second member may approve")
+        else {
+            panic!("the second member's approval must be signed");
+        };
+        let signature = CommandSigner::local_ed25519(second_member_key())
+            .sign_bounded_ed25519(&digest)
+            .await
+            .expect("sign the approval");
+        let vote = signed_vote(&VoteType::Approve, &voter, timestamp, signature);
+        let (status, _) = cell
+            .class_c_view()
+            .governance_class_c_mut()
+            .engine_mut()
+            .approve_signed(&id, &voter, &gov_ctx, vote)
+            .expect("the engine records the approval");
+        assert_eq!(status, ProposalStatus::Approved);
+        assert!(fixture.ttl_extended().is_empty(), "nothing executed it");
         assert_eq!(approvers(cell, &id).len(), 2);
         id
     }
@@ -4932,96 +4844,6 @@ mod tests {
             .engine
             .get_proposal(proposal_id)
             .map_or_default(|p| p.approvals.iter().map(|v| v.voter_did.0.clone()).collect())
-    }
-
-    /// A governance freeze holds back an extension its last vote approves
-    /// (ADR-031 §7): the vote leaves it `Approved` with no leaf and the
-    /// deadline unmoved, and once the freeze lifts a direct execute extends
-    /// the deadline.
-    #[tokio::test]
-    async fn a_freeze_holds_back_an_extension_its_last_vote_approves() {
-        let (state, ctx_hex) = two_member_governed_state();
-        let fixture = merkle_fixture(&ctx_hex).await;
-        let deadline_before = state.ttl().timer.deadline_unix_secs;
-        let mut cell = ClassSCell::new_for_test(state);
-        let id = approved_unexecuted_extension(&mut cell, &fixture, &ctx_hex).await;
-        assert_eq!(cell.ttl().timer.deadline_unix_secs, deadline_before);
-
-        scp_runtime_governance::testing_access::execute_governance_action(
-            &mut cell,
-            &fixture.deps,
-            &ctx_hex,
-            &id,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("the direct execute runs it");
-        assert_eq!(fixture.ttl_extended().len(), 1);
-        assert_eq!(
-            cell.ttl().timer.deadline_unix_secs,
-            deadline_before.map(|d| d + EXTENSION_SECS)
-        );
-    }
-
-    /// A governance freeze holds back an extension the tick approves: the
-    /// second member leaves the roster while the creator's approval stands,
-    /// and the tick that resolves the proposal `Approved` under a freeze
-    /// executes nothing, so it stays `Approved` with no leaf until a direct
-    /// execute after the freeze lifts.
-    #[tokio::test]
-    async fn a_freeze_holds_back_an_extension_the_tick_approves() {
-        use scp_protocol::context::governance::GovernanceEngine as _;
-        use scp_runtime_governance::testing_access::evaluate_governance_timeouts;
-        let (state, ctx_hex) = two_member_governed_state();
-        let fixture = merkle_fixture(&ctx_hex).await;
-        let deadline_before = state.ttl().timer.deadline_unix_secs;
-        let mut cell = ClassSCell::new_for_test(state);
-        let id = propose_extension(&mut cell, &fixture.deps, &ctx_hex, EXTENSION_SECS)
-            .await
-            .proposal_id;
-        // A first tick records both members.
-        let _ = evaluate_governance_timeouts(&mut cell, &fixture.deps).await;
-        let handle = cell.handle.clone();
-        let second = DID(SECOND_MEMBER_DID.to_owned());
-        scp_runtime_lifecycle::testing_access::leave_context(
-            &mut cell,
-            &fixture.deps,
-            &handle,
-            &second,
-            &second,
-        )
-        .await
-        .expect("the second member leaves");
-        let now = fixture.deps.clock.now_secs();
-        set_freeze(&mut cell, Some(([0xF1; 32], [0xF2; 32], now)));
-
-        let _ = evaluate_governance_timeouts(&mut cell, &fixture.deps).await;
-        assert_eq!(
-            cell.governance()
-                .engine
-                .get_proposal(&id)
-                .map(|p| p.status.clone()),
-            Some(ProposalStatus::Approved),
-            "the tick approved it"
-        );
-        assert!(fixture.ttl_extended().is_empty(), "the freeze held it back");
-        assert_eq!(cell.ttl().timer.deadline_unix_secs, deadline_before);
-
-        set_freeze(&mut cell, None);
-        scp_runtime_governance::testing_access::execute_governance_action(
-            &mut cell,
-            &fixture.deps,
-            &ctx_hex,
-            &id,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("the direct execute runs it");
-        assert_eq!(fixture.ttl_extended().len(), 1);
     }
 
     /// A member whose epoch is reset loses its approval of an `Approved`

@@ -19,7 +19,7 @@ use scp_event_log::{EventPayload, EventType};
 
 use super::*;
 use crate::context::governance::wire::encode_action;
-use crate::context::governance::{ConflictResolution, DeadlockJustification, PruningPolicy};
+use crate::context::governance::{DeadlockJustification, PruningPolicy};
 use crate::context::outlets::interface::OutletInterface;
 use crate::context::outlets::{
     ContextReadAreas, HeldGenesisOutletTerm, OutletApproval, OutletContext, OutletKind,
@@ -964,11 +964,6 @@ fn unkeyed_actions() -> Vec<GovernanceAction> {
             did: did(B),
             reason: "Corrupted".to_owned(),
         },
-        GovernanceAction::ResolveConflict {
-            proposal_a: [1; 32],
-            proposal_b: [2; 32],
-            resolution: ConflictResolution::InvalidateBoth,
-        },
         GovernanceAction::RotateContentKeys { reason: None },
         GovernanceAction::ApproveSpend {
             spender: did(B),
@@ -1093,8 +1088,8 @@ fn changing_actions() -> Vec<(GovernanceAction, Fixture)> {
     ]
 }
 
-/// The 31 variant names of `GovernanceAction` (`governance/mod.rs`).
-const EVERY_VARIANT: [&str; 31] = [
+/// The 30 variant names of `GovernanceAction` (`governance/mod.rs`).
+const EVERY_VARIANT: [&str; 30] = [
     "AddMember",
     "RemoveMember",
     "ChangeRole",
@@ -1115,7 +1110,6 @@ const EVERY_VARIANT: [&str; 31] = [
     "ModifyThreshold",
     "EstablishOutletInterface",
     "ResetMember",
-    "ResolveConflict",
     "PromoteContext",
     "RotateContentKeys",
     "ReconfigureGovernance",
@@ -2489,8 +2483,6 @@ leaf_outcomes! {
     GovernanceVoteCast => Unchanged,
     GovernanceVoteWithdrawn => Unchanged,
     GovernanceProposalResolved => Unchanged,
-    GovernanceConflictDetected => Unchanged,
-    GovernanceConflictResolved => Unchanged,
     GovernanceDeadlockRecovery => NotDerived,
     GovernanceActionExecuted => Applied,
     ProvenanceAttached => Unchanged,

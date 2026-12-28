@@ -5579,7 +5579,6 @@ fn import_test_snapshot(
         read_exclusion_list: HashSet::new(),
         approved_proposals: HashMap::new(),
         next_proposal_seq: 0,
-        governance_freeze: None,
         mls_epoch: 0,
         epoch_coordination_records: Vec::new(),
         grace_entries: Vec::new(),
@@ -17739,10 +17738,9 @@ async fn send_path_spending_nonce_consume_survives_crash_before_coalesce() {
 }
 
 /// ADR-049 §9 Class S: an executed-proposal id MUST survive a crash before
-/// any coalesce. The conflict-resolution handler that records it
-/// (`execute_resolve_conflict`) sync-persists fail-closed before its reply;
-/// a respawn that dropped it would let an already-resolved proposal be
-/// re-executed.
+/// any coalesce. The handler that records it sync-persists fail-closed
+/// before its reply; a respawn that dropped it would let an already-executed
+/// proposal be re-executed.
 #[cfg(feature = "testing")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executed_proposal_survives_crash_before_coalesce() {

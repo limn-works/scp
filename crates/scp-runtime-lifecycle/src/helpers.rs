@@ -2464,7 +2464,6 @@ pub async fn import_context(
             // H10: Reset next_proposal_seq as well.
             next_proposal_seq: 0,
             approved_proposals: HashMap::new(),
-            freeze: export.snapshot.governance_freeze,
             deadlock: DeadlockDetectionState::default(),
             registered_outlets: export.snapshot.registered_outlets,
             outlet_interfaces: export.snapshot.outlet_interfaces,
@@ -3199,7 +3198,6 @@ pub async fn restore_context(
                     .next_proposal_seq
                     .max(ctx_snapshot.approved_proposals.len() as u64),
                 approved_proposals: ctx_snapshot.approved_proposals,
-                freeze: ctx_snapshot.governance_freeze,
                 deadlock: DeadlockDetectionState::default(),
                 registered_outlets: ctx_snapshot.registered_outlets,
                 outlet_interfaces: ctx_snapshot.outlet_interfaces,

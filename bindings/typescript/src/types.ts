@@ -727,7 +727,6 @@ export const GOVERNANCE_ACTION_RESULTS = [
   "ChildContextCreated",
   "OutletInterfaceEstablished",
   "MemberReset",
-  "ConflictResolved",
   "ContextPromoted",
   "MemberSuspended",
   "AccessRevoked",

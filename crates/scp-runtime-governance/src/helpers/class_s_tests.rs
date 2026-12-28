@@ -685,17 +685,16 @@ const fn variant_position(action: &scp_protocol::context::governance::Governance
         A::ModifyThreshold { .. } => 17,
         A::EstablishOutletInterface { .. } => 18,
         A::ResetMember { .. } => 19,
-        A::ResolveConflict { .. } => 20,
-        A::PromoteContext => 21,
-        A::RotateContentKeys { .. } => 22,
-        A::ReconfigureGovernance { .. } => 23,
-        A::SetEconomicPolicy { .. } => 24,
-        A::ApproveSpend { .. } => 25,
-        A::LockEconomicPolicy => 26,
-        A::ProposeContextMigration { .. } => 27,
-        A::CancelContextMigration => 28,
-        A::ModifyHardRateLimit { .. } => 29,
-        A::ModifyPseudonymRotationPolicy { .. } => 30,
+        A::PromoteContext => 20,
+        A::RotateContentKeys { .. } => 21,
+        A::ReconfigureGovernance { .. } => 22,
+        A::SetEconomicPolicy { .. } => 23,
+        A::ApproveSpend { .. } => 24,
+        A::LockEconomicPolicy => 25,
+        A::ProposeContextMigration { .. } => 26,
+        A::CancelContextMigration => 27,
+        A::ModifyHardRateLimit { .. } => 28,
+        A::ModifyPseudonymRotationPolicy { .. } => 29,
     }
 }
 
@@ -803,7 +802,7 @@ fn membership_and_role_actions() -> Vec<scp_protocol::context::governance::Gover
 /// `ModifyPseudonymRotationPolicy`.
 fn context_wide_actions() -> Vec<scp_protocol::context::governance::GovernanceAction> {
     use scp_protocol::context::governance::{
-        ConflictResolution, DeadlockJustification, GovernanceAction as A, GovernanceReconfigAction,
+        DeadlockJustification, GovernanceAction as A, GovernanceReconfigAction,
     };
     use scp_protocol::context::outlets::interface::OutletInterface;
     use scp_protocol::context::params::{ContextParams, PseudonymRotationPolicy};
@@ -831,11 +830,6 @@ fn context_wide_actions() -> Vec<scp_protocol::context::governance::GovernanceAc
         A::ResetMember {
             did: member.clone(),
             reason: "Corrupted".to_owned(),
-        },
-        A::ResolveConflict {
-            proposal_a: [1; 32],
-            proposal_b: [2; 32],
-            resolution: ConflictResolution::InvalidateBoth,
         },
         A::PromoteContext,
         A::RotateContentKeys { reason: None },
@@ -966,8 +960,7 @@ fn three_field_governance(
 
 /// The state `action`'s executor acts on, beyond the fixture every action
 /// shares: a suspension to restore, a leaf to reset, a set economic policy
-/// to lock, a freeze over two conflicting approved proposals to resolve, a
-/// migration in flight to cancel.
+/// to lock, a migration in flight to cancel.
 fn three_field_action_state(
     state: &mut PerContextState,
     byte: u8,
@@ -985,40 +978,6 @@ fn three_field_action_state(
                 })
                 .expect("the list holds a SetEconomicPolicy");
             state.governance_mut().economic_policy = Some(policy);
-        }
-        A::ResolveConflict {
-            proposal_a,
-            proposal_b,
-            ..
-        } => {
-            state.governance_mut().freeze = Some((*proposal_a, *proposal_b, 1_700_000_000));
-            // Two approved proposals that conflict: one member given two
-            // different roles.
-            for (id, role) in [(*proposal_a, "observer"), (*proposal_b, "admin")] {
-                let proposal = scp_protocol::context::governance::GovernanceProposal::new(
-                    scp_protocol::context::governance::GovernanceProposalConfig {
-                        proposal_id: id,
-                        context_id: ctx_hex(byte),
-                        proposer_did: DID(THREE_FIELD_ADMIN.to_owned()),
-                        input: (A::ChangeRole {
-                            did: DID(THREE_FIELD_MEMBER.to_owned()),
-                            new_role: role.to_owned(),
-                        })
-                        .try_into()
-                        .expect("a plain action"),
-                        status: scp_protocol::context::governance::ProposalStatus::Approved,
-                        created_at: 1_700_000_000,
-                        voting_deadline: 1_700_003_600,
-                        approvals: Vec::new(),
-                        rejections: Vec::new(),
-                        created_at_epoch: None,
-                    },
-                );
-                state
-                    .governance_mut()
-                    .approved_proposals
-                    .insert(id, (proposal, 1_700_000_000, 1_700_000_000));
-            }
         }
         A::RestoreAccess { did, capabilities } => {
             state
@@ -1059,8 +1018,7 @@ fn three_field_action_state(
 /// whose roster holds [`THREE_FIELD_ADMIN`] as admin and
 /// [`THREE_FIELD_MEMBER`] as member. `action` picks the governance model and
 /// the state its executor requires to run: a set economic policy for
-/// `LockEconomicPolicy`, a freeze over its two proposals for
-/// `ResolveConflict`, a migration in flight for `CancelContextMigration`.
+/// `LockEconomicPolicy`, a migration in flight for `CancelContextMigration`.
 /// The fixture's genesis parameters: every capability an executor checks
 /// in the ceiling under a governed policy, `action`'s governance model, and
 /// the three fields at values other than their defaults.
@@ -1215,7 +1173,7 @@ fn input_of(
 /// `capability_requirements`, `metadata_visibility` and `projection_policy`
 /// as they were. Each action gets the fixture its executor needs (the
 /// ceiling, the roster, the MLS group, the governance model and the state it
-/// acts on, see [`three_field_cell`]), so each of the 31 but three runs its
+/// acts on, see [`three_field_cell`]), so each of the 30 but three runs its
 /// executor to success. `ModifyCeiling` and `SetEconomicPolicy` run their
 /// executor to the `ProposalNotRecorded` refusal, because no code records a
 /// proposal yet (stub, SCP-329), and `RegisterOutlet` runs its executor to the
@@ -1258,7 +1216,7 @@ async fn every_governance_action_leaves_the_three_fields_unchanged() {
     use scp_protocol::context::governance::GovernanceAction;
 
     let actions = one_action_per_variant();
-    let mut seen = [false; 31];
+    let mut seen = [false; 30];
     for action in &actions {
         seen[variant_position(action)] = true;
     }

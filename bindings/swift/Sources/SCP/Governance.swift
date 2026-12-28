@@ -33,7 +33,6 @@ public enum GovernanceActionResult: String, Sendable {
     case childContextCreated = "ChildContextCreated"
     case outletInterfaceEstablished = "OutletInterfaceEstablished"
     case memberReset = "MemberReset"
-    case conflictResolved = "ConflictResolved"
     case contextPromoted = "ContextPromoted"
     case memberSuspended = "MemberSuspended"
     case accessRevoked = "AccessRevoked"

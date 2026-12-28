@@ -15,7 +15,7 @@ use scp_core::context::governance::timeout::{
 };
 use scp_core::context::governance::unanimity::UnanimityEngine;
 use scp_core::context::governance::{
-    AccessScope, ConflictResolution, DeadlockJustification, GovernanceAction, GovernanceContext,
+    AccessScope, DeadlockJustification, GovernanceAction, GovernanceContext,
     GovernanceEngineRawKey as _, GovernanceError, GovernanceEvent, GovernanceReconfigAction,
     KeyResolver, ProposalStatus, PruningPolicy, SingleAdminEngine, VoteType, actions_conflict,
     sign_vote, verify_vote,
@@ -212,13 +212,6 @@ fn all_governance_actions_for_test() -> Vec<GovernanceAction> {
             did: bob(),
             reason: "group state corruption".to_owned(),
         },
-        GovernanceAction::ResolveConflict {
-            proposal_a: [1u8; 32],
-            proposal_b: [2u8; 32],
-            resolution: ConflictResolution::AcceptProposal {
-                winner_id: [1u8; 32],
-            },
-        },
         GovernanceAction::PromoteContext,
         GovernanceAction::RevokeAccess {
             did: bob(),
@@ -282,7 +275,7 @@ async fn all_governance_action_variants_roundtrip() {
     // values to exercise both scopes of the AccessScope enum.
     assert_eq!(
         actions.len(),
-        32,
+        31,
         "fixture must cover every GovernanceAction variant; bump when adding a new variant"
     );
 
@@ -1124,18 +1117,14 @@ async fn governance_event_variants() {
             },
             changes: vec![GovernanceReconfigAction::RemoveInactiveSigner { did: carol() }],
         },
-        GovernanceEvent::ConflictDetected {
-            proposal_a: [1u8; 32],
-            proposal_b: [2u8; 32],
-        },
-        GovernanceEvent::ConflictResolved {
-            winner_id: [1u8; 32],
-            loser_id: [2u8; 32],
-        },
     ];
 
-    // Verify all 7 event types are represented.
-    assert_eq!(events.len(), 7, "must cover all 7 GovernanceEvent variants");
+    // Verify the 5 listed event types are represented.
+    assert_eq!(
+        events.len(),
+        5,
+        "must cover the 5 listed GovernanceEvent variants"
+    );
 
     // Verify each can be serialized.
     for event in &events {

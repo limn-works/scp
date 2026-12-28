@@ -459,8 +459,6 @@ pub enum GovernanceActionResult {
         /// TLS-serialized MLS `Commit` for the remaining members.
         commit_bytes: RedactedBytes,
     },
-    /// A governance conflict was resolved (ADR-031 §7).
-    ConflictResolved,
     /// The context was promoted from ephemeral to persistent.
     ContextPromoted,
     /// A member's capabilities were suspended (application-level gate block).
@@ -702,19 +700,16 @@ pub struct ContextSnapshot {
     /// (§19.5, ADR-033). Tracks grants from `ApproveSpend` governance actions.
     #[serde(default)]
     pub budget_tracker: MemberBudgetTracker,
-    /// Approved proposals pending execution, tracked for conflict detection (ADR-031 §7).
+    /// Approved proposals pending execution.
     ///
     /// Maps proposal ID to a tuple `(proposal, monotonic_seq, approved_at_unix_secs)`:
     /// - `monotonic_seq` — the local monotonic sequence number assigned by
-    ///   [`GovernanceState::next_proposal_seq`] at conflict-detection time.
-    ///   Used by `detect_and_handle_conflicts` for sequential conflict
-    ///   resolution (lower seq wins). Strictly monotonic across the
-    ///   lifetime of a context, persisted in this snapshot, so two
-    ///   proposals can never share a seq even within the same wall-clock
-    ///   second (H10 fix).
+    ///   [`GovernanceState::next_proposal_seq`] when the proposal was
+    ///   approved. Strictly monotonic across the lifetime of a context and
+    ///   persisted in this snapshot, so two proposals never share a seq
+    ///   (H10 fix).
     /// - `approved_at_unix_secs` — the wall-clock Unix timestamp at
-    ///   approval, retained for audit / event-emission purposes only.
-    ///   Never used for conflict ordering.
+    ///   approval, retained for audit only.
     ///
     /// Serialized as a hex-keyed object (the `ProposalId = [u8; 32]` key
     /// cannot be a JSON object key directly) so the whole snapshot survives
@@ -724,15 +719,12 @@ pub struct ContextSnapshot {
     #[serde(default, with = "scp_protocol::serde_util::serde_hex_keyed_map_32")]
     pub approved_proposals: HashMap<ProposalId, (GovernanceProposal, u64, u64)>,
     /// Monotonic counter for assigning proposal sequence numbers to
-    /// approved proposals (H10, ADR-031 §7).
+    /// approved proposals (H10).
     ///
     /// Incremented every time a new approved proposal is inserted into
     /// [`approved_proposals`](Self::approved_proposals). Persisted across
     /// process restarts so two proposals can never share a sequence number
-    /// within the same context — eliminating the wall-clock collision
-    /// window that previously let an attacker race a conflicting proposal
-    /// against any defensive admin action and force a 48-hour governance
-    /// freeze.
+    /// within the same context.
     ///
     /// Backward compatible with legacy snapshots: missing field
     /// deserializes as `0`. On `import_context` (untrusted exporter), the
@@ -740,10 +732,6 @@ pub struct ContextSnapshot {
     /// — see `lifecycle::import_context`.
     #[serde(default)]
     pub next_proposal_seq: u64,
-    /// Governance freeze state due to simultaneous conflicts (ADR-031 §7).
-    /// Contains the conflicting proposal IDs and freeze start timestamp.
-    #[serde(default)]
-    pub governance_freeze: Option<(ProposalId, ProposalId, u64)>,
     /// Monotonic MLS epoch counter. Tracks epoch advances from membership-
     /// mutating governance actions (`AddMember`, `RemoveMember`,
     /// `Revoke`, `ResetMember`).
@@ -1291,31 +1279,25 @@ pub struct GovernanceState {
     /// model engine and the every-member store, routed by action, so no model
     /// engine holds an `ExtendTtl` or `PromoteContext` proposal.
     pub engine: GovernanceEngines,
-    /// Approved proposals pending execution, tracked for conflict detection (ADR-031 §7).
+    /// Approved proposals pending execution. The proposer-eligibility gate
+    /// reads them for a pending `RemoveMember` of the proposer.
     ///
     /// Maps proposal ID to a tuple `(proposal, monotonic_seq, approved_at_unix_secs)`:
     /// - `monotonic_seq` — the value of [`Self::next_proposal_seq`] at
     ///   the moment the proposal was inserted. Strictly monotonic across
-    ///   the context lifetime; used by `detect_and_handle_conflicts` for
-    ///   sequential conflict resolution (lower seq wins). H10 fix —
-    ///   replaces wall-clock timestamps which collide within a 1-second
-    ///   window and can be raced into a 48-hour governance freeze.
+    ///   the context lifetime (H10 fix).
     /// - `approved_at_unix_secs` — wall-clock Unix timestamp at approval,
-    ///   retained for audit / event emission only. Never used for
-    ///   conflict ordering.
+    ///   retained for audit only.
     pub approved_proposals: HashMap<ProposalId, (GovernanceProposal, u64, u64)>,
-    /// Monotonic counter for assigning proposal sequence numbers (H10, ADR-031 §7).
+    /// Monotonic counter for assigning proposal sequence numbers (H10).
     ///
-    /// Incremented every time `detect_and_handle_conflicts` inserts a new
-    /// approved proposal. Persisted in [`ContextSnapshot::next_proposal_seq`]
+    /// Incremented every time an approval inserts a new proposal into
+    /// [`Self::approved_proposals`]. Persisted in [`ContextSnapshot::next_proposal_seq`]
     /// so two proposals can never share a sequence number even across
     /// process restarts. On `import_context` (untrusted), reset
     /// conservatively to `approved_proposals.len() as u64` — see
     /// `lifecycle::import_context`.
     pub next_proposal_seq: u64,
-    /// Governance freeze state due to simultaneous conflicts (ADR-031 §7).
-    /// Contains the conflicting proposal IDs and freeze start timestamp.
-    pub freeze: Option<(ProposalId, ProposalId, u64)>,
     /// Per-context deadlock detection tracking (ADR-031 §10).
     pub deadlock: DeadlockDetectionState,
     /// Dynamically registered outlets (beyond initial `ContextParams.outlets`).
@@ -1686,7 +1668,6 @@ impl GovernanceState {
             engine,
             approved_proposals: HashMap::new(),
             next_proposal_seq: 0,
-            freeze: None,
             deadlock: DeadlockDetectionState::default(),
             registered_outlets: Vec::new(),
             outlet_interfaces: Vec::new(),
@@ -2076,7 +2057,6 @@ pub fn fresh_governance_state(
         approved_proposals: HashMap::new(),
         // H10: fresh contexts start with a zero monotonic counter.
         next_proposal_seq: 0,
-        freeze: None,
         deadlock: DeadlockDetectionState::default(),
         // Every genesis starts with an empty registry: creation refuses
         // genesis outlets, and a header carries no body to seed one from.

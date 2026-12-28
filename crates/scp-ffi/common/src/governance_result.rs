@@ -47,7 +47,6 @@ pub const fn governance_action_result_name(result: &GovernanceActionResult) -> &
         GovernanceActionResult::ChildContextCreated => "ChildContextCreated",
         GovernanceActionResult::OutletInterfaceEstablished => "OutletInterfaceEstablished",
         GovernanceActionResult::MemberReset { .. } => "MemberReset",
-        GovernanceActionResult::ConflictResolved => "ConflictResolved",
         GovernanceActionResult::ContextPromoted => "ContextPromoted",
         GovernanceActionResult::MemberSuspended(_) => "MemberSuspended",
         GovernanceActionResult::AccessRevoked(_) => "AccessRevoked",
@@ -289,7 +288,6 @@ mod tests {
                 GovernanceActionResult::OutletInterfaceEstablished,
                 "OutletInterfaceEstablished",
             ),
-            (GovernanceActionResult::ConflictResolved, "ConflictResolved"),
             (GovernanceActionResult::ContextPromoted, "ContextPromoted"),
             (GovernanceActionResult::Executed, "Executed"),
             (
