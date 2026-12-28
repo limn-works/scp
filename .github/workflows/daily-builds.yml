@@ -118,10 +118,6 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
         with:
           targets: wasm32-unknown-unknown
-      - uses: ./.github/actions/rust-cache
-        with:
-          shared-key: wasm32
-          save-if: false
       - uses: ./.github/actions/cargo-fetch
       # Job typescript-wasm-check of ci.yml says why these are on PATH before wasm-pack runs.
       - name: Install wasm-pack and wasm-bindgen
