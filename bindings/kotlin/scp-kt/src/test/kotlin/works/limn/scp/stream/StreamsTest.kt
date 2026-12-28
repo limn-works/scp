@@ -24,7 +24,6 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import works.limn.scp.bridge.BridgeException
-import works.limn.scp.bridge.CancellationHandle
 import works.limn.scp.bridge.MessageCallback
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -37,113 +36,12 @@ import kotlin.test.assertTrue
 @OptIn(ExperimentalCoroutinesApi::class)
 class StreamsTest {
     private lateinit var stubBindings: StubEventContextBindings
-    private lateinit var stubInfra: StubInfraBindings
     private lateinit var testDispatcher: TestDispatcher
 
     @BeforeEach
     fun setUp() {
         stubBindings = StubEventContextBindings()
-        stubInfra = StubInfraBindings()
         testDispatcher = StandardTestDispatcher()
-    }
-
-    @Nested
-    inner class ColdStreamFactoryTests {
-        @Test
-        fun `eventLogPages emits pages until empty result`() =
-            runTest(testDispatcher) {
-                stubInfra.eventLogQueryResults =
-                    mutableListOf(
-                        """[{"event":"joined"},{"event":"left"}]""",
-                        """[{"event":"message"}]""",
-                        "[]",
-                    )
-
-                val factory = ColdStreamFactory(stubInfra, testDispatcher)
-                val pages = factory.eventLogPages(1L, "{}").toList()
-
-                assertEquals(2, pages.size)
-                assertEquals("""[{"event":"joined"},{"event":"left"}]""", pages[0])
-                assertEquals("""[{"event":"message"}]""", pages[1])
-            }
-
-        @Test
-        fun `eventLogPages emits nothing for empty query`() =
-            runTest(testDispatcher) {
-                stubInfra.eventLogQueryResults = mutableListOf("[]")
-
-                val factory = ColdStreamFactory(stubInfra, testDispatcher)
-                val pages = factory.eventLogPages(1L, "{}").toList()
-
-                assertTrue(pages.isEmpty())
-            }
-
-        @Test
-        fun `eventLogPages passes pagination parameters`() =
-            runTest(testDispatcher) {
-                stubInfra.eventLogQueryResults =
-                    mutableListOf(
-                        """[{"event":"joined"}]""",
-                        "[]",
-                    )
-
-                val factory = ColdStreamFactory(stubInfra, testDispatcher)
-                factory.eventLogPages(1L, """{"type":"joined"}""", pageSize = 25).toList()
-
-                assertEquals(2, stubInfra.capturedFilters.size)
-                assertTrue(stubInfra.capturedFilters[0].contains("\"_offset\":0"))
-                assertTrue(stubInfra.capturedFilters[0].contains("\"_limit\":25"))
-                assertTrue(stubInfra.capturedFilters[1].contains("\"_offset\":25"))
-            }
-
-        @Test
-        fun `messageHistoryPages emits pages until empty result`() =
-            runTest(testDispatcher) {
-                stubInfra.eventLogQueryResults =
-                    mutableListOf(
-                        """[{"msg":"hello"},{"msg":"world"}]""",
-                        "[]",
-                    )
-
-                val factory = ColdStreamFactory(stubInfra, testDispatcher)
-                val pages = factory.messageHistoryPages(1L, "{}").toList()
-
-                assertEquals(1, pages.size)
-                assertEquals("""[{"msg":"hello"},{"msg":"world"}]""", pages[0])
-            }
-
-        @Test
-        fun `cold flow is lazy and does not query until collected`() =
-            runTest(testDispatcher) {
-                stubInfra.eventLogQueryResults = mutableListOf("[]")
-
-                val factory = ColdStreamFactory(stubInfra, testDispatcher)
-                val flow = factory.eventLogPages(1L, "{}")
-
-                assertEquals(0, stubInfra.queryCount)
-
-                flow.toList()
-
-                assertEquals(1, stubInfra.queryCount)
-            }
-
-        @Test
-        fun `cold flow cancellation stops pagination`() =
-            runTest(testDispatcher) {
-                stubInfra.eventLogQueryResults =
-                    mutableListOf(
-                        """[{"event":"1"}]""",
-                        """[{"event":"2"}]""",
-                        """[{"event":"3"}]""",
-                        "[]",
-                    )
-
-                val factory = ColdStreamFactory(stubInfra, testDispatcher)
-                val firstPage = factory.eventLogPages(1L, "{}").first()
-
-                assertEquals("""[{"event":"1"}]""", firstPage)
-                assertEquals(1, stubInfra.queryCount)
-            }
     }
 
     @Nested
@@ -946,33 +844,6 @@ class StreamsTest {
                 assertEquals(1, messages.size)
             }
     }
-
-    @Nested
-    inner class BuildPaginatedFilterTests {
-        @Test
-        fun `empty filter produces pagination-only JSON`() {
-            val result = buildPaginatedFilter("{}", 0, 50)
-            assertEquals("""{"_offset":0,"_limit":50}""", result)
-        }
-
-        @Test
-        fun `blank filter produces pagination-only JSON`() {
-            val result = buildPaginatedFilter("", 0, 50)
-            assertEquals("""{"_offset":0,"_limit":50}""", result)
-        }
-
-        @Test
-        fun `existing filter gets pagination appended`() {
-            val result = buildPaginatedFilter("""{"type":"joined"}""", 0, 25)
-            assertEquals("""{"type":"joined","_offset":0,"_limit":25}""", result)
-        }
-
-        @Test
-        fun `pagination offset increments correctly`() {
-            val result = buildPaginatedFilter("{}", 50, 50)
-            assertEquals("""{"_offset":50,"_limit":50}""", result)
-        }
-    }
 }
 
 @Suppress("TooManyFunctions")
@@ -1099,47 +970,6 @@ class StubEventContextBindings : EventContextBindings {
         eventUnsubscribeCount++
         releasedEventHandles += subscriptionHandle
     }
-}
-
-class StubInfraBindings : works.limn.scp.bridge.InfraBindings {
-    var eventLogQueryResults = mutableListOf<String>()
-    var eventLogVerifyResult = false
-    var transportConnectResult = 0L
-    var transportStatusResult = ""
-    var queryCount = 0
-    var capturedFilters = mutableListOf<String>()
-
-    override fun eventLogQuery(
-        contextHandle: Long,
-        filterJson: String,
-    ): String {
-        queryCount++
-        capturedFilters.add(filterJson)
-        return if (eventLogQueryResults.isNotEmpty()) eventLogQueryResults.removeAt(0) else "[]"
-    }
-
-    override fun eventLogVerify(
-        contextHandle: Long,
-        claimJson: String,
-    ): Boolean = eventLogVerifyResult
-
-    override fun eventLogCheckpoint(
-        contextHandle: Long,
-        identityHandle: Long,
-        epoch: Long,
-    ): String =
-        """{"context_id":"ctx-stub","sender_did":"did:dht:stub",""" +
-            """"event_count":0,"merkle_root":"00","epoch":0,""" +
-            """"timestamp":0,"signature":"00"}"""
-
-    override fun transportConnect(
-        configJson: String,
-        cancellationHandle: CancellationHandle?,
-    ): Long = transportConnectResult
-
-    override fun transportStatus(transportHandle: Long): String = transportStatusResult
-
-    override fun transportDisconnect(transportHandle: Long) { /* no-op */ }
 }
 
 /**
