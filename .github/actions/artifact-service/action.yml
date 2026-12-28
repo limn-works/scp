@@ -1,0 +1,16 @@
+name: Give a step the run's own artifact service
+description: >-
+  Outputs the address and token of the service actions/upload-artifact and
+  actions/download-artifact use for the artifacts of the running workflow run. The runner
+  gives them to an action's own code and never to a `run:` step. The service does not count
+  against the hourly limit on API requests that all runs of the repository share, so
+  scripts/ci-await-artifact.py asks it rather than the API. Pass the outputs in the `env:` of
+  that one step.
+outputs:
+  url:
+    description: The service's base address.
+  token:
+    description: A token for this workflow run's artifacts, masked in the log.
+runs:
+  using: node24
+  main: index.js
