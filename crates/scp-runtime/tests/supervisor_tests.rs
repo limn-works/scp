@@ -11832,7 +11832,9 @@ async fn a_removed_senders_past_epoch_key_response_installs_nothing() {
 /// A supervisor with a clock and `persistence` whose wrapping keys come
 /// from `wrapping_custody`. Its event log is a `MerkleEventLogProvider`,
 /// because a context export fails closed on a provider that cannot export
-/// its log, and an import needs a provider that takes the log.
+/// its log, and an import needs a provider that takes the log. The log is
+/// stored, so a restored context keeps the log that begins with its
+/// `ContextCreated` event and an export of it imports.
 fn supervisor_with_persistence_and_custody_source(
     persistence: Box<dyn ContextPersistence>,
     wrapping_custody: WrappingCustodySource,
@@ -11847,7 +11849,17 @@ fn supervisor_with_persistence_and_custody_source(
     Supervisor::with_providers_and_wrapping_custody(
         crypto,
         Box::new(NotConfiguredTransportProvider),
-        Box::new(scp_runtime_core::context::providers::event_log::MerkleEventLogProvider::new()),
+        Box::new(
+            scp_runtime_core::context::providers::event_log::MerkleEventLogProvider::with_persistence(
+                Arc::new(
+                    scp_runtime_core::store::context::ProtocolRepositoryEventLogBridge::new(
+                        Arc::new(scp_runtime_core::store::ProtocolRepository::new_for_testing(
+                            Arc::new(scp_platform::in_memory::InMemoryStorage::new()),
+                        )),
+                    ),
+                ),
+            ),
+        ),
         Arc::new(|_: &DID, _: scp_did::SigningKeyId| None),
         Some(persistence),
         None,
