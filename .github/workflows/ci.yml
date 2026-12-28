@@ -3044,7 +3044,7 @@ jobs:
   # fourth over the crate's remaining tests under the same features, which
   # rust-test's macOS leg used to run under the workspace feature set.
   #
-  # ── Why this job runs on four legs ──────────────────────────────────────────
+  # ── Why this job runs on five legs ──────────────────────────────────────────
   #
   # Run 37961866885 put this job at 416 s, the last job of that run to finish:
   # 57 s in the rust-cache step, 242 s testing scp-transport and 101 s testing
@@ -3053,11 +3053,12 @@ jobs:
   # finished. A pull request and a merge-queue run give each set its own leg:
   # `transport-local` (the `combined,local-cache` run), `transport-backends` (the
   # `sqlite-blob,redb-blob,startup` run), `transport-network` (the five
-  # optional-transport runs) and `platform` (the four scp-platform runs, and the
-  # scp-sqlite-pools tests, whose crate scp-platform builds on). Every leg pays its own
-  # checkout, toolchain install and cache restore, about 45 s, and one of the 50 macOS
-  # runners GitHub gives the organization, which jobs waited 1 to 7 minutes for on
-  # 2026-12-28.
+  # optional-transport runs) and `platform` (the four scp-platform runs). A fifth leg,
+  # `sqlite-pools`, runs the scp-sqlite-pools tests: five of them wait out the exit
+  # fence's limits one after another, 48 s in all, which made `platform` the last job of
+  # run 52211511853. Every leg pays its own checkout, toolchain install and cache restore,
+  # about 45 s, and one of the 50 macOS runners GitHub gives the organization, which jobs
+  # waited 1 to 7 minutes for on 2026-12-28.
   #
   # cache-warm.yml writes the `apple-transport-platform` entry with every feature
   # set, so each leg restores it in full. Check `leg-commands` in
@@ -3077,7 +3078,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["transport-local", "transport-backends", "transport-network", "platform"]
+        leg: ["transport-local", "transport-backends", "transport-network", "platform", "sqlite-pools"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -3138,7 +3139,7 @@ jobs:
           # features, so the build above serves this run too.
           cargo nextest run --no-tests=fail -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing -E 'not (test(/^apple::/) | test(/^syncable::tests::/))'
       - name: Run scp-sqlite-pools tests
-        if: matrix.leg == 'platform'
+        if: matrix.leg == 'sqlite-pools'
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export DYLD_LIBRARY_PATH="${LIBDIR}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
@@ -6005,7 +6006,7 @@ jobs:
       - name: Build UniFFI native library
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         run: |
-          cargo build -p scp-ffi-uniffi --features testing
+          cargo rustc -p scp-ffi-uniffi --lib --crate-type cdylib --features testing
       - name: Generate Kotlin bindings
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         run: ./scripts/generate-uniffi-kotlin.sh --skip-build --features=testing
@@ -6446,7 +6447,7 @@ jobs:
           # does not expose to apps, so this test library compiles OpenSSL in through
           # scp-platform's `vendored-openssl`. The library ships nowhere; the feature's
           # scope gate covers shipped configurations only.
-          cargo build -p scp-ffi-uniffi --features testing,scp-platform/vendored-openssl --target x86_64-linux-android
+          cargo rustc -p scp-ffi-uniffi --lib --crate-type cdylib --features testing,scp-platform/vendored-openssl --target x86_64-linux-android
           jni=bindings/kotlin/scp-kt-android/src/androidTest/jniLibs/x86_64
           mkdir -p "$jni"
           cp target/x86_64-linux-android/debug/libscp_ffi_uniffi.so "$jni/"

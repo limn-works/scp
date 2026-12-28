@@ -217,7 +217,7 @@ def compile_only(line: str) -> list[str] | None:
             elif not word.startswith(("--no-tests", "--partition=")):
                 kept.append(word)
         words = kept
-    if not words or words[0] not in ("build", "check", "clippy", "doc", "test"):
+    if not words or words[0] not in ("build", "check", "clippy", "doc", "rustc", "test"):
         return None
     split = words.index("--") if "--" in words else len(words)
     before, after = words[:split], words[split:]
