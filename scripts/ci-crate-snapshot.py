@@ -96,7 +96,7 @@ ARTIFACT_PREFIX = "crate-snapshot-"
 MANIFEST = "ci-crate-snapshot.json"
 # How many runs `locate` reads before it settles for what it found.
 # Up to five queue entries build at once, and each failure starts the later ones again.
-# A run whose commit changes nothing the legs compile uploads nothing.
+# A run whose commit changes only prose uploads nothing.
 RUNS_SEARCHED = 20
 PULL_REQUEST_RUNS_SEARCHED = 4
 # Runs whose archives `locate` lists side by side. The first batch usually holds a complete one.
