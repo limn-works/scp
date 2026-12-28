@@ -7,14 +7,16 @@
 //! # Validation steps
 //!
 //! 1. **Parse** — Decode JWT-format UCAN token.
-//! 2. **Signature** — Verify Ed25519 signature.
+//! 2. **Signature** — Parse the `kid` into the closed [`SigningKeyId`] set,
+//!    refusing any `kid` other than `#active` before a key lookup, then verify
+//!    the signature under the issuer's current `#active` key; runs on the
+//!    presented token and on every token of its `prf` chain (spec 07 §7.2.1).
 //! 3. **Chain** — Verify delegation chain integrity.
 //! 4. **Root issuer** — Verify root token's `iss` is the context creator.
 //! 5. **Audience** — Verify `aud` matches the presenting agent.
 //!    5a. **Self-delegation** — Reject `iss == aud` unless `scp_key_scope` present (ADR-039).
 //!    5b. **Key scope** — If `fct.scp_key_scope` present, verify signing key matches scope (ADR-039).
 //! 6. **Capability match** — Verify `att` includes required capability.
-//!    6b. **Key ID** — Reject a `kid` that names no verification method SCP defines.
 //! 7. **Attenuation** — Verify delegations narrow or preserve.
 //! 8. **Ceiling** — Verify every granted capability is within context ceiling.
 //! 9. **Nonce** — Validate format, freshness, uniqueness.
@@ -903,8 +905,7 @@ where
     // context's immutable capability ceiling, not only the invoked capability
     // (spec §7.2.1 step 8). A token carrying any out-of-ceiling attestation is
     // rejected even if the invoked capability is itself within the ceiling.
-    // `granted_caps` is the full parsed `att` set built in step 6; this makes
-    // step 8 consistent with step 6b (which already iterates all attestations).
+    // `granted_caps` is the full parsed `att` set built in step 6.
     verify_ceiling_compliance(&granted_caps, ctx.ceiling)?;
 
     // Step 9: Nonce — validate format, freshness, uniqueness.
@@ -1033,7 +1034,7 @@ pub struct CapabilityValidation {
     /// all passed. The capability grant-match (step 6) only runs when
     /// `evaluate_ucan` is called with a challenge capability (`Some`); in
     /// intrinsic-validity mode (`None`) it is skipped, so this field reflects
-    /// only the structural checks (steps 2-5b, 6b, 7).
+    /// only the structural checks (steps 2-5b, 7).
     pub signatures_valid: bool,
     /// Step 8 (all-attestation ceiling): every capability the token grants (the
     /// full `att` set) is within the context's immutable capability ceiling
@@ -1100,7 +1101,7 @@ impl CapabilityValidation {
 ///   invoked-capability grant-match (`check_capability_match`) is SKIPPED
 ///   entirely — no specific capability is being challenged. The
 ///   `signatures_valid` stage then reflects only the structural checks (steps
-///   2-5b, 6b, 7); `within_ceiling` still reflects the all-attestation ceiling
+///   2-5b, 7); `within_ceiling` still reflects the all-attestation ceiling
 ///   check (step 8) over the token's OWN `att` set, which does not depend on any
 ///   challenge capability. This is the mode the SDK trust signal uses: a
 ///   participant's tokens are evaluated for general validity with no concrete
