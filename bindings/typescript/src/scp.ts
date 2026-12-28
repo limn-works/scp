@@ -3771,28 +3771,24 @@ export class SCP {
     }
   }
 
-  economyBudgetRemaining(contextId: string, did: string): bigint {
-    return (this.#native.economyBudgetRemaining as (c: string, d: string) => bigint)(
-      contextId,
-      did,
-    );
-  }
-
-  economyBudgetGrant(contextId: string, did: string, amount: bigint): void {
-    (this.#native.economyBudgetGrant as (c: string, d: string, a: bigint) => void)(
-      contextId,
-      did,
-      amount,
-    );
-  }
-
-  economyBudgetRecordSpend(contextId: string, did: string, amount: bigint): void {
+  /**
+   * Returns the budget `did` has left in the context (spec §19.5): what
+   * executed `ApproveSpend` governance actions granted it, less what its paid
+   * actions reserved, read from the context's governance budget tracker.
+   * Budget is granted only by proposing an `ApproveSpend` action through
+   * `contextGovernancePropose`.
+   *
+   * @throws ContextError when this instance does not serve the context or the
+   *   context is not `Active`.
+   * @throws UcanPermissionError (`SCP-PERM-3001`) when `did` is not a member
+   *   of the context.
+   */
+  async economyBudgetRemaining(context: Context, did: string): Promise<bigint> {
+    const handle = contextHandle("economyBudgetRemaining", "context", context);
     try {
-      (this.#native.economyBudgetRecordSpend as (c: string, d: string, a: bigint) => void)(
-        contextId,
-        did,
-        amount,
-      );
+      return await (
+        this.#native.economyBudgetRemaining as (h: unknown, d: string) => Promise<bigint>
+      )(handle, did);
     } catch (err) {
       throw mapBridgeError(err);
     }

@@ -2855,6 +2855,24 @@ pub enum QueriesCommand {
             Result<Vec<scp_runtime_types::economy::adapter::PaymentReceipt>, ContextError>,
         >,
     },
+    /// The budget `did` has left in this context's governance budget tracker
+    /// (spec §19.5): what executed `ApproveSpend` actions granted it, less what
+    /// its paid actions reserved. Read-only.
+    ///
+    /// The handler answers only while the context is `Active`, and only for a
+    /// `did` that is a member of the context, both checked in the turn that
+    /// reads the tracker. It replies `Err(ContextNotActive)` for a context
+    /// that is not `Active` and `Err(PermissionDenied)` for a `did` that is
+    /// not a member. A context with no actor replies
+    /// `Err(ContextNotRegistered)`.
+    BudgetRemaining {
+        /// Context identifier string.
+        context_id: String,
+        /// The member whose remaining budget is read.
+        did: scp_did::DID,
+        /// Oneshot reply channel carrying the remaining amount.
+        reply: oneshot::Sender<Result<scp_protocol::economy::types::Amount, ContextError>>,
+    },
 
     // -------------------------------------------------------------------
     // `#[cfg(feature = "testing")]` accessors. Pure reads.

@@ -8,9 +8,8 @@
 //! - `PyScp::economy_check_policy_lock` — Check if economic policy mutation is allowed.
 //! - `PyScp::economy_validate_policy_change` — Validate a proposed policy change.
 //! - `PyScp::economy_evaluate_formula` — Evaluate a pricing formula against metrics.
-//! - `PyScp::economy_budget_remaining` — Query remaining budget for a member.
-//! - `PyScp::economy_budget_grant` — Grant spending budget to a member.
-//! - `PyScp::economy_budget_record_spend` — Record a spend against a member's budget.
+//! - `PyScp::economy_budget_remaining` — Read a member's remaining budget from
+//!   the context's governance budget tracker.
 //! - `PyScp::economy_antispam_record` — Record a message for velocity tracking.
 //! - `PyScp::economy_antispam_velocity` — Query sender velocity.
 //! - `PyScp::economy_antispam_escalated_cost` — Compute escalated cost for a sender.
@@ -258,61 +257,41 @@ pub fn py_economy_evaluate_formula(
 
 #[pymethods]
 impl crate::scp::PyScp {
-    /// Queries the remaining budget for a member in a context.
+    /// Returns the budget `did` has left in the context's governance budget
+    /// tracker (spec §19.5): what executed `ApproveSpend` actions granted it,
+    /// less what its paid actions reserved.
     ///
-    /// Returns the remaining budget as an integer, or 0 if no budget is allocated.
-    #[pyo3(name = "economy_budget_remaining")]
-    pub fn economy_budget_remaining(&self, context_id: &str, did: &str) -> PyResult<u64> {
-        let bi = &*self.inner;
-        validate::validate_context_id(context_id)?;
-        validate::validate_did(did)?;
-
-        let member_did = scp_did::DID::from(did);
-        let remaining = bi
-            .core
-            .with_economy_budget(context_id, |tracker| tracker.remaining(&member_did));
-        Ok(remaining.value())
-    }
-
-    /// Grants spending budget to a member in a context.
-    ///
-    /// Grants are additive: granting 100 twice gives a total limit of 200.
-    #[pyo3(name = "economy_budget_grant")]
-    pub fn economy_budget_grant(&self, context_id: &str, did: &str, amount: u64) -> PyResult<()> {
-        let bi = &*self.inner;
-        validate::validate_context_id(context_id)?;
-        validate::validate_did(did)?;
-
-        let member_did = scp_did::DID::from(did);
-        bi.core.with_economy_budget_mut(context_id, |tracker| {
-            tracker.grant(&member_did, scp_core::economy::Amount::new(amount));
-        });
-        Ok(())
-    }
-
-    /// Records a spend against a member's budget in a context.
+    /// Read through
+    /// [`read_budget_remaining`](scp_ffi_common::economy_budget::read_budget_remaining)
+    /// from the context's actor. Budget is granted only by a governance
+    /// `ApproveSpend` proposal (`governance_propose`).
     ///
     /// # Errors
     ///
-    /// Raises `ValueError` if the member has no budget or the spend would exceed
-    /// the remaining budget.
-    #[pyo3(name = "economy_budget_record_spend")]
-    pub fn economy_budget_record_spend(
+    /// The typed error of the `ContextError` the read returns: a context this
+    /// instance does not serve is `ContextError::ContextNotRegistered`, a
+    /// context that is not `Active` is `ContextError::ContextNotActive`, and a
+    /// `did` that is not a member is `ContextError::PermissionDenied`.
+    #[pyo3(name = "economy_budget_remaining", signature = (handle, did))]
+    pub fn economy_budget_remaining(
         &self,
-        context_id: &str,
+        py: Python<'_>,
+        handle: &crate::context::PyContextHandle,
         did: &str,
-        amount: u64,
-    ) -> PyResult<()> {
+    ) -> PyResult<u64> {
         let bi = &*self.inner;
-        validate::validate_context_id(context_id)?;
+        crate::pyscp_check_handle!(&bi.core, handle);
         validate::validate_did(did)?;
-
+        let sup = crate::runtime::supervisor(bi)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        let context_id = handle.context_id().to_owned();
         let member_did = scp_did::DID::from(did);
-        bi.core.with_economy_budget_mut(context_id, |tracker| {
-            tracker
-                .record_spend(&member_did, scp_core::economy::Amount::new(amount))
-                .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("{e}")))
-        })
+        let remaining = crate::actor_wait::block_on_released(
+            py,
+            scp_ffi_common::economy_budget::read_budget_remaining(sup, &context_id, &member_did),
+        )?
+        .map_err(|e| PyErr::from(crate::error::ScpPyError::from(e)))?;
+        Ok(remaining.value())
     }
 
     /// Records a message from a sender for antispam velocity tracking.

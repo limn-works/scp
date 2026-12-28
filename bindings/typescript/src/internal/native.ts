@@ -1829,24 +1829,10 @@ export function createNativeBridge(scp: SCP): Bridge {
       );
     },
 
-    economyBudgetRemaining(contextId: string, did: string): bigint {
-      return (native.economyBudgetRemaining as (c: string, d: string) => bigint)(contextId, did);
-    },
-
-    economyBudgetGrant(contextId: string, did: string, amount: bigint): void {
-      (native.economyBudgetGrant as (c: string, d: string, a: bigint) => void)(
-        contextId,
-        did,
-        amount,
-      );
-    },
-
-    economyBudgetRecordSpend(contextId: string, did: string, amount: bigint): void {
-      (native.economyBudgetRecordSpend as (c: string, d: string, a: bigint) => void)(
-        contextId,
-        did,
-        amount,
-      );
+    async economyBudgetRemaining(handle: BridgeContextHandle, did: string): Promise<bigint> {
+      return await (
+        native.economyBudgetRemaining as (h: BridgeContextHandle, d: string) => Promise<bigint>
+      )(handle, did);
     },
 
     economyAntispamRecord(contextId: string, senderDid: string, timestamp: number): void {

@@ -42,6 +42,8 @@
 //! - [`member_count`], [`is_member`], [`member_dids`], [`member_role`],
 //!   [`context_params`], [`get_role_state`], [`pending_commits`],
 //!   [`commit_fault`] — straight reads from `state`.
+//! - [`budget_remaining`] — the governance budget tracker read, gated on
+//!   `Active` and membership.
 //!
 //! Per-context mutating reads (actor-shape `(state: &mut
 //! PerContextState, deps: &ActorDeps, ...)`):
@@ -351,6 +353,33 @@ pub fn payment_history(
     filter: Option<&scp_runtime_types::economy::receipt::ReceiptFilter>,
 ) -> Vec<scp_runtime_types::economy::adapter::PaymentReceipt> {
     scp_runtime_types::economy::receipt::payment_history(&state.payment_receipts, filter)
+}
+
+/// Returns the budget `did` has left in this context's governance budget
+/// tracker (spec §19.5): the sum of the executed `ApproveSpend` grants to
+/// `did`, less what its paid actions reserved.
+///
+/// Checks, in the same actor turn as the read, that the context is `Active`
+/// and that `did` is a member: a DID that is not a member holds no budget in
+/// the context, and its read is refused rather than answered with zero.
+///
+/// # Errors
+///
+/// - [`ContextError::ContextNotActive`] when the context is not `Active`.
+/// - [`ContextError::PermissionDenied`] when `did` is not a member.
+pub fn budget_remaining(
+    state: &PerContextState,
+    did: &DID,
+) -> Result<scp_protocol::economy::types::Amount, ContextError> {
+    if state.handle.state() != scp_protocol::context::ContextState::Active {
+        return Err(ContextError::ContextNotActive);
+    }
+    if !state.membership.contains(did.as_ref()) {
+        return Err(ContextError::PermissionDenied(format!(
+            "{did} is not a member of the context, so it holds no budget in it"
+        )));
+    }
+    Ok(state.governance().budget_tracker.remaining(did))
 }
 
 // ===========================================================================

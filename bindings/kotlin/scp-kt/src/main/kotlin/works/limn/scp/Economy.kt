@@ -147,26 +147,6 @@ interface EconomyBindings {
         metricsJson: String,
     ): ULong?
 
-    /** Queries the remaining budget for a member. */
-    fun economyBudgetRemaining(
-        contextId: String,
-        did: String,
-    ): ULong
-
-    /** Grants spending budget to a member. */
-    fun economyBudgetGrant(
-        contextId: String,
-        did: String,
-        amount: ULong,
-    )
-
-    /** Records a spend against a member's budget. */
-    fun economyBudgetRecordSpend(
-        contextId: String,
-        did: String,
-        amount: ULong,
-    )
-
     /** Records a message for antispam velocity tracking. */
     fun economyAntispamRecord(
         contextId: String,
@@ -289,55 +269,6 @@ class EconomyBridge internal constructor(
         bridge.ffiCall {
             bindings.economyEvaluateFormula(formulaJson, metricsJson)
         }
-
-    // -----------------------------------------------------------------------
-    // Budget tracking
-    // -----------------------------------------------------------------------
-
-    /**
-     * Queries the remaining budget for a member.
-     *
-     * @param contextId The context ID.
-     * @param did The member's DID.
-     * @return Remaining budget (smallest currency unit).
-     */
-    suspend fun budgetRemaining(
-        contextId: String,
-        did: String,
-    ): ULong =
-        bridge.ffiCall {
-            bindings.economyBudgetRemaining(contextId, did)
-        }
-
-    /**
-     * Grants spending budget to a member.
-     *
-     * @param contextId The context ID.
-     * @param did The member's DID.
-     * @param amount Budget to grant.
-     */
-    suspend fun budgetGrant(
-        contextId: String,
-        did: String,
-        amount: ULong,
-    ) = bridge.ffiCall {
-        bindings.economyBudgetGrant(contextId, did, amount)
-    }
-
-    /**
-     * Records a spend against a member's budget.
-     *
-     * @param contextId The context ID.
-     * @param did The member's DID.
-     * @param amount Amount spent.
-     */
-    suspend fun budgetRecordSpend(
-        contextId: String,
-        did: String,
-        amount: ULong,
-    ) = bridge.ffiCall {
-        bindings.economyBudgetRecordSpend(contextId, did, amount)
-    }
 
     // -----------------------------------------------------------------------
     // Antispam

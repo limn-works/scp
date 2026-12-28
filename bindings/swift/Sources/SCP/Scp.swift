@@ -673,19 +673,17 @@ public extension SCP {
         try inner.economyAntispamVelocity(contextId: contextId, senderDid: senderDid, now: now)
     }
 
-    /// Forwards to ``Scp/economyBudgetGrant`` on ``inner``.
-    func economyBudgetGrant(contextId: String, did: String, amount: UInt64) throws {
-        try inner.economyBudgetGrant(contextId: contextId, did: did, amount: amount)
-    }
-
-    /// Forwards to ``Scp/economyBudgetRecordSpend`` on ``inner``.
-    func economyBudgetRecordSpend(contextId: String, did: String, amount: UInt64) throws {
-        try inner.economyBudgetRecordSpend(contextId: contextId, did: did, amount: amount)
-    }
-
-    /// Forwards to ``Scp/economyBudgetRemaining`` on ``inner``.
-    func economyBudgetRemaining(contextId: String, did: String) throws -> UInt64 {
-        try inner.economyBudgetRemaining(contextId: contextId, did: did)
+    /// Returns the budget `did` has left in the context (spec §19.5): what
+    /// executed `ApproveSpend` governance actions granted it, less what its
+    /// paid actions reserved, read from the context's governance budget
+    /// tracker. Budget is granted only by proposing an `ApproveSpend` action
+    /// through ``governancePropose(handle:proposerDid:actionJson:)``.
+    ///
+    /// - Throws: ``ScpError`` when this instance does not serve the context,
+    ///   when the context is not `Active`, and with code `"SCP-PERM-3001"`
+    ///   when `did` is not a member of the context.
+    func economyBudgetRemaining(handle: ContextHandle, did: String) async throws -> UInt64 {
+        try await inner.economyBudgetRemaining(handle: handle, did: did)
     }
 
     /// Forwards to ``Scp/economyVerifyPaymentReceipts`` on ``inner``.

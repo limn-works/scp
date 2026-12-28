@@ -2184,19 +2184,25 @@ public protocol ScpProtocol: AnyObject, Sendable {
     func economyAntispamVelocity(contextId: String, senderDid: String, now: UInt64) throws  -> UInt64
     
     /**
-     * Per-instance equivalent of the free-function `economy_budget_grant`.
+     * Returns the budget `did` has left in the context's governance budget
+     * tracker (spec §19.5): what executed `ApproveSpend` actions granted it,
+     * less what its paid actions reserved.
+     *
+     * Read through
+     * [`read_budget_remaining`](scp_ffi_common::economy_budget::read_budget_remaining)
+     * from the context's actor. Budget is granted only by a governance
+     * `ApproveSpend` proposal (`governance_propose`).
+     *
+     * # Errors
+     *
+     * `ScpError` for a handle of another instance, a malformed `did`, a
+     * bridge with no supervisor, and the `ContextError` the read returns: a
+     * context this instance does not serve is
+     * `ContextError::ContextNotRegistered`, a context that is not `Active` is
+     * `ContextError::ContextNotActive`, and a `did` that is not a member is
+     * `ContextError::PermissionDenied`.
      */
-    func economyBudgetGrant(contextId: String, did: String, amount: UInt64) throws 
-    
-    /**
-     * Per-instance equivalent of the free-function `economy_budget_record_spend`.
-     */
-    func economyBudgetRecordSpend(contextId: String, did: String, amount: UInt64) throws 
-    
-    /**
-     * Per-instance equivalent of the free-function `economy_budget_remaining`.
-     */
-    func economyBudgetRemaining(contextId: String, did: String) throws  -> UInt64
+    func economyBudgetRemaining(handle: ContextHandle, did: String) async throws  -> UInt64
     
     /**
      * Per-instance equivalent of the free-function `economy_verify_payment_receipts`.
@@ -5039,39 +5045,39 @@ open func economyAntispamVelocity(contextId: String, senderDid: String, now: UIn
 }
     
     /**
-     * Per-instance equivalent of the free-function `economy_budget_grant`.
+     * Returns the budget `did` has left in the context's governance budget
+     * tracker (spec §19.5): what executed `ApproveSpend` actions granted it,
+     * less what its paid actions reserved.
+     *
+     * Read through
+     * [`read_budget_remaining`](scp_ffi_common::economy_budget::read_budget_remaining)
+     * from the context's actor. Budget is granted only by a governance
+     * `ApproveSpend` proposal (`governance_propose`).
+     *
+     * # Errors
+     *
+     * `ScpError` for a handle of another instance, a malformed `did`, a
+     * bridge with no supervisor, and the `ContextError` the read returns: a
+     * context this instance does not serve is
+     * `ContextError::ContextNotRegistered`, a context that is not `Active` is
+     * `ContextError::ContextNotActive`, and a `did` that is not a member is
+     * `ContextError::PermissionDenied`.
      */
-open func economyBudgetGrant(contextId: String, did: String, amount: UInt64)throws   {try rustCallWithError(FfiConverterTypeScpError_lift) {
-    uniffi_scp_ffi_uniffi_fn_method_scp_economy_budget_grant(self.uniffiClonePointer(),
-        FfiConverterString.lower(contextId),
-        FfiConverterString.lower(did),
-        FfiConverterUInt64.lower(amount),$0
-    )
-}
-}
-    
-    /**
-     * Per-instance equivalent of the free-function `economy_budget_record_spend`.
-     */
-open func economyBudgetRecordSpend(contextId: String, did: String, amount: UInt64)throws   {try rustCallWithError(FfiConverterTypeScpError_lift) {
-    uniffi_scp_ffi_uniffi_fn_method_scp_economy_budget_record_spend(self.uniffiClonePointer(),
-        FfiConverterString.lower(contextId),
-        FfiConverterString.lower(did),
-        FfiConverterUInt64.lower(amount),$0
-    )
-}
-}
-    
-    /**
-     * Per-instance equivalent of the free-function `economy_budget_remaining`.
-     */
-open func economyBudgetRemaining(contextId: String, did: String)throws  -> UInt64  {
-    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
-    uniffi_scp_ffi_uniffi_fn_method_scp_economy_budget_remaining(self.uniffiClonePointer(),
-        FfiConverterString.lower(contextId),
-        FfiConverterString.lower(did),$0
-    )
-})
+open func economyBudgetRemaining(handle: ContextHandle, did: String)async throws  -> UInt64  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_economy_budget_remaining(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(did)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_u64,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_u64,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_u64,
+            liftFunc: FfiConverterUInt64.lift,
+            errorHandler: FfiConverterTypeScpError_lift
+        )
 }
     
     /**
@@ -23638,12 +23644,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_economy_antispam_velocity() != 33490) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_economy_budget_grant() != 43838) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_economy_budget_record_spend() != 43139) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_economy_budget_remaining() != 32105) {

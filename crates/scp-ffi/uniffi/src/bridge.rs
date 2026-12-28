@@ -17871,7 +17871,7 @@ impl Scp {
     //     `identity_execute_recovery`, `identity_execute_custody_migration`
     //   - `provenance_attach`
     //   - `petname_*` (8), `handle_*` (3), `scope_*` (3), `address_resolve`
-    //   - `economy_budget_*` (3), `economy_antispam_*` (3)
+    //   - `economy_budget_remaining`, `economy_antispam_*` (3)
     //   - `set_economic_policy`, `get_economic_policy`
     //   - `context_export`, `context_import`
     //   - `evaluate_invitation`
@@ -19161,57 +19161,43 @@ impl Scp {
 
     // ----- Economy budget methods -----
 
-    /// Per-instance equivalent of the free-function `economy_budget_remaining`.
-    pub fn economy_budget_remaining(
+    /// Returns the budget `did` has left in the context's governance budget
+    /// tracker (spec §19.5): what executed `ApproveSpend` actions granted it,
+    /// less what its paid actions reserved.
+    ///
+    /// Read through
+    /// [`read_budget_remaining`](scp_ffi_common::economy_budget::read_budget_remaining)
+    /// from the context's actor. Budget is granted only by a governance
+    /// `ApproveSpend` proposal (`governance_propose`).
+    ///
+    /// # Errors
+    ///
+    /// `ScpError` for a handle of another instance, a malformed `did`, a
+    /// bridge with no supervisor, and the `ContextError` the read returns: a
+    /// context this instance does not serve is
+    /// `ContextError::ContextNotRegistered`, a context that is not `Active` is
+    /// `ContextError::ContextNotActive`, and a `did` that is not a member is
+    /// `ContextError::PermissionDenied`.
+    pub async fn economy_budget_remaining(
         &self,
-        context_id: String,
+        handle: Arc<ContextHandle>,
         did: String,
     ) -> Result<u64, ScpError> {
-        validate_did(&did)?;
-        let member_did = scp_did::DID::from(did.as_str());
-        let remaining = self
-            .inner
-            .core
-            .with_economy_budget(&context_id, |tracker| tracker.remaining(&member_did));
-        Ok(remaining.value())
-    }
-
-    /// Per-instance equivalent of the free-function `economy_budget_grant`.
-    pub fn economy_budget_grant(
-        &self,
-        context_id: String,
-        did: String,
-        amount: u64,
-    ) -> Result<(), ScpError> {
-        validate_did(&did)?;
-        let member_did = scp_did::DID::from(did.as_str());
         self.inner
             .core
-            .with_economy_budget_mut(&context_id, |tracker| {
-                tracker.grant(&member_did, scp_core::economy::Amount::new(amount));
-            });
-        Ok(())
-    }
-
-    /// Per-instance equivalent of the free-function `economy_budget_record_spend`.
-    pub fn economy_budget_record_spend(
-        &self,
-        context_id: String,
-        did: String,
-        amount: u64,
-    ) -> Result<(), ScpError> {
+            .check_handle(handle.instance_id())
+            .map_err(ScpError::from)?;
         validate_did(&did)?;
+        let supervisor = self.inner.context_manager_or_error()?;
         let member_did = scp_did::DID::from(did.as_str());
-        self.inner
-            .core
-            .with_economy_budget_mut(&context_id, |tracker| {
-                tracker
-                    .record_spend(&member_did, scp_core::economy::Amount::new(amount))
-                    .map_err(|e| ScpError::Validation {
-                        msg: format!("{e}"),
-                        code: codes::VALID_7052.to_owned(),
-                    })
-            })
+        scp_ffi_common::economy_budget::read_budget_remaining(
+            supervisor,
+            &handle.context_id,
+            &member_did,
+        )
+        .await
+        .map(scp_core::economy::Amount::value)
+        .map_err(ScpError::from)
     }
 
     // ----- Economy antispam methods -----
@@ -36119,6 +36105,227 @@ mod tests {
             assert!(
                 !parsed["execution_result"].is_null(),
                 "{what}: an executed proposal must carry a non-null execution_result; got: {parsed}"
+            );
+        }
+
+        /// A `single_admin` context priced at 7 per outlet call (spec §19.3)
+        /// whose creator is `owner`, with `holder` a member holding
+        /// `outlet_call:*`, and an outlet whose handler answers `{sum, ok}`.
+        /// Returns the instance, the owner, the holder, the context handle and the
+        /// outlet id.
+        #[cfg(feature = "outlet-capability-test-grant")]
+        async fn priced_context_with_member() -> (
+            Arc<crate::scp::Scp>,
+            Arc<Identity>,
+            Arc<Identity>,
+            Arc<ContextHandle>,
+            String,
+        ) {
+            let scp = scp_test();
+            let bi = Arc::clone(&scp.inner);
+            let resolver_dht = install_seedable_resolver(&bi);
+            let owner = scp
+                .identity_create("in_memory".to_owned(), None)
+                .await
+                .expect("owner identity creation must succeed");
+            seed_owner_document_into_resolver(&owner, &resolver_dht).await;
+            let holder = scp
+                .identity_create("in_memory".to_owned(), None)
+                .await
+                .expect("holder identity creation must succeed");
+            seed_owner_document_into_resolver(&holder, &resolver_dht).await;
+            let policy = scp_core::economy::EconomicPolicy {
+                locked: false,
+                cost_schedule: scp_core::economy::CostSchedule {
+                    currency: scp_core::economy::CurrencyCode::from_code("USD").unwrap(),
+                    per_message: None,
+                    per_outlet_call: Some(scp_core::economy::Amount::new(7)),
+                    per_join: None,
+                    per_period: None,
+                    per_byte_stored: None,
+                },
+                payment_adapters: Vec::new(),
+                pricing_formula: None,
+                payee: scp_did::DID(owner.did.clone()),
+            };
+            let params = ContextParams {
+                economic_policy: Some(serde_json::to_string(&policy).unwrap()),
+                ..saga_context_params(&[
+                    "governance:propose",
+                    "outlet:register",
+                    "outlet:call:*",
+                    "context:close",
+                    "messages:read",
+                    "messages:write",
+                ])
+            };
+            let handle = scp
+                .context_create(Arc::clone(&owner), params)
+                .await
+                .expect("the priced context must be created");
+            let ctx = handle.context_id.clone();
+            let supervisor = scp
+                .inner
+                .context_manager_expect()
+                .expect("the bridge holds a supervisor");
+            supervisor
+                .test_insert_member(&ctx, scp_did::DID(holder.did.clone()), "member")
+                .await
+                .expect("test_insert_member seeds the holder as a member");
+            supervisor
+                .test_grant_member_capability(
+                    &ctx,
+                    scp_did::DID(holder.did.clone()),
+                    "outlet_call:*",
+                )
+                .await
+                .expect("grant OutletCallAll to the member holder");
+            let outlet_name = "budget_paid_outlet";
+            let definition = OutletDefinition {
+                reads_context: Vec::new(),
+                declared_capabilities: Vec::new(),
+                aggregate_schema_json: None,
+                message_catalog: Vec::new(),
+                name: outlet_name.to_owned(),
+                description: format!("Outlet: {outlet_name}"),
+                kind: OutletKind::Action,
+                input_schema_json: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "string"},
+                        "b": {"type": "string"}
+                    }
+                })
+                .to_string(),
+                output_schema_json: saga_numeric_output_schema().to_string(),
+                operator_did: owner.did.clone(),
+                test_vectors_json: None,
+                implementation_hash: vec![0xAB; 32],
+                cost: None,
+            };
+            let outlet_id =
+                crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle), definition)
+                    .await
+                    .expect("FFI-side outlet registration must succeed");
+            let handler: std::sync::Arc<
+                dyn Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync,
+            > = std::sync::Arc::new(|_input: serde_json::Value| {
+                Ok(serde_json::json!({"sum": 42, "ok": 1}))
+            });
+            context_handle_registry(&bi)
+                .get(&ctx)
+                .expect("the priced context must be registered")
+                .outlet_handlers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(outlet_id.clone(), handler);
+            (scp, owner, holder, handle, outlet_id)
+        }
+
+        /// `economy_budget_remaining` reads the context actor's governance
+        /// budget tracker: zero before any grant, the amount a governance
+        /// `ApproveSpend` granted, and that amount less the 7 a paid outlet call
+        /// reserved against it (spec §19.5).
+        #[cfg(feature = "outlet-capability-test-grant")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn economy_budget_remaining_reads_a_governance_grant_less_a_paid_outlet_call() {
+            let (scp, owner, holder, handle, outlet_id) = priced_context_with_member().await;
+            let remaining =
+                || scp.economy_budget_remaining(Arc::clone(&handle), holder.did.clone());
+            assert_eq!(remaining().await.unwrap(), 0, "no budget before a grant");
+
+            let grant = serde_json::json!({
+                "ApproveSpend": {"spender": holder.did, "amount": "1000", "purpose": "outlet calls"}
+            })
+            .to_string();
+            let propose_result = scp
+                .governance_propose(Arc::clone(&handle), owner.did.clone(), grant)
+                .await
+                .expect("ApproveSpend must auto-execute under single_admin");
+            assert_governance_executed(&propose_result, "ApproveSpend");
+            assert_eq!(
+                remaining().await.unwrap(),
+                1000,
+                "the grant reaches the tracker"
+            );
+
+            let ucan = scp
+                .ucan_mint(
+                    Arc::clone(&handle),
+                    holder.did.clone(),
+                    vec!["outlet_call:*".to_owned()],
+                    None,
+                    None,
+                )
+                .await
+                .expect("the ceiling carries outlet_call:*")
+                .encoded();
+            let Some(UniffiKeyCustody::InMemory(custody)) = holder.custody.as_deref() else {
+                panic!("in-memory holder retains its custody");
+            };
+            let active_key = &holder
+                .core_id
+                .as_ref()
+                .expect("in-memory holder retains its ScpIdentity")
+                .active_signing_key;
+            let spending = scp_ffi_common::test_helpers::signed_spending_ucan_jwt(
+                &custody.0,
+                active_key,
+                &holder.did,
+                "USD",
+            )
+            .await
+            .expect("the holder signs its spending UCAN");
+            scp.outlet_invoke(
+                Arc::clone(&handle),
+                outlet_id,
+                r#"{"a":"x","b":"y"}"#.to_owned(),
+                Arc::clone(&holder),
+                Some(ucan),
+                None,
+                Some(spending),
+            )
+            .await
+            .expect("a paid call within the granted budget succeeds");
+
+            assert_eq!(
+                remaining().await.unwrap(),
+                993,
+                "the paid call reserved its 7 against the governance grant"
+            );
+        }
+
+        /// `economy_budget_remaining` refuses a DID that is not a member of the
+        /// context with `SCP-PERM-3001`, and a closed context with
+        /// `SCP-CTX-2001`.
+        #[cfg(feature = "outlet-capability-test-grant")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn economy_budget_remaining_refuses_a_non_member_and_a_closed_context() {
+            let (scp, owner, _holder, handle, _outlet_id) = priced_context_with_member().await;
+            let outsider = scp
+                .identity_create("in_memory".to_owned(), None)
+                .await
+                .expect("outsider identity creation must succeed");
+
+            let err = scp
+                .economy_budget_remaining(Arc::clone(&handle), outsider.did.clone())
+                .await
+                .expect_err("a non-member's budget read must refuse");
+            assert!(
+                err.to_string().contains("SCP-PERM-3001"),
+                "a non-member read refuses with SCP-PERM-3001: {err}"
+            );
+
+            scp.context_close(Arc::clone(&handle), Arc::clone(&owner))
+                .await
+                .expect("the owner closes the context");
+            let err = scp
+                .economy_budget_remaining(Arc::clone(&handle), owner.did.clone())
+                .await
+                .expect_err("a closed context's budget read must refuse");
+            assert!(
+                err.to_string().contains("SCP-CTX-2001"),
+                "a closed context's read refuses with SCP-CTX-2001: {err}"
             );
         }
 

@@ -993,20 +993,6 @@
       ]
     },
     {
-      "canonical": "economy_budget_grant",
-      "category": "economy",
-      "pyo3": [
-        "py_economy_budget_grant",
-        "economy_budget_grant"
-      ],
-      "uniffi": [
-        "economy_budget_grant"
-      ],
-      "napi": [
-        "economy_budget_grant"
-      ]
-    },
-    {
       "canonical": "economy_verify_payment_receipts",
       "category": "economy",
       "pyo3": [
@@ -1017,20 +1003,6 @@
       ],
       "napi": [
         "economy_verify_payment_receipts"
-      ]
-    },
-    {
-      "canonical": "economy_budget_record_spend",
-      "category": "economy",
-      "pyo3": [
-        "py_economy_budget_record_spend",
-        "economy_budget_record_spend"
-      ],
-      "uniffi": [
-        "economy_budget_record_spend"
-      ],
-      "napi": [
-        "economy_budget_record_spend"
       ]
     },
     {

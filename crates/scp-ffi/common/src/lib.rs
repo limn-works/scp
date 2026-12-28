@@ -239,6 +239,11 @@ pub mod context_params_json;
 #[cfg(feature = "resolvers")]
 pub mod node_list;
 
+// The read every bridge's `economy_budget_remaining` export calls (spec
+// §19.5): the context actor's governance budget tracker.
+#[cfg(feature = "resolvers")]
+pub mod economy_budget;
+
 // The JSON input of a governance proposal, parsed once for every bridge,
 // with the one error code each refusal carries.
 #[cfg(feature = "resolvers")]

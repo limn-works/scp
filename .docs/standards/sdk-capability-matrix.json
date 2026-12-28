@@ -1538,21 +1538,8 @@
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
-        },
-        {
-          "name": "budget_grant",
-          "python": true,
-          "typescript": true,
-          "kotlin": true,
-          "swift": true
-        },
-        {
-          "name": "budget_record_spend",
-          "python": true,
-          "typescript": true,
-          "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "Takes a context handle and a member DID; reads that member's remaining budget from the context actor's governance budget tracker (spec §19.5), the tracker a paid action reserves against. Budget is granted only by a governance ApproveSpend proposal; no SDK operation grants budget or records a spend."
         },
         {
           "name": "antispam_record",
