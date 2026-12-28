@@ -819,19 +819,19 @@ One adapter covers the entire S3-compatible ecosystem: AWS S3, MinIO, Ceph, Seaw
 
 ```
 {bucket}/
-  blobs/{blob_id_hex}                    # blob content
+  claims/{blob_id_hex}/{routing_id_hex}  # the row: metadata has its generation, stored_at, lifetime and recipient hint; body is its delete claims (concatenated 32-byte hashes)
+  blobs/{blob_id_hex}/{routing_id_hex}/{generation} # the row's content, one object per generation
   routing/{routing_id_hex}/r/{blob_id_hex} # routing index of a retained record (empty object, metadata has stored_at, admission and branches)
   routing/{routing_id_hex}/t/{blob_id_hex} # routing index of a TTL blob (empty object, metadata has stored_at and expires_at)
-  expiry/{expires_at}/{blob_id_hex}      # expiry index (for efficient TTL enforcement via prefix listing)
-  claims/{blob_id_hex}                   # a TTL blob's delete claims (concatenated 32-byte hashes; metadata names the blob object's generation)
+  expiry/{expires_at}/{blob_id_hex}/{routing_id_hex} # expiry index (for efficient TTL enforcement via prefix listing)
 ```
 
 ### SqliteBlobStore Schema
 
 ```sql
 CREATE TABLE blobs (
-    blob_id BLOB PRIMARY KEY,
     routing_id BLOB NOT NULL,
+    blob_id BLOB NOT NULL,
     recipient_hint BLOB,
     blob_ttl INTEGER,          -- NULL: a retained record (09-security-model.md §9.10.12)
     stored_at INTEGER NOT NULL,
@@ -839,24 +839,26 @@ CREATE TABLE blobs (
     admission INTEGER,         -- a retained record's admission counter; NULL on a TTL blob
     branches INTEGER NOT NULL DEFAULT 0, -- a retained record's branch mark; 0 on a TTL blob
     blob BLOB NOT NULL,
-    delete_claims BLOB NOT NULL DEFAULT x'' -- a TTL blob's delete claims, concatenated 32-byte hashes
+    delete_claims BLOB NOT NULL DEFAULT x'', -- a TTL row's delete claims, concatenated 32-byte hashes
+    PRIMARY KEY (routing_id, blob_id) -- the same bytes at two routing ids are two rows
 ) WITHOUT ROWID;
 
+CREATE INDEX idx_blob ON blobs (blob_id);
 CREATE INDEX idx_routing ON blobs (routing_id, stored_at, blob_id);
 CREATE INDEX idx_expiry ON blobs (expires_at);
 ```
 
-**Retained records and the lifetime filter.** A retained record (`09-security-model.md` §9.10.12) carries no TTL and an admission counter, the order the node admitted it in at its routing id, which every backend persists with the record: the `admission` column here and in PostgreSQL, the serialized `StoredBlob` in redb, and the routing object's metadata in S3. A retained record also carries its branch mark, the bound's recorded decision of `09-security-model.md` §9.10.12 "Per-operator branch bound": for a kind whose selection keeps branches (`scp:cad:` and `scp:nls:`), bit `i` is set when the selection keeps the record under the branch of its `i`-th `record_sig`, and the mark is 0 for every other kind and for a TTL blob. Every backend writes the mark in the write that stores the record (the `branches` column here and in PostgreSQL, the serialized `StoredBlob` in redb, and the blob and routing objects' metadata in S3), and `BlobStorage::set_branches` rewrites it for a stored retained record. `BlobStorage::query` takes a lifetime filter (any, retained only, TTL only) that every backend applies before its limit, inside the query: the SQL backends in the `WHERE` clause, redb and the in-memory store before they copy a body, and S3 by listing only the class prefix the filter names (`r/` or `t/`) and reading each routing object's metadata before any body, so S3 reads no body of a blob the filter drops or the limit cuts. An overwrite of a `blob_id` leaves no routing or expiry index entry of the blob it replaces (S3 deletes those objects, redb those multimap entries), and S3's TTL purge re-reads a blob's metadata before it deletes it and skips a retained or unexpired blob.
+**Retained records and the lifetime filter.** A retained record (`09-security-model.md` §9.10.12) carries no TTL and an admission counter, the order the node admitted it in at its routing id, which every backend persists with the record: the `admission` column here and in PostgreSQL, the serialized `StoredBlob` in redb, and the routing object's metadata in S3. A retained record also carries its branch mark, the bound's recorded decision of `09-security-model.md` §9.10.12 "Per-operator branch bound": for a kind whose selection keeps branches (`scp:cad:` and `scp:nls:`), bit `i` is set when the selection keeps the record under the branch of its `i`-th `record_sig`, and the mark is 0 for every other kind and for a TTL blob. Every backend writes the mark in the write that stores the record (the `branches` column here and in PostgreSQL, the serialized `StoredBlob` in redb, and the blob and routing objects' metadata in S3), and `BlobStorage::set_branches` rewrites it for a stored retained record. `BlobStorage::query` takes a lifetime filter (any, retained only, TTL only) that every backend applies before its limit, inside the query: the SQL backends in the `WHERE` clause, redb and the in-memory store before they copy a body, and S3 by listing only the class prefix the filter names (`r/` or `t/`) and reading each routing object's metadata before any body, so S3 reads no body of a blob the filter drops or the limit cuts. An overwrite of a row leaves no routing or expiry index entry of the row it replaces (S3 deletes those objects, redb those multimap entries), and S3's TTL purge re-reads a blob's metadata before it deletes it and skips a retained or unexpired blob.
 
-**Delete claims.** A TTL blob carries its delete claims (ADR-004 operations 1 and 5): each a 32-byte `delete_token_hash`, at most 16, in the order added. Every backend persists them with the blob, so they survive a restart: the `delete_claims` column here and in PostgreSQL, the `claims` table in redb, and the `claims/` object in S3. A row is keyed by its `routing_id` and `blob_id` together, so the same bytes stored at two routing ids are two rows, each with its own claims, and a write at one changes nothing at the other. `BlobStorage::store_claimed` stores a TTL row with the PUBLISH's claim, or adds the claim to the live row at that pair, in one atomic step, and adds none to a live row that holds no claim. A plain store writes its row with no claim, and a delete or TTL purge drops the row's claims with it, so a claim lives exactly as long as the row it was added to; S3 ties a claims object to its row by the random `generation` each store draws for the blob object, and a claims object of another generation holds no claim. `BlobStorage::redeem_delete_claim` checks and removes a claim from every row of its `blob_id` that holds it in one atomic step (a transaction in the SQL backends and redb; in S3 a conditional write of the claims object, and a delete of the blob object conditional on the claims object the redemption wrote) and deletes each row with its last claim, so two `DELETE`s that present one token remove one claim.
+**Delete claims.** A TTL blob carries its delete claims (ADR-004 operations 1 and 5): each a 32-byte `delete_token_hash`, at most 16, in the order added. Every backend persists them with the blob, so they survive a restart: the `delete_claims` column here and in PostgreSQL, the `claims` table in redb, and the `claims/` object in S3. A row is keyed by its `routing_id` and `blob_id` together, so the same bytes stored at two routing ids are two rows, each with its own claims, and a write at one changes nothing at the other. `BlobStorage::store_claimed` stores a TTL row with the PUBLISH's claim, or adds the claim to the live row at that pair, in one atomic step, and adds none to a live row that holds no claim. A plain store writes its row with no claim, and a delete or TTL purge drops the row's claims with it, so a claim lives exactly as long as the row it was added to; In S3 the claims object is the row, and it names the random `generation` each store draws for the row's blob object, so a store at the pair writes a blob object of its own and never overwrites the one an earlier claims object names. `BlobStorage::redeem_delete_claim` checks and removes a claim from every row of its `blob_id` that holds it in one atomic step (a transaction in the SQL backends and redb; in S3 a conditional write of each row's claims object, after which the redemption deletes the blob object of that generation only when its write left the claims object with no claim, so the delete never reaches a row a later store wrote) and deletes each row with its last claim, so two `DELETE`s that present one token remove one claim.
 
 ### RedbBlobStore
 
 Uses redb's native table API with two tables:
 
-- `blobs: Table<&[u8; 32], &[u8]>` — blob_id -> serialized StoredBlob
+- `blobs: Table<&[u8; 64], &[u8]>` — blob_id || routing_id -> serialized StoredBlob
 - `routing: MultimapTable<&[u8; 32], &[u8; 32]>` — routing_id -> blob_id set
-- `claims: Table<&[u8; 32], &[u8]>` — blob_id -> the TTL blob's delete claims, concatenated 32-byte hashes
+- `claims: Table<&[u8; 64], &[u8]>` — blob_id || routing_id -> the TTL row's delete claims, concatenated 32-byte hashes
 
 TTL enforcement via periodic scan of the blobs table (redb does not support secondary indexes natively; the routing multimap serves as the primary index for listing).
 
