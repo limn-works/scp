@@ -177,6 +177,11 @@ pub enum TlsMode {
     /// no CA, MLS still provides real confidentiality.
     SelfSigned,
     /// Provision a Let's Encrypt certificate via ACME for the reach's domain.
+    ///
+    /// Needs the `acme` feature, which `scp-node` enables by default and the
+    /// FFI bridges enable through `server`. A build without it refuses this
+    /// mode at start with [`NodeError::InvalidConfig`] naming the feature,
+    /// and serves no other listener in its place.
     Acme {
         /// Contact email for the ACME account registration.
         ///
@@ -787,8 +792,9 @@ struct ConfigTail {
 /// # Errors
 ///
 /// Returns [`NodeError::InvalidConfig`] for each `✗` cell of the matrix below:
-/// `Reach::Domain` with `TlsMode::Plaintext`, and `TlsMode::Acme` with any
-/// non-`Domain` reach.
+/// `Reach::Domain` with `TlsMode::Plaintext`, `TlsMode::Acme` with any
+/// non-`Domain` reach, and `TlsMode::Acme` in a build without the `acme`
+/// feature.
 ///
 /// # TLS × Reach validity matrix
 ///
@@ -799,10 +805,11 @@ struct ConfigTail {
 /// |---|---|---|---|---|
 /// | `SelfSigned` | ✓ (signs for the domain) | ✓ (no domain to sign; TLS no-op) | ✓ | ✓ |
 /// | `Acme`       | ✓ (Let's Encrypt for the domain) | ✗ (no DNS name) | ✗ (no DNS name) | ✗ (no DNS name) |
+/// | `Acme`, built without `acme` | ✗ (no ACME client) | ✗ | ✗ | ✗ |
 /// | `Plaintext`  | ✗ (public domain can't serve plaintext) | ✓ | ✓ | ✓ |
 /// | `Terminated` | ✓ (TLS upstream) | ✓ | ✓ | ✓ |
 ///
-/// The two `✗` rules:
+/// The three `✗` rules:
 ///
 /// 1. **`Domain` cannot serve plaintext:** a public domain reach with
 ///    `TlsMode::Plaintext` would expose a public listener with no node-side TLS
@@ -811,6 +818,12 @@ struct ConfigTail {
 ///    certificate for a DNS name, so `TlsMode::Acme` on any non-`Domain` reach
 ///    (`NatTraversal` / `Tunnel` / `Local`) has no name to provision for — a
 ///    loud error.
+/// 3. **`Acme` requires the `acme` feature:** a build without the ACME
+///    client can never provision the certificate, so it refuses
+///    `TlsMode::Acme` on every reach (spec 17 §17.17.1, SCP-CAPSEL-8001: the
+///    named implementation can never succeed) and never serves a
+///    self-signed, plaintext or other listener in its place. The reach rules
+///    run first, so a reach contradiction is named in every build.
 ///
 /// Every other cell is genuinely valid and is **not** rejected: `Domain` +
 /// {`SelfSigned`, `Acme`, `Terminated`}; non-`Domain` + {`SelfSigned`,
@@ -851,6 +864,23 @@ pub fn validate_reach_and_tls(reach: &Reach, tls: &TlsMode) -> Result<(), NodeEr
              provision a Let's Encrypt certificate for, but {reach_name} has no domain. Use a \
              Domain reach or TlsMode::SelfSigned."
         )));
+    }
+    // TLS axis, rule 3: Acme needs the ACME client compiled in.
+    check_tls_backend_compiled(tls, cfg!(feature = "acme"))
+}
+
+/// Refuses `TlsMode::Acme` when `acme_compiled` is false, the value of
+/// `cfg!(feature = "acme")` in [`validate_reach_and_tls`]: a build without the
+/// ACME client fails closed at start with [`NodeError::InvalidConfig`] naming
+/// the feature (SCP-CAPSEL-8001). Every other mode passes.
+///
+/// # Errors
+///
+/// [`NodeError::InvalidConfig`] for `TlsMode::Acme` with `acme_compiled`
+/// false.
+fn check_tls_backend_compiled(tls: &TlsMode, acme_compiled: bool) -> Result<(), NodeError> {
+    if matches!(tls, TlsMode::Acme { .. }) && !acme_compiled {
+        return Err(crate::acme_not_compiled("TlsMode::Acme"));
     }
     Ok(())
 }
@@ -1263,7 +1293,7 @@ where
         &domain,
         &protocol_repository,
         acme_email.as_ref(),
-    );
+    )?;
 
     let (provision_result, acme_challenges) =
         provision_with_challenge_listener(&*tls_provider).await?;
@@ -2789,6 +2819,7 @@ mod tests {
 
     // --- Test: Acme { email: None } on a Domain reach is accepted (headless) ---
 
+    #[cfg(feature = "acme")]
     #[test]
     fn acme_with_none_email_on_domain_is_accepted() {
         // `TlsMode::Acme { email: None }` selects headless ACME — the legacy
@@ -2805,6 +2836,69 @@ mod tests {
         let tls = TlsMode::Acme { email: None };
         validate_reach_and_tls(&reach, &tls)
             .expect("Domain + Acme { email: None } must be a valid config");
+    }
+
+    // --- TlsMode::Acme needs the `acme` feature (SCP-CAPSEL-8001) -----------
+
+    #[test]
+    fn check_tls_backend_compiled_rejects_acme_when_not_compiled() {
+        let Err(NodeError::InvalidConfig(message)) =
+            check_tls_backend_compiled(&TlsMode::Acme { email: None }, false)
+        else {
+            panic!("TlsMode::Acme without the ACME client must be InvalidConfig");
+        };
+        assert!(
+            message.contains("`acme` feature") && message.contains("--features acme"),
+            "the refusal must name the feature and the rebuild, got: {message}"
+        );
+    }
+
+    #[test]
+    fn check_tls_backend_compiled_accepts_acme_when_compiled() {
+        check_tls_backend_compiled(&TlsMode::Acme { email: None }, true)
+            .expect("TlsMode::Acme with the ACME client compiled must pass");
+    }
+
+    #[test]
+    fn check_tls_backend_compiled_ignores_other_modes() {
+        for tls in [TlsMode::SelfSigned, TlsMode::Plaintext, TlsMode::Terminated] {
+            check_tls_backend_compiled(&tls, false)
+                .expect("only TlsMode::Acme needs the ACME client");
+        }
+    }
+
+    /// With `acme`, `resolve_tls` builds the ACME provider for a domain that
+    /// supplied none, which needs the HTTP-01 challenge listener.
+    #[cfg(feature = "acme")]
+    #[test]
+    fn resolve_tls_builds_the_acme_provider_when_none_is_supplied() {
+        let repository = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
+        let provider = resolve_tls(None, "resolve-acme.example.com", &repository, None)
+            .expect("a build with `acme` resolves TlsMode::Acme");
+        assert!(provider.needs_challenge_listener());
+    }
+
+    /// Without `acme`, a domain node asking for ACME refuses at validation and
+    /// again at `resolve_tls`, and never falls back to another listener.
+    #[cfg(not(feature = "acme"))]
+    #[test]
+    fn a_build_without_acme_refuses_tls_mode_acme_on_a_domain() {
+        let reach = Reach::Domain {
+            domain: "no-acme.example.com".to_owned(),
+        };
+        let Err(NodeError::InvalidConfig(message)) =
+            validate_reach_and_tls(&reach, &TlsMode::Acme { email: None })
+        else {
+            panic!("Domain + Acme without the ACME client must be InvalidConfig");
+        };
+        assert!(message.contains("`acme` feature"), "got: {message}");
+        let repository = Arc::new(ProtocolRepository::new_for_testing(InMemoryStorage::new()));
+        let Err(NodeError::InvalidConfig(message)) =
+            resolve_tls(None, "no-acme.example.com", &repository, None)
+        else {
+            panic!("resolve_tls without a provider must refuse");
+        };
+        assert!(message.contains("`acme` feature"), "got: {message}");
     }
 
     // --- Test 21: Plaintext / Terminated on a non-Domain reach are no-op builds

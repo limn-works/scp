@@ -894,20 +894,15 @@ describe("SCP governance wrappers", () => {
 });
 
 describe("memberRoleFromBridge", () => {
-  // The six names `RESERVED_ROLE_NAMES` in
+  // The five names `RESERVED_ROLE_NAMES` in
   // `crates/scp-protocol/src/context/roles.rs` reserves, as bridges report them.
-  const rustReservedRoleNames = [
-    "admin",
-    "moderator",
-    "member",
-    "observer",
-    "author",
-    "subscriber",
-  ];
+  const rustReservedRoleNames = ["admin", "moderator", "member", "observer", "author"];
 
-  it("names author and subscriber as built-in roles, not as custom ones", () => {
+  it("names author as a built-in role and subscriber as a custom one", () => {
     expect(memberRoleFromBridge("author")).toBe("Author");
-    expect(memberRoleFromBridge("subscriber")).toBe("Subscriber");
+    // A subscriber holds no role (spec 05 §5.6.1), so "subscriber" is an
+    // ordinary custom role name.
+    expect(memberRoleFromBridge("subscriber")).toEqual({ kind: "Custom", name: "subscriber" });
   });
 
   it("parses every reserved name to the built-in role of that name", () => {
@@ -944,7 +939,7 @@ describe("SCP.contextMemberRole", () => {
 
   it("returns the parsed role", async () => {
     expect(await roleFor("author")).toBe("Author");
-    expect(await roleFor("subscriber")).toBe("Subscriber");
+    expect(await roleFor("subscriber")).toEqual({ kind: "Custom", name: "subscriber" });
     expect(await roleFor("night-shift-reviewer")).toEqual({
       kind: "Custom",
       name: "night-shift-reviewer",

@@ -436,7 +436,9 @@ class Node internal constructor(
      * @param config [SiteConfig] with hostname, index path, and deploy limits.
      * @param broadcastKeyHex 32-byte AES-256 broadcast key as a 64-char hex string, or null for auto-lookup.
      * @param authorDid DID of the broadcast key owner, or null for auto-lookup.
-     * @throws BridgeException if parameters are invalid or operation fails.
+     * @throws BridgeException if parameters are invalid or operation fails,
+     *   and with [CONTENT_PATH_ERROR_CODE] before any bridge call when
+     *   `config.indexPath` is not a valid content path (spec section 18.11.9).
      */
     @Suppress("LongParameterList")
     suspend fun enableSiteProjection(
@@ -447,6 +449,7 @@ class Node internal constructor(
         authorDid: String? = null,
     ) {
         validateAdmission(admission)
+        validateContentPath(config.indexPath)
         require(broadcastKeyHex == null || authorDid != null) {
             "broadcastKeyHex requires authorDid -- provide the DID of the " +
                 "broadcast key owner, or omit both for auto-resolve"
@@ -473,12 +476,17 @@ class Node internal constructor(
      * @param contextId The projected context ID.
      * @param deployId The deploy identifier (hex, from publish).
      * @return The number of assets in the committed deploy.
-     * @throws BridgeException if the context is not projected or commit fails.
+     * @throws BridgeException with [DEPLOY_ID_ERROR_CODE] before any bridge
+     *   call when [deployId] is invalid (spec section 18.11.9), or if the
+     *   context is not projected or commit fails.
      */
     suspend fun commitDeploy(
         contextId: String,
         deployId: String,
-    ): Int = bridge.commitDeploy(this, contextId, deployId)
+    ): Int {
+        validateDeployId(deployId)
+        return bridge.commitDeploy(this, contextId, deployId)
+    }
 
     /**
      * Rolls back to a previous deploy for a projected context (section 18.11.11).
@@ -487,12 +495,15 @@ class Node internal constructor(
      *
      * @param contextId The projected context ID.
      * @param deployId The deploy identifier to roll back to.
-     * @throws BridgeException if the context is not projected or deploy not found.
+     * @throws BridgeException with [DEPLOY_ID_ERROR_CODE] before any bridge
+     *   call when [deployId] is invalid (spec section 18.11.9), or if the
+     *   context is not projected or deploy not found.
      */
     suspend fun rollbackDeploy(
         contextId: String,
         deployId: String,
     ) {
+        validateDeployId(deployId)
         bridge.rollbackDeploy(this, contextId, deployId)
     }
 

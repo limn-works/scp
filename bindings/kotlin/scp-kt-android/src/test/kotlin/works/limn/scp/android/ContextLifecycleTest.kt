@@ -1,7 +1,8 @@
 // ContextLifecycleTest.kt — Tests for lifecycle-aware SCP flow extension (SCP-117)
 //
 // Verifies that asLifecycleFlow() correctly scopes flow collection to a LifecycleOwner,
-// cancelling on DESTROYED and pausing below minActiveState.
+// cancelling on DESTROYED and pausing below minActiveState, and that a context subscription
+// collected through it is released when its collection stops.
 //
 // Provenance: ADR-028 acceptance criterion 11, SCP-117
 
@@ -23,6 +24,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import works.limn.scp.bridge.CoroutineBridge
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
@@ -215,5 +217,78 @@ class ContextLifecycleTest {
         owner.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
         advanceUntilIdle()
         job.join()
+    }
+
+    // ContextBridge.subscribe is a callbackFlow that opens a subscription when collected and
+    // releases it when that collection is cancelled. flowWithLifecycle cancels the upstream
+    // collection below minActiveState and ends it at DESTROYED, so a stop releases the
+    // subscription, a restart opens a new one, and the destroy releases that one too.
+    @Test
+    fun `asLifecycleFlow releases a context subscription on ON_STOP and on ON_DESTROY`() = runTest {
+        val testDispatcher = UnconfinedTestDispatcher(testScheduler)
+        val owner = TestLifecycleOwner(
+            initialState = Lifecycle.State.STARTED,
+            coroutineDispatcher = testDispatcher,
+        )
+        val bindings = TestNativeBindings()
+        val bridge = CoroutineBridge(
+            nativeBindings = bindings,
+            ioDispatcher = testDispatcher,
+            cpuDispatcher = testDispatcher,
+        )
+
+        val job = launch(testDispatcher) {
+            bridge.context.subscribe(7L).asLifecycleFlow(owner).collect { }
+        }
+        advanceUntilIdle()
+        assertEquals(1, bindings.subscribedHandles.size)
+        assertTrue(bindings.unsubscribedHandles.isEmpty())
+
+        owner.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        advanceUntilIdle()
+        assertEquals(bindings.subscribedHandles.toList(), bindings.unsubscribedHandles.toList())
+
+        owner.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        advanceUntilIdle()
+        assertEquals(2, bindings.subscribedHandles.size)
+
+        owner.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        advanceUntilIdle()
+        job.join()
+        assertEquals(bindings.subscribedHandles.toList(), bindings.unsubscribedHandles.toList())
+    }
+
+    // With CREATED as minActiveState the subscription stays open through ON_STOP, so an app
+    // keeps receiving in the background, and the destroy still releases it.
+    @Test
+    fun `asLifecycleFlow with CREATED keeps a context subscription through ON_STOP`() = runTest {
+        val testDispatcher = UnconfinedTestDispatcher(testScheduler)
+        val owner = TestLifecycleOwner(
+            initialState = Lifecycle.State.RESUMED,
+            coroutineDispatcher = testDispatcher,
+        )
+        val bindings = TestNativeBindings()
+        val bridge = CoroutineBridge(
+            nativeBindings = bindings,
+            ioDispatcher = testDispatcher,
+            cpuDispatcher = testDispatcher,
+        )
+
+        val job = launch(testDispatcher) {
+            bridge.context.subscribe(7L)
+                .asLifecycleFlow(owner, minActiveState = Lifecycle.State.CREATED)
+                .collect { }
+        }
+        advanceUntilIdle()
+
+        owner.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        advanceUntilIdle()
+        assertEquals(1, bindings.subscribedHandles.size)
+        assertTrue(bindings.unsubscribedHandles.isEmpty(), "ON_STOP released a CREATED subscription")
+
+        owner.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        advanceUntilIdle()
+        job.join()
+        assertEquals(bindings.subscribedHandles.toList(), bindings.unsubscribedHandles.toList())
     }
 }

@@ -354,12 +354,14 @@ pub fn validate_outlet_name(name: &str) -> Result<(), ValidationError> {
 /// - Length <= [`MAX_OUTLET_ID_LEN`] (128 chars per §5.4.1)
 /// - Characters restricted to `[a-z0-9_-]`
 /// - No control characters
+/// - Not one of the built-in MCP tool names §5.4.1 reserves
+///   ([`scp_protocol::context::outlets::RESERVED_OUTLET_IDS`])
 ///
 /// # Errors
 ///
 /// Returns [`ValidationError`] if the outlet ID is empty,
-/// too long, contains control characters, or contains characters outside
-/// the `[a-z0-9_-]` class.
+/// too long, contains control characters, contains characters outside
+/// the `[a-z0-9_-]` class, or is reserved for a built-in tool.
 pub fn validate_outlet_id(outlet_id: &str) -> Result<(), ValidationError> {
     validate_non_empty(outlet_id, "outlet_id", MAX_OUTLET_ID_LEN)?;
     reject_control_chars(outlet_id, "outlet_id")?;
@@ -370,6 +372,12 @@ pub fn validate_outlet_id(outlet_id: &str) -> Result<(), ValidationError> {
     {
         return Err(ValidationError::new(format!(
             "outlet_id contains invalid characters: expected [a-z0-9_-], got {outlet_id:?}"
+        )));
+    }
+
+    if scp_protocol::context::outlets::RESERVED_OUTLET_IDS.contains(&outlet_id) {
+        return Err(ValidationError::new(format!(
+            "outlet_id {outlet_id:?} is reserved for a built-in tool"
         )));
     }
 
@@ -1274,6 +1282,18 @@ mod tests {
         let long_id = "a".repeat(MAX_OUTLET_ID_LEN + 1);
         let err = validate_outlet_id(&long_id).unwrap_err();
         assert!(err.message.contains("exceeds maximum length"));
+    }
+
+    /// An outlet id that spells a built-in MCP tool name is refused on every
+    /// bridge, which all validate through this function (§5.4.1, reserved
+    /// outlet ids).
+    #[test]
+    fn outlet_id_reserved_for_a_builtin_tool_rejected() {
+        for reserved in scp_protocol::context::outlets::RESERVED_OUTLET_IDS {
+            let err = validate_outlet_id(reserved).unwrap_err();
+            assert!(err.message.contains("reserved"), "{reserved}: {err:?}");
+        }
+        assert!(validate_outlet_id("send_messages").is_ok());
     }
 
     #[test]

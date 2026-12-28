@@ -151,25 +151,6 @@ class ProseTests(unittest.TestCase):
                 git(self.root, "reset", "-q", "--hard", "HEAD~1")
         self.assertEqual(self.run_job()[:2], (0, "done=true\n"))
 
-    def test_only_prose_means_every_changed_file_is_prose(self):
-        for paths, expected in (
-            ((".docs/spec.md",), True),
-            ((".docs/spec.md", "NOTES.md"), True),
-            ((".docs/spec.md", "crates/a/src/lib.rs"), False),
-            ((".docs/migration/a.md",), False),
-        ):
-            with self.subTest(paths):
-                for path in paths:
-                    self.write(path, "two")
-                self.commit()
-                self.assertEqual(script.only_prose(self.root, "HEAD~1"), expected)
-                git(self.root, "reset", "-q", "--hard", "HEAD~1")
-
-    def test_code_moved_into_prose_is_not_only_prose(self):
-        git(self.root, "mv", "crates/a/src/lib.rs", ".docs/lib.rs")
-        self.commit()
-        self.assertFalse(script.only_prose(self.root, "HEAD~1"))
-
     def test_only_a_merge_queue_run_of_the_snapshot_workflow_counts(self):
         self.save()
         for changed in ({"event": "pull_request"}, {"path": ".github/workflows/ci.yml"}):

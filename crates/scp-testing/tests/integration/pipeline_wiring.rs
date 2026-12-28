@@ -105,6 +105,13 @@ const IDENTITY_UNFINISHED_SRC: &str =
 const OUTLETS_INVOKE_SRC: &str =
     include_str!("../../../../crates/scp-runtime-core/src/context/outlets/invoke.rs");
 
+// The cross-context saga's actor handlers (Prepare-A, Prepare-B, Commit-B):
+// the `invocation_guard_*` assertions below pin that each calls the
+// invocation guard (spec 07 §7.3.8 "The invocation guard").
+const SAGA_HANDLER_SRC: &str = include_str!("../../../../crates/scp-runtime-saga/src/handler.rs");
+const OUTLET_GUARD_SRC: &str =
+    include_str!("../../../../crates/scp-protocol/src/context/outlets/guard.rs");
+
 // FFI bridge sources. PR #1606 / C4 wired all 3 of these to
 // `ContextManager::invoke_outlet_with_economy` so per-invocation pricing,
 // spending UCAN, velocity tracking, budget enforcement, and the hard
@@ -964,14 +971,15 @@ fn send_message_calls_seal() {
 // not weaken any existing check).
 #[test]
 fn reserve_outlet_economy_enforces_value_caveats() {
+    // The reserve runs the local check through the guard's value verdict,
+    // which only `ValueVerdict::check` produces (spec 07 §7.3.8 "The
+    // invocation guard").
     assert!(
-        fn_body_contains(
-            MANAGER_SRC,
-            "reserve_outlet_economy",
-            "check_invocation_local"
-        ),
+        fn_body_contains(MANAGER_SRC, "reserve_outlet_economy", "ValueVerdict::check")
+            && fn_body_contains(OUTLET_GUARD_SRC, "check", "check_invocation_local"),
         "reserve_outlet_economy must run the §7.3.8 synchronous local caveat \
-         check (check_invocation_local) before consuming counter capacity"
+         check (check_invocation_local, through ValueVerdict::check) before consuming \
+         counter capacity"
     );
     assert!(
         fn_body_contains(
@@ -982,9 +990,19 @@ fn reserve_outlet_economy_enforces_value_caveats() {
         "reserve_outlet_economy must consume the counter-bearing §7.3.8 caveats \
          (consume_caveat_counters)"
     );
+    // The counter-bearing kinds are consumed by the guard's counter verdict,
+    // which writes into the owned record through `CaveatCounters::try_consume`.
     assert!(
-        fn_body_contains(MANAGER_SRC, "consume_caveat_counters", "try_consume"),
-        "consume_caveat_counters must call CaveatCounters::try_consume"
+        fn_body_contains(
+            MANAGER_SRC,
+            "consume_caveat_counters",
+            "CounterVerdict::consume_on"
+        ),
+        "consume_caveat_counters must consume through CounterVerdict::consume_on"
+    );
+    assert!(
+        fn_body_contains(OUTLET_GUARD_SRC, "consume_on", "try_consume"),
+        "CounterVerdict::consume_on must call CaveatCounters::try_consume"
     );
     // The counter consume rides a fail-closed KEEP combinator on BOTH the paid
     // path (folded into commit_class_s_keep_compensating) and the free path
@@ -994,6 +1012,119 @@ fn reserve_outlet_economy_enforces_value_caveats() {
         fn_body_contains(MANAGER_SRC, "reserve_outlet_economy", "commit_class_s_keep"),
         "reserve_outlet_economy must consume caveat counters through a \
          commit_class_s_keep-family combinator (KEEP on persist failure)"
+    );
+}
+
+// Spec 07 §7.3.8 "The invocation guard": one pure function evaluates every
+// authorization layer, and the same-context reserve, the cross-context
+// Prepare-A, the Prepare-B check, the Commit-B response check and the
+// streaming seal all call it. Prepare-A reaches the guard
+// through `reserve_outlet_economy` on the caller path, carrying its outbound
+// layer; the target runs the token's layers at Prepare-B (spec 06 §6.2.4
+// "Prepare"). `outlet_handler_dispatch_sites_are_guarded` checks, with a syn
+// parse, that every outlet handler dispatch site reaches one of these paths.
+#[test]
+fn invocation_guard_is_called_on_every_outlet_authorization_path() {
+    assert!(
+        fn_body_contains(OUTLET_GUARD_SRC, "evaluate_all_layers", "check_time_box")
+            && fn_body_contains(OUTLET_GUARD_SRC, "evaluate_all_layers", "can_spend")
+            && fn_body_contains(
+                OUTLET_GUARD_SRC,
+                "evaluate_all_layers",
+                "check_spending_capability"
+            ),
+        "evaluate_all_layers must evaluate the time-box, spending and budget layers itself"
+    );
+    assert!(
+        fn_body_contains(MANAGER_SRC, "reserve_outlet_economy", "guard_reserve")
+            && fn_body_contains(MANAGER_SRC, "guard_reserve", "evaluate_all_layers"),
+        "the same-context reserve must run the invocation guard (evaluate_all_layers)"
+    );
+    assert!(
+        fn_body_contains(SAGA_HANDLER_SRC, "prepare_a", "reserve_outlet_economy")
+            && fn_body_contains(
+                SAGA_HANDLER_SRC,
+                "prepare_a",
+                "ReservePath::CrossContextCaller"
+            ),
+        "Prepare-A must reserve through reserve_outlet_economy on the caller path"
+    );
+    assert!(
+        fn_body_contains(SAGA_HANDLER_SRC, "prepare_a_streaming", "prepare_a_inputs")
+            && fn_body_contains(
+                SAGA_HANDLER_SRC,
+                "prepare_a_streaming",
+                "evaluate_all_layers"
+            ),
+        "the streaming Prepare-A must run the invocation guard's request layers"
+    );
+    assert!(
+        fn_body_contains(
+            OUTLETS_INVOKE_SRC,
+            "run_streaming_saga_seal_task",
+            "forwarded_chunk_jcs_len"
+        ) && fn_body_contains(
+            OUTLETS_INVOKE_SRC,
+            "run_streaming_saga_seal_task",
+            "ResponseProvenance::of_stream_chunk"
+        ),
+        "the streaming seal must measure every forwarded payload and verify each chunk's provenance"
+    );
+    assert!(
+        fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "validate_inbound_policy",
+            "evaluate_all_layers"
+        ),
+        "Prepare-B's inbound policy check must run the invocation guard"
+    );
+    assert!(
+        fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "commit_b_first_settle",
+            "evaluate_response_layers"
+        ),
+        "Commit-B must run the response layers before it records the response"
+    );
+}
+
+/// Spec 06 §6.2.4 "Prepare": the caller reserve owns its outbound windows and
+/// resolves no invocation token; Prepare-B runs the resolved token's caveat
+/// layers and stages its counters.
+#[test]
+fn the_target_runs_the_invocation_token_layers() {
+    assert!(
+        fn_body_contains(
+            MANAGER_SRC,
+            "reserve_outlet_economy",
+            "outbound_rate_verdict"
+        ) && fn_body_contains(
+            MANAGER_SRC,
+            "reserve_outlet_economy",
+            "consume_outbound_windows"
+        ),
+        "the caller reserve must compute and consume both outbound windows itself"
+    );
+    assert!(
+        fn_body_contains(SAGA_HANDLER_SRC, "prepare_a", "prepare_a_inputs")
+            && !fn_body_contains(SAGA_HANDLER_SRC, "prepare_a_inputs", "xctx_ucan_proofs"),
+        "Prepare-A must resolve no invocation token: the target is its one authority"
+    );
+    assert!(
+        fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "run_prepare_b_checks",
+            "validate_ucan_rebind"
+        ) && fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "validate_inbound_policy",
+            "ValueVerdict::check"
+        ) && fn_body_contains(
+            SAGA_HANDLER_SRC,
+            "validate_inbound_policy",
+            "CounterVerdict::consume_on"
+        ) && fn_body_contains(SAGA_HANDLER_SRC, "prepare_b", "caveat_counters.insert"),
+        "Prepare-B must run the resolved token's caveat layers and consume its counters at staging"
     );
 }
 
@@ -3610,7 +3741,7 @@ fn invoke_outlet_with_economy_enforces_hard_rate_limit() {
 
 /// D4: every Phase 1 failure branch in `reserve_outlet_economy` MUST refund
 /// the hard rate limit token. We expect at least 3 inline refund sites:
-/// `economy_pre_check` failure, `record_spend` failure, and
+/// guard denial, `record_spend` failure, and
 /// `authorize_outlet_payment` failure. Dropping any branch leaks a
 /// rate-limit token on failure.
 #[test]
@@ -3625,7 +3756,7 @@ fn invoke_outlet_with_economy_refunds_hard_rate_limit_on_every_phase1_failure() 
     assert!(
         refund_sites >= 3,
         "reserve_outlet_economy must have at least 3 inline hard_rate_limit_mut().refund sites \
-         (economy_pre_check failure, record_spend failure, authorize_outlet_payment failure); \
+         (guard denial, record_spend failure, authorize_outlet_payment failure); \
          found {refund_sites}. Dropping any branch leaks a rate-limit token on failure."
     );
 }
@@ -7130,6 +7261,169 @@ fn mcp_resource_access_is_answered_from_real_role_state() {
          permission is `messages:read`, can see all content and membership) on its PRODUCTION path; a \
          test-module occurrence does not count"
     );
+}
+
+/// Whether the production `validate_builtin_access` in `code` reads the
+/// context's role state through the bridge's `gate_role_state` from the
+/// provider's own bridge instance, passes that value to
+/// `BuiltinTool::check_call`, and returns that call's verdict as its tail, as
+/// [`answers_resource_access_from_live_role_state`] pins
+/// `validate_resource_access`.
+///
+/// Between the `use` of `AccessRefusal` and the `bi` binding the body may hold
+/// only the refusal a bridge whose send is the SCP-048 stub returns for
+/// `send_message`, which grants nothing. When `lifecycle` is true the body
+/// must hold [`LIFECYCLE_GATE`] between the read and the tail.
+fn answers_builtin_access_from_live_role_state(code: &str, lifecycle: bool) -> bool {
+    const USE: &str = "use scp_mcp::server::AccessRefusal;";
+    const SEND_STUB: &str = "if tool == scp_mcp::namespace::BuiltinTool::SendMessage { return \
+                             Err(AccessRefusal::Unsupported( BUILTIN_SEND_UNAVAILABLE.to_owned(), )); }";
+    const BIND: &str = "let bi = self.upgrade_bi().map_err(AccessRefusal::Unreadable)?;";
+    const TAIL: &str = "let access = tool.check_call(&role_state, &self.agent_did, context_id); \
+                        access.map_err(AccessRefusal::Denied) }";
+    const READS: [&str; 2] = [
+        "let role_state = Self::gate_role_state(&bi, context_id)?;",
+        "let role_state = gate_role_state(&bi, context_id)?;",
+    ];
+    fn_body(code, "validate_builtin_access").is_some_and(|body| {
+        let Some(before_tail) = body.trim_end().strip_suffix(TAIL) else {
+            return false;
+        };
+        let mut before_tail = before_tail.trim_end();
+        if lifecycle {
+            match before_tail.strip_suffix(LIFECYCLE_GATE) {
+                Some(rest) => before_tail = rest.trim_end(),
+                None => return false,
+            }
+        }
+        READS.iter().any(|read| {
+            before_tail
+                .strip_suffix(read)
+                .map(str::trim_end)
+                .and_then(|rest| rest.strip_suffix(BIND))
+                .map(str::trim_end)
+                .map(|rest| rest.strip_suffix(SEND_STUB).map_or(rest, str::trim_end))
+                .and_then(|rest| rest.strip_suffix(USE))
+                .is_some_and(|signature| {
+                    signature.trim_end().ends_with('{') && signature.matches('{').count() == 1
+                })
+        })
+    })
+}
+
+/// Whether `BuiltinTool::check_call` in `src` (`scp-mcp`'s server) maps
+/// `send_message` to `messages:write` and the two read tools to
+/// `messages:read` in their own arms, and grants exactly when
+/// `member_has_capability` holds that capability.
+fn builtin_arms_name_their_capability(src: &str) -> bool {
+    const ARMS: &str = "let (capability, label) = match self { Self::SendMessage => \
+                        (Capability::MessagesWrite, \" \"), Self::ReadMessages | \
+                        Self::ListMembers => (Capability::MessagesRead, \" \"), };";
+    const GRANT: &str = "if role_state.member_has_capability(agent, &capability) { Ok(()) } else {";
+    fn_body(&production_code(src), "check_call").is_some_and(|body| {
+        body.find(ARMS)
+            .is_some_and(|at| body[at + ARMS.len()..].trim_start().starts_with(GRANT))
+    })
+}
+
+/// A built-in tool is a context operation checked against role state, never
+/// an outlet (ADR-015 criterion 2). Each bridge's `validate_builtin_access`
+/// must answer from the role state its `gate_role_state` read, and
+/// `check_call` must name the capability each tool requires, so a bridge that
+/// answers `Ok(())` or reads a stand-in role state, or a swapped arm, turns
+/// this red.
+#[test]
+fn mcp_builtin_access_is_answered_from_real_role_state() {
+    for (bridge, src, lifecycle) in [
+        (
+            "PyO3",
+            include_str!("../../../../crates/scp-ffi/src/mcp.rs"),
+            false,
+        ),
+        (
+            "NAPI",
+            include_str!("../../../../crates/scp-ffi/napi/src/mcp.rs"),
+            false,
+        ),
+        (
+            "UniFFI",
+            include_str!("../../../../crates/scp-ffi/uniffi/src/bridge.rs"),
+            true,
+        ),
+    ] {
+        assert!(
+            answers_builtin_access_from_live_role_state(&production_code(src), lifecycle),
+            "{bridge}'s production `validate_builtin_access` must read the context's role \
+             state through `gate_role_state` from its own bridge instance and return \
+             `BuiltinTool::check_call`'s verdict on it (lifecycle gate required: {lifecycle})"
+        );
+    }
+    assert!(
+        builtin_arms_name_their_capability(include_str!(
+            "../../../../crates/scp-mcp/src/server.rs"
+        )),
+        "`BuiltinTool::check_call` must require `messages:write` for `send_message` and \
+         `messages:read` for `read_messages` and `list_members`, and grant only when \
+         `member_has_capability` holds it"
+    );
+}
+
+/// The built-in gates must go red on a body that grants without the check, on
+/// a stand-in role state, and on swapped arms.
+#[test]
+fn mcp_builtin_gates_refuse_their_regressions() {
+    const BODY: &str = "fn validate_builtin_access(&self, context_id: &str, tool: BuiltinTool) \
+        -> Result<(), AccessRefusal> {\n    use scp_mcp::server::AccessRefusal;\n    \
+        let bi = self.upgrade_bi().map_err(AccessRefusal::Unreadable)?;\n    \
+        let role_state = gate_role_state(&bi, context_id)?;\n    \
+        let access = tool.check_call(&role_state, &self.agent_did, context_id);\n    \
+        access.map_err(AccessRefusal::Denied)\n}\n";
+    const ARMS: &str = "pub fn check_call(self, role_state: &ContextRoleState, agent: &str) \
+        -> Result<(), String> {\n    let (capability, label) = match self {\n        \
+        Self::SendMessage => (Capability::MessagesWrite, \"messages:write\"),\n        \
+        Self::ReadMessages | Self::ListMembers => (Capability::MessagesRead, \"messages:read\"),\n    \
+        };\n    if role_state.member_has_capability(agent, &capability) {\n        Ok(())\n    \
+        } else {\n        Err(label.to_owned())\n    }\n}\n";
+    assert!(answers_builtin_access_from_live_role_state(
+        &production_code(BODY),
+        false
+    ));
+    assert!(builtin_arms_name_their_capability(ARMS));
+    for regression in [
+        BODY.replace(
+            "let access = tool.check_call(&role_state, &self.agent_did, context_id);",
+            "let access: Result<(), String> = Ok(());",
+        ),
+        BODY.replace(
+            "let role_state = gate_role_state(&bi, context_id)?;",
+            "let role_state = ContextRoleState::default();",
+        ),
+        BODY.replace(
+            "use scp_mcp::server::AccessRefusal;",
+            "use scp_mcp::server::AccessRefusal; return Ok(());",
+        ),
+    ] {
+        assert_ne!(regression, BODY);
+        assert!(
+            !answers_builtin_access_from_live_role_state(&production_code(&regression), false),
+            "{regression}"
+        );
+    }
+    let swapped = ARMS
+        .replace("Capability::MessagesWrite", "Capability::Placeholder")
+        .replace("Capability::MessagesRead", "Capability::MessagesWrite")
+        .replace("Capability::Placeholder", "Capability::MessagesRead");
+    let always = ARMS.replace(
+        "if role_state.member_has_capability(agent, &capability) {",
+        "if true || role_state.member_has_capability(agent, &capability) {",
+    );
+    for regression in [swapped, always] {
+        assert_ne!(regression, ARMS);
+        assert!(
+            !builtin_arms_name_their_capability(&regression),
+            "{regression}"
+        );
+    }
 }
 
 // ===========================================================================

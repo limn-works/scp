@@ -80,10 +80,10 @@ holds `13050-13099`, so the two layers never contend for the same number.
 | `SCP-SAGA-13002` | protocol | Malformed P-256 verifying key |
 | `SCP-SAGA-13010` | handler | Caller lacks `outlet:interface` capability (outbound) |
 | `SCP-SAGA-13011` | handler | Caller not in outbound `allowed_callers` |
-| `SCP-SAGA-13012` | handler | `ucan_proof_id` not resolvable in target proof store |
+| `SCP-SAGA-13012` | handler | `ucan_proof_id` not resolvable in target proof store, or `null` for an outlet whose registration declares a capability |
 | `SCP-SAGA-13013` | handler | UCAN re-validation failed (confused-deputy re-bind) |
 | `SCP-SAGA-13014` | handler | `target_context_id` mismatch |
-| `SCP-SAGA-13015` | handler | Inbound policy requires a spending UCAN but none was presented |
+| `SCP-SAGA-13015` | handler | Inbound policy requires a spending UCAN; the saga envelope carries no §19.5 spending capability, so every saga invocation of such an interface is refused |
 | `SCP-SAGA-13016` | handler | Tool not found in target registry |
 | `SCP-SAGA-13017` | handler | Input schema specificity floor not met |
 | `SCP-SAGA-13018` | handler | Invocation timestamp outside §9.14 skew tolerance |
@@ -123,6 +123,10 @@ holds `13050-13099`, so the two layers never contend for the same number.
 | `SCP-SAGA-13066` | supervisor | `Busy` terminal — participant context set overlaps an in-flight saga (per-participant-context-set gating, §5.15.4) |
 | `SCP-SAGA-13067` | supervisor | Generic saga terminal abort with no specific sub-code (e.g. Prepare-phase 30s timeout, journal I/O failure) — the message string carries the specific cause |
 | `SCP-SAGA-13068` | supervisor | `ParticipantUnavailable` — Prepare-phase abort: participant actor unavailable to complete the Prepare exchange — inbox closed/terminated (transient, retryable) |
+| `SCP-SAGA-13069` | handler | Prepare-B (unary or streaming) — the invocation guard's caveat layer denied the call (time-box, value caveat or caveat counter) on the token the target resolved |
+| `SCP-SAGA-13070` | handler | Prepare-A (unary or streaming) — the request input's canonical encoding exceeds `OutboundPolicy.max_payload_bytes`, or the input has no canonical encoding |
+| `SCP-SAGA-13071` | handler | Commit-B — the response's canonical encoding exceeds `InboundPolicy.max_response_bytes` (the saga aborts; escrow voided, no leaf); in a stream, the terminal chunk code of the first chunk that would take the canonical bytes of every payload the target forwards (data values, the end aggregate, progress notes, error messages) past the limit. The message carries the limit, not the refused length |
+| `SCP-SAGA-13072` | handler | Commit-B — `OutboundPolicy.require_provenance` is set and the target cannot produce a receipt that verifies (the saga aborts; escrow voided, no leaf); in a stream, the terminal chunk code of a chunk whose signature does not verify under the operator key |
 
 ### Registered SCP-OUTLET- codes: the 6100-6199 sub-block (outlet error taxonomy, §5.4.4)
 
@@ -231,7 +235,9 @@ identical on native + Swift + Kotlin + ts-native + this surface.
 This is NOT a claim that *every* SCP code has one meaning across all surfaces:
 pre-existing cross-language overlaps predate and are out of scope for #2144 (e.g.
 `SCP-VALID-7010`/`7011`/`7012` mean UCAN-validation in the native registry but
-are reused by the Swift/ts-native SDKs for their own validation conditions, and
+are reused by the ts-native SDK's outlet guards for their own validation
+conditions; the content path, MIME type and deploy ID validators of every SDK
+moved to `SCP-VALID-7500`/`7501`/`7502`, and
 `SCP-CTX-2003` is overloaded — see below). #2144 fixes only the browser
 participant's own allocations so they stop colliding; the broader cross-language
 reconciliation — auditing the full cross-surface namespace and strengthening the
@@ -333,9 +339,13 @@ constant).
 | `SCP-TRANS-5103` | native FFI-common registry (`PyO3`, napi-rs, `UniFFI`) | Reconnect context failed: reading the context's stored `last_relay_contact` failed, so no tier was classified and `needs_reconnect` stays set; the other contexts reconnect (`ContextReconnectResult::failure_code`; ADR-029 §2 sync-state keys and Implementation) |
 | `SCP-TRANS-5104` | native FFI-common registry (`PyO3`, napi-rs, `UniFFI`) | Push registration unavailable: `push_enable` or `push_disable` was called, and the device has no `#active` signing key to sign a `PushRegistration` or `PushDeregistration` with, so the export returned before it called the provider, addressed any relay or recorded anything (`PushRegistrationError::SigningKeyUnavailable`; `10-infrastructure-and-self-hosting.md` §10.7.1 step 3). Story PUSH-037 deletes the stub that returns it; the code is then retired and never reused |
 | `SCP-TRANS-5105` | native FFI-common registry (`PyO3`, napi-rs, `UniFFI`) | Push not enabled: `push_handle_wake` was called on an instance that holds no enabled push platform, so it called no `handle_notification`, checked no payload and opened no relay connection (`WakeError::NotEnabled`; ADR-025 acceptance criterion 4, ADR-027 acceptance criterion 10) |
+| `SCP-TRANS-5106` | `scp-client-wasm` (browser participant) | A page of the reconnect catch-up of one routing ID ended in an error, and the error names the routing ID: the node answered the page's `QUERY` with `ERR`, or the page held more blobs than its `limit` or fewer distinct (`stored_at`, `blob_id`) pairs above the previous cursor than its `query_complete` `count` (`09-security-model.md` §9.10.2, "The page walk"; `ClientError::CatchUpPageFailed`) |
 | `SCP-TRANS-5010` | native FFI-common registry (also Kotlin SDK) | Transport subscription error — native meaning; NOT emitted by `scp-client-wasm` |
-| `SCP-VALID-7010` | native FFI-common registry (**pre-existing cross-language overlap**: reused by Swift/Kotlin/ts-native SDKs for their own validation conditions) | UCAN token validation error — native meaning; NOT emitted by `scp-client-wasm` |
-| `SCP-VALID-7011` | native FFI-common registry (**pre-existing cross-language overlap** with Swift/Kotlin/ts-native) | UCAN mint validation error — native meaning; NOT emitted by `scp-client-wasm` |
+| `SCP-VALID-7010` | native FFI-common registry (**pre-existing cross-language overlap**: reused by the ts-native SDK's outlet guards for their own validation conditions) | UCAN token validation error — native meaning; NOT emitted by `scp-client-wasm` |
+| `SCP-VALID-7011` | native FFI-common registry (**pre-existing cross-language overlap** with the ts-native SDK's outlet guards) | UCAN mint validation error — native meaning; NOT emitted by `scp-client-wasm` |
+| `SCP-VALID-7500` | SDK-wrapper content guard (**one meaning in every SDK**; never minted by a bridge). Swift SDK: `Governance.swift`. Kotlin SDK: `Types.kt`. Python SDK: `scp_sdk/context.py`. ts-native SDK: `src/context.ts` | A content path breaks the spec 18 §18.11.9 rule `ContentPath::new` applies; raised before any bridge call by the asset publishes and the site projection's `index_path` (SCP-297). The message names the rule |
+| `SCP-VALID-7501` | SDK-wrapper content guard (**one meaning in every SDK**; never minted by a bridge). Swift SDK: `Governance.swift`. Kotlin SDK: `Types.kt`. Python SDK: `scp_sdk/context.py`. ts-native SDK: `src/context.ts` | A MIME type breaks the spec 18 §18.11.9 rule `MimeType::new` applies; raised before any bridge call by the asset publishes (SCP-297). The message names the rule |
+| `SCP-VALID-7502` | SDK-wrapper content guard (**one meaning in every SDK**; never minted by a bridge). Swift SDK: `Governance.swift`. Kotlin SDK: `Types.kt`. Python SDK: `scp_sdk/context.py`. ts-native SDK: `src/context.ts` | A deploy ID breaks the spec 18 §18.11.9 rule `validate_deploy_id` applies; raised before any bridge call by the asset publishes, the deploy commit and the deploy rollback (SCP-297). The message names the rule |
 | `SCP-VALID-7028` | `scp-client-wasm` (browser participant) | Browser participant wire/input (de)serialization or byte-shape validation failure — `ClientError::Codec` (MLS wire codec) plus the wasm free-function input validators (`requestId`/`operatorPk`/`caveatsBinding` length, `OutletStreamChunk` decode, event-log & wrapping-key MessagePack serde). Emitted via the shared `WASM_INPUT_VALIDATION_CODE` constant |
 | `SCP-VALID-7029` | `scp-client-wasm` (browser participant) | Frame content type did not match its relay channel — §9.10.4 mis-routed frame, defense-in-depth (`ClientError::ChannelContentMismatch`) |
 | `SCP-VALID-7025` | `@limn-works/scp-ts-wasm` (browser SDK wrapper) | wasm module not initialized — `initScp()` (or `ScpBrowserClient.connect`) must be awaited before constructing/using a client |

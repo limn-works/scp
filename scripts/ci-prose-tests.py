@@ -92,12 +92,6 @@ def artifact_name(root: Path, job: str) -> str:
     return f"{ARTIFACT_PREFIX}{job}-{digest.hexdigest()[:32]}"
 
 
-def only_prose(root: Path, base: str) -> bool:
-    """Whether every file that differs between commit `base` and this checkout is prose."""
-    changed = snapshot.run("git", "diff", "--name-only", "--no-renames", "-z", base, "HEAD", cwd=root).split("\0")
-    return all(is_prose(path) for path in changed if path)
-
-
 def execute(root: Path, program: Program) -> subprocess.CompletedProcess[str]:
     selected = ["--exact", *program.tests] if program.tests else []
     return subprocess.run(
@@ -238,11 +232,7 @@ def main() -> int:
         if name == "save":
             command.add_argument("--archive", type=Path, required=True)
             command.add_argument("--workflow", type=Path, default=Path(".github/workflows/ci.yml"))
-    commands.add_parser("only-prose").add_argument("base")
     given = parser.parse_args()
-    if given.command == "only-prose":
-        print(str(only_prose(given.root, given.base)).lower())
-        return 0
     if given.command == "save":
         return save(given.root, given.workflow, given.job, given.archive)
     if given.command == "name":

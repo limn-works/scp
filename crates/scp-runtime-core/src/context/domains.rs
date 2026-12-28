@@ -45,7 +45,7 @@ use crate::context::shared::economy::{
 use crate::context::shared::governance::{BroadcastFailure, EnforceConsequencesCtx};
 use crate::context::shared::lifecycle::{DistributionScope, FirstStateRollback, SpawnedContext};
 use crate::context::shared::outlets::{
-    OutletEconomyReservation, OutletSettleOutcome, OutletSettleRequest,
+    OutletEconomyReservation, OutletSettleOutcome, OutletSettleRequest, ReserveOutletError,
 };
 use crate::context::shared::ttl_close::{ExtensionLeaf, TtlExpiryOutcome};
 use crate::context::state::{CommitOperation, ContextSnapshot};
@@ -117,12 +117,32 @@ pub struct ReserveOutletEconomyRequest<'a> {
     pub invoker_did: &'a DID,
     /// The spending UCAN the invocation presents, if any.
     pub spending_ucan: Option<&'a UcanToken>,
-    /// The value-caveat binding the invocation carries, if any.
-    pub caveat_binding: Option<&'a InvocationCaveatBinding>,
+    /// Which invocation path reserves.
+    pub path: ReservePath<'a>,
     /// The invocation input.
     pub input: &'a serde_json::Value,
     /// The reservation time.
     pub now_secs: u64,
+}
+
+/// The invocation path an outlet economy reservation serves (spec 07 §7.3.8
+/// "The invocation guard").
+#[derive(Debug, Clone, Copy)]
+pub enum ReservePath<'a> {
+    /// A same-context invocation, with the presenting token's validated
+    /// caveats and counter key when it carries any.
+    SameContext {
+        /// The value-caveat binding the invocation carries, if any.
+        caveat_binding: Option<&'a InvocationCaveatBinding>,
+    },
+    /// The caller side of a cross-context saga (Prepare-A, spec 06 §6.2.4):
+    /// the reserve runs the caller context's `OutboundPolicy` for this
+    /// outlet's interface and consumes its two §6.2.0.2 windows. The target
+    /// resolves the invocation token and runs its layers.
+    CrossContextCaller {
+        /// The outlet the caller context's interface names.
+        outlet_registration_id: &'a str,
+    },
 }
 
 /// Messaging domain (spec §5.4).
@@ -419,16 +439,18 @@ pub trait OutletsDomain: Send + Sync {
         cmd: OutletsCommand,
     ) -> Outcome<()>;
 
-    /// Reserves the economy an outlet invocation will spend.
+    /// Reserves the economy an outlet invocation will spend, after the
+    /// invocation guard (spec §7.3.8) admits it.
     ///
     /// # Errors
-    /// Returns the domain's `ContextError` when the reservation is refused.
+    /// [`ReserveOutletError::Denied`] naming the guard layer that refused,
+    /// or [`ReserveOutletError::Failed`] when the reservation itself fails.
     async fn reserve_outlet_economy(
         &self,
         cell: &mut ClassSCell,
         deps: &ActorDeps,
         reserve: ReserveOutletEconomyRequest<'_>,
-    ) -> Result<OutletEconomyReservation, ContextError>;
+    ) -> Result<OutletEconomyReservation, ReserveOutletError>;
 
     /// Reverses a caller-side reservation record.
     async fn reverse_caller_reservation_record(

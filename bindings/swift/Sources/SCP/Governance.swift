@@ -334,7 +334,7 @@ func checkChildProposalResponse(_ raw: String) throws -> ChildProposalResponse {
 
 /// Role assigned to a member within a context (spec section 5.5).
 ///
-/// The six cases before ``custom(name:)`` carry the six names
+/// The five cases before ``custom(name:)`` carry the five names
 /// `RESERVED_ROLE_NAMES` in `crates/scp-protocol/src/context/roles.rs`
 /// reserves, each case named exactly as the bridge reports it. No custom role
 /// may take any of those names, so a member holding one holds the
@@ -350,8 +350,6 @@ public enum MemberRole: Sendable, Hashable {
     case observer
     /// Broadcast author: writes messages and holds the outlet capabilities.
     case author
-    /// Broadcast subscriber: the role a broadcast subscribe assigns; reads only.
-    case subscriber
     /// A role a context's governance defined, carrying the name governance gave it.
     case custom(name: String)
 }
@@ -373,7 +371,6 @@ extension MemberRole {
         case "member": return .member
         case "observer": return .observer
         case "author": return .author
-        case "subscriber": return .subscriber
         default:
             guard isCustomRoleName(raw) else {
                 throw ScpError.Context(
@@ -411,33 +408,49 @@ extension MemberRole {
 
 // MARK: - Client-side Validation (SCP-297, spec §18.11.9)
 
+//
+// Each validator applies the rule `18-addressability-and-deployment.md`
+// §18.11.9 gives the node, on Unicode scalars and UTF-8 bytes rather than on
+// `Character`s: a grapheme cluster such as a backslash followed by a combining
+// mark is not equal to `"\\"`, so a `Character` comparison would accept a
+// path the node refuses. The cases in
+// `tests/conformance/vectors/broadcast_content_inputs.json` pin the verdicts.
+
 /// Maximum content path length in bytes.
 private let maxContentPathBytes = 1024
 
 /// Maximum deploy ID length in bytes.
 private let maxDeployIdBytes = 128
 
-/// Throws ``ScpError/Validation`` with code `SCP-VALID-7010`.
+/// The code a refused content path throws (`.docs/standards/sdk-common.md`).
+let contentPathErrorCode = "SCP-VALID-7500"
+
+/// The code a refused MIME type throws (`.docs/standards/sdk-common.md`).
+let mimeTypeErrorCode = "SCP-VALID-7501"
+
+/// The code a refused deploy ID throws (`.docs/standards/sdk-common.md`).
+let deployIdErrorCode = "SCP-VALID-7502"
+
 private func contentPathError(_ message: String) -> ScpError {
-    ScpError.Validation(msg: message, code: "SCP-VALID-7010")
+    ScpError.Validation(msg: message, code: contentPathErrorCode)
 }
 
-/// Rejects forbidden single-character patterns in a content path.
-private func rejectForbiddenPathChars(_ path: String) throws {
-    let forbidden: [(Character, String)] = [
-        ("\\", "ContentPath must not contain backslashes"),
-        ("%", "ContentPath must not contain percent-encoded bytes"),
-        ("?", "ContentPath must not contain query strings ('?')"),
-        ("#", "ContentPath must not contain fragments ('#')"),
-        ("\0", "ContentPath must not contain null bytes")
-    ]
-    for (char, msg) in forbidden where path.contains(char) {
-        throw contentPathError(msg)
-    }
+private func mimeTypeError(_ message: String) -> ScpError {
+    ScpError.Validation(msg: message, code: mimeTypeErrorCode)
 }
 
-/// Returns true for Unicode formatting/invisible characters.
-/// Mirrors the Rust `is_unicode_formatting` helper.
+private func hex(_ codePoint: UInt32) -> String {
+    String(format: "%04X", codePoint)
+}
+
+/// Returns true for a C0 control, DEL, or a C1 control.
+private func isControl(_ codePoint: UInt32) -> Bool {
+    codePoint <= 0x1F || codePoint == 0x7F || (codePoint >= 0x80 && codePoint <= 0x9F)
+}
+
+/// Returns true for the non-ASCII whitespace and invisible formatting
+/// characters a content path refuses. Mirrors the Rust `char::is_whitespace`
+/// plus `is_unicode_formatting` set of `ContentPath::new`.
 private func isUnicodeFormatting(_ codePoint: UInt32) -> Bool {
     switch codePoint {
     case 0x00A0, // NBSP
@@ -456,7 +469,7 @@ private func isUnicodeFormatting(_ codePoint: UInt32) -> Bool {
     }
 }
 
-/// Returns true if the character is a valid RFC 7230 tchar (minus '%').
+/// Returns true if the scalar is a valid RFC 7230 tchar (minus '%').
 private func isMimeTchar(_ scalar: Unicode.Scalar) -> Bool {
     let codePoint = scalar.value
     // ASCII alphanumeric
@@ -472,144 +485,136 @@ private func isMimeTchar(_ scalar: Unicode.Scalar) -> Bool {
     }
 }
 
-/// Rejects control characters (U+0000-U+001F, U+007F, U+0080-U+009F) in a content path.
-private func rejectPathControlChars(_ path: String) throws {
-    for scalar in path.unicodeScalars {
-        let codePoint = scalar.value
-        // C0 controls, DEL, and C1 controls
-        if codePoint <= 0x1F || codePoint == 0x7F || (codePoint >= 0x80 && codePoint <= 0x9F) {
-            throw contentPathError(
-                "ContentPath must not contain control character U+\(String(format: "%04X", codePoint))"
-            )
-        }
+/// Rejects the forbidden ASCII characters and every control or invisible
+/// formatting scalar in a content path.
+private func rejectPathScalars(_ scalars: [Unicode.Scalar]) throws {
+    let forbidden: [(Unicode.Scalar, String)] = [
+        ("\\", "ContentPath must not contain backslashes"),
+        ("%", "ContentPath must not contain percent-encoded bytes"),
+        ("?", "ContentPath must not contain query strings ('?')"),
+        ("#", "ContentPath must not contain fragments ('#')"),
+        ("\0", "ContentPath must not contain null bytes")
+    ]
+    for (scalar, msg) in forbidden where scalars.contains(scalar) {
+        throw contentPathError(msg)
+    }
+    for scalar in scalars where isControl(scalar.value) {
+        throw contentPathError("ContentPath must not contain control character U+\(hex(scalar.value))")
+    }
+    for scalar in scalars where scalar.value > 0x7F && isUnicodeFormatting(scalar.value) {
+        throw contentPathError(
+            "ContentPath must not contain non-ASCII whitespace/formatting U+\(hex(scalar.value))"
+        )
     }
 }
 
-/// Rejects non-ASCII whitespace, bidi, and formatting characters in a content path.
-private func rejectPathUnicodeFormatting(_ path: String) throws {
-    for scalar in path.unicodeScalars {
-        let codePoint = scalar.value
-        if codePoint > 0x7F, isUnicodeFormatting(codePoint) {
-            throw contentPathError(
-                "ContentPath must not contain non-ASCII whitespace/formatting U+\(String(format: "%04X", codePoint))"
-            )
-        }
-    }
-}
-
-/// Validates a content path before FFI crossing (SCP-297).
-///
-/// Mirrors the Rust `ContentPath::new` validation from
-/// `crates/scp-core/src/context/broadcast_content.rs`.
-///
-/// - Parameter path: The content path to validate.
-/// - Throws: ``ScpError/Validation(msg:code:)`` if the path is invalid.
-func validateContentPath(_ rawPath: String) throws {
-    // NFC-normalize before validation (Fix 3)
-    let path = rawPath.precomposedStringWithCanonicalMapping
-    guard path.hasPrefix("/") else { throw contentPathError("ContentPath must start with '/'") }
-    guard path.utf8.count <= maxContentPathBytes else {
-        throw contentPathError("ContentPath exceeds \(maxContentPathBytes) bytes")
-    }
-    try rejectForbiddenPathChars(path)
-    try rejectPathControlChars(path)
-    try rejectPathUnicodeFormatting(path)
-    if path.contains("//") {
+/// Rejects `//`, a trailing slash other than the root's, and `.` and `..`
+/// segments in a content path.
+private func rejectPathStructure(_ scalars: [Unicode.Scalar]) throws {
+    let slash: Unicode.Scalar = "/"
+    if zip(scalars, scalars.dropFirst()).contains(where: { $0 == slash && $1 == slash }) {
         throw contentPathError("ContentPath must not contain '//'")
     }
-    if path.count > 1, path.hasSuffix("/") {
+    if scalars.count > 1, scalars.last == slash {
         throw contentPathError("ContentPath must not have trailing slash (except root '/')")
     }
-    for segment in path.split(separator: "/", omittingEmptySubsequences: false).dropFirst() {
-        if segment == "." {
+    let dot: Unicode.Scalar = "."
+    for segment in scalars.split(separator: slash, omittingEmptySubsequences: false).dropFirst() {
+        if segment.elementsEqual([dot]) {
             throw contentPathError("ContentPath must not contain '.' segments")
         }
-        if segment == ".." {
+        if segment.elementsEqual([dot, dot]) {
             throw contentPathError("ContentPath must not contain '..' segments (directory traversal)")
         }
     }
 }
 
-/// Validates a MIME type before FFI crossing (SCP-297).
+/// Validates a content path before any bridge call (SCP-297).
 ///
-/// Mirrors the Rust `MimeType::new` validation from
-/// `crates/scp-core/src/context/broadcast_content.rs`.
+/// Applies the rule spec §18.11.9 gives the node's `ContentPath::new`, after
+/// the same NFC normalization.
+///
+/// - Parameter rawPath: The content path to validate.
+/// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7500` if the
+///   path is invalid, naming the rule it breaks.
+func validateContentPath(_ rawPath: String) throws {
+    let path = rawPath.precomposedStringWithCanonicalMapping
+    let scalars = Array(path.unicodeScalars)
+    let slash: Unicode.Scalar = "/"
+    guard scalars.first == slash else { throw contentPathError("ContentPath must start with '/'") }
+    guard path.utf8.count <= maxContentPathBytes else {
+        throw contentPathError("ContentPath exceeds \(maxContentPathBytes) bytes")
+    }
+    try rejectPathScalars(scalars)
+    try rejectPathStructure(scalars)
+}
+
+/// Validates a MIME type before any bridge call (SCP-297).
+///
+/// Applies the rule spec §18.11.9 gives the node's `MimeType::new`: exactly
+/// `type/subtype`, each part RFC 7230 token characters, no parameters, no
+/// control characters.
 ///
 /// - Parameter contentType: The MIME type to validate.
-/// - Throws: ``ScpError/Validation(msg:code:)`` if the MIME type is invalid.
+/// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7501` if the
+///   MIME type is invalid, naming the rule it breaks.
 func validateMimeType(_ contentType: String) throws {
-    guard !contentType.isEmpty else {
-        throw ScpError.Validation(msg: "MimeType must not be empty", code: "SCP-VALID-7011")
+    let scalars = Array(contentType.unicodeScalars)
+    guard !scalars.isEmpty else { throw mimeTypeError("MimeType must not be empty") }
+    for scalar in scalars where isControl(scalar.value) {
+        throw mimeTypeError("MimeType must not contain control character U+\(hex(scalar.value))")
     }
-    for scalar in contentType.unicodeScalars {
-        let codePoint = scalar.value
-        // C0 controls, DEL, and C1 controls
-        if codePoint <= 0x1F || codePoint == 0x7F || (codePoint >= 0x80 && codePoint <= 0x9F) {
-            throw ScpError.Validation(
-                msg: "MimeType must not contain control character U+\(String(format: "%04X", codePoint))",
-                code: "SCP-VALID-7011"
-            )
-        }
+    if scalars.contains(";") {
+        throw mimeTypeError("MimeType must not contain parameters (';' not allowed)")
     }
-    if contentType.contains(";") {
-        throw ScpError.Validation(
-            msg: "MimeType must not contain parameters (';' not allowed)",
-            code: "SCP-VALID-7011"
-        )
+    let slash: Unicode.Scalar = "/"
+    let parts = scalars.split(separator: slash, omittingEmptySubsequences: false)
+    guard parts.count == 2 else {
+        throw mimeTypeError("MimeType must be 'type/subtype' (exactly one '/')")
     }
-    let slashCount = contentType.filter { $0 == "/" }.count
-    guard slashCount == 1 else {
-        throw ScpError.Validation(
-            msg: "MimeType must be 'type/subtype' (exactly one '/')",
-            code: "SCP-VALID-7011"
-        )
+    if parts[0].isEmpty || parts[1].isEmpty {
+        throw mimeTypeError("MimeType type and subtype must both be non-empty")
     }
-    let parts = contentType.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-    if parts.count != 2 || parts[0].isEmpty || parts[1].isEmpty {
-        throw ScpError.Validation(
-            msg: "MimeType type and subtype must both be non-empty",
-            code: "SCP-VALID-7011"
-        )
+    if !parts[0].allSatisfy(isMimeTchar) {
+        throw mimeTypeError("MimeType type part contains invalid characters")
     }
-    // RFC 7230 §3.2.6 tchar validation
-    if !parts[0].unicodeScalars.allSatisfy({ isMimeTchar($0) }) {
-        throw ScpError.Validation(
-            msg: "MimeType type part contains invalid characters",
-            code: "SCP-VALID-7011"
-        )
-    }
-    if !parts[1].unicodeScalars.allSatisfy({ isMimeTchar($0) }) {
-        throw ScpError.Validation(
-            msg: "MimeType subtype part contains invalid characters",
-            code: "SCP-VALID-7011"
-        )
+    if !parts[1].allSatisfy(isMimeTchar) {
+        throw mimeTypeError("MimeType subtype part contains invalid characters")
     }
 }
 
-/// Validates a deploy ID before FFI crossing (SCP-297).
+/// Validates a deploy ID before any bridge call (SCP-297).
 ///
-/// Mirrors the Rust `validate_deploy_id` from
-/// `crates/scp-core/src/context/broadcast_content.rs`.
+/// Applies the rule spec §18.11.9 gives the node's `validate_deploy_id`: 1 to
+/// 128 bytes of ASCII letters, digits, `-` and `_`.
 ///
 /// - Parameter deployId: The deploy ID to validate.
-/// - Throws: ``ScpError/Validation(msg:code:)`` if the deploy ID is invalid.
+/// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7502` if the
+///   deploy ID is invalid, naming the rule it breaks.
 func validateDeployId(_ deployId: String) throws {
-    guard !deployId.isEmpty else {
-        throw ScpError.Validation(msg: "deploy_id must not be empty", code: "SCP-VALID-7012")
+    guard !deployId.utf8.isEmpty else {
+        throw ScpError.Validation(msg: "deploy_id must not be empty", code: deployIdErrorCode)
     }
     guard deployId.utf8.count <= maxDeployIdBytes else {
-        throw ScpError.Validation(
-            msg: "deploy_id exceeds \(maxDeployIdBytes) bytes",
-            code: "SCP-VALID-7012"
-        )
+        throw ScpError.Validation(msg: "deploy_id exceeds \(maxDeployIdBytes) bytes", code: deployIdErrorCode)
     }
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-    guard deployId.unicodeScalars.allSatisfy({ $0.isASCII && allowed.contains($0) }) else {
-        throw ScpError.Validation(
-            msg: "deploy_id must be ASCII alphanumeric, '-', or '_'",
-            code: "SCP-VALID-7012"
-        )
+    let allowed = { (byte: UInt8) in
+        (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+            || byte == 0x2D || byte == 0x5F
     }
+    guard deployId.utf8.allSatisfy(allowed) else {
+        throw ScpError.Validation(msg: "deploy_id must be ASCII alphanumeric, '-', or '_'", code: deployIdErrorCode)
+    }
+}
+
+/// Validates an asset's path and content type before any bridge call
+/// (SCP-297).
+///
+/// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7500` for an
+///   invalid path or `SCP-VALID-7501` for an invalid content type.
+func validateAsset(_ asset: AssetEntry) throws {
+    try validateContentPath(asset.path)
+    try validateMimeType(asset.contentType)
 }
 
 // MARK: - Context Governance Extensions
@@ -916,19 +921,19 @@ public extension Context {
     ///
     /// - Parameters:
     ///   - identity: The identity of the author publishing the message.
+    ///     Defaults to the identity this context was created or joined with.
     ///   - payload: The raw message payload.
-    ///   - publishFn: Bridge function override for testing.
     /// - Throws: ``ScpError/Context(msg:code:)`` if the context is not
     ///   active or not a broadcast context.
     func broadcastPublish(
-        identity: Identity,
+        identity: Identity? = nil,
         payload: Data
     ) async throws {
         guard state == .active else {
             throw ScpError.Context(msg: "Context is not active", code: "SCP-CTX-2001")
         }
 
-        try await scp.broadcastPublish(handle: handle, identity: identity, payload: payload)
+        try await scp.broadcastPublish(handle: handle, identity: identity ?? self.identity, payload: payload)
     }
 
     /// Blocks a subscriber's read access in this broadcast context.
@@ -1078,7 +1083,7 @@ public extension Context {
     /// - Parameters:
     ///   - asset: The asset to publish (path, content type, body).
     ///   - identity: The identity of the author publishing the asset.
-    ///     Defaults to the context creator's identity (SCP-294b).
+    ///     Defaults to the identity this context was created or joined with.
     ///   - deployId: Optional deploy ID to group assets into atomic deploys.
     ///   - publishAssetFn: Bridge function override for testing.
     /// - Returns: A ``PublishResult`` with `blobId` and `etag`.
@@ -1091,13 +1096,6 @@ public extension Context {
     ) async throws -> PublishResult {
         guard state == .active else {
             throw ScpError.Context(msg: "Context is not active", code: "SCP-CTX-2001")
-        }
-
-        // SCP-297: Client-side validation before FFI crossing.
-        try validateContentPath(asset.path)
-        try validateMimeType(asset.contentType)
-        if let id = deployId {
-            try validateDeployId(id)
         }
 
         let resolvedIdentity = identity ?? self.identity
@@ -1114,7 +1112,7 @@ public extension Context {
     /// - Parameters:
     ///   - assets: The assets to publish.
     ///   - identity: The identity of the author publishing the assets.
-    ///     Defaults to the context creator's identity (SCP-294b).
+    ///     Defaults to the identity this context was created or joined with.
     ///   - deployId: Optional deploy ID to group assets into atomic deploys.
     ///   - publishAssetsFn: Bridge function override for testing.
     /// - Returns: An array of ``PublishResult`` values, one per asset.
@@ -1128,15 +1126,6 @@ public extension Context {
     ) async throws -> BatchPublishResult {
         guard state == .active else {
             throw ScpError.Context(msg: "Context is not active", code: "SCP-CTX-2001")
-        }
-
-        // SCP-297: Client-side validation before FFI crossing.
-        for asset in assets {
-            try validateContentPath(asset.path)
-            try validateMimeType(asset.contentType)
-        }
-        if let id = deployId {
-            try validateDeployId(id)
         }
 
         let resolvedIdentity = identity ?? self.identity

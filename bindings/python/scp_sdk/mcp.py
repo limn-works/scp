@@ -248,19 +248,15 @@ def validate_client_connect(
 # ---------------------------------------------------------------------------
 
 
-def cli_main() -> None:
-    """CLI entry point for ``scp-mcp serve``.
+#: Environment variable the ``scp-mcp serve`` command reads the storage
+#: passphrase from. The command takes no passphrase argument, because a
+#: command line is readable by every process on the host.
+STORAGE_PASSPHRASE_ENV = "SCP_STORAGE_PASSPHRASE"
 
-    Parses command-line arguments and starts an MCP server for a given
-    SCP identity. Suitable for integration with MCP hosts that launch
-    servers as subprocesses.
 
-    Usage::
-
-        scp-mcp serve --identity <did> --relay <relay_url> --transport stdio
-    """
+def _serve_parser() -> Any:
+    """Build the ``scp-mcp`` argument parser."""
     import argparse
-    import asyncio
 
     parser = argparse.ArgumentParser(
         prog="scp-mcp",
@@ -275,54 +271,130 @@ def cli_main() -> None:
     serve_parser.add_argument(
         "--identity",
         required=True,
-        help="DID of the SCP identity to serve (e.g. did:dht:z6Mk...)",
+        help="DID of the SCP identity to serve; the identity must be in --storage",
     )
     serve_parser.add_argument(
-        "--relay",
+        "--storage",
         required=True,
-        help="URL of the SCP relay to connect to",
+        help=(
+            "Directory of the SQLCipher store that holds the identity and its "
+            f"contexts; the passphrase comes from ${STORAGE_PASSPHRASE_ENV}"
+        ),
     )
+    serve_parser.add_argument(
+        "--node",
+        required=True,
+        help="URL of the SCP node to connect to",
+    )
+    # The context boundary is the security boundary, and a required choice is
+    # a required field: the operator names every context the model may act
+    # in, and the server reaches no other (ADR-015 criterion 8).
+    serve_parser.add_argument(
+        "--context",
+        dest="contexts",
+        action="append",
+        required=True,
+        help="ID of a context to serve; repeat for each context",
+    )
+    # An SSE server a bridge starts returns neither its port nor its bearer
+    # token, so no client could reach one this command started (SCP-049).
     serve_parser.add_argument(
         "--transport",
-        choices=["stdio", "sse"],
+        choices=["stdio"],
         default="stdio",
         help="MCP transport mode (default: stdio)",
     )
+    return parser
 
+
+def cli_main() -> None:
+    """CLI entry point for ``scp-mcp serve``.
+
+    Parses command-line arguments and starts an MCP server for a given
+    SCP identity. Suitable for integration with MCP hosts that launch
+    servers as subprocesses.
+
+    Usage::
+
+        SCP_STORAGE_PASSPHRASE=... scp-mcp serve --identity <did> \\
+            --storage <directory> --node <node_url> \\
+            --context <context_id> [--context <context_id> ...] --transport stdio
+    """
+    import asyncio
+    import os
+
+    parser = _serve_parser()
     args = parser.parse_args()
 
     if args.command == "serve":
-        asyncio.run(_cli_serve(args.identity, args.relay, args.transport))
+        # The variable leaves the environment before the store opens, so no
+        # process this one starts inherits the passphrase.
+        passphrase = os.environ.pop(STORAGE_PASSPHRASE_ENV, None)
+        if not passphrase:
+            parser.error(f"{STORAGE_PASSPHRASE_ENV} must hold the passphrase of --storage")
+        asyncio.run(
+            _cli_serve(
+                args.identity,
+                args.storage,
+                passphrase,
+                args.node,
+                args.contexts,
+                args.transport,
+            )
+        )
 
 
-async def _cli_serve(did: str, relay_url: str, transport: str) -> None:
+async def _cli_serve(
+    did: str,
+    storage_path: str,
+    passphrase: str,
+    node_url: str,
+    context_ids: list[str],
+    transport: str,
+) -> None:
     """Internal async implementation of the ``scp-mcp serve`` command.
 
-    Loads the identity, connects to the relay, discovers active contexts,
-    and starts the MCP server. Owns its own :class:`SCP` instance —
-    CLI entry points always construct a fresh instance (ADR-048).
+    Opens the SQLCipher store at *storage_path*, loads the identity from
+    it, restores the contexts it holds, connects to the node, and serves
+    exactly *context_ids*. Owns its own :class:`SCP` instance — CLI entry
+    points always construct a fresh instance (ADR-048).
+
+    Raises:
+        SystemExit: when *context_ids* is empty, or names a context in which
+            the identity is not a member.
     """
     from scp_sdk.scp import SCP
 
+    if not context_ids:
+        raise SystemExit("scp-mcp serve: name at least one --context")
+
     logger.info(
-        "scp-mcp serve: identity=%s, relay=%s, transport=%s",
+        "scp-mcp serve: identity=%s, node=%s, transport=%s",
         did,
-        relay_url,
+        node_url,
         transport,
     )
 
-    with SCP(storage={"type": "in_memory"}) as scp:
-        # Step 1: Load the identity.
+    with SCP(storage={"type": "sqlite", "path": storage_path, "passphrase": passphrase}) as scp:
+        # Step 1: Load the identity from the durable store.
         await scp.identity_load(did)
 
-        # Step 2: Connect to the relay.
-        await scp.transport_connect(relay_url)
+        # Step 2: Restore the contexts the store holds into the runtime.
+        await scp.restore_all_contexts()
 
-        # Step 3: Load active contexts via the bridge.
-        context_handles = await scp.mcp_load_contexts(did, relay_url)
+        # Step 3: Connect to the node.
+        await scp.transport_connect(node_url)
 
-        # Step 4: Start the MCP server.
-        context_ids = [h["context_id"] for h in context_handles]
+        # Step 4: Every named context must be one the identity is a member of.
+        context_handles = await scp.mcp_load_contexts(did, node_url)
+        member_of = {h["context_id"] for h in context_handles}
+        for context_id in context_ids:
+            if context_id not in member_of:
+                raise SystemExit(
+                    f"scp-mcp serve: identity {did} is not a member of context {context_id}"
+                )
+
+        # Step 5: Start the MCP server.
         handle = await scp.mcp_serve(did, context_ids, transport)
 
         logger.info(
@@ -331,7 +403,7 @@ async def _cli_serve(did: str, relay_url: str, transport: str) -> None:
             transport,
         )
 
-        # Block until the server exits (stdin EOF for stdio, signal for SSE).
+        # Block until the server exits (stdin EOF for stdio).
         try:
             await scp.mcp_server_wait(handle)
         except KeyboardInterrupt:
@@ -341,6 +413,7 @@ async def _cli_serve(did: str, relay_url: str, transport: str) -> None:
 
 __all__ = [
     "DEFAULT_STDIO_ALLOWLIST",
+    "STORAGE_PASSPHRASE_ENV",
     "McpClient",
     "McpProvenance",
     "McpServer",

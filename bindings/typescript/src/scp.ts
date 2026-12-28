@@ -38,7 +38,7 @@
 // module, so the two modules form an import cycle; it is safe because
 // neither module touches the other's exports while it evaluates, only
 // inside function bodies. The `server.ts` classes stay lazily imported.
-import { Context } from "./context";
+import { _validateContentPath, _validateDeployId, _validateMimeType, Context } from "./context";
 import type { PaymentReceiptVerificationResult } from "./economy";
 import {
   ContextError,
@@ -2624,12 +2624,22 @@ export class SCP {
     }
   }
 
+  /**
+   * Publishes one asset to a broadcast context as structured content.
+   *
+   * @throws {ValidationError} With `SCP-VALID-7500`, `SCP-VALID-7501` or
+   *   `SCP-VALID-7502` before any bridge call when the path, the content
+   *   type or `deployId` is invalid (spec §18.11.9, SCP-297).
+   */
   async broadcastPublishAsset(
     context: Context,
     authorDid: string,
     asset: { path: string; contentType: string; body: readonly number[] },
     deployId?: string | null,
   ): Promise<unknown> {
+    _validateContentPath(asset.path);
+    _validateMimeType(asset.contentType);
+    if (deployId !== undefined && deployId !== null) _validateDeployId(deployId);
     const handle = contextHandle("broadcastPublishAsset", "context", context);
     try {
       return await (
@@ -2645,12 +2655,24 @@ export class SCP {
     }
   }
 
+  /**
+   * Publishes several assets to a broadcast context under one deploy ID.
+   *
+   * @throws {ValidationError} With `SCP-VALID-7500`, `SCP-VALID-7501` or
+   *   `SCP-VALID-7502` before any bridge call when a path, a content type
+   *   or `deployId` is invalid (spec §18.11.9, SCP-297).
+   */
   async broadcastPublishAssets(
     context: Context,
     authorDid: string,
     assets: readonly { path: string; contentType: string; body: readonly number[] }[],
     deployId?: string | null,
   ): Promise<unknown> {
+    for (const asset of assets) {
+      _validateContentPath(asset.path);
+      _validateMimeType(asset.contentType);
+    }
+    if (deployId !== undefined && deployId !== null) _validateDeployId(deployId);
     const handle = contextHandle("broadcastPublishAssets", "context", context);
     try {
       return await (

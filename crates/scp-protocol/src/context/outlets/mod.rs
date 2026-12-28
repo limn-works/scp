@@ -49,6 +49,7 @@
 pub mod cross_context_saga;
 pub mod error_codes;
 pub mod errors;
+pub mod guard;
 pub mod hash;
 pub mod header;
 pub mod integrity;
@@ -136,6 +137,14 @@ pub const MAX_OUTLET_POLICY_BYTES: usize = 4_096;
 // ---------------------------------------------------------------------------
 // §5.4.1 registration bounds
 // ---------------------------------------------------------------------------
+
+/// The outlet ids no registration may carry (§5.4.1, reserved outlet ids).
+///
+/// They are the names of the built-in tools an MCP server exposes for every
+/// context beside its outlets. A registration that carried one would be listed under
+/// a built-in's name, and a call meant for the outlet could reach the
+/// built-in.
+pub const RESERVED_OUTLET_IDS: [&str; 3] = ["send_message", "read_messages", "list_members"];
 
 /// Longest `name`, in UTF-8 bytes (§5.4.1).
 pub const MAX_OUTLET_NAME_BYTES: usize = 256;

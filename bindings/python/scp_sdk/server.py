@@ -32,7 +32,12 @@ from dataclasses import dataclass
 from types import NoneType, TracebackType
 from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias, get_args, get_type_hints
 
-from scp_sdk.context import validate_admission, validate_broadcast_key_hex
+from scp_sdk.context import (
+    validate_admission,
+    validate_broadcast_key_hex,
+    validate_content_path,
+    validate_deploy_id,
+)
 from scp_sdk.errors import StorageError, _require_type
 from scp_sdk.identity import Identity
 
@@ -501,8 +506,14 @@ class Node:
         3. Neither provided — auto-resolves using the node's identity DID.
 
         Providing ``broadcast_key_hex`` without ``author_did`` is an error.
+
+        Raises:
+            ValidationError: With ``SCP-VALID-7500`` before any bridge call
+                when ``config.index_path`` is not a valid content path
+                (spec §18.11.9).
         """
         validate_admission(admission)
+        validate_content_path(config.index_path)
         if broadcast_key_hex is not None and author_did is None:
             raise ValueError(
                 "broadcast_key_hex requires author_did — provide the DID of the "
@@ -525,13 +536,25 @@ class Node:
         )
 
     async def commit_deploy(self, context_id: str, deploy_id: str) -> int:
-        """Commit a deploy for a projected context (§18.11.11)."""
+        """Commit a deploy for a projected context (§18.11.11).
+
+        Raises:
+            ValidationError: With ``SCP-VALID-7502`` before any bridge call
+                when ``deploy_id`` is invalid (spec §18.11.9).
+        """
+        validate_deploy_id(deploy_id)
         return await asyncio.to_thread(  # type: ignore[no-any-return]
             self._raw_handle.commit_deploy, context_id, deploy_id
         )
 
     async def rollback_deploy(self, context_id: str, deploy_id: str) -> None:
-        """Roll back to a previous deploy for a projected context (§18.11.11)."""
+        """Roll back to a previous deploy for a projected context (§18.11.11).
+
+        Raises:
+            ValidationError: With ``SCP-VALID-7502`` before any bridge call
+                when ``deploy_id`` is invalid (spec §18.11.9).
+        """
+        validate_deploy_id(deploy_id)
         await asyncio.to_thread(self._raw_handle.rollback_deploy, context_id, deploy_id)
 
     async def disable_site_projection(self, context_id: str) -> None:

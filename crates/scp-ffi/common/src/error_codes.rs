@@ -1770,6 +1770,30 @@ pub const VALID_7401: &str = "SCP-VALID-7401";
 pub const VALID_7402: &str = "SCP-VALID-7402";
 /// Transport configure relay connection error.
 pub const VALID_7403: &str = "SCP-VALID-7403";
+/// SDK-wrapper local guard: a content path breaks the rule of spec 18
+/// §18.11.9.
+///
+/// Each SDK's broadcast asset publishes and its site projection's
+/// `index_path` refuse such a path with it before any bridge call (story
+/// SCP-297), naming the rule the path breaks. The rule is the one
+/// `scp_protocol::context::broadcast_content::ContentPath::new` applies. The
+/// code has one meaning in every SDK, and no FFI bridge mints it.
+pub const VALID_7500: &str = "SCP-VALID-7500";
+/// SDK-wrapper local guard: a MIME type breaks the rule of spec 18 §18.11.9.
+///
+/// Each SDK's broadcast asset publishes refuse such a content type with it
+/// before any bridge call (story SCP-297), naming the rule it breaks. The rule
+/// is the one `scp_protocol::context::broadcast_content::MimeType::new`
+/// applies. The code has one meaning in every SDK, and no FFI bridge mints it.
+pub const VALID_7501: &str = "SCP-VALID-7501";
+/// SDK-wrapper local guard: a deploy ID breaks the rule of spec 18 §18.11.9.
+///
+/// Each SDK's broadcast asset publishes, deploy commit and deploy rollback
+/// refuse such a deploy ID with it before any bridge call (story SCP-297),
+/// naming the rule it breaks. The rule is the one
+/// `scp_protocol::context::broadcast_content::validate_deploy_id` applies. The
+/// code has one meaning in every SDK, and no FFI bridge mints it.
+pub const VALID_7502: &str = "SCP-VALID-7502";
 
 // -------------------------------------------------------------------------
 // Storage (SCP-STORAGE- 8000--8999)

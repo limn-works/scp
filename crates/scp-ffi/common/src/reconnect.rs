@@ -56,6 +56,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use scp_core::context::actor::commands::{DeliverOutcome, DeliveryMode, MessagingCommand};
+use scp_core::context::actor::pseudonym_rotation::LocalRoutingIds;
 use scp_core::context::supervisor::Supervisor;
 use scp_core::context::{ContextError, ContextWakeTarget};
 use scp_core::store::StoreError;
@@ -172,6 +173,47 @@ async fn shared_routing_id(supervisor: &Supervisor, context_id: &str) -> Routing
         context_routing_id(context_id)
     };
     RoutingId::new(bytes)
+}
+
+/// The routing IDs reconnect catch-up covers for `context_id`
+/// (`09-security-model.md` §9.10.4.1): the shared routing ID, then for a
+/// pseudonymous context the member's current routing ID and every live
+/// query-only routing ID, each once.
+///
+/// # Errors
+///
+/// [`SyncError::RelayCatchUpFailed`] when the actor cannot report the member's
+/// routing IDs, because a catch-up that skipped them would report the traffic
+/// at them as absent.
+async fn catch_up_routing_ids(
+    supervisor: &Supervisor,
+    context_id: &str,
+) -> Result<Vec<RoutingId>, SyncError> {
+    let shared = shared_routing_id(supervisor, context_id).await;
+    match supervisor.local_routing_ids(context_id).await {
+        Ok(local) => Ok(covered_routing_ids(shared, Some(&local))),
+        // A broadcast context has no member routing IDs; the shared one is all.
+        Err(ContextError::NotPseudonymousContext { .. }) => Ok(covered_routing_ids(shared, None)),
+        Err(e) => Err(SyncError::RelayCatchUpFailed {
+            context_id: context_id.to_owned(),
+            reason: e.to_string(),
+        }),
+    }
+}
+
+/// `shared`, then `local`'s current routing ID and its live query-only
+/// routing IDs in rotation order, each once ([`catch_up_routing_ids`]).
+fn covered_routing_ids(shared: RoutingId, local: Option<&LocalRoutingIds>) -> Vec<RoutingId> {
+    let member = local.into_iter().flat_map(|local| {
+        std::iter::once(local.current).chain(local.query_only.iter().map(|entry| entry.routing_id))
+    });
+    let mut routing_ids = vec![shared];
+    for routing_id in member.map(RoutingId::new) {
+        if !routing_ids.contains(&routing_id) {
+            routing_ids.push(routing_id);
+        }
+    }
+    routing_ids
 }
 
 /// Converts a retrieved [`OuterEnvelope`] into a [`BufferedMessage`].
@@ -510,14 +552,16 @@ impl<'a> RelayActorSyncDriver<'a> {
 }
 
 impl SyncPhaseDriver for RelayActorSyncDriver<'_> {
-    /// Phase 1 — relay catch-up: QUERY each relay for buffered envelopes
-    /// since `last_stored_at` and deduplicate by `blob_id`.
+    /// Phase 1 — relay catch-up: walk each covered routing ID
+    /// ([`catch_up_routing_ids`]) by `QUERY` pages since `last_stored_at`
+    /// (`09-security-model.md` §9.10.2, "The page walk") and deduplicate by
+    /// `blob_id`.
     async fn relay_catch_up(
         &self,
         context_id: &str,
         last_stored_at: u64,
     ) -> Result<Vec<BufferedMessage>, SyncError> {
-        let routing_id = self.shared_routing_id(context_id).await;
+        let routing_ids = catch_up_routing_ids(self.supervisor, context_id).await?;
         // 5-second overlap on re-subscribe per ADR-004 Connection Recovery.
         let since = last_stored_at.saturating_sub(SINCE_OVERLAP_SECS);
         // `since` is always <= `last_stored_at`; the local receive time
@@ -527,7 +571,7 @@ impl SyncPhaseDriver for RelayActorSyncDriver<'_> {
             self.transport,
             RelayScope::Installed,
             context_id,
-            &[routing_id],
+            &routing_ids,
             since,
             last_stored_at,
         )
@@ -1864,6 +1908,58 @@ mod tests {
         ) -> BoxFut<'_, Result<(), scp_transport::TransportError>> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    /// SCP-363, spec 09 §9.10.4.1: reconnect catch-up covers the shared
+    /// routing ID, the member's current routing ID and each live query-only
+    /// routing ID, each once; a broadcast context covers the shared one alone.
+    /// The catch-up before this covered the shared routing ID alone.
+    #[test]
+    fn catch_up_covers_the_shared_current_and_query_only_routing_ids() {
+        use scp_core::context::actor::pseudonym_rotation::QueryOnlyRoutingId;
+        let shared = RoutingId::new([1; 32]);
+        let local = LocalRoutingIds {
+            current: [2; 32],
+            query_only: vec![
+                QueryOnlyRoutingId {
+                    routing_id: [3; 32],
+                    expires_at_secs: 10,
+                },
+                QueryOnlyRoutingId {
+                    routing_id: [1; 32],
+                    expires_at_secs: 10,
+                },
+                QueryOnlyRoutingId {
+                    routing_id: [4; 32],
+                    expires_at_secs: 20,
+                },
+            ],
+            pseudonym_epoch: Some(2),
+            next_pseudonym_epoch: Some(3),
+            announce_pending: false,
+        };
+        assert_eq!(
+            covered_routing_ids(shared, Some(&local)),
+            [[1; 32], [2; 32], [3; 32], [4; 32]]
+                .map(RoutingId::new)
+                .to_vec()
+        );
+        assert_eq!(covered_routing_ids(shared, None), vec![shared]);
+    }
+
+    /// An unknown context fails the catch-up with a typed error: a catch-up
+    /// that cannot learn the member's routing IDs never reports their traffic
+    /// as absent.
+    #[tokio::test]
+    async fn catch_up_of_an_unknown_context_fails() {
+        let supervisor = crate::bridge_instance::tests::test_supervisor();
+        let err = catch_up_routing_ids(&supervisor, "absent")
+            .await
+            .expect_err("no routing ids for an unknown context");
+        assert!(
+            matches!(&err, SyncError::RelayCatchUpFailed { context_id, .. } if context_id == "absent"),
+            "{err:?}"
+        );
     }
 
     /// Spec 23 §23.5 and spec 09 §9.10.2: a Tier-2 snapshot is stored for the
