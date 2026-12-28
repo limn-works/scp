@@ -552,6 +552,7 @@ Implement the MCP adapter as the `scp-mcp` crate (Rust) with a Python interface 
    - `tools/list` JSON-RPC method returns all tools the agent can access across all active contexts.
    - Tools are namespaced: `{ "name": "context_a/guide_assistant", "inputSchema": {...} }`.
    - Built-in tools per context: `{context}/send_message`, `{context}/read_messages`, `{context}/list_members`.
+   - A tool name selects a built-in only when the part after `{context}/` equals a built-in name exactly, before any kind prefix is read, so `{context}/call.send_message` and `{context}/query.send_message` always name an outlet. No outlet id may equal a built-in name (contexts spec §5.4.1, reserved outlet ids), so a listed outlet's name never collides with a built-in's.
    - A built-in tool is a context operation, not an outlet: the server checks it against the context's role state, never against an outlet registry or a UCAN token, and runs it through the provider's own operation, never through outlet invocation. `send_message` requires `messages:write` and sends through the context's send path; `list_members` and `read_messages` require `messages:read`, the grant `scp://{context}/members` requires (contexts spec §5.5.1, Default Role Set). `BuiltinTool::check_call` in `scp-mcp` states the rule once. The server lists a built-in tool only when its check passes, and answers a call the check refuses with CAPABILITY_DENIED (-32005).
    - `read_messages` needs the context's decrypted message history, and no runtime path keeps one: a bridge delivers each received message once, to the SDK's receive stream. Until one does, the server never lists `read_messages` and answers a call with CAPABILITY_UNSUPPORTED (-32007).
    - Context-registered outlets: `{context}/{tool_name}` for each outlet in the context's outlet registry.
@@ -640,12 +641,13 @@ Implement the MCP adapter as the `scp-mcp` crate (Rust) with a Python interface 
 
    ```bash
    # Start SCP as an MCP server from the command line
-   SCP_STORAGE_PASSPHRASE=... scp-mcp serve --identity <identifier> --storage <directory> --node <node_url> --transport stdio
+   SCP_STORAGE_PASSPHRASE=... scp-mcp serve --identity <identifier> --storage <directory> --node <node_url> --context <context_id> [--context <context_id> ...] --transport stdio
    ```
 
    - The `scp-mcp` CLI binary starts an MCP server for a given SCP identity.
-   - It opens the SQLCipher store in `<directory>` with the passphrase in the `SCP_STORAGE_PASSPHRASE` environment variable, because a command line is readable by every process on the host; it exits with an error before opening the store when the variable is unset.
-   - It loads the identity from that store, restores the contexts the store holds, connects to the named node, and serves every restored context in which the identity is a member.
+   - It opens the SQLCipher store in `<directory>` with the passphrase in the `SCP_STORAGE_PASSPHRASE` environment variable, because a command line is readable by every process on the host; it exits with an error before opening the store when the variable is unset, and removes the variable from its environment before it opens the store, so no child process inherits the passphrase.
+   - It serves exactly the contexts its `--context` arguments name, and refuses to start with none. The tool list, the built-in tools, outlet calls and resources all read that list, so the model reaches no other context of the identity. The context boundary is the security boundary, and a required choice is a required field, so the operator names each context the model may act in.
+   - It loads the identity from that store, restores the contexts the store holds, and connects to the named node. It exits with an error naming the context when a named context is not one in which the identity is a member.
    - It accepts only `--transport stdio` while no bridge returns the port and bearer token of an SSE server it starts (criterion 5).
    - Suitable for integration with MCP hosts that launch servers as subprocesses.
 
