@@ -19,12 +19,14 @@
 //! ADR-037 in `.docs/adrs/phase-2.md` for the full specification.
 
 use std::pin::Pin;
+use std::sync::Arc;
 
 use futures::Stream;
 use scp_protocol::envelope::OuterEnvelope;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
+use crate::delete_token::{DeleteAnswer, DeleteTokenStore, DeleteTokens};
 use crate::error::TransportError;
 use crate::quic::lifecycle::QuicLifecycleManager;
 use crate::quic::streams::{LENGTH_PREFIX_SIZE, MAX_FRAME_SIZE};
@@ -67,7 +69,8 @@ struct SubscriptionHandle {
 ///
 /// let store = SessionTicketStore::new();
 /// let lifecycle = QuicLifecycleManager::new(TransportProfile::Desktop, store);
-/// let adapter = QuicAdapter::connect(addr, "localhost", client_config, lifecycle).await?;
+/// let adapter =
+///     QuicAdapter::connect(addr, "localhost", client_config, lifecycle, delete_tokens).await?;
 /// ```
 #[allow(dead_code)] // lifecycle stored for future reconnect logic
 pub struct QuicAdapter {
@@ -79,6 +82,10 @@ pub struct QuicAdapter {
 
     /// Active subscription handles keyed by routing ID.
     subscriptions: TransportSubscriptionMap<SubscriptionHandle>,
+
+    /// The delete token of each PUBLISH this adapter sent, by `blob_id`, at
+    /// its node (ADR-004 operations 1 and 5).
+    delete_tokens: DeleteTokens,
 }
 
 impl std::fmt::Debug for QuicAdapter {
@@ -107,6 +114,10 @@ impl QuicAdapter {
     ///   (`09-security-model.md` §9.13), and the SCP ALPN.
     /// * `lifecycle` -- Lifecycle manager for keepalive, backoff, and session
     ///   resumption.
+    /// * `delete_tokens` -- Keeps the delete token every PUBLISH draws until
+    ///   the blob's TTL ends (ADR-004 operations 1 and 5), under the node
+    ///   `quic://{server_name}@{relay_addr}`; its production implementation
+    ///   persists in the instance's storage.
     ///
     /// # Errors
     ///
@@ -117,6 +128,27 @@ impl QuicAdapter {
         server_name: &str,
         client_config: NodeQuicClientConfig,
         lifecycle: QuicLifecycleManager,
+        delete_tokens: Arc<dyn DeleteTokenStore>,
+    ) -> Result<Self, TransportError> {
+        let node = format!("quic://{server_name}@{relay_addr}");
+        Self::connect_to_node(
+            relay_addr,
+            server_name,
+            client_config,
+            lifecycle,
+            DeleteTokens::new(delete_tokens, node),
+        )
+        .await
+    }
+
+    /// [`connect`](Self::connect) with the delete tokens already keyed to
+    /// their node.
+    async fn connect_to_node(
+        relay_addr: std::net::SocketAddr,
+        server_name: &str,
+        client_config: NodeQuicClientConfig,
+        lifecycle: QuicLifecycleManager,
+        delete_tokens: DeleteTokens,
     ) -> Result<Self, TransportError> {
         // Bind the client UDP socket to the address family of the resolved
         // relay. A socket bound to `AF_INET` (IPv4 wildcard) cannot reach an
@@ -146,6 +178,7 @@ impl QuicAdapter {
             connection: RwLock::new(Some(connection)),
             lifecycle: RwLock::new(lifecycle),
             subscriptions: TransportSubscriptionMap::new(),
+            delete_tokens,
         })
     }
 
@@ -195,6 +228,8 @@ impl QuicAdapter {
     /// * `relay_url` -- The relay URL (e.g. `"wss://relay.example.com/scp/v1"`).
     /// * `lifecycle` -- Lifecycle manager supplying the ticket store, keepalive,
     ///   and backoff configuration.
+    /// * `delete_tokens` -- As in [`connect`](Self::connect), under the node
+    ///   `relay_url`, the key the WebSocket adapter of the same URL uses.
     ///
     /// # Errors
     ///
@@ -205,10 +240,18 @@ impl QuicAdapter {
     pub async fn connect_url(
         relay_url: &str,
         lifecycle: QuicLifecycleManager,
+        delete_tokens: Arc<dyn DeleteTokenStore>,
     ) -> Result<Self, TransportError> {
         let (host, addr) = resolve_quic_target(relay_url).await?;
         let client_config = build_quic_client_config(lifecycle.ticket_store(), &lifecycle)?;
-        Self::connect(addr, &host, client_config, lifecycle).await
+        Self::connect_to_node(
+            addr,
+            &host,
+            client_config,
+            lifecycle,
+            DeleteTokens::new(delete_tokens, relay_url),
+        )
+        .await
     }
 
     /// Creates a `QuicAdapter` wrapping an existing QUIC connection.
@@ -219,11 +262,13 @@ impl QuicAdapter {
     pub(crate) fn from_connection(
         connection: quinn::Connection,
         lifecycle: QuicLifecycleManager,
+        delete_tokens: DeleteTokens,
     ) -> Self {
         Self {
             connection: RwLock::new(Some(connection)),
             lifecycle: RwLock::new(lifecycle),
             subscriptions: TransportSubscriptionMap::new(),
+            delete_tokens,
         }
     }
 
@@ -305,13 +350,41 @@ impl QuicAdapter {
             TransportError::ProtocolError("invalid relay message".to_owned())
         })
     }
+
+    /// Sends one ADR-004 `DELETE` under `proof` on its own bidirectional
+    /// stream and returns the node's answer.
+    async fn delete_request(
+        &self,
+        proof: scp_relay_client::DeleteProof,
+    ) -> Result<DeleteAnswer, TransportError> {
+        let connection = self.get_connection().await?;
+        let msg = ClientMessage::Delete {
+            ref_id: None,
+            proof,
+        };
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::SendFailed(format!("failed to open stream: {e}")))?;
+        Self::write_client_message(&mut send, &msg).await?;
+        send.finish()
+            .map_err(|e| TransportError::SendFailed(format!("failed to finish stream: {e}")))?;
+        Ok(match Self::read_relay_message(&mut recv).await? {
+            RelayMessage::Ok { .. } => DeleteAnswer::Ok,
+            RelayMessage::Err { code, msg, .. } => DeleteAnswer::Err { code, msg },
+            _ => DeleteAnswer::Unexpected,
+        })
+    }
 }
 
 impl TransportAdapter for QuicAdapter {
     /// Send an outer envelope via a QUIC bidirectional stream.
     ///
     /// Opens a new bidirectional stream, sends a PUBLISH frame, receives
-    /// ACK/ERR, and closes the stream (section 10.14.1).
+    /// ACK/ERR, and closes the stream (section 10.14.1). Each PUBLISH draws a
+    /// fresh delete token, keeps it before sending, and carries its
+    /// `delete_token_hash` (ADR-004 operation 1); a PUBLISH the node refuses
+    /// drops its token.
     ///
     /// # Errors
     ///
@@ -347,16 +420,17 @@ impl TransportAdapter for QuicAdapter {
                 })
                 .transpose()?;
 
-            let blob_ttl = scp_relay_client::PublishTtl::new(blob_ttl)
+            let ttl = scp_relay_client::PublishTtl::new(blob_ttl)
                 .map_err(|e| TransportError::SendFailed(e.to_string()))?;
+            let drawn = self.delete_tokens.draw(&blob, blob_ttl).await?;
 
             let msg = ClientMessage::Publish {
                 ref_id: None,
                 routing_id,
                 recipient_hint,
-                lifetime: scp_relay_client::BlobLifetime::Ttl(blob_ttl),
+                lifetime: scp_relay_client::BlobLifetime::Ttl(ttl),
                 blob,
-                delete_token_hash: None,
+                delete_token_hash: Some(drawn.hash()),
                 write_key: None,
             };
 
@@ -375,8 +449,9 @@ impl TransportAdapter for QuicAdapter {
                 RelayMessage::Ok {
                     blob_id: Some(id), ..
                 } => Ok(BlobId::new(id)),
-                RelayMessage::Ok { blob_id: None, .. } => Ok(BlobId::from_sha256(&routing_id_vec)),
+                RelayMessage::Ok { blob_id: None, .. } => Ok(BlobId::new(*drawn.blob_id())),
                 RelayMessage::Err { code, msg, .. } => {
+                    self.delete_tokens.refused(&drawn).await;
                     Err(TransportError::SendFailed(relay_error_text(code, &msg)))
                 }
                 _ => Err(TransportError::ProtocolError(
@@ -613,17 +688,22 @@ impl TransportAdapter for QuicAdapter {
         })
     }
 
-    /// Sends no DELETE and returns [`TransportError::no_delete_token`]: a
-    /// DELETE presents the token the blob's PUBLISH drew (ADR-004
-    /// operation 5), and this adapter holds none.
+    /// Deletes the blob at this node: one bidirectional stream per DELETE,
+    /// each presenting a delete token the blob's PUBLISH drew (ADR-004
+    /// operation 5, section 10.14.1), through [`DeleteTokens::delete`].
     ///
     /// # Errors
     ///
-    /// Always [`TransportError::NotSupported`].
-    fn delete(&self, _blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
-        // A DELETE proves a claim with the token the blob's PUBLISH drew
-        // (ADR-004 operation 5); this adapter draws and keeps none.
-        Box::pin(async { Err(TransportError::no_delete_token()) })
+    /// [`TransportError::no_delete_token`], opening no stream, when this
+    /// adapter holds no token for `blob_id`; [`TransportError::RelayRejected`]
+    /// when the node answers `ERR`.
+    fn delete(&self, blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
+        let blob_id = *blob_id.as_bytes();
+        Box::pin(async move {
+            self.delete_tokens
+                .delete(&blob_id, |proof| self.delete_request(proof))
+                .await
+        })
     }
 }
 
@@ -1002,6 +1082,11 @@ mod tests {
     // `crate::quic::test_support` for why it lives in `src/`.
     use crate::quic::test_support::{connect_adapter, start_test_listener, test_lifecycle};
 
+    /// A fresh in-process token store for one adapter under test.
+    fn test_store() -> Arc<dyn DeleteTokenStore> {
+        Arc::new(crate::delete_token::TestDeleteTokenStore::new())
+    }
+
     /// §9.13's client half: a node QUIC client offers X25519MLKEM768 and no
     /// other group.
     #[test]
@@ -1033,7 +1118,7 @@ mod tests {
     #[tokio::test]
     async fn adapter_is_connected_after_connect() {
         let (handle, addr, certs, _storage, _subs) = start_test_listener();
-        let adapter = connect_adapter(addr, &certs).await;
+        let adapter = connect_adapter(addr, &certs, test_store()).await;
 
         assert!(adapter.is_connected().await);
 
@@ -1047,7 +1132,7 @@ mod tests {
     #[tokio::test]
     async fn send_roundtrip_returns_blob_id() {
         let (handle, addr, certs, _storage, _subs) = start_test_listener();
-        let adapter = connect_adapter(addr, &certs).await;
+        let adapter = connect_adapter(addr, &certs, test_store()).await;
 
         let envelope = test_envelope();
         let result = adapter.send(&envelope).await;
@@ -1072,7 +1157,7 @@ mod tests {
         let routing_id = RoutingId::new(routing_id_bytes);
 
         // Connect subscriber.
-        let sub_adapter = connect_adapter(addr, &certs).await;
+        let sub_adapter = connect_adapter(addr, &certs, test_store()).await;
         let mut stream = sub_adapter
             .subscribe(&routing_id, None)
             .await
@@ -1082,7 +1167,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Connect a publisher and publish.
-        let pub_adapter = connect_adapter(addr, &certs).await;
+        let pub_adapter = connect_adapter(addr, &certs, test_store()).await;
         let envelope = test_envelope_with_routing(&routing_id_bytes);
         let _blob_id = pub_adapter
             .send(&envelope)
@@ -1114,7 +1199,7 @@ mod tests {
         let routing_id_bytes = [0x43; 32];
         let routing_id = RoutingId::new(routing_id_bytes);
 
-        let adapter = connect_adapter(addr, &certs).await;
+        let adapter = connect_adapter(addr, &certs, test_store()).await;
         let mut stream = adapter
             .subscribe(&routing_id, None)
             .await
@@ -1152,7 +1237,7 @@ mod tests {
         let routing_id_bytes = [0x4A; 32];
         let routing_id = RoutingId::new(routing_id_bytes);
 
-        let adapter = connect_adapter(addr, &certs).await;
+        let adapter = connect_adapter(addr, &certs, test_store()).await;
 
         // First subscription.
         let mut first_stream = adapter
@@ -1185,7 +1270,7 @@ mod tests {
 
         // Publish on this routing ID and confirm the second stream
         // receives the envelope.
-        let pub_adapter = connect_adapter(addr, &certs).await;
+        let pub_adapter = connect_adapter(addr, &certs, test_store()).await;
         let envelope = test_envelope_with_routing(&routing_id_bytes);
         pub_adapter
             .send(&envelope)
@@ -1215,7 +1300,7 @@ mod tests {
         let routing_id_bytes = [0x44; 32];
         let routing_id = RoutingId::new(routing_id_bytes);
 
-        let adapter = connect_adapter(addr, &certs).await;
+        let adapter = connect_adapter(addr, &certs, test_store()).await;
 
         // Publish an envelope.
         let envelope = test_envelope_with_routing(&routing_id_bytes);
@@ -1239,12 +1324,49 @@ mod tests {
     // Integration tests: delete
     // -----------------------------------------------------------------------
 
+    /// A PUBLISH carries the hash of the token the adapter keeps, and a
+    /// DELETE presenting it gets `OK`: the blob is gone and the token is
+    /// dropped. Fails if the QUIC PUBLISH sent no hash, the DELETE frame
+    /// carried another token, or the token outlived its `OK`.
+    #[tokio::test]
+    async fn publish_then_delete_gets_ok_and_drops_the_token() {
+        use crate::native::storage::BlobStorage;
+
+        let (handle, addr, certs, storage, _subs) = start_test_listener();
+        let store = Arc::new(crate::delete_token::TestDeleteTokenStore::new());
+        let adapter = connect_adapter(
+            addr,
+            &certs,
+            Arc::clone(&store) as Arc<dyn DeleteTokenStore>,
+        )
+        .await;
+        let node = format!("quic://localhost@{addr}");
+
+        let envelope = create_outer_envelope(&[0x5D; 32], None, 3600, vec![1, 2, 3]).unwrap();
+        let blob_id = adapter.send(&envelope).await.unwrap();
+        let held = store.tokens(&node, blob_id.as_bytes());
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            storage.delete_claims(blob_id.as_bytes()).await.unwrap(),
+            vec![crate::delete_token::delete_token_hash(
+                blob_id.as_bytes(),
+                held[0].expose()
+            )]
+        );
+
+        adapter.delete(&blob_id).await.unwrap();
+        assert!(storage.get(blob_id.as_bytes()).await.unwrap().is_none());
+        assert!(store.tokens(&node, blob_id.as_bytes()).is_empty());
+
+        handle.shutdown();
+    }
+
     /// The adapter holds no delete token, so `delete` sends no DELETE and
     /// returns the typed refusal (ADR-004 operation 5).
     #[tokio::test]
     async fn delete_without_a_token_is_refused_before_sending() {
         let (handle, addr, certs, _storage, _subs) = start_test_listener();
-        let adapter = connect_adapter(addr, &certs).await;
+        let adapter = connect_adapter(addr, &certs, test_store()).await;
 
         let blob_id = BlobId::new([0xDD; 32]);
         let result = adapter.delete(&blob_id).await;
@@ -1301,7 +1423,7 @@ mod tests {
         let routing_id_bytes = [0x45; 32];
         let routing_id = RoutingId::new(routing_id_bytes);
 
-        let adapter = connect_adapter(addr, &certs).await;
+        let adapter = connect_adapter(addr, &certs, test_store()).await;
 
         // Publish an envelope first.
         let envelope = test_envelope_with_routing(&routing_id_bytes);
@@ -1347,7 +1469,7 @@ mod tests {
         // Create an adapter with no connection by connecting and then
         // manually clearing the connection.
         let (handle, addr, certs, _storage, _subs) = start_test_listener();
-        let adapter = connect_adapter(addr, &certs).await;
+        let adapter = connect_adapter(addr, &certs, test_store()).await;
 
         // Close the underlying connection.
         {
@@ -1444,7 +1566,14 @@ mod tests {
         // The relay's self-signed cert is NOT in the Web PKI root store, so the
         // TLS handshake must fail. Use "localhost" as the SNI (the cert's name)
         // to isolate the failure to trust, not name mismatch.
-        let result = QuicAdapter::connect(addr, "localhost", client_config, test_lifecycle()).await;
+        let result = QuicAdapter::connect(
+            addr,
+            "localhost",
+            client_config,
+            test_lifecycle(),
+            test_store(),
+        )
+        .await;
 
         assert!(
             result.is_err(),
@@ -1460,7 +1589,7 @@ mod tests {
     #[tokio::test]
     async fn connect_url_rejects_plaintext_scheme() {
         let lifecycle = test_lifecycle();
-        let err = QuicAdapter::connect_url("ws://127.0.0.1:9000/scp/v1", lifecycle)
+        let err = QuicAdapter::connect_url("ws://127.0.0.1:9000/scp/v1", lifecycle, test_store())
             .await
             .expect_err("ws:// must be rejected for QUIC");
         assert!(
@@ -1500,7 +1629,13 @@ mod tests {
         // completes, so cap the wait so the test can assert on the outcome.
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            QuicAdapter::connect(relay_addr, "localhost", client_config, test_lifecycle()),
+            QuicAdapter::connect(
+                relay_addr,
+                "localhost",
+                client_config,
+                test_lifecycle(),
+                test_store(),
+            ),
         )
         .await;
 

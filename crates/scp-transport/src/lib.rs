@@ -35,6 +35,7 @@ pub mod backoff;
 pub mod coap;
 pub mod config;
 pub mod cover_traffic;
+pub mod delete_token;
 pub mod discovery;
 #[cfg(all(test, feature = "quic"))]
 mod discovery_test_support;

@@ -321,7 +321,10 @@ async fn bridge_restore_entry_runs_restore_and_replay_legs() {
     );
     sup2.register_local_did(DID::from(creator_did)).await;
 
-    let bridge = CoreFields::with_supervisor(Arc::clone(&sup2));
+    let bridge = CoreFields::with_supervisor(
+        Arc::clone(&sup2),
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
+    );
 
     // Pre-condition: the context is NOT yet resident (process 2 hasn't restored).
     assert!(

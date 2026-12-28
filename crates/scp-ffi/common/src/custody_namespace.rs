@@ -22,7 +22,9 @@
 //! Code outside the crate reaches a table through its bridge instance:
 //!
 //! ```
-//! let core = scp_ffi_common::bridge_instance::CoreFields::new();
+//! let core = scp_ffi_common::bridge_instance::CoreFields::new(std::sync::Arc::new(
+//!     scp_transport::delete_token::UnavailableDeleteTokenStore,
+//! ));
 //! let _table: &scp_ffi_common::custody_namespace::CustodyNamespaces = core.custody_namespaces();
 //! ```
 

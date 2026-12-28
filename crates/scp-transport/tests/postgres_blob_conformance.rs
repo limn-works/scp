@@ -51,3 +51,24 @@ async fn make_postgres_blob_store() -> (PostgresBlobStore, Arc<AtomicU64>) {
 }
 
 scp_testing::blob_store_conformance!(make_postgres_blob_store().await);
+
+/// ADR-004 operation 1: delete claims survive closing and reopening the
+/// store over the same database.
+#[tokio::test]
+async fn delete_claims_survive_a_reopen() {
+    let url = isolated_database_url().await;
+    let (clock_fn, _clock) = scp_testing::conformance::blob_store::test_helpers::make_test_clock();
+    let store = PostgresBlobStore::open_with_clock(&url, clock_fn.clone())
+        .await
+        .expect("PostgreSQL store should open");
+    scp_testing::conformance::blob_store::assert_claims_survive_reopen(store, |store| {
+        drop(store);
+        let (url, clock_fn) = (url.clone(), clock_fn.clone());
+        async move {
+            PostgresBlobStore::open_with_clock(&url, clock_fn)
+                .await
+                .expect("PostgreSQL store should reopen")
+        }
+    })
+    .await;
+}

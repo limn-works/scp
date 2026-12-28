@@ -952,7 +952,7 @@
       "gate": "gate-reachability-5",
       "priority": "P1",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-relay-client/src/protocol.rs",
         "crates/scp-relay-client/src/error.rs",

@@ -54,6 +54,7 @@ use super::client::{NativeRelayClient, SubscriptionMessage};
 use crate::cover_traffic::{
     CoverAction, CoverTrafficConfig, CoverTrafficGenerator, CoverTrafficSender,
 };
+use crate::delete_token::{DeleteAnswer, DeleteTokenStore, DeleteTokens};
 use crate::error::TransportError;
 use crate::heartbeat::{HeartbeatConfig, HeartbeatMonitor};
 use crate::profile::TransportProfile;
@@ -95,16 +96,22 @@ type BoxFuture<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>
 ///     source: RelayUrlSource::WellKnown,
 /// };
 /// let profile = TransportProfile::platform_default();
-/// let adapter =
-///     NativeRelayAdapter::connect_sourced(&sourced, Some(&profile), CoverTraffic::FromProfile)
-///         .await?;
+/// // `store` keeps each PUBLISH's delete token in the instance's storage.
+/// let adapter = NativeRelayAdapter::connect_sourced(
+///     &sourced,
+///     Some(&profile),
+///     CoverTraffic::FromProfile,
+///     Arc::clone(&store),
+/// )
+/// .await?;
 ///
 /// // Test: local ws:// relay with DhtResolved source, no cover traffic.
 /// let sourced = SourcedRelayUrl {
 ///     url: "ws://127.0.0.1:9000/scp/v1".to_owned(),
 ///     source: RelayUrlSource::DhtResolved,
 /// };
-/// let adapter = NativeRelayAdapter::connect_sourced(&sourced, None, CoverTraffic::Off).await?;
+/// let adapter =
+///     NativeRelayAdapter::connect_sourced(&sourced, None, CoverTraffic::Off, store).await?;
 /// ```
 pub struct NativeRelayAdapter {
     /// The underlying WebSocket client.
@@ -123,6 +130,9 @@ pub struct NativeRelayAdapter {
     /// Callers should drain this receiver to observe suppression alerts
     /// (spec §9.9.4: "The SDK MUST NOT silently discard the suspicion").
     suppression_rx: Option<tokio::sync::mpsc::Receiver<crate::heartbeat::SuppressionSuspected>>,
+    /// The delete token of each PUBLISH this adapter sent, by `blob_id`, at
+    /// the node its URL names (ADR-004 operations 1 and 5).
+    delete_tokens: DeleteTokens,
 }
 
 /// Whether a new [`NativeRelayAdapter`] starts cover traffic (spec §9.10.6).
@@ -194,6 +204,11 @@ impl NativeRelayAdapter {
     /// push-wake pull mode). Heartbeat monitoring (spec §9.9.2) follows
     /// `profile` alone, because it only reads; pass `None` to skip it.
     ///
+    /// `delete_tokens` keeps the delete token every PUBLISH draws until the
+    /// blob's TTL ends, so [`delete`](TransportAdapter::delete) can present
+    /// it (ADR-004 operations 1 and 5); its production implementation
+    /// persists in the instance's storage.
+    ///
     /// [`RelayUrlSource::DhtResolved`]: crate::relay::connection::RelayUrlSource::DhtResolved
     ///
     /// # Errors
@@ -208,6 +223,7 @@ impl NativeRelayAdapter {
         sourced: &SourcedRelayUrl,
         profile: Option<&TransportProfile>,
         cover: CoverTraffic,
+        delete_tokens: Arc<dyn DeleteTokenStore>,
     ) -> Result<Self, TransportError> {
         validate_relay_url(&sourced.url, &sourced.source)?;
         let client = NativeRelayClient::connect(&sourced.url).await?;
@@ -216,6 +232,7 @@ impl NativeRelayAdapter {
             profile,
             &sourced.url,
             cover,
+            delete_tokens,
         ))
     }
 
@@ -228,8 +245,8 @@ impl NativeRelayAdapter {
     /// connecting to relay endpoints that enforce bridge token authentication
     /// (e.g., `ApplicationNode` relays).
     ///
-    /// `cover` and `profile` decide cover traffic and heartbeat monitoring as
-    /// in [`connect_sourced`](Self::connect_sourced).
+    /// `cover`, `profile` and `delete_tokens` act as in
+    /// [`connect_sourced`](Self::connect_sourced).
     ///
     /// # Errors
     ///
@@ -243,6 +260,7 @@ impl NativeRelayAdapter {
         bearer_token: Option<Zeroizing<String>>,
         profile: Option<&TransportProfile>,
         cover: CoverTraffic,
+        delete_tokens: Arc<dyn DeleteTokenStore>,
     ) -> Result<Self, TransportError> {
         validate_relay_url(&sourced.url, &sourced.source)?;
         let client = NativeRelayClient::connect_with_bearer(&sourced.url, bearer_token).await?;
@@ -251,6 +269,7 @@ impl NativeRelayAdapter {
             profile,
             &sourced.url,
             cover,
+            delete_tokens,
         ))
     }
 
@@ -261,6 +280,7 @@ impl NativeRelayAdapter {
         profile: Option<&TransportProfile>,
         relay_url: &str,
         cover: CoverTraffic,
+        delete_tokens: Arc<dyn DeleteTokenStore>,
     ) -> Self {
         let heartbeat_cancel = CancellationToken::new();
         let (heartbeat_monitor, suppression_rx) =
@@ -271,6 +291,7 @@ impl NativeRelayAdapter {
             heartbeat_cancel,
             heartbeat_monitor,
             suppression_rx,
+            delete_tokens: DeleteTokens::new(delete_tokens, relay_url),
         };
         if let Some(config) = cover_traffic_config(profile, cover) {
             // JoinHandle intentionally dropped — the task is cancelled via the
@@ -505,6 +526,26 @@ impl NativeRelayAdapter {
             }
         })
     }
+
+    /// Sends one ADR-004 `DELETE` under `proof` and returns the node's
+    /// answer.
+    async fn delete_request(
+        &self,
+        proof: scp_relay_client::DeleteProof,
+    ) -> Result<DeleteAnswer, TransportError> {
+        let response = self
+            .client
+            .send_request(ClientMessage::Delete {
+                ref_id: None,
+                proof,
+            })
+            .await?;
+        Ok(match response {
+            RelayMessage::Ok { .. } => DeleteAnswer::Ok,
+            RelayMessage::Err { code, msg, .. } => DeleteAnswer::Err { code, msg },
+            _ => DeleteAnswer::Unexpected,
+        })
+    }
 }
 
 impl TransportAdapter for NativeRelayAdapter {
@@ -512,7 +553,10 @@ impl TransportAdapter for NativeRelayAdapter {
     ///
     /// Extracts `routing_id`, `recipient_hint`, and `blob_ttl` from the
     /// [`OuterEnvelope`], serializes the entire envelope as the blob payload,
-    /// and sends a PUBLISH command to the relay.
+    /// and sends a PUBLISH command to the relay. Each PUBLISH draws a fresh
+    /// delete token, keeps it before sending, and carries its
+    /// `delete_token_hash` (ADR-004 operation 1); a PUBLISH the node refuses
+    /// drops its token.
     ///
     /// Returns the [`BlobId`] (SHA-256 hash of the blob) assigned by the
     /// relay.
@@ -546,16 +590,17 @@ impl TransportAdapter for NativeRelayAdapter {
                 })
                 .transpose()?;
 
-            let blob_ttl = scp_relay_client::PublishTtl::new(blob_ttl)
+            let ttl = scp_relay_client::PublishTtl::new(blob_ttl)
                 .map_err(|e| TransportError::SendFailed(e.to_string()))?;
+            let drawn = self.delete_tokens.draw(&blob, blob_ttl).await?;
 
             let msg = ClientMessage::Publish {
                 ref_id: None,
                 routing_id,
                 recipient_hint,
-                lifetime: scp_relay_client::BlobLifetime::Ttl(blob_ttl),
+                lifetime: scp_relay_client::BlobLifetime::Ttl(ttl),
                 blob,
-                delete_token_hash: None,
+                delete_token_hash: Some(drawn.hash()),
                 write_key: None,
             };
 
@@ -565,8 +610,9 @@ impl TransportAdapter for NativeRelayAdapter {
                 RelayMessage::Ok {
                     blob_id: Some(id), ..
                 } => Ok(BlobId::new(id)),
-                RelayMessage::Ok { blob_id: None, .. } => Ok(BlobId::from_sha256(&routing_id_vec)),
+                RelayMessage::Ok { blob_id: None, .. } => Ok(BlobId::new(*drawn.blob_id())),
                 RelayMessage::Err { code, msg, .. } => {
+                    self.delete_tokens.refused(&drawn).await;
                     Err(TransportError::SendFailed(relay_error_text(code, &msg)))
                 }
                 _ => Err(TransportError::ProtocolError(
@@ -616,17 +662,22 @@ impl TransportAdapter for NativeRelayAdapter {
         Box::pin(async move { self.client.query(&routing_id_bytes, since).await })
     }
 
-    /// Sends no DELETE and returns [`TransportError::no_delete_token`]: a
-    /// DELETE presents the token the blob's PUBLISH drew (ADR-004
-    /// operation 5), and this adapter holds none.
+    /// Deletes the blob at this node via DELETE, presenting each delete
+    /// token its PUBLISH drew (ADR-004 operation 5), through
+    /// [`DeleteTokens::delete`].
     ///
     /// # Errors
     ///
-    /// Always [`TransportError::NotSupported`].
-    fn delete(&self, _blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
-        // A DELETE proves a claim with the token the blob's PUBLISH drew
-        // (ADR-004 operation 5); this adapter draws and keeps none.
-        Box::pin(async { Err(TransportError::no_delete_token()) })
+    /// [`TransportError::no_delete_token`], sending nothing, when this
+    /// adapter holds no token for `blob_id`; [`TransportError::RelayRejected`]
+    /// when the node answers `ERR`.
+    fn delete(&self, blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
+        let blob_id = *blob_id.as_bytes();
+        Box::pin(async move {
+            self.delete_tokens
+                .delete(&blob_id, |proof| self.delete_request(proof))
+                .await
+        })
     }
 
     /// Publishes a raw public-record blob (a DID-record frame, §9.10.12) via
@@ -773,6 +824,138 @@ mod tests {
     use scp_relay_client::code;
 
     use super::*;
+    use crate::delete_token::TestDeleteTokenStore;
+
+    /// A fresh in-process token store for one adapter under test.
+    fn test_store() -> Arc<dyn DeleteTokenStore> {
+        Arc::new(TestDeleteTokenStore::new())
+    }
+
+    /// A relay node on loopback over in-memory storage, and its URL.
+    async fn node() -> (
+        Arc<crate::native::storage::BlobStorageBackend>,
+        crate::relay::connection::SourcedRelayUrl,
+        crate::native::server::ShutdownHandle,
+    ) {
+        use crate::native::server::{RelayConfig, RelayServer};
+        use crate::native::storage::BlobStorageBackend;
+        use crate::relay::connection::{RelayUrlSource, SourcedRelayUrl};
+
+        let config = RelayConfig {
+            bind_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            ttl_check_interval: std::time::Duration::from_millis(100),
+            delivery_jitter_ms: 0,
+            ..RelayConfig::defaults(crate::relay::push_gate::test_relay_url())
+        };
+        let storage = Arc::new(BlobStorageBackend::in_memory());
+        let server = RelayServer::new(config, Arc::clone(&storage));
+        let (handle, addr) = server.start().await.unwrap();
+        let sourced = SourcedRelayUrl {
+            url: format!("ws://{addr}/scp/v1"),
+            source: RelayUrlSource::DhtResolved,
+        };
+        (storage, sourced, handle)
+    }
+
+    fn envelope(payload: &[u8]) -> OuterEnvelope {
+        scp_protocol::envelope::create_outer_envelope(&[0x3C; 32], None, 3600, payload.to_vec())
+            .unwrap()
+    }
+
+    /// One blob sent through one store to two nodes carries a different
+    /// `delete_token_hash` at each, and each is the claim of the token held
+    /// for that node. Fails if the adapter reused a token across nodes, sent
+    /// no hash, or kept the two nodes' tokens under one key.
+    #[tokio::test]
+    async fn one_blob_sent_to_two_nodes_carries_two_claims() {
+        use crate::native::storage::BlobStorage;
+
+        let store = Arc::new(TestDeleteTokenStore::new());
+        let (storage_a, url_a, _a) = node().await;
+        let (storage_b, url_b, _b) = node().await;
+        let mut claims = Vec::new();
+        for (storage, url) in [(&storage_a, &url_a), (&storage_b, &url_b)] {
+            let adapter = NativeRelayAdapter::connect_sourced(
+                url,
+                None,
+                CoverTraffic::Off,
+                Arc::clone(&store) as Arc<dyn DeleteTokenStore>,
+            )
+            .await
+            .unwrap();
+            let blob_id = adapter.send(&envelope(b"twice")).await.unwrap();
+            let claim = storage.delete_claims(blob_id.as_bytes()).await.unwrap();
+            let held = store.tokens(&url.url, blob_id.as_bytes());
+            assert_eq!(held.len(), 1);
+            assert_eq!(
+                claim,
+                vec![crate::delete_token::delete_token_hash(
+                    blob_id.as_bytes(),
+                    held[0].expose()
+                )]
+            );
+            claims.push(claim);
+        }
+        assert_ne!(claims[0], claims[1]);
+    }
+
+    /// Publish then delete: the node answers `OK`, a query no longer returns
+    /// the blob, and the token is dropped. Fails if `delete` sent no DELETE,
+    /// presented the wrong token, or kept the token after its `OK`.
+    #[tokio::test]
+    async fn publish_then_delete_gets_ok_and_drops_the_token() {
+        let store = Arc::new(TestDeleteTokenStore::new());
+        let (_storage, url, _h) = node().await;
+        let adapter = NativeRelayAdapter::connect_sourced(
+            &url,
+            None,
+            CoverTraffic::Off,
+            Arc::clone(&store) as Arc<dyn DeleteTokenStore>,
+        )
+        .await
+        .unwrap();
+        let env = envelope(b"delete-me");
+        let blob_id = adapter.send(&env).await.unwrap();
+        adapter.delete(&blob_id).await.unwrap();
+        let left = adapter
+            .query(&RoutingId::new([0x3C; 32]), None)
+            .await
+            .unwrap();
+        assert!(left.is_empty());
+        assert!(store.tokens(&url.url, blob_id.as_bytes()).is_empty());
+    }
+
+    /// `delete` of a blob this adapter never sent sends nothing and returns
+    /// the typed error; the node still holds a blob another publisher sent.
+    /// Fails if `delete` sent a DELETE without a held token.
+    #[tokio::test]
+    async fn delete_of_an_unknown_blob_sends_nothing() {
+        use crate::native::storage::BlobStorage;
+
+        let (storage, url, _h) = node().await;
+        let other =
+            NativeRelayAdapter::connect_sourced(&url, None, CoverTraffic::Off, test_store())
+                .await
+                .unwrap();
+        let blob_id = other.send(&envelope(b"theirs")).await.unwrap();
+        let adapter =
+            NativeRelayAdapter::connect_sourced(&url, None, CoverTraffic::Off, test_store())
+                .await
+                .unwrap();
+        let err = adapter.delete(&blob_id).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            TransportError::no_delete_token().to_string()
+        );
+        assert_eq!(
+            storage
+                .delete_claims(blob_id.as_bytes())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     #[test]
     fn relay_blob_to_envelope_event() {
@@ -953,6 +1136,7 @@ mod tests {
             &sourced,
             None,
             crate::native::adapter::CoverTraffic::Off,
+            test_store(),
         )
         .await
         .expect_err("ws:// from WellKnown must be rejected");
@@ -980,6 +1164,7 @@ mod tests {
             &sourced,
             None,
             crate::native::adapter::CoverTraffic::Off,
+            test_store(),
         )
         .await
         .expect_err("ws:// from Explicit must be rejected");
@@ -999,6 +1184,7 @@ mod tests {
             &sourced,
             None,
             crate::native::adapter::CoverTraffic::Off,
+            test_store(),
         )
         .await
         .expect_err("ws:// from PeerDiscovered must be rejected");
@@ -1018,6 +1204,7 @@ mod tests {
             &sourced,
             None,
             crate::native::adapter::CoverTraffic::Off,
+            test_store(),
         )
         .await
         .expect_err("http:// scheme must be rejected");
@@ -1061,6 +1248,7 @@ mod tests {
             &sourced,
             None,
             crate::native::adapter::CoverTraffic::Off,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1115,6 +1303,7 @@ mod tests {
                 &sourced,
                 None,
                 crate::native::adapter::CoverTraffic::Off,
+                test_store(),
             )
             .await
             .unwrap();
@@ -1175,6 +1364,7 @@ mod tests {
             &sourced,
             Some(&TransportProfile::Server),
             crate::native::adapter::CoverTraffic::FromProfile,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1242,6 +1432,7 @@ mod tests {
             &sourced,
             None,
             crate::native::adapter::CoverTraffic::Off,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1284,6 +1475,7 @@ mod tests {
             &sourced,
             Some(&TransportProfile::Constrained),
             crate::native::adapter::CoverTraffic::FromProfile,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1332,6 +1524,7 @@ mod tests {
             &sourced,
             None,
             crate::native::adapter::CoverTraffic::Off,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1401,6 +1594,7 @@ mod tests {
             &sourced,
             None,
             crate::native::adapter::CoverTraffic::Off,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1477,6 +1671,7 @@ mod tests {
             &sourced,
             Some(&TransportProfile::Server),
             crate::native::adapter::CoverTraffic::FromProfile,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1518,6 +1713,7 @@ mod tests {
             &sourced,
             None,
             crate::native::adapter::CoverTraffic::Off,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1566,6 +1762,7 @@ mod tests {
             &sourced,
             Some(&TransportProfile::Desktop),
             crate::native::adapter::CoverTraffic::FromProfile,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1642,6 +1839,7 @@ mod tests {
             &sourced,
             None,
             crate::native::adapter::CoverTraffic::Off,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1682,6 +1880,7 @@ mod tests {
             &sourced,
             Some(&TransportProfile::Constrained),
             crate::native::adapter::CoverTraffic::FromProfile,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1737,6 +1936,7 @@ mod tests {
             &sourced,
             Some(&TransportProfile::Server),
             crate::native::adapter::CoverTraffic::FromProfile,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1824,6 +2024,7 @@ mod tests {
             &sourced,
             Some(&TransportProfile::Mobile),
             crate::native::adapter::CoverTraffic::FromProfile,
+            test_store(),
         )
         .await
         .unwrap();
@@ -1866,6 +2067,7 @@ mod tests {
                 &sourced,
                 Some(&TransportProfile::Server),
                 crate::native::adapter::CoverTraffic::FromProfile,
+                test_store(),
             )
             .await
             .unwrap();

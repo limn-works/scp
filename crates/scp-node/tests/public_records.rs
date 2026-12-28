@@ -45,11 +45,11 @@ use scp_protocol::node::{
 };
 use scp_relay_client::{BlobLifetime, ClientMessage, RelayMessage, code};
 use scp_transport::native::public_records::{
-    PublicRecordStore, PublicRecords, RetainedPublish, admit_publish,
+    DeletionKeys, PublicRecordStore, PublicRecords, RetainedPublish, admit_publish,
 };
 use scp_transport::native::storage::{
-    BlobStorage, BlobStorageBackend, InMemoryBlobStorage, LifetimeFilter, QueryCursor,
-    StorageError, StoredBlob, StoredLifetime,
+    BlobStorage, BlobStorageBackend, ClaimRedemption, InMemoryBlobStorage, LifetimeFilter,
+    QueryCursor, StorageError, StoredBlob, StoredLifetime,
 };
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
@@ -857,7 +857,7 @@ async fn admit_retained(
         routing_id,
         None,
         BlobLifetime::Retained,
-        None,
+        DeletionKeys::NONE,
         blob,
     )
     .await
@@ -2403,6 +2403,26 @@ impl BlobStorage for CountingStorage {
 
     async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
         self.inner.set_branches(blob_id, branches).await
+    }
+
+    async fn add_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: [u8; 32],
+    ) -> Result<bool, StorageError> {
+        self.inner.add_delete_claim(blob_id, claim).await
+    }
+
+    async fn redeem_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: &[u8; 32],
+    ) -> Result<ClaimRedemption, StorageError> {
+        self.inner.redeem_delete_claim(blob_id, claim).await
+    }
+
+    async fn delete_claims(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError> {
+        self.inner.delete_claims(blob_id).await
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

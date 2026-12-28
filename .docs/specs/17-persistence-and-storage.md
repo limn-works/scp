@@ -823,6 +823,7 @@ One adapter covers the entire S3-compatible ecosystem: AWS S3, MinIO, Ceph, Seaw
   routing/{routing_id_hex}/r/{blob_id_hex} # routing index of a retained record (empty object, metadata has stored_at, admission and branches)
   routing/{routing_id_hex}/t/{blob_id_hex} # routing index of a TTL blob (empty object, metadata has stored_at and expires_at)
   expiry/{expires_at}/{blob_id_hex}      # expiry index (for efficient TTL enforcement via prefix listing)
+  claims/{blob_id_hex}                   # a TTL blob's delete claims (concatenated 32-byte hashes; metadata names the blob object's generation)
 ```
 
 ### SqliteBlobStore Schema
@@ -837,7 +838,8 @@ CREATE TABLE blobs (
     expires_at INTEGER,        -- NULL: never expires
     admission INTEGER,         -- a retained record's admission counter; NULL on a TTL blob
     branches INTEGER NOT NULL DEFAULT 0, -- a retained record's branch mark; 0 on a TTL blob
-    blob BLOB NOT NULL
+    blob BLOB NOT NULL,
+    delete_claims BLOB NOT NULL DEFAULT x'' -- a TTL blob's delete claims, concatenated 32-byte hashes
 ) WITHOUT ROWID;
 
 CREATE INDEX idx_routing ON blobs (routing_id, stored_at, blob_id);
@@ -846,12 +848,15 @@ CREATE INDEX idx_expiry ON blobs (expires_at);
 
 **Retained records and the lifetime filter.** A retained record (`09-security-model.md` §9.10.12) carries no TTL and an admission counter, the order the node admitted it in at its routing id, which every backend persists with the record: the `admission` column here and in PostgreSQL, the serialized `StoredBlob` in redb, and the routing object's metadata in S3. A retained record also carries its branch mark, the bound's recorded decision of `09-security-model.md` §9.10.12 "Per-operator branch bound": for a kind whose selection keeps branches (`scp:cad:` and `scp:nls:`), bit `i` is set when the selection keeps the record under the branch of its `i`-th `record_sig`, and the mark is 0 for every other kind and for a TTL blob. Every backend writes the mark in the write that stores the record (the `branches` column here and in PostgreSQL, the serialized `StoredBlob` in redb, and the blob and routing objects' metadata in S3), and `BlobStorage::set_branches` rewrites it for a stored retained record. `BlobStorage::query` takes a lifetime filter (any, retained only, TTL only) that every backend applies before its limit, inside the query: the SQL backends in the `WHERE` clause, redb and the in-memory store before they copy a body, and S3 by listing only the class prefix the filter names (`r/` or `t/`) and reading each routing object's metadata before any body, so S3 reads no body of a blob the filter drops or the limit cuts. An overwrite of a `blob_id` leaves no routing or expiry index entry of the blob it replaces (S3 deletes those objects, redb those multimap entries), and S3's TTL purge re-reads a blob's metadata before it deletes it and skips a retained or unexpired blob.
 
+**Delete claims.** A TTL blob carries its delete claims (ADR-004 operations 1 and 5): each a 32-byte `delete_token_hash`, at most 16, in the order added. Every backend persists them with the blob, so they survive a restart: the `delete_claims` column here and in PostgreSQL, the `claims` table in redb, and the `claims/` object in S3. A store writes its blob with no claim, and a delete or TTL purge drops the blob's claims with it, so a claim lives exactly as long as the row it was added to; S3 ties a claims object to its row by the random `generation` each store draws for the blob object, and a claims object of another generation holds no claim. `BlobStorage::redeem_delete_claim` checks and removes a claim in one atomic step (a transaction in the SQL backends and redb, a conditional write in S3) and deletes the blob with its last claim, so two `DELETE`s that present one token remove one claim.
+
 ### RedbBlobStore
 
 Uses redb's native table API with two tables:
 
 - `blobs: Table<&[u8; 32], &[u8]>` — blob_id -> serialized StoredBlob
 - `routing: MultimapTable<&[u8; 32], &[u8; 32]>` — routing_id -> blob_id set
+- `claims: Table<&[u8; 32], &[u8]>` — blob_id -> the TTL blob's delete claims, concatenated 32-byte hashes
 
 TTL enforcement via periodic scan of the blobs table (redb does not support secondary indexes natively; the routing multimap serves as the primary index for listing).
 

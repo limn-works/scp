@@ -53,6 +53,7 @@ use super::fallback::{
     FallbackState, TransportKind, is_webtransport_available, relay_url_to_websocket,
     relay_url_to_webtransport,
 };
+use crate::delete_token::{DeleteAnswer, DeleteTokenStore, DeleteTokens};
 use crate::error::TransportError;
 use crate::quic::streams::{
     QuicClientFrame, QuicRelayFrame, decode_frame_from_buf, decode_relay_frame, encode_client_frame,
@@ -130,7 +131,7 @@ impl<T> SendSyncWrapper<T> {
 /// # Construction
 ///
 /// ```rust,ignore
-/// let adapter = WebTransportAdapter::new("wss://relay.example.com/scp/v1")?;
+/// let adapter = WebTransportAdapter::new("wss://relay.example.com/scp/v1", delete_tokens)?;
 /// adapter.connect().await?;
 /// ```
 ///
@@ -192,6 +193,10 @@ pub struct WebTransportAdapter {
     /// Send+Sync (safe on single-threaded WASM).
     #[cfg(target_arch = "wasm32")]
     ws_closures: Arc<Mutex<Vec<SendSyncWrapper<JsValue>>>>,
+
+    /// The delete token of each PUBLISH this adapter sent, by `blob_id`, at
+    /// the node `relay_url` names (ADR-004 operations 1 and 5).
+    delete_tokens: DeleteTokens,
 }
 
 impl std::fmt::Debug for WebTransportAdapter {
@@ -217,11 +222,18 @@ impl WebTransportAdapter {
     /// Does not connect immediately -- call [`connect`](Self::connect) to
     /// establish the transport connection with fallback.
     ///
+    /// `delete_tokens` keeps the delete token every PUBLISH draws until the
+    /// blob's TTL ends, under the node `relay_url` (ADR-004 operations 1 and
+    /// 5); its production implementation persists in the instance's storage.
+    ///
     /// # Errors
     ///
     /// Returns [`TransportError::ConnectionFailed`] if the URL scheme is not
     /// `wss://` or `https://`.
-    pub fn new(relay_url: &str) -> Result<Self, TransportError> {
+    pub fn new(
+        relay_url: &str,
+        delete_tokens: Arc<dyn DeleteTokenStore>,
+    ) -> Result<Self, TransportError> {
         let webtransport_url = relay_url_to_webtransport(relay_url)?;
         let websocket_url = relay_url_to_websocket(relay_url)?;
 
@@ -240,7 +252,40 @@ impl WebTransportAdapter {
             next_ref_id: Arc::new(Mutex::new(1)),
             #[cfg(target_arch = "wasm32")]
             ws_closures: Arc::new(Mutex::new(Vec::new())),
+            delete_tokens: DeleteTokens::new(delete_tokens, relay_url),
         })
+    }
+
+    /// Sends one ADR-004 `DELETE` under `proof` over the active transport
+    /// and returns the node's answer.
+    async fn delete_request(
+        &self,
+        state: FallbackState,
+        proof: scp_relay_client::DeleteProof,
+    ) -> Result<DeleteAnswer, TransportError> {
+        match state {
+            FallbackState::Connected(TransportKind::WebTransport) => {
+                let frame = QuicClientFrame::Delete { proof };
+                Ok(match self.wt_request_response(&frame).await? {
+                    QuicRelayFrame::Ok { .. } => DeleteAnswer::Ok,
+                    QuicRelayFrame::Err { code, msg } => DeleteAnswer::Err { code, msg },
+                    _ => DeleteAnswer::Unexpected,
+                })
+            }
+            FallbackState::Connected(TransportKind::WebSocket) => {
+                let ref_id = self.next_ref_id();
+                let msg = ClientMessage::Delete {
+                    ref_id: Some(ref_id.clone()),
+                    proof,
+                };
+                Ok(match self.ws_request_response(msg, ref_id).await? {
+                    RelayMessage::Ok { .. } => DeleteAnswer::Ok,
+                    RelayMessage::Err { code, msg, .. } => DeleteAnswer::Err { code, msg },
+                    _ => DeleteAnswer::Unexpected,
+                })
+            }
+            _ => Err(TransportError::NotConnected),
+        }
     }
 
     /// Returns the current fallback state.
@@ -819,7 +864,10 @@ impl TransportAdapter for WebTransportAdapter {
     ///
     /// Routes based on the envelope's `routing_id`. Dispatches to the active
     /// transport (WebTransport or WebSocket). Same wire format (ADR-004
-    /// MessagePack) regardless of underlying transport.
+    /// MessagePack) regardless of underlying transport. Each PUBLISH draws a
+    /// fresh delete token, keeps it before sending, and carries its
+    /// `delete_token_hash` (ADR-004 operation 1); a PUBLISH the node refuses
+    /// drops its token.
     ///
     /// # Errors
     ///
@@ -854,6 +902,13 @@ impl TransportAdapter for WebTransportAdapter {
                 })
                 .transpose()?;
 
+            if !matches!(state, FallbackState::Connected(_)) {
+                return Err(TransportError::NotConnected);
+            }
+            let ttl = scp_relay_client::PublishTtl::new(envelope.blob_ttl)
+                .map_err(|e| TransportError::SendFailed(e.to_string()))?;
+            let drawn = self.delete_tokens.draw(&blob, envelope.blob_ttl).await?;
+
             match state {
                 FallbackState::Connected(TransportKind::WebTransport) => {
                     // WebTransport path: open bidi stream, send PUBLISH frame,
@@ -862,6 +917,7 @@ impl TransportAdapter for WebTransportAdapter {
                         routing_id,
                         recipient_hint,
                         blob_ttl: envelope.blob_ttl,
+                        delete_token_hash: Some(drawn.hash()),
                         blob,
                     };
 
@@ -872,9 +928,10 @@ impl TransportAdapter for WebTransportAdapter {
                             blob_id: Some(id), ..
                         } => Ok(BlobId::new(id)),
                         QuicRelayFrame::Ok { blob_id: None, .. } => {
-                            Ok(BlobId::from_sha256(&envelope.routing_id))
+                            Ok(BlobId::new(*drawn.blob_id()))
                         }
                         QuicRelayFrame::Err { code, msg } => {
+                            self.delete_tokens.refused(&drawn).await;
                             Err(TransportError::SendFailed(relay_error_text(code, &msg)))
                         }
                         _ => Err(TransportError::ProtocolError(
@@ -886,15 +943,13 @@ impl TransportAdapter for WebTransportAdapter {
                     // WebSocket path: serialize ClientMessage with ref_id,
                     // send over WebSocket, correlate response by ref_id.
                     let ref_id = self.next_ref_id();
-                    let blob_ttl = scp_relay_client::PublishTtl::new(envelope.blob_ttl)
-                        .map_err(|e| TransportError::SendFailed(e.to_string()))?;
 
                     let msg = ClientMessage::Publish {
                         ref_id: Some(ref_id.clone()),
                         routing_id,
                         recipient_hint,
-                        lifetime: BlobLifetime::Ttl(blob_ttl),
-                        delete_token_hash: None,
+                        lifetime: BlobLifetime::Ttl(ttl),
+                        delete_token_hash: Some(drawn.hash()),
                         write_key: None,
                         blob,
                     };
@@ -905,10 +960,9 @@ impl TransportAdapter for WebTransportAdapter {
                         RelayMessage::Ok {
                             blob_id: Some(id), ..
                         } => Ok(BlobId::new(id)),
-                        RelayMessage::Ok { blob_id: None, .. } => {
-                            Ok(BlobId::from_sha256(&envelope.routing_id))
-                        }
+                        RelayMessage::Ok { blob_id: None, .. } => Ok(BlobId::new(*drawn.blob_id())),
                         RelayMessage::Err { code, msg, .. } => {
+                            self.delete_tokens.refused(&drawn).await;
                             Err(TransportError::SendFailed(relay_error_text(code, &msg)))
                         }
                         _ => Err(TransportError::ProtocolError(
@@ -1333,17 +1387,25 @@ impl TransportAdapter for WebTransportAdapter {
         })
     }
 
-    /// Sends no DELETE and returns [`TransportError::no_delete_token`]: a
-    /// DELETE presents the token the blob's PUBLISH drew (ADR-004
-    /// operation 5), and this adapter holds none.
+    /// Deletes the blob at this node: one DELETE per delete token the blob's
+    /// PUBLISH drew (ADR-004 operation 5), as a `QuicClientFrame::Delete` on
+    /// WebTransport or a `ClientMessage::Delete` on WebSocket, through
+    /// [`DeleteTokens::delete`].
     ///
     /// # Errors
     ///
-    /// Always [`TransportError::NotSupported`].
-    fn delete(&self, _blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
-        // A DELETE proves a claim with the token the blob's PUBLISH drew
-        // (ADR-004 operation 5); this adapter draws and keeps none.
-        Box::pin(async { Err(TransportError::no_delete_token()) })
+    /// [`TransportError::no_delete_token`], sending nothing, when this
+    /// adapter holds no token for `blob_id`; [`TransportError::RelayRejected`]
+    /// when the node answers `ERR`; [`TransportError::NotConnected`] when no
+    /// transport is active.
+    fn delete(&self, blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
+        let blob_id = *blob_id.as_bytes();
+        let state = self.current_state();
+        Box::pin(async move {
+            self.delete_tokens
+                .delete(&blob_id, |proof| self.delete_request(state.clone(), proof))
+                .await
+        })
     }
 }
 
@@ -1494,6 +1556,25 @@ mod tests {
     // exercised in fallback.rs tests.
 
     // The following tests verify type-level properties.
+
+    /// `delete` of a blob the adapter holds no token for returns the typed
+    /// error before it reads the transport state, so a disconnected adapter
+    /// answers it too. Fails if `delete` sent or required a connection for a
+    /// blob it holds no token for.
+    #[test]
+    fn delete_without_a_token_sends_nothing() {
+        let adapter = WebTransportAdapter::new(
+            "wss://relay.example.com/scp/v1",
+            Arc::new(crate::delete_token::TestDeleteTokenStore::new()),
+        )
+        .unwrap();
+        let err =
+            futures::executor::block_on(adapter.delete(&BlobId::new([0xEE; 32]))).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            TransportError::no_delete_token().to_string()
+        );
+    }
 
     #[test]
     fn fallback_state_transitions_are_exhaustive() {

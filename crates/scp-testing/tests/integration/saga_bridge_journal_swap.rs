@@ -331,7 +331,10 @@ async fn journal_swap_runs_restore_and_replay_legs_over_real_journal() {
     );
     sup2.register_local_did(DID::from(creator_did)).await;
 
-    let bridge = CoreFields::with_supervisor(Arc::clone(&sup2));
+    let bridge = CoreFields::with_supervisor(
+        Arc::clone(&sup2),
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
+    );
     assert!(
         sup2.read_context_state(ctx_id).await.is_none(),
         "the context must be non-resident before the bridge restore entry runs"

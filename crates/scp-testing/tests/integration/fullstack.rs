@@ -882,6 +882,7 @@ async fn full_stack_relay_encrypted_roundtrip() {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .unwrap();
@@ -892,6 +893,7 @@ async fn full_stack_relay_encrypted_roundtrip() {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .unwrap();
@@ -1216,6 +1218,7 @@ async fn full_stack_relay_multiple_messages() {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .unwrap();
@@ -1223,6 +1226,7 @@ async fn full_stack_relay_multiple_messages() {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .unwrap();
@@ -1393,6 +1397,7 @@ async fn full_stack_relay_three_party() {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .unwrap();
@@ -1400,6 +1405,7 @@ async fn full_stack_relay_three_party() {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .unwrap();
@@ -1413,6 +1419,7 @@ async fn full_stack_relay_three_party() {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .unwrap();
@@ -1623,6 +1630,7 @@ async fn connect_relay(url: &str) -> NativeRelayAdapter {
         },
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .unwrap()

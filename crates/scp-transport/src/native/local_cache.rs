@@ -25,7 +25,8 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use super::storage::{
-    BlobStorage, LifetimeFilter, QueryCursor, StorageError, StoredBlob, StoredLifetime,
+    BlobStorage, ClaimRedemption, LifetimeFilter, QueryCursor, StorageError, StoredBlob,
+    StoredLifetime,
 };
 
 /// Clock function type for timestamp injection (testing).
@@ -231,6 +232,32 @@ impl<S: BlobStorage> BlobStorage for LocalBlobCache<S> {
 
     async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
         self.inner.set_branches(blob_id, branches).await
+    }
+
+    async fn add_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: [u8; 32],
+    ) -> Result<bool, StorageError> {
+        self.inner.add_delete_claim(blob_id, claim).await
+    }
+
+    async fn redeem_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: &[u8; 32],
+    ) -> Result<ClaimRedemption, StorageError> {
+        let redemption = self.inner.redeem_delete_claim(blob_id, claim).await?;
+        if redemption == ClaimRedemption::Deleted {
+            // The inner store deleted the blob with its last claim, so it
+            // leaves tracking as a `delete` does.
+            self.entries.lock().await.retain(|e| &e.blob_id != blob_id);
+        }
+        Ok(redemption)
+    }
+
+    async fn delete_claims(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError> {
+        self.inner.delete_claims(blob_id).await
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

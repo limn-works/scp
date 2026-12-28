@@ -31,6 +31,15 @@
 //! leaves no index entry of the blob it replaces, and a branch mark that
 //! round-trips and that `set_branches` rewrites.
 //!
+//! It checks the delete claims of ADR-004 operations 1 and 5: claims list
+//! in the order added; a duplicate, a 17th claim, and a claim on an absent,
+//! expired or retained blob are refused; a redemption removes one claim and
+//! deletes the blob with its last; two concurrent redemptions of one claim
+//! remove it once; and a store, a delete or a purge leaves the row it writes
+//! or drops with no claim. [`assert_claims_survive_reopen`] checks that a
+//! persistent backend keeps claims across closing and reopening its store;
+//! each persistent backend's conformance file calls it.
+//!
 //! See spec section 17.11 "Extension Points", subsection "Custom `BlobStore`
 //! Adapters", which lists the same tests.
 
@@ -1402,8 +1411,319 @@ macro_rules! blob_store_conformance {
                     "no record has that blob_id"
                 );
             }
+
+            /// The delete claims `store` lists for `blob_id`.
+            async fn claims_of<B: BlobStorage>(store: &B, blob_id: &[u8; 32]) -> Vec<[u8; 32]> {
+                store
+                    .delete_claims(blob_id)
+                    .await
+                    .expect("delete_claims should succeed")
+            }
+
+            /// Adds `claim` to `blob_id`; whether the store added it.
+            async fn add_claim<B: BlobStorage>(
+                store: &B,
+                blob_id: &[u8; 32],
+                claim: [u8; 32],
+            ) -> bool {
+                store
+                    .add_delete_claim(blob_id, claim)
+                    .await
+                    .expect("add_delete_claim should succeed")
+            }
+
+            /// Redeems `claim` against `blob_id`.
+            async fn redeem<B: BlobStorage>(
+                store: &B,
+                blob_id: &[u8; 32],
+                claim: &[u8; 32],
+            ) -> scp_transport::native::storage::ClaimRedemption {
+                store
+                    .redeem_delete_claim(blob_id, claim)
+                    .await
+                    .expect("redeem_delete_claim should succeed")
+            }
+
+            /// ADR-004 operation 1: claims list in the order they were added,
+            /// a claim the blob already holds is refused, and a blob holding
+            /// `MAX_DELETE_CLAIMS` (16) refuses a 17th; no refusal changes the
+            /// list.
+            #[tokio::test]
+            async fn claims_list_in_order_and_refuse_a_duplicate_and_a_seventeenth() {
+                use scp_transport::native::storage::MAX_DELETE_CLAIMS;
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let id = store_at(&store, &clock, base, [0xC1; 32], vec![0xC1; 8]).await;
+                // Descending bytes, so a backend that sorts its claims fails.
+                let claims: Vec<[u8; 32]> = (1..=16_u8).rev().map(|n| [n; 32]).collect();
+                assert_eq!(claims.len(), MAX_DELETE_CLAIMS);
+                assert!(add_claim(&store, &id, claims[0]).await);
+                assert!(add_claim(&store, &id, claims[1]).await);
+                assert!(
+                    !add_claim(&store, &id, claims[0]).await,
+                    "a held claim is refused"
+                );
+                assert_eq!(claims_of(&store, &id).await, claims[..2].to_vec());
+                for claim in &claims[2..] {
+                    assert!(add_claim(&store, &id, *claim).await);
+                }
+                assert_eq!(claims_of(&store, &id).await, claims);
+                assert!(
+                    !add_claim(&store, &id, [0xFF; 32]).await,
+                    "a blob holding 16 claims adds none"
+                );
+                assert_eq!(claims_of(&store, &id).await, claims);
+            }
+
+            /// ADR-004 operation 5: a claim the blob does not hold matches
+            /// nothing and changes nothing; redeeming one of two claims
+            /// removes it and keeps the blob; redeeming the last deletes the
+            /// blob, after which the claim matches nothing.
+            #[tokio::test]
+            async fn redemption_removes_one_claim_and_deletes_with_the_last() {
+                use scp_transport::native::storage::ClaimRedemption;
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let id = store_at(&store, &clock, base, [0xC2; 32], vec![0xC2; 8]).await;
+                let (first, second) = ([0x11; 32], [0x22; 32]);
+                assert!(add_claim(&store, &id, first).await);
+                assert!(add_claim(&store, &id, second).await);
+                assert_eq!(
+                    redeem(&store, &id, &[0x33; 32]).await,
+                    ClaimRedemption::NoMatch
+                );
+                assert_eq!(claims_of(&store, &id).await, vec![first, second]);
+                assert_eq!(redeem(&store, &id, &first).await, ClaimRedemption::Removed);
+                assert!(
+                    store.get(&id).await.expect("get should succeed").is_some(),
+                    "a claim remains, so the blob stays"
+                );
+                assert_eq!(claims_of(&store, &id).await, vec![second]);
+                assert_eq!(redeem(&store, &id, &second).await, ClaimRedemption::Deleted);
+                assert!(
+                    store.get(&id).await.expect("get should succeed").is_none(),
+                    "the last claim deletes the blob"
+                );
+                assert!(
+                    queried(
+                        &store,
+                        &[0xC2; 32],
+                        scp_transport::native::storage::QueryCursor::All
+                    )
+                    .await
+                    .is_empty(),
+                    "the deleted blob leaves no index entry"
+                );
+                assert!(claims_of(&store, &id).await.is_empty());
+                assert_eq!(redeem(&store, &id, &second).await, ClaimRedemption::NoMatch);
+            }
+
+            /// ADR-004 operation 5, "two `DELETE`s that present the same
+            /// token remove one claim": of two concurrent redemptions of one
+            /// claim, one removes it and the other matches nothing.
+            #[tokio::test]
+            async fn concurrent_redemptions_of_one_claim_remove_it_once() {
+                use scp_transport::native::storage::ClaimRedemption;
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let id = store_at(&store, &clock, base, [0xC3; 32], vec![0xC3; 8]).await;
+                let (raced, kept) = ([0x44; 32], [0x55; 32]);
+                assert!(add_claim(&store, &id, raced).await);
+                assert!(add_claim(&store, &id, kept).await);
+                let mut outcomes: [ClaimRedemption; 2] =
+                    tokio::join!(redeem(&store, &id, &raced), redeem(&store, &id, &raced)).into();
+                outcomes.sort_by_key(|outcome| *outcome == ClaimRedemption::Removed);
+                assert_eq!(
+                    outcomes,
+                    [ClaimRedemption::NoMatch, ClaimRedemption::Removed]
+                );
+                assert_eq!(claims_of(&store, &id).await, vec![kept]);
+            }
+
+            /// ADR-004 operation 1: a `retain` write leaves no claim, so a
+            /// retained record accepts none and no redemption deletes it;
+            /// an absent blob accepts none and matches nothing.
+            #[tokio::test]
+            async fn retained_and_absent_rows_hold_no_claim() {
+                use scp_transport::native::storage::{ClaimRedemption, StoredLifetime};
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let retained = store_lifetime(
+                    &store,
+                    &clock,
+                    base,
+                    [0xC4; 32],
+                    StoredLifetime::Retained {
+                        admission: 1,
+                        branches: 0,
+                    },
+                    vec![0xC4; 8],
+                )
+                .await;
+                let absent = [0xC5; 32];
+                for id in [retained, absent] {
+                    assert!(!add_claim(&store, &id, [0x66; 32]).await);
+                    assert!(claims_of(&store, &id).await.is_empty());
+                    assert_eq!(
+                        redeem(&store, &id, &[0x66; 32]).await,
+                        ClaimRedemption::NoMatch
+                    );
+                }
+                assert!(
+                    store
+                        .get(&retained)
+                        .await
+                        .expect("get should succeed")
+                        .is_some(),
+                    "no redemption deletes a retained record"
+                );
+                assert!(
+                    store
+                        .get(&absent)
+                        .await
+                        .expect("get should succeed")
+                        .is_none(),
+                    "a refused claim stores no blob"
+                );
+            }
+
+            /// A claim belongs to the row it was added to: a store over the
+            /// row writes it with no claim, so the old claim matches
+            /// nothing and the new row stays.
+            #[tokio::test]
+            async fn store_over_a_row_clears_its_claims() {
+                use scp_transport::native::storage::ClaimRedemption;
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let id = store_at(&store, &clock, base, [0xC6; 32], vec![0xC6; 8]).await;
+                assert!(add_claim(&store, &id, [0x77; 32]).await);
+                store_at(&store, &clock, base + 1, [0xC6; 32], vec![0xC6; 8]).await;
+                assert!(claims_of(&store, &id).await.is_empty());
+                assert_eq!(
+                    redeem(&store, &id, &[0x77; 32]).await,
+                    ClaimRedemption::NoMatch
+                );
+                assert!(store.get(&id).await.expect("get should succeed").is_some());
+            }
+
+            /// An expired blob accepts no claim and matches none, and a
+            /// purge drops its claims with it: the same `blob_id` stored
+            /// again lists none, and the old claim matches nothing.
+            #[tokio::test]
+            async fn purge_of_an_expired_row_drops_its_claims() {
+                use scp_transport::native::storage::ClaimRedemption;
+                let (store, clock) = $factory;
+                let base = clock.load(Ordering::Relaxed);
+                let id = store_at(&store, &clock, base, [0xC7; 32], vec![0xC7; 8]).await;
+                assert!(add_claim(&store, &id, [0x88; 32]).await);
+                clock.store(base + 3600, Ordering::Relaxed);
+                assert!(
+                    !add_claim(&store, &id, [0x99; 32]).await,
+                    "an expired blob accepts no claim"
+                );
+                assert!(claims_of(&store, &id).await.is_empty());
+                assert_eq!(
+                    redeem(&store, &id, &[0x88; 32]).await,
+                    ClaimRedemption::NoMatch
+                );
+                assert!(
+                    store.purge_expired().await.expect("purge should succeed") >= 1,
+                    "the purge drops the expired blob"
+                );
+                store_at(&store, &clock, base + 3601, [0xC7; 32], vec![0xC7; 8]).await;
+                assert!(claims_of(&store, &id).await.is_empty());
+                assert_eq!(
+                    redeem(&store, &id, &[0x88; 32]).await,
+                    ClaimRedemption::NoMatch
+                );
+            }
         }
     };
+}
+
+/// Checks that a persistent backend keeps delete claims across closing and
+/// reopening its store (ADR-004 operation 1, story SCP-343 criterion 4).
+///
+/// `store` gets a TTL blob with two claims, `reopen` drops it and opens the
+/// store again over the same file, database or bucket, and the reopened
+/// store lists both claims in order, redeems the first keeping the blob,
+/// and, reopened once more, redeems the second deleting it.
+///
+/// # Panics
+///
+/// Panics when an operation fails or the reopened store answers otherwise.
+#[allow(clippy::expect_used, clippy::panic)]
+pub async fn assert_claims_survive_reopen<B, F, Fut>(store: B, mut reopen: F)
+where
+    B: scp_transport::native::storage::BlobStorage,
+    F: FnMut(B) -> Fut,
+    Fut: std::future::Future<Output = B>,
+{
+    use scp_transport::native::storage::{ClaimRedemption, StoredLifetime};
+    use sha2::{Digest, Sha256};
+
+    let data = b"claims survive a reopen".to_vec();
+    let blob_id: [u8; 32] = Sha256::digest(&data).into();
+    let (first, second) = ([0x5A; 32], [0x3C; 32]);
+    store
+        .store([0xC8; 32], blob_id, None, StoredLifetime::Ttl(3600), data)
+        .await
+        .expect("store should succeed");
+    for claim in [first, second] {
+        assert!(
+            store
+                .add_delete_claim(&blob_id, claim)
+                .await
+                .expect("add_delete_claim should succeed")
+        );
+    }
+    let store = reopen(store).await;
+    assert_eq!(
+        store
+            .delete_claims(&blob_id)
+            .await
+            .expect("delete_claims should succeed"),
+        vec![first, second],
+        "the reopened store lists the claims in order"
+    );
+    assert_eq!(
+        store
+            .redeem_delete_claim(&blob_id, &first)
+            .await
+            .expect("redeem_delete_claim should succeed"),
+        ClaimRedemption::Removed
+    );
+    assert!(
+        store
+            .get(&blob_id)
+            .await
+            .expect("get should succeed")
+            .is_some()
+    );
+    let store = reopen(store).await;
+    assert_eq!(
+        store
+            .delete_claims(&blob_id)
+            .await
+            .expect("delete_claims should succeed"),
+        vec![second],
+        "the redemption persisted"
+    );
+    assert_eq!(
+        store
+            .redeem_delete_claim(&blob_id, &second)
+            .await
+            .expect("redeem_delete_claim should succeed"),
+        ClaimRedemption::Deleted
+    );
+    assert!(
+        store
+            .get(&blob_id)
+            .await
+            .expect("get should succeed")
+            .is_none(),
+        "the last claim deleted the blob"
+    );
 }
 
 /// Helper functions used by the conformance test macro.

@@ -330,6 +330,7 @@ async fn native_relay_adapter_roundtrip_through_relay() {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .expect("NativeRelayAdapter should connect");
@@ -404,6 +405,7 @@ async fn sender_key_encrypt_relay_decrypt_roundtrip() {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .expect("connect");

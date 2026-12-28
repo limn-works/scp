@@ -110,6 +110,12 @@ pub enum TransportError {
         /// Why the page failed.
         reason: String,
     },
+
+    /// The [`DeleteTokenStore`](crate::delete_token::DeleteTokenStore) that
+    /// keeps a PUBLISH's `delete_token` failed (ADR-004 operation 1). The
+    /// message names no token byte.
+    #[error("delete token store failed: {0}")]
+    DeleteTokenStore(String),
 }
 
 impl TransportError {
@@ -117,10 +123,10 @@ impl TransportError {
     ///
     /// A DELETE carries the `delete_token` whose hash the blob's PUBLISH
     /// carried (ADR-004 operation 5); an adapter that holds no token for the
-    /// blob sends no DELETE and returns this typed error.
+    /// blob at its node, because it did not publish the blob there or the
+    /// blob's TTL ended, sends no DELETE and returns this typed error.
     #[must_use]
     pub fn no_delete_token() -> Self {
-        // Stub — see SCP-343
         Self::NotSupported("this adapter holds no delete token for the blob".to_owned())
     }
 }

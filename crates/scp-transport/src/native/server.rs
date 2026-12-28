@@ -1176,17 +1176,19 @@ async fn handle_client_message(
             routing_id,
             recipient_hint,
             lifetime,
-            delete_token_hash: _,
+            delete_token_hash,
             write_key,
             blob,
         } => {
-            // Stub — see SCP-343: the node stores no delete claim, so the blob stays until its TTL ends.
             handle_publish(
                 ref_id.clone(),
                 *routing_id,
                 *recipient_hint,
                 *lifetime,
-                *write_key,
+                public_records::DeletionKeys {
+                    write_key: *write_key,
+                    delete_token_hash: *delete_token_hash,
+                },
                 blob,
                 ip,
                 tx,
@@ -1362,7 +1364,7 @@ async fn handle_publish(
     routing_id: [u8; 32],
     recipient_hint: Option<[u8; 32]>,
     lifetime: BlobLifetime,
-    write_key: Option<[u8; 32]>,
+    keys: public_records::DeletionKeys,
     blob: &[u8],
     ip: IpAddr,
     tx: &mpsc::Sender<RelayMessage>,
@@ -1424,7 +1426,7 @@ async fn handle_publish(
         routing_id,
         recipient_hint,
         lifetime,
-        write_key.as_ref(),
+        keys,
         blob,
     )
     .await
@@ -2152,10 +2154,36 @@ mod tests {
         }
     }
 
+    /// A WebSocket client of the node under test.
+    struct WsWire {
+        sink: Sink,
+        stream: Stream,
+    }
+
+    #[async_trait::async_trait]
+    impl public_records::delete_cases::Wire for WsWire {
+        async fn send(&mut self, msg: ClientMessage) -> RelayMessage {
+            send_msg(&mut self.sink, &msg).await;
+            recv_msg(&mut self.stream).await
+        }
+    }
+
+    /// Story SCP-343 criteria 3 to 5 through the WebSocket handler. Fails if
+    /// the WebSocket PUBLISH dropped `delete_token_hash` or its DELETE did
+    /// not go through the shared claim check.
     #[tokio::test]
-    /// ADR-004 operation 5 on a node that stores no delete claim: a token
-    /// DELETE of a stored blob is `4043`, a write-key DELETE is `4043`, the
-    /// blob stays, and the page that serves it carries `count` 1.
+    async fn websocket_delete_meets_every_claim_case() {
+        let storage = Arc::new(BlobStorageBackend::in_memory());
+        let addr = start_test_server_with_storage(Arc::clone(&storage)).await;
+        let (sink, stream) = connect_client(addr).await;
+        let mut wire = WsWire { sink, stream };
+        public_records::delete_cases::run(storage.as_ref(), &mut wire).await;
+    }
+
+    #[tokio::test]
+    /// ADR-004 operation 5 for a blob published without `delete_token_hash`:
+    /// a token DELETE is `4043`, a write-key DELETE is `4043` (no write-key
+    /// guard), the blob stays, and the page that serves it carries `count` 1.
     async fn delete_without_a_matching_claim_is_4043_and_keeps_the_blob() {
         let addr = start_test_server().await;
         let routing_id = [0xEE; 32];

@@ -13,7 +13,7 @@ use scp_platform::in_memory::InMemoryStorage;
 
 #[test]
 fn the_instance_table_opens_callback_custody_records() -> Result<(), CallbackIdentityError> {
-    let core = CoreFields::new();
+    let core = CoreFields::new(scp_testing::delete_tokens::MemoryDeleteTokenStore::shared());
     let first = create_records(core.custody_namespaces(), Some(InMemoryStorage::new()))?;
     let second = create_records(core.custody_namespaces(), Some(InMemoryStorage::new()))?;
     assert_ne!(

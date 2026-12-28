@@ -30,6 +30,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use super::dtls::AsyncDtlsSession;
+use crate::delete_token::{DeleteAnswer, DeleteTokenStore, DeleteTokens};
 use crate::error::TransportError;
 use crate::traits::{BlobId, RoutingId, SubscriptionStream, TransportAdapter};
 use scp_relay_client::relay_error_text;
@@ -66,7 +67,7 @@ pub const RECOMMENDED_MAX_BLOB_SIZE: usize = 1024;
 /// ```rust,ignore
 /// use scp_transport::udp::UdpDtlsAdapter;
 ///
-/// let adapter = UdpDtlsAdapter::new("192.168.1.100:9443".parse().unwrap());
+/// let adapter = UdpDtlsAdapter::new("192.168.1.100:9443".parse().unwrap(), delete_tokens)?;
 /// adapter.connect().await?;
 ///
 /// // Poll for messages (no subscribe -- constrained devices poll).
@@ -82,6 +83,10 @@ pub struct UdpDtlsAdapter {
     /// The async DTLS session, established during [`connect`](Self::connect).
     /// `None` before the DTLS handshake completes.
     dtls_session: Arc<Mutex<Option<AsyncDtlsSession>>>,
+
+    /// The delete token of each PUBLISH this adapter sent, by `blob_id`, at
+    /// its node (ADR-004 operations 1 and 5).
+    delete_tokens: DeleteTokens,
 }
 
 impl std::fmt::Debug for UdpDtlsAdapter {
@@ -96,11 +101,19 @@ impl UdpDtlsAdapter {
     /// The DTLS session is not established until [`connect`](Self::connect) is
     /// called (or lazily on the first operation).
     ///
+    /// `delete_tokens` keeps the delete token every PUBLISH draws until the
+    /// blob's TTL ends, under the node `udp://{relay_addr}` (ADR-004
+    /// operations 1 and 5); its production implementation persists in the
+    /// instance's storage.
+    ///
     /// # Errors
     ///
     /// Returns [`TransportError::ConnectionFailed`] if the OpenSSL DTLS context
     /// cannot be initialized.
-    pub fn new(relay_addr: SocketAddr) -> Result<Self, TransportError> {
+    pub fn new(
+        relay_addr: SocketAddr,
+        delete_tokens: Arc<dyn DeleteTokenStore>,
+    ) -> Result<Self, TransportError> {
         let ssl_ctx = build_dtls_context().map_err(|e| {
             TransportError::ConnectionFailed(format!("failed to build DTLS context: {e}"))
         })?;
@@ -109,6 +122,7 @@ impl UdpDtlsAdapter {
             relay_addr,
             ssl_ctx,
             dtls_session: Arc::new(Mutex::new(None)),
+            delete_tokens: DeleteTokens::new(delete_tokens, format!("udp://{relay_addr}")),
         })
     }
 
@@ -200,6 +214,23 @@ impl UdpDtlsAdapter {
 
         Ok(response)
     }
+
+    /// Sends one ADR-004 `DELETE` datagram under `proof` and returns the
+    /// node's answer.
+    async fn delete_request(
+        &self,
+        proof: scp_relay_client::DeleteProof,
+    ) -> Result<DeleteAnswer, TransportError> {
+        let msg = ClientMessage::Delete {
+            ref_id: None,
+            proof,
+        };
+        Ok(match self.send_request(&msg).await? {
+            RelayMessage::Ok { .. } => DeleteAnswer::Ok,
+            RelayMessage::Err { code, msg, .. } => DeleteAnswer::Err { code, msg },
+            _ => DeleteAnswer::Unexpected,
+        })
+    }
 }
 
 impl TransportAdapter for UdpDtlsAdapter {
@@ -208,7 +239,9 @@ impl TransportAdapter for UdpDtlsAdapter {
     /// Extracts `routing_id`, `recipient_hint`, and `blob_ttl` from the
     /// [`OuterEnvelope`], serializes the entire envelope as the blob payload,
     /// and sends a PUBLISH datagram to the relay using the ADR-004 `MessagePack`
-    /// wire format.
+    /// wire format. Each PUBLISH draws a fresh delete token, keeps it before
+    /// sending, and carries its `delete_token_hash` (ADR-004 operation 1); a
+    /// PUBLISH the node refuses drops its token.
     ///
     /// Returns the [`BlobId`] (SHA-256 hash of the blob) assigned by the relay.
     fn send(&self, envelope: &OuterEnvelope) -> BoxFuture<'_, Result<BlobId, TransportError>> {
@@ -247,16 +280,20 @@ impl TransportAdapter for UdpDtlsAdapter {
                 );
             }
 
-            let blob_ttl = scp_relay_client::PublishTtl::new(blob_ttl)
+            let ttl = scp_relay_client::PublishTtl::new(blob_ttl)
                 .map_err(|e| TransportError::SendFailed(e.to_string()))?;
+            if !self.is_connected().await {
+                return Err(TransportError::NotConnected);
+            }
+            let drawn = self.delete_tokens.draw(&blob, blob_ttl).await?;
 
             let msg = ClientMessage::Publish {
                 ref_id: None,
                 routing_id,
                 recipient_hint,
-                lifetime: scp_relay_client::BlobLifetime::Ttl(blob_ttl),
+                lifetime: scp_relay_client::BlobLifetime::Ttl(ttl),
                 blob,
-                delete_token_hash: None,
+                delete_token_hash: Some(drawn.hash()),
                 write_key: None,
             };
 
@@ -266,8 +303,9 @@ impl TransportAdapter for UdpDtlsAdapter {
                 RelayMessage::Ok {
                     blob_id: Some(id), ..
                 } => Ok(BlobId::new(id)),
-                RelayMessage::Ok { blob_id: None, .. } => Ok(BlobId::from_sha256(&routing_id_vec)),
+                RelayMessage::Ok { blob_id: None, .. } => Ok(BlobId::new(*drawn.blob_id())),
                 RelayMessage::Err { code, msg, .. } => {
+                    self.delete_tokens.refused(&drawn).await;
                     Err(TransportError::SendFailed(relay_error_text(code, &msg)))
                 }
                 _ => Err(TransportError::ProtocolError(
@@ -373,17 +411,22 @@ impl TransportAdapter for UdpDtlsAdapter {
         })
     }
 
-    /// Sends no DELETE and returns [`TransportError::no_delete_token`]: a
-    /// DELETE presents the token the blob's PUBLISH drew (ADR-004
-    /// operation 5), and this adapter holds none.
+    /// Deletes the blob at this node: one DELETE datagram per delete token
+    /// the blob's PUBLISH drew (ADR-004 operation 5), through
+    /// [`DeleteTokens::delete`].
     ///
     /// # Errors
     ///
-    /// Always [`TransportError::NotSupported`].
-    fn delete(&self, _blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
-        // A DELETE proves a claim with the token the blob's PUBLISH drew
-        // (ADR-004 operation 5); this adapter draws and keeps none.
-        Box::pin(async { Err(TransportError::no_delete_token()) })
+    /// [`TransportError::no_delete_token`], sending nothing, when this
+    /// adapter holds no token for `blob_id`; [`TransportError::RelayRejected`]
+    /// when the node answers `ERR`.
+    fn delete(&self, blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
+        let blob_id = *blob_id.as_bytes();
+        Box::pin(async move {
+            self.delete_tokens
+                .delete(&blob_id, |proof| self.delete_request(proof))
+                .await
+        })
     }
 }
 
@@ -466,17 +509,100 @@ fn build_dtls_context() -> Result<SslContext, openssl::error::ErrorStack> {
 mod tests {
     use super::*;
 
+    /// A fresh in-process token store for one adapter under test.
+    fn test_store() -> Arc<dyn DeleteTokenStore> {
+        Arc::new(crate::delete_token::TestDeleteTokenStore::new())
+    }
+
+    /// An adapter connected to a loopback UDP/DTLS listener, the listener's
+    /// storage and shutdown handle. The handshake retries with a short read
+    /// timeout, because the listener drops the first `ClientHello` and a
+    /// parallel test run can misroute a retransmission (see the listener's
+    /// own test client).
+    async fn connected(
+        store: Arc<dyn DeleteTokenStore>,
+    ) -> (
+        UdpDtlsAdapter,
+        Arc<crate::native::storage::InMemoryBlobStorage>,
+        super::super::listener::UdpDtlsShutdownHandle,
+    ) {
+        use std::time::Duration;
+
+        use super::super::listener::{UdpDtlsListener, UdpDtlsListenerConfig};
+
+        let storage = Arc::new(crate::native::storage::InMemoryBlobStorage::new());
+        let listener = UdpDtlsListener::new(
+            UdpDtlsListenerConfig {
+                bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                ..UdpDtlsListenerConfig::default()
+            },
+            crate::native::server::RelayConfig::defaults(crate::relay::push_gate::test_relay_url()),
+            Arc::clone(&storage),
+            crate::relay::rate_limit::PublishRateLimiter::new(100),
+            crate::relay::rate_limit::new_connection_tracker(),
+        )
+        .unwrap();
+        let (handle, addr) = listener.start().await.unwrap();
+        let adapter = UdpDtlsAdapter::new(addr, store).unwrap();
+        for attempt in 0..8u32 {
+            let handshake = AsyncDtlsSession::connect_with_timeout(
+                adapter.ssl_ctx.clone(),
+                addr,
+                Duration::from_millis(1500),
+            );
+            if let Ok(Ok(session)) = tokio::time::timeout(Duration::from_secs(4), handshake).await {
+                *adapter.dtls_session.lock().await = Some(session);
+                return (adapter, storage, handle);
+            }
+            tokio::time::sleep(Duration::from_millis(50u64 << attempt.min(4))).await;
+        }
+        panic!("DTLS handshake failed after 8 attempts")
+    }
+
+    /// A PUBLISH carries the hash of the token the adapter keeps, and a
+    /// DELETE datagram presenting it gets `OK`: the blob is gone and the
+    /// token is dropped. Fails if the PUBLISH sent no hash, the DELETE
+    /// carried another token, or the token outlived its `OK`.
+    #[tokio::test]
+    async fn publish_then_delete_gets_ok_and_drops_the_token() {
+        use crate::native::storage::BlobStorage;
+
+        let store = Arc::new(crate::delete_token::TestDeleteTokenStore::new());
+        let (adapter, storage, handle) =
+            connected(Arc::clone(&store) as Arc<dyn DeleteTokenStore>).await;
+        let node = format!("udp://{}", adapter.relay_addr());
+
+        let envelope =
+            scp_protocol::envelope::create_outer_envelope(&[0x6E; 32], None, 3600, vec![4, 5, 6])
+                .unwrap();
+        let blob_id = adapter.send(&envelope).await.unwrap();
+        let held = store.tokens(&node, blob_id.as_bytes());
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            storage.delete_claims(blob_id.as_bytes()).await.unwrap(),
+            vec![crate::delete_token::delete_token_hash(
+                blob_id.as_bytes(),
+                held[0].expose()
+            )]
+        );
+
+        adapter.delete(&blob_id).await.unwrap();
+        assert!(storage.get(blob_id.as_bytes()).await.unwrap().is_none());
+        assert!(store.tokens(&node, blob_id.as_bytes()).is_empty());
+        handle.shutdown();
+    }
+
     #[test]
     fn udp_dtls_adapter_creation_succeeds() {
         let addr: SocketAddr = "127.0.0.1:9443".parse().unwrap();
-        let adapter = UdpDtlsAdapter::new(addr);
+        let adapter = UdpDtlsAdapter::new(addr, test_store());
         assert!(adapter.is_ok());
     }
 
     #[tokio::test]
     async fn subscribe_returns_not_supported() {
         let addr: SocketAddr = "127.0.0.1:9443".parse().unwrap();
-        let adapter = UdpDtlsAdapter::new(addr).unwrap();
+        let adapter = UdpDtlsAdapter::new(addr, test_store()).unwrap();
         let routing_id = RoutingId::new([0xAA; 32]);
 
         let result = adapter.subscribe(&routing_id, None).await;
@@ -500,7 +626,7 @@ mod tests {
     #[tokio::test]
     async fn unsubscribe_returns_not_supported() {
         let addr: SocketAddr = "127.0.0.1:9443".parse().unwrap();
-        let adapter = UdpDtlsAdapter::new(addr).unwrap();
+        let adapter = UdpDtlsAdapter::new(addr, test_store()).unwrap();
         let routing_id = RoutingId::new([0xBB; 32]);
 
         let result = adapter.unsubscribe(&routing_id).await;
@@ -517,7 +643,7 @@ mod tests {
     #[tokio::test]
     async fn send_fails_when_not_connected() {
         let addr: SocketAddr = "127.0.0.1:9443".parse().unwrap();
-        let adapter = UdpDtlsAdapter::new(addr).unwrap();
+        let adapter = UdpDtlsAdapter::new(addr, test_store()).unwrap();
 
         // Build a minimal outer envelope for testing.
         let envelope = OuterEnvelope {
@@ -541,7 +667,7 @@ mod tests {
     #[tokio::test]
     async fn query_fails_when_not_connected() {
         let addr: SocketAddr = "127.0.0.1:9443".parse().unwrap();
-        let adapter = UdpDtlsAdapter::new(addr).unwrap();
+        let adapter = UdpDtlsAdapter::new(addr, test_store()).unwrap();
         let routing_id = RoutingId::new([0xDD; 32]);
 
         let result = adapter.query(&routing_id, None).await;
@@ -557,7 +683,7 @@ mod tests {
     #[tokio::test]
     async fn delete_without_a_token_is_refused_before_sending() {
         let addr: SocketAddr = "127.0.0.1:9443".parse().unwrap();
-        let adapter = UdpDtlsAdapter::new(addr).unwrap();
+        let adapter = UdpDtlsAdapter::new(addr, test_store()).unwrap();
         let blob_id = BlobId::new([0xEE; 32]);
 
         let result = adapter.delete(&blob_id).await;
@@ -570,7 +696,7 @@ mod tests {
     #[tokio::test]
     async fn is_connected_false_before_connect() {
         let addr: SocketAddr = "127.0.0.1:9443".parse().unwrap();
-        let adapter = UdpDtlsAdapter::new(addr).unwrap();
+        let adapter = UdpDtlsAdapter::new(addr, test_store()).unwrap();
         assert!(!adapter.is_connected().await);
     }
 

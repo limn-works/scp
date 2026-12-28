@@ -12,9 +12,11 @@
 //!   derivation, makes the kind refusals of §9.10.12, and hands a retained
 //!   record to the node's [`PublicRecordStore`] and every other blob to its
 //!   TTL path.
-//! - [`query_blobs`] and [`delete_blob`] serve QUERY and DELETE, refusing a
-//!   DELETE of a retained record with `4041` and every other DELETE with
-//!   `4043`, because the node stores no delete claim and no write-key guard
+//! - [`query_blobs`] and [`delete_blob`] serve QUERY and DELETE. A token
+//!   DELETE removes the delete claim its token proves and deletes the blob
+//!   with its last claim; a DELETE of a retained record gets `4041`, and a
+//!   DELETE at a `KeyPackage` routing ID, a write-key DELETE (the node installs
+//!   no write-key guard) and a token that proves no claim get `4043`
 //!   (ADR-004 operation 5).
 //!
 //! A server built with [`PublicRecords::Refused`] stores no retained record:
@@ -34,8 +36,10 @@ use scp_relay_client::{
 };
 
 use super::storage::{
-    BlobStorage, LifetimeFilter, QueryCursor, StorageError, StoredBlob, StoredLifetime,
+    BlobStorage, ClaimRedemption, LifetimeFilter, QueryCursor, StorageError, StoredBlob,
+    StoredLifetime,
 };
+use crate::delete_token::delete_token_hash;
 use crate::relay::push_gate::LiveRelayUrl;
 use crate::relay::rate_limit::PublishRateLimiter;
 
@@ -207,6 +211,34 @@ impl fmt::Debug for PublicRecords {
     }
 }
 
+/// What a PUBLISH says about who may delete it (ADR-004 operation 1).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeletionKeys {
+    /// The PUBLISH's `write_key`.
+    pub write_key: Option<[u8; 32]>,
+    /// The PUBLISH's `delete_token_hash`: the delete claim its publisher
+    /// holds the token of.
+    pub delete_token_hash: Option<[u8; 32]>,
+}
+
+// The write key deletes every blob at its routing id, so no log prints it.
+impl fmt::Debug for DeletionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeletionKeys")
+            .field("write_key", &self.write_key.map(|_| "<redacted>"))
+            .field("delete_token_hash", &self.delete_token_hash)
+            .finish()
+    }
+}
+
+impl DeletionKeys {
+    /// A PUBLISH that carries neither key.
+    pub const NONE: Self = Self {
+        write_key: None,
+        delete_token_hash: None,
+    };
+}
+
 /// Admits and stores one PUBLISH (§9.10.12).
 ///
 /// The blob's kind is the kind whose version byte opens it and whose routing
@@ -220,9 +252,11 @@ impl fmt::Debug for PublicRecords {
 ///
 /// A PUBLISH carrying `write_key` is refused with `4043` before any of
 /// those, because the node installs no write-key guard (ADR-004 operation
-/// 1). The node stores no delete claim for a `delete_token_hash`, so the
-/// blob stays until its TTL ends (ADR-004 operation 5); the caller passes
-/// no hash here.
+/// 1). On the TTL path a `delete_token_hash` becomes one of the blob's
+/// delete claims, up to [`MAX_DELETE_CLAIMS`](super::storage::MAX_DELETE_CLAIMS);
+/// a PUBLISH of a blob the node already stores under a TTL adds its claim
+/// and changes nothing else, and is answered with the stored blob. A
+/// retained write stores no claim, so no DELETE removes it.
 ///
 /// # Errors
 ///
@@ -233,10 +267,10 @@ pub async fn admit_publish<S: BlobStorage>(
     routing_id: [u8; 32],
     recipient_hint: Option<[u8; 32]>,
     lifetime: BlobLifetime,
-    write_key: Option<&[u8; 32]>,
+    keys: DeletionKeys,
     blob: &[u8],
 ) -> Result<StoredBlob, PublicRecordRefusal> {
-    if write_key.is_some() {
+    if keys.write_key.is_some() {
         // Stub — see SCP-373
         return Err(PublicRecordRefusal::new(
             code::DELETE_UNAUTHORIZED,
@@ -289,6 +323,14 @@ pub async fn admit_publish<S: BlobStorage>(
                 }
                 None => {}
             }
+            let held = storage
+                .get(&blob_id)
+                .await
+                .map_err(|e| PublicRecordRefusal::storage("reading the blob", &e))?;
+            if let Some(held) = held.filter(|held| !held.lifetime.is_retained()) {
+                add_claim(storage, &blob_id, keys).await?;
+                return Ok(held);
+            }
             let publish = TtlPublish {
                 routing_id,
                 recipient_hint,
@@ -296,8 +338,8 @@ pub async fn admit_publish<S: BlobStorage>(
                 ttl: ttl.secs(),
                 blob: blob.to_vec(),
             };
-            match records {
-                PublicRecords::Store(store) => store.store_ttl(storage, publish).await,
+            let stored = match records {
+                PublicRecords::Store(store) => store.store_ttl(storage, publish).await?,
                 PublicRecords::Refused => {
                     refuse_retained_copy(storage, &publish.blob_id).await?;
                     storage
@@ -309,11 +351,30 @@ pub async fn admit_publish<S: BlobStorage>(
                             publish.blob,
                         )
                         .await
-                        .map_err(|e| PublicRecordRefusal::storage("storing the blob", &e))
+                        .map_err(|e| PublicRecordRefusal::storage("storing the blob", &e))?
                 }
-            }
+            };
+            add_claim(storage, &blob_id, keys).await?;
+            Ok(stored)
         }
     }
+}
+
+/// Adds the PUBLISH's `delete_token_hash`, if any, to the delete claims of
+/// the TTL blob `blob_id`. A blob at its claim cap adds none and the PUBLISH
+/// is still answered `OK` (ADR-004 operation 1).
+async fn add_claim<S: BlobStorage>(
+    storage: &S,
+    blob_id: &[u8; 32],
+    keys: DeletionKeys,
+) -> Result<(), PublicRecordRefusal> {
+    if let Some(claim) = keys.delete_token_hash {
+        storage
+            .add_delete_claim(blob_id, claim)
+            .await
+            .map_err(|e| PublicRecordRefusal::storage("storing the delete claim", &e))?;
+    }
+    Ok(())
 }
 
 /// The `ERR` every transport answers a client frame with when the frame did
@@ -426,17 +487,22 @@ pub async fn query_blobs<S: BlobStorage + ?Sized>(
 }
 
 /// Serves one DELETE under its [`DeleteProof`] (ADR-004 operation 5): the
-/// per-IP publish budget first, then the proof.
+/// per-IP publish budget first, then the proof. Every transport's DELETE
+/// handler calls it, and no handler deletes a blob otherwise.
 ///
-/// The node stores no delete claim and no write-key guard, so no proof
-/// matches one and the node deletes nothing: a write-key DELETE gets
-/// `4043`; a token DELETE gets `4041` for a retained record and `4043`
-/// otherwise, a blob the node does not store included.
+/// A token DELETE computes `SHA-256("scp-relay-delete-v1:" || blob_id ||
+/// delete_token)` and removes the matching delete claim, and the blob goes
+/// with its last claim. It gets `4041` for a retained record, and `4043`,
+/// changing nothing, for a blob the node does not store, a blob at a
+/// `KeyPackage` routing ID (§10.7.1 **No DELETE at that routing ID**: the
+/// stored blob is a `KeyPackage` set whose subject derives its routing ID),
+/// or a token that proves no claim. A write-key DELETE gets `4043`, because
+/// the node installs no write-key guard.
 ///
 /// # Errors
 ///
-/// `4020` over budget, `4041` for a retained record, `4043` for every other
-/// DELETE, or `5000` when storage fails while reading the blob.
+/// `4020` over budget, `4041` for a retained record, `4043` for every
+/// other refusal, or `5000` when storage fails.
 pub async fn delete_blob<S: BlobStorage>(
     storage: &S,
     proof: &DeleteProof,
@@ -457,22 +523,229 @@ pub async fn delete_blob<S: BlobStorage>(
                 "the routing id carries no write-key guard",
             ))
         }
-        DeleteProof::Token { blob_id, .. } => {
+        DeleteProof::Token {
+            blob_id,
+            delete_token,
+        } => {
+            let unauthorized = || {
+                PublicRecordRefusal::new(
+                    code::DELETE_UNAUTHORIZED,
+                    "no delete claim of a stored blob matches the token",
+                )
+            };
             let held = storage
                 .get(blob_id)
                 .await
                 .map_err(|e| PublicRecordRefusal::storage("reading the blob", &e))?;
-            if held.is_some_and(|held| held.lifetime.is_retained()) {
+            let Some(held) = held else {
+                return Err(unauthorized());
+            };
+            if held.lifetime.is_retained() {
                 return Err(PublicRecordRefusal::new(
                     code::RETAINED_RECORD,
                     "the blob is a retained record",
                 ));
             }
-            // Stub — see SCP-343
-            Err(PublicRecordRefusal::new(
-                code::DELETE_UNAUTHORIZED,
-                "no delete claim of a stored blob matches the token",
-            ))
+            if classify_node_record(&held.routing_id, &held.blob)
+                == Some(NodeRecordKind::KeyPackageSet)
+            {
+                // The same text as every other 4043, so only a holder of a
+                // matching token learns that the node stores the blob.
+                return Err(unauthorized());
+            }
+            let claim = delete_token_hash(blob_id, delete_token);
+            match storage
+                .redeem_delete_claim(blob_id, &claim)
+                .await
+                .map_err(|e| PublicRecordRefusal::storage("redeeming the delete claim", &e))?
+            {
+                ClaimRedemption::NoMatch => Err(unauthorized()),
+                ClaimRedemption::Removed | ClaimRedemption::Deleted => Ok(()),
+            }
+        }
+    }
+}
+
+/// The DELETE cases of story SCP-343 criteria 3 to 5, which each transport's
+/// tests drive through that transport's own wire handler over the storage
+/// its listener serves.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub(crate) mod delete_cases {
+    use scp_relay_client::{ClientMessage, DeleteProof, PublishTtl, RelayMessage, code};
+    use sha2::{Digest, Sha256};
+
+    use super::super::storage::{BlobStorage, StoredLifetime};
+    use super::{NodeRecordKind, QueryCursor, query_blobs};
+    use crate::delete_token::delete_token_hash;
+
+    /// One transport's client: sends a PUBLISH or DELETE and returns the
+    /// node's answer to it.
+    #[async_trait::async_trait]
+    pub trait Wire: Send {
+        async fn send(&mut self, msg: ClientMessage) -> RelayMessage;
+    }
+
+    const ROUTING_ID: [u8; 32] = [0x5A; 32];
+
+    fn publish(blob: &[u8], token: Option<[u8; 32]>) -> ClientMessage {
+        let blob_id = *crate::traits::BlobId::from_sha256(blob).as_bytes();
+        ClientMessage::Publish {
+            ref_id: Some("p".into()),
+            routing_id: ROUTING_ID,
+            recipient_hint: None,
+            lifetime: scp_relay_client::BlobLifetime::Ttl(PublishTtl::of::<3600>()),
+            delete_token_hash: token.map(|t| delete_token_hash(&blob_id, &t)),
+            write_key: None,
+            blob: blob.to_vec(),
+        }
+    }
+
+    fn delete(blob_id: [u8; 32], delete_token: [u8; 32]) -> ClientMessage {
+        ClientMessage::Delete {
+            ref_id: Some("d".into()),
+            proof: DeleteProof::Token {
+                blob_id,
+                delete_token,
+            },
+        }
+    }
+
+    async fn published(wire: &mut dyn Wire, blob: &[u8], token: Option<[u8; 32]>) -> [u8; 32] {
+        match wire.send(publish(blob, token)).await {
+            RelayMessage::Ok {
+                blob_id: Some(id), ..
+            } => id,
+            other => panic!("expected OK with blob_id, got {other:?}"),
+        }
+    }
+
+    async fn deleted(wire: &mut dyn Wire, blob_id: [u8; 32], token: [u8; 32]) -> Option<u16> {
+        match wire.send(delete(blob_id, token)).await {
+            RelayMessage::Ok { .. } => None,
+            RelayMessage::Err { code, ref_id, .. } => {
+                assert_eq!(ref_id.as_deref(), Some("d"));
+                Some(code)
+            }
+            other => panic!("expected OK or ERR, got {other:?}"),
+        }
+    }
+
+    /// The blob ids a QUERY of `routing_id` serves, through the function
+    /// every transport's QUERY calls.
+    async fn queried<S: BlobStorage>(storage: &S, routing_id: [u8; 32]) -> Vec<[u8; 32]> {
+        let reserved = crate::relay::push_gate::test_relay_url();
+        query_blobs(&reserved, storage, routing_id, QueryCursor::All, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| b.blob_id)
+            .collect()
+    }
+
+    /// Criteria 3 to 5 through `wire`, over the `storage` the node behind
+    /// it serves. Each step fails if the node deleted without a matching
+    /// claim, refused a matching one, kept a claim past its cap, or let a
+    /// DELETE reach a retained record or a `KeyPackage` routing id.
+    pub async fn run<S: BlobStorage>(storage: &S, wire: &mut dyn Wire) {
+        let (t1, t2) = ([0x01; 32], [0x02; 32]);
+
+        // Criterion 3: the claim is SHA-256 of the prefix, blob id and token.
+        let a = published(wire, b"claim-a", Some(t1)).await;
+        let mut input = b"scp-relay-delete-v1:".to_vec();
+        input.extend_from_slice(&a);
+        input.extend_from_slice(&t1);
+        let expected: [u8; 32] = Sha256::digest(&input).into();
+        assert_eq!(storage.delete_claims(&a).await.unwrap(), vec![expected]);
+        assert_eq!(deleted(wire, a, t1).await, None);
+        assert!(queried(storage, ROUTING_ID).await.is_empty());
+
+        // Another token, a never-stored blob, and no claim at all: 4043.
+        let a = published(wire, b"claim-a", Some(t1)).await;
+        assert_eq!(
+            deleted(wire, a, [0x77; 32]).await,
+            Some(code::DELETE_UNAUTHORIZED)
+        );
+        assert_eq!(
+            deleted(wire, [0xEE; 32], t1).await,
+            Some(code::DELETE_UNAUTHORIZED)
+        );
+        let b = published(wire, b"no-claim", None).await;
+        for token in [t1, [0; 32], [0xFF; 32]] {
+            assert_eq!(
+                deleted(wire, b, token).await,
+                Some(code::DELETE_UNAUTHORIZED)
+            );
+        }
+        assert!(queried(storage, ROUTING_ID).await.contains(&b));
+
+        // Criterion 4: a copy adds a claim; the blob goes with the last.
+        assert_eq!(published(wire, b"claim-a", Some(t2)).await, a);
+        assert_eq!(deleted(wire, a, t2).await, None);
+        assert!(queried(storage, ROUTING_ID).await.contains(&a));
+        assert_eq!(deleted(wire, a, t1).await, None);
+        assert!(!queried(storage, ROUTING_ID).await.contains(&a));
+
+        // A 17th copy is answered OK and adds no claim.
+        let tokens: Vec<[u8; 32]> = (0..17u8).map(|i| [0x80 | i; 32]).collect();
+        let c = published(wire, b"capped", Some(tokens[0])).await;
+        for token in &tokens[1..] {
+            assert_eq!(published(wire, b"capped", Some(*token)).await, c);
+        }
+        assert_eq!(storage.delete_claims(&c).await.unwrap().len(), 16);
+        assert_eq!(
+            deleted(wire, c, tokens[16]).await,
+            Some(code::DELETE_UNAUTHORIZED)
+        );
+
+        // Criterion 5: a retained record is 4041 whatever the token.
+        let d = [0xD0; 32];
+        storage
+            .store(
+                [0xD1; 32],
+                d,
+                None,
+                StoredLifetime::Retained {
+                    admission: 0,
+                    branches: 0,
+                },
+                b"retained".to_vec(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted(wire, d, t1).await, Some(code::RETAINED_RECORD));
+
+        // A blob at a KeyPackage routing id keeps its claim's own token out.
+        let subject = [9; 32];
+        let kind = NodeRecordKind::KeyPackageSet;
+        let kp_routing_id = kind.routing_id_for(&subject);
+        let frame = scp_protocol::node::join_frame(kind.version(), &subject, b"value");
+        let kp = *crate::traits::BlobId::from_sha256(&frame).as_bytes();
+        let tk = [0x4B; 32];
+        for (routing_id, refused) in [(kp_routing_id, true), ([0x4C; 32], false)] {
+            storage
+                .store(
+                    routing_id,
+                    kp,
+                    None,
+                    StoredLifetime::Ttl(3600),
+                    frame.clone(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                storage
+                    .add_delete_claim(&kp, delete_token_hash(&kp, &tk))
+                    .await
+                    .unwrap()
+            );
+            if refused {
+                assert_eq!(deleted(wire, kp, tk).await, Some(code::DELETE_UNAUTHORIZED));
+                assert!(queried(storage, routing_id).await.contains(&kp));
+            } else {
+                assert_eq!(deleted(wire, kp, tk).await, None);
+                assert!(queried(storage, routing_id).await.is_empty());
+            }
         }
     }
 }
@@ -536,7 +809,7 @@ mod tests {
             routing_id,
             None,
             BlobLifetime::Retained,
-            None,
+            DeletionKeys::NONE,
             &blob,
         )
         .await;
@@ -564,7 +837,7 @@ mod tests {
             [1; 32],
             None,
             BlobLifetime::Retained,
-            None,
+            DeletionKeys::NONE,
             b"opaque",
         )
         .await;
@@ -587,7 +860,7 @@ mod tests {
                 routing_id,
                 None,
                 BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
-                None,
+                DeletionKeys::NONE,
                 &blob,
             )
             .await;
@@ -628,7 +901,7 @@ mod tests {
             [2; 32],
             None,
             BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
-            None,
+            DeletionKeys::NONE,
             &blob,
         )
         .await;
@@ -654,7 +927,7 @@ mod tests {
             [3; 32],
             None,
             BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
-            None,
+            DeletionKeys::NONE,
             b"ciphertext",
         )
         .await?;
@@ -705,7 +978,7 @@ mod tests {
                 routing_id,
                 recipient_hint,
                 lifetime,
-                None,
+                DeletionKeys::NONE,
                 &blob,
             )
             .await?;
@@ -750,10 +1023,10 @@ mod tests {
         );
     }
 
-    /// ADR-004 operation 5 on a node that stores no delete claim and no
-    /// write-key guard: a token DELETE of a retained record is `4041`, of a
-    /// TTL blob or of a blob the node never stored `4043`, a write-key
-    /// DELETE `4043`, and the node deletes nothing.
+    /// ADR-004 operation 5 with no claim stored: a token DELETE of a
+    /// retained record is `4041`, of a TTL blob that holds no claim or of a
+    /// blob the node never stored `4043`, a write-key DELETE `4043` (no
+    /// write-key guard), and the node deletes nothing.
     #[tokio::test]
     async fn delete_refuses_every_proof_and_deletes_nothing() -> TestResult {
         let storage = InMemoryBlobStorage::new();
@@ -810,6 +1083,197 @@ mod tests {
         Ok(())
     }
 
+    /// The shared DELETE function as every transport calls it, publishing
+    /// through [`admit_publish`]: the story SCP-343 cases.
+    struct Direct {
+        storage: InMemoryBlobStorage,
+        limiter: PublishRateLimiter,
+    }
+
+    #[async_trait::async_trait]
+    impl delete_cases::Wire for Direct {
+        async fn send(&mut self, msg: scp_relay_client::ClientMessage) -> RelayMessage {
+            let ip = IpAddr::from([127, 0, 0, 1]);
+            let (ref_id, result) = match msg {
+                scp_relay_client::ClientMessage::Publish {
+                    ref_id,
+                    routing_id,
+                    recipient_hint,
+                    lifetime,
+                    delete_token_hash,
+                    write_key,
+                    blob,
+                } => {
+                    let keys = DeletionKeys {
+                        write_key,
+                        delete_token_hash,
+                    };
+                    let stored = admit_publish(
+                        &PublicRecords::Refused,
+                        &self.storage,
+                        routing_id,
+                        recipient_hint,
+                        lifetime,
+                        keys,
+                        &blob,
+                    )
+                    .await;
+                    (ref_id, stored.map(|stored| Some(stored.blob_id)))
+                }
+                scp_relay_client::ClientMessage::Delete { ref_id, proof } => {
+                    let done = delete_blob(&self.storage, &proof, &self.limiter, ip).await;
+                    (ref_id, done.map(|()| None))
+                }
+                // The cases send PUBLISH and DELETE only.
+                _ => (
+                    None,
+                    Err(PublicRecordRefusal::new(
+                        code::INVALID_MESSAGE,
+                        "not a case frame",
+                    )),
+                ),
+            };
+            match result {
+                Ok(blob_id) => RelayMessage::Ok { ref_id, blob_id },
+                Err(refusal) => {
+                    let (code, msg) = refusal.into_parts();
+                    RelayMessage::Err { ref_id, code, msg }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_shared_delete_function_meets_every_claim_case() {
+        let storage = InMemoryBlobStorage::new();
+        let mut wire = Direct {
+            storage: storage.clone(),
+            limiter: PublishRateLimiter::new(100),
+        };
+        delete_cases::run(&storage, &mut wire).await;
+    }
+
+    /// A store that admits every retained record as is.
+    struct AdmitAll;
+
+    #[async_trait::async_trait]
+    impl PublicRecordStore for AdmitAll {
+        async fn admit(
+            &self,
+            storage: &dyn BlobStorage,
+            publish: RetainedPublish,
+        ) -> Result<StoredBlob, PublicRecordRefusal> {
+            storage
+                .store(
+                    publish.routing_id,
+                    publish.blob_id,
+                    publish.recipient_hint,
+                    StoredLifetime::Retained {
+                        admission: 0,
+                        branches: 0,
+                    },
+                    publish.blob,
+                )
+                .await
+                .map_err(|e| PublicRecordRefusal::storage("storing", &e))
+        }
+
+        async fn store_ttl(
+            &self,
+            storage: &dyn BlobStorage,
+            publish: TtlPublish,
+        ) -> Result<StoredBlob, PublicRecordRefusal> {
+            storage
+                .store(
+                    publish.routing_id,
+                    publish.blob_id,
+                    publish.recipient_hint,
+                    StoredLifetime::Ttl(publish.ttl),
+                    publish.blob,
+                )
+                .await
+                .map_err(|e| PublicRecordRefusal::storage("storing", &e))
+        }
+    }
+
+    /// Criterion 5: a `retain` write that carries `delete_token_hash`
+    /// stores no claim, and its own token's DELETE is `4041`. Fails if the
+    /// retained path kept the hash.
+    #[tokio::test]
+    async fn a_retained_write_stores_no_claim() -> TestResult {
+        let storage = InMemoryBlobStorage::new();
+        let (routing_id, blob) = record(NodeRecordKind::KeyEvents);
+        let blob_id = *crate::traits::BlobId::from_sha256(&blob).as_bytes();
+        let token = [0x31; 32];
+        let stored = admit_publish(
+            &PublicRecords::Store(Arc::new(AdmitAll)),
+            &storage,
+            routing_id,
+            None,
+            BlobLifetime::Retained,
+            DeletionKeys {
+                write_key: None,
+                delete_token_hash: Some(delete_token_hash(&blob_id, &token)),
+            },
+            &blob,
+        )
+        .await?;
+        assert!(stored.lifetime.is_retained());
+        assert!(storage.delete_claims(&blob_id).await?.is_empty());
+        let proof = DeleteProof::Token {
+            blob_id,
+            delete_token: token,
+        };
+        let limiter = PublishRateLimiter::new(100);
+        let refusal = delete_blob(&storage, &proof, &limiter, IpAddr::from([127, 0, 0, 1])).await;
+        assert_eq!(refusal.err().map(|r| r.code()), Some(code::RETAINED_RECORD));
+        Ok(())
+    }
+
+    /// Criterion 5: the rate gate runs before the token check, so a DELETE
+    /// over budget is `4020` even with the matching token, and the blob and
+    /// its claim stay. Fails if the claim were redeemed before the gate.
+    #[tokio::test]
+    async fn the_rate_gate_runs_before_the_token_check() -> TestResult {
+        let storage = InMemoryBlobStorage::new();
+        let token = [0x41; 32];
+        let blob = b"gated".to_vec();
+        let blob_id = *crate::traits::BlobId::from_sha256(&blob).as_bytes();
+        admit_publish(
+            &PublicRecords::Refused,
+            &storage,
+            [0x42; 32],
+            None,
+            BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
+            DeletionKeys {
+                write_key: None,
+                delete_token_hash: Some(delete_token_hash(&blob_id, &token)),
+            },
+            &blob,
+        )
+        .await?;
+        let limiter = PublishRateLimiter::new(1);
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let wrong = DeleteProof::Token {
+            blob_id,
+            delete_token: [0; 32],
+        };
+        let right = DeleteProof::Token {
+            blob_id,
+            delete_token: token,
+        };
+        let first = delete_blob(&storage, &wrong, &limiter, ip).await;
+        assert_eq!(
+            first.err().map(|r| r.code()),
+            Some(code::DELETE_UNAUTHORIZED)
+        );
+        let second = delete_blob(&storage, &right, &limiter, ip).await;
+        assert_eq!(second.err().map(|r| r.code()), Some(code::RATE_LIMITED));
+        assert!(storage.get(&blob_id).await?.is_some());
+        assert_eq!(storage.delete_claims(&blob_id).await?.len(), 1);
+        Ok(())
+    }
+
     /// ADR-004 operation 1 on a node that installs no write-key guard: a
     /// PUBLISH carrying `write_key` is `4043` and stores nothing.
     #[tokio::test]
@@ -821,7 +1285,10 @@ mod tests {
             [4; 32],
             None,
             BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
-            Some(&[9; 32]),
+            DeletionKeys {
+                write_key: Some([9; 32]),
+                delete_token_hash: None,
+            },
             b"t",
         )
         .await

@@ -1,8 +1,9 @@
 //! redb-backed blob storage for the SCP native relay.
 //!
-//! Implements [`BlobStorage`] using redb (pure Rust B-tree database). Two
-//! tables: `blobs` (`blob_id` -> serialized `StoredBlob`) and `routing`
-//! (multimap: `routing_id` -> `blob_id` set). TTL enforcement via periodic
+//! Implements [`BlobStorage`] using redb (pure Rust B-tree database). Three
+//! tables: `blobs` (`blob_id` -> serialized `StoredBlob`), `routing`
+//! (multimap: `routing_id` -> `blob_id` set) and `claims` (`blob_id` -> the
+//! blob's delete claims, ADR-004 operation 1). TTL enforcement via periodic
 //! scan of the blobs table.
 //!
 //! Gated behind the `redb-blob` feature flag.
@@ -20,8 +21,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::storage::{
-    BlobStorage, ClockFn, LifetimeFilter, QueryCursor, StorageError, StoredBlob, StoredLifetime,
-    system_clock,
+    BlobStorage, ClaimRedemption, ClockFn, LifetimeFilter, MAX_DELETE_CLAIMS, QueryCursor,
+    StorageError, StoredBlob, StoredLifetime, system_clock,
 };
 
 /// Table: `blob_id` (32 bytes) -> `MessagePack`-serialized [`SerializedBlob`].
@@ -30,6 +31,16 @@ const BLOBS_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("blo
 /// Multimap table: `routing_id` (32 bytes) -> set of `blob_id` (32 bytes).
 const ROUTING_TABLE: MultimapTableDefinition<&[u8; 32], &[u8; 32]> =
     MultimapTableDefinition::new("routing");
+
+/// Table: `blob_id` (32 bytes) -> the blob's delete claims, the 32-byte
+/// `delete_token_hash`es concatenated in the order they were added. Every
+/// write that stores, deletes or purges a blob removes its entry in the same
+/// transaction, so a claim lives exactly as long as the row it was added to.
+const CLAIMS_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("claims");
+
+fn redb_error(op: &str, e: impl std::fmt::Display) -> StorageError {
+    StorageError::Internal(format!("redb {op}: {e}"))
+}
 
 /// Internal serializable representation of a stored blob.
 ///
@@ -175,6 +186,9 @@ impl RedbBlobStore {
             let _routing = write_txn
                 .open_multimap_table(ROUTING_TABLE)
                 .map_err(|e| StorageError::Internal(format!("redb open routing: {e}")))?;
+            let _claims = write_txn
+                .open_table(CLAIMS_TABLE)
+                .map_err(|e| redb_error("open claims", e))?;
         }
         write_txn
             .commit()
@@ -245,6 +259,13 @@ impl BlobStorage for RedbBlobStore {
             routing_table
                 .insert(&routing_id, &blob_id)
                 .map_err(|e| StorageError::Internal(format!("redb insert routing: {e}")))?;
+
+            // The row this store writes holds no claim.
+            write_txn
+                .open_table(CLAIMS_TABLE)
+                .map_err(|e| redb_error("open claims", e))?
+                .remove(&blob_id)
+                .map_err(|e| redb_error("remove claims", e))?;
         }
         write_txn
             .commit()
@@ -393,12 +414,148 @@ impl BlobStorage for RedbBlobStore {
             routing_table
                 .remove(&routing_id, blob_id)
                 .map_err(|e| StorageError::Internal(format!("redb remove routing: {e}")))?;
+            write_txn
+                .open_table(CLAIMS_TABLE)
+                .map_err(|e| redb_error("open claims", e))?
+                .remove(blob_id)
+                .map_err(|e| redb_error("remove claims", e))?;
         }
         write_txn
             .commit()
             .map_err(|e| StorageError::Internal(format!("redb commit: {e}")))?;
 
         Ok(true)
+    }
+
+    async fn add_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: [u8; 32],
+    ) -> Result<bool, StorageError> {
+        let now = (self.clock)();
+        let db = self.db.lock().await;
+        // The check and the write share one write transaction, and redb
+        // admits one writer at a time, so no other claim change lands
+        // between them.
+        let write_txn = db.begin_write().map_err(|e| redb_error("begin_write", e))?;
+        {
+            let blobs_table = write_txn
+                .open_table(BLOBS_TABLE)
+                .map_err(|e| redb_error("open blobs", e))?;
+            let Some(value) = blobs_table.get(blob_id).map_err(|e| redb_error("get", e))? else {
+                return Ok(false);
+            };
+            let entry = decode(value.value())?;
+            if entry.expired(now) || entry.lifetime()?.is_retained() {
+                return Ok(false);
+            }
+            let mut claims_table = write_txn
+                .open_table(CLAIMS_TABLE)
+                .map_err(|e| redb_error("open claims", e))?;
+            let mut held = claims_table
+                .get(blob_id)
+                .map_err(|e| redb_error("get claims", e))?
+                .map(|value| value.value().to_vec())
+                .unwrap_or_default();
+            let claims = super::storage::split_delete_claims(&held)?;
+            if claims.len() >= MAX_DELETE_CLAIMS || claims.contains(&claim) {
+                return Ok(false);
+            }
+            held.extend_from_slice(&claim);
+            claims_table
+                .insert(blob_id, held.as_slice())
+                .map_err(|e| redb_error("insert claims", e))?;
+        }
+        write_txn.commit().map_err(|e| redb_error("commit", e))?;
+        Ok(true)
+    }
+
+    async fn redeem_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: &[u8; 32],
+    ) -> Result<ClaimRedemption, StorageError> {
+        let now = (self.clock)();
+        let db = self.db.lock().await;
+        // One write transaction checks the claim, removes it, and deletes the
+        // blob with its last claim.
+        let write_txn = db.begin_write().map_err(|e| redb_error("begin_write", e))?;
+        let redemption = {
+            let mut blobs_table = write_txn
+                .open_table(BLOBS_TABLE)
+                .map_err(|e| redb_error("open blobs", e))?;
+            let routing_id = {
+                let Some(value) = blobs_table.get(blob_id).map_err(|e| redb_error("get", e))?
+                else {
+                    return Ok(ClaimRedemption::NoMatch);
+                };
+                let entry = decode(value.value())?;
+                if entry.expired(now) || entry.lifetime()?.is_retained() {
+                    return Ok(ClaimRedemption::NoMatch);
+                }
+                entry.routing_id
+            };
+            let mut claims_table = write_txn
+                .open_table(CLAIMS_TABLE)
+                .map_err(|e| redb_error("open claims", e))?;
+            let mut claims = match claims_table
+                .get(blob_id)
+                .map_err(|e| redb_error("get claims", e))?
+            {
+                Some(value) => super::storage::split_delete_claims(value.value())?,
+                None => return Ok(ClaimRedemption::NoMatch),
+            };
+            let Some(at) = claims.iter().position(|held| held == claim) else {
+                return Ok(ClaimRedemption::NoMatch);
+            };
+            claims.remove(at);
+            if claims.is_empty() {
+                claims_table
+                    .remove(blob_id)
+                    .map_err(|e| redb_error("remove claims", e))?;
+                blobs_table
+                    .remove(blob_id)
+                    .map_err(|e| redb_error("remove blob", e))?;
+                write_txn
+                    .open_multimap_table(ROUTING_TABLE)
+                    .map_err(|e| redb_error("open routing", e))?
+                    .remove(&routing_id, blob_id)
+                    .map_err(|e| redb_error("remove routing", e))?;
+                ClaimRedemption::Deleted
+            } else {
+                claims_table
+                    .insert(blob_id, claims.concat().as_slice())
+                    .map_err(|e| redb_error("insert claims", e))?;
+                ClaimRedemption::Removed
+            }
+        };
+        write_txn.commit().map_err(|e| redb_error("commit", e))?;
+        Ok(redemption)
+    }
+
+    async fn delete_claims(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError> {
+        let now = (self.clock)();
+        let db = self.db.lock().await;
+        let read_txn = db.begin_read().map_err(|e| redb_error("begin_read", e))?;
+        let blobs_table = read_txn
+            .open_table(BLOBS_TABLE)
+            .map_err(|e| redb_error("open blobs", e))?;
+        let Some(value) = blobs_table.get(blob_id).map_err(|e| redb_error("get", e))? else {
+            return Ok(Vec::new());
+        };
+        if decode(value.value())?.expired(now) {
+            return Ok(Vec::new());
+        }
+        let claims_table = read_txn
+            .open_table(CLAIMS_TABLE)
+            .map_err(|e| redb_error("open claims", e))?;
+        claims_table
+            .get(blob_id)
+            .map_err(|e| redb_error("get claims", e))?
+            .map_or_else(
+                || Ok(Vec::new()),
+                |value| super::storage::split_delete_claims(value.value()),
+            )
     }
 
     async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
@@ -486,10 +643,17 @@ impl BlobStorage for RedbBlobStore {
                 .open_multimap_table(ROUTING_TABLE)
                 .map_err(|e| StorageError::Internal(format!("redb open routing: {e}")))?;
 
+            let mut claims_table = write_txn
+                .open_table(CLAIMS_TABLE)
+                .map_err(|e| redb_error("open claims", e))?;
+
             for (blob_id, routing_id) in &expired {
                 blobs_table
                     .remove(blob_id)
                     .map_err(|e| StorageError::Internal(format!("redb remove blob: {e}")))?;
+                claims_table
+                    .remove(blob_id)
+                    .map_err(|e| redb_error("remove claims", e))?;
                 routing_table
                     .remove(routing_id, blob_id)
                     .map_err(|e| StorageError::Internal(format!("redb remove routing: {e}")))?;

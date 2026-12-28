@@ -23,8 +23,11 @@
 //!   reselects, the identity's `scp:svc:` id;
 //! - a TTL write holds a lock of its routing id that no retained write takes;
 //! - every write of one `blob_id` holds that `blob_id`'s lock, the
-//!   innermost, around its read and its write of that blob (a DELETE deletes
-//!   nothing until the claim store of SCP-343 lands).
+//!   innermost, around its read and its write of that blob. A DELETE takes
+//!   none of these locks: it redeems a delete claim in the blob store's own
+//!   atomic step (`BlobStorage::redeem_delete_claim`), and a store writes
+//!   its row with no claim, so a DELETE racing a write removes at most the
+//!   row the claim was added to.
 //!
 //! No path takes a `scp:did:` lock while it holds another routing id's lock,
 //! and no path holds two `blob_id` locks, so the order is acyclic.

@@ -11,6 +11,7 @@
 //! {prefix}/routing/{routing_id_hex}/r/{blob_id_hex}       — routing index of a retained record
 //! {prefix}/routing/{routing_id_hex}/t/{blob_id_hex}       — routing index of a TTL blob
 //! {prefix}/expiry/{expires_at:020}/{blob_id_hex}          — empty expiry index objects
+//! {prefix}/claims/{blob_id_hex}                           — a TTL blob's delete claims
 //! ```
 //!
 //! Metadata is stored as S3 object metadata (user-defined `x-amz-meta-*`
@@ -19,6 +20,22 @@
 //! `expires_at` (TTL), so a query filters, orders and limits from routing
 //! metadata and reads the body only of a blob it returns (spec §17.7
 //! "Retained records and the lifetime filter").
+//!
+//! # Delete claims
+//!
+//! Every store draws a fresh random `generation` for the blob object it
+//! writes. A blob's delete claims (ADR-004 operation 1) live in its claims
+//! object, whose body is 16 random bytes followed by the 32-byte claims in
+//! the order they were added, and whose `generation` metadata names the
+//! blob object it belongs to. A claims object whose `generation` differs
+//! from the blob object's belongs to a row an overwrite or a delete already
+//! replaced, and reads as no claim, so every store writes its row with no
+//! claim. Each claim change is a conditional `PutObject` on the claims
+//! object: `If-Match` its `ETag`, or `If-None-Match: *` when there is none. A
+//! change that loses the race (412 or 409) reads again, so two redemptions of
+//! one claim remove it once. The random lead bytes give every write a new
+//! `ETag`, so a claims object that returned to an earlier content still fails
+//! a stale `If-Match`.
 //!
 //! # Request signing and TLS
 //!
@@ -72,10 +89,11 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_smithy_http_client::tls;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
+use rand::RngCore;
 
 use super::storage::{
-    BlobBodyStream, BlobMetadata, BlobStorage, ClockFn, LifetimeFilter, QueryCursor, StorageError,
-    StoredBlob, StoredLifetime, system_clock,
+    BlobBodyStream, BlobMetadata, BlobStorage, ClaimRedemption, ClockFn, LifetimeFilter,
+    MAX_DELETE_CLAIMS, QueryCursor, StorageError, StoredBlob, StoredLifetime, system_clock,
 };
 
 /// The metadata value that marks a retained record, under [`RETAIN_KEY`].
@@ -87,6 +105,31 @@ const ADMISSION_KEY: &str = "admission";
 /// The metadata key a retained record's branch mark rides under; a TTL blob
 /// carries none.
 const BRANCHES_KEY: &str = "branches";
+
+/// The metadata key of the random generation each store draws for the blob
+/// object it writes, which a claims object names to belong to that row.
+const GENERATION_KEY: &str = "generation";
+/// The random bytes a claims object's body leads with, drawn fresh on every
+/// write so no two writes share an `ETag`.
+const CLAIMS_NONCE_LEN: usize = 16;
+/// How many conditional writes a claim change sends before it reports the
+/// contention as an error.
+const CLAIM_ATTEMPTS: usize = 8;
+
+/// A fresh random generation for a blob object a store writes, hex-encoded.
+fn fresh_generation() -> String {
+    let mut generation = [0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut generation);
+    hex::encode(generation)
+}
+
+/// A blob's claims object as read: the generation of the row it belongs to,
+/// its claims in the order added, and its `ETag`.
+struct ClaimsObject {
+    generation: String,
+    claims: Vec<[u8; 32]>,
+    e_tag: String,
+}
 
 /// The routing-index class segment of a lifetime: `r` retained, `t` TTL.
 const fn class_segment(lifetime: StoredLifetime) -> &'static str {
@@ -124,7 +167,7 @@ async fn fill_part(body: &mut BlobBodyStream, part: &mut Vec<u8>) -> Result<bool
 }
 
 /// A blob object's user metadata: its routing ID, `blob_id`, `stored_at`,
-/// lifetime and recipient hint.
+/// lifetime, recipient hint, and a fresh generation.
 fn object_metadata(
     routing_id: [u8; 32],
     blob_id: [u8; 32],
@@ -133,6 +176,7 @@ fn object_metadata(
     stored_at: u64,
 ) -> HashMap<String, String> {
     let mut metadata = HashMap::new();
+    metadata.insert(GENERATION_KEY.to_owned(), fresh_generation());
     metadata.insert("routing_id".to_owned(), hex::encode(routing_id));
     metadata.insert("blob_id".to_owned(), hex::encode(blob_id));
     metadata.insert("stored_at".to_owned(), stored_at.to_string());
@@ -431,6 +475,11 @@ impl S3BlobStore {
             expires_at,
             hex::encode(blob_id)
         )
+    }
+
+    /// Returns the S3 key for a blob's claims object.
+    fn claims_key(&self, blob_id: &[u8; 32]) -> String {
+        format!("{}/claims/{}", self.prefix, hex::encode(blob_id))
     }
 
     /// Returns the current timestamp from the injected clock.
@@ -808,6 +857,137 @@ impl S3BlobStore {
         Ok(keys)
     }
 
+    /// The generation of the live TTL blob `blob_id`; `None` when the blob
+    /// is absent, expired or retained, none of which holds a claim.
+    async fn live_ttl_generation(
+        &self,
+        blob_id: &[u8; 32],
+    ) -> Result<Option<String>, StorageError> {
+        let Some(metadata) = self.head_blob(blob_id).await? else {
+            return Ok(None);
+        };
+        let lifetime = lifetime_from_metadata(&metadata)?;
+        let stored_at = Self::parse_u64(Self::require_metadata(&metadata, "stored_at")?)?;
+        if lifetime.is_retained() || lifetime.expired(stored_at, self.now()) {
+            return Ok(None);
+        }
+        Self::require_metadata(&metadata, GENERATION_KEY).map(|g| Some(g.to_owned()))
+    }
+
+    /// Reads the claims object of `blob_id`; `None` when there is none.
+    async fn read_claims_object(
+        &self,
+        blob_id: &[u8; 32],
+    ) -> Result<Option<ClaimsObject>, StorageError> {
+        let key = self.claims_key(blob_id);
+        let output = match self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .send()
+            .await
+        {
+            Ok(output) => output,
+            Err(e) => {
+                let service_err = e.into_service_error();
+                if service_err.is_no_such_key() {
+                    return Ok(None);
+                }
+                return Err(StorageError::Internal(format!(
+                    "S3 get failed for {key}: {service_err}"
+                )));
+            }
+        };
+        let e_tag = output
+            .e_tag()
+            .ok_or_else(|| StorageError::Internal(format!("S3 object {key} carries no ETag")))?
+            .to_owned();
+        let generation = output
+            .metadata()
+            .and_then(|metadata| metadata.get(GENERATION_KEY))
+            .ok_or_else(|| {
+                StorageError::Internal(format!("S3 claims object {key} carries no generation"))
+            })?
+            .clone();
+        let body = output
+            .body
+            .collect()
+            .await
+            .map_err(|e| StorageError::Internal(format!("S3 body read failed for {key}: {e}")))?
+            .into_bytes();
+        let claims = body
+            .get(CLAIMS_NONCE_LEN..)
+            .map(<[u8]>::as_chunks::<32>)
+            .filter(|(_, rest)| rest.is_empty())
+            .ok_or_else(|| {
+                StorageError::Internal(format!(
+                    "S3 claims object {key} holds {} bytes, not {CLAIMS_NONCE_LEN} and whole claims",
+                    body.len()
+                ))
+            })?
+            .0
+            .to_vec();
+        Ok(Some(ClaimsObject {
+            generation,
+            claims,
+            e_tag,
+        }))
+    }
+
+    /// Writes `claims` as the claims object of `blob_id`'s row `generation`,
+    /// on the condition that the object's `ETag` is still `expected` (or that
+    /// no object exists, for `None`). `false` when the condition failed and
+    /// nothing was written.
+    async fn put_claims(
+        &self,
+        blob_id: &[u8; 32],
+        generation: &str,
+        claims: &[[u8; 32]],
+        expected: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let key = self.claims_key(blob_id);
+        let mut body = vec![0_u8; CLAIMS_NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut body);
+        body.extend_from_slice(&claims.concat());
+        let mut metadata = HashMap::new();
+        metadata.insert(GENERATION_KEY.to_owned(), generation.to_owned());
+        let request = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .body(ByteStream::from(body))
+            .set_metadata(Some(metadata));
+        let request = match expected {
+            Some(e_tag) => request.if_match(e_tag),
+            None => request.if_none_match("*"),
+        };
+        match request.send().await {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                let status = e.raw_response().map(|response| response.status().as_u16());
+                if matches!(status, Some(409 | 412)) {
+                    Ok(false)
+                } else {
+                    Err(StorageError::Internal(format!(
+                        "S3 conditional put failed for {key}: {}",
+                        aws_sdk_s3::error::DisplayErrorContext(&e)
+                    )))
+                }
+            }
+        }
+    }
+
+    /// The error a claim change reports after [`CLAIM_ATTEMPTS`] lost
+    /// conditional writes.
+    fn claim_contention(&self, blob_id: &[u8; 32]) -> StorageError {
+        StorageError::Internal(format!(
+            "S3 claims object {} lost {CLAIM_ATTEMPTS} conditional writes in a row",
+            self.claims_key(blob_id)
+        ))
+    }
+
     /// The `blob_id` an index key under `prefix` names.
     fn blob_id_under(prefix: &str, key: &str) -> Result<[u8; 32], StorageError> {
         let hex_id = key.strip_prefix(prefix).ok_or_else(|| {
@@ -991,8 +1171,100 @@ impl BlobStorage for S3BlobStore {
             self.delete_object(&self.expiry_key(expires_at, blob_id))
                 .await?;
         }
+        self.delete_object(&self.claims_key(blob_id)).await?;
 
         Ok(true)
+    }
+
+    async fn add_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: [u8; 32],
+    ) -> Result<bool, StorageError> {
+        for _ in 0..CLAIM_ATTEMPTS {
+            let Some(generation) = self.live_ttl_generation(blob_id).await? else {
+                return Ok(false);
+            };
+            // A claims object of another generation belongs to a replaced
+            // row: this row holds no claim, and the write replaces it.
+            let (mut claims, e_tag) = match self.read_claims_object(blob_id).await? {
+                Some(current) if current.generation == generation => {
+                    (current.claims, Some(current.e_tag))
+                }
+                Some(current) => (Vec::new(), Some(current.e_tag)),
+                None => (Vec::new(), None),
+            };
+            if claims.len() >= MAX_DELETE_CLAIMS || claims.contains(&claim) {
+                return Ok(false);
+            }
+            claims.push(claim);
+            if self
+                .put_claims(blob_id, &generation, &claims, e_tag.as_deref())
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Err(self.claim_contention(blob_id))
+    }
+
+    async fn redeem_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: &[u8; 32],
+    ) -> Result<ClaimRedemption, StorageError> {
+        for _ in 0..CLAIM_ATTEMPTS {
+            let Some(generation) = self.live_ttl_generation(blob_id).await? else {
+                return Ok(ClaimRedemption::NoMatch);
+            };
+            let Some(current) = self
+                .read_claims_object(blob_id)
+                .await?
+                .filter(|current| current.generation == generation)
+            else {
+                return Ok(ClaimRedemption::NoMatch);
+            };
+            let mut claims = current.claims;
+            let Some(at) = claims.iter().position(|held| held == claim) else {
+                return Ok(ClaimRedemption::NoMatch);
+            };
+            claims.remove(at);
+            // The conditional write is the redemption: of two that read the
+            // same claims, one write lands and the other reads again.
+            if !self
+                .put_claims(blob_id, &generation, &claims, Some(&current.e_tag))
+                .await?
+            {
+                continue;
+            }
+            if !claims.is_empty() {
+                return Ok(ClaimRedemption::Removed);
+            }
+            // The last claim is spent; delete the row it belonged to, unless
+            // a store has already replaced that row.
+            let still_this_row = self.head_blob(blob_id).await?.is_some_and(|metadata| {
+                metadata.get(GENERATION_KEY).map(String::as_str) == Some(generation.as_str())
+            });
+            if still_this_row {
+                self.delete(blob_id).await?;
+            }
+            return Ok(ClaimRedemption::Deleted);
+        }
+        Err(self.claim_contention(blob_id))
+    }
+
+    async fn delete_claims(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError> {
+        // A retained record holds no claim, so the live TTL row is the only
+        // row whose claims can be non-empty.
+        let Some(generation) = self.live_ttl_generation(blob_id).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .read_claims_object(blob_id)
+            .await?
+            .filter(|current| current.generation == generation)
+            .map(|current| current.claims)
+            .unwrap_or_default())
     }
 
     async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
@@ -1062,6 +1334,7 @@ impl BlobStorage for S3BlobStore {
                 self.delete_object(&self.blob_key(&blob_id)).await?;
                 self.delete_object(&self.routing_key(&meta.routing_id, meta.lifetime, &blob_id))
                     .await?;
+                self.delete_object(&self.claims_key(&blob_id)).await?;
                 purged = purged.saturating_add(1);
             }
             self.delete_object(&key).await?;

@@ -48,6 +48,7 @@ async fn connect_adapter(addr: std::net::SocketAddr) -> NativeRelayAdapter {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .unwrap()

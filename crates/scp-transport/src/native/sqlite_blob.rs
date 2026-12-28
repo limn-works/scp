@@ -18,8 +18,8 @@ use scp_sqlite_pools::{
 
 use super::sql_blob;
 use super::storage::{
-    BlobStorage, ClockFn, LifetimeFilter, QueryCursor, StorageError, StoredBlob, StoredLifetime,
-    system_clock,
+    BlobStorage, ClaimRedemption, ClockFn, LifetimeFilter, QueryCursor, StorageError, StoredBlob,
+    StoredLifetime, system_clock,
 };
 
 /// `SQLite`-backed blob storage for relay-side encrypted message blobs.
@@ -41,7 +41,8 @@ use super::storage::{
 ///     branches INTEGER NOT NULL DEFAULT 0, -- a retained record's branch mark; 0 on a TTL blob
 ///     stored_at INTEGER NOT NULL,
 ///     expires_at INTEGER,        -- NULL: never expires
-///     blob BLOB NOT NULL
+///     blob BLOB NOT NULL,
+///     delete_claims BLOB NOT NULL DEFAULT x'' -- a TTL blob's delete claims, 32 bytes each, in order added
 /// ) WITHOUT ROWID;
 ///
 /// CREATE INDEX idx_routing ON blobs (routing_id, stored_at, blob_id);
@@ -218,6 +219,32 @@ impl BlobStorage for SqliteBlobStore {
     async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
         let _gate = self.gate.lock().await;
         sql_blob::set_branches(&*self.lock_conn()?, blob_id, branches)
+    }
+
+    async fn add_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: [u8; 32],
+    ) -> Result<bool, StorageError> {
+        let now = (self.clock)();
+        let _gate = self.gate.lock().await;
+        sql_blob::add_delete_claim(&mut *self.lock_conn()?, blob_id, claim, now)
+    }
+
+    async fn redeem_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: &[u8; 32],
+    ) -> Result<ClaimRedemption, StorageError> {
+        let now = (self.clock)();
+        let _gate = self.gate.lock().await;
+        sql_blob::redeem_delete_claim(&mut *self.lock_conn()?, blob_id, claim, now)
+    }
+
+    async fn delete_claims(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError> {
+        let now = (self.clock)();
+        let _gate = self.gate.lock().await;
+        sql_blob::delete_claims(&*self.lock_conn()?, blob_id, now)
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

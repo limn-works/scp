@@ -287,6 +287,12 @@ pub struct DeploySiteParams<'a, C: KeyCustody> {
     /// sections 17.3 and 17.17; an event log with no store is a test
     /// construct).
     pub event_log: Box<dyn scp_core::context::builder::ContextEventLogProvider>,
+    /// Where the loopback supervisor's relay connection keeps the delete
+    /// token of each PUBLISH it sends (ADR-004 operations 1 and 5). Build it
+    /// over the SAME `Storage` handle as `persistence`, as a
+    /// [`StorageDeleteTokenStore`](scp_transport::delete_token::StorageDeleteTokenStore),
+    /// so the tokens survive a restart with the snapshots.
+    pub delete_tokens: Arc<dyn scp_transport::delete_token::DeleteTokenStore>,
     /// The custody that holds the node identity's wrapping key (spec 09
     /// §9.16.1), normally `single_custody_source` over `custody`. The loopback
     /// supervisor fails closed with `WrappingKeyCustodyUnavailable` when it
@@ -435,6 +441,7 @@ where
         durable,
         persistence,
         event_log,
+        delete_tokens,
         wrapping_custody,
         assets,
     } = params;
@@ -447,8 +454,11 @@ where
         signing_key_handle,
         key_resolver,
         durable,
-        persistence,
-        event_log,
+        LoopbackStores {
+            persistence,
+            event_log,
+            delete_tokens,
+        },
         wrapping_custody,
     )
     .await?;
@@ -504,7 +514,8 @@ impl SelfHostDeployer {
     /// the caller must then leave the storage behind `durable` open.
     // Provider-bootstrap entry: each argument is a distinct, required provider
     // the loopback supervisor needs (node, identity, hostname, signing key,
-    // governance resolver, durable providers, context persistence, event log).
+    // governance resolver, durable providers, the loopback stores, wrapping
+    // custody).
     // The durable
     // saga journal and the
     // `mls_storage` view arrive bound into one `DurableProviders` so they cannot
@@ -519,8 +530,7 @@ impl SelfHostDeployer {
         signing_key_handle: scp_platform::KeyHandle,
         key_resolver: scp_core::context::governance::KeyResolver,
         durable: scp_core::context::supervisor::DurableProviders,
-        persistence: Box<dyn scp_core::context::persistence::ContextPersistence>,
-        event_log: Box<dyn scp_core::context::builder::ContextEventLogProvider>,
+        stores: LoopbackStores,
         wrapping_custody: scp_core::context::supervisor::WrappingCustodySource,
     ) -> Result<Self, SelfHostError>
     where
@@ -540,10 +550,7 @@ impl SelfHostDeployer {
             &author_did,
             key_resolver,
             durable,
-            LoopbackStores {
-                persistence,
-                event_log,
-            },
+            stores,
             wrapping_custody,
         )
         .await?;
@@ -848,11 +855,19 @@ fn colocated_resolve_vm_on_dedicated_thread<R: scp_identity::resolver::DidResolv
     rx.recv().ok().flatten()
 }
 
-/// The loopback supervisor's per-context stores: context snapshots and the
-/// event log, both over the node's storage (spec sections 17.3 and 17.17).
-struct LoopbackStores {
-    persistence: Box<dyn scp_core::context::persistence::ContextPersistence>,
-    event_log: Box<dyn scp_core::context::builder::ContextEventLogProvider>,
+/// The loopback supervisor's stores, over the `Storage` handle the caller chose.
+///
+/// They hold context snapshots and the event log (spec sections 17.3 and
+/// 17.17), and the delete token of each PUBLISH its relay connection sends
+/// (ADR-004 operations 1 and 5).
+pub struct LoopbackStores {
+    /// The context persistence (spec §17.17 `SCP-CAPSEL-8000`).
+    pub persistence: Box<dyn scp_core::context::persistence::ContextPersistence>,
+    /// The event log.
+    pub event_log: Box<dyn scp_core::context::builder::ContextEventLogProvider>,
+    /// The delete token store, normally a
+    /// [`StorageDeleteTokenStore`](scp_transport::delete_token::StorageDeleteTokenStore).
+    pub delete_tokens: Arc<dyn scp_transport::delete_token::DeleteTokenStore>,
 }
 
 /// Builds an in-process [`Supervisor`](scp_core::context::supervisor::Supervisor)
@@ -897,6 +912,7 @@ where
         // The node's supervisor publishes over this connection like any
         // interactive client, so it runs the profile's cover traffic.
         scp_transport::native::adapter::CoverTraffic::FromProfile,
+        stores.delete_tokens,
     )
     .await
     .map_err(|e| SelfHostError::RelayConnect(e.to_string()))?;
@@ -3032,6 +3048,15 @@ where
         )),
     );
 
+    // The loopback relay connection's delete tokens over the same store, so
+    // a restarted node can still delete what it published (ADR-004
+    // operations 1 and 5).
+    let delete_tokens: Arc<dyn scp_transport::delete_token::DeleteTokenStore> =
+        Arc::new(scp_transport::delete_token::StorageDeleteTokenStore::new(
+            Arc::clone(&mls_inner),
+            Arc::new(scp_clock::SystemClock),
+        ));
+
     let signing_key_handle = node.identity().identity().active_signing_key;
     let started = SelfHostDeployer::start(
         node,
@@ -3041,8 +3066,11 @@ where
         signing_key_handle,
         key_resolver,
         durable,
-        persistence,
-        event_log,
+        LoopbackStores {
+            persistence,
+            event_log,
+            delete_tokens,
+        },
         // The node identity's wrapping key lives in the node's own custody,
         // beside its signing keys (spec 09 §9.16.1).
         scp_core::context::supervisor::single_custody_source(Arc::clone(custody)),
