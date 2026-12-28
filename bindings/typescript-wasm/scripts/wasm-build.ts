@@ -76,6 +76,20 @@ export const PROD_OUT_DIR = "src/wasm";
  */
 export const TEST_OUT_DIR = "tests/.wasm-test";
 
+/**
+ * The crates of ours that take the longest to optimize for wasm32. The test build leaves
+ * them unoptimized, as cargo profile `ci-bridge` does for the native test bridges: a change
+ * to `scp-protocol` compiled for 77 s with them optimized, 48 s of it in `scp-client`.
+ * Every other setting stays the release profile's, so the dependencies compiled for the
+ * shipped build serve this one too.
+ */
+export const UNOPTIMIZED_IN_TESTS: readonly string[] = [
+  "scp-protocol",
+  "scp-mls",
+  "scp-client",
+  "scp-client-wasm",
+];
+
 export interface WasmBuildOptions {
   /**
    * When true, build the test variant: the `testing` feature (non-production
@@ -92,8 +106,8 @@ export interface WasmBuildOptions {
 /**
  * Builds the exact `wasm-pack` argv for a build variant.
  *
- * `--release` is unconditional. The `testing` feature is added ONLY for the
- * test variant, and never for the production (shipped) variant.
+ * `--release` is unconditional. The `testing` feature and the unoptimized crates are
+ * for the test variant ONLY, and never for the production (shipped) variant.
  */
 export function buildArgs(opts: WasmBuildOptions): string[] {
   const outDir = opts.test ? TEST_OUT_DIR : PROD_OUT_DIR;
@@ -112,6 +126,9 @@ export function buildArgs(opts: WasmBuildOptions): string[] {
     // did:key / did:test fixtures for the offline two-party e2e exchange. The
     // production build omits this so no non-production DID format ships.
     args.push("--features", "testing");
+    for (const crate of UNOPTIMIZED_IN_TESTS) {
+      args.push("--config", `profile.release.package.${crate}.opt-level=0`);
+    }
   }
   return args;
 }
