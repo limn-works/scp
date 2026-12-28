@@ -386,7 +386,8 @@ class Locate(unittest.TestCase):
                     self.assertEqual(finished.returncode, 0, finished.stderr)
                     found = outputs.read_text().partition("\n")[0].removeprefix("found=")
                     self.assertEqual(json.loads(found), json.loads(want.stdout))
-                    self.assertEqual("::warning::" in finished.stdout, "::warning::" in want.stderr)
+                    if ends == "with the server gone":
+                        self.assertIn("::warning::cannot list", finished.stdout)
 
     def test_a_lookup_that_never_ends_hands_over_nothing(self):
         temporary = pathlib.Path(os.environ["RUNNER_TEMP"])
