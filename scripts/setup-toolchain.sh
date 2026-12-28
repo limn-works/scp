@@ -306,7 +306,7 @@ if $CHECK_MODE; then
   fi
 else
   git config core.hooksPath scripts/hooks
-  ok "core.hooksPath set to scripts/hooks (pre-commit: lint + format)"
+  ok "core.hooksPath set to scripts/hooks (pre-commit: format + lint, pre-push: clippy)"
 fi
 
 # ---------------------------------------------------------------------------

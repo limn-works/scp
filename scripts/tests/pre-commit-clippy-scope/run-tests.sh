@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Cases for the clippy scope in scripts/hooks/pre-commit.
+# Cases for the clippy scope in scripts/hooks/pre-push and the steps of scripts/hooks/pre-commit
+# that read the same script.
 #
-# THE CRITERION: the hook lints the workspace members that hold a path the commit changes,
+# THE CRITERION: the push hook lints the workspace members that hold a path the push changes,
 # and no member that only depends on one of them, and lints the whole workspace when a
 # changed path is one the full-run lists of `scripts/pre-commit-clippy-scope.py` name.
 # That script's module docstring states the rule in full.
 #
-# Each case builds a throwaway repository in `mktemp -d`, copies the real hook and the real
-# scope script into it, and commits through that hook. `cargo` is a stub on PATH that
+# Each case builds a throwaway repository in `mktemp -d` with a bare remote beside it, copies
+# the real hooks and the real scope script into it, and commits and pushes through them. `cargo` is a stub on PATH that
 # records its arguments and exits 0; for `cargo metadata` it prints `metadata.json` beside
 # this file, a member graph recorded from this workspace with its root replaced by
 # `@ROOT@`. `python3.12` is a stub that records its arguments and runs the real interpreter
@@ -18,6 +19,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../../.." && pwd)"
 HOOK="$REPO_ROOT/scripts/hooks/pre-commit"
+PUSH_HOOK="$REPO_ROOT/scripts/hooks/pre-push"
 SCOPE="$REPO_ROOT/scripts/pre-commit-clippy-scope.py"
 METADATA="$HERE/metadata.json"
 REAL_PYTHON="$(command -v python3.12)"
@@ -44,12 +46,13 @@ if [ "\${1:-}" = metadata ]; then
   fi
   sed "s#@ROOT@#\$(pwd -P)#g" "$METADATA"
 fi
+if [ "\${1:-}" = clippy ] && [ -n "\${SCOPE_TEST_CLIPPY_FAILS:-}" ]; then exit 101; fi
 exit 0
 EOF
 cat > "$STUBS/python3.12" <<EOF
 #!/usr/bin/env bash
 echo "python3.12 \$*" >> "$LOG"
-if [ "\${1:-}" = scripts/pre-commit-clippy-scope.py ]; then
+if [ "\${1:-}" = scripts/pre-commit-clippy-scope.py ] || [ "\${1:-}" = -c ]; then
   exec "$REAL_PYTHON" "\$@"
 fi
 if [ "\${1:-}" = scripts/check-protocol-sync.py ] && [ -n "\${SCOPE_TEST_SYNC_FAILS:-}" ]; then
@@ -72,6 +75,19 @@ export PATH="$STUBS:$PATH"
 
 g() { git -c commit.gpgsign=false -c core.hooksPath=scripts/hooks "$@"; }
 
+# push_topic — push HEAD to the remote's `topic` branch through the hook.
+push_topic() { g push -q origin HEAD:refs/heads/topic; }
+
+# land <commit args> — commit through the hooks, require that the commit ran no clippy, push.
+land() {
+    g commit "$@"
+    if command grep -q '^cargo clippy' "$LOG"; then
+        echo "  FAIL  a commit ran clippy (${*: -1})"
+        FAILED=$((FAILED + 1))
+    fi
+    push_topic
+}
+
 # new_repo <dir> — a repository on `main` holding one file per path the cases edit.
 new_repo() {
     local dir="$1" f
@@ -84,7 +100,8 @@ new_repo() {
     # global `core.quotePath = false` would let cases 3h and 3i pass on a hook without `-z`.
     git config core.quotePath true
     cp "$HOOK" scripts/hooks/pre-commit
-    chmod +x scripts/hooks/pre-commit
+    cp "$PUSH_HOOK" scripts/hooks/pre-push
+    chmod +x scripts/hooks/pre-commit scripts/hooks/pre-push
     cp "$SCOPE" scripts/pre-commit-clippy-scope.py
     for stub in check-resolved-rustc.sh check-protocol-deps.sh; do
         printf '#!/usr/bin/env bash\necho "%s" >> "%s"\nexit 0\n' "$stub" "$LOG" > "scripts/$stub"
@@ -99,6 +116,9 @@ new_repo() {
     done
     git add -A
     git -c commit.gpgsign=false commit -q --no-verify -m "initial"
+    git init -q --bare "$dir.git"
+    git remote add origin "$dir.git"
+    git push -q --no-verify origin main
 }
 
 # edit <path> — change one line of a file, creating it if it is absent, and stage it.
@@ -140,13 +160,13 @@ assert_clippy() {
     fi
 }
 
-echo "pre-commit — clippy lints the changed members and their dependents"
+echo "pre-push — clippy lints the changed members and none of their dependents"
 
 # Case 1: a leaf crate, which no member depends on.
 new_repo "$WORK/leaf"
 edit crates/scp-relay/src/main.rs
 : > "$LOG"
-g commit -q -m "leaf change" >/dev/null
+land -q -m "leaf change" >/dev/null
 assert_clippy "a change in leaf crate scp-relay lints scp-relay only" \
     "cargo clippy -p scp-relay $TAIL"
 
@@ -155,7 +175,7 @@ assert_clippy "a change in leaf crate scp-relay lints scp-relay only" \
 new_repo "$WORK/protocol"
 edit crates/scp-protocol/src/lib.rs
 : > "$LOG"
-g commit -q -m "protocol change" >/dev/null
+land -q -m "protocol change" >/dev/null
 assert_clippy "a change in scp-protocol lints scp-protocol and none of its dependents" \
     "cargo clippy -p scp-protocol $TAIL" sync
 
@@ -164,7 +184,7 @@ assert_clippy "a change in scp-protocol lints scp-protocol and none of its depen
 new_repo "$WORK/runtime"
 edit crates/scp-runtime/src/lib.rs
 : > "$LOG"
-g commit -q -m "runtime change" >/dev/null
+land -q -m "runtime change" >/dev/null
 assert_clippy "a change in scp-runtime lints scp-runtime with its testing feature only" \
     "cargo clippy -p scp-runtime --features scp-runtime/testing $TAIL"
 
@@ -173,7 +193,7 @@ new_repo "$WORK/two-members"
 edit crates/scp-runtime/src/lib.rs
 edit crates/scp-protocol/src/lib.rs
 : > "$LOG"
-g commit -q -m "protocol and runtime change" >/dev/null
+land -q -m "protocol and runtime change" >/dev/null
 assert_clippy "a commit changing scp-protocol and scp-runtime lints exactly those two" \
     "cargo clippy -p scp-protocol -p scp-runtime --features scp-runtime/testing $TAIL" sync
 
@@ -183,7 +203,7 @@ assert_clippy "a commit changing scp-protocol and scp-runtime lints exactly thos
 new_repo "$WORK/runtime-domain"
 edit crates/scp-runtime-governance/src/lib.rs
 : > "$LOG"
-g commit -q -m "runtime domain change" >/dev/null
+land -q -m "runtime domain change" >/dev/null
 assert_clippy "a change in scp-runtime-governance lints it with its testing feature only" \
     "cargo clippy -p scp-runtime-governance --features scp-runtime-governance/testing $TAIL"
 
@@ -192,7 +212,7 @@ new_repo "$WORK/manifest"
 edit Cargo.toml
 edit crates/scp-relay/src/main.rs
 : > "$LOG"
-g commit -q -m "manifest change" >/dev/null
+land -q -m "manifest change" >/dev/null
 assert_clippy "a root Cargo.toml change lints the whole workspace" \
     "cargo clippy --workspace --features $ALL_FEATURES $TAIL" deps
 
@@ -201,7 +221,7 @@ new_repo "$WORK/member-manifest"
 edit crates/scp-relay/Cargo.toml
 edit crates/scp-relay/src/main.rs
 : > "$LOG"
-g commit -q -m "member manifest change" >/dev/null
+land -q -m "member manifest change" >/dev/null
 assert_clippy "a member Cargo.toml change lints the whole workspace" \
     "cargo clippy --workspace --features $ALL_FEATURES $TAIL" deps
 
@@ -221,7 +241,7 @@ for f in $FULL_RUN_PATHS; do
     new_repo "$WORK/only-$(echo "$f" | tr / -)"
     edit "$f"
     : > "$LOG"
-    g commit -q -m "only $f" >/dev/null
+    land -q -m "only $f" >/dev/null
     # build.rs and the clippy configs decide no dependency tree.
     case "$f" in *build.rs | *clippy.toml) protocol=none ;; *) protocol=deps ;; esac
     assert_clippy "a commit changing only $f lints the whole workspace" \
@@ -254,7 +274,7 @@ fi
 new_repo "$WORK/member-data"
 edit crates/scp-relay/data.json
 : > "$LOG"
-g commit -q -m "relay data change" >/dev/null
+land -q -m "relay data change" >/dev/null
 assert_clippy "a commit changing only a non-Rust file in scp-relay lints scp-relay" \
     "cargo clippy -p scp-relay $TAIL"
 
@@ -262,7 +282,7 @@ assert_clippy "a commit changing only a non-Rust file in scp-relay lints scp-rel
 new_repo "$WORK/docs"
 edit docs/notes.md
 : > "$LOG"
-g commit -q -m "docs change" >/dev/null
+land -q -m "docs change" >/dev/null
 assert_clippy "a commit changing only docs/notes.md runs no clippy and no protocol check" none
 
 # Case 3h: a non-ASCII file name in a member. Read without `-z`, git prints the path quoted
@@ -270,7 +290,7 @@ assert_clippy "a commit changing only docs/notes.md runs no clippy and no protoc
 new_repo "$WORK/non-ascii-member"
 edit "crates/scp-relay/src/é.rs"
 : > "$LOG"
-g commit -q -m "non-ASCII relay module" >/dev/null
+land -q -m "non-ASCII relay module" >/dev/null
 assert_clippy "a commit adding only crates/scp-relay/src/é.rs lints scp-relay" \
     "cargo clippy -p scp-relay $TAIL"
 
@@ -279,13 +299,13 @@ assert_clippy "a commit adding only crates/scp-relay/src/é.rs lints scp-relay" 
 new_repo "$WORK/non-ascii-fuzz"
 edit "fuzz/src/é.rs"
 : > "$LOG"
-OUT="$(g commit -q -m "non-ASCII fuzz module" 2>&1)"
+OUT="$(land -q -m "non-ASCII fuzz module" 2>&1)"
 assert_clippy "a commit adding only fuzz/src/é.rs runs no clippy and no protocol check" none
 if [[ "$OUT" == *"clippy scope: fuzz/src/é.rs is in no workspace member; not linted"* ]]; then
-    echo "  ok    a passing commit names the unlinted non-ASCII path as written"
+    echo "  ok    a passing push names the unlinted non-ASCII path as written"
     PASSED=$((PASSED + 1))
 else
-    echo "  FAIL  a passing commit names the unlinted non-ASCII path as written"
+    echo "  FAIL  a passing push names the unlinted non-ASCII path as written"
     echo "          got: ${OUT}"
     FAILED=$((FAILED + 1))
 fi
@@ -294,14 +314,13 @@ fi
 new_repo "$WORK/fuzz"
 edit fuzz/src/lib.rs
 : > "$LOG"
-OUT="$(g commit -q -m "fuzz change" 2>&1)"
-assert_clippy "a change only under fuzz/ runs no clippy and the commit succeeds" none
-if [[ "$OUT" == *"clippy scope: fuzz/src/lib.rs is in no workspace member; not linted"* \
-    && "$OUT" == *"clippy skipped: no changed path is in a workspace member"* ]]; then
-    echo "  ok    a passing fuzz-only commit prints the unlinted path and the skip notice"
+OUT="$(land -q -m "fuzz change" 2>&1)"
+assert_clippy "a change only under fuzz/ runs no clippy and the push succeeds" none
+if [[ "$OUT" == *"clippy scope: fuzz/src/lib.rs is in no workspace member; not linted"* ]]; then
+    echo "  ok    a passing fuzz-only push prints the unlinted path"
     PASSED=$((PASSED + 1))
 else
-    echo "  FAIL  a passing fuzz-only commit prints the unlinted path and the skip notice"
+    echo "  FAIL  a passing fuzz-only push prints the unlinted path"
     echo "          got: ${OUT}"
     FAILED=$((FAILED + 1))
 fi
@@ -310,7 +329,7 @@ fi
 new_repo "$WORK/delete"
 git rm -q crates/scp-relay/src/extra.rs
 : > "$LOG"
-g commit -q -m "delete a relay module" >/dev/null
+land -q -m "delete a relay module" >/dev/null
 assert_clippy "a commit that only deletes a .rs file in scp-relay lints scp-relay" \
     "cargo clippy -p scp-relay $TAIL"
 
@@ -321,7 +340,7 @@ rm crates/scp-relay/src/extra.rs
 ln -s main.rs crates/scp-relay/src/extra.rs
 git add crates/scp-relay/src/extra.rs
 : > "$LOG"
-g commit -q -m "replace a relay module with a symlink" >/dev/null
+land -q -m "replace a relay module with a symlink" >/dev/null
 assert_clippy "a commit that only replaces a .rs file in scp-relay with a symlink lints scp-relay" \
     "cargo clippy -p scp-relay $TAIL"
 
@@ -330,7 +349,7 @@ new_repo "$WORK/rename"
 mkdir -p fuzz/src
 git mv crates/scp-relay/src/extra.rs fuzz/src/extra.rs
 : > "$LOG"
-g commit -q -m "move a relay module" >/dev/null
+land -q -m "move a relay module" >/dev/null
 assert_clippy "a commit that only moves a .rs file out of scp-relay lints scp-relay" \
     "cargo clippy -p scp-relay $TAIL"
 
@@ -344,10 +363,11 @@ git -c commit.gpgsign=false commit -q --no-verify -m "relay change on feature"
 git checkout -q main
 edit crates/scp-protocol/src/lib.rs
 git -c commit.gpgsign=false commit -q --no-verify -m "protocol change on main"
+git push -q --no-verify origin main
 git checkout -q feature
 git merge -q --no-ff --no-commit main >/dev/null 2>&1
 : > "$LOG"
-g commit -q -m "merge main into feature" >/dev/null
+land -q -m "merge main into feature" >/dev/null
 assert_clippy "a merge selects from the files that differ from the merged-in head" \
     "cargo clippy -p scp-relay $TAIL"
 
@@ -422,7 +442,7 @@ edit crates/scp-relay/src/main.rs
 SCOPE_TEST_METADATA_FAILS=1 g commit -q -m "metadata fails" >/dev/null 2>&1 || true
 assert_fmt "a format step that cannot read the member graph formats every member" "cargo fmt --all"
 
-# Case 14: the protocol checks run beside clippy, and a failing one still rejects the commit.
+# Case 14: the protocol checks run on commit, and a failing one still rejects the commit.
 new_repo "$WORK/protocol-deps-fails"
 printf '#!/usr/bin/env bash\necho "check-protocol-deps.sh" >> "%s"\nexit 1\n' "$LOG" \
     > scripts/check-protocol-deps.sh
@@ -447,16 +467,73 @@ else
     PASSED=$((PASSED + 1))
 fi
 
+# assert_push_rejected <name> <env assignment> — the push must fail and leave no topic branch.
+assert_push_rejected() {
+    if env "$2" git -c core.hooksPath=scripts/hooks push -q origin HEAD:refs/heads/topic >/dev/null 2>&1 \
+        || git ls-remote --exit-code origin refs/heads/topic >/dev/null; then
+        echo "  FAIL  $1 (the push succeeded)"
+        FAILED=$((FAILED + 1))
+    else
+        echo "  ok    $1"
+        PASSED=$((PASSED + 1))
+    fi
+}
+
 # Case 9: cargo metadata fails, so the hook cannot read the member graph and must fail.
 new_repo "$WORK/metadata-fails"
 edit crates/scp-relay/src/main.rs
+g commit -q -m "relay change" >/dev/null
+assert_push_rejected "a push whose clippy scope cannot be computed is rejected" SCOPE_TEST_METADATA_FAILS=1
+
+# Case 15: clippy fails.
+assert_push_rejected "a push clippy fails on is rejected" SCOPE_TEST_CLIPPY_FAILS=1
+
+# Case 16: a push lints every member its commits change, and the next push of the branch
+# lints only what changed since.
+new_repo "$WORK/two-pushes"
+edit crates/scp-relay/src/main.rs
+g commit -q -m "relay change" >/dev/null
+edit crates/scp-protocol/src/lib.rs
 : > "$LOG"
-if SCOPE_TEST_METADATA_FAILS=1 g commit -q -m "metadata fails" >/dev/null 2>&1; then
-    echo "  FAIL  a commit whose clippy scope cannot be computed is rejected (the commit succeeded)"
-    FAILED=$((FAILED + 1))
-else
-    echo "  ok    a commit whose clippy scope cannot be computed is rejected"
+land -q -m "protocol change" >/dev/null
+assert_clippy "a push of two commits lints the members both change" \
+    "cargo clippy -p scp-protocol -p scp-relay $TAIL" sync
+edit crates/scp-runtime/src/lib.rs
+: > "$LOG"
+land -q -m "runtime change" >/dev/null
+assert_clippy "a second push lints only the members changed since the first" \
+    "cargo clippy -p scp-runtime --features scp-runtime/testing $TAIL"
+
+# Case 17: merging main into a pushed branch lints none of what main brought in.
+git checkout -q main
+edit crates/scp-runtime-governance/src/lib.rs
+git -c commit.gpgsign=false commit -q --no-verify -m "governance change on main"
+git push -q --no-verify origin main
+git checkout -q -b topic origin/topic 2>/dev/null
+git merge -q --no-ff --no-commit main >/dev/null 2>&1
+edit crates/scp-relay/src/main.rs
+: > "$LOG"
+land -q -m "merge main, edit relay" >/dev/null
+assert_clippy "a push after merging main lints the branch's own change only" \
+    "cargo clippy -p scp-relay $TAIL"
+
+# Case 18: clippy reads the working tree, so a push of another commit is not linted, and
+# deleting a remote branch pushes no commit.
+new_repo "$WORK/other-commit"
+edit crates/scp-relay/src/main.rs
+g commit -q -m "relay change" >/dev/null
+git branch other
+git reset -q --hard HEAD~1
+: > "$LOG"
+OUT="$(g push -q origin other 2>&1)"
+g push -q origin :other
+if ! command grep -q '^cargo clippy' "$LOG" && [[ "$OUT" == *"refs/heads/other is not the checked-out commit"* ]]; then
+    echo "  ok    pushing a commit that is not checked out runs no clippy and says so"
     PASSED=$((PASSED + 1))
+else
+    echo "  FAIL  pushing a commit that is not checked out runs no clippy and says so"
+    echo "          got: ${OUT}"
+    FAILED=$((FAILED + 1))
 fi
 
 echo ""

@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Pre-push hook: clippy over the workspace members the pushed commits change.
+#
+# git passes the remote's name as $1 and one line per pushed ref on stdin:
+# `<local ref> <local sha> <remote ref> <remote sha>`.
+set -euo pipefail
+
+REMOTE="${1:-origin}"
+TMPDIR=$(mktemp -d)
+trap 'rm -rf "$TMPDIR"' EXIT
+CHANGED="$TMPDIR/changed"
+: > "$CHANGED"
+
+# ── Which files the push changes ──
+#
+# A file counts when it differs from the merge base with the remote's `main`, so a merge of
+# `main` into the branch lints none of the files it brought in. When this clone holds the
+# commit the remote branch is at, the file must also differ from that commit, because the
+# push that sent it linted it.
+#
+# Paths are NUL-separated, `--no-renames` lists a moved file as a deletion plus an addition,
+# and the filter counts deletions and type changes, because each changes what a crate
+# compiles.
+#
+# Clippy compiles the working tree. A push of a commit other than HEAD is therefore not
+# linted here, and CI's workspace clippy covers it.
+list_diff() { git diff -z --name-only --no-renames --diff-filter=ACMDT "$1" "$2"; }
+
+HEAD_SHA=$(git rev-parse HEAD)
+while read -r local_ref local_sha _ remote_sha; do
+  if [[ "$local_sha" =~ ^0+$ ]]; then continue; fi
+  if [ "$(git rev-parse "$local_sha^{commit}")" != "$HEAD_SHA" ]; then
+    echo "  clippy skipped: $local_ref is not the checked-out commit; CI lints it" >&2
+    continue
+  fi
+  base=""
+  for main in "refs/remotes/$REMOTE/main" refs/remotes/origin/main; do
+    if base=$(git merge-base "$HEAD_SHA" "$main" 2>/dev/null); then break; fi
+  done
+  known_remote=false
+  if ! [[ "$remote_sha" =~ ^0+$ ]] && git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+    known_remote=true
+  fi
+  if [ -n "$base" ] && $known_remote; then
+    list_diff "$base" "$HEAD_SHA" > "$TMPDIR/since-main"
+    list_diff "$remote_sha" "$HEAD_SHA" > "$TMPDIR/since-push"
+    python3.12 -c '
+import sys
+main, push = (set(open(p, "rb").read().split(b"\0")) - {b""} for p in sys.argv[1:])
+sys.stdout.buffer.write(b"".join(p + b"\0" for p in sorted(main & push)))
+' "$TMPDIR/since-main" "$TMPDIR/since-push" >> "$CHANGED"
+  elif [ -n "$base" ]; then
+    list_diff "$base" "$HEAD_SHA" >> "$CHANGED"
+  elif $known_remote; then
+    list_diff "$remote_sha" "$HEAD_SHA" >> "$CHANGED"
+  else
+    echo "  clippy skipped: this clone holds no main of $REMOTE to compare $local_ref with; CI lints it" >&2
+  fi
+done
+if [ ! -s "$CHANGED" ]; then exit 0; fi
+
+# ── Which workspace members clippy lints ──
+#
+# `scripts/pre-commit-clippy-scope.py` reads the changed paths and prints the clippy package
+# arguments: each workspace member holding a changed path, or `--workspace` when a changed
+# path is one of the files the script's module docstring lists, such as `Cargo.toml`,
+# `Cargo.lock`, or `rust-toolchain.toml`. The members that depend on a changed member are
+# left to CI's workspace clippy; the docstring gives the measured reason. The script keeps
+# only the `CLIPPY_FEATURES` entries whose package it selects.
+#
+# `SCOPED_FEATURES` adds the features a member's own test targets need when the script
+# selects that member alone. scp-node's integration tests call `Node::start_for_testing`,
+# which compiles only with `allow_unencrypted_storage`, and `scp-node/testing` turns that
+# on. A `--workspace` lint takes `CLIPPY_FEATURES` alone: there scp-testing's dev-dependency
+# on scp-node already turns that feature on, as in CI's workspace clippy.
+CLIPPY_FEATURES=scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime-types/testing,scp-runtime-core/testing,scp-runtime-core/saga-witness-test-mint,scp-runtime-broadcast/testing,scp-runtime-economy/testing,scp-runtime-governance/testing,scp-runtime-lifecycle/testing,scp-runtime-lifecycle-control/testing,scp-runtime-messaging/testing,scp-runtime-outlets/testing,scp-runtime-push/testing,scp-runtime-queries/testing,scp-runtime-saga/testing,scp-runtime-standing/testing,scp-runtime-trust-recovery/testing,scp-runtime-ttl-close/testing
+SCOPED_FEATURES=scp-node/testing
+
+clippy_scope() {
+  python3.12 scripts/pre-commit-clippy-scope.py --features "$1" < "$CHANGED" \
+    || { echo "  ✗ clippy scope failed; push blocked" >&2; exit 1; }
+}
+SCOPE=$(clippy_scope "$CLIPPY_FEATURES,$SCOPED_FEATURES")
+if grep -qx -- '--workspace' <<< "$SCOPE"; then SCOPE=$(clippy_scope "$CLIPPY_FEATURES"); fi
+CLIPPY_ARGS=()
+while IFS= read -r arg; do
+  if [ -n "$arg" ]; then CLIPPY_ARGS+=("$arg"); fi
+done <<< "$SCOPE"
+if [ "${#CLIPPY_ARGS[@]}" -eq 0 ]; then exit 0; fi
+
+# Clippy on a compiler the repository does not name reports a different lint set; the
+# pre-commit hook explains the check.
+bash scripts/check-resolved-rustc.sh >&2
+
+if ! git diff --quiet HEAD --; then
+  echo "  note: clippy reads the working tree, which holds uncommitted changes" >&2
+fi
+echo "▸ Rust: clippy" >&2
+if ! cargo clippy "${CLIPPY_ARGS[@]}" --all-targets -- -D warnings >&2; then
+  echo "" >&2
+  echo "  ✗ clippy failed; push blocked. To bypass (NOT recommended): git push --no-verify" >&2
+  exit 1
+fi
