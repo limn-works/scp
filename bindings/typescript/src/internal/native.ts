@@ -42,7 +42,7 @@ import type {
   TransportStatus,
   UcanToken,
 } from "../types";
-import { memberRoleFromBridge } from "../types";
+import { eventClaimJson, memberRoleFromBridge } from "../types";
 import { caveatsToNative, type InvocationCaveats } from "../ucan";
 import type {
   Bridge,
@@ -1257,11 +1257,8 @@ export function createNativeBridge(scp: SCP): Bridge {
     },
 
     async eventLogVerify(handle: BridgeContextHandle, claim: EventClaim): Promise<Proof> {
-      // Convert camelCase claim keys to snake_case for the Rust bridge.
-      const snakeClaim: Record<string, unknown> = { type: claim.type };
-      if (claim.leafIndex !== undefined) snakeClaim.leaf_index = claim.leafIndex;
-      if (claim.eventHash !== undefined) snakeClaim.event_hash = claim.eventHash;
-      const claimJson = JSON.stringify(snakeClaim);
+      // The claim's snake_case JSON, every field present (ADR-011 criteria 3 to 5).
+      const claimJson = eventClaimJson(claim);
       const raw = await (
         native.eventLogVerify as (
           h: BridgeContextHandle,

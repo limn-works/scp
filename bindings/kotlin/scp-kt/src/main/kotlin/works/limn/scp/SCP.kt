@@ -1108,14 +1108,27 @@ class SCP internal constructor(
             filterJson = filterJson,
         )
 
-    /** Forwards to [NativeScp.eventLogVerify] on [inner]. */
+    /**
+     * Proves [claim] from the bridge's log at the head the claim carries, and
+     * verifies the proof against that head, through [NativeScp.eventLogVerify]
+     * on [inner].
+     *
+     * The head comes from the caller, never from the prover: the bridge proves
+     * from its log at `treeSize` and verifies against `root`, and the returned
+     * `verified` is that check (spec 07 §7.3.1; ADR-011 criteria 3 to 5).
+     * Fails with `SCP-VALID-7022` if `treeSize` exceeds the log, `leafIndex`
+     * is `treeSize` or more, `root` is not 32 bytes of hex, or the event
+     * bytes are not canonical in the log's leaf form; with `SCP-CTX-2150` if
+     * an absence claim names an event the log holds; and with `SCP-CTX-2160`
+     * if a renumbering prune produced the log.
+     */
     suspend fun eventLogVerify(
         handle: ContextHandle,
-        claimJson: String,
+        claim: EventClaim,
     ): Proof =
         inner.eventLogVerify(
             handle = handle,
-            claimJson = claimJson,
+            claimJson = claim.toJson(),
         )
 
     /** Forwards to [NativeScp.finalizeClose] on [inner]. */

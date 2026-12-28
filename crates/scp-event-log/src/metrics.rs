@@ -393,7 +393,7 @@ pub fn bench_proof_generation(log: &super::EventLog, iterations: u64) -> Benchma
     for i in 0..iterations {
         let leaf_index = i % log_size;
         let start = Instant::now();
-        let _proof = super::proof::prove_inclusion(log, leaf_index);
+        let _proof = super::proof::prove_inclusion(log, leaf_index, log_size);
         let elapsed = start.elapsed();
         durations.push(elapsed);
     }
@@ -423,13 +423,14 @@ pub fn bench_proof_verification(log: &super::EventLog, iterations: u64) -> Bench
     #[allow(clippy::cast_possible_truncation)] // benchmark iteration counts are small
     let mut durations = Vec::with_capacity(iterations as usize);
 
+    let root = super::tree::root(log);
     for i in 0..iterations {
         let leaf_index = i % log_size;
         // Generate the proof (not timed).
-        if let Ok(proof) = super::proof::prove_inclusion(log, leaf_index) {
+        if let Ok(proof) = super::proof::prove_inclusion(log, leaf_index, log_size) {
             // Time only the verification.
             let start = Instant::now();
-            let _valid = super::proof::verify_inclusion(&proof);
+            let _valid = super::proof::verify_inclusion(&proof, log_size, &root);
             let elapsed = start.elapsed();
             durations.push(elapsed);
         }

@@ -1,8 +1,9 @@
+import CryptoKit
 @testable import SCP
 import XCTest
 
 /// The event-log wrappers against the real UniFFI bridge:
-/// ``SCP/eventLogQuery(handle:filterJson:)``, ``SCP/eventLogVerify(handle:claimJson:)``,
+/// ``SCP/eventLogQuery(handle:filterJson:)``, ``SCP/eventLogVerify(handle:claim:)``,
 /// ``generateEventLogCheckpoint(scp:handle:identity:epoch:)`` and
 /// ``generateEventLogCheckpointByDid(scp:handle:identity:did:epoch:)`` (SCP-221).
 final class EventLogTests: XCTestCase {
@@ -91,30 +92,67 @@ final class EventLogTests: XCTestCase {
         XCTAssertEqual(past, [])
     }
 
-    /// The claim the wrapper is handed reaches the bridge: an inclusion claim
-    /// for leaf 1 comes back verified, typed `inclusion`, and naming leaf 1.
-    /// A claim with no `type` field is refused with `SCP-VALID-7022`.
+    /// The typed claim the wrapper is handed reaches the bridge with the
+    /// caller's head: an inclusion claim for leaf 1 at the head of the first
+    /// two queried leaves (a head the log passed through) comes back
+    /// verified, typed `inclusion`, and naming leaf 1; the same claim at
+    /// another root comes back unverified; and a head one past the end of
+    /// the queried log is refused with `SCP-VALID-7022` (spec 07 section
+    /// 7.3.1).
     func testEventLogVerifyProvesTheLeafItNames() async throws {
         let admin = try await createInMemoryIdentity(scp)
         let context = try await makeContextWithTwoEvents(admin: admin)
+        let events = try await scp.eventLogQuery(handle: context, filterJson: nil)
+        XCTAssertGreaterThanOrEqual(events.count, 2)
+        let leaves = try events.sorted { $0.sequence < $1.sequence }.map { event in
+            let payload = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(event.payloadJson.utf8)) as? [String: Any]
+            )
+            return try hexBytes(XCTUnwrap(payload["hash"] as? String))
+        }
+        var node = Data([0x01])
+        node.append(contentsOf: leaves[0])
+        node.append(contentsOf: leaves[1])
+        let root = SHA256.hash(data: node).map { String(format: "%02x", $0) }.joined()
 
         let proof = try await scp.eventLogVerify(
             handle: context,
-            claimJson: #"{"type":"inclusion","leaf_index":1}"#
+            claim: .inclusion(leafIndex: 1, treeSize: 2, root: root)
         )
-        XCTAssertTrue(proof.verified)
+        XCTAssertTrue(proof.verified, proof.detailsJson)
         XCTAssertEqual(proof.proofType, "inclusion")
         let details = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(proof.detailsJson.utf8)) as? [String: Any]
         )
         XCTAssertEqual(details["leaf_index"] as? Int, 1, proof.detailsJson)
 
+        let foreign = try await scp.eventLogVerify(
+            handle: context,
+            claim: .inclusion(leafIndex: 1, treeSize: 2, root: String(repeating: "ab", count: 32))
+        )
+        XCTAssertFalse(foreign.verified, "a root the log does not have must not verify")
+
         do {
-            _ = try await scp.eventLogVerify(handle: context, claimJson: #"{"leaf_index":1}"#)
-            XCTFail("a claim with no type must be refused")
+            _ = try await scp.eventLogVerify(
+                handle: context,
+                claim: .inclusion(leafIndex: 1, treeSize: UInt64(events.count) + 1, root: root)
+            )
+            XCTFail("a head past the end of the log must be refused")
         } catch let ScpError.Validation(_, code) {
             XCTAssertEqual(code, "SCP-VALID-7022")
         }
+    }
+
+    /// The bytes of a lowercase hex string.
+    private func hexBytes(_ hex: String) throws -> [UInt8] {
+        var bytes: [UInt8] = []
+        var index = hex.startIndex
+        while index < hex.endIndex {
+            let next = try XCTUnwrap(hex.index(index, offsetBy: 2, limitedBy: hex.endIndex))
+            try bytes.append(XCTUnwrap(UInt8(hex[index ..< next], radix: 16)))
+            index = next
+        }
+        return bytes
     }
 
     /// Each checkpoint helper passes its epoch and its signer through: the

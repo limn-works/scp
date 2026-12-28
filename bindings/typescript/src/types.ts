@@ -1626,14 +1626,61 @@ export interface EventFilter {
   readonly limit?: number;
 }
 
-/** A claim to verify against the event log. */
-export interface EventClaim {
-  /** Claim type: `"inclusion"` or `"absence"`. */
-  readonly type: "inclusion" | "absence";
-  /** Leaf index for inclusion proofs. */
-  readonly leafIndex?: number;
-  /** Event hash (hex) for absence proofs. */
-  readonly eventHash?: string;
+/**
+ * A claim that the leaf at `leafIndex` is in the event log at the head
+ * (`treeSize`, `root`) the caller trusts, from a checkpoint or a member, never
+ * from the prover (`07-trust-validation-and-capabilities.md` §7.3.1; ADR-011
+ * criteria 3 to 5). Every field is required.
+ */
+export interface InclusionClaim {
+  readonly type: "inclusion";
+  /** The claimed leaf's index in the append-order log. */
+  readonly leafIndex: number;
+  /** The head's leaf count. */
+  readonly treeSize: number;
+  /** The head's Merkle root, 32 bytes as lowercase hex. */
+  readonly root: string;
+}
+
+/**
+ * A claim that an event is not in the event log at the head (`treeSize`,
+ * `root`) the caller trusts (`07-trust-validation-and-capabilities.md`
+ * §7.3.1, "Proof of absence"). Every field is required.
+ */
+export interface AbsenceClaim {
+  readonly type: "absence";
+  /**
+   * The event's exact bytes `rmp_serde(Event)`, as hex. Bytes that are not
+   * canonical are refused with `SCP-VALID-7022`.
+   */
+  readonly event: string;
+  /** The head's leaf count. */
+  readonly treeSize: number;
+  /** The head's Merkle root, 32 bytes as lowercase hex. */
+  readonly root: string;
+}
+
+/** A claim to verify against the event log at a head the caller supplies. */
+export type EventClaim = InclusionClaim | AbsenceClaim;
+
+/**
+ * The snake_case claim JSON every bridge parses
+ * (`scp_ffi_common::event_log::parse_verify_claim`).
+ */
+export function eventClaimJson(claim: EventClaim): string {
+  return claim.type === "inclusion"
+    ? JSON.stringify({
+        type: "inclusion",
+        leaf_index: claim.leafIndex,
+        tree_size: claim.treeSize,
+        root: claim.root,
+      })
+    : JSON.stringify({
+        type: "absence",
+        event: claim.event,
+        tree_size: claim.treeSize,
+        root: claim.root,
+      });
 }
 
 // ---------------------------------------------------------------------------

@@ -25,7 +25,7 @@
 //!   running context appends, and [`leaf::ReceivedLeaf`], which
 //!   [`leaf::ReceivedLeaf::decode`] reads from received bytes and a
 //!   verification turns into a [`leaf::Event`].
-//! - [`EventType`] -- The 80 event type variants.
+//! - [`EventType`] -- The 79 event type variants.
 //! - [`EventPayload`] -- Type-specific event data.
 //! - [`EventLogError`] -- Error type for event log operations.
 //! - [`EventLogSigner`] -- Trait abstracting signing for checkpoint generation.
@@ -49,8 +49,6 @@ pub mod tree;
 #[cfg(any(test, feature = "testing"))]
 #[allow(clippy::expect_used)] // Test helper module; panics on invalid setup are intentional.
 pub mod test_helpers;
-
-use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -94,7 +92,7 @@ pub trait EventLogSigner: Send + Sync {
 // EventType
 // ---------------------------------------------------------------------------
 
-/// The 80 event type variants for SCP context event logs.
+/// The 79 event type variants for SCP context event logs.
 ///
 /// Every protocol action that mutates context state is represented as one of
 /// these variants. See ADR-011 for the base enumeration and ADR-031 for
@@ -152,8 +150,6 @@ pub enum EventType {
     GovernanceAction,
     /// A consistency checkpoint was generated.
     ConsistencyCheckpoint,
-    /// An absence proof was requested.
-    AbsenceProofRequested,
     /// A member was blocked (ADR-007).
     MemberBlocked,
     /// Sender key epoch was advanced (ADR-007).
@@ -575,9 +571,53 @@ pub enum EventLogError {
     #[error("event log is empty")]
     EmptyLog,
 
-    /// An absence proof was requested for a hash that IS present in the log.
-    #[error("absence proof requested for event hash that is present in the log")]
+    /// An absence proof was requested for an event the log holds at its
+    /// `sequence` (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of
+    /// absence").
+    #[error("absence proof requested for an event the log holds at its sequence")]
     AbsenceProofForPresentEvent,
+
+    /// A proof was requested at a tree size larger than the log.
+    #[error("tree size {tree_size} exceeds the log's {len} leaves")]
+    TreeSizeBeyondLog {
+        /// The requested tree size.
+        tree_size: u64,
+        /// The number of leaves the log holds.
+        len: u64,
+    },
+
+    /// An absence claim's event bytes are not `rmp_serde` of the `Event` they
+    /// decode to (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of
+    /// absence").
+    #[error("absence claim event bytes are not canonical rmp_serde(Event)")]
+    ClaimEventNotCanonical,
+
+    /// An absence claim's event bytes are canonical in the other leaf form
+    /// than the one the log holds (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1, "The form of E").
+    #[error("absence claim event is in the {claim:?} leaf form; the log holds the {log:?} form")]
+    ClaimEventWrongLeafForm {
+        /// The form the claim's bytes are canonical in.
+        claim: LeafForm,
+        /// The form the log holds.
+        log: LeafForm,
+    },
+
+    /// An append offered an event of another leaf form than the log holds.
+    #[error("append of a {offered:?}-form leaf to a log of the {log:?} form")]
+    LeafFormMismatch {
+        /// The form of the offered event.
+        offered: LeafForm,
+        /// The form the log holds.
+        log: LeafForm,
+    },
+
+    /// A proof was requested on a log that a prune renumbering the retained
+    /// events produced (`07-trust-validation-and-capabilities.md` §7.3.1, "A
+    /// log a renumbering prune produced").
+    // Stub — see SCP-337
+    #[error("the event log was renumbered by a prune, so no proof holds against its heads")]
+    LogRenumberedByPrune,
 
     /// The key custody call that signs a checkpoint failed. The bridges report
     /// the code `scp_protocol::error_codes::custody_failure_code` assigns to the
@@ -604,6 +644,57 @@ pub enum EventLogError {
 }
 
 // ---------------------------------------------------------------------------
+// LeafForm
+// ---------------------------------------------------------------------------
+
+/// The form of a log's leaves (`07-trust-validation-and-capabilities.md`
+/// §7.3.1, "The form of E"). A log holds one form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafForm {
+    /// The `"SCP-EVENT-V2:"` leaf [`leaf::Event`], the 9-element array of
+    /// §7.3.1.1 "The leaf bound".
+    Current,
+    /// The retired `"SCP-EVENT-V1:"` crate-root [`Event`], a 7-element array.
+    // Stub — see SCP-336
+    Retired,
+}
+
+/// Whether a prune renumbered a log's retained events
+/// (`07-trust-validation-and-capabilities.md` §7.3.1, "A log a renumbering
+/// prune produced").
+///
+/// The prune that renumbers writes [`Self::RenumberedByPrune`] in the stored
+/// log's `head` in the put that commits the pruned log, and a load reads it
+/// back (`17-persistence-and-storage.md` §17.3, "Merkle event log entries");
+/// it is never inferred from the entries.
+// Stub — see SCP-337
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum LogNumbering {
+    /// No prune renumbered the log: every entry keeps its `sequence`.
+    #[default]
+    Original,
+    /// A prune renumbered and re-chained the retained events, so every
+    /// proof on the log is refused with [`EventLogError::LogRenumberedByPrune`].
+    RenumberedByPrune,
+}
+
+/// The head a verifier checks a proof against: the leaf form, the leaf count
+/// and the RFC 6962 root of one log (`07-trust-validation-and-capabilities.md`
+/// §7.3.1, "The form of E").
+///
+/// The root does not commit the form, so the form travels in the head and a
+/// verifier never takes it from a separate argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogHead {
+    /// The form of the log's leaves.
+    pub form: LeafForm,
+    /// The number of leaves at the head.
+    pub tree_size: u64,
+    /// The RFC 6962 Merkle root over those leaves.
+    pub root: [u8; 32],
+}
+
+// ---------------------------------------------------------------------------
 // EventLog
 // ---------------------------------------------------------------------------
 
@@ -615,14 +706,16 @@ pub enum EventLogError {
 ///   of its two children's concatenated hashes.
 /// - The Merkle root is always the single element at the top layer.
 ///
-/// A sorted index (`sorted_leaves`) is maintained alongside the append-order
-/// tree for future absence proof support.
-///
 /// Event payloads are stored alongside hashes for retrieval and provenance
 /// verification. See issue #303.
 ///
 /// See ADR-011 acceptance criterion 1.
 pub struct EventLog {
+    /// The leaf form every leaf of the log takes.
+    leaf_form: LeafForm,
+    /// Whether a prune renumbered the log's retained events.
+    // Stub — see SCP-337
+    numbering: LogNumbering,
     /// SHA-256 hashes of serialized events, in append order.
     leaves: Vec<[u8; 32]>,
     /// Interior node layers. `tree[0]` is the first interior layer above
@@ -630,24 +723,91 @@ pub struct EventLog {
     tree: Vec<Vec<[u8; 32]>>,
     /// The context this event log belongs to.
     context_id: ContextId,
-    /// Sorted index of `(leaf_hash, leaf_index)` for absence proof support.
-    sorted_leaves: BTreeSet<([u8; 32], u64)>,
     /// Full event payloads stored alongside leaf hashes, indexed by sequence.
     /// Enables `get_event` and `query_events` retrieval (#303, #330).
     events: Vec<Event>,
 }
 
 impl EventLog {
-    /// Creates a new empty event log for the given context.
+    /// Creates a new empty event log of the retired [`LeafForm::Retired`]
+    /// form, whose leaves are the crate-root [`Event`].
+    // Stub — see SCP-336
     #[must_use]
     pub const fn new(context_id: ContextId) -> Self {
         Self {
+            leaf_form: LeafForm::Retired,
+            numbering: LogNumbering::Original,
             leaves: Vec::new(),
             tree: Vec::new(),
             context_id,
-            sorted_leaves: BTreeSet::new(),
             events: Vec::new(),
         }
+    }
+
+    /// Creates a new empty event log of the [`LeafForm::Current`] form, whose
+    /// leaves are [`leaf::Event`] and which [`tree::append_leaf`] extends.
+    #[must_use]
+    pub const fn new_current_form(context_id: ContextId) -> Self {
+        Self {
+            leaf_form: LeafForm::Current,
+            numbering: LogNumbering::Original,
+            leaves: Vec::new(),
+            tree: Vec::new(),
+            context_id,
+            events: Vec::new(),
+        }
+    }
+
+    /// Rebuilds a log from its stored entries, appending each through
+    /// [`tree::append_unsigned_event`], with the [`LogNumbering`] the store
+    /// recorded beside them, so the refusal of proofs on a renumbered log
+    /// survives a restart (`07-trust-validation-and-capabilities.md` §7.3.1,
+    /// "A log a renumbering prune produced").
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error [`tree::append_unsigned_event`] returns: an
+    /// entry whose `sequence` or `prev_hash` breaks the chain.
+    pub fn from_stored_entries(
+        context_id: ContextId,
+        entries: &[Event],
+        numbering: LogNumbering,
+    ) -> Result<Self, EventLogError> {
+        let mut log = Self::new(context_id);
+        for event in entries {
+            tree::append_unsigned_event(&mut log, event)?;
+        }
+        log.numbering = numbering;
+        Ok(log)
+    }
+
+    /// Returns the leaf form every leaf of the log takes.
+    #[must_use]
+    pub const fn leaf_form(&self) -> LeafForm {
+        self.leaf_form
+    }
+
+    /// Returns whether a prune renumbered the log's retained events.
+    // Stub — see SCP-337
+    #[must_use]
+    pub const fn numbering(&self) -> LogNumbering {
+        self.numbering
+    }
+
+    /// Returns whether a prune that renumbered the retained events produced
+    /// this log.
+    // Stub — see SCP-337
+    #[must_use]
+    pub const fn renumbered_by_prune(&self) -> bool {
+        matches!(self.numbering, LogNumbering::RenumberedByPrune)
+    }
+
+    /// Records that a prune renumbering the retained events produced this log,
+    /// so every proof on it is refused with
+    /// [`EventLogError::LogRenumberedByPrune`].
+    // Stub — see SCP-337
+    pub const fn mark_renumbered_by_prune(&mut self) {
+        self.numbering = LogNumbering::RenumberedByPrune;
     }
 
     /// Returns the context ID this event log belongs to.
@@ -666,12 +826,6 @@ impl EventLog {
     #[must_use]
     pub fn tree_layers(&self) -> &[Vec<[u8; 32]>] {
         &self.tree
-    }
-
-    /// Returns a reference to the sorted leaf index.
-    #[must_use]
-    pub const fn sorted_leaves(&self) -> &BTreeSet<([u8; 32], u64)> {
-        &self.sorted_leaves
     }
 
     /// Returns the stored events.
@@ -730,9 +884,7 @@ impl EventLog {
     /// trusted sources (e.g., `ContextManager`'s `MerkleEventLogProvider`).
     #[doc(hidden)]
     pub fn push_leaf_raw(&mut self, leaf_hash: [u8; 32]) {
-        let leaf_index = self.leaves.len() as u64;
         self.leaves.push(leaf_hash);
-        self.sorted_leaves.insert((leaf_hash, leaf_index));
         self.rebuild_tree();
     }
 
@@ -758,8 +910,8 @@ mod tests {
     #[test]
     fn event_type_serialization_roundtrip_all_variants() {
         // Round-trips every variant of the closed taxonomy through serde JSON.
-        // The 80-variant count and wire-distinctness are pinned separately in
-        // `event_type_taxonomy_is_closed_at_80_distinct_variants`.
+        // The 79-variant count and wire-distinctness are pinned separately in
+        // `event_type_taxonomy_is_closed_at_79_distinct_variants`.
         for event_type in all_event_types() {
             let json = serde_json::to_string(&event_type).expect("serialize");
             let deserialized: EventType = serde_json::from_str(&json).expect("deserialize");
@@ -798,7 +950,6 @@ mod tests {
             OutletInterfaceEstablished,
             GovernanceAction,
             ConsistencyCheckpoint,
-            AbsenceProofRequested,
             MemberBlocked,
             KeyEpochAdvance,
             MediaSessionStarted,
@@ -959,15 +1110,15 @@ mod tests {
     }
 
     #[test]
-    fn event_type_taxonomy_is_closed_at_80_distinct_variants() {
+    fn event_type_taxonomy_is_closed_at_79_distinct_variants() {
         // Pins the closed-set count and asserts wire-distinctness, independent
         // of the round-trip test (which would otherwise exceed the function
         // line limit).
         let event_types = all_event_types();
         assert_eq!(
             event_types.len(),
-            80,
-            "closed EventType taxonomy must enumerate exactly 80 variants"
+            79,
+            "closed EventType taxonomy must enumerate exactly 79 variants"
         );
 
         let mut serialized: Vec<String> = event_types
@@ -978,8 +1129,8 @@ mod tests {
         serialized.dedup();
         assert_eq!(
             serialized.len(),
-            80,
-            "all 80 EventType variants must serialize to distinct values"
+            79,
+            "all 79 EventType variants must serialize to distinct values"
         );
     }
 

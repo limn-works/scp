@@ -2340,12 +2340,12 @@
       "acceptanceCriteria": [
         "`EventLog` struct with fields: leaves (Vec<[u8; 32]> — SHA-256 hashes of events), tree (Vec<Vec<[u8; 32]>> — interior node layers), context_id (ContextId)",
         "`Event` struct with fields: event_type (EventType), actor_did (DID), timestamp (u64), sequence (u64 — monotonic event sequence within this log), payload (EventPayload — type-specific data), prev_hash ([u8; 32] — hash of the previous event for hash chain), signature (Ed25519Signature)",
-        "`EventType` enum with all 19 variants: ContextCreated, ContextClosing, ContextClosed, ContextExpired, MemberJoined, MemberLeft, RoleAssigned, TokenRevoked, MessageSent, OutletRegistered, OutletUpdated, OutletInvoked, OutletVerified, OutletInterfaceEstablished, GovernanceAction, ConsistencyCheckpoint, AbsenceProofRequested, MemberBlocked (ADR-007: signed block notification), KeyEpochAdvance (ADR-007: sender key epoch rotation, shared across Encrypted and Broadcast modes; retired by ADR-066 decisions 36 and 37, under which no key epoch advance is a log record; SCP-349 removes the variant)",
+        "`EventType` enum with these 18 variants: ContextCreated, ContextClosing, ContextClosed, ContextExpired, MemberJoined, MemberLeft, RoleAssigned, TokenRevoked, MessageSent, OutletRegistered, OutletUpdated, OutletInvoked, OutletVerified, OutletInterfaceEstablished, GovernanceAction, ConsistencyCheckpoint, MemberBlocked (ADR-007: signed block notification), KeyEpochAdvance (ADR-007: sender key epoch rotation, shared across Encrypted and Broadcast modes; retired by ADR-066 decisions 36 and 37, under which no key epoch advance is a log record; SCP-349 removes the variant)",
         "`append(log: &mut EventLog, event: Event) -> Result<u64, EventLogError>` computes leaf_hash = SHA256(serialize(event)); verifies event.prev_hash matches the hash of the last leaf (hash chain integrity); verifies event signature against event.actor_did; appends leaf hash to the tree; recomputes affected interior nodes; returns the leaf index (position in the log)",
         "`root(log: &EventLog) -> [u8; 32]` returns the current Merkle root hash of the log; O(1) — the root is always maintained as the log is appended to",
         "`event_count(log: &EventLog) -> u64` returns the number of events in the log",
         "Merkle tree follows Certificate Transparency (RFC 6962) structure: interior nodes are SHA-256 hashes of their children's concatenated hashes",
-        "Sorted index of leaf hashes maintained alongside append-order tree (BTreeSet<([u8; 32], u64)>) for absence proof support",
+        "No sorted index: an absence proof reads the leaf at the event's `sequence` (ADR-011 amendment 2026-12-27)",
         "Unit test: append updates tree and root correctly",
         "Unit test: append rejects event with wrong prev_hash",
         "Unit test: append rejects event with invalid signature",
@@ -2353,12 +2353,11 @@
         "Unit test: event_count returns correct count"
       ],
       "actionItems": [
-        "Create `crates/scp-core/event_log/mod.rs` with EventLog struct, Event, EventType enum (all 19 variants), EventPayload, module re-exports",
+        "Create `crates/scp-core/event_log/mod.rs` with EventLog struct, Event, EventType enum (the 18 variants of the criteria), EventPayload, module re-exports",
         "Create `crates/scp-core/event_log/tree.rs` with Merkle tree operations: append, root, event_count, internal node computation, tree maintenance",
         "Implement SHA-256 hashing via sha2 crate following Certificate Transparency RFC 6962 structure",
         "Implement hash chain integrity check (prev_hash validation)",
         "Implement event signature verification against actor_did",
-        "Maintain sorted leaf hash index (BTreeSet) alongside append-order tree for future absence proof support",
         "Write comprehensive unit tests for append, root, event_count, hash chain integrity, and signature verification"
       ],
       "blockedBy": [
@@ -2374,8 +2373,8 @@
       "details": {
         "EventLog struct": "```rust\npub struct EventLog {\n    leaves: Vec<[u8; 32]>,\n    tree: Vec<Vec<[u8; 32]>>,\n    context_id: ContextId,\n}\n```",
         "Event struct": "```rust\n#[derive(Debug, Clone, Serialize, Deserialize)]\npub struct Event {\n    pub event_type: EventType,\n    pub actor_did: DID,\n    pub timestamp: u64,\n    pub sequence: u64,\n    pub payload: EventPayload,\n    pub prev_hash: [u8; 32],\n    pub signature: Ed25519Signature,\n}\n```",
-        "EventType enum": "```rust\n#[derive(Debug, Clone, Serialize, Deserialize)]\npub enum EventType {\n    ContextCreated,\n    ContextClosing,\n    ContextClosed,\n    ContextExpired,\n    MemberJoined,\n    MemberLeft,\n    RoleAssigned,\n    TokenRevoked,\n    MessageSent,\n    OutletRegistered,\n    OutletUpdated,\n    OutletInvoked,\n    OutletVerified,\n    OutletInterfaceEstablished,\n    GovernanceAction,\n    ConsistencyCheckpoint,\n    AbsenceProofRequested,\n    MemberBlocked,\n    KeyEpochAdvance, // retired by ADR-066 decisions 36 and 37, under which no key epoch advance is a log record; SCP-349 removes the variant\n}\n```",
-        "Implementation notes": "Language: Rust. Hashing: SHA-256 via sha2 crate. Storage: In-memory for Phase 2 initial development, backed by ProtocolRepository (§17.4) for persistence. Event log keys follow convention in §17.3: context/{context_id}/event/{seq:020d} for events, context/{context_id}/event_tree/{level}/{index} for Merkle tree nodes. Crate: scp-core. Module: scp-core/event_log/. Proof format: Binary serialization of inclusion proof paths (sibling hashes + left/right indicators).",
+        "EventType enum": "```rust\n#[derive(Debug, Clone, Serialize, Deserialize)]\npub enum EventType {\n    ContextCreated,\n    ContextClosing,\n    ContextClosed,\n    ContextExpired,\n    MemberJoined,\n    MemberLeft,\n    RoleAssigned,\n    TokenRevoked,\n    MessageSent,\n    OutletRegistered,\n    OutletUpdated,\n    OutletInvoked,\n    OutletVerified,\n    OutletInterfaceEstablished,\n    GovernanceAction,\n    ConsistencyCheckpoint,\n    MemberBlocked,\n    KeyEpochAdvance, // retired by ADR-066 decisions 36 and 37, under which no key epoch advance is a log record; SCP-349 removes the variant\n}\n```",
+        "Implementation notes": "Language: Rust. Hashing: SHA-256 via sha2 crate. Storage: In-memory for Phase 2 initial development, backed by ProtocolRepository (§17.4) for persistence. Event log keys follow convention in §17.3: context/{context_id}/event/{seq:020d} for events, context/{context_id}/event_tree/{level}/{index} for Merkle tree nodes. Crate: scp-core. Module: scp-core/event_log/. Proof format: an inclusion proof carries its leaf index, its tree size, its leaf hash and its audit path; the verifier derives each step's side from the index and the size (ADR-011 amendment 2026-12-27).",
         "superseded_by": [
           "RCTX-055"
         ]
@@ -2389,31 +2388,29 @@
       "severity": "critical",
       "status": "done",
       "files": [
-        "crates/scp-core/event_log/proof.rs"
+        "crates/scp-event-log/src/proof.rs",
+        "crates/scp-ffi/common/src/event_log.rs"
       ],
-      "description": "Implement inclusion proofs, absence proofs, and proof verification for the Merkle event log. Inclusion proofs return the Merkle path from leaf to root with O(log n) proof size. Absence proofs use a sorted leaf hash approach with a documented privacy trade-off, revealing exactly two leaf hashes. Verification is a pure function — any third party can verify without access to the log.",
+      "description": "Implement index-bound inclusion proofs, absence proofs by position, and their verification for the Merkle event log (ADR-011 criteria 3 to 5 as the amendment of 2026-12-27 rewrites them; `07-trust-validation-and-capabilities.md` §7.3.1 \"Proof of absence\"). An inclusion proof is the RFC 6962 audit path of a leaf in the tree of the log's first `tree_size` leaves, verified under RFC 9162 §2.1.3.2 against a root the caller supplies. An absence proof of an event, named by its exact bytes `rmp_serde(Event)`, is the inclusion proof of the leaf at the event's `sequence`, or empty when that `sequence` is the tree size or more; it holds because every leaf's `sequence` is its index. Verification is a pure function: a verifier holding a trusted head (count and root) verifies without access to the log. The three bridges' `event_log_verify` take the head as required claim fields.",
       "acceptanceCriteria": [
-        "`prove_inclusion(log: &EventLog, leaf_index: u64) -> Result<InclusionProof, EventLogError>` returns the Merkle path from the leaf to the root; proof consists of sibling hashes at each tree level and left/right direction indicators; proof size is O(log n) hashes where n is the number of leaves",
-        "`InclusionProof` struct with fields: leaf_index (u64), leaf_hash ([u8; 32]), path (Vec<ProofStep>), root ([u8; 32])",
-        "`ProofStep` struct with fields: sibling_hash ([u8; 32]), direction (Direction — is sibling Left or Right of our path)",
-        "`prove_absence(log: &EventLog, event_hash: &[u8; 32]) -> Result<AbsenceProof, EventLogError>` uses sorted leaf hash approach: maintains sorted index of leaf hashes alongside append-order tree (BTreeSet<([u8; 32], u64)>); finds two adjacent entries that bracket query_hash; generates inclusion proofs for both; privacy analysis: reveals exactly two leaf hashes (neighbors of query point), does NOT require disclosing full leaf hash set",
-        "`AbsenceProof` struct with fields: query_hash ([u8; 32] — the event hash being proven absent), lower (Option<LeafWithProof> — adjacent leaf hash below query_hash in sorted order, None if query_hash < all leaves), upper (Option<LeafWithProof> — adjacent leaf hash above query_hash, None if query_hash > all leaves), root ([u8; 32] — Merkle root at time of proof), leaf_count (u64 — total number of leaves in log)",
-        "`LeafWithProof` struct with fields: leaf_hash ([u8; 32]), leaf_index (u64), inclusion_proof (InclusionProof)",
-        "`verify_inclusion(proof: &InclusionProof) -> bool` recomputes the root hash from the leaf hash and proof path; returns true if computed root matches the proof's stated root; pure function — no access to the log needed, any third party can verify",
-        "Residual privacy risk mitigation: absence proof requests are rate-limited (maximum 10 per member per hour per context) and logged as AbsenceProofRequested events; context governance can restrict which roles may request absence proofs (default: admin only)",
-        "Unit test: inclusion proof for first, middle, and last leaf all verify",
-        "Unit test: inclusion proof with tampered sibling hash fails verification",
-        "Unit test: absence proof for hash not in log succeeds with correct bracketing",
-        "Unit test: absence proof for hash that IS in log returns error (it's present, not absent)",
-        "Unit test: verify_inclusion returns true for valid proof and false for tampered proof"
+        "`prove_inclusion(log: &EventLog, leaf_index: u64, tree_size: u64) -> Result<InclusionProof, EventLogError>` returns the RFC 9162 §2.1.3.1 audit path of the leaf at `leaf_index` in the tree of the log's first `tree_size` leaves, for any `tree_size` up to the log's length; `InclusionProof` has fields leaf_index (u64), tree_size (u64), leaf_hash ([u8; 32]) and path (Vec<[u8; 32]>), and no root, no `ProofStep` and no `Direction`",
+        "`verify_inclusion(proof: &InclusionProof, root: &[u8; 32]) -> bool` is RFC 9162 §2.1.3.2: each step's side comes from the leaf index and the tree size; it returns false when leaf_index ≥ tree_size, when the path length is wrong, or when the computed root differs from `root`, compared in constant time",
+        "`prove_absence(log: &EventLog, event: &[u8], tree_size: u64) -> Result<AbsenceProof, EventLogError>` returns the inclusion proof of the leaf at the event's `sequence` at `tree_size`, or no occupant when that `sequence` ≥ `tree_size`; it returns `AbsenceProofForPresentEvent` when that leaf is the event, `ClaimEventNotCanonical` when `event` is not `rmp_serde` of the `Event` it decodes to, and `TreeSizeBeyondLog` when `tree_size` exceeds the log",
+        "`verify_absence(event: &[u8], proof: &AbsenceProof, tree_size: u64, root: &[u8; 32]) -> bool` accepts only canonical event bytes, an occupant whose leaf index equals the event's `sequence` and whose tree size equals `tree_size`, verifying against `root`, with a leaf hash other than SHA-256(0x00 ‖ event); and, when the `sequence` is `tree_size` or more, only an empty proof; `AbsenceProof` has the one field occupant (Option<InclusionProof>)",
+        "`verified` is computed against the `tree_size` and `root` the caller supplies, in all three bridges; a claim is `{\"type\":\"inclusion\",\"leaf_index\",\"tree_size\",\"root\"}` or `{\"type\":\"absence\",\"event\",\"tree_size\",\"root\"}` with every field required, and a missing or malformed field, a `tree_size` past the log, or non-canonical event bytes is refused with `SCP-VALID-7022`",
+        "Unit tests in `scp-event-log` `proof.rs`: inclusion_path_matches_rfc9162_for_every_index_up_to_64, inclusion_rejects_path_relabelled_to_another_index, inclusion_rejects_wrong_tree_size, inclusion_rejects_index_at_or_past_size, inclusion_rejects_extra_or_missing_path_hash, inclusion_at_historical_size_verifies_against_that_root, absence_of_event_whose_slot_holds_another_leaf_verifies, absence_of_event_past_size_verifies_with_empty_proof, absence_in_empty_log_verifies, prove_absence_of_present_event_is_refused, absence_built_from_bracketing_neighbours_of_a_present_event_is_rejected, forged_absence_with_relabelled_neighbour_path_is_rejected, absence_rejects_non_canonical_event_bytes, absence_rejects_occupant_against_other_root, vector_162_inclusion_paths and vector_163_absence (`25-test-vectors.md` Vectors 162 and 163)",
+        "The cross-bridge parity operation for `event_log_verify` gives the same results on all three bridges: an absence claim for a present event is refused with `SCP-CTX-2150`; an absence claim with a root other than the log's at `tree_size` reports `verified` false; a `tree_size` past the log and non-canonical event bytes are refused with `SCP-VALID-7022`; an honest inclusion claim and an honest absence claim report `verified` true",
+        "The fuzz target `fuzz_absence_proof` checks that nothing panics, that every honest proof verifies, and that no mutation of index, size, path, occupant leaf hash or event bytes verifies the absence of a present event; it runs in the nightly fuzz matrix",
+        "No public inclusion verifier takes the tree size or the root from the proof it checks: `verify_inclusion`, `verify_pruned_inclusion`, `verify_compact_proof` and `verify_event_inclusion` take the caller's tree size and root and refuse a proof that carries another size, and no verifier of a proof bundled with its own checkpoint exists; `checkpointed_proof_relabelled_to_a_smaller_tree_is_refused` relabels leaf 6 of a 7-leaf checkpoint as index 3 of a 4-leaf tree and each verifier refuses it",
+        "The claimed event decodes in the leaf form of the log its head belongs to (`07-trust-validation-and-capabilities.md` §7.3.1 \"The form of E\"): `current_form_present_event_is_refused_as_present`, `current_form_absent_event_verifies` and `retired_form_encoding_of_a_current_form_act_is_refused` (`EventLogError::ClaimEventWrongLeafForm`, `SCP-VALID-7022`); the absence verifier reads the form from its `LogHead` (leaf form, tree size and root), never from a separate argument; the retired-form decoder carries `// Stub — see SCP-336`",
+        "Every inclusion, absence and consistency proof on a log that a renumbering prune produced is refused with `EventLogError::LogRenumberedByPrune` (`SCP-CTX-2160`) at the prover, on the runtime proof seam (`ContextError::EventLogProof`) and at each bridge, before and after a restart, from the `numbering` the prune writes in the stored `head` (`17-persistence-and-storage.md` §17.3): `renumbering_prune_refuses_proofs_before_and_after_restart` over a 10-event log pruned by 5, `a_never_pruned_log_starting_with_another_event_is_not_refused`, `a_renumbered_supervisor_log_refuses_every_claim`, `an_import_of_a_renumbered_logs_entries_is_refused` and `replace_records_the_numbering_and_an_append_keeps_it`",
+        "The cold-proof blob is the fixed layout `\"SCP2\"` ‖ BE64(leaf_index) ‖ BE64(tree_size) ‖ leaf_hash ‖ BE8(m) ‖ m path hashes with m at most 64, and `deserialize_cold_proof` refuses a short blob, another magic, m above 64 and any length other than 53 + 32m; the fuzz target `fuzz_cold_proof` has one corpus seed for each refusal"
       ],
       "actionItems": [
-        "Create `crates/scp-core/event_log/proof.rs` with InclusionProof, ProofStep, Direction, AbsenceProof, LeafWithProof types",
-        "Implement prove_inclusion: walk tree from leaf to root collecting sibling hashes and directions",
-        "Implement prove_absence: use sorted BTreeSet index to find bracketing entries, generate inclusion proofs for both neighbors",
-        "Implement verify_inclusion: pure function that recomputes root from leaf + path",
-        "Implement rate limiting for absence proof requests (10 per member per hour per context)",
-        "Write comprehensive unit tests for all proof types, edge cases, and tampering detection"
+        "Rewrite `crates/scp-event-log/src/proof.rs`: delete `ProofStep`, `Direction`, `LeafWithProof`, the sorted-neighbour `AbsenceProof` and `InclusionProof.root`; build audit paths at any tree size; verify under RFC 9162 §2.1.3.2 against a caller root",
+        "Add `prove_absence` and `verify_absence` by position, and the `TreeSizeBeyondLog` and `ClaimEventNotCanonical` error variants with their `classify_event_log_error` arms",
+        "Move claim parsing and details rendering for `event_log_verify` into `scp-ffi-common` and call it from the PyO3, napi and UniFFI bridges",
+        "Update the four SDKs' claim types and docs, the parity operation, and the fuzz targets"
       ],
       "blockedBy": [
         "SCP-030"
@@ -2422,13 +2419,17 @@
         {
           "file": ".docs/adrs/phase-2.md",
           "section": "## ADR-011: Verifiable Event Log (Merkle Tree)"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "### 7.3.1 Verifiable Event Logs"
         }
       ],
       "details": {
-        "InclusionProof struct": "```rust\npub struct InclusionProof {\n    pub leaf_index: u64,\n    pub leaf_hash: [u8; 32],\n    pub path: Vec<ProofStep>,\n    pub root: [u8; 32],\n}\n\npub struct ProofStep {\n    pub sibling_hash: [u8; 32],\n    pub direction: Direction,\n}\n```",
-        "AbsenceProof struct": "```rust\npub struct AbsenceProof {\n    pub query_hash: [u8; 32],\n    pub lower: Option<LeafWithProof>,\n    pub upper: Option<LeafWithProof>,\n    pub root: [u8; 32],\n    pub leaf_count: u64,\n}\n\npub struct LeafWithProof {\n    pub leaf_hash: [u8; 32],\n    pub leaf_index: u64,\n    pub inclusion_proof: InclusionProof,\n}\n```",
-        "Absence proof algorithm": "1. Maintain a sorted index of leaf hashes alongside the append-order Merkle tree (BTreeSet<([u8; 32], u64)>).\n2. To prove absence of query_hash: find the two adjacent entries that bracket query_hash. Generate inclusion proofs for both.\n3. The verifier confirms: (a) both adjacent leaves are in the tree, (b) they are truly adjacent in sorted order, (c) query_hash falls between them.",
-        "Privacy analysis": "This approach reveals exactly two leaf hashes (the neighbors of the query point). It does NOT require disclosing the full leaf hash set.\n\nResidual privacy risk: Repeated absence queries can gradually reveal more of the sorted hash set. Mitigation: absence proof requests are rate-limited (maximum 10 per member per hour per context) and logged as AbsenceProofRequested events. Context governance can restrict which roles may request absence proofs (default: admin only)."
+        "InclusionProof struct": "```rust\npub struct InclusionProof {\n    pub leaf_index: u64,\n    pub tree_size: u64,\n    pub leaf_hash: [u8; 32],\n    pub path: Vec<[u8; 32]>,\n}\n```",
+        "AbsenceProof struct": "```rust\npub struct AbsenceProof {\n    pub occupant: Option<InclusionProof>,\n}\n```",
+        "Absence proof algorithm": "`07-trust-validation-and-capabilities.md` §7.3.1 \"Proof of absence\": the event can be a leaf only at index `sequence`, because every leaf carries its index as its `sequence`; the proof is the inclusion proof of that leaf, or empty when `sequence` ≥ `tree_size`.",
+        "Privacy analysis": "Withdrawn by the ADR-011 amendment of 2026-12-27: the proof discloses one leaf hash and its audit path, which an inclusion proof of that leaf already discloses, and no rate limit applies."
       }
     },
     {
@@ -13893,7 +13894,9 @@
         "Rule 14 in the §5.13.3 state check (`05-contexts.md` §5.13.3 rule 14, ADR-066 decision 27): the state check that a running context in `Import` or `Resume` mode and a restarted member client run rejects, before any governance engine, admin set, or TTL timer is installed, a group whose committed `log_head_hash` differs from SHA-256 of the loaded log's BE64 count, Merkle root, and last leaf hash, and a group whose `0xFF02` extension omits `log_head_hash`, one test each, and accepts the matching group verifying no leaf signature",
         "CI-feature `cargo clippy` over the touched crates and their tests pass",
         "A checkpoint Commit whose creator signature or a cosignature comes from a leaf that `signer_leaf_is_current` (SCP-402) reports not current at the Commit's epoch is rejected at both receivers: one test each for the creator and a cosigner (`09-security-model.md` §9.7.1 'Authority from current leaves'). Mutant: check the creator only.",
-        "`InvitationBundle::from_wire_bytes` (`crates/scp-protocol/src/context/join_bundle.rs`) reads a non-empty `checkpoint` with the `ContextStateSnapshot` codec and rejects a bundle whose `checkpoint` that codec refuses (`05-contexts.md` §5.12.3.1 \"Wire checks\"), and the `// Stub — see SCP-337` markers at the field and the reader are gone (`join_bundle_checkpoint_parsed_by_snapshot_codec`)."
+        "`InvitationBundle::from_wire_bytes` (`crates/scp-protocol/src/context/join_bundle.rs`) reads a non-empty `checkpoint` with the `ContextStateSnapshot` codec and rejects a bundle whose `checkpoint` that codec refuses (`05-contexts.md` §5.12.3.1 \"Wire checks\"), and the `// Stub — see SCP-337` markers at the field and the reader are gone (`join_bundle_checkpoint_parsed_by_snapshot_codec`).",
+        "Over the 13-leaf log pruned to p = 7, the absence proof of an event whose `sequence` is in 7 to 12, or is 3 (the kept leaf), equals the unpruned log's and verifies; one at `sequence` 2 is refused with the typed error the inclusion proof of leaf 2 returns (`07-trust-validation-and-capabilities.md` §7.3.1 \"Proof of absence\")",
+        "The provider prune keeps each retained event's `sequence` and `prev_hash` and the root, and the refusal of proofs on a pruned log is gone: `EventLogError::LogRenumberedByPrune`, `scp_event_log::LogNumbering`, the `numbering` field of the stored `merkle_event_log/head`, the `SCP-CTX-2160` mapping and the `// Stub — see SCP-337` sites are deleted, and `07-trust-validation-and-capabilities.md` §7.3.1 \"A log a renumbering prune produced\" and the `numbering` sentence of `17-persistence-and-storage.md` §17.3 are removed"
       ],
       "actionItems": [
         "Add the seven governance fields to `ContextStateSnapshot` with their sorted canonical encoding and decoder rules, fill them at checkpoint creation, add `creator_key_state_head` and `CosignedCheckpoint.key_state_head`, and sign and verify checkpoints under `\"SCP-STATE-CHECKPOINT-V1:\"`",

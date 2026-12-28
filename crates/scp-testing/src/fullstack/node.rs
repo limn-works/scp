@@ -313,6 +313,12 @@ impl ContextEventLogProvider for ArcEventLogProvider {
     ) -> Result<Option<Vec<scp_event_log::Event>>, ContextError> {
         self.0.event_log_entries(id)
     }
+    fn event_log_numbering(
+        &self,
+        id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, ContextError> {
+        self.0.event_log_numbering(id)
+    }
     fn export_event_log_data(&self, id: &[u8; 32]) -> Result<Vec<u8>, ContextError> {
         self.0.export_event_log_data(id)
     }

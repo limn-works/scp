@@ -886,53 +886,96 @@ async function opEventLogQueryFiltered(
   };
 }
 
-// Claims inclusion of the `ContextCreated` leaf, then absence of that same
-// leaf hash, through the NAPI `eventLogVerify` export. Mirrors
-// `seed_operations.py::_py_event_log_verify`.
-async function opEventLogVerify(req: BridgeRequest): Promise<Record<string, unknown>> {
-  requireNapi(req.bridgeMode);
-  const params = { governance: { model: "single_admin" }, epochRetention: 8, outletRegistrationPolicy: { rules: [] }, mode: "encrypted", ceiling: PARITY_CEILING };
-  const scp = await newNapiScp();
-  const identity = await scp.identityCreate("in_memory");
-  const handle = await scp.contextCreate(identity, JSON.stringify(params));
-  const created = await scp.eventLogQuery(
-    handle,
-    JSON.stringify({ event_type: "ContextCreated" }),
-  );
-  const first = created[0];
-  if (created.length !== 1 || !first) {
-    throw new Error(`expected one ContextCreated event, got ${created.length}`);
+// The most compact MessagePack encoding of a non-negative integer.
+function mpUint(value: number): Uint8Array {
+  if (value < 0x80) return Uint8Array.of(value);
+  if (value < 0x100) return Uint8Array.of(0xcc, value);
+  if (value < 0x10000) return Uint8Array.of(0xcd, value >> 8, value & 0xff);
+  if (value < 0x100000000) {
+    return Uint8Array.of(0xce, (value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff);
   }
-  const leafIndex = Number(first.sequence);
-  const proof = await scp.eventLogVerify(
-    handle,
-    JSON.stringify({ type: "inclusion", leaf_index: leafIndex }),
+  const out = new Uint8Array(9);
+  out[0] = 0xcf;
+  new DataView(out.buffer).setBigUint64(1, BigInt(value));
+  return out;
+}
+
+function mpStr(text: string): Uint8Array {
+  const raw = encoder.encode(text);
+  if (raw.length < 32) return concatBytes([Uint8Array.of(0xa0 | raw.length), raw]);
+  if (raw.length < 0x100) return concatBytes([Uint8Array.of(0xd9, raw.length), raw]);
+  return concatBytes([Uint8Array.of(0xda, raw.length >> 8, raw.length & 0xff), raw]);
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+function sha256(bytes: Uint8Array): Uint8Array {
+  return new Uint8Array(new Bun.CryptoHasher("sha256").update(bytes).digest());
+}
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function fromHex(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(hex.slice(2 * i, 2 * i + 2), 16);
+  return out;
+}
+
+// `rmp_serde(Event)` of a `ContextCreated` event at `sequence` 0: an empty
+// payload, a zero `prev_hash`, an empty signature. Mirrors
+// `seed_operations.py::_context_created_bytes`.
+function contextCreatedBytes(actorDid: string, timestamp: number, sequence = Uint8Array.of(0x00)): Uint8Array {
+  return concatBytes([
+    Uint8Array.of(0x97),
+    mpStr("ContextCreated"),
+    mpStr(actorDid),
+    mpUint(timestamp),
+    sequence,
+    Uint8Array.of(0x91, 0xc4, 0x00, 0xdc, 0x00, 0x20),
+    new Uint8Array(32),
+    Uint8Array.of(0xc4, 0x00),
+  ]);
+}
+
+// The RFC 6962 Merkle tree hash of `leaves` (leaf hashes).
+function rfc6962Root(leaves: Uint8Array[]): Uint8Array {
+  if (leaves.length === 0) return sha256(new Uint8Array(0));
+  if (leaves.length === 1) return leaves[0] as Uint8Array;
+  let split = 1;
+  while (split * 2 < leaves.length) split *= 2;
+  return sha256(
+    concatBytes([Uint8Array.of(0x01), rfc6962Root(leaves.slice(0, split)), rfc6962Root(leaves.slice(split))]),
   );
-  const details = JSON.parse(proof.detailsJson) as Record<string, unknown>;
-  const leafHash = String(details.leaf_hash);
-  const inclusion = {
-    proof_type: String(proof.proofType),
-    verified: Boolean(proof.verified),
-    leaf_index: Number(details.leaf_index),
-    path_length: Number(details.path_length),
-    leaf_hash_hex_length: leafHash.length,
-    root_hex_length: String(details.root).length,
-  };
-  let absence: Record<string, unknown>;
+}
+
+async function verifyError(
+  scp: AnyBridge,
+  handle: unknown,
+  claim: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
   try {
-    await scp.eventLogVerify(handle, JSON.stringify({ type: "absence", event_hash: leafHash }));
-    absence = { error: { type: "none", code: "NONE" } };
+    await scp.eventLogVerify(handle, JSON.stringify(claim));
+    return { error: { type: "none", code: "NONE" } };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     const codeMatch = message.match(/SCP-[A-Z]+-\d+/);
-    absence = {
+    return {
       error: {
         type: err instanceof Error ? err.constructor.name : "unknown",
         code: codeMatch ? codeMatch[0] : "UNKNOWN",
       },
     };
   }
-  return { leaf_index_claimed: leafIndex, inclusion, absence };
 }
 
 // Lists the outlets and outlet interfaces of a new context and reads an
@@ -981,6 +1024,90 @@ async function registryReadError(read: () => Promise<unknown>): Promise<Record<s
     };
   }
 }
+
+// Answers the seven claims of `seed_operations.py::_py_event_log_verify`
+// through the NAPI `eventLogVerify` export, at a head this runner computes
+// from the bridge's own event-log query.
+async function opEventLogVerify(req: BridgeRequest): Promise<Record<string, unknown>> {
+  requireNapi(req.bridgeMode);
+  const params = { governance: { model: "single_admin" }, epochRetention: 8, outletRegistrationPolicy: { rules: [] }, mode: "encrypted", ceiling: PARITY_CEILING };
+  const scp = await newNapiScp();
+  const identity = await scp.identityCreate("in_memory");
+  const handle = await scp.contextCreate(identity, JSON.stringify(params));
+  const events = [...(await scp.eventLogQuery(handle, null))].sort(
+    (a, b) => Number(a.sequence) - Number(b.sequence),
+  );
+  const created = events.filter((e) => String(e.eventType) === "ContextCreated");
+  const first = created[0];
+  if (created.length !== 1 || !first) {
+    throw new Error(`expected one ContextCreated event, got ${created.length}`);
+  }
+  const leafHashOf = (e: { payloadJson: string }): string =>
+    String((JSON.parse(e.payloadJson) as Record<string, unknown>).hash);
+  const treeSize = events.length;
+  const root = toHex(rfc6962Root(events.map((e) => fromHex(leafHashOf(e)))));
+  const leafIndex = Number(first.sequence);
+  const actorDid = String(first.actorDid);
+  const timestamp = Number(first.timestamp);
+  const present = contextCreatedBytes(actorDid, timestamp);
+  const inclusionClaim = (size: number, claimRoot: string) => ({
+    type: "inclusion",
+    leaf_index: leafIndex,
+    tree_size: size,
+    root: claimRoot,
+  });
+  const absenceClaim = (event: Uint8Array, claimRoot: string) => ({
+    type: "absence",
+    event: toHex(event),
+    tree_size: treeSize,
+    root: claimRoot,
+  });
+  const verify = async (claim: Record<string, unknown>) => {
+    const proof = await scp.eventLogVerify(handle, JSON.stringify(claim));
+    return { proof, details: JSON.parse(proof.detailsJson) as Record<string, unknown> };
+  };
+
+  const { proof, details } = await verify(inclusionClaim(treeSize, root));
+  const inclusion = {
+    proof_type: String(proof.proofType),
+    verified: Boolean(proof.verified),
+    leaf_index: Number(details.leaf_index),
+    tree_size: Number(details.tree_size),
+    path_length: (details.path as unknown[]).length,
+    leaf_hash_hex_length: String(details.leaf_hash).length,
+    detail_keys: Object.keys(details).sort(),
+  };
+  const foreign = await verify(inclusionClaim(treeSize, FOREIGN_ROOT));
+  const absent = contextCreatedBytes(actorDid, timestamp + 1);
+  const honest = await verify(absenceClaim(absent, root));
+  const occupant = honest.details.occupant as Record<string, unknown>;
+  const absenceForeign = await verify(absenceClaim(absent, FOREIGN_ROOT));
+  return {
+    leaf_index_claimed: leafIndex,
+    tree_size: treeSize,
+    event_bytes_match_leaf: toHex(sha256(concatBytes([Uint8Array.of(0x00), present]))) === leafHashOf(first),
+    inclusion,
+    inclusion_foreign_root_verified: Boolean(foreign.proof.verified),
+    inclusion_beyond_log: await verifyError(scp, handle, inclusionClaim(treeSize + 1, root)),
+    absence_present: await verifyError(scp, handle, absenceClaim(present, root)),
+    absence_honest: {
+      proof_type: String(honest.proof.proofType),
+      verified: Boolean(honest.proof.verified),
+      sequence: Number(honest.details.sequence),
+      tree_size: Number(honest.details.tree_size),
+      occupant_leaf_index: Number(occupant.leaf_index),
+      detail_keys: Object.keys(honest.details).sort(),
+    },
+    absence_foreign_root_verified: Boolean(absenceForeign.proof.verified),
+    absence_non_canonical: await verifyError(
+      scp,
+      handle,
+      absenceClaim(contextCreatedBytes(actorDid, timestamp, Uint8Array.of(0xcc, 0x00)), root),
+    ),
+  };
+}
+
+const FOREIGN_ROOT = "ab".repeat(32);
 
 async function opSignMessage(req: BridgeRequest): Promise<Record<string, unknown>> {
   requireNapi(req.bridgeMode);

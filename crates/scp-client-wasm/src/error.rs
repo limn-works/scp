@@ -755,6 +755,29 @@ mod tests {
                 EventLogError::LeafIndexOutOfBounds { index: 9, count: 1 },
                 "SCP-VALID-7022",
             ),
+            (
+                EventLogError::TreeSizeBeyondLog {
+                    tree_size: 9,
+                    len: 7,
+                },
+                "SCP-VALID-7022",
+            ),
+            (EventLogError::ClaimEventNotCanonical, "SCP-VALID-7022"),
+            (
+                EventLogError::ClaimEventWrongLeafForm {
+                    claim: scp_event_log::LeafForm::Retired,
+                    log: scp_event_log::LeafForm::Current,
+                },
+                "SCP-VALID-7022",
+            ),
+            (
+                EventLogError::LeafFormMismatch {
+                    offered: scp_event_log::LeafForm::Retired,
+                    log: scp_event_log::LeafForm::Current,
+                },
+                "SCP-VALID-7020",
+            ),
+            (EventLogError::LogRenumberedByPrune, "SCP-CTX-2160"),
             (EventLogError::EmptyLog, "SCP-CTX-2151"),
             (EventLogError::AbsenceProofForPresentEvent, "SCP-CTX-2150"),
             (
@@ -780,6 +803,11 @@ mod tests {
                 | EventLogError::SerializationFailed(_)
                 | EventLogError::SequenceMismatch { .. }
                 | EventLogError::LeafIndexOutOfBounds { .. }
+                | EventLogError::TreeSizeBeyondLog { .. }
+                | EventLogError::ClaimEventNotCanonical
+                | EventLogError::ClaimEventWrongLeafForm { .. }
+                | EventLogError::LeafFormMismatch { .. }
+                | EventLogError::LogRenumberedByPrune
                 | EventLogError::EmptyLog
                 | EventLogError::AbsenceProofForPresentEvent
                 | EventLogError::Custody(_)

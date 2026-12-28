@@ -2182,7 +2182,7 @@ pub struct EventTypeRetention {
     pub structural_retention_multiplier: f64,  // Default: 3.0x the base retention
 
     /// Operational events: MessageSent, OutletInvoked, OutletVerified,
-    /// ConsistencyCheckpoint, AbsenceProofRequested.
+    /// ConsistencyCheckpoint.
     /// These are retained for the base retention period.
     pub operational_retention_multiplier: f64,  // Default: 1.0x
 }
@@ -2260,8 +2260,9 @@ pub struct PrunedInclusionProof {
     pub leaf_hash: [u8; 32],
     /// The leaf index in the log.
     pub leaf_index: u64,
-    /// Standard Merkle inclusion proof path (sibling hashes + directions).
-    pub path: Vec<ProofStep>,
+    /// The RFC 6962 audit path of the leaf in the tree of `checkpoint_seq`
+    /// leaves (ADR-011 criterion 3, amended 2026-12-27).
+    pub path: Vec<[u8; 32]>,
     /// The checkpoint Merkle root this proof verifies against.
     pub checkpoint_root: [u8; 32],
     /// The checkpoint sequence number.
@@ -2269,7 +2270,7 @@ pub struct PrunedInclusionProof {
 }
 ```
 
-Verification: recompute the root from `leaf_hash` and `path`. If the computed root equals `checkpoint_root`, and the checkpoint itself is trusted (signature verified), then the event was in the log at `leaf_index` as of `checkpoint_seq`.
+Verification: ADR-011 criterion 5, `verify_inclusion`, with leaf index `leaf_index`, tree size `checkpoint_seq`, and root `checkpoint_root`, which derives each step's side from the index and the size (ADR-011 amendment 2026-12-27). If it verifies, and the checkpoint itself is trusted (signature verified), then the event was in the log at `leaf_index` as of `checkpoint_seq`.
 
 **4c. Full proof chains:**
 

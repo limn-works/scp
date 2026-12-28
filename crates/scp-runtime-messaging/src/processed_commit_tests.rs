@@ -146,6 +146,14 @@ impl ContextEventLogProvider for OkEventLog {
         Ok(None)
     }
 
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
+    }
+
     async fn init_event_log(&self, _id: &[u8; 32]) -> Result<(), ContextCreationError> {
         Ok(())
     }
@@ -179,6 +187,14 @@ impl ContextEventLogProvider for RecordingEventLog {
         _context_id: &[u8; 32],
     ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError> {
         Ok(None)
+    }
+
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
     }
 
     async fn init_event_log(&self, _id: &[u8; 32]) -> Result<(), ContextCreationError> {

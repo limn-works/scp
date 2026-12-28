@@ -137,6 +137,9 @@ tracing = { workspace = true, optional = true }
 [dev-dependencies]
 scp-clock = { workspace = true, features = ["testing"] }
 scp-event-log = { path = "../../scp-event-log" }
+# The `event_log` verify-claim tests encode the claimed event as
+# `rmp_serde(Event)`, the bytes an absence claim names (spec 07 §7.3.1).
+rmp-serde = { workspace = true }
 # `tests/dht_capability_injection.rs` calls `DidDht::with_in_memory_custody` under
 # `#[cfg(feature = "testing")]`, and scp-identity compiles that constructor only
 # under its own `testing` feature. This crate's `testing` feature does NOT forward

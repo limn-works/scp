@@ -1554,6 +1554,7 @@ pub const fn delivery_reached_verdict(error: &ContextError) -> bool {
         | ContextError::WrappingKeyHandleInvalid
         | ContextError::TransportFailed(_)
         | ContextError::EventLogFailed(_)
+        | ContextError::EventLog(_)
         | ContextError::PersistenceFailed(_)
         | ContextError::ContextNotRegistered(_)
         | ContextError::RateLimited { .. }
