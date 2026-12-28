@@ -14,8 +14,13 @@
 //!   announcement on the shared `context_routing_id` it publishes to and
 //!   subscribes to (the **self-echo** the driver must drop benignly);
 //! - **backfill on `since: Some`** only — stored blobs newer than `since` are
-//!   delivered on subscribe; with `since: None` (what the client uses) there is NO
-//!   backfill (`scp-transport/src/webtransport/session.rs`).
+//!   delivered on subscribe, at most 1,000 in ascending (`stored_at`, `blob_id`)
+//!   order and then `backfill_complete`; with `since: None` (what the client
+//!   uses) there is NO backfill (`scp-transport/src/native/server.rs`);
+//! - a **`QUERY` page**: the stored blobs strictly after its (`since`,
+//!   `after_blob`) cursor, ascending, at most its `limit` (100 when it names
+//!   none; `ERR` for 0 or above 1,000), then `query_complete` with the `ref` and
+//!   the count (`10-infrastructure-and-self-hosting.md` §10.4.1).
 //!
 //! Each suite owns its own client construction and orchestration and wires a
 //! [`RelaySink`] from [`Relay::connect`] into its client; [`Relay::pump`] delivers
@@ -43,7 +48,9 @@ use std::sync::{Arc, Mutex};
 
 use scp_client::RelaySink;
 use scp_protocol::envelope::outer::{DEFAULT_APP_DATA_BLOB_TTL_SECS, OuterEnvelope};
-use scp_relay_client::{ClientMessage, RelayMessage};
+use scp_relay_client::{
+    ClientMessage, DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT, NodeEvent, RelayMessage, code,
+};
 
 /// A relay connection id (one per client).
 pub type ConnId = u64;
@@ -131,6 +138,12 @@ struct RelayState {
     send_attempts: HashMap<ConnId, usize>,
     /// Per-connection count of `PUBLISH` sends attempted (drives `fail_publish_after`).
     publish_attempts: HashMap<ConnId, usize>,
+    /// Per-connection: answer every `QUERY` after this many with `ERR`.
+    fail_queries_after: HashMap<ConnId, usize>,
+    /// Per-connection count of `QUERY`s answered (drives `fail_queries_after`).
+    query_count: HashMap<ConnId, usize>,
+    /// Per-connection: the `blob_id` of every `BLOB` the relay queued, in order.
+    delivered: HashMap<ConnId, Vec<[u8; 32]>>,
     next_conn: ConnId,
     /// Monotonic `stored_at` + `blob_id` source.
     clock: u64,
@@ -213,6 +226,18 @@ impl Relay {
         std::mem::take(&mut self.state.lock().expect("relay lock").publish_log)
     }
 
+    /// Takes the next frame queued for `conn`, for a test that feeds the
+    /// client itself to read each frame's result.
+    #[must_use]
+    pub fn next_frame(&self, conn: ConnId) -> Option<Vec<u8>> {
+        self.state
+            .lock()
+            .expect("relay lock")
+            .queues
+            .get_mut(&conn)
+            .and_then(VecDeque::pop_front)
+    }
+
     /// The number of frames currently queued for `conn` (undelivered).
     #[must_use]
     pub fn queued(&self, conn: ConnId) -> usize {
@@ -270,6 +295,54 @@ impl Relay {
         );
     }
 
+    /// Stores a blob at `routing_id` with the given `stored_at` and delivers it
+    /// to no one — a blob published while the parties were offline, which only
+    /// a `QUERY` or a `since: Some` backfill returns. Returns its `blob_id`.
+    #[must_use]
+    pub fn store_at(&self, routing_id: [u8; 32], stored_at: u64, blob: Vec<u8>) -> [u8; 32] {
+        self.state
+            .lock()
+            .expect("relay lock")
+            .store(routing_id, stored_at, blob)
+            .blob_id
+    }
+
+    /// Stores a blob at `routing_id` with the given `stored_at` and fans it out
+    /// to the current subscribers like a `PUBLISH`. Returns its `blob_id`.
+    #[must_use]
+    pub fn publish_at(&self, routing_id: [u8; 32], stored_at: u64, blob: Vec<u8>) -> [u8; 32] {
+        let mut st = self.state.lock().expect("relay lock");
+        let stored = st.store(routing_id, stored_at, blob);
+        let subs = st
+            .subscriptions
+            .get(&routing_id)
+            .cloned()
+            .unwrap_or_default();
+        for sub in subs {
+            st.enqueue_blob(sub, &stored);
+        }
+        stored.blob_id
+    }
+
+    /// Answers every `QUERY` `conn` sends after its next `n` with `ERR`.
+    pub fn fail_queries_after(&self, conn: ConnId, n: usize) {
+        let mut st = self.state.lock().expect("relay lock");
+        st.fail_queries_after.insert(conn, n);
+        st.query_count.insert(conn, 0);
+    }
+
+    /// Drains and returns the `blob_id` of every `BLOB` queued for `conn`, in
+    /// order.
+    #[must_use]
+    pub fn drain_delivered(&self, conn: ConnId) -> Vec<[u8; 32]> {
+        self.state
+            .lock()
+            .expect("relay lock")
+            .delivered
+            .remove(&conn)
+            .unwrap_or_default()
+    }
+
     /// Injects a raw `RelayMessage::Blob` frame directly into `conn`'s queue,
     /// bypassing the subscription table — for adversarial tests that deliver a
     /// crafted/foreign/tampered blob to a specific victim.
@@ -305,24 +378,29 @@ impl RelayState {
                 if !subs.contains(&conn) {
                     subs.push(conn);
                 }
-                // Backfill on `since: Some` only (the relay's session semantics).
+                // Backfill on `since: Some` only (the relay's session semantics),
+                // at most the max query limit, then `backfill_complete`.
                 if let Some(since) = since {
-                    let backfill: Vec<StoredBlob> = self
-                        .stored
-                        .get(&routing_id)
-                        .map(|blobs| {
-                            blobs
-                                .iter()
-                                .filter(|b| b.stored_at > since)
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let backfill = self.page(&routing_id, (since, None), MAX_QUERY_LIMIT);
                     for b in backfill {
                         self.enqueue_blob(conn, &b);
                     }
+                    self.enqueue(
+                        conn,
+                        &RelayMessage::Event {
+                            ref_id: None,
+                            event: NodeEvent::BackfillComplete { routing_id },
+                        },
+                    );
                 }
             }
+            ClientMessage::Query {
+                ref_id,
+                routing_id,
+                since,
+                after_blob,
+                limit,
+            } => self.query(conn, ref_id, routing_id, since, after_blob, limit),
             ClientMessage::Publish {
                 routing_id,
                 recipient_hint,
@@ -332,11 +410,9 @@ impl RelayState {
             } => {
                 let blob_ttl = lifetime.ttl().map(scp_relay_client::PublishTtl::secs);
                 self.clock += 1;
-                let mut blob_id = [0u8; 32];
-                blob_id[..8].copy_from_slice(&self.clock.to_be_bytes());
                 let stored = StoredBlob {
                     routing_id,
-                    blob_id,
+                    blob_id: self.next_blob_id(),
                     recipient_hint,
                     blob_ttl,
                     stored_at: self.clock,
@@ -365,7 +441,6 @@ impl RelayState {
             }
             // The driver never sends these; ignore.
             ClientMessage::Unsubscribe { .. }
-            | ClientMessage::Query { .. }
             | ClientMessage::Delete { .. }
             | ClientMessage::Ack { .. }
             | ClientMessage::Ping { .. }
@@ -374,18 +449,129 @@ impl RelayState {
         }
     }
 
-    fn enqueue_blob(&mut self, conn: ConnId, b: &StoredBlob) {
-        let frame = RelayMessage::Blob {
-            routing_id: b.routing_id,
-            blob_id: b.blob_id,
-            recipient_hint: b.recipient_hint,
-            blob_ttl: b.blob_ttl,
-            stored_at: b.stored_at,
-            blob: b.blob.clone(),
+    /// A `blob_id` no stored blob carries: the clock, big-endian, in its
+    /// first 8 bytes.
+    fn next_blob_id(&self) -> [u8; 32] {
+        let mut blob_id = [0u8; 32];
+        blob_id[..8].copy_from_slice(&self.clock.to_be_bytes());
+        blob_id
+    }
+
+    /// Stores `blob` at `routing_id` with `stored_at`, delivering it nowhere.
+    fn store(&mut self, routing_id: [u8; 32], stored_at: u64, blob: Vec<u8>) -> StoredBlob {
+        self.clock += 1;
+        let stored = StoredBlob {
+            routing_id,
+            blob_id: self.next_blob_id(),
+            recipient_hint: None,
+            blob_ttl: Some(DEFAULT_APP_DATA_BLOB_TTL_SECS),
+            stored_at,
+            blob,
+        };
+        self.stored
+            .entry(routing_id)
+            .or_default()
+            .push(stored.clone());
+        stored
+    }
+
+    /// The stored blobs at `routing_id` strictly after `cursor` — after
+    /// `stored_at` alone when it names no `blob_id` — ascending by
+    /// (`stored_at`, `blob_id`), at most `limit`.
+    fn page(
+        &self,
+        routing_id: &[u8; 32],
+        cursor: (u64, Option<[u8; 32]>),
+        limit: u32,
+    ) -> Vec<StoredBlob> {
+        let mut blobs: Vec<StoredBlob> = self
+            .stored
+            .get(routing_id)
+            .map(|blobs| {
+                blobs
+                    .iter()
+                    .filter(|b| match cursor {
+                        (since, None) => b.stored_at > since,
+                        (since, Some(after)) => (b.stored_at, b.blob_id) > (since, after),
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        blobs.sort_by_key(|b| (b.stored_at, b.blob_id));
+        blobs.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        blobs
+    }
+
+    /// Answers one `QUERY` page from `conn`.
+    fn query(
+        &mut self,
+        conn: ConnId,
+        ref_id: Option<String>,
+        routing_id: [u8; 32],
+        since: Option<u64>,
+        after_blob: Option<[u8; 32]>,
+        limit: Option<u32>,
+    ) {
+        let answered = {
+            let n = self.query_count.entry(conn).or_default();
+            *n += 1;
+            *n
+        };
+        let limit = limit.unwrap_or(DEFAULT_QUERY_LIMIT);
+        let refused = self
+            .fail_queries_after
+            .get(&conn)
+            .is_some_and(|&after| answered > after);
+        let cursor = match (since, after_blob) {
+            (None, None) => Some((0, None)),
+            (Some(since), after) => Some((since, after)),
+            (None, Some(_)) => None,
+        };
+        let Some(cursor) = cursor.filter(|_| !refused && (1..=MAX_QUERY_LIMIT).contains(&limit))
+        else {
+            self.enqueue(
+                conn,
+                &RelayMessage::Err {
+                    ref_id,
+                    code: code::LIMIT_EXCEEDED,
+                    msg: "query refused".to_owned(),
+                },
+            );
+            return;
+        };
+        let blobs = self.page(&routing_id, cursor, limit);
+        for b in &blobs {
+            self.enqueue_blob(conn, b);
         }
-        .to_bytes()
-        .expect("serialize blob");
+        let count = u32::try_from(blobs.len()).expect("a page holds at most 1,000 blobs");
+        self.enqueue(
+            conn,
+            &RelayMessage::Event {
+                ref_id,
+                event: NodeEvent::QueryComplete { count },
+            },
+        );
+    }
+
+    fn enqueue(&mut self, conn: ConnId, message: &RelayMessage) {
+        let frame = message.to_bytes().expect("serialize relay message");
         self.queues.entry(conn).or_default().push_back(frame);
+    }
+
+    fn enqueue_blob(&mut self, conn: ConnId, b: &StoredBlob) {
+        self.delivered.entry(conn).or_default().push(b.blob_id);
+        self.enqueue(
+            conn,
+            &RelayMessage::Blob {
+                routing_id: b.routing_id,
+                blob_id: b.blob_id,
+                recipient_hint: b.recipient_hint,
+                blob_ttl: b.blob_ttl,
+                stored_at: b.stored_at,
+                blob: b.blob.clone(),
+            },
+        );
     }
 }
 

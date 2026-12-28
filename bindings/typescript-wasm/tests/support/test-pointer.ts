@@ -63,7 +63,7 @@ const outDir = join(packageRoot, TEST_OUT_DIR);
 let gluePromise: Promise<TestGlue> | undefined;
 
 /** The test build's glue, initialized once per test process. */
-function testGlue(): Promise<TestGlue> {
+export function testGlue(): Promise<TestGlue> {
   if (!gluePromise) {
     gluePromise = (async () => {
       requireCurrentTestWasm(outDir, repoRoot, buildArgs({ test: true, repoRoot, packageRoot }));

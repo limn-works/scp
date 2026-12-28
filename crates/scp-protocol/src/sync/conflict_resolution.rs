@@ -869,6 +869,48 @@ mod tests {
     }
 
     #[test]
+    fn an_add_and_a_remove_of_one_member_conflict_in_either_order() {
+        let add = GovernanceAction::AddMember {
+            did: did("did:dht:carol"),
+            role: "member".to_owned(),
+        };
+        let remove = GovernanceAction::RemoveMember {
+            did: did("did:dht:carol"),
+            reason: None,
+        };
+        assert!(actions_conflict(
+            &add,
+            &did("did:dht:alice"),
+            &remove,
+            &did("did:dht:bob"),
+        ));
+        assert!(actions_conflict(
+            &remove,
+            &did("did:dht:bob"),
+            &add,
+            &did("did:dht:alice"),
+        ));
+    }
+
+    #[test]
+    fn an_add_and_a_remove_of_different_members_do_not_conflict() {
+        let add = GovernanceAction::AddMember {
+            did: did("did:dht:carol"),
+            role: "member".to_owned(),
+        };
+        let remove = GovernanceAction::RemoveMember {
+            did: did("did:dht:dave"),
+            reason: None,
+        };
+        assert!(!actions_conflict(
+            &add,
+            &did("did:dht:alice"),
+            &remove,
+            &did("did:dht:bob"),
+        ));
+    }
+
+    #[test]
     fn conflicting_mutual_removal() {
         let a = GovernanceAction::RemoveMember {
             did: did("did:dht:bob"),

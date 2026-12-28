@@ -19,6 +19,12 @@ permissions:
   contents: read
   pull-requests: read
 
+concurrency:
+  # A newer push to a pull request cancels this run, whose result nobody can use. Every
+  # other run has a group of its own, so none cancels another.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 env:
   # git gives up on a transfer that moves under 1000 bytes a second for 15 s, and
   # actions/checkout then fetches again. Without a limit a stalled fetch waits for the
@@ -1011,6 +1017,13 @@ jobs:
         # invocation selects zero tests overall: kept apart, either test
         # disappearing turns its own step red.
         run: cargo nextest run --no-tests=fail -p scp-node --test run_mode_selection -E 'test(shipped_build_refuses_ephemeral_before_the_health_probe)'
+      - name: scp-node without the acme feature refuses TlsMode::Acme
+        if: matrix.leg == 'node'
+        # The test carries `#[cfg(not(feature = "acme"))]`, and `acme` is a
+        # default feature that every other test lane keeps on, so only this
+        # `--no-default-features` build runs it. `--no-tests=fail` turns the
+        # step red if the test is renamed or compiled out.
+        run: cargo nextest run --no-tests=fail -p scp-node --no-default-features --lib -E 'test(=config::tests::a_build_without_acme_refuses_tls_mode_acme_on_a_domain)'
       - name: scp-identity create paths fail closed
         if: matrix.leg == 'identity'
         # Three manifests turn `scp-identity/testing` on, each in its own
@@ -4818,7 +4831,7 @@ jobs:
     # Swift's tests link this library on a Mac, but nothing in it needs one to compile:
     # scripts/apple-cross/ says how. Linux runners start at once, where macOS ones queue.
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 10 }}
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 9 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -4972,7 +4985,7 @@ jobs:
       needs.changes.outputs.rust == 'true'
     name: Bridge artifact / PyO3 module (macOS)
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 10 }}
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 9 }}
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.

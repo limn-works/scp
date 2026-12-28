@@ -169,6 +169,13 @@ class CryptoKeychain implements KeyCustodyProvider {
     return this.#hpke.agree(keyId, peerPublic);
   }
 
+  decapsulate(keyId: string): Uint8Array {
+    if (this.#seeds.has(keyId) || this.#hpke.has(keyId)) {
+      throw new Error(`key ${keyId} is not an MLKEM1024-P384 key`);
+    }
+    throw new KeyNotFoundError(`unknown key id: ${keyId}`);
+  }
+
   #identitySeed(keyId: string): Uint8Array {
     const seed = this.#seeds.get(keyId);
     if (seed === undefined) throw new KeyNotFoundError(`unknown key id: ${keyId}`);

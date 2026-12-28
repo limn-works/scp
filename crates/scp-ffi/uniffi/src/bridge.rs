@@ -63,6 +63,7 @@ use scp_identity::DidCache;
 use scp_identity::dht::IdentityError;
 use scp_identity::resolver::{DualLayerResolver, NoOpRelayQuerier};
 
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_did::DidDocument as CoreDidDocument;
 use scp_identity::{DidDht, DidMethod, dht::ScpIdentity};
 use scp_platform::error::PlatformError;
@@ -177,6 +178,14 @@ impl KeyCustody for OpaqueInMemoryKeyCustody {
         peer_public: &[u8],
     ) -> Result<SharedSecret, PlatformError> {
         self.0.dh_agree(key, peer_public).await
+    }
+
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        self.0.decapsulate(key, enc).await
     }
 
     async fn derive_pseudonym(
@@ -854,6 +863,26 @@ impl KeyCustody for CallbackKeyCustody {
         .await
     }
 
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        let p = &*self.provider;
+        scp_ffi_common::callback_custody::decapsulate(
+            &self.registry,
+            key,
+            enc,
+            |key_id, enc| async move {
+                p.decapsulate(key_id, enc)
+                    .await
+                    .map_err(host_err("decapsulate"))
+            },
+            |key_id| host_public_key(p, key_id),
+        )
+        .await
+    }
+
     async fn derive_pseudonym(
         &self,
         key: &KeyHandle,
@@ -1151,6 +1180,19 @@ impl KeyCustody for UniffiKeyCustody {
         }
     }
 
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        match self {
+            #[cfg(feature = "testing")]
+            Self::InMemory(kc) => kc.0.decapsulate(key, enc).await,
+            Self::Callback(kc) => kc.decapsulate(key, enc).await,
+            Self::File(kc) => kc.decapsulate(key, enc).await,
+        }
+    }
+
     async fn derive_pseudonym(
         &self,
         key: &KeyHandle,
@@ -1435,6 +1477,7 @@ mod storage_code_tests {
             Kind::PushVerifierUnavailable,
             Kind::PushPlatformUnavailable,
             Kind::PushProviderFailed,
+            Kind::InvalidEnc,
             Kind::Failed,
         ];
         for kind in &kinds {
@@ -1451,6 +1494,7 @@ mod storage_code_tests {
                 | Kind::PushVerifierUnavailable
                 | Kind::PushPlatformUnavailable
                 | Kind::PushProviderFailed
+                | Kind::InvalidEnc
                 | Kind::Failed => {}
             }
         }
@@ -6391,6 +6435,15 @@ impl McpUniFfiBridgeProvider {
     }
 }
 
+/// Why this bridge's MCP server neither lists nor runs the built-in
+/// `send_message` tool: the provider runs on the MCP transport task, a send
+/// waits on the context's actor, and a new synchronous wait in this bridge
+/// needs an entry in the caller list of `scripts/check-bridge-block-on.py`.
+/// The `PyO3` provider sends.
+// Stub — see SCP-048
+const BUILTIN_SEND_UNAVAILABLE: &str = "send_message through this bridge's MCP server is not \
+     implemented: no send can run on this bridge, whatever grant the agent holds";
+
 impl scp_mcp::server::ContextProvider for McpUniFfiBridgeProvider {
     fn active_context_ids(&self) -> Result<Vec<scp_mcp::namespace::ContextId>, String> {
         // Configured ∩ live: a context the agent has left is no longer served,
@@ -6421,6 +6474,30 @@ impl scp_mcp::server::ContextProvider for McpUniFfiBridgeProvider {
         Self::gate_active_lifecycle(&bi, context_id)?;
         let access = resource.check_access(&role_state, &self.agent_did, context_id);
         access.map_err(AccessRefusal::Denied)
+    }
+
+    fn validate_builtin_access(
+        &self,
+        context_id: &str,
+        tool: scp_mcp::namespace::BuiltinTool,
+    ) -> Result<(), scp_mcp::server::AccessRefusal> {
+        use scp_mcp::server::AccessRefusal;
+        if tool == scp_mcp::namespace::BuiltinTool::SendMessage {
+            // Stub — see SCP-048
+            return Err(AccessRefusal::Unsupported(
+                BUILTIN_SEND_UNAVAILABLE.to_owned(),
+            ));
+        }
+        let bi = self.upgrade_bi().map_err(AccessRefusal::Unreadable)?;
+        let role_state = Self::gate_role_state(&bi, context_id)?;
+        Self::gate_active_lifecycle(&bi, context_id)?;
+        let access = tool.check_call(&role_state, &self.agent_did, context_id);
+        access.map_err(AccessRefusal::Denied)
+    }
+
+    fn send_message(&self, _context_id: &str, _content: &str) -> Result<(), String> {
+        // Stub — see SCP-048
+        Err(BUILTIN_SEND_UNAVAILABLE.to_owned())
     }
 
     fn agent_role(&self, context_id: &str) -> Result<Option<String>, String> {
@@ -20679,6 +20756,10 @@ mod tests {
             Err(Self::refuse("dh_agree"))
         }
 
+        async fn decapsulate(&self, _key_id: String, _enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
+            Err(Self::refuse("decapsulate"))
+        }
+
         async fn derive_pseudonym(
             &self,
             _key_id: String,
@@ -27138,6 +27219,13 @@ mod tests {
             })
         }
 
+        async fn decapsulate(&self, _key_id: String, _enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
+            Err(ScpError::Context {
+                msg: "decapsulate not supported by SignOnlyCustody".to_owned(),
+                code: codes::CTX_2050.to_owned(),
+            })
+        }
+
         async fn derive_pseudonym(
             &self,
             _key_id: String,
@@ -33161,6 +33249,15 @@ mod tests {
             Ok(scp_crypto::p256::ecdh_p256(sk, &peer).to_vec())
         }
 
+        async fn decapsulate(&self, key_id: String, _enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
+            // This host mints no MLKEM1024-P384 key; an unknown id is not found.
+            self.key_for(&key_id)?;
+            Err(ScpError::Crypto {
+                msg: format!("key {key_id} is not an MLKEM1024-P384 key"),
+                code: codes::CRYPTO_4001.to_owned(),
+            })
+        }
+
         async fn derive_pseudonym(
             &self,
             key_id: String,
@@ -33242,6 +33339,38 @@ mod tests {
             )))
             .expect("identity_create_with_custody");
         assert_eq!(identity.custody_type(), "os_keystore");
+    }
+
+    /// Row 3 of spec 03 §3.2.2: the custody factory answers a
+    /// `KeyCustodyProvider` passed with any request other than `os_keystore`
+    /// with `SCP-IDENT-1005`, builds no custody, and names both accepted
+    /// values. No public entry point pairs a provider with a string, so the
+    /// test calls the factory `identity_create_with_custody` shares with the
+    /// string entry points.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn custody_factory_rejects_a_provider_with_another_value_with_ident_1005() {
+        let scp = scp_persistent_test();
+        for custody in ["encrypted_file", "in_memory", "platform", "callback", ""] {
+            let outcome = decide_custody_for_create(
+                custody,
+                Some(Box::new(ProdLikeCustody::new())),
+                None,
+                scp.inner.protocol_repository(),
+                scp.inner.core.custody_namespaces(),
+            );
+            match outcome {
+                Err(ScpError::Identity { code, msg }) => {
+                    assert_eq!(code, codes::IDENT_1005, "{custody:?}: {msg}");
+                    assert!(
+                        msg.contains(scp_ffi_common::custody_request::ACCEPTED_CUSTODY),
+                        "{custody:?}: {msg}"
+                    );
+                }
+                Err(other) => panic!("{custody:?}: expected SCP-IDENT-1005, got {other:?}"),
+                Ok(_) => panic!("{custody:?}: a provider with another value built a custody"),
+            }
+        }
     }
 
     /// An identity created over a `KeyCustodyProvider` holds that provider in

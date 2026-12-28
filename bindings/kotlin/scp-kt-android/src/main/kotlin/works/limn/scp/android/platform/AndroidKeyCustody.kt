@@ -59,7 +59,7 @@ import org.bouncycastle.crypto.prng.FixedSecureRandom
 import org.bouncycastle.crypto.signers.Ed25519Signer
 
 /**
- * Android key custody provider for SCP Ed25519, P-256 and HPKE P-256 keys.
+ * Android key custody provider for SCP Ed25519, P-256, HPKE P-256 and MLKEM1024-P384 keys.
  *
  * Implements the Kotlin [KeyCustodyProvider] interface in `Types.kt`, whose KDoc states how
  * it differs from the Rust `KeyCustody` trait and from the UniFFI `KeyCustodyProvider`
@@ -92,6 +92,9 @@ import org.bouncycastle.crypto.signers.Ed25519Signer
  *   `KeyInfo`, so on a device whose KeyMint runs in software the handle over-claims.
  * - **Ed25519, API 26-32:** Bouncy Castle, held in [softwareKeys], its 32-byte seed committed to
  *   [encryptedPrefs]. [CustodyType.SOFTWARE].
+ * - **MLKEM1024-P384 (all API levels):** its 32-byte seed sealed under a Keystore AES-256-GCM
+ *   key of its own, the sealed bytes committed to [encryptedPrefs] (spec 17 §17.8); no Android
+ *   key store runs ML-KEM, so the shared Rust helper decapsulates. [CustodyType.SOFTWARE].
  * - **Pseudonyms:** [derivePseudonym] and [deriveRotatablePseudonym] return a 33-byte
  *   compressed P-256 point of an Ed25519 identity and store no key.
  *
@@ -182,6 +185,13 @@ class AndroidKeyCustody private constructor(
 
     private val p256 = P256Keys(encryptedPrefs, keystore, keyRecords, processTag, warn)
 
+    /**
+     * The MLKEM1024-P384 HPKE keys, each a seed sealed under its own Keystore key, the sealed
+     * bytes in [encryptedPrefs]; roles in [keyRoles].
+     */
+    @get:JvmSynthetic
+    internal val mlkemKeys = MlKemKeys(encryptedPrefs, keystore)
+
     init {
         custodyGuarded {
             softwareKeyOps.restorePersistedEd25519Keys(keyRoles.persistedIds())
@@ -218,7 +228,7 @@ class AndroidKeyCustody private constructor(
             .take(MINT_ATTEMPTS)
             .firstOrNull { id ->
                 !softwareKeys.containsKey(id) && !keyRoles.contains(id) && !keyRecords.contains(id) &&
-                    !keystore.containsAlias(keyAlias(id))
+                    !mlkemKeys.contains(id) && !keystore.containsAlias(keyAlias(id))
             }
             ?: throw ScpException("No free key id after $MINT_ATTEMPTS draws", CUSTODY_ERROR)
         when (keyType) {
@@ -229,6 +239,7 @@ class AndroidKeyCustody private constructor(
             KeyType.ED25519 -> keyRoles.mint(keyId, role, persist = true) {
                 if (keystoreEd25519) keystore.generateIdentity(keyId) else softwareKeyOps.generateEd25519(keyId)
             }
+            KeyType.HPKE_MLKEM1024_P384 -> keyRoles.mint(keyId, role, persist = true) { mlkemKeys.generate(keyId) }
         }
     }
 
@@ -251,9 +262,10 @@ class AndroidKeyCustody private constructor(
      */
     @JvmSynthetic
     internal fun resolveKeyHandle(keyId: String): KeyHandle = custodyGuarded {
-        val record = settledRecord(keyId)
+        val record = keyRecords.settled(keyId)
         when {
             record != null -> KeyHandle(id = keyId, custodyType = checkNotNull(record.custody))
+            mlkemKeys.contains(keyId) -> KeyHandle(id = keyId, custodyType = CustodyType.SOFTWARE)
             softwareKeys.containsKey(keyId) -> KeyHandle(id = keyId, custodyType = CustodyType.SOFTWARE)
             keystoreEd25519 && keystore.containsAlias(keyAlias(keyId)) ->
                 KeyHandle(id = keyId, custodyType = CustodyType.HARDWARE)
@@ -274,9 +286,12 @@ class AndroidKeyCustody private constructor(
      *   P-256 digest is not 32 bytes, or the store fails.
      */
     override fun sign(keyHandle: KeyHandle, data: ByteArray): ByteArray = custodyGuarded {
-        val record = settledRecord(keyHandle.id)
+        val record = keyRecords.settled(keyHandle.id)
         when {
             record != null -> p256.sign(keyHandle.id, record, data)
+            mlkemKeys.contains(keyHandle.id) -> custodyFailure(
+                "sign requires an Ed25519 or P-256 key; key '${keyHandle.id}' is ${KeyType.HPKE_MLKEM1024_P384.wire}",
+            )
             keyHandle.custodyType == CustodyType.HARDWARE -> keystore.signEd25519(keyHandle.id, data)
             else -> softwareKeyOps.sign(keyHandle, data)
         }
@@ -289,9 +304,10 @@ class AndroidKeyCustody private constructor(
      * @throws ScpException with code `SCP-CRYPTO-4006` if the key is not found.
      */
     override fun publicKey(keyHandle: KeyHandle): ByteArray = custodyGuarded {
-        val record = settledRecord(keyHandle.id)
+        val record = keyRecords.settled(keyHandle.id)
         when {
             record != null -> p256.publicKey(keyHandle.id, record)
+            mlkemKeys.contains(keyHandle.id) -> mlkemKeys.publicKey(keyHandle.id)
             keyHandle.custodyType == CustodyType.HARDWARE -> keystore.ed25519PublicKey(keyHandle.id)
             else -> softwareKeyOps.publicKey(keyHandle)
         }
@@ -332,7 +348,9 @@ class AndroidKeyCustody private constructor(
     internal fun destroyKeyById(keyId: String): DestructionAttestation = custodyGuarded {
         if (keyRecords.isUnreadable(keyId)) return@custodyGuarded p256.destroyUnreadable(keyId)
         keyRecords.get(keyId)?.let { return@custodyGuarded p256.destroy(keyId, it) }
-        val attestation = if (softwareKeys.containsKey(keyId)) {
+        val attestation = if (mlkemKeys.contains(keyId)) {
+            mlkemKeys.destroy(keyId)
+        } else if (softwareKeys.containsKey(keyId)) {
             softwareKeyOps.destroy(keyId)
         } else {
             destroyKeystoreKey(keyId)
@@ -354,9 +372,12 @@ class AndroidKeyCustody private constructor(
      *   key type that does not agree, or a store failure.
      */
     override fun dhAgree(keyHandle: KeyHandle, peerPublic: ByteArray): ByteArray = custodyGuarded {
-        val record = settledRecord(keyHandle.id)
+        val record = keyRecords.settled(keyHandle.id)
         when {
             record != null -> p256.agree(keyHandle.id, record, peerPublic)
+            mlkemKeys.contains(keyHandle.id) -> custodyFailure(
+                "dhAgree requires an HPKE P-256 key; key '${keyHandle.id}' is ${KeyType.HPKE_MLKEM1024_P384.wire}",
+            )
             keyHandle.custodyType == CustodyType.HARDWARE ->
                 if (!keystore.containsAlias(keyAlias(keyHandle.id))) {
                     throw ScpException("Key not found in Keystore: ${keyHandle.id}", KEY_NOT_FOUND)
@@ -368,6 +389,35 @@ class AndroidKeyCustody private constructor(
                     )
                 }
             else -> softwareKeyOps.refuseAgreement(keyHandle)
+        }
+    }
+
+    /**
+     * The 32-byte KEM shared secret of [enc] under the MLKEM1024-P384 key [keyHandle] (ADR-073
+     * decision 7): [enc]'s length and P-384 tag are checked before any key is read, then the
+     * key's seed is opened under its Keystore key, passed to the shared Rust helper and wiped.
+     * Every other key type is refused before its material is touched.
+     *
+     * @throws ScpException with code `SCP-CRYPTO-4076` if [enc] is not 1,665 bytes or its P-384
+     *   share is not a valid point.
+     * @throws ScpException with code `SCP-CRYPTO-4006` if the key is not found.
+     * @throws ScpException with code `SCP-CRYPTO-4060` for a key of another type or a store
+     *   failure.
+     */
+    override fun decapsulate(keyHandle: KeyHandle, enc: ByteArray): ByteArray = custodyGuarded {
+        requireWellFormedEnc(enc)
+        val id = keyHandle.id
+        val refuse = { type: String ->
+            custodyFailure("decapsulate requires an MLKEM1024-P384 key; key '$id' is $type")
+        }
+        val record = keyRecords.settled(id)
+        when {
+            mlkemKeys.contains(id) -> mlkemKeys.decapsulate(id, enc)
+            record != null -> refuse(record.type.wire)
+            softwareKeys.containsKey(id) -> refuse(KeyType.ED25519.wire)
+            keyHandle.custodyType == CustodyType.HARDWARE && keystore.containsAlias(keyAlias(id)) ->
+                refuse(KeyType.ED25519.wire)
+            else -> throw ScpException("Key not found: $id", KEY_NOT_FOUND)
         }
     }
 
@@ -460,8 +510,13 @@ class AndroidKeyCustody private constructor(
         epoch: Long?,
         suffix: ByteArray,
     ): ByteArray = custodyGuarded {
-        settledRecord(keyHandle.id)?.let {
+        keyRecords.settled(keyHandle.id)?.let {
             throw ScpException("$operation requires an Ed25519 key; key '${keyHandle.id}' is ${it.type}", CUSTODY_ERROR)
+        }
+        if (mlkemKeys.contains(keyHandle.id)) {
+            custodyFailure(
+                "$operation requires an Ed25519 key; key '${keyHandle.id}' is ${KeyType.HPKE_MLKEM1024_P384.wire}",
+            )
         }
         softwareKeyTypes.requireEd25519Identity(keyHandle, operation)
         if (keyHandle.custodyType == CustodyType.HARDWARE) {
@@ -479,18 +534,6 @@ class AndroidKeyCustody private constructor(
         } finally {
             seed.fill(0)
         }
-    }
-
-    /**
-     * The record of [keyId], or `null` for a key without one.
-     *
-     * @throws ScpException with code `SCP-CRYPTO-4006` when the record is still pending: the key
-     *   is not usable until its mint settles, and [destroyKeyById] removes it.
-     */
-    private fun settledRecord(keyId: String): KeyRecord? {
-        val record = keyRecords.get(keyId) ?: return null
-        if (record.custody == null) throw ScpException("Key $keyId is not usable: its mint is pending", KEY_NOT_FOUND)
-        return record
     }
 
     /**
@@ -631,7 +674,7 @@ private fun Map<String, KeyType>.requireEd25519Identity(keyHandle: KeyHandle, op
     if (keyHandle.custodyType != CustodyType.SOFTWARE) return
     when (val type = this[keyHandle.id]) {
         KeyType.ED25519, null -> Unit
-        KeyType.P256, KeyType.HPKE_P256, KeyType.P256_KEY_EVENT -> throw ScpException(
+        KeyType.P256, KeyType.HPKE_P256, KeyType.P256_KEY_EVENT, KeyType.HPKE_MLKEM1024_P384 -> throw ScpException(
             "$operation requires an Ed25519 key; handle '${keyHandle.id}' is $type",
             CUSTODY_ERROR,
         )
@@ -737,7 +780,7 @@ internal class SoftwareKeyOps(
             ?: throw ScpException("Key not found: ${keyHandle.id}", KEY_NOT_FOUND)
         when (val type = softwareKeyTypes[keyHandle.id]) {
             KeyType.ED25519 -> Unit
-            KeyType.P256, KeyType.HPKE_P256, KeyType.P256_KEY_EVENT, null ->
+            KeyType.P256, KeyType.HPKE_P256, KeyType.P256_KEY_EVENT, KeyType.HPKE_MLKEM1024_P384, null ->
                 throw ScpException("sign requires an Ed25519 key; handle '${keyHandle.id}' is $type", CUSTODY_ERROR)
         }
         val signer = Ed25519Signer()
@@ -770,7 +813,7 @@ internal class SoftwareKeyOps(
             ?: throw ScpException("Key not found: ${keyHandle.id}", KEY_NOT_FOUND)
         return when (val type = softwareKeyTypes[keyHandle.id]) {
             KeyType.ED25519 -> (keyPair.public as Ed25519PublicKeyParameters).encoded
-            KeyType.P256, KeyType.HPKE_P256, KeyType.P256_KEY_EVENT, null ->
+            KeyType.P256, KeyType.HPKE_P256, KeyType.P256_KEY_EVENT, KeyType.HPKE_MLKEM1024_P384, null ->
                 throw ScpException("Software key '${keyHandle.id}' has type $type", CUSTODY_ERROR)
         }
     }

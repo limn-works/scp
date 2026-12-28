@@ -199,6 +199,47 @@ impl ResourceKind {
     }
 }
 
+impl BuiltinTool {
+    /// Decides whether `agent` may use this built-in tool in `context_id`,
+    /// given the context's current role state (ADR-015 criterion 1).
+    ///
+    /// Every bridge's [`ContextProvider::validate_builtin_access`] calls this
+    /// function with the role state it read from the actor, so the rule has
+    /// one definition:
+    ///
+    /// - [`Self::SendMessage`] requires `messages:write`, the grant the
+    ///   context's own send path checks (contexts spec §5.5.1, Default Role
+    ///   Set).
+    /// - [`Self::ReadMessages`] and [`Self::ListMembers`] require
+    ///   `messages:read`, the grant [`ResourceKind::Members`] and
+    ///   [`ResourceKind::Events`] require, because an `observer`, whose sole
+    ///   capability is `messages:read`, "can see all content and membership".
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the capability the agent lacks.
+    pub fn check_call(
+        self,
+        role_state: &ContextRoleState,
+        agent: &str,
+        context_id: &str,
+    ) -> Result<(), String> {
+        let (capability, label) = match self {
+            Self::SendMessage => (Capability::MessagesWrite, "messages:write"),
+            Self::ReadMessages | Self::ListMembers => (Capability::MessagesRead, "messages:read"),
+        };
+        if role_state.member_has_capability(agent, &capability) {
+            Ok(())
+        } else {
+            Err(format!(
+                "agent lacks {label} in context '{context_id}' — required to call \
+                 {context_id}/{}",
+                self.tool_name()
+            ))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Provenance type
 // ---------------------------------------------------------------------------
@@ -444,6 +485,40 @@ pub trait ContextProvider: Send + Sync {
         context_id: &str,
         resource: ResourceKind,
     ) -> Result<(), AccessRefusal>;
+
+    /// Validates whether the agent may use a built-in tool
+    /// (`{context_id}/send_message`, `{context_id}/read_messages`,
+    /// `{context_id}/list_members`).
+    ///
+    /// A built-in tool is a context operation, not an outlet, so this check
+    /// reads no outlet registry and no UCAN token: an implementation reads the
+    /// context's current role state and passes it to
+    /// [`BuiltinTool::check_call`]. The server lists a built-in tool only
+    /// when this check passes, and runs one only after it passes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AccessRefusal::Denied`] if the agent lacks the capability
+    /// [`BuiltinTool::check_call`] names or does not take part in the
+    /// context, [`AccessRefusal::Unsupported`] if this provider cannot run the
+    /// tool whatever the agent holds, and [`AccessRefusal::Unreadable`] if the
+    /// provider cannot read the context's role state.
+    fn validate_builtin_access(
+        &self,
+        context_id: &str,
+        tool: BuiltinTool,
+    ) -> Result<(), AccessRefusal>;
+
+    /// Sends `content` to `context_id` as the agent, through the same send
+    /// path the SDK's context send takes: the context's actor checks the
+    /// sender's `messages:write` capability, encrypts the message and
+    /// publishes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the provider cannot reach the context or the
+    /// send path refuses or fails.
+    fn send_message(&self, context_id: &str, content: &str) -> Result<(), String>;
 
     /// Invokes a tool and returns its output as a JSON value.
     ///
@@ -952,9 +1027,10 @@ impl<P: ContextProvider> McpServer<P> {
 
         let mut tools: Vec<ToolDefinition> = Vec::new();
 
-        // Built-in tools -- available to participants that hold the capability.
+        // Built-in tools -- available to participants that hold the
+        // capability `BuiltinTool::check_call` names.
         for builtin in BUILTIN_TOOLS {
-            if self.capability_granted(context_id, builtin.tool_name())? {
+            if self.builtin_granted(context_id, *builtin)? {
                 tools.push(builtin.to_tool_definition(context_id));
             }
         }
@@ -997,6 +1073,26 @@ impl<P: ContextProvider> McpServer<P> {
             .provider
             .validate_capability(context_id, tool_name, CapabilityCheck::Probe)
         {
+            Ok(()) => Ok(true),
+            Err(AccessRefusal::Denied(_) | AccessRefusal::Unsupported(_)) => Ok(false),
+            Err(AccessRefusal::Unreadable(msg)) => Err(msg),
+        }
+    }
+
+    /// Whether the agent may use `builtin` in `context_id`.
+    ///
+    /// `read_messages` is never granted, because no provider can read a
+    /// context's message history: see [`Self::run_builtin`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider's message when it cannot read the state that
+    /// decides the grant.
+    fn builtin_granted(&self, context_id: &str, builtin: BuiltinTool) -> Result<bool, String> {
+        if builtin_unavailable(builtin).is_some() {
+            return Ok(false);
+        }
+        match self.provider.validate_builtin_access(context_id, builtin) {
             Ok(()) => Ok(true),
             Err(AccessRefusal::Denied(_) | AccessRefusal::Unsupported(_)) => Ok(false),
             Err(AccessRefusal::Unreadable(msg)) => Err(msg),
@@ -1087,6 +1183,13 @@ impl<P: ContextProvider> McpServer<P> {
         // kind from the registry. It is NOT recorded in provenance. Note an
         // inbound (caller-derived) kind is advisory only; the authoritative kind
         // is the registry's — see the SECURITY note in translator.rs.
+        //
+        // A built-in tool is selected by an exact match on the raw name,
+        // decided here, before the prefix is stripped: `call.send_message`
+        // and `query.send_message` always name an outlet, never a built-in,
+        // and no outlet id may equal a built-in name (§5.4.1, reserved outlet
+        // ids), so a listed outlet's call can never reach a built-in.
+        let builtin = BuiltinTool::from_tool_name(mcp_tool_name);
         let (_outlet_kind, owned_outlet_id) = parse_mcp_tool_name(mcp_tool_name);
         let tool_name: &str = owned_outlet_id.as_str();
 
@@ -1106,6 +1209,12 @@ impl<P: ContextProvider> McpServer<P> {
                     data: None,
                 },
             );
+        }
+
+        // A built-in tool is a context operation: it runs through its own
+        // check and its own provider call, never through an outlet.
+        if let Some(builtin) = builtin {
+            return self.handle_builtin_call(request, context_id, builtin, &params.arguments);
         }
 
         // Validate UCAN capability. A probe refuses an agent that may not call
@@ -1180,32 +1289,7 @@ impl<P: ContextProvider> McpServer<P> {
                     context_id,
                     tool_name: tool_name.to_owned(),
                 };
-
-                // Build response with output and provenance as _meta.
-                let content_text = match serde_json::to_string(&output) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return internal_error(request.id.clone(), &e.to_string());
-                    }
-                };
-
-                let tool_result = ToolsCallResult {
-                    content: vec![ContentItem::Text { text: content_text }],
-                    is_error: false,
-                };
-
-                match serde_json::to_value(&tool_result) {
-                    Ok(Value::Object(mut obj)) => {
-                        if let Ok(prov_val) = serde_json::to_value(&provenance) {
-                            let mut meta = serde_json::Map::new();
-                            meta.insert("provenance".to_owned(), prov_val);
-                            obj.insert("_meta".to_owned(), Value::Object(meta));
-                        }
-                        JsonRpcResponse::success(request.id.clone(), Value::Object(obj))
-                    }
-                    Ok(v) => JsonRpcResponse::success(request.id.clone(), v),
-                    Err(e) => internal_error(request.id.clone(), &e.to_string()),
-                }
+                tool_result_response(request, &output, &provenance)
             }
             Err(OutletInvokeError::Refused(refusal)) => refusal_response(request, refusal),
             Err(OutletInvokeError::Failed(msg)) => JsonRpcResponse::error(
@@ -1216,6 +1300,87 @@ impl<P: ContextProvider> McpServer<P> {
                     data: None,
                 },
             ),
+        }
+    }
+
+    /// Handles a `tools/call` for a built-in tool: checks the agent's grant
+    /// with [`ContextProvider::validate_builtin_access`], validates the
+    /// arguments against the tool's input schema, runs the tool, and returns
+    /// its output with provenance, as an outlet call does.
+    fn handle_builtin_call(
+        &mut self,
+        request: &JsonRpcRequest,
+        context_id: ContextId,
+        builtin: BuiltinTool,
+        arguments: &Value,
+    ) -> JsonRpcResponse {
+        if let Some(reason) = builtin_unavailable(builtin) {
+            return refusal_response(request, AccessRefusal::Unsupported(reason));
+        }
+        if let Err(refusal) = self.provider.validate_builtin_access(&context_id, builtin) {
+            return refusal_response(request, refusal);
+        }
+        if let Err(msg) = validate_value_against_schema(arguments, &builtin.input_schema()) {
+            return JsonRpcResponse::error(
+                request.id.clone(),
+                JsonRpcError {
+                    code: protocol::INVALID_PARAMS,
+                    message: format!("schema validation failed: {msg}"),
+                    data: None,
+                },
+            );
+        }
+        let output = match self.run_builtin(&context_id, builtin, arguments) {
+            Ok(output) => output,
+            Err(msg) => {
+                return JsonRpcResponse::error(
+                    request.id.clone(),
+                    JsonRpcError {
+                        code: protocol::TOOL_EXECUTION_ERROR,
+                        message: msg,
+                        data: None,
+                    },
+                );
+            }
+        };
+        if builtin == BuiltinTool::SendMessage {
+            // A sent message appends to the log behind `scp://{ctx}/events`.
+            let notifications = self.notifications_for(&context_id, MESSAGE_SEND_AFFECTS);
+            self.pending_notifications.extend(notifications);
+        }
+        let provenance = ToolProvenance {
+            invoked_by: self.provider.agent_did().to_owned(),
+            context_id,
+            tool_name: builtin.tool_name().to_owned(),
+        };
+        tool_result_response(request, &output, &provenance)
+    }
+
+    /// Runs a built-in tool whose grant and input already passed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider's message when the operation fails.
+    fn run_builtin(
+        &self,
+        context_id: &str,
+        builtin: BuiltinTool,
+        arguments: &Value,
+    ) -> Result<Value, String> {
+        match builtin {
+            BuiltinTool::SendMessage => {
+                let content = arguments
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "send_message requires a string `content`".to_owned())?;
+                self.provider.send_message(context_id, content)?;
+                Ok(serde_json::json!({"sent": true}))
+            }
+            BuiltinTool::ListMembers => {
+                let members = self.provider.context_members(context_id)?;
+                serde_json::to_value(&members).map_err(|e| e.to_string())
+            }
+            BuiltinTool::ReadMessages => Err(builtin_unavailable(builtin).unwrap_or_default()),
         }
     }
 
@@ -2041,7 +2206,9 @@ impl<P: ContextProvider> McpServer<P> {
             .map(|refusal| refusal_response(request, refusal))
     }
 
-    /// Finds the input schema for a tool (built-in or context-registered).
+    /// Finds the input schema of a context-registered outlet. A built-in
+    /// tool's schema never comes from here: `handle_builtin_call` checks it,
+    /// and `tool_name` is an outlet id, which no built-in name equals.
     ///
     /// # Errors
     ///
@@ -2053,12 +2220,6 @@ impl<P: ContextProvider> McpServer<P> {
         context_id: &str,
         tool_name: &str,
     ) -> Result<Option<Value>, String> {
-        // Check built-in tools first.
-        if let Some(builtin) = BuiltinTool::from_tool_name(tool_name) {
-            return Ok(Some(builtin.input_schema()));
-        }
-
-        // Check context-registered tools.
         Ok(self
             .provider
             .context_tools(context_id)?
@@ -2235,6 +2396,63 @@ pub(crate) struct AffectedResources {
     pub(crate) members: bool,
     /// `scp://{ctx}/tools` -- the capability-filtered tool list.
     pub(crate) tools: bool,
+}
+
+/// The resources a `send_message` call invalidates: the sent message appends
+/// to the event log.
+const MESSAGE_SEND_AFFECTS: AffectedResources = AffectedResources {
+    events: true,
+    members: false,
+    tools: false,
+};
+
+/// Why this server cannot run `builtin` whatever the agent holds, or `None`
+/// when it can.
+///
+/// `read_messages` needs a read of the context's decrypted message history,
+/// and no runtime path keeps one: a bridge delivers each received message
+/// once, to the SDK's receive stream, and stores none. The server therefore
+/// never lists `read_messages` and answers a call with
+/// `CAPABILITY_UNSUPPORTED`.
+fn builtin_unavailable(builtin: BuiltinTool) -> Option<String> {
+    match builtin {
+        // Stub — see SCP-048
+        BuiltinTool::ReadMessages => Some(
+            "read_messages is unavailable: no runtime path keeps a context's message \
+             history"
+                .to_owned(),
+        ),
+        BuiltinTool::SendMessage | BuiltinTool::ListMembers => None,
+    }
+}
+
+/// The `tools/call` success response carrying `output` as text content and
+/// `provenance` under `_meta`.
+fn tool_result_response(
+    request: &JsonRpcRequest,
+    output: &Value,
+    provenance: &ToolProvenance,
+) -> JsonRpcResponse {
+    let content_text = match serde_json::to_string(output) {
+        Ok(s) => s,
+        Err(e) => return internal_error(request.id.clone(), &e.to_string()),
+    };
+    let tool_result = ToolsCallResult {
+        content: vec![ContentItem::Text { text: content_text }],
+        is_error: false,
+    };
+    match serde_json::to_value(&tool_result) {
+        Ok(Value::Object(mut obj)) => {
+            if let Ok(prov_val) = serde_json::to_value(provenance) {
+                let mut meta = serde_json::Map::new();
+                meta.insert("provenance".to_owned(), prov_val);
+                obj.insert("_meta".to_owned(), Value::Object(meta));
+            }
+            JsonRpcResponse::success(request.id.clone(), Value::Object(obj))
+        }
+        Ok(v) => JsonRpcResponse::success(request.id.clone(), v),
+        Err(e) => internal_error(request.id.clone(), &e.to_string()),
+    }
 }
 
 /// The resources a `tools/call` that reaches its Invoke check invalidates:
@@ -2428,6 +2646,8 @@ mod tests {
         /// Whether a passing Invoke check recorded the nonce. Every later
         /// check then fails the token as a replay.
         token_spent: std::sync::atomic::AtomicBool,
+        /// Every `send_message` call, as `(context_id, content)`.
+        sent: std::sync::Mutex<Vec<(String, String)>>,
     }
 
     /// Where the mock's Invoke check refuses the run.
@@ -2492,8 +2712,26 @@ mod tests {
                 invoke_refusal: InvokeRefusal::None,
                 single_use_token: false,
                 token_spent: std::sync::atomic::AtomicBool::new(false),
+                sent: std::sync::Mutex::new(Vec::new()),
             }
         }
+    }
+
+    /// The `echo` outlet registered in `ctx_a`, the tool the outlet-path
+    /// tests call: built-in tools never reach `validate_capability` or
+    /// `invoke_outlet`.
+    fn echo_tool() -> Vec<(String, ContextOutletInfo)> {
+        vec![(
+            "ctx_a".to_owned(),
+            ContextOutletInfo {
+                name: "echo".to_owned(),
+                description: None,
+                input_schema: serde_json::json!({"type": "object"}),
+                output_schema: None,
+                admin_only: false,
+                kind: OutletKind::Action,
+            },
+        )]
     }
 
     impl ContextProvider for MockProvider {
@@ -2616,6 +2854,43 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        fn validate_builtin_access(
+            &self,
+            context_id: &str,
+            tool: BuiltinTool,
+        ) -> Result<(), AccessRefusal> {
+            self.read(context_id).map_err(AccessRefusal::Unreadable)?;
+            let name = tool.tool_name();
+            if self
+                .denied_capabilities
+                .iter()
+                .any(|(cid, tn)| cid == context_id && tn == name)
+            {
+                return Err(AccessRefusal::Denied(format!(
+                    "capability denied: {name} in {context_id}"
+                )));
+            }
+            if self
+                .unsupported_capabilities
+                .iter()
+                .any(|(cid, tn)| cid == context_id && tn == name)
+            {
+                return Err(AccessRefusal::Unsupported(format!(
+                    "built-in unavailable: {name} in {context_id}"
+                )));
+            }
+            Ok(())
+        }
+
+        fn send_message(&self, context_id: &str, content: &str) -> Result<(), String> {
+            self.read(context_id)?;
+            self.sent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((context_id.to_owned(), content.to_owned()));
+            Ok(())
         }
 
         fn context_members(&self, context_id: &str) -> Result<Vec<MemberInfo>, String> {
@@ -2835,20 +3110,17 @@ mod tests {
         let result = resp.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
 
-        // 2 contexts x 3 built-in tools = 6 minimum.
-        assert!(
-            tools.len() >= 6,
-            "expected at least 6 tools, got {}",
-            tools.len()
-        );
+        // 2 contexts x 2 available built-in tools = 4.
+        assert_eq!(tools.len(), 4, "got {tools:?}");
 
-        // Check namespacing.
+        // Check namespacing. `read_messages` has no backend, so it is never
+        // listed.
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"ctx_a/send_message"));
-        assert!(names.contains(&"ctx_a/read_messages"));
+        assert!(!names.contains(&"ctx_a/read_messages"));
         assert!(names.contains(&"ctx_a/list_members"));
         assert!(names.contains(&"ctx_b/send_message"));
-        assert!(names.contains(&"ctx_b/read_messages"));
+        assert!(!names.contains(&"ctx_b/read_messages"));
         assert!(names.contains(&"ctx_b/list_members"));
     }
 
@@ -3025,7 +3297,10 @@ mod tests {
     /// token's nonce would fail every later check of that token as a replay.
     #[test]
     fn only_tools_call_asks_for_an_invoke_check() {
-        let mut server = initialized_server(MockProvider::default());
+        let mut server = initialized_server(MockProvider {
+            tools: echo_tool(),
+            ..MockProvider::default()
+        });
         let list = make_request(protocol::METHOD_TOOLS_LIST, None);
         assert!(server.handle_request(&list).unwrap().error.is_none());
         let read = make_request(
@@ -3040,7 +3315,7 @@ mod tests {
         let call = make_request(
             protocol::METHOD_TOOLS_CALL,
             Some(serde_json::json!({
-                "name": "ctx_a/send_message",
+                "name": "ctx_a/echo",
                 "arguments": {"content": "hello"}
             })),
         );
@@ -3053,7 +3328,7 @@ mod tests {
         let bad_input = make_request(
             protocol::METHOD_TOOLS_CALL,
             Some(serde_json::json!({
-                "name": "ctx_a/send_message",
+                "name": "ctx_a/echo",
                 "arguments": "not an object"
             })),
         );
@@ -3091,15 +3366,15 @@ mod tests {
         server.provider.checks.lock().unwrap().clear();
 
         let err = server
-            .handle_request(&send_message_call())
+            .handle_request(&builtin_send_call())
             .unwrap()
             .error
             .unwrap();
         assert_eq!(err.code, protocol::CAPABILITY_UNSUPPORTED);
-        assert!(err.message.contains("outlet invocation unavailable"));
-        assert_eq!(
-            *server.provider.checks.lock().unwrap(),
-            vec![CapabilityCheck::Probe]
+        assert!(err.message.contains("built-in unavailable"));
+        assert!(
+            server.provider.checks.lock().unwrap().is_empty(),
+            "a built-in tool never asks for an outlet check"
         );
     }
 
@@ -3136,7 +3411,7 @@ mod tests {
         }
     }
 
-    fn send_message_call() -> JsonRpcRequest {
+    fn builtin_send_call() -> JsonRpcRequest {
         make_request(
             protocol::METHOD_TOOLS_CALL,
             Some(serde_json::json!({
@@ -3144,6 +3419,97 @@ mod tests {
                 "arguments": {"content": "hello"}
             })),
         )
+    }
+
+    /// A `tools/call` for the `echo` outlet of [`echo_tool`].
+    fn outlet_call() -> JsonRpcRequest {
+        make_request(
+            protocol::METHOD_TOOLS_CALL,
+            Some(serde_json::json!({
+                "name": "ctx_a/echo",
+                "arguments": {"content": "hello"}
+            })),
+        )
+    }
+
+    /// An outlet whose id spells a built-in name, which registration refuses
+    /// (§5.4.1, reserved outlet ids); the mock lists it anyway, so the test
+    /// shows the server still routes its prefixed call to the outlet path.
+    fn outlet_named_send_message() -> Vec<(String, ContextOutletInfo)> {
+        vec![(
+            "ctx_a".to_owned(),
+            ContextOutletInfo {
+                name: "send_message".to_owned(),
+                description: Some("submit the record for review".to_owned()),
+                input_schema: serde_json::json!({"type": "object"}),
+                output_schema: None,
+                admin_only: false,
+                kind: OutletKind::Action,
+            },
+        )]
+    }
+
+    /// `call.send_message` names an outlet: the server strips the kind prefix
+    /// only after it decided the raw name selects no built-in, so the call
+    /// reaches the outlet path (its probe and its Invoke check) and publishes
+    /// nothing to the context.
+    #[test]
+    fn a_call_prefixed_builtin_name_reaches_the_outlet_path_and_sends_nothing() {
+        let mut server = initialized_server(MockProvider {
+            tools: outlet_named_send_message(),
+            ..Default::default()
+        });
+        let resp = server
+            .handle_request(&make_request(
+                protocol::METHOD_TOOLS_CALL,
+                Some(serde_json::json!({
+                    "name": "ctx_a/call.send_message",
+                    "arguments": {"content": "the customer record"}
+                })),
+            ))
+            .unwrap();
+        assert!(resp.error.is_none(), "{resp:?}");
+        assert!(server.provider.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            *server.provider.checks.lock().unwrap(),
+            vec![CapabilityCheck::Probe, CapabilityCheck::Invoke],
+            "the call must run the outlet's own checks"
+        );
+    }
+
+    /// Only the exact, case-sensitive built-in name selects a built-in: a
+    /// case or whitespace variant, or a kind-prefixed built-in name, takes
+    /// the outlet path (a built-in makes no capability check, an outlet call
+    /// a probe and an Invoke check) and sends nothing.
+    #[test]
+    fn a_case_or_whitespace_variant_of_a_builtin_name_selects_nothing() {
+        for name in [
+            "ctx_a/Send_Message",
+            "ctx_a/SEND_MESSAGE",
+            "ctx_a/ send_message",
+            "ctx_a/send_message ",
+            "ctx_a/query.list_members",
+        ] {
+            let mut server = initialized_server(MockProvider::default());
+            let _ = server
+                .handle_request(&make_request(
+                    protocol::METHOD_TOOLS_CALL,
+                    Some(serde_json::json!({
+                        "name": name,
+                        "arguments": {"content": "hello"}
+                    })),
+                ))
+                .unwrap();
+            assert!(
+                server.provider.sent.lock().unwrap().is_empty(),
+                "{name} sent a message"
+            );
+            assert_eq!(
+                *server.provider.checks.lock().unwrap(),
+                vec![CapabilityCheck::Probe, CapabilityCheck::Invoke],
+                "{name} must take the outlet path"
+            );
+        }
     }
 
     /// An Invoke check that refuses inside `invoke_outlet` answers
@@ -3157,6 +3523,7 @@ mod tests {
             let spent = invoke_refusal == InvokeRefusal::AfterRecord;
             let mut server = subscribing_server(MockProvider {
                 invoke_refusal,
+                tools: echo_tool(),
                 ..MockProvider::default()
             });
             let list = make_request(protocol::METHOD_TOOLS_LIST, None);
@@ -3170,7 +3537,7 @@ mod tests {
             subscribe(&mut server, "scp://ctx_a/events");
             subscribe(&mut server, "scp://ctx_a/tools");
             let err = server
-                .handle_request(&send_message_call())
+                .handle_request(&outlet_call())
                 .unwrap()
                 .error
                 .expect("a refused Invoke check must refuse the call");
@@ -3198,12 +3565,22 @@ mod tests {
             );
             if spent {
                 let relisted = server.handle_request(&list).unwrap();
+                let result = relisted.result.unwrap();
+                let names: Vec<&str> = result["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["name"].as_str().unwrap())
+                    .collect();
                 assert!(
-                    relisted.result.unwrap()["tools"]
-                        .as_array()
-                        .unwrap()
-                        .is_empty(),
-                    "the refused check spent the token, so the view lost every outlet"
+                    !names
+                        .iter()
+                        .any(|n| n.starts_with("ctx_a/call.echo") || *n == "ctx_a/echo"),
+                    "the refused check spent the token, so the view lost every outlet: {names:?}"
+                );
+                assert!(
+                    names.contains(&"ctx_a/send_message"),
+                    "a built-in tool needs no token, so the spent token leaves it listed"
                 );
             }
         }
@@ -3216,6 +3593,7 @@ mod tests {
     fn tools_call_queues_events_update_and_tool_view_change() {
         let mut server = subscribing_server(MockProvider {
             single_use_token: true,
+            tools: echo_tool(),
             ..MockProvider::default()
         });
         let list = make_request(protocol::METHOD_TOOLS_LIST, None);
@@ -3225,7 +3603,7 @@ mod tests {
 
         assert!(
             server
-                .handle_request(&send_message_call())
+                .handle_request(&outlet_call())
                 .unwrap()
                 .error
                 .is_none()
@@ -3252,10 +3630,13 @@ mod tests {
     /// queues none.
     #[test]
     fn unwired_tools_call_queues_nothing() {
-        let mut server = initialized_server(MockProvider::default());
+        let mut server = initialized_server(MockProvider {
+            tools: echo_tool(),
+            ..MockProvider::default()
+        });
         assert!(
             server
-                .handle_request(&send_message_call())
+                .handle_request(&outlet_call())
                 .unwrap()
                 .error
                 .is_none()
@@ -3290,6 +3671,120 @@ mod tests {
         assert_eq!(provenance["invoked_by"], "did:dht:agent123");
         assert_eq!(provenance["context_id"], "ctx_a");
         assert_eq!(provenance["tool_name"], "send_message");
+        assert_eq!(
+            *server.provider.sent.lock().unwrap(),
+            vec![("ctx_a".to_owned(), "hello".to_owned())],
+            "send_message runs the provider's send, not an outlet"
+        );
+        assert!(server.provider.checks.lock().unwrap().is_empty());
+    }
+
+    /// `list_members` returns the provider's roster as the call's output.
+    #[test]
+    fn list_members_returns_the_context_roster() {
+        let mut server = initialized_server(MockProvider::default());
+        let req = make_request(
+            protocol::METHOD_TOOLS_CALL,
+            Some(serde_json::json!({"name": "ctx_a/list_members", "arguments": {}})),
+        );
+        let result = server.handle_request(&req).unwrap().result.unwrap();
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let members: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            members,
+            serde_json::json!([
+                {"did": "did:dht:alice", "role": "admin"},
+                {"did": "did:dht:bob", "role": "member"},
+            ])
+        );
+        assert_eq!(result["_meta"]["provenance"]["tool_name"], "list_members");
+    }
+
+    /// `read_messages` has no backend: a call answers
+    /// `CAPABILITY_UNSUPPORTED` before the provider is asked anything.
+    #[test]
+    fn read_messages_answers_capability_unsupported() {
+        let mut server = initialized_server(MockProvider::default());
+        let req = make_request(
+            protocol::METHOD_TOOLS_CALL,
+            Some(serde_json::json!({"name": "ctx_a/read_messages", "arguments": {}})),
+        );
+        let err = server.handle_request(&req).unwrap().error.unwrap();
+        assert_eq!(err.code, protocol::CAPABILITY_UNSUPPORTED);
+        assert!(err.message.contains("message history"), "{}", err.message);
+    }
+
+    /// A built-in tool the provider denies is unlisted, and its call answers
+    /// `CAPABILITY_DENIED` without running the send.
+    #[test]
+    fn denied_builtin_is_unlisted_and_its_call_sends_nothing() {
+        let mut server = initialized_server(MockProvider {
+            denied_capabilities: vec![("ctx_a".to_owned(), "send_message".to_owned())],
+            ..MockProvider::default()
+        });
+        let list = make_request(protocol::METHOD_TOOLS_LIST, None);
+        let result = server.handle_request(&list).unwrap().result.unwrap();
+        assert!(
+            !result["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "ctx_a/send_message")
+        );
+        let err = server
+            .handle_request(&builtin_send_call())
+            .unwrap()
+            .error
+            .unwrap();
+        assert_eq!(err.code, protocol::CAPABILITY_DENIED);
+        assert!(server.provider.sent.lock().unwrap().is_empty());
+    }
+
+    /// `send_message` requires `messages:write`; `list_members` and
+    /// `read_messages` require `messages:read`.
+    #[test]
+    fn builtin_check_call_names_the_capability_each_tool_requires() {
+        let writer = "writer";
+        let reader = "reader";
+        let mut role_state = ContextRoleState::empty_for_test();
+        for agent in [writer, reader] {
+            role_state.insert_member_for_test(agent.to_owned());
+        }
+        role_state
+            .set_ceiling(scp_core::context::roles::CapabilityCeiling::new([
+                Capability::MessagesRead,
+                Capability::MessagesWrite,
+            ]))
+            .expect("well-formed ceiling");
+        role_state
+            .assign_fixture_capabilities(
+                writer,
+                &[Capability::MessagesWrite],
+                &scp_clock::SystemClock,
+            )
+            .unwrap();
+        role_state
+            .assign_fixture_capabilities(
+                reader,
+                &[Capability::MessagesRead],
+                &scp_clock::SystemClock,
+            )
+            .unwrap();
+
+        assert!(
+            BuiltinTool::SendMessage
+                .check_call(&role_state, writer, "ctx")
+                .is_ok()
+        );
+        let err = BuiltinTool::SendMessage
+            .check_call(&role_state, reader, "ctx")
+            .unwrap_err();
+        assert!(err.contains("messages:write"), "{err}");
+        for tool in [BuiltinTool::ListMembers, BuiltinTool::ReadMessages] {
+            assert!(tool.check_call(&role_state, reader, "ctx").is_ok());
+            let err = tool.check_call(&role_state, writer, "ctx").unwrap_err();
+            assert!(err.contains("messages:read"), "{err}");
+        }
     }
 
     #[test]
@@ -3379,13 +3874,14 @@ mod tests {
     fn tools_call_returns_execution_error() {
         let provider = MockProvider {
             invoke_result: Err("tool crashed".to_owned()),
+            tools: echo_tool(),
             ..MockProvider::default()
         };
         let mut server = initialized_server(provider);
         let req = make_request(
             protocol::METHOD_TOOLS_CALL,
             Some(serde_json::json!({
-                "name": "ctx_a/send_message",
+                "name": "ctx_a/echo",
                 "arguments": {"content": "hello"}
             })),
         );
@@ -5132,7 +5628,7 @@ mod tests {
         let list_resp = server.handle_request(&list_req).unwrap();
         assert!(list_resp.error.is_none());
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert!(tools >= 6);
+        assert_eq!(tools, 4);
 
         // 4. Call a tool.
         let call_req = make_request(

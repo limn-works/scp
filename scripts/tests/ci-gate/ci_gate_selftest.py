@@ -16957,6 +16957,17 @@ def run_timeout(inputs: Inputs) -> None:
     print("timeout — every job in every workflow bounds its own runtime")
     check_bounded_git(documents)
     for path, doc in documents:
+        if path.name in ("ci.yml", "codeql.yml"):
+            concurrency = doc.get("concurrency") or {}
+            check(
+                f"{path.name} cancels a pull request's run that a newer push replaced, and no other run",
+                concurrency.get("cancel-in-progress") is True
+                and str(concurrency.get("group", "")).endswith(
+                    "-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+                ),
+                "a replaced run holds its machines until it ends",
+            )
+    for path, doc in documents:
         # .github/actions/rust-cache digests cache-warm.yml into every cargo cache key, so
         # adding the two lines there would make every cache compile again.
         if path.name != "cache-warm.yml" and "actions/checkout@" in json.dumps(doc["jobs"]):

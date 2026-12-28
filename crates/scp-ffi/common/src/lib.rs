@@ -28,6 +28,7 @@ pub mod custody_request;
 #[cfg(feature = "resolvers")]
 pub mod deadline;
 pub mod error_codes;
+pub mod mlkem1024p384_host;
 pub mod outlet_id;
 pub mod outlet_terms;
 pub mod p256_host;

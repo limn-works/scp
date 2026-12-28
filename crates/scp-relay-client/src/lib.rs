@@ -13,6 +13,7 @@
 //! specification, and ADR-057 for the shared-crate rationale.
 
 mod error;
+pub mod page_walk;
 mod protocol;
 mod untrusted_text;
 

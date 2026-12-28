@@ -489,33 +489,57 @@ class SCP internal constructor(
         payload = payload,
     )
 
-    /** Forwards to [NativeScp.broadcastPublishAsset] on [inner]. */
+    /**
+     * Validates the asset's path and content type and [deployId] (spec
+     * section 18.11.9, SCP-297), then forwards to
+     * [NativeScp.broadcastPublishAsset] on [inner].
+     *
+     * @throws ScpException.Validation with [CONTENT_PATH_ERROR_CODE],
+     *   [MIME_TYPE_ERROR_CODE] or [DEPLOY_ID_ERROR_CODE] before any bridge
+     *   call when the path, the content type or [deployId] is invalid.
+     */
     suspend fun broadcastPublishAsset(
         handle: ContextHandle,
         identity: Identity,
         asset: AssetEntry,
         deployId: String?,
-    ): PublishResult =
-        inner.broadcastPublishAsset(
+    ): PublishResult {
+        requireValidAsset(asset.path, asset.contentType)
+        requireValidDeployId(deployId)
+        return inner.broadcastPublishAsset(
             handle = handle,
             identity = identity,
             asset = asset,
             deployId = deployId,
         )
+    }
 
-    /** Forwards to [NativeScp.broadcastPublishAssets] on [inner]. */
+    /**
+     * Validates every asset's path and content type and [deployId] (spec
+     * section 18.11.9, SCP-297), then forwards to
+     * [NativeScp.broadcastPublishAssets] on [inner].
+     *
+     * @throws ScpException.Validation with [CONTENT_PATH_ERROR_CODE],
+     *   [MIME_TYPE_ERROR_CODE] or [DEPLOY_ID_ERROR_CODE] before any bridge
+     *   call when a path, a content type or [deployId] is invalid.
+     */
     suspend fun broadcastPublishAssets(
         handle: ContextHandle,
         identity: Identity,
         assets: List<AssetEntry>,
         deployId: String?,
-    ): BatchPublishResult =
-        inner.broadcastPublishAssets(
+    ): BatchPublishResult {
+        for (asset in assets) {
+            requireValidAsset(asset.path, asset.contentType)
+        }
+        requireValidDeployId(deployId)
+        return inner.broadcastPublishAssets(
             handle = handle,
             identity = identity,
             assets = assets,
             deployId = deployId,
         )
+    }
 
     /**
      * Forwards to [NativeScp.broadcastSubscribe] on [inner].
@@ -2643,4 +2667,25 @@ class SCP internal constructor(
         // by the typed `StorageConfig` enum. There is no zero-argument
         // factory that silently selects a backend.
     }
+}
+
+/**
+ * Throws [ScpException.Validation] with [CONTENT_PATH_ERROR_CODE] or
+ * [MIME_TYPE_ERROR_CODE] when [path] or [contentType] breaks the rule spec
+ * section 18.11.9 gives the node (SCP-297).
+ */
+private fun requireValidAsset(
+    path: String,
+    contentType: String,
+) {
+    contentPathRefusal(path)?.let { throw ScpException.Validation(msg = it, code = CONTENT_PATH_ERROR_CODE) }
+    mimeTypeRefusal(contentType)?.let { throw ScpException.Validation(msg = it, code = MIME_TYPE_ERROR_CODE) }
+}
+
+/**
+ * Throws [ScpException.Validation] with [DEPLOY_ID_ERROR_CODE] when [deployId]
+ * is present and breaks the rule spec section 18.11.9 gives the node (SCP-297).
+ */
+private fun requireValidDeployId(deployId: String?) {
+    deployId?.let(::deployIdRefusal)?.let { throw ScpException.Validation(msg = it, code = DEPLOY_ID_ERROR_CODE) }
 }

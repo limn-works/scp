@@ -163,6 +163,48 @@ class ServerTest {
             }
         }
 
+    // MARK: - client-side validation before the bindings (SCP-297)
+
+    @Test
+    fun `enableSiteProjection refuses an invalid index path before the bindings`() =
+        runTest(testDispatcher) {
+            val node = createNode()
+
+            val error =
+                assertFailsWith<BridgeException> {
+                    node.enableSiteProjection(
+                        contextId = "ctx-123",
+                        admission = "open",
+                        config = SiteConfig(hostname = "example.com", indexPath = "/a/../index.html"),
+                    )
+                }
+
+            assertEquals(CONTENT_PATH_ERROR_CODE, error.code)
+            assertEquals(null, stubBindings.lastEnableSiteProjectionArgs)
+        }
+
+    @Test
+    fun `commitDeploy refuses an invalid deploy ID before the bindings`() =
+        runTest(testDispatcher) {
+            val node = createNode()
+            stubBindings.commitDeployError = BridgeException("the bindings were reached", "SCP-CTX-2080")
+
+            val error = assertFailsWith<BridgeException> { node.commitDeploy("ctx-123", "bad id") }
+
+            assertEquals(DEPLOY_ID_ERROR_CODE, error.code)
+        }
+
+    @Test
+    fun `rollbackDeploy refuses an invalid deploy ID before the bindings`() =
+        runTest(testDispatcher) {
+            val node = createNode()
+
+            val error = assertFailsWith<BridgeException> { node.rollbackDeploy("ctx-123", "bad id") }
+
+            assertEquals(DEPLOY_ID_ERROR_CODE, error.code)
+            assertEquals(null, stubBindings.lastRollbackDeployId)
+        }
+
     // MARK: - disableSiteProjection
 
     @Test

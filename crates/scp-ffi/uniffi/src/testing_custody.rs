@@ -216,6 +216,21 @@ impl TestingCallbackCustody {
             .map_err(ScpError::from)
     }
 
+    /// Runs the adapter's `decapsulate` for `key_id` over `enc` and returns
+    /// the 32-byte KEM shared secret the bridge read from the host.
+    ///
+    /// # Errors
+    ///
+    /// The custody error production reports.
+    pub async fn decapsulate(&self, key_id: String, enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
+        let key = testing_handle(&key_id)?;
+        self.adapter()?
+            .decapsulate(&key, &enc)
+            .await
+            .map(|shared| shared.as_bytes().to_vec())
+            .map_err(ScpError::from)
+    }
+
     /// Destroys `key_id` through the adapter.
     ///
     /// # Errors
@@ -296,6 +311,37 @@ pub fn testing_p256_ecdh(peer_scalar: Vec<u8>, host_public: Vec<u8>) -> Result<V
     let host = P256PublicKey::from_uncompressed(&host_public)
         .map_err(|e| validation(format!("host_public is not a 65-byte P-256 point: {e}")))?;
     Ok(ecdh_p256(&secret, &host).to_vec())
+}
+
+/// An MLKEM1024-P384 encapsulation to a host's public key, from
+/// [`testing_mlkem1024p384_encapsulate`].
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TestingMlKemEncapsulation {
+    /// The 1,665-byte `enc` the host's `decapsulate` receives.
+    pub enc: Vec<u8>,
+    /// The 32-byte shared secret the host's `decapsulate` must return.
+    pub shared_secret: Vec<u8>,
+}
+
+/// Encapsulates a fresh shared secret to the 1,665-byte MLKEM1024-P384
+/// `host_public` (ADR-073 decision 7), so a test checks a host's
+/// `decapsulate` against an oracle that is not the host's own helper.
+///
+/// # Errors
+///
+/// `SCP-VALID-7005` when `host_public` is not an MLKEM1024-P384 public key.
+#[uniffi::export]
+pub fn testing_mlkem1024p384_encapsulate(
+    host_public: Vec<u8>,
+) -> Result<TestingMlKemEncapsulation, ScpError> {
+    let public = scp_crypto::mlkem1024p384::MlKem1024P384PublicKey::from_bytes(&host_public)
+        .map_err(|e| validation(format!("host_public is not an MLKEM1024-P384 key: {e}")))?;
+    let (enc, shared) = scp_crypto::mlkem1024p384::encapsulate(&public)
+        .map_err(|e| validation(format!("encapsulation failed: {e}")))?;
+    Ok(TestingMlKemEncapsulation {
+        enc: enc.as_bytes().to_vec(),
+        shared_secret: shared.as_bytes().to_vec(),
+    })
 }
 
 /// Makes `target` resolve DIDs through `source`'s DHT client.
@@ -444,6 +490,51 @@ mod tests {
         let expected = testing_p256_ecdh(peer_scalar.to_vec(), host_public).unwrap();
         assert_eq!(shared, expected);
         assert_eq!(shared.len(), 32);
+    }
+
+    /// A host MLKEM1024-P384 key decapsulates through the object to the
+    /// secret the independent oracle encapsulated; a malformed `enc` is
+    /// `SCP-CRYPTO-4076` and a signing key `SCP-CRYPTO-4060`, and neither
+    /// reaches the host. Fails if
+    /// the object or the adapter drops `decapsulate` or its checks.
+    #[tokio::test]
+    async fn decapsulate_matches_the_encapsulation_oracle() {
+        let host = Arc::new(FakeHost::default());
+        let custody = custody_over(&host, "software");
+        let key = custody
+            .generate_keypair(CustodyKeyType::HpkeMlKem1024P384)
+            .await
+            .unwrap();
+        let host_public = custody.public_key(key.clone()).await.unwrap();
+        assert_eq!(host_public.len(), 1665);
+        let sealed = testing_mlkem1024p384_encapsulate(host_public).unwrap();
+        let shared = custody
+            .decapsulate(key.clone(), sealed.enc.clone())
+            .await
+            .unwrap();
+        assert_eq!(shared, sealed.shared_secret);
+        assert_eq!(host.calls("decapsulate"), 1);
+
+        let err = custody
+            .decapsulate(key, sealed.enc[..1664].to_vec())
+            .await
+            .expect_err("a short enc");
+        assert_eq!(err.code(), codes::CRYPTO_4076, "{err:?}");
+        let signing = custody
+            .generate_keypair(CustodyKeyType::P256)
+            .await
+            .unwrap();
+        let err = custody
+            .decapsulate(signing, sealed.enc)
+            .await
+            .expect_err("a signing key does not decapsulate");
+        assert_eq!(err.code(), codes::CRYPTO_4060, "{err:?}");
+        assert_eq!(
+            host.calls("decapsulate"),
+            1,
+            "no refused call reached the host"
+        );
+        assert!(testing_mlkem1024p384_encapsulate(vec![0u8; 1664]).is_err());
     }
 
     /// The oracle's answer is the ECDH the host computes with its own

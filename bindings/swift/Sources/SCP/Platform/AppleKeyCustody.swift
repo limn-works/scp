@@ -104,6 +104,11 @@ public nonisolated enum KeyType: String, Sendable, Equatable {
     /// DHKEM(P-256) wrapping key of spec 03 §3.7.2. Agrees only; the public
     /// key is the 65-byte SEC1 uncompressed point.
     case hpkeP256 = "hpke-p256"
+    /// MLKEM1024-P384 HPKE key (ADR-073 decision 7). No Apple key store runs
+    /// ML-KEM, so the Keychain holds its 32-byte seed, readable only while
+    /// the device is unlocked (spec 17 §17.8), and the shared Rust helpers run
+    /// the KEM. Decapsulates only; the public key is 1,665 bytes.
+    case hpkeMlKem1024P384 = "hpke-mlkem1024-p384"
 }
 
 // MARK: - BiometricPolicy
@@ -697,7 +702,7 @@ public final class AppleKeyCustody: Sendable {
         publicKeyBytes: Data
     ) throws {
         switch keyType {
-        case .ed25519:
+        case .ed25519, .hpkeMlKem1024P384:
             break
         case .p256, .p256KeyEvent, .hpkeP256:
             throw PlatformError.wrongKeyType(
@@ -744,7 +749,11 @@ public final class AppleKeyCustody: Sendable {
 
         switch biometricPolicy {
         case .none:
-            query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            // An HPKE seed is readable only while the device is unlocked
+            // (spec 17 §17.8, the iOS and macOS row).
+            query[kSecAttrAccessible as String] = keyType == .hpkeMlKem1024P384
+                ? kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+                : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
         case .required:
             query[kSecAttrAccessControl as String] = try biometricAccessControl(for: handle)
@@ -776,7 +785,7 @@ extension AppleKeyCustody {
     ///   every drawn id is taken.
     nonisolated func mintKey(keyType: KeyType, role: CustodyKeyRole) async throws -> String {
         switch keyType {
-        case .ed25519:
+        case .ed25519, .hpkeMlKem1024P384:
             return try mintSoftwareKey(keyType: keyType, role: role)
         case .p256, .p256KeyEvent, .hpkeP256:
             return try await mintP256Key(keyType: keyType, role: role)
@@ -792,7 +801,9 @@ extension AppleKeyCustody {
         }
     }
 
-    /// Mints an Ed25519 key whose 32 private bytes the Keychain item holds.
+    /// Mints an Ed25519 key or an MLKEM1024-P384 HPKE key whose 32 private
+    /// bytes (the Ed25519 private key, or the KEM seed) the Keychain item
+    /// holds.
     private nonisolated func mintSoftwareKey(keyType: KeyType, role: CustodyKeyRole) throws -> String {
         var privateKeyBytes: Data
         let publicKeyBytes: Data
@@ -801,6 +812,14 @@ extension AppleKeyCustody {
             let signingKey = Curve25519.Signing.PrivateKey()
             privateKeyBytes = signingKey.rawRepresentation
             publicKeyBytes = signingKey.publicKey.rawRepresentation
+        case .hpkeMlKem1024P384:
+            privateKeyBytes = try Self.randomSeed()
+            do {
+                publicKeyBytes = try mlkem1024p384PublicKey(seed: privateKeyBytes)
+            } catch {
+                privateKeyBytes.resetBytes(in: 0 ..< privateKeyBytes.count)
+                throw error
+            }
         case .p256, .p256KeyEvent, .hpkeP256:
             throw PlatformError.wrongKeyType("a \(keyType.rawValue) key is not a Keychain software key")
         }
@@ -824,6 +843,19 @@ extension AppleKeyCustody {
         throw PlatformError.custodyError(
             "No free key id after \(Self.mintAttempts) draws"
         )
+    }
+
+    /// A fresh 32-byte seed from the system random source.
+    private nonisolated static func randomSeed() throws -> Data {
+        var seed = Data(count: 32)
+        let status = seed.withUnsafeMutableBytes { buffer -> OSStatus in
+            guard let base = buffer.baseAddress else { return errSecAllocate }
+            return SecRandomCopyBytes(kSecRandomDefault, 32, base)
+        }
+        guard status == errSecSuccess else {
+            throw PlatformError.custodyError("SecRandomCopyBytes failed (OSStatus \(status))")
+        }
+        return seed
     }
 
     /// The application tag of the P-256 key under `handle`: the UTF-8 bytes
@@ -947,7 +979,7 @@ extension AppleKeyCustody {
             } catch {
                 throw PlatformError.custodyError("P-256 public key is not a valid point: \(error.localizedDescription)")
             }
-        case .ed25519:
+        case .ed25519, .hpkeMlKem1024P384:
             throw PlatformError.wrongKeyType("a \(keyType.rawValue) key has no P-256 public key")
         }
     }
@@ -1295,7 +1327,7 @@ extension AppleKeyCustody {
         switch storedType {
         case .ed25519:
             break
-        case .p256, .p256KeyEvent, .hpkeP256:
+        case .p256, .p256KeyEvent, .hpkeP256, .hpkeMlKem1024P384:
             throw PlatformError.wrongKeyType(
                 "\(method) requires an Ed25519 key; handle '\(identityHandle)' is \(storedType.rawValue)"
             )
@@ -1341,8 +1373,8 @@ public extension AppleKeyCustody {
     /// the bridge through `generateKeypair(keyType:role:)`, which records the
     /// role the bridge names.
     ///
-    /// - Parameter keyType: `"ed25519"`, `"p256"`, `"p256-key-event"` or
-    ///   `"hpke-p256"`.
+    /// - Parameter keyType: `"ed25519"`, `"p256"`, `"p256-key-event"`,
+    ///   `"hpke-p256"` or `"hpke-mlkem1024-p384"`.
     /// - Returns: The key id, a canonical decimal `UInt64` string. Pass this
     ///   to other methods on this instance to perform operations with the key.
     /// - Throws: ``PlatformError/keychainError(_:)`` if the Keychain add fails,
@@ -1403,7 +1435,7 @@ public extension AppleKeyCustody {
             }
             return try await p256Store(for: metadata, handle: keyHandle)
                 .sign(tag: applicationTag(for: keyHandle), digest: data)
-        case .hpkeP256:
+        case .hpkeP256, .hpkeMlKem1024P384:
             throw PlatformError.wrongKeyType(
                 "sign requires an Ed25519 or P-256 key; handle '\(keyHandle)' is \(storedType.rawValue)"
             )
@@ -1413,8 +1445,9 @@ public extension AppleKeyCustody {
     // MARK: publicKey
 
     /// Returns the public key for any key handle: 32 bytes for Ed25519, the
-    /// 33-byte SEC1 compressed point for P-256, and the 65-byte
-    /// SEC1 uncompressed point for HPKE P-256.
+    /// 33-byte SEC1 compressed point for P-256, the 65-byte SEC1
+    /// uncompressed point for HPKE P-256, and the 1,665-byte KEM encoding for
+    /// MLKEM1024-P384.
     ///
     /// Reads the cached public key from Keychain metadata attributes. This
     /// does NOT access key material and therefore does NOT trigger biometric
@@ -1446,6 +1479,7 @@ public extension AppleKeyCustody {
         case .ed25519: 32
         case .p256, .p256KeyEvent: 33
         case .hpkeP256: 65
+        case .hpkeMlKem1024P384: 1665
         }
         if let pubKeyBase64 = metadata.publicKeyBase64,
            let pubKeyData = Data(base64Encoded: pubKeyBase64),
@@ -1457,6 +1491,10 @@ public extension AppleKeyCustody {
         case .ed25519:
             return try legacyPublicKey(keyHandle) { privateKeyBytes in
                 try Curve25519.Signing.PrivateKey(rawRepresentation: privateKeyBytes).publicKey.rawRepresentation
+            }
+        case .hpkeMlKem1024P384:
+            return try legacyPublicKey(keyHandle) { seed in
+                try mlkem1024p384PublicKey(seed: seed)
             }
         case .p256, .p256KeyEvent, .hpkeP256:
             let uncompressed = try await p256Store(for: metadata, handle: keyHandle)
@@ -1545,7 +1583,7 @@ public extension AppleKeyCustody {
                 removedKey = try await deleteConfirmed(
                     keyHandle, tag: tag, from: p256Store(for: metadata, handle: keyHandle)
                 )
-            case .ed25519:
+            case .ed25519, .hpkeMlKem1024P384:
                 break
             }
         } else {
@@ -1620,9 +1658,69 @@ public extension AppleKeyCustody {
         switch storedType {
         case .hpkeP256:
             return try await agreeP256(keyHandle, metadata: metadata, peerPublic: peerPublic)
-        case .ed25519, .p256, .p256KeyEvent:
+        case .ed25519, .p256, .p256KeyEvent, .hpkeMlKem1024P384:
             throw PlatformError.wrongKeyType(
                 "dhAgree requires an HPKE P-256 key; '\(keyHandle)' is \(storedType.rawValue), and a signing key never agrees"
+            )
+        }
+    }
+
+    // MARK: decapsulate
+
+    /// Returns the 32-byte KEM shared secret of `enc` under the
+    /// MLKEM1024-P384 HPKE key `keyHandle` (ADR-073 decision 7).
+    ///
+    /// Reads the key's 32-byte seed from the Keychain, passes it to the shared
+    /// Rust helper `mlkem1024p384Decapsulate`, and wipes the local copy. No
+    /// Apple key store runs ML-KEM, so the KEM runs in the SDK (spec 17 §17.8).
+    /// A key of any other type is refused before key material is touched.
+    ///
+    /// - Parameters:
+    ///   - keyHandle: The key id of an `"hpke-mlkem1024-p384"` key.
+    ///   - enc: The 1,665-byte encapsulation.
+    /// - Returns: 32-byte shared secret.
+    /// - Throws: ``PlatformError/keyNotFound(_:)`` if the handle is unknown,
+    ///   ``PlatformError/wrongKeyType(_:)`` if it names another key type,
+    ///   ``PlatformError/biometricAuthenticationFailed(_:)`` if biometric
+    ///   gating is active and authentication fails,
+    ///   ``PlatformError/keychainError(_:)`` for Keychain failures, and
+    ///   ``ScpError/Crypto(msg:code:)`` with `SCP-CRYPTO-4076` for an `enc`
+    ///   that is not 1,665 bytes or whose P-384 part lacks its uncompressed
+    ///   tag, checked before any Keychain item is read. The shared helper
+    ///   checks the point itself before it expands the seed.
+    @concurrent
+    func decapsulate(_ keyHandle: String, enc: Data) async throws -> Data {
+        try Self.checkEnc(enc)
+        let storedType = try fetchKeyType(for: keyHandle)
+        switch storedType {
+        case .hpkeMlKem1024P384:
+            break
+        case .ed25519, .p256, .p256KeyEvent, .hpkeP256:
+            throw PlatformError.wrongKeyType(
+                "decapsulate requires an MLKEM1024-P384 key; '\(keyHandle)' is \(storedType.rawValue)"
+            )
+        }
+        var seed = try fetchPrivateKeyBytes(for: keyHandle)
+        defer { seed.resetBytes(in: 0 ..< seed.count) }
+        return try mlkem1024p384Decapsulate(seed: seed, enc: enc)
+    }
+
+    /// The length of an MLKEM1024-P384 `enc`: 1,568 ML-KEM bytes, then a
+    /// 97-byte P-384 point (spec §9.5).
+    private static let encLength = 1665
+
+    /// The offset of the `enc`'s P-384 point, whose first byte is `0x04`.
+    private static let encPointOffset = 1568
+
+    /// Refuses an `enc` that is not 1,665 bytes or whose P-384 part lacks the
+    /// uncompressed tag with `SCP-CRYPTO-4076`, the code every custody reports.
+    private static func checkEnc(_ enc: Data) throws {
+        guard enc.count == encLength,
+              enc[enc.startIndex + encPointOffset] == 0x04
+        else {
+            throw ScpError.Crypto(
+                msg: "enc must be \(encLength) bytes ending in an uncompressed P-384 point, got \(enc.count) bytes",
+                code: "SCP-CRYPTO-4076"
             )
         }
     }
@@ -1760,9 +1858,9 @@ public extension AppleKeyCustody {
 /// - every other failure becomes `SCP-CRYPTO-4060`, the custody error,
 ///   carrying the adapter's description.
 ///
-/// The adapter holds Ed25519 keys in the Keychain and P-256 and
-/// HPKE P-256 keys in the Secure Enclave, or in the platform signer on a
-/// host without one. An enclave host whose enclave cannot create a key
+/// The adapter holds Ed25519 keys and MLKEM1024-P384 HPKE seeds in the
+/// Keychain, and P-256 and HPKE P-256 keys in the Secure Enclave, or in the
+/// platform signer on a host without one. An enclave host whose enclave cannot create a key
 /// fails closed with `SCP-CRYPTO-4060`.
 extension AppleKeyCustody: KeyCustodyProvider {
     /// Code the bridge reports as key-not-found.
@@ -1807,6 +1905,7 @@ extension AppleKeyCustody: KeyCustodyProvider {
             case .p256: .p256
             case .p256KeyEvent: .p256KeyEvent
             case .hpkeP256: .hpkeP256
+            case .hpkeMlKem1024P384: .hpkeMlKem1024P384
             }
             let role = try fetchRole(for: keyId).custodyKeyRole
             let publicKey = try await publicKey(keyId)
@@ -1825,6 +1924,7 @@ extension AppleKeyCustody: KeyCustodyProvider {
             case .p256: .p256
             case .p256KeyEvent: .p256KeyEvent
             case .hpkeP256: .hpkeP256
+            case .hpkeMlKem1024P384: .hpkeMlKem1024P384
             }
             return try await mintKey(keyType: adapterType, role: role)
         }
@@ -1832,6 +1932,10 @@ extension AppleKeyCustody: KeyCustodyProvider {
 
     public func dhAgree(keyId: String, peerPublic: Data) async throws -> Data {
         try await Self.bridged { try await dhAgree(keyId, peerPublic: peerPublic) }
+    }
+
+    public func decapsulate(keyId: String, enc: Data) async throws -> Data {
+        try await Self.bridged { try await decapsulate(keyId, enc: enc) }
     }
 
     public func derivePseudonym(keyId: String, contextId: Data) async throws -> Data {

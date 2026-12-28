@@ -27,7 +27,10 @@
 //! │   key_type: u8       (0x01 = Ed25519,          │
 //! │                       0x02 = retired,          │
 //! │                       0x03 = P-256 signing,    │
-//! │                       0x04 = P-256 HPKE)       │
+//! │                       0x04 = P-256 HPKE,       │
+//! │                       0x05 = P-256 key event,  │
+//! │                       0x06 = HPKE MLKEM1024-   │
+//! │                              P384 seed)        │
 //! │   role: u8           (0x00 = operational,      │
 //! │                       0x01 = identity)         │
 //! │   entry_id: [u8]     (16 bytes, random)        │
@@ -202,6 +205,7 @@ use crate::traits::{
     CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret,
     Signature,
 };
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -310,6 +314,11 @@ const KEY_TYPE_P256_HPKE: u8 = 0x04;
 /// §17.8, SCP-345).
 const KEY_TYPE_P256_KEY_EVENT: u8 = 0x05;
 
+/// Key type byte for an MLKEM1024-P384 HPKE key
+/// ([`KeyType::HpkeMlKem1024P384`]): the entry holds the KEM's 32-byte seed
+/// (§17.8, ADR-073 decision 7).
+const KEY_TYPE_HPKE_MLKEM1024_P384: u8 = 0x06;
+
 // ---------------------------------------------------------------------------
 // Internal types
 // ---------------------------------------------------------------------------
@@ -321,6 +330,7 @@ enum StoredKeyType {
     P256Signing,
     HpkeP256,
     P256KeyEvent,
+    HpkeMlKem1024P384,
 }
 
 impl StoredKeyType {
@@ -330,6 +340,7 @@ impl StoredKeyType {
             Self::P256Signing => KEY_TYPE_P256_SIGNING,
             Self::HpkeP256 => KEY_TYPE_P256_HPKE,
             Self::P256KeyEvent => KEY_TYPE_P256_KEY_EVENT,
+            Self::HpkeMlKem1024P384 => KEY_TYPE_HPKE_MLKEM1024_P384,
         }
     }
 
@@ -339,6 +350,7 @@ impl StoredKeyType {
             KeyType::P256Signing => Self::P256Signing,
             KeyType::HpkeP256 => Self::HpkeP256,
             KeyType::P256KeyEvent => Self::P256KeyEvent,
+            KeyType::HpkeMlKem1024P384 => Self::HpkeMlKem1024P384,
         }
     }
 
@@ -350,6 +362,7 @@ impl StoredKeyType {
             Self::P256Signing => KeyType::P256Signing,
             Self::HpkeP256 => KeyType::HpkeP256,
             Self::P256KeyEvent => KeyType::P256KeyEvent,
+            Self::HpkeMlKem1024P384 => KeyType::HpkeMlKem1024P384,
         }
     }
 
@@ -359,6 +372,7 @@ impl StoredKeyType {
             KEY_TYPE_P256_SIGNING => Ok(Self::P256Signing),
             KEY_TYPE_P256_HPKE => Ok(Self::HpkeP256),
             KEY_TYPE_P256_KEY_EVENT => Ok(Self::P256KeyEvent),
+            KEY_TYPE_HPKE_MLKEM1024_P384 => Ok(Self::HpkeMlKem1024P384),
             _ => Err(PlatformError::CustodyError(format!(
                 "unknown key type byte: {b:#04x}"
             ))),
@@ -1980,7 +1994,9 @@ impl KeyFile {
         crate::traits::require_derive_source(role, loaded.key_type())?;
         match loaded {
             LoadedKey::Ed25519(seed) => Ok(seed),
-            other @ LoadedKey::P256(..) => Err(wrong_type(other.key_type(), KeyType::Ed25519)),
+            other @ (LoadedKey::P256(..) | LoadedKey::MlKem(_)) => {
+                Err(wrong_type(other.key_type(), KeyType::Ed25519))
+            }
         }
     }
 
@@ -2016,6 +2032,9 @@ impl KeyFile {
                 KeyType::P256KeyEvent,
                 crate::traits::p256_key_from_stored(&key_bytes)?,
             ),
+            StoredKeyType::HpkeMlKem1024P384 => {
+                LoadedKey::MlKem(crate::traits::mlkem1024p384_key_from_seed(&key_bytes)?)
+            }
         })
     }
 }
@@ -2064,6 +2083,7 @@ impl FileKeyCustody {
     }
 }
 
+use scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey;
 use scp_crypto::p256::P256SecretKey;
 use scp_crypto::pseudonym::{PseudonymVersion, derive_pseudonym};
 
@@ -2074,6 +2094,9 @@ enum LoadedKey {
     /// A P-256 key and its public type (`P256Signing`, `HpkeP256` or
     /// `P256KeyEvent`).
     P256(KeyType, P256SecretKey),
+    /// An MLKEM1024-P384 key expanded from its stored seed, which its own
+    /// fields wipe on drop.
+    MlKem(MlKem1024P384PrivateKey),
 }
 
 impl LoadedKey {
@@ -2081,6 +2104,7 @@ impl LoadedKey {
         match self {
             Self::Ed25519(_) => KeyType::Ed25519,
             Self::P256(key_type, _) => *key_type,
+            Self::MlKem(_) => KeyType::HpkeMlKem1024P384,
         }
     }
 }
@@ -2176,6 +2200,9 @@ impl KeyCustody for FileKeyCustody {
                     crate::traits::sign_p256_digest(&key, data)
                 }
                 LoadedKey::P256(actual, _) => Err(wrong_type(actual, KeyType::P256Signing)),
+                LoadedKey::MlKem(_) => {
+                    Err(wrong_type(KeyType::HpkeMlKem1024P384, KeyType::P256Signing))
+                }
             }
         }
     }
@@ -2198,6 +2225,7 @@ impl KeyCustody for FileKeyCustody {
                 LoadedKey::P256(_, key) => {
                     PublicKey::new(key.public_key().to_compressed().to_vec())
                 }
+                LoadedKey::MlKem(key) => PublicKey::new(key.public_key().as_bytes().to_vec()),
             })
         }
     }
@@ -2225,8 +2253,28 @@ impl KeyCustody for FileKeyCustody {
                 LoadedKey::P256(KeyType::HpkeP256, key) => {
                     crate::traits::p256_dh_agree(&key, &peer_public)
                 }
-                LoadedKey::Ed25519(_) => Err(wrong_type(KeyType::Ed25519, KeyType::HpkeP256)),
-                LoadedKey::P256(actual, _) => Err(wrong_type(actual, KeyType::HpkeP256)),
+                other @ (LoadedKey::Ed25519(_) | LoadedKey::P256(..) | LoadedKey::MlKem(_)) => {
+                    Err(wrong_type(other.key_type(), KeyType::HpkeP256))
+                }
+            }
+        }
+    }
+
+    fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> impl Future<Output = Result<KemSharedSecret, PlatformError>> + Send {
+        let key_id = key.id();
+        // The enc is checked before the key file entry is decrypted (§9.5).
+        let enc = crate::traits::mlkem1024p384_enc(enc);
+        async move {
+            let enc = enc?;
+            match self.load_key(key_id).await? {
+                LoadedKey::MlKem(key) => Ok(crate::traits::mlkem1024p384_decapsulate(&key, &enc)),
+                other @ (LoadedKey::Ed25519(_) | LoadedKey::P256(..)) => {
+                    Err(wrong_type(other.key_type(), KeyType::HpkeMlKem1024P384))
+                }
             }
         }
     }
@@ -2317,6 +2365,14 @@ impl KeyFile {
             }
             KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent => {
                 crate::traits::generate_p256_os_rng()?.to_scalar_bytes()
+            }
+            KeyType::HpkeMlKem1024P384 => {
+                let key = MlKem1024P384PrivateKey::generate().map_err(|e| {
+                    PlatformError::CustodyError(format!("MLKEM1024-P384 generation: {e}"))
+                })?;
+                let mut seed = Zeroizing::new([0u8; KEY_LEN]);
+                seed.copy_from_slice(key.seed());
+                seed
             }
         };
         let stored_type = StoredKeyType::from_key_type(key_type);
@@ -2585,6 +2641,68 @@ mod tests {
         let secret_ba = custody.dh_agree(&bob, alice_pub.as_bytes()).await.unwrap();
 
         assert_eq!(secret_ab.as_bytes(), secret_ba.as_bytes());
+    }
+
+    /// An MLKEM1024-P384 key is written as type byte `0x06` (§17.8), read back
+    /// as that type after a reopen, and decapsulates an encapsulation to its
+    /// public key to the sender's shared secret. Fails if the byte table maps
+    /// the type elsewhere, if the stored seed does not rebuild the key, or if
+    /// `decapsulate` runs another key.
+    #[tokio::test]
+    async fn mlkem1024p384_key_is_stored_as_0x06_and_decapsulates_after_reopen() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("keys.scp");
+        let custody = FileKeyCustody::open(&path, "pw", tokio::runtime::Handle::current())
+            .await
+            .unwrap();
+        let handle = custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .unwrap();
+        let public = custody.public_key(&handle).await.unwrap();
+        drop(custody);
+
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(data[HEADER_SIZE], 0x06, "§17.8 type byte");
+
+        let reopened = FileKeyCustody::open(&path, "pw", tokio::runtime::Handle::current())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.public_key(&handle).await.unwrap().as_bytes(),
+            public.as_bytes()
+        );
+        let recipient =
+            scp_crypto::mlkem1024p384::MlKem1024P384PublicKey::from_bytes(public.as_bytes())
+                .unwrap();
+        let (enc, sent) = scp_crypto::mlkem1024p384::encapsulate(&recipient).unwrap();
+        let opened = reopened.decapsulate(&handle, enc.as_bytes()).await.unwrap();
+        assert_eq!(opened.as_bytes(), sent.as_bytes());
+
+        assert!(matches!(
+            reopened.decapsulate(&handle, &enc.as_bytes()[1..]).await,
+            Err(PlatformError::InvalidEnc(
+                scp_crypto::mlkem1024p384::KemError::EncLength(1664)
+            ))
+        ));
+        let signing = reopened
+            .generate_keypair(KeyType::P256Signing)
+            .await
+            .unwrap();
+        assert!(matches!(
+            reopened.decapsulate(&signing, enc.as_bytes()).await,
+            Err(PlatformError::WrongKeyType {
+                expected: KeyType::HpkeMlKem1024P384,
+                actual: KeyType::P256Signing,
+            })
+        ));
+        assert!(matches!(
+            reopened.dh_agree(&handle, &[4u8; 65]).await,
+            Err(PlatformError::WrongKeyType {
+                expected: KeyType::HpkeP256,
+                actual: KeyType::HpkeMlKem1024P384,
+            })
+        ));
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ use std::fmt;
 use napi::bindgen_prelude::Function;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_ffi_common::callback_custody::{self as flow, CallbackKeyRegistry, HostPublicKey};
 use scp_ffi_common::custody_file::{FileCustodyError, FileCustodyInputs};
 use scp_ffi_common::custody_request::{
@@ -95,7 +96,7 @@ pub struct NapiKeyCustodyProvider {
     /// The host never reuses a key id: an id it returns here names no other
     /// key for the host's lifetime, even after that key is destroyed.
     #[napi(
-        ts_type = "(args: [\"ed25519\" | \"p256\" | \"hpke-p256\" | \"p256-key-event\", \"identity\" | \"operational\"]) => { ok: boolean; value?: string; code?: string; message?: string }"
+        ts_type = "(args: [\"ed25519\" | \"p256\" | \"hpke-p256\" | \"p256-key-event\" | \"hpke-mlkem1024-p384\", \"identity\" | \"operational\"]) => { ok: boolean; value?: string; code?: string; message?: string }"
     )]
     pub generate_keypair:
         Function<'static, (NapiCustodyKeyType, NapiCustodyKeyRole), HostStringResult>,
@@ -110,10 +111,12 @@ pub struct NapiKeyCustodyProvider {
     )]
     pub sign: Function<'static, (String, Vec<u8>), HostBytesResult>,
     /// `(keyId: string) => { keyType, publicKey, role }` — the key's type
-    /// (`"ed25519"`, `"p256"`, `"hpke-p256"` or `"p256-key-event"`) and its
-    /// public key: exactly 32 bytes (Ed25519), the 33-byte compressed SEC1
-    /// point (`"p256"`, `"p256-key-event"`) or the 65-byte uncompressed SEC1
-    /// point (`"hpke-p256"`). The bridge refuses any other length. A key id
+    /// (`"ed25519"`, `"p256"`, `"hpke-p256"`, `"p256-key-event"` or
+    /// `"hpke-mlkem1024-p384"`) and its public key: exactly 32 bytes
+    /// (Ed25519), the 33-byte compressed SEC1 point (`"p256"`,
+    /// `"p256-key-event"`), the 65-byte uncompressed SEC1 point
+    /// (`"hpke-p256"`) or the 1,665-byte KEM encoding
+    /// (`"hpke-mlkem1024-p384"`). The bridge refuses any other length. A key id
     /// the host does not hold is a failure whose `code` is
     /// `"SCP-CRYPTO-4006"`. `role` is the role `generateKeypair` minted the
     /// key in, reported across sessions. A `keyType` or `role` outside the
@@ -121,7 +124,7 @@ pub struct NapiKeyCustodyProvider {
     /// the type and role the bridge recorded when it minted the key (ADR-021,
     /// SCP-345).
     #[napi(
-        ts_type = "(keyId: string) => { ok: boolean; value?: { keyType: \"ed25519\" | \"p256\" | \"hpke-p256\" | \"p256-key-event\"; publicKey: number[]; role: \"identity\" | \"operational\" }; code?: string; message?: string }"
+        ts_type = "(keyId: string) => { ok: boolean; value?: { keyType: \"ed25519\" | \"p256\" | \"hpke-p256\" | \"p256-key-event\" | \"hpke-mlkem1024-p384\"; publicKey: number[]; role: \"identity\" | \"operational\" }; code?: string; message?: string }"
     )]
     pub get_public_key: Function<'static, String, HostPublicKeyResult>,
     /// `(keyId: string) => void` — destroy key material.
@@ -136,6 +139,16 @@ pub struct NapiKeyCustodyProvider {
         ts_type = "(args: [string, number[]]) => { ok: boolean; value?: number[]; code?: string; message?: string }"
     )]
     pub dh_agree: Function<'static, (String, Vec<u8>), HostBytesResult>,
+    /// `(keyId: string, enc: Uint8Array) => Uint8Array` — the 32-byte KEM
+    /// shared secret of an `"hpke-mlkem1024-p384"` key; `enc` is 1,665 bytes
+    /// whose P-384 part the bridge already validated. A host with no KEM of
+    /// its own stores the key's 32-byte seed and answers through
+    /// `mlkem1024p384PublicKey` and `mlkem1024p384Decapsulate` (ADR-073
+    /// decision 7).
+    #[napi(
+        ts_type = "(args: [string, number[]]) => { ok: boolean; value?: number[]; code?: string; message?: string }"
+    )]
+    pub decapsulate: Function<'static, (String, Vec<u8>), HostBytesResult>,
     /// `(keyId: string, contextId: Uint8Array) => Uint8Array` — the §9.10.4
     /// v1 pseudonym: the 33-byte compressed P-256 point. The bridge rejects
     /// any other bytes with `SCP-IDENT-1055`; a host `SCP-CRYPTO-4006` means
@@ -191,6 +204,9 @@ pub enum NapiCustodyKeyType {
     /// custody probes (spec 09 §9.7.4.1, SCP-345).
     #[napi(value = "p256-key-event")]
     P256KeyEvent,
+    /// An MLKEM1024-P384 HPKE key-encapsulation key (ADR-073 decision 7).
+    #[napi(value = "hpke-mlkem1024-p384")]
+    HpkeMlKem1024P384,
 }
 
 impl From<KeyType> for NapiCustodyKeyType {
@@ -200,6 +216,7 @@ impl From<KeyType> for NapiCustodyKeyType {
             KeyType::P256Signing => Self::P256,
             KeyType::HpkeP256 => Self::HpkeP256,
             KeyType::P256KeyEvent => Self::P256KeyEvent,
+            KeyType::HpkeMlKem1024P384 => Self::HpkeMlKem1024P384,
         }
     }
 }
@@ -211,6 +228,7 @@ impl From<NapiCustodyKeyType> for KeyType {
             NapiCustodyKeyType::P256 => Self::P256Signing,
             NapiCustodyKeyType::HpkeP256 => Self::HpkeP256,
             NapiCustodyKeyType::P256KeyEvent => Self::P256KeyEvent,
+            NapiCustodyKeyType::HpkeMlKem1024P384 => Self::HpkeMlKem1024P384,
         }
     }
 }
@@ -488,6 +506,13 @@ pub(crate) struct CallbackTsfns {
         napi::Status,
         false,
     >,
+    decapsulate: ThreadsafeFunction<
+        (String, Vec<u8>),
+        HostBytesResult,
+        (String, Vec<u8>),
+        napi::Status,
+        false,
+    >,
     derive_pseudonym: ThreadsafeFunction<
         (String, Vec<u8>),
         HostBytesResult,
@@ -530,6 +555,11 @@ pub(crate) trait JsCustodyHost: Send + Sync {
         &self,
         key_id: String,
         peer: Vec<u8>,
+    ) -> impl Future<Output = Result<Vec<u8>, PlatformError>> + Send;
+    fn decapsulate(
+        &self,
+        key_id: String,
+        enc: Vec<u8>,
     ) -> impl Future<Output = Result<Vec<u8>, PlatformError>> + Send;
     fn derive_pseudonym(
         &self,
@@ -579,6 +609,10 @@ impl JsCustodyHost for CallbackTsfns {
 
     async fn dh_agree(&self, key_id: String, peer: Vec<u8>) -> Result<Vec<u8>, PlatformError> {
         call_host("dh_agree", &self.dh_agree, (key_id, peer)).await
+    }
+
+    async fn decapsulate(&self, key_id: String, enc: Vec<u8>) -> Result<Vec<u8>, PlatformError> {
+        call_host("decapsulate", &self.decapsulate, (key_id, enc)).await
     }
 
     async fn derive_pseudonym(
@@ -715,6 +749,11 @@ impl CallbackTsfns {
                 .build_threadsafe_function()
                 .weak::<false>()
                 .build()?,
+            decapsulate: provider
+                .decapsulate
+                .build_threadsafe_function()
+                .weak::<false>()
+                .build()?,
             derive_pseudonym: provider
                 .derive_pseudonym
                 .build_threadsafe_function()
@@ -806,6 +845,22 @@ impl<H: JsCustodyHost> KeyCustody for CallbackAdapter<H> {
             key,
             peer_public,
             |key_id, peer| h.dh_agree(key_id, peer),
+            |key_id| h.get_public_key(key_id),
+        )
+        .await
+    }
+
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        let h = &self.host;
+        flow::decapsulate(
+            &self.registry,
+            key,
+            enc,
+            |key_id, enc| h.decapsulate(key_id, enc),
             |key_id| h.get_public_key(key_id),
         )
         .await
@@ -1101,6 +1156,20 @@ impl KeyCustody for NapiKeyCustody {
         }
     }
 
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        match self {
+            #[cfg(feature = "testing")]
+            Self::InMemory(kc) => kc.0.decapsulate(key, enc).await,
+            Self::Callback(kc) => kc.decapsulate(key, enc).await,
+            #[cfg(feature = "testing")]
+            Self::File(kc) => kc.decapsulate(key, enc).await,
+        }
+    }
+
     async fn derive_pseudonym(
         &self,
         key: &KeyHandle,
@@ -1222,6 +1291,23 @@ pub(crate) fn select_key_custody(
     testing_seed: Option<zeroize::Zeroizing<[u8; 32]>>,
     resolve_file: impl FnOnce() -> Result<FileCustodyInputs, FileCustodyError>,
 ) -> Result<CustodySelection, ScpNapiError> {
+    select_wrapped_key_custody(
+        request,
+        provider.map(NapiKeyCustody::Callback),
+        testing_seed,
+        resolve_file,
+    )
+}
+
+/// [`select_key_custody`] over a provider already wrapped as the custody an
+/// `os_keystore` selection holds. A `KeyCustodyProvider` needs a live Node.js
+/// runtime, so the decision is reachable from a Rust test only through here.
+fn select_wrapped_key_custody(
+    request: &str,
+    provider: Option<NapiKeyCustody>,
+    testing_seed: Option<zeroize::Zeroizing<[u8; 32]>>,
+    resolve_file: impl FnOnce() -> Result<FileCustodyInputs, FileCustodyError>,
+) -> Result<CustodySelection, ScpNapiError> {
     let parsed = parse_custody_request(CustodyRequestInput {
         request,
         provider_present: provider.is_some(),
@@ -1231,7 +1317,7 @@ pub(crate) fn select_key_custody(
     match parsed {
         // The parser returns `OsKeystore` only when a provider was passed.
         CustodyRequest::OsKeystore => provider
-            .map(|callback| CustodySelection::OsKeystore(NapiKeyCustody::Callback(callback)))
+            .map(CustodySelection::OsKeystore)
             .ok_or_else(|| CustodyRequestError::OsKeystoreWithoutProvider.into()),
         CustodyRequest::EncryptedFile => resolve_file()
             .map(CustodySelection::EncryptedFile)
@@ -1312,6 +1398,36 @@ mod tests {
 
     use super::*;
     use crate::identity::OpaqueInMemoryKeyCustody;
+
+    /// Row 3 of spec `03-identity.md` §3.2.2: the custody factory answers a
+    /// provider passed with any request other than `os_keystore` with
+    /// `SCP-IDENT-1005`, before it resolves a key file, and names both
+    /// accepted values. An in-memory custody stands in for the provider,
+    /// because a JS `KeyCustodyProvider` needs a live Node.js runtime and the
+    /// factory reads only whether a provider was passed.
+    #[test]
+    fn custody_factory_rejects_a_provider_with_another_value_with_ident_1005() {
+        for request in ["encrypted_file", "in_memory", "platform", "callback", ""] {
+            let provider = NapiKeyCustody::InMemory(Box::new(OpaqueInMemoryKeyCustody(
+                InMemoryKeyCustody::new(),
+            )));
+            let outcome = select_wrapped_key_custody(request, Some(provider), None, || {
+                Err(FileCustodyError::PassphraseUnset)
+            });
+            let msg = outcome.err().map_or_else(
+                || "a provider with another value selected a custody".to_owned(),
+                |err| err.to_string(),
+            );
+            assert!(
+                msg.contains(scp_ffi_common::error_codes::IDENT_1005),
+                "{request:?}: {msg}"
+            );
+            assert!(
+                msg.contains(scp_ffi_common::custody_request::ACCEPTED_CUSTODY),
+                "{request:?}: {msg}"
+            );
+        }
+    }
 
     /// The enum dispatch routes every trait method to the active variant. The
     /// `Callback` variant requires a Node.js runtime (threadsafe functions) and
@@ -1502,6 +1618,14 @@ mod adapter_tests {
             self.host.dh_agree(&key_id, &peer)
         }
 
+        async fn decapsulate(
+            &self,
+            key_id: String,
+            enc: Vec<u8>,
+        ) -> Result<Vec<u8>, PlatformError> {
+            self.host.decapsulate(&key_id, &enc)
+        }
+
         async fn derive_pseudonym(
             &self,
             key_id: String,
@@ -1660,6 +1784,54 @@ mod adapter_tests {
         assert_eq!(
             *custody.host.signed.lock().expect("lock"),
             vec![probe.raw_digest().to_vec()]
+        );
+    }
+
+    /// MLKEM1024-P384 `decapsulate` through the adapter: a seal to the
+    /// host's key opens under the secret the host's `decapsulate` callback
+    /// returns, the host receives exactly the sealed `enc`, and a malformed
+    /// `enc` or a signing key never reaches the host. Fails if the adapter
+    /// wires `decapsulate` to another callback or skips a check.
+    #[tokio::test]
+    async fn napi_adapter_mlkem1024p384_decapsulate_round_trip() {
+        use scp_testing::conformance::key_custody::test_helpers::mlkem1024p384_encapsulate;
+        let host = Arc::new(FakeHost::default());
+        let custody = adapter(&host);
+        let kem = custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .expect("hpke-mlkem1024-p384 generation");
+        let public = custody.public_key(&kem).await.expect("public key");
+        let (enc, expected) = mlkem1024p384_encapsulate(public.as_bytes()).expect("encapsulate");
+        let shared = custody.decapsulate(&kem, &enc).await.expect("decapsulate");
+        assert!(
+            *shared.as_bytes() == expected,
+            "the host's secret is returned intact"
+        );
+        assert_eq!(
+            host.last_enc.lock().expect("lock").as_deref(),
+            Some(enc.as_slice())
+        );
+
+        *host.last_enc.lock().expect("lock") = None;
+        assert!(matches!(
+            custody.decapsulate(&kem, &enc[..1664]).await,
+            Err(PlatformError::InvalidEnc(_))
+        ));
+        let signer = custody
+            .generate_keypair(KeyType::P256Signing)
+            .await
+            .expect("p256 generation");
+        assert!(matches!(
+            custody.decapsulate(&signer, &enc).await,
+            Err(PlatformError::WrongKeyType {
+                expected: KeyType::HpkeMlKem1024P384,
+                actual: KeyType::P256Signing,
+            })
+        ));
+        assert!(
+            host.last_enc.lock().expect("lock").is_none(),
+            "a refused decapsulate must not reach the host"
         );
     }
 

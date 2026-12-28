@@ -50,7 +50,7 @@ use super::registry::{OutletCost, OutletSchema, OutletTestVector};
 use super::{
     MAX_OUTLET_CAPABILITIES_BYTES, MAX_OUTLET_COST_BYTES, MAX_OUTLET_DESCRIPTION_BYTES,
     MAX_OUTLET_NAME_BYTES, MAX_OUTLET_SCHEMA_BYTES, MAX_OUTLET_TEST_VECTOR_VALUE_BYTES,
-    MAX_OUTLET_TEST_VECTORS, OutletError, OutletId, OutletKind,
+    MAX_OUTLET_TEST_VECTORS, OutletError, OutletId, OutletKind, RESERVED_OUTLET_IDS,
 };
 use crate::context::roles::{Capability, canonical_capability, is_outlet_id};
 
@@ -159,6 +159,14 @@ pub enum RegistrationError {
     /// `outlet_id` does not match `^[a-z0-9_-]{1,128}$` (§5.4.1).
     #[error("outlet_id {outlet_id:?} is not 1 to 128 characters of [a-z0-9_-]")]
     OutletId {
+        /// The refused `outlet_id`.
+        outlet_id: String,
+    },
+
+    /// `outlet_id` is one of [`RESERVED_OUTLET_IDS`], the built-in MCP tool
+    /// names (§5.4.1, reserved outlet ids).
+    #[error("outlet_id {outlet_id:?} is reserved for a built-in tool")]
+    ReservedOutletId {
         /// The refused `outlet_id`.
         outlet_id: String,
     },
@@ -467,6 +475,11 @@ pub(super) fn check_carried(
 ) -> Result<(), RegistrationError> {
     if !is_outlet_id(outlet_id) {
         return Err(RegistrationError::OutletId {
+            outlet_id: outlet_id.to_owned(),
+        });
+    }
+    if RESERVED_OUTLET_IDS.contains(&outlet_id) {
+        return Err(RegistrationError::ReservedOutletId {
             outlet_id: outlet_id.to_owned(),
         });
     }
@@ -2091,7 +2104,7 @@ mod signed_tests {
     fn each_bound_admits_its_limit_and_refuses_one_past_it_through_every_caller() -> TestResult {
         type Edit = fn(&mut OutletRegistrationTerms);
         let query: Edit = |t| t.kind = OutletKind::Query;
-        let rows: [(&str, Edit, Edit, RegistrationError, bool); 13] = [
+        let rows: [(&str, Edit, Edit, RegistrationError, bool); 14] = [
             (
                 "outlet_id length",
                 |t| t.outlet_id = text(128),
@@ -2107,6 +2120,15 @@ mod signed_tests {
                 |t| t.outlet_id = "a.b".to_owned(),
                 RegistrationError::OutletId {
                     outlet_id: "a.b".to_owned(),
+                },
+                true,
+            ),
+            (
+                "reserved outlet_id",
+                |t| t.outlet_id = "send_messages".to_owned(),
+                |t| t.outlet_id = "send_message".to_owned(),
+                RegistrationError::ReservedOutletId {
+                    outlet_id: "send_message".to_owned(),
                 },
                 true,
             ),
