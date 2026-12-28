@@ -463,6 +463,28 @@ fn take_datagrams_of(
     Ok(own.into_iter().map(|(datagram, _)| datagram).collect())
 }
 
+/// Creates the socket of the new client at `remote_addr` on the listener's address,
+/// through `SO_REUSEPORT`, and takes the client's datagrams that already arrived. The
+/// kernel routes the client's later datagrams to this socket.
+fn open_client_socket<S: BlobStorage + 'static>(
+    ctx: &DispatchCtx<S>,
+    remote_addr: SocketAddr,
+    backlog: &mut Backlog,
+) -> Result<(std::net::UdpSocket, VecDeque<Vec<u8>>), String> {
+    let local_addr = ctx
+        .socket
+        .local_addr()
+        .map_err(|e| format!("failed to get listener local address: {e}"))?;
+    let client = create_reuse_port_socket(local_addr, remote_addr)?;
+    let main = socket2::SockRef::from(ctx.socket.as_ref())
+        .try_clone()
+        .map_err(|e| format!("failed to clone the listener socket: {e}"))?;
+    let max_len = ctx.listener_config.recv_buffer_size;
+    let received = take_datagrams_of(&main.into(), &client, remote_addr, backlog, max_len)
+        .map_err(|e| format!("failed to read the client's queued datagrams: {e}"))?;
+    Ok((client, received))
+}
+
 /// The content type of a DTLS handshake record (RFC 5246 §6.2.1), the first byte of
 /// a record and sent in the clear.
 const DTLS_CONTENT_TYPE_HANDSHAKE: u8 = 22;
@@ -584,44 +606,10 @@ async fn handle_new_client<S: BlobStorage + 'static>(
         return false;
     }
 
-    // Create a per-client connected UDP socket on the same local address
-    // using SO_REUSEPORT. The kernel routes datagrams from this specific
-    // client to the connected socket rather than the main listener socket.
-    let local_addr = match ctx.socket.local_addr() {
-        Ok(addr) => addr,
+    let (client_socket, mut received) = match open_client_socket(ctx, remote_addr, backlog) {
+        Ok(opened) => opened,
         Err(e) => {
-            warn!(error = %e, "failed to get listener local address");
-            ctx.pending_sessions.fetch_sub(1, Ordering::AcqRel);
-            rate_limit::unregister_connection(&ctx.conn_tracker, remote_addr.ip()).await;
-            return false;
-        }
-    };
-
-    let client_socket = match create_reuse_port_socket(local_addr, remote_addr) {
-        Ok(s) => s,
-        Err(e) => {
-            warn!(remote = %remote_addr, error = %e, "failed to create per-client socket");
-            ctx.pending_sessions.fetch_sub(1, Ordering::AcqRel);
-            rate_limit::unregister_connection(&ctx.conn_tracker, remote_addr.ip()).await;
-            return false;
-        }
-    };
-
-    let queued = socket2::SockRef::from(ctx.socket.as_ref())
-        .try_clone()
-        .and_then(|main| {
-            take_datagrams_of(
-                &main.into(),
-                &client_socket,
-                remote_addr,
-                backlog,
-                ctx.listener_config.recv_buffer_size,
-            )
-        });
-    let mut received = match queued {
-        Ok(datagrams) => datagrams,
-        Err(e) => {
-            warn!(remote = %remote_addr, error = %e, "failed to read the client's queued datagrams");
+            warn!(remote = %remote_addr, error = %e, "failed to open per-client socket");
             ctx.pending_sessions.fetch_sub(1, Ordering::AcqRel);
             rate_limit::unregister_connection(&ctx.conn_tracker, remote_addr.ip()).await;
             return false;
