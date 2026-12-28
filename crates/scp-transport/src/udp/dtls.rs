@@ -17,7 +17,9 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use openssl::ssl::{ShutdownState, Ssl, SslContext, SslStream};
 use tokio::sync::Mutex;
@@ -78,43 +80,107 @@ const SEND_RETRY_LIMIT: Duration = Duration::from_secs(1);
 ///
 /// The listener reads every datagram off its one socket and hands each peer's to
 /// that peer's `incoming` queue, so no datagram depends on which socket the kernel
-/// chose. A read waits [`DTLS_RECV_TIMEOUT`] for the next datagram, as a socket read
-/// timeout would, and fails once the listener drops the queue's sender. A write sends
-/// from the shared socket to `peer`.
+/// chose. Until the handshake completes, a read waits up to the handshake's
+/// deadline, and a read past it fails with [`io::ErrorKind::TimedOut`] however often
+/// datagrams arrive. After it, a read waits up to `read_wait` for the next datagram
+/// and then reports [`io::ErrorKind::WouldBlock`], as a socket read timeout would,
+/// and the session reads again. A read fails once
+/// the listener drops the queue's sender or [`RoutedDatagrams::close`] ran. A write
+/// sends from the shared socket to `peer`.
 #[derive(Debug)]
 pub struct RoutedDatagrams {
     socket: Arc<UdpSocket>,
     peer: SocketAddr,
-    incoming: std::sync::mpsc::Receiver<Vec<u8>>,
+    /// `None` once [`RoutedDatagrams::close`] ran.
+    incoming: Option<Receiver<Vec<u8>>>,
+    /// The bytes waiting in `incoming`, which the listener's sender adds to.
+    queued_bytes: Arc<AtomicUsize>,
+    read_wait: Duration,
+    /// The handshake's deadline; `None` once the handshake completed.
+    deadline: Option<Instant>,
 }
 
 impl RoutedDatagrams {
-    /// Reads `peer`'s datagrams from `incoming` and writes to `peer` from `socket`,
-    /// a non-blocking socket other peers' sessions share.
+    /// Reads `peer`'s datagrams from `incoming`, whose waiting bytes `queued_bytes`
+    /// counts, and writes to `peer` from `socket`, a non-blocking socket other peers'
+    /// sessions share. The handshake fails at `handshake_deadline`; after it, a read
+    /// waits up to `read_wait`.
     #[must_use]
     pub const fn new(
         socket: Arc<UdpSocket>,
         peer: SocketAddr,
-        incoming: std::sync::mpsc::Receiver<Vec<u8>>,
+        incoming: Receiver<Vec<u8>>,
+        queued_bytes: Arc<AtomicUsize>,
+        read_wait: Duration,
+        handshake_deadline: Instant,
     ) -> Self {
         Self {
             socket,
             peer,
-            incoming,
+            incoming: Some(incoming),
+            queued_bytes,
+            read_wait,
+            deadline: Some(handshake_deadline),
         }
+    }
+
+    /// Stops reading and returns the datagrams that were waiting, oldest first.
+    ///
+    /// The caller drops the queue's sender first (the listener removes the route), so
+    /// no datagram can arrive after this drain and be lost with the receiver.
+    pub fn close(&mut self) -> Vec<Vec<u8>> {
+        let Some(incoming) = self.incoming.take() else {
+            return Vec::new();
+        };
+        let waiting: Vec<Vec<u8>> = incoming.try_iter().collect();
+        drop(incoming);
+        let bytes = waiting.iter().map(Vec::len).sum();
+        self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        waiting
     }
 }
 
 impl Read for RoutedDatagrams {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.incoming.recv_timeout(DTLS_RECV_TIMEOUT) {
-            // As `recv` does, a datagram longer than `buf` loses its tail.
-            Ok(datagram) => datagram.as_slice().read(buf),
-            // The error kind a socket read timeout reports, so OpenSSL handles both alike.
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                Err(io::Error::from(io::ErrorKind::WouldBlock))
+        let Some(incoming) = &self.incoming else {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "this peer's datagrams are no longer read",
+            ));
+        };
+        let wait = match self.deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the handshake passed its deadline",
+                    ));
+                }
+                left
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+            None => self.read_wait,
+        };
+        match incoming.recv_timeout(wait) {
+            Ok(datagram) => {
+                self.queued_bytes
+                    .fetch_sub(datagram.len(), Ordering::AcqRel);
+                // As `recv` does, a datagram longer than `buf` loses its tail.
+                datagram.as_slice().read(buf)
+            }
+            Err(RecvTimeoutError::Timeout)
+                if self
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline) =>
+            {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the handshake passed its deadline",
+                ))
+            }
+            // The error kind a socket read timeout reports, so OpenSSL handles both alike.
+            Err(RecvTimeoutError::Timeout) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "the listener no longer routes this peer's datagrams",
             )),
@@ -251,8 +317,8 @@ impl DtlsStream {
     }
 
     /// Performs a server-side DTLS accept over `datagrams`, the peer's share of the
-    /// listener's socket. A read waits [`DTLS_RECV_TIMEOUT`] for the peer's next
-    /// datagram. This is a blocking operation.
+    /// listener's socket, and ends the handshake's deadline once it completes. This
+    /// is a blocking operation.
     ///
     /// # Errors
     ///
@@ -265,9 +331,12 @@ impl DtlsStream {
             TransportError::ConnectionFailed(format!("failed to create SSL object: {e}"))
         })?;
 
-        let stream = ssl
+        let mut stream = ssl
             .accept(DatagramLink::Routed(datagrams))
             .map_err(|e| TransportError::ConnectionFailed(format!("DTLS accept failed: {e}")))?;
+        if let DatagramLink::Routed(routed) = stream.get_mut() {
+            routed.deadline = None;
+        }
 
         debug!("DTLS server accept complete");
 
@@ -297,10 +366,30 @@ impl DtlsStream {
     /// Returns [`TransportError::ProtocolError`] if the read fails or the peer
     /// closed the session with a `close_notify` alert.
     pub fn recv(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
-        let n = self
-            .inner
-            .read(buf)
-            .map_err(|e| TransportError::ProtocolError(format!("DTLS recv failed: {e}")))?;
+        self.recv_within(buf)?.ok_or_else(|| {
+            TransportError::ProtocolError(
+                "DTLS recv failed: no datagram within the read wait".to_owned(),
+            )
+        })
+    }
+
+    /// Receives and decrypts one record, or returns `None` when no datagram arrived
+    /// within the read wait; the session stays usable after `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::ProtocolError`] if the read fails or the peer
+    /// closed the session with a `close_notify` alert.
+    pub fn recv_within(&mut self, buf: &mut [u8]) -> Result<Option<usize>, TransportError> {
+        let n = match self.inner.read(buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(e) => {
+                return Err(TransportError::ProtocolError(format!(
+                    "DTLS recv failed: {e}"
+                )));
+            }
+        };
         // OpenSSL reports a received `close_notify` as a zero-length read, and every
         // later read returns zero at once, so a caller that looped on `Ok(0)` would spin.
         if n == 0 && self.inner.get_shutdown().contains(ShutdownState::RECEIVED) {
@@ -308,7 +397,16 @@ impl DtlsStream {
                 "DTLS session closed by peer".to_owned(),
             ));
         }
-        Ok(n)
+        Ok(Some(n))
+    }
+
+    /// Stops reading a server session's routed datagrams and returns those that were
+    /// waiting; see [`RoutedDatagrams::close`]. A client stream has none.
+    pub fn close_routed(&mut self) -> Vec<Vec<u8>> {
+        match self.inner.get_mut() {
+            DatagramLink::Routed(routed) => routed.close(),
+            DatagramLink::Connected(_) => Vec::new(),
+        }
     }
 }
 
@@ -420,6 +518,34 @@ impl AsyncDtlsSession {
         })
         .await
         .map_err(|e| TransportError::SendFailed(format!("DTLS send task panicked: {e}")))?
+    }
+
+    /// Receives and decrypts one record asynchronously, or returns `None` when no
+    /// datagram arrived within the read wait; see [`DtlsStream::recv_within`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::ProtocolError`] if the recv fails.
+    pub async fn recv_within(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let mut stream = inner.blocking_lock();
+            let mut buf = vec![0u8; 65535];
+            let received = stream.recv_within(&mut buf)?;
+            drop(stream);
+            Ok(received.map(|n| {
+                buf.truncate(n);
+                buf
+            }))
+        })
+        .await
+        .map_err(|e| TransportError::ProtocolError(format!("DTLS recv task panicked: {e}")))?
+    }
+
+    /// Stops reading a server session's routed datagrams and returns those that were
+    /// waiting; see [`RoutedDatagrams::close`].
+    pub async fn close_routed(&self) -> Vec<Vec<u8>> {
+        self.inner.lock().await.close_routed()
     }
 
     /// Receives and decrypts data asynchronously.
@@ -638,34 +764,120 @@ mod tests {
         );
     }
 
-    /// A routed read returns the queued datagrams in order and fails once the listener
-    /// drops the queue's sender; a routed write reaches the peer from the shared socket.
-    #[test]
-    fn routed_datagrams_read_their_queue_and_write_to_the_peer() {
+    /// A routed link over a queue of capacity 64, its read wait and deadline given.
+    fn routed_link(
+        read_wait: Duration,
+        deadline: Instant,
+    ) -> (
+        RoutedDatagrams,
+        std::sync::mpsc::SyncSender<Vec<u8>>,
+        Arc<AtomicUsize>,
+        UdpSocket,
+    ) {
         let shared = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let (route, incoming) = std::sync::mpsc::sync_channel(4);
-        let mut routed =
-            RoutedDatagrams::new(Arc::clone(&shared), peer.local_addr().unwrap(), incoming);
+        let (route, incoming) = std::sync::mpsc::sync_channel(64);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let routed = RoutedDatagrams::new(
+            shared,
+            peer.local_addr().unwrap(),
+            incoming,
+            Arc::clone(&queued),
+            read_wait,
+            deadline,
+        );
+        (routed, route, queued, peer)
+    }
 
-        route.try_send(b"first".to_vec()).unwrap();
-        route.try_send(b"second".to_vec()).unwrap();
+    /// Sends `datagram` the way the listener does: the byte count first, then the queue.
+    fn enqueue(
+        route: &std::sync::mpsc::SyncSender<Vec<u8>>,
+        queued: &AtomicUsize,
+        datagram: &[u8],
+    ) {
+        queued.fetch_add(datagram.len(), Ordering::AcqRel);
+        route.try_send(datagram.to_vec()).unwrap();
+    }
+
+    /// A routed read returns the queued datagrams in order and keeps the byte count,
+    /// and fails once the listener drops the queue's sender; a routed write reaches
+    /// the peer from the shared socket.
+    #[test]
+    fn routed_datagrams_read_their_queue_and_write_to_the_peer() {
+        let far = Instant::now() + Duration::from_secs(600);
+        let (mut routed, route, queued, peer) = routed_link(Duration::from_secs(10), far);
+
+        enqueue(&route, &queued, b"first");
+        enqueue(&route, &queued, b"second");
+        assert_eq!(queued.load(Ordering::Acquire), 11);
         let mut buf = [0u8; 16];
         let n = routed.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"first");
         let n = routed.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"second");
+        assert_eq!(queued.load(Ordering::Acquire), 0);
 
         routed.write_all(b"reply").unwrap();
         let (n, from) = peer.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"reply");
-        assert_eq!(from, shared.local_addr().unwrap());
+        assert_eq!(from, routed.socket.local_addr().unwrap());
 
         drop(route);
         let error = routed.read(&mut buf).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    /// An empty queue reports `WouldBlock` after the read wait, and the link stays
+    /// readable after it.
+    #[test]
+    fn a_routed_read_wait_that_expires_is_not_an_error_of_the_link() {
+        let far = Instant::now() + Duration::from_secs(600);
+        let (mut routed, route, queued, _peer) = routed_link(Duration::from_millis(1), far);
+        // The handshake completed.
+        routed.deadline = None;
+        let mut buf = [0u8; 16];
+        let error = routed.read(&mut buf).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        enqueue(&route, &queued, b"later");
+        let n = routed.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"later");
+    }
+
+    /// Before the handshake completes, a read past the deadline fails however many
+    /// datagrams wait: arrival does not extend the deadline.
+    #[test]
+    fn a_routed_read_fails_at_the_handshake_deadline_while_datagrams_arrive() {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let (mut routed, route, queued, _peer) = routed_link(Duration::from_secs(600), deadline);
+        let mut buf = [0u8; 16];
+        let error = loop {
+            // Keep a datagram waiting before every read.
+            enqueue(&route, &queued, b"fragment");
+            match routed.read(&mut buf) {
+                Ok(n) => assert_eq!(&buf[..n], b"fragment"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(Instant::now() >= deadline);
+    }
+
+    /// `close` returns the waiting datagrams in order, zeroes the byte count, and
+    /// ends every later read.
+    #[test]
+    fn closing_a_routed_link_returns_what_waited() {
+        let far = Instant::now() + Duration::from_secs(600);
+        let (mut routed, route, queued, _peer) = routed_link(Duration::from_secs(10), far);
+        enqueue(&route, &queued, b"one");
+        enqueue(&route, &queued, b"two");
+        drop(route);
+        assert_eq!(routed.close(), [b"one".to_vec(), b"two".to_vec()]);
+        assert_eq!(queued.load(Ordering::Acquire), 0);
+        let error = routed.read(&mut [0u8; 16]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(routed.close().is_empty());
     }
 
     #[tokio::test]

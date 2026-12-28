@@ -95,6 +95,27 @@ pub struct UdpDtlsListenerConfig {
 
     /// Interval for session cleanup task (default: 30 seconds).
     pub cleanup_interval: Duration,
+
+    /// Most handshakes in progress at once (default: 32). It must be at least 1 and
+    /// less than `max_sessions`.
+    ///
+    /// A handshake starts before its source address is proven, so this cap bounds
+    /// what forged addresses can hold: at most this many blocking threads in
+    /// handshake and this many first flights sent to unproven addresses at once. A
+    /// new client's datagram beyond the cap is discarded and recorded.
+    pub max_pending_handshakes: usize,
+
+    /// How long one session read waits for the next datagram before the session
+    /// reads again (default: 10 seconds). A silent session stays until
+    /// `session_timeout` evicts it; this bounds only how long one read holds its
+    /// thread. A handshake's reads wait on `handshake_deadline` instead.
+    pub read_wait: Duration,
+
+    /// The total time a handshake may take, however often its datagrams arrive
+    /// (default: 20 seconds). A handshake still running at its deadline, or waiting
+    /// for a datagram at it, fails and releases its slot, route, per-IP count and
+    /// thread.
+    pub handshake_deadline: Duration,
 }
 
 impl Default for UdpDtlsListenerConfig {
@@ -107,7 +128,26 @@ impl Default for UdpDtlsListenerConfig {
             rate_limit_per_ip: 50,
             recv_buffer_size: 65535,
             cleanup_interval: Duration::from_secs(30),
+            max_pending_handshakes: 32,
+            read_wait: Duration::from_secs(10),
+            handshake_deadline: Duration::from_secs(20),
         }
+    }
+}
+
+impl UdpDtlsListenerConfig {
+    /// Checks the bounds the fields state.
+    fn validate(&self) -> Result<(), String> {
+        if self.max_pending_handshakes == 0 || self.max_pending_handshakes >= self.max_sessions {
+            return Err(format!(
+                "max_pending_handshakes must be at least 1 and less than max_sessions ({}), got {}",
+                self.max_sessions, self.max_pending_handshakes
+            ));
+        }
+        if self.read_wait.is_zero() || self.handshake_deadline.is_zero() {
+            return Err("read_wait and handshake_deadline must be longer than zero".to_owned());
+        }
+        Ok(())
     }
 }
 
@@ -138,11 +178,12 @@ type Sessions = Arc<RwLock<HashMap<SocketAddr, DtlsSession>>>;
 // Discard records
 // ---------------------------------------------------------------------------
 
-/// The most discards a [`DiscardLog`] keeps; a new one replaces the oldest.
+/// The most records each of a [`DiscardLog`]'s two stores keeps; a new record
+/// replaces the oldest of its store.
 pub const MAX_DISCARD_RECORDS: usize = 256;
 
-/// Why the listener discarded a datagram.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why the listener discarded a datagram, or ended a handshake without a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiscardReason {
     /// The first datagram of a source without a session exceeded the source IP's
     /// rate limit, which every transport shares.
@@ -150,21 +191,39 @@ pub enum DiscardReason {
     /// The first datagram of a source without a session was not a DTLS handshake
     /// record, such as the `close_notify` of a session the listener already removed.
     NotHandshake,
+    /// The first datagram of a source without a session was longer than
+    /// [`MAX_FIRST_DATAGRAM_BYTES`].
+    TooLarge,
+    /// The listener already held `max_pending_handshakes` handshakes.
+    PendingLimit,
     /// The listener already held `max_sessions` sessions and handshakes.
     SessionLimit,
     /// The source IP already held `max_sessions_per_ip` connections.
     PerIpLimit,
     /// The source's handshake or session already had [`ROUTE_QUEUE_DATAGRAMS`]
-    /// datagrams waiting to be read.
+    /// datagrams or [`ROUTE_QUEUE_BYTES`] bytes waiting to be read.
     QueueFull,
-    /// The source's DTLS handshake failed; the datagrams it had read are gone.
+    /// The listener had stopped: an ended session handed this datagram back after
+    /// shutdown.
+    Stopped,
+    /// The source's DTLS handshake failed or passed its deadline; the datagrams it
+    /// had read are gone. Not a per-datagram discard: the log keeps these apart.
     HandshakeFailed,
 }
 
-/// One datagram the listener discarded. It holds no datagram content.
+impl DiscardReason {
+    /// Whether the record reports a handshake's end, which the log keeps in a store of
+    /// its own, rather than one discarded datagram.
+    const fn is_failure(self) -> bool {
+        matches!(self, Self::HandshakeFailed)
+    }
+}
+
+/// One discarded datagram, or one handshake that ended without a session. It holds
+/// no datagram content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Discarded {
-    /// The datagram's source address.
+    /// The source address.
     pub from: SocketAddr,
     /// Why the listener discarded it.
     pub reason: DiscardReason,
@@ -174,12 +233,22 @@ pub struct Discarded {
     pub had_session: bool,
 }
 
-/// The latest [`MAX_DISCARD_RECORDS`] datagrams a listener discarded, oldest first.
+/// What a listener discarded, in two bounded stores and a count by reason.
 ///
-/// Clones share one log.
+/// One store keeps the latest [`MAX_DISCARD_RECORDS`] handshake failures and the
+/// other the latest [`MAX_DISCARD_RECORDS`] discarded datagrams, each oldest first.
+/// A flood of discarded datagrams from other addresses therefore cannot push a
+/// handshake failure out of the log. Clones share one log.
 #[derive(Debug, Clone, Default)]
 pub struct DiscardLog {
-    inner: Arc<Mutex<DiscardRing>>,
+    inner: Arc<Mutex<DiscardStores>>,
+}
+
+#[derive(Debug, Default)]
+struct DiscardStores {
+    failures: DiscardRing,
+    datagrams: DiscardRing,
+    counts: HashMap<DiscardReason, u64>,
 }
 
 #[derive(Debug, Default)]
@@ -189,51 +258,88 @@ struct DiscardRing {
     overwritten: u64,
 }
 
+impl DiscardRing {
+    fn push(&mut self, discarded: Discarded) {
+        if self.records.len() == MAX_DISCARD_RECORDS {
+            self.records.pop_front();
+            self.overwritten += 1;
+        }
+        self.records.push_back(discarded);
+    }
+}
+
 impl DiscardLog {
-    fn ring(&self) -> MutexGuard<'_, DiscardRing> {
+    fn stores(&self) -> MutexGuard<'_, DiscardStores> {
         // A panic while the lock was held leaves whole records behind, so the log
         // stays readable.
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records `discarded`, replacing the oldest record when the log is full.
+    /// Records `discarded` in its store, replacing that store's oldest record when
+    /// the store is full, and counts it.
     fn record(&self, discarded: Discarded) {
         debug!(
             remote = %discarded.from,
             reason = ?discarded.reason,
             len = discarded.len,
             had_session = discarded.had_session,
-            "UDP/DTLS listener discarded a datagram"
+            "UDP/DTLS listener discarded a datagram or a handshake"
         );
-        let mut ring = self.ring();
-        if ring.records.len() == MAX_DISCARD_RECORDS {
-            ring.records.pop_front();
-            ring.overwritten += 1;
+        let mut stores = self.stores();
+        *stores.counts.entry(discarded.reason).or_insert(0) += 1;
+        if discarded.reason.is_failure() {
+            stores.failures.push(discarded);
+        } else {
+            stores.datagrams.push(discarded);
         }
-        ring.records.push_back(discarded);
     }
 
-    /// Every record the log holds, oldest first.
+    /// The handshake failures the log holds, oldest first.
+    #[must_use]
+    pub fn failures(&self) -> Vec<Discarded> {
+        self.stores().failures.records.iter().cloned().collect()
+    }
+
+    /// The discarded datagrams the log holds, oldest first.
+    #[must_use]
+    pub fn datagrams(&self) -> Vec<Discarded> {
+        self.stores().datagrams.records.iter().cloned().collect()
+    }
+
+    /// Every record the log holds: the failures, then the datagrams.
     #[must_use]
     pub fn records(&self) -> Vec<Discarded> {
-        self.ring().records.iter().cloned().collect()
-    }
-
-    /// The records of datagrams from `from`, oldest first.
-    #[must_use]
-    pub fn records_from(&self, from: SocketAddr) -> Vec<Discarded> {
-        self.ring()
+        let stores = self.stores();
+        stores
+            .failures
             .records
             .iter()
-            .filter(|record| record.from == from)
+            .chain(&stores.datagrams.records)
             .cloned()
             .collect()
     }
 
-    /// How many records newer ones replaced.
+    /// The records of `from`: its failures, then its datagrams.
     #[must_use]
-    pub fn overwritten(&self) -> u64 {
-        self.ring().overwritten
+    pub fn records_from(&self, from: SocketAddr) -> Vec<Discarded> {
+        self.records()
+            .into_iter()
+            .filter(|record| record.from == from)
+            .collect()
+    }
+
+    /// How many discards of `reason` the listener made, including records a newer
+    /// one replaced.
+    #[must_use]
+    pub fn count(&self, reason: DiscardReason) -> u64 {
+        self.stores().counts.get(&reason).copied().unwrap_or(0)
+    }
+
+    /// How many failure records and how many datagram records newer ones replaced.
+    #[must_use]
+    pub fn overwritten(&self) -> (u64, u64) {
+        let stores = self.stores();
+        (stores.failures.overwritten, stores.datagrams.overwritten)
     }
 }
 
@@ -245,11 +351,23 @@ impl DiscardLog {
 /// reads them. A `ClientHello` of OpenSSL 4.1 arrives in about seven.
 pub const ROUTE_QUEUE_DATAGRAMS: usize = 32;
 
+/// The most bytes one client's queue holds. A queue always takes a datagram when it
+/// is empty, so one datagram of up to `recv_buffer_size` still gets through.
+pub const ROUTE_QUEUE_BYTES: usize = 128 * 1024;
+
+/// The longest first datagram the listener takes from a source without a session.
+///
+/// It is a path MTU of 1500 bytes, which a `ClientHello` fragment fits; a longer
+/// datagram from an unproven address is discarded and recorded.
+pub const MAX_FIRST_DATAGRAM_BYTES: usize = 1500;
+
 /// The queue of one client's datagrams, which its handshake and then its session read.
 struct Route {
     /// Tells this route apart from a later one of the same address.
     id: u64,
     datagrams: SyncSender<Vec<u8>>,
+    /// The bytes waiting in `datagrams`; the reader subtracts what it reads.
+    queued_bytes: Arc<AtomicUsize>,
 }
 
 /// The routes of the clients that have a handshake or a session, by address.
@@ -287,7 +405,17 @@ fn route_datagram(
     let Some(route) = map.get(&from) else {
         return Routed::NoRoute(datagram);
     };
+    let len = datagram.len();
+    let queued = route.queued_bytes.load(Ordering::Acquire);
+    if queued > 0 && queued + len > ROUTE_QUEUE_BYTES {
+        return Routed::QueueFull { len };
+    }
+    // Counted before the send, so the reader never subtracts bytes not yet added.
+    route.queued_bytes.fetch_add(len, Ordering::AcqRel);
     let sent = route.datagrams.try_send(datagram);
+    if sent.is_err() {
+        route.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+    }
     if matches!(sent, Err(TrySendError::Disconnected(_))) {
         map.remove(&from);
     }
@@ -423,6 +551,7 @@ impl<S: BlobStorage + 'static> UdpDtlsListener<S> {
         publish_rate_limiter: PublishRateLimiter,
         connection_tracker: ConnectionTracker,
     ) -> Result<Self, String> {
+        config.validate()?;
         let ssl_ctx = build_dtls_server_context()
             .map_err(|e| format!("failed to build DTLS server context: {e}"))?;
 
@@ -474,6 +603,7 @@ impl<S: BlobStorage + 'static> UdpDtlsListener<S> {
         );
 
         let token = CancellationToken::new();
+        let (reinject, reinjected) = tokio::sync::mpsc::channel(REINJECT_QUEUE_DATAGRAMS);
         let shared = Arc::new(Shared {
             send_socket: Arc::new(send_socket.into()),
             sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -487,10 +617,16 @@ impl<S: BlobStorage + 'static> UdpDtlsListener<S> {
             pending_sessions: AtomicUsize::new(0),
             next_route_id: AtomicU64::new(0),
             discards: self.discards.clone(),
+            reinject,
         });
 
         tokio::spawn(session_cleanup_task(Arc::clone(&shared), token.clone()));
-        tokio::spawn(datagram_recv_loop(shared, socket, token.clone()));
+        tokio::spawn(datagram_recv_loop(
+            shared,
+            socket,
+            reinjected,
+            token.clone(),
+        ));
 
         Ok((UdpDtlsShutdownHandle { token }, local_addr))
     }
@@ -518,12 +654,19 @@ struct Shared<S: BlobStorage> {
     pending_sessions: AtomicUsize,
     next_route_id: AtomicU64,
     discards: DiscardLog,
+    /// Datagrams an ended session found waiting, back to the receive loop.
+    reinject: tokio::sync::mpsc::Sender<(SocketAddr, Vec<u8>)>,
 }
+
+/// The most datagrams ended sessions can hand back to the receive loop at once;
+/// see [`end_session_route`].
+const REINJECT_QUEUE_DATAGRAMS: usize = 4 * ROUTE_QUEUE_DATAGRAMS;
 
 /// Receives every datagram on the listener's socket and routes it by source address.
 async fn datagram_recv_loop<S: BlobStorage + 'static>(
     shared: Arc<Shared<S>>,
     socket: UdpSocket,
+    mut reinjected: tokio::sync::mpsc::Receiver<(SocketAddr, Vec<u8>)>,
     token: CancellationToken,
 ) {
     let mut buf = vec![0u8; shared.listener_config.recv_buffer_size];
@@ -534,6 +677,10 @@ async fn datagram_recv_loop<S: BlobStorage + 'static>(
             () = token.cancelled() => {
                 info!("UDP/DTLS listener shutting down");
                 break;
+            }
+            Some((from, datagram)) = reinjected.recv() => {
+                dispatch_datagram(&shared, datagram, from).await;
+                continue;
             }
             result = socket.recv_from(&mut buf) => result,
         };
@@ -586,6 +733,10 @@ async fn dispatch_datagram<S: BlobStorage + 'static>(
         had_session: false,
     };
 
+    if datagram.len() > MAX_FIRST_DATAGRAM_BYTES {
+        shared.discards.record(discard(DiscardReason::TooLarge));
+        return;
+    }
     // Rate-limit a new client per IP (shared across all transports). A routed
     // client's messages are rate-limited in its session loop.
     if !shared.rate_limiter.check(remote_addr.ip()).await {
@@ -606,6 +757,7 @@ async fn dispatch_datagram<S: BlobStorage + 'static>(
 
     let id = shared.next_route_id.fetch_add(1, Ordering::Relaxed);
     let (sender, incoming) = std::sync::mpsc::sync_channel(ROUTE_QUEUE_DATAGRAMS);
+    let queued_bytes = Arc::new(AtomicUsize::new(datagram.len()));
     // A new queue has room for its first datagram, so this send cannot fail.
     if let Err(TrySendError::Full(first) | TrySendError::Disconnected(first)) =
         sender.try_send(datagram)
@@ -624,6 +776,7 @@ async fn dispatch_datagram<S: BlobStorage + 'static>(
         Route {
             id,
             datagrams: sender,
+            queued_bytes: Arc::clone(&queued_bytes),
         },
     );
     let guard = RouteGuard {
@@ -631,7 +784,13 @@ async fn dispatch_datagram<S: BlobStorage + 'static>(
         addr: remote_addr,
         id,
     };
-    tokio::spawn(run_client(Arc::clone(shared), remote_addr, guard, incoming));
+    tokio::spawn(run_client(
+        Arc::clone(shared),
+        remote_addr,
+        guard,
+        incoming,
+        queued_bytes,
+    ));
 }
 
 /// Reserves a session for a new client at `remote_addr`: a pending slot under the
@@ -640,10 +799,20 @@ async fn reserve_session<S: BlobStorage>(
     shared: &Shared<S>,
     remote_addr: SocketAddr,
 ) -> Result<(), DiscardReason> {
+    let pending = shared.pending_sessions.load(Ordering::Acquire);
+    if pending >= shared.listener_config.max_pending_handshakes {
+        warn!(
+            remote = %remote_addr,
+            pending_sessions = pending,
+            max = shared.listener_config.max_pending_handshakes,
+            "max pending DTLS handshakes reached, rejecting new client"
+        );
+        // Silent drop (SEC-002).
+        return Err(DiscardReason::PendingLimit);
+    }
     // We include pending (mid-handshake) sessions in the count so that
     // concurrent handshakes cannot exceed the limit.
     let current_sessions = shared.sessions.read().await.len();
-    let pending = shared.pending_sessions.load(Ordering::Acquire);
     if current_sessions + pending >= shared.listener_config.max_sessions {
         warn!(
             remote = %remote_addr,
@@ -695,12 +864,24 @@ async fn run_client<S: BlobStorage + 'static>(
     remote_addr: SocketAddr,
     guard: RouteGuard,
     incoming: Receiver<Vec<u8>>,
+    queued_bytes: Arc<AtomicUsize>,
 ) {
-    let datagrams = RoutedDatagrams::new(Arc::clone(&shared.send_socket), remote_addr, incoming);
+    let config = &shared.listener_config;
+    let datagrams = RoutedDatagrams::new(
+        Arc::clone(&shared.send_socket),
+        remote_addr,
+        incoming,
+        queued_bytes,
+        config.read_wait,
+        Instant::now() + config.handshake_deadline,
+    );
     let dtls = match AsyncDtlsSession::accept(shared.ssl_ctx.clone(), datagrams).await {
         Ok(session) => Arc::new(session),
         Err(e) => {
             debug!(remote = %remote_addr, error = %e, "DTLS accept failed for new client");
+            // The failed accept dropped its reader in its thread, so the route already
+            // refuses datagrams; removing it now spares the next datagram that check.
+            remove_route(&shared.routes, remote_addr, guard.id);
             shared.discards.record(Discarded {
                 from: remote_addr,
                 reason: DiscardReason::HandshakeFailed,
@@ -732,6 +913,35 @@ async fn run_client<S: BlobStorage + 'static>(
 
     per_client_recv_loop(&shared, remote_addr, guard.id, &dtls).await;
     drop(guard);
+}
+
+/// Ends the route of a session that stopped reading. The route goes first, which
+/// drops its sender, so the receive loop starts a new handshake for any later
+/// datagram of `remote_addr`. Then the session's queue is drained, and the datagrams
+/// that were waiting, such as a new `ClientHello` sent right after a `close_notify`,
+/// go back to the receive loop as from a new client. None is lost to the ended
+/// session.
+async fn end_session_route<S: BlobStorage>(
+    shared: &Shared<S>,
+    remote_addr: SocketAddr,
+    route_id: u64,
+    dtls: &AsyncDtlsSession,
+) {
+    remove_route(&shared.routes, remote_addr, route_id);
+    for datagram in dtls.close_routed().await {
+        let len = datagram.len();
+        let reason = match shared.reinject.try_send((remote_addr, datagram)) {
+            Ok(()) => continue,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => DiscardReason::QueueFull,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => DiscardReason::Stopped,
+        };
+        shared.discards.record(Discarded {
+            from: remote_addr,
+            reason,
+            len,
+            had_session: false,
+        });
+    }
 }
 
 /// Opens the listener's socket. It takes no `SO_REUSEPORT`, so no other socket
@@ -766,12 +976,16 @@ async fn per_client_recv_loop<S: BlobStorage + 'static>(
     loop {
         // Read a decrypted datagram. No session map lock is held during this
         // potentially long-blocking call.
-        let recv_result = dtls.recv().await;
+        let recv_result = dtls.recv_within().await;
 
         let datagram = match recv_result {
-            Ok(data) => data,
+            Ok(Some(data)) => data,
+            // The read wait expired: the session stays until a fatal error, the peer's
+            // close, eviction at `session_timeout`, or shutdown.
+            Ok(None) => continue,
             Err(e) => {
                 debug!(remote = %remote_addr, error = %e, "DTLS recv failed, closing session");
+                end_session_route(shared, remote_addr, route_id, dtls).await;
                 let mut session_map = sessions.write().await;
                 // A session the cleanup task evicted, or a later session of the same
                 // address, is not this loop's to remove; the evicting task released
@@ -1317,6 +1531,7 @@ mod tests {
         addr: SocketAddr,
         storage: Arc<InMemoryBlobStorage>,
         discards: DiscardLog,
+        conn_tracker: ConnectionTracker,
     }
 
     impl TestListener {
@@ -1341,21 +1556,37 @@ mod tests {
 
     /// Helper: create a test listener with a custom `RelayConfig`.
     async fn start_test_listener_with_relay_config(relay_config: RelayConfig) -> TestListener {
+        start_test_listener_with(relay_config, |_| {}).await
+    }
+
+    /// The listener configuration of the tests, which `configure` then changes.
+    ///
+    /// The read wait and the handshake deadline are a minute, so a loaded runner
+    /// cannot end a handshake or a read; a test of either sets its own.
+    async fn start_test_listener_with(
+        relay_config: RelayConfig,
+        configure: impl FnOnce(&mut UdpDtlsListenerConfig),
+    ) -> TestListener {
         let storage = Arc::new(InMemoryBlobStorage::new());
-        let listener_config = UdpDtlsListenerConfig {
+        let mut listener_config = UdpDtlsListenerConfig {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             max_sessions: 10,
+            max_pending_handshakes: 8,
             session_timeout: Duration::from_mins(1),
             rate_limit_per_ip: 100,
             cleanup_interval: Duration::from_millis(100),
+            read_wait: Duration::from_mins(1),
+            handshake_deadline: Duration::from_mins(1),
             ..UdpDtlsListenerConfig::default()
         };
+        configure(&mut listener_config);
+        let conn_tracker = rate_limit::new_connection_tracker();
         let listener = UdpDtlsListener::new(
             listener_config,
             relay_config,
             Arc::clone(&storage),
             PublishRateLimiter::new(100),
-            rate_limit::new_connection_tracker(),
+            Arc::clone(&conn_tracker),
         )
         .unwrap();
         let (handle, addr) = listener.start().await.unwrap();
@@ -1364,7 +1595,47 @@ mod tests {
             addr,
             storage,
             discards: listener.discard_log(),
+            conn_tracker,
         }
+    }
+
+    /// The default relay configuration of the tests.
+    fn test_relay_config() -> RelayConfig {
+        RelayConfig::defaults(crate::relay::push_gate::test_relay_url())
+    }
+
+    /// Waits until `done` holds, checking every 10 ms. The bound only ends a test
+    /// whose event never comes; it decides no assertion.
+    async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(
+                started.elapsed() < CLIENT_READ_TIMEOUT,
+                "never happened: {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The connections the listener holds for 127.0.0.1 in the shared tracker.
+    async fn connections_of_localhost(listener: &TestListener) -> usize {
+        let localhost = std::net::IpAddr::from([127, 0, 0, 1]);
+        listener
+            .conn_tracker
+            .read()
+            .await
+            .get(&localhost)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The first bytes of a 1000-byte `ClientHello`: a handshake record of epoch 0
+    /// whose handshake header names type 1, length 1000, sequence 0 and offset 0,
+    /// carrying 4 of its bytes. The listener's handshake for it waits for the rest.
+    fn first_hello_fragment() -> Vec<u8> {
+        let mut fragment = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16];
+        fragment.extend([1, 0, 3, 232, 0, 0, 0, 0, 0, 0, 0, 4, 254, 253, 0, 0]);
+        fragment
     }
 
     /// Helper: build a client DTLS context (no certificate verification).
@@ -1543,6 +1814,11 @@ mod tests {
             self.back.send(datagram).await.unwrap();
         }
 
+        /// The address the listener sees this proxy's client at.
+        fn listener_side_addr(&self) -> SocketAddr {
+            self.back.local_addr().unwrap()
+        }
+
         fn state(&self) -> std::sync::MutexGuard<'_, ProxyState> {
             self.state.lock().unwrap()
         }
@@ -1641,8 +1917,8 @@ mod tests {
     struct TestClient {
         // Declared first so it drops first: its `close_notify` goes through the proxy.
         session: AsyncDtlsSession,
-        /// Kept so the proxy runs as long as the session.
-        _proxy: Proxy,
+        /// Runs as long as the session.
+        proxy: Proxy,
     }
 
     impl std::ops::Deref for TestClient {
@@ -1673,10 +1949,7 @@ mod tests {
             1,
             "the listener must answer the first ClientHello flight; proxy: {state}"
         );
-        TestClient {
-            session,
-            _proxy: proxy,
-        }
+        TestClient { session, proxy }
     }
 
     /// Helper: send a `ClientMessage` and receive the response via DTLS.
@@ -1706,6 +1979,10 @@ mod tests {
         assert_eq!(config.rate_limit_per_ip, 50);
         assert_eq!(config.recv_buffer_size, 65535);
         assert_eq!(config.cleanup_interval, Duration::from_secs(30));
+        assert_eq!(config.max_pending_handshakes, 32);
+        assert_eq!(config.read_wait, Duration::from_secs(10));
+        assert_eq!(config.handshake_deadline, Duration::from_secs(20));
+        assert!(config.validate().is_ok());
     }
 
     #[test]
@@ -2043,10 +2320,7 @@ mod tests {
             "{:?}",
             *proxy.state()
         );
-        let client = TestClient {
-            session,
-            _proxy: proxy,
-        };
+        let client = TestClient { session, proxy };
         let response = send_and_recv(&client, &ClientMessage::Ping { ts: 7 }).await;
         assert!(matches!(response, RelayMessage::Pong { ts: 7 }));
         listener.handle.shutdown();
@@ -2143,7 +2417,7 @@ mod tests {
         );
         let stalled = TestClient {
             session,
-            _proxy: stalled,
+            proxy: stalled,
         };
         let response = send_and_recv(&stalled, &ClientMessage::Ping { ts: 4 }).await;
         assert!(matches!(response, RelayMessage::Pong { ts: 4 }));
@@ -2166,6 +2440,7 @@ mod tests {
             Route {
                 id: 0,
                 datagrams: to_a,
+                queued_bytes: Arc::default(),
             },
         );
         lock_routes(&routes).insert(
@@ -2173,6 +2448,7 @@ mod tests {
             Route {
                 id: 1,
                 datagrams: to_b,
+                queued_bytes: Arc::default(),
             },
         );
 
@@ -2217,6 +2493,7 @@ mod tests {
             Route {
                 id: 0,
                 datagrams: first,
+                queued_bytes: Arc::default(),
             },
         );
         let stale = RouteGuard {
@@ -2230,6 +2507,7 @@ mod tests {
             Route {
                 id: 1,
                 datagrams: later,
+                queued_bytes: Arc::default(),
             },
         );
         drop(stale);
@@ -2263,23 +2541,25 @@ mod tests {
         let records = log.records();
         assert_eq!(records.len(), MAX_DISCARD_RECORDS);
         assert_eq!(records.first(), Some(&record(2, 3)));
-        assert_eq!(log.overwritten(), 3);
+        assert_eq!(log.overwritten(), (0, 3));
         let from_two = log.records_from(SocketAddr::from(([127, 0, 0, 1], 2)));
         assert!(from_two.iter().all(|r| r.len % 2 == 1));
         assert_eq!(from_two.len(), MAX_DISCARD_RECORDS / 2);
     }
 
-    /// A handshake that ends without a session is recorded with its source. The
-    /// listener's handshake waits 10 s for the rest of this hello, then fails.
+    /// A handshake that gets no further datagram fails at its deadline, is recorded
+    /// with its source, and releases its per-IP count.
     #[tokio::test]
     async fn a_handshake_that_ends_without_a_session_is_recorded() {
-        let listener = start_test_listener().await;
+        let listener = start_test_listener_with(test_relay_config(), |config| {
+            config.handshake_deadline = Duration::from_millis(200);
+        })
+        .await;
         let source = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        // The first 4 bytes of a 1000-byte `ClientHello`: a handshake record of epoch 0
-        // whose handshake header names type 1, length 1000, sequence 0, offset 0.
-        let mut fragment = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16];
-        fragment.extend([1, 0, 3, 232, 0, 0, 0, 0, 0, 0, 0, 4, 254, 253, 0, 0]);
-        source.send_to(&fragment, listener.addr).await.unwrap();
+        source
+            .send_to(&first_hello_fragment(), listener.addr)
+            .await
+            .unwrap();
 
         let failed = Discarded {
             from: source.local_addr().unwrap(),
@@ -2287,16 +2567,317 @@ mod tests {
             len: 0,
             had_session: false,
         };
-        let started = Instant::now();
-        while !listener.discards.records().contains(&failed) {
-            assert!(
-                started.elapsed() < CLIENT_READ_TIMEOUT,
-                "no handshake failure recorded: {:?}",
-                listener.discards.records()
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        wait_until("the handshake failure is recorded", || {
+            listener.discards.failures().contains(&failed)
+        })
+        .await;
+        assert_eq!(connections_of_localhost(&listener).await, 0);
         listener.handle.shutdown();
+    }
+
+    /// The pending-handshake cap: with `max_pending_handshakes` handshakes held by
+    /// first fragments from distinct addresses, an established session still
+    /// exchanges a request and a reply, and the next new address is discarded with
+    /// its reason recorded and counted.
+    #[tokio::test]
+    async fn the_pending_cap_keeps_sessions_working_and_discards_the_next_address() {
+        const CAP: usize = 4;
+        let listener = start_test_listener_with(test_relay_config(), |config| {
+            config.max_pending_handshakes = CAP;
+        })
+        .await;
+        let client = listener.connect().await;
+
+        let holders: Vec<_> = (0..CAP)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        for holder in &holders {
+            holder
+                .send_to(&first_hello_fragment(), listener.addr)
+                .unwrap();
+        }
+        // Each holder holds a connection once its handshake started.
+        wait_until("every holder's handshake started", || {
+            listener
+                .conn_tracker
+                .try_read()
+                .is_ok_and(|tracker| tracker.values().sum::<usize>() == 1 + CAP)
+        })
+        .await;
+
+        let response = send_and_recv(&client, &ClientMessage::Ping { ts: 9 }).await;
+        assert!(
+            matches!(response, RelayMessage::Pong { ts: 9 }),
+            "{response:?}"
+        );
+
+        let next = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        next.send_to(&first_hello_fragment(), listener.addr)
+            .await
+            .unwrap();
+        let refused = Discarded {
+            from: next.local_addr().unwrap(),
+            reason: DiscardReason::PendingLimit,
+            len: first_hello_fragment().len(),
+            had_session: false,
+        };
+        wait_until("the next address is discarded", || {
+            listener.discards.datagrams().contains(&refused)
+        })
+        .await;
+        assert_eq!(listener.discards.count(DiscardReason::PendingLimit), 1);
+        assert_eq!(connections_of_localhost(&listener).await, 1 + CAP);
+        listener.handle.shutdown();
+    }
+
+    /// A configuration whose pending cap is 0 or not below `max_sessions` is refused.
+    #[test]
+    fn a_pending_cap_outside_its_bounds_is_refused() {
+        for max_pending_handshakes in [0, 256, 300] {
+            let config = UdpDtlsListenerConfig {
+                max_pending_handshakes,
+                ..UdpDtlsListenerConfig::default()
+            };
+            let created = UdpDtlsListener::new(
+                config,
+                test_relay_config(),
+                Arc::new(InMemoryBlobStorage::new()),
+                PublishRateLimiter::new(100),
+                rate_limit::new_connection_tracker(),
+            );
+            assert!(created.is_err(), "{max_pending_handshakes} was accepted");
+        }
+    }
+
+    /// A handshake whose source sends a datagram every second still ends at the
+    /// handshake deadline: it is recorded, and it
+    /// releases its pending slot and per-IP count. The pending cap is 1, so a client
+    /// that opens a session afterwards shows the slot came back.
+    #[tokio::test]
+    async fn a_handshake_fed_every_second_ends_at_its_deadline() {
+        let listener = start_test_listener_with(test_relay_config(), |config| {
+            config.max_pending_handshakes = 1;
+            config.handshake_deadline = Duration::from_secs(2);
+        })
+        .await;
+        let source = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let failed = Discarded {
+            from: source.local_addr().unwrap(),
+            reason: DiscardReason::HandshakeFailed,
+            len: 0,
+            had_session: false,
+        };
+        // Feeds the handshake until its failure is recorded.
+        while !listener.discards.failures().contains(&failed) {
+            source
+                .send_to(&first_hello_fragment(), listener.addr)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // A fragment sent after the failure starts a new handshake, which ends at its
+        // own deadline; once the source is silent every handshake has released.
+        wait_until("every handshake of the source released its count", || {
+            listener
+                .conn_tracker
+                .try_read()
+                .is_ok_and(|tracker| tracker.is_empty())
+        })
+        .await;
+        let client = listener.connect().await;
+        let response = send_and_recv(&client, &ClientMessage::Ping { ts: 5 }).await;
+        assert!(
+            matches!(response, RelayMessage::Pong { ts: 5 }),
+            "{response:?}"
+        );
+        listener.handle.shutdown();
+    }
+
+    /// A session outlives its read wait: after a silence of many read waits, the same
+    /// session answers a request.
+    #[tokio::test]
+    async fn a_session_outlives_its_read_wait() {
+        let listener = start_test_listener_with(test_relay_config(), |config| {
+            config.read_wait = Duration::from_millis(10);
+        })
+        .await;
+        let client = listener.connect().await;
+        // 50 read waits of silence. A slow runner lets fewer pass, which can only let
+        // this test pass where it should fail, never fail where it should pass.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let response = send_and_recv(&client, &ClientMessage::Ping { ts: 6 }).await;
+        assert!(
+            matches!(response, RelayMessage::Pong { ts: 6 }),
+            "{response:?}"
+        );
+        assert!(
+            listener.discards.records().is_empty(),
+            "{:?}",
+            listener.discards.records()
+        );
+        listener.handle.shutdown();
+    }
+
+    /// A silent session is evicted at `session_timeout`, not at its read wait (a
+    /// minute here): eviction releases its connection, and the client's next record
+    /// reaches a listener with no route for it.
+    #[tokio::test]
+    async fn a_silent_session_is_evicted_at_its_session_timeout() {
+        let listener = start_test_listener_with(test_relay_config(), |config| {
+            config.session_timeout = Duration::from_millis(200);
+            config.cleanup_interval = Duration::from_millis(50);
+        })
+        .await;
+        let client = listener.connect().await;
+        assert_eq!(connections_of_localhost(&listener).await, 1);
+        wait_until("the session is evicted", || {
+            listener
+                .conn_tracker
+                .try_read()
+                .is_ok_and(|tracker| tracker.is_empty())
+        })
+        .await;
+
+        let source = client.proxy.listener_side_addr();
+        client
+            .send(rmp_serde::to_vec_named(&ClientMessage::Ping { ts: 8 }).unwrap())
+            .await
+            .unwrap();
+        wait_until("the evicted session's record has no route", || {
+            listener
+                .discards
+                .records_from(source)
+                .iter()
+                .any(|record| record.reason == DiscardReason::NotHandshake)
+        })
+        .await;
+        listener.handle.shutdown();
+    }
+
+    /// A datagram larger than [`MAX_FIRST_DATAGRAM_BYTES`] from a source without a
+    /// session is discarded and recorded before any slot is taken.
+    #[tokio::test]
+    async fn a_large_first_datagram_is_discarded() {
+        let listener = start_test_listener().await;
+        let source = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut large = first_hello_fragment();
+        large.resize(MAX_FIRST_DATAGRAM_BYTES + 1, 0);
+        source.send_to(&large, listener.addr).await.unwrap();
+        let refused = Discarded {
+            from: source.local_addr().unwrap(),
+            reason: DiscardReason::TooLarge,
+            len: MAX_FIRST_DATAGRAM_BYTES + 1,
+            had_session: false,
+        };
+        wait_until("the large datagram is discarded", || {
+            listener.discards.datagrams().contains(&refused)
+        })
+        .await;
+        assert_eq!(connections_of_localhost(&listener).await, 0);
+        listener.handle.shutdown();
+    }
+
+    /// A route takes no datagram that would put more than [`ROUTE_QUEUE_BYTES`] in its
+    /// queue, but an empty queue takes any one datagram.
+    #[test]
+    fn a_route_queue_is_bounded_in_bytes() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1001));
+        let routes = Mutex::new(HashMap::new());
+        let (sender, reader) = std::sync::mpsc::sync_channel(ROUTE_QUEUE_DATAGRAMS);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        lock_routes(&routes).insert(
+            addr,
+            Route {
+                id: 0,
+                datagrams: sender,
+                queued_bytes: Arc::clone(&queued_bytes),
+            },
+        );
+        let big = vec![0; ROUTE_QUEUE_BYTES + 10];
+        assert_eq!(route_datagram(&routes, addr, big), Routed::Queued);
+        assert_eq!(
+            route_datagram(&routes, addr, vec![0; 1]),
+            Routed::QueueFull { len: 1 }
+        );
+        assert_eq!(queued_bytes.load(Ordering::Acquire), ROUTE_QUEUE_BYTES + 10);
+
+        let _ = reader.recv().unwrap();
+        queued_bytes.fetch_sub(ROUTE_QUEUE_BYTES + 10, Ordering::AcqRel);
+        let half = ROUTE_QUEUE_BYTES / 2;
+        assert_eq!(route_datagram(&routes, addr, vec![0; half]), Routed::Queued);
+        assert_eq!(route_datagram(&routes, addr, vec![0; half]), Routed::Queued);
+        assert_eq!(
+            route_datagram(&routes, addr, vec![0; 1]),
+            Routed::QueueFull { len: 1 }
+        );
+    }
+
+    /// When a session ends, its route goes before its queue is drained: a datagram
+    /// queued before the end comes back from the drain, and one routed after it finds
+    /// no route and starts a new handshake. The test orders the three steps itself.
+    #[test]
+    fn an_ending_session_loses_no_datagram_of_its_address() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1001));
+        let routes = Mutex::new(HashMap::new());
+        let (sender, incoming) = std::sync::mpsc::sync_channel(ROUTE_QUEUE_DATAGRAMS);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        lock_routes(&routes).insert(
+            addr,
+            Route {
+                id: 7,
+                datagrams: sender,
+                queued_bytes: Arc::clone(&queued_bytes),
+            },
+        );
+        let socket = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        let mut session = RoutedDatagrams::new(
+            socket,
+            addr,
+            incoming,
+            Arc::clone(&queued_bytes),
+            Duration::from_secs(10),
+            Instant::now() + Duration::from_secs(600),
+        );
+
+        assert_eq!(
+            route_datagram(&routes, addr, b"hello-1".to_vec()),
+            Routed::Queued
+        );
+        // The session ends: route first, then the drain.
+        remove_route(&routes, addr, 7);
+        assert_eq!(
+            route_datagram(&routes, addr, b"hello-2".to_vec()),
+            Routed::NoRoute(b"hello-2".to_vec())
+        );
+        assert_eq!(session.close(), [b"hello-1".to_vec()]);
+        assert_eq!(queued_bytes.load(Ordering::Acquire), 0);
+    }
+
+    /// Per-datagram discards cannot push a handshake failure out of the log, and every
+    /// discard is counted by reason.
+    #[test]
+    fn a_discard_flood_keeps_the_failure_records() {
+        let log = DiscardLog::default();
+        let failure = Discarded {
+            from: SocketAddr::from(([127, 0, 0, 1], 1)),
+            reason: DiscardReason::HandshakeFailed,
+            len: 0,
+            had_session: false,
+        };
+        log.record(failure.clone());
+        for port in 0..3 * MAX_DISCARD_RECORDS {
+            log.record(Discarded {
+                from: SocketAddr::from(([10, 0, 0, 1], u16::try_from(port).unwrap())),
+                reason: DiscardReason::RateLimited,
+                len: 29,
+                had_session: false,
+            });
+        }
+        assert_eq!(log.failures(), [failure]);
+        assert_eq!(log.datagrams().len(), MAX_DISCARD_RECORDS);
+        assert_eq!(log.count(DiscardReason::RateLimited), 3 * 256);
+        assert_eq!(log.count(DiscardReason::HandshakeFailed), 1);
+        assert_eq!(log.overwritten(), (0, 2 * 256));
     }
 
     #[tokio::test]
@@ -2399,7 +2980,7 @@ mod tests {
     }
 
     /// A DTLS client of the listener under test.
-    struct DtlsWire(AsyncDtlsSession);
+    struct DtlsWire(TestClient);
 
     #[async_trait::async_trait]
     impl public_records::delete_cases::Wire for DtlsWire {
@@ -2413,10 +2994,10 @@ mod tests {
     /// through the shared claim check.
     #[tokio::test]
     async fn udp_delete_meets_every_claim_case() {
-        let (handle, addr, storage) = start_test_listener().await;
-        let mut wire = DtlsWire(create_dtls_client(addr).await);
-        public_records::delete_cases::run(storage.as_ref(), &mut wire).await;
-        handle.shutdown();
+        let listener = start_test_listener().await;
+        let mut wire = DtlsWire(listener.connect().await);
+        public_records::delete_cases::run(listener.storage.as_ref(), &mut wire).await;
+        listener.handle.shutdown();
     }
 
     #[tokio::test]
