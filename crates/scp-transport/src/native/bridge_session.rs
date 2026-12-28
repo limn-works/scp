@@ -91,9 +91,12 @@ pub enum BridgeSessionError {
 }
 
 /// The frames one session holds unhandled, kept compactly in one byte
-/// buffer: each frame is its length as a base-128 varint, one to three
-/// bytes for any frame a session carries, then its payload (§10.12.4
-/// **Backpressure**).
+/// buffer: each frame is its length as a base-128 varint, then its payload
+/// (§10.12.4 **Backpressure**). The prefix takes one byte below 128, two
+/// below 16,384, three below 2,097,152, and four from there up to
+/// 268,435,455, so it takes one to three bytes for every frame while the
+/// session window is below 2,097,152 bytes, as it is under the defaults,
+/// and four beyond.
 ///
 /// The holder admits a frame only within the credit it granted and refuses
 /// an empty one, so a queue holds at most as many payload bytes as that

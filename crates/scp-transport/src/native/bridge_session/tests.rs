@@ -573,3 +573,28 @@ fn a_queue_of_one_byte_frames_holds_two_bytes_per_frame() {
     assert_eq!(queue.pop(), Some(vec![9; 200]));
     assert_eq!(queue.pop(), None);
 }
+
+/// A frame's length prefix grows by one byte at each base-128 boundary:
+/// 127 and 128, 16,383 and 16,384, and 2,097,151 and 2,097,152 payload
+/// bytes take one and two, two and three, and three and four bytes, and
+/// each frame comes back whole.
+#[test]
+fn a_frame_length_prefix_grows_at_each_base_128_boundary() {
+    for (len, prefix) in [
+        (1, 1),
+        (127, 1),
+        (128, 2),
+        (16_383, 2),
+        (16_384, 3),
+        (2_097_151, 3),
+        (2_097_152, 4),
+    ] {
+        let mut queue = FrameQueue::default();
+        let frame: Vec<u8> = (0..len).map(|n| u8::try_from(n % 241).unwrap()).collect();
+        queue.push(&frame);
+        assert_eq!(queue.footprint(), len + prefix, "a {len}-byte frame");
+        assert_eq!(queue.bytes(), len);
+        assert_eq!(queue.pop(), Some(frame), "a {len}-byte frame");
+        assert!(queue.is_empty());
+    }
+}

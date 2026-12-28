@@ -72,7 +72,9 @@ use scp_relay_client::{DeleteProof, NodeEvent};
 
 mod bridge_link;
 
-pub use bridge_link::{BridgeLink, BridgeLinkConfig, BridgeLinkError, control_bound};
+pub use bridge_link::{
+    BridgeLink, BridgeLinkConfig, BridgeLinkError, control_bound, credited_bound,
+};
 
 /// Whether a relay brokers BRIDGE traffic for symmetric-NAT fallback
 /// (spec §10.12.4).
@@ -200,18 +202,15 @@ pub struct RelayConfig {
     /// Sessions this node serves on one bridge connection it registered on
     /// (§10.12.4 **Caps**, default 256). The node answers a
     /// `BRIDGE_SESSION_OPEN` beyond it with `BRIDGE_SESSION_CLOSE` `4012`.
+    /// It also sets the credited bytes the node holds for one bridge
+    /// connection, at most one opening grant per session
+    /// ([`credited_bound`]).
     pub bridged_sessions: usize,
     /// Bytes of frames this node holds for one bridged session while the
     /// bridge grants it no credit (§10.12.4 **Backpressure**, default
     /// 1 MiB). The node closes a session whose held frames would exceed it
     /// with `BRIDGE_SESSION_CLOSE` `4012`.
     pub bridged_session_held_bytes: usize,
-    /// Bytes of frames the bridge granted credit for on one bridge
-    /// connection and the connection has not taken (§10.12.4
-    /// **Backpressure**, default 32 MiB). A frame that would pass it closes
-    /// the connection and frees every session on it; a frame waiting for
-    /// credit counts against `bridged_session_held_bytes` instead.
-    pub bridged_connection_held_bytes: usize,
     /// How long one write to a bridge connection may take before the node
     /// closes the connection and frees every session on it (§10.12.4
     /// **Backpressure**, default 30 seconds).
@@ -263,7 +262,6 @@ impl RelayConfig {
             ipv6_source_prefix: Ipv6SourcePrefix::DEFAULT,
             bridged_sessions: 256,
             bridged_session_held_bytes: 1_048_576,
-            bridged_connection_held_bytes: 33_554_432,
             bridged_write_timeout: Duration::from_secs(30),
             // Fail-closed like `bridge` and `push`: a server stores no
             // retained record until a node hands it its store.

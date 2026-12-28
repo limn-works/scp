@@ -740,9 +740,85 @@ fn stalled(link: &LinkState) -> Served {
         held: VecDeque::new(),
         held_bytes: 0,
         credit: 0,
+        outstanding: 0,
         arrived: Arc::new(Notify::new()),
         stop: CancellationToken::new(),
     }
+}
+
+/// The payload bytes of `sid`'s frames in `ready`.
+fn ready_bytes(link: &LinkState, sid: u64) -> usize {
+    link.table()
+        .ready
+        .iter()
+        .filter(|(owner, _)| *owner == sid)
+        .map(|(_, frame)| frame.len())
+        .sum()
+}
+
+/// A session passes frames to the writer only within one opening grant,
+/// whatever credit the bridge grants: with unlimited credit, granted again
+/// before anything is written, ten 100,000-byte frames put two in `ready`
+/// and hold the rest in the session, and each frame the writer finishes
+/// lets exactly one more through.
+#[tokio::test]
+async fn a_session_passes_at_most_one_grant_to_the_writer_whatever_credit_it_has() {
+    const FRAME: usize = 100_000;
+    let node = node().await;
+    let link = LinkState::new(node.server.shared_state());
+    assert_eq!(link.window, 263_168);
+    let mut entry = stalled(&link);
+    entry.credit = u64::MAX;
+    link.table().sessions.insert(1, entry);
+    for n in 0..10u8 {
+        assert!(matches!(
+            link.admit(1, vec![n; FRAME], false),
+            Admitted::Held
+        ));
+    }
+    assert_eq!(ready_bytes(&link, 1), 2 * FRAME);
+    assert_eq!(link.table().sessions[&1].held.len(), 8);
+    link.credit(1, u32::MAX);
+    assert_eq!(
+        ready_bytes(&link, 1),
+        2 * FRAME,
+        "a re-grant passes nothing more"
+    );
+
+    let Some(Ok(next)) = link.next_frame() else {
+        panic!("the writer's next frame")
+    };
+    assert_eq!(next.frees, Some((1, FRAME)));
+    // The frame being written still counts against the session.
+    assert_eq!(ready_bytes(&link, 1), FRAME);
+    assert_eq!(link.table().sessions[&1].outstanding, 2 * FRAME);
+    link.sent(next.frees);
+    assert_eq!(ready_bytes(&link, 1), 2 * FRAME);
+    assert_eq!(link.table().sessions[&1].held.len(), 7);
+    assert_eq!(link.table().unsent, 2 * FRAME);
+    assert!(link.table().peak_unsent <= link.window);
+}
+
+/// A frame larger than one opening grant, which no session can carry, is
+/// counted with the frames that do not encode and closes its session with
+/// `5000` instead of waiting in it forever.
+#[tokio::test]
+async fn a_frame_larger_than_one_grant_closes_its_session_with_5000() {
+    let node = node().await;
+    let link = LinkState::new(node.server.shared_state());
+    let mut entry = stalled(&link);
+    entry.credit = u64::MAX;
+    link.table().sessions.insert(1, entry);
+    assert!(matches!(
+        link.admit(1, vec![0; link.window + 1], false),
+        Admitted::Refused(FrameSinkError::Full)
+    ));
+    assert!(link.table().sessions.is_empty());
+    assert_eq!(link.encode_failures.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        link.table().closes.back().copied(),
+        Some((1, code::INTERNAL_ERROR))
+    );
 }
 
 /// With the session's handling stalled, its inbound queue holds at most the
@@ -796,26 +872,23 @@ async fn a_frame_that_does_not_encode_closes_its_session_and_is_counted() {
 }
 
 /// A bridge that grants every session unlimited credit and then stops
-/// reading cannot make the node hold more than the connection's unsent
-/// bound across all 256 sessions: the first delivery past the bound closes
-/// the connection, which frees every session. The write timeout stays at
-/// its 30-second default, so only the bound can close the connection within
-/// the test's wait.
+/// reading cannot make the node hold more credited bytes than one opening
+/// grant per session, 67,371,008 bytes for the 256 sessions, and the write
+/// timeout, a config value the test sets to 1 s, closes the connection and
+/// frees every session. Each session is sent 16 deliveries of 32 KiB, more
+/// than one opening grant, so its frames past the grant wait in its own
+/// held queue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bridge_that_stops_reading_is_closed_at_the_connection_bound() {
-    const BOUND: usize = 4 * 1024 * 1024;
+async fn a_bridge_that_stops_reading_holds_one_grant_per_session_until_the_write_timeout_closes_it()
+{
     let defaults = base_config();
-    assert_eq!(defaults.bridged_connection_held_bytes, 33_554_432);
-
+    assert_eq!(credited_bound(&defaults), 256 * 263_168);
     let node = node_with(|c| {
-        c.bridged_connection_held_bytes = BOUND;
+        c.bridged_write_timeout = Duration::from_secs(1);
         c.rate_limit_publishes_per_second = 10_000;
     })
     .await;
-    assert_eq!(
-        node.server.config.bridged_write_timeout,
-        Duration::from_secs(30)
-    );
+    let bound = credited_bound(&node.server.config);
     let sessions = node.server.config.bridged_sessions;
     assert_eq!(sessions, 256);
     let rid = [0x91; 32];
@@ -839,16 +912,74 @@ async fn a_bridge_that_stops_reading_is_closed_at_the_connection_bound() {
     let Scripted { mut link, ws, .. } = bridge;
     tokio::time::timeout(WAIT, link.closed())
         .await
-        .expect("the node closes the connection at its unsent bound");
+        .expect("the write timeout closes the connection");
     assert!(
-        link.peak_held_bytes() <= BOUND,
-        "the node held {} unsent bytes, over the bound of {BOUND}",
+        link.peak_held_bytes() <= bound,
+        "the node held {} credited bytes, over the bound of {bound}",
         link.peak_held_bytes()
     );
     assert!(link.peak_held_bytes() > 0);
     assert_eq!(link.served_sessions(), 0);
     assert_eq!(link.held_bytes(), 0);
     drop(ws);
+}
+
+/// A fan-out burst does not close the connection of a bridge that keeps
+/// reading: 128 sessions over 16 source tags each hold a full opening grant
+/// of credit, one blob of the largest size goes to all of them, about
+/// 33.6 MB at once, and every session receives it while the connection
+/// stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fan_out_burst_reaches_every_credited_session_of_a_reading_bridge() {
+    const SESSIONS: u64 = 128;
+    let node = node().await;
+    let rid = [0x93; 32];
+    let ok_len = u32::try_from(ok("s").to_bytes().unwrap().len()).unwrap();
+    let mut bridge = scripted(&node).await;
+    for sid in 1..=SESSIONS {
+        let tag = [u8::try_from(sid % 16).unwrap(); 16];
+        bridge.open(&node, sid, tag, ok_len).await;
+        subscribed(&mut bridge, sid, rid).await;
+        bridge.grant(sid, window(&node)).await;
+    }
+    assert_eq!(
+        bridge.link.served_sessions(),
+        usize::try_from(SESSIONS).unwrap()
+    );
+
+    let blob = vec![0x5A; node.server.config.max_blob_size];
+    let mut listener = Listener::connect(node.addr).await;
+    listener.send(&publish("p", rid, &blob, None)).await;
+    assert!(matches!(listener.recv().await, RelayMessage::Ok { .. }));
+    let mut reached = std::collections::BTreeSet::new();
+    while reached.len() < usize::try_from(SESSIONS).unwrap() {
+        match bridge.next().await {
+            ClientMessage::BridgeSessionCredit { .. } => {}
+            ClientMessage::BridgeData {
+                session_id,
+                payload,
+                ..
+            } => {
+                assert!(matches!(
+                    RelayMessage::from_bytes(&payload).unwrap(),
+                    RelayMessage::Blob { blob: got, .. } if got == blob
+                ));
+                assert!(
+                    reached.insert(session_id),
+                    "session {session_id} received the blob twice"
+                );
+            }
+            other => panic!("expected BRIDGE_DATA, got {other:?}"),
+        }
+    }
+    assert!(bridge.link.peak_held_bytes() <= credited_bound(&node.server.config));
+    assert_eq!(
+        bridge.link.served_sessions(),
+        usize::try_from(SESSIONS).unwrap()
+    );
+    bridge.grant(SESSIONS, window(&node)).await;
+    bridge.data(SESSIONS, &ClientMessage::Ping { ts: 3 }).await;
+    assert_eq!(bridge.reply(SESSIONS).await, RelayMessage::Pong { ts: 3 });
 }
 
 /// A write to the bridge connection that does not complete within the
@@ -895,7 +1026,7 @@ async fn a_write_that_outlasts_the_write_timeout_closes_the_connection() {
     tokio::time::timeout(WAIT, link.closed())
         .await
         .expect("the node closes the connection once a write outlasts its timeout");
-    assert!(link.peak_held_bytes() <= defaults.bridged_connection_held_bytes);
+    assert!(link.peak_held_bytes() <= credited_bound(&defaults));
     assert_eq!(link.served_sessions(), 0);
     assert_eq!(link.held_bytes(), 0);
     drop(ws);
@@ -918,17 +1049,16 @@ async fn the_first_session_may_have_id_0() {
 
 /// Peers that grant no credit fill only their own sessions: 40 sessions
 /// over 5 source tags, each holding about 1 MiB of deliveries it has no
-/// credit for, 40 MiB in all and more than the 32 MiB connection bound,
-/// close nothing, and one honest session exchanges frames through the whole
-/// test and stays open. The connection bound counts only credited bytes the
-/// connection has not taken.
+/// credit for, 40 MiB in all, close nothing, and one honest session
+/// exchanges frames through the whole test and stays open. Only credited
+/// bytes count against the connection, so the honest session's opening
+/// grant bounds them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn peers_that_grant_no_credit_stall_only_their_own_sessions() {
     const STALLED: u64 = 40;
     const HONEST: u64 = STALLED + 1;
     let node = node_with(|c| c.rate_limit_publishes_per_second = 10_000).await;
-    let bound = node.server.config.bridged_connection_held_bytes;
-    assert_eq!(bound, 33_554_432);
+    let honest_bound = usize::try_from(window(&node)).unwrap();
     let rid = [0xE1; 32];
     let ok_len = u32::try_from(ok("s").to_bytes().unwrap().len()).unwrap();
     let mut bridge = scripted(&node).await;
@@ -981,10 +1111,10 @@ async fn peers_that_grant_no_credit_stall_only_their_own_sessions() {
         .map(|session| session.held_bytes)
         .sum();
     assert!(
-        waiting > bound,
-        "the stalled sessions hold {waiting} bytes, not more than the {bound}-byte bound"
+        waiting > 40 * 1_000_000,
+        "the stalled sessions hold {waiting} bytes, not about 1 MiB each"
     );
-    assert!(bridge.link.held_bytes() <= bound);
+    assert!(bridge.link.peak_held_bytes() <= honest_bound);
     assert_eq!(
         bridge.link.served_sessions(),
         usize::try_from(HONEST).unwrap()
