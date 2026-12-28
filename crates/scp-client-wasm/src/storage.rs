@@ -5,9 +5,34 @@
 //! wrapper injects, backed by a browser key/value store (`IndexedDB`, or
 //! wa-sqlite/OPFS). The deleted extern exposed `get`/`set`/`delete` plus
 //! `listKeys`/`exists`; the driver's [`scp_client::Storage`] trait needs
-//! `get`/`put`/`delete`/`list_keys` (out-of-band snapshot persistence + reopen
-//! enumeration — ADR-057 component 3, T2), so the adapter binds exactly those
-//! four and nothing speculative.
+//! `get`/`put`/`put_if`/`delete`/`list_keys`/`claim`/`release` (out-of-band
+//! snapshot persistence, the conditional write of a record a later value
+//! supersedes, reopen enumeration, and the store's one holder — ADR-057
+//! component 3, T2), so the adapter binds exactly those seven and nothing
+//! speculative.
+//!
+//! # One holder per store
+//!
+//! A store has one holder at a time (`17-persistence-and-storage.md` §17.6,
+//! "Browser Clients Run Storage In-Process"). The client calls `claim` when
+//! it is built and builds no client while `claim` answers `false`, and calls
+//! `release` when it closes or drops. A JS store MUST answer `claim` for
+//! every holder that can reach its data: another client over the same
+//! object, and another tab, worker or page over the same durable database.
+//! `IndexedDbStorage` meets it with an exclusive Web Locks lock named after
+//! its database, taken when it opens; an `open` that cannot take the lock, or
+//! that finds no Web Locks API, fails. The synchronous facade answers a write
+//! before the durable store confirms it, so only one holder may answer at
+//! all: two holders could each release output derived from one single-use
+//! state before either learned of the other.
+//!
+//! A context's snapshot, its read marks, its pending join and the node-list
+//! state are also written and deleted only through `putIf`: the adapter
+//! passes the revision the driver last read or wrote (`expected`) and the new
+//! value's revision, the SHA-256 of its bytes ([`scp_client::revision`]), or
+//! no value and no revision for a delete, and `set` passes the revision of
+//! its value too, so the store keeps a revision beside every value and never
+//! hashes.
 //!
 //! # Synchronous-facade embedder contract (ADR-057 T2)
 //!
@@ -104,7 +129,7 @@ pub use wasm_impl::{JsStorage, JsStorageAdapter};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_impl {
-    use scp_client::Storage;
+    use scp_client::{Claim, PutIf, Storage, revision};
     use wasm_bindgen::prelude::*;
 
     #[wasm_bindgen]
@@ -136,7 +161,39 @@ mod wasm_impl {
         /// Handing over an owned copy makes the contract sound for any embedder,
         /// not only one that defensively copies.
         #[wasm_bindgen(method, catch, js_name = "set")]
-        fn set(this: &JsStorage, key: &str, value: Vec<u8>) -> Result<(), JsValue>;
+        fn set(
+            this: &JsStorage,
+            key: &str,
+            value: Vec<u8>,
+            revision: Vec<u8>,
+        ) -> Result<(), JsValue>;
+
+        /// Stores `value`, with its `revision`, under `key`, or deletes the
+        /// key where both are `undefined`, only while the revision stored
+        /// beside the key's value is `expected`, or the key is absent where
+        /// `expected` is `undefined`; returns whether it did. A refusal
+        /// changes nothing. Throws on storage access failure.
+        #[wasm_bindgen(method, catch, js_name = "putIf")]
+        fn put_if(
+            this: &JsStorage,
+            key: &str,
+            expected: Option<Vec<u8>>,
+            value: Option<Vec<u8>>,
+            revision: Option<Vec<u8>>,
+        ) -> Result<bool, JsValue>;
+
+        /// Takes the store for one holder and returns `true`, or returns
+        /// `false` while another holder holds it: another client over this
+        /// object, or another tab, worker or page over its durable data.
+        /// Throws when the store cannot be reached.
+        #[wasm_bindgen(method, catch, js_name = "claim")]
+        fn claim(this: &JsStorage) -> Result<bool, JsValue>;
+
+        /// Gives back the hold `claim` took. A conforming store never throws
+        /// here; a throw reaches the JS caller that freed or closed the
+        /// client.
+        #[wasm_bindgen(method, js_name = "release")]
+        fn release(this: &JsStorage);
 
         /// Removes the value stored under `key`. Idempotent. Throws on storage
         /// access failure.
@@ -197,7 +254,40 @@ mod wasm_impl {
             // Move the owned bytes into JS: wasm-bindgen hands the JS `set` a
             // detached `Uint8Array` copy (not a wasm-memory view), so an embedder
             // that retains the array cannot alias reused wasm memory.
-            self.inner.set(key, value).map_err(|e| js_err("set", &e))
+            let revision = revision(&value).to_vec();
+            self.inner
+                .set(key, value, revision)
+                .map_err(|e| js_err("set", &e))
+        }
+
+        fn put_if(
+            &self,
+            key: &str,
+            expected: Option<&[u8; 32]>,
+            value: Option<Vec<u8>>,
+        ) -> Result<PutIf, String> {
+            let revision = value.as_deref().map(|value| revision(value).to_vec());
+            let written = self
+                .inner
+                .put_if(key, expected.map(|e| e.to_vec()), value, revision)
+                .map_err(|e| js_err("putIf", &e))?;
+            if written {
+                return Ok(PutIf::Written);
+            }
+            // The store is single-threaded under this adapter, so the value
+            // read now is the one the refusal compared against.
+            Ok(PutIf::Refused {
+                stored: self.get(key)?,
+            })
+        }
+
+        fn claim(&self) -> Result<Claim, String> {
+            let taken = self.inner.claim().map_err(|e| js_err("claim", &e))?;
+            Ok(if taken { Claim::Taken } else { Claim::Held })
+        }
+
+        fn release(&self) {
+            self.inner.release();
         }
 
         fn delete(&self, key: &str) -> Result<(), String> {

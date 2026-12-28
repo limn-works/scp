@@ -269,7 +269,7 @@ fn a_cut_off_committer_is_rejected_whatever_it_carries() -> TestResult {
         sender: ProposalSender::Member(attested(&x.identifier, &k2)),
         kind: ProposalKind::Add,
     }];
-    let record = proposal();
+    let record = proposal()?;
     let block = no_proposal_block();
     let rejected = Err(AuthorityError::CommitterNotCurrent(LeafStanding::Stale(
         StaleCause::CutOffByRecovery,

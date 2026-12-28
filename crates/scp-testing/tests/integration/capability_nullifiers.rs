@@ -223,6 +223,9 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
                 methods: &[
                     ("get", OK),
                     ("put", OK),
+                    ("put_if", Accepts::Answer("Ok(Written)")),
+                    ("claim", Accepts::Answer("Ok(Taken)")),
+                    ("release", NOTHING),
                     ("store", OK),
                     ("retrieve", OK),
                     ("delete", OK),

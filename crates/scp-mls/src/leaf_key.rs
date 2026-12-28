@@ -19,9 +19,10 @@
 
 use openmls::prelude::{SignaturePublicKey, SignatureScheme};
 use openmls_traits::signatures::{Signer, SignerError};
-use scp_crypto::composite::{self, CompositePublicKey};
+use scp_crypto::composite::{self, CompositePublicKey, CompositeSignature};
 use scp_crypto::seed::{CompositeSeed, SEED_LEN};
 use scp_crypto::signature_context::SignatureContext;
+use scp_protocol::context::governance::wire::LeafPreimage;
 use zeroize::Zeroizing;
 
 use crate::error::{MlsError, SignerDefect};
@@ -146,6 +147,28 @@ impl LeafSigner {
     #[must_use]
     pub const fn signature_scheme(&self) -> SignatureScheme {
         LEAF_SIGNATURE_SCHEME
+    }
+
+    /// Signs the whole §9.5.1 `preimage` of a governance proposal or vote
+    /// under the context string `SCP-LEAF-SIGNATURE-V1` (`09-security-model.md`
+    /// §9.5). A `LeafPreimage` comes only from a record's preimage, so the
+    /// leaf key signs no bytes a caller chose under this context.
+    ///
+    /// # Errors
+    ///
+    /// [`MlsError::InvalidSigner`] when the seed is refused, and
+    /// [`MlsError::LeafRecordSigning`] when it derives no key or the signer
+    /// fails.
+    pub(crate) fn sign_preimage(
+        &self,
+        preimage: &LeafPreimage,
+    ) -> Result<CompositeSignature, MlsError> {
+        let key = CompositeSeed::from_bytes(&self.seed)
+            .map_err(|e| MlsError::InvalidSigner(SignerDefect::Seed(e)))?
+            .signing_key()
+            .map_err(MlsError::LeafRecordSigning)?;
+        key.sign(preimage.as_bytes(), SignatureContext::Leaf)
+            .map_err(MlsError::LeafRecordSigning)
     }
 
     /// The seed, for the snapshot encoding and the pseudonym derivation

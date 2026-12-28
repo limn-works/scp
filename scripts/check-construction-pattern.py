@@ -37,7 +37,7 @@ Exit codes
 Enforcement surface
 -------------------
 This script is an enforcement file and is
-wired into CI (.github/workflows/ci.yml, job "construction-pattern").  It must
+wired into CI (.github/workflows/ci.yml, job "source-checks").  It must
 NOT be modified to weaken checks; only additive changes (new rule coverage,
 new allowlist entries) are permitted.  See AGENTS.md §enforcement files.
 

@@ -31,7 +31,7 @@ import { ScpBrowserClient, WebCryptoCustody, IndexedDbStorage } from "@limn-work
 // injected ports — the SDK never reaches for a hidden default. `did` comes from
 // your identity flow.
 const custody = WebCryptoCustody.create({ did: myDid });
-const storage = await IndexedDbStorage.open();
+const storage = await IndexedDbStorage.open({ locks: navigator.locks });
 
 // The managed transport wires the inbound pump + reconnect: on every (re)open it
 // re-drives SUBSCRIBEs (resubscribeAll); on every relay frame it feeds
@@ -61,6 +61,13 @@ the first-class `JsSocket` / `JsKeyCustody` / `JsStorage` interfaces:
 | Socket | `WebSocketRelaySocket` | outbound relay sink + inbound pump + reconnect |
 | Custody | `WebCryptoCustody` | binds the DID (`did()`); signing lands with the MLS-signing-key → WebCrypto move |
 | Storage | `IndexedDbStorage` (durable) / `InMemoryStorage` (ephemeral) | `InMemoryStorage` is a legitimate ephemeral choice, not a stand-in |
+
+A store has one holder at a time: `IndexedDbStorage.open` takes an exclusive Web
+Locks lock named after its database and fails with `SCP-STORAGE-8018` while another
+tab, worker or page holds it, or where no lock API is given; a second client over one
+storage object fails to build with the same code. Close the client and
+`await storage.close()` before another holder opens the database. An adapter you write
+must keep the same rule; `checkJsStorageConformance` checks it with two holders.
 
 ### Bring your own socket (`create`)
 

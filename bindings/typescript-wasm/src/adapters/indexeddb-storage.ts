@@ -43,19 +43,54 @@
  * write-behind queue is a single cross-context chain; a durable fault like quota
  * is store-wide, so failing the whole instance closed is honest — it is NOT made
  * per-context). The driver treats the throw as a durable-write failure and fails
- * closed (poisoning the context it is operating on). **Recovery is re-opening the
- * store**: a fresh {@link open} re-preloads the durable prefix (all mutations up
- * to, but not including, the first failed op) into a clean, un-poisoned instance.
+ * closed (poisoning the context it is operating on). **Recovery is closing and
+ * re-opening the store**: {@link close} releases the database's lock, and a fresh
+ * {@link open} re-preloads the durable prefix (all mutations up to, but not
+ * including, the first failed op) into a clean, un-poisoned instance.
+ *
+ * ## One holder per database: the Web Locks lock
+ *
+ * The mirror answers every write before IndexedDB confirms it, so two holders of
+ * one database could each release output derived from one single-use state (one
+ * sender-key generation, one MLS message key, one KeyPackage private key) before
+ * either learned of the other (`17-persistence-and-storage.md` §17.6, "Browser
+ * Clients Run Storage In-Process"). {@link open} therefore takes an exclusive
+ * Web Locks lock named after the database (`ifAvailable`) and holds it until
+ * {@link close}. Web Locks are per origin across every window, tab, iframe and
+ * worker, and are not re-entrant, so a second `open` of the database anywhere
+ * in the origin, this tab included, fails with `SCP-STORAGE-8018`, and so does
+ * an `open` given no lock API. {@link claim} then admits one client over this
+ * object. A lock another context steals fails this instance closed.
+ *
+ * The store also keeps the revision the driver passes beside every value (in a
+ * second object store, `<storeName>-revisions`), and the driver writes and
+ * deletes each record a later value supersedes through {@link putIf}. `putIf`
+ * compares against the mirror, which under the lock is the durable state, and
+ * the write-behind flush compares again against the durable revision in the
+ * readwrite transaction that writes the value; a durable mismatch writes
+ * nothing and poisons the chain exactly as a durable-write fault does.
  *
  * Restore fail-closed (corrupt / foreign / unreadable snapshot) is the DRIVER's
  * job (`SCP-STORAGE-8011/8012`) over the faithful bytes this adapter serves; a
  * preload read fault fails the {@link open} construction outright.
  */
 
+import { StorageError } from "../errors";
+import { sameRevision } from "./revision";
 import type { JsStorage } from "./types";
+
+/** The code of every refusal to hold the database alone. */
+const STORE_HELD = "SCP-STORAGE-8018";
 
 /** Options for {@link IndexedDbStorage.open}. */
 export interface IndexedDbStorageOptions {
+  /**
+   * The Web Locks `LockManager` that makes this instance the database's one
+   * holder: `navigator.locks` in a window or a worker. Required, so the lock is
+   * stated at the call; `undefined` (a platform with no Web Locks API) fails
+   * the open closed with `SCP-STORAGE-8018`.
+   */
+  readonly locks: LockManager | undefined;
   /** Database name. Default `"scp-client"`. */
   readonly databaseName?: string;
   /** Object-store name. Default `"kv"`. */
@@ -69,11 +104,94 @@ export interface IndexedDbStorageOptions {
 
 /** A queued write-behind mutation, applied to IndexedDB in FIFO order. */
 type WriteOp =
-  | { readonly kind: "put"; readonly key: string; readonly value: Uint8Array }
+  | {
+      readonly kind: "put";
+      readonly key: string;
+      readonly value: Uint8Array;
+      readonly revision: Uint8Array;
+    }
+  | {
+      readonly kind: "putIf";
+      readonly key: string;
+      readonly expected: Uint8Array | undefined;
+      /** `undefined` deletes the key. */
+      readonly value: Uint8Array | undefined;
+      readonly revision: Uint8Array | undefined;
+    }
   | {
       readonly kind: "delete";
       readonly key: string;
     };
+
+/** A held Web Locks lock. */
+interface LockHold {
+  /** Ends the hold; resolves once the lock manager has let the lock go. */
+  release(): Promise<void>;
+  /** Runs `handler` once if another context steals the lock. */
+  onLost(handler: (reason: unknown) => void): void;
+}
+
+/** The Web Locks name of the database `dbName`. */
+function lockName(dbName: string): string {
+  return `scp-client-store/${dbName}`;
+}
+
+/**
+ * Takes the exclusive lock `name` if no context holds it; resolves to the hold,
+ * or to `undefined` while another context holds it.
+ */
+function takeLock(locks: LockManager, name: string): Promise<LockHold | undefined> {
+  return new Promise((resolve, reject) => {
+    let done: () => void = () => {};
+    const kept = new Promise<void>((resolveKept) => {
+      done = resolveKept;
+    });
+    let granted = false;
+    let lost: { reason: unknown } | undefined;
+    let lostHandler: ((reason: unknown) => void) | undefined;
+    // Settles when the lock manager lets the lock go: after `kept` resolves, or
+    // when another context steals it. A release waits for it, so an open that
+    // follows a close finds the lock free.
+    const request = locks.request(name, { mode: "exclusive", ifAvailable: true }, (lock) => {
+      if (lock === null) {
+        resolve(undefined);
+        return undefined;
+      }
+      granted = true;
+      resolve({
+        release() {
+          done();
+          return settled;
+        },
+        onLost(handler) {
+          lostHandler = handler;
+          if (lost !== undefined) {
+            handler(lost.reason);
+          }
+        },
+      });
+      // The lock is held until this promise settles.
+      return kept;
+    });
+    const settled: Promise<void> = request.then(
+      () => undefined,
+      (reason: unknown) => {
+        if (!granted) {
+          reject(reason);
+          return;
+        }
+        // A granted request rejects only when another context stole the lock.
+        lost = { reason };
+        lostHandler?.(reason);
+      },
+    );
+  });
+}
+
+/** The object store that keeps each value's revision, beside `storeName`. */
+function revisionStoreName(storeName: string): string {
+  return `${storeName}-revisions`;
+}
 
 function promisifyRequest<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -86,6 +204,8 @@ export class IndexedDbStorage implements JsStorage {
   readonly #db: IDBDatabase;
   readonly #storeName: string;
   readonly #mirror: Map<string, Uint8Array>;
+  /** The revision kept beside each mirrored value. */
+  readonly #revisions: Map<string, Uint8Array>;
 
   /** The serialized write-behind chain — guarantees FIFO durable ordering. */
   #flushChain: Promise<void> = Promise.resolve();
@@ -100,20 +220,37 @@ export class IndexedDbStorage implements JsStorage {
    * PREFIX of the issued mutation sequence (never a gap). Sticky until re-open.
    */
   #chainPoisoned = false;
+  /** The database's Web Locks lock, held from {@link open} to {@link close}. */
+  readonly #lock: LockHold;
+  /** Whether a client holds this instance ({@link claim}). */
+  #claimed = false;
+  /** Whether {@link close} ran; every later call fails. */
+  #closed = false;
 
-  private constructor(db: IDBDatabase, storeName: string, mirror: Map<string, Uint8Array>) {
+  private constructor(
+    db: IDBDatabase,
+    storeName: string,
+    mirror: Map<string, Uint8Array>,
+    revisions: Map<string, Uint8Array>,
+    lock: LockHold,
+  ) {
     this.#db = db;
     this.#storeName = storeName;
     this.#mirror = mirror;
+    this.#revisions = revisions;
+    this.#lock = lock;
   }
 
   /**
-   * Opens the database and preloads its keyspace into the in-memory mirror.
+   * Takes the database's lock, opens the database and preloads its keyspace
+   * into the in-memory mirror.
    *
-   * Fails closed: if the store cannot be opened or read, the returned promise
-   * rejects (no partial/empty mirror is silently served in place of real data).
+   * Fails closed: the promise rejects with a `StorageError` `SCP-STORAGE-8018`
+   * when `options.locks` is `undefined` or another tab, worker, page or open of
+   * this tab holds the database, and rejects when the store cannot be opened or
+   * read (no partial/empty mirror is silently served in place of real data).
    */
-  static async open(options: IndexedDbStorageOptions = {}): Promise<IndexedDbStorage> {
+  static async open(options: IndexedDbStorageOptions): Promise<IndexedDbStorage> {
     const dbName = options.databaseName ?? "scp-client";
     const storeName = options.storeName ?? "kv";
     const factory = options.indexedDB ?? globalThis.indexedDB;
@@ -122,10 +259,57 @@ export class IndexedDbStorage implements JsStorage {
         "no IndexedDB is available in this environment — use InMemoryStorage, or pass options.indexedDB.",
       );
     }
+    if (options.locks === undefined) {
+      throw new StorageError(
+        `no Web Locks API was given, so database '${dbName}' cannot be held by one holder alone; IndexedDbStorage refuses to open it`,
+        STORE_HELD,
+      );
+    }
+    const lock = await takeLock(options.locks, lockName(dbName));
+    if (lock === undefined) {
+      throw new StorageError(
+        `another tab, worker, page or open of this tab holds database '${dbName}'; close it before opening the database here`,
+        STORE_HELD,
+      );
+    }
+    try {
+      const db = await IndexedDbStorage.#openDatabase(factory, dbName, storeName);
+      const mirror = await IndexedDbStorage.#preload(db, storeName);
+      const revisions = await IndexedDbStorage.#preload(db, revisionStoreName(storeName));
+      const storage = new IndexedDbStorage(db, storeName, mirror, revisions, lock);
+      lock.onLost(() => storage.#lostLock(dbName));
+      return storage;
+    } catch (e) {
+      await lock.release();
+      throw e;
+    }
+  }
 
-    const db = await IndexedDbStorage.#openDatabase(factory, dbName, storeName);
-    const mirror = await IndexedDbStorage.#preload(db, storeName);
-    return new IndexedDbStorage(db, storeName, mirror);
+  /**
+   * Waits for every queued write to flush, closes the database and releases its
+   * lock, so another holder can open it and preload every write this one made.
+   * Every later call on this instance fails. Closing again does nothing more.
+   */
+  async close(): Promise<void> {
+    if (this.#closed) {
+      return;
+    }
+    this.#closed = true;
+    // The chain never rejects: a fault is captured, not thrown.
+    await this.#flushChain;
+    this.#db.close();
+    await this.#lock.release();
+  }
+
+  /** Another context stole the lock: fail closed, and flush nothing more. */
+  #lostLock(dbName: string): void {
+    this.#chainPoisoned = true;
+    if (this.#pendingFault === undefined) {
+      this.#pendingFault = new StorageError(
+        `another context took the lock of database '${dbName}'; this instance no longer holds it`,
+        STORE_HELD,
+      );
+    }
   }
 
   static #openDatabase(
@@ -137,8 +321,10 @@ export class IndexedDbStorage implements JsStorage {
       const request = factory.open(dbName, 1);
       request.onupgradeneeded = () => {
         const db = request.result;
-        if (!db.objectStoreNames.contains(storeName)) {
-          db.createObjectStore(storeName);
+        for (const name of [storeName, revisionStoreName(storeName)]) {
+          if (!db.objectStoreNames.contains(name)) {
+            db.createObjectStore(name);
+          }
         }
       };
       request.onsuccess = () => resolve(request.result);
@@ -167,15 +353,66 @@ export class IndexedDbStorage implements JsStorage {
     return this.#mirror.get(key);
   }
 
-  set(key: string, value: Uint8Array): void {
+  set(key: string, value: Uint8Array, revision: Uint8Array): void {
     this.#throwIfFaulted();
     this.#mirror.set(key, value);
-    this.#enqueue({ kind: "put", key, value });
+    this.#revisions.set(key, revision);
+    this.#enqueue({ kind: "put", key, value, revision });
+  }
+
+  /**
+   * Stores `value` under `key`, or deletes it where `value` is `undefined`, only
+   * while the mirror holds the revision `expected` there (the key absent where
+   * `expected` is `undefined`), and returns whether it did. Under the lock the
+   * mirror is the durable state; the write-behind flush compares again against
+   * the durable revision in the transaction that writes the value, and a
+   * durable mismatch fails this instance closed (see the class doc).
+   */
+  putIf(
+    key: string,
+    expected: Uint8Array | undefined,
+    value: Uint8Array | undefined,
+    revision: Uint8Array | undefined,
+  ): boolean {
+    this.#throwIfFaulted();
+    if (!sameRevision(expected, this.#revisions.get(key))) {
+      return false;
+    }
+    if (value === undefined || revision === undefined) {
+      this.#mirror.delete(key);
+      this.#revisions.delete(key);
+      this.#enqueue({ kind: "putIf", key, expected, value: undefined, revision: undefined });
+    } else {
+      this.#mirror.set(key, value);
+      this.#revisions.set(key, revision);
+      this.#enqueue({ kind: "putIf", key, expected, value, revision });
+    }
+    return true;
+  }
+
+  /**
+   * Takes this instance for one client and returns `true`, or returns `false`
+   * while a client holds it. The database's lock, taken at {@link open}, keeps
+   * every other tab, worker and page out.
+   */
+  claim(): boolean {
+    this.#throwIfFaulted();
+    if (this.#claimed) {
+      return false;
+    }
+    this.#claimed = true;
+    return true;
+  }
+
+  /** Gives back the hold {@link claim} took. Never throws. */
+  release(): void {
+    this.#claimed = false;
   }
 
   delete(key: string): void {
     this.#throwIfFaulted();
     this.#mirror.delete(key);
+    this.#revisions.delete(key);
     this.#enqueue({ kind: "delete", key });
   }
 
@@ -201,6 +438,12 @@ export class IndexedDbStorage implements JsStorage {
   }
 
   #throwIfFaulted(): void {
+    if (this.#closed) {
+      throw new StorageError(
+        "this IndexedDbStorage was closed; open the database again",
+        "SCP-STORAGE-8010",
+      );
+    }
     if (this.#pendingFault !== undefined) {
       // STICKY: do NOT clear the fault. A durable-write fault (e.g. quota) is
       // store-wide, and every op issued after it was NEVER flushed (the chain is
@@ -237,16 +480,50 @@ export class IndexedDbStorage implements JsStorage {
 
   #runOp(op: WriteOp): Promise<void> {
     return new Promise((resolve, reject) => {
-      const tx = this.#db.transaction(this.#storeName, "readwrite");
+      const revisionsName = revisionStoreName(this.#storeName);
+      const tx = this.#db.transaction([this.#storeName, revisionsName], "readwrite");
       const store = tx.objectStore(this.#storeName);
+      const revisions = tx.objectStore(revisionsName);
+      let refused = false;
       if (op.kind === "put") {
         store.put(op.value, op.key);
+        revisions.put(op.revision, op.key);
+      } else if (op.kind === "putIf") {
+        // The read, the compare and the write run in one readwrite
+        // transaction, which IndexedDB serializes against every other tab's.
+        const stored = revisions.get(op.key);
+        stored.onsuccess = () => {
+          const current = stored.result === undefined ? undefined : toBytes(stored.result);
+          if (!sameRevision(op.expected, current)) {
+            refused = true;
+            tx.abort();
+            return;
+          }
+          if (op.value === undefined || op.revision === undefined) {
+            store.delete(op.key);
+            revisions.delete(op.key);
+          } else {
+            store.put(op.value, op.key);
+            revisions.put(op.revision, op.key);
+          }
+        };
       } else {
         store.delete(op.key);
+        revisions.delete(op.key);
       }
+      // A refusal aborts the transaction; report it as the refusal it is,
+      // whichever of the two events fires first.
+      const fail = (fallback: string) =>
+        reject(
+          refused
+            ? new Error(
+                `another holder of the store wrote '${op.key}' after this one read it; re-open the store`,
+              )
+            : (tx.error ?? new Error(fallback)),
+        );
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB write failed"));
-      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB write aborted"));
+      tx.onerror = () => fail("IndexedDB write failed");
+      tx.onabort = () => fail("IndexedDB write aborted");
     });
   }
 }

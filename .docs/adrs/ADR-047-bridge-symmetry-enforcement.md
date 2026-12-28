@@ -90,7 +90,7 @@ The same JSON registry drives enforcement at three surfaces:
 | Surface | Mechanism | Timing |
 |--------|-----------|--------|
 | `cargo test -p scp-testing` | `ffi_conformance.rs` tests load JSON, parse bridges with `syn`, assert parity | Local (every developer run) + CI test job |
-| CI `bridge-symmetry` job | `scripts/check-bridge-symmetry.sh` (jq + awk), plus fixture tests `scripts/tests/bridge-symmetry/run-tests.sh` | Every PR, on every push |
+| CI `source-checks` job | `scripts/check-bridge-symmetry.sh` (jq + awk), plus fixture tests `scripts/tests/bridge-symmetry/run-tests.sh` | Every PR, on every push |
 | Claude Code `PreToolUse` hook | `.claude/settings.json` fires `check-bridge-symmetry.sh --hook <paths>` on `Edit|Write|MultiEdit` matching `crates/scp-ffi/` | Pre-edit (blocks the edit before it is written) |
 
 The hook blocks only on **regressions** (an alias present before the edit that the edit removes) so in-progress work can still add new functions before the sibling bridges catch up. Full surface-area parity is enforced by CI, not by the hook.
@@ -127,13 +127,13 @@ On 2026-09-26 Alec ruled "delete the hook then", and the enforcement-file hook w
 
 - `syn` becomes a dev-dep on `scp-testing` (~8 s cold compile). Acceptable because `scp-testing` is a test-only crate.
 - The bash scanner must mirror `syn` semantics precisely. The fixture tests enforce this, but future changes to the Rust walker (e.g., new `cfg` forms) require parallel changes to the awk walker. The awk walker's limitations are documented in-file.
-- One additional CI job (`bridge-symmetry`) is in the required-checks set for the merge gate. This adds approximately 30 seconds to CI wall-clock time.
+- The CI job `source-checks` runs the gate and its fixture tests in about 4 seconds and is in the required-checks set for the merge gate.
 - `jq` is a hard dependency for both the hook and the CI job. The CI workflow installs it explicitly (`apt-get install -y jq`). macOS developers already have `jq` via the project's `mise` toolchain or Homebrew.
 
 ## Enforcement invariants
 
 - `scripts/bridge-aliases.json`, `scripts/check-bridge-symmetry.sh`, `scripts/tests/bridge-symmetry/**`, and `crates/scp-testing/tests/integration/ffi_conformance.rs` are named in CLAUDE.md's enforcement-files list. Weakening, removing, or adding an exemption to any of them requires explicit human approval via a separate PR. The `.claude/settings.json` enforcement-file hook blocks in-band edits.
-- New canonical operations MUST be added to `scripts/bridge-aliases.json` in the same PR that adds them to any bridge. The CI `bridge-symmetry` job will fail otherwise.
+- New canonical operations MUST be added to `scripts/bridge-aliases.json` in the same PR that adds them to any bridge. The CI job `source-checks` will fail otherwise.
 - An operation is exempt from a bridge only by adding a `{ canonical, reason }` entry to that bridge's array in the top-level `exemptions` object. The `reason` must cite a spec reference (a spec section or ADR). (Historically, WASM exclusions per ADR-034 were instead expressed via a per-operation `wasm_required: false` boolean; ADR-055 removed the WASM bridge and that field.)
 - Both scanners MUST produce identical verdicts on the same source. The fixture tests under `scripts/tests/bridge-symmetry/fixtures/` are the enforcement mechanism; new scanner edge cases require a new fixture.
 
@@ -151,7 +151,7 @@ On 2026-09-26 Alec ruled "delete the hook then", and the enforcement-file hook w
 2. `scripts/check-bridge-symmetry.sh` exits 0 on a clean tree, exits 1 in CI mode if any required bridge is missing an alias, and exits 2 in `--hook` mode on regressions.
 3. `scripts/tests/bridge-symmetry/run-tests.sh` passes all five fixture scenarios (good-all-bridges, good-exempt-missing, bad-missing-napi, bad-alias-in-test-module-only, bad-alias-in-test-impl).
 4. `cargo test -p scp-testing --test integration` runs `aliases_json_is_in_sync_with_parity_operations` and passes.
-5. The CI workflow `.github/workflows/ci.yml` contains a `bridge-symmetry` job in the required-checks merge gate. Its comment cites ADR-047.
+5. The CI workflow `.github/workflows/ci.yml` runs the gate in job `source-checks`, which the required-checks merge gate needs. The comment on its steps cites ADR-047.
 6. `.claude/settings.json` wires the `PreToolUse` hook on `Edit|Write|MultiEdit` with the `crates/scp-ffi/` path filter.
 7. `.claude/settings.json` wires the enforcement-file protection hook against `.claude/settings.json`, `scripts/check-bridge-symmetry.sh`, and `scripts/bridge-aliases.json` (including via symlink, resolved with `os.path.realpath`).
 8. CLAUDE.md's enforcement-files list is updated in this PR to add `check-bridge-symmetry.sh`, `bridge-aliases.json`, `check-call-invariants.py`, and `call-invariants-baseline.json`. The `.claude/settings.json` PreToolUse hook provides write-time protection in addition to the governance rule.

@@ -160,7 +160,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/cargo-fetch
-      # rust-clippy's `workspace` leg and rust-doc.
+      # rust-clippy's `workspace` legs and rust-doc.
       - name: Compile the workspace in check mode and document it
         if: steps.cache.outputs.cache-hit != 'true'
         run: |

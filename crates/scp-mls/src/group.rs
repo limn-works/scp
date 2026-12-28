@@ -489,22 +489,19 @@ impl ScpMlsGroup {
     }
 
     /// The leaf-key signature of a governance proposal or vote record
-    /// (`05-contexts.md` §5.9.1). It takes no digest: a composite signature
-    /// covers the record's whole §9.5.1 preimage (§9.5), which PQ-008's
-    /// record form carries. It is private to this crate, and only
-    /// [`crate::governance_sign`] calls it.
+    /// (`05-contexts.md` §5.9.1): a composite signature over the record's
+    /// whole §9.5.1 `preimage` under `SCP-LEAF-SIGNATURE-V1` (§9.5). It is
+    /// private to this crate, and only [`crate::governance_sign`] calls it.
     ///
     /// # Errors
     ///
-    /// [`MlsError::GroupDestroyed`] after destruction, and
-    /// [`MlsError::LeafRecordSigningPending`] otherwise.
-    pub(crate) fn sign_leaf_record(&self) -> Result<[u8; 64], MlsError> {
-        // Stub — see PQ-008. The leaf key is the composite key of suite
-        // `0xF014`, and a proposal or vote record still holds a 64-byte P-256
-        // signature; PQ-008 changes both records to composite signatures over
-        // the full §9.5.1 preimage under `SCP-LEAF-SIGNATURE-V1`.
-        self.signer_key_pair()?;
-        Err(MlsError::LeafRecordSigningPending)
+    /// [`MlsError::GroupDestroyed`] after destruction, and the
+    /// [`LeafSigner::sign_preimage`] errors.
+    pub(crate) fn sign_leaf_record(
+        &self,
+        preimage: &scp_protocol::context::governance::wire::LeafPreimage,
+    ) -> Result<scp_crypto::composite::CompositeSignature, MlsError> {
+        self.signer_key_pair()?.sign_preimage(preimage)
     }
 }
 

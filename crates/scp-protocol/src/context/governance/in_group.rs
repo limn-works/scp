@@ -6,14 +6,19 @@
 //! the record names by `leaf_key_hash`. The verifier runs the tree-key
 //! arm's standing checks on the sender leaf
 //! ([`current_leaf_in_group`]), checks that `leaf_key_hash` names the
-//! sender leaf's `signature_key`, and verifies the P-256 signature over the
-//! record's preimage under that key. It reads no key-event log and takes no
+//! sender leaf's `signature_key`, and verifies the composite signature over
+//! the record's whole §9.5.1 preimage under that key and the context string
+//! `SCP-LEAF-SIGNATURE-V1` (§9.5). It reads no key-event log and takes no
 //! resolver.
 
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{CompositePublicKey, verify};
 use scp_did::DID;
 
 use crate::context::governance::ProposalId;
-use crate::context::governance::wire::{ProposalRecord, VoteChoice, VoteRecord, leaf_key_hash};
+use crate::context::governance::wire::{
+    LeafPreimage, LeafSignature, ProposalRecord, VoteChoice, VoteRecord, leaf_key_hash,
+};
 use crate::context::tree_key::{HeldRef, LeafMaps, TreeKeyError, current_leaf_in_group};
 
 /// A vote whose signature verified under its sender leaf's key on a
@@ -36,7 +41,7 @@ pub struct VerifiedVote {
     proposal_id: ProposalId,
     voter: DID,
     vote: VoteChoice,
-    signature: [u8; 64],
+    signature: LeafSignature,
     context_id: String,
     leaf_key_hash: [u8; 32],
     expires_epoch: u64,
@@ -63,9 +68,9 @@ impl VerifiedVote {
         self.vote
     }
 
-    /// The P-256 signature under the voter's leaf key.
+    /// The composite signature under the voter's leaf key.
     #[must_use]
-    pub const fn signature(&self) -> &[u8; 64] {
+    pub const fn signature(&self) -> &LeafSignature {
         &self.signature
     }
 
@@ -101,24 +106,30 @@ impl VerifiedVote {
 }
 
 /// Checks the sender leaf and `leaf_key_hash`, and verifies `signature`
-/// over `digest` under the `signature_key` the sender leaf's entry records
-/// from the verifier's own ratchet tree.
+/// over the whole `preimage` under `SCP-LEAF-SIGNATURE-V1` and the
+/// `signature_key` the sender leaf's entry records from the verifier's own
+/// ratchet tree (`09-security-model.md` §9.5).
 fn verify_under_leaf(
     maps: &LeafMaps,
     at: HeldRef,
     signer: &str,
     record_leaf_key_hash: &[u8; 32],
-    _digest: &[u8; 32],
-    _signature: &[u8; 64],
+    preimage: &LeafPreimage,
+    signature: &LeafSignature,
 ) -> Result<(), TreeKeyError> {
     let entry = current_leaf_in_group(maps, at, signer)?;
     if leaf_key_hash(&entry.signature_key) != *record_leaf_key_hash {
         return Err(TreeKeyError::LeafKeyHashMismatch);
     }
-    // Stub — see PQ-008: the record carries a composite signature over the
-    // full preimage under `SCP-LEAF-SIGNATURE-V1`, which the 2,689-byte leaf
-    // key verifies. No 64-byte signature verifies under a composite key.
-    Err(TreeKeyError::LeafSignaturePending)
+    let key = CompositePublicKey::from_bytes(entry.signature_key.as_slice())
+        .map_err(|_| TreeKeyError::LeafKeyInvalid)?;
+    verify(
+        &key,
+        preimage.as_bytes(),
+        SignatureContext::Leaf,
+        signature.as_bytes(),
+    )
+    .map_err(|_| TreeKeyError::LeafSignatureInvalid)
 }
 
 /// Verifies `record`, a vote on `proposal_id` in `context_id`, from the MLS
@@ -136,8 +147,10 @@ fn verify_under_leaf(
 /// The [`current_leaf_in_group`] errors; then
 /// [`TreeKeyError::LeafKeyHashMismatch`],
 /// [`TreeKeyError::PreimageUnencodable`] when `context_id` exceeds the
-/// length prefix, and [`TreeKeyError::LeafSignaturePending`] for every
-/// record that passes those checks.
+/// length prefix, [`TreeKeyError::LeafKeyInvalid`] when the leaf's
+/// `signature_key` is not a composite public key, and
+/// [`TreeKeyError::LeafSignatureInvalid`] when the signature does not verify
+/// over the whole preimage under `SCP-LEAF-SIGNATURE-V1`.
 pub fn verify_vote_in_group(
     record: &VoteRecord,
     proposal_id: &ProposalId,
@@ -146,23 +159,23 @@ pub fn verify_vote_in_group(
     at: HeldRef,
     governance_epoch: u64,
 ) -> Result<VerifiedVote, TreeKeyError> {
-    let digest = record
+    let preimage = record
         .preimage(context_id, proposal_id)
-        .digest()
+        .signed_preimage()
         .map_err(|_| TreeKeyError::PreimageUnencodable)?;
     verify_under_leaf(
         maps,
         at,
         &record.voter_did.to_string(),
         &record.leaf_key_hash,
-        &digest,
+        &preimage,
         &record.signature,
     )?;
     Ok(VerifiedVote {
         proposal_id: *proposal_id,
         voter: DID::from(record.voter_did.to_string()),
         vote: record.vote,
-        signature: record.signature,
+        signature: record.signature.clone(),
         context_id: context_id.to_owned(),
         leaf_key_hash: record.leaf_key_hash,
         expires_epoch: record.expires_epoch,
@@ -188,15 +201,15 @@ pub fn verify_proposal_in_group(
     let proposal_id = preimage
         .proposal_id()
         .map_err(|_| TreeKeyError::PreimageUnencodable)?;
-    let digest = preimage
-        .digest()
+    let signed = preimage
+        .signed_preimage()
         .map_err(|_| TreeKeyError::PreimageUnencodable)?;
     verify_under_leaf(
         maps,
         at,
         &record.proposer_did.to_string(),
         &record.leaf_key_hash,
-        &digest,
+        &signed,
         &record.signature,
     )?;
     Ok(proposal_id)

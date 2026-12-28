@@ -2127,10 +2127,21 @@ mod node_list_wasm_tests {
         } \
         export function shimStorage() { \
             const m = new Map(); \
+            const r = new Map(); \
+            let held = false; \
+            const same = (a, b) => a === undefined ? b === undefined \
+                : b !== undefined && a.length === b.length && a.every((x, i) => x === b[i]); \
             return { \
                 get(k) { return m.has(k) ? m.get(k) : undefined; }, \
-                set(k, v) { m.set(k, v); }, \
-                delete(k) { m.delete(k); }, \
+                set(k, v, rev) { m.set(k, v); r.set(k, rev); }, \
+                putIf(k, expected, v, rev) { \
+                    if (!same(expected, r.get(k))) { return false; } \
+                    if (v === undefined) { m.delete(k); r.delete(k); } else { m.set(k, v); r.set(k, rev); } \
+                    return true; \
+                }, \
+                claim() { if (held) { return false; } held = true; return true; }, \
+                release() { held = false; }, \
+                delete(k) { m.delete(k); r.delete(k); }, \
                 listKeys(p) { return [...m.keys()].filter((k) => k.startsWith(p)); } \
             }; \
         } \
