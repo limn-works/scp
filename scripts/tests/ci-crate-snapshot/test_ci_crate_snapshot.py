@@ -162,6 +162,7 @@ class GitHub(http.server.ThreadingHTTPServer):
         self.parts = []
         self.position = "ahead"
         self.unreadable = "/none"
+        self.newest = "crate-snapshot-test-app"
         if archive:
             self.hold(5, archive)
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -230,7 +231,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path.startswith("/repos/o/r/actions/runs/5/artifacts?"):
             self.answer(200, json.dumps({"artifacts": []}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/4/artifacts?"):
-            uploaded = {"name": "crate-snapshot-test-app", "id": 5, "expired": False}
+            uploaded = {"name": self.server.newest, "id": 5, "expired": False}
             self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/2/artifacts?"):
             uploaded = {"name": "crate-snapshot-retired", "id": 2, "expired": False}
@@ -256,7 +257,7 @@ def run_script(server: GitHub, root: pathlib.Path, *arguments: str, ref: str = "
 
 # What `restore --background` tells ./.github/actions/rust-toolchain.
 STARTED = "TOOLCHAIN_RESTORE_STARTED=rust-toolchain.toml\n"
-EMPTY_MAP = {"main": {}, "pull request": {}}
+EMPTY_MAP = {"main": {}, "pull request": {}, "links": {}}
 
 
 class Transfer(unittest.TestCase):
@@ -299,7 +300,7 @@ class Locate(unittest.TestCase):
     def test_it_maps_each_leg_to_its_newest_live_archive(self):
         server = GitHub(None)
         answer = run_script(server, ROOT, "locate")
-        self.assertEqual(json.loads(answer.stdout), {"main": {"test-app": 5, "slow": 9}, "pull request": {}})
+        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "slow": 9}})
         # Run 3 uploaded every leg, so run 2 beside it gives nothing and no later batch is read.
         self.assertIn("/repos/o/r/actions/runs/2/artifacts?per_page=100", server.requests)
         self.assertFalse([path for path in server.requests if "/runs/109/" in path])
@@ -333,12 +334,18 @@ class Locate(unittest.TestCase):
                 self.assertEqual(json.loads(answer.stdout)["pull request"], {"test-app": 221, "slow": 212, "mac": 241})
                 self.assertIn("skipped workflow run 23", answer.stderr)
 
+    def test_a_toolchain_archive_comes_with_its_storage_url(self):
+        server = GitHub(None)
+        server.newest = "crate-snapshot-toolchain-1.2.3-Linux-X64"
+        answer = json.loads(run_script(server, ROOT, "locate").stdout)
+        self.assertEqual(answer["links"], {"toolchain-1.2.3-Linux-X64": f"{server.url}/storage/5"})
+
     def test_a_forks_pull_request_finds_only_mains(self):
         for repository in ({"full_name": "fork/r"}, None):
             server = GitHub(None)
             server.head = {"ref": "topic/x", "repo": repository}
             answer = run_script(server, ROOT, "locate", ref="refs/pull/12/merge")
-            self.assertEqual(json.loads(answer.stdout), {"main": {"test-app": 5, "slow": 9}, "pull request": {}})
+            self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "slow": 9}})
 
 
 class SaveAndRestore(unittest.TestCase):
@@ -694,7 +701,7 @@ class ScriptedLeg(unittest.TestCase):
                 "scripts/check-examples-compile.sh": "set -e\ncargo run --offline > printed\n"
                 "cargo build --offline --message-format=json > messages\n"
                 "cargo --version > version\n"
-                "wasm-opt version -o copied -O3\n",
+                "wasm-opt version -o copied -O3\nwasm-opt version -o version -O1\n",
                 "scripts/uniffi-bindgen.sh": "#!/bin/sh\nset -e\ncd tools/uniffi-bindgen\ncargo build --offline --quiet\n",
                 "ci.yml": WORKFLOW.replace("crate-snapshot\n", 'crate-snapshot\n        with: {background: "true"}\n').replace(
                     "echo ready", "cargo test --doc --offline\n          bash scripts/check-examples-compile.sh\n          ./scripts/uniffi-bindgen.sh --version"
@@ -788,6 +795,15 @@ class Toolchain(unittest.TestCase):
             with self.subTest(artifacts=artifacts):
                 self.assertIn("no archive named toolchain-1.2.3-Linux-X64", self.restore(artifacts))
                 self.assertFalse(self.home.exists())
+
+    def test_a_storage_url_in_the_map_spares_the_api_request(self):
+        artifacts = {"main": {"toolchain-1.2.3-Linux-X64": 5}, "links": {"toolchain-1.2.3-Linux-X64": f"{self.server.url}/storage/5"}}
+        self.assertIn(f"{self.NAME}: downloaded in", self.restore(json.dumps(artifacts)))
+        self.assertFalse([path for path in self.server.requests if path.startswith("/repos/")])
+
+    def test_a_storage_url_that_expired_is_asked_for_again(self):
+        artifacts = {"main": {"toolchain-1.2.3-Linux-X64": 5}, "links": {"toolchain-1.2.3-Linux-X64": f"{self.server.url}/expired"}}
+        self.assertIn(f"{self.NAME}: downloaded in", self.restore(json.dumps(artifacts)))
 
     def test_a_job_on_another_toolchain_waits_for_that_ones_archive(self):
         (self.base / "nightly.toml").write_text('[toolchain]\nchannel = "nightly-2000-01-01"\n')
