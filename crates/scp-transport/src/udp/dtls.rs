@@ -14,6 +14,7 @@
 //!
 //! See ADR-037 in `.docs/adrs/phase-2.md` for the transport binding design.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -39,9 +40,9 @@ const DTLS_RECV_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub struct ConnectedUdpSocket {
     socket: UdpSocket,
-    /// A datagram of this peer that another socket already received, which the
-    /// first read returns.
-    received: Option<Vec<u8>>,
+    /// Datagrams of this peer that another socket already received, which the
+    /// first reads return in order.
+    received: VecDeque<Vec<u8>>,
 }
 
 impl ConnectedUdpSocket {
@@ -50,25 +51,22 @@ impl ConnectedUdpSocket {
     pub const fn new(socket: UdpSocket) -> Self {
         Self {
             socket,
-            received: None,
+            received: VecDeque::new(),
         }
     }
 
-    /// Wraps a connected socket whose first read returns `datagram`, which
-    /// another socket received from the same peer.
+    /// Wraps a connected socket whose first reads return `received`, the
+    /// datagrams another socket received from the same peer.
     #[must_use]
-    pub const fn with_received(socket: UdpSocket, datagram: Vec<u8>) -> Self {
-        Self {
-            socket,
-            received: Some(datagram),
-        }
+    pub const fn with_received(socket: UdpSocket, received: VecDeque<Vec<u8>>) -> Self {
+        Self { socket, received }
     }
 }
 
 impl Read for ConnectedUdpSocket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // As `recv` does, a datagram longer than `buf` loses its tail.
-        if let Some(datagram) = self.received.take() {
+        if let Some(datagram) = self.received.pop_front() {
             return datagram.as_slice().read(buf);
         }
         self.socket.recv(buf)
@@ -161,10 +159,11 @@ impl DtlsStream {
     /// Performs a server-side DTLS accept on a connected UDP socket.
     ///
     /// The caller provides a `std::net::UdpSocket` that has been connected
-    /// to the remote client address, and `client_hello`, the datagram that
-    /// opened the session, which the listener's main socket received. The
-    /// handshake answers it at once; without it the handshake would wait for
-    /// the client to send it again. This is a blocking operation.
+    /// to the remote client address, and `received`, the client's
+    /// datagrams that the listener's main socket received: its `ClientHello`,
+    /// or the leading fragments of one. The handshake reads them first; without
+    /// them it would wait for the client to send them again. This is a blocking
+    /// operation.
     ///
     /// # Errors
     ///
@@ -172,7 +171,7 @@ impl DtlsStream {
     pub fn accept(
         ssl_ctx: &SslContext,
         socket: UdpSocket,
-        client_hello: Vec<u8>,
+        received: VecDeque<Vec<u8>>,
     ) -> Result<Self, TransportError> {
         // Set a read timeout to prevent blocking forever during handshake.
         socket
@@ -181,7 +180,7 @@ impl DtlsStream {
                 TransportError::ConnectionFailed(format!("failed to set read timeout: {e}"))
             })?;
 
-        let connected = ConnectedUdpSocket::with_received(socket, client_hello);
+        let connected = ConnectedUdpSocket::with_received(socket, received);
 
         let ssl = Ssl::new(ssl_ctx).map_err(|e| {
             TransportError::ConnectionFailed(format!("failed to create SSL object: {e}"))
@@ -317,10 +316,10 @@ impl AsyncDtlsSession {
     pub async fn accept(
         ssl_ctx: SslContext,
         socket: UdpSocket,
-        client_hello: Vec<u8>,
+        received: VecDeque<Vec<u8>>,
     ) -> Result<Self, TransportError> {
         let stream =
-            tokio::task::spawn_blocking(move || DtlsStream::accept(&ssl_ctx, socket, client_hello))
+            tokio::task::spawn_blocking(move || DtlsStream::accept(&ssl_ctx, socket, received))
                 .await
                 .map_err(|e| {
                     TransportError::ConnectionFailed(format!("DTLS accept task panicked: {e}"))
