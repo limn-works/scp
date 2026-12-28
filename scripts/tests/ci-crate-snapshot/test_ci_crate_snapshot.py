@@ -604,9 +604,9 @@ class SaveAndRestore(unittest.TestCase):
         workflow.write_text(workflow.read_text().replace("    steps:", f"{added}    steps:"))
         self.assertIn("package(s) differ", self.restore(server=self.tree_server))
 
-    def test_a_condition_on_a_step_counts(self):
+    def test_a_step_counts_with_its_condition_and_without_its_name(self):
         lines = ["    steps:", "      - name: Build", "        if: matrix.leg == 'one'", "        run: make"]
-        self.assertEqual(snapshot.deciding_lines(lines), [lines[0], *lines[2:]])
+        self.assertEqual(snapshot.deciding_lines(lines), [lines[0], "      - name:", *lines[2:]])
 
     def test_a_whole_target_directory_can_come_from_an_earlier_step(self):
         def compiled(archive):

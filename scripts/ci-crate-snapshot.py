@@ -297,10 +297,11 @@ def leg_commands(workflow: Path, name: str) -> Leg:
 def deciding_lines(job: list[str]) -> list[str]:
     """The lines of a job in ci.yml that can change what its C compilers do.
 
-    A step's `if:` can, and the job's own says only whether the job runs.
+    A step's `if:` can, and the job's own says only whether the job runs. A step's name goes
+    and its dash stays, because the dash separates its keys from the step before.
     """
-    ignored = r"\s*(#|timeout-minutes:|- name:|artifacts:|$)|    (needs|if|name|permissions):|      (actions|contents): "
-    return [line for line in job if not re.match(ignored, line)]
+    ignored = r"\s*(#|timeout-minutes:|artifacts:|$)|    (needs|if|name|permissions):|      (actions|contents): "
+    return [re.sub(r"^(\s*- name:).*", r"\1", line) for line in job if not re.match(ignored, line)]
 
 
 def surroundings(workflow: Path, job: str, blobs: dict[str, str]) -> dict[str, object]:
