@@ -7867,13 +7867,10 @@ jobs:
           sparse-checkout: |
             .github
             scripts
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      # Pinned to a compatible range so a breaking upstream release cannot red
-      # one required status check, matching a pytest pin in source-checks.
-      - run: pip install --require-hashes -r .github/requirements/pyyaml.txt
+      # Every run ends with this job, so it uses the runner image's own Python. In merge-queue
+      # runs 52228818706 and 52228562333 toolcache-setup took 3 and 13 s here.
+      - name: Install PyYAML when the runner image has none
+        run: python3 -c 'import yaml' || pip install --require-hashes -r .github/requirements/pyyaml.txt
       - name: Check job results
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
