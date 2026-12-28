@@ -59,9 +59,33 @@ env:
   PYO3_PYTHON: python3.12
 
 jobs:
+  # One queue commit in five changes nothing the legs compile, and `main`'s archives stay good
+  # for it. Compiling them again took 187 runner minutes beside the queue's own jobs. A path
+  # missing below costs time only: cargo rebuilds what an older archive lacks.
+  changed:
+    name: See whether any leg's compile changed
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      compiles: ${{ steps.diff.outputs.compiles }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - id: diff
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          git fetch --quiet --depth=1 origin "$BASE"
+          changed="$(git diff --name-only "$BASE" HEAD -- crates scaffolds templates .cargo Cargo.toml Cargo.lock \
+            .clippy.toml rust-toolchain.toml .github/ci-nightly .github/workflows/ci.yml \
+            .github/workflows/crate-snapshot.yml scripts/ci-crate-snapshot.py)"
+          echo "${changed:-no leg compiles anything this commit changes}"
+          echo "compiles=$([ -n "$changed" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
   snapshot:
     name: Snapshot ${{ matrix.name }}
-    if: github.event_name == 'merge_group'
+    needs: changed
+    if: needs.changed.outputs.compiles != 'false'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     # GitHub runs 50 macOS jobs at once for the organization, and up to five queue entries
@@ -248,7 +272,8 @@ jobs:
   # the 8 to 10 s rustup takes. clippy is in it so that one archive serves all of them.
   toolchain:
     name: Snapshot the toolchain (${{ matrix.os }}, ${{ matrix.toolchain-file }})
-    if: github.event_name == 'merge_group'
+    needs: changed
+    if: needs.changed.outputs.compiles != 'false'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -287,7 +312,8 @@ jobs:
   # Apart from `snapshot` because its cache key holds RUSTFLAGS, which only a job's `env:` may set.
   python-wheel-build:
     name: Snapshot ${{ matrix.name }}
-    if: github.event_name == 'merge_group'
+    needs: changed
+    if: needs.changed.outputs.compiles != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -331,7 +357,8 @@ jobs:
 
   standalone-crates:
     name: Snapshot ${{ matrix.name }}
-    if: github.event_name == 'merge_group'
+    needs: changed
+    if: needs.changed.outputs.compiles != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -369,7 +396,8 @@ jobs:
 
   native-c-windows:
     name: Snapshot native-c-windows
-    if: github.event_name == 'merge_group'
+    needs: changed
+    if: needs.changed.outputs.compiles != 'false'
     runs-on: windows-latest
     timeout-minutes: 20
     # Takes over ten minutes, so a newer queue commit waits for the one that is running.
@@ -407,7 +435,8 @@ jobs:
 
   native-c-universal2:
     name: Snapshot native-c-universal2
-    if: github.event_name == 'merge_group'
+    needs: changed
+    if: needs.changed.outputs.compiles != 'false'
     runs-on: macos-latest
     timeout-minutes: 20
     # Takes over ten minutes, so a newer queue commit waits for the one that is running.
