@@ -4526,9 +4526,9 @@ jobs:
   #     (`hashFiles` hashes contents alone, so a renamed file changes no file hash),
   #     the runner image name and build (`ImageVersion` changes whenever any
   #     preinstalled package on the image changes), and the versions of the tools
-  #     the build runs outside cargo: Python and maturin for the PyO3 jobs, glibc,
-  #     the C compiler and the libssl-dev package on Linux, and Xcode and its macOS
-  #     SDK on macOS.
+  #     the build runs outside cargo: Python and maturin where a job runs maturin,
+  #     glibc, the C compiler and the libssl-dev package. The two jobs that compile for
+  #     macOS list scripts/apple-cross, which holds their C compiler's version, instead.
   #
   #     The digest leaves out whole-line comments and blank lines in the job and in
   #     the `env:` block. The `env:` range runs to `jobs:` across the cache comments
@@ -4800,9 +4800,9 @@ jobs:
       - uses: ./.github/actions/crate-snapshot-save
         if: steps.artifact-cache.outputs.cache-hit != 'true'
 
-  # The four macOS bridge jobs (xcframework, pyo3-module-macos, swift-build-test and
-  # bridge-parity-swift) run on `rust` in a pull request as well as in the merge queue.
-  # The queue then skips them when the pull request's green run tested the same files, and
+  # The four jobs of the macOS bridges (xcframework and pyo3-module-macos, which compile on
+  # Linux, and swift-build-test and bridge-parity-swift, which run on a Mac) run on `rust`
+  # in a pull request as well as in the merge queue. The queue then skips them when the pull request's green run tested the same files, and
   # otherwise starts from the crates that run compiled. While they ran for a Rust change
   # in the queue alone, they were the last jobs of nearly every queue run: 4:00 in run
   # 52188393320, whose other jobs ended at 64 s. On a push to `main` the two producers

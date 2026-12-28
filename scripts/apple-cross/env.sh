@@ -10,5 +10,8 @@ export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$apple_cross/no-linker"
 export SDKROOT="$apple_cross"
 # The build script of libsqlite3-sys picks CommonCrypto only on a Mac, so this names it.
 # The second flag leaves out the copy of SQLCipher's log that goes to os_log.
-export CFLAGS_aarch64_apple_darwin="-DSQLCIPHER_CRYPTO_CC -DSQLCIPHER_OMIT_LOG_DEVICE"
-unset apple_cross
+# The last flag is read by no C file. Cargo compares this variable and never the files of
+# this directory, so their digest in it is what makes an edit here compile the C code again.
+apple_cross_digest="$(cat "$apple_cross/zig.py" "$apple_cross"/include/*/*.h | sha256sum | cut -c1-16)"
+export CFLAGS_aarch64_apple_darwin="-DSQLCIPHER_CRYPTO_CC -DSQLCIPHER_OMIT_LOG_DEVICE -DSCP_APPLE_CROSS=0x$apple_cross_digest"
+unset apple_cross apple_cross_digest

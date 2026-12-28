@@ -2,15 +2,17 @@
 """Compile a C file for Apple silicon on a Linux x64 machine: `cc` and `ar` for cargo build scripts.
 
 bindings/swift/build-xcframework.sh points CC, AR and the linker for aarch64-apple-darwin at
-the links beside this file, and each does what its name says. The C code of `ring` and SQLCipher is all they compile, and only in
-a job that restored neither, so the first call fetches zig and no other job pays for it.
+the links beside this file, and each does what its name says. The C code of `ring` and
+SQLCipher is all they compile, and only in a job that restored neither, so the first call
+fetches zig and no other job pays for it.
 zig carries the open-source headers of macOS. The `include` directory beside this file
 holds the two SQLCipher also reads that zig lacks.
 
 Nothing here links, so no Apple library or SDK is needed: the Mac that runs the Swift tests
-links the archive with Apple's own linker. One dependency, z-base-32, also declares a dylib
-that nothing loads, and `no-linker` writes a line of text in its place. The XCFramework a release ships is compiled on a
-Mac from start to finish and never reaches this file.
+links the archive with Apple's own linker. Two dependencies, z-base-32 and redb, also declare
+a dylib that nothing loads, and `no-linker` writes a line of text in place of each. The
+XCFramework a release ships is compiled on a Mac from start to finish and never reaches
+this file.
 """
 
 from __future__ import annotations

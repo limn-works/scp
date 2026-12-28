@@ -140,8 +140,8 @@ run_case() {
     if [ "${STUB_SYSTEM:-}" = Linux ]; then
         bindings="$SWIFT_BINDINGS"
         tool_runs=2
-        mkdir -p "$repo/scripts/apple-cross" "$repo/$(dirname "$SWIFT_BINDINGS")"
-        cp "$REPO_ROOT/scripts/apple-cross/env.sh" "$repo/scripts/apple-cross/env.sh"
+        mkdir -p "$repo/scripts" "$repo/$(dirname "$SWIFT_BINDINGS")"
+        cp -R "$REPO_ROOT/scripts/apple-cross" "$repo/scripts/apple-cross"
     fi
     if [ "$script" = "$KOTLIN" ] || [ "$tool_runs" -eq 2 ]; then
         generates=true

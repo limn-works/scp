@@ -38,6 +38,19 @@ env:
   GIT_HTTP_LOW_SPEED_TIME: "15"
 
 jobs:
+  # ci.yml compiles the bridge library on Linux, and a developer or a release compiles it on
+  # a Mac, through commands of bindings/swift/build-xcframework.sh no other job runs.
+  mac-library:
+    name: Build the bridge library on a Mac
+    if: github.event_name != 'workflow_run'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/cargo-fetch
+      - name: Build the XCFramework and its Swift bindings
+        run: bindings/swift/build-xcframework.sh --dev --profile ci-bridge
   # Keeps a push that changed nothing here from taking two macOS runners to find that out.
   changed:
     name: Find out whether the Swift sources changed
