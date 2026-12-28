@@ -610,7 +610,7 @@ def pull_request_archives() -> dict[str, int]:
         return {}
     branch = urllib.parse.quote(head["ref"], safe="")
     query = f"runs?branch={branch}&event=pull_request&per_page={PULL_REQUEST_RUNS_SEARCHED}"
-    # crate-snapshot.yml compiles for a pull request what ci.yml compiles only in the queue.
+    # crate-snapshot.yml may run on a pull request too, for a leg ci.yml does not archive.
     paths = [f"/actions/workflows/{workflow}/{query}" for workflow in ("ci.yml", "crate-snapshot.yml")]
     with concurrent.futures.ThreadPoolExecutor() as pool:
         runs = [run for listed in pool.map(get, paths) for run in listed["workflow_runs"]]
