@@ -530,7 +530,7 @@ fn extension_carries_vector_80_key_positions_hash() -> TestResult {
     use crate::context::governance::GovernanceModelConfig;
     use crate::context::params::{CeilingPolicy, ContextMode};
     use crate::context::roles::CapabilityCeiling;
-    use crate::context::{ScpContextExtension, ScpContextGenesis};
+    use crate::context::{ActorContextExtension, ScpContextGenesis};
 
     let label = "**`key_positions_hash` over three positions.**";
     let printed = block_value(label, "key_positions_hash = SHA-256(JCS(positions)):")?;
@@ -539,7 +539,7 @@ fn extension_carries_vector_80_key_positions_hash() -> TestResult {
         position_line(label, "contested")?,
         position_line(label, "linear")?,
     ]);
-    let extension = ScpContextExtension::for_root(ScpContextGenesis {
+    let extension = ActorContextExtension::for_root(ScpContextGenesis {
         context_id: "ctx:vector-80".to_owned(),
         creator_did: scp_did::DID::from("did:dht:z6MkVector80".to_owned()),
         creation_timestamp_secs: 1_700_000_000,
@@ -562,7 +562,7 @@ fn extension_carries_vector_80_key_positions_hash() -> TestResult {
         Value::String(printed.trim_start_matches("0x").to_owned())
     );
     assert_eq!(
-        ScpContextExtension::from_canonical_bytes(&bytes)?,
+        ActorContextExtension::from_canonical_bytes(&bytes)?,
         extension
     );
     Ok(())

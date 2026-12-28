@@ -4787,6 +4787,61 @@ def parse_node_list_frame(frame: bytes) -> dict:
     }
 
 
+def emit_child_extension(close: dict) -> None:
+    """Vector 156, a child context's `0xFF02` extension (`05-contexts.md`
+    §5.12.3.5 `parents` row, §5.13.3 rule 5): the child's `c` is Vector
+    111's with a `parents` member naming two parents, Vector 111's context
+    and a second one, and `parent_governance_hash` is SHA-256 of that
+    member's RFC 8785 form. The extension is Vector 111's with the four
+    members the child's genesis sets, `context_id`, `genesis_hash`,
+    `parent_context_ids` and `parent_governance_hash`; every other member
+    keeps Vector 111's value, so the vector pins rule 5 and the encoding,
+    not a founding region."""
+    section("§25.37 Vector 156 a child context's 0xFF02 extension")
+    parent_ids = [
+        vector_101_genesis()["context_id"],
+        "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", fixture_digest("second parent genesis")).hex(),
+    ]
+    config = {
+        "can_close_child": False,
+        "can_evict_members": False,
+        "can_restrict_ceiling": False,
+        "on_sever": "preserve_membership",
+        "requires_approval_for": [],
+    }
+    # General rule 7 orders the member by each element's RFC 8785 bytes.
+    parents = sorted(
+        ({"config": config, "context_id": p} for p in parent_ids), key=jcs
+    )
+    params = genesis_params()
+    params["parents"] = parents
+    c_child = jcs(params)
+    assert jcs(json.loads(c_child)) == c_child
+    parents_bytes = jcs(parents)
+    assert parents_bytes == jcs(json.loads(c_child)["parents"])
+    parent_governance_hash = sha256(parents_bytes)
+    genesis_rest = genesis_rest_with(sha256(c_child))
+    set_digest = sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", genesis_operator_set())
+    rest_digest = sha256(b"SCP-CONTEXT-GENESIS-REST-V1:", genesis_rest)
+    genesis_hash = sha256(b"SCP-CONTEXT-GENESIS-V2:", set_digest, rest_digest)
+    context_id = "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", genesis_hash).hex()
+    extension = dict(close["extension"])
+    extension["context_id"] = context_id
+    extension["genesis_hash"] = genesis_hash.hex()
+    extension["parent_context_ids"] = sorted(parent_ids, key=str.encode)
+    extension["parent_governance_hash"] = parent_governance_hash.hex()
+    assert len(extension) == 24
+    extension_bytes = jcs(extension)
+    emit("vector_156.parents", parents_bytes.decode())
+    emit_hex("vector_156.params_hash", sha256(c_child))
+    emit_hex("vector_156.genesis_hash", genesis_hash)
+    emit("vector_156.context_id", context_id)
+    emit_hex("vector_156.parent_governance_hash", parent_governance_hash)
+    emit("vector_156.extension_len", len(extension_bytes))
+    emit("vector_156.extension", extension_bytes.decode())
+    emit_hex("vector_156.extension_sha256", sha256(extension_bytes))
+
+
 def emit_node_list() -> None:
     """Vector 49, a node-list record (`09-security-model.md` §9.6.3) and its
     `0x06` frame (§9.10.12). Vector 101's context is the node-list context:
@@ -5269,6 +5324,7 @@ def emit_founding_region_and_close() -> dict:
         "baseline_fields": fields,
         "baseline_frame": honest_frame,
         "baseline_digest": honest_digest,
+        "extension": extension,
     }
 
 
@@ -7270,6 +7326,7 @@ def main() -> int:
     emit_context_leaf_commits()
     emit_child_params()
     close = emit_founding_region_and_close()
+    emit_child_extension(close)
     emit_node_list()
     emit_context_leaf_leaf()
     emit_join_key_and_carrier()

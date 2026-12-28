@@ -46,8 +46,8 @@ use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::KeyResolver;
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::context::{
-    ActorInvitationBundle, CeilingPolicy, ContextMode, ContextParams, InvitationKeyMaterial,
-    ScpContextExtension,
+    ActorContextExtension, ActorInvitationBundle, CeilingPolicy, ContextMode, ContextParams,
+    InvitationKeyMaterial,
 };
 use scp_protocol::crypto::envelope_seal::hpke_seal_invitation;
 use scp_protocol::crypto::hpke::p256::P256Point;
@@ -280,11 +280,11 @@ fn joiner_params() -> ContextParams {
 /// (`builder::create_context` → `create_mls_group_with_context`) does — so a
 /// group created with this extension and a matching-`params` join verifies, and
 /// a divergent join is refused (spec §5.13.3, FFI-02).
-fn honest_ext(context_id: &str, params: &ContextParams) -> ScpContextExtension {
+fn honest_ext(context_id: &str, params: &ContextParams) -> ActorContextExtension {
     // The honest creator committed into the group's `0xFF02` extension is
     // `ALICE_DID` (rule 8) — the same DID the honest bundle carries as
     // `creator_did`, so the join's creator binding passes.
-    ScpContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
+    ActorContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
         context_id: context_id.to_owned(),
         creator_did: DID::from(ALICE_DID),
         creation_timestamp_secs: FIXTURE_T0,
@@ -2531,7 +2531,7 @@ async fn assert_join_refuses_creator_extension(
 /// `IntegerBound::Exact` because the extension's own writer refuses a value
 /// above 2^53 − 1, which is what a test of that bound needs to present.
 fn extension_bytes_with_t0(seed: u8, t0: u64) -> Vec<u8> {
-    let ext = ScpContextExtension {
+    let ext = ActorContextExtension {
         creation_timestamp_secs: t0,
         ..honest_ext(&ctx_hex(seed), &joiner_params())
     };

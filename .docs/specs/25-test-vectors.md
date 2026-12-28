@@ -3363,6 +3363,45 @@ Baseline frame body: 3061 bytes, SHA-256
   0x19c8274d363f52fe69412c74ee56669870c634235d11dbfdab2f6ab8c9f6160b
 ```
 
+### Vector 156: a child context's extension
+
+A child of Vector 111's context and of a second context whose identifier is `"ctx-"` ‖ lowercase hex of SHA-256(`"SCP-CONTEXT-ID-V1:"` ‖ SHA-256(`"SCP test vector second parent genesis"`)) (`05-contexts.md` §5.12.3.5 `parents` row, §5.13.3 rule 5). The child's `c` is Vector 111's `c` with this `parents` member, the two parents in the order of general rule 7, each with the one `ParentGovernanceConfig` context creation accepts (473 bytes):
+
+```
+  [{"config":{"can_close_child":false,"can_evict_members":false,"can_restrict_ceiling":false,"on_sever":"preserve_membership","req
+  uires_approval_for":[]},"context_id":"ctx-2dd43cdeca7275f33b63f803002cf0b690c0afc37f34c088c4ec69fdced1d9bd"},{"config":{"can_clo
+  se_child":false,"can_evict_members":false,"can_restrict_ceiling":false,"on_sever":"preserve_membership","requires_approval_for":
+  []},"context_id":"ctx-5ae1572dc9d176482e8c88ef84579bbc2497746219cf643ba08ccd4a4d643928"}]
+parent_governance_hash = SHA-256(parents):
+  0x35a141c0e390ee867482f3f6bbc4a807c4db051907b5c9fd90dfc0ab8ae4d74d
+```
+
+The child's genesis record is Vector 101's with `params_hash` SHA-256 of the child's `c`:
+
+```
+params_hash:  0xe2b23971fa2b6ade8cfdc2ef625c31d08382bc2c94ed3882bc2fdb95b6f2de67
+genesis_hash: 0xfe763f60f325f17171478134d3af5fdecfee8570f479897b99b9bd8afccc412f
+context_id:   ctx-4f5e593b9bcf76d87b2d81cf5335b9bcfefb3f4730cf8442961fddff89b99096
+```
+
+The child's extension is Vector 111's epoch-1 extension with the four members the child's genesis sets, `context_id`, `genesis_hash`, `parent_context_ids` and `parent_governance_hash`; every other member keeps Vector 111's value, so the vector pins rule 5 and the encoding, not a founding region. In RFC 8785 form (1500 bytes):
+
+```
+  {"binding_epoch":0,"ceiling_hash":"2ddd60c2802b38ab8df9b4d931884a88014ac8dae4a4ee3b134577bda7dd3b79","ceiling_policy":0,"context
+  _id":"ctx-4f5e593b9bcf76d87b2d81cf5335b9bcfefb3f4730cf8442961fddff89b99096","context_leaf_index":0,"context_leaf_key":"03c687784
+  28c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e","context_mode":0,"context_update_run":0,"creation_timestamp_secs":170
+  0000000,"creator_did":"scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq","economic_policy_hash":"74234e98afe7498fb5daf1f
+  36ac2d78acc339464f950703b8c019892f982b90b","genesis_hash":"fe763f60f325f17171478134d3af5fdecfee8570f479897b99b9bd8afccc412f","go
+  vernance_actor":null,"governance_epoch":0,"governance_policy_hash":"c7c7eb6c74707da2fbac54a4aaed6cffa852e796d455ca7557bf427d2d53
+  feb5","governance_state_hash":"5fc141b6d2d60148017f1c06f3fd5fa2296e24d0c67c75773bd32d49bc869a19","join_key_hash":"4750d291653b40
+  8c99b4756f40259f135136235180855a9ddfa181252f734b0c","key_positions_hash":"900f94a039fc9a7fa2e267e68d3a40b4137a44f74663e83a549925
+  bcdad89c2b","log_head_hash":"ab7c879624a63555d4939ef7f7f20a0ca360530fe52fe7b1911f1696d8c50680","operator_set_hash":"a453528c7f90
+  c94a6cc41360df89c14fdf258c2b8880c0042efa83b2cd793e89","parent_context_ids":["ctx-2dd43cdeca7275f33b63f803002cf0b690c0afc37f34c08
+  8c4ec69fdced1d9bd","ctx-5ae1572dc9d176482e8c88ef84579bbc2497746219cf643ba08ccd4a4d643928"],"parent_governance_hash":"35a141c0e39
+  0ee867482f3f6bbc4a807c4db051907b5c9fd90dfc0ab8ae4d74d","promotion_policy":0,"ttl_secs":3600}
+SHA-256: 0x5246e269b85deb30df452534d93d4a743f30c00741521a8d3831d7f641f520a4
+```
+
 ### Vector 112: a close notice
 
 Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key the first 16 bytes of SHA-256(`SCP test vector governance leaf key`) in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The notice travels in one blob, so it is sealed as `0x00 ‖ notice` (`05-contexts.md` §5.16.7, "Records larger than one blob"), and the replay reads the notice after that form byte. The seal's salt is the fixture "close notice seal salt". A notice longer than one blob seals each chunk under CLOSE-CHUNK (`SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1`); the vector pins that label with its seal key under the salt fixture "close notice chunk seal salt". The block body and the chain entry are printed in full, so an implementation rebuilds the item from them and the fixtures.

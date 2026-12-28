@@ -50,14 +50,14 @@ pub(super) async fn custody_signer()
     Ok((signer, public_key))
 }
 
-pub(super) fn context_extension() -> Result<ScpContextExtension, Box<dyn std::error::Error>> {
+pub(super) fn context_extension() -> Result<ActorContextExtension, Box<dyn std::error::Error>> {
     let governance = GovernanceModelConfig::Threshold {
         signers: vec![DID::from("did:dht:z6MkAlice".to_owned())],
         threshold: 1,
         voting_window_secs: 86_400,
     };
     let ceiling = CapabilityCeiling::new([Capability::MessagesRead]);
-    Ok(ScpContextExtension::for_root(ScpContextGenesis {
+    Ok(ActorContextExtension::for_root(ScpContextGenesis {
         context_id: "ctx:attested-mint".to_owned(),
         creator_did: DID::from("did:dht:z6MkAlice".to_owned()),
         creation_timestamp_secs: NOW,

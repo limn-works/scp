@@ -491,7 +491,7 @@ pub(crate) fn admit_staged_commit(
 /// Rule 11, genesis half (`05-contexts.md` §5.13.3): the group context a
 /// Commit produces, `proposed`, keeps the `0xFF02` extension of `current`
 /// and every genesis field of it, which
-/// [`ScpContextExtension::verify_genesis_fields_unchanged`](scp_protocol::context::ScpContextExtension::verify_genesis_fields_unchanged)
+/// [`ActorContextExtension::verify_genesis_fields_unchanged`](scp_protocol::context::ActorContextExtension::verify_genesis_fields_unchanged)
 /// names. A Commit with no `GroupContextExtensions` proposal produces the
 /// extensions it started from, so it passes without a decode: the joiner's
 /// binding check, not each later Commit, refuses a group whose `0xFF02` it

@@ -9,9 +9,8 @@
 /// rules 1 and 11).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ContextExtensionRefusal {
-    /// The `0xFF02` extension does not decode as an
-    /// [`scp_protocol::context::ScpContextExtension`] (rule 1 and
-    /// "Serialization").
+    /// The `0xFF02` extension does not decode as the extension type its
+    /// reader takes (rule 1 and "Serialization").
     #[error("the 0xFF02 extension does not decode: {0}")]
     Undecodable(scp_protocol::context::ScpContextBindingError),
     /// The proposal changes a genesis field of the `0xFF02` extension
@@ -26,6 +25,11 @@ pub enum ContextExtensionRefusal {
     /// context extension type of a known rule set (rule 11).
     #[error("the Commit's group context extensions are refused: {0}")]
     GroupContextExtensions(scp_protocol::context::GroupContextRefusal),
+    /// The proposal's `0xFF02` extension commits a running-context member
+    /// other than rule 11 derives (§5.13.3 rule 11, §5.16.3 "Reserved
+    /// fields").
+    #[error("the Commit's running-context fields are refused: {0}")]
+    RunningFields(scp_protocol::context::RunningFieldError),
 }
 
 /// Errors produced by MLS group lifecycle operations.

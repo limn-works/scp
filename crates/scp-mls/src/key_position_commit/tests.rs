@@ -44,7 +44,7 @@ use scp_protocol::context::outlets::OutletRegistrationPolicy;
 use scp_protocol::context::params::{CeilingPolicy, ContextMode, MemoryScope};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::context::{
-    SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextExtension, ScpContextGenesis,
+    ActorContextExtension, SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextGenesis,
 };
 use scp_protocol::envelope::outer::BlobTtl;
 use scp_protocol::node::key_events::{
@@ -88,11 +88,11 @@ fn wrapping_key(name: &str) -> TestResult<[u8; 65]> {
 }
 
 /// The `0xFF02` extension the groups are founded on: a root context.
-fn founding_extension() -> TestResult<ScpContextExtension> {
+fn founding_extension() -> TestResult<ActorContextExtension> {
     let ceiling = ceiling();
     let positions = KeyPositions::default();
     let governance = admin_policy();
-    Ok(ScpContextExtension::for_root(genesis(
+    Ok(ActorContextExtension::for_root(genesis(
         &governance,
         &ceiling,
         &positions,
@@ -149,7 +149,7 @@ fn founded() -> TestResult<ScpMlsGroup> {
 }
 
 /// A context group on `extension`, as `create_group_with_context` founds it.
-fn founded_on(extension: &ScpContextExtension) -> TestResult<ScpMlsGroup> {
+fn founded_on(extension: &ActorContextExtension) -> TestResult<ScpMlsGroup> {
     Ok(create_group_with_context(
         &cred("alice")?,
         &wrapping_key("alice")?,
@@ -167,7 +167,7 @@ fn group_of(size: u32) -> TestResult<Group> {
 }
 
 /// [`group_of`] on `extension`.
-fn group_on(size: u32, extension: &ScpContextExtension) -> TestResult<Group> {
+fn group_on(size: u32, extension: &ActorContextExtension) -> TestResult<Group> {
     let mut committer = founded_on(extension)?;
     let mut joiners = Vec::new();
     let mut key_packages: Vec<KeyPackage> = Vec::new();
@@ -338,7 +338,7 @@ fn small_frames(n: u8, first_tag: u8) -> TestResult<Vec<Vec<u8>>> {
 /// The `0xFF02` data of `extensions` replaced by `extension`'s.
 fn with_extension(
     extensions: &Extensions<GroupContext>,
-    extension: &ScpContextExtension,
+    extension: &ActorContextExtension,
 ) -> TestResult<Extensions<GroupContext>> {
     let mut replaced = extensions.clone();
     replaced.add_or_replace(Extension::Unknown(
@@ -364,7 +364,7 @@ struct Committer {
     governance: GovernanceState,
     tree: EpochTree,
     extensions: Extensions<GroupContext>,
-    extension: ScpContextExtension,
+    extension: ActorContextExtension,
     sending_epoch: u64,
     last_derived: RefCell<Vec<KeyPositionRecordedPayload>>,
 }
@@ -430,7 +430,7 @@ impl Committer {
             BlockLeaves::Derived => recorded.iter().map(|leaf| leaf.encode().to_vec()).collect(),
             BlockLeaves::Largest => vec![signed_largest_leaf()?; n],
         };
-        let extension = ScpContextExtension {
+        let extension = ActorContextExtension {
             key_positions_hash: merged.hash(),
             ..self.extension.clone()
         };
@@ -690,7 +690,7 @@ fn worst_case_key_position_commit_fits_the_blob() -> TestResult {
     let ceiling = ceiling();
     let no_positions = KeyPositions::default();
     let governance = admin_policy();
-    let child = ScpContextExtension::for_child(
+    let child = ActorContextExtension::for_child(
         genesis(&governance, &ceiling, &no_positions),
         vec![
             format!("ctx-{}", "70".repeat(32)),
@@ -1438,11 +1438,11 @@ const FOUNDED_TTL_SECS: u64 = 3_600;
 
 /// A root `0xFF02` extension committing a `ttl` of [`FOUNDED_TTL_SECS`] and
 /// `promotion_policy` 1.
-fn ttl_founding_extension() -> TestResult<ScpContextExtension> {
+fn ttl_founding_extension() -> TestResult<ActorContextExtension> {
     let ceiling = ceiling();
     let positions = KeyPositions::default();
     let governance = admin_policy();
-    Ok(ScpContextExtension::for_root(ScpContextGenesis {
+    Ok(ActorContextExtension::for_root(ScpContextGenesis {
         ttl: Some(std::time::Duration::from_secs(FOUNDED_TTL_SECS)),
         promotion_policy: scp_protocol::context::params::PromotionPolicy::Promotable,
         ..genesis(&governance, &ceiling, &positions)
