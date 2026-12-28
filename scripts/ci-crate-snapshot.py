@@ -191,6 +191,8 @@ def compile_only(line: str) -> list[str] | None:
         # `build` also bundles, which needs the package's dependencies.
         return ["bun", "run", match[1] and "build:wasm:test" or "build:wasm"]
     if re.match(r"\s*(maturin (build|develop)|bash scripts/(check-standalone-crates|check-examples-compile)\.sh|bindings/swift/build-xcframework\.sh)(\s|$)", line):
+        if "${{" in line:
+            raise SystemExit(f"::error::cannot resolve the expression in `{line.strip()}`")
         return shlex.split(line, comments=True)
     if not re.match(r"\s*cargo\s", line):
         return None
@@ -259,7 +261,7 @@ def leg_commands(workflow: Path, name: str) -> Leg:
                 variables = {**(job.get("env") or {}), **(step.get("env") or {})}
                 # A value GitHub computes cannot be known here, and no compile command reads one.
                 environment = tuple((key, str(value)) for key, value in variables.items() if "${{" not in str(value))
-                for line in reader.join_continuations(str(step["run"])).splitlines():
+                for line in reader.join_continuations(reader.substitute_matrix(str(step["run"]), leg)).splitlines():
                     words = compile_only(line)
                     if words and words[:2] == ["bun", "run"]:
                         # Another package's `build` compiles no wasm and has no such script.

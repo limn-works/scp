@@ -110,6 +110,8 @@ class CompileOnly(unittest.TestCase):
     def test_an_unresolved_variable_is_refused(self):
         with self.assertRaises(SystemExit):
             snapshot.compile_only('cargo build --features "${FEATURES}"')
+        with self.assertRaises(SystemExit):
+            snapshot.compile_only("maturin build -i python${{ matrix.python }}")
 
 
 class Unchanged(unittest.TestCase):
@@ -939,6 +941,10 @@ class Workflows(unittest.TestCase):
         for row in self.rows:
             with self.subTest(name=row["name"]):
                 self.assertTrue(snapshot.leg_commands(CI, row["name"]).commands)
+
+    def test_a_command_names_the_matrix_value_of_its_leg(self):
+        (command,) = snapshot.leg_commands(CI, "python-wheel-build-3.10").commands
+        self.assertEqual(command.argv, ["maturin", "build", "--out", "dist", "-i", "python3.10", "--locked"])
 
     def test_a_package_without_the_wasm_script_adds_no_command(self):
         commands = snapshot.leg_commands(CI, "scaffold-typescript-web-check").commands
