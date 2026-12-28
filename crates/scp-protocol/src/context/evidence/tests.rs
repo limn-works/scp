@@ -78,7 +78,9 @@ fn bh() -> Vec<u8> {
 }
 
 fn framed(tag: u8, fields: &[&[u8]]) -> TestResult<Vec<u8>> {
-    let mut out = vec![tag];
+    let length = fields.iter().map(|field| 4 + field.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(1 + length);
+    out.push(tag);
     for field in fields {
         out.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
         out.extend_from_slice(field);
@@ -332,7 +334,7 @@ fn founding_start_record_may_be_empty_only_under_the_second_condition() -> TestR
     ] {
         let bytes = framed(0x04, &[b"g", b"c", si, se, &bh, &first_v])?;
         assert_eq!(Evidence::decode(&bytes), Err(expected));
-        assert_eq!(founding_head_fields(&bytes), Err(expected));
+        assert_eq!(evidence_head_fields(&bytes), Err(expected));
         assert_eq!(
             build(si, se, FoundingCondition::FoundingRegion),
             Err(expected)
@@ -340,7 +342,7 @@ fn founding_start_record_may_be_empty_only_under_the_second_condition() -> TestR
     }
     let bytes = framed(0x04, &[b"g", b"c", b"", b"", &bh, &second_v])?;
     assert!(Evidence::decode(&bytes).is_ok());
-    assert!(founding_head_fields(&bytes).is_ok());
+    assert!(evidence_head_fields(&bytes).is_ok());
     assert!(build(b"", b"", second).is_ok());
     Ok(())
 }
@@ -374,7 +376,7 @@ fn evidence_refuses_each_chain_entry_the_decoder_refuses() -> TestResult {
             );
         }
         assert_eq!(
-            founding_head_fields(&founding),
+            evidence_head_fields(&founding),
             Err(EvidenceError::MalformedChainEntry)
         );
         assert_eq!(
@@ -567,31 +569,70 @@ fn every_accepted_evidence_reencodes() -> TestResult {
     Ok(())
 }
 
-/// The carrier's borrowed read of founding evidence applies the rules
-/// `decode` applies and returns `A`; other tags give `None`.
+/// The carrier's borrowed read of evidence applies the rules `decode`
+/// applies and returns each carried row's `A`, `tag` first: drop's `tag`,
+/// `r`, `e`, observation's `tag`, `e`, founding's `tag`, `g`, `c`, `si`,
+/// `se`, `bh`; an equivocation's `A` is not read, and one byte past the last
+/// field, an unknown tag and no bytes are refused.
 #[test]
-fn founding_head_fields_borrows_a_and_applies_the_reader_rules() -> TestResult {
+fn evidence_head_fields_borrows_a_and_applies_the_reader_rules() -> TestResult {
     let [equivocation, drop, observation, founding] = one_of_each_tag()?;
-    let se = chain_entry("equivocation item b", 2)?;
-    let bh = bh();
+    let e2 = chain_entry("equivocation item b", 2)?;
+    let (r, bh) = (receipt_body(2), bh());
     assert_eq!(
-        founding_head_fields(&founding)?,
-        Some([&[FOUNDING_TAG][..], b"g", b"c", b"si", &se[..], &bh[..]])
+        evidence_head_fields(&founding)?,
+        EvidenceHead::Founding([&[FOUNDING_TAG][..], b"g", b"c", b"si", &e2[..], &bh[..]])
     );
-    for other in [equivocation, drop, observation] {
-        assert_eq!(founding_head_fields(&other)?, None);
+    assert_eq!(
+        evidence_head_fields(&drop)?,
+        EvidenceHead::Drop([&[DROP_TAG][..], &r[..], &e2[..]])
+    );
+    assert_eq!(
+        evidence_head_fields(&observation)?,
+        EvidenceHead::Observation([&[OBSERVATION_TAG][..], &e2[..]])
+    );
+    assert_eq!(
+        evidence_head_fields(&equivocation)?,
+        EvidenceHead::Equivocation
+    );
+    for valid in [drop, observation, founding] {
+        let mut trailing = valid;
+        trailing.push(0);
+        assert_eq!(
+            evidence_head_fields(&trailing),
+            Err(EvidenceError::TrailingBytes(1))
+        );
     }
-    let mut trailing = founding;
-    trailing.push(0);
     assert_eq!(
-        founding_head_fields(&trailing),
-        Err(EvidenceError::TrailingBytes(1))
-    );
-    assert_eq!(
-        founding_head_fields(&[0x05]),
+        evidence_head_fields(&[0x05]),
         Err(EvidenceError::UnknownTag(0x05))
     );
-    assert_eq!(founding_head_fields(&[]), Err(EvidenceError::Empty));
+    assert_eq!(evidence_head_fields(&[]), Err(EvidenceError::Empty));
+    Ok(())
+}
+
+/// The head fields and the encoding of drop and observation evidence are
+/// the ones `decode` reads: `encode` round-trips through `decode`, and
+/// `head_fields` equals the borrowed read of the encoding.
+#[test]
+fn drop_and_observation_encode_with_their_head_fields() -> TestResult {
+    let [_, drop, observation, _] = one_of_each_tag()?;
+    let Evidence::Drop(decoded_drop) = Evidence::decode(&drop)? else {
+        return Err("tag 0x02 decodes as drop evidence".into());
+    };
+    assert_eq!(decoded_drop.encode()?, drop);
+    assert_eq!(
+        evidence_head_fields(&drop)?,
+        EvidenceHead::Drop(decoded_drop.head_fields())
+    );
+    let Evidence::Observation(decoded_observation) = Evidence::decode(&observation)? else {
+        return Err("tag 0x03 decodes as observation evidence".into());
+    };
+    assert_eq!(decoded_observation.encode()?, observation);
+    assert_eq!(
+        evidence_head_fields(&observation)?,
+        EvidenceHead::Observation(decoded_observation.head_fields())
+    );
     Ok(())
 }
 
@@ -715,8 +756,9 @@ fn bh_over_max_operators_rejected() -> TestResult {
 fn drop_s_over_max_item_bytes_rejected() -> TestResult {
     let entry = chain_entry("equivocation item b", 2)?;
     let r = receipt_body(2);
-    let at_bound = vec![0x73; MAX_ITEM_BYTES];
-    let over = vec![0x73; MAX_ITEM_BYTES + 1];
+    // Zeros come from untouched pages. Any other byte writes a gigabyte twice per test.
+    let at_bound = vec![0; MAX_ITEM_BYTES];
+    let over = vec![0; MAX_ITEM_BYTES + 1];
     assert!(Evidence::decode(&with_tail(0x02, &[&r, &entry, &at_bound], &[])?).is_ok());
     assert_eq!(
         Evidence::decode(&with_tail(0x02, &[&r, &entry, &over], &[])?),
@@ -732,8 +774,9 @@ fn drop_s_over_max_item_bytes_rejected() -> TestResult {
 #[test]
 fn observation_i_over_max_item_bytes_rejected() -> TestResult {
     let entry = chain_entry("equivocation item b", 2)?;
-    let at_bound = vec![0x73; MAX_ITEM_BYTES];
-    let over = vec![0x73; MAX_ITEM_BYTES + 1];
+    // Zeros come from untouched pages. Any other byte writes a gigabyte twice per test.
+    let at_bound = vec![0; MAX_ITEM_BYTES];
+    let over = vec![0; MAX_ITEM_BYTES + 1];
     assert!(Evidence::decode(&framed(0x03, &[&entry, &at_bound])?).is_ok());
     assert_eq!(
         Evidence::decode(&framed(0x03, &[&entry, &over])?),

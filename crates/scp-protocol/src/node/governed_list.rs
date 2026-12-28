@@ -13,6 +13,11 @@
 //! `FIRST_CONTACT_FLOOR` to [`MAX_NODE_LIST_ENTRIES`] and the bootstrap URLs
 //! from 1 to [`MAX_BOOTSTRAP_NODES`].
 //!
+//! [`bootstrap_urls`] is the same check of a bootstrap set alone, which the
+//! release pointer's constructor calls (`09-security-model.md` §9.6.4: a
+//! pointer that breaks a bootstrap rule of §9.6.3 "The record" is refused),
+//! so the pointer and the list share one rule set.
+//!
 //! The address-literal judgement is [`check_global`] with no NAT64
 //! network-specific prefix (§9.6.3, "public address literal"), so this module
 //! holds no address range of its own.
@@ -175,15 +180,10 @@ impl NodeList {
             FIRST_CONTACT_FLOOR as usize,
             MAX_NODE_LIST_ENTRIES,
         )?;
-        check_count(
-            NodeListPart::Bootstrap,
-            bootstrap.len(),
-            1,
-            MAX_BOOTSTRAP_NODES,
-        )?;
+        check_bootstrap_count(bootstrap.len())?;
         Ok(Self {
-            entries: urls(NodeListPart::Entries, entries)?,
-            bootstrap: urls(NodeListPart::Bootstrap, bootstrap)?,
+            entries: urls(NodeListPart::Entries, entries, Addresses::Judged)?,
+            bootstrap: urls(NodeListPart::Bootstrap, bootstrap, Addresses::Judged)?,
         })
     }
 
@@ -198,6 +198,57 @@ impl NodeList {
     pub fn bootstrap(&self) -> &[NodeUrl] {
         &self.bootstrap
     }
+}
+
+/// Checks a bootstrap set alone under the bootstrap rules of §9.6.3 "The
+/// record" that [`NodeList::new`] applies to a list's `bootstrap`.
+///
+/// The set holds 1 to [`MAX_BOOTSTRAP_NODES`] URLs, each a canonical node
+/// URL of at most [`MAX_NODE_URL_BYTES`] bytes whose host is a public
+/// address literal, in strictly ascending byte order, no two naming one
+/// node.
+///
+/// # Errors
+///
+/// The [`NodeListRuleError`] of the first rule the set breaks, the count
+/// before any URL.
+pub fn bootstrap_urls<S: AsRef<str>>(bootstrap: &[S]) -> Result<Vec<NodeUrl>, NodeListRuleError> {
+    check_bootstrap_count(bootstrap.len())?;
+    urls(NodeListPart::Bootstrap, bootstrap, Addresses::Judged)
+}
+
+/// [`bootstrap_urls`] without the two address rules.
+///
+/// The host need not be an address literal, nor a public one, so a test
+/// reaches bootstrap nodes it runs on loopback or names by host.
+/// `scripts/check-shipped-feature-graph.sh` keeps the `testing` feature out
+/// of every shipped artifact.
+///
+/// # Errors
+///
+/// As [`bootstrap_urls`], never [`NodeListRuleError::BootstrapHostName`] or
+/// [`NodeListRuleError::LocalBootstrap`].
+#[cfg(any(test, feature = "testing"))]
+pub fn bootstrap_urls_any_address<S: AsRef<str>>(
+    bootstrap: &[S],
+) -> Result<Vec<NodeUrl>, NodeListRuleError> {
+    check_bootstrap_count(bootstrap.len())?;
+    urls(NodeListPart::Bootstrap, bootstrap, Addresses::Any)
+}
+
+/// The bootstrap count rule: 1 to [`MAX_BOOTSTRAP_NODES`].
+const fn check_bootstrap_count(count: usize) -> Result<(), NodeListRuleError> {
+    check_count(NodeListPart::Bootstrap, count, 1, MAX_BOOTSTRAP_NODES)
+}
+
+/// Whether [`node_url`] applies the address rules of a URL's part.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Addresses {
+    /// It applies them.
+    Judged,
+    /// It applies none; only a `testing` constructor asks for this.
+    #[cfg(any(test, feature = "testing"))]
+    Any,
 }
 
 /// Refuses a count outside `min` to `max`.
@@ -220,11 +271,15 @@ const fn check_count(
 
 /// Each of `texts` as a [`NodeUrl`] under the rules `part`'s URLs keep, in
 /// strictly ascending byte order, no two naming one node.
-fn urls<S: AsRef<str>>(part: NodeListPart, texts: &[S]) -> Result<Vec<NodeUrl>, NodeListRuleError> {
+fn urls<S: AsRef<str>>(
+    part: NodeListPart,
+    texts: &[S],
+    addresses: Addresses,
+) -> Result<Vec<NodeUrl>, NodeListRuleError> {
     let mut out: Vec<NodeUrl> = Vec::with_capacity(texts.len());
     let mut nodes: Vec<NodeKey> = Vec::with_capacity(texts.len());
     for (index, text) in texts.iter().enumerate() {
-        let url = node_url(part, index, text.as_ref())?;
+        let url = node_url(part, index, text.as_ref(), addresses)?;
         if let Some(previous) = out.last() {
             match previous.as_str().as_bytes().cmp(url.as_str().as_bytes()) {
                 std::cmp::Ordering::Less => {}
@@ -280,8 +335,14 @@ impl NodeKey {
 }
 
 /// `text` as a node URL written in its canonical form, at most
-/// [`MAX_NODE_URL_BYTES`] long, whose host `part`'s rule admits.
-fn node_url(part: NodeListPart, index: usize, text: &str) -> Result<NodeUrl, NodeListRuleError> {
+/// [`MAX_NODE_URL_BYTES`] long, whose host `part`'s rule admits where
+/// `addresses` is [`Addresses::Judged`].
+fn node_url(
+    part: NodeListPart,
+    index: usize,
+    text: &str,
+    addresses: Addresses,
+) -> Result<NodeUrl, NodeListRuleError> {
     if text.len() > MAX_NODE_URL_BYTES {
         return Err(NodeListRuleError::TooLong {
             part,
@@ -296,6 +357,9 @@ fn node_url(part: NodeListPart, index: usize, text: &str) -> Result<NodeUrl, Nod
     })?;
     if url.as_str() != text {
         return Err(NodeListRuleError::NotCanonical { part, index });
+    }
+    if addresses != Addresses::Judged {
+        return Ok(url);
     }
     // §9.6.3 "public address literal": `check_global` with no NAT64
     // network-specific prefix, as a client judges an address it dials.

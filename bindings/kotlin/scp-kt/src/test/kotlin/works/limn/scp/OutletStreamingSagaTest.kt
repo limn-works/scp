@@ -1,7 +1,7 @@
 // OutletStreamingSagaTest.kt — contract tests for the §6.2.4 cross-context
 // STREAMING saga SDK wrapper (SCP-OUT-047): the [StreamingSagaHandle]
-// (aggregate() + asFlow(), no control plane) and the SCP entry points
-// [SCP.outletInvokeCrossContextStreamingSaga] / [SCP.recoverStreamingSagaTruncatedClose].
+// (aggregate() + asFlow(), no control plane) and the entry points
+// [OutletNamespace.invokeCrossContextStreamingSaga] / [SCP.recoverStreamingSagaTruncatedClose].
 //
 // The handle-behavior tests exercise ALL of the SDK-layer contract — lazy open
 // at first pull, the asFlow() shared-drain iteration, the single-consumer guard,

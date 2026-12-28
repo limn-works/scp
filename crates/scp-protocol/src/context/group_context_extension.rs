@@ -2,7 +2,7 @@
 //!
 //! Every SCP MLS group carries a custom `group_context` extension (IANA
 //! private-use type ID `0xFF02`, RFC 9420 §17.3) whose `ExtensionData` is the
-//! RFC 8785 (JCS) canonical-JSON encoding of an [`ScpContextExtension`]. Binding
+//! RFC 8785 (JCS) canonical-JSON encoding of an [`ActorContextExtension`]. Binding
 //! the context's parameters into the MLS group identity makes them part of the
 //! `group_id` derivation, so they are cryptographically committed and cannot be
 //! silently altered after the group is created.
@@ -11,8 +11,8 @@
 //! build authority from parameters it merely received out-of-band from the
 //! (untrusted) caller. Instead, the joiner recomputes the parameter hashes from
 //! the context's declared parameters and checks them against the values the
-//! group creator committed into `group_context` via [`ScpContextExtension`].
-//! [`ScpContextExtension::verify_against`] performs that check (spec §5.13.3
+//! group creator committed into `group_context` via [`ActorContextExtension`].
+//! [`ActorContextExtension::verify_against`] performs that check (spec §5.13.3
 //! validation rules 2-6 plus the creator-DID binding, rule 8).
 //!
 //! # Creator (genesis-admin) binding
@@ -51,10 +51,10 @@ use sha2::{Digest, Sha256};
 
 use super::governance::GovernanceModelConfig;
 use super::key_positions::KeyPositions;
-use super::nesting::{ContextId, ParentGovernanceConfig, ParentRef};
+use super::nesting::ContextId;
 use super::params::{
     CeilingPolicy, ContextMode, ContextParams, ContextParamsWireError, GenesisParams,
-    PromotionPolicy,
+    GenesisParent, PromotionPolicy, parents_value,
 };
 use super::roles::CapabilityCeiling;
 
@@ -90,7 +90,7 @@ pub const CREATION_TIMESTAMP_FUTURE_BOUND_SECS: u64 = 300;
 // ScpContextBindingError
 // ---------------------------------------------------------------------------
 
-/// Failure kinds for [`ScpContextExtension::verify_against`] and the canonical
+/// Failure kinds for [`ActorContextExtension::verify_against`] and the canonical
 /// encode/decode helpers.
 ///
 /// The mismatch variants correspond to spec §5.13.3 validation rules 2-6 plus
@@ -207,6 +207,26 @@ pub enum ScpContextBindingError {
         value: u8,
     },
 
+    /// Spec §5.13.3 "Serialization": `binding_epoch` or `governance_epoch`
+    /// is above 2^53 − 1, a value RFC 8785 cannot write exactly.
+    #[error("{member} {value} exceeds 2^53 - 1")]
+    EpochOutOfRange {
+        /// The member's name.
+        member: &'static str,
+        /// The out-of-range value.
+        value: u64,
+    },
+
+    /// `ceiling_policy` or `context_update_run` is neither 0 nor 1 (§5.13.3,
+    /// the members' definitions and "Serialization").
+    #[error("{member} {value} is neither 0 nor 1")]
+    FlagOutOfRange {
+        /// The member's name.
+        member: &'static str,
+        /// The decoded value.
+        value: u8,
+    },
+
     /// Rule 1: `context_mode` is neither 0 (`Encrypted`) nor 1 (`Broadcast`).
     #[error("context_mode {value} is neither 0 nor 1")]
     ContextModeOutOfRange {
@@ -273,6 +293,15 @@ pub enum ScpContextBindingError {
         reason: String,
     },
 
+    /// Spec §5.13.3 "Serialization": `member` holds a context identifier
+    /// that is not its text form, `"ctx-"` and 64 lowercase hexadecimal
+    /// characters (§5.16.6). The error carries no part of the identifier.
+    #[error("{member} holds a context identifier that is not its text form")]
+    ContextIdNotTextForm {
+        /// `context_id` or `parent_context_ids`.
+        member: &'static str,
+    },
+
     /// Spec §5.13.3 "Serialization": `creation_timestamp_secs` is above
     /// [`MAX_CREATION_TIMESTAMP_SECS`] (2^53 − 1), a value RFC 8785 cannot
     /// write exactly.
@@ -313,7 +342,7 @@ pub enum ScpContextBindingError {
 }
 
 // ---------------------------------------------------------------------------
-// ScpContextExtension
+// ActorContextExtension
 // ---------------------------------------------------------------------------
 
 /// The SCP context parameters bound into an MLS group's `group_context`
@@ -331,7 +360,7 @@ pub enum ScpContextBindingError {
 /// `creator_did` field commits the group's genesis creator/admin, so a joiner
 /// can prove the `creator_did` its untrusted inviter supplied is the real one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScpContextExtension {
+pub struct ActorContextExtension {
     /// The SCP context ID this group represents.
     pub context_id: ContextId,
     /// The group's genesis creator/admin DID (spec §5.13.3 rule 8). Committed at
@@ -391,7 +420,7 @@ pub struct ScpContextExtension {
     pub key_positions_hash: [u8; 32],
 }
 
-/// The genesis facts every [`ScpContextExtension`] constructor commits (spec
+/// The genesis facts every [`ActorContextExtension`] constructor commits (spec
 /// §5.13.3): the context's identity, its genesis creator, its creation
 /// timestamp, and the parameters the hashes bind.
 #[derive(Debug, Clone)]
@@ -426,21 +455,21 @@ pub struct ScpContextGenesis<'a> {
 impl ScpContextGenesis<'_> {
     /// Builds the extension with the given parent data, after rejecting a
     /// creation timestamp above [`MAX_CREATION_TIMESTAMP_SECS`] and a `ttl`
-    /// that [`ScpContextExtension::ttl_secs_of`] refuses.
+    /// that [`ttl_secs_of`] refuses.
     fn into_extension(
         self,
         parent_context_ids: Vec<ContextId>,
         parent_governance_hash: Option<[u8; 32]>,
-    ) -> Result<ScpContextExtension, ScpContextBindingError> {
+    ) -> Result<ActorContextExtension, ScpContextBindingError> {
         check_creation_timestamp_range(self.creation_timestamp_secs)?;
-        Ok(ScpContextExtension {
+        Ok(ActorContextExtension {
             context_id: self.context_id,
             creator_did: self.creator_did,
             creation_timestamp_secs: self.creation_timestamp_secs,
             context_mode: self.mode as u8,
-            ttl_secs: ScpContextExtension::ttl_secs_of(self.ttl)?,
-            promotion_policy: ScpContextExtension::promotion_policy_code(self.promotion_policy),
-            governance_policy_hash: jcs_sha256(self.governance)?,
+            ttl_secs: ttl_secs_of(self.ttl)?,
+            promotion_policy: promotion_policy_code(self.promotion_policy),
+            governance_policy_hash: governance_policy_hash(self.governance)?,
             ceiling_policy: self.ceiling_policy as u8,
             ceiling_hash: ceiling_hash(self.ceiling)?,
             parent_context_ids,
@@ -457,14 +486,16 @@ fn required_ttl_secs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Optio
 }
 
 /// Rejects a creation timestamp above [`MAX_CREATION_TIMESTAMP_SECS`].
-const fn check_creation_timestamp_range(value: u64) -> Result<(), ScpContextBindingError> {
+pub(crate) const fn check_creation_timestamp_range(
+    value: u64,
+) -> Result<(), ScpContextBindingError> {
     if value > MAX_CREATION_TIMESTAMP_SECS {
         return Err(ScpContextBindingError::CreationTimestampOutOfRange { value });
     }
     Ok(())
 }
 
-impl ScpContextExtension {
+impl ActorContextExtension {
     /// Builds the extension for a **root** context (no parents).
     ///
     /// Per validation rule 6, `parent_context_ids` is empty and
@@ -482,7 +513,7 @@ impl ScpContextExtension {
 
     /// Builds the extension for a **child** context from already-computed parent
     /// data: the parent context IDs and the parent-governance hash (see
-    /// [`Self::parent_governance_hash`]).
+    /// [`parent_governance_hash`]).
     ///
     /// `parent_context_ids` is normalized (sorted lexicographically, duplicates
     /// removed) so the result always satisfies validation rule 5. A child must
@@ -524,36 +555,16 @@ impl ScpContextExtension {
     /// cannot be canonically serialized.
     pub fn for_child_from_parents(
         genesis: ScpContextGenesis<'_>,
-        parents: &[ParentRef],
+        parents: &[GenesisParent],
     ) -> Result<Self, ScpContextBindingError> {
         if parents.is_empty() {
             return Err(ScpContextBindingError::ParentStructureInvalid {
                 reason: "child context requires at least one parent context".to_owned(),
             });
         }
-        let parent_governance_hash = Self::parent_governance_hash(parents)?;
+        let parent_governance_hash = parent_governance_hash(parents)?;
         let parent_context_ids = parents.iter().map(|p| p.context_id.clone()).collect();
         Self::for_child(genesis, parent_context_ids, parent_governance_hash)
-    }
-
-    /// Computes `parent_governance_hash` per spec §5.13.3:
-    /// `SHA-256(JCS(parent_governance_configs))`, where
-    /// `parent_governance_configs` is the list of each parent's
-    /// [`ParentGovernanceConfig`] ordered by parent context ID (matching the
-    /// lexicographic order of `parent_context_ids`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScpContextBindingError::SerializationFailed`] if the
-    /// configuration list cannot be canonically serialized.
-    pub fn parent_governance_hash(
-        parents: &[ParentRef],
-    ) -> Result<[u8; 32], ScpContextBindingError> {
-        let mut sorted: Vec<&ParentRef> = parents.iter().collect();
-        sorted.sort_by(|a, b| a.context_id.cmp(&b.context_id));
-        let configs: Vec<&ParentGovernanceConfig> =
-            sorted.iter().map(|p| &p.governance_config).collect();
-        jcs_sha256(&configs)
     }
 
     /// Serializes the extension to its canonical (RFC 8785 JCS) byte
@@ -626,41 +637,6 @@ impl ScpContextExtension {
         Ok(())
     }
 
-    /// The `ttl_secs` a `ttl` commits (spec §5.13.3 "TTL and promotion
-    /// policy"): its whole seconds, or `None` for no TTL. The creator writes
-    /// the field through this function, and rule 10 compares through it.
-    ///
-    /// # Errors
-    ///
-    /// [`ScpContextBindingError::TtlNotWholeSeconds`] for a `ttl` with a
-    /// fractional second, or [`ScpContextBindingError::TtlOutOfRange`] for one
-    /// above [`MAX_TTL_SECS`] seconds.
-    pub const fn ttl_secs_of(ttl: Option<Duration>) -> Result<Option<u64>, ScpContextBindingError> {
-        let Some(ttl) = ttl else {
-            return Ok(None);
-        };
-        if ttl.subsec_nanos() != 0 {
-            return Err(ScpContextBindingError::TtlNotWholeSeconds {
-                nanos: ttl.as_nanos(),
-            });
-        }
-        let value = ttl.as_secs();
-        if value > MAX_TTL_SECS {
-            return Err(ScpContextBindingError::TtlOutOfRange { value });
-        }
-        Ok(Some(value))
-    }
-
-    /// The `promotion_policy` byte a promotion policy commits: 0 for
-    /// `NoPromotion`, 1 for `Promotable`.
-    #[must_use]
-    pub const fn promotion_policy_code(policy: PromotionPolicy) -> u8 {
-        match policy {
-            PromotionPolicy::NoPromotion => 0,
-            PromotionPolicy::Promotable => 1,
-        }
-    }
-
     /// The committed `T0` a member installs under spec §5.13.3 rule 9, after
     /// checking it against the member's clock `now_secs`.
     ///
@@ -714,7 +690,7 @@ impl ScpContextExtension {
     /// full re-verification of `parent_governance_hash` requires the parents'
     /// governance configurations, which a Welcome-based joiner may not hold at
     /// this layer. When those configurations are available, the caller
-    /// recomputes the hash via [`Self::parent_governance_hash`] and compares.
+    /// recomputes the hash via [`parent_governance_hash`] and compares.
     ///
     /// # Errors
     ///
@@ -764,7 +740,7 @@ impl ScpContextExtension {
         ceiling: &CapabilityCeiling,
     ) -> Result<(), ScpContextBindingError> {
         // Rule 3: governance policy hash.
-        if self.governance_policy_hash != jcs_sha256(governance)? {
+        if self.governance_policy_hash != governance_policy_hash(governance)? {
             return Err(ScpContextBindingError::GovernanceHashMismatch);
         }
 
@@ -802,14 +778,14 @@ impl ScpContextExtension {
         }
 
         // Rule 10: the TTL and the promotion policy are the genesis ones.
-        let params_ttl = Self::ttl_secs_of(params.ttl)?;
+        let params_ttl = ttl_secs_of(params.ttl)?;
         if self.ttl_secs != params_ttl {
             return Err(ScpContextBindingError::TtlMismatch {
                 extension: self.ttl_secs,
                 params: params_ttl,
             });
         }
-        let params_promotion = Self::promotion_policy_code(params.promotion_policy);
+        let params_promotion = promotion_policy_code(params.promotion_policy);
         if self.promotion_policy != params_promotion {
             return Err(ScpContextBindingError::PromotionPolicyMismatch {
                 extension: self.promotion_policy,
@@ -837,13 +813,13 @@ impl ScpContextExtension {
     /// and `promotion_policy` is 0;
     /// [`ScpContextBindingError::PromotionUnverified`] when it is absent while
     /// `ttl_secs` is present, `promotion_policy` is 1 and `origin` is
-    /// [`StateOrigin::Received`]; or the error of [`Self::ttl_secs_of`].
+    /// [`StateOrigin::Received`]; or the error of [`ttl_secs_of`].
     pub fn verify_governed_ttl(
         &self,
         governed_ttl: Option<Duration>,
         origin: StateOrigin,
     ) -> Result<(), ScpContextBindingError> {
-        let governed = Self::ttl_secs_of(governed_ttl)?;
+        let governed = ttl_secs_of(governed_ttl)?;
         match (governed, self.ttl_secs) {
             (None, Some(ttl_secs)) if self.promotion_policy == 1 => match origin {
                 // Stub — see RCTX-017: both arms become the comparison with
@@ -907,37 +883,53 @@ impl ScpContextExtension {
     /// lexicographically-sorted (no-duplicate) parents and a parent-governance
     /// hash.
     fn verify_parent_structure(&self) -> Result<(), ScpContextBindingError> {
-        match (
-            self.parent_context_ids.is_empty(),
-            self.parent_governance_hash.is_some(),
-        ) {
-            // Root: no parents, no parent-governance hash.
-            (true, false) => Ok(()),
-            // Child: parents present with a parent-governance hash.
-            (false, true) => {
-                let strictly_sorted = self
-                    .parent_context_ids
-                    .windows(2)
-                    .all(|pair| pair[0] < pair[1]);
-                if strictly_sorted {
-                    Ok(())
-                } else {
-                    Err(ScpContextBindingError::ParentStructureInvalid {
-                        reason: "parent_context_ids must be sorted lexicographically \
+        check_parent_structure(
+            &self.parent_context_ids,
+            self.parent_governance_hash.as_ref(),
+        )
+    }
+}
+
+/// Rules 5 and 6 of spec §5.13.3 on the two parent members, for both
+/// extension types: a root context has no parent identifiers and no
+/// parent-governance hash; a child context has parent identifiers in
+/// ascending byte order with no repeat, and a parent-governance hash.
+///
+/// # Errors
+///
+/// [`ScpContextBindingError::ParentStructureInvalid`] naming the rule
+/// broken.
+pub(crate) fn check_parent_structure(
+    parent_context_ids: &[ContextId],
+    parent_governance_hash: Option<&[u8; 32]>,
+) -> Result<(), ScpContextBindingError> {
+    match (
+        parent_context_ids.is_empty(),
+        parent_governance_hash.is_some(),
+    ) {
+        // Root: no parents, no parent-governance hash.
+        (true, false) => Ok(()),
+        // Child: parents present with a parent-governance hash.
+        (false, true) => {
+            let strictly_sorted = parent_context_ids.windows(2).all(|pair| pair[0] < pair[1]);
+            if strictly_sorted {
+                Ok(())
+            } else {
+                Err(ScpContextBindingError::ParentStructureInvalid {
+                    reason: "parent_context_ids must be sorted lexicographically \
                                  without duplicates"
-                            .to_owned(),
-                    })
-                }
+                        .to_owned(),
+                })
             }
-            // Empty parents but a parent-governance hash: malformed root.
-            (true, true) => Err(ScpContextBindingError::ParentStructureInvalid {
-                reason: "root context must not carry a parent_governance_hash".to_owned(),
-            }),
-            // Parents present but no parent-governance hash: malformed child.
-            (false, false) => Err(ScpContextBindingError::ParentStructureInvalid {
-                reason: "child context must carry a parent_governance_hash".to_owned(),
-            }),
         }
+        // Empty parents but a parent-governance hash: malformed root.
+        (true, true) => Err(ScpContextBindingError::ParentStructureInvalid {
+            reason: "root context must not carry a parent_governance_hash".to_owned(),
+        }),
+        // Parents present but no parent-governance hash: malformed child.
+        (false, false) => Err(ScpContextBindingError::ParentStructureInvalid {
+            reason: "child context must carry a parent_governance_hash".to_owned(),
+        }),
     }
 }
 
@@ -1015,21 +1007,21 @@ pub struct LoadedContextState<'a> {
 ///
 /// [`ScpContextBindingError::ParamsHashMismatch`],
 /// [`ScpContextBindingError::GenesisParamsRefused`], any decoding error of
-/// [`ScpContextExtension::from_canonical_bytes`], or the error of the first
+/// [`ActorContextExtension::from_canonical_bytes`], or the error of the first
 /// failing rule.
 pub fn verify_state(
     params_bytes: &[u8],
     genesis_params_hash: &[u8; 32],
     extension_data: &[u8],
     loaded: &LoadedContextState<'_>,
-) -> Result<ScpContextExtension, ScpContextBindingError> {
+) -> Result<ActorContextExtension, ScpContextBindingError> {
     let held_hash: [u8; 32] = Sha256::digest(params_bytes).into();
     if &held_hash != genesis_params_hash {
         return Err(ScpContextBindingError::ParamsHashMismatch);
     }
     let genesis = GenesisParams::from_wire(params_bytes.to_vec())
         .map_err(ScpContextBindingError::GenesisParamsRefused)?;
-    let extension = ScpContextExtension::from_canonical_bytes(extension_data)?;
+    let extension = ActorContextExtension::from_canonical_bytes(extension_data)?;
     if &extension.context_id != loaded.context_id {
         return Err(ScpContextBindingError::ContextIdMismatch {
             expected: extension.context_id,
@@ -1049,6 +1041,96 @@ pub fn verify_state(
 }
 
 // ---------------------------------------------------------------------------
+// Per-field values
+// ---------------------------------------------------------------------------
+//
+// The value of each `0xFF02` member that both [`ActorContextExtension`] and
+// the spec type [`ScpContextExtension`](super::running_extension::ScpContextExtension)
+// carry, computed once for both.
+
+/// The `ttl_secs` a `ttl` commits (spec §5.13.3 "TTL and promotion
+/// policy"): its whole seconds, or `None` for no TTL. The creator writes
+/// the field through this function, and rule 10 compares through it.
+///
+/// # Errors
+///
+/// [`ScpContextBindingError::TtlNotWholeSeconds`] for a `ttl` with a
+/// fractional second, or [`ScpContextBindingError::TtlOutOfRange`] for one
+/// above [`MAX_TTL_SECS`] seconds.
+pub const fn ttl_secs_of(ttl: Option<Duration>) -> Result<Option<u64>, ScpContextBindingError> {
+    let Some(ttl) = ttl else {
+        return Ok(None);
+    };
+    if ttl.subsec_nanos() != 0 {
+        return Err(ScpContextBindingError::TtlNotWholeSeconds {
+            nanos: ttl.as_nanos(),
+        });
+    }
+    let value = ttl.as_secs();
+    if value > MAX_TTL_SECS {
+        return Err(ScpContextBindingError::TtlOutOfRange { value });
+    }
+    Ok(Some(value))
+}
+
+/// The `promotion_policy` byte a promotion policy commits: 0 for
+/// `NoPromotion`, 1 for `Promotable`.
+#[must_use]
+pub const fn promotion_policy_code(policy: PromotionPolicy) -> u8 {
+    match policy {
+        PromotionPolicy::NoPromotion => 0,
+        PromotionPolicy::Promotable => 1,
+    }
+}
+
+/// `governance_policy_hash`: SHA-256 of the RFC 8785 form of
+/// `governance_policy` (§5.13.3 "Governance policy", rule 3).
+///
+/// # Errors
+///
+/// [`ScpContextBindingError::SerializationFailed`] when the policy has no
+/// RFC 8785 form.
+pub fn governance_policy_hash(
+    governance: &GovernanceModelConfig,
+) -> Result<[u8; 32], ScpContextBindingError> {
+    jcs_sha256(governance)
+}
+
+/// `ceiling_hash`: SHA-256 of `capability_ceiling`'s RFC 8785 form
+/// (§5.13.3 rule 4).
+///
+/// # Errors
+///
+/// [`ScpContextBindingError::SerializationFailed`] when the ceiling has no
+/// RFC 8785 form.
+pub fn ceiling_hash(ceiling: &CapabilityCeiling) -> Result<[u8; 32], ScpContextBindingError> {
+    let bytes = ceiling
+        .rfc8785_form()
+        .map_err(|error| ScpContextBindingError::SerializationFailed(error.to_string()))?;
+    Ok(Sha256::digest(&bytes).into())
+}
+
+/// `parent_governance_hash` (spec §5.13.3 rule 5).
+///
+/// It is SHA-256 of the RFC 8785 form of the genesis `c`'s `parents`
+/// member, the array of `{"config":g,"context_id":p}` objects the §5.12.3.5
+/// `parents` row defines, in the order of its general rule 7. Both
+/// extension types take the value from here.
+///
+/// # Errors
+///
+/// [`ScpContextBindingError::GenesisParamsRefused`] when `c` could not hold
+/// `parents`: a configuration context creation does not accept, or one
+/// parent twice; [`ScpContextBindingError::SerializationFailed`] when the
+/// member has no RFC 8785 form.
+pub fn parent_governance_hash(
+    parents: &[GenesisParent],
+) -> Result<[u8; 32], ScpContextBindingError> {
+    let member = parents_value(parents).map_err(ScpContextBindingError::GenesisParamsRefused)?;
+    jcs_sha256(&member)
+}
+
+// ---------------------------------------------------------------------------
 // Canonical hashing helper
 // ---------------------------------------------------------------------------
 
@@ -1057,14 +1139,6 @@ pub fn verify_state(
 /// Mirrors [`ParentGovernanceConfig::content_hash`](super::nesting::ParentGovernanceConfig::content_hash):
 /// JCS canonicalization for cross-implementation determinism, then SHA-256 over
 /// the canonical bytes.
-/// `SHA-256` of `capability_ceiling`'s RFC 8785 form (§5.13.3 rule 4).
-fn ceiling_hash(ceiling: &CapabilityCeiling) -> Result<[u8; 32], ScpContextBindingError> {
-    let bytes = ceiling
-        .rfc8785_form()
-        .map_err(|error| ScpContextBindingError::SerializationFailed(error.to_string()))?;
-    Ok(Sha256::digest(&bytes).into())
-}
-
 fn jcs_sha256<T: Serialize>(value: &T) -> Result<[u8; 32], ScpContextBindingError> {
     let bytes = crate::jcs::to_vec(value, crate::jcs::IntegerBound::Safe)
         .map_err(ScpContextBindingError::SerializationFailed)?;
@@ -1084,10 +1158,9 @@ fn jcs_sha256<T: Serialize>(value: &T) -> Result<[u8; 32], ScpContextBindingErro
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::context::nesting::OnSeverPolicy;
+    use crate::context::nesting::ParentGovernanceConfig;
     use crate::context::roles::Capability;
     use scp_did::DID;
-    use std::collections::BTreeSet;
 
     /// The creation timestamp the constructor fixtures commit.
     const TEST_T0: u64 = 1_700_000_000;
@@ -1113,25 +1186,19 @@ mod tests {
         }
     }
 
-    fn parent_ref(id: &str, on_sever: OnSeverPolicy) -> ParentRef {
-        ParentRef {
+    /// A parent as the genesis `c` lists it, with the one configuration
+    /// context creation accepts.
+    fn genesis_parent(id: &str) -> GenesisParent {
+        GenesisParent {
+            config: ParentGovernanceConfig::at_creation(),
             context_id: id.to_owned(),
-            ceiling: ceiling(&[Capability::MessagesRead, Capability::ChildContextCreate]),
-            governance_config: ParentGovernanceConfig {
-                can_close_child: false,
-                can_evict_members: false,
-                can_restrict_ceiling: false,
-                requires_approval_for: BTreeSet::new(),
-                on_sever,
-            },
-            members: std::iter::once(did("Alice")).collect(),
         }
     }
 
     /// A root fixture with fully-pinned hash fields so the canonical encoding is
     /// deterministic and independent of the runtime hash computation.
-    fn root_fixture() -> ScpContextExtension {
-        ScpContextExtension {
+    fn root_fixture() -> ActorContextExtension {
+        ActorContextExtension {
             context_id: "ctx:root".to_owned(),
             creator_did: DID("did:example:root-creator".to_owned()),
             creation_timestamp_secs: 1_700_000_000,
@@ -1148,8 +1215,8 @@ mod tests {
     }
 
     /// A child fixture with fully-pinned hash fields.
-    fn child_fixture() -> ScpContextExtension {
-        ScpContextExtension {
+    fn child_fixture() -> ActorContextExtension {
+        ActorContextExtension {
             context_id: "ctx:child".to_owned(),
             creator_did: DID("did:example:child-creator".to_owned()),
             creation_timestamp_secs: 1_700_000_001,
@@ -1239,7 +1306,7 @@ mod tests {
     fn canonical_bytes_round_trip_root() {
         let ext = root_fixture();
         let bytes = ext.to_canonical_bytes().unwrap();
-        let decoded = ScpContextExtension::from_canonical_bytes(&bytes).unwrap();
+        let decoded = ActorContextExtension::from_canonical_bytes(&bytes).unwrap();
         assert_eq!(ext, decoded);
     }
 
@@ -1247,7 +1314,7 @@ mod tests {
     fn canonical_bytes_round_trip_child() {
         let ext = child_fixture();
         let bytes = ext.to_canonical_bytes().unwrap();
-        let decoded = ScpContextExtension::from_canonical_bytes(&bytes).unwrap();
+        let decoded = ActorContextExtension::from_canonical_bytes(&bytes).unwrap();
         assert_eq!(ext, decoded);
     }
 
@@ -1260,7 +1327,7 @@ mod tests {
         let bytes = root_fixture().to_canonical_bytes().unwrap();
         let written: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
-            ScpContextExtension::from_canonical_bytes(&bytes).unwrap(),
+            ActorContextExtension::from_canonical_bytes(&bytes).unwrap(),
             root_fixture()
         );
 
@@ -1271,7 +1338,7 @@ mod tests {
                 Some(value) => object.insert("key_positions_hash".to_owned(), value),
                 None => object.remove("key_positions_hash"),
             };
-            ScpContextExtension::from_canonical_bytes(
+            ActorContextExtension::from_canonical_bytes(
                 &crate::jcs::to_vec(&json, crate::jcs::IntegerBound::Safe).unwrap(),
             )
         };
@@ -1308,14 +1375,14 @@ mod tests {
     fn the_policy_hashes_decode_only_from_lowercase_hex() {
         // Bytes whose hexadecimal form holds letters, so the upper-case form
         // differs from the lower-case one.
-        let child = ScpContextExtension {
+        let child = ActorContextExtension {
             governance_policy_hash: [0xab; 32],
             ceiling_hash: [0xcd; 32],
             parent_governance_hash: Some([0xef; 32]),
             ..child_fixture()
         };
         assert_eq!(
-            ScpContextExtension::from_canonical_bytes(&child.to_canonical_bytes().unwrap()),
+            ActorContextExtension::from_canonical_bytes(&child.to_canonical_bytes().unwrap()),
             Ok(child.clone())
         );
         let written = serde_json::to_value(&child).unwrap();
@@ -1326,7 +1393,7 @@ mod tests {
                 Some(value) => object.insert(member.to_owned(), value),
                 None => object.remove(member),
             };
-            ScpContextExtension::from_canonical_bytes(
+            ActorContextExtension::from_canonical_bytes(
                 &crate::jcs::to_vec(&json, crate::jcs::IntegerBound::Safe).unwrap(),
             )
         };
@@ -1369,7 +1436,7 @@ mod tests {
         let root_json = serde_json::to_value(&root).unwrap();
         assert_eq!(root_json["parent_governance_hash"], serde_json::Value::Null);
         assert_eq!(
-            ScpContextExtension::from_canonical_bytes(&root.to_canonical_bytes().unwrap()),
+            ActorContextExtension::from_canonical_bytes(&root.to_canonical_bytes().unwrap()),
             Ok(root)
         );
     }
@@ -1415,7 +1482,7 @@ mod tests {
             crate::jcs::IntegerBound::Safe,
         )
         .unwrap();
-        let decoded = ScpContextExtension::from_canonical_bytes(&subset_bytes).unwrap();
+        let decoded = ActorContextExtension::from_canonical_bytes(&subset_bytes).unwrap();
         let hash = |member: &str| -> [u8; 32] {
             hex::decode(vector[member].as_str().unwrap())
                 .unwrap()
@@ -1466,13 +1533,13 @@ mod tests {
         ] {
             assert_ne!(bytes, canonical, "{what}");
             assert_eq!(
-                ScpContextExtension::from_canonical_bytes(bytes.as_bytes()),
+                ActorContextExtension::from_canonical_bytes(bytes.as_bytes()),
                 Err(ScpContextBindingError::NotCanonicalForm),
                 "{what} must be refused"
             );
         }
         assert_eq!(
-            ScpContextExtension::from_canonical_bytes(canonical.as_bytes()),
+            ActorContextExtension::from_canonical_bytes(canonical.as_bytes()),
             Ok(root_fixture())
         );
     }
@@ -1487,9 +1554,9 @@ mod tests {
         let expected: [u8; 32] = Sha256::digest(b"[]").into();
         assert_eq!(positions.hash(), expected);
         let root =
-            ScpContextExtension::for_root(genesis_at(TEST_T0, &gov, &cap, &positions)).unwrap();
+            ActorContextExtension::for_root(genesis_at(TEST_T0, &gov, &cap, &positions)).unwrap();
         assert_eq!(root.key_positions_hash, expected);
-        let child = ScpContextExtension::for_child_from_parents(
+        let child = ActorContextExtension::for_child_from_parents(
             genesis_at(TEST_T0, &gov, &cap, &positions),
             &two_parents(),
         )
@@ -1499,7 +1566,7 @@ mod tests {
 
     #[test]
     fn from_canonical_bytes_rejects_garbage() {
-        let err = ScpContextExtension::from_canonical_bytes(b"not json").unwrap_err();
+        let err = ActorContextExtension::from_canonical_bytes(b"not json").unwrap_err();
         assert!(matches!(
             err,
             ScpContextBindingError::DeserializationFailed(_)
@@ -1514,7 +1581,7 @@ mod tests {
     fn governance_hash_equals_jcs_sha256() {
         let gov = governance();
         let cap = ceiling(&[Capability::MessagesRead]);
-        let ext = ScpContextExtension::for_root(ScpContextGenesis {
+        let ext = ActorContextExtension::for_root(ScpContextGenesis {
             context_id: "ctx:r".to_owned(),
             creator_did: creator(),
             creation_timestamp_secs: TEST_T0,
@@ -1541,7 +1608,7 @@ mod tests {
     fn ceiling_hash_equals_jcs_sha256() {
         let gov = governance();
         let cap = ceiling(&[Capability::MessagesRead, Capability::MessagesWrite]);
-        let ext = ScpContextExtension::for_root(ScpContextGenesis {
+        let ext = ActorContextExtension::for_root(ScpContextGenesis {
             context_id: "ctx:r".to_owned(),
             creator_did: creator(),
             creation_timestamp_secs: TEST_T0,
@@ -1574,7 +1641,7 @@ mod tests {
             ]),
             ceiling(&[Capability::Custom("messages:read".to_owned())]),
         ] {
-            let built = ScpContextExtension::for_root(ScpContextGenesis {
+            let built = ActorContextExtension::for_root(ScpContextGenesis {
                 context_id: "ctx:r".to_owned(),
                 creator_did: creator(),
                 creation_timestamp_secs: TEST_T0,
@@ -1598,7 +1665,7 @@ mod tests {
         let gov = governance();
         let cap_ab = ceiling(&[Capability::MessagesRead, Capability::MessagesWrite]);
         let cap_ba = ceiling(&[Capability::MessagesWrite, Capability::MessagesRead]);
-        let ext_ab = ScpContextExtension::for_root(ScpContextGenesis {
+        let ext_ab = ActorContextExtension::for_root(ScpContextGenesis {
             context_id: "ctx:r".to_owned(),
             creator_did: creator(),
             creation_timestamp_secs: TEST_T0,
@@ -1611,7 +1678,7 @@ mod tests {
             key_positions: &KeyPositions::default(),
         })
         .unwrap();
-        let ext_ba = ScpContextExtension::for_root(ScpContextGenesis {
+        let ext_ba = ActorContextExtension::for_root(ScpContextGenesis {
             context_id: "ctx:r".to_owned(),
             creator_did: creator(),
             creation_timestamp_secs: TEST_T0,
@@ -1633,7 +1700,7 @@ mod tests {
 
     #[test]
     fn for_root_has_no_parent_data() {
-        let ext = ScpContextExtension::for_root(ScpContextGenesis {
+        let ext = ActorContextExtension::for_root(ScpContextGenesis {
             context_id: "ctx:r".to_owned(),
             creator_did: creator(),
             creation_timestamp_secs: TEST_T0,
@@ -1655,7 +1722,7 @@ mod tests {
 
     #[test]
     fn for_child_normalizes_parent_ids_and_sets_hash() {
-        let ext = ScpContextExtension::for_child(
+        let ext = ActorContextExtension::for_child(
             ScpContextGenesis {
                 context_id: "ctx:c".to_owned(),
                 creator_did: creator(),
@@ -1679,7 +1746,7 @@ mod tests {
 
     #[test]
     fn for_child_rejects_empty_parents() {
-        let err = ScpContextExtension::for_child(
+        let err = ActorContextExtension::for_child(
             ScpContextGenesis {
                 context_id: "ctx:c".to_owned(),
                 creator_did: creator(),
@@ -1704,11 +1771,8 @@ mod tests {
 
     #[test]
     fn for_child_from_parents_matches_manual_hash() {
-        let parents = vec![
-            parent_ref("ctx:b", OnSeverPolicy::EvictUniqueMembers),
-            parent_ref("ctx:a", OnSeverPolicy::CascadeClose),
-        ];
-        let ext = ScpContextExtension::for_child_from_parents(
+        let parents = vec![genesis_parent("ctx:b"), genesis_parent("ctx:a")];
+        let ext = ActorContextExtension::for_child_from_parents(
             ScpContextGenesis {
                 context_id: "ctx:c".to_owned(),
                 creator_did: creator(),
@@ -1726,47 +1790,60 @@ mod tests {
         .unwrap();
 
         assert_eq!(ext.parent_context_ids, vec!["ctx:a", "ctx:b"]);
-        let expected_hash = ScpContextExtension::parent_governance_hash(&parents).unwrap();
+        let expected_hash = parent_governance_hash(&parents).unwrap();
         assert_eq!(ext.parent_governance_hash, Some(expected_hash));
     }
 
     #[test]
     fn parent_governance_hash_is_order_independent() {
-        let ab = vec![
-            parent_ref("ctx:a", OnSeverPolicy::CascadeClose),
-            parent_ref("ctx:b", OnSeverPolicy::EvictUniqueMembers),
-        ];
-        let ba = vec![
-            parent_ref("ctx:b", OnSeverPolicy::EvictUniqueMembers),
-            parent_ref("ctx:a", OnSeverPolicy::CascadeClose),
-        ];
+        let ab = vec![genesis_parent("ctx:a"), genesis_parent("ctx:b")];
+        let ba = vec![genesis_parent("ctx:b"), genesis_parent("ctx:a")];
         assert_eq!(
-            ScpContextExtension::parent_governance_hash(&ab).unwrap(),
-            ScpContextExtension::parent_governance_hash(&ba).unwrap()
+            parent_governance_hash(&ab).unwrap(),
+            parent_governance_hash(&ba).unwrap()
         );
     }
 
     #[test]
     fn parent_governance_hash_matches_spec_sha256_jcs() {
-        // Spec §5.13.3: SHA-256(JCS(parent_governance_configs)), configs ordered
-        // by parent context id.
-        let mut parents = vec![
-            parent_ref("ctx:b", OnSeverPolicy::EvictUniqueMembers),
-            parent_ref("ctx:a", OnSeverPolicy::CascadeClose),
-        ];
-        let actual = ScpContextExtension::parent_governance_hash(&parents).unwrap();
+        // Spec §5.13.3 rule 5: SHA-256 of the RFC 8785 form of `c`'s
+        // `parents` member, each parent `{"config":g,"context_id":p}` in the
+        // order of §5.12.3.5 general rule 7.
+        let parents = vec![genesis_parent("ctx:b"), genesis_parent("ctx:a")];
+        let config = concat!(
+            r#"{"can_close_child":false,"can_evict_members":false,"#,
+            r#""can_restrict_ceiling":false,"on_sever":"preserve_membership","#,
+            r#""requires_approval_for":[]}"#
+        );
+        let member = format!(
+            r#"[{{"config":{config},"context_id":"ctx:a"}},{{"config":{config},"context_id":"ctx:b"}}]"#
+        );
+        let expected: [u8; 32] = Sha256::digest(member.as_bytes()).into();
+        assert_eq!(parent_governance_hash(&parents).unwrap(), expected);
+    }
 
-        // Manual reference computation: sort by ctx id, JCS the list of configs.
-        parents.sort_by(|a, b| a.context_id.cmp(&b.context_id));
-        let configs: Vec<&ParentGovernanceConfig> =
-            parents.iter().map(|p| &p.governance_config).collect();
-        let bytes = crate::jcs::to_vec(&configs, crate::jcs::IntegerBound::Safe).unwrap();
-        let mut h = Sha256::new();
-        h.update(&bytes);
-        let mut expected = [0u8; 32];
-        expected.copy_from_slice(&h.finalize());
-
-        assert_eq!(actual, expected);
+    /// The hash is over a `parents` member `c` can hold, so a parent
+    /// configuration creation does not accept, and one parent twice, are
+    /// refused rather than hashed.
+    #[test]
+    fn parent_governance_hash_refuses_parents_c_cannot_hold() {
+        let mut powered = genesis_parent("ctx:a");
+        powered.config.can_close_child = true;
+        assert!(matches!(
+            parent_governance_hash(&[powered]),
+            Err(ScpContextBindingError::GenesisParamsRefused(
+                ContextParamsWireError::InvalidMember {
+                    name: "parents",
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(
+            parent_governance_hash(&[genesis_parent("ctx:a"), genesis_parent("ctx:a")]),
+            Err(ScpContextBindingError::GenesisParamsRefused(
+                ContextParamsWireError::ListNotCanonical { name: "parents" }
+            ))
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1783,8 +1860,8 @@ mod tests {
         }
     }
 
-    fn extension_for(params: &ContextParams, context_id: &str) -> ScpContextExtension {
-        ScpContextExtension::for_root(ScpContextGenesis {
+    fn extension_for(params: &ContextParams, context_id: &str) -> ActorContextExtension {
+        ActorContextExtension::for_root(ScpContextGenesis {
             context_id: context_id.to_owned(),
             creator_did: creator(),
             creation_timestamp_secs: TEST_T0,
@@ -1834,7 +1911,7 @@ mod tests {
             voting_window_secs: 86_400,
             min_participation_bps: 5_000,
         };
-        let ext = ScpContextExtension::for_root(ScpContextGenesis {
+        let ext = ActorContextExtension::for_root(ScpContextGenesis {
             context_id: "ctx:r".to_owned(),
             creator_did: did("Alice"),
             creation_timestamp_secs: TEST_T0,
@@ -1972,7 +2049,7 @@ mod tests {
     #[test]
     fn verify_against_accepts_well_formed_child() {
         let params = params_for(ContextMode::Encrypted, CeilingPolicy::Immutable);
-        let ext = ScpContextExtension::for_child(
+        let ext = ActorContextExtension::for_child(
             ScpContextGenesis {
                 context_id: "ctx:c".to_owned(),
                 creator_did: creator(),
@@ -2021,31 +2098,28 @@ mod tests {
     }
 
     /// The parents the child-constructor cases use.
-    fn two_parents() -> Vec<ParentRef> {
-        vec![
-            parent_ref("ctx:a", OnSeverPolicy::CascadeClose),
-            parent_ref("ctx:b", OnSeverPolicy::CascadeClose),
-        ]
+    fn two_parents() -> Vec<GenesisParent> {
+        vec![genesis_parent("ctx:a"), genesis_parent("ctx:b")]
     }
 
     #[test]
     fn every_constructor_commits_the_genesis_creation_timestamp() {
         let gov = governance();
         let cap = ceiling(&[Capability::MessagesRead]);
-        let root = ScpContextExtension::for_root(genesis_at(
+        let root = ActorContextExtension::for_root(genesis_at(
             TEST_T0,
             &gov,
             &cap,
             &KeyPositions::default(),
         ))
         .unwrap();
-        let child = ScpContextExtension::for_child(
+        let child = ActorContextExtension::for_child(
             genesis_at(TEST_T0, &gov, &cap, &KeyPositions::default()),
             vec!["ctx:a".to_owned()],
             [0x01; 32],
         )
         .unwrap();
-        let from_parents = ScpContextExtension::for_child_from_parents(
+        let from_parents = ActorContextExtension::for_child_from_parents(
             genesis_at(TEST_T0, &gov, &cap, &KeyPositions::default()),
             &two_parents(),
         )
@@ -2053,7 +2127,7 @@ mod tests {
         for ext in [root, child, from_parents] {
             assert_eq!(ext.creation_timestamp_secs, TEST_T0);
             let decoded =
-                ScpContextExtension::from_canonical_bytes(&ext.to_canonical_bytes().unwrap())
+                ActorContextExtension::from_canonical_bytes(&ext.to_canonical_bytes().unwrap())
                     .unwrap();
             assert_eq!(decoded.creation_timestamp_secs, TEST_T0);
         }
@@ -2066,18 +2140,19 @@ mod tests {
         let max = MAX_CREATION_TIMESTAMP_SECS;
         assert_eq!(max, 9_007_199_254_740_991);
         let ext =
-            ScpContextExtension::for_root(genesis_at(max, &gov, &cap, &KeyPositions::default()))
+            ActorContextExtension::for_root(genesis_at(max, &gov, &cap, &KeyPositions::default()))
                 .unwrap();
         let decoded =
-            ScpContextExtension::from_canonical_bytes(&ext.to_canonical_bytes().unwrap()).unwrap();
+            ActorContextExtension::from_canonical_bytes(&ext.to_canonical_bytes().unwrap())
+                .unwrap();
         assert_eq!(decoded.creation_timestamp_secs, max);
-        ScpContextExtension::for_child(
+        ActorContextExtension::for_child(
             genesis_at(max, &gov, &cap, &KeyPositions::default()),
             vec!["ctx:a".to_owned()],
             [1; 32],
         )
         .unwrap();
-        ScpContextExtension::for_child_from_parents(
+        ActorContextExtension::for_child_from_parents(
             genesis_at(max, &gov, &cap, &KeyPositions::default()),
             &two_parents(),
         )
@@ -2091,12 +2166,12 @@ mod tests {
         let over = MAX_CREATION_TIMESTAMP_SECS + 1;
         let expected = ScpContextBindingError::CreationTimestampOutOfRange { value: over };
         assert_eq!(
-            ScpContextExtension::for_root(genesis_at(over, &gov, &cap, &KeyPositions::default()))
+            ActorContextExtension::for_root(genesis_at(over, &gov, &cap, &KeyPositions::default()))
                 .unwrap_err(),
             expected
         );
         assert_eq!(
-            ScpContextExtension::for_child(
+            ActorContextExtension::for_child(
                 genesis_at(over, &gov, &cap, &KeyPositions::default()),
                 vec!["ctx:a".to_owned()],
                 [0x01; 32],
@@ -2105,7 +2180,7 @@ mod tests {
             expected
         );
         assert_eq!(
-            ScpContextExtension::for_child_from_parents(
+            ActorContextExtension::for_child_from_parents(
                 genesis_at(over, &gov, &cap, &KeyPositions::default()),
                 &two_parents()
             )
@@ -2113,7 +2188,7 @@ mod tests {
             expected
         );
         assert_eq!(
-            ScpContextExtension::for_root(genesis_at(
+            ActorContextExtension::for_root(genesis_at(
                 u64::MAX,
                 &gov,
                 &cap,
@@ -2132,7 +2207,7 @@ mod tests {
             .remove("creation_timestamp_secs")
             .expect("the fixture carries the field");
         let bytes = crate::jcs::to_vec(&json, crate::jcs::IntegerBound::Safe).unwrap();
-        let err = ScpContextExtension::from_canonical_bytes(&bytes).unwrap_err();
+        let err = ActorContextExtension::from_canonical_bytes(&bytes).unwrap_err();
         assert!(
             matches!(&err, ScpContextBindingError::DeserializationFailed(reason)
                 if reason.contains("creation_timestamp_secs")),
@@ -2143,13 +2218,13 @@ mod tests {
     #[test]
     fn decoding_rejects_a_creation_timestamp_above_two_to_the_53_minus_one() {
         let over = MAX_CREATION_TIMESTAMP_SECS + 1;
-        let ext = ScpContextExtension {
+        let ext = ActorContextExtension {
             creation_timestamp_secs: over,
             ..root_fixture()
         };
         let bytes = crate::jcs::to_vec(&ext, crate::jcs::IntegerBound::Exact).unwrap();
         assert_eq!(
-            ScpContextExtension::from_canonical_bytes(&bytes).unwrap_err(),
+            ActorContextExtension::from_canonical_bytes(&bytes).unwrap_err(),
             ScpContextBindingError::CreationTimestampOutOfRange { value: over }
         );
     }
@@ -2157,7 +2232,7 @@ mod tests {
     #[test]
     fn the_committed_creation_timestamp_is_bounded_by_the_members_clock() {
         let now = 1_800_000_000;
-        let at = |value: u64| ScpContextExtension {
+        let at = |value: u64| ActorContextExtension {
             creation_timestamp_secs: value,
             ..root_fixture()
         };
@@ -2186,7 +2261,7 @@ mod tests {
 
     fn policy_hash(gov: &GovernanceModelConfig) -> [u8; 32] {
         let cap = ceiling(&[Capability::MessagesRead, Capability::GovernanceVote]);
-        ScpContextExtension::for_root(genesis_at(TEST_T0, gov, &cap, &KeyPositions::default()))
+        ActorContextExtension::for_root(genesis_at(TEST_T0, gov, &cap, &KeyPositions::default()))
             .unwrap()
             .governance_policy_hash
     }
@@ -2305,7 +2380,7 @@ mod tests {
     #[test]
     fn decoding_rejects_an_extension_without_ttl_promotion_or_mode() {
         for member in ["ttl_secs", "promotion_policy", "context_mode"] {
-            let err = ScpContextExtension::from_canonical_bytes(&root_bytes_with(member, None))
+            let err = ActorContextExtension::from_canonical_bytes(&root_bytes_with(member, None))
                 .unwrap_err();
             assert!(
                 matches!(&err, ScpContextBindingError::DeserializationFailed(reason)
@@ -2325,7 +2400,7 @@ mod tests {
                 .unwrap()
                 .contains("\"ttl_secs\":null")
         );
-        let decoded = ScpContextExtension::from_canonical_bytes(&bytes).unwrap();
+        let decoded = ActorContextExtension::from_canonical_bytes(&bytes).unwrap();
         assert_eq!(decoded.ttl_secs, None);
     }
 
@@ -2335,7 +2410,7 @@ mod tests {
     #[test]
     fn decoding_rejects_out_of_range_ttl_promotion_and_mode() {
         let decode = |member: &str, value: serde_json::Value| {
-            ScpContextExtension::from_canonical_bytes(&root_bytes_with(member, Some(value)))
+            ActorContextExtension::from_canonical_bytes(&root_bytes_with(member, Some(value)))
         };
         assert_eq!(
             decode("promotion_policy", serde_json::json!(2)),
@@ -2379,7 +2454,7 @@ mod tests {
         let gov = governance();
         let cap = ceiling(&[Capability::MessagesRead]);
         let positions = KeyPositions::default();
-        let root = ScpContextExtension::for_root(genesis_with_ttl(
+        let root = ActorContextExtension::for_root(genesis_with_ttl(
             Some(Duration::from_secs(3600)),
             PromotionPolicy::Promotable,
             &gov,
@@ -2388,7 +2463,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!((root.ttl_secs, root.promotion_policy), (Some(3600), 1));
-        let child = ScpContextExtension::for_child_from_parents(
+        let child = ActorContextExtension::for_child_from_parents(
             genesis_with_ttl(None, PromotionPolicy::NoPromotion, &gov, &cap, &positions),
             &two_parents(),
         )
@@ -2418,26 +2493,26 @@ mod tests {
             )
         };
         assert_eq!(
-            ScpContextExtension::for_root(at(fractional)).unwrap_err(),
+            ActorContextExtension::for_root(at(fractional)).unwrap_err(),
             ScpContextBindingError::TtlNotWholeSeconds {
                 nanos: 3_600_500_000_000
             }
         );
         assert_eq!(
-            ScpContextExtension::for_child(at(fractional), vec!["ctx:a".to_owned()], [1; 32])
+            ActorContextExtension::for_child(at(fractional), vec!["ctx:a".to_owned()], [1; 32])
                 .unwrap_err(),
             ScpContextBindingError::TtlNotWholeSeconds {
                 nanos: 3_600_500_000_000
             }
         );
         assert_eq!(
-            ScpContextExtension::for_root(at(over)).unwrap_err(),
+            ActorContextExtension::for_root(at(over)).unwrap_err(),
             ScpContextBindingError::TtlOutOfRange {
                 value: MAX_TTL_SECS + 1
             }
         );
         assert_eq!(
-            ScpContextExtension::for_child_from_parents(at(over), &two_parents()).unwrap_err(),
+            ActorContextExtension::for_child_from_parents(at(over), &two_parents()).unwrap_err(),
             ScpContextBindingError::TtlOutOfRange {
                 value: MAX_TTL_SECS + 1
             }
@@ -2560,66 +2635,66 @@ mod tests {
     #[test]
     fn verify_genesis_fields_unchanged_names_each_changed_field() {
         let current = root_fixture();
-        let changed: [(&str, ScpContextExtension); 9] = [
+        let changed: [(&str, ActorContextExtension); 9] = [
             (
                 "context_id",
-                ScpContextExtension {
+                ActorContextExtension {
                     context_id: "ctx:other".to_owned(),
                     ..root_fixture()
                 },
             ),
             (
                 "creator_did",
-                ScpContextExtension {
+                ActorContextExtension {
                     creator_did: did("Mallory"),
                     ..root_fixture()
                 },
             ),
             (
                 "creation_timestamp_secs",
-                ScpContextExtension {
+                ActorContextExtension {
                     creation_timestamp_secs: TEST_T0 + 1,
                     ..root_fixture()
                 },
             ),
             (
                 "ttl_secs",
-                ScpContextExtension {
+                ActorContextExtension {
                     ttl_secs: Some(7200),
                     ..root_fixture()
                 },
             ),
             (
                 "promotion_policy",
-                ScpContextExtension {
+                ActorContextExtension {
                     promotion_policy: 0,
                     ..root_fixture()
                 },
             ),
             (
                 "context_mode",
-                ScpContextExtension {
+                ActorContextExtension {
                     context_mode: 1,
                     ..root_fixture()
                 },
             ),
             (
                 "ceiling_policy",
-                ScpContextExtension {
+                ActorContextExtension {
                     ceiling_policy: 1,
                     ..root_fixture()
                 },
             ),
             (
                 "parent_context_ids",
-                ScpContextExtension {
+                ActorContextExtension {
                     parent_context_ids: vec!["ctx:a".to_owned()],
                     ..root_fixture()
                 },
             ),
             (
                 "parent_governance_hash",
-                ScpContextExtension {
+                ActorContextExtension {
                     parent_governance_hash: Some([1; 32]),
                     ..root_fixture()
                 },
@@ -2632,7 +2707,7 @@ mod tests {
                 "{field}"
             );
         }
-        let updated = ScpContextExtension {
+        let updated = ActorContextExtension {
             governance_policy_hash: [0xaa; 32],
             ceiling_hash: [0xbb; 32],
             key_positions_hash: [0xcc; 32],
@@ -2678,7 +2753,7 @@ mod tests {
         governance: &GovernanceModelConfig,
         ceiling: &CapabilityCeiling,
     ) -> Vec<u8> {
-        ScpContextExtension::for_root(ScpContextGenesis {
+        ActorContextExtension::for_root(ScpContextGenesis {
             context_id: "ctx:state".to_owned(),
             ttl: genesis.ttl,
             promotion_policy: genesis.promotion_policy,
@@ -2700,7 +2775,7 @@ mod tests {
         extension_data: &[u8],
         governance: &GovernanceModelConfig,
         ceiling: &CapabilityCeiling,
-    ) -> Result<ScpContextExtension, ScpContextBindingError> {
+    ) -> Result<ActorContextExtension, ScpContextBindingError> {
         check_state_governed(
             genesis,
             recorded,
@@ -2722,7 +2797,7 @@ mod tests {
         ceiling: &CapabilityCeiling,
         governed_ttl: Option<Duration>,
         origin: StateOrigin,
-    ) -> Result<ScpContextExtension, ScpContextBindingError> {
+    ) -> Result<ActorContextExtension, ScpContextBindingError> {
         let held = GenesisParams::encode(genesis).unwrap();
         let record_hash = GenesisParams::encode(recorded).unwrap().params_hash();
         verify_state(

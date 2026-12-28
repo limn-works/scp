@@ -69,7 +69,7 @@ async fn listed_network<T: EncryptedStorage>(
     serve_frame(source, NODE, &ctx, ctx.record(1, &LISTED, &[&a])?);
     let pointer = ctx.pointer(1)?;
     let net = NodeNetwork::with_pointer(store, source.clone(), pointer).await?;
-    net.refresh_node_list().await?;
+    fetch(&net)?.refresh_node_list().await?;
     if net.node_list().is_none() {
         return Err("the list was not adopted".into());
     }
@@ -1510,6 +1510,56 @@ async fn resolve_restart_after_fork_below_retained_suffixes() -> TestResult {
     assert_eq!(
         held.persisted().units.first().map(|unit| unit.to_vec()),
         inception.units().first().cloned()
+    );
+    Ok(())
+}
+
+/// §3.10.2: an operator of the held record's operator set is read at the
+/// pointer's bootstrap URL too, and that URL counts toward no floor. The
+/// bootstrap node alone serves the operator's log, so the resolution sends
+/// it a QUERY and stays below the floor with no listed source exhausted.
+///
+/// Mutants: `query` passes no bootstrap URL for an operator; the bootstrap
+/// URL joins `listed`.
+#[tokio::test]
+async fn operator_resolution_queries_bootstrap_counts_none() -> TestResult {
+    let source = Source::default();
+    let net = listed_network(&source, store()).await?;
+    let a = op(0x10)?;
+    let routing = routing_id(RoutingKind::KeyEvents, &a.id());
+    let before = source.queries_to(NODE, routing);
+    let outcome = net.resolve(&a.id()).await?;
+    assert!(source.queries_to(NODE, routing) > before);
+    assert!(
+        matches!(
+            outcome.verdict,
+            ResolutionVerdict::Inconclusive {
+                cause: InconclusiveCause::BelowFloor { exhausted: 0, .. }
+            }
+        ),
+        "{:?}",
+        outcome.verdict
+    );
+    Ok(())
+}
+
+/// §3.10.2: an identity outside the held record's operator set is never
+/// read at a bootstrap URL, even where the bootstrap node serves its log.
+///
+/// Mutant: `query` passes the bootstrap URLs for every identity.
+#[tokio::test]
+async fn non_operator_resolution_sends_no_query_to_bootstrap() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    serve_log(&source, NODE, &log, 0)?;
+    for url in LISTED {
+        serve_log(&source, url, &log, 0)?;
+    }
+    let net = listed_network(&source, store()).await?;
+    net.resolve(&log.identifier).await?;
+    assert_eq!(
+        source.queries_to(NODE, routing_id(RoutingKind::KeyEvents, &log.identifier)),
+        0
     );
     Ok(())
 }

@@ -248,6 +248,12 @@ impl HostAssignment {
 
     /// `assignment_digest` for the context `genesis_hash`, which the
     /// operator's `#active` key signs.
+    ///
+    /// `05-contexts.md` §5.16.5 hashes the 32-byte `host_key_id` and
+    /// `host_wrap_key_id`. The code still holds both keys in their P-256
+    /// form, as spec 25 prints them until the code changes, so the digest
+    /// hashes the 33-byte compressed host key and host wrapping key.
+    // Stub — see PQ-015
     #[must_use]
     pub fn assignment_digest(&self, genesis_hash: &[u8; 32]) -> [u8; 32] {
         let mut hasher = Sha256::new();

@@ -3,7 +3,8 @@
 Contains dataclasses and enums used across multiple SDK modules:
 ``Message``, ``Provenance``, ``Capability``, ``CustodyType``,
 ``ContextMode``, ``CeilingPolicy``, ``PromotionPolicy``, ``MemoryScope``,
-``SourceType``, ``DiscoveryMethod``, and ``ProvenanceQuality``.
+``SourceType``, ``DiscoveryMethod``, ``ProvenanceQuality``, and the opaque
+identifiers ``ContextId``, ``OutletId`` and ``SessionId``.
 
 All types mirror their Rust counterparts in ``scp-core`` and carry full
 PEP 484 type annotations.  See ``.docs/adrs/phase-3.md`` ADR-014 for
@@ -17,7 +18,7 @@ import enum
 import re
 from dataclasses import dataclass, field
 
-from scp_sdk.errors import UnknownGovernanceOutcomeError
+from scp_sdk.errors import UnknownGovernanceOutcomeError, ValidationError
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -194,6 +195,82 @@ class CustomRole:
     """
 
     name: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class ContextNodeList:
+    """A node list: its entries and bootstrap URLs (spec 05 §5.12.3.5).
+
+    The value of the create params member ``node_list``. Both fields are
+    keyword-only, so ``entries`` and ``bootstrap`` cannot change places. The
+    bridge checks the list against spec 09 §9.6.3 "The record" before it reads
+    any other member, and refuses a list that breaks a rule with
+    :class:`~scp_sdk.errors.ValidationError` carrying the rule's code:
+
+    - ``entries`` holds 3 to 16 URLs and ``bootstrap`` 1 to 15
+      (``SCP-VALID-7160``);
+    - a URL is at most 128 bytes long (``SCP-VALID-7161``);
+    - a URL is a node URL: scheme ``ws`` or ``wss``, a path that ends in
+      ``/scp/v1``, and for ``ws`` a host that is an address literal
+      (``SCP-VALID-7162``);
+    - a URL is written in its canonical form (spec 09 §9.18.2), such as a
+      lowercase host and no default port (``SCP-VALID-7163``);
+    - an entry's host is no local address literal, such as ``127.0.0.1``
+      (``SCP-VALID-7164``);
+    - a bootstrap URL's host is a public address literal, never a host name
+      (``SCP-VALID-7165``) and never a local address literal
+      (``SCP-VALID-7166``);
+    - each list is in strictly ascending byte order, so no URL repeats
+      (``SCP-VALID-7167`` for a repeat, ``SCP-VALID-7168`` for the order);
+    - no two URLs of one list name one node: equal port, equal path, and one
+      host, such as ``wss://8.8.8.8/scp/v1`` and ``ws://8.8.8.8:443/scp/v1``
+      (``SCP-VALID-7169``).
+
+    A value that is not this shape, such as a tuple, ``bytes`` or a string
+    holding a lone surrogate, is refused with ``SCP-VALID-7000``, and so is a
+    list in a create that names a ``template_id``, because every template
+    fixes ``node_list`` to ``None``.
+
+    Example of a list that passes::
+
+        ContextNodeList(
+            entries=[
+                "wss://node00.example.com/scp/v1",
+                "wss://node01.example.com/scp/v1",
+                "wss://node02.example.com/scp/v1",
+            ],
+            bootstrap=["ws://8.8.8.1/scp/v1"],
+        )
+
+    Attributes:
+        entries: 3 to 16 node URL strings, in ascending byte order.
+        bootstrap: 1 to 15 node URL strings whose host is a public address
+            literal, in ascending byte order.
+    """
+
+    entries: list[str]
+    bootstrap: list[str]
+
+    def to_wire(self) -> dict[str, list[str]]:
+        """Return the dict the bridge's ``node_list`` member takes, holding the lists as given."""
+        return {"entries": self.entries, "bootstrap": self.bootstrap}
+
+
+@dataclass(frozen=True, kw_only=True)
+class ContextNodeLists:
+    """What :meth:`scp_sdk.SCP.context_node_list` reads for one context.
+
+    Attributes:
+        genesis: The genesis member ``node_list`` decoded from the context's
+            ``c``, or ``None`` when it is ``null``.
+        in_force: The governance state's ``node_list``, the list in force,
+            or ``None``.
+        params_hash: ``params_hash``, SHA-256 of ``c``, as lowercase hex.
+    """
+
+    genesis: ContextNodeList | None
+    in_force: ContextNodeList | None
+    params_hash: str
 
 
 class MemberRole(enum.Enum):
@@ -379,18 +456,88 @@ class Message:
     provenance: Provenance | None = None
 
 
+# ---------------------------------------------------------------------------
+# Opaque identifiers
+# ---------------------------------------------------------------------------
+
+
+def _require_raw_id(type_name: str, raw: object) -> None:
+    """Refuse a ``raw`` that is not a non-empty ``str`` with ``SCP-VALID-7001``."""
+    if not isinstance(raw, str) or raw == "":
+        raise ValidationError(
+            f"{type_name}.raw must be a non-empty string, got {raw!r}",
+            code="SCP-VALID-7001",
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ContextId:
+    """The identifier of a context (spec 06 §6.2 types the cross-context
+    target ``target_context: ContextId``).
+
+    Opaque: the constructor checks no format and refuses only a ``raw`` that
+    is not a non-empty ``str`` (:class:`~scp_sdk.errors.ValidationError`,
+    ``SCP-VALID-7001``). A distinct type from :class:`OutletId`,
+    :class:`SessionId` and ``str``, so a type checker refuses one where
+    another is required.
+    """
+
+    raw: str
+
+    def __post_init__(self) -> None:
+        _require_raw_id("ContextId", self.raw)
+
+
+@dataclass(frozen=True, slots=True)
+class OutletId:
+    """The registration id of an outlet within its context (spec 05 §5.4.1).
+
+    Opaque: the constructor checks no format and refuses only a ``raw`` that
+    is not a non-empty ``str`` (:class:`~scp_sdk.errors.ValidationError`,
+    ``SCP-VALID-7001``). A distinct type from :class:`ContextId`,
+    :class:`SessionId` and ``str``.
+    """
+
+    raw: str
+
+    def __post_init__(self) -> None:
+        _require_raw_id("OutletId", self.raw)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionId:
+    """An outlet session identifier (spec 06 §6.2.1: "an opaque session
+    identifier"; the spec's example value is ``sched:abc123``).
+
+    Opaque: the constructor checks no format and refuses only a ``raw`` that
+    is not a non-empty ``str`` (:class:`~scp_sdk.errors.ValidationError`,
+    ``SCP-VALID-7001``). A distinct type from :class:`ContextId`,
+    :class:`OutletId` and ``str``.
+    """
+
+    raw: str
+
+    def __post_init__(self) -> None:
+        _require_raw_id("SessionId", self.raw)
+
+
 __all__ = [
     "Capability",
     "CeilingPolicy",
+    "ContextId",
     "ContextMode",
+    "ContextNodeList",
+    "ContextNodeLists",
     "CustodyType",
     "CustomRole",
     "DiscoveryMethod",
     "MemberRole",
     "MemoryScope",
     "Message",
+    "OutletId",
     "PromotionPolicy",
     "Provenance",
     "ProvenanceQuality",
+    "SessionId",
     "SourceType",
 ]

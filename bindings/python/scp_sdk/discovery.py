@@ -13,7 +13,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from scp_sdk._extension import native_module
-from scp_sdk.errors import _coded_bridge_error
+from scp_sdk.errors import _bridge_cause, _coded_bridge_error
 
 if TYPE_CHECKING:
     pass
@@ -120,7 +120,7 @@ def discover(query: str) -> list[dict[str, Any]]:
     try:
         results = bridge.context_discover(query)
     except Exception as exc:
-        raise _coded_bridge_error(exc) from exc
+        raise _coded_bridge_error(exc) from _bridge_cause(exc)
     return [dict(r) for r in results]
 
 

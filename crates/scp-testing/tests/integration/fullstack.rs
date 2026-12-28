@@ -11,7 +11,7 @@
 //! → decrypt` between separate participants. They prove that all layers
 //! (governance, membership, MLS, sender keys, event log) work together.
 //!
-//! Run with `cargo test --test fullstack -- --nocapture` for narrated output.
+//! Run with `cargo test -p scp-testing --test suite fullstack:: -- --nocapture` for narrated output.
 
 use std::net::SocketAddr;
 use std::sync::Arc;

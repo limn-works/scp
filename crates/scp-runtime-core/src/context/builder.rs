@@ -17,7 +17,8 @@ use super::ContextHandle;
 use crate::context::params_validation::{self, ParamsOrigin};
 use crate::crypto::mls::provider::NodeMlsFactory;
 use scp_protocol::context::{
-    CapabilityCeiling, ContextError, ContextMode, ContextParams, ContextState, ScpContextExtension,
+    ActorContextExtension, CapabilityCeiling, ContextError, ContextMode, ContextParams,
+    ContextState,
 };
 
 pub use scp_protocol::context::builder::{
@@ -1203,13 +1204,13 @@ pub(crate) async fn create_context(
             let key_positions = scp_protocol::context::key_positions::KeyPositions::default();
             // The extension commits `ttl_secs` and `promotion_policy`, the
             // genesis `ttl` and promotion policy `c` holds (spec §5.13.3 "TTL
-            // and promotion policy"), through `ScpContextExtension::ttl_secs_of`
+            // and promotion policy"), through `group_context_extension::ttl_secs_of`
             // and `promotion_policy_code`. `c` refuses a fractional `ttl` and
             // one above 2^53 − 1 first, so no extension commits either. The
             // running context writes them at founding instead (RCTX-017).
             // Stub — see RCTX-043
             let context_extension =
-                ScpContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
+                ActorContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
                     context_id,
                     creator_did: scp_did::DID::from(creator_did.to_owned()),
                     creation_timestamp_secs,

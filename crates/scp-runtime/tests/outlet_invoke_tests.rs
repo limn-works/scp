@@ -190,7 +190,7 @@ mod cross_context_036 {
 
     use ed25519_dalek::{Signer as _, SigningKey};
 
-    use crate::*;
+    use super::*;
     use scp_protocol::context::outlets::stream::{OutletStreamOpen, compute_chunk_sig_preimage};
     use scp_runtime_core::context::builder::ContextEventLogProvider;
     use scp_runtime_core::context::providers::event_log::MerkleEventLogProvider;

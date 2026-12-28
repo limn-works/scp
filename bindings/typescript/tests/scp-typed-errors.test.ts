@@ -28,6 +28,7 @@ import {
 } from "../src/errors";
 import type { Bridge } from "../src/internal/bridge";
 import { __setBridgeForTests, wrapBridgeErrors } from "../src/internal/bridge";
+import { outletId } from "../src/outlets";
 import { mockContext, mountMockScp } from "./mock-bridge";
 
 /** Build a plain NAPI-style error: a bare `Error` carrying a code prefix. */
@@ -115,24 +116,14 @@ describe("SCP typed-error mapping", () => {
   });
 
   it("maps an async outlet error to OutletError", async () => {
-    const { scp } = mountMockScp();
-    __setBridgeForTests(
-      scp,
-      makeSpyBridge(
-        "outletInvoke",
-        rawBridgeError("[SCP-OUTLET-6002] outlet error: outlet not registered"),
-      ),
-    );
+    const { scp, native } = mountMockScp();
+    native.__stub("outletGet", async () => {
+      throw rawBridgeError("[SCP-OUTLET-6002] outlet error: outlet not registered");
+    });
 
     let thrown: unknown;
     try {
-      await scp.outletInvoke(
-        mockContext(scp),
-        "calculator",
-        "{}",
-        "did:dht:z6MkAlice",
-        "ucan-token",
-      );
+      await mockContext(scp).outlets.get(outletId("calculator"));
     } catch (err) {
       thrown = err;
     }

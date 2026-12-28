@@ -8,7 +8,7 @@
     clippy::large_futures
 )]
 
-//! End-to-end network simulation — run with `cargo test --test network_simulation -- --nocapture`
+//! End-to-end network simulation — run with `cargo test -p scp-testing --test suite network_simulation:: -- --nocapture`
 //!
 //! This test narrates itself: every step prints what's happening so you can
 //! watch a simulated SCP network boot up, exchange encrypted messages, handle

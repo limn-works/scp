@@ -76,17 +76,28 @@ export { Context } from "./context";
 
 export type {
   Aggregate,
+  ContextId,
+  InvokeCrossContextSagaOptions,
+  InvokeCrossContextStreamingSagaOptions,
   InvokeOptions,
+  OutletId,
+  RegisteredOutlet,
+  SessionId,
+  SessionInvokeOptions,
   StreamingSagaNative,
-  StreamingSagaOptions,
 } from "./outlets";
 export {
   Credit,
+  contextId,
   defineOutletDefinition,
   InvocationHandle,
+  OffersNamespace,
+  OutletNamespace,
   OutletStreamChunk,
-  Outlets,
+  outletId,
+  SessionsNamespace,
   StreamingSagaHandle,
+  sessionId,
 } from "./outlets";
 
 // ---------------------------------------------------------------------------
@@ -314,6 +325,8 @@ export type {
   ChildContextOperator,
   ChildContextProposal,
   ChildProposalResponse,
+  ContextNodeList,
+  ContextNodeLists,
   ContextParams,
   CreateChallengeConfig,
   CrossContextInvocationResult,

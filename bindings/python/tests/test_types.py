@@ -423,7 +423,7 @@ class TestOutletDefinition:
 
         scp = MagicMock()
         scp._native.outlet_register.return_value = "outlet-recipe_search"
-        result = await SCP.outlet_register(scp, "ctx-123", _outlet_definition())
+        result = await SCP._outlet_register(scp, "ctx-123", _outlet_definition())
         assert result == "outlet-recipe_search"
         (_ctx, payload), _kwargs = scp._native.outlet_register.call_args
         assert payload == _outlet_definition().to_dict()

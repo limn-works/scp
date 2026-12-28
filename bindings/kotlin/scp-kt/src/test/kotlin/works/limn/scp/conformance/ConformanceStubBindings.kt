@@ -55,8 +55,6 @@ class ConformanceStubBindings : NativeBindings {
     var outletInvokeError: BridgeException? = null
     var outletVerifyResult: String = """{"outlet_id":"stub","passed":true,"failures":[]}"""
     var outletVerifyError: BridgeException? = null
-    var outletInvokeCrossContextResult: String = """{"cross_context":"ok"}"""
-    var outletInvokeCrossContextError: BridgeException? = null
     var outletInvokeCrossContextSagaResult: String = """{"saga_id":"saga-001"}"""
     var outletInvokeCrossContextSagaError: BridgeException? = null
     var lastSagaArgs: List<String>? = null
@@ -367,24 +365,9 @@ class ConformanceStubBindings : NativeBindings {
         )
 
     @Suppress("LongParameterList")
-    override fun outletInvokeCrossContext(
-        sourceContextHandle: Long,
-        targetContextHandle: Long,
-        outletId: String,
-        inputJson: String,
-        identityHandle: Long,
-        ucanToken: String,
-        chainDepth: Int,
-        proofTokens: List<String>?,
-    ): String {
-        outletInvokeCrossContextError?.let { throw it }
-        return outletInvokeCrossContextResult
-    }
-
-    @Suppress("LongParameterList")
     override fun outletInvokeCrossContextSaga(
         sourceContextHandle: Long,
-        targetContextHandle: Long,
+        targetContextId: String,
         callerDid: String,
         outletRegistrationId: String,
         inputJson: String,
@@ -396,7 +379,7 @@ class ConformanceStubBindings : NativeBindings {
         lastSagaArgs =
             listOf(
                 sourceContextHandle.toString(),
-                targetContextHandle.toString(),
+                targetContextId,
                 callerDid,
                 outletRegistrationId,
                 inputJson,
@@ -545,8 +528,6 @@ class ConformanceStubBindings : NativeBindings {
         outletInvokeError = null
         outletVerifyResult = """{"outlet_id":"stub","passed":true,"failures":[]}"""
         outletVerifyError = null
-        outletInvokeCrossContextResult = """{"cross_context":"ok"}"""
-        outletInvokeCrossContextError = null
         outletInvokeCrossContextSagaResult = """{"saga_id":"saga-001"}"""
         outletInvokeCrossContextSagaError = null
         lastSagaArgs = null

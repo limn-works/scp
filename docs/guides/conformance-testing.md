@@ -471,9 +471,9 @@ DYLD_LIBRARY_PATH=$(python3.12 -c "import sysconfig; print(sysconfig.get_config_
   cargo test -p scp-testing
 
 # Run a specific integration suite
-cargo test -p scp-testing --test identity
-cargo test -p scp-testing --test governance
-cargo test -p scp-testing --test attacks
+cargo test -p scp-testing --test suite identity::
+cargo test -p scp-testing --test suite governance::
+cargo test -p scp-testing --test suite attacks::
 ```
 
 Integration suites use the `NetworkSimulator`, `ScenarioBuilder`, and assertion primitives from `scp-testing` to test multi-party protocol flows. See the `scp-testing` crate documentation for the full simulation harness.

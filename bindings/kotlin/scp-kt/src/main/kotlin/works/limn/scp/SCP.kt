@@ -47,7 +47,6 @@ import uniffi.scp.Proof
 import uniffi.scp.PublishResult
 import uniffi.scp.ReconnectReport
 import uniffi.scp.ReservedKeyPackage
-import uniffi.scp.SagaResult
 import uniffi.scp.ScpException
 import uniffi.scp.SealedInvitation
 import uniffi.scp.SqliteKeyMaterial
@@ -721,6 +720,17 @@ class SCP internal constructor(
 
     /** Forwards to [NativeScp.contextMemberDids] on [inner]. */
     suspend fun contextMemberDids(handle: ContextHandle): List<String> = inner.contextMemberDids(handle = handle)
+
+    /**
+     * Forwards to [NativeScp.contextNodeList] on [inner] and decodes its JSON
+     * text: the genesis member `node_list` the context committed (spec 05
+     * §5.12.3.5), the governance state's `node_list` in force (§5.13.3), and
+     * `params_hash`.
+     *
+     * Throws a `ContextError` when this instance does not serve the context.
+     */
+    suspend fun contextNodeList(handle: ContextHandle): ContextNodeLists =
+        ContextNodeLists.fromBridge(inner.contextNodeList(handle = handle))
 
     /** Forwards to [NativeScp.contextMemberRole] on [inner]. */
     suspend fun contextMemberRole(
@@ -1900,7 +1910,7 @@ class SCP internal constructor(
     suspend fun tombstoneMigratedContext(handle: ContextHandle) = inner.tombstoneMigratedContext(handle = handle)
 
     /** Forwards to [NativeScp.outletInterfaceAccept] on [inner]. */
-    suspend fun outletInterfaceAccept(
+    internal suspend fun outletInterfaceAccept(
         handle: ContextHandle,
         interfaceJson: String,
     ): String =
@@ -1910,7 +1920,7 @@ class SCP internal constructor(
         )
 
     /** Forwards to [NativeScp.outletInterfaceExpose] on [inner]. */
-    suspend fun outletInterfaceExpose(
+    internal suspend fun outletInterfaceExpose(
         handle: ContextHandle,
         outletId: String,
         targetContextId: String,
@@ -1924,187 +1934,13 @@ class SCP internal constructor(
         )
 
     /** Forwards to [NativeScp.outletInterfaceRevoke] on [inner]. */
-    suspend fun outletInterfaceRevoke(
+    internal suspend fun outletInterfaceRevoke(
         handle: ContextHandle,
         interfaceIdHex: String,
     ): String =
         inner.outletInterfaceRevoke(
             handle = handle,
             interfaceIdHex = interfaceIdHex,
-        )
-
-    /** Forwards to [NativeScp.outletInvoke] on [inner]. */
-    @Suppress("LongParameterList")
-    suspend fun outletInvoke(
-        handle: ContextHandle,
-        outletId: String,
-        inputJson: String,
-        identity: Identity,
-        ucanToken: String?,
-        proofTokens: List<String>?,
-        spendingUcanJwt: String?,
-    ): String =
-        inner.outletInvoke(
-            handle = handle,
-            outletId = outletId,
-            inputJson = inputJson,
-            identity = identity,
-            ucanToken = ucanToken,
-            proofTokens = proofTokens,
-            spendingUcanJwt = spendingUcanJwt,
-        )
-
-    /** Forwards to [NativeScp.outletInvokeCrossContext] on [inner]. */
-    @Suppress("LongParameterList")
-    suspend fun outletInvokeCrossContext(
-        sourceHandle: ContextHandle,
-        targetHandle: ContextHandle,
-        outletId: String,
-        inputJson: String,
-        identity: Identity,
-        ucanToken: String,
-        chainDepth: UByte,
-        proofTokens: List<String>?,
-    ): String =
-        inner.outletInvokeCrossContext(
-            sourceHandle = sourceHandle,
-            targetHandle = targetHandle,
-            outletId = outletId,
-            inputJson = inputJson,
-            identity = identity,
-            ucanToken = ucanToken,
-            chainDepth = chainDepth,
-            proofTokens = proofTokens,
-        )
-
-    /**
-     * Runs the §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a).
-     *
-     * Forwards 1:1 to [NativeScp.outletInvokeCrossContextSaga] on [inner]. The
-     * call blocks until the saga reaches a terminal state: it returns a
-     * [SagaResult] on commit (carrying the supervisor-minted `sagaId` plus the
-     * target's signed receipt and captured output, each `null` when absent and
-     * never synthesized), or throws a typed [uniffi.scp.ScpException] for a
-     * non-committed terminal — `ScpException.SagaAborted` (carries an
-     * optional `retryAfterMs` back-off hint),
-     * `ScpException.SagaNeedsRepair` (commit retries exhausted; carries
-     * the durable `sagaId` operator-repair handle), or `ScpException.SagaBusy`
-     * (the participant context set is contended; carries the
-     * `contendedContext` id). Bridge-surfaced `ScpException.Validation` and
-     * `ScpException.Permission` errors also propagate unchanged.
-     *
-     * This is a flat 1:1 forward: the caller principal is bound to the
-     * authenticated FFI identity inside the bridge, and all argument
-     * validation (including the asserted-nonce hex and the u64/u8 numeric
-     * bounds enforced by [ULong]/[UByte]) is performed by the Rust core. The
-     * 9-argument arity is dictated by the bridge op.
-     *
-     * @param sourceHandle The calling (source) context handle.
-     * @param targetHandle The context holding the outlet to invoke.
-     * @param callerDid The invoking principal's DID.
-     * @param outletRegistrationId The target outlet's cross-context registration id.
-     * @param inputJson JSON-encoded outlet input.
-     * @param assertedNonceHex The asserted replay-protection nonce as hex.
-     * @param timestampMs The invocation timestamp in milliseconds.
-     * @param chainDepth Current cross-context chain depth (0 for first hop).
-     * @param ucanProofId Optional UCAN proof id for delegation-chain traversal.
-     */
-    @Suppress("LongParameterList")
-    suspend fun outletInvokeCrossContextSaga(
-        sourceHandle: ContextHandle,
-        targetHandle: ContextHandle,
-        callerDid: String,
-        outletRegistrationId: String,
-        inputJson: String,
-        assertedNonceHex: String,
-        timestampMs: ULong,
-        chainDepth: UByte,
-        ucanProofId: String?,
-    ): SagaResult =
-        inner.outletInvokeCrossContextSaga(
-            sourceHandle = sourceHandle,
-            targetHandle = targetHandle,
-            callerDid = callerDid,
-            outletRegistrationId = outletRegistrationId,
-            inputJson = inputJson,
-            assertedNonceHex = assertedNonceHex,
-            timestampMs = timestampMs,
-            chainDepth = chainDepth,
-            ucanProofId = ucanProofId,
-        )
-
-    /**
-     * Opens the §5.4.5 / §6.2.4 cross-context STREAMING outlet-invocation saga
-     * (SCP-OUT-047) and returns its [StreamingSagaHandle].
-     *
-     * The STREAMING sibling of [outletInvokeCrossContextSaga]. Where the unary
-     * saga BLOCKS until `Committed` and returns the result inline, this returns
-     * its chunk receiver PROMPTLY at the Commit-transition and reaches `Committed`
-     * ASYNCHRONOUSLY at seal-close (the ADR-049 §3a streaming wait-model
-     * amendment) — an LLM stream can exceed the unary bound, so the credit ceiling
-     * bounds chunk COUNT, not wall-clock.
-     *
-     * The returned handle exposes `suspend fun aggregate(): Aggregate` (the
-     * primary drain) and `fun asFlow(): Flow<OutletStreamChunk>` (the same shared
-     * drain); the streaming FFI ops are wrapped BEHIND it. This method performs no
-     * I/O and does not block — the saga opens LAZILY on the first
-     * [StreamingSagaHandle.aggregate] / [StreamingSagaHandle.asFlow] collection,
-     * where an open rejection (the §6.2.4 caller-principal binding, a typed
-     * [ScpException] `Saga*` terminal, or an input/UCAN rejection) surfaces, and
-     * the receiver is never handed out.
-     *
-     * There is NO live control plane (grantCredit / cancel) for the cross-context
-     * saga stream — per §6.2.5 / SCP-OUT-046 the credit window is fixed at open via
-     * [estimatedChunkCount] (cancel_ack_ceiling = u64::MAX). The `u64`/`u8` numeric
-     * bounds are enforced by [ULong]/[UByte] by construction, so all argument
-     * validation lives in the Rust core (mirroring the unary sibling).
-     *
-     * @param sourceHandle The calling (source) context handle.
-     * @param targetHandle The context holding the outlet to invoke.
-     * @param callerDid The invoking principal's DID (bound to the bridge principal).
-     * @param outletRegistrationId The target outlet's cross-context registration id.
-     * @param inputJson JSON-encoded outlet input.
-     * @param assertedNonceHex The asserted replay-protection nonce as hex.
-     * @param timestampMs The invocation timestamp in milliseconds.
-     * @param chainDepth Current cross-context chain depth (0 for first hop).
-     * @param ucanToken The invocation UCAN authorizing the outlet call.
-     * @param proofTokens Optional UCAN delegation-chain proof tokens.
-     * @param ucanProofId Optional id of the spending UCAN proof.
-     * @param timeoutMs Optional per-stream timeout in milliseconds.
-     * @param estimatedChunkCount Optional invoker-declared billable-chunk ceiling.
-     */
-    @Suppress("LongParameterList")
-    fun outletInvokeCrossContextStreamingSaga(
-        sourceHandle: ContextHandle,
-        targetHandle: ContextHandle,
-        callerDid: String,
-        outletRegistrationId: String,
-        inputJson: String,
-        assertedNonceHex: String,
-        timestampMs: ULong,
-        chainDepth: UByte,
-        ucanToken: String,
-        proofTokens: List<String>? = null,
-        ucanProofId: String? = null,
-        timeoutMs: UInt? = null,
-        estimatedChunkCount: UInt? = null,
-    ): StreamingSagaHandle =
-        StreamingSagaHandle(
-            native = ScpStreamingSagaNative(inner, sourceHandle, targetHandle),
-            params =
-                StreamingSagaOpenParams(
-                    callerDid = callerDid,
-                    outletRegistrationId = outletRegistrationId,
-                    inputJson = inputJson,
-                    assertedNonceHex = assertedNonceHex,
-                    timestampMs = timestampMs,
-                    chainDepth = chainDepth,
-                    ucanToken = ucanToken,
-                    proofTokens = proofTokens,
-                    ucanProofId = ucanProofId,
-                    timeoutMs = timeoutMs,
-                    estimatedChunkCount = estimatedChunkCount,
-                ),
         )
 
     /**
@@ -2145,7 +1981,7 @@ class SCP internal constructor(
      * Forwards to [NativeScp.outletRegister] on [inner], which throws
      * `SCP-OUTLET-6036` after validating until SCP-342 builds the outlet Commit.
      */
-    suspend fun outletRegister(
+    internal suspend fun outletRegister(
         handle: ContextHandle,
         definition: OutletDefinition,
     ): String =
@@ -2155,7 +1991,7 @@ class SCP internal constructor(
         )
 
     /** Forwards to [NativeScp.outletSessionClose] on [inner]. */
-    suspend fun outletSessionClose(
+    internal suspend fun outletSessionClose(
         handle: ContextHandle,
         sessionId: String,
     ) = inner.outletSessionClose(
@@ -2164,7 +2000,7 @@ class SCP internal constructor(
     )
 
     /** Forwards to [NativeScp.outletSessionCreate] on [inner]. */
-    suspend fun outletSessionCreate(
+    internal suspend fun outletSessionCreate(
         handle: ContextHandle,
         outletId: String,
         sourceContextId: String,
@@ -2179,7 +2015,7 @@ class SCP internal constructor(
 
     /** Forwards to [NativeScp.outletSessionInvoke] on [inner]. */
     @Suppress("LongParameterList")
-    suspend fun outletSessionInvoke(
+    internal suspend fun outletSessionInvoke(
         handle: ContextHandle,
         sessionId: String,
         inputJson: String,
@@ -2197,7 +2033,7 @@ class SCP internal constructor(
         )
 
     /** Forwards to [NativeScp.outletVerify] on [inner]. */
-    suspend fun outletVerify(
+    internal suspend fun outletVerify(
         handle: ContextHandle,
         outletId: String,
     ): OutletVerificationResult =
@@ -2205,6 +2041,47 @@ class SCP internal constructor(
             handle = handle,
             outletId = outletId,
         )
+
+    /**
+     * Forwards to [NativeScp.outletGet] on [inner]: one `OutletRegistrationTerms`
+     * JSON object, or `SCP-OUTLET-6002` when the context holds no outlet [outletId].
+     */
+    internal suspend fun outletGet(
+        handle: ContextHandle,
+        outletId: String,
+    ): String =
+        inner.outletGet(
+            handle = handle,
+            outletId = outletId,
+        )
+
+    /** Forwards to [NativeScp.outletList] on [inner]: one terms JSON object per registered outlet. */
+    internal suspend fun outletList(handle: ContextHandle): List<String> = inner.outletList(handle = handle)
+
+    /** Forwards to [NativeScp.outletInterfaceList] on [inner]: one `OutletInterface` JSON object per interface. */
+    internal suspend fun outletInterfaceList(handle: ContextHandle): List<String> {
+        return inner.outletInterfaceList(handle = handle)
+    }
+
+    /**
+     * Forwards to [NativeScp.outletUpdate] on [inner], which validates
+     * [definition] and then throws `SCP-OUTLET-6036` before any name lookup
+     * until SCP-342 builds the outlet Commit.
+     */
+    internal suspend fun outletUpdate(
+        handle: ContextHandle,
+        definition: OutletDefinition,
+    ): String = inner.outletUpdate(handle = handle, definition = definition)
+
+    /**
+     * Forwards to [NativeScp.outletDeregister] on [inner], which validates
+     * [outletId] and then throws `SCP-OUTLET-6036` before any lookup until
+     * SCP-342 builds the outlet Commit.
+     */
+    internal suspend fun outletDeregister(
+        handle: ContextHandle,
+        outletId: String,
+    ) = inner.outletDeregister(handle = handle, outletId = outletId)
 
     /** Forwards to [NativeScp.transportConnect] on [inner]. */
     suspend fun transportConnect(relayUrl: String): TransportManager = inner.transportConnect(relayUrl = relayUrl)

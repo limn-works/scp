@@ -175,6 +175,16 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         // advanced irreversibly. The caller must reconstruct from the last durable
         // snapshot.
         ClientError::ContextPoisoned { .. } => "SCP-STORAGE-8013",
+        // The build's `NODE_LIST_POINTER` breaks a bootstrap rule
+        // (09-security-model.md §9.6.4). The native identity network refuses
+        // the same build with the same code and meaning (sdk-common.md).
+        ClientError::ReleasePointerRefused(_) => "SCP-IDENT-1138",
+        // A node-list refresh over this client's node inbox is already
+        // running. Browser-owned, free across all five surfaces.
+        ClientError::NodeListRefreshInFlight => "SCP-CTX-2158",
+        // The client was closed (`close`); a node-list refresh in flight
+        // then, and every later one, fails. Browser-owned.
+        ClientError::ClientClosed => "SCP-CTX-2159",
     }
 }
 
@@ -261,6 +271,9 @@ mod tests {
             ClientError::StorageCorrupt(_) => "SCP-STORAGE-8011",
             ClientError::StorageIdentityMismatch(_) => "SCP-STORAGE-8012",
             ClientError::ContextPoisoned { .. } => "SCP-STORAGE-8013",
+            ClientError::ReleasePointerRefused(_) => "SCP-IDENT-1138",
+            ClientError::NodeListRefreshInFlight => "SCP-CTX-2158",
+            ClientError::ClientClosed => "SCP-CTX-2159",
         }
     }
 
@@ -291,7 +304,10 @@ mod tests {
             | ClientError::StorageBackend(_)
             | ClientError::StorageCorrupt(_)
             | ClientError::StorageIdentityMismatch(_)
-            | ClientError::ContextPoisoned { .. } => {}
+            | ClientError::ContextPoisoned { .. }
+            | ClientError::ReleasePointerRefused(_)
+            | ClientError::NodeListRefreshInFlight
+            | ClientError::ClientClosed => {}
         }
         vec![
             // Both `Mls` sub-cases (distinct 4040) plus a generic `Mls` (4041).
@@ -336,6 +352,11 @@ mod tests {
             ClientError::ContextPoisoned {
                 context_id: "c".to_owned(),
             },
+            ClientError::ReleasePointerRefused(
+                scp_protocol::node::NodeListPointerError::MinListSequenceZero,
+            ),
+            ClientError::NodeListRefreshInFlight,
+            ClientError::ClientClosed,
         ]
     }
 
@@ -361,7 +382,9 @@ mod tests {
         // native + Swift + Kotlin + ts-native. Every OTHER browser code is
         // browser-owned and cross-surface-free (verified by manual union review;
         // see the module doc). This pins the ruling.
-        const INTENTIONAL_CROSS_SURFACE_REUSES: [&str; 1] = ["SCP-CTX-2095"];
+        // `SCP-IDENT-1138` (the build's pointer refused) is the second: the
+        // native identity network refuses the same build with the same code.
+        const INTENTIONAL_CROSS_SURFACE_REUSES: [&str; 2] = ["SCP-CTX-2095", "SCP-IDENT-1138"];
 
         assert_eq!(
             error_code(&ClientError::PseudonymRegistryEmpty {
@@ -369,6 +392,12 @@ mod tests {
                 member_count: 2,
             }),
             INTENTIONAL_CROSS_SURFACE_REUSES[0],
+        );
+        assert_eq!(
+            error_code(&ClientError::ReleasePointerRefused(
+                scp_protocol::node::NodeListPointerError::MinListSequenceZero
+            )),
+            INTENTIONAL_CROSS_SURFACE_REUSES[1],
         );
         // `ContextAlreadyExists` must NOT revert to native CTX-2003: that number
         // is overloaded off-native (Swift/Kotlin use it for other conditions), so

@@ -37,9 +37,9 @@ use scp_crypto::p256::{P256PublicKey, P256SecretKey, ecdh_p256};
 use zeroize::Zeroizing;
 
 use super::{
-    HPKE_TAG_LEN, HpkeError, HpkeMode, KeyScheduleOutput, aead_open, aead_seal,
-    dhkem_extract_and_expand, hpke_suite_id_for, kem_suite_id_for, key_schedule, labeled_expand,
-    labeled_extract,
+    HPKE_TAG_LEN, HkdfSha256, HpkeError, HpkeMode, HpkeSuite, KeyScheduleOutput, aead_open,
+    aead_seal, dhkem_extract_and_expand, hpke_suite_id_for, kem_suite_id_for, key_schedule,
+    labeled_expand, labeled_extract,
 };
 
 /// KEM id for `DHKEM(P-256, HKDF-SHA256)` — RFC 9180 §7.1.
@@ -72,6 +72,16 @@ const KEM_SUITE_ID: [u8; 5] = kem_suite_id_for(KEM_ID);
 /// (RFC 9180 §5.1).
 const HPKE_SUITE_ID: [u8; 10] = hpke_suite_id_for(KEM_ID, KDF_ID, AEAD_ID);
 
+/// The suite's KDF and AEAD for the shared key schedule: `HKDF-SHA256` and
+/// the 16-byte `AES-128-GCM` key.
+struct P256Suite;
+
+impl HpkeSuite for P256Suite {
+    const HPKE_SUITE_ID: [u8; 10] = HPKE_SUITE_ID;
+    type Kdf = HkdfSha256;
+    type AeadKey = [u8; 16];
+}
+
 /// RFC 9180 §7.1.3 `DeriveKeyPair(ikm)` for DHKEM(P-256, HKDF-SHA256):
 ///
 /// ```text
@@ -98,7 +108,12 @@ pub(crate) fn derive_key_pair(ikm: &[u8]) -> Result<P256SecretKey, HpkeError> {
             ikm.len()
         )));
     }
-    let mut source = DkpPrk(labeled_extract(b"", &KEM_SUITE_ID, b"dkp_prk", ikm));
+    let mut source = DkpPrk(labeled_extract::<HkdfSha256>(
+        b"",
+        &KEM_SUITE_ID,
+        b"dkp_prk",
+        ikm,
+    ));
     select_candidate(&mut source)
 }
 
@@ -115,13 +130,13 @@ trait CandidateSource {
 }
 
 /// The production candidate source: `dkp_prk` from `DeriveKeyPair`.
-struct DkpPrk(Zeroizing<[u8; 32]>);
+struct DkpPrk(Zeroizing<Vec<u8>>);
 
 impl CandidateSource for DkpPrk {
     /// RFC 9180 §7.1.3:
     /// `LabeledExpand(dkp_prk, "candidate", I2OSP(counter, 1), Nsk)`.
     fn candidate(&mut self, counter: u8, out: &mut [u8; PRIVATE_KEY_LEN]) -> Result<(), HpkeError> {
-        labeled_expand(&self.0, &KEM_SUITE_ID, b"candidate", &[counter], out)
+        labeled_expand::<HkdfSha256>(&self.0, &KEM_SUITE_ID, b"candidate", &[counter], out)
     }
 }
 
@@ -508,12 +523,12 @@ fn encap_key_schedule(
     enc: &[u8; ENC_LEN],
     recipient_pk: &[u8; PUBLIC_KEY_LEN],
     info: &[u8],
-) -> Result<KeyScheduleOutput, HpkeError> {
+) -> Result<KeyScheduleOutput<[u8; 16]>, HpkeError> {
     let mut kem_context = [0u8; ENC_LEN + PUBLIC_KEY_LEN];
     kem_context[..ENC_LEN].copy_from_slice(enc);
     kem_context[ENC_LEN..].copy_from_slice(recipient_pk);
     let shared_secret = dhkem_extract_and_expand(KEM_SUITE_ID, dh, &kem_context)?;
-    key_schedule(HpkeMode::Base, &HPKE_SUITE_ID, &shared_secret, info)
+    key_schedule::<P256Suite>(HpkeMode::Base, shared_secret.as_ref(), info)
 }
 
 /// Single-shot Auth-mode HPKE (RFC 9180 §5.1.3) whose sender key, recipient
@@ -537,7 +552,7 @@ pub mod auth {
     use zeroize::Zeroizing;
 
     use super::{
-        ENC_LEN, HPKE_SUITE_ID, HpkeError, HpkeMode, KEM_SUITE_ID, KeyScheduleOutput, P256Point,
+        ENC_LEN, HpkeError, HpkeMode, KEM_SUITE_ID, KeyScheduleOutput, P256Point, P256Suite,
         PRIVATE_KEY_LEN, PUBLIC_KEY_LEN, ValidatedEnc, aead_open, aead_seal, derive_key_pair,
         dhkem_extract_and_expand, key_schedule,
     };
@@ -685,7 +700,7 @@ pub mod auth {
         enc: &[u8; ENC_LEN],
         parties: AuthParties<'_>,
         info: &[u8],
-    ) -> Result<KeyScheduleOutput, HpkeError> {
+    ) -> Result<KeyScheduleOutput<[u8; 16]>, HpkeError> {
         let mut dh_both = Zeroizing::new([0u8; 64]);
         dh_both[..32].copy_from_slice(dh.ephemeral);
         dh_both[32..].copy_from_slice(dh.sender);
@@ -695,7 +710,7 @@ pub mod auth {
             .copy_from_slice(parties.recipient.as_bytes());
         kem_context[ENC_LEN + PUBLIC_KEY_LEN..].copy_from_slice(parties.sender.as_bytes());
         let shared_secret = dhkem_extract_and_expand(KEM_SUITE_ID, dh_both.as_ref(), &kem_context)?;
-        key_schedule(HpkeMode::Auth, &HPKE_SUITE_ID, &shared_secret, info)
+        key_schedule::<P256Suite>(HpkeMode::Auth, shared_secret.as_ref(), info)
     }
 }
 
@@ -898,17 +913,17 @@ mod tests {
         let info = unhex(INFO)?;
         let shared_secret = arr::<32>(SHARED_SECRET)?;
 
-        let ctx = key_schedule_context(HpkeMode::Base, &HPKE_SUITE_ID, &info);
+        let ctx = key_schedule_context::<P256Suite>(HpkeMode::Base, &info);
         assert_eq!(
             hex::encode(&ctx),
             KEY_SCHEDULE_CONTEXT,
             "key_schedule_context"
         );
 
-        let secret = key_schedule_secret(&HPKE_SUITE_ID, &shared_secret);
-        assert_eq!(hex::encode(secret.as_ref()), SECRET, "secret");
+        let secret = key_schedule_secret::<P256Suite>(&shared_secret);
+        assert_eq!(hex::encode(secret.as_slice()), SECRET, "secret");
 
-        let ks = key_schedule(HpkeMode::Base, &HPKE_SUITE_ID, &shared_secret, &info)?;
+        let ks = key_schedule::<P256Suite>(HpkeMode::Base, &shared_secret, &info)?;
         assert_eq!(hex::encode(ks.key.as_ref()), KEY, "key");
         assert_eq!(
             hex::encode(ks.base_nonce.as_ref()),
@@ -917,7 +932,7 @@ mod tests {
         );
 
         let mut exporter_secret = [0u8; 32];
-        labeled_expand(&secret, &HPKE_SUITE_ID, b"exp", &ctx, &mut exporter_secret)?;
+        labeled_expand::<HkdfSha256>(&secret, &HPKE_SUITE_ID, b"exp", &ctx, &mut exporter_secret)?;
         assert_eq!(
             hex::encode(exporter_secret),
             EXPORTER_SECRET,
@@ -926,7 +941,7 @@ mod tests {
 
         for (exporter_context, len, expected) in EXPORTS {
             let mut out = vec![0u8; len];
-            labeled_expand(
+            labeled_expand::<HkdfSha256>(
                 &exporter_secret,
                 &HPKE_SUITE_ID,
                 b"sec",
@@ -966,12 +981,8 @@ mod tests {
     /// `base_nonce`.
     #[test]
     fn encryptions_match_rfc9180_a3_1_1() -> TestResult {
-        let ks = key_schedule(
-            HpkeMode::Base,
-            &HPKE_SUITE_ID,
-            &arr::<32>(SHARED_SECRET)?,
-            &unhex(INFO)?,
-        )?;
+        let ks =
+            key_schedule::<P256Suite>(HpkeMode::Base, &arr::<32>(SHARED_SECRET)?, &unhex(INFO)?)?;
         let pt = unhex(PT)?;
         for (seq, aad, nonce, ct_expected) in ENCRYPTIONS {
             let seq_nonce = compute_nonce(&ks.base_nonce, seq);
@@ -1083,14 +1094,14 @@ mod tests {
             A33_SHARED_SECRET,
             "shared_secret"
         );
-        let ks_context = key_schedule_context(HpkeMode::Auth, &HPKE_SUITE_ID, info);
+        let ks_context = key_schedule_context::<P256Suite>(HpkeMode::Auth, info);
         assert_eq!(
             hex::encode(&ks_context),
             A33_KEY_SCHEDULE_CONTEXT,
             "key_schedule_context"
         );
-        let secret = key_schedule_secret(&HPKE_SUITE_ID, &shared_secret);
-        assert_eq!(hex::encode(secret.as_ref()), A33_SECRET, "secret");
+        let secret = key_schedule_secret::<P256Suite>(shared_secret.as_ref());
+        assert_eq!(hex::encode(secret.as_slice()), A33_SECRET, "secret");
         Ok(())
     }
 
@@ -1430,7 +1441,7 @@ mod tests {
             Ok(out)
         };
         let mut at = [[0u8; 32]; 3];
-        let mut source = DkpPrk(Zeroizing::new(prk));
+        let mut source = DkpPrk(Zeroizing::new(prk.to_vec()));
         for (slot, counter) in at.iter_mut().zip([0u8, 1, 255]) {
             source.candidate(counter, slot)?;
             assert_eq!(*slot, independent(counter)?, "counter {counter}");

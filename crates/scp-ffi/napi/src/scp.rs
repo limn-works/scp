@@ -294,13 +294,11 @@ impl Scp {
             }
         };
         // FAIL CLOSED (spec §17.6): a failed durable-backend open surfaces as a
-        // JS-thrown ValidationError rather than a silent in-memory fallback.
-        let bi = NapiBridgeInstance::with_storage_napi(storage).map_err(|e| {
-            napi::Error::from(ScpNapiError::Validation {
-                message: e.to_string(),
-                code: e.code().to_owned(),
-            })
-        })?;
+        // JS-thrown ValidationError rather than a silent in-memory fallback,
+        // and a refused release pointer as an IdentityError carrying
+        // `SCP-IDENT-1138` (spec 09 §9.6.4).
+        let bi = NapiBridgeInstance::with_storage_napi(storage)
+            .map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
         Ok(Self {
             inner: Arc::new(bi),
         })
@@ -1826,6 +1824,22 @@ impl Scp {
         })
     }
 
+    /// The JS entry point of [`Self::run_context_node_list`].
+    #[napi(js_name = "contextNodeList")]
+    pub fn context_node_list<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::context::NapiContextNodeLists>>
+    {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_context_node_list(&handle).await
+        })
+    }
+
     /// The JS entry point of [`Self::run_context_member_role`].
     #[napi(js_name = "contextMemberRole")]
     pub fn context_member_role<'env>(
@@ -2550,6 +2564,38 @@ impl Scp {
         })
     }
 
+    /// The JS entry point of [`Self::run_outlet_update`].
+    #[napi(js_name = "outletUpdate")]
+    pub fn outlet_update<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        definition: NapiOutletDefinition,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_outlet_update(&handle, definition).await
+        })
+    }
+
+    /// The JS entry point of [`Self::run_outlet_deregister`].
+    #[napi(js_name = "outletDeregister")]
+    pub fn outlet_deregister<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_outlet_deregister(&handle, outlet_id).await
+        })
+    }
+
     /// The JS entry point of [`Self::run_outlet_invoke`].
     #[allow(clippy::too_many_arguments)]
     #[napi(js_name = "outletInvoke")]
@@ -2742,7 +2788,7 @@ impl Scp {
         &self,
         env: &'env napi::Env,
         source_handle: &NapiContextHandle,
-        target_handle: &NapiContextHandle,
+        target_context_id: String,
         caller_did: String,
         outlet_registration_id: String,
         input_json: String,
@@ -2757,13 +2803,12 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
         let source_handle = source_handle.clone();
-        let target_handle = target_handle.clone();
         env.spawn_future(async move {
-            crate::napi_check_handle!(&this.inner.core, &source_handle, &target_handle);
+            crate::napi_check_handle!(&this.inner.core, &source_handle);
 
             this.run_outlet_streaming_saga_open(
                 &source_handle,
-                &target_handle,
+                target_context_id,
                 caller_did,
                 outlet_registration_id,
                 input_json,
@@ -2813,7 +2858,7 @@ impl Scp {
         &self,
         env: &'env napi::Env,
         source_handle: &NapiContextHandle,
-        target_handle: &NapiContextHandle,
+        target_context_id: String,
         outlet_id: String,
         input_json: String,
         invoker_did: String,
@@ -2823,13 +2868,12 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
         let source_handle = source_handle.clone();
-        let target_handle = target_handle.clone();
         env.spawn_future(async move {
-            crate::napi_check_handle!(&this.inner.core, &source_handle, &target_handle);
+            crate::napi_check_handle!(&this.inner.core, &source_handle);
 
             this.run_outlet_invoke_cross_context(
                 &source_handle,
-                &target_handle,
+                target_context_id,
                 outlet_id,
                 input_json,
                 invoker_did,
@@ -2848,7 +2892,7 @@ impl Scp {
         &self,
         env: &'env napi::Env,
         source_handle: &NapiContextHandle,
-        target_handle: &NapiContextHandle,
+        target_context_id: String,
         caller_did: String,
         outlet_registration_id: String,
         input_json: String,
@@ -2859,13 +2903,12 @@ impl Scp {
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::outlets::NapiSagaResult>> {
         let this = self.clone();
         let source_handle = source_handle.clone();
-        let target_handle = target_handle.clone();
         env.spawn_future(async move {
-            crate::napi_check_handle!(&this.inner.core, &source_handle, &target_handle);
+            crate::napi_check_handle!(&this.inner.core, &source_handle);
 
             this.run_outlet_invoke_cross_context_saga(
                 &source_handle,
-                &target_handle,
+                target_context_id,
                 caller_did,
                 outlet_registration_id,
                 input_json,
@@ -2886,7 +2929,7 @@ impl Scp {
         handle: &NapiContextHandle,
         outlet_id: String,
         source_context_id: String,
-        ttl_seconds: Option<u32>,
+        ttl_seconds: Option<napi::bindgen_prelude::BigInt>,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
         let this = self.clone();
         let handle = handle.clone();
@@ -2978,6 +3021,52 @@ impl Scp {
             crate::napi_check_handle!(&this.inner.core, &handle);
             this.run_outlet_interface_accept(&handle, interface_json)
                 .await
+        })
+    }
+
+    /// The JS entry point of [`Self::run_outlet_list`].
+    #[napi(js_name = "outletList")]
+    pub fn outlet_list<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Vec<String>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_outlet_list(&handle).await
+        })
+    }
+
+    /// The JS entry point of [`Self::run_outlet_get`].
+    #[napi(js_name = "outletGet")]
+    pub fn outlet_get<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_outlet_get(&handle, outlet_id).await
+        })
+    }
+
+    /// The JS entry point of [`Self::run_outlet_interface_list`].
+    #[napi(js_name = "outletInterfaceList")]
+    pub fn outlet_interface_list<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Vec<String>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_outlet_interface_list(&handle).await
         })
     }
 
@@ -4947,6 +5036,15 @@ impl Scp {
         crate::context::context_member_dids_on(&self.inner, handle).await
     }
 
+    /// Reads what the context committed of its genesis member `node_list`,
+    /// the governance state's `node_list` in force, and `params_hash`.
+    pub async fn run_context_node_list(
+        &self,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<crate::context::NapiContextNodeLists> {
+        crate::context::context_node_list_on(&self.inner, handle).await
+    }
+
     /// Per-instance equivalent of the free-function `context_member_role`.
     pub async fn run_context_member_role(
         &self,
@@ -5396,7 +5494,44 @@ impl Scp {
         handle: &NapiContextHandle,
         definition: NapiOutletDefinition,
     ) -> napi::Result<String> {
-        crate::outlets::outlet_register_on(&self.inner, handle, definition).await
+        crate::outlets::outlet_register_on(
+            &self.inner,
+            handle,
+            definition,
+            scp_ffi_common::outlet_terms::RegistrationChange::Register,
+        )
+        .await
+    }
+
+    /// Per-instance equivalent of the free-function `outlet_update`. It
+    /// validates the new definition exactly as `outlet_register` does and runs
+    /// the lifecycle gate, then refuses with `SCP-OUTLET-6036` before any name
+    /// lookup and changes nothing until SCP-342 builds the outlet Commit
+    /// (`crate::outlets::outlet_register_on`).
+    pub async fn run_outlet_update(
+        &self,
+        handle: &NapiContextHandle,
+        definition: NapiOutletDefinition,
+    ) -> napi::Result<String> {
+        crate::outlets::outlet_register_on(
+            &self.inner,
+            handle,
+            definition,
+            scp_ffi_common::outlet_terms::RegistrationChange::Update,
+        )
+        .await
+    }
+
+    /// Per-instance equivalent of the free-function `outlet_deregister`. It
+    /// validates `outlet_id` and runs the lifecycle gate, then refuses with
+    /// `SCP-OUTLET-6036` before any lookup and removes nothing until SCP-342
+    /// builds the outlet Commit (`crate::outlets::outlet_deregister_on`).
+    pub async fn run_outlet_deregister(
+        &self,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+    ) -> napi::Result<()> {
+        crate::outlets::outlet_deregister_on(&self.inner, handle, outlet_id).await
     }
 
     /// Per-instance equivalent of the free-function `outlet_invoke`.
@@ -5546,7 +5681,8 @@ impl Scp {
     /// # Arguments
     ///
     /// * `source_handle` — The initiating (caller) context handle.
-    /// * `target_handle` — The executing (target) context handle hosting the outlet.
+    /// * `target_context_id` — The executing (target) context hosting the outlet,
+    ///   by id; an id this instance does not hold refuses with `SCP-OUTLET-6011`.
     /// * `caller_did` — The initiator DID (bound to the bridge principal).
     /// * `outlet_registration_id` — The outlet to invoke across the interface.
     /// * `input_json` — Outlet input as a JSON string (schema-checked target-side).
@@ -5562,7 +5698,7 @@ impl Scp {
     pub async fn run_outlet_streaming_saga_open(
         &self,
         source_handle: &NapiContextHandle,
-        target_handle: &NapiContextHandle,
+        target_context_id: String,
         caller_did: String,
         outlet_registration_id: String,
         input_json: String,
@@ -5592,7 +5728,7 @@ impl Scp {
         Box::pin(crate::outlet_stream::outlet_streaming_saga_open_on(
             &self.inner,
             source_handle,
-            target_handle,
+            target_context_id,
             caller_did,
             outlet_registration_id,
             input_json,
@@ -5652,7 +5788,7 @@ impl Scp {
     pub async fn run_outlet_invoke_cross_context(
         &self,
         source_handle: &NapiContextHandle,
-        target_handle: &NapiContextHandle,
+        target_context_id: String,
         outlet_id: String,
         input_json: String,
         invoker_did: String,
@@ -5663,7 +5799,7 @@ impl Scp {
         crate::outlets::outlet_invoke_cross_context_on(
             &self.inner,
             source_handle,
-            target_handle,
+            target_context_id,
             outlet_id,
             input_json,
             invoker_did,
@@ -5680,7 +5816,7 @@ impl Scp {
     /// Unlike [`Self::outlet_invoke_cross_context`] (the synchronous,
     /// single-context-side path), this drives the full §6.2.4 cross-context
     /// outlet-invocation saga over the two CO-RESIDENT participant contexts
-    /// (caller = `source_handle`, target = `target_handle`): Prepare-A /
+    /// (caller = `source_handle`, target = `target_context_id`): Prepare-A /
     /// Prepare-B authorize and stage both sides, the outlet executes EXACTLY ONCE
     /// supervisor-side at Commit-B, and each side records its own event-log
     /// entry. Both contexts MUST be co-resident in this bridge instance.
@@ -5708,11 +5844,13 @@ impl Scp {
     /// (ADR-049 §3a forward obligation) — it cannot reuse "is hosted here" as
     /// the authenticated-principal proof.
     ///
-    /// The caller/target context-id axes are bound by the instance-affine
-    /// handle pre-check: `source_handle` / `target_handle` must have been minted
-    /// by THIS bridge instance (a foreign handle is rejected with
-    /// `SCP-PERM-3030`) before the supervisor membership / outlet-interface gates
-    /// run.
+    /// The caller axis is bound by the instance-affine handle pre-check:
+    /// `source_handle` must have been minted by THIS bridge instance (a foreign
+    /// handle is rejected with `SCP-PERM-3030`). The target axis is bound by
+    /// the target gate, which reads `target_context_id` on this instance's
+    /// supervisor: an id this instance does not hold is rejected with a
+    /// context error `SCP-OUTLET-6011` before the supervisor membership and
+    /// outlet-interface gates run.
     ///
     /// The receipt's signer-authorization — that the target key is
     /// governance-authorized to act for the target context (§6.2.4 "Signer
@@ -5722,7 +5860,8 @@ impl Scp {
     /// # Arguments
     ///
     /// * `source_handle` — The initiating (caller) context handle.
-    /// * `target_handle` — The executing (target) context handle.
+    /// * `target_context_id` — The executing (target) context, by id; an id
+    ///   this instance does not hold refuses with `SCP-OUTLET-6011`.
     /// * `caller_did` — The initiator DID (bound to the bridge principal).
     /// * `outlet_registration_id` — The outlet to invoke across the interface.
     /// * `input_json` — Outlet input as a JSON string (schema-checked target-side).
@@ -5755,7 +5894,7 @@ impl Scp {
     pub async fn run_outlet_invoke_cross_context_saga(
         &self,
         source_handle: &NapiContextHandle,
-        target_handle: &NapiContextHandle,
+        target_context_id: String,
         caller_did: String,
         outlet_registration_id: String,
         input_json: String,
@@ -5783,7 +5922,7 @@ impl Scp {
         Box::pin(crate::outlets::outlet_invoke_cross_context_saga_on(
             &self.inner,
             source_handle,
-            target_handle,
+            target_context_id,
             caller_did,
             outlet_registration_id,
             input_json,
@@ -5796,13 +5935,18 @@ impl Scp {
     }
 
     /// Per-instance equivalent of the free-function `outlet_session_create`.
+    ///
+    /// `ttl_seconds` is a JS `bigint` over the whole `u64` range (spec 06
+    /// §6.2.1); a negative or over-`u64` value refuses with `SCP-VALID-7002`
+    /// before any context work.
     pub async fn run_outlet_session_create(
         &self,
         handle: &NapiContextHandle,
         outlet_id: String,
         source_context_id: String,
-        ttl_seconds: Option<u32>,
+        ttl_seconds: Option<napi::bindgen_prelude::BigInt>,
     ) -> napi::Result<String> {
+        let ttl_seconds = crate::outlets::session_ttl_seconds_from_bigint(ttl_seconds.as_ref())?;
         crate::outlets::outlet_session_create_on(
             &self.inner,
             handle,
@@ -5878,6 +6022,32 @@ impl Scp {
         interface_id_hex: String,
     ) -> napi::Result<String> {
         crate::outlets::outlet_interface_revoke_on(&self.inner, handle, interface_id_hex)
+    }
+
+    /// The outlets `handle`'s context holds, each as its registration terms
+    /// JSON. See [`crate::outlets::outlet_list_on`].
+    pub async fn run_outlet_list(&self, handle: &NapiContextHandle) -> napi::Result<Vec<String>> {
+        crate::outlets::outlet_list_on(&self.inner, handle).await
+    }
+
+    /// The registration terms JSON of one outlet `handle`'s context holds.
+    /// See [`crate::outlets::outlet_get_on`].
+    pub async fn run_outlet_get(
+        &self,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+    ) -> napi::Result<String> {
+        crate::outlets::outlet_get_on(&self.inner, handle, outlet_id).await
+    }
+
+    /// The cross-context outlet interfaces `handle`'s context holds, each as
+    /// its `OutletInterface` JSON. See
+    /// [`crate::outlets::outlet_interface_list_on`].
+    pub async fn run_outlet_interface_list(
+        &self,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<Vec<String>> {
+        crate::outlets::outlet_interface_list_on(&self.inner, handle).await
     }
 
     /// Per-instance equivalent of the free-function `ucan_validate`.

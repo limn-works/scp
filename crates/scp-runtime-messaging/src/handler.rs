@@ -194,6 +194,12 @@ pub async fn dispatch(
             registration,
             reply,
         } => handle_test_install_outlet(cell, *registration, reply),
+        #[cfg(feature = "testing")]
+        MessagingCommand::TestSetNodeList {
+            context_id: _,
+            node_list,
+            reply,
+        } => handle_test_set_node_list(cell, node_list.map(|list| *list), reply),
         #[cfg(feature = "outlet-capability-test-grant")]
         MessagingCommand::TestGrantMemberCapability {
             context_id,
@@ -614,6 +620,29 @@ fn handle_test_install_outlet(
     };
     let _ = reply.send(result);
     outcome
+}
+
+/// Handle [`MessagingCommand::TestSetNodeList`] (actor-shape, test-only).
+///
+/// Replaces the list in force through
+/// `ContextHandle::set_node_list_for_test`. Rejects an inactive context
+/// before any write.
+#[cfg(feature = "testing")]
+fn handle_test_set_node_list(
+    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+    node_list: Option<scp_protocol::node::governed_list::NodeList>,
+    reply: oneshot::Sender<Result<(), ContextError>>,
+) -> Outcome<()> {
+    if let Err(e) = scp_runtime_core::context::state::require_active(&cell.handle) {
+        let sketch = outcome_error_sketch(&e);
+        let _ = reply.send(Err(e));
+        return Outcome::err(sketch);
+    }
+    cell.class_c_view()
+        .handle_mut()
+        .set_node_list_for_test(node_list);
+    let _ = reply.send(Ok(()));
+    Outcome::ok_mutated(())
 }
 
 /// Handle [`MessagingCommand::TestInsertMember`] (actor-shape, test-only).

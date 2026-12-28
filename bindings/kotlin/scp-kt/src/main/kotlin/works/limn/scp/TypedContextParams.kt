@@ -37,6 +37,10 @@ import uniffi.scp.PseudonymRotationPolicy
  *   governance holds (spec 07 §7.3.4.4); `null` sets none.
  * @property pseudonymRotation The context's pseudonym rotation policy;
  *   `null` sets none.
+ * @property nodeList The genesis member `node_list` (spec 05 §5.12.3.5),
+ *   encoded to `nodeListJson`; `null` founds a context whose member is
+ *   `null`. A list that breaks a rule of spec 09 §9.6.3 makes the create fail
+ *   with the rule's code, which [ContextNodeList] lists.
  */
 data class TypedContextParams(
     val mode: ContextMode,
@@ -57,6 +61,7 @@ data class TypedContextParams(
     val allowAutomaticAccessRevocation: Boolean,
     val capabilityRequirements: List<CapabilityRequirement>? = null,
     val pseudonymRotation: PseudonymRotationPolicy? = null,
+    val nodeList: ContextNodeList? = null,
 ) {
     /** The UniFFI record, with each typed value encoded to its JSON wire form. */
     internal fun toContextParams(): ContextParams =
@@ -79,5 +84,6 @@ data class TypedContextParams(
             allowAutomaticAccessRevocation = allowAutomaticAccessRevocation,
             capabilityRequirementsJson = capabilityRequirements?.let { encodeCapabilityRequirementsJson(it) },
             pseudonymRotation = pseudonymRotation,
+            nodeListJson = nodeList?.jsonText(),
         )
 }

@@ -1205,7 +1205,7 @@ async fn resolve_context_signer_by_id(
 pub(crate) async fn outlet_streaming_saga_open_impl(
     bi: &Arc<UniffiBridgeInstance>,
     source_handle: &ContextHandle,
-    target_handle: &ContextHandle,
+    target_context_id: String,
     caller_did: String,
     outlet_registration_id: String,
     input_json: String,
@@ -1219,7 +1219,6 @@ pub(crate) async fn outlet_streaming_saga_open_impl(
     estimated_chunk_count: Option<u32>,
 ) -> Result<String, ScpError> {
     let caller_context_id = source_handle.context_id.clone();
-    let target_context_id = target_handle.context_id.clone();
 
     // Both contexts MUST be Active before this money-moving open touches any
     // state. Read the AUTHORITATIVE lifecycle state from the per-context
@@ -1256,16 +1255,20 @@ pub(crate) async fn outlet_streaming_saga_open_impl(
         },
     )
     .await?;
-    let target_gated = crate::bridge::GatedHandle::gate(
+    // The target crosses as an id: its gate reads the id on this instance's
+    // supervisor, and its outlet registry, handlers and signing key come from
+    // the handle this instance holds for the id. Both refuse with
+    // `ScpError::Context` `SCP-OUTLET-6011`, as the other two bridges do.
+    let what = "cannot start cross-context streaming saga";
+    let target_gated = crate::bridge::GatedHandle::gate_id(
         bi,
-        target_handle,
+        &target_context_id,
         "start cross-context streaming saga into target context",
-        |msg| ScpError::Outlet {
-            msg,
-            code: codes::OUTLET_6011.to_owned(),
-        },
+        |msg| crate::bridge::saga_target_refusal(what, &msg),
     )
     .await?;
+    let target_handle = crate::bridge::held_saga_target_handle(bi, &target_context_id, what)?;
+    let target_handle = &*target_handle;
     let supervisor = Arc::clone(bi.context_manager_or_error()?);
 
     // ----- (a) validate inputs ------------------------------------------------
@@ -1899,7 +1902,7 @@ impl Scp {
     /// returned `saga_id`.
     ///
     /// The invocation UCAN is validated ONCE at open via the full 11-step
-    /// ADR-016 pipeline against the TARGET context B (`target_handle`).
+    /// ADR-016 pipeline against the TARGET context B (`target_context_id`).
     /// `caller_did` is bound to this bridge instance's channel-authenticated
     /// principal (§6.2.4) and must be a member of `source_handle`'s context — a
     /// mismatch returns `ScpError::SagaAborted` (SCP-SAGA-13050) BEFORE the saga
@@ -1912,12 +1915,15 @@ impl Scp {
     /// binding fails; `ScpError::Permission` if authorization fails; a saga
     /// terminal error (`SagaAborted` / `SagaNeedsRepair` / `SagaBusy`) if the
     /// Prepare/Commit-transition is rejected; `ScpError::Validation` if an
-    /// id/DID/outlet-id is malformed or `asserted_nonce_hex` is not 16 bytes.
+    /// id/DID/outlet-id is malformed or `asserted_nonce_hex` is not 16 bytes;
+    /// `ScpError::Context` `SCP-OUTLET-6011` if the supervisor of this
+    /// instance does not report `target_context_id` `Active`, no actor of this
+    /// instance serves it, or this instance holds no context handle for it.
     #[allow(clippy::too_many_arguments)]
     pub async fn outlet_streaming_saga_open(
         &self,
         source_handle: Arc<ContextHandle>,
-        target_handle: Arc<ContextHandle>,
+        target_context_id: String,
         caller_did: String,
         outlet_registration_id: String,
         input_json: String,
@@ -1928,15 +1934,12 @@ impl Scp {
         timeout_ms: Option<u32>,
         estimated_chunk_count: Option<u32>,
     ) -> Result<String, ScpError> {
-        // Per-instance handle affinity: both participant handles MUST have been
-        // minted by THIS bridge instance (mirrors the unary saga export).
+        // Per-instance handle affinity: the source handle MUST have been
+        // minted by THIS bridge instance (mirrors the unary saga export). The
+        // target crosses as an id, which the impl resolves on this instance.
         self.inner
             .core
             .check_handle(source_handle.instance_id())
-            .map_err(ScpError::from)?;
-        self.inner
-            .core
-            .check_handle(target_handle.instance_id())
             .map_err(ScpError::from)?;
         let OutletStreamAuthority {
             ucan_token,
@@ -1949,7 +1952,7 @@ impl Scp {
                 outlet_streaming_saga_open_impl(
                     &bi,
                     &source_handle,
-                    &target_handle,
+                    target_context_id,
                     caller_did,
                     outlet_registration_id,
                     input_json,

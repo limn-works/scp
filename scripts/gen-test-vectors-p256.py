@@ -4787,6 +4787,61 @@ def parse_node_list_frame(frame: bytes) -> dict:
     }
 
 
+def emit_child_extension(close: dict) -> None:
+    """Vector 156, a child context's `0xFF02` extension (`05-contexts.md`
+    §5.12.3.5 `parents` row, §5.13.3 rule 5): the child's `c` is Vector
+    111's with a `parents` member naming two parents, Vector 111's context
+    and a second one, and `parent_governance_hash` is SHA-256 of that
+    member's RFC 8785 form. The extension is Vector 111's with the four
+    members the child's genesis sets, `context_id`, `genesis_hash`,
+    `parent_context_ids` and `parent_governance_hash`; every other member
+    keeps Vector 111's value, so the vector pins rule 5 and the encoding,
+    not a founding region."""
+    section("§25.37 Vector 156 a child context's 0xFF02 extension")
+    parent_ids = [
+        vector_101_genesis()["context_id"],
+        "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", fixture_digest("second parent genesis")).hex(),
+    ]
+    config = {
+        "can_close_child": False,
+        "can_evict_members": False,
+        "can_restrict_ceiling": False,
+        "on_sever": "preserve_membership",
+        "requires_approval_for": [],
+    }
+    # General rule 7 orders the member by each element's RFC 8785 bytes.
+    parents = sorted(
+        ({"config": config, "context_id": p} for p in parent_ids), key=jcs
+    )
+    params = genesis_params()
+    params["parents"] = parents
+    c_child = jcs(params)
+    assert jcs(json.loads(c_child)) == c_child
+    parents_bytes = jcs(parents)
+    assert parents_bytes == jcs(json.loads(c_child)["parents"])
+    parent_governance_hash = sha256(parents_bytes)
+    genesis_rest = genesis_rest_with(sha256(c_child))
+    set_digest = sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", genesis_operator_set())
+    rest_digest = sha256(b"SCP-CONTEXT-GENESIS-REST-V1:", genesis_rest)
+    genesis_hash = sha256(b"SCP-CONTEXT-GENESIS-V2:", set_digest, rest_digest)
+    context_id = "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", genesis_hash).hex()
+    extension = dict(close["extension"])
+    extension["context_id"] = context_id
+    extension["genesis_hash"] = genesis_hash.hex()
+    extension["parent_context_ids"] = sorted(parent_ids, key=str.encode)
+    extension["parent_governance_hash"] = parent_governance_hash.hex()
+    assert len(extension) == 24
+    extension_bytes = jcs(extension)
+    emit("vector_156.parents", parents_bytes.decode())
+    emit_hex("vector_156.params_hash", sha256(c_child))
+    emit_hex("vector_156.genesis_hash", genesis_hash)
+    emit("vector_156.context_id", context_id)
+    emit_hex("vector_156.parent_governance_hash", parent_governance_hash)
+    emit("vector_156.extension_len", len(extension_bytes))
+    emit("vector_156.extension", extension_bytes.decode())
+    emit_hex("vector_156.extension_sha256", sha256(extension_bytes))
+
+
 def emit_node_list() -> None:
     """Vector 49, a node-list record (`09-security-model.md` §9.6.3) and its
     `0x06` frame (§9.10.12). Vector 101's context is the node-list context:
@@ -5269,6 +5324,7 @@ def emit_founding_region_and_close() -> dict:
         "baseline_fields": fields,
         "baseline_frame": honest_frame,
         "baseline_digest": honest_digest,
+        "extension": extension,
     }
 
 
@@ -6580,6 +6636,658 @@ def emit_broadcast_epoch_advance() -> None:
     sign_and_emit("vector_152", head + absent_fixed())
 
 
+# Vector 153's published fields, RFC 10073 Appendix E: the entry
+# "tcId": "id-MLDSA87-ECDSA-P384-SHA512" of lamps-wg/draft-composite-sigs
+# commit f0627ab, src/testvectors.json, whose SHA-256 is VECTOR_153_SOURCE_SHA256.
+# Each value is the JSON field's base64 as published; `emit_post_quantum` pins
+# each by its SHA-256 before it uses it.
+VECTOR_153_SOURCE_SHA256 = (
+    "a60f697f9fd94c3cd5e4501a40c4396d9a9ffc7cf0f8a1ddd87dedbb46a7abf0"
+)
+VECTOR_153_PUBLISHED = {
+    "m": (
+        "VGhlIHF1aWNrIGJyb3duIGZveCBqdW1wcyBvdmVyIHRoZSBsYXp5IGRvZy4="
+    ),
+    "ctx": (
+        "VGhlIGxldGhhcmdpYywgY29sb3JsZXNzIGRvZyBzYXQgYmVuZWF0aCB0aGUgZW5l"
+        "cmdldGljLCBzdGF0aW9uYXJ5IGZveC4="
+    ),
+    "pk": (
+        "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"
+        "6w=="
+    ),
+    "sk": (
+        "yCBUZVCkA6UiJYJdYS8gXsRQEnbPGZbvvVQWeWE9UoMwPgIBAQQwSCmFoWj68Zr/"
+        "KCGPh/W9yQwiv0/Sa0HIqKhYdA0S5Nt4Kg+FjcZGjUJNK3aSxtGPoAcGBSuBBAAi"
+    ),
+    "s": (
+        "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"
+        "jppz3JY7jKiCJY3kXvdK28RJWGdqUYmhT44="
+    ),
+    "sWithContext": (
+        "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"
+        "D6wWt5q68jw2TI1/Bs1Y0aCzQu14D7vey2I="
+    ),
+}
+
+
+# Vector 154's published fields, draft-ietf-hpke-pq-05 Appendix A.6.1: entry
+# index 5 (mode 0, kem_id 81, kdf_id 2, aead_id 2) of hpkewg/hpke-pq
+# test-vectors.json, whose SHA-256 is VECTOR_154_SOURCE_SHA256, with
+# encryption 0's fields under their `encryptions[0]` names. Each value is the
+# JSON field's hex as published.
+VECTOR_154_SOURCE_SHA256 = (
+    "35c59f4a0132e5631e50ac039d8ca3a72e99f5e92dfd94d45338d6ae243f613c"
+)
+VECTOR_154_PUBLISHED = {
+    "info": (
+        "3466363436353230366636653230363132303437373236353633363936313665"
+        "3230353537323665"
+    ),
+    "ikmE": (
+        "a2aa5d3e682abee327d4d258e47fdf9b987efc96a15e1f11fd81413206d1ae2a"
+        "b11e0d808cb65a680cf32b00eed796e02d149f3454974db3e1751cf2fc1916e0"
+        "d887c307c18b28645809760d00d6191a"
+    ),
+    "ikmR": (
+        "14c036a5e3c4af452baccdcd62cf818f250607076c299636e5c8074b3c757df1"
+    ),
+    "skRm": (
+        "0ba4a1ff718a4444da0016d59f449e28d8abdeac107ee105e5ac0dc1e8219b37"
+    ),
+    "pkRm": (
+        "dd5407b4430e39f3416a6bc8e7d43b2a72c4f7480b1fd19e0c552af07b8f5bba"
+        "626c2c462724600d3b1598a254fa287661f14d1cf53a08019cb352b7078b2e6d"
+        "a44afb80467bc58c0b016933941a386609b66c8fecb0802ed41559dbb80ea577"
+        "3d3c446f60c103d121049722f7106658422b1a074ccac083e3503a70a259ad15"
+        "358b49b08f7b6502125cae1c18f3e596e4318297b3634e5a57a1275b60499b6f"
+        "e88372520f3ce62e90d36300c7395769227075a796943e9c257e213791a9fba9"
+        "55647167951bab3b8fd1a6baa6fca016ec51d59caed7bc45b77c1417ea1ae266"
+        "2e96d2338cf5a81178071ea127891788511731dd450b60c125f3cb10a847b9e9"
+        "558455608271a3b26ab3a996a697421441e28a4cc410c04b35379c04098f2415"
+        "097481fb1c8a5e25392c56130e948c17d59bc0f01ac9353359ec6d5d19cbbe75"
+        "589033717f797fb967c01877272d4509fb3c8259a13dc7d78eebb51c152bab16"
+        "2b5259f0a36e3c2f8468ac14c279b65929070546f3b572d2b84324943c227011"
+        "c878533629c96a235b4d88b498c0bba890535f00c98c01b620e3c5b293014d23"
+        "00f07b9d6c6a8e4c09c05532b5b4017099d1262f299f7b92663fbb074d115a29"
+        "f7a7d56b366a6cc48c931b19d12cb6ea28487a0c27d0cd5df93349b8c5f8d595"
+        "6196543e429d41f82d734c8dc5281d214c7b7ab32d9dba2c79b0007f229ad1b0"
+        "2e91c3ad1abc8d3ac16a9b951610d5293204522f4b049c77905115418ce571c1"
+        "ac43906799a2898f901105efe93c5acca2fbc72fc61a96a13b6869931009da8b"
+        "2f472914828908d85fd4806fb12a28b254b8f600c9b9a41ada526e41c8719ffa"
+        "71a7638c1ed4b4d86972e6da7442d98a5a9b8c5dd69fa5dc5c76a11f2a439436"
+        "c779b255604f2947205434cd8a155852864d009fc062623f5c89f3c381be153e"
+        "0479b032240e1c762e67d81728993f14431c8b0b3d3bb9103cb0262ef34d02d9"
+        "a3cef9bd25845a392320156784adb54df0691428d7b290827903abaa8fc009c5"
+        "7881a42c09dfa7bd9ec8c3e234b9f107ac00b42964266fd615b25bd906a1c762"
+        "a9f7678b56af6b9598e9db1fd1573f6dd803885b3907a0c4d618a6337b29f37c"
+        "8515509755e74e7364a6b32447cba852aa396ad9863a8d444aa39b519855bd8e"
+        "f40488776c02997033a4a6ac9520d898972b7aa49edc50d4b9143197974b1b3e"
+        "36668bccc0be1754a263ba63ada761aa852717050eec3b36a46835828569c527"
+        "bae503725679654e652520c5369fb0b862174110d5b36cd5c91d78c6d49752ef"
+        "c5c10b8a6dd51ba20dbc384cc20a30308912644090c8726536a35c906a752476"
+        "63798b94a3647de50caea55324825719f99d2b649e7d77be5e242a3227c89f41"
+        "98da3c59e81c5f1b999e5601968ef5b1ca6574b2501c33383fbe92ad8ff5a2ba"
+        "98b60428153b463ff32131c49b6272681dbe2299e8d292a163b903d7911dfc61"
+        "afa104e01433c2ab322b884743d338be8272e11561e51a4d53d371daf430d41c"
+        "997192ac2c27197385cd5a373bfc3ca8d6db042e16076afa6ac31abceea7bff7"
+        "3915c42acb25077405438ba8989ccd44b05d4043f8a3217b05bf899c8651bcc7"
+        "40ba9a678c6b9bc9313bc21a8a38205e079d1051a6bf1071f6a0a38f3a0db88a"
+        "7c9415cd5af72c3dd247bd20b14ea0a1d988816f101e302c9bf3918839e68a4f"
+        "19c621e446940305c0567dbb2c8f6fb0257d09727e164a021b562a1bc2cde1b0"
+        "64dac144ba4f84f14ebee5999db03b2d892d629c134fca1457b851b1891f0554"
+        "37caeba081814b029672b21c9a4283384bc93a8579ca5eb99067d84c0e10c3b5"
+        "bc1d7311829f95458a0b40e52681b1c262112b6c7f374ea86978359c096dfcaf"
+        "af097d520b10c021c2d0e0ab9dd8570d9b3f884448379367caabbbe924478f72"
+        "b0470c7c1ed956fe4b791db29ac9b6b905a8aac1b904fff757fddb27348932a6"
+        "560f4b776c2a74510b11379800b538b27114715273f43f9f7acb63b3addf3019"
+        "66591b963979028449cef3802269c8f94282364546ce91957b509c5f5696cfa4"
+        "9bb1eacae0219c963b802b35986a0b857c0144a9d1cab7d29d851970bda11b2c"
+        "86811023b216d4930ca94f97d80b7b65a0cb7a9ada2b37bde4355c5b65c5ec15"
+        "b1eb61530b04566a4299e91afbef01cc121f19ab90b705b5bf2e57373c16c686"
+        "04a70238ee7c3f7e7d364957e5f4e32fa6747c811fb22b7efde99966fd0da372"
+        "510c6e1fce1b25ce287707e5b3b0a2384e884cc6a3ac281fa6f5705d09ef0a82"
+        "3bfed3af81d8e5a38bb914d2269de2a4e47a1d7cdc6d85cbc009ea787f2eefed"
+        "4b"
+    ),
+    "enc": (
+        "6252bc46bca0a8fea250a751deef5ebcd053d86881cab58afe159028253fa5be"
+        "d2fb7eca382831b2e9a0714629521466d6092509a0892e93d927d177c9b0ccfe"
+        "66e2fa44f2f1426ce7148cab999bcdae2e3db25ced0d669c078772346cdf7b12"
+        "fca942f5ea27ab175e74b861d1aac098384e848537627d21b64f460e008b8c5a"
+        "15c6811c892d49a053f8a1c06a8b1960b4650a8c7f91ecaf50079e34e2aeb1bb"
+        "45935cd4b578cb7a2578b2cd4215f803a02353d9bc83f096e2982b41e9e089d1"
+        "58b4dade7959915d2ae7b66c9ec4aa9f5f85faa62a8d4cedaace187eef5da43f"
+        "f523b4de139cfb7ee3edda8d2e45af7b591646920836ac97d83067a5f3ccc9bd"
+        "f6b10958b2542a600dd5e27d51d3a3179aa82260b272f3580bd76c19d6c7f996"
+        "0a04d72197904800a35234b84c50c142e68ddccc5a89dcb94491a1f03981bc1c"
+        "4d033f48fb18b4da14bdfb64b4e2e9985f21d634e3a4a88ca9f2782a2f11c796"
+        "32e23139b2c26d16de006c211f09493a7985e5eac0952a65449ecb84c2d0b7c7"
+        "ee27c5c127851b9b8061f8f9c64d6e98650bbe7321a2fad69fa6ced8adffdad8"
+        "f40dbd7122406211c09957d37eeab1721200abf815e66b0afa5d2986f66afa9b"
+        "80bfcd0bbdd6b848a19486f5a2daff4793b54d0a1ab99593977dbf5619599199"
+        "78f21d6b924fc19cdd54572b72f1f6fb4f765501b955dc833bf627684f367e0b"
+        "b02232ef428bd3aaa20aaebf36861432f6b1eaa022f5db22566d0065cc78f205"
+        "9f777ded29c2f7218c8995a988fc81af98b9d97551efef39b72b84cab58154c9"
+        "03ff724959d286d8159d1a0aee218ede82edb148286f7ff8fc8ec4a8fb48fe91"
+        "2851a3a677f6c27529edb36d811402a9e5658aade9e91df8c13765e41aca064b"
+        "14397613426dfb51f7971c29d8d688233a4e3a1e6e1c96e1c1ec39b4d2c0fbc5"
+        "258e1f363ce11c803183e4af52777ec4750dde7d499f4d8e1a69f78af8e3c2e7"
+        "5bb8de85376ab29d7f3da499a8480196258436386151b57252d104a061112721"
+        "b73ce1f2f5bb0334fd417d88bab0fdac368f46b2db22330adb6cd8e747dc14ef"
+        "f8cef6353c94f9525f6d0c1d32ec20b7ec624ad8df4b5e82b72375bee995fad8"
+        "c9694e765e2c5ff3d97e9cddf8848618bf08c7680f1a9f2cef663f81ad95f8ac"
+        "a6855f8aec99157ce9758883877326d08d75872a549f524cc5abadc3b007f9ad"
+        "37072376e97f7c7997b1548dcef72ebb751251a1f499c6d79bd4a6ce83331d44"
+        "9aff880e19473fea5ec9387ff984f24d56a7dd58426af98203506a7d7e8c0039"
+        "9144e91d9283e4cda4c3d7b7baa58bd7b58028101e57ef0410eb6bdf15aaad25"
+        "949f0e4e3610655197a6b6a6d9941109828299c567cb68bd18e2359552959bea"
+        "6ac6d51c181caf35b0f5fa0a6b075c3309bb06ff3bf36c6110241be25bb26b5c"
+        "36b74059fb0c72a0af36e65e8ea7cd4836f79931fa72b0606941a7f1474cab15"
+        "0b90ef2f7bd69b994e128177f387e6963dd7d5c15899230163b743cda48777fe"
+        "95d64d5a61278e2375e77a556e0ee52ef944e36a141123d6d03ba39db4481db4"
+        "0a545aa14b91bb14663d717f93d2db3fbf838c4dfda0ad866b652a1f2dba6bec"
+        "b1f856e1583305447824396bd2c8eb7ad02c86c9779aec904e85732141bef525"
+        "fe5c271ccb655e7dbc5f82327971905e9e8c52bbddac260500a8e7667e206994"
+        "7da3d62405fa357a0a96a937fd6b6ab9b0fc52fec997e63819fb1666db67429f"
+        "c2971f8aa53ff690877fe1b4c334a82c416822cfd06e2eb783e7bc20a76c6596"
+        "990b12f06e3a597764e2ca85b14f511e63eee821338d80451d714dc8fb2f3cc9"
+        "a5077553f121ae5edc0ac2e37f70e6454bc5bc3582b4da9872fddde5a0abc3f9"
+        "81fb5af044a78ec102827bccdca891218faeb27b0ccde8fb71f0b32dda854f73"
+        "7dfb7811c386c7d833d3bc81952b83b964dd61464477fb50f86ff5eb5b6f3929"
+        "928ab7cdec9974cfb97086fdf21ae4fd0d137ccb825d45584b5cadaac383abd8"
+        "d8d7b97229aea44e0985db277fc8c38bc93b520dfb197e5a9106c48e903c2120"
+        "e12a710261db45a17d41342a4053ce23b80fdfd90278dc64e0f6dc794d3740b3"
+        "4a28041f00a5b70e3c1dcc6e60944fd1cf6dbad0907c55b5501cea7acbce32c0"
+        "2066dab5a7f3bc2c2c237689b0299e18269df7252eab5e543ab03a777faef62f"
+        "04d1b38e73e0254b09c72a40c7a1e073dc3725a32f5d9de0e9de45d907b4cba4"
+        "8c3e078b4dcd78668b3ebd5c67b1682aa5beaed5e02473d713ff3181acd63c98"
+        "fde2f301e53c92b751c7dae053d7914f5c0c4633c0b16377c47fe22c64ec4bae"
+        "84"
+    ),
+    "shared_secret": (
+        "226311ca7023793ede9bd9503137298e036add770ea5a6c46efbd17e2c1a0855"
+    ),
+    "suite_id": (
+        "48504b45005100020002"
+    ),
+    "key": (
+        "26143789a8c64c529d174ee0a614460bdefdcb82dfae5eb82821deb7bab61dc8"
+    ),
+    "base_nonce": (
+        "b0dc993388b766c96e7a8267"
+    ),
+    "encryptions[0].aad": (
+        "436f756e742d30"
+    ),
+    "encryptions[0].nonce": (
+        "b0dc993388b766c96e7a8267"
+    ),
+    "encryptions[0].pt": (
+        "3432363536313735373437393230363937333230373437323735373436383263"
+        "3230373437323735373436383230363236353631373537343739"
+    ),
+    "encryptions[0].ct": (
+        "1af5c6176d191f913bb9a39ae6af2c5847d5effca2d794242de5464ef287bfd6"
+        "d5f6735bab1b42b3d29a6b131a91b180b04dbf6afc395bdc35f2b8558db9c62c"
+        "e54c81872b42d222459a"
+    ),
+}
+
+
+
+# The order n of the P-384 group (SEC 2 §2.5.1, FIPS 186-5 D.1.2.4).
+P384_N = int(
+    "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf"
+    "581a0db248b0a77aecec196accc52973",
+    16,
+)
+# Length of an ML-DSA-87 signature, the part before the composite's DER.
+MLDSA87_SIGNATURE_LEN = 4627
+
+
+def published_field(fields: dict[str, str], name: str, sha256: str, b64: bool) -> bytes:
+    """Decodes one published field and checks it against its pinned SHA-256,
+    the value spec 25 prints where it prints one."""
+    raw = base64.b64decode(fields[name], validate=True) if b64 else bytes.fromhex(fields[name])
+    assert hashlib.sha256(raw).hexdigest() == sha256, f"published {name} differs"
+    return raw
+
+
+def der_integer(value: int) -> bytes:
+    """A minimal DER INTEGER for a positive value."""
+    body = value.to_bytes((value.bit_length() + 7) // 8, "big")
+    if body[0] & 0x80:
+        body = b"\x00" + body
+    return bytes([0x02, len(body)]) + body
+
+
+def ecdsa_der_parts(der: bytes) -> tuple[int, int]:
+    """(r, s) of a strict DER ECDSA-Sig-Value with short-form lengths."""
+    assert der[0] == 0x30 and der[1] == len(der) - 2, "not one DER SEQUENCE"
+    at, values = 2, []
+    for _ in range(2):
+        assert der[at] == 0x02, "not a DER INTEGER"
+        length = der[at + 1]
+        values.append(int.from_bytes(der[at + 2 : at + 2 + length], "big"))
+        at += 2 + length
+    assert at == len(der), "trailing bytes after s"
+    return values[0], values[1]
+
+
+def low_s_composite(label: str, signature: bytes) -> None:
+    """Emits a published composite signature's DER, the DER of (r, n − s), and
+    the SHA-256 of both signatures (§9.5 refuses an `s` above n/2)."""
+    assert len(signature) == MLDSA87_SIGNATURE_LEN + 103
+    der = signature[MLDSA87_SIGNATURE_LEN:]
+    r, s = ecdsa_der_parts(der)
+    assert der == bytes([0x30, len(der) - 2]) + der_integer(r) + der_integer(s), "DER not strict"
+    assert s > P384_N // 2, "the published s is already low"
+    low = P384_N - s
+    assert 0 < low <= P384_N // 2
+    body = der_integer(r) + der_integer(low)
+    low_der = bytes([0x30, len(body)]) + body
+    low_signature = signature[:MLDSA87_SIGNATURE_LEN] + low_der
+    emit_hex(f"{label}.sha256", hashlib.sha256(signature).digest())
+    emit_hex(f"{label}.der", der)
+    emit_hex(f"{label}.low_s_der", low_der)
+    emit(f"{label}.low_s_len", str(len(low_signature)))
+    emit_hex(f"{label}.low_s_sha256", hashlib.sha256(low_signature).digest())
+
+
+def hkdf_sha384_extract(salt: bytes, ikm: bytes) -> bytes:
+    return hmac.new(salt or bytes(48), ikm, hashlib.sha384).digest()
+
+
+def hkdf_sha384_expand(prk: bytes, info: bytes, length: int) -> bytes:
+    out, block, counter = b"", b"", 1
+    while len(out) < length:
+        block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha384).digest()
+        out += block
+        counter += 1
+    return out[:length]
+
+
+def emit_post_quantum() -> None:
+    """Vectors 153, 154 and 155 (§25.43).
+
+    Vector 153 is RFC 10073's composite vector and Vector 154 the
+    draft-ietf-hpke-pq-05 A.6.1 vector. This holds their published fields,
+    pinned by the SHA-256 values spec 25 prints, and emits them. It computes
+    Vector 153's `M'` from its `m` and `ctx` under `09-security-model.md` §9.5,
+    and its low-`s` forms: the DER of `(r, n − s)` of each published ECDSA
+    part and the SHA-256 of each signature carrying it. It computes Vector
+    154's `skRm` from `ikmR` (`DeriveKeyPair`, SHAKE256) and its `key` and
+    `base_nonce` from `shared_secret` and `info` (RFC 9180 `KeySchedule` over
+    HKDF-SHA384), and checks each against the published value. The
+    ML-KEM-1024 arithmetic behind `pkRm`, `enc` and `shared_secret` and the
+    AES-256-GCM behind `ct` need libraries the standard library lacks, so
+    those it echoes. Vector 155 is the `wrapping_key_id` of Vector 154's
+    `pkRm`: `SHA-256("SCP-WRAPPING-KEY-ID-V1:" ‖ BE16(kem_id) ‖ public_key)`
+    (§9.5)."""
+    section("§25.43 Vector 153 RFC 10073 composite signature")
+    emit_hex("vector_153.source_sha256", bytes.fromhex(VECTOR_153_SOURCE_SHA256))
+    fields = VECTOR_153_PUBLISHED
+    message = base64.b64decode(fields["m"], validate=True)
+    context = base64.b64decode(fields["ctx"], validate=True)
+    assert message == b"The quick brown fox jumps over the lazy dog."
+    assert context == b"The lethargic, colorless dog sat beneath the energetic, stationary fox."
+    pk = published_field(
+        fields, "pk", "f5736b5f8dd94841eea0edac1781ea5dbd4086e85544a8d63e73504c2b7507ac", True
+    )
+    assert len(pk) == 2689
+    emit_hex("vector_153.pk", pk)
+    emit_hex("vector_153.pk_sha256", hashlib.sha256(pk).digest())
+    sk = published_field(
+        fields, "sk", "c0bd4043b10d622b7cf4ff9ae50be6ebea06b357d78953285be5c7536c253749", True
+    )
+    assert len(sk) == 96
+    assert sk[32:39] == bytes.fromhex("303e0201010430"), "sk lacks the RFC 5915 head"
+    assert sk[87:] == bytes.fromhex("a00706052b81040022"), "sk lacks the RFC 5915 tail"
+    emit_hex("vector_153.sk", sk)
+    m_prime = (
+        b"CompositeAlgorithmSignatures2025"
+        + b"COMPSIG-MLDSA87-ECDSA-P384-SHA512"
+        + bytes([len(context)])
+        + context
+        + hashlib.sha512(message).digest()
+    )
+    assert len(m_prime) == 201
+    emit_hex("vector_153.m_prime", m_prime)
+    with_context = published_field(
+        fields,
+        "sWithContext",
+        "83adca8e38c0ebbf52241b641b0af621327365300332d179bec33a249e92eec2",
+        True,
+    )
+    emit_hex("vector_153.s_with_context", with_context)
+    low_s_composite("vector_153.s_with_context", with_context)
+    empty_context = published_field(
+        fields, "s", "d9f52c723e87f55fefaaade27637a55bfa5ab32a42ee0173c6e48219109878db", True
+    )
+    low_s_composite("vector_153.s", empty_context)
+
+    section("§25.43 Vector 154 MLKEM1024-P384 HPKE, draft-ietf-hpke-pq-05 A.6.1")
+    emit_hex("vector_154.source_sha256", bytes.fromhex(VECTOR_154_SOURCE_SHA256))
+    hpke = {name: bytes.fromhex(value) for name, value in VECTOR_154_PUBLISHED.items()}
+    suite_id = b"HPKE" + (0x0051).to_bytes(2, "big") + (2).to_bytes(2, "big") * 2
+    assert hpke["suite_id"] == suite_id
+    info = hpke["info"]
+    assert len(info) == 40
+    emit_hex("vector_154.info", info)
+    emit("vector_154.info_text", info.decode("ascii"))
+    emit_hex("vector_154.ikm_e", hpke["ikmE"])
+    emit_hex("vector_154.ikm_r", hpke["ikmR"])
+    sk_rm = hashlib.shake_256(
+        hpke["ikmR"] + b"HPKE-v1KEM" + (0x0051).to_bytes(2, "big") + (13).to_bytes(2, "big")
+        + b"DeriveKeyPair" + (32).to_bytes(2, "big")
+    ).digest(32)
+    assert sk_rm == hpke["skRm"], "DeriveKeyPair(ikmR) differs from the published skRm"
+    emit_hex("vector_154.sk_rm", sk_rm)
+    pk_rm = published_field(
+        VECTOR_154_PUBLISHED,
+        "pkRm",
+        "2fa438cda8bdfa993e8286a31a3c7d90766dacd114131cd5dfecf466eab936e3",
+        False,
+    )
+    assert len(pk_rm) == 1665
+    emit_hex("vector_154.pk_rm", pk_rm)
+    emit_hex("vector_154.pk_rm_sha256", hashlib.sha256(pk_rm).digest())
+    enc = published_field(
+        VECTOR_154_PUBLISHED,
+        "enc",
+        "dca2c5ed53db453080df9de9e7d38191d10f8362fc9b47c57650c357ed99588c",
+        False,
+    )
+    assert len(enc) == 1665
+    emit_hex("vector_154.enc", enc)
+    emit_hex("vector_154.enc_sha256", hashlib.sha256(enc).digest())
+    shared = hpke["shared_secret"]
+    emit_hex("vector_154.shared_secret", shared)
+
+    def labeled_extract(salt: bytes, label: bytes, ikm: bytes) -> bytes:
+        return hkdf_sha384_extract(salt, b"HPKE-v1" + suite_id + label + ikm)
+
+    def labeled_expand(prk: bytes, label: bytes, ctx: bytes, length: int) -> bytes:
+        labeled = length.to_bytes(2, "big") + b"HPKE-v1" + suite_id + label + ctx
+        return hkdf_sha384_expand(prk, labeled, length)
+
+    ks_context = (
+        b"\x00"
+        + labeled_extract(b"", b"psk_id_hash", b"")
+        + labeled_extract(b"", b"info_hash", info)
+    )
+    secret = labeled_extract(shared, b"secret", b"")
+    key = labeled_expand(secret, b"key", ks_context, 32)
+    base_nonce = labeled_expand(secret, b"base_nonce", ks_context, 12)
+    assert key == hpke["key"], "KeySchedule key differs from the published key"
+    assert base_nonce == hpke["base_nonce"], "KeySchedule base_nonce differs"
+    assert hpke["encryptions[0].nonce"] == base_nonce, "encryption 0 is not at sequence 0"
+    emit_hex("vector_154.key", key)
+    emit_hex("vector_154.base_nonce", base_nonce)
+    emit_hex("vector_154.encryption_0.aad", hpke["encryptions[0].aad"])
+    pt, ct = hpke["encryptions[0].pt"], hpke["encryptions[0].ct"]
+    assert (len(pt), len(ct)) == (58, 74)
+    emit_hex("vector_154.encryption_0.pt", pt)
+    emit_hex("vector_154.encryption_0.ct", ct)
+
+    section("§25.43 Vector 155 wrapping_key_id")
+    preimage = b"SCP-WRAPPING-KEY-ID-V1:" + (0x0051).to_bytes(2, "big") + pk_rm
+    assert len(preimage) == 1690
+    emit_hex("vector_155.preimage_head", preimage[:25])
+    emit("vector_155.preimage_len", str(len(preimage)))
+    emit_hex("vector_155.wrapping_key_id", hashlib.sha256(preimage).digest())
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -6618,6 +7326,7 @@ def main() -> int:
     emit_context_leaf_commits()
     emit_child_params()
     close = emit_founding_region_and_close()
+    emit_child_extension(close)
     emit_node_list()
     emit_context_leaf_leaf()
     emit_join_key_and_carrier()
@@ -6632,6 +7341,7 @@ def main() -> int:
     emit_headless_backups()
     emit_broadcast_and_key_destruction()
     emit_broadcast_epoch_advance()
+    emit_post_quantum()
     print("\n".join(_LINES))
     return 0
 

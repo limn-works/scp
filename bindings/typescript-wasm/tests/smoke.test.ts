@@ -2,7 +2,7 @@ import { beforeAll, expect, test } from "bun:test";
 import type { JsSocket } from "../src/index";
 import { InMemoryStorage, isScpInitialized, ScpBrowserClient, scpVersion } from "../src/index";
 import { loadRealWasm } from "./support/load-wasm";
-import { stubCustody } from "./support/stubs";
+import { stubCustody, stubNodeSockets } from "./support/stubs";
 
 const DID = "did:key:z6MkAlice3SurfaceExchangeFixtureKeyAAAAAAA";
 
@@ -25,6 +25,7 @@ test("ScpBrowserClient.create drives the real wasm surface", () => {
     custody: stubCustody(DID),
     storage: new InMemoryStorage(),
     socket: nullSocket(),
+    nodeSockets: stubNodeSockets(),
   });
   expect(client.did).toBe(DID);
   client.createContext("smoke-ctx");

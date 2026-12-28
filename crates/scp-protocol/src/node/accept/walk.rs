@@ -255,6 +255,16 @@ impl<E> PageWalk<E> {
         }
     }
 
+    /// Ends the walk as [`SourceExhaustion::Failed`] where its page went
+    /// unanswered past `RESOLUTION_SOURCE_DEADLINE_SECS`
+    /// (`09-security-model.md` §9.18.17). A walk that already ended keeps
+    /// how it ended.
+    pub const fn fail_at_page_deadline(&mut self) {
+        if !self.ended {
+            self.end(SourceExhaustion::Failed);
+        }
+    }
+
     /// What the walk read, and how it ended. A walk its caller stops before
     /// it ended reports [`SourceExhaustion::Failed`].
     #[must_use]

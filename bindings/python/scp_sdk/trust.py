@@ -35,7 +35,13 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import TYPE_CHECKING, Any, TypeAlias, TypedDict
 
 from scp_sdk._extension import native_module
-from scp_sdk.errors import ContextError, ScpError, ValidationError, _coded_bridge_error
+from scp_sdk.errors import (
+    ContextError,
+    ScpError,
+    ValidationError,
+    _bridge_cause,
+    _coded_bridge_error,
+)
 
 if TYPE_CHECKING:
     from scp_sdk.identity import Identity
@@ -1013,7 +1019,7 @@ async def evaluate_trust(
                     instance.ucan_evaluate, context_id, token, None, subject_did
                 )
             except Exception as exc:  # PyO3 raises native Scp*Error
-                raise _coded_bridge_error(exc) from exc
+                raise _coded_bridge_error(exc) from _bridge_cause(exc)
             per_token = structured_to_capability_validation(result)
             cap_validation.tokens_valid &= per_token.tokens_valid
             cap_validation.signatures_valid &= per_token.signatures_valid
@@ -1344,7 +1350,7 @@ def _participation_record_from(
         # Re-raise as a coded SDK exception so callers (and :func:`evaluate_trust`)
         # branch on the STRUCTURED ``.code`` — e.g. the empty-log
         # ``SCP-CTX-2076`` — never on error prose.
-        raise _coded_bridge_error(exc) from exc
+        raise _coded_bridge_error(exc) from _bridge_cause(exc)
     return BehavioralRecord(
         subject_did=record.subject_did,
         participation_duration_secs=record.participation_duration_secs,
@@ -1503,7 +1509,7 @@ async def aggregate_trust_input(
             instance.aggregate_trust_input, context_id, subject_did, *wire
         )
     except Exception as exc:  # PyO3 raises native Scp*Error
-        raise _coded_bridge_error(exc) from exc
+        raise _coded_bridge_error(exc) from _bridge_cause(exc)
     if isinstance(result, str):
         return json.loads(result)
     return result
@@ -1555,8 +1561,8 @@ def verify_participation_requirements(
 
     Raises:
         ScpError: If the bridge module is not available.
-        ValidationError: Native bridge exception whose ``[SCP-VALID-NNNN]``-
-            prefixed message carries the per-case structured code:
+        ValidationError: The bridge refusal, whose ``code`` is the per-case
+            structured code:
             ``SCP-VALID-7000`` for a malformed ``expected_subject`` DID;
             ``SCP-VALID-7031`` / ``SCP-VALID-7030`` for malformed
             requirements / profiles JSON (unreachable through this typed
@@ -2135,7 +2141,7 @@ async def trust_verify_attestation(
             scp._native.trust_verify_attestation, context_id, json.dumps(attestation)
         )
     except Exception as exc:  # PyO3 raises native Scp*Error
-        raise _coded_bridge_error(exc) from exc
+        raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
 
 __all__ = [

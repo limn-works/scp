@@ -42,10 +42,11 @@ from typing import TYPE_CHECKING, Any
 
 from scp_sdk._extension import native_module
 from scp_sdk.errors import ContextError, ValidationError
+from scp_sdk.types import ContextId
 
 if TYPE_CHECKING:
     from scp_sdk._scp_core import PyContextHandle
-    from scp_sdk.outlets import Outlets
+    from scp_sdk.outlets import OutletNamespace
     from scp_sdk.scp import SCP
 
 
@@ -569,24 +570,35 @@ class Context:
         return self._raw_handle.context_id
 
     @property
+    def id(self) -> ContextId:
+        """This context's id as a :class:`~scp_sdk.types.ContextId`, the type
+        every outlet verb takes for a context, so a caller never wraps
+        :attr:`context_id` by hand."""
+        return ContextId(self._raw_handle.context_id)
+
+    @property
     def state(self) -> str:
         """Current lifecycle state of the context."""
         return self._raw_handle.state
 
     @property
-    def outlets(self) -> Outlets:
-        """The outlet accessor for this context (§5.4.5, SCP-OUT-038).
+    def outlets(self) -> OutletNamespace:
+        """The outlet namespace of this context (spec 05 §5.4, SCP-OUT-006).
 
-        Exposes the single public invocation verb —
-        ``ctx.outlets.invoke(outlet_id, input, ucan_token=...)`` — returning an
-        :class:`~scp_sdk.outlets.InvocationHandle` that is both awaitable (the
-        aggregated result) and async-iterable (per-chunk streaming).
+        Holds ``register`` / ``update`` / ``get`` / ``list`` / ``verify`` /
+        ``deregister`` / ``invoke_cross_context_saga`` /
+        ``invoke_cross_context_streaming_saga`` and the single streaming
+        verb ``ctx.outlets.invoke(outlet_id, input, ucan_token=...)``, which
+        returns an :class:`~scp_sdk.outlets.InvocationHandle` that is both
+        awaitable (the aggregated result) and async-iterable (per-chunk
+        streaming). ``ctx.outlets.sessions`` holds the session verbs and
+        ``ctx.outlets.offers`` the cross-context interface verbs.
 
         Raises :class:`~scp_sdk.errors.ContextError` if this ``Context`` was
         created without an owning :class:`scp_sdk.SCP` instance (a bare
         ``Context(handle)`` used only for handle inspection).
         """
-        from scp_sdk.outlets import Outlets
+        from scp_sdk.outlets import OutletNamespace
 
         if self._scp is None:
             raise ContextError(
@@ -594,11 +606,7 @@ class Context:
                 "SCP factory method (e.g. scp.context_create) to use ctx.outlets",
                 code="SCP-CTX-2000",
             )
-        return Outlets(
-            native=self._scp._native,
-            context_id=self.context_id,
-            default_caller_did=self.identity_did,
-        )
+        return OutletNamespace(self._scp, self)
 
     def __repr__(self) -> str:
         return f"Context(context_id={self.context_id!r}, state={self.state!r})"

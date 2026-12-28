@@ -41,7 +41,7 @@ import pytest
 from tests.conftest import skip_reason_if_extension_absent
 
 try:
-    from scp_sdk import SCP, _scp_core
+    from scp_sdk import SCP, StorageError, ValidationError
 except Exception as _exc:
     pytest.skip(skip_reason_if_extension_absent(_exc), allow_module_level=True)
 
@@ -119,7 +119,7 @@ def test_sqlite_rejects_mismatched_key() -> None:
     silently lose access to persisted state. After commit
     ``9fa80e13c`` (`fix(ffi): propagate SqliteStorage::new failure
     from with_storage`) the bridge surfaces the `SQLCipher` key
-    mismatch as a ``ValidationError`` (``SCP-STORAGE-8004``) rather than
+    mismatch as a ``StorageError`` (``SCP-STORAGE-8004``) rather than
     silently returning an in-memory instance. All three bridges report
     that one code for a failed durable-backend open.
     """
@@ -129,12 +129,13 @@ def test_sqlite_rejects_mismatched_key() -> None:
 
         # Wrong key must RAISE — `SqliteStorage::new` fails at the
         # `PRAGMA key` / WAL-mode step because SQLCipher rejects the
-        # key as "file is not a database". The PyO3 bridge wraps that
-        # in `ScpPyError::Validation` → `scp_sdk.ValidationError`.
+        # key as "file is not a database". The bridge reports that open
+        # failure with `SCP-STORAGE-8004`, which the SDK raises as
+        # `scp_sdk.StorageError`.
         wrong_key = b"\x11" * 32
-        with pytest.raises(_scp_core.ValidationError) as exc_info:
+        with pytest.raises(StorageError) as exc_info:
             SCP(storage={"type": "sqlite", "path": tmpdir, "key": wrong_key})
-        assert "SCP-STORAGE-8004" in str(exc_info.value), (
+        assert exc_info.value.code == "SCP-STORAGE-8004", (
             "a rejected key is a storage-open failure, and all three bridges "
             f"report SCP-STORAGE-8004 for it: {exc_info.value}"
         )
@@ -149,7 +150,7 @@ def test_sqlite_rejects_mismatched_key() -> None:
 
 def test_sqlite_missing_path_field_raises() -> None:
     """Malformed sqlite config must surface a ValidationError at the boundary."""
-    with pytest.raises(_scp_core.ValidationError):
+    with pytest.raises(ValidationError):
         SCP(storage={"type": "sqlite", "key": _SQLITE_KEY})  # no 'path'
 
 
@@ -163,7 +164,7 @@ def test_sqlite_open_failure_fails_closed_not_no_storage() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         not_a_dir = Path(tmpdir) / "regular_file"
         not_a_dir.write_bytes(b"not a directory")
-        with pytest.raises(_scp_core.ValidationError):
+        with pytest.raises(StorageError) as exc_info:
             SCP(
                 storage={
                     "type": "sqlite",
@@ -171,3 +172,4 @@ def test_sqlite_open_failure_fails_closed_not_no_storage() -> None:
                     "key": _SQLITE_KEY,
                 }
             )
+        assert exc_info.value.code == "SCP-STORAGE-8004", exc_info.value

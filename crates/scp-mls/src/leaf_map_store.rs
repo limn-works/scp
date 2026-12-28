@@ -273,9 +273,10 @@ fn leaf_signature_key(
 /// `context_leaf_index` whose `0xFF03` attestation names `signing_key_id`
 /// `#host`", and every member "rejects a leaf whose attestation names
 /// `#host` at any other index" (`05-contexts.md` §5.16.3, "Placement"), so
-/// the two name one leaf. The `0xFF02` extension this crate decodes does not
-/// carry `context_leaf_index` yet (RCTX-012 adds it); until it does, the
-/// store finds the context leaf by its role.
+/// the two name one leaf. The `0xFF02` extension the shipped groups carry,
+/// `ActorContextExtension`, holds no `context_leaf_index`; the spec
+/// `ScpContextExtension` does, and until a group carries it (RCTX-017 writes
+/// it at founding), the store finds the context leaf by its role.
 pub(crate) fn epoch_tree(leaves: &[(u32, LeafAttestation)]) -> Result<EpochTree, LeafMapError> {
     let hosts: Vec<u32> = leaves
         .iter()

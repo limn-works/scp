@@ -335,6 +335,19 @@
       ]
     },
     {
+      "canonical": "context_node_list",
+      "category": "context",
+      "pyo3": [
+        "context_node_list"
+      ],
+      "uniffi": [
+        "context_node_list"
+      ],
+      "napi": [
+        "context_node_list"
+      ]
+    },
+    {
       "canonical": "context_drain_events",
       "category": "events",
       "pyo3": [
@@ -2355,6 +2368,71 @@
       ],
       "napi": [
         "outlet_interface_revoke"
+      ]
+    },
+    {
+      "canonical": "outlet_interface_list",
+      "category": "outlets",
+      "pyo3": [
+        "outlet_interface_list"
+      ],
+      "uniffi": [
+        "outlet_interface_list"
+      ],
+      "napi": [
+        "outlet_interface_list"
+      ]
+    },
+    {
+      "canonical": "outlet_get",
+      "category": "outlets",
+      "pyo3": [
+        "outlet_get"
+      ],
+      "uniffi": [
+        "outlet_get"
+      ],
+      "napi": [
+        "outlet_get"
+      ]
+    },
+    {
+      "canonical": "outlet_list",
+      "category": "outlets",
+      "pyo3": [
+        "outlet_list"
+      ],
+      "uniffi": [
+        "outlet_list"
+      ],
+      "napi": [
+        "outlet_list"
+      ]
+    },
+    {
+      "canonical": "outlet_update",
+      "category": "outlets",
+      "pyo3": [
+        "outlet_update"
+      ],
+      "uniffi": [
+        "outlet_update"
+      ],
+      "napi": [
+        "outlet_update"
+      ]
+    },
+    {
+      "canonical": "outlet_deregister",
+      "category": "outlets",
+      "pyo3": [
+        "outlet_deregister"
+      ],
+      "uniffi": [
+        "outlet_deregister"
+      ],
+      "napi": [
+        "outlet_deregister"
       ]
     },
     {

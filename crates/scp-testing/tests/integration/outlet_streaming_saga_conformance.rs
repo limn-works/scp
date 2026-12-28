@@ -47,8 +47,7 @@
     clippy::too_many_lines
 )]
 
-#[path = "outlet_stream_vectors_common.rs"]
-mod common;
+use crate::outlet_stream_vectors_common as common;
 
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;

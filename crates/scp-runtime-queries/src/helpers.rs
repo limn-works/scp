@@ -259,6 +259,40 @@ pub fn capability_requirements(
     state.handle.params().capability_requirements.clone()
 }
 
+/// Returns a clone of the outlets the context holds, in the commit order of
+/// its `OutletRegistered` leaves (spec 05 §5.4 "Registration and its policy").
+///
+/// The lifecycle check and the read run in the one actor turn that calls this
+/// function, so a context that close took out of service answers no registry:
+/// the actor outlives the close, and its governance state still holds the
+/// outlets it held while `Active`.
+///
+/// # Errors
+///
+/// [`ContextError::ContextNotActive`] unless the context is `Active`.
+pub fn registered_outlets(
+    state: &PerContextState,
+) -> Result<Vec<scp_protocol::context::outlets::OutletRegistrationTerms>, ContextError> {
+    state::require_active(&state.handle)?;
+    Ok(state.governance().registered_outlets.clone())
+}
+
+/// Returns a clone of the cross-context outlet interfaces the context holds
+/// (spec 06 §6.2.0.1), each with its two approval flags.
+///
+/// The lifecycle check and the read run in one actor turn, as in
+/// [`registered_outlets`].
+///
+/// # Errors
+///
+/// [`ContextError::ContextNotActive`] unless the context is `Active`.
+pub fn outlet_interfaces(
+    state: &PerContextState,
+) -> Result<Vec<scp_protocol::context::outlets::interface::OutletInterface>, ContextError> {
+    state::require_active(&state.handle)?;
+    Ok(state.governance().outlet_interfaces.clone())
+}
+
 /// Returns a clone of the role state for a context.
 #[must_use]
 pub fn get_role_state(state: &PerContextState) -> ContextRoleState {

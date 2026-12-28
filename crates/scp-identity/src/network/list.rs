@@ -6,12 +6,11 @@ use std::time::SystemTime;
 use scp_did::NodeUrl;
 use scp_platform::EncryptedStorage;
 use scp_protocol::node::{
-    AcceptedNodeList, NodeListSource, Refresh, RefreshRun, VerifiedServiceRecord,
+    AcceptedNodeList, DecodedListState, NodeListPointer, NodeListRejection, NodeListSource,
+    NodeListState, PageRead, PersistedListError, Refresh, RefreshRun, VerifiedServiceRecord,
 };
-#[cfg(any(test, feature = "testing"))]
-use scp_protocol::node::{DecodedListState, NodeListPointer, NodeListState, PersistedListError};
 
-use super::NodeNetwork;
+use super::{HeldList, NodeNetwork};
 use crate::kel::IdentityError;
 
 /// The instance-store key of the node list held for the node-list context
@@ -56,16 +55,12 @@ pub fn fallback_set(
 /// [`IdentityError::PersistFailed`] when the store fails; and, inside the
 /// `Ok`, the [`PersistedListError`] of bytes that do not decode for
 /// `pointer`, which leave the network holding no list.
-///
-/// Its one caller is `NodeNetwork::with_pointer`, so it carries that
-/// constructor's `cfg` until the production constructor lands.
-#[cfg(any(test, feature = "testing"))]
 pub(super) async fn load_state<S: EncryptedStorage>(
     storage: &S,
     pointer: &NodeListPointer,
 ) -> Result<Result<DecodedListState, PersistedListError>, IdentityError> {
     let bytes = storage
-        .retrieve(&state_key(&pointer.genesis_hash))
+        .retrieve(&state_key(pointer.genesis_hash()))
         .await
         .map_err(|error| {
             tracing::error!(%error, "the held node list could not be read");
@@ -82,7 +77,50 @@ pub(super) async fn load_state<S: EncryptedStorage>(
     ))
 }
 
-impl<S, C> NodeNetwork<S, C>
+/// A network's held node list, with the fetch and the acceptance over it
+/// (`09-security-model.md` §9.6.3).
+///
+/// Only
+/// [`NodeNetwork::node_list_fetch`] returns one, and only in a build that
+/// carries a pointer, so a build with no pointer has no fetch and no
+/// acceptance method (§9.6.4).
+pub struct NodeListFetch<'a, S, C> {
+    pub(super) network: &'a NodeNetwork<S, C>,
+    pub(super) list: &'a HeldList,
+}
+
+impl<S, C> NodeListFetch<'_, S, C> {
+    /// The pointer this network accepts node lists under.
+    #[must_use]
+    pub const fn pointer(&self) -> &NodeListPointer {
+        &self.list.pointer
+    }
+
+    /// The state held, as persisted: the adopted list, and each operator's
+    /// floor.
+    #[must_use]
+    pub fn held(&self) -> NodeListState {
+        self.list.lock_state().clone()
+    }
+
+    /// Why the persisted node list was refused when the network was built,
+    /// or `None` where it was read or none was stored.
+    #[must_use]
+    pub const fn load_refusal(&self) -> Option<&PersistedListError> {
+        self.list.load_refusal.as_ref()
+    }
+
+    /// Why the persisted record was dropped when the network was built,
+    /// where it no longer passes step 1 or the pointer's
+    /// `min_list_sequence`; the operator floors were kept. `None` where the
+    /// record was kept or none was stored.
+    #[must_use]
+    pub const fn dropped_record(&self) -> Option<&NodeListRejection> {
+        self.list.dropped_record.as_ref()
+    }
+}
+
+impl<S, C> NodeListFetch<'_, S, C>
 where
     S: EncryptedStorage,
     C: NodeListSource + Send + Sync,
@@ -101,12 +139,29 @@ where
     /// [`IdentityError::PersistFailed`] when the state cannot be written;
     /// the network then keeps the state it held before the refresh.
     pub async fn refresh_node_list(&self) -> Result<Refresh<C::Error>, IdentityError> {
-        let _one = self.refreshing.lock().await;
+        let _one = self.list.refreshing.lock().await;
         let mut state = self.held();
-        let mut run = RefreshRun::new(&self.pointer, &state);
-        while let Some(request) = run.next_request() {
-            let page = self.client.query_page(&request.url, request.query).await;
-            if let Err(error) = run.feed(page) {
+        let mut run = RefreshRun::new(&self.list.pointer, &state);
+        // The page's deadline runs from the send and nothing extends it; the
+        // run bounds each walk's wall time from its first query on this
+        // clock (`09-security-model.md` §9.18.17, §9.7.4.2 R9).
+        let origin = tokio::time::Instant::now();
+        while let Some(request) = run.next_request(origin.elapsed()) {
+            let answer = tokio::time::timeout(
+                request.deadline,
+                self.network.client.query_page(&request.url, request.query),
+            )
+            .await;
+            let read = if let Ok(page) = answer {
+                PageRead::Answered { page }
+            } else {
+                tracing::warn!(
+                    url = request.url.as_str(),
+                    "a node left a node-list page unanswered past its deadline"
+                );
+                PageRead::PastDeadline
+            };
+            if let Err(error) = run.feed(read, origin.elapsed()) {
                 // The run named the page just read, so it takes the answer;
                 // a refusal ends the reads, and finish reports the rest short.
                 tracing::error!(%error, "the node-list refresh refused a page it named");
@@ -114,8 +169,12 @@ where
             }
         }
         let report = run.finish(&mut state, SystemTime::now());
-        self.storage
-            .store(&state_key(&self.pointer.genesis_hash), &state.encode())
+        self.network
+            .storage
+            .store(
+                &state_key(self.list.pointer.genesis_hash()),
+                &state.encode(),
+            )
             .await
             .map_err(|error| {
                 tracing::error!(%error, "the node list could not be persisted");
@@ -128,7 +187,7 @@ where
             unresolved = report.unresolved.len(),
             "node-list refresh"
         );
-        *self.lock_state() = state;
+        *self.list.lock_state() = state;
         Ok(report)
     }
 }

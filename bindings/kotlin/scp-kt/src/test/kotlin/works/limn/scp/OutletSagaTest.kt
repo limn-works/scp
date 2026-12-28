@@ -5,18 +5,19 @@
 // terminal is the generated `SagaResult` (faithful nullable), and the
 // non-committed terminals are the generated `ScpException.Saga*` cases.
 // Unlike the Python/TS SDKs (which wrap untyped bridge errors into dedicated
-// SDK classes), there is no re-mapping layer here — the `Scp` shim forwards
-// 1:1 and the typed error propagates. Mirroring the Kotlin sibling
-// `outletInvokeCrossContext`, the wrapper carries NO client-side guards: input
-// is already a `String`, and the u64/u8 numeric bounds are enforced by
+// SDK classes), there is no re-mapping layer here — the namespace verb
+// `OutletNamespace.invokeCrossContextSaga` forwards to the UniFFI saga and the
+// typed error propagates. The verb carries NO client-side guards: input is
+// already a `String`, and the u64/u8 numeric bounds are enforced by
 // `ULong`/`UByte`, so all validation lives in the Rust core.
 //
 // This suite exercises:
 //   - the public type surface (SagaResult faithful pass-through incl. null;
 //     the three typed ScpException.Saga* cases carrying their fields),
-//   - the flat `OutletBridge.invokeCrossContextSaga` conformance symbol
+//   - the internal `OutletBridge.invokeCrossContextSaga` forwarder
 //     (argument forwarding + BridgeException propagation), and
-//   - end-to-end argument forwarding through the real UniFFI bridge.
+//   - the namespace verb against the real UniFFI bridge, including a target
+//     context the SCP instance does not hold.
 //
 // Provenance: PR-6c slice 4/4. §6.2.4 / ADR-049 §3a. ADR-026/ADR-028.
 
@@ -48,6 +49,7 @@ import works.limn.scp.bridge.CoroutineBridge
 import works.limn.scp.conformance.ConformanceStubBindings
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
@@ -172,10 +174,10 @@ class OutletSagaTest {
         assertEquals("ctx-shared-42", error.contendedContext)
     }
 
-    // ── Flat OutletBridge.invokeCrossContextSaga conformance ────────────────
+    // ── Internal OutletBridge.invokeCrossContextSaga forwarder ──────────────
 
     /**
-     * The coverage symbol `OutletBridge.invokeCrossContextSaga` dispatches on IO
+     * The internal forwarder `OutletBridge.invokeCrossContextSaga` dispatches on IO
      * and forwards all nine arguments to the bridge verbatim, returning the
      * JSON result unchanged.
      */
@@ -186,7 +188,7 @@ class OutletSagaTest {
             val result =
                 bridge.outlets.invokeCrossContextSaga(
                     sourceContextHandle = 1L,
-                    targetContextHandle = 2L,
+                    targetContextId = "ctx-target",
                     callerDid = "did:key:zCaller",
                     outletRegistrationId = "reg-001",
                     inputJson = """{"city":"Berlin"}""",
@@ -200,7 +202,7 @@ class OutletSagaTest {
             assertEquals(
                 listOf(
                     "1",
-                    "2",
+                    "ctx-target",
                     "did:key:zCaller",
                     "reg-001",
                     """{"city":"Berlin"}""",
@@ -226,7 +228,7 @@ class OutletSagaTest {
             val result =
                 bridge.outlets.invokeCrossContextSaga(
                     sourceContextHandle = 1L,
-                    targetContextHandle = 2L,
+                    targetContextId = "ctx-target",
                     callerDid = "did:key:zCaller",
                     outletRegistrationId = "reg-001",
                     inputJson = """{"city":"Berlin"}""",
@@ -240,7 +242,7 @@ class OutletSagaTest {
             assertEquals(
                 listOf(
                     "1",
-                    "2",
+                    "ctx-target",
                     "did:key:zCaller",
                     "reg-001",
                     """{"city":"Berlin"}""",
@@ -254,7 +256,7 @@ class OutletSagaTest {
         }
 
     /**
-     * A configured bridge error propagates out of the coverage symbol as a
+     * A configured bridge error propagates out of the internal forwarder as a
      * [BridgeException] carrying the typed `SCP-SAGA-13xxx` code.
      */
     @Test
@@ -265,7 +267,7 @@ class OutletSagaTest {
             try {
                 bridge.outlets.invokeCrossContextSaga(
                     sourceContextHandle = 1L,
-                    targetContextHandle = 2L,
+                    targetContextId = "ctx-target",
                     callerDid = "did:key:zCaller",
                     outletRegistrationId = "reg-001",
                     inputJson = "{}",
@@ -282,10 +284,10 @@ class OutletSagaTest {
     // ── End-to-end argument forwarding through the real bridge ────────────
 
     /**
-     * With an active source and target, the `Scp` shim forwards all arguments
-     * into the real saga. Without bidirectional consent the supervisor reaches
+     * With an active source and target, the namespace verb forwards all
+     * arguments into the real saga. Without bidirectional consent the supervisor reaches
      * a non-committed terminal, so the call surfaces a typed [ScpException] —
-     * proving the nine arguments (both handles, `callerDid`,
+     * proving the nine arguments (source handle, target id, `callerDid`,
      * `outletRegistrationId`, `inputJson`, nonce, timestamp, depth, optional
      * proof) reach the real bridge.
      *
@@ -296,7 +298,7 @@ class OutletSagaTest {
      * would require committed-saga bidirectional-consent setup).
      */
     @Test
-    fun `outletInvokeCrossContextSaga reaches the real saga and surfaces a typed ScpException`() {
+    fun `invokeCrossContextSaga reaches the real saga and surfaces a typed ScpException`() {
         runBlocking {
             val scp = SCP(StorageConfig.InMemory)
             try {
@@ -311,16 +313,15 @@ class OutletSagaTest {
 
                 try {
                     val result =
-                        scp.outletInvokeCrossContextSaga(
-                            sourceHandle = source,
-                            targetHandle = target,
-                            callerDid = identity.did(),
-                            outletRegistrationId = outletId,
-                            inputJson = """{"city":"Berlin","unit":"C"}""",
-                            assertedNonceHex = NONCE_HEX,
-                            timestampMs = System.currentTimeMillis().toULong(),
-                            chainDepth = 0.toUByte(),
-                            ucanProofId = null,
+                        scp.outlets(source, identity).invokeCrossContextSaga(
+                            InvokeCrossContextSagaOptions(
+                                target = target.id,
+                                outletId = OutletId(outletId),
+                                inputJson = """{"city":"Berlin","unit":"C"}""",
+                                assertedNonceHex = NONCE_HEX,
+                                timestampMs = System.currentTimeMillis().toULong(),
+                                chainDepth = 0.toUByte(),
+                            ),
                         )
                     // A committed terminal (unlikely without consent setup) is
                     // still a valid forwarding outcome: the bridge produced a
@@ -338,6 +339,46 @@ class OutletSagaTest {
                         "expected a typed ScpException carrying a code= detail",
                     )
                 }
+            } finally {
+                val shutdownBridge =
+                    CoroutineBridge(
+                        nativeBindings = ConformanceStubBindings(),
+                        ioDispatcher = Dispatchers.IO,
+                        cpuDispatcher = Dispatchers.Default,
+                    )
+                scp.shutdown(shutdownBridge, 1.seconds)
+            }
+        }
+    }
+
+    /**
+     * A target context id this SCP instance does not hold is refused by the
+     * real bridge with `ScpException.Context` `SCP-OUTLET-6011`, the code
+     * PyO3 raises for the same target. The id is well formed, so no
+     * validation refusal can stand in for the lookup.
+     */
+    @Test
+    fun `invokeCrossContextSaga refuses a target the instance does not hold with SCP-OUTLET-6011`() {
+        runBlocking {
+            val scp = SCP(StorageConfig.InMemory)
+            try {
+                scp.configureLocalTransport(localDid = "did:key:z6MkKotlinSagaUnheldTargetTest")
+                val identity = scp.identityCreateInMemory()
+                val source = scp.contextCreate(identity = identity, params = makeParams())
+                val error =
+                    assertFailsWith<ScpException.Context> {
+                        scp.outlets(source, identity).invokeCrossContextSaga(
+                            InvokeCrossContextSagaOptions(
+                                target = ContextId("ab".repeat(32)),
+                                outletId = OutletId("outlet-weather"),
+                                inputJson = """{"city":"Berlin"}""",
+                                assertedNonceHex = NONCE_HEX,
+                                timestampMs = System.currentTimeMillis().toULong(),
+                                chainDepth = 0.toUByte(),
+                            ),
+                        )
+                    }
+                assertEquals("SCP-OUTLET-6011", error.code)
             } finally {
                 val shutdownBridge =
                     CoroutineBridge(
