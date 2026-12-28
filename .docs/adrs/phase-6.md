@@ -3096,12 +3096,14 @@ ADR-029 section 5c defines the conflict scenario: two admins both offline simult
 
 1. The proposal with the lower event log sequence number (earlier in Merkle log) wins. This is deterministic — all members compute the same winner.
 2. The losing proposal's status becomes `Invalidated { reason: "Conflicting proposal {winner_id} committed first" }`.
-3. A `GovernanceConflict` event is appended to the event log recording both proposal IDs, the winner, and the resolution method.
+3. ~~A `GovernanceConflict` event is appended to the event log recording both proposal IDs, the winner, and the resolution method.~~ Withdrawn by ADR-066 (Consequences): no conflict event is recorded.
 4. If the losing proposer still wants their action, they must re-propose with awareness of the winning proposal's effects.
 
-**Mutual removal (always GovernanceFreeze).** When two proposals each remove the other's proposer (`RemoveMember { did: B }` proposed by A, and `RemoveMember { did: A }` proposed by B), the conflict always triggers a governance freeze regardless of leaf index ordering. Rationale: executing the first removal invalidates the authority of the second proposer, creating a paradox — if A's removal of B wins by log order, B no longer has authority to have proposed removing A, but B's proposal is already committed. This circular dependency cannot be resolved by simple ordering. The freeze includes ALL conflicting proposals in the set, not just the mutual-removal pair, so that no conflicts are silently dropped.
+**Withdrawn by ADR-066 (Consequences): the governance freeze for mutual removal and for a simultaneous commit, and the `ResolveConflict` action, no longer arise.** The next two paragraphs and the `ConflictResolution` type stay as the record of the withdrawn design.
 
-**Simultaneous commit (same sequence number).** If two conflicting proposals land at the exact same event log sequence (extremely rare — requires both to be appended in the same batch), the protocol enters a `GovernanceConflict` state:
+~~**Mutual removal (always GovernanceFreeze).**~~ When two proposals each remove the other's proposer (`RemoveMember { did: B }` proposed by A, and `RemoveMember { did: A }` proposed by B), the conflict always triggers a governance freeze regardless of leaf index ordering. Rationale: executing the first removal invalidates the authority of the second proposer, creating a paradox — if A's removal of B wins by log order, B no longer has authority to have proposed removing A, but B's proposal is already committed. This circular dependency cannot be resolved by simple ordering. The freeze includes ALL conflicting proposals in the set, not just the mutual-removal pair, so that no conflicts are silently dropped.
+
+~~**Simultaneous commit (same sequence number).**~~ If two conflicting proposals land at the exact same event log sequence (extremely rare — requires both to be appended in the same batch), the protocol enters a `GovernanceConflict` state:
 
 1. The context is frozen for new governance actions — no new proposals accepted EXCEPT `ResolveConflict`. Message sending and outlet invocation continue normally.
 2. A `GovernanceConflictDetected` event is emitted.
@@ -3187,6 +3189,8 @@ pub struct DeadlockJustification {
     pub detected_at: u64,
 }
 ```
+
+**Amendment (2026-12-28): the receiver detects the deadlock.** A receiver counts `active` from its own state before the executing Commit: the members of `signers` that are members holding a current leaf at epoch `E`. Step 2's fallback quorum applies only when `active` is below `threshold`, the `Threshold` detection rule above, and outside a deadlock a `ReconfigureGovernance` needs the `Threshold` model's ordinary approvals. No count reads `DeadlockJustification.unavailable_dids`, which the proposer writes and signs, so the signature makes the list tamper-evident but not true; the record keeps it as the proposer's statement (`07-trust-validation-and-capabilities.md` §7.3.1.1).
 
 **Deadlock recovery constraints:**
 
@@ -4249,7 +4253,7 @@ Alec ruled on 2026-10-17: the event log is the source of a member's role and rig
 - A member that changes its leaf key re-signs its pending proposals and votes.
 - `MAX_GOVERNANCE_ACTION_BYTES` falls from 65,535 to 8,192, and the leaves of one Commit take at most 15,616 bytes, which a checkpoint with 95 cosignatures needs (decision 24).
 - Every checkpoint in an encrypted context costs one Commit, and every member that processes it validates it against its own state. A checkpoint whose cosignatures arrive after a leaf-bearing Commit is discarded and made again.
-- One Commit carries at most 96 approvals. A `Unanimity` context has at most 96 eligible voters and a `Majority` context at most 191; a context that needs more voters uses `Threshold`, whose approvals come from at most 64 signers. Under the deadlock fallback, a `Threshold` context with more than 191 eligible voters needs more than 96 approvals, so the fallback cannot execute there. `00-open-questions.md` records the cap for revisiting, as Alec asked.
+- One Commit carries at most 96 approvals. A `Unanimity` context has at most 96 eligible voters and a `Majority` context at most 191; a context that needs more voters uses `Threshold`, whose approvals come from at most 64 signers. ~~Under the deadlock fallback, a `Threshold` context with more than 191 eligible voters needs more than 96 approvals, so the fallback cannot execute there.~~ Amended 2026-12-28 (ADR-031 §10 amendment): the fallback applies only while fewer than `threshold` signers are active, so it needs at most 32 approvals. `00-open-questions.md` records the cap for revisiting, as Alec asked.
 - A context with a TTL has at most 96 members under every model, including members who have no vote, because every member approves an `ExtendTtl` or `PromoteContext`. A member without `GovernanceVote` can block either action. A context that needs more members has no TTL, or is promoted first.
 - The event log holds each executed action's exact signed bytes and its `proposal_id` in its `GovernanceActionExecuted` leaf, so a member rebuilt from leaves applies the same bytes a live member applied. The log does not hold the proposer or `anchor_seq`, so no member can recompute `proposal_id` from the log; the leaf's `proposal_id` is the value every receiver recomputed and checked when it accepted the Commit.
 - A joiner adopts the snapshot of the latest `Checkpoint` leaf included under the committed log head and counts no quorum (decision 27, which amends decision 25). Members keep every leaf after the latest checkpoint and the leaves ADR-030 pruning invariants 3 and 6 keep, and keep no leaf for a walk over earlier checkpoints; invariant 7 is withdrawn.

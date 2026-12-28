@@ -849,6 +849,7 @@ pub enum EventType {
     AccessRestored,               // RestoreAccess §5 ReadAccessRestored
     GovernanceReconfigured,       // ReconfigureGovernance §10
     GovernanceFreezeExpired,      // §7 conflict-freeze exit
+    // Amendment (ADR-066 Consequences): the governance freeze is withdrawn; `GovernanceFreezeExpired` is removed and its tag 51 retired (`25-test-vectors.md` Vector 32).
     HardRateLimitModified,        // ModifyHardRateLimit §19.7 D4
     // Amendment (ADR-066 decision 22): no governance action sets the lock; `19-economic-governance.md` §19.3 and `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.3 reject this action.
     EconomicPolicyLocked,         // LockEconomicPolicy §19.3
