@@ -25,7 +25,7 @@
 
 use scp_crypto::SignatureContext;
 use scp_crypto::composite::{
-    CompositeError, CompositePublicKey, CompositeSigningKey, MLDSA87_SEED_LEN,
+    CompositeError, CompositePublicKey, CompositeSignature, CompositeSigningKey, MLDSA87_SEED_LEN,
     MLDSA87_SIGNATURE_LEN, P384_SCALAR_LEN, verify, verify_with_context_bytes,
 };
 use scp_crypto::key_id::{SigningAlgorithm, SigningPublicKey};
@@ -122,7 +122,7 @@ fn with_der(signature: &[u8], der: &[u8]) -> Result<Vec<u8>, BoxError> {
 fn vector_153_rfc10073_mldsa87_p384() -> TestResult {
     let public = CompositePublicKey::from_bytes(&unhex(PK)?)?;
     let (seed, scalar) = sk_parts()?;
-    let key = CompositeSigningKey::from_parts(&seed, &scalar)?;
+    let key = CompositeSigningKey::from_published_parts(&seed, &scalar)?;
     assert_eq!(key.public_key(), public, "sk derives pk");
 
     let published_with_context = unhex(SIG_WITH_CONTEXT)?;
@@ -255,8 +255,9 @@ fn vector_160_key_ids() -> TestResult {
 }
 
 /// PQ-010 criterion 5: the field holding `sWithContext`'s low-`s` form is
-/// `BE16(4729) ‖ signature ‖ one zero byte`, decodes, and yields the
-/// signature, which verifies under the vector's context.
+/// `BE16(4729) ‖ signature ‖ one zero byte`, `from_composite` fills exactly
+/// those bytes, and the field decodes and yields the signature, which
+/// verifies under the vector's context.
 #[test]
 fn vector_161_signature_field() -> TestResult {
     let public = CompositePublicKey::from_bytes(&unhex(PK)?)?;
@@ -265,7 +266,11 @@ fn vector_161_signature_field() -> TestResult {
     let field = [len.to_be_bytes().as_slice(), &low, &[0x00]].concat();
     assert_eq!(field.len(), SCP_SIGNATURE_BYTES);
     assert_eq!(hex::encode(Sha256::digest(&field)), VECTOR_161_FIELD_SHA256);
+    let filled =
+        ScpSignature::from_composite(&CompositeSignature::from_published_bytes(low.clone()))?;
+    assert_eq!(filled.as_bytes().as_slice(), field.as_slice());
     let decoded = ScpSignature::decode(&field)?;
+    assert_eq!(decoded, filled);
     assert_eq!(decoded.signature(), low.as_slice());
     verify_with_context_bytes(&public, M, CTX, decoded.signature())?;
     Ok(())

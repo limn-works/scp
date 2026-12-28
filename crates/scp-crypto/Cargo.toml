@@ -19,6 +19,8 @@ categories = ["cryptography"]
 testing = []
 
 [dependencies]
+# The signature field's JSON form, unpadded base64url (§9.5 "The signature field").
+base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
 # HMAC and HKDF over SHA-256 and SHA-384 (`kdf`), for the pseudonym, seed,
 # P-256 seed-to-scalar and WebPush derivations and for every other crate:
@@ -90,7 +92,6 @@ rand = { workspace = true }
 hex = { workspace = true }
 proptest = "1"
 serde_json = { workspace = true }
-base64 = { workspace = true }
 
 [lints]
 workspace = true

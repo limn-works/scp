@@ -52,6 +52,7 @@
 //! ```
 
 use ml_dsa::{B32, EncodedVerifyingKey, MlDsa87, SigningKey, VerifyingKey};
+#[cfg(any(test, feature = "testing"))]
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha384, Sha512};
 use zeroize::Zeroizing;
@@ -115,6 +116,7 @@ const MAX_PARSED_DER_LEN: usize = 104;
 /// How many times [`CompositeSigningKey::generate`] draws a P-384 scalar before
 /// it gives up. One draw falls outside `[1, n − 1]` with probability below
 /// 2^-190, so a second failure means the random source is broken.
+#[cfg(any(test, feature = "testing"))]
 const SCALAR_DRAWS: usize = 4;
 
 /// Errors from the composite signature. Each variant names one rejected input
@@ -256,6 +258,16 @@ impl CompositePublicKey {
 /// before boxing it, and `p384` builds the scalar there. The type implements
 /// neither `Debug`, `Clone` nor `Serialize`, and no method returns its secret
 /// bytes.
+///
+/// A shipped key comes from a seed alone, `CompositeSeed::signing_key`
+/// (§9.5 "Keys from seeds"), because a custody stores only the seed; no
+/// caller builds one from a chosen `ξ` and `d`:
+///
+/// ```compile_fail,E0624
+/// # fn f(xi: &zeroize::Zeroizing<[u8; 32]>, d: &zeroize::Zeroizing<[u8; 48]>) {
+/// let _ = scp_crypto::composite::CompositeSigningKey::from_parts(xi, d);
+/// # }
+/// ```
 pub struct CompositeSigningKey {
     mldsa: SigningKey<MlDsa87>,
     p384: Box<P384Scalar>,
@@ -263,13 +275,15 @@ pub struct CompositeSigningKey {
 }
 
 impl CompositeSigningKey {
-    /// Generates a key from the operating system's random source: a 32-byte
-    /// ML-DSA-87 seed and a P-384 scalar, drawn independently (§9.5).
+    /// Generates a key with no seed, for tests: a 32-byte ML-DSA-87 seed and
+    /// a P-384 scalar, drawn independently from the operating system's random
+    /// source. A shipped key comes from `CompositeSeed::signing_key` (§9.5).
     ///
     /// # Errors
     ///
     /// [`CompositeError::Randomness`] when the random source fails, or when
     /// [`SCALAR_DRAWS`] draws in a row give no scalar in `[1, n − 1]`.
+    #[cfg(any(test, feature = "testing"))]
     pub fn generate() -> Result<Self, CompositeError> {
         let mut seed = Zeroizing::new([0u8; MLDSA87_SEED_LEN]);
         OsRng
@@ -290,13 +304,13 @@ impl CompositeSigningKey {
 
     /// Builds a key from its ML-DSA-87 seed `ξ` and its P-384 scalar `d`
     /// (big-endian), the two values §9.5 "Keys from seeds" derives. Every key
-    /// is built here, [`CompositeSigningKey::generate`]'s included.
+    /// is built here, `CompositeSeed::signing_key`'s included.
     ///
     /// # Errors
     ///
     /// [`CompositeError::P384`] with [`P384Error::InvalidScalar`] when `d` is
     /// zero or not below `n`.
-    pub fn from_parts(
+    pub(crate) fn from_parts(
         mldsa_seed: &Zeroizing<[u8; MLDSA87_SEED_LEN]>,
         p384_scalar: &Zeroizing<[u8; P384_SCALAR_LEN]>,
     ) -> Result<Self, CompositeError> {
@@ -311,6 +325,20 @@ impl CompositeSigningKey {
             p384,
             public,
         })
+    }
+
+    /// [`from_parts`](Self::from_parts) for a published vector, whose `ξ`
+    /// and `d` its source prints (RFC 10073 Appendix E, spec 25 Vector 153).
+    ///
+    /// # Errors
+    ///
+    /// As [`from_parts`](Self::from_parts).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_published_parts(
+        mldsa_seed: &Zeroizing<[u8; MLDSA87_SEED_LEN]>,
+        p384_scalar: &Zeroizing<[u8; P384_SCALAR_LEN]>,
+    ) -> Result<Self, CompositeError> {
+        Self::from_parts(mldsa_seed, p384_scalar)
     }
 
     /// The public key.
@@ -366,6 +394,15 @@ impl CompositeSignature {
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
         self.0
+    }
+
+    /// A published vector's signature bytes, for a test that fills a
+    /// signature field from them (spec 25 Vector 161). A shipped signature
+    /// comes from [`CompositeSigningKey::sign`].
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub const fn from_published_bytes(bytes: Vec<u8>) -> Self {
+        Self(bytes)
     }
 }
 
