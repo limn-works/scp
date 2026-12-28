@@ -54,3 +54,30 @@ scp_testing::storage_conformance!(make_combined_storage());
 
 // The blob store conformance suite (spec section 17.11).
 scp_testing::blob_store_conformance!(make_combined_blob_store());
+
+/// ADR-004 operation 1: delete claims survive closing and reopening the
+/// store over the same directory.
+#[tokio::test]
+async fn delete_claims_survive_a_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir should succeed");
+    let key = [0xABu8; 32];
+    let (clock_fn, _clock) = scp_testing::conformance::blob_store::test_helpers::make_test_clock();
+    let open = |clock_fn: ClockFn| {
+        CombinedNodeStorage::open_with_clock(
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection fence should construct"),
+            dir.path(),
+            &key,
+            clock_fn,
+        )
+        .expect("CombinedNodeStorage::open_with_clock should succeed")
+    };
+    let store = open(clock_fn.clone());
+    scp_testing::conformance::blob_store::assert_claims_survive_reopen(store, |store| {
+        drop(store);
+        let reopened = open(clock_fn.clone());
+        async move { reopened }
+    })
+    .await
+    .expect("delete claims survive a reopen");
+}

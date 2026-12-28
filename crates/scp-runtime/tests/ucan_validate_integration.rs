@@ -2858,3 +2858,147 @@ async fn hand_built_delegated_outlet_token_with_nb_none_is_still_rejected() {
          (rule-4 unchanged): {result:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Nested `prf` (spec 07 §7.3.8): each token names its direct parent only
+// ---------------------------------------------------------------------------
+
+/// Delegates `ctx-nested/messages:write` from `parent` with the real delegate.
+async fn delegate_write(
+    parent: &UcanToken,
+    delegator_did: &str,
+    delegator_key: &scp_platform::traits::KeyHandle,
+    delegatee_did: &str,
+    custody: &InMemoryKeyCustody,
+) -> UcanToken {
+    scp_runtime_types::crypto::ucan::mint::delegate_ucan(
+        &DelegateParams {
+            parent_token: parent,
+            delegator_did,
+            delegator_key,
+            delegatee_did,
+            attenuated_capabilities: &[Attenuation {
+                with: "scp:ctx:ctx-nested/messages:write".to_owned(),
+                can: "write".to_owned(),
+            }],
+            lifetime_secs: 1800,
+            facts: None,
+            key_scope: None,
+            signing_key_id: None,
+            ceiling: None,
+            caveats: None,
+        },
+        custody,
+        &scp_clock::SystemClock,
+    )
+    .await
+    .unwrap()
+}
+
+/// A three-token chain from the real mint and delegate validates, and each
+/// delegated token's `prf` holds its direct parent alone. The same leaf
+/// re-issued with the flattened form (`prf = [root, interior]`) refuses with
+/// `DelegationChainBroken`, because the root's `aud` is not the leaf's `iss`:
+/// the validator never accepts a listed ancestor that is not the parent.
+#[tokio::test]
+async fn a_three_token_chain_names_each_direct_parent_and_refuses_the_flattened_form() {
+    let (custody_creator, key_creator, creator_did, pk_creator) = setup_identity().await;
+    let (custody_a, key_a, did_a, pk_a) = setup_identity().await;
+    let (custody_b, key_b, did_b, pk_b) = setup_identity().await;
+    let (_custody_agent, _key_agent, agent_did, _pk_agent) = setup_identity().await;
+    let caps = vec!["messages:write".to_owned()];
+
+    let root = mint_ucan(
+        &MintParams {
+            issuer_did: &creator_did,
+            issuer_key: &key_creator,
+            audience_did: &did_a,
+            context_id: "ctx-nested",
+            capabilities: &caps,
+            lifetime_secs: 3600,
+            not_before: None,
+            proofs: vec![],
+            facts: None,
+            key_scope: None,
+            signing_key_id: None,
+            ceiling: None,
+            caveats: None,
+        },
+        &custody_creator,
+        &scp_clock::SystemClock,
+    )
+    .await
+    .unwrap();
+    let interior = delegate_write(&root, &did_a, &key_a, &did_b, &custody_a).await;
+    let leaf = delegate_write(&interior, &did_b, &key_b, &agent_did, &custody_b).await;
+    let root_cid = compute_cid(&root);
+    let interior_cid = compute_cid(&interior);
+    assert_eq!(interior.payload.prf, vec![root_cid.clone()]);
+    assert_eq!(
+        leaf.payload.prf,
+        vec![interior_cid.clone()],
+        "the leaf names its direct parent alone"
+    );
+
+    let flattened = mint_ucan(
+        &MintParams {
+            issuer_did: &did_b,
+            issuer_key: &key_b,
+            audience_did: &agent_did,
+            context_id: "ctx-nested",
+            capabilities: &caps,
+            lifetime_secs: 900,
+            not_before: None,
+            proofs: vec![root_cid.clone(), interior_cid.clone()],
+            facts: None,
+            key_scope: None,
+            signing_key_id: None,
+            ceiling: None,
+            caveats: None,
+        },
+        &custody_b,
+        &scp_clock::SystemClock,
+    )
+    .await
+    .unwrap();
+
+    let resolver = InMemoryDidResolver {
+        keys: [
+            (creator_did.clone(), pk_creator),
+            (did_a.clone(), pk_a),
+            (did_b.clone(), pk_b),
+        ]
+        .into_iter()
+        .collect(),
+        kid_keys: std::collections::HashMap::new(),
+    };
+    let proof_resolver = InMemoryProofResolver {
+        proofs: std::collections::HashMap::from([(root_cid, root), (interior_cid, interior)]),
+    };
+    let revocation_checker = InMemoryRevocationChecker::new();
+    let ceiling = default_ceiling();
+    let required_cap = CapabilityUri::new("ctx-nested", "messages", "write");
+    let validate = |token: &UcanToken| {
+        let mut nonce_tracker = InMemoryNonceTracker::new();
+        let mut ctx = build_context(
+            &resolver,
+            &mut nonce_tracker,
+            &revocation_checker,
+            &proof_resolver,
+            &ceiling,
+            &creator_did,
+            &agent_did,
+        );
+        validate_ucan(token, &required_cap, &mut ctx)
+    };
+    let nested = validate(&leaf);
+    assert!(
+        nested.is_ok(),
+        "a nested three-token chain validates: {nested:?}"
+    );
+    let refused = validate(&flattened);
+    assert!(
+        matches!(refused, Err(UcanError::DelegationChainBroken(_))),
+        "a prf listing a non-parent ancestor is a broken chain: {refused:?}"
+    );
+}

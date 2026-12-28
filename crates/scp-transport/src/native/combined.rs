@@ -20,7 +20,8 @@ use scp_platform::{PlatformError, Storage};
 
 use super::sql_blob;
 use super::storage::{
-    BlobStorage, LifetimeFilter, QueryCursor, StorageError, StoredBlob, StoredLifetime,
+    BlobStorage, ClaimRedemption, ClaimedStore, LifetimeFilter, QueryCursor, StorageError,
+    StoredBlob, StoredLifetime,
 };
 
 // ---------------------------------------------------------------------------
@@ -433,6 +434,44 @@ impl BlobStorage for CombinedNodeStorage {
 
     async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
         sql_blob::set_branches(&*self.lock_conn()?, blob_id, branches)
+    }
+
+    async fn store_claimed(
+        &self,
+        routing_id: [u8; 32],
+        blob_id: [u8; 32],
+        recipient_hint: Option<[u8; 32]>,
+        ttl: u32,
+        blob: Vec<u8>,
+        claim: [u8; 32],
+    ) -> Result<ClaimedStore, StorageError> {
+        let stored = StoredBlob {
+            routing_id,
+            blob_id,
+            recipient_hint,
+            lifetime: StoredLifetime::Ttl(ttl),
+            stored_at: (self.clock)(),
+            blob,
+        };
+        sql_blob::store_claimed(&mut *self.lock_conn()?, stored, claim)
+    }
+
+    async fn redeem_delete_claim(
+        &self,
+        blob_id: &[u8; 32],
+        claim: &[u8; 32],
+    ) -> Result<ClaimRedemption, StorageError> {
+        let now = (self.clock)();
+        sql_blob::redeem_delete_claim(&mut *self.lock_conn()?, blob_id, claim, now)
+    }
+
+    async fn delete_claims(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StorageError> {
+        let now = (self.clock)();
+        sql_blob::delete_claims(&*self.lock_conn()?, routing_id, blob_id, now)
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

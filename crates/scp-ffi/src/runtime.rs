@@ -593,9 +593,21 @@ impl PyBridgeInstance {
     /// Constructs a new `PyBridgeInstance` without a `ContextManager` or
     /// storage provider. The `CoreFields` allocates a fresh monotonic
     /// `instance_id`, a fresh `CancellationToken`, and an empty `JoinSet`.
+    ///
+    /// With no storage it has nowhere to keep the delete token each PUBLISH
+    /// draws (ADR-004 operations 1 and 5), so its relay connections fail
+    /// every PUBLISH and DELETE closed
+    /// ([`UnavailableDeleteTokenStore`](scp_transport::delete_token::UnavailableDeleteTokenStore)).
     #[must_use]
     pub fn new_py() -> Self {
-        let core = CoreFields::new();
+        Self::over_core(CoreFields::new(Arc::new(
+            scp_transport::delete_token::UnavailableDeleteTokenStore,
+        )))
+    }
+
+    /// A `PyBridgeInstance` over `core`, with an empty storage slot and
+    /// empty registries.
+    fn over_core(core: CoreFields) -> Self {
         let outlet_stream_registry = Arc::new(StreamRegistry::new(&core));
         let outlet_streaming_saga_registry = Arc::new(StreamRegistry::new(&core));
         Self {
@@ -629,7 +641,7 @@ impl PyBridgeInstance {
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn new_in_memory_for_test() -> Self {
-        Self::new_py().with_in_memory_storage()
+        Self::new_in_memory()
     }
 
     /// A `PyBridgeInstance` over `SQLCipher` storage in `dir`, for Rust-side
@@ -643,11 +655,16 @@ impl PyBridgeInstance {
         })
     }
 
-    /// This instance with a fresh encrypted in-memory storage provider in its
-    /// storage slot.
-    fn with_in_memory_storage(mut self) -> Self {
-        self.storage_provider = OnceLock::from(StorageProvider::new_in_memory_encrypted());
-        self
+    /// A `PyBridgeInstance` with a fresh encrypted in-memory storage provider
+    /// in its storage slot, whose relay connections keep their PUBLISH delete
+    /// tokens in that same storage (ADR-004 operations 1 and 5).
+    fn new_in_memory() -> Self {
+        let provider = StorageProvider::new_in_memory_encrypted();
+        let mut instance = Self::over_core(CoreFields::new(
+            scp_ffi_common::bridge_runtime::delete_token_store(Arc::new(provider.clone())),
+        ));
+        instance.storage_provider = OnceLock::from(provider);
+        instance
     }
 
     /// Constructs a new `PyBridgeInstance` configured per the given
@@ -685,7 +702,7 @@ impl PyBridgeInstance {
         scp_ffi_common::release_pointer::judge_build_release_pointer()
             .map_err(StorageInitError::ReleasePointerRefused)?;
         match cfg {
-            StorageConfig::InMemory => Ok(Self::new_py().with_in_memory_storage()),
+            StorageConfig::InMemory => Ok(Self::new_in_memory()),
             StorageConfig::Sqlite { path, key } => {
                 // Open the database once — `SqliteStorage` owns a single
                 // `rusqlite::Connection` that every downstream consumer
@@ -738,7 +755,12 @@ impl PyBridgeInstance {
                 let repo = Arc::new(ProtocolRepository::new(Arc::clone(&arc_storage)));
                 let persistence: Arc<dyn ContextPersistence + Send + Sync> =
                     Arc::new(ProtocolRepositoryContextBridge::new(Arc::clone(&repo)));
-                let core = CoreFields::with_persistence_arc(persistence);
+                // The relay connections' delete tokens over the same store
+                // (ADR-004 operations 1 and 5).
+                let core = CoreFields::with_persistence_arc(
+                    persistence,
+                    scp_ffi_common::bridge_runtime::delete_token_store(Arc::clone(&arc_storage)),
+                );
                 let outlet_stream_registry = Arc::new(StreamRegistry::new(&core));
                 let outlet_streaming_saga_registry = Arc::new(StreamRegistry::new(&core));
                 let instance = Self {
@@ -4223,7 +4245,10 @@ mod tests {
             None,
         )
         .expect("build_supervisor must succeed with in-memory storage set");
-        let bi = CoreFields::with_supervisor(supervisor_arc);
+        let bi = CoreFields::with_supervisor(
+            supervisor_arc,
+            scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
+        );
 
         let ran = Arc::new(AtomicBool::new(false));
         let ran2 = Arc::clone(&ran);

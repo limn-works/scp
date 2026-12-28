@@ -83,7 +83,7 @@ async fn quic_publish_then_query_roundtrips() {
         recipient_hint: None,
         lifetime: scp_relay_client::BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
         blob: blob.clone(),
-        delete_token_hash: None,
+        delete_token_hash: Some([0xDC; 32]),
         write_key: None,
     };
     let pub_responses = send_and_recv(&conn, &publish).await;
@@ -169,7 +169,7 @@ async fn quic_push_reply(
         recipient_hint: None,
         lifetime: scp_relay_client::BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
         blob: vec![0xC1],
-        delete_token_hash: None,
+        delete_token_hash: Some([0xDC; 32]),
         write_key: None,
     };
     let replies = send_and_recv(&conn, &publish).await;

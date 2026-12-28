@@ -8,8 +8,9 @@
 //! 2. `backfill_with_since` — send 3 envelopes, subscribe with `since`, verify only newer received
 //! 3. `unsubscribe_stops_delivery` — subscribe, unsubscribe, send, verify no delivery
 //! 4. `query_returns_stored` — send, query by `routing_id`, verify envelope in results
-//! 5. `delete_removes_blob` — send, delete by `blob_id`, query returns empty
-//!    (ignored until adapters keep delete tokens, SCP-343)
+//! 5. `delete_removes_blob` — send, delete by `blob_id`, query returns empty:
+//!    the adapter kept the delete token its PUBLISH drew (ADR-004 operations
+//!    1 and 5)
 //! 6. `deduplication_by_blob_id` — send same envelope twice, verify same `blob_id` returned
 //!
 //! See ADR-005 in `.docs/adrs/phase-1.md` for transport abstraction design.
@@ -221,10 +222,8 @@ macro_rules! transport_conformance {
 
             /// The adapter sent the blob, so it holds the token: `delete`
             /// returns `Ok` and a query no longer returns the envelope
-            /// (spec 16 §16.12.1).
-            // Stub — see SCP-343
+            /// (spec 16 §16.12.1, ADR-004 operation 5).
             #[tokio::test]
-            #[ignore = "no adapter keeps a delete token until SCP-343"]
             async fn delete_removes_blob() {
                 let adapter = $factory;
                 let routing_id = RoutingId::new([0xEE; 32]);

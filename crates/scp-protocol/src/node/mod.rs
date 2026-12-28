@@ -21,6 +21,8 @@
 //!   key-event frames nodes serve it (`09-security-model.md` §9.7.1).
 //! - [`pointer`](mod@pointer): the release pointer `NODE_LIST_POINTER` and the
 //!   bootstrap rules its constructor applies (§9.6.3, §9.6.4).
+//! - [`delete_claim`]: the delete token a publisher draws for a PUBLISH
+//!   and the delete claim its hash is (ADR-004 operations 1 and 5).
 //! - [`address`]: the ADR-004 **Endpoint refusal** judgement of one
 //!   address, which every node dial and the `WebPush` endpoint check run
 //!   (§9.13).
@@ -32,6 +34,7 @@
 pub mod accept;
 pub mod address;
 pub mod chain_fetch;
+pub mod delete_claim;
 pub mod frame;
 pub mod governed_list;
 pub mod key_events;

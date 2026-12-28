@@ -472,7 +472,14 @@ impl NapiBridgeInstance {
                 &protocol_repository,
             )),
         );
-        let core = CoreFields::with_persistence_arc(persistence);
+        let core = CoreFields::with_persistence_arc(
+            persistence,
+            // The relay connections' delete tokens over the same in-memory
+            // store (ADR-004 operations 1 and 5).
+            scp_ffi_common::bridge_runtime::delete_token_store(Arc::clone(
+                protocol_repository.storage(),
+            )),
+        );
         let outlet_stream_registry = Arc::new(StreamRegistry::new(&core));
         let outlet_streaming_saga_registry = Arc::new(StreamRegistry::new(&core));
         Self {
@@ -628,7 +635,12 @@ impl NapiBridgeInstance {
         protocol_repository: ProtocolRepoVariant,
         durable_providers: scp_core::context::supervisor::DurableProviders,
     ) -> Self {
-        let core = CoreFields::with_persistence_arc(persistence);
+        let core = CoreFields::with_persistence_arc(
+            persistence,
+            // The relay connections' delete tokens over the repository's own
+            // storage (ADR-004 operations 1 and 5).
+            protocol_repository.delete_token_store(),
+        );
         let outlet_stream_registry = Arc::new(StreamRegistry::new(&core));
         let outlet_streaming_saga_registry = Arc::new(StreamRegistry::new(&core));
         Self {

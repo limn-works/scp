@@ -1,28 +1,29 @@
-//! BRIDGE relay operation for symmetric NAT fallback (spec section 10.12.4).
+//! Bridge registration for symmetric NAT fallback (spec section 10.12.4).
 //!
-//! When a self-hosted relay is behind symmetric NAT (~15% of consumer internet
-//! connections), neither `UPnP` nor STUN hole punching can establish direct
-//! reachability. The BRIDGE operation allows a willing SCP relay to act as a
-//! transparent proxy, forwarding blobs bidirectionally between peers and the
-//! self-hosted relay.
+//! When a self-hosted node is behind symmetric NAT, neither `UPnP` nor STUN
+//! hole punching can establish direct reachability. A willing node acts as
+//! a bridge: the self-hosted node keeps one outbound connection to it, and
+//! the bridge carries per-peer sessions over that connection
+//! ([`super::bridge_sessions`]).
 //!
 //! # Architecture
 //!
 //! ```text
-//!  Peer ──wss──▶ Bridge Relay ◀──ws/outbound── Self-Hosted Relay (behind NAT)
+//!  Peer ──wss──▶ Bridge node ◀──outbound── Self-hosted node (behind NAT)
 //!                    │                              ▲
 //!                    │  BRIDGE_REGISTER              │
 //!                    │  (routing_id registration)    │
 //!                    └──────────────────────────────►┘
 //! ```
 //!
-//! 1. The self-hosted relay connects **outbound** to the bridge relay
+//! 1. The self-hosted node connects **outbound** to the bridge node
 //!    (outbound connections are not blocked by NAT).
-//! 2. The self-hosted relay registers its `routing_id` via `BRIDGE_REGISTER`.
-//! 3. Peers connect to the bridge relay URL (from the DID document) and send
-//!    standard relay operations (`PUBLISH`, `SUBSCRIBE`, etc.).
-//! 4. The bridge relay forwards all traffic for registered `routing_id`s to
-//!    the self-hosted relay over the existing outbound connection.
+//! 2. The self-hosted node registers its `routing_id` via `BRIDGE_REGISTER`;
+//!    this module's [`BridgeRegistry`] maps the routing ID to that
+//!    connection.
+//! 3. A peer opens a session to the routing ID with `BRIDGE_SESSION_OPEN`,
+//!    and the bridge carries that session's `BRIDGE_DATA` frames both ways,
+//!    unread.
 //!
 //! # Authentication (SCP-247, §10.12.4)
 //!
@@ -39,12 +40,12 @@
 //!
 //! # Properties
 //!
-//! - **Transparent.** The bridge does NOT inspect, modify, decrypt, or cache
-//!   proxied blobs. It sees the same metadata as any relay (section 9.9.1).
-//! - **Substitutable.** If a bridge fails, the self-hosted relay discovers
+//! - **Transparent.** The bridge does not inspect, modify, decrypt, or cache
+//!   session payloads. It sees the same metadata as any node (section 9.9.1).
+//! - **Substitutable.** If a bridge fails, the self-hosted node discovers
 //!   another and re-registers. Peers re-resolve the DID document.
-//! - **Multiple bridges.** A self-hosted relay MAY register with multiple
-//!   bridge relays simultaneously for availability.
+//! - **Multiple bridges.** A self-hosted node MAY register with multiple
+//!   bridge nodes simultaneously for availability.
 //!
 //! # Service-record entry (section 18.2.1)
 //!
@@ -59,7 +60,7 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::VerifyingKey;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use super::push_gate::LiveRelayUrl;
@@ -253,20 +254,13 @@ pub fn verify_bridge_registration(
 // BridgeRegistry — server-side state tracking registered bridges
 // ---------------------------------------------------------------------------
 
-/// A channel for forwarding bytes to a registered self-hosted relay.
-pub type BridgeForwardSender = mpsc::Sender<Vec<u8>>;
-
-/// A receiver for bytes forwarded from the bridge relay.
-pub type BridgeForwardReceiver = mpsc::Receiver<Vec<u8>>;
-
 /// Entry in the bridge registry for a single registered routing ID.
 #[derive(Debug)]
 struct BridgeRegistryEntry {
-    /// Connection ID of the self-hosted relay's outbound connection.
+    /// Connection ID of the self-hosted node's outbound connection, the leg
+    /// every session to the routing ID opens on
+    /// (`10-infrastructure-and-self-hosting.md` §10.12.4 **Sessions**).
     connection_id: u64,
-
-    /// Channel to send proxied blobs to the self-hosted relay.
-    forward_tx: BridgeForwardSender,
 }
 
 /// The held-target index, in its own module so that only its methods reach
@@ -407,9 +401,6 @@ impl BridgeRegistry {
     /// public key must derive to the claimed routing ID, and the timestamp
     /// must be within 60 seconds of the server's current time.
     ///
-    /// Returns a [`BridgeForwardReceiver`] that the connection handler should
-    /// read from and forward to the self-hosted relay's WebSocket.
-    ///
     /// If the routing ID is already registered, the old registration is
     /// replaced (the self-hosted relay re-registered, possibly after
     /// reconnect).
@@ -424,7 +415,7 @@ impl BridgeRegistry {
         &self,
         registration: &BridgeRegistration,
         connection_id: u64,
-    ) -> Result<BridgeForwardReceiver, TransportError> {
+    ) -> Result<(), TransportError> {
         // Step 1: Authenticate the registration (SCP-247).
         let server_time_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -471,16 +462,8 @@ impl BridgeRegistry {
             ));
         }
 
-        let (tx, rx) = mpsc::channel(256);
-
         // Insert (or replace) the entry.
-        let old_entry = entries.insert(
-            routing_id,
-            BridgeRegistryEntry {
-                connection_id,
-                forward_tx: tx,
-            },
-        );
+        let old_entry = entries.insert(routing_id, BridgeRegistryEntry { connection_id });
 
         // Update connection counts.
         if let Some(old) = &old_entry {
@@ -507,7 +490,7 @@ impl BridgeRegistry {
             connection_id, replaced, "bridge registration"
         );
 
-        Ok(rx)
+        Ok(())
     }
 
     /// Removes a specific routing ID registration.
@@ -579,12 +562,11 @@ impl BridgeRegistry {
         }
     }
 
-    /// Looks up the forwarding channel for a bridged routing ID.
-    ///
-    /// Returns `None` if the routing ID is not registered (not bridged).
-    pub async fn lookup(&self, routing_id: &[u8; 32]) -> Option<BridgeForwardSender> {
+    /// The connection registered for a bridged routing ID, or `None` when no
+    /// connection holds it.
+    pub async fn lookup(&self, routing_id: &[u8; 32]) -> Option<u64> {
         let entries = self.entries.read().await;
-        entries.get(routing_id).map(|e| e.forward_tx.clone())
+        entries.get(routing_id).map(|e| e.connection_id)
     }
 
     /// Returns the number of currently registered bridge entries.
@@ -697,8 +679,8 @@ mod tests {
         let b = make_registration(&SigningKey::from_bytes(&[2; 32]), current_timestamp());
 
         assert!(!refused(&live, OWN, a.routing_id).await);
-        let _rx_a = registry.register(&a, 1).await.unwrap();
-        let _rx_b = registry.register(&b, 2).await.unwrap();
+        registry.register(&a, 1).await.unwrap();
+        registry.register(&b, 2).await.unwrap();
         assert!(refused(&live, OWN, a.routing_id).await);
         assert!(refused(&live, OWN, b.routing_id).await);
         assert!(!refused(&live, "wss://other.push.test", a.routing_id).await);
@@ -718,7 +700,7 @@ mod tests {
         assert!(!refused(&live, MOVED, b.routing_id).await);
         assert!(!refused(&live, OWN, b.routing_id).await);
 
-        let _rx_b = registry.register(&b, 3).await.unwrap();
+        registry.register(&b, 3).await.unwrap();
         assert!(refused(&live, MOVED, b.routing_id).await);
         drop(registry);
         assert!(
@@ -735,7 +717,7 @@ mod tests {
         let live = own();
         let registry = BridgeRegistry::new(live.clone());
         let a = make_registration(&SigningKey::from_bytes(&[1; 32]), current_timestamp());
-        let _rx = registry.register(&a, 1).await.unwrap();
+        registry.register(&a, 1).await.unwrap();
         let url = |n: usize| format!("ws://198.51.100.7:{}/scp/v1", 1000 + n);
         for n in 1..=MAX_RETIRED_PUSH_ROUTING_IDS {
             live.set(PushReservation::new(&url(n)).unwrap());
@@ -759,9 +741,9 @@ mod tests {
         let registry = BridgeRegistry::new(live.clone());
         let key = SigningKey::from_bytes(&[1; 32]);
         let first = make_registration(&key, current_timestamp());
-        let _rx_1 = registry.register(&first, 1).await.unwrap();
+        registry.register(&first, 1).await.unwrap();
         let again = make_registration(&key, current_timestamp());
-        let _rx_2 = registry.register(&again, 2).await.unwrap();
+        registry.register(&again, 2).await.unwrap();
         assert!(refused(&live, OWN, first.routing_id).await);
 
         registry.deregister_connection(1).await;
@@ -783,8 +765,8 @@ mod tests {
         let one = BridgeRegistry::new(live.clone());
         let two = BridgeRegistry::new(live.clone());
         let a = make_registration(&SigningKey::from_bytes(&[1; 32]), current_timestamp());
-        let _rx_1 = one.register(&a, 1).await.unwrap();
-        let _rx_2 = two.register(&a, 1).await.unwrap();
+        one.register(&a, 1).await.unwrap();
+        two.register(&a, 1).await.unwrap();
         one.deregister_connection(1).await;
         assert!(refused(&live, OWN, a.routing_id).await);
         two.deregister_connection(1).await;
@@ -993,8 +975,7 @@ mod tests {
         let result = registry.register(&reg, 1).await;
         assert!(result.is_ok());
 
-        let sender = registry.lookup(&reg.routing_id).await;
-        assert!(sender.is_some());
+        assert_eq!(registry.lookup(&reg.routing_id).await, Some(1));
     }
 
     #[tokio::test]
@@ -1080,7 +1061,7 @@ mod tests {
         let reg = make_registration(&signing_key, current_timestamp());
         let routing_id = reg.routing_id;
 
-        let _rx = registry.register(&reg, 1).await.unwrap();
+        registry.register(&reg, 1).await.unwrap();
         assert!(!registry.is_empty().await);
 
         assert!(registry.deregister(&routing_id, 1).await);
@@ -1106,9 +1087,9 @@ mod tests {
         let rid2 = reg2.routing_id;
         let rid3 = reg3.routing_id;
 
-        let _rx1 = registry.register(&reg1, conn_id).await.unwrap();
-        let _rx2 = registry.register(&reg2, conn_id).await.unwrap();
-        let _rx3 = registry.register(&reg3, 99).await.unwrap();
+        registry.register(&reg1, conn_id).await.unwrap();
+        registry.register(&reg2, conn_id).await.unwrap();
+        registry.register(&reg3, 99).await.unwrap();
 
         assert_eq!(registry.len().await, 3);
 
@@ -1129,19 +1110,17 @@ mod tests {
         let reg1 = make_registration(&signing_key, now);
         let routing_id = reg1.routing_id;
 
-        let _rx1 = registry.register(&reg1, 1).await.unwrap();
+        registry.register(&reg1, 1).await.unwrap();
 
         // Re-register with a different connection (new timestamp to get fresh signature).
         let reg2 = make_registration(&signing_key, now);
-        let _rx2 = registry.register(&reg2, 2).await.unwrap();
+        registry.register(&reg2, 2).await.unwrap();
 
         // Should still have exactly one entry.
         assert_eq!(registry.len().await, 1);
 
-        // The new connection's channel should be returned.
-        let sender = registry.lookup(&routing_id).await.unwrap();
-        // Verify we can send (old rx1 would be dropped, new rx2 is alive).
-        assert!(sender.try_send(vec![0x42]).is_ok());
+        // The lookup names the new connection.
+        assert_eq!(registry.lookup(&routing_id).await, Some(2));
     }
 
     #[tokio::test]
@@ -1163,7 +1142,7 @@ mod tests {
             };
             let signing_key = SigningKey::from_bytes(&key_bytes);
             let reg = make_registration(&signing_key, now);
-            let _rx = registry.register(&reg, conn_id).await.unwrap();
+            registry.register(&reg, conn_id).await.unwrap();
         }
 
         // One more should fail.
@@ -1171,24 +1150,6 @@ mod tests {
         let extra_reg = make_registration(&extra_key, now);
         let result = registry.register(&extra_reg, conn_id).await;
         assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn registry_forward_blob_through_channel() {
-        let registry = BridgeRegistry::new(own());
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
-        let reg = make_registration(&signing_key, current_timestamp());
-        let routing_id = reg.routing_id;
-
-        let mut rx = registry.register(&reg, 1).await.unwrap();
-        let sender = registry.lookup(&routing_id).await.unwrap();
-
-        // Simulate proxying a blob.
-        let blob = vec![0xDE, 0xAD, 0xBE, 0xEF];
-        sender.send(blob.clone()).await.unwrap();
-
-        let received = rx.recv().await.unwrap();
-        assert_eq!(received, blob);
     }
 
     #[tokio::test]
@@ -1205,8 +1166,8 @@ mod tests {
         let reg3 = make_registration(&key3, now);
 
         // Two registrations from different connections — both succeed.
-        let _rx1 = registry.register(&reg1, 1).await.unwrap();
-        let _rx2 = registry.register(&reg2, 2).await.unwrap();
+        registry.register(&reg1, 1).await.unwrap();
+        registry.register(&reg2, 2).await.unwrap();
 
         // Third registration from yet another connection — must fail.
         let result = registry.register(&reg3, 3).await;
@@ -1236,7 +1197,7 @@ mod tests {
             };
             let signing_key = SigningKey::from_bytes(&key_bytes);
             let reg = make_registration(&signing_key, now);
-            let _rx = registry.register(&reg, conn_id).await.unwrap();
+            registry.register(&reg, conn_id).await.unwrap();
         }
 
         // One more on the same connection should fail (per-connection limit).

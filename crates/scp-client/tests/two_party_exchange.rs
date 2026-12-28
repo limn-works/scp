@@ -310,3 +310,36 @@ fn two_party_message_exchange_end_to_end() {
         "context is gone after close"
     );
 }
+
+/// ADR-004 operation 1: every TTL PUBLISH carries `delete_token_hash`, so the
+/// in-browser client draws a fresh token for each PUBLISH it fans out, and no
+/// two of its publishes share a claim. Fails if a PUBLISH went out with no
+/// hash, which a node answers `4002`, or if a token were reused.
+#[test]
+fn every_publish_carries_a_fresh_delete_claim() {
+    let node = Relay::new();
+    let (mut alice, _bob) = common::connect_two(&node, CTX, ALICE_DID, BOB_DID);
+    alice.client.send_message(CTX, b"one").expect("Alice sends");
+    alice
+        .client
+        .send_message(CTX, b"two")
+        .expect("Alice sends again");
+    let claims: Vec<[u8; 32]> = node
+        .drain_publish_log()
+        .into_iter()
+        .filter(|p| p.blob_ttl.is_some())
+        .map(|p| {
+            p.delete_token_hash
+                .expect("a TTL PUBLISH carries delete_token_hash")
+        })
+        .collect();
+    assert!(claims.len() >= 2, "both sends published");
+    let mut distinct = claims.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(
+        distinct.len(),
+        claims.len(),
+        "each PUBLISH draws its own token"
+    );
+}

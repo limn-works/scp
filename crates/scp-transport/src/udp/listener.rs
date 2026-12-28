@@ -871,17 +871,19 @@ async fn dispatch_client_message<S: BlobStorage + 'static>(
             routing_id,
             recipient_hint,
             lifetime,
-            delete_token_hash: _,
+            delete_token_hash,
             write_key,
             blob,
         } => {
-            // Stub — see SCP-343: the node stores no delete claim, so the blob stays until its TTL ends.
             handle_udp_publish(
                 ref_id,
                 routing_id,
                 recipient_hint,
                 lifetime,
-                write_key,
+                public_records::DeletionKeys {
+                    write_key,
+                    delete_token_hash,
+                },
                 &blob,
                 sessions,
                 &remote_addr,
@@ -938,7 +940,11 @@ async fn dispatch_client_message<S: BlobStorage + 'static>(
             send_dtls_response(sessions, &remote_addr, &RelayMessage::Pong { ts }).await;
         }
         ClientMessage::Ack { .. } => { /* fire-and-forget */ }
-        ClientMessage::BridgeRegister { ref_id, .. } | ClientMessage::BridgeData { ref_id, .. } => {
+        ClientMessage::BridgeRegister { ref_id, .. }
+        | ClientMessage::BridgeSessionOpen { ref_id, .. }
+        | ClientMessage::BridgeData { ref_id, .. }
+        | ClientMessage::BridgeSessionCredit { ref_id, .. }
+        | ClientMessage::BridgeSessionClose { ref_id, .. } => {
             let err = RelayMessage::Err {
                 ref_id,
                 code: 405,
@@ -961,7 +967,7 @@ async fn handle_udp_publish<S: BlobStorage>(
     routing_id: [u8; 32],
     recipient_hint: Option<[u8; 32]>,
     lifetime: BlobLifetime,
-    write_key: Option<[u8; 32]>,
+    keys: public_records::DeletionKeys,
     blob: &[u8],
     sessions: &Arc<RwLock<HashMap<SocketAddr, DtlsSession>>>,
     remote_addr: &SocketAddr,
@@ -1008,7 +1014,7 @@ async fn handle_udp_publish<S: BlobStorage>(
         routing_id,
         recipient_hint,
         lifetime,
-        write_key.as_ref(),
+        keys,
         blob,
     )
     .await
@@ -1180,7 +1186,10 @@ fn extract_ref_id(msg: &ClientMessage) -> Option<String> {
         | ClientMessage::Query { ref_id, .. }
         | ClientMessage::Delete { ref_id, .. }
         | ClientMessage::BridgeRegister { ref_id, .. }
-        | ClientMessage::BridgeData { ref_id, .. } => ref_id.clone(),
+        | ClientMessage::BridgeSessionOpen { ref_id, .. }
+        | ClientMessage::BridgeData { ref_id, .. }
+        | ClientMessage::BridgeSessionCredit { ref_id, .. }
+        | ClientMessage::BridgeSessionClose { ref_id, .. } => ref_id.clone(),
         ClientMessage::Ping { .. } | ClientMessage::Ack { .. } => None,
     }
 }
@@ -1505,7 +1514,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: blob_data.clone(),
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
 
@@ -1673,7 +1682,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: oversized_blob,
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
 
@@ -1806,6 +1815,16 @@ mod tests {
         handle.shutdown();
     }
 
+    /// Waits until a datagram is queued on the non-blocking `socket`: macOS can deliver
+    /// one shortly after `send_to` returns.
+    fn wait_for_datagram(socket: &std::net::UdpSocket) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while socket.peek_from(&mut [0; 8]).is_err() {
+            assert!(Instant::now() < deadline, "the datagram must arrive");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// A client's own socket receives any client's datagrams between its `bind` and
     /// its `connect`, and tokio learns of a datagram on the main socket only when the
     /// runtime polls. Neither may cost a client part of its hello.
@@ -1813,24 +1832,35 @@ mod tests {
     async fn datagrams_queued_on_either_socket_reach_their_own_client() {
         let localhost = SocketAddr::from(([127, 0, 0, 1], 0));
         let bind = || std::net::UdpSocket::bind(localhost).unwrap();
-        let (a, b, own) = (bind(), bind(), bind());
-        let main = create_listener_socket(localhost).unwrap();
-        // tokio now takes the main socket for empty until the runtime polls again.
-        assert!(main.try_recv_from(&mut [0; 8]).is_err());
+        for new_client_reached_main in [true, false] {
+            let (new, other, own) = (bind(), bind(), bind());
+            let main = create_listener_socket(localhost).unwrap();
+            // tokio now takes the main socket for empty until the runtime polls again.
+            assert!(main.try_recv_from(&mut [0; 8]).is_err());
+            let main: std::net::UdpSocket =
+                socket2::SockRef::from(&main).try_clone().unwrap().into();
+            own.set_nonblocking(true).unwrap();
 
-        a.send_to(b"a1", main.local_addr().unwrap()).unwrap();
-        b.send_to(b"b1", main.local_addr().unwrap()).unwrap();
-        a.send_to(b"a2", own.local_addr().unwrap()).unwrap();
-        b.send_to(b"b2", own.local_addr().unwrap()).unwrap();
-        let (addr_a, addr_b) = (a.local_addr().unwrap(), b.local_addr().unwrap());
-        own.connect(addr_a).unwrap();
+            // One datagram per socket, so that a wait covers all that was sent to it.
+            let (new_to, other_to) = if new_client_reached_main {
+                (&main, &own)
+            } else {
+                (&own, &main)
+            };
+            new.send_to(b"new", new_to.local_addr().unwrap()).unwrap();
+            other
+                .send_to(b"other", other_to.local_addr().unwrap())
+                .unwrap();
+            wait_for_datagram(&main);
+            wait_for_datagram(&own);
+            let new_addr = new.local_addr().unwrap();
+            own.connect(new_addr).unwrap();
 
-        let main = socket2::SockRef::from(&main).try_clone().unwrap().into();
-        let mut backlog = Backlog::new();
-        let taken = take_datagrams_of(&main, &own, addr_a, &mut backlog, 64).unwrap();
-        assert_eq!(taken, [b"a1", b"a2"]);
-        let left = [(b"b1".to_vec(), addr_b), (b"b2".to_vec(), addr_b)];
-        assert_eq!(backlog, left);
+            let mut backlog = Backlog::new();
+            let taken = take_datagrams_of(&main, &own, new_addr, &mut backlog, 64).unwrap();
+            assert_eq!(taken, [b"new"]);
+            assert_eq!(backlog, [(b"other".to_vec(), other.local_addr().unwrap())]);
+        }
     }
 
     #[tokio::test]
@@ -1860,7 +1890,7 @@ mod tests {
             public_key: [0x44; 32],
             signature: [0x55; 64],
             timestamp: 0,
-            target_relay_hint: None,
+            target_node_hint: None,
         };
 
         let response = send_and_recv(&client, &bridge_msg).await;
@@ -1889,7 +1919,7 @@ mod tests {
             recipient_hint: Some(hint),
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![0xAB, 0xCD],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
 
@@ -1932,6 +1962,27 @@ mod tests {
         handle.shutdown();
     }
 
+    /// A DTLS client of the listener under test.
+    struct DtlsWire(AsyncDtlsSession);
+
+    #[async_trait::async_trait]
+    impl public_records::delete_cases::Wire for DtlsWire {
+        async fn send(&mut self, msg: ClientMessage) -> RelayMessage {
+            send_and_recv(&self.0, &msg).await
+        }
+    }
+
+    /// Story SCP-343 criteria 3 to 5 through the UDP/DTLS handler. Fails if
+    /// the UDP PUBLISH dropped `delete_token_hash` or its DELETE did not go
+    /// through the shared claim check.
+    #[tokio::test]
+    async fn udp_delete_meets_every_claim_case() {
+        let (handle, addr, storage) = start_test_listener().await;
+        let mut wire = DtlsWire(create_dtls_client(addr).await);
+        public_records::delete_cases::run(storage.as_ref(), &mut wire).await;
+        handle.shutdown();
+    }
+
     #[tokio::test]
     async fn a_token_delete_without_a_matching_claim_keeps_the_blob() {
         let (handle, addr, _storage) = start_test_listener().await;
@@ -1946,7 +1997,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![0x99],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         let pub_resp = send_and_recv(&client, &publish_msg).await;
@@ -2016,7 +2067,7 @@ mod tests {
                     recipient_hint: None,
                     lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                     blob: vec![0x42; 64],
-                    delete_token_hash: None,
+                    delete_token_hash: Some([0xDC; 32]),
                     write_key: None,
                 },
             )
@@ -2093,7 +2144,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob: vec![0x42; 64],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             },
         )
@@ -2139,7 +2190,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![0x42; 64],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
 
@@ -2225,7 +2276,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob: vec![0x42; 64],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             };
             let response = send_and_recv(&client, &publish).await;
@@ -2279,7 +2330,7 @@ mod tests {
                     recipient_hint: None,
                     lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                     blob,
-                    delete_token_hash: None,
+                    delete_token_hash: Some([0xDC; 32]),
                     write_key: None,
                 },
             )

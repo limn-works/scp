@@ -1955,11 +1955,14 @@
       "methods": [
         "count",
         "delete",
+        "delete_claims",
         "get",
         "purge_expired",
         "query",
+        "redeem_delete_claim",
         "set_branches",
-        "store"
+        "store",
+        "store_claimed"
       ],
       "reason": "SQLCipher-encrypted SQLite database holding the kv and blobs tables",
       "trait": "BlobStorage",
@@ -1990,11 +1993,14 @@
       "methods": [
         "count",
         "delete",
+        "delete_claims",
         "get",
         "purge_expired",
         "query",
+        "redeem_delete_claim",
         "set_branches",
-        "store"
+        "store",
+        "store_claimed"
       ],
       "reason": "size-limited cache that delegates every operation to the wrapped BlobStorage",
       "trait": "BlobStorage",
@@ -2008,11 +2014,14 @@
       "methods": [
         "count",
         "delete",
+        "delete_claims",
         "get",
         "purge_expired",
         "query",
+        "redeem_delete_claim",
         "set_branches",
-        "store"
+        "store",
+        "store_claimed"
       ],
       "reason": "PostgreSQL blob store through an sqlx pool",
       "trait": "BlobStorage",
@@ -2038,11 +2047,14 @@
       "methods": [
         "count",
         "delete",
+        "delete_claims",
         "get",
         "purge_expired",
         "query",
+        "redeem_delete_claim",
         "set_branches",
-        "store"
+        "store",
+        "store_claimed"
       ],
       "reason": "redb blob store with blob and routing tables",
       "trait": "BlobStorage",
@@ -2085,12 +2097,15 @@
       "methods": [
         "count",
         "delete",
+        "delete_claims",
         "get",
         "get_streaming",
         "purge_expired",
         "query",
+        "redeem_delete_claim",
         "set_branches",
         "store",
+        "store_claimed",
         "store_streaming"
       ],
       "reason": "S3-compatible object store with blob, routing and expiry indexes",
@@ -2105,11 +2120,14 @@
       "methods": [
         "count",
         "delete",
+        "delete_claims",
         "get",
         "purge_expired",
         "query",
+        "redeem_delete_claim",
         "set_branches",
-        "store"
+        "store",
+        "store_claimed"
       ],
       "reason": "SQLite blob store through scp-sqlite-pools",
       "trait": "BlobStorage",
@@ -2123,12 +2141,15 @@
       "methods": [
         "count",
         "delete",
+        "delete_claims",
         "get",
         "get_streaming",
         "purge_expired",
         "query",
+        "redeem_delete_claim",
         "set_branches",
         "store",
+        "store_claimed",
         "store_streaming"
       ],
       "reason": "enum dispatch over the relay blob backends",
@@ -2143,11 +2164,14 @@
       "methods": [
         "count",
         "delete",
+        "delete_claims",
         "get",
         "purge_expired",
         "query",
+        "redeem_delete_claim",
         "set_branches",
-        "store"
+        "store",
+        "store_claimed"
       ],
       "reason": "a HashMap of blobs that loses state at exit and refuses nothing a durable store accepts; ADR-062 row \"Relay blob storage (E3)\"",
       "trait": "BlobStorage",

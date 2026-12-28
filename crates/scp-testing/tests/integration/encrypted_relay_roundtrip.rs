@@ -88,6 +88,7 @@ async fn native_relay_adapter_send_receive_roundtrip() {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .unwrap();
@@ -95,6 +96,7 @@ async fn native_relay_adapter_send_receive_roundtrip() {
         &sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .unwrap();
@@ -139,6 +141,7 @@ async fn ws_relay_connect_sourced_validation_scp234() {
         &dht_sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .expect("ws:// from DhtResolved should be permitted");
@@ -146,6 +149,7 @@ async fn ws_relay_connect_sourced_validation_scp234() {
         &dht_sourced,
         None,
         scp_transport::native::adapter::CoverTraffic::Off,
+        scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
     )
     .await
     .expect("ws:// from DhtResolved should be permitted");
@@ -187,6 +191,7 @@ async fn ws_relay_connect_sourced_validation_scp234() {
             &sourced,
             None,
             scp_transport::native::adapter::CoverTraffic::Off,
+            scp_testing::delete_tokens::MemoryDeleteTokenStore::shared(),
         )
         .await
         .unwrap_or_else(|e| {
