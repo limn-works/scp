@@ -6721,6 +6721,118 @@ mod tests {
         (bi, handle, token, capability, owner_did, holder_did)
     }
 
+    /// One grant is spent once across the bridge gate and the actor's gated
+    /// broadcast admission (spec 07 §7.2.1): both consult and write the
+    /// context's one UCAN nonce record. A grant `ucan_validate` accepted is
+    /// refused at admission, and a grant admission spent is refused by
+    /// `ucan_validate`, each as a nonce reuse.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_grant_is_spent_once_across_the_bridge_gate_and_admission() {
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let bi = Arc::clone(&scp.inner);
+        let mut dids = Vec::new();
+        for _ in 0..2 {
+            dids.push(
+                scp.run_identity_create("in_memory".to_owned(), None)
+                    .await
+                    .expect("identity_create should succeed")
+                    .inner
+                    .did
+                    .clone(),
+            );
+        }
+        let (owner_did, subscriber_did) = (dids[0].clone(), dids[1].clone());
+        let ctx_id = format!("napi-one-record-{}", uuid::Uuid::new_v4());
+        crate::runtime::init_supervisor_for_test_on(&bi);
+        let sup = Arc::clone(crate::runtime::supervisor(&bi).expect("supervisor"));
+        sup.create_context(
+            ctx_id.clone(),
+            // The gated broadcast template's own params: a create must match
+            // its template (spec 05 §5.12.1).
+            scp_core::context::templates::template_params(
+                &scp_core::context::params::TemplateId::GatedBroadcast,
+                &DID::from(owner_did.as_str()),
+                std::num::NonZeroU32::MIN,
+                scp_core::context::params::ContextMetadataKey::random(),
+            ),
+            DID(owner_did.clone()),
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("the gated broadcast context is created");
+        crate::runtime::register_test_context(&bi, &ctx_id);
+        let handle = keyless_creator_handle_for(&bi, &ctx_id);
+        let mut grants = Vec::new();
+        for _ in 0..2 {
+            grants.push(
+                crate::ucan::ucan_mint_on(
+                    &bi,
+                    &handle,
+                    subscriber_did.clone(),
+                    vec!["messages:read".to_owned()],
+                    None,
+                    None,
+                )
+                .await
+                .expect("a messages:read grant inside the ceiling")
+                .encoded(),
+            );
+        }
+        let capability = format!("scp:ctx:{ctx_id}/messages:read");
+
+        crate::ucan::ucan_validate_on(
+            &bi,
+            &handle,
+            grants[0].clone(),
+            capability.clone(),
+            subscriber_did.clone(),
+            None,
+        )
+        .await
+        .expect("the bridge gate accepts a fresh grant");
+        let Err(refused) = super::broadcast_subscribe_on(
+            &bi,
+            &handle,
+            subscriber_did.clone(),
+            Some(grants[0].clone()),
+        )
+        .await
+        else {
+            panic!("admission must refuse a grant the bridge gate spent");
+        };
+        assert!(
+            refused.to_string().contains("nonce reused"),
+            "admission refuses the spent grant as a nonce reuse: {refused}"
+        );
+
+        super::broadcast_subscribe_on(
+            &bi,
+            &handle,
+            subscriber_did.clone(),
+            Some(grants[1].clone()),
+        )
+        .await
+        .expect("admission accepts a fresh grant");
+        let Err(refused) = crate::ucan::ucan_validate_on(
+            &bi,
+            &handle,
+            grants[1].clone(),
+            capability,
+            subscriber_did,
+            None,
+        )
+        .await
+        else {
+            panic!("the bridge gate must refuse a grant admission spent");
+        };
+        assert!(
+            refused.to_string().contains("nonce reused"),
+            "the bridge gate refuses the spent grant as a nonce reuse: {refused}"
+        );
+    }
+
     /// Every UCAN entry point refuses a context whose actor is resident but
     /// reports `Closing`, and withholds that state from the refusal.
     ///

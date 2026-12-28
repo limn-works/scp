@@ -5,11 +5,10 @@
 use std::collections::HashSet;
 
 use scp_protocol::context::ContextError;
-use scp_protocol::crypto::ucan::UcanError;
 use scp_protocol::crypto::ucan::replay::{ReplayDefense, ReplayProbe};
 use scp_protocol::crypto::ucan::revoke::RevocationList;
 use scp_protocol::crypto::ucan::validate::{
-    CapabilityValidation, DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, InMemoryProofResolver, NonceTracker,
+    CapabilityValidation, DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, InMemoryProofResolver,
     RevocationChecker, TokenNbCaveatResolver, ValidationContext, evaluate_ucan, validate_ucan,
 };
 use scp_runtime_core::context::actor::class_s::ClassSCell;
@@ -31,11 +30,6 @@ impl RevocationChecker for EitherRevocation<'_> {
     fn is_revoked(&self, token_cid: &str) -> bool {
         self.bridge.is_revoked(token_cid) || self.context.contains(token_cid)
     }
-}
-
-/// Whether `checked` is the tracker's refusal of a nonce it holds.
-const fn is_held(checked: &Result<(), UcanError>) -> bool {
-    matches!(checked, Err(UcanError::NonceReused(_)))
 }
 
 /// Runs the spec 07 §7.2.1 pipeline on a token a bridge gate presents,
@@ -62,11 +56,14 @@ pub async fn present_ucan(
     let creator_did = cell.role_state.creator_did.clone();
     let revoked = cell.governance().ucan_revocation_set().clone();
     let nonce = p.token.payload.nnc.clone();
-    let expiry = p.token.payload.exp;
     let (verdict, record) = cell
         .begin_class_s_conditional(&p.context_id, |mut view| {
             let tracker = &mut view.governance_class_s_mut().ucan_nonce_tracker;
-            let held_before = is_held(&NonceTracker::check_replay(tracker, &nonce, expiry));
+            // Whether this presentation recorded the nonce is read from the
+            // tracker's own entry for it, before and after step 9, never from
+            // a re-run of the replay check (whose freshness test can refuse a
+            // nonce the record just took).
+            let held_before = tracker.entry(&nonce).is_some();
             let proofs = InMemoryProofResolver { proofs: p.proofs };
             let revocation = EitherRevocation {
                 bridge: &p.revocation_list,
@@ -89,8 +86,7 @@ pub async fn present_ucan(
                     caveat_resolver: &TokenNbCaveatResolver,
                 },
             );
-            let recorded =
-                !held_before && is_held(&NonceTracker::check_replay(tracker, &nonce, expiry));
+            let recorded = !held_before && tracker.entry(&nonce).is_some();
             Ok((verdict, recorded))
         })
         .map_err(UcanGateRefusal::Context)?;

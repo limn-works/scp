@@ -29980,6 +29980,106 @@ mod tests {
         );
     }
 
+    /// One grant is spent once across the bridge gate and the actor's gated
+    /// broadcast admission (spec 07 §7.2.1): both consult and write the
+    /// context's one UCAN nonce record. A grant `ucan_validate` accepted is
+    /// refused at admission, and a grant admission spent is refused by
+    /// `ucan_validate`, each as a nonce reuse.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "testing")]
+    async fn uniffi_one_grant_is_spent_once_across_the_bridge_gate_and_admission() {
+        let scp = scp_test();
+        let creator = scp
+            .identity_create("in_memory".to_owned(), None)
+            .await
+            .expect("identity_create failed")
+            .did();
+        let subscriber = scp
+            .identity_create("in_memory".to_owned(), None)
+            .await
+            .expect("identity_create failed")
+            .did();
+        let bi = Arc::clone(&scp.inner);
+        bi.init_context_manager_with_did(&creator);
+        let supervisor = bi
+            .context_manager_or_error()
+            .expect("supervisor must be attached")
+            .clone();
+        supervisor
+            .create_context(
+                "ctx-test".to_owned(),
+                // The gated broadcast template's own params: a create must
+                // match its template (spec 05 §5.12.1).
+                scp_core::context::templates::template_params(
+                    &scp_core::context::params::TemplateId::GatedBroadcast,
+                    &scp_did::DID(creator.clone()),
+                    std::num::NonZeroU32::MIN,
+                    scp_core::context::params::ContextMetadataKey::random(),
+                ),
+                scp_did::DID(creator.clone()),
+                None,
+                Vec::new(),
+            )
+            .await
+            .expect("the gated broadcast context is created");
+        let handle = test_handle_with(&scp, &creator);
+        register_context_handle(&bi, &handle);
+        let mut grants = Vec::new();
+        for _ in 0..2 {
+            grants.push(
+                scp.ucan_mint(
+                    Arc::clone(&handle),
+                    subscriber.clone(),
+                    vec!["messages:read".to_owned()],
+                    None,
+                    None,
+                )
+                .await
+                .expect("a messages:read grant inside the ceiling")
+                .encoded(),
+            );
+        }
+        let capability = "scp:ctx:ctx-test/messages:read".to_owned();
+
+        scp.ucan_validate(
+            Arc::clone(&handle),
+            grants[0].clone(),
+            capability.clone(),
+            subscriber.clone(),
+            None,
+        )
+        .await
+        .expect("the bridge gate accepts a fresh grant");
+        let refused = scp
+            .broadcast_subscribe(
+                Arc::clone(&handle),
+                subscriber.clone(),
+                Some(grants[0].clone()),
+            )
+            .await
+            .expect_err("admission must refuse a grant the bridge gate spent");
+        assert!(
+            refused.to_string().contains("nonce reused"),
+            "admission refuses the spent grant as a nonce reuse: {refused:?}"
+        );
+
+        scp.broadcast_subscribe(
+            Arc::clone(&handle),
+            subscriber.clone(),
+            Some(grants[1].clone()),
+        )
+        .await
+        .expect("admission accepts a fresh grant");
+        let refused = scp
+            .ucan_validate(handle, grants[1].clone(), capability, subscriber, None)
+            .await
+            .expect_err("the bridge gate must refuse a grant admission spent");
+        assert!(
+            matches!(&refused, ScpError::Permission { msg, .. } if msg.contains("nonce reused")),
+            "the bridge gate refuses the spent grant as a nonce reuse: {refused:?}"
+        );
+    }
+
     /// One token is spent once across every gate of the context's UCAN
     /// replay domain (spec 07 §7.2.1): a token `ucan_validate` accepted is
     /// refused at the MCP outlet Invoke check, and a token the Invoke check

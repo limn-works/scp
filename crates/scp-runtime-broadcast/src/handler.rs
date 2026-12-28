@@ -1307,6 +1307,146 @@ mod tests {
         );
     }
 
+    /// A clock that reads `base` for its first `jump_at` reads and
+    /// `base + 400` (past the 300 s nonce freshness window) after.
+    struct JumpingClock {
+        base: u64,
+        reads: AtomicUsize,
+        jump_at: AtomicUsize,
+    }
+
+    impl scp_clock::Clock for JumpingClock {
+        fn now_secs(&self) -> u64 {
+            if self.reads.fetch_add(1, Ordering::SeqCst) >= self.jump_at.load(Ordering::SeqCst) {
+                self.base + 400
+            } else {
+                self.base
+            }
+        }
+
+        fn now_millis(&self) -> u64 {
+            self.now_secs() * 1000
+        }
+    }
+
+    /// A nonce that ages past the freshness window after step 9 recorded it
+    /// is still persisted: the gate reads "recorded" from the tracker's own
+    /// entry, not from a re-run of the replay check, which would now refuse
+    /// the nonce as too old.
+    #[tokio::test]
+    async fn a_nonce_that_ages_after_its_record_is_still_persisted() {
+        let persistence = TestPersistence::default();
+        let stored = Arc::clone(&persistence.stored);
+        let (_supervisor, deps, _appended, _recorded) =
+            build_supervisor_and_deps_over(persistence).await;
+        let (mut state, ctx_hex) =
+            build_broadcast_state_with_authors(BroadcastAdmission::Gated, &[]);
+        let clock = Arc::new(JumpingClock {
+            base: scp_clock::Clock::now_secs(&scp_clock::SystemClock),
+            reads: AtomicUsize::new(0),
+            jump_at: AtomicUsize::new(usize::MAX),
+        });
+        state.governance_mut().class_s.ucan_nonce_tracker =
+            scp_protocol::crypto::ucan::nonce::NonceTracker::new(
+                ctx_hex.clone(),
+                Arc::clone(&clock) as Arc<dyn scp_clock::Clock>,
+            );
+        let mut cell = ClassSCell::new_for_test(state);
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        let nnc = ucan.payload.nnc.clone();
+        // Step 9's check-and-record reads the tracker's clock three times
+        // (the check, the record's re-check, the record's timestamp); every
+        // later read is past the window.
+        clock
+            .jump_at
+            .store(clock.reads.load(Ordering::SeqCst) + 3, Ordering::SeqCst);
+
+        scp_runtime_governance::testing_access::present_ucan(
+            &mut cell,
+            &deps,
+            bridge_presentation(&ctx_hex, ucan),
+        )
+        .await
+        .expect("the grant was fresh when step 9 recorded it");
+
+        let snapshot = stored
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the presentation wrote a snapshot");
+        assert!(
+            snapshot.ucan_nonce_tracker_state.contains_key(&nnc),
+            "the stored snapshot holds the nonce step 9 recorded"
+        );
+    }
+
+    /// A write a predecessor actor started cannot land after a write of its
+    /// successor for the same context: every actor's deps share the
+    /// Supervisor's one snapshot writer, which gives the context one write
+    /// turn. The predecessor's write takes 1.5 handler budgets at the backend
+    /// and its caller goes away; the successor then records a nonce and
+    /// writes at once. Without the shared turn the stale write would land last
+    /// and the stored snapshot would lose the nonce.
+    #[tokio::test]
+    async fn a_predecessor_actors_write_lands_before_its_successors_write() {
+        let persistence = TestPersistence::default();
+        let stored = Arc::clone(&persistence.stored);
+        let land_late = Arc::clone(&persistence.land_late);
+        let (supervisor, predecessor, _appended, _recorded) =
+            build_supervisor_and_deps_over(persistence).await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+
+        land_late.store(true, Ordering::SeqCst);
+        let held = {
+            let deps = predecessor.clone_for_spawn();
+            let snapshot =
+                Box::new(scp_runtime_core::context::snapshot::build_snapshot_from_state(&cell));
+            let ctx_hex = ctx_hex.clone();
+            tokio::spawn(async move {
+                scp_runtime_core::context::snapshot::SnapshotWriter::write(
+                    &deps, &ctx_hex, snapshot,
+                )
+                .await
+            })
+        };
+        // Let the write take its turn and reach the backend, then end the
+        // predecessor: its caller and its deps go away.
+        while land_late.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        held.abort();
+        drop(predecessor);
+
+        let successor = supervisor
+            .build_actor_deps_loaded(&DID("did:example:broadcast-actor".to_owned()))
+            .await
+            .expect("build_actor_deps");
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        let nnc = ucan.payload.nnc.clone();
+        scp_runtime_governance::testing_access::present_ucan(
+            &mut cell,
+            &successor,
+            bridge_presentation(&ctx_hex, ucan),
+        )
+        .await
+        .expect("the successor's presentation passes");
+
+        let snapshot = stored
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("both writes landed");
+        assert!(
+            snapshot.ucan_nonce_tracker_state.contains_key(&nnc),
+            "the stored snapshot is the successor's, holding its nonce"
+        );
+        assert_eq!(
+            successor.snapshot_writer.contexts_in_turn(),
+            0,
+            "a drained turn leaves the writer's registry"
+        );
+    }
+
     /// A subscriber that unsubscribes and presents a new grant is admitted.
     #[tokio::test]
     async fn gated_resubscribe_with_a_new_token_succeeds() {

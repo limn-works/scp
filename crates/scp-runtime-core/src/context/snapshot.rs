@@ -159,32 +159,64 @@ pub fn persist_state_best_effort<'d, 'c>(
     }
 }
 
-/// One actor's snapshot writer (ADR-049 §9).
+/// The Supervisor's snapshot writer (ADR-049 §9): one write turn per context
+/// id, shared by every actor generation of that context.
 ///
-/// Writes take one turn at a time, in the order callers asked for it (a
-/// one-permit FIFO semaphore), so the writes of one context never overtake
-/// each other. Each write runs on a task that holds the turn until the write
-/// returns, so a caller that drops its future during a write does not cut that
-/// write off: it lands, and the next write starts after it. A caller dropped
-/// before its turn writes nothing. The writer holds no store: each write
-/// goes to the actor's `ActorDeps::persistence`, so the two cannot name
-/// different stores, and no task outlives its write. Clones share the turn.
+/// Writes of one context take its turn one at a time, in the order callers
+/// asked for it (a one-permit FIFO semaphore), so they never overtake each
+/// other, across a respawn, an import or a restore too: the turn belongs to
+/// the context id, not to an actor. Each write runs on a task that holds the
+/// turn until the write returns, so a caller that drops its future during a
+/// write does not cut that write off: it lands, and the next write of the
+/// context, whichever generation makes it, starts after it. A caller dropped
+/// before its turn writes nothing.
+///
+/// The Supervisor builds the one writer and hands a clone to every actor's
+/// deps; only `crate` code can build one. A turn leaves the registry when its
+/// last holder releases it, so the registry holds only contexts with a write
+/// waiting or running. The writer holds no store: each write goes to the
+/// actor's `ActorDeps::persistence`.
 #[derive(Clone)]
 pub struct SnapshotWriter {
-    turn: std::sync::Arc<tokio::sync::Semaphore>,
-}
-
-impl Default for SnapshotWriter {
-    fn default() -> Self {
-        Self {
-            turn: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-        }
-    }
+    turns: std::sync::Arc<dashmap::DashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
 }
 
 impl SnapshotWriter {
-    /// Waits for every earlier write to land, then writes `snapshot` of the
-    /// actor whose deps are `deps`.
+    /// The Supervisor's one writer.
+    pub(crate) fn new() -> Self {
+        Self {
+            turns: std::sync::Arc::new(dashmap::DashMap::new()),
+        }
+    }
+
+    /// The write turn of `context_id`, shared with every other holder.
+    fn turn(&self, context_id: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
+        std::sync::Arc::clone(
+            self.turns
+                .entry(context_id.to_owned())
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+                .value(),
+        )
+    }
+
+    /// Drops `context_id`'s turn from the registry when nothing else holds
+    /// it. The check and the removal run under the shard lock [`Self::turn`]
+    /// takes, so no holder can appear between them.
+    fn release(&self, context_id: &str) {
+        self.turns.remove_if(context_id, |_, turn| {
+            std::sync::Arc::strong_count(turn) == 1
+        });
+    }
+
+    /// The number of contexts with a write waiting or running.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn contexts_in_turn(&self) -> usize {
+        self.turns.len()
+    }
+
+    /// Waits for every earlier write of `context_id` to land, then writes
+    /// `snapshot` to the persistence of the actor whose deps are `deps`.
     ///
     /// # Errors
     ///
@@ -195,7 +227,9 @@ impl SnapshotWriter {
         context_id: &str,
         snapshot: Box<crate::context::state::ContextSnapshot>,
     ) -> Result<(), String> {
-        let turn = std::sync::Arc::clone(&deps.snapshot_writer.turn)
+        let writer = deps.snapshot_writer.clone();
+        let turn = writer
+            .turn(context_id)
             .acquire_owned()
             .await
             .map_err(|_| "the snapshot writer is closed".to_owned())?;
@@ -207,6 +241,7 @@ impl SnapshotWriter {
                 .await
                 .map_err(|e| e.to_string());
             drop(turn);
+            writer.release(&context_id);
             landed
         })
         .await

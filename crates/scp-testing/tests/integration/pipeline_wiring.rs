@@ -9637,7 +9637,7 @@ fn record_relay_contact_is_the_one_relay_contact_writer() {
         "record_relay_contact must write last_relay_contact"
     );
     let code = strip_non_code(RECONNECT_DRIVER_SRC);
-    let production = &code[..code.rfind("mod tests").unwrap_or(code.len())];
+    let production = without_test_modules(&code);
     assert_eq!(
         production.matches("store_last_relay_contact(").count(),
         1,
@@ -9725,36 +9725,6 @@ mod syn_scan {
         pub mentions: BTreeSet<String>,
     }
 
-    /// `true` when a `#[cfg(..)]` in `attrs` holds only under `test`: it names
-    /// `test` outside every `not(..)`.
-    pub fn gated_on_test(attrs: &[syn::Attribute]) -> bool {
-        fn names_test(tokens: TokenStream, under_not: bool) -> bool {
-            let mut after_not = false;
-            for tree in tokens {
-                match tree {
-                    TokenTree::Ident(ident) => {
-                        if ident == "test" && !under_not {
-                            return true;
-                        }
-                        after_not = ident == "not";
-                    }
-                    TokenTree::Group(group) => {
-                        if names_test(group.stream(), under_not || after_not) {
-                            return true;
-                        }
-                        after_not = false;
-                    }
-                    TokenTree::Punct(_) | TokenTree::Literal(_) => after_not = false,
-                }
-            }
-            false
-        }
-        attrs.iter().any(|attr| {
-            attr.path().is_ident("cfg")
-                && matches!(&attr.meta, syn::Meta::List(list) if names_test(list.tokens.clone(), false))
-        })
-    }
-
     /// Every production source file of the crates whose `Cargo.toml` sits in
     /// `dir` or one level below it, parsed.
     ///
@@ -9786,7 +9756,7 @@ mod syn_scan {
     /// an `include!` names is read too. Panics as [`production_files`] does,
     /// and on an `include!` whose argument is not a string literal.
     pub fn crate_production_files(crate_dir: &Path) -> Vec<(PathBuf, syn::File)> {
-        files_from_roots_with(crate_roots(crate_dir), only_in_test_builds, true)
+        files_from_roots(crate_roots(crate_dir))
     }
 
     /// `true` when a `#[cfg(..)]` in `attrs` holds only in a test build:
@@ -9882,30 +9852,26 @@ mod syn_scan {
     }
 
     /// The files every `include!` in `file`'s items names, resolved against
-    /// `dir`, outside items that `skip` drops.
+    /// `dir`, outside items only a test build compiles
+    /// ([`only_in_test_builds`]).
     ///
     /// # Panics
     ///
     /// On an `include!` whose argument is not a string literal: a scan that
     /// cannot read the file proves nothing about it.
-    pub fn included_files(
-        file: &syn::File,
-        dir: &Path,
-        skip: fn(&[syn::Attribute]) -> bool,
-    ) -> Vec<PathBuf> {
+    pub fn included_files(file: &syn::File, dir: &Path) -> Vec<PathBuf> {
         struct Includes<'d> {
             dir: &'d Path,
-            skip: fn(&[syn::Attribute]) -> bool,
             found: Vec<PathBuf>,
         }
         impl<'ast> Visit<'ast> for Includes<'_> {
             fn visit_item(&mut self, node: &'ast syn::Item) {
-                if !(self.skip)(item_attrs(node)) {
+                if !only_in_test_builds(item_attrs(node)) {
                     visit::visit_item(self, node);
                 }
             }
             fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
-                if !(self.skip)(impl_item_attrs(node)) {
+                if !only_in_test_builds(impl_item_attrs(node)) {
                     visit::visit_impl_item(self, node);
                 }
             }
@@ -9929,7 +9895,6 @@ mod syn_scan {
         }
         let mut includes = Includes {
             dir,
-            skip,
             found: Vec::new(),
         };
         includes.visit_file(file);
@@ -9990,19 +9955,11 @@ mod syn_scan {
         roots
     }
 
-    /// The files of the module trees under `roots`, parsed.
+    /// The files of the module trees under `roots`, parsed: every module but
+    /// one only a test build compiles ([`only_in_test_builds`]), and every
+    /// file an `include!` names. One walk with one rule, so no scan can skip
+    /// shipped code another scan reads.
     fn files_from_roots(roots: Vec<PathBuf>) -> Vec<(PathBuf, syn::File)> {
-        files_from_roots_with(roots, gated_on_test, false)
-    }
-
-    /// The files of the module trees under `roots`, parsed, skipping each
-    /// module `skip` drops, and reading each file an `include!` names when
-    /// `follow_includes` is set.
-    fn files_from_roots_with(
-        roots: Vec<PathBuf>,
-        skip: fn(&[syn::Attribute]) -> bool,
-        follow_includes: bool,
-    ) -> Vec<(PathBuf, syn::File)> {
         let mut files = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut pending = roots;
@@ -10023,10 +9980,8 @@ mod syn_scan {
             } else {
                 parent.join(path.file_stem().expect("file stem"))
             };
-            declared_modules(&file.items, &parent, &base, &mut pending, skip);
-            if follow_includes {
-                pending.extend(included_files(&file, &parent, skip));
-            }
+            declared_modules(&file.items, &parent, &base, &mut pending);
+            pending.extend(included_files(&file, &parent));
             files.push((path, file));
         }
         files
@@ -10034,18 +9989,12 @@ mod syn_scan {
 
     /// Pushes the file of every non-test `mod name;` in `items`, descending
     /// into inline non-test modules.
-    fn declared_modules(
-        items: &[syn::Item],
-        dir: &Path,
-        base: &Path,
-        out: &mut Vec<PathBuf>,
-        skip: fn(&[syn::Attribute]) -> bool,
-    ) {
+    fn declared_modules(items: &[syn::Item], dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
         for item in items {
             let syn::Item::Mod(module) = item else {
                 continue;
             };
-            if skip(&module.attrs) {
+            if only_in_test_builds(&module.attrs) {
                 continue;
             }
             let name = module.ident.to_string();
@@ -10061,7 +10010,7 @@ mod syn_scan {
             });
             if let Some((_, inner)) = &module.content {
                 let inner_base = base.join(&name);
-                declared_modules(inner, dir, &inner_base, out, skip);
+                declared_modules(inner, dir, &inner_base, out);
                 continue;
             }
             let candidates = explicit.map_or_else(
@@ -10209,13 +10158,13 @@ mod syn_scan {
 
     impl<'ast> Visit<'ast> for Collector {
         fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-            if !gated_on_test(&node.attrs) {
+            if !only_in_test_builds(&node.attrs) {
                 visit::visit_item_mod(self, node);
             }
         }
 
         fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-            if gated_on_test(&node.attrs) {
+            if only_in_test_builds(&node.attrs) {
                 return;
             }
             let domain_impl = node.trait_.as_ref().is_some_and(|(_, path, _)| {
@@ -10229,7 +10178,7 @@ mod syn_scan {
         }
 
         fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
-            if gated_on_test(&node.attrs) {
+            if only_in_test_builds(&node.attrs) {
                 return;
             }
             self.owners.push((node.ident.to_string(), false));
@@ -10238,7 +10187,7 @@ mod syn_scan {
         }
 
         fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-            if gated_on_test(&node.attrs) {
+            if only_in_test_builds(&node.attrs) {
                 return;
             }
             self.owners.push((String::new(), false));
@@ -10249,7 +10198,7 @@ mod syn_scan {
         }
 
         fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-            if gated_on_test(&node.attrs) {
+            if only_in_test_builds(&node.attrs) {
                 return;
             }
             self.enter(node.sig.ident.to_string(), false);
@@ -10258,7 +10207,7 @@ mod syn_scan {
         }
 
         fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
-            if gated_on_test(&node.attrs) {
+            if only_in_test_builds(&node.attrs) {
                 return;
             }
             self.enter(node.sig.ident.to_string(), false);
@@ -12529,11 +12478,7 @@ fn the_witness_scan_skips_only_test_builds_and_follows_include() {
 fn the_witness_walk_refuses_an_include_it_cannot_read() {
     let file = syn::parse_file("include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));")
         .expect("the fixture parses");
-    let _ = syn_scan::included_files(
-        &file,
-        std::path::Path::new("/w"),
-        syn_scan::only_in_test_builds,
-    );
+    let _ = syn_scan::included_files(&file, std::path::Path::new("/w"));
 }
 
 /// The type whose constructions the one-record scan pins: the per-context
@@ -12723,9 +12668,10 @@ fn tracker_use_in(src: &str) -> TrackerUse {
 /// presented at one gate is refused at every other.
 ///
 /// The record is `GovernanceClassS::ucan_nonce_tracker`, built where a
-/// context's state is built (two sites in `state.rs`), restored
-/// (`GovernanceClassS::restore`) or imported and restored by the lifecycle
-/// helpers (two sites). No bridge, actor or helper builds another: every
+/// context's state is built (`fresh_governance_state` in `state.rs`; the
+/// `new_fresh_for_actor` fixture there is compiled only in test builds),
+/// restored (`GovernanceClassS::restore`) or imported and restored by the
+/// lifecycle helpers (two sites). No bridge, actor or helper builds another: every
 /// bridge gate presents its token to the context's actor through
 /// `scp_ffi_common::ucan_gate`. Rust visibility cannot confine the
 /// constructors to the code that owns a context's state, which lives in other
@@ -12756,7 +12702,7 @@ fn a_context_has_one_ucan_nonce_record() {
          {unadmitted:?}"
     );
     let expect: std::collections::BTreeMap<String, usize> = [
-        ("crates/scp-runtime-core/src/context/state.rs", 3),
+        ("crates/scp-runtime-core/src/context/state.rs", 2),
         ("crates/scp-runtime-lifecycle/src/helpers.rs", 2),
     ]
     .into_iter()
@@ -12980,6 +12926,88 @@ fn every_snapshot_write_goes_through_the_actor_writer() {
     assert!(
         flush.contains("SnapshotWriter::write("),
         "the flush handler writes through the actor's snapshot writer"
+    );
+}
+
+/// Every `SnapshotWriter` path in shipped code, outside its `impl`: a call
+/// of `SnapshotWriter::new` or a struct literal of the type.
+struct SnapshotWriterBuilds {
+    in_impl: bool,
+    builds: usize,
+}
+
+impl<'ast> syn::visit::Visit<'ast> for SnapshotWriterBuilds {
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        let own = matches!(&*node.self_ty, syn::Type::Path(p)
+            if p.path.segments.last().is_some_and(|s| s.ident == "SnapshotWriter"));
+        let outer = self.in_impl;
+        self.in_impl = outer || own;
+        syn::visit::visit_item_impl(self, node);
+        self.in_impl = outer;
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        let segments: Vec<String> = node
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        if !self.in_impl && segments.ends_with(&["SnapshotWriter".to_owned(), "new".to_owned()]) {
+            self.builds += 1;
+        }
+        syn::visit::visit_expr_path(self, node);
+    }
+
+    fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+        if !self.in_impl
+            && node
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "SnapshotWriter")
+        {
+            self.builds += 1;
+        }
+        syn::visit::visit_expr_struct(self, node);
+    }
+}
+
+/// ADR-049 §9, one write order per context across actor generations: the
+/// Supervisor builds the one `SnapshotWriter`, in its own constructor, and
+/// every actor's deps clone it. A second writer would give a context a second
+/// write turn, and a respawned actor's write could then land before a write
+/// its predecessor started.
+#[test]
+fn the_supervisor_builds_the_one_snapshot_writer() {
+    let found: std::collections::BTreeMap<String, usize> = shipped_crate_files()
+        .into_iter()
+        .map(|(path, file)| {
+            let mut v = SnapshotWriterBuilds {
+                in_impl: false,
+                builds: 0,
+            };
+            syn::visit::Visit::visit_file(&mut v, &file);
+            (path, v.builds)
+        })
+        .filter(|(_, builds)| *builds > 0)
+        .collect();
+    assert_eq!(
+        found,
+        std::collections::BTreeMap::from([(
+            "crates/scp-runtime-core/src/context/supervisor/supervisor.rs".to_owned(),
+            1
+        )]),
+        "only the Supervisor's constructor builds a snapshot writer"
+    );
+    let build_deps = extract_fn_body(
+        include_str!("../../../../crates/scp-runtime-core/src/context/supervisor/supervisor.rs"),
+        "build_actor_deps",
+    )
+    .expect("build_actor_deps is defined");
+    assert!(
+        build_deps.contains("snapshot_writer: self.snapshot_writer.clone()"),
+        "every actor's deps clone the Supervisor's one writer"
     );
 }
 

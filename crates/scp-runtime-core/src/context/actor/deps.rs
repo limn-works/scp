@@ -171,10 +171,10 @@ pub struct ActorDeps {
     /// in `ActorDeps` removes the per-handler plumbing required if each
     /// callsite re-derived it from the supervisor.
     pub clock: Arc<dyn Clock>,
-    /// This actor's one snapshot writer (ADR-049 §9): every write in
-    /// [`crate::context::snapshot`] goes through it, in the order the actor
-    /// issued them, so a write whose caller dropped its future still lands
-    /// before the actor's next one and never after it.
+    /// The Supervisor's one snapshot writer (ADR-049 §9): every write in
+    /// [`crate::context::snapshot`] takes its context's turn through it, so a
+    /// write whose caller dropped its future still lands before the next
+    /// write of that context, from this actor or a later generation.
     pub snapshot_writer: crate::context::snapshot::SnapshotWriter,
     /// Optional fan-out channel for `(context_id, ContextEvent)` pairs
     /// sent to external subscribers (the webhook dispatcher in
