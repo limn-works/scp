@@ -8750,10 +8750,11 @@ def artifact_cache_key_gaps(doc: dict) -> list[str]:
             if step_paths(saves[0]) != step_paths(restore):
                 gaps.append(f"{job_id}: the save and the restore name different paths")
         for upload in uploads:
-            if step_paths(upload) != step_paths(restore):
+            published = uploaded_paths(steps, steps.index(upload))
+            if published != step_paths(restore):
                 gaps.append(
                     f"{job_id}: the restore paths {step_paths(restore)} are not the "
-                    f"upload paths {step_paths(upload)}"
+                    f"upload paths {published}"
                 )
     return gaps
 
@@ -9161,15 +9162,22 @@ MULTI_PATH_PRODUCERS = (
 UPLOADED_FILE_SUFFIXES = (".swift", ".so", ".kt")
 
 
+def uploaded_paths(steps: list[dict], upload: int) -> list[str]:
+    """The paths the upload at index `upload` publishes. An upload of one archive that
+    the step before it packs publishes the paths that step's PACKED_OUTPUTS lists."""
+    packed = str((steps[upload - 1].get("env") or {}).get("PACKED_OUTPUTS") or "") if upload else ""
+    return (packed or str((steps[upload].get("with") or {}).get("path") or "")).split()
+
+
 def multi_path_producer_gaps(doc: dict) -> list[str]:
     """Name each job whose upload lists several paths but is not in the tuple, or
     sits in the tuple with no such upload."""
     uploaders = {
         job_id
         for job_id, job in (doc.get("jobs") or {}).items()
-        for step in job.get("steps") or []
+        for index, step in enumerate(job.get("steps") or [])
         if str(step.get("uses") or "").startswith("actions/upload-artifact")
-        and len(str((step.get("with") or {}).get("path") or "").split()) > 1
+        and len(uploaded_paths(job["steps"], index)) > 1
     }
     listed = {row[0] for row in MULTI_PATH_PRODUCERS}
     return [
@@ -9251,7 +9259,8 @@ def check_multi_path_outputs_are_verified(
         if (step.get("with") or {}).get("name") == artifact
     )
     script = steps[upload - 1].get("run") or ""
-    paths = (steps[upload]["with"]["path"]).split()
+    paths = uploaded_paths(steps, upload)
+    packed = (steps[upload - 1].get("env") or {}).get("PACKED_OUTPUTS")
     check(
         f"{job_id}: the {artifact} upload lists more than one path",
         len(paths) > 1,
@@ -9299,13 +9308,26 @@ def check_multi_path_outputs_are_verified(
             env.pop("ARTIFACT_CACHE_HIT", None)
             if hit:
                 env["ARTIFACT_CACHE_HIT"] = "true"
-            return subprocess.run(
+            if packed:
+                env["PACKED_OUTPUTS"] = packed
+            status = subprocess.run(
                 ["bash", "-c", script],
                 cwd=Path(root, "tree"),
                 env=env,
                 capture_output=True,
                 check=False,
             ).returncode
+            if packed and status == 0:
+                archive = runner_temp / Path(steps[upload]["with"]["path"]).name
+                listing = subprocess.run(
+                    ["tar", "--use-compress-program", "zstd", "-tf", str(archive)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).stdout.split()
+                absent = [path for path in paths if not any(name.startswith(path) for name in listing)]
+                check(f"{job_id}: the uploaded archive holds every output", not absent, f"it lacks {absent}")
+            return status
 
     check(
         f"{job_id}: the verify step passes when the build wrote every output",
