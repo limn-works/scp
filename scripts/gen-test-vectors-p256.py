@@ -7288,6 +7288,1168 @@ def emit_post_quantum() -> None:
     emit_hex("vector_155.wrapping_key_id", hashlib.sha256(preimage).digest())
 
 
+# ---------------------------------------------------------------------------
+# FIPS 205 SLH-DSA-SHA2-192s, FIPS 204 ML-DSA-87 key generation and P-384 point
+# multiplication, for the recovery-key, seed and key_id vectors of §25.44
+# (`09-security-model.md` §9.5). Each is written against its standard and
+# checked against a published vector before it prints a value: SLH-DSA against
+# NIST's ACVP keyGen and sigVer cases (Vector 157), ML-DSA-87 and P-384 against
+# RFC 10073's composite key (Vector 153).
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------- P-384
+P384_P = 2**384 - 2**128 - 2**96 + 2**32 - 1
+P384_B = int(
+    "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875a"
+    "c656398d8a2ed19d2a85c8edd3ec2aef",
+    16,
+)
+P384_GX = int(
+    "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a38"
+    "5502f25dbf55296c3a545e3872760ab7",
+    16,
+)
+P384_GY = int(
+    "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c0"
+    "0a60b1ce1d7e819d7a431d7c90ea0e5f",
+    16,
+)
+
+
+def p384_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    (x1, y1), (x2, y2) = p1, p2
+    if x1 == x2:
+        if (y1 + y2) % P384_P == 0:
+            return None
+        lam = (3 * x1 * x1 - 3) * pow(2 * y1, -1, P384_P) % P384_P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, -1, P384_P) % P384_P
+    x3 = (lam * lam - x1 - x2) % P384_P
+    return x3, (lam * (x1 - x3) - y1) % P384_P
+
+
+def p384_public(k):
+    result, addend = None, (P384_GX, P384_GY)
+    while k:
+        if k & 1:
+            result = p384_add(result, addend)
+        addend = p384_add(addend, addend)
+        k >>= 1
+    x, y = result
+    assert (y * y - (x * x * x - 3 * x + P384_B)) % P384_P == 0
+    return b"\x04" + x.to_bytes(48, "big") + y.to_bytes(48, "big")
+
+
+# ---------------------------------------------------------------- ML-DSA-87 KeyGen_internal (FIPS 204)
+MLDSA_Q = 8380417
+MLDSA_ZETA = 1753
+MLDSA_K, MLDSA_L, MLDSA_ETA, MLDSA_D = 8, 7, 2, 13
+
+
+def _bitrev8(m):
+    return int(f"{m:08b}"[::-1], 2)
+
+
+MLDSA_ZETAS = [pow(MLDSA_ZETA, _bitrev8(i), MLDSA_Q) for i in range(256)]
+
+
+def mldsa_ntt(w):
+    a = list(w)
+    m, length = 0, 128
+    while length >= 1:
+        start = 0
+        while start < 256:
+            m += 1
+            z = MLDSA_ZETAS[m]
+            for j in range(start, start + length):
+                t = z * a[j + length] % MLDSA_Q
+                a[j + length] = (a[j] - t) % MLDSA_Q
+                a[j] = (a[j] + t) % MLDSA_Q
+            start += 2 * length
+        length //= 2
+    return a
+
+
+def mldsa_ntt_inv(a_hat):
+    w = list(a_hat)
+    m, length = 256, 1
+    while length < 256:
+        start = 0
+        while start < 256:
+            m -= 1
+            z = -MLDSA_ZETAS[m]
+            for j in range(start, start + length):
+                t = w[j]
+                w[j] = (t + w[j + length]) % MLDSA_Q
+                w[j + length] = (t - w[j + length]) % MLDSA_Q
+                w[j + length] = z * w[j + length] % MLDSA_Q
+            start += 2 * length
+        length *= 2
+    f = 8347681  # 256^-1 mod q
+    return [f * x % MLDSA_Q for x in w]
+
+
+def mldsa_rej_ntt_poly(seed):
+    for size in (840, 2048, 8192):
+        stream = hashlib.shake_128(seed).digest(size)
+        out, at = [], 0
+        while len(out) < 256 and at + 3 <= len(stream):
+            b0, b1, b2 = stream[at], stream[at + 1], stream[at + 2] & 0x7F
+            at += 3
+            z = (b2 << 16) | (b1 << 8) | b0
+            if z < MLDSA_Q:
+                out.append(z)
+        if len(out) == 256:
+            return out
+    raise AssertionError("RejNTTPoly ran out of stream")
+
+
+def mldsa_rej_bounded_poly(seed):
+    for size in (512, 2048, 8192):
+        stream = hashlib.shake_256(seed).digest(size)
+        out = []
+        for byte in stream:
+            for z in (byte & 0x0F, byte >> 4):
+                if len(out) < 256 and z < 15:
+                    out.append((2 - (z % 5)) % MLDSA_Q)
+            if len(out) == 256:
+                return out
+    raise AssertionError("RejBoundedPoly ran out of stream")
+
+
+def mldsa87_public_key(xi):
+    """FIPS 204 ML-DSA.KeyGen_internal(ξ) for ML-DSA-87, returning pk."""
+    expanded = hashlib.shake_256(xi + bytes([MLDSA_K, MLDSA_L])).digest(128)
+    rho, rho_prime = expanded[:32], expanded[32:96]
+    a_hat = [
+        [mldsa_rej_ntt_poly(rho + bytes([s, r])) for s in range(MLDSA_L)]
+        for r in range(MLDSA_K)
+    ]
+    s1 = [mldsa_rej_bounded_poly(rho_prime + r.to_bytes(2, "little")) for r in range(MLDSA_L)]
+    s2 = [
+        mldsa_rej_bounded_poly(rho_prime + (r + MLDSA_L).to_bytes(2, "little"))
+        for r in range(MLDSA_K)
+    ]
+    s1_hat = [mldsa_ntt(p) for p in s1]
+    packed = bytearray(rho)
+    for r in range(MLDSA_K):
+        acc = [0] * 256
+        for s in range(MLDSA_L):
+            for i in range(256):
+                acc[i] = (acc[i] + a_hat[r][s][i] * s1_hat[s][i]) % MLDSA_Q
+        t = [(x + y) % MLDSA_Q for x, y in zip(mldsa_ntt_inv(acc), s2[r])]
+        t1 = []
+        for x in t:
+            r0 = x % (1 << MLDSA_D)
+            if r0 > (1 << (MLDSA_D - 1)):
+                r0 -= 1 << MLDSA_D
+            t1.append((x - r0) >> MLDSA_D)
+        bits = 0
+        for i, c in enumerate(t1):
+            bits |= c << (10 * i)
+        packed += bits.to_bytes(320, "little")
+    assert len(packed) == 2592
+    return bytes(packed)
+
+
+# ---------------------------------------------------------------- SLH-DSA-SHA2-192s (FIPS 205)
+SLH_N, SLH_H, SLH_D, SLH_HP, SLH_A, SLH_K, SLH_LGW, SLH_M = 24, 63, 7, 9, 14, 17, 4, 39
+SLH_W = 16
+SLH_LEN1 = 2 * SLH_N
+SLH_LEN2 = 3
+SLH_LEN = SLH_LEN1 + SLH_LEN2
+SLH_SIG_LEN = (1 + SLH_K * (1 + SLH_A) + SLH_H + SLH_D * SLH_LEN) * SLH_N
+assert SLH_SIG_LEN == 16224
+WOTS_HASH, WOTS_PK, TREE, FORS_TREE, FORS_ROOTS, WOTS_PRF, FORS_PRF = range(7)
+
+
+class Adrs:
+    def __init__(self):
+        self.b = bytearray(32)
+
+    def copy(self):
+        other = Adrs()
+        other.b = bytearray(self.b)
+        return other
+
+    def _set(self, at, width, value):
+        self.b[at : at + width] = value.to_bytes(width, "big")
+
+    def layer(self, v):
+        self._set(0, 4, v)
+
+    def tree(self, v):
+        self._set(4, 12, v)
+
+    def type_and_clear(self, v):
+        self._set(16, 4, v)
+        self.b[20:32] = bytes(12)
+
+    def keypair(self, v):
+        self._set(20, 4, v)
+
+    def get_keypair(self):
+        return int.from_bytes(self.b[20:24], "big")
+
+    def chain(self, v):
+        self._set(24, 4, v)
+
+    def tree_height(self, v):
+        self._set(24, 4, v)
+
+    def hash(self, v):
+        self._set(28, 4, v)
+
+    def tree_index(self, v):
+        self._set(28, 4, v)
+
+    def get_tree_index(self):
+        return int.from_bytes(self.b[28:32], "big")
+
+    def compressed(self):
+        return bytes(self.b[3:4] + self.b[8:16] + self.b[19:20] + self.b[20:32])
+
+
+def slh_f(pk_seed, adrs, m):
+    return hashlib.sha256(pk_seed + bytes(64 - SLH_N) + adrs.compressed() + m).digest()[:SLH_N]
+
+
+slh_prf = slh_f
+
+
+def slh_h(pk_seed, adrs, m):
+    return hashlib.sha512(pk_seed + bytes(128 - SLH_N) + adrs.compressed() + m).digest()[:SLH_N]
+
+
+slh_t = slh_h
+
+
+def slh_h_msg(r, pk_seed, pk_root, m):
+    inner = hashlib.sha512(r + pk_seed + pk_root + m).digest()
+    seed, out, counter = r + pk_seed + inner, b"", 0
+    while len(out) < SLH_M:
+        out += hashlib.sha512(seed + counter.to_bytes(4, "big")).digest()
+        counter += 1
+    return out[:SLH_M]
+
+
+def base_2b(x, b, out_len):
+    at, bits, total, out = 0, 0, 0, []
+    for _ in range(out_len):
+        while bits < b:
+            total = (total << 8) + x[at]
+            at += 1
+            bits += 8
+        bits -= b
+        out.append((total >> bits) % (1 << b))
+    return out
+
+
+def slh_chain(x, i, s, pk_seed, adrs):
+    for j in range(i, i + s):
+        adrs.hash(j)
+        x = slh_f(pk_seed, adrs, x)
+    return x
+
+
+def wots_pkgen(sk_seed, pk_seed, adrs):
+    sk_adrs = adrs.copy()
+    sk_adrs.type_and_clear(WOTS_PRF)
+    sk_adrs.keypair(adrs.get_keypair())
+    tmp = b""
+    for i in range(SLH_LEN):
+        sk_adrs.chain(i)
+        sk = slh_prf(pk_seed, sk_adrs, sk_seed)
+        adrs.chain(i)
+        tmp += slh_chain(sk, 0, SLH_W - 1, pk_seed, adrs)
+    pk_adrs = adrs.copy()
+    pk_adrs.type_and_clear(WOTS_PK)
+    pk_adrs.keypair(adrs.get_keypair())
+    return slh_t(pk_seed, pk_adrs, tmp)
+
+
+def xmss_node(sk_seed, i, z, pk_seed, adrs):
+    if z == 0:
+        adrs.type_and_clear(WOTS_HASH)
+        adrs.keypair(i)
+        return wots_pkgen(sk_seed, pk_seed, adrs)
+    left = xmss_node(sk_seed, 2 * i, z - 1, pk_seed, adrs)
+    right = xmss_node(sk_seed, 2 * i + 1, z - 1, pk_seed, adrs)
+    adrs.type_and_clear(TREE)
+    adrs.tree_height(z)
+    adrs.tree_index(i)
+    return slh_h(pk_seed, adrs, left + right)
+
+
+def slh_keygen_internal(sk_seed, sk_prf, pk_seed):
+    adrs = Adrs()
+    adrs.layer(SLH_D - 1)
+    return pk_seed + xmss_node(sk_seed, 0, SLH_HP, pk_seed, adrs)
+
+
+def wots_pk_from_sig(sig, m, pk_seed, adrs):
+    msg = base_2b(m, SLH_LGW, SLH_LEN1)
+    csum = sum(SLH_W - 1 - v for v in msg) << 4
+    msg += base_2b(csum.to_bytes(2, "big"), SLH_LGW, SLH_LEN2)
+    tmp = b""
+    for i in range(SLH_LEN):
+        adrs.chain(i)
+        tmp += slh_chain(sig[i * SLH_N : (i + 1) * SLH_N], msg[i], SLH_W - 1 - msg[i], pk_seed, adrs)
+    pk_adrs = adrs.copy()
+    pk_adrs.type_and_clear(WOTS_PK)
+    pk_adrs.keypair(adrs.get_keypair())
+    return slh_t(pk_seed, pk_adrs, tmp)
+
+
+def _climb(node, idx, auth, pk_seed, adrs, height):
+    for k in range(height):
+        adrs.tree_height(k + 1)
+        sibling = auth[k * SLH_N : (k + 1) * SLH_N]
+        if (idx >> k) % 2 == 0:
+            adrs.tree_index(adrs.get_tree_index() // 2)
+            node = slh_h(pk_seed, adrs, node + sibling)
+        else:
+            adrs.tree_index((adrs.get_tree_index() - 1) // 2)
+            node = slh_h(pk_seed, adrs, sibling + node)
+    return node
+
+
+def xmss_pk_from_sig(idx, sig_xmss, m, pk_seed, adrs):
+    adrs.type_and_clear(WOTS_HASH)
+    adrs.keypair(idx)
+    node = wots_pk_from_sig(sig_xmss[: SLH_LEN * SLH_N], m, pk_seed, adrs)
+    adrs.type_and_clear(TREE)
+    adrs.tree_index(idx)
+    return _climb(node, idx, sig_xmss[SLH_LEN * SLH_N :], pk_seed, adrs, SLH_HP)
+
+
+def fors_pk_from_sig(sig_fors, md, pk_seed, adrs):
+    indices = base_2b(md, SLH_A, SLH_K)
+    roots = b""
+    for i in range(SLH_K):
+        at = i * (SLH_A + 1) * SLH_N
+        sk = sig_fors[at : at + SLH_N]
+        adrs.tree_height(0)
+        adrs.tree_index(i * (1 << SLH_A) + indices[i])
+        node = slh_f(pk_seed, adrs, sk)
+        auth = sig_fors[at + SLH_N : at + (SLH_A + 1) * SLH_N]
+        roots += _climb(node, indices[i], auth, pk_seed, adrs, SLH_A)
+    pk_adrs = adrs.copy()
+    pk_adrs.type_and_clear(FORS_ROOTS)
+    pk_adrs.keypair(adrs.get_keypair())
+    return slh_t(pk_seed, pk_adrs, roots)
+
+
+def slh_verify(pk, message, context, sig):
+    """FIPS 205 slh_verify, pure form, with a context string."""
+    if len(sig) != SLH_SIG_LEN or len(pk) != 2 * SLH_N or len(context) > 255:
+        return False
+    m_prime = b"\x00" + bytes([len(context)]) + context + message
+    pk_seed, pk_root = pk[:SLH_N], pk[SLH_N:]
+    r = sig[:SLH_N]
+    fors_end = (1 + SLH_K * (1 + SLH_A)) * SLH_N
+    sig_fors, sig_ht = sig[SLH_N:fors_end], sig[fors_end:]
+    digest = slh_h_msg(r, pk_seed, pk_root, m_prime)
+    md = digest[:30]
+    idx_tree = int.from_bytes(digest[30:37], "big") % (1 << (SLH_H - SLH_HP))
+    idx_leaf = int.from_bytes(digest[37:39], "big") % (1 << SLH_HP)
+    adrs = Adrs()
+    adrs.tree(idx_tree)
+    adrs.type_and_clear(FORS_TREE)
+    adrs.keypair(idx_leaf)
+    node = fors_pk_from_sig(sig_fors, md, pk_seed, adrs)
+    layer_len = (SLH_HP + SLH_LEN) * SLH_N
+    adrs = Adrs()
+    adrs.tree(idx_tree)
+    node = xmss_pk_from_sig(idx_leaf, sig_ht[:layer_len], node, pk_seed, adrs)
+    for j in range(1, SLH_D):
+        idx_leaf = idx_tree % (1 << SLH_HP)
+        idx_tree >>= SLH_HP
+        adrs.layer(j)
+        adrs.tree(idx_tree)
+        node = xmss_pk_from_sig(
+            idx_leaf, sig_ht[j * layer_len : (j + 1) * layer_len], node, pk_seed, adrs
+        )
+    return node == pk_root
+
+
+def wots_sign(m, sk_seed, pk_seed, adrs):
+    msg = base_2b(m, SLH_LGW, SLH_LEN1)
+    csum = sum(SLH_W - 1 - v for v in msg) << 4
+    msg += base_2b(csum.to_bytes(2, "big"), SLH_LGW, SLH_LEN2)
+    sk_adrs = adrs.copy(); sk_adrs.type_and_clear(WOTS_PRF); sk_adrs.keypair(adrs.get_keypair())
+    sig = b""
+    for i in range(SLH_LEN):
+        sk_adrs.chain(i); sk = slh_prf(pk_seed, sk_adrs, sk_seed)
+        adrs.chain(i); sig += slh_chain(sk, 0, msg[i], pk_seed, adrs)
+    return sig
+
+def xmss_sign(m, sk_seed, idx, pk_seed, adrs):
+    auth = b""
+    for j in range(SLH_HP):
+        k = (idx >> j) ^ 1
+        auth += xmss_node(sk_seed, k, j, pk_seed, adrs)
+    adrs.type_and_clear(WOTS_HASH); adrs.keypair(idx)
+    return wots_sign(m, sk_seed, pk_seed, adrs) + auth
+
+def ht_sign(m, sk_seed, pk_seed, idx_tree, idx_leaf):
+    adrs = Adrs(); adrs.tree(idx_tree)
+    sig = xmss_sign(m, sk_seed, idx_leaf, pk_seed, adrs)
+    root = xmss_pk_from_sig(idx_leaf, sig, m, pk_seed, adrs)
+    out = sig
+    for j in range(1, SLH_D):
+        idx_leaf = idx_tree % (1 << SLH_HP); idx_tree >>= SLH_HP
+        adrs.layer(j); adrs.tree(idx_tree)
+        sig = xmss_sign(root, sk_seed, idx_leaf, pk_seed, adrs)
+        out += sig
+        if j < SLH_D - 1:
+            root = xmss_pk_from_sig(idx_leaf, sig, root, pk_seed, adrs)
+    return out
+
+def fors_node(sk_seed, i, z, pk_seed, adrs):
+    if z == 0:
+        sk_adrs = adrs.copy(); sk_adrs.type_and_clear(FORS_PRF); sk_adrs.keypair(adrs.get_keypair()); sk_adrs.tree_index(i)
+        sk = slh_prf(pk_seed, sk_adrs, sk_seed)
+        adrs.tree_height(0); adrs.tree_index(i)
+        return slh_f(pk_seed, adrs, sk)
+    l = fors_node(sk_seed, 2*i, z-1, pk_seed, adrs); r = fors_node(sk_seed, 2*i+1, z-1, pk_seed, adrs)
+    adrs.tree_height(z); adrs.tree_index(i)
+    return slh_h(pk_seed, adrs, l + r)
+
+def fors_sign(md, sk_seed, pk_seed, adrs):
+    indices = base_2b(md, SLH_A, SLH_K); sig = b""
+    for i in range(SLH_K):
+        sk_adrs = adrs.copy(); sk_adrs.type_and_clear(FORS_PRF); sk_adrs.keypair(adrs.get_keypair()); sk_adrs.tree_index(i*(1<<SLH_A)+indices[i])
+        sig += slh_prf(pk_seed, sk_adrs, sk_seed)
+        for j in range(SLH_A):
+            s = (indices[i] >> j) ^ 1
+            sig += fors_node(sk_seed, i*(1 << (SLH_A-j)) + s, j, pk_seed, adrs)
+    return sig
+
+def slh_sign(sk, message, context, addrnd):
+    """FIPS 205 slh_sign, pure form, hedged with `addrnd`, with a context string."""
+    sk_seed, sk_prf, pk_seed, pk_root = sk[:24], sk[24:48], sk[48:72], sk[72:]
+    mp = b"\x00" + bytes([len(context)]) + context + message
+    r = hmac.new(sk_prf, addrnd + mp, hashlib.sha512).digest()[:SLH_N]
+    digest = slh_h_msg(r, pk_seed, pk_root, mp)
+    md = digest[:30]
+    idx_tree = int.from_bytes(digest[30:37], "big") % (1 << 54)
+    idx_leaf = int.from_bytes(digest[37:39], "big") % (1 << 9)
+    adrs = Adrs(); adrs.tree(idx_tree); adrs.type_and_clear(FORS_TREE); adrs.keypair(idx_leaf)
+    sf = fors_sign(md, sk_seed, pk_seed, adrs)
+    pk_fors = fors_pk_from_sig(sf, md, pk_seed, adrs)
+    return r + sf + ht_sign(pk_fors, sk_seed, pk_seed, idx_tree, idx_leaf)
+
+
+# Vector 157's published fields, NIST ACVP-Server commit 3adf083,
+# gen-val/json-files: SLH-DSA-sigVer-FIPS205/internalProjection.json (SHA-256
+# VECTOR_157_SIG_VER_SOURCE_SHA256) test group 21 (SLH-DSA-SHA2-192s, external
+# interface, pure), tcId 288; and SLH-DSA-keyGen-FIPS205/internalProjection.json
+# (SHA-256 VECTOR_157_KEY_GEN_SOURCE_SHA256) test group 5, tcId 41. Each value is
+# the JSON field's hex as published, lowercased; `emit_recovery_and_seed_vectors`
+# pins each by its SHA-256 before it uses it.
+VECTOR_157_SIG_VER_SOURCE_SHA256 = (
+    "fc63f0985992bad1e68d24a74b3eec2b82199b4a94b06ba7195b61c44ec092d0"
+)
+VECTOR_157_KEY_GEN_SOURCE_SHA256 = (
+    "37e3005b8c9592ea602157e46eb7d9cd17d95455b9c5fc0c1a1a4726609c8592"
+)
+VECTOR_157_SIG_VER_PUBLISHED = {
+    "pk": (
+        "72c4b04645524868a874c3110cc307404b6f5370543985aad91ca74d56b75009"
+        "4f5f7c535eaae981a9835947fad02167"
+    ),
+    "sk": (
+        "6a457e0e3e954b41c7404b89e5f4906d06f6c66f8b7285c92a2f30b0a2a2fef8"
+        "f67ece0390054492ac27c59132b562c872c4b04645524868a874c3110cc30740"
+        "4b6f5370543985aad91ca74d56b750094f5f7c535eaae981a9835947fad02167"
+    ),
+    "additionalRandomness": "de9170fa358fd9fd162a5ff799577ac95ba4df22f85e98df",
+    "message": "cd",
+    "context": (
+        "aeb14975306b4dc54b8da748ba5268e08510ba5b66c9608c70140c951b683c85"
+        "d92b4d9e6f5f0ed086c6c0fae3eadd6839fa8a34e4710bfb4fb9d43e3cd38c0c"
+        "878b3398baa2db0f459f"
+    ),
+    "signature": (
+        "06ebadf0816689ed0449909802d3d3cf6b08129ec290d135df61332f166cfdf9"
+        "006af9d28eb2f618522113d45eab0a09f8f80a7d0fd53207c149f2f7a18fb488"
+        "89e3b1707f5f7add66ba58db88f6ae519121c847f30de29fab370e58fd227aac"
+        "d8c3e226a08d736b041e7a5241d9ea092e01cc909fde30347d8f929019592982"
+        "db2a7e303129b3711a9163cdefadb1c7150f1ed95a263fd7703fb1da93ebaa83"
+        "d007b364e9e396bead11f00602fc695d2056bfe85aca9d2888a42bedb00a5cd2"
+        "c4e87191cb821d6a5154704971fbd07bd128eee43eef53747e0e9a863c2ac963"
+        "50018f03ed0ce56d9e4ac5e035fe6167b29208a589690b760a1256db94f9e8c9"
+        "ba59a36728e05900739c29adb1ab53b4c6293119b773028d53fa3cd39e2df1a1"
+        "dc2a33de883d072d879c8d61d07d7bbe2d5241cb358911f32bce67021e24f044"
+        "4d6a096050c0c7624e04d3c4dc78a1180cbfca65bf3b63e6bea756a3a567fe4a"
+        "725dc1a3a44672a385edd1eaeac89e302ae3783e24534a7c04efb69ba5fdc88d"
+        "53a5ab0976b11fa965d001b49b11659d8939274ded31baa7e2610a9a1d73e734"
+        "8c24ff43f871338dc8bb9f6703f5ca4de5541dea6321ffefcd570e48a23fd527"
+        "27466625f9b8388746926f57dbc6d9f3afa391790821aacb6360df087dd3b8d4"
+        "e06cc51a05bb449ac1b8a7ef70f6adfd904d7f9316274e23590cbf1f6e192a13"
+        "f82b3e75f5fc507264c5be86d715d4938c6f4951ba477bbf40ad0385f787120c"
+        "90215fc762bade48990fad837709345a38d8c397d52773eded323a08b4110925"
+        "a6ebcf0c91f14ef5695ac56b4731dfc186db13eabb46d2e2ca8cedd7c517f0b6"
+        "243bc6091476fc1c03a9d33d8778c854a130dc542a87c41560f33bde53b5a1f0"
+        "bdc60460254f557180ea54aea1a3f94a16b777ab4fb26f64afe10482af4c4509"
+        "0ea7a661fd672f8f396023ad4a860812c57828c4d6f4fc36d900108e28be7650"
+        "964cb1099b4165d8b8fd478392ca36e225c00afe6a8f960ea218d46d46ff3112"
+        "9605516744e5410526da2851b826ce066ae2dd0ae1ea07fa0228c8f497fdd973"
+        "7da0527cab50522e7d8a9e957f24870869bd463136f54358c2ffa02d5768be8a"
+        "02683c916a89a9feb25ab926caad8d663351e4aa5649fd811bb583f9104adf68"
+        "f3d8f14f68b0472a1c6231d0d4ffbe34dfa6c18ff0d93ec406569b5998dace82"
+        "e7e55f483b24c9f7370eee97c5b94f275ad8665f9db20a6911c4ff8c732f93ba"
+        "3292340510d8af1925185f2a396f083d0e0ceebe647d3c70afdc95ef10ed982f"
+        "94a736185f8d66f415bc2e9b836070b17c42c646ec36b740cdc890a43e131423"
+        "791f02803a9ea17d87bb785fb3ac25bb3470d1f12bdf6d18a340add80e110fda"
+        "f604b09bc9dce9399e8bf19165837d01b53f7ce32644bb14312b5fadff9d2458"
+        "aa69c0b8dde3c9eaefeb2622252eb65570816cdd2bc77208a242101ac8fd3a0e"
+        "986d56d8eb6158f050cddb1b4f1cbf20a9cd59086406f84150025887a63208da"
+        "7da711563316cf3137d91771284dc7c2a968ed208663d30e17173d5d3387b105"
+        "cf596a05d910e5fca05541d3b6427902ae88bf59e0f654481308856a9ccd2087"
+        "18a9f9ac5a31d7b3c4bf23eb4179491f6148cf453605df4e13673e867ab7101a"
+        "86ec6b493c79178d85fbdbac5230b3f0b51cadf92b6516f95d6cf06a9db0e885"
+        "a6866a8796e291d32968aa111cf2fc2f5f5341a2d8702d44ca3d5d4a351bb688"
+        "74a57f4bf834eaae3fac7deba4ac0fc2a0532919089a077bd8dbc4371aa10b5c"
+        "3998665cb0c9f7435f59e79e6b4c21e10dae469ee3101306057d99e679d38943"
+        "a131e08a885cacfb896b4c29ec286dd7306b3806e9060c7964326dfd71888e3b"
+        "ce921f8ee0b64e22fc0b7ef4c13f18d842e7a684de9d05e8e33a2fd78e70d2ae"
+        "5b74e927636b6825dc1aa13c99576208f4e69cc40310854082c18df34acd6920"
+        "2e1e7f4a9e1fc7b7a99a6403f2d6d34a4e21b718655603408bcf4565a9e35c1b"
+        "57f4f84421a009aa98aa32924dc0a32dac95909370b1409db1e87c066127aefd"
+        "567dafcc448310675e8e03f8045acd7c275d9cc0ace119632fb641d17a438ae5"
+        "4bf376be425ae4540ebf367e5c8f48964cf2fdcb04984c3efca85cf3a07782fc"
+        "1191a4e77601e7762182756724f253ea2ea103c8278625e43d7da7c149858fc4"
+        "b48d44c8615ac81ea64fc7f77a18edb91073c31fa53e18322d4a24d518ad17b5"
+        "1a03cd2c3899ad9f18892e83d4103041b5bde9bc95ab89ca91e1c34b440ce419"
+        "3fb63265825146dbd1ddc74a6f3266aa58c70450933f09422ef489817d9585e4"
+        "0980ef3c85fd00a4e9eee5f5669d2002d5d777b3d34c4b4ba23b948c03b122ab"
+        "b8e471da50869ad2221883e0f9e4f7e5ee9ada9dce678e2df18f8f4e64857862"
+        "f9cd7882b94ee6ab3d3661dc930851539fdb601e7f1498bb54596368ca2db9e6"
+        "6a660a9d3a5e08be566e9a0dbc11b42a9ab87eb96f31971c2adfa05be5df9299"
+        "b1713c5c1ef6d30a882053d4c6caef991c316c0be64af8a8cfd6c002479c46c0"
+        "756b69d3370798f1746b179d059cfce8a8ec0a8dc5f36b87e91e72357859d3af"
+        "636e6fca828415b760064a06ced4bbc220b84aa067a08a8ff8cdefc3b51078d4"
+        "7c2d281b69a742f80d2a20389e03ec45e79f621c8b8bbcc59c0aaed4f2ee7d80"
+        "befaffa2447bb36e9a6f6bd76954708fcf131484825bff9cf3b2361700ed1357"
+        "5f141d8b155b5017960692a1eea074764a08db2e8352eda865705fdae521dc91"
+        "81fa37c3979bac85a2ea25c201d05bc6cc277284ddaed8194ce0cb5e63f7dd9b"
+        "2a7f23a789ec912fae7393bd7a2a6bcd4260fc27290c4a40aedbedfe95616f1e"
+        "99887c5b67aa80117411e637fd9d30e5d12f1d5ef882e7b729ba1fe56078484e"
+        "22b7aba93b33cbff290d9894b210a1361035cbdfa412c6261a1fe4829b6f8769"
+        "3e65568ff42d097789d5540ab8b657898808b0fa4a47fc24ddb35f30878636f3"
+        "cddfb5e119759c413336524d44b57b7b47b72509ab9e19d508b63eb6ee278715"
+        "040676386f22f6fd3163c8fb16656ff96f7d2ece18e52e0a79f5f99f3be3b56c"
+        "2fd3b35784c871e725c5071cbad102f58278c0e236346dcb119ff27a0489e2d8"
+        "80f28c33b53850949a5436257335b3090f6046254ba148ecbafc33633204ff8f"
+        "f061dfc17ec3df0ab14a77d4e5f02a95c631fd16aa3c339ea8dcb5498b36e131"
+        "b82f48707839c0f701e288990f3dd45a1fd2c6356b71a23a2b676b4a7f9512d7"
+        "cce461c901eb7ca30dc528bc5008d117b22a701331390b382abda0e70a5d546a"
+        "9658ed9c893d7d9d1fc09b5479a53c2a8cc11e52238c270846dacb0fdfeecd28"
+        "bd7d5d3e2bd27fd2fcadf24dad41d39ee424d0de55f4a735ed1f159c2c48d73e"
+        "06b367e2ae4d27286782980c8ab3f9a0ac618d2e96495771bec56f26d16130b9"
+        "301b962ea5f56e62e75bd483c4f84b36609dba19ae6d0b44b8a4d53b6456483a"
+        "ac29337a98ff13f1e3c0e48e2b344f6ed457b2528030a1d5478f816be54e2ea6"
+        "733f2cb6ca7ace84ac3329696a54281f83d0181c8cff080db628e59771d5b03e"
+        "1e598e5e0980e0eb1310e221ef2fed2c19117ee9ee1060f423b64bb2e01afb28"
+        "d6691b07d54bbf31d47f42c0ad85acf8a088b862a5a06f5aece7e5949fb44a19"
+        "878a299ccd14501089281e3ad0f8c4da1e3b2d81a6ef7e9b62f3b8280c7a1fbb"
+        "9342c8ca0e55644179a131e93fe003deade5269e6bcf038e7698719f63a0a6fc"
+        "189fa2fa8eae78dcbd2278d954520f31988079be62d86e2d107c4c495310d5c7"
+        "1a7753e1643b334a392ae0a84906003a7c45574b239737f81ccc5fba2c210562"
+        "8b57d7e168598a459f496785e81ef159e035f858e8005df393b5b19f31faf7fc"
+        "e2234949dfdee30ba578061f8cefdcc9b31216f85f499448cf1b9504b70bbfdb"
+        "96d661f71b8fe571b426e9c731ef797caa8c8ded20399fc2df345787bcbd6db4"
+        "8e12cb254fb78a0cf62e9cd2d3b315615330211f1f34918e3365e6a2069df74b"
+        "3da65d1b3a520ed8128774a59f23da68dffe98e96126008fa4dd4262eb1194d7"
+        "d47d4c5111f29e17259f41cf891145330acf0c8c90716b2c826b9084fb0c54a0"
+        "5f7b66f307a8d7de6ea47db785ca076835f14b2cce77fb1d50ea6816b1eee52a"
+        "902b886ae365055a344d735240ca371600d6ab72331a38f47df38bdbdfcc7cdc"
+        "9af92839b0a51ec4536c7b9e81ab2e38628ce5d7d01fdc86f7983dbf4466735e"
+        "718412ecbaea4407de55d412a69eeebb32561b323e3a96b6bfdbcad45ef4cd0c"
+        "fbd65ce2aaf2fee8498284418616b45831f7e5718b758f11c0085998fa3dbab5"
+        "16ae215f69197ce7c2f267c8342157f8ff4729b79e8f147e93dca551c54bf437"
+        "2df23f19973c84a46b4539a77cfe336a57752e26f5d2bbcd60d4785cc5b932ae"
+        "da4b74ab2c1cd0d1e22e842e619dd2c1497f0d93009f00749e775ff0f8caa82c"
+        "2093f3275276a39e22b017649182ec88f130cbb4f422c1b205ea45b4c981497d"
+        "4a1972976b0a9ce260f9eb1464a512c3323a90ad0863eee3cf28348f42b4b41f"
+        "842480d59054e331885002f26a26839d9a4064323b682b7cb2c78bab67c06999"
+        "b6fe200b9d418d91b852d4a9b550c9d74f88df2538b09b0380a72661e2b5c650"
+        "4ceebf907451735bb3f5dae53917b99674741e82b474f762579b628767a55569"
+        "e11f2a8cc9ed19985e714449dda5706b8a87d78e40a83bec6b4bce1c6f826855"
+        "de9ba8f853eb73a32b4afe76d901ea3d9ca14484527f2d07a025aa3d6669c2c2"
+        "ff765a1c3ac9ce6fba938f6f20c23267c7060a94a7420d429b136938395c52fb"
+        "c0256e9433b72f7291bc83fbe85acbc3514b8da0b3cd9e30518704b644fd4516"
+        "184646bf9f661a98ff7e1962e122959a59ce4e33833544b8674959c7de4e3b1f"
+        "c85be9db0960d291129f59cea1eca7d74c0d8d25e2aaaf30f28db5eb42d23ed7"
+        "d8985697b7e0dacd518916bbf00bdb3044fb67f75bb70a79b52cf33e586f418a"
+        "f783d50baec6e80eccfb356ac8e22207f392b66b09f246c48b0f275d11f07889"
+        "5c8407e842a2ad7bb49a4becdde461141f7f2acd4d91ea908506756a10dcef22"
+        "60373ca13f88789c7f3c1e041ae148d80256ecd96804bedfc97b974681890b24"
+        "1d9b701b0c67b64896f658bdfe9506ed02c52c7da14264b9449147e4260ab22e"
+        "265ffab1f438a58566ca549fc5e6744be291c308abcb4db6240aa1783f976c59"
+        "de806c4c14f65e28919233e22d35b17ab7a1e4c85c7f67f38ae46d931cd851d7"
+        "0e54f58cdd4a3eab53372b4fc05e552bd41f362106b69bbbd0b6232d9767fa29"
+        "86d61c983de76fa00b4aa4a0e03c7b0c38bb111e1955e0fbad81a2e5e37d4505"
+        "5084af96045689a1b77ea8c226100481eac3a5604bbced1a07a4d56b52952d37"
+        "b26c5d291639ae39d3de660077157d2a67b6417dd69cb0db7bb1059bc3aec085"
+        "9b68f131a276b4867d52b48fb67585cc5c26f61399e525c2f2b3c4625e9e94c0"
+        "645f624cff49db8ea138b56c67afdde16f65bac35b331eea783380f81d9aa091"
+        "9b6f309a5ed79268e11b485b5d3d5b69dc5036407e6870dbb47cd49b9de894bb"
+        "c93386eb35f0e19af32b374c73fb70b04283c64e0c27c996f40adaa56e337961"
+        "0ba1f6370170b7ff0ea394482302a36fcef576210ba4df9de8c67d4e467a1a8e"
+        "7599648b6edf6e6d89089ce0a8041816337f71d2c775a5659b018742042fb64f"
+        "a1cd43fdc261536989fdd5ce21f3412e2ebdfa80f4626004f384861817a1c36a"
+        "7994205655447ef33d68808946e275853e0638ef777b871e0eefc7bfbdaba684"
+        "db58311dd4642a8f9ab81512cbfa622c8b065579137f8f58570cf1dae2b9518d"
+        "5a089f1f5fbb8dc5f72252c503c229693f6c03be6a0e4d52af9d1d5d5e3a5c43"
+        "7d5209ca7519fe80664927b742d01ba9614c93a0c4f2c2a66127473f9e241abd"
+        "c79a282d8b36e30090029a36989f580958a2d2c8ef8da72ea23059db3acebb9d"
+        "b13f526c376164faa0b8cdabf8da48b4bedc8078581fac4af02313b89b47f5a7"
+        "163593462cb602f82885489b4d70a4fa46b8c53a5059f9e393a967bc7f80a080"
+        "9237b844e3f22f59b4ebe790da08b97e95a756fe7640ec51e5c35b82e8c0801e"
+        "2c040ce17a669cb726b63a09a6cba1e4724cbc3073d93ef5c21ddd039aaade8f"
+        "5d69699617265777c6ac53ffb42dbe233d1c7d0c66f65cca659f236ac98e76fd"
+        "757b0ea6a30ab739f3ebe5d6af67f8ebe037695d0e54eaed22e1fbb7dd0b3435"
+        "09e8d6dcad9dfda48f9ba9c58dfa8f9c3015ff4d64513e049cc4e0ff1a80757e"
+        "0aa91087b3d1ad2404569df94e815e6821045056a388e72dd898629d9bb50cf5"
+        "1a425b448e5ba3edb3285b22ab4f1a2cb112b5ba61a25993b5cb4319b10e7bba"
+        "4d396f19e7a670bf31a08cad44ca06bfaf31acf6e873d69d2f82eab57013b444"
+        "eabe707d1822be5f9123bf539e567b2731a2059a5b1132eb60d9555451184d1b"
+        "f9afb26cd5b75ca74f3d223384ab325b72eada8f58ce37283ec4430afbeda8f6"
+        "13f5b73ce3449920640a59059b38c7951e05a3125448427ff9012c4452fd3887"
+        "d3a892c44c31673a3db587b345cbf61315b5f227c37544bfd4934ffac35bd68d"
+        "1c6bd430f85c25e1cc97bb9632cf99aea56c6f53f0b31b5c01abbd6762e5f802"
+        "ab421481dc8ea1842333ea95b818ab68a779d6858d0cd33c75a3a99a3991b825"
+        "0c320f9174729aeb30ccd85a39da4b58da45def7034fa682ddf77d4b93b66d58"
+        "385583e479abe2a40b55fdd8ab657b7f2ab603d14da963008cc500550ca5082d"
+        "988cd58d49158e13864f8b1c562b4d70673372f346747c25af67211c60ca9c70"
+        "4d4cd6e691ac702fed398362e7b9f524095ac6cb2f192817541c1ea4f589d476"
+        "e69df35eb9f80a884d5326152fbf75dda4da405cbf7ebce823acba8e2408645a"
+        "47acd624bc304473991d997750e046563dcb43cea92cf012546b21ff572b90c1"
+        "8d5dee66dd0d6f94ab47b21b96c5f64c85a9c060198ef2bdacf757d12dab026a"
+        "d862309b7a9943795030eb626f5c296fecdba92f744632da7c7357b1e4c2753c"
+        "ad49baf9dc2476f3c760de3298cb4b46b6accafb9bbb27e81a86528176ba8fbb"
+        "91a24632f9be36b59b7c9d7698c745b1a6546c5188727010a0ce5e728f2132e8"
+        "ab01565b092fecd1be3218244a2a9d938b31684d2038861397e5d8d74f46dcb6"
+        "e2048ea3d085d73b21de1b1604f951a5601b4a2c2b17af9ccb533146d9ed1900"
+        "87da5726be1cb82a6014e8bd28e819403fb8aba5ac47ef122de345583d6591f1"
+        "bb06b8654469063a8b9d35928d882e8f42ddd24a9b467e9af110e36bc47d584e"
+        "c703709d3ee19ff04c89df1000ecef390010e449cb0c8b6514036b9551d0bc4f"
+        "5a008d641784f6fee332b13169375531601db3ab911b721f1906b50ec031220b"
+        "aceec3d35633f59c7ec571959cc6e3e382946c3aa4bdefa006aa7772307b7eaf"
+        "b96d3c82d4b188d4abd8db4e08ade4e218c488ab4c43bc8ac546ea2926fe71f6"
+        "844457060415cbd8cdaeec6d0d4b9e3493b8ed47c97ccdb5d0d7833abbdff167"
+        "f40d3129990ce29d7ed5885b235f1128c657d72534afb93c29fd562c5aea8d1c"
+        "e117075c39e6b03d25b462a0b6e616d123a6af9c5731d2d19a30302993033471"
+        "b380dabad24b77012c579e13fd3127ed513dff8161dd7446c33e7362661ed47d"
+        "441a4b5c93c8b3c9e27339fde0da851e258a84a53548977fbaa6bafd859b332a"
+        "914cc5445b80878c97f68c64e7180d903ed55b1e3eff27776cbfab0eb799f16c"
+        "a9043b9ff6434420264538a15d782f357f1c854a8d1ec78b71ec540395332692"
+        "7f212ba1c6c62c360eff696b43ca49574c2e72971fd21f9ddb1382db7630b6ff"
+        "ca8161693137e96b15d0557f493169f04bd381efce2ffec2cb6e91ee7de51cfe"
+        "2d17026fb499d0533e606e445b7381b9cfe20567a6b83605bc0103c7c99def75"
+        "cfe9baea1448db45a545d372cf66603967f21e2c803393893f32f6f4f2ae64ab"
+        "6161641ab8c1b33943e64248e41e74d9ec9407cd1fb348e4c870f31060b00ec0"
+        "4898cf0337b26b76da11f2e8b24828f63127d910c8b66fae1a75abd116033eb1"
+        "ad42cc0fe60e5155b0c87b7a6f51e04b3024e86b3417ce469b6f5bd938f078b4"
+        "d27ea20f583388ec6f88dc5842d7e2b829d7d69db03a6d7f5c4bbeba577f7270"
+        "9b4deb755716191800f75f30e04a28f56329ee593df4c73c0dffdb0ba4bbe5dd"
+        "8e6ec72a377871a0e43be335e74953fd8ac53cca69c83d9cc57d7b0a76e7e778"
+        "809c24825a2035a8872249d2580b149cb72999b53a883e5c1ac21cf8883778f5"
+        "a56b2fce896841180d9b768f0fb73bce9385968097c9f9fcbf781dad2394621e"
+        "ce13365d997b55752263a3c934394fd5a044209967b30f1848136bd08862f136"
+        "d49084342f0a8f62955622ccbd06a657e220c759afc17199f5c56ed56d39b4bc"
+        "b42923e7bc166b39eced20f4fbfe861beda807cdcf4c01cd306fe74288d87b0a"
+        "7335db21f77e36864e72680e7463265ceb3bc9c5d18442790647317b80d5b576"
+        "c27b2c012a7620e30cb3b41bc6659ba9ed762ebfd8cccfb72d87611a5b432740"
+        "8072ef39dacac89a4539eb2284d02f0d5d48280d19c91dbff67bca024121b8ec"
+        "8cdd7b78d5ae3fa6450132cf4222441dbcd5b9a7c485918fc9a17e4ceb379075"
+        "47a67b812f7fa5cfb283fbb308667898a6e02e8212a9aa1df7d9f5e04f58ac4e"
+        "d00f1d3936b15804ed526b634bf99899ce74789c781c27dba3f7a7c303f9c09f"
+        "080bfd37e525b971402d93540d2e8e2dfb4525d4ec8787255446f2bfc2f4f776"
+        "7ea5da21a16d79ca5ab1b9215b46efb46779d8f089b491b7f2b28024fbd4f959"
+        "e0750a33c03e7b19a5af3eb768721183098ea95d2c16e8c374090a64c24c129d"
+        "b715c186476d8587dac4a79e563b7f5afcb34331cbfcd42bbbb7a2c356b94fb8"
+        "bfff2b88e07a5e786667e8a912ed061b2c265eeaa63e3c7f65cfdcbe8c9d9be9"
+        "31cf47fa65b2794f8efdda7cab899513477f143a65c65fe2f373e304a4c404d6"
+        "ae2d598a0293bfad58f2814ff649d65dd4ae543e064c29138660aaa1b13bb914"
+        "91509c55d539c02443ac8bfd6cbc6609a2519d37b939359d6bb257fd2295ff73"
+        "50f7b6cc593c775b34a117dd3cea5640b4c2d1dc6b8d9cb187332f4c288de7cd"
+        "ca7fd398c384be4c66924fe32b85dc31885a5c4d1454e28bcc4925411dbbaf3a"
+        "bb5bd602a1499dd8e8d46e51e909c918eb894f44a8477b0d9aa3542ff9bbaa01"
+        "570fe2f0f1fcb1b3cdd661eaf975fd5f5fc5b5e3cc4fd2bae0411aa80ad28af3"
+        "6e9ecfbe3c38cb800dff3de967510252970f49655b13875bf15d4de93d3f9a74"
+        "08fdbb6abaed7e075704f2856d7d0f3c4709e4acc164c06f3ae391428954abf2"
+        "61f1f8b748bfb8c086e6418b3d64eec8a9f4c0e3598967f6cf3e452a2d07236a"
+        "c10c93791ccbb6eb6926c6fdb7ab427897bd17d6d7f3faad4e3fb48d31568621"
+        "9cc5b3f2c0f387ec9314b8b391464110ab67b1b0ffb74cfdefd6e311fbc62ace"
+        "7915b37b79f90e68a1d75bb6c0c6b661f4b6d5fcc6e799ea85d6227415ca086c"
+        "2d02c5898c904e27c0f11b55def01c0d5e0dfb823faf5c404efd91e2e0375bba"
+        "7570cde397308665936f418774c1c539f9d1eaa5739ff823d2ad78f499518423"
+        "ca5d1a3480c42609aeb47fcc2e114feec1c60639ad60d3d6a15e78b984302ffb"
+        "7b287fb28a2f76ea7c745f1e64f29234e94c6291820d80108791ee933c0eb9f6"
+        "9743ecbfa8198fbe83e5ed2f2760a2648783200994b3fb463b6850dde17ead87"
+        "70166260863ada49ba423e2e1905791ad2e82d17e1a378c8776def2a38ac938a"
+        "d65823d6cf9344bdb794806152ee462e62057b00c695e2c24c61b8706dfd8aad"
+        "a438f339f9dc40a6ae5ab2f3336614973cb99c5d452f2b74cf8d75ed25abfc6a"
+        "a8d27275fc99d2f4e1b473202b45670ce6cced968793e64bf23cad3b6ee22013"
+        "3d42fdef9cfe30f7f141386560f13e79e38f9a2e56e2a25839cc08ee87a9b062"
+        "63fa14a09a2ab9874cf4442fa54b1bb51a7169355c25aaa111dbd03fa0b2dffe"
+        "dba13d680a0bdd2457b2a5ff79d07e77d3d2dbd86a4cc8e88468bfe81f17c095"
+        "2214cf1d119907e7e8d030eee8467dc3b2a26aa0e74193355c4f4e4a13d95ce6"
+        "eab46e362f94430fd77563669883399ec862eced09885e39ac8bef01bbbf7f42"
+        "5acaad36732a27de3281d73267cdec3e479ec5ca7596466d4f20135adbfc2590"
+        "775bfd4b63e7465d88f5faf402e24a2d0c7cf29f9c9c68def046b61870b9fea7"
+        "f7dfa40e76743fe036ba2bd4d00dbe70003efe0fb49583b41f10db5ce49d8c0f"
+        "3974fab0197c7f45b85efc6df50a975832afed90b2b0b7824c0e58f6d2abf4d6"
+        "1e63972e1e68133f1c66b537c11a76c6e0748feb644196d3181ba0759536004c"
+        "a1d5179c0395cd65f3adfc1d0752dcf94c7eed0806e110ca7d698c5c61aba47f"
+        "73e8cf3fc5c764c4b5cf548672830c3c1e0b7a685d2c88b2fe627962cbf0a2e9"
+        "f95bf474c88483dbd7d93dc9a46406a3e239054359d453532d62e5269ebc5eff"
+        "761f54cf2bd223de0d11c1f0fef26e108c5d1017c7d3b40fcf359fc16e500231"
+        "e6bd5313b27e9ef5675b36cb2cebb58e83fcb73bc862117ee2b0ffb1abf3c944"
+        "1221f7ad96f2cb4610d4b4a8937e73f24d63e25229f6e9ad71874426f0510708"
+        "f1e125e2efc2cd0c83373523f138a05f2d0c4ee5c8bd6e4fa7f6952f6cc11bb6"
+        "88eecce09ad993a96ce80ef83b3fc0b76824c9d77f31d772edcc1a4afdcb1d8d"
+        "04785ea5b657df5253e34af67fc599d42b6533bd59ec87ac2666afd9008f5dc9"
+        "8d2b85dfa2be61dbfdf240c2b39c1a8356f5d782125d61136ec693c245b44f70"
+        "689ae76c49e1ac4a5a3a41c776a5df97c24c99ddc07f83a651e49f3435f3a131"
+        "000ba5515b6ab54c2fca13c56293dcfd2ca65de8baee47e2e90016eb4f272946"
+        "046bb3dcdbf48245f02142585f72e7a76da6329e7496bd93edbefc6c07853e78"
+        "a95db9dd120760141cf6871eabd3d1bbbf6f52dd01e7cf156d8da11cb78dc34b"
+        "a8813317ffbd0c0cef46907d0e9c393f285159344885179691cf44282e43e046"
+        "a7dade1522d6fb40244ae57be6edcce653114583021a5a66fb74e4fe5b1db45f"
+        "916036c706620b58be4299f58b30891210f64b4ef37467e850a94be76743d2ae"
+        "4367f62a0288386f071e2e7a7f5b5795996fb7dda047804da38ee088dddac308"
+        "1df8e9c1c04c48567476b2fa8777a36c34927e89704e042c4789aed7cf805c35"
+        "86463e88c05017bf8f7aac67429e98b0492fafbac518a8d0539c09d682e65717"
+        "59a539a925582215b860af490aab1d51170e5f78f70823e72e1973b8bc289402"
+        "17a50e6cdd7ebe1c56a048c0bda9708e78e053d1b7271f2e08a54284c00b0701"
+        "e92f7c47a13830341da2296871b3832e558ab949f6720c1f611f0e752e2f9d1d"
+        "d427e06fe9926caea3a5aa65eaeb2c7e83be0fcfc5b6d44c09aea347a5f0b22c"
+        "879fac4ad1ad421241a4ff2bd8675ff982030b3d1ac582119fdfa22657667402"
+        "976e39bf6d72bc86076ea1dfde55187586ea629727316a9f0525e22c7594288f"
+        "30b5a0e3613d4d88241ecb6c1ac26f2480f56331b20d3f966b2e02dfd6876d74"
+        "e6129d9d9d80265fca98a25ef14c040e3738127a4ce8d82e6ce18aea8a760653"
+        "87bfd73887e10e4ccda164e96b2eeaa66d3bccfc6db291485588c6fae67d42c3"
+        "db3a93c1a75672627ca96d0efe12463d534ebe168d37e462aa252d79f9eefc07"
+        "e11a8a01bbf8abc6bde69d1148f25f435d985089ae03c3fcd7031c91b797b3e3"
+        "38d04ab24371da6c31dde0ed33cdfa81565c6444e78a0bdd994522ed16ea6ab3"
+        "d48cf7e914740292d3d63a6023144b75812bca778207ab72e69d9d2cf11738d9"
+        "c8bdf0994e67270de8126dc5a315f044334a9a0a4043639c13ed8aa7fb5091c8"
+        "74345fa2c286b4e8837897443d1325f745e8a9c4c1b4642b6ed6ce943cedfd36"
+        "637170360fc599d7dc0a7dd7b56955f4250fb9751db26d6be22f598f16dd2131"
+        "9b530ca1edf52471c914c61ade54e747f70b8b6d51524054a4ae904a5db906a2"
+        "481e111b1a0e508c5e3d09753c23f61ce8bafec48b04c7eac3fd59713a997ac4"
+        "39454887edf32cb660eeeac5e3513a34676bbceabd714ebc9a25d07cbcc59338"
+        "08914c08cc1aee579f27e4d3e3055eaec4c052cd3d20771ce45619436f6bc2e1"
+        "1ef28f16aae06643a92cbd42f0e6f4b4e68f04e29a08d04619d808be53c8a19a"
+        "e640589f44675ec5e081224d6cb18f1f8c9cf5ded122ff88319c74b14adf0163"
+        "9260a1ce10f98636ab9e6eff4101cc3c98c3c6b4ad347e06cdcf53d673455795"
+        "03af02c80a5b3b68cf3f63e0e8043ad3f90607a28edecbefb1d8c9e405023d0e"
+        "b0ac48f504d5e2cab43c02af3e2212f98f974c0b50d541f078a3e7128a64ba47"
+        "4403a58e6678d9ffadf886f7ef99ad64cafe20c203e0dda2a1248aeb1f8d70a7"
+        "e281d314726136cedc736dcd17a0a464f0114bf70ac9a80b9a595bd7b71628af"
+        "7a39198aa8354735c8f76b35a81351d4faf21918c34b434ed8b87f90ce8000df"
+        "e5814657eb2e3924ce14b76bfc00200cb3d73fd9cc9c83baecdbfed46b6f8211"
+        "53590da45df7abbfe7e87ed8a70e55ba964921f1783b71d04520e3fff8bf00bb"
+        "ee54e05b76c5b4054d4e5c34fa20d1f4b8b147f0277ce38513508f5582d2e916"
+        "37468cffffa18736e8139521d72ff4848aa6ae4b0943ee8ae0efaa15eeadeb46"
+        "66fff15c95a068fce8b652ac81f060658d59c67c6a903903620c8f14352d69c8"
+        "df0e2b018c696521c1224851ddf896688507ef515c818da102d1110306c8690d"
+        "5ac5f62735a755bca8e1ee1670cb2f9f14bd8582d084606123830687593e00cb"
+        "82a334c5dac59161dc64c2204c2e6b9d81fedaf0880832524f48b276e29f5430"
+        "c87aa35d4ab7031fa66e985252e0ef13f63ec1f3bc40827385e3156f6d647f94"
+        "59790e2800005f62aa63149ef42ffbff2a82bcbebc512ce1838311e05d5eed2f"
+        "39529040f69d45c7633707caf125736a0ac3934ac974ac3c6267e4f4be835feb"
+        "6ab698d3192fb78c14bfd0300b5a05714c88a4af9e971fb3de80d59cddcbb5f8"
+        "0622bbf19c5a848c1bdfb4e6e59d00ab8317f81dec7509e70b32a58e11d16d61"
+        "e71776142eb3bab6f5331703dd01292a7be70a4e7a7e232a6f025bb16df2218c"
+        "7655e55414ad179a2cc67f7c5acfa1154e383d4efcded69421bb5ee07a3b19ca"
+        "050c352681e212a93cbbd62660209f307c1d754b908e2ca3774825e80babece6"
+        "65d1b0f63b40cfa1d1e26ceb8ef3fccf0c161ef705a0d493d2f0cb9806f1707c"
+        "c37c7add668044819419df6a9a928f347597462064db9a2a8dfeaa36ace1c19b"
+        "175724992705bf333b5d86a89dd1b3118792defc7e778b756f8d0a708fa47572"
+        "ad789ddf6059567733e3bec053c926c524897ca09097e8686f3df77118237450"
+        "ce3ab1aa6f7290d64898f0dc100d8d0d17e3103490cedb0d1d1e7b6c3dde3c11"
+        "56d60902cbc15a93e30209eb10844472f5c9913e1cd78e14978e0b6a77c66b68"
+        "c821c54bda0e032d54a5ff9b0f03b1def4bf1d29f51039ac3b34502770d1ab4c"
+        "db3f6fab2bd9f4b9eeac2d54b1b534302c1e66db7ea381e6ed9c88ae560031cf"
+        "bac45ec7b47307f0d0a1d9f433da36ab33f835b458982f83ae93a47cbfc3d4cc"
+        "d3ef63e287ba22b257b5030a99fc70748a40babecf701f93f3594193d5130337"
+        "bea22ba40e62a0f6fdaf68d0a9b1910f535c9377dcbd61b76ca788bab43d696d"
+        "5f52e61be61b6b35ddf3534cde0924f6e83ad09ad324e65d335d9631c24a29b6"
+        "897be2baadb715f011503c47228d280137a1e5abb7fbf1cf39426fa3944d7ffa"
+        "0a8fd1de106e2ea797c601a7b594ccfd4eb5c1073acd171d73beb0894ec43081"
+        "4366acd8f2a45eb933cd36aa9a5dee115a893f44860275cea350c7b15dd58c85"
+        "aea1129326b1607d0ea368a1c37c9630f492302a4e8cef356db18e758b44801d"
+        "ae8b708413eee88693b6aa662956a48b452ffdbcae78d1aba06e172c03e7d749"
+        "c4cc9523b3849d30f26d258bb7f5c13cd5652d74dfacb8e063a9cd77df8c260b"
+        "1d860a9de999def020452bd25f5e5a9834ee157e9b6c6aeb00d59b09fae216a3"
+        "bae1332ad93544bde0e05d3d33e8b9b970321ee61121a7fafc7e6e1d87cad196"
+        "87ee6f1719a793c9c061de1a8b197a1f8f54bcadc315e84997a3a13b0f41dc29"
+        "de181e7878c6a663df66ac534382dd2cac7796f1787ea1b4a9d70fe399d6ea48"
+        "0ca3ba9c24952355e564750add14e1e450b5ff4048753e6b64857e17b9479ef0"
+        "82a4509b7a8062d754d0a12daede6a72de6480c3ae2a6a9e92dbd9a5e4b934af"
+        "5ee244c1708002daa57c41d1007f58d786ed7897d2ddbbb5f3ac48c6fb8a71e0"
+        "06113edb40d2cb1b1a650950d302730734d558a7332af769685af62c0f3bf60c"
+        "188ea598f4bd2e53ed552e2d4e7ad913d8a3158b664243162110dde32b4e60df"
+        "b0055d4df1b53edc7ee4148893be587bdbaa45e552dac2697182c183e24a934a"
+        "4f0d6f2e2af903c069f3cbf2efeb8ed5ab843bec942a721c70b4b8a155f9cde7"
+        "404baaa41542fe71b8fc6a93d71b2b3266bc753372cfad5e7ef255ab292f957f"
+        "7f28f9888042782781ea10b5036d44ed06440113ad47eeced2a1a630a542e5e8"
+        "e6326b0ae95c8ee6bcf7340e16c10a4d1a23368358c06982457c55c12d123abb"
+        "c922ec6381d1f3ada7c5e00873074c59970ba31aab905f27b17484a27dbe1f1d"
+        "e8ec1386688bb8be8f8037ae6271f7500c0eee481ec36181cb2b11b1a29afb1d"
+        "0e6faaa7d202592bf593f75c2e42a77d47a275667f2d3dd9f6fa20720e475f4f"
+        "f0952ee324ff518d966dc7525cef25cf81d9b54efb09133320a0e986d969413b"
+        "57b3931ef783b246a76c5e3f48add886e77d79da86d67a0fb4a092de9cb04e4d"
+        "db021f6697eebe39e77d7e3f891f356e1bd630e3e35737864da3b597c45d0c81"
+        "10b8a2e00c3744e456206c78f8e0ac3a5da63237521314e06b13a67d03882d1b"
+        "37626f1e6c0ccd4362f343e2b4398b49dbddf7332599701382f651328988a7f2"
+        "0c2bc470f1d94ce75892ec0825eca20cff832b5b9bb54f850ad6ba707831af07"
+        "2b00dc97a70d5c7289d6522ead816b6b8b17f3b05ad5577d04ccdfbfca93fe78"
+        "cd958b5e810b1cf15704c1474ad9113be22a9291950676f187b0f1fa66023519"
+        "af3403f3844708a1bebf3561aaa84aa9eadec3f59d4d9d15ab17e44a345f6bdc"
+        "12f86f5b41c8a8c5fdcb1b6f469355df8128ed6a82550ef345b0ac46047deb33"
+        "9547b15f1182b711eab7abdcc741faefedf82898c5fdb414b4f0fcfbff0889c3"
+        "5b3f93fa4440f53bef6e4f2ae382b743b97d56c49d2efd64eb3396e92390c253"
+        "5d94b9dd4382ebdc47ef1ded81bfb2b8368dfbca0b0295f5ca92322541299440"
+        "c97317c6728b5a7fbbb57c3165e35462dfe91c1c82f04faf5d0b6e4613eb7af8"
+        "7e71f146c3614f79173c4543d3d5e127be0b0b50851957f1ff984f2a881aeef6"
+        "945c67430e0540b8b14d0cf4f5854d0713de9922c1e7009434f5631fba4c9efd"
+        "2b22a0820135ffcd7883b714a2bb8387091445ddbd3b55226b2a96e166b3da5a"
+        "3798cb0f10c3117f0d7d1fb671b4c42691e29ac242f46740d7365ef756e7f595"
+        "d3db1e9b2486e01a6b4a9ac4df07d29c5221800c6a85c0b14bb8e5bbf3372158"
+        "6ed3bd7a98699bf64ef3d34b985c7c179791aa40b925339fb725f2dd10974820"
+        "356ce32e29ca387d445c65125a61e295243ce92777e7972f33576fe02fb204be"
+        "3e1ef74eebf66fb74eb2e851c4c2090291ab8e8c0a3bbf0ea1241fabaa2f1764"
+        "94c44731b1f25a21bacfff941ce4d926f69a88fb35728c899f5eebfc23706a8e"
+        "58c45feb7a2ee9d736ab77e9620a031a53388db3a0e4db4c0ff337f701665658"
+        "348987a6b6407c17ce378729726fba7b66f408afdc58d2b287ed8aad157fe5c9"
+        "3482f1a7c1e4f142e46bba6b9496c146f21dfc31bcdc165c5098f0f52b15b4d9"
+        "77a43182a5b32763d767018f4d45ca40a11b91208d81ed2fc2cc9dc5a7fcbc7d"
+        "005e6307753faea197827e2f4a9bba301f4d429f7143ff20c7d9f6db49c18cd6"
+        "ae447ac620dc39be581fa128a5d04e0596d2031bc54f5e2f6da17d7530d83725"
+        "523274b3189f92438db0e7ef28b5605cd950a25ba359d088b5aa28a7a11c3d21"
+        "579de0224973513ffd7f9ee380bc263bdfcbd79eba309cf6c1ad9e6c0649b2fe"
+        "049147eac3f2221a9e0f725e23f91f762cec365048c8e7bc2bb6a7f51a8a13e3"
+        "2465d50614bb1a888010ec86f712ee4e4fe0fb82703f973dc924149fbce43b5f"
+        "fbba72a2de9d032b6a15c35906b0674544a95997bb75a577c372726d9bfac44e"
+        "d5f8b8df297467a44b4f5f262b54be8f81f61793b792bbe3f72ad3d7f3b99b31"
+        "24e52df1728d6920a72c73e09f4dadb601b747e63a8ba0e64da72c888d302724"
+        "9b445676b6933c983639d6228b6053d4c8c44206160e9b9c9bd146f75539cc29"
+        "e495b89517828711aa798a2d4ab19d9e3bfe9f2c2d0b281d66778f913db4485d"
+        "592fe99fae6106c161d9aa09a8e84b1af0dcb99f14b2d90184f65dc3a2996460"
+        "1c09c61cfa426e8a14f741cad216b6d004459c63cbd64170072b638ed2f4eee4"
+        "dcef291adaa0e1cdfcc9f6df87207ed6fe16223f41b167ba06142c3f0260075a"
+        "1ee7e87d9faba9a7793de057913241ac39b47ae490698c0f232926df2adaa805"
+        "3e3ac9a55ec571771b30ecd4582ed26f2b61e0fde58484628af1e9f3ac02a618"
+        "0a10c765c48311c058c2ba54cad30ffa2d38680659ee9b3e71ca6ca62f16e8e1"
+        "ab3ed84eccf278d68ba0bfe770c10580f92d8e7a83f343c1928d6ac58d0a2a0c"
+        "b19c1354cba2baf42def95dcf22f4584082148542e32c2ebc176fbecf754c2a5"
+        "e83eb75df267de38656dab38a8f70360187342e46c7875572c8ce0cf77bc534f"
+        "74d27af1862dfe3462ba32fd38d61be74e530d66bdcce19c4efef9b295ea31c0"
+        "c2e5df26613c3348611ad5b5b563bbe0a0837edd5b1dcccc1e92350850bd07f8"
+        "dfc32a74b5e636a27d231312f1cb2da532686757b100ac3117d18cbb68ac2335"
+        "1bfda169de3aa5b3683830cec2a01e4b196bb1a5104bdbe90d62a7219d35c2f4"
+        "0521ca925b5fe2c9226acdfded8623e955719ab4a139235284620596356abf47"
+        "6baa639ba5ba160ddb88be23600d6ccfb3122b2b1101d4705e7c639aa5d035ff"
+        "53778ec3c23c38c63a703de172a2116a4e186a2c347d3689d473c6d8347a4c97"
+        "08c154f109c746fab105db5955e1a1d2aea4187309ca0bdf494ab9128748ba67"
+        "3bf23b84ebbdd9c5d3c89ad68bd2d9367b2d0ffe897271c2ece50d9837054221"
+        "1670bd1340b7b8006a0e88ad30a2a312aa85bf3372291e2770ac0458695a810d"
+        "d398156b4ed684ef60b6c553ce7da0f2723c33d1036a5dcd944dfb30f2c07305"
+        "532583173f044a2e0d4fa766cd2a6d7541955db4f872581bab8353bc48953939"
+        "790bcb80e6be0d5c105637e5049b809880bf21babf29ae51b89c8bb6459ed9c6"
+        "4fba614a4177aefdf061b813bde86cb1a3ab6cdfa1ca54bf5070883e95af617c"
+        "c042f304e37679073f324bf61bc2f4b99b4f3e5271311af9b49ea1b94907deb2"
+        "65c94036af92c1155f435937bc894de75319a4950f0fae85871dd2d0bc54b7c1"
+        "16cfe0223d65a4a7f8083a65b6b9964a31c1c985dab1bce47399b6365ad37a16"
+        "dc24cf7581080b42ebea96f53b1ab9685cccfe38376a49f80a4f657ad9e5fe85"
+        "1ae18101693c27b7e60dcf9df280ed26875f5a37081a0de21b4227d240b5245b"
+        "25bd2ccc92a25cb6892b120e0d99315df1f187e6148359b04125c71f197a3d2c"
+        "6ab8bc4f75b6274789c4125534a8bbf710bc22a16decc09797a1753a80b9d9b9"
+        "3469d33d4c422370cfb8b82fad02df01ebe331db9c1fe49e7887a4e0ac451d15"
+        "c2476271b4ab30f4910639bc0cbc027ab11d81f536fbc0e2b5dd40f899c5883b"
+        "cbd2fd7a2b59ebb1e1f9b39c0ec8e9f66ef15ffd42a12892296de1fbecbf2e99"
+        "dc384b76173eb766979325a503ae0f91aeb87adedbe629733b35d0898394f646"
+        "20e9f1080c243ca724eec24ee946ab5317e85e11c45be48cc366df7cabb8ab52"
+        "7fc8057ea1e27c2fba24333bb9718d8225e5a31320c7b27c1fef2531dff56978"
+        "e3fd8f6a40c0bcabf6be45c034fe426f0f9223cc8dd9709ab6587d6c4f32ac74"
+        "6cb74b1406ac724ccb803ac6cdf23c779defda97abc6619f0a9757aee5304456"
+        "d8e7faa470df0d703e6d7427185b47aec091ce5e0b2026fdb37ab1b5ec5d3a0b"
+        "240766f28d6bfad302799e21b7cd423936de4aff7487e791181015e9a04e82ee"
+        "d14a8f028d9d16bc446c3442fa78f39ce1686b1e19e4a0480f227c844ad7ce7a"
+        "40185f44de4b779dee36f47c6ed77991f1489b2be1a81b073428f943193b2468"
+        "fa25ec5da22a18636a205d7c2b8f1babdddd560fb0e35154a98cb2903adc3a93"
+        "6967ce72c9d251a375d4324572f8341fa4f022111c344df5e4ccad436c6d5217"
+        "60a38e97ae7142c788228877b3b2f595ab2c713712f5cc2c81c6522d0a4cc56e"
+        "ae86b299ec1949ecb52972d98aaa3377c69b827ac2772a33e8b1749b9fd8936e"
+        "af008b08312342f02990b9644c14ec60ef5c2703546398c0e2e8214195c630a7"
+        "9c09a1589ac6c30577ec12ac93110c1b1fd1306d0390dabec31b904e7fe82812"
+        "9fd506713b19e43519d8d27507bd786ba30844a0c9bf3e1998308d20553c7844"
+        "e5f51a5bc38a8c66a6253cd67e8bf8544df650207c0ce2806b78b0edd97fb561"
+        "afa16cc9ba12b78b7257f6f280e0870756aadbb15b1e2bbd35e47edd87b16d26"
+        "2d386c4a4230a63f8e4ee71cb50ff397dfcda45e682fdc60e9a872bd60b44eb1"
+        "d2db54636cbde87bfba4b549d6e01abd337947f019253ddc42946e69adbe1c1d"
+        "0ee8a10a5c6159cf62432bfda6c75b220975c16a60b86980777608d30641e587"
+        "8534d58f28ebc6731e568d3feb0981a0bd73461b197ccd87a931ce84c8272ff6"
+        "8786504004d838931ecb8b1755d7fad74f0807a0db648c7a818d8eb8f985a44f"
+        "af55b0b3906f483d96996f06908f485790d2acbdfac87f9b3ef199f51a5b54bc"
+        "b2a1fae4804018ebf1e09662f37f434e953779c579f5378a373e8c579b3527fc"
+        "49cf63d35a9c16519e54a8b4057c42f4c10f6fe67e872d87f4dc1c5755b5cebe"
+        "dab170a6ed6f10ecc61d22aacf6e016efe758f7ecf3f141158ff659631c3bf7e"
+        "f68f22dc940c4431d2a0ce0a533bb0aee8285071da6f09fa9080a422bcb0d079"
+        "f6e913ae9989409ec5f664b188ab968b22c40abe8a4d295b80cccd94165dafdd"
+        "d2bf3a2a30a3f030d248cf9367895f447565a50ea29252617a599dfa2a097082"
+        "b254b96a9d4fd64f2669bbf995aa44df32971c6b8e100dd520e5f26daf6f137a"
+        "6a824abb2fc6b87b177a791563798b819ff18ab25db7e12f9a4e3d99fa63e898"
+        "5f2930c34e3171b665c0aa454eb8e5f0bcfb50ec97d54248adb703728689348f"
+        "d96f0e30b1d210d05206daf52134dc1d4da0175c4cb4a5f9ac0f3df712bfcbe0"
+        "ddb6152b3b2c7b73924a21f597033eb7f3cc1767cdfd8dac02ae2ac4ce0d4daf"
+        "7c11cb0d27f8ed0f4490c2c04c849cb2e3b4572044e4d3611ccf6027e5da4778"
+        "eef8f89852594753dddf2bd2d83da8f416456b43bad0136195cbd2c0130f3aa2"
+        "7f744f3909775fa9f4e545d7948dd00894f3dc3c230104765261852c0c633c2d"
+        "1285873ddcf58cef9a4db416af3ae12e7188ad93f998c624cee41d8518b3b002"
+        "b3cae4b222066019af09eb8416874c7b0e4e81243225603a2d08b418d3f91835"
+        "ae987a7e0357d2278cfa563e8ca68ae303f6bed995e0f7343bf498fdcbe91ea1"
+        "211499a3e38a6469bdd0a024d787eb296c1959132007cac39274276a00dab8f9"
+        "c8fa28de72f5d3ebd909e964fe215810aea8ee8aa910c2fde8c9e156c8c7e7c3"
+        "714113032c87362d46dbe25a6fd95cf08f230531a9b6aeb7b346cbd462ee7355"
+        "99390ee8a9d52fc26f754327339db69b57a2545c6d164c667e5a3cf4b7d653a3"
+        "9ee9c9d668a62894c35847e7dcfcaa15b9a091cf7222606169e3b9e9890243d0"
+        "5c3a3002d9a72b29c911ef3b293114de8da2c59c93938a9113a34d5d583dd8db"
+        "9c9661adb36ecbc4fe838ef4d84e598a1b730bedc8ddac46dd8eebbd70e68d07"
+        "5b82b87db5c3c2c73dbf75e994878c013445bcb34864da2eaf4d51d5c6c6e74a"
+        "b1e24d928dfee9d9c451b7b338b15023407c832b443e5553e9b98fa997c1686b"
+        "6c8427848fea67b2e306a4ba1d4c9a81b77737b609724893d7b72a426464f1c4"
+        "aeff85b96027caea5b8f34bf762571260ae437c5aaa15d9b21bb8dcba7fc7b0b"
+        "743e1655568b56295a381d6b386397d80f8642dff1534274b107453bcde5fc36"
+        "7b746e89de2535998d5c4414cf7c9c44b67eaa2c0ca25dd5ec21f264c4ef4baf"
+        "00ea0f91f735ce2c0802829de2a770f1b92e1aabd7edc0d04610413da4f6a814"
+        "e3a14e94e8f7b0626a491826e17317ac14449b3764a570016ae955f912b83139"
+        "8c72724c60438de2f8f06451af2986935c7f6d60e427a240e209fe31ec4411fe"
+        "d4bcaa705d995790bcce5143824f954c8053081b50501672b535fe7fecdd1a17"
+        "8c3f02fe19b7db140eddb216fbd9fc97c5dcd25d00c4a0f97d1ad8dc1152775a"
+        "8d6e49d722ecc4d8e1df5c2786ff9fae841fc97beb013e69443dd2833438bc89"
+        "c4dae39a9300c97cd00ae27c6eb1a6a474cd559ed03624a2a0dcc7cdbe480bbc"
+        "e0ed9eb5b375df8e9afc666334e7e1ed4ae6975b70e7393d77190c71590573c6"
+        "5a7ea561d1e4d575d2c97780dee55b2608d1d79d9890c9cbf39abb3c8fc2b68b"
+        "e71e8fda982ca3ac0146d315cdb0eef6fe95f104f64163d800245a0f1f8508ae"
+        "b1b249a988889d8058d03bc13e81d37801d9a301cc3352d8d3ecea5a24ecd75a"
+        "9f92a687dbdadd794d95f5f21ec9c114f6e42edd0377236a71187e3e1634d3a5"
+        "ef5746de6e8583b7e5740d528ce49ba0844c3275f410d06918242633ed630aef"
+        "4e83c5dca6684473c675ad44e678291cdbaa2660765b2f07f121d0ad8c1c722e"
+        "de10e213198998672338920b6f0dc47c622949a9ecbfcba7f491cac6a1660010"
+        "6d7e2f4a1d325a323ec35eb10fe41eceb713a2b0f23c7bfe91170c4053533053"
+        "2093f87129c984417a5c1c4bf8601617e4ba32771d1a73577f9c9be047d527a9"
+        "ae891dd1e74955993b82cb6f576d52486225bee4c94fbf1047b44951eb206e03"
+        "61343e6cb7bbf55b34ed908f2a237b4b0821f8d7f7c9bc5c6acbce36e0418056"
+        "7c97d95545cf907e1776cd73d82e94ee65388b0ea04069fadaa3c9153893d730"
+        "bf154c4d3a82a1f70155dcd985af026b7d4c49472a22c45a6761eb2da89300bb"
+        "4a051a7f16ad44a71ef3afbbb58bcb1f6fe43a4141036b0188aec52dc2e4effd"
+        "59c4e8ec4da12d64a38e81adfbcde821f13140db4c500fb6fd38b190ac59b205"
+        "c3c0dbfb08754516f47664d2a47d10edc24a86d25f7964e88c602e680d3cad7f"
+        "e99ce0107c0424bb839d67c4cb0a7439d62b7df1220c72be5f6324a2be74af9f"
+        "4210bba4baf37a184c8bc52402b4f075837fca3c737f063877d61129102742d7"
+        "710043dd2787ca9b456e90aa82dbd9e6fb3ee45b29f146db966b61e0aa5ea19a"
+        "927b9a597952ddb24f0dc9d9f0fdcc3fd461df67344c2eb3240dc1b04e15e3dc"
+        "fe03cb99690a78b786ad3bb48e1520da4ffb3e4596ea83583970a4a3a9e8fdf6"
+        "cd39b2fe000417147fb0b19cf391f86ba180ef81a902aaaae8d0fe84a6987a0e"
+        "439c88e958ae1977d794f5c9e67872165e6ac91ab7a3018993b16f91f8c1461e"
+        "d1043d08a99f01b1f7de70d186f0d4ba6f18bcfbefcb7d4d799b0ca8528dd456"
+        "8cceea8a139604804f4e3981b28595a0f0bb7ce30d03abcb5c16842a63fbfe4f"
+        "5319be90ca3e165553e9b5d91f1ea7e8b2ec9acafe7b327b495863a41f696962"
+        "c80ff4755e2510edc2e47e530e774e800f9f17d0a93324b30dc83c06f24d78a0"
+        "e48a74119045857121f109412db7770697e828a8e324c2e65252d31533a3bdec"
+        "870aec8f1c10fc7fb31c52e0382886f55ec0b8f8152686fa3efef29e8b41fb1c"
+        "4b89727157e280f379c93950546b5e482158515c82f458a1fa0c436e8d533def"
+        "03707d25f4db6937a82b257ceda7c7ba73713d62ddb26d27092e502047018322"
+        "22ae81b68f425441101bc3c674430eb79bf0a07b0d0bf726716a5943eaf107e5"
+        "a61e4e2798d8ae6d10ae00932209be76d7c7f4e29812721283782317ee12c44a"
+        "92ebaf5631f6375ab834332b2fd505b94581369da8934dba4da8a292d670b795"
+        "387d5b3c76d4ca5491746e15c2c62cd8de8db8bb362b5b67c0e53842923dc17d"
+        "5cf013b296eb5856c2f91ee8e920273f31ca23958a2849c1c516f9f52ad1c4b6"
+        "320d4760730bc9fe278c4e45422acb44c60a22eac20094457009bfaef30aad40"
+        "e30a12480097bd435c2611671b863ad24631b4f56eca660ac435555cdcb90585"
+        "ef90d17968f2a82ce5b899a4d86f4b57744314326a62fc16b7419706ba795034"
+        "ef5170470b44aa5a9b8d4291e356709de99ee4e0e7e202294abea1ee25a961b7"
+        "e4b160c68f4008bfc95223135a7dc87f42ade0bd803332f01891d3df4d9707fd"
+        "6af0af2e71f2504235b536ce7170ba285fd2a4c1373804e7167e97047ef3283c"
+    ),
+}
+VECTOR_157_KEY_GEN_PUBLISHED = {
+    "skSeed": "d08bb6f89d7de5cd278a63db307e7b1e03b451581f4c96d2",
+    "skPrf": "fc2a0a9952b69f67b0d6f36f9ffb7b187b5950b1a717c96c",
+    "pkSeed": "dab8eb6860170221ce520c3a8eb37b0b1c5a2dc4af309f50",
+    "pk": (
+        "dab8eb6860170221ce520c3a8eb37b0b1c5a2dc4af309f50895b8a319ca3fa02"
+        "6cd4d8a1f17f91746c32f85522bcba51"
+    ),
+}
+
+# The seeds of Vectors 158 and 159 (§9.5 "Keys from seeds").
+VECTOR_158_SEED = bytes(range(0x20))
+VECTOR_159_SEED = bytes(range(0x20, 0x40))
+
+
+def hkdf_sha384(ikm: bytes, info: bytes, length: int) -> bytes:
+    """HKDF-SHA384 (RFC 5869) with an empty salt (§9.5 "Keys from seeds")."""
+    return hkdf_sha384_expand(hkdf_sha384_extract(b"", ikm), info, length)
+
+
+def key_id(algorithm: int, public_key: bytes) -> bytes:
+    """`SHA-256("SCP-KEY-ID-V1:" ‖ BE8(key_algorithm) ‖ public_key)` (§9.5)."""
+    return hashlib.sha256(b"SCP-KEY-ID-V1:" + bytes([algorithm]) + public_key).digest()
+
+
+KEY_ALGORITHM_COMPOSITE = 0x01
+KEY_ALGORITHM_SLH_DSA = 0x02
+
+
+def emit_recovery_and_seed_vectors() -> None:
+    """Vectors 157 to 161 (§25.44).
+
+    Vector 157 is NIST's ACVP SLH-DSA-SHA2-192s vector. This holds its
+    published fields, pinned by the SHA-256 values spec 25 prints, recomputes
+    the key-generation case's `pk` with `slh_keygen_internal`, reproduces the
+    signature-verification case's signature from its `sk` and `addrnd` with
+    `slh_sign` and verifies it with `slh_verify`, all written here against FIPS
+    205, and checks that the verification fails once one byte of the message,
+    the context, the public key or the signature changes.
+    Vectors 158 and 159 derive a composite key and a recovery key from a
+    32-byte seed under §9.5 "Keys from seeds": HKDF-SHA384, the FIPS 186-5
+    A.2.1 reduction, ML-DSA-87 `KeyGen_internal` (FIPS 204, written here and
+    checked against Vector 153's `pk`), the P-384 point, and
+    `slh_keygen_internal`. Vector 160 is the `key_id` of each, and Vector 161
+    the signature field that holds Vector 153's low-`s` signature under its
+    context."""
+    section("§25.44 Vector 157 ACVP SLH-DSA-SHA2-192s")
+    emit_hex("vector_157.sig_ver_source_sha256", bytes.fromhex(VECTOR_157_SIG_VER_SOURCE_SHA256))
+    emit_hex("vector_157.key_gen_source_sha256", bytes.fromhex(VECTOR_157_KEY_GEN_SOURCE_SHA256))
+    kg = VECTOR_157_KEY_GEN_PUBLISHED
+    sk_seed = published_field(
+        kg, "skSeed", "e16096b6973e6c64f6792f6f69e221a218248cedb3d263db7ac440b5d09fb87a", False
+    )
+    sk_prf = published_field(
+        kg, "skPrf", "5382308bde296392c2f0c6cd78461e13c3aa48e43dd08bb738518683f82bd2af", False
+    )
+    pk_seed = published_field(
+        kg, "pkSeed", "8c5dcc75e6c2187e692d687d792d5572f433445b55c7b1d6fe924c4434a0f225", False
+    )
+    kg_pk = published_field(
+        kg, "pk", "4f098a0fda9f704d863187283c0cab47899759fec0a4d5cd049abbdda9e15f47", False
+    )
+    assert slh_keygen_internal(sk_seed, sk_prf, pk_seed) == kg_pk, "keyGen tcId 41 differs"
+    emit_hex("vector_157.key_gen.sk_seed", sk_seed)
+    emit_hex("vector_157.key_gen.sk_prf", sk_prf)
+    emit_hex("vector_157.key_gen.pk_seed", pk_seed)
+    emit_hex("vector_157.key_gen.pk", kg_pk)
+    sv = VECTOR_157_SIG_VER_PUBLISHED
+    pk = published_field(
+        sv, "pk", "b3dbeea4d5f3f51f7bbeb3921983c5efcd53af4fcc9b8cd264f85f3399da7a6e", False
+    )
+    sk = published_field(
+        sv, "sk", "79eadf82ff2525bbf8526241bf81e4e498936d2f3cb3cc1f801a4cb9f85f9ece", False
+    )
+    addrnd = published_field(
+        sv,
+        "additionalRandomness",
+        "a4498b9f97b255801263ddb7cd20ca37058a37672459d7c9840d179dcba8700d",
+        False,
+    )
+    message = published_field(
+        sv, "message", "9a7b7b3a5d50781b4f4768cd7ce223168f6b449b78ad6ac594db5788c3b805d1", False
+    )
+    context = published_field(
+        sv, "context", "979fe0f9a9219a7b329199a91a9d50a9a3a2bf9cdba2b31a503b7922b39e5593", False
+    )
+    signature = published_field(
+        sv, "signature", "183f88870b5a453eb1a82ab60955e1ae170fddc2df302b5217cc3c78f38ff066", False
+    )
+    assert (len(pk), len(sk), len(addrnd), len(message), len(context), len(signature)) == (
+        48, 96, 24, 1, 74, 16224
+    )
+    assert sk[48:] == pk, "sk does not end with pk"
+    assert slh_keygen_internal(sk[:24], sk[24:48], sk[48:72]) == pk, "sk does not derive pk"
+    assert slh_verify(pk, message, context, signature), "the published signature fails"
+    assert slh_sign(sk, message, context, addrnd) == signature, "slh_sign misses the signature"
+    for name, (m, c, p, s) in {
+        "message": (bytes([message[0] ^ 1]), context, pk, signature),
+        "context": (message, bytes([context[0] ^ 1]) + context[1:], pk, signature),
+        "public key": (message, context, bytes([pk[0] ^ 1]) + pk[1:], signature),
+        "signature": (message, context, pk, signature[:-1] + bytes([signature[-1] ^ 1])),
+    }.items():
+        assert not slh_verify(p, m, c, s), f"a changed {name} still verifies"
+    emit_hex("vector_157.sig_ver.pk", pk)
+    emit_hex("vector_157.sig_ver.sk", sk)
+    emit_hex("vector_157.sig_ver.additional_randomness", addrnd)
+    emit_hex("vector_157.sig_ver.message", message)
+    emit_hex("vector_157.sig_ver.context", context)
+    emit_hex("vector_157.sig_ver.signature", signature)
+    emit_hex("vector_157.sig_ver.signature_sha256", hashlib.sha256(signature).digest())
+
+    section("§25.44 Vector 158 composite key from a seed")
+    published_153 = VECTOR_153_PUBLISHED
+    pk_153 = base64.b64decode(published_153["pk"], validate=True)
+    sk_153 = base64.b64decode(published_153["sk"], validate=True)
+    assert mldsa87_public_key(sk_153[:32]) == pk_153[:2592], "ML-DSA-87 KeyGen misses Vector 153"
+    assert p384_public(int.from_bytes(sk_153[39:87], "big")) == pk_153[2592:], "P-384 misses 153"
+    seed = VECTOR_158_SEED
+    mldsa_seed = hkdf_sha384(seed, b"SCP-COMPOSITE-MLDSA87-SEED-V1", 32)
+    p384_input = hkdf_sha384(seed, b"SCP-COMPOSITE-P384-SCALAR-V1", 56)
+    d = (int.from_bytes(p384_input, "big") % (P384_N - 1)) + 1
+    composite_pk = mldsa87_public_key(mldsa_seed) + p384_public(d)
+    assert len(composite_pk) == 2689
+    emit_hex("vector_158.seed", seed)
+    emit_hex("vector_158.mldsa_seed", mldsa_seed)
+    emit_hex("vector_158.p384_input", p384_input)
+    emit_hex("vector_158.d", d.to_bytes(48, "big"))
+    emit_hex("vector_158.p384_point", composite_pk[2592:])
+    emit_hex("vector_158.p384_point_sha256", hashlib.sha256(composite_pk[2592:]).digest())
+    emit_hex("vector_158.public_key", composite_pk)
+    emit_hex("vector_158.public_key_sha256", hashlib.sha256(composite_pk).digest())
+
+    section("§25.44 Vector 159 recovery key from a seed")
+    seed = VECTOR_159_SEED
+    okm = hkdf_sha384(seed, b"SCP-RECOVERY-SLHDSA192S-SEED-V1", 72)
+    recovery_pk = slh_keygen_internal(okm[:24], okm[24:48], okm[48:])
+    assert recovery_pk[:24] == okm[48:]
+    emit_hex("vector_159.seed", seed)
+    emit_hex("vector_159.sk_seed", okm[:24])
+    emit_hex("vector_159.sk_prf", okm[24:48])
+    emit_hex("vector_159.pk_seed", okm[48:])
+    emit_hex("vector_159.public_key", recovery_pk)
+
+    section("§25.44 Vector 160 key_id")
+    for label, algorithm, public_key in [
+        ("composite", KEY_ALGORITHM_COMPOSITE, composite_pk),
+        ("recovery", KEY_ALGORITHM_SLH_DSA, recovery_pk),
+    ]:
+        preimage = b"SCP-KEY-ID-V1:" + bytes([algorithm]) + public_key
+        emit_hex(f"vector_160.{label}.preimage_head", preimage[:15])
+        emit(f"vector_160.{label}.preimage_len", str(len(preimage)))
+        emit_hex(f"vector_160.{label}.key_id", key_id(algorithm, public_key))
+
+    section("§25.44 Vector 161 signature field")
+    with_context = base64.b64decode(published_153["sWithContext"], validate=True)
+    r, s = ecdsa_der_parts(with_context[MLDSA87_SIGNATURE_LEN:])
+    body = der_integer(r) + der_integer(P384_N - s)
+    low = with_context[:MLDSA87_SIGNATURE_LEN] + bytes([0x30, len(body)]) + body
+    assert len(low) == 4729
+    field = len(low).to_bytes(2, "big") + low + bytes(4730 - len(low))
+    assert len(field) == 4732
+    emit_hex("vector_161.head", field[:2])
+    emit_hex("vector_161.tail", field[-3:])
+    emit_hex("vector_161.field_sha256", hashlib.sha256(field).digest())
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -7342,6 +8504,7 @@ def main() -> int:
     emit_broadcast_and_key_destruction()
     emit_broadcast_epoch_advance()
     emit_post_quantum()
+    emit_recovery_and_seed_vectors()
     print("\n".join(_LINES))
     return 0
 
