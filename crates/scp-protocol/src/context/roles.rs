@@ -1973,7 +1973,24 @@ pub struct RoleStateRecord {
 ///
 /// Opaque, so [`ContextRoleState::restore_signers`] can only put back a pair
 /// the state itself held, which [`ContextRoleState::check_signer_ceiling`]
-/// accepted.
+/// accepted. A crate outside `scp-protocol` cannot build one:
+///
+/// ```compile_fail,E0451
+/// use scp_protocol::context::roles::{Capability, CapabilityCeiling, SignerSetSnapshot};
+/// let _ = SignerSetSnapshot {
+///     signers: std::collections::BTreeSet::from(["did:dht:mallory".to_owned()]),
+///     ceiling: CapabilityCeiling::new([Capability::GovernanceVote]),
+/// };
+/// ```
+///
+/// The control compiles:
+///
+/// ```
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// let snapshot = state.snapshot_signers();
+/// state.restore_signers(snapshot);
+/// assert_eq!(state.signers().len(), 0);
+/// ```
 #[derive(Debug, Clone)]
 pub struct SignerSetSnapshot {
     signers: BTreeSet<String>,
@@ -2020,8 +2037,56 @@ pub struct SignerSetSnapshot {
 /// state.members.insert("did:dht:alice".to_owned());
 /// ```
 ///
+/// The ceiling, the admin, the suspensions and the blocks are private too,
+/// so no crate outside `scp-protocol` widens the ceiling, names another
+/// admin, or lifts a suspension or a block past this type's methods:
+///
+/// ```compile_fail,E0616
+/// use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
+/// let mut state = ContextRoleState::empty_for_test();
+/// state.ceiling = CapabilityCeiling::new([Capability::GovernancePropose]);
+/// ```
+///
+/// ```compile_fail,E0616
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// state.admin = "did:dht:mallory".to_owned();
+/// ```
+///
+/// ```compile_fail,E0616
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// state.suspended_capabilities.clear();
+/// ```
+///
+/// ```compile_fail,E0616
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// state.blocked.clear();
+/// ```
+///
+/// No crate outside `scp-protocol` builds the type with a struct literal,
+/// even from a state it holds, so every state comes from [`Self::new`],
+/// [`Self::from_genesis`] or [`Self::from_record`], each of which checks the
+/// ceiling and the roles:
+///
+/// ```compile_fail,E0451
+/// use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
+/// let _ = ContextRoleState {
+///     ceiling: CapabilityCeiling::new([Capability::GovernancePropose]),
+///     ..ContextRoleState::empty_for_test()
+/// };
+/// ```
+///
 /// The control compiles, so each failure above comes from the field and not
 /// from the setup:
+///
+/// ```
+/// use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
+/// let _ = CapabilityCeiling::new([Capability::GovernancePropose]);
+/// let state = ContextRoleState::empty_for_test();
+/// assert!(state.ceiling().is_empty());
+/// assert!(state.admin().is_empty());
+/// assert!(state.suspended_for("did:dht:alice").is_none());
+/// assert!(!state.is_blocked("did:dht:alice"));
+/// ```
 ///
 /// ```
 /// let state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
@@ -3351,6 +3416,18 @@ impl ContextRoleState {
 /// assert!(parts.signers.is_empty());
 /// assert!(parts.assignment("did:dht:alice").is_none());
 /// ```
+///
+/// A crate outside `scp-protocol` cannot build one with a struct literal,
+/// even from parts it holds, so every one comes from
+/// [`ContextRoleState::class_c_parts`] or [`Self::reborrow`]:
+///
+/// ```compile_fail,E0451
+/// let mut state = scp_protocol::context::roles::ContextRoleState::empty_for_test();
+/// let _ = scp_protocol::context::roles::ContextRoleClassCParts {
+///     context_id: "another-context",
+///     ..state.class_c_parts()
+/// };
+/// ```
 pub struct ContextRoleClassCParts<'a> {
     /// Shared `&` to the context identifier (structural identity, stable).
     pub context_id: &'a str,
@@ -3552,6 +3629,23 @@ impl ContextRoleClassCParts<'_> {
 /// [`ContextRoleState::check_admission`] makes it before an irreversible step
 /// and [`ContextRoleState::admit`], which cannot fail, consumes it. It carries
 /// the role's definition, so the admission needs no lookup that could miss.
+/// A crate outside `scp-protocol` cannot build one, so every admission names
+/// a role the state defines:
+///
+/// ```compile_fail,E0451
+/// let _ = scp_protocol::context::roles::Admission {
+///     member_did: "did:dht:mallory".to_owned(),
+///     role: unimplemented!(),
+/// };
+/// ```
+///
+/// The control compiles:
+///
+/// ```
+/// fn _admits(admission: scp_protocol::context::roles::Admission) -> String {
+///     admission.member_did().to_owned()
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use]
 pub struct Admission {
