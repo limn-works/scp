@@ -2275,11 +2275,13 @@ jobs:
         run: |
           cargo nextest run --no-tests=fail -p scp-testing --features openmls_basic_credential/test-utils,serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --partition count:2/2
       # In run 52238694648 this leg took 53 s with scp-platform alone and the identity legs
-      # 120 s, so it also tests the crates scp-platform is built from.
-      - name: Run the tests of scp-platform and the crates it is built from
+      # 120 s, so it also tests crates scp-platform is built from. scp-sqlite-pools stays
+      # with the identity crates: its exit tests run one at a time for 50 s, and the two
+      # identity legs run half of them each.
+      - name: Run the tests of scp-platform and of crates it is built from
         if: matrix.leg == 'platform'
         run: |
-          cargo nextest run --no-tests=fail -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-platform --features scp-platform/file,scp-platform/filesystem,scp-platform/sqlite,scp-clock/testing,scp-crypto/testing,scp-did/testing,scp-sqlite-pools/testing
+          cargo nextest run --no-tests=fail -p scp-alloc -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-platform --features scp-platform/file,scp-platform/filesystem,scp-platform/sqlite,scp-clock/testing,scp-crypto/testing,scp-did/testing
       # In merge-queue run 52192252824 the crate's 5,573 tests compiled in 52 s and ran for
       # 51 s, so each leg compiles them all and runs half.
       - name: Run the first half of scp-protocol's tests
@@ -2295,11 +2297,11 @@ jobs:
       - name: Run the first half of the tests of the identity, MLS and client crates
         if: matrix.leg == 'identity'
         run: |
-          cargo nextest run --no-tests=fail -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht --partition count:1/2
+          cargo nextest run --no-tests=fail -p scp-sqlite-pools -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,scp-sqlite-pools/testing --partition count:1/2
       - name: Run the second half of the tests of the identity, MLS and client crates
         if: matrix.leg == 'identity-2'
         run: |
-          cargo nextest run --no-tests=fail -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht --partition count:2/2
+          cargo nextest run --no-tests=fail -p scp-sqlite-pools -p scp-dht -p scp-identity -p scp-event-log -p scp-participant -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,scp-sqlite-pools/testing --partition count:2/2
       - name: Run the tests of the transport and media crates
         if: matrix.leg == 'transport'
         run: |
@@ -3035,14 +3037,19 @@ jobs:
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export DYLD_LIBRARY_PATH="${LIBDIR}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
           # Every scp-transport test under the features scp-node and scp-relay
-          # turn on for it.
-          cargo nextest run --no-tests=fail -p scp-transport --features sqlite-blob,redb-blob,startup
+          # turn on for it. `cargo test` runs a test binary's tests as threads of one
+          # process. nextest starts a process for each test, which takes about 28 ms on a
+          # Mac: in run 52242547376 nextest took 28 s for this feature set's 1,047 tests, and
+          # `cargo test` 9 s for the 1,000 tests of `transport-local`.
+          cargo test -p scp-transport --features sqlite-blob,redb-blob,startup
       - name: Run scp-transport tests under the optional network transports
         if: matrix.leg == 'transport-network'
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export DYLD_LIBRARY_PATH="${LIBDIR}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-          cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc -E 'not (binary(nostr_roundtrip) | binary(webrtc_roundtrip) | test(/^nostr::/) | test(/^webrtc::/))'
+          # Every test, with `cargo test` for the reason the step above gives. The runs after
+          # it select the nostr and webrtc groups again and fail if one selects no test.
+          cargo test -p scp-transport --features quic,http3,udp,coap,nostr,webrtc
           # Each selects little and spends 2 s starting, so they run at once.
           pids=()
           cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc --test nostr_roundtrip &
