@@ -1,5 +1,7 @@
 """Cases for scripts/ci-crate-snapshot.py, run on a small cargo workspace and a stand-in for GitHub's API."""
 
+import datetime
+import hashlib
 import http.server
 import importlib.util
 import io
@@ -107,15 +109,11 @@ class CompileOnly(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(snapshot.compile_only(line), expected)
 
-    def test_a_repeated_build_names_only_the_last_interpreter(self):
-        built = ["maturin", "build", "-i", "python3.10", "python3.12", "--locked"]
-        self.assertEqual(snapshot.last_interpreter(built), ["maturin", "build", "-i", "python3.12", "--locked"])
-        self.assertEqual(snapshot.last_interpreter(built[:5]), built[:3] + ["python3.12"])
-        self.assertEqual(snapshot.last_interpreter(["cargo", "build"]), ["cargo", "build"])
-
     def test_an_unresolved_variable_is_refused(self):
         with self.assertRaises(SystemExit):
             snapshot.compile_only('cargo build --features "${FEATURES}"')
+        with self.assertRaises(SystemExit):
+            snapshot.compile_only("maturin build -i python${{ matrix.python }}")
 
 
 class Unchanged(unittest.TestCase):
@@ -166,6 +164,7 @@ class GitHub(http.server.ThreadingHTTPServer):
         self.unreadable = "/none"
         self.failures = 100
         self.newest = "crate-snapshot-test-app"
+        self.shared = []
         if archive:
             self.hold(5, archive)
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -197,7 +196,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(500)
         elif self.path.startswith("/storage/"):
             self.server.tokens_at_storage.append(self.headers.get("Authorization"))
-            held = self.server.zips[int(self.path.removeprefix("/storage/"))]
+            held = self.server.zips[int(self.path.partition("?")[0].removeprefix("/storage/"))]
             asked = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
             if asked is None or not self.server.ranges:
                 self.answer(200, held)
@@ -207,6 +206,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(206, held[first : last + 1], **{"Content-Range": f"bytes {first}-{last}/{len(held)}"})
         elif match := re.fullmatch(r"/repos/o/r/actions/artifacts/(\d+)/zip", self.path):
             self.answer(302, Location=f"{self.server.url}/storage/{match[1]}")
+        elif self.path.startswith("/repos/o/r/actions/artifacts?name=crate-archive-links&"):
+            self.answer(200, json.dumps({"artifacts": self.server.shared}).encode())
         elif self.path == "/repos/o/r/pulls/12":
             self.answer(200, json.dumps({"head": self.server.head}).encode())
         elif self.path.startswith("/repos/o/r/actions/workflows/ci.yml/runs?branch=topic%2Fx&event=pull_request&"):
@@ -220,13 +221,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(200, json.dumps({"workflow_runs": [own | {"created_at": "2026-01-24"}]}).encode())
         elif match := re.match(r"/repos/o/r/actions/runs/(2[1234])/artifacts\?", self.path):
             legs = {"21": {"test-app": 211, "slow": 212}, "22": {"test-app": 221}, "23": {"test-app": 231}, "24": {"mac": 241}}[match[1]]
-            uploaded = [{"name": f"crate-snapshot-{leg}", "id": id_, "expired": False} for leg, id_ in legs.items()]
+            uploaded = [{"name": f"crate-snapshot-{leg}", "id": id_, "expired": False, "digest": "sha256:0"} for leg, id_ in legs.items()]
             self.answer(200, json.dumps({"artifacts": uploaded}).encode())
         elif self.path.startswith("/repos/o/r/actions/workflows/crate-snapshot.yml/runs?event=merge_group&"):
             runs = [
                 {"id": 5, "head_sha": "def", "conclusion": "cancelled"},
                 {"id": 4, "head_sha": "abc", "conclusion": None},
-                {"id": 3, "head_sha": "abc", "conclusion": "success", "event": "merge_group"},
+                {"id": 6, "head_sha": "abc", "conclusion": "success"},
+                {"id": 3, "head_sha": "abc", "conclusion": "success"},
                 *({"id": older, "head_sha": "abc", "conclusion": "success"} for older in (2, *range(100, 110))),
             ]
             self.answer(200, json.dumps({"workflow_runs": runs}).encode())
@@ -235,17 +237,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path.startswith("/repos/o/r/actions/runs/5/artifacts?"):
             self.answer(200, json.dumps({"artifacts": []}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/4/artifacts?"):
-            uploaded = {"name": self.server.newest, "id": 5, "expired": False}
+            uploaded = {"name": self.server.newest, "id": 5, "expired": False, "digest": "sha256:0"}
+            self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
+        elif self.path.startswith("/repos/o/r/actions/runs/6/artifacts?"):
+            uploaded = {"name": "crate-snapshot-image", "id": 10, "expired": False, "digest": "sha256:0"}
             self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/2/artifacts?"):
-            uploaded = {"name": "crate-snapshot-retired", "id": 2, "expired": False}
+            uploaded = {"name": "crate-snapshot-retired", "id": 2, "expired": False, "digest": "sha256:0"}
             self.answer(200, json.dumps({"artifacts": [uploaded]}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/3/artifacts?"):
             artifacts = [
-                {"name": "crate-snapshot-test-app", "id": 8, "expired": False},
-                {"name": "crate-snapshot-slow", "id": 9, "expired": False},
-                {"name": "crate-snapshot-old", "id": 6, "expired": True},
-                {"name": "other", "id": 7, "expired": False},
+                {"name": "crate-snapshot-test-app", "id": 8, "expired": False, "digest": "sha256:0"},
+                {"name": "crate-snapshot-slow", "id": 9, "expired": False, "digest": "sha256:0"},
+                {"name": "crate-snapshot-old", "id": 6, "expired": True, "digest": "sha256:0"},
+                {"name": "other", "id": 7, "expired": False, "digest": "sha256:0"},
+                {"name": "crate-snapshot-toolchain-old", "id": 11, "expired": False, "digest": "sha256:0"},
             ]
             self.answer(200, json.dumps({"artifacts": artifacts}).encode())
         else:
@@ -261,7 +267,13 @@ def run_script(server: GitHub, root: pathlib.Path, *arguments: str, ref: str = "
 
 # What `restore --background` tells ./.github/actions/rust-toolchain.
 STARTED = "TOOLCHAIN_RESTORE_STARTED=rust-toolchain.toml\n"
-EMPTY_MAP = {"main": {}, "pull request": {}, "links": {}}
+EMPTY_MAP = {"legs": {}, "toolchains": {}}
+
+
+def ids(answer: subprocess.CompletedProcess, source: str = "main") -> dict[str, int]:
+    """The artifact id `locate` printed for each leg with an archive of `source`."""
+    legs = json.loads(answer.stdout)["legs"]
+    return {name: archives[source]["id"] for name, archives in legs.items() if source in archives}
 
 
 class Transfer(unittest.TestCase):
@@ -323,15 +335,15 @@ class Locate(unittest.TestCase):
         server = GitHub(None)
         answer = run_script(server, self.root, "locate")
         self.assertEqual((json.loads(answer.stdout), server.requests), (None, []))
-        restored = run_script(server, self.root, "restore", "--name", "absent", "--artifacts", "null")
+        restored = run_script(server, self.root, "restore", "--name", "absent", "--archives", "look up")
         self.assertIn("no archive named absent exists", restored.stdout)
         self.assertTrue([path for path in server.requests if "event=merge_group" in path])
 
     def test_it_maps_each_leg_to_its_newest_live_archive(self):
         server = GitHub(None)
         answer = run_script(server, self.root, "locate")
-        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "slow": 9}})
-        # Run 3 uploaded every leg, so run 2 beside it gives nothing and no later batch is read.
+        self.assertEqual(ids(answer), {"test-app": 5, "image": 10, "slow": 9})
+        # Run 6, of a change to prose, ends no search. Run 3 uploaded every leg, so run 2 beside it gives nothing and no later batch is read.
         self.assertIn("/repos/o/r/actions/runs/2/artifacts?per_page=100", server.requests)
         self.assertFalse([path for path in server.requests if "/runs/109/" in path])
         self.assertTrue([path for path in server.requests if "event=merge_group" in path])
@@ -341,7 +353,7 @@ class Locate(unittest.TestCase):
         server.on_main = ["other"]
         answer = run_script(server, self.root, "locate")
         self.assertEqual(json.loads(answer.stdout), EMPTY_MAP)
-        self.assertFalse([path for path in server.requests if "/artifacts" in path])
+        self.assertFalse([path for path in server.requests if re.search("/runs/.*/artifacts", path)])
 
     def test_a_failed_lookup_prints_an_empty_map(self):
         server = GitHub(None)
@@ -355,34 +367,81 @@ class Locate(unittest.TestCase):
         server = GitHub(None)
         server.unreadable = "/repos/o/r/actions/runs/3/artifacts?"
         answer = run_script(server, self.root, "locate")
-        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "retired": 2}})
+        self.assertEqual(ids(answer), {"test-app": 5, "image": 10, "retired": 2})
 
     def test_a_request_that_fails_once_costs_nothing(self):
         server = GitHub(None)
         server.unreadable, server.failures = "/repos/o/r/commits?", 1
         answer = run_script(server, self.root, "locate")
-        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "slow": 9}})
+        self.assertEqual(ids(answer), {"test-app": 5, "image": 10, "slow": 9})
 
     def test_a_pull_request_and_its_queue_run_find_its_own_runs_archives(self):
         for ref in ("refs/pull/12/merge", "refs/heads/gh-readonly-queue/main/pr-12-0123abcd"):
             with self.subTest(ref=ref):
                 server = GitHub(None)
                 answer = run_script(server, self.root, "locate", ref=ref)
-                self.assertEqual(json.loads(answer.stdout)["pull request"], {"test-app": 221, "slow": 212, "mac": 241})
+                self.assertEqual(ids(answer, "pull request"), {"test-app": 221, "slow": 212, "mac": 241})
                 self.assertFalse([path for path in server.requests if "/runs/23/" in path])
 
-    def test_a_toolchain_archive_comes_with_its_storage_url(self):
+    def test_each_archive_of_main_comes_with_its_storage_url(self):
         server = GitHub(None)
         server.newest = "crate-snapshot-toolchain-1.2.3-Linux-X64"
-        answer = json.loads(run_script(server, self.root, "locate").stdout)
-        self.assertEqual(answer["links"], {"toolchain-1.2.3-Linux-X64": f"{server.url}/storage/5"})
+        answer = json.loads(run_script(server, self.root, "locate", ref="refs/pull/12/merge").stdout)
+        located = {"id": 5, "digest": "sha256:0", "link": f"{server.url}/storage/5"}
+        self.assertEqual(answer["toolchains"]["toolchain-1.2.3-Linux-X64"], located)
+        self.assertEqual(answer["legs"]["test-app"]["main"]["link"], f"{server.url}/storage/8")
+        self.assertEqual(answer["legs"]["test-app"]["pull request"], {"id": 221, "digest": "sha256:0"})
+
+    def test_a_later_run_takes_the_storage_urls_an_earlier_one_asked_for(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            left = pathlib.Path(scratch, "crate-archive-links.json")
+            for minutes, asked in ((9, {5: False, 9: True}), (3, {5: True, 9: True}), (60, {5: True, 9: True})):
+                with self.subTest(minutes=minutes), unittest.mock.patch.dict(os.environ, RUNNER_TEMP=scratch):
+                    left.unlink(missing_ok=True)
+                    server = GitHub(None)
+                    expiry = datetime.datetime.now(datetime.UTC) + datetime.timedelta(minutes=minutes)
+                    link = f"{server.url}/storage/5?se={expiry:%Y-%m-%dT%H%%3A%M%%3A%SZ}"
+                    shared = pathlib.Path(scratch, "shared.json")
+                    shared.write_text(json.dumps({"5": link, "77": link}))
+                    server.hold(50, shared)
+                    server.shared = [
+                        {"id": 51, "expired": False, "workflow_run": {"repository_id": 1, "head_repository_id": 2}},
+                        {"id": 50, "expired": False, "workflow_run": {"repository_id": 1, "head_repository_id": 1}},
+                    ]
+                    run_script(server, self.root, "locate")
+                    for artifact, wanted in asked.items():
+                        self.assertEqual(f"/repos/o/r/actions/artifacts/{artifact}/zip" in server.requests, wanted)
+                    self.assertNotIn("/repos/o/r/actions/artifacts/51/zip", server.requests)
+                    self.assertEqual(json.loads(left.read_text()).keys(), {"5", "9", "10", "11"})
+
+    def test_storage_urls_that_cannot_be_read_cost_only_themselves(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            for content in ('{"5": {"link": "u"}}', '{"5": 5}', "[]", '{"five": "u"}'):
+                with self.subTest(content=content):
+                    server = GitHub(None)
+                    shared = pathlib.Path(scratch, "shared.json")
+                    shared.write_text(content)
+                    server.hold(50, shared)
+                    server.shared = [
+                        {"id": 50, "expired": False, "workflow_run": {"repository_id": 1, "head_repository_id": 1}}
+                    ]
+                    answer = run_script(server, self.root, "locate")
+                    self.assertEqual(ids(answer), {"test-app": 5, "image": 10, "slow": 9})
+                    self.assertIn("/repos/o/r/actions/artifacts/5/zip", server.requests)
+
+    def test_a_run_that_asks_for_no_storage_url_leaves_none(self):
+        with tempfile.TemporaryDirectory() as scratch, unittest.mock.patch.dict(os.environ, RUNNER_TEMP=scratch):
+            server = GitHub(None)
+            server.on_main = ["other"]
+            run_script(server, self.root, "locate")
+            self.assertEqual(list(pathlib.Path(scratch).iterdir()), [])
 
     def test_a_forks_pull_request_finds_only_mains(self):
         for repository in ({"full_name": "fork/r"}, None):
             server = GitHub(None)
             server.head = {"ref": "topic/x", "repo": repository}
             answer = run_script(server, self.root, "locate", ref="refs/pull/12/merge")
-            self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "slow": 9}})
+            self.assertEqual(ids(answer), {"test-app": 5, "image": 10, "slow": 9})
 
 
 class SaveAndRestore(unittest.TestCase):
@@ -427,8 +486,8 @@ class SaveAndRestore(unittest.TestCase):
         shutil.rmtree(self.checkout)
         subprocess.run(["git", "clone", "-q", self.origin, self.checkout], check=True)
 
-    def restore(self, artifacts='{"main": {"test-app": 5}}', server=None):
-        answer = run_script(server or self.server, self.checkout, "restore", "--name", "test-app", "--artifacts", artifacts)
+    def restore(self, archives='{"main": {"id": 5}}', server=None):
+        answer = run_script(server or self.server, self.checkout, "restore", "--name", "test-app", "--archives", archives)
         self.assertEqual(answer.returncode, 0, answer.stderr)
         return answer.stdout
 
@@ -608,7 +667,7 @@ class CompiledArchive(unittest.TestCase):
     def restore(self, archive) -> str:
         with unittest.mock.patch.dict(os.environ, self.home()):
             answer = run_script(
-                GitHub(archive), self.checkout, "restore", "--name", "image", "--artifacts", '{"main": {"image": 5}}'
+                GitHub(archive), self.checkout, "restore", "--name", "image", "--archives", '{"main": {"id": 5}}'
             )
         self.assertEqual(answer.returncode, 0, answer.stderr)
         return answer.stdout
@@ -733,7 +792,7 @@ class CompleteArchive(unittest.TestCase):
         return answer.stdout
 
     def test_a_background_restore_leaves_no_third_party_crate_to_compile(self):
-        self.script("restore", "--background", "--name", "test-app", "--artifacts", '{"main": {"test-app": 5}}')
+        self.script("restore", "--background", "--name", "test-app", "--archives", '{"main": {"id": 5}}')
         self.assertIn("0 package(s) differ", self.script("finish"))
         self.assertEqual(self.variables.read_text(), f"{STARTED}CRATE_SNAPSHOT_COMPLETE=true\n{MAIN_HAS_ALL}")
         messages = self.cargo("test", "--offline", "-p", "app", "--message-format=json", cwd=self.checkout).stdout
@@ -755,8 +814,8 @@ class CompleteArchive(unittest.TestCase):
         """The libraries that stay compiled when `app` reads `text` and both archives exist."""
         (self.checkout / "app/src/lib.rs").write_text(text)
         git(self.checkout, "commit", "-qam", "two", "--allow-empty")
-        both = json.dumps({"main": {"test-app": main}, "pull request": {"test-app": 6}})
-        self.script("restore", "--background", "--name", "test-app", "--artifacts", both)
+        both = json.dumps({"main": {"id": main}, "pull request": {"id": 6}})
+        self.script("restore", "--background", "--name", "test-app", "--archives", both)
         self.assertIn(expected, self.script("finish"))
         self.assertIn("CRATE_SNAPSHOT_COMPLETE=true\n", self.variables.read_text())
         messages = self.cargo("test", "--offline", "-p", "app", "--message-format=json", cwd=self.checkout).stdout
@@ -789,7 +848,7 @@ class CompleteArchive(unittest.TestCase):
         return [b"edited text" in path.read_bytes() for path in (self.checkout / "target").rglob("libapp-*.rmeta")]
 
     def test_an_absent_snapshot_is_not_complete(self):
-        self.script("restore", "--background", "--name", "test-app", "--artifacts", "{}")
+        self.script("restore", "--background", "--name", "test-app", "--archives", "null")
         self.assertIn("no archive named test-app exists", self.script("finish"))
         self.assertEqual(self.variables.read_text(), STARTED)
 
@@ -848,7 +907,7 @@ class ScriptedLeg(unittest.TestCase):
 
             shutil.rmtree(checkout)
             git(base, "clone", "-q", "origin", "checkout")
-            restored = run_script(GitHub(archive), checkout, "restore", "--name", "test-app", "--artifacts", '{"main": {"test-app": 5}}')
+            restored = run_script(GitHub(archive), checkout, "restore", "--name", "test-app", "--archives", '{"main": {"id": 5}}')
             self.assertIn("0 package(s) differ", restored.stdout)
             built = subprocess.run(
                 ["cargo", "build", "--offline", "--message-format=json"],
@@ -867,6 +926,7 @@ class Toolchain(unittest.TestCase):
     """A toolchain of one file, archived by a runner and restored by another."""
 
     NAME = "1.2.3-x86_64-unknown-linux-gnu"
+    PIN = "toolchain-1.2.3-Linux-X64"
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -894,45 +954,54 @@ class Toolchain(unittest.TestCase):
         self.assertEqual(saved.returncode, 0, saved.stderr)
         self.server = GitHub(self.archive)
 
-    def restore(self, artifacts: str) -> str:
-        run_script(self.server, self.base, "restore", "--background", "--name", "leg", "--artifacts", artifacts)
+    def restore(self, toolchains: str) -> str:
+        run_script(self.server, self.base, "restore", "--background", "--name", "leg", "--archives", "null", "--toolchains", toolchains)
         return run_script(self.server, self.base, "finish-toolchain").stdout
 
     def installed(self) -> list[str]:
         return sorted(path.relative_to(self.home).as_posix() for path in self.home.rglob("*") if path.is_file())
 
     def test_the_archive_of_the_pin_becomes_an_installed_toolchain(self):
-        self.assertIn(f"{self.NAME}: downloaded in", self.restore('{"main": {"toolchain-1.2.3-Linux-X64": 5}}'))
+        self.assertIn(f"{self.NAME}: downloaded in", self.restore('{"toolchain-1.2.3-Linux-X64": {"id": 5}}'))
         self.assertEqual(self.installed(), [f"toolchains/{self.NAME}/bin/rustc"])
         self.assertTrue(os.access(self.home / self.installed()[0], os.X_OK))
         self.assertIn(STARTED, self.variables.read_text())
 
     def test_no_archive_but_mains_own_of_the_same_pin_and_system_is_used(self):
-        for artifacts in (
-            '{"main": {"toolchain-1.2.4-Linux-X64": 5}}',
-            '{"main": {"toolchain-1.2.3-macOS-ARM64": 5}}',
-            '{"pull request": {"toolchain-1.2.3-Linux-X64": 5}}',
+        for toolchains in (
+            '{"toolchain-1.2.4-Linux-X64": {"id": 5}}',
+            '{"toolchain-1.2.3-macOS-ARM64": {"id": 5}}',
+            "null",
         ):
-            with self.subTest(artifacts=artifacts):
-                self.assertIn("no archive named toolchain-1.2.3-Linux-X64", self.restore(artifacts))
+            with self.subTest(toolchains=toolchains):
+                self.assertIn("no archive named toolchain-1.2.3-Linux-X64", self.restore(toolchains))
                 self.assertFalse(self.home.exists())
 
+    def located(self, link: str) -> str:
+        digest = hashlib.sha256(self.server.zips[5]).hexdigest()
+        return json.dumps({self.PIN: {"id": 5, "digest": f"sha256:{digest}", "link": link}})
+
     def test_a_storage_url_in_the_map_spares_the_api_request(self):
-        artifacts = {"main": {"toolchain-1.2.3-Linux-X64": 5}, "links": {"toolchain-1.2.3-Linux-X64": f"{self.server.url}/storage/5"}}
-        self.assertIn(f"{self.NAME}: downloaded in", self.restore(json.dumps(artifacts)))
+        restored = self.restore(self.located(f"{self.server.url}/storage/5"))
+        self.assertIn(f"{self.NAME}: downloaded in", restored)
         self.assertFalse([path for path in self.server.requests if path.startswith("/repos/")])
 
-    def test_a_storage_url_that_expired_is_asked_for_again(self):
-        artifacts = {"main": {"toolchain-1.2.3-Linux-X64": 5}, "links": {"toolchain-1.2.3-Linux-X64": f"{self.server.url}/expired"}}
-        self.assertIn(f"{self.NAME}: downloaded in", self.restore(json.dumps(artifacts)))
+    def test_a_storage_url_that_expired_or_serves_another_file_is_asked_for_again(self):
+        self.server.zips[6] = b"another file"
+        for path in ("/expired", "/storage/6"):
+            with self.subTest(path=path):
+                shutil.rmtree(self.home, ignore_errors=True)
+                restored = self.restore(self.located(f"{self.server.url}{path}"))
+                self.assertIn("asking GitHub for the artifact again", restored)
+                self.assertIn(f"{self.NAME}: downloaded in", restored)
 
     def test_a_job_on_another_toolchain_waits_for_that_ones_archive(self):
         (self.base / "nightly.toml").write_text('[toolchain]\nchannel = "nightly-2000-01-01"\n')
-        artifacts = '{"main": {"toolchain-1.2.3-Linux-X64": 5}}'
+        toolchains = '{"toolchain-1.2.3-Linux-X64": {"id": 5}}'
         run_script(
             self.server,
             self.base,
-            *("restore", "--background", "--name", "leg", "--artifacts", artifacts, "--toolchain-file", "nightly.toml"),
+            *("restore", "--background", "--name", "leg", "--archives", "null", "--toolchains", toolchains, "--toolchain-file", "nightly.toml"),
         )
         finished = run_script(self.server, self.base, "finish-toolchain").stdout
         self.assertIn("no archive named toolchain-nightly-2000-01-01-Linux-X64", finished)
@@ -942,7 +1011,7 @@ class Toolchain(unittest.TestCase):
         whole = self.archive.read_bytes()
         self.archive.write_bytes(whole[: len(whole) // 2])
         self.server.hold(5, self.archive)
-        self.assertIn("::warning::rustup installs", self.restore('{"main": {"toolchain-1.2.3-Linux-X64": 5}}'))
+        self.assertIn("::warning::rustup installs", self.restore('{"toolchain-1.2.3-Linux-X64": {"id": 5}}'))
         self.assertEqual(self.installed(), [])
 
 
@@ -971,6 +1040,10 @@ class Workflows(unittest.TestCase):
         for row in self.rows:
             with self.subTest(name=row["name"]):
                 self.assertTrue(snapshot.leg_commands(CI, row["name"]).commands)
+
+    def test_a_command_names_the_matrix_value_of_its_leg(self):
+        (command,) = snapshot.leg_commands(CI, "python-wheel-build-3.10").commands
+        self.assertEqual(command.argv, ["maturin", "build", "--out", "dist", "-i", "python3.10", "--locked"])
 
     def test_a_package_without_the_wasm_script_adds_no_command(self):
         commands = snapshot.leg_commands(CI, "scaffold-typescript-web-check").commands

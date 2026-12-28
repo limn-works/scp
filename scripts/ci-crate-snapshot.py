@@ -11,9 +11,9 @@ four cores took 93 s that way and 21 s with the other crates' libraries already 
            That workflow runs on merge queue commits, each of which becomes `main` by merging.
            ./.github/actions/crate-snapshot-save runs it at the end of a pull request's own
            leg, so that the next push and the merge queue start from what that leg compiled.
-  locate   ci.yml's crate-snapshots job runs it once per run. It prints the artifact id of each
-           leg's newest archive from crate-snapshot.yml on `main`, and from ci.yml on the pull
-           request being tested, as JSON.
+  locate   ci.yml's crate-snapshots job runs it once per run. It prints each leg's newest archive
+           from crate-snapshot.yml on `main`, and from ci.yml on the pull request being tested,
+           as JSON: its artifact id and, for one of `main`, its storage URL and digest.
   restore  ./.github/actions/crate-snapshot runs it. It unpacks the leg's archive into the
            target directory and dates the checkout's files so that cargo rebuilds what
            changed. Any failure prints a warning and leaves the job to compile everything.
@@ -74,6 +74,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -92,6 +93,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Callable, Iterator
+from datetime import datetime
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
@@ -113,8 +115,16 @@ DOWNLOAD_PART = 8 * 1024 * 1024
 # The two sources of an archive, as `locate` names them.
 MAIN = "main"
 PULL_REQUEST = "pull request"
-# The third key of what `locate` prints: storage URLs by archive name.
-LINKS = "links"
+# The artifact that hands the storage URLs one run asked for to the runs after it.
+SHARED_LINKS = "crate-archive-links"
+# How much of a URL's ten minutes must be left for a run to take it from another. The jobs
+# that use it start up to a few minutes later when runners are short.
+LINK_SECONDS = 240
+# GitHub signs a URL for ten minutes. One that claims much longer was not signed by GitHub.
+LONGEST_LINK_SECONDS = 900
+LINK_REQUESTS_AT_ONCE = 30
+# What a job is given for its archives when job crate-snapshots left the lookup to it.
+LOOK_UP = "look up"
 TOOLCHAIN_PREFIX = "toolchain-"
 # Archive members under this name belong in cargo's home, and every other in the target directory.
 CARGO_HOME = "cargo-home"
@@ -191,6 +201,8 @@ def compile_only(line: str) -> list[str] | None:
         # `build` also bundles, which needs the package's dependencies.
         return ["bun", "run", match[1] and "build:wasm:test" or "build:wasm"]
     if re.match(r"\s*(maturin (build|develop)|bash scripts/(check-standalone-crates|check-examples-compile|macos-python-module)\.sh|bindings/swift/build-xcframework\.sh)(\s|$)", line):
+        if "${{" in line:
+            raise SystemExit(f"::error::cannot resolve the expression in `{line.strip()}`")
         return shlex.split(line, comments=True)
     if not re.match(r"\s*cargo\s", line):
         return None
@@ -259,7 +271,7 @@ def leg_commands(workflow: Path, name: str) -> Leg:
                 variables = {**(job.get("env") or {}), **(step.get("env") or {})}
                 # A value GitHub computes cannot be known here, and no compile command reads one.
                 environment = tuple((key, str(value)) for key, value in variables.items() if "${{" not in str(value))
-                for line in reader.join_continuations(str(step["run"])).splitlines():
+                for line in reader.join_continuations(reader.substitute_matrix(str(step["run"]), leg)).splitlines():
                     words = compile_only(line)
                     if words and words[:2] == ["bun", "run"]:
                         # Another package's `build` compiles no wasm and has no such script.
@@ -409,18 +421,6 @@ def tree_files(tree: Path, scripted: set[str]) -> list[Path]:
     return kept
 
 
-def last_interpreter(argv: list[str]) -> list[str]:
-    """A command with only the last of the interpreters `-i` names.
-
-    maturin builds pyo3 for each in turn, so the last one's units are those the job left.
-    """
-    if "-i" not in argv:
-        return argv
-    start = argv.index("-i") + 1
-    end = next((at for at in range(start, len(argv)) if argv[at].startswith("-")), len(argv))
-    return [*argv[:start], *argv[end - 1 :]]
-
-
 def recording_cargo(directory: Path) -> tuple[dict[str, str], Path]:
     """The environment in which every cargo a command starts logs its JSON messages, and the log.
 
@@ -536,8 +536,6 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
     # archive: afterwards, main's index would replace the one that lists a new version.
     complete = background and not tree
     recorded["complete"] = complete and not ours_only
-    if ours_only:
-        commands = [command._replace(argv=last_interpreter(command.argv)) for command in commands]
     with tempfile.TemporaryDirectory() as scratch:
         recording, messages = recording_cargo(Path(scratch)) if complete else ({}, None)
         # `maturin develop` installs into the job's virtual environment and tells pyo3's build
@@ -606,18 +604,26 @@ def get_once(path: str) -> Any:
         return json.load(response)
 
 
-def newest_archives(runs: list[dict]) -> dict[str, int]:
+class Archive(NamedTuple):
+    """An artifact, and the digest of its zip file, which GitHub records at upload."""
+
+    id: int
+    digest: str
+
+
+def newest_archives(runs: list[dict]) -> dict[str, Archive]:
     """Each leg's newest archive among some workflow runs, which are listed newest first.
 
-    The search ends at a run whose every leg uploaded, which a crate-snapshot.yml run did
-    when it succeeded; a ci.yml run uploads for the legs its change reached.
+    The search ends at a run whose every leg uploaded: a crate-snapshot.yml run that succeeded
+    and archived the toolchain. Such a run also succeeds on a change to prose, for which it
+    compiles the container images alone, and a ci.yml run uploads for the legs its change reached.
     """
 
-    def archives(run: dict) -> dict[str, int]:
+    def archives(run: dict) -> dict[str, Archive]:
         # One failed request costs the legs of one run and not those already found.
         try:
             return {
-                artifact["name"].removeprefix(ARTIFACT_PREFIX): artifact["id"]
+                artifact["name"].removeprefix(ARTIFACT_PREFIX): Archive(artifact["id"], artifact["digest"])
                 for artifact in get(f"/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
                 if artifact["name"].startswith(ARTIFACT_PREFIX) and not artifact["expired"]
             }
@@ -625,18 +631,18 @@ def newest_archives(runs: list[dict]) -> dict[str, int]:
             print(f"::warning::skipped workflow run {run['id']}: {error}", file=sys.stderr)
             return {}
 
-    found: dict[str, int] = {}
+    found: dict[str, Archive] = {}
     with concurrent.futures.ThreadPoolExecutor(RUNS_AT_ONCE) as pool:
         for first in range(0, len(runs), RUNS_AT_ONCE):
             batch = runs[first : first + RUNS_AT_ONCE]
             for run, artifacts in zip(batch, pool.map(archives, batch), strict=True):
                 found = artifacts | found
-                if artifacts and run["conclusion"] == "success" and run.get("event") == "merge_group":
+                if run["conclusion"] == "success" and any(name.startswith(TOOLCHAIN_PREFIX) for name in artifacts):
                     return found
     return found
 
 
-def main_archives() -> dict[str, int]:
+def main_archives() -> dict[str, Archive]:
     """Each leg's newest archive among the recent merge queue runs of crate-snapshot.yml.
 
     One leg takes over ten minutes and the rest about two, so a run counts while it is still
@@ -654,7 +660,7 @@ def main_archives() -> dict[str, int]:
     return newest_archives([run for run in listed.result()["workflow_runs"] if run["head_sha"] in merged])
 
 
-def pull_request_archives() -> dict[str, int]:
+def pull_request_archives() -> dict[str, Archive]:
     """Each leg's newest archive among the runs of the pull request this run tests.
 
     A merge queue run's ref names the last pull request of its group. A run counts only when
@@ -706,38 +712,102 @@ def prose_only(root: Path) -> bool:
     return changed is not None and all(map(is_prose, changed))
 
 
-def locate() -> dict[str, dict[str, int]]:
-    """The artifact id of each leg's archive from `main`, and from the pull request being tested."""
+def seconds_left(link: str) -> float:
+    """How long a storage URL still serves its file, which its `se` parameter says."""
+    expiry = urllib.parse.parse_qs(urllib.parse.urlsplit(link).query).get("se")
+    return datetime.fromisoformat(expiry[0]).timestamp() - time.time() if expiry else 0
 
-    def search(source: str, archives: Callable[[], dict[str, int]]) -> dict[str, int]:
+
+def shared_links() -> dict[int, str]:
+    """The storage URLs another run asked for and that still serve long enough, by artifact id.
+
+    Any run of the repository may have written them, a pull request's own code included, so
+    `download` compares what a URL serves with the digest GitHub gave this run.
+    """
+    listed = get(f"/actions/artifacts?name={SHARED_LINKS}&per_page=5")["artifacts"]
+    ours = (
+        artifact["id"]
+        for artifact in listed
+        if not artifact["expired"]
+        and artifact["workflow_run"]["head_repository_id"] == artifact["workflow_run"]["repository_id"]
+    )
+    newest = next(ours, None)
+    if newest is None:
+        return {}
+    with tempfile.TemporaryDirectory() as scratch:
+        links = json.loads(download(newest, Path(scratch)).read_text(encoding="utf-8"))
+    return {
+        int(artifact): link
+        for artifact, link in links.items()
+        if LINK_SECONDS <= seconds_left(link) <= LONGEST_LINK_SECONDS
+    }
+
+
+def links_of(archives: dict[str, Archive], known: dict[int, str]) -> dict[int, str]:
+    """The storage URL of each of main's archives, by artifact id.
+
+    GitHub limits the repository's API requests per hour across all its runs, and each URL
+    costs one. Every run of ten minutes restores the same archives of `main`, so one run asks
+    and leaves the URLs in a file for its job to upload as SHARED_LINKS. A job whose archive
+    has no URL here, or one that expired, asks for its own.
+    """
+    wanted = {archive.id for archive in archives.values()}
+    links = {artifact: link for artifact, link in known.items() if artifact in wanted}
+    missing = sorted(wanted - links.keys())
+    failures = []
+
+    def ask(artifact: int) -> str | None:
+        try:
+            return storage_url(artifact)
+        except OSError as error:
+            failures.append(error)
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(LINK_REQUESTS_AT_ONCE) as pool:
+        asked = {artifact: link for artifact, link in zip(missing, pool.map(ask, missing), strict=True) if link}
+    if failures:
+        print(f"::warning::{len(failures)} archive(s) have no storage URL: {failures[0]}", file=sys.stderr)
+    print(f"storage URLs: {len(links)} from another run, {len(asked)} asked for", file=sys.stderr)
+    links |= asked
+    if asked and (scratch := os.environ.get("RUNNER_TEMP")):
+        Path(scratch, f"{SHARED_LINKS}.json").write_text(json.dumps(links), encoding="utf-8")
+    return links
+
+
+def locate(*, links: bool = True) -> dict[str, dict]:
+    """Each leg's archives by where they were built, and main's toolchain archives by name.
+
+    Main's come with their storage URLs, unless one job looks up its own archive alone.
+    """
+
+    def search(source: str, archives: Callable[[], dict]) -> dict:
         try:
             return archives()
-        except (OSError, ValueError, KeyError) as error:
-            print(f"::warning::cannot list the compiled crates of {source}: {error}", file=sys.stderr)
+        # Another branch's run may have written what this reads, in any shape. An error here
+        # would leave every job of every run without an archive until that artifact expired.
+        except Exception as error:  # noqa: BLE001
+            print(f"::warning::cannot list the {source}: {error}", file=sys.stderr)
             return {}
 
     # Every job that compiles waits for this. One request at a time took 12 to 23 s.
-    sources = {MAIN: main_archives, PULL_REQUEST: pull_request_archives}
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        found = dict(zip(sources, pool.map(search, sources, sources.values()), strict=True))
-    return found | {LINKS: toolchain_links(found[MAIN])}
-
-
-def toolchain_links(archives: dict[str, int]) -> dict[str, str]:
-    """The storage URL of each toolchain archive, which every compiling job of the run reads.
-
-    The repository's API requests are limited per hour across all its runs, and one run's
-    hundred jobs each asked for the same URL. GitHub signs one for ten minutes and the
-    artifact is public, so a later job asks for its own.
-    """
-    links = {}
-    for name, artifact in archives.items():
+        main = pool.submit(search, "compiled crates of main", main_archives)
+        pull_request = pool.submit(search, "compiled crates of the pull request", pull_request_archives)
+        known = pool.submit(search, "storage URLs of other runs", shared_links) if links else None
+    urls = links_of(main.result(), known.result()) if known else {}
+    legs: dict[str, dict] = {}
+    toolchains = {}
+    for name, archive in main.result().items():
+        described = {"id": archive.id, "digest": archive.digest}
+        if archive.id in urls:
+            described["link"] = urls[archive.id]
         if name.startswith(TOOLCHAIN_PREFIX):
-            try:
-                links[name] = storage_url(artifact)
-            except OSError as error:
-                print(f"::warning::cannot link {name}: {error}", file=sys.stderr)
-    return links
+            toolchains[name] = described
+        else:
+            legs[name] = {MAIN: described}
+    for name, archive in pull_request.result().items():
+        legs.setdefault(name, {})[PULL_REQUEST] = {"id": archive.id, "digest": archive.digest}
+    return {"legs": legs, "toolchains": toolchains}
 
 
 def unchanged_files(
@@ -803,19 +873,27 @@ def storage_url(artifact: int) -> str:
         return answer.headers["Location"]
 
 
-def download(artifact: int, into: Path, link: str | None = None) -> Path:
+def download(artifact: int, into: Path, link: str | None = None, digest: str | None = None) -> Path:
     """Fetch an artifact, from `link` while that still serves it, and extract the one archive it holds.
 
     zipfile compares the extracted bytes with the checksum the artifact records and raises
-    on a mismatch, so a cut transfer never reaches the target directory.
+    on a mismatch, so a cut transfer never reaches the target directory. A link may come from
+    another run, so what it serves must also have the digest GitHub recorded.
     """
     packed = into / "artifact.zip"
     try:
         transfer(link or storage_url(artifact), packed)
-    except OSError as error:
+        if link is not None:
+            with packed.open("rb") as content:
+                served = f"sha256:{hashlib.file_digest(content, 'sha256').hexdigest()}"
+            if served != digest:
+                raise OSError(f"its URL served a file with digest {served}, not {digest}")
+    # urllib raises ValueError for a link that is no URL.
+    except (OSError, ValueError) as error:
         if link is None:
             raise
         print(f"asking GitHub for the artifact again: {error}")
+        packed.unlink(missing_ok=True)
         transfer(storage_url(artifact), packed)
     with zipfile.ZipFile(packed) as listing:
         (entry,) = listing.namelist()
@@ -935,11 +1013,11 @@ def nearest(root: Path, manifests: dict[str, dict]) -> str:
     return min(stale, key=lambda source: (stale[source], source != PULL_REQUEST))
 
 
-def fetch(source: str, artifact: int, root: Path, into: Path) -> tuple[Path, dict] | None:
+def fetch(source: str, located: dict, root: Path, into: Path) -> tuple[Path, dict] | None:
     """One archive and its manifest; None, with the reason printed, when it cannot serve here."""
     try:
         into.mkdir()
-        archive = download(artifact, into)
+        archive = download(located["id"], into, located.get("link"), located.get("digest"))
         with opened(archive, whole=False) as (manifest, _):
             pass
         if differing := built_elsewhere(root, manifest):
@@ -963,7 +1041,7 @@ def date_units(root: Path, ours: list[str]) -> None:
         os.utime(destination(root, member), (now, now))
 
 
-def restore(root: Path, artifacts: str, name: str) -> bool:
+def restore(root: Path, archives: str, name: str) -> bool:
     """Restore a leg's units, and whether that includes the third-party ones.
 
     Our crates come from one archive, whose manifest then dates the checkout: the pull
@@ -972,18 +1050,18 @@ def restore(root: Path, artifacts: str, name: str) -> bool:
     """
     started = time.monotonic()
     try:
-        located = json.loads(artifacts or "{}")
-        if located is None:  # The crate-snapshots job left the lookup to the job that needs one.
-            located = locate()
-        wanted = {source: int(ids[name]) for source, ids in located.items() if source != LINKS and name in ids}
+        if archives == LOOK_UP:
+            wanted = locate(links=False)["legs"].get(name)
+        else:
+            wanted = json.loads(archives or "null")
         if not wanted:
             print(f"no archive named {name} exists")
             return False
         with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as scratch:
             with concurrent.futures.ThreadPoolExecutor() as pool:
                 loads = {
-                    source: pool.submit(fetch, source, artifact, root, Path(scratch, str(artifact)))
-                    for source, artifact in wanted.items()
+                    source: pool.submit(fetch, source, located, root, Path(scratch, str(located["id"])))
+                    for source, located in wanted.items()
                 }
             fetched = {source: load.result() for source, load in loads.items() if load.result()}
             downloaded = time.monotonic()
@@ -1034,7 +1112,7 @@ def save_toolchain(root: Path, archive: Path) -> int:
     return 0
 
 
-def restore_toolchain(root: Path, artifacts: str, pinned_by: str) -> None:
+def restore_toolchain(root: Path, toolchains: str, pinned_by: str) -> None:
     """Put main's archive of the pinned toolchain where rustup looks for it.
 
     rustup installs whatever is missing afterwards, so any failure here costs only time. The
@@ -1043,15 +1121,14 @@ def restore_toolchain(root: Path, artifacts: str, pinned_by: str) -> None:
     started = time.monotonic()
     try:
         name = toolchain_name(root, pinned_by)
-        located = json.loads(artifacts or "{}") or {}
-        artifact = located.get(MAIN, {}).get(name)
-        if artifact is None:
+        located = (json.loads(toolchains or "null") or {}).get(name)
+        if located is None:
             print(f"no archive named {name} exists")
             return
         home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
         (home / "toolchains").mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=home) as scratch:
-            archive = download(int(artifact), Path(scratch), located.get(LINKS, {}).get(name))
+            archive = download(located["id"], Path(scratch), located.get("link"), located.get("digest"))
             downloaded = time.monotonic()
             unpacked = Path(scratch, "unpacked")
             unpacked.mkdir()
@@ -1090,14 +1167,14 @@ def detach(log: Path, *arguments: str) -> None:
     log.with_suffix(".pid").write_text(str(process.pid))
 
 
-def start(root: Path, artifacts: str, name: str, pinned_by: str) -> int:
+def start(root: Path, archives: str, toolchains: str, name: str, pinned_by: str) -> int:
     """Restore the leg's archive in the background, and the toolchain `pinned_by` names if it names one."""
-    detach(background_log(), "--root", str(root), "restore", "--name", name, "--artifacts", artifacts)
+    detach(background_log(), "--root", str(root), "restore", "--name", name, "--archives", archives)
     if not pinned_by:
         return 0
     detach(
         background_log("-toolchain"),
-        *("--root", str(root), "restore-toolchain", "--artifacts", artifacts, "--toolchain-file", pinned_by),
+        *("--root", str(root), "restore-toolchain", "--toolchains", toolchains, "--toolchain-file", pinned_by),
     )
     with Path(os.environ["GITHUB_ENV"]).open("a") as variables:
         variables.write(f"TOOLCHAIN_RESTORE_STARTED={pinned_by}\n")
@@ -1163,7 +1240,7 @@ def main() -> int:
     saver.add_argument("--workflow", type=Path, default=Path(".github/workflows/ci.yml"))
     commands.add_parser("locate")
     restorer = commands.add_parser("restore")
-    restorer.add_argument("--artifacts", required=True, help="the JSON `locate` printed")
+    restorer.add_argument("--archives", required=True, help=f"what `locate` printed for this leg, null or `{LOOK_UP}`")
     restorer.add_argument("--name", required=True)
     restorer.add_argument("--background", action="store_true", help="return at once; `finish` waits")
     finisher = commands.add_parser("finish")
@@ -1172,7 +1249,8 @@ def main() -> int:
     toolchain_saver.add_argument("--archive", type=Path, required=True)
     toolchain_namer = commands.add_parser("toolchain-name")
     toolchain_restorer = commands.add_parser("restore-toolchain")
-    toolchain_restorer.add_argument("--artifacts", required=True)
+    for reader in (restorer, toolchain_restorer):
+        reader.add_argument("--toolchains", default="", help="the JSON `locate` printed for the toolchains")
     for reader in (restorer, toolchain_namer, toolchain_restorer):
         reader.add_argument("--toolchain-file", default="rust-toolchain.toml", help="names the toolchain")
     # rustup's own install takes about 10 s, so a slower restore is not worth waiting for.
@@ -1187,7 +1265,7 @@ def main() -> int:
         print(toolchain_name(args.root, args.toolchain_file))
         return 0
     if args.command == "restore-toolchain":
-        restore_toolchain(args.root, args.artifacts, args.toolchain_file)
+        restore_toolchain(args.root, args.toolchains, args.toolchain_file)
         print(TOOLCHAIN_ENDED)
         return 0
     if args.command == "finish-toolchain":
@@ -1196,8 +1274,8 @@ def main() -> int:
         return save(args.root, args.workflow, args.name, args.archive, args.tree, ours_only=args.ours_only)
     if args.command == "restore":
         if args.background:
-            return start(args.root, args.artifacts, args.name, args.toolchain_file)
-        print(f"{RESTORED}{restore(args.root, args.artifacts, args.name)}")
+            return start(args.root, args.archives, args.toolchains, args.name, args.toolchain_file)
+        print(f"{RESTORED}{restore(args.root, args.archives, args.name)}")
         return 0
     if args.command == "finish":
         return finish(args.limit)

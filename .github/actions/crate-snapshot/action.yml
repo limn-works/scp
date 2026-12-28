@@ -35,10 +35,13 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         SNAPSHOT_LEG: ${{ inputs.leg || join(matrix.*, '-') }}
-        SNAPSHOT_ARTIFACTS: ${{ inputs.artifacts }}
+        # This leg's part of the map alone, because Windows lets no variable hold all of it.
+        # Job crate-snapshots printed `null` when the change was to prose and it looked up nothing.
+        SNAPSHOT_ARCHIVES: ${{ inputs.artifacts == 'null' && 'look up' || toJSON(fromJSON(inputs.artifacts || '{}').legs[format('{0}{1}{2}', github.job, (inputs.leg || join(matrix.*, '-')) && '-', inputs.leg || join(matrix.*, '-'))]) }}
+        SNAPSHOT_TOOLCHAINS: ${{ toJSON(fromJSON(inputs.artifacts || '{}').toolchains) }}
         SNAPSHOT_BACKGROUND: ${{ inputs.background }}
         SNAPSHOT_TOOLCHAIN: ${{ inputs.toolchain-file }}
       run: |
         options=()
         if [ "$SNAPSHOT_BACKGROUND" = true ]; then options+=(--background); fi
-        python3 scripts/ci-crate-snapshot.py restore ${options[@]+"${options[@]}"} --name "$GITHUB_JOB${SNAPSHOT_LEG:+-$SNAPSHOT_LEG}" --artifacts "$SNAPSHOT_ARTIFACTS" --toolchain-file "$SNAPSHOT_TOOLCHAIN"
+        python3 scripts/ci-crate-snapshot.py restore ${options[@]+"${options[@]}"} --name "$GITHUB_JOB${SNAPSHOT_LEG:+-$SNAPSHOT_LEG}" --archives "$SNAPSHOT_ARCHIVES" --toolchains "$SNAPSHOT_TOOLCHAINS" --toolchain-file "$SNAPSHOT_TOOLCHAIN"

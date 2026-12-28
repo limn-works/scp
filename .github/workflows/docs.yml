@@ -163,9 +163,18 @@ jobs:
           printf '%s' "$BOUNDED_GIT" > "$RUNNER_TEMP/bounded-git/git"
           echo "$RUNNER_TEMP/bounded-git" >> "$GITHUB_PATH"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+      # As job `changes` of ci.yml does, and for the reason it gives.
+      - name: Find the commit a pull request's merge starts from
+        id: base
+        if: github.event_name == 'pull_request'
+        run: echo "commit=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
         with:
+          token: ""
+          base: ${{ steps.base.outputs.commit }}
           filters: |
             # The files that decide how `rust-docs` compiles, rather than what it
             # compiles. The `outputs:` block above ORs this filter into the `docs` output.
