@@ -376,12 +376,12 @@ mod tests {
         ]
     }
 
-    /// Pins all 29 wire names. A rename here breaks every SDK parser, so a
+    /// Pins all 28 wire names. A rename here breaks every SDK parser, so a
     /// changed row needs a matching SDK change in one pull request.
     #[test]
     fn every_variant_has_its_pinned_wire_name() {
         let rows = every_variant();
-        assert_eq!(rows.len(), 29, "GovernanceActionResult has 29 variants");
+        assert_eq!(rows.len(), 28, "GovernanceActionResult has 28 variants");
         for (result, expected) in &rows {
             assert_eq!(
                 governance_action_result_name(result),
@@ -399,7 +399,7 @@ mod tests {
             .iter()
             .map(|(r, _)| governance_action_result_name(r))
             .collect();
-        assert_eq!(names.len(), 29);
+        assert_eq!(names.len(), 28);
     }
 
     /// A `single_admin` propose response names its auto-executed outcome.

@@ -3874,10 +3874,10 @@ mod tests {
     fn governance_action_serialization_roundtrip() {
         let actions = all_governance_actions();
 
-        // Verify all 28 variants are covered.
+        // Verify all 27 variants are covered.
         assert_eq!(
             actions.len(),
-            28,
+            27,
             "all GovernanceAction variants must be tested"
         );
 

@@ -731,13 +731,6 @@ pub(crate) fn check_execution(
         }
         _ => {}
     }
-    let recorded = matches!(
-        action,
-        GovernanceAction::ModifyCeiling { .. } | GovernanceAction::SetEconomicPolicy { .. }
-    );
-    if recorded && !state.is_recorded(proposal_id) {
-        return Err(NotExecutable::NotRecorded);
-    }
     if let Some(conflict) = state.conflicts(action, anchor_seq) {
         return Err(NotExecutable::Conflict(conflict));
     }
@@ -751,6 +744,13 @@ pub(crate) fn check_execution(
         return Err(NotExecutable::ProposerLacksCapability {
             capability: capability.clone(),
         });
+    }
+    let recorded = matches!(
+        action,
+        GovernanceAction::ModifyCeiling { .. } | GovernanceAction::SetEconomicPolicy { .. }
+    );
+    if recorded && !state.is_recorded(proposal_id) {
+        return Err(NotExecutable::NotRecorded);
     }
     Ok(())
 }

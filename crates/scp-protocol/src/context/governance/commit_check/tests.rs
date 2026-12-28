@@ -695,9 +695,7 @@ fn a_modify_ceiling_giving_governance_vote_past_the_voter_limit_is_rejected() ->
         let mut world = World::new(model, false, &members)?;
         world.execute(&ceiling_change(false), [0x63; 32])?;
         assert!(world.state.voters().is_empty());
-        let action = ceiling_change(true);
-        let record = proposal(1, &action, world.next_seq)?;
-        world.record(&record)?;
+        let record = proposal(1, &ceiling_change(true), world.next_seq)?;
         assert_voter_limit(&world, &record)?;
     }
     Ok(())
@@ -1034,10 +1032,8 @@ fn an_action_naming_a_member_that_rejoined_after_its_anchor_conflicts() -> TestR
 fn a_modify_ceiling_conflicts_through_the_ceiling_key() -> TestResult {
     let mut world = single_admin_world()?;
     let record = proposal(1, &ceiling_change(true), world.next_seq)?;
-    // Another ceiling change executes at the anchor; the proposal is
-    // recorded after it.
+    // Another ceiling change executes at the anchor.
     world.execute(&ceiling_change(true), [0x73; 32])?;
-    world.record(&record)?;
     let commit = executing_record(&world, &record, &[], Vec::new())?;
     assert_rejects!(
         commit.check(&world),
@@ -1227,6 +1223,11 @@ fn a_majority_promote_context_needs_the_members_without_governance_vote() -> Tes
     Ok(())
 }
 
+/// A `Threshold` approval from a signer whose `GovernanceVote` is
+/// suspended. The criterion names a `ModifyCeiling`, whose executing Commit
+/// needs a recorded proposal, and the state folds no
+/// `GovernanceProposalRecorded` leaf until criterion 12; a `ChangeRole`
+/// reads the same electorate.
 #[test]
 fn a_threshold_approval_from_a_signer_without_governance_vote_is_rejected() -> TestResult {
     let mut world = roster(threshold(&[1, 2, 5], 2))?;
@@ -1237,9 +1238,7 @@ fn a_threshold_approval_from_a_signer_without_governance_vote_is_rejected() -> T
         },
         [0x75; 32],
     )?;
-    let record = proposal(1, &ceiling_change(true), world.next_seq)?;
-    world.record(&record)?;
-    let commit = executing_record(&world, &record, &[1, 2], Vec::new())?;
+    let commit = executing(&world, 1, &change_role(3, "observer"), &[1, 2], Vec::new())?;
     assert_rejects!(
         commit.check(&world),
         CommitCheckError::VoterNotEligible { voter } if voter == id(2)

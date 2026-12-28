@@ -300,18 +300,6 @@ impl World {
         self.apply(EventType::GovernanceActionExecuted, payload)
     }
 
-    /// Applies the `GovernanceProposalRecorded` leaf of `record`, as a
-    /// recording Commit appends it.
-    pub(in crate::context::governance) fn record(&mut self, record: &ProposalRecord) -> TestResult {
-        let payload = encode_payload(&(
-            record.proposer_did.to_string(),
-            record.anchor_seq,
-            serde_bytes::Bytes::new(&proposal_id(record)?),
-            serde_bytes::Bytes::new(record.action.as_bytes()),
-        ))?;
-        self.apply(EventType::GovernanceProposalRecorded, payload)
-    }
-
     /// Appends `leaves`, which a checked Commit verified, and rebuilds the
     /// state from genesis and the whole log.
     pub(in crate::context::governance) fn append(&mut self, leaves: &[Event]) -> TestResult {
