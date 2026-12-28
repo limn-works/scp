@@ -50,7 +50,7 @@ use openmls::prelude::{KeyPackageIn, LeafNodeIndex};
 use openmls_traits::OpenMlsProvider as _;
 use scp_clock::Clock;
 use sha2::{Digest as _, Sha256};
-use tls_codec::{Deserialize as _, Serialize as _};
+use tls_codec::Serialize as _;
 
 use super::{OwnCommitEnd, ScpMlsGroup, add_member_with_aad, remove_member_with_end};
 use crate::admission::MemberLeaves;
@@ -454,7 +454,7 @@ fn decode_record(bytes: &[u8]) -> Result<StagedCommitRecord, MlsError> {
     let welcome = reader.var()?.to_vec();
     let intent = match reader.array::<1>()? {
         [INTENT_ADD] => {
-            let key_package = KeyPackageIn::tls_deserialize_exact(reader.var()?)
+            let key_package = crate::wire::parse_key_package_in(reader.var()?)
                 .map_err(|e| storage_error(format!("decoding the intent's KeyPackage: {e}")))?;
             CommitIntent::AddMember {
                 key_package: Box::new(key_package),
