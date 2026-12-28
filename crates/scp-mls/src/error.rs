@@ -451,12 +451,27 @@ pub enum MlsError {
     #[error("the group already holds a pending commit")]
     CommitAlreadyPending,
 
-    /// A committer asked to merge or discard its staged Commit holds none:
-    /// no Commit was staged, or another Commit for its epoch merged first
-    /// and discarded it (`07-trust-validation-and-capabilities.md` §7.3.1.1
-    /// "Commit order", "The committer").
+    /// A committer asked to merge, discard or rebuild its staged Commit holds
+    /// none: no Commit was staged, or, for a merge, another Commit for its
+    /// epoch merged first and openmls dropped it
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 "Commit order",
+    /// "The committer").
     #[error("the group holds no staged commit of this member")]
     NoStagedCommit,
+
+    /// The Commit at the chain position a committer was asked to merge at is
+    /// not the Commit it staged: their SHA-256 digests differ. "A committer
+    /// never merges a Commit its chain does not hold"
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1); nothing changed.
+    #[error("the chain entry's commit is not the staged commit")]
+    StagedCommitNotOnChain,
+
+    /// The Commit a running context refused is not the Commit this member
+    /// holds staged: their SHA-256 digests differ, so the refusal names an
+    /// earlier Commit and the staged one stands
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1); nothing changed.
+    #[error("the refused commit is not the staged commit")]
+    RefusedCommitNotStaged,
 
     /// The tree-key arm rejected an in-group signature
     /// (`09-security-model.md` §9.7.1, "Tree-key arm").
