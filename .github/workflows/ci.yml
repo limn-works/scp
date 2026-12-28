@@ -552,6 +552,7 @@ jobs:
             rust:
               # Most Rust jobs restore the crates `main` or an earlier run compiled with these.
               - 'scripts/ci-crate-snapshot.py'
+              - 'scripts/ci-rustdoc-half.sh'
               - '.github/actions/crate-snapshot/**'
               - '.github/actions/crate-snapshot-finish/**'
               - '.github/actions/crate-snapshot-save/**'
@@ -954,11 +955,12 @@ jobs:
     name: Fail-closed pre-rotation (SCP-IDENT-1059, ${{ matrix.leg }})
     runs-on: ubuntu-latest
     timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 5 }}
-    # Two builds share no crate of ours under one feature set, and one leg ran both in 98 s.
+    # The three builds share no crate of ours under one feature set, and one leg took 141 s
+    # over the two scp-node ones.
     strategy:
       fail-fast: false
       matrix:
-        leg: ["node", "identity"]
+        leg: ["node", "node-without-acme", "identity"]
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -1013,7 +1015,7 @@ jobs:
         # disappearing turns its own step red.
         run: cargo nextest run --no-tests=fail -p scp-node --test run_mode_selection -E 'test(shipped_build_refuses_ephemeral_before_the_health_probe)'
       - name: scp-node without the acme feature refuses TlsMode::Acme
-        if: matrix.leg == 'node'
+        if: matrix.leg == 'node-without-acme'
         # The test carries `#[cfg(not(feature = "acme"))]`, and `acme` is a
         # default feature that every other test lane keeps on, so only this
         # `--no-default-features` build runs it. `--no-tests=fail` turns the
@@ -3988,9 +3990,14 @@ jobs:
   rust-doc:
     needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
-    name: Rust / doc
+    name: Rust / doc (${{ matrix.half }})
     runs-on: ubuntu-latest
     timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
+    # One runner took 171 s to document the 45 crates after a change to scp-protocol.
+    strategy:
+      fail-fast: false
+      matrix:
+        half: ["runtime", "bindings"]
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -4030,6 +4037,9 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
       - name: Build docs
+        env:
+          RUSTDOC: ${{ github.workspace }}/scripts/ci-rustdoc-half.sh
+          DOC_HALF: ${{ matrix.half }}
         # `--document-private-items` is what lets this job reject a broken intra-doc
         # link written in a private module. Rustdoc resolves an intra-doc link only
         # inside an item it documents, so without that flag the workspace's
@@ -7716,6 +7726,7 @@ jobs:
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
       - run: bash scripts/tests/ci-await-artifact/run-tests.sh
       - run: bash scripts/tests/ci-date-by-content/run-tests.sh
+      - run: bash scripts/tests/ci-rustdoc-half/run-tests.sh
       - run: bash scripts/tests/ci-tested-commit/run-tests.sh
       - run: bash scripts/tests/ci-crate-snapshot/run-tests.sh
       - run: bash scripts/tests/ci-prose-tests/run-tests.sh

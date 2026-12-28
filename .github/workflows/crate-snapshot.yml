@@ -164,6 +164,7 @@ jobs:
           - { name: typescript-wasm-check, group: wasm32, os: ubuntu-latest }
           - { name: scaffold-typescript-web-check, group: wasm32, os: ubuntu-latest }
           - { name: fail-closed-pre-rotation-node, group: workspace-debug, os: ubuntu-latest }
+          - { name: fail-closed-pre-rotation-node-without-acme, group: workspace-debug, os: ubuntu-latest }
           - { name: fail-closed-pre-rotation-identity, group: workspace-debug, os: ubuntu-latest }
           - { name: wasm-protocol, group: wasm32, os: ubuntu-latest }
           - { name: rust-test-napi-production-bridge, group: workspace-debug, os: ubuntu-latest }
@@ -173,7 +174,8 @@ jobs:
           - { name: rust-build-pyo3-production, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-pyo3-production, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-uniffi-library, group: workspace-debug, os: ubuntu-latest }
-          - { name: rust-doc, group: workspace-check, os: ubuntu-latest }
+          - { name: rust-doc-runtime, group: workspace-check, os: ubuntu-latest }
+          - { name: rust-doc-bindings, group: workspace-check, os: ubuntu-latest }
           - { name: napi-addon, group: workspace-ci-bridge, os: ubuntu-latest }
           - { name: uniffi-cdylib-android, group: android-x86_64-testing, os: ubuntu-latest }
     steps:
