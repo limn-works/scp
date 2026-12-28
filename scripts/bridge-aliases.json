@@ -2813,6 +2813,34 @@
       ]
     },
     {
+      "canonical": "composite_public_key",
+      "category": "identity",
+      "pyo3": [
+        "py_composite_public_key",
+        "composite_public_key"
+      ],
+      "uniffi": [
+        "composite_public_key"
+      ],
+      "napi": [
+        "composite_public_key"
+      ]
+    },
+    {
+      "canonical": "sign_with_composite_seed",
+      "category": "identity",
+      "pyo3": [
+        "py_sign_with_composite_seed",
+        "sign_with_composite_seed"
+      ],
+      "uniffi": [
+        "sign_with_composite_seed"
+      ],
+      "napi": [
+        "sign_with_composite_seed"
+      ]
+    },
+    {
       "canonical": "mlkem1024p384_decapsulate",
       "category": "identity",
       "pyo3": [

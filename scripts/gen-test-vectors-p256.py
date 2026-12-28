@@ -53,6 +53,14 @@ GY = 0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5
 N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 HALF_N = N // 2
 
+# The RFC 10073 context strings of `09-security-model.md` §9.5, one per role
+# of the signing key.
+CONTEXT_LEAF = b"SCP-LEAF-SIGNATURE-V1"
+CONTEXT_ROOT = b"SCP-ROOT-SIGNATURE-V1"
+CONTEXT_ACTIVE = b"SCP-ACTIVE-SIGNATURE-V1"
+CONTEXT_HOST = b"SCP-HOST-SIGNATURE-V1"
+CONTEXT_PARTICIPATION = b"SCP-PARTICIPATION-SIGNATURE-V1"
+
 Point = tuple[int, int] | None
 
 
@@ -735,19 +743,25 @@ def emit_reference_keys() -> None:
     emit_hex("scalar_3", REF_KEY_3.private_bytes)
     emit_hex("public_3_compressed", REF_KEY_3.compressed)
     emit_hex("public_3_uncompressed", REF_KEY_3.uncompressed)
+    for index in (1, 2, 3):
+        key = composite_reference_key(index)
+        emit(f"composite_{index}.public_key_len", len(key.public))
+        emit_hex(f"composite_{index}.public_key_sha256", sha256(key.public))
+        emit_hex(f"composite_{index}.p384_point", key.public[2592:])
+        emit_hex(f"composite_{index}.key_id", key.key_id)
 
 
-def sign_and_emit(label: str, preimage: bytes, key: KeyPair = REF_KEY_1) -> bytes:
-    """Emits a preimage, its canonical hash, and the RFC 6979 signature."""
+def composite_sign_and_emit(
+    label: str, preimage: bytes, key_index: int = 1, context: bytes = CONTEXT_ACTIVE
+) -> bytes:
+    """Emits a preimage, its canonical hash, and the composite signature §25.2's
+    key `key_index` makes over the whole preimage under `context` (§9.5).
+    Returns the canonical hash."""
     digest = sha256(preimage)
-    signature = ecdsa_sign(key.d, digest)
-    assert ecdsa_verify(key.point, digest, signature), f"{label}: signature rejected"
-    if _HAVE_CRYPTOGRAPHY:
-        _verify_with_cryptography(key, digest, signature, label)
     emit(f"{label}.preimage_len", len(preimage))
     emit_hex(f"{label}.preimage", preimage)
     emit_hex(f"{label}.canonical_hash", digest)
-    emit_hex(f"{label}.signature", signature)
+    emit_composite_signature(label, composite_reference_key(key_index), preimage, context)
     return digest
 
 
@@ -829,13 +843,13 @@ def emit_signing_vectors() -> None:
     section("§25.4 InnerEnvelope")
     emit_hex("vector_5.payload_hash", PAYLOAD_HASH)
     emit_hex("vector_6.provenance_hash", PROVENANCE_HASH)
-    sign_and_emit("vector_5", inner_envelope_preimage(None))
-    sign_and_emit("vector_6", inner_envelope_preimage(PROVENANCE_HASH))
+    composite_sign_and_emit("vector_5", inner_envelope_preimage(None))
+    composite_sign_and_emit("vector_6", inner_envelope_preimage(PROVENANCE_HASH))
 
     section("§25.5 Vote")
     emit_hex("vector_7.proposal_id", VOTE_PROPOSAL_ID)
     emit_hex("vector_8.nonce", RESET_NONCE)
-    sign_and_emit(
+    composite_sign_and_emit(
         "vector_7",
         canonical_preimage(
             "SCP-VOTE-V1:",
@@ -847,7 +861,7 @@ def emit_signing_vectors() -> None:
     )
 
     section("§25.6 Reset request")
-    sign_and_emit(
+    composite_sign_and_emit(
         "vector_8",
         canonical_preimage(
             "SCP-RESET-REQUEST-V2:",
@@ -1176,8 +1190,15 @@ def emit_typed_leaves() -> None:
         digest = event_canonical_hash(
             tag, KAT_ACTOR_DID, timestamp, sequence, payload, prev
         )
-        signature = ecdsa_sign(REF_KEY_1.d, digest)
-        assert ecdsa_verify(REF_KEY_1.point, digest, signature)
+        # The event log hands its signer the 32-byte canonical hash
+        # (`scp-event-log` `compute_event_canonical_hash`), and the reference
+        # composite key signs those bytes under `SCP-ACTIVE-SIGNATURE-V1`.
+        signature = emit_composite_signature(
+            f"vector_32.event_{sequence}",
+            composite_reference_key(1),
+            digest,
+            CONTEXT_ACTIVE,
+        )
         leaf = leaf_hash(
             event_bytes(
                 variant, KAT_ACTOR_DID, timestamp, sequence, payload, prev, signature
@@ -1229,20 +1250,19 @@ def emit_provenance_hash() -> None:
 IDENTIFIER_A = sha256(b"SCP test vector identifier A")
 IDENTIFIER_B = sha256(b"SCP test vector identifier B")
 
-ROOT_A_1 = keypair_from_seed(b"\x41" * 32, TEST_VECTOR_KEY_LABEL, "root A member 1")
-ROOT_A_2 = keypair_from_seed(b"\x42" * 32, TEST_VECTOR_KEY_LABEL, "root A member 2")
-ACTIVE_A = keypair_from_seed(b"\x43" * 32, TEST_VECTOR_KEY_LABEL, "active A")
-ROOT_B_1 = keypair_from_seed(b"\x44" * 32, TEST_VECTOR_KEY_LABEL, "root B member 1")
-ACTIVE_B = keypair_from_seed(b"\x45" * 32, TEST_VECTOR_KEY_LABEL, "active B")
+# Each fixture key is the composite key of the seed `[tag; 32]` (§9.5 "Keys
+# from seeds"), and §9.11 writes it as its 32-byte `key_id`.
+def _fingerprint_key_id(tag: int) -> bytes:
+    return composite_signing_key(bytes([tag]) * 32).key_id
 
 
 def fingerprint(
     id_x: bytes,
-    root_x: list[KeyPair],
-    active_x: KeyPair,
+    root_x: list[bytes],
+    active_x: bytes,
     id_y: bytes,
-    root_y: list[KeyPair],
-    active_y: KeyPair,
+    root_y: list[bytes],
+    active_y: bytes,
 ) -> tuple[bytes, bytes]:
     """§9.11: the block for the lower identifier comes first."""
     first = (id_x, root_x, active_x)
@@ -1253,21 +1273,23 @@ def fingerprint(
     for identifier, root_set, active in (first, second):
         parts.append(fixed_field(identifier))
         parts.append(u32(len(root_set)))
-        parts.extend(fixed_field(member.compressed) for member in root_set)
-        parts.append(fixed_field(active.compressed))
+        parts.extend(fixed_field(member) for member in root_set)
+        parts.append(fixed_field(active))
     preimage = b"".join(parts)
     return preimage, sha256(preimage)
 
 
 def emit_fingerprint() -> None:
     section("§25.9 Key-continuity fingerprint")
+    ROOT_A_1, ROOT_A_2, ACTIVE_A = (_fingerprint_key_id(t) for t in (0x41, 0x42, 0x43))
+    ROOT_B_1, ACTIVE_B = (_fingerprint_key_id(t) for t in (0x44, 0x45))
     emit_hex("fingerprint.identifier_a", IDENTIFIER_A)
     emit_hex("fingerprint.identifier_b", IDENTIFIER_B)
-    emit_hex("fingerprint.root_a_member_1", ROOT_A_1.compressed)
-    emit_hex("fingerprint.root_a_member_2", ROOT_A_2.compressed)
-    emit_hex("fingerprint.active_a", ACTIVE_A.compressed)
-    emit_hex("fingerprint.root_b_member_1", ROOT_B_1.compressed)
-    emit_hex("fingerprint.active_b", ACTIVE_B.compressed)
+    emit_hex("fingerprint.root_a_member_1", ROOT_A_1)
+    emit_hex("fingerprint.root_a_member_2", ROOT_A_2)
+    emit_hex("fingerprint.active_a", ACTIVE_A)
+    emit_hex("fingerprint.root_b_member_1", ROOT_B_1)
+    emit_hex("fingerprint.active_b", ACTIVE_B)
     emit(
         "fingerprint.lower_identifier",
         "A" if IDENTIFIER_A < IDENTIFIER_B else "B",
@@ -1377,7 +1399,7 @@ def emit_identity_link_attestation() -> None:
     emit_hex("vector_26.claim_msgpack", claim)
     emit_hex("vector_26.evidence_msgpack", evidence)
     emit_hex("vector_26.revocation_status_msgpack", revocation)
-    sign_and_emit(
+    composite_sign_and_emit(
         "vector_26",
         canonical_preimage(
             "SCP-IDENTITY-LINK-ATTESTATION-V1:",
@@ -1400,7 +1422,7 @@ def emit_trust_attestation() -> None:
     revocation = mp_str("Active")
     emit("vector_34.claim_jcs_len", len(jcs_claim))
     emit_hex("vector_34.revocation_status_msgpack", revocation)
-    sign_and_emit(
+    composite_sign_and_emit(
         "vector_34",
         canonical_preimage(
             "SCP-ATTESTATION-V1:",
@@ -1669,401 +1691,455 @@ def emit_keypackage_attestation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# §25.26 Key-event preimages and indexed signatures
-# (§9.7.4.2 definitions, §9.5, §9.18.2)
+# §25.26 Post-quantum key events (`09-security-model.md` §9.7.4.2, §9.5,
+# §9.18.17)
 # ---------------------------------------------------------------------------
-
-# The inception event's preimage is built here, in the field order §9.7.4.2's
-# definitions fix. Vectors 41 and 42 pin its bytes, its digest, and the identifier
-# that digest derives, then pin the indexed signature each form produces over it.
+#
+# Every event below is built here in §9.7.4.2's thirteen-field order. Every
+# fixture key derives from the 32-byte seed SHA-256(label) under §9.5 "Keys
+# from seeds", the derivations Vectors 158 and 159 pin, so a test rebuilds
+# each key from its label alone. Composite and SLH-DSA signatures are hedged,
+# so no vector prints one: scp-kel's tests/kel/vectors.rs signs each event
+# afresh and has the chain validated.
 
 KIND_INCEPTION = 0x01
 KIND_KEY_STATE = 0x02
+KIND_COMMITMENT_ROLLOVER = 0x03
+KIND_ROOT_RECOVERY = 0x04
+STANDING_ROOT_ABSENT = 0x00
+STANDING_ROOT_COSIGNS = 0x01
+STANDING_ROOT_LOST = 0x02
 ROLE_ROOT = 0x01
 ROLE_ACTIVE = 0x02
 ROLE_HOST = 0x03
+ROLE_DEVICE = 0x04
 CONDITION_CURRENT = 0x01
+CONDITION_SUPERSEDED = 0x02
+CONDITION_COMPROMISED = 0x04
 CUSTODY_PASSKEY = 0x01
-KEY_ALGORITHM_ECDSA_P256_SHA256 = 0x01
+CUSTODY_SOFTWARE = 0x09
+# `KeyAlgorithm`, the snapshot's and the continuation's byte (§9.7.4.2 "Key
+# algorithm").
+KEY_ALGORITHM_BYTE_COMPOSITE = 0x01
+KEY_ALGORITHM_BYTE_SLH_DSA = 0x02
+KEY_ALGORITHM_BYTE_MLKEM = 0x03
+# `SigningAlgorithm`, field 7's byte and the `BE8` of a `key_id` (§9.5). Its
+# values coincide with the first two `KeyAlgorithm` values; the two registries
+# stay apart here so neither reads the other's table.
+SIGNING_COMPOSITE = 0x01
+SIGNING_SLH_DSA = 0x02
+CONTINUATION_ABANDONS = 0x00
 CONTINUATION_COMMITMENT = 0x01
+COMPOSITE_PUBLIC_KEY_LEN = 2689
+RECOVERY_PUBLIC_KEY_LEN = 48
+# §9.18.17 `MAX_EVENT_BYTES` and the signature size it counts per index.
+SIGNATURE_LEN = {SIGNING_COMPOSITE: 4732, SIGNING_SLH_DSA: 16224}
+MAX_EVENT_BYTES = 245_760
 PREROTATION_SEPARATOR = b"SCP-PREROTATION-COMMITMENT-V1:"
 KEL_EVENT_SEPARATOR = b"SCP-KEL-EVENT-V1:"
 KEL_SEAL_SEPARATOR = b"SCP-KEL-SEAL-V1:"
 KEL_ID_SEPARATOR = b"SCP-KEL-ID-V1:"
+HOST_KEY_FINGERPRINT_SEPARATOR = b"SCP-HOST-KEY-FINGERPRINT-V1:"
 ZERO32 = bytes(32)
-
-CONDITION_SUPERSEDED = 0x02
-
-# The vector identity: a 1-of-1 root (§25.2's reference key), one #active key
-# (§25.2's secondary key) and a 1-of-1 next set.
-VECTOR_PREROTATION_POINT = REF_KEY_3.compressed
+# The absent form of a count-prefixed list, of the snapshot, and of the two
+# composites, fields 9 and 12 (§9.7.4.2 "The absent-field sentinel").
+SENTINEL = u32(0)
 
 
-def key_state_entry(point: bytes, role: int, condition: int) -> bytes:
-    """One 45-byte key-state entry, in §9.7.4.2's key-state snapshot order."""
+def composite_public_from_seed(seed: bytes) -> bytes:
+    """The composite public key of a 32-byte seed (§9.5 "Keys from seeds",
+    Vector 158): ML-DSA-87 `KeyGen_internal` over the first HKDF output, then
+    the P-384 point of the reduced second output."""
+    assert len(seed) == 32 and seed != ZERO32
+    mldsa_seed = hkdf_sha384(seed, b"SCP-COMPOSITE-MLDSA87-SEED-V1", 32)
+    p384_input = hkdf_sha384(seed, b"SCP-COMPOSITE-P384-SCALAR-V1", 56)
+    d = (int.from_bytes(p384_input, "big") % (P384_N - 1)) + 1
+    public = mldsa87_public_key(mldsa_seed) + p384_public(d)
+    assert len(public) == COMPOSITE_PUBLIC_KEY_LEN
+    return public
+
+
+def recovery_public_from_seed(seed: bytes) -> bytes:
+    """The SLH-DSA-SHA2-192s public key of a 32-byte seed (§9.5 "Keys from
+    seeds", Vector 159)."""
+    assert len(seed) == 32 and seed != ZERO32
+    okm = hkdf_sha384(seed, b"SCP-RECOVERY-SLHDSA192S-SEED-V1", 72)
+    public = slh_keygen_internal(okm[:24], okm[24:48], okm[48:])
+    assert len(public) == RECOVERY_PUBLIC_KEY_LEN
+    return public
+
+
+class FixtureKey:
+    """One fixture signing key: its label, `SigningAlgorithm` byte and public
+    key. The seed is SHA-256(label)."""
+
+    def __init__(self, label: str, algorithm: int) -> None:
+        seed = sha256(label.encode())
+        self.label = label
+        self.algorithm = algorithm
+        if algorithm == SIGNING_COMPOSITE:
+            self.public = composite_public_from_seed(seed)
+        else:
+            assert algorithm == SIGNING_SLH_DSA
+            self.public = recovery_public_from_seed(seed)
+        self.key_id = key_id(algorithm, self.public)
+
+    def commitment(self) -> bytes:
+        """`SHA-256("SCP-PREROTATION-COMMITMENT-V1:" ‖ public key)` over the
+        48-byte SLH-DSA key, with no length prefix (§9.7.4.2 definitions)."""
+        assert self.algorithm == SIGNING_SLH_DSA
+        return sha256(PREROTATION_SEPARATOR + self.public)
+
+
+def composite_key(label: str) -> FixtureKey:
+    return FixtureKey(label, SIGNING_COMPOSITE)
+
+
+def recovery_key(label: str) -> FixtureKey:
+    return FixtureKey(label, SIGNING_SLH_DSA)
+
+
+def snapshot_entry(
+    entry_key_id: bytes,
+    role: int,
+    condition: int = CONDITION_CURRENT,
+    custody: int = CUSTODY_PASSKEY,
+    algorithm: int = KEY_ALGORITHM_BYTE_COMPOSITE,
+    compromised_from: int = 0,
+    wrap_key_id: bytes | None = None,
+) -> bytes:
+    """One key entry in the snapshot's own order: `key_id`, role, condition,
+    `compromised_from`, custody type, key algorithm, then a `Host` entry's
+    `host_wrap_key_id`. 44 bytes, 76 for a `Host` entry."""
+    assert len(entry_key_id) == 32
+    assert (role == ROLE_HOST) == (wrap_key_id is not None)
+    assert (condition == CONDITION_COMPROMISED) or compromised_from == 0
+    assert (role == ROLE_DEVICE) == (algorithm == KEY_ALGORITHM_BYTE_MLKEM)
     entry = (
-        fixed_field(point)
+        entry_key_id
         + u8(role)
         + u8(condition)
-        + u64(0)
-        + u8(CUSTODY_PASSKEY)
-        + u8(KEY_ALGORITHM_ECDSA_P256_SHA256)
+        + u64(compromised_from)
+        + u8(custody)
+        + u8(algorithm)
+        + (wrap_key_id or b"")
     )
-    assert len(entry) == 45, len(entry)
+    assert len(entry) == (76 if wrap_key_id is not None else 44)
     return entry
 
 
-def host_key_state_entry(point: bytes, wrap: bytes, condition: int) -> bytes:
-    """One 78-byte `Host` entry: the 45-byte entry, then the host wrapping key."""
-    entry = key_state_entry(point, ROLE_HOST, condition) + fixed_field(wrap)
-    assert len(entry) == 78, len(entry)
-    return entry
-
-
-def vector_key_state() -> bytes:
-    """The key-state snapshot, in the order §9.7.4.2's definitions fix.
-
-    The snapshot carries no next-set entry: each committed member's custody
-    type and key algorithm travel beside the commitment they describe, in the
-    continuation field of the commitment-fixing event.
-    """
+def key_state_snapshot(root_threshold: int, entries: list[bytes]) -> bytes:
+    """Field 10: the root threshold, the counted key list, the service-key
+    role `Active`, and the all-zero delegator of a non-delegated identity."""
+    assert root_threshold > 0
     return (
-        u32(1)  # root threshold
-        + u32(2)  # key count
-        + key_state_entry(REF_KEY_1.compressed, ROLE_ROOT, CONDITION_CURRENT)
-        + key_state_entry(REF_KEY_2.compressed, ROLE_ACTIVE, CONDITION_CURRENT)
-        + u8(ROLE_ACTIVE)  # service-key role discriminator
-        + fixed_field(ZERO32)  # delegator: non-delegated
+        u32(root_threshold)
+        + u32(len(entries))
+        + b"".join(entries)
+        + u8(ROLE_ACTIVE)
+        + ZERO32
     )
 
 
-def inception_preimage(form: int) -> bytes:
-    """The inception event's signed preimage, in §9.7.4.2's field order.
-
-    Every kind carries all twelve fields. A field this kind does not carry is
-    present with the sentinel §9.7.4.2's definitions fix: one `0x00` byte for
-    `standing_root`, and `BE32(0)` for a count-prefixed list.
-    """
-    commitment = sha256(PREROTATION_SEPARATOR + VECTOR_PREROTATION_POINT)
+def fixes_commitment(members: list[tuple[FixtureKey, int]], next_threshold: int) -> bytes:
+    """Field 12 fixing a commitment list: `0x01`, the count, per member its
+    commitment, custody type and key algorithm, then the next threshold."""
+    assert members and 0 < next_threshold <= len(members)
     return (
-        KEL_EVENT_SEPARATOR
-        + u8(KIND_INCEPTION)  # 1. event_type
-        + fixed_field(ZERO32)  # 2. identifier placeholder
-        + u64(0)  # 3. sequence
-        + fixed_field(ZERO32)  # 4. predecessor placeholder
-        + u8(0)  # 5. standing_root: sentinel, the RootRecovery kind carries it
-        + u32(1)
-        + u8(0)  # 6. signer index list of the one root group
-        + u32(1)
-        + u8(form)  # 7. signature-form list of that group
-        + u32(0)  # 8. revealed keys: sentinel, a reveal carries them
-        + u32(1)
-        + fixed_field(REF_KEY_1.compressed)
-        + u32(1)  # 9. installed root set + threshold
-        + vector_key_state()  # 10. key-state snapshot
-        + u32(0)  # 11. key-event seals: sentinel, a KeyState carries them
-        + u8(CONTINUATION_COMMITMENT)  # 12. continuation
-        + u32(1)
-        + fixed_field(commitment)
-        + u8(CUSTODY_PASSKEY)  # the committed member's custody type
-        + u8(KEY_ALGORITHM_ECDSA_P256_SHA256)  # and its key algorithm
-        + u32(1)
+        u8(CONTINUATION_COMMITMENT)
+        + u32(len(members))
+        + b"".join(
+            key.commitment() + u8(custody) + u8(KEY_ALGORITHM_BYTE_SLH_DSA)
+            for key, custody in members
+        )
+        + u32(next_threshold)
     )
 
 
-# The `KeyState` at sequence 1 of the same identity. It rotates `#active` from
-# §25.2's secondary key to a fresh key and lists the secondary key
-# `Superseded`, so R3's "a snapshot identical to its predecessor's" defect does
-# not fire. It is the vector that pins the two composite sentinels:
-# field 9, the installed root set and its threshold, writes `BE32(0)` and no
-# trailing threshold, so its sentinel is four bytes and not eight; and field 12,
-# the continuation, writes `BE32(0)` and never the one-byte `0x00`, because
-# `0x00` is the registered live value declaring abandonment.
-KEY_STATE_ACTIVE_KEY = keypair_from_seed(
-    sha256(b"scp-25-key-state-active"), TEST_VECTOR_KEY_LABEL, "Vector 50 #active"
-)
+def key_event_seal(digest: bytes) -> bytes:
+    return sha256(KEL_SEAL_SEPARATOR + digest)
+
+
+class KeyEvent:
+    """One key event: fields 1 to 12, field 13's installed keys, and the
+    algorithm of every index its signer groups name, in group order."""
+
+    def __init__(
+        self,
+        kind: int,
+        identifier: bytes,
+        sequence: int,
+        predecessor: bytes,
+        standing_root: int,
+        groups: list[list[tuple[int, int]]],
+        revealed: list[FixtureKey],
+        root_set: tuple[list[FixtureKey], int] | None,
+        snapshot: bytes | None,
+        seals: list[bytes],
+        continuation: bytes | None,
+        installed: list[FixtureKey],
+    ) -> None:
+        assert len(identifier) == 32 and len(predecessor) == 32
+        assert all(key.algorithm == SIGNING_SLH_DSA for key in revealed)
+        assert all(key.algorithm == SIGNING_COMPOSITE for key in installed)
+        root_field = SENTINEL
+        if root_set is not None:
+            members, threshold = root_set
+            assert members and 0 < threshold <= len(members)
+            root_field = (
+                u32(len(members)) + b"".join(key.key_id for key in members) + u32(threshold)
+            )
+        self.head = (
+            u8(kind)  # 1. event_type
+            + identifier  # 2. identifier
+            + u64(sequence)  # 3. sequence
+            + predecessor  # 4. predecessor_digest
+            + u8(standing_root)  # 5. standing_root
+            # 6. each group's index list, then 7. each group's algorithm list.
+            + b"".join(u32(len(group)) + bytes(i for i, _ in group) for group in groups)
+            + b"".join(u32(len(group)) + bytes(a for _, a in group) for group in groups)
+            + u32(len(revealed))  # 8. revealed keys
+            + b"".join(key.public for key in revealed)
+            + root_field  # 9. installed root set and its threshold
+            + (SENTINEL if snapshot is None else snapshot)  # 10. key-state snapshot
+            + u32(len(seals))  # 11. key-event seals
+            + b"".join(seals)
+            + (SENTINEL if continuation is None else continuation)  # 12. continuation
+        )
+        self.installed = installed
+        self.field_13 = u32(len(installed)) + b"".join(key.public for key in installed)
+        self.signed = KEL_EVENT_SEPARATOR + self.head + self.field_13
+        self.digest = sha256(self.signed)
+        self.encoded_len = len(self.signed) + sum(
+            SIGNATURE_LEN[algorithm] for group in groups for _, algorithm in group
+        )
+        assert self.encoded_len <= MAX_EVENT_BYTES, self.encoded_len
+
+    def identifier(self) -> bytes:
+        """R13's identifier, `SHA-256("SCP-KEL-ID-V1:" ‖ signed preimage)`;
+        only an inception derives one."""
+        assert self.head[0] == KIND_INCEPTION
+        return sha256(KEL_ID_SEPARATOR + self.signed)
+
+
+def emit_key_event(label: str, event: KeyEvent, installed_names: list[str]) -> None:
+    """The values spec 25 prints for one event: fields 1 to 12 in full,
+    field 13 by its length, the `key_id` of each key it carries and its
+    SHA-256, then the signed preimage's length and digest and the encoded
+    length §9.18.17 bounds."""
+    assert len(installed_names) == len(event.installed)
+    emit(f"{label}.fields_1_12_len", len(event.head))
+    emit_hex(f"{label}.fields_1_12", event.head)
+    emit(f"{label}.field_13_len", len(event.field_13))
+    for name, key in zip(installed_names, event.installed):
+        emit(f"{label}.field_13.{name}", key.label)
+    if event.installed:
+        emit_hex(f"{label}.field_13_sha256", sha256(event.field_13))
+    else:
+        emit_hex(f"{label}.field_13", event.field_13)
+    emit(f"{label}.signed_preimage_len", len(event.signed))
+    emit_hex(f"{label}.preimage_digest", event.digest)
+    emit(f"{label}.encoded_len", event.encoded_len)
+
+
+def emit_fixture_key(label: str, key: FixtureKey) -> None:
+    emit(f"{label}.seed_label", key.label)
+    emit_hex(f"{label}.key_id", key.key_id)
+
+
+# Vector 41's identity: a 1-of-1 root, one `#active` key and a 1-of-1 next
+# set, every key held as a passkey.
+V41_ROOT = "scp-25-v41-root"
+V41_ACTIVE = "scp-25-v41-active"
+V41_NEXT = "scp-25-v41-next"
+# Vector 50's `#active` successor and the event digest it seals.
+V50_ACTIVE = "scp-25-v50-active"
 SEALED_EVENT_DIGEST = sha256(b"scp-25-sealed-delegate-event")
+# Vector 114's two host keys, and the fixture ids no key stands behind: the
+# second host's wrapping key and the member device's wrapping key.
+V114_HOST_ADMIN = "scp-25-v114-host-admin"
+V114_HOST_MEMBER = "scp-25-v114-host-member"
+V114_WRAP_MEMBER_LABEL = b"scp-25-v114-host-wrap-member"
+V114_DEVICE_LABEL = b"scp-25-v114-device-wrap"
 
 
-def rotated_key_state() -> bytes:
-    """Vector 50's snapshot: the kept root, the `#active` key the event
-    installs, then the dropped secondary key as `Superseded`."""
-    return (
-        u32(1)  # root threshold
-        + u32(3)  # key count
-        + key_state_entry(REF_KEY_1.compressed, ROLE_ROOT, CONDITION_CURRENT)
-        + key_state_entry(KEY_STATE_ACTIVE_KEY.compressed, ROLE_ACTIVE, CONDITION_CURRENT)
-        + key_state_entry(REF_KEY_2.compressed, ROLE_ACTIVE, CONDITION_SUPERSEDED)
-        + u8(ROLE_ACTIVE)  # service-key role discriminator
-        + fixed_field(ZERO32)  # delegator: non-delegated
+def vector_155_wrapping_key_id() -> bytes:
+    """Vector 155's `wrapping_key_id`, over Vector 154's MLKEM1024-P384
+    `pkRm`: `SHA-256("SCP-WRAPPING-KEY-ID-V1:" ‖ BE16(0x0051) ‖ pkRm)` (§9.5)."""
+    pk_rm = published_field(
+        VECTOR_154_PUBLISHED,
+        "pkRm",
+        "2fa438cda8bdfa993e8286a31a3c7d90766dacd114131cd5dfecf466eab936e3",
+        False,
     )
+    return sha256(b"SCP-WRAPPING-KEY-ID-V1:" + (0x0051).to_bytes(2, "big") + pk_rm)
 
 
-def key_state_preimage(
-    identifier: bytes, predecessor_digest: bytes, snapshot: bytes | None = None
-) -> bytes:
-    """The `KeyState` event's signed preimage, in §9.7.4.2's field order.
+class Vector41:
+    """Vector 41's keys, inception, digest and identifier, which every
+    vector that extends the identity reads."""
 
-    `snapshot` defaults to Vector 50's rotation of `#active`.
-    """
-    if snapshot is None:
-        snapshot = rotated_key_state()
-    return (
-        KEL_EVENT_SEPARATOR
-        + u8(KIND_KEY_STATE)  # 1. event_type
-        + fixed_field(identifier)  # 2. identifier
-        + u64(1)  # 3. sequence
-        + fixed_field(predecessor_digest)  # 4. predecessor_digest
-        + u8(0)  # 5. standing_root: sentinel, one 0x00 byte
-        + u32(1)
-        + u8(0)  # 6. signer index list of the one root group
-        + u32(1)
-        + u8(0x01)  # 7. signature-form list of that group: the raw form
-        + u32(0)  # 8. revealed keys: sentinel, a reveal carries them
-        + u32(0)  # 9. installed root set + threshold: composite sentinel, 4 bytes
-        + snapshot  # 10. key-state snapshot
-        + u32(1)  # 11. key-event seals, carried in substance
-        + fixed_field(sha256(KEL_SEAL_SEPARATOR + SEALED_EVENT_DIGEST))
-        + u32(0)  # 12. continuation: composite sentinel, 4 bytes, never 0x00
-    )
+    def __init__(self) -> None:
+        self.root = composite_key(V41_ROOT)
+        self.active = composite_key(V41_ACTIVE)
+        self.next = recovery_key(V41_NEXT)
+        self.entries = [
+            snapshot_entry(self.root.key_id, ROLE_ROOT),
+            snapshot_entry(self.active.key_id, ROLE_ACTIVE),
+        ]
+        self.inception = KeyEvent(
+            KIND_INCEPTION,
+            ZERO32,
+            0,
+            ZERO32,
+            STANDING_ROOT_ABSENT,
+            [[(0, SIGNING_COMPOSITE)]],
+            [],
+            ([self.root], 1),
+            key_state_snapshot(1, self.entries),
+            [],
+            fixes_commitment([(self.next, CUSTODY_PASSKEY)], 1),
+            [self.root, self.active],
+        )
+        self.digest = self.inception.digest
+        self.identifier = self.inception.identifier()
+
+    def key_state(self, entries: list[bytes], seals: list[bytes], installed: list[FixtureKey]):
+        """A `KeyState` at sequence 1, signed by root index 0."""
+        return KeyEvent(
+            KIND_KEY_STATE,
+            self.identifier,
+            1,
+            self.digest,
+            STANDING_ROOT_ABSENT,
+            [[(0, SIGNING_COMPOSITE)]],
+            [],
+            None,
+            key_state_snapshot(1, entries),
+            seals,
+            None,
+            installed,
+        )
+
+    def rollover(self, continuation: bytes) -> KeyEvent:
+        """A `CommitmentRollover` at sequence 1: the reveal group naming
+        commitment 0 with Vector 41's next key, then the standing-root group
+        naming root index 0."""
+        return KeyEvent(
+            KIND_COMMITMENT_ROLLOVER,
+            self.identifier,
+            1,
+            self.digest,
+            STANDING_ROOT_ABSENT,
+            [[(0, SIGNING_SLH_DSA)], [(0, SIGNING_COMPOSITE)]],
+            [self.next],
+            None,
+            None,
+            [],
+            continuation,
+            [],
+        )
+
+    def recovery(self, standing_root: int, name: str) -> tuple[KeyEvent, dict[str, FixtureKey]]:
+        """A `RootRecovery` at sequence 1 that reveals Vector 41's next key,
+        installs the 1-of-1 K′ `scp-25-<name>-root` and the `#active` key
+        `scp-25-<name>-active`, drops Vector 41's root and `#active`
+        `Superseded`, and commits to `scp-25-<name>-next`."""
+        keys = {
+            "root": composite_key(f"scp-25-{name}-root"),
+            "active": composite_key(f"scp-25-{name}-active"),
+            "next": recovery_key(f"scp-25-{name}-next"),
+        }
+        groups = [[(0, SIGNING_SLH_DSA)], [(0, SIGNING_COMPOSITE)]]
+        if standing_root == STANDING_ROOT_COSIGNS:
+            groups.append([(0, SIGNING_COMPOSITE)])
+        entries = [
+            snapshot_entry(keys["root"].key_id, ROLE_ROOT),
+            snapshot_entry(keys["active"].key_id, ROLE_ACTIVE),
+            snapshot_entry(self.root.key_id, ROLE_ROOT, CONDITION_SUPERSEDED),
+            snapshot_entry(self.active.key_id, ROLE_ACTIVE, CONDITION_SUPERSEDED),
+        ]
+        event = KeyEvent(
+            KIND_ROOT_RECOVERY,
+            self.identifier,
+            1,
+            self.digest,
+            standing_root,
+            groups,
+            [self.next],
+            ([keys["root"]], 1),
+            key_state_snapshot(1, entries),
+            [],
+            fixes_commitment([(keys["next"], CUSTODY_PASSKEY)], 1),
+            [keys["root"], keys["active"]],
+        )
+        return event, keys
 
 
-def identifier_of(preimage: bytes) -> bytes:
-    return sha256(KEL_ID_SEPARATOR + preimage)
-
-
-# Set by emit_key_event_signatures(). Every reader of Vector 41's event and identifier:
-# §25.23's emit_key_positions (Vector 80, both globals); §25.28's
-# emit_commitment_and_service_record (Vectors 47 and 48) and emit_push_signing_bytes
-# (Vector 70), which read the identifier; and §25.29's emit_reveal_ranking_and_text_form
-# (Vectors 53 to 57, 68 and 69, both globals).
+# Set by emit_key_events(). Readers of Vector 41's digest and identifier that
+# take no argument: §25.23's emit_key_positions (Vector 80), §25.28's
+# emit_push_signing_bytes (Vector 70) and Vector 118's address records.
 INCEPTION_DIGEST = b""
 INCEPTION_IDENTIFIER = b""
 
-WEBAUTHN_CHALLENGE_PREFIX = b"SCP-KEY-EVENT-V1:"
-WEBAUTHN_RP_ID = b"ctx.network"
-# Synthesized authenticatorData, in WebAuthn's own layout for an assertion:
-#   rpIdHash (32) || flags (1) || signCount (4 big-endian).
-# flags 0x05 sets user present (0x01) and user verified (0x04). §9.7.4.2's
-# definitions require the user-presence bit and state no rule about the
-# user-verification bit, so a conforming indexed signature may carry 0x01 here instead.
-WEBAUTHN_FLAGS = 0x05
-WEBAUTHN_SIGN_COUNT = 0
-# Synthesized clientDataJSON: the exact byte string a browser serializes, with no
-# whitespace and the member order a conforming client emits. A verifier parses it
-# as RFC 8259 JSON and rejects a duplicate member name at any nesting level.
-WEBAUTHN_ORIGIN = "https://ctx.network"
 
-
-def b64url_nopad(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
-
-
-def webauthn_authenticator_data() -> bytes:
-    return (
-        sha256(WEBAUTHN_RP_ID)
-        + bytes([WEBAUTHN_FLAGS])
-        + WEBAUTHN_SIGN_COUNT.to_bytes(4, "big")
-    )
-
-
-def webauthn_client_data_json(challenge: bytes) -> bytes:
-    return (
-        '{"type":"webauthn.get","challenge":"'
-        + b64url_nopad(challenge)
-        + '","origin":"'
-        + WEBAUTHN_ORIGIN
-        + '","crossOrigin":false}'
-    ).encode()
-
-
-def emit_key_event_signatures() -> None:
-    section("§25.26 Key-event preimage and indexed signatures")
-
-    # --- Vector 41: an inception whose one root signature takes the raw form. ---
-    preimage_41 = inception_preimage(0x01)
-    digest_41 = sha256(preimage_41)
-    identifier_41 = identifier_of(preimage_41)
-    emit("vector_41.form", "0x01")
-    emit_hex("vector_41.root_key_compressed", REF_KEY_1.compressed)
-    emit_hex("vector_41.active_key_compressed", REF_KEY_2.compressed)
-    emit_hex("vector_41.prerotation_key_compressed", VECTOR_PREROTATION_POINT)
-    emit_hex(
-        "vector_41.prerotation_commitment",
-        sha256(PREROTATION_SEPARATOR + VECTOR_PREROTATION_POINT),
-    )
-    emit("vector_41.key_state_bytes", len(vector_key_state()))
-    emit("vector_41.preimage_len", len(preimage_41))
-    emit_hex("vector_41.preimage", preimage_41)
-    emit_hex("vector_41.preimage_digest", digest_41)
-    emit_hex("vector_41.identifier", identifier_41)
-    emit_hex("vector_41.routing_id", sha256(b"scp:did:" + identifier_41))
-    # The other routing derivation of §9.7.4.2 R13 over the same identifier.
-    emit_hex("vector_41.routing_id_svc", sha256(b"scp:svc:" + identifier_41))
-    raw_sig = ecdsa_sign(REF_KEY_1.d, digest_41)
-    assert ecdsa_verify(REF_KEY_1.point, digest_41, raw_sig)
-    if _HAVE_CRYPTOGRAPHY:
-        _verify_with_cryptography(REF_KEY_1, digest_41, raw_sig, "vector_41")
-    assert int.from_bytes(raw_sig[32:], "big") * 2 <= N, "vector_41: high-s"
-    emit("vector_41.indexed_signature_len", len(raw_sig))
-    emit_hex("vector_41.indexed_signature", raw_sig)
-
-    # --- Vector 42: an inception whose one root signature takes the assertion form. ---
-    preimage_42 = inception_preimage(0x02)
-    digest_42 = sha256(preimage_42)
-    identifier_42 = identifier_of(preimage_42)
-    assert preimage_42 != preimage_41, "the form list sits in the preimage"
-    challenge = WEBAUTHN_CHALLENGE_PREFIX + digest_42
-    auth_data = webauthn_authenticator_data()
-    client_data = webauthn_client_data_json(challenge)
-    signed_message = auth_data + sha256(client_data)
-    assertion_digest = sha256(signed_message)
-    assertion_sig = ecdsa_sign(REF_KEY_1.d, assertion_digest)
-    assert ecdsa_verify(REF_KEY_1.point, assertion_digest, assertion_sig)
-    if _HAVE_CRYPTOGRAPHY:
-        _verify_with_cryptography(
-            REF_KEY_1, assertion_digest, assertion_sig, "vector_42"
-        )
-    assert int.from_bytes(assertion_sig[32:], "big") * 2 <= N, "vector_42: high-s"
-    indexed_signature = (
-        u32(len(auth_data))
-        + auth_data
-        + u32(len(client_data))
-        + client_data
-        + assertion_sig
-    )
-    assert 37 <= len(auth_data) <= 256, "vector_42: authenticatorData bounds"
-    assert 1 <= len(client_data) <= 512, "vector_42: MAX_CLIENT_DATA_JSON_BYTES"
-    emit("vector_42.form", "0x02")
-    emit("vector_42.preimage_len", len(preimage_42))
-    emit_hex("vector_42.preimage", preimage_42)
-    emit_hex("vector_42.preimage_digest", digest_42)
-    emit_hex("vector_42.identifier", identifier_42)
-    emit("vector_42.challenge_len", len(challenge))
-    emit_hex("vector_42.challenge", challenge)
-    emit("vector_42.challenge_b64url", b64url_nopad(challenge))
-    emit_hex("vector_42.rp_id_hash", sha256(WEBAUTHN_RP_ID))
-    emit("vector_42.authenticator_data_len", len(auth_data))
-    emit_hex("vector_42.authenticator_data", auth_data)
-    emit("vector_42.client_data_json_len", len(client_data))
-    emit("vector_42.client_data_json", client_data.decode())
-    emit_hex("vector_42.client_data_json_bytes", client_data)
-    emit_hex("vector_42.client_data_hash", sha256(client_data))
-    emit_hex("vector_42.signed_message", signed_message)
-    emit_hex("vector_42.ecdsa_digest", assertion_digest)
-    emit_hex("vector_42.signature", assertion_sig)
-    emit("vector_42.indexed_signature_len", len(indexed_signature))
-    emit_hex("vector_42.indexed_signature", indexed_signature)
-
-    # --- Vector 50: a `KeyState` that pins both composite sentinels. ---
-    preimage_50 = key_state_preimage(identifier_41, digest_41)
-    digest_50 = sha256(preimage_50)
-    emit("vector_50.kind", "0x02")
-    emit("vector_50.sequence", 1)
-    emit_hex("vector_50.identifier", identifier_41)
-    emit_hex("vector_50.predecessor_digest", digest_41)
-    emit_hex("vector_50.active_key_compressed", KEY_STATE_ACTIVE_KEY.compressed)
-    emit_hex("vector_50.sealed_event_digest", SEALED_EVENT_DIGEST)
-    emit_hex(
-        "vector_50.key_event_seal",
-        sha256(KEL_SEAL_SEPARATOR + SEALED_EVENT_DIGEST),
-    )
-    emit("vector_50.field_9_sentinel", "00000000")
-    emit("vector_50.field_12_sentinel", "00000000")
-    emit(
-        "vector_50.key_state_bytes",
-        len(rotated_key_state()),
-    )
-    emit("vector_50.preimage_len", len(preimage_50))
-    emit_hex("vector_50.preimage", preimage_50)
-    emit_hex("vector_50.preimage_digest", digest_50)
-    # Field 9's sentinel is four bytes and never eight, and field 12's is four
-    # bytes and never the one-byte `0x00`, which is the live abandonment value.
-    assert preimage_50.count(b"\x00\x00\x00\x00") >= 2
-    sig_50 = ecdsa_sign(REF_KEY_1.d, digest_50)
-    assert ecdsa_verify(REF_KEY_1.point, digest_50, sig_50)
-    if _HAVE_CRYPTOGRAPHY:
-        _verify_with_cryptography(REF_KEY_1, digest_50, sig_50, "vector_50")
-    assert int.from_bytes(sig_50[32:], "big") * 2 <= N, "vector_50: high-s"
-    emit("vector_50.indexed_signature_len", len(sig_50))
-    emit_hex("vector_50.indexed_signature", sig_50)
-
-    emit_host_key_state(identifier_41, digest_41, preimage_50)
-
+def emit_key_events() -> Vector41:
+    section("§25.26 Post-quantum key events")
+    v41 = Vector41()
     global INCEPTION_DIGEST, INCEPTION_IDENTIFIER
-    INCEPTION_DIGEST = digest_41
-    INCEPTION_IDENTIFIER = identifier_41
+    INCEPTION_DIGEST = v41.digest
+    INCEPTION_IDENTIFIER = v41.identifier
 
+    # --- Vector 41: the inception. ---
+    emit_fixture_key("vector_41.root", v41.root)
+    emit_fixture_key("vector_41.active", v41.active)
+    emit_fixture_key("vector_41.next", v41.next)
+    emit_hex("vector_41.next_public_key", v41.next.public)
+    emit_hex("vector_41.prerotation_commitment", v41.next.commitment())
+    emit_key_event("vector_41", v41.inception, ["root", "active"])
+    emit_hex("vector_41.identifier", v41.identifier)
+    emit_hex("vector_41.routing_id", sha256(b"scp:did:" + v41.identifier))
+    emit_hex("vector_41.routing_id_svc", sha256(b"scp:svc:" + v41.identifier))
+    # Fields 5, 8 and 11 are sentinels: one 0x00 byte, then BE32(0) twice.
+    head = v41.inception.head
+    assert head[73] == STANDING_ROOT_ABSENT
 
-# --- §25.26 Vector 114: a `KeyState` whose snapshot lists two `Host` entries ---
-#
-# Vector 50's event with two host keys installed `Current` after Vector 41's
-# root member and `#active`, each followed by its host wrapping key. The host
-# keys and wrapping keys are Vectors 109 and 111's, derived by the same rule,
-# so the vector needs no new seed.
-def host_vector_keys() -> list[tuple[KeyPair, KeyPair]]:
-    """(host key, host wrapping key) for the admin, then the member operator."""
-    return [
-        (
-            keypair_from_seed(
-                REF_SEED_3, f"SCP test vector host key {name}".encode(), "host"
-            ),
-            keypair_from_seed(
-                REF_SEED_3, f"SCP test vector host wrap key {name}".encode(), "wrap"
-            ),
-        )
-        for name in ("admin", "member")
-    ]
-
-
-def emit_host_key_state(
-    identifier: bytes, predecessor_digest: bytes, preimage_50: bytes
-) -> None:
-    hosts = host_vector_keys()
-    snapshot = (
-        u32(1)  # root threshold
-        + u32(2 + len(hosts))  # key count
-        + key_state_entry(REF_KEY_1.compressed, ROLE_ROOT, CONDITION_CURRENT)
-        + key_state_entry(REF_KEY_2.compressed, ROLE_ACTIVE, CONDITION_CURRENT)
-        + b"".join(
-            host_key_state_entry(key.compressed, wrap.compressed, CONDITION_CURRENT)
-            for key, wrap in hosts
-        )
-        + u8(ROLE_ACTIVE)  # service-key role discriminator
-        + fixed_field(ZERO32)  # delegator: non-delegated
+    # --- Vector 50: a `KeyState` that rotates `#active` and seals one event. ---
+    active_50 = composite_key(V50_ACTIVE)
+    seal = key_event_seal(SEALED_EVENT_DIGEST)
+    event_50 = v41.key_state(
+        [
+            snapshot_entry(v41.root.key_id, ROLE_ROOT),
+            snapshot_entry(active_50.key_id, ROLE_ACTIVE),
+            snapshot_entry(v41.active.key_id, ROLE_ACTIVE, CONDITION_SUPERSEDED),
+        ],
+        [seal],
+        [active_50],
     )
-    assert len(snapshot) == len(vector_key_state()) + 2 * 78
-    preimage = key_state_preimage(identifier, predecessor_digest, snapshot)
-    assert len(preimage) == len(preimage_50) - 45 + 2 * 78
-    digest = sha256(preimage)
-    for (key, wrap), name in zip(hosts, ("admin", "member")):
-        emit_hex(f"vector_114.host_key_{name}", key.compressed)
-        emit_hex(f"vector_114.host_wrap_key_{name}", wrap.compressed)
-        entry = host_key_state_entry(key.compressed, wrap.compressed, CONDITION_CURRENT)
-        emit_hex(f"vector_114.host_entry_{name}", entry)
-    emit("vector_114.key_state_bytes", len(snapshot))
-    emit("vector_114.preimage_len", len(preimage))
-    emit_hex("vector_114.preimage", preimage)
-    emit_hex("vector_114.preimage_digest", digest)
-    sig = ecdsa_sign(REF_KEY_1.d, digest)
-    assert ecdsa_verify(REF_KEY_1.point, digest, sig)
-    if _HAVE_CRYPTOGRAPHY:
-        _verify_with_cryptography(REF_KEY_1, digest, sig, "vector_114")
-    assert int.from_bytes(sig[32:], "big") * 2 <= N, "vector_114: high-s"
-    emit("vector_114.indexed_signature_len", len(sig))
-    emit_hex("vector_114.indexed_signature", sig)
+    emit_fixture_key("vector_50.active", active_50)
+    emit_hex("vector_50.sealed_event_digest", SEALED_EVENT_DIGEST)
+    emit_hex("vector_50.key_event_seal", seal)
+    emit_key_event("vector_50", event_50, ["active"])
+    # Field 9 and field 12 are each the four bytes BE32(0): field 9 carries no
+    # trailing threshold and field 12 is never the one byte 0x00.
+    # Fields 1 to 5 take 74 bytes and the one root group's two lists 10, so
+    # field 8 starts at byte 84 and field 9 at byte 88.
+    assert event_50.head[84:92] == SENTINEL * 2
+    assert event_50.head.endswith(seal + SENTINEL)
+
+    emit_custody_registry(v41)
+    emit_host_key_state(v41)
+    return v41
 
 
-# --- §25.26 Vector 51: one key-state entry per registered `CustodyType` value ---
+# --- §25.26 Vector 51: one key entry per registered `CustodyType` value ---
 #
-# Every other one-byte discriminator of the key-event preimage is registered
-# with its value, and `CustodyType`'s nine are too (§9.7.4.2 definitions). The
-# byte rides in every 45-byte key entry of the key-state snapshot, so it sits
-# inside the inception preimage the identifier digests: two bindings numbering
-# the nine differently derive two identifiers for one identity and each rejects
-# every identity the other created. This fixture identity carries a 1-of-8 root
-# and one `#active` key, so its snapshot's nine entries carry the nine values
-# `0x01` through `0x09`, one each, and pin every byte.
+# `CustodyType`'s nine values are registered bytes (§9.7.4.2 definitions), and
+# the byte rides in every key entry of the snapshot, inside the inception
+# preimage the identifier digests: two bindings numbering the nine differently
+# derive two identifiers for one identity. This identity carries a 1-of-8
+# root whose members take the values 0x01 to 0x08 and an `#active` key in
+# `Software` (0x09), so its inception pins every byte.
 
 CUSTODY_VALUES = (
     ("Passkey", 0x01),
@@ -2077,174 +2153,115 @@ CUSTODY_VALUES = (
     ("Software", 0x09),
 )
 
-CUSTODY_ROOT_KEYS = tuple(
-    keypair_from_seed(
-        sha256(b"scp-25-custody-root-" + bytes([i])),
-        TEST_VECTOR_KEY_LABEL,
-        f"custody-registry root member {i}",
+
+def emit_custody_registry(v41: Vector41) -> None:
+    roots = [composite_key(f"scp-25-v51-root-{index}") for index in range(8)]
+    active = composite_key("scp-25-v51-active")
+    rotated = composite_key("scp-25-v51-active-rotated")
+    next_key = recovery_key("scp-25-v51-next")
+    root_entries = [
+        snapshot_entry(key.key_id, ROLE_ROOT, custody=CUSTODY_VALUES[index][1])
+        for index, key in enumerate(roots)
+    ]
+    inception = KeyEvent(
+        KIND_INCEPTION,
+        ZERO32,
+        0,
+        ZERO32,
+        STANDING_ROOT_ABSENT,
+        [[(0, SIGNING_COMPOSITE)]],
+        [],
+        (roots, 1),
+        key_state_snapshot(
+            1, root_entries + [snapshot_entry(active.key_id, ROLE_ACTIVE, custody=CUSTODY_SOFTWARE)]
+        ),
+        [],
+        fixes_commitment([(next_key, CUSTODY_PASSKEY)], 1),
+        roots + [active],
     )
-    for i in range(8)
-)
-CUSTODY_ACTIVE_KEY = keypair_from_seed(
-    sha256(b"scp-25-custody-active"), TEST_VECTOR_KEY_LABEL, "custody-registry #active"
-)
-CUSTODY_PREROTATION_KEY = keypair_from_seed(
-    sha256(b"scp-25-custody-prerotation"),
-    TEST_VECTOR_KEY_LABEL,
-    "custody-registry pre-rotation",
-)
-# The `KeyState` rotates `#active` to this key, in the same `Software` custody,
-# and lists the inception's `#active` `Superseded` after it.
-CUSTODY_NEXT_ACTIVE_KEY = keypair_from_seed(
-    sha256(b"scp-25-custody-next-active"),
-    TEST_VECTOR_KEY_LABEL,
-    "custody-registry rotated #active",
-)
-
-
-def custody_active_entry(key: KeyPair, condition: int) -> bytes:
-    return (
-        fixed_field(key.compressed)
-        + u8(ROLE_ACTIVE)
-        + u8(condition)
-        + u64(0)
-        + u8(CUSTODY_VALUES[8][1])
-        + u8(KEY_ALGORITHM_ECDSA_P256_SHA256)
+    identifier = inception.identifier()
+    key_state = KeyEvent(
+        KIND_KEY_STATE,
+        identifier,
+        1,
+        inception.digest,
+        STANDING_ROOT_ABSENT,
+        [[(0, SIGNING_COMPOSITE)]],
+        [],
+        None,
+        key_state_snapshot(
+            1,
+            root_entries
+            + [
+                snapshot_entry(rotated.key_id, ROLE_ACTIVE, custody=CUSTODY_SOFTWARE),
+                snapshot_entry(
+                    active.key_id, ROLE_ACTIVE, CONDITION_SUPERSEDED, custody=CUSTODY_SOFTWARE
+                ),
+            ],
+        ),
+        [],
+        None,
+        [rotated],
     )
-
-
-def custody_key_state(rotated: bool) -> bytes:
-    """The custody-registry identity's snapshot: nine entries carrying the nine
-    custody bytes, then, in the rotating `KeyState`, the dropped `#active`."""
-    entries = b""
-    for index, key in enumerate(CUSTODY_ROOT_KEYS):
-        entries += (
-            fixed_field(key.compressed)
-            + u8(ROLE_ROOT)
-            + u8(CONDITION_CURRENT)
-            + u64(0)
-            + u8(CUSTODY_VALUES[index][1])
-            + u8(KEY_ALGORITHM_ECDSA_P256_SHA256)
-        )
-    if rotated:
-        entries += custody_active_entry(CUSTODY_NEXT_ACTIVE_KEY, CONDITION_CURRENT)
-        entries += custody_active_entry(CUSTODY_ACTIVE_KEY, CONDITION_SUPERSEDED)
-    else:
-        entries += custody_active_entry(CUSTODY_ACTIVE_KEY, CONDITION_CURRENT)
-    count = 10 if rotated else 9
-    assert len(entries) == count * 45, len(entries)
-    return (
-        u32(1)  # root threshold: 1 of 8
-        + u32(count)  # key count
-        + entries
-        + u8(ROLE_ACTIVE)  # service-key role discriminator
-        + fixed_field(ZERO32)  # delegator: non-delegated
-    )
-
-
-def custody_inception_preimage() -> bytes:
-    commitment = sha256(PREROTATION_SEPARATOR + CUSTODY_PREROTATION_KEY.compressed)
-    installed_root = u32(8)
-    for key in CUSTODY_ROOT_KEYS:
-        installed_root += fixed_field(key.compressed)
-    installed_root += u32(1)
-    return (
-        KEL_EVENT_SEPARATOR
-        + u8(KIND_INCEPTION)
-        + fixed_field(ZERO32)
-        + u64(0)
-        + fixed_field(ZERO32)
-        + u8(0)
-        + u32(1)
-        + u8(0)  # the root group names member 0
-        + u32(1)
-        + u8(0x01)  # the raw form
-        + u32(0)
-        + installed_root
-        + custody_key_state(rotated=False)
-        + u32(0)
-        + u8(CONTINUATION_COMMITMENT)
-        + u32(1)
-        + fixed_field(commitment)
-        + u8(CUSTODY_PASSKEY)
-        + u8(KEY_ALGORITHM_ECDSA_P256_SHA256)
-        + u32(1)
-    )
-
-
-def custody_key_state_preimage(identifier: bytes, predecessor_digest: bytes) -> bytes:
-    return (
-        KEL_EVENT_SEPARATOR
-        + u8(KIND_KEY_STATE)
-        + fixed_field(identifier)
-        + u64(1)
-        + fixed_field(predecessor_digest)
-        + u8(0)
-        + u32(1)
-        + u8(0)
-        + u32(1)
-        + u8(0x01)
-        + u32(0)
-        + u32(0)  # field 9: composite sentinel
-        + custody_key_state(rotated=True)
-        + u32(0)  # field 11: no seal
-        + u32(0)  # field 12: composite sentinel
-    )
-
-
-def emit_custody_registry_key_state() -> None:
-    inception = custody_inception_preimage()
-    inception_digest = sha256(inception)
-    identifier = identifier_of(inception)
-    preimage = custody_key_state_preimage(identifier, inception_digest)
-    digest = sha256(preimage)
-
-    emit("vector_51.root_set_size", len(CUSTODY_ROOT_KEYS))
+    # Entry i of the inception snapshot carries custody byte i + 1, so each
+    # registered value appears once. The snapshot starts after fields 1 to 9.
+    snapshot_at = 1 + 32 + 8 + 32 + 1 + 5 + 5 + 4 + (4 + 8 * 32 + 4)
+    for index, (_name, value) in enumerate(CUSTODY_VALUES):
+        assert inception.head[snapshot_at + 8 + index * 44 + 42] == value, index
+    assert v41.identifier != identifier
+    emit("vector_51.root_set_size", len(roots))
     emit("vector_51.root_threshold", 1)
     for index, (name, value) in enumerate(CUSTODY_VALUES):
-        key = CUSTODY_ROOT_KEYS[index] if index < 8 else CUSTODY_ACTIVE_KEY
+        key = roots[index] if index < 8 else active
         emit(f"vector_51.custody.{name}", f"0x{value:02x}")
-        emit_hex(f"vector_51.key.{name}", key.compressed)
-    emit_hex("vector_51.prerotation_key_compressed", CUSTODY_PREROTATION_KEY.compressed)
-    emit_hex("vector_51.rotated_active_key", CUSTODY_NEXT_ACTIVE_KEY.compressed)
-    emit("vector_51.inception_commitment_custody", f"0x{CUSTODY_PASSKEY:02x}")
-    emit("vector_51.inception_commitment_key_algorithm", f"0x{KEY_ALGORITHM_ECDSA_P256_SHA256:02x}")
-    emit("vector_51.inception_preimage_len", len(inception))
-    emit_hex("vector_51.inception_preimage", inception)
-    emit_hex("vector_51.inception_preimage_digest", inception_digest)
+        emit(f"vector_51.key.{name}", key.label)
+        emit_hex(f"vector_51.key_id.{name}", key.key_id)
+    emit_fixture_key("vector_51.next", next_key)
+    emit_fixture_key("vector_51.rotated_active", rotated)
+    names = [f"root_{index}" for index in range(8)] + ["active"]
+    emit_key_event("vector_51.inception", inception, names)
     emit_hex("vector_51.identifier", identifier)
     emit_hex("vector_51.routing_id", sha256(b"scp:did:" + identifier))
-    # The inception's root group names member 0 in the raw form, so its
-    # signature field is one 64-byte r || s over the inception digest.
-    inception_sig = ecdsa_sign(CUSTODY_ROOT_KEYS[0].d, inception_digest)
-    assert ecdsa_verify(CUSTODY_ROOT_KEYS[0].point, inception_digest, inception_sig)
-    if _HAVE_CRYPTOGRAPHY:
-        _verify_with_cryptography(
-            CUSTODY_ROOT_KEYS[0], inception_digest, inception_sig, "vector_51.inception"
-        )
-    assert int.from_bytes(inception_sig[32:], "big") * 2 <= N, "vector_51.inception: high-s"
-    emit("vector_51.inception_indexed_signature_len", len(inception_sig))
-    emit_hex("vector_51.inception_indexed_signature", inception_sig)
-    emit(
-        "vector_51.key_state_bytes", len(custody_key_state(rotated=True))
-    )
-    emit("vector_51.preimage_len", len(preimage))
-    emit_hex("vector_51.preimage", preimage)
-    emit_hex("vector_51.preimage_digest", digest)
-    # Entry i of the snapshot carries registered custody byte i, so each of the
-    # nine appears; the rotated snapshot's tenth entry, the superseded #active,
-    # carries Software (0x09) a second time.
-    snapshot = custody_key_state(rotated=True)
-    for index, (_name, value) in enumerate(CUSTODY_VALUES):
-        offset = 8 + index * 45 + 33 + 1 + 1 + 8
-        assert snapshot[offset] == value, (index, snapshot[offset], value)
-    sig = ecdsa_sign(CUSTODY_ROOT_KEYS[0].d, digest)
-    assert ecdsa_verify(CUSTODY_ROOT_KEYS[0].point, digest, sig)
-    if _HAVE_CRYPTOGRAPHY:
-        _verify_with_cryptography(CUSTODY_ROOT_KEYS[0], digest, sig, "vector_51")
-    assert int.from_bytes(sig[32:], "big") * 2 <= N, "vector_51: high-s"
-    emit("vector_51.indexed_signature_len", len(sig))
-    emit_hex("vector_51.indexed_signature", sig)
+    emit_key_event("vector_51", key_state, ["rotated_active"])
+
+
+# --- §25.26 Vector 114: a `KeyState` listing two `Host` entries and a
+# `Device` entry ---
+#
+# Vector 41's root member and `#active` stay `Current`; the event installs two
+# host keys, each with its host wrapping key's `wrapping_key_id`, then one
+# member device's `Device` entry. Field 13 carries the two host keys and no
+# key for the `Device` entry.
+
+
+def emit_host_key_state(v41: Vector41) -> None:
+    hosts = [composite_key(V114_HOST_ADMIN), composite_key(V114_HOST_MEMBER)]
+    wraps = [vector_155_wrapping_key_id(), sha256(V114_WRAP_MEMBER_LABEL)]
+    device = sha256(V114_DEVICE_LABEL)
+    host_entries = [
+        snapshot_entry(key.key_id, ROLE_HOST, wrap_key_id=wrap) for key, wrap in zip(hosts, wraps)
+    ]
+    device_entry = snapshot_entry(device, ROLE_DEVICE, algorithm=KEY_ALGORITHM_BYTE_MLKEM)
+    event = v41.key_state(v41.entries + host_entries + [device_entry], [], hosts)
+    for name, key, wrap, entry in zip(("admin", "member"), hosts, wraps, host_entries):
+        emit_fixture_key(f"vector_114.host_{name}", key)
+        emit_hex(f"vector_114.host_wrap_key_id_{name}", wrap)
+        emit_hex(f"vector_114.host_entry_{name}", entry)
+    emit_hex("vector_114.device_wrapping_key_id", device)
+    emit_hex("vector_114.device_entry", device_entry)
+    emit_key_event("vector_114", event, ["host_admin", "host_member"])
+
+    # --- Vector 165: the admin host key's fingerprint (`05-contexts.md`
+    # §5.16.5), listed by Vector 41's identity. ---
+    preimage = HOST_KEY_FINGERPRINT_SEPARATOR + v41.identifier + hosts[0].key_id + wraps[0]
+    assert len(preimage) == 28 + 96
+    section("§25.26 Vector 165 host key fingerprint")
+    emit_hex("vector_165.operator", v41.identifier)
+    emit_hex("vector_165.host_key_id", hosts[0].key_id)
+    emit_hex("vector_165.host_wrap_key_id", wraps[0])
+    emit("vector_165.preimage_len", len(preimage))
+    emit_hex("vector_165.preimage", preimage)
+    emit_hex("vector_165.fingerprint", sha256(preimage)[:20])
 
 
 def jcs(value: object) -> bytes:
@@ -2303,29 +2320,30 @@ def service_record_entries_field(entries: list[ServiceRecordEntry]) -> bytes:
     return u32(len(entries)) + body
 
 
-def emit_commitment_and_service_record() -> None:
+def emit_commitment_and_service_record(v41: Vector41) -> None:
     section("§25.28 Pre-rotation commitment and service record")
 
-    # --- Vector 47: the pre-rotation commitment over two distinct points. ---
-    # The commitment is SHA-256 over the separator and one 33-byte SEC1
-    # compressed point carrying no length prefix (§9.7.4.2 definitions).
-    for label, key in (("vector_47a", REF_KEY_3), ("vector_47b", REF_KEY_2)):
-        point = key.compressed
-        commitment = sha256(PREROTATION_SEPARATOR + point)
-        emit(f"{label}.key_name", key.name)
-        emit_hex(f"{label}.pre_rotation_public_key", point)
-        emit(f"{label}.preimage_len", len(PREROTATION_SEPARATOR) + len(point))
-        emit_hex(f"{label}.preimage", PREROTATION_SEPARATOR + point)
-        emit_hex(f"{label}.commitment", commitment)
-    assert sha256(PREROTATION_SEPARATOR + REF_KEY_3.compressed) != sha256(
-        PREROTATION_SEPARATOR + REF_KEY_2.compressed
-    ), "vector_47: two points must give two commitments"
+    # --- Vector 47: the pre-rotation commitment over two distinct keys. ---
+    # The commitment is SHA-256 over the separator and one 48-byte
+    # SLH-DSA-SHA2-192s public key carrying no length prefix (§9.7.4.2
+    # definitions): Vector 41's next key, then Vector 53's.
+    keys = (("vector_47a", v41.next), ("vector_47b", recovery_key("scp-25-v53-next")))
+    for label, key in keys:
+        preimage = PREROTATION_SEPARATOR + key.public
+        assert len(preimage) == 30 + RECOVERY_PUBLIC_KEY_LEN
+        emit(f"{label}.seed_label", key.label)
+        emit_hex(f"{label}.pre_rotation_public_key", key.public)
+        emit(f"{label}.preimage_len", len(preimage))
+        emit_hex(f"{label}.preimage", preimage)
+        emit_hex(f"{label}.commitment", key.commitment())
+    assert keys[0][1].commitment() != keys[1][1].commitment(), "vector_47: two commitments"
 
-    # --- Vector 48: a service record signed by the designated operational key. ---
-    # The vector identity of §25.26 designates #active for the service-record
-    # role, and §25.2's secondary key is that key.
-    identifier = INCEPTION_IDENTIFIER
-    assert len(identifier) == 32, "vector_48 runs after Vector 41 fixes the identifier"
+    # --- Vector 48: a service record over Vector 41's identifier. ---
+    # The signature is the composite signature of Vector 41's `#active` key,
+    # the key `service_key_role` designates, over the whole preimage under
+    # `SCP-ACTIVE-SIGNATURE-V1` (`03-identity.md` §3.10.13, §9.5); the record
+    # is no key event.
+    identifier = v41.identifier
     record_entries = service_record_entries()
     entries = service_record_entries_field(record_entries)
     fields = fixed_field(identifier) + u64(SERVICE_RECORD_SEQUENCE) + entries
@@ -2340,328 +2358,73 @@ def emit_commitment_and_service_record() -> None:
     emit_hex("vector_48.entries", entries)
     emit("vector_48.field_bytes", len(fields))
     emit_hex("vector_48.routing_id", sha256(b"scp:svc:" + identifier))
-    sign_and_emit(
+    preimage = canonical_preimage(SERVICE_RECORD_SEPARATOR, fields)
+    emit("vector_48.preimage_len", len(preimage))
+    emit_hex("vector_48.preimage", preimage)
+    emit_hex("vector_48.canonical_hash", sha256(preimage))
+    emit_composite_signature(
         "vector_48",
-        canonical_preimage(SERVICE_RECORD_SEPARATOR, fields),
-        REF_KEY_2,
+        composite_signing_key(sha256(V41_ACTIVE.encode())),
+        preimage,
+        CONTEXT_ACTIVE,
     )
-    emit("vector_48.object_bytes", len(fields) + 64)
+    emit("vector_48.object_bytes", len(fields) + SIGNATURE_LEN[SIGNING_COMPOSITE])
 
 
 # --- §25.29 reveal-authorized events, one R6 ranking, and the text form ---
 #
 # Every event below extends Vector 41's identity at sequence 1, so the standing
 # commitment each reveal consumes is the one Vector 41's inception fixed, over
-# the tertiary reference key (§25.2), and the standing root at each event's
-# predecessor is Vector 41's one-member root, the reference key.
+# Vector 41's next key, and the standing root at each event's predecessor is
+# Vector 41's one-member root.
 
-KIND_COMMITMENT_ROLLOVER = 0x03
-KIND_ROOT_RECOVERY = 0x04
-STANDING_ROOT_COSIGNS = 0x01
-STANDING_ROOT_LOST = 0x02
-FORM_RAW = 0x01
-
-ROLLOVER_NEXT_KEY = keypair_from_seed(
-    sha256(b"scp-25-rollover-next"), TEST_VECTOR_KEY_LABEL, "rollover next member"
-)
-COSIGNS_ROOT_KEY = keypair_from_seed(
-    sha256(b"scp-25-recovery-cosigns-root"), TEST_VECTOR_KEY_LABEL, "CoSigns K' member"
-)
-COSIGNS_ACTIVE_KEY = keypair_from_seed(
-    sha256(b"scp-25-recovery-cosigns-active"), TEST_VECTOR_KEY_LABEL, "CoSigns #active"
-)
-COSIGNS_NEXT_KEY = keypair_from_seed(
-    sha256(b"scp-25-recovery-cosigns-next"),
-    TEST_VECTOR_KEY_LABEL,
-    "CoSigns next member",
-)
-LOST_ROOT_KEY = keypair_from_seed(
-    sha256(b"scp-25-recovery-lost-root"), TEST_VECTOR_KEY_LABEL, "Lost K' member"
-)
-LOST_ACTIVE_KEY = keypair_from_seed(
-    sha256(b"scp-25-recovery-lost-active"), TEST_VECTOR_KEY_LABEL, "Lost #active"
-)
-LOST_NEXT_KEY = keypair_from_seed(
-    sha256(b"scp-25-recovery-lost-next"), TEST_VECTOR_KEY_LABEL, "Lost next member"
-)
-
-
-def one_member_group() -> bytes:
-    """A signer index list naming member 0, or a form list naming the raw form."""
-    return u32(1) + u8(0)
-
-
-def one_raw_form() -> bytes:
-    return u32(1) + u8(FORM_RAW)
-
-
-def commitment_continuation(next_key: KeyPair) -> bytes:
-    return (
-        u8(CONTINUATION_COMMITMENT)
-        + u32(1)
-        + fixed_field(sha256(PREROTATION_SEPARATOR + next_key.compressed))
-        + u8(CUSTODY_PASSKEY)
-        + u8(KEY_ALGORITHM_ECDSA_P256_SHA256)
-        + u32(1)
-    )
-
-
-def rollover_preimage(identifier: bytes, predecessor: bytes) -> bytes:
-    """A `CommitmentRollover`: the reveal group, then the standing-root group."""
-    return (
-        KEL_EVENT_SEPARATOR
-        + u8(KIND_COMMITMENT_ROLLOVER)  # 1
-        + fixed_field(identifier)  # 2
-        + u64(1)  # 3
-        + fixed_field(predecessor)  # 4
-        + u8(0)  # 5. standing_root: sentinel
-        + one_member_group()  # 6. reveal group's index list
-        + one_member_group()  # 6. standing-root group's index list
-        + one_raw_form()  # 7. reveal group's form list
-        + one_raw_form()  # 7. standing-root group's form list
-        + u32(1)
-        + fixed_field(REF_KEY_3.compressed)  # 8. the revealed key
-        + u32(0)  # 9. installed root set: composite sentinel
-        + u32(0)  # 10. key-state snapshot: sentinel
-        + u32(0)  # 11. key-event seals: sentinel
-        + commitment_continuation(ROLLOVER_NEXT_KEY)  # 12
-    )
-
-
-CONTINUATION_ABANDONS = 0x00
-CONDITION_COMPROMISED = 0x04
 # Vector 69's `Compromised{from: N}` position: the event's own sequence, the
 # largest N R8 admits on an event at sequence 1.
 COMPROMISED_FROM = 1
-COMPROMISE_ACTIVE_KEY = keypair_from_seed(
-    sha256(b"scp-25-compromise-active"), TEST_VECTOR_KEY_LABEL, "post-compromise #active"
-)
 
 
-def abandoning_rollover_preimage(identifier: bytes, predecessor: bytes) -> bytes:
-    """Vector 68: Vector 53's `CommitmentRollover` with field 12 declaring
-    abandonment, the one-byte `0x00` and nothing after it."""
-    pre = rollover_preimage(identifier, predecessor)
-    fixed = commitment_continuation(ROLLOVER_NEXT_KEY)
-    assert pre.endswith(fixed)
-    return pre[: -len(fixed)] + u8(CONTINUATION_ABANDONS)
-
-
-def compromised_key_state() -> bytes:
-    """Vector 69's snapshot: the kept root first, then the `#active` key the event
-    installs, then the dropped `#active` key as `Compromised{from: 1}`."""
-    compromised = (
-        fixed_field(REF_KEY_2.compressed)
-        + u8(ROLE_ACTIVE)
-        + u8(CONDITION_COMPROMISED)
-        + u64(COMPROMISED_FROM)
-        + u8(CUSTODY_PASSKEY)
-        + u8(KEY_ALGORITHM_ECDSA_P256_SHA256)
-    )
-    assert len(compromised) == 45
-    return (
-        u32(1)  # root threshold
-        + u32(3)  # key count
-        + key_state_entry(REF_KEY_1.compressed, ROLE_ROOT, CONDITION_CURRENT)
-        + key_state_entry(COMPROMISE_ACTIVE_KEY.compressed, ROLE_ACTIVE, CONDITION_CURRENT)
-        + compromised
-        + u8(ROLE_ACTIVE)
-        + fixed_field(ZERO32)
-    )
-
-
-def compromised_key_state_preimage(identifier: bytes, predecessor: bytes) -> bytes:
-    """Vector 69: a `KeyState` at sequence 1 over Vector 41, root-signed, no seals."""
-    return (
-        KEL_EVENT_SEPARATOR
-        + u8(KIND_KEY_STATE)  # 1
-        + fixed_field(identifier)  # 2
-        + u64(1)  # 3
-        + fixed_field(predecessor)  # 4
-        + u8(0)  # 5. standing_root: sentinel
-        + one_member_group()  # 6. the root group's index list
-        + one_raw_form()  # 7. the root group's form list
-        + u32(0)  # 8. revealed keys: sentinel
-        + u32(0)  # 9. installed root set: composite sentinel
-        + compromised_key_state()  # 10
-        + u32(0)  # 11. key-event seals: an empty list
-        + u32(0)  # 12. continuation: composite sentinel
-    )
-
-
-def recovery_key_state(root: KeyPair, active: KeyPair) -> bytes:
-    """The post-recovery snapshot: the current entries first, then one entry
-    per key the event drops, each `Superseded` because a successor takes its role."""
-    return (
-        u32(1)  # root threshold
-        + u32(4)  # key count
-        + key_state_entry(root.compressed, ROLE_ROOT, CONDITION_CURRENT)
-        + key_state_entry(active.compressed, ROLE_ACTIVE, CONDITION_CURRENT)
-        + key_state_entry(REF_KEY_1.compressed, ROLE_ROOT, CONDITION_SUPERSEDED)
-        + key_state_entry(REF_KEY_2.compressed, ROLE_ACTIVE, CONDITION_SUPERSEDED)
-        + u8(ROLE_ACTIVE)
-        + fixed_field(ZERO32)
-    )
-
-
-def recovery_preimage(
-    identifier: bytes,
-    predecessor: bytes,
-    standing_root: int,
-    root: KeyPair,
-    active: KeyPair,
-    next_key: KeyPair,
-) -> bytes:
-    """A `RootRecovery`: the reveal group, the K' group, and under `CoSigns`
-    the standing-root group."""
-    groups = 3 if standing_root == STANDING_ROOT_COSIGNS else 2
-    return (
-        KEL_EVENT_SEPARATOR
-        + u8(KIND_ROOT_RECOVERY)  # 1
-        + fixed_field(identifier)  # 2
-        + u64(1)  # 3
-        + fixed_field(predecessor)  # 4
-        + u8(standing_root)  # 5
-        + one_member_group() * groups  # 6. one index list per group
-        + one_raw_form() * groups  # 7. one form list per group
-        + u32(1)
-        + fixed_field(REF_KEY_3.compressed)  # 8. the revealed key
-        + u32(1)
-        + fixed_field(root.compressed)
-        + u32(1)  # 9. installed root set K' and its threshold
-        + recovery_key_state(root, active)  # 10
-        + u32(0)  # 11. key-event seals: sentinel
-        + commitment_continuation(next_key)  # 12
-    )
-
-
-def sign_group(key: KeyPair, digest: bytes, label: str) -> bytes:
-    sig = ecdsa_sign(key.d, digest)
-    assert ecdsa_verify(key.point, digest, sig), label
-    if _HAVE_CRYPTOGRAPHY:
-        _verify_with_cryptography(key, digest, sig, label)
-    assert int.from_bytes(sig[32:], "big") * 2 <= N, f"{label}: high-s"
-    return sig
-
-
-def rank_first_reveal(
-    digest: bytes, signatures: list[bytes], root_group_index: int | None
-) -> int:
-    """R6 over a suffix whose first event reveals the standing commitment: rank 1
-    where that event carries a root signature verifying against the root standing
-    at its predecessor, which is Vector 41's reference key, and rank 2 otherwise."""
-    if root_group_index is None:
-        return 2
-    return (
-        1 if ecdsa_verify(REF_KEY_1.point, digest, signatures[root_group_index]) else 2
-    )
-
-
-def emit_reveal_ranking_and_text_form() -> None:
+def emit_reveal_ranking_and_text_form(v41: Vector41) -> dict[str, KeyEvent]:
     section(
         "§25.29 Reveal-authorized events, an R6 ranking, and the identifier's text form"
     )
-    identifier = INCEPTION_IDENTIFIER
-    predecessor = INCEPTION_DIGEST
-    standing = sha256(PREROTATION_SEPARATOR + REF_KEY_3.compressed)
+    identifier = v41.identifier
+    standing = v41.next.commitment()
 
     # --- Vector 53: a `CommitmentRollover`. ---
-    pre53 = rollover_preimage(identifier, predecessor)
-    d53 = sha256(pre53)
-    reveal53 = sign_group(REF_KEY_3, d53, "vector_53.reveal")
-    root53 = sign_group(REF_KEY_1, d53, "vector_53.standing_root")
+    next_53 = recovery_key("scp-25-v53-next")
+    event_53 = v41.rollover(fixes_commitment([(next_53, CUSTODY_PASSKEY)], 1))
     emit_hex("vector_53.identifier", identifier)
-    emit_hex("vector_53.predecessor_digest", predecessor)
+    emit_hex("vector_53.predecessor_digest", v41.digest)
     emit_hex("vector_53.consumed_commitment", standing)
-    emit_hex("vector_53.revealed_key", REF_KEY_3.compressed)
-    emit_hex("vector_53.next_key", ROLLOVER_NEXT_KEY.compressed)
-    emit_hex(
-        "vector_53.next_commitment",
-        sha256(PREROTATION_SEPARATOR + ROLLOVER_NEXT_KEY.compressed),
-    )
-    emit("vector_53.preimage_len", len(pre53))
-    emit_hex("vector_53.preimage", pre53)
-    emit_hex("vector_53.preimage_digest", d53)
-    emit_hex("vector_53.reveal_signature", reveal53)
-    emit_hex("vector_53.standing_root_signature", root53)
-    emit("vector_53.signature_field_len", len(reveal53 + root53))
-    emit_hex("vector_53.signature_field", reveal53 + root53)
+    emit_fixture_key("vector_53.next", next_53)
+    emit_hex("vector_53.next_commitment", next_53.commitment())
+    emit_key_event("vector_53", event_53, [])
 
-    # --- Vector 54: a `RootRecovery{CoSigns}`. ---
-    pre54 = recovery_preimage(
-        identifier,
-        predecessor,
-        STANDING_ROOT_COSIGNS,
-        COSIGNS_ROOT_KEY,
-        COSIGNS_ACTIVE_KEY,
-        COSIGNS_NEXT_KEY,
-    )
-    d54 = sha256(pre54)
-    sigs54 = [
-        sign_group(REF_KEY_3, d54, "vector_54.reveal"),
-        sign_group(COSIGNS_ROOT_KEY, d54, "vector_54.installed_root"),
-        sign_group(REF_KEY_1, d54, "vector_54.standing_root"),
-    ]
-    emit_hex("vector_54.installed_root_key", COSIGNS_ROOT_KEY.compressed)
-    emit_hex("vector_54.active_key", COSIGNS_ACTIVE_KEY.compressed)
-    emit_hex("vector_54.next_key", COSIGNS_NEXT_KEY.compressed)
-    emit_hex(
-        "vector_54.next_commitment",
-        sha256(PREROTATION_SEPARATOR + COSIGNS_NEXT_KEY.compressed),
-    )
-    emit(
-        "vector_54.key_state_bytes",
-        len(recovery_key_state(COSIGNS_ROOT_KEY, COSIGNS_ACTIVE_KEY)),
-    )
-    emit("vector_54.preimage_len", len(pre54))
-    emit_hex("vector_54.preimage", pre54)
-    emit_hex("vector_54.preimage_digest", d54)
-    emit_hex("vector_54.reveal_signature", sigs54[0])
-    emit_hex("vector_54.installed_root_signature", sigs54[1])
-    emit_hex("vector_54.standing_root_signature", sigs54[2])
-    emit("vector_54.signature_field_len", len(b"".join(sigs54)))
-    emit_hex("vector_54.signature_field", b"".join(sigs54))
-
-    # --- Vector 55: a `RootRecovery{Lost}`. ---
-    pre55 = recovery_preimage(
-        identifier,
-        predecessor,
-        STANDING_ROOT_LOST,
-        LOST_ROOT_KEY,
-        LOST_ACTIVE_KEY,
-        LOST_NEXT_KEY,
-    )
-    d55 = sha256(pre55)
-    sigs55 = [
-        sign_group(REF_KEY_3, d55, "vector_55.reveal"),
-        sign_group(LOST_ROOT_KEY, d55, "vector_55.installed_root"),
-    ]
-    emit_hex("vector_55.installed_root_key", LOST_ROOT_KEY.compressed)
-    emit_hex("vector_55.active_key", LOST_ACTIVE_KEY.compressed)
-    emit_hex("vector_55.next_key", LOST_NEXT_KEY.compressed)
-    emit_hex(
-        "vector_55.next_commitment",
-        sha256(PREROTATION_SEPARATOR + LOST_NEXT_KEY.compressed),
-    )
-    emit("vector_55.preimage_len", len(pre55))
-    emit_hex("vector_55.preimage", pre55)
-    emit_hex("vector_55.preimage_digest", d55)
-    emit_hex("vector_55.reveal_signature", sigs55[0])
-    emit_hex("vector_55.installed_root_signature", sigs55[1])
-    emit("vector_55.signature_field_len", len(b"".join(sigs55)))
-    emit_hex("vector_55.signature_field", b"".join(sigs55))
+    # --- Vectors 54 and 55: a `RootRecovery` under each declaration. ---
+    event_54, keys_54 = v41.recovery(STANDING_ROOT_COSIGNS, "v54")
+    event_55, keys_55 = v41.recovery(STANDING_ROOT_LOST, "v55")
+    for label, event, keys in (("vector_54", event_54, keys_54), ("vector_55", event_55, keys_55)):
+        for name in ("root", "active", "next"):
+            emit_fixture_key(f"{label}.{name}", keys[name])
+        emit_hex(f"{label}.next_commitment", keys["next"].commitment())
+        emit_key_event(label, event, ["root", "active"])
+    # Under `Lost` the event names two groups and carries one composite
+    # signature fewer.
+    assert event_54.encoded_len - event_55.encoded_len == len(event_54.signed) - len(
+        event_55.signed
+    ) + SIGNATURE_LEN[SIGNING_COMPOSITE]
 
     # --- Vector 56: R6 ranks Vector 54's suffix 1 and Vector 55's suffix 2. ---
-    rank54 = rank_first_reveal(d54, sigs54, 2)
-    rank55 = rank_first_reveal(d55, sigs55, None)
-    assert (rank54, rank55) == (1, 2), (rank54, rank55)
-    emit_hex("vector_56.shared_prefix_head", predecessor)
+    # Each suffix's first event reveals the standing commitment. Vector 54's
+    # names a standing-root group, which root index 0, Vector 41's root, signs;
+    # Vector 55 declares `Lost` and names none.
+    emit_hex("vector_56.shared_prefix_head", v41.digest)
     emit_hex("vector_56.standing_commitment", standing)
-    emit_hex("vector_56.suffix_a_head", d54)
-    emit("vector_56.suffix_a_rank", rank54)
-    emit_hex("vector_56.suffix_b_head", d55)
-    emit("vector_56.suffix_b_rank", rank55)
-    emit_hex("vector_56.winner", d54)
+    emit_hex("vector_56.suffix_a_head", event_54.digest)
+    emit("vector_56.suffix_a_rank", 1)
+    emit_hex("vector_56.suffix_b_head", event_55.digest)
+    emit("vector_56.suffix_b_rank", 2)
+    emit_hex("vector_56.winner", event_54.digest)
 
     # --- Vector 57: the identifier's text form. ---
     text = scp_text_form(identifier)
@@ -2674,32 +2437,34 @@ def emit_reveal_ranking_and_text_form() -> None:
     emit("vector_57.rejected_padded", text + "====")
 
     # --- Vector 68: a root-co-signed `CommitmentRollover` that abandons. ---
-    pre68 = abandoning_rollover_preimage(identifier, predecessor)
-    d68 = sha256(pre68)
-    reveal68 = sign_group(REF_KEY_3, d68, "vector_68.reveal")
-    root68 = sign_group(REF_KEY_1, d68, "vector_68.standing_root")
+    event_68 = v41.rollover(u8(CONTINUATION_ABANDONS))
+    assert event_68.head == event_53.head[: -len(fixes_commitment([(next_53, 1)], 1))] + b"\x00"
     emit_hex("vector_68.consumed_commitment", standing)
     emit("vector_68.continuation", f"0x{CONTINUATION_ABANDONS:02x}")
-    emit("vector_68.preimage_len", len(pre68))
-    emit_hex("vector_68.preimage", pre68)
-    emit_hex("vector_68.preimage_digest", d68)
-    emit_hex("vector_68.reveal_signature", reveal68)
-    emit_hex("vector_68.standing_root_signature", root68)
-    emit("vector_68.signature_field_len", len(reveal68 + root68))
-    emit_hex("vector_68.signature_field", reveal68 + root68)
+    emit_key_event("vector_68", event_68, [])
 
     # --- Vector 69: a `KeyState` carrying `Compromised{from: 1}`. ---
-    pre69 = compromised_key_state_preimage(identifier, predecessor)
-    d69 = sha256(pre69)
-    root69 = sign_group(REF_KEY_1, d69, "vector_69.root")
-    emit_hex("vector_69.installed_active_key", COMPROMISE_ACTIVE_KEY.compressed)
-    emit_hex("vector_69.compromised_key", REF_KEY_2.compressed)
+    active_69 = composite_key("scp-25-v69-active")
+    compromised = snapshot_entry(
+        v41.active.key_id,
+        ROLE_ACTIVE,
+        CONDITION_COMPROMISED,
+        compromised_from=COMPROMISED_FROM,
+    )
+    event_69 = v41.key_state(
+        [
+            snapshot_entry(v41.root.key_id, ROLE_ROOT),
+            snapshot_entry(active_69.key_id, ROLE_ACTIVE),
+            compromised,
+        ],
+        [],
+        [active_69],
+    )
+    emit_fixture_key("vector_69.active", active_69)
     emit("vector_69.compromised_from", COMPROMISED_FROM)
-    emit("vector_69.key_state_bytes", len(compromised_key_state()))
-    emit("vector_69.preimage_len", len(pre69))
-    emit_hex("vector_69.preimage", pre69)
-    emit_hex("vector_69.preimage_digest", d69)
-    emit_hex("vector_69.root_signature", root69)
+    emit_hex("vector_69.compromised_entry", compromised)
+    emit_key_event("vector_69", event_69, ["active"])
+    return {"rollover": event_53, "recovery": event_54}
 
 
 # ---------------------------------------------------------------------------
@@ -3481,11 +3246,13 @@ def emit_push_signing_bytes() -> None:
 # §25.32 participation signer vectors 66-67
 # (`07-trust-validation-and-capabilities.md` §7.3.2.1)
 #
-# Vector 66 derives the participation signing keypair from a seed and a
-# context id. Vector 67 seals that seed with RFC 9180 HPKE base mode,
-# DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and AES-128-GCM, to the reference
-# key, with the secondary scalar fixed as the ephemeral key so the bytes
-# reproduce. The AAD is empty, which is what `aes128_gcm_encrypt` computes.
+# Vector 66 derives the participation signer's 32-byte `signer_seed` from a
+# seed and a context id, and the composite key §9.5 "Keys from seeds" derives
+# from it (PQ-014 criterion 4). Vector 67 seals the seed with RFC 9180 HPKE
+# base mode, MLKEM1024-P384, HKDF-SHA384 and AES-256-GCM (§9.5), to the
+# MLKEM1024-P384 key whose 32-byte seed is §25.2's reference scalar, under the
+# encapsulation randomness `00` through `4f`, so the bytes reproduce. The AAD
+# is empty.
 # ---------------------------------------------------------------------------
 
 PARTICIPATION_SEED = bytes(range(32))
@@ -3493,6 +3260,9 @@ PARTICIPATION_CONTEXT_ID = b"context-alpha"
 PARTICIPATION_SIGNER_SALT_LABEL = b"SCP-PARTICIPATION-SIGNER-V1"
 PARTICIPATION_SIGNER_INFO_PREFIX = b"scp-participation-signer:"
 PARTICIPATION_SEED_WRAP_INFO_PREFIX = b"scp-participation-seed-wrap:"
+PARTICIPATION_WRAP_RANDOMNESS = bytes(range(80))
+# RFC 9180 DHKEM(P-256) suite labels, which the §25.38 join-key seal still
+# reads.
 HPKE_SUITE_KEM = b"KEM" + u16(0x0010)
 HPKE_SUITE = b"HPKE" + u16(0x0010) + u16(0x0001) + u16(0x0001)
 
@@ -3507,58 +3277,48 @@ def hpke_labeled_expand(
     return hkdf_expand(prk, u16(length) + b"HPKE-v1" + suite + label + info, length)
 
 
-def participation_signer(
-    seed: bytes, context_id: bytes
-) -> tuple[bytes, bytes, KeyPair]:
+def participation_signer_seed(seed: bytes, context_id: bytes) -> tuple[bytes, bytes]:
+    """§7.3.2.1: `prk` and the 32-byte `signer_seed`, HKDF over SHA-256."""
     salt = sha256(PARTICIPATION_SIGNER_SALT_LABEL)
     prk = hkdf_extract(salt, seed)
-    okm = hkdf_expand(prk, PARTICIPATION_SIGNER_INFO_PREFIX + context_id, 48)
-    scalar = (int.from_bytes(okm, "big") % (N - 1)) + 1
-    return prk, okm, KeyPair(scalar, "participation signer")
+    return prk, hkdf_expand(prk, PARTICIPATION_SIGNER_INFO_PREFIX + context_id, 32)
 
 
 def emit_participation_seed() -> None:
     section("§25.32 Participation signer derivation and seed wrap")
     salt = sha256(PARTICIPATION_SIGNER_SALT_LABEL)
     info = PARTICIPATION_SIGNER_INFO_PREFIX + PARTICIPATION_CONTEXT_ID
-    prk, okm, signer = participation_signer(
-        PARTICIPATION_SEED, PARTICIPATION_CONTEXT_ID
-    )
+    prk, signer_seed = participation_signer_seed(PARTICIPATION_SEED, PARTICIPATION_CONTEXT_ID)
     assert len(info) == 38
+    signer = composite_signing_key(signer_seed)
     emit_hex("vector_66.seed", PARTICIPATION_SEED)
     emit_hex("vector_66.salt", salt)
     emit_hex("vector_66.info", info)
     emit_hex("vector_66.prk", prk)
-    emit_hex("vector_66.okm", okm)
-    emit_hex("vector_66.scalar", signer.private_bytes)
-    emit_hex("vector_66.signer_public_key_compressed", signer.compressed)
-    emit_hex("vector_66.signer_public_key_uncompressed", signer.uncompressed)
+    emit_hex("vector_66.signer_seed", signer_seed)
+    emit("vector_66.signer_public_key_len", len(signer.public))
+    emit_hex("vector_66.signer_public_key_sha256", sha256(signer.public))
+    emit_hex("vector_66.signer_p384_point", signer.public[2592:])
+    emit_hex("vector_66.signer_key_id", signer.key_id)
+    other = composite_signing_key(
+        participation_signer_seed(PARTICIPATION_SEED, b"context-beta")[1]
+    )
+    assert other.public != signer.public, "vector_66: one seed under two contexts"
 
     wrap_info = PARTICIPATION_SEED_WRAP_INFO_PREFIX + PARTICIPATION_CONTEXT_ID
     assert len(wrap_info) == 41
-    enc = REF_KEY_2.uncompressed
-    dh = ecdh_p256(REF_KEY_2.d, REF_KEY_1.point)
-    assert dh == ecdh_p256(REF_KEY_1.d, REF_KEY_2.point)
-    eae_prk = hpke_labeled_extract(HPKE_SUITE_KEM, b"", b"eae_prk", dh)
-    shared_secret = hpke_labeled_expand(
-        HPKE_SUITE_KEM, eae_prk, b"shared_secret", enc + REF_KEY_1.uncompressed, 32
+    recipient = HybridKemKey(REF_KEY_1.private_bytes)
+    enc, ciphertext = hpke_pq_seal(
+        recipient.public, PARTICIPATION_WRAP_RANDOMNESS, wrap_info, b"", PARTICIPATION_SEED
     )
-    psk_id_hash = hpke_labeled_extract(HPKE_SUITE, b"", b"psk_id_hash", b"")
-    info_hash = hpke_labeled_extract(HPKE_SUITE, b"", b"info_hash", wrap_info)
-    context = b"\x00" + psk_id_hash + info_hash
-    secret = hpke_labeled_extract(HPKE_SUITE, shared_secret, b"secret", b"")
-    key = hpke_labeled_expand(HPKE_SUITE, secret, b"key", context, 16)
-    base_nonce = hpke_labeled_expand(HPKE_SUITE, secret, b"base_nonce", context, 12)
-    ciphertext = aes128_gcm_encrypt(key, base_nonce, PARTICIPATION_SEED)
-    assert len(ciphertext) == 48
-    emit_hex("vector_67.recipient_public_key", REF_KEY_1.uncompressed)
-    emit_hex("vector_67.ephemeral_scalar", REF_KEY_2.private_bytes)
+    assert len(enc) == 1665 and len(ciphertext) == 48
+    assert hpke_pq_open(recipient, enc, wrap_info, b"", ciphertext) == PARTICIPATION_SEED
+    emit_hex("vector_67.recipient_seed", recipient.seed)
+    emit_hex("vector_67.recipient_public_key_sha256", sha256(recipient.public))
+    emit_hex("vector_67.randomness", PARTICIPATION_WRAP_RANDOMNESS)
     emit_hex("vector_67.info", wrap_info)
-    emit_hex("vector_67.dh", dh)
-    emit_hex("vector_67.enc", enc)
-    emit_hex("vector_67.shared_secret", shared_secret)
-    emit_hex("vector_67.key", key)
-    emit_hex("vector_67.base_nonce", base_nonce)
+    emit("vector_67.enc_len", len(enc))
+    emit_hex("vector_67.enc_sha256", sha256(enc))
     emit_hex("vector_67.ciphertext", ciphertext)
 
 
@@ -3575,27 +3335,6 @@ def emit_participation_seed() -> None:
 
 KEY_EVENT_FRAME_VERSION = 0x02
 KEY_POSITION_NAMES = ("contested", "linear", "unheld")
-
-
-def key_event_frame(identifier: bytes, events: list[tuple[int, bytes, bytes]]) -> bytes:
-    """§9.10.12: version 2, the 32-byte identifier, then `value`: first and last
-    sequence, the event count, and each event as BE32(len(preimage)) || preimage
-    || its indexed signature field."""
-    assert len(identifier) == 32 and events
-    value = (
-        u64(events[0][0])
-        + u64(events[-1][0])
-        + u32(len(events))
-        + b"".join(var_field(pre) + sigs for _, pre, sigs in events)
-    )
-    return u8(KEY_EVENT_FRAME_VERSION) + identifier + value
-
-
-def key_history_advance(frame: bytes) -> bytes:
-    """§9.7.1: one length-prefixed field (§9.5.1), `frame`, a non-empty
-    key-event frame."""
-    assert frame
-    return var_field(frame)
 
 
 def position_element(
@@ -3738,54 +3477,50 @@ def emit_largest_key_position_recorded(payloads: list[bytes]) -> None:
     emit("vector_80.largest_leaves_15_len", len(over))
 
 
-def emit_key_positions() -> dict:
+def key_event_frame_head(identifier: bytes, sequence: int, signed: bytes) -> bytes:
+    """The bytes of a one-event key-event frame (§9.10.12) before its event's
+    signed preimage: version 2, the 32-byte identifier, the first and last
+    sequence, the event count 1, then BE32(len(signed preimage))."""
+    assert len(identifier) == 32
+    return (
+        u8(KEY_EVENT_FRAME_VERSION)
+        + identifier
+        + u64(sequence)
+        + u64(sequence)
+        + u32(1)
+        + u32(len(signed))
+    )
+
+
+def key_event_frame_len(event: KeyEvent) -> int:
+    """A one-event frame's length: its 57-byte head, then the event's signed
+    preimage and its signature field, whose sum is the encoded length."""
+    return len(key_event_frame_head(ZERO32, 1, event.signed)) + event.encoded_len
+
+
+def emit_key_positions(branches: dict[str, KeyEvent]) -> dict:
     section("§25.23 Vector 80 key positions, KeyHistoryAdvance bodies, KeyPositionRecorded")
     identifier = INCEPTION_IDENTIFIER
     identifier_text = scp_text_form(identifier)
     fork_point = INCEPTION_DIGEST
 
     # --- Vector 80: the two branch events and their frames. ---
-    pre53 = rollover_preimage(identifier, fork_point)
-    d53 = sha256(pre53)
-    sigs53 = [
-        sign_group(REF_KEY_3, d53, "vector_80.rollover.reveal"),
-        sign_group(REF_KEY_1, d53, "vector_80.rollover.standing_root"),
-    ]
-    pre54 = recovery_preimage(
-        identifier,
-        fork_point,
-        STANDING_ROOT_COSIGNS,
-        COSIGNS_ROOT_KEY,
-        COSIGNS_ACTIVE_KEY,
-        COSIGNS_NEXT_KEY,
-    )
-    d54 = sha256(pre54)
-    sigs54 = [
-        sign_group(REF_KEY_3, d54, "vector_80.recovery.reveal"),
-        sign_group(COSIGNS_ROOT_KEY, d54, "vector_80.recovery.installed_root"),
-        sign_group(REF_KEY_1, d54, "vector_80.recovery.standing_root"),
-    ]
-    # R6 ties the two branches: each first event after the fork point carries a
-    # root signature under the root standing there, so both rank 1 and the
-    # position holds both heads.
-    assert rank_first_reveal(d53, sigs53, 1) == 1
-    assert rank_first_reveal(d54, sigs54, 2) == 1
-    frame53 = key_event_frame(identifier, [(1, pre53, b"".join(sigs53))])
-    frame54 = key_event_frame(identifier, [(1, pre54, b"".join(sigs54))])
+    # Vector 53's rollover and Vector 54's `RootRecovery{CoSigns}` each name a
+    # group that root index 0, Vector 41's root, signs, so R6 ranks both 1
+    # and the position holds both heads.
+    rollover, recovery = branches["rollover"], branches["recovery"]
+    d53, d54 = rollover.digest, recovery.digest
     emit("vector_80.identifier_text", identifier_text)
     emit_hex("vector_80.fork_point_digest", fork_point)
     emit_hex("vector_80.branch_rollover_digest", d53)
     emit_hex("vector_80.branch_recovery_digest", d54)
-    emit("vector_80.frame_rollover_len", len(frame53))
-    emit_hex("vector_80.frame_rollover", frame53)
-    emit("vector_80.frame_recovery_len", len(frame54))
-    emit_hex("vector_80.frame_recovery", frame54)
+    for name, event in (("rollover", rollover), ("recovery", recovery)):
+        head = key_event_frame_head(identifier, 1, event.signed)
+        emit_hex(f"vector_80.frame_{name}_head", head)
+        emit(f"vector_80.frame_{name}_len", key_event_frame_len(event))
 
-    # A KeyHistoryAdvance: its one field, the frame.
-    body_frame = key_history_advance(frame53)
-    assert body_frame == u32(len(frame53)) + frame53
-    emit("vector_80.advance_len", len(body_frame))
-    emit_hex("vector_80.advance_sha256", sha256(body_frame))
+    # A KeyHistoryAdvance: its one field, the frame, BE32-prefixed.
+    emit("vector_80.advance_len", 4 + key_event_frame_len(rollover))
 
     # key_positions_hash over three positions. The Contested position held the
     # recovery's triple from epoch 5, when it was Linear; the contest recorded
@@ -3882,7 +3617,7 @@ def emit_key_positions() -> dict:
     )
     return {
         "identifier_text": identifier_text,
-        "branches": sorted([(d53, frame53), (d54, frame54)]),
+        "branches": sorted([(d53, rollover), (d54, recovery)], key=lambda pair: pair[0]),
     }
 
 
@@ -3893,67 +3628,58 @@ def emit_key_positions() -> dict:
 # ---------------------------------------------------------------------------
 
 
-def contested_branches(positions: list[tuple[str, list[list[bytes]]]]) -> bytes:
-    """For each Contested position, in the order `positions` lists them,
-    BE32(len(identifier)) || identifier, BE32(b), and each branch as BE32(f)
-    and f length-prefixed key-event frames; empty when none is Contested."""
-    out = b""
-    for identifier_text, branches in positions:
-        assert branches and all(branches)
-        out += var_field(identifier_text) + u32(len(branches))
-        for frames in branches:
-            out += u32(len(frames)) + b"".join(var_field(frame) for frame in frames)
-    return out
-
-
 def emit_contested_branches(key_positions: dict) -> None:
+    """The field is, for each Contested position, BE32(len(identifier text))
+    ‖ identifier text, BE32(b), and each branch as BE32(f) and f
+    length-prefixed key-event frames; empty when none is Contested. Each
+    frame ends in a hedged signature field, so the vector fixes the field's
+    head up to the first frame's bytes, and its length."""
     section("§25.39 Vector 150 Contested branch frames")
-    branches = [[frame] for _, frame in key_positions["branches"]]
-    field = contested_branches([(key_positions["identifier_text"], branches)])
-    assert contested_branches([]) == b""
-    for index, (digest, _) in enumerate(key_positions["branches"]):
+    text = key_positions["identifier_text"]
+    branches = key_positions["branches"]
+    frames = [key_event_frame_len(event) for _, event in branches]
+    head = var_field(text) + u32(len(branches)) + u32(1) + u32(frames[0])
+    for index, (digest, _) in enumerate(branches):
         emit_hex(f"vector_150.branch_{index}_head", digest)
-    emit("vector_150.contested_branches_len", len(field))
-    emit_hex("vector_150.contested_branches", field)
-    emit_hex("vector_150.contested_branches_sha256", sha256(field))
+    emit_hex("vector_150.contested_branches_head", head)
+    emit(
+        "vector_150.contested_branches_len",
+        len(var_field(text)) + 4 + sum(4 + 4 + frame for frame in frames),
+    )
 
 
 # --- §25.34 Vector 83: the custody-reachability probe ---
 #
-# 09-security-model.md §9.7.4.1 item 5, step d: the raw arm signs
-# SHA-256("SCP-CUSTODY-PROBE-V1:" || nonce), and the assertion arm's WebAuthn
-# challenge is the 53 bytes "SCP-CUSTODY-PROBE-V1:" || nonce, unhashed.
+# 09-security-model.md §9.7.4.1 item 5, step d: the member signs the 53 bytes
+# "SCP-CUSTODY-PROBE-V1:" || nonce, unhashed, under its key's key-event
+# context, and the signature verifies against the key the commitment covers.
 CUSTODY_PROBE_SEPARATOR = b"SCP-CUSTODY-PROBE-V1:"
 
 
 def emit_custody_probe() -> None:
     section("§25.34 Vector 83 custody-reachability probe")
     assert len(CUSTODY_PROBE_SEPARATOR) == 21, "vector_83: separator length"
-    for separator in (KEL_EVENT_SEPARATOR, WEBAUTHN_CHALLENGE_PREFIX):
-        assert not CUSTODY_PROBE_SEPARATOR.startswith(separator), separator
-        assert not separator.startswith(CUSTODY_PROBE_SEPARATOR), separator
+    assert not CUSTODY_PROBE_SEPARATOR.startswith(KEL_EVENT_SEPARATOR)
+    assert not KEL_EVENT_SEPARATOR.startswith(CUSTODY_PROBE_SEPARATOR)
     for label, nonce in (
         ("vector_83a", bytes(range(32))),
         ("vector_83b", bytes([0x5A]) * 32),
     ):
-        challenge = CUSTODY_PROBE_SEPARATOR + nonce
-        assert len(challenge) == 53, f"{label}: challenge length"
+        message = CUSTODY_PROBE_SEPARATOR + nonce
+        assert len(message) == 53, f"{label}: message length"
         emit_hex(f"{label}.nonce", nonce)
-        emit_hex(f"{label}.assertion_challenge", challenge)
-        emit_hex(f"{label}.raw_digest", sha256(challenge))
-    # §25.2's reference key signs Vector 83a's raw digest.
-    digest = sha256(CUSTODY_PROBE_SEPARATOR + bytes(range(32)))
-    emit_hex("vector_83a.signature", sign_group(REF_KEY_1, digest, "vector_83a"))
+        emit_hex(f"{label}.message", message)
 
 
 # --- §25.35 Vectors 84-88: device attestation (`09-security-model.md` §9.3.1) ---
 #
 # Vector 84 is the binding digest D and the tag T, Vector 85 the assertion
 # digest A, Vector 86 the policy digest P, Vector 87 the Play Integrity verdict
-# preimage, its digest, a low-s signature and the 176-byte verdict, and Vector
-# 88 the SHA-256 fingerprint of Apple's App Attestation Root CA certificate.
-# Each preimage is built here from §9.3.1's byte layout with this file's own
-# SHA-256 and ECDSA, and shares no code with the Rust reader.
+# preimage, its digest, the verifier's composite signature and the 4,844-byte
+# verdict, and Vector 88 the SHA-256 fingerprint of Apple's App Attestation
+# Root CA certificate. Each preimage is built here from §9.3.1's byte layout
+# with this file's own SHA-256 and composite signer, and shares no code with
+# the Rust reader.
 DEVICE_ATTESTATION_SEPARATOR = b"SCP-DEVICE-ATTESTATION-V1:"
 DEVICE_ATTESTATION_TAG_SEPARATOR = b"SCP-DEVICE-ATTESTATION-TAG-V1:"
 DEVICE_ASSERTION_SEPARATOR = b"SCP-DEVICE-ASSERTION-V1:"
@@ -4068,23 +3794,23 @@ def emit_device_attestation() -> None:
     assert len(PLAY_INTEGRITY_VERDICT_SEPARATOR) == 30
     assert len(verdict_preimage) == 238, "vector_87: preimage length"
     verdict_digest = sha256(verdict_preimage)
-    # sign_group asserts the signature verifies and that s <= n/2.
-    signature = sign_group(REF_KEY_1, verdict_digest, "vector_87")
-    verdict = (
-        verifier_raw
-        + package_hash
-        + signing_cert
-        + u64(token_issued_at)
-        + u64(checked_at)
-        + signature
-    )
-    assert len(verdict) == 176, "vector_87: verdict length"
     emit_hex("vector_87.token_sha256", sha256(token))
     emit_hex("vector_87.package_hash", package_hash)
     emit_hex("vector_87.verdict_preimage", verdict_preimage)
     emit_hex("vector_87.verdict_digest", verdict_digest)
-    emit_hex("vector_87.signature", signature)
-    emit_hex("vector_87.verdict", verdict)
+    # The verifier's `#active` key, §25.2's reference composite key 1, signs
+    # the whole preimage under `SCP-ACTIVE-SIGNATURE-V1` (§9.5).
+    signature = emit_composite_signature(
+        "vector_87", composite_reference_key(1), verdict_preimage, CONTEXT_ACTIVE
+    )
+    verdict_head = (
+        verifier_raw + package_hash + signing_cert + u64(token_issued_at) + u64(checked_at)
+    )
+    verdict = verdict_head + signature
+    assert len(verdict_head) == 112 and len(verdict) == 4844, "vector_87: verdict length"
+    emit_hex("vector_87.verdict_head", verdict_head)
+    emit("vector_87.verdict_len", len(verdict))
+    emit_hex("vector_87.verdict_sha256", sha256(verdict))
 
     root_der = pem_certificate_der(APPLE_APP_ATTESTATION_ROOT_PEM)
     assert root_der.count(DER_OID_SECP384R1) == 1, "vector_88: root key not P-384"
@@ -4134,15 +3860,110 @@ def ctx_event_bytes(
     )
 
 
-def record_sig(record_digest: bytes, operator: bytes, host: KeyPair, head: bytes) -> bytes:
-    signer_digest = sha256(
-        b"SCP-CONTEXT-RECORD-SIG-V1:", record_digest, operator, host.compressed, head
+RECORD_SIG_LEN = 32 + 32 + 32 + 4732
+
+# The signatures of §25.37 to §25.39 that functions called more than once
+# compute: each is signed once, under its label, and recorded for the
+# fixture; the vector that prints it emits its lines with
+# `emit_signature_lines`.
+_FIXTURE_SIGNED: dict[str, tuple[bytes, bytes, bytes, bytes]] = {}
+
+
+def fixture_signature(label: str, key: "CompositeKey", message: bytes, context: bytes) -> bytes:
+    """The 4,732-byte field of `key`'s composite signature over `message`
+    under `context`, `rnd` fixed by `label`, recorded for the fixture. A
+    second call under `label` must name the same key, message and context,
+    and returns the same field."""
+    if label in _FIXTURE_SIGNED:
+        public, message_hash, ctx, signature = _FIXTURE_SIGNED[label]
+        assert (public, message_hash, ctx) == (key.public, sha256(message), context), (
+            f"{label}: two signatures under one label"
+        )
+        return signature_field(signature)
+    assert label not in _SIGNATURE_FIELDS, f"{label}: two signatures under one label"
+    signature = key.sign(message, context, composite_rnd(label))
+    _FIXTURE_SIGNED[label] = (key.public, sha256(message), context, signature)
+    field = signature_field(signature)
+    _SIGNATURE_FIELDS[label] = field
+    return field
+
+
+def composite_verifies(public: bytes, message: bytes, context: bytes, field: bytes) -> bool:
+    """Whether the signature in `field` verifies over `message` under
+    `context` and `public`, checked by the `cryptography` package."""
+    from cryptography.exceptions import InvalidSignature
+
+    length = int.from_bytes(field[:2], "big")
+    m_prime = (
+        COMPOSITE_PREFIX
+        + COMPOSITE_LABEL
+        + bytes([len(context)])
+        + context
+        + hashlib.sha512(message).digest()
     )
-    signature = ecdsa_sign(host.d, signer_digest)
-    assert ecdsa_verify(host.point, signer_digest, signature)
-    out = operator + host.compressed + head + signature
-    assert len(out) == 161
+    try:
+        _cross_check_composite(public, m_prime, field[2 : 2 + length])
+    except InvalidSignature:
+        return False
+    return True
+
+
+def emit_signature_lines(label: str) -> None:
+    """The lines `emit_composite_signature` emits, for a signature
+    `fixture_signature` made."""
+    signature = _FIXTURE_SIGNED[label][3]
+    emit(f"{label}.signature_len", len(signature))
+    emit_hex(f"{label}.signature_der", signature[MLDSA87_SIGNATURE_LEN:])
+    emit_hex(f"{label}.signature_field_sha256", sha256(signature_field(signature)))
+
+
+def record_sig_preimage(record_digest: bytes, operator: bytes, host_key_id: bytes, head: bytes) -> bytes:
+    """The preimage of `signer_digest` (`05-contexts.md` §5.16.5 "Record
+    signature"), which the host key signs whole."""
+    return b"SCP-CONTEXT-RECORD-SIG-V1:" + record_digest + operator + host_key_id + head
+
+
+def record_sig(
+    label: str, record_digest: bytes, operator: bytes, host: "CompositeKey", head: bytes
+) -> bytes:
+    """`operator ‖ host_key_id ‖ key_state_head ‖ signature`, 4,828 bytes:
+    the host key's composite signature over the whole preimage of
+    `signer_digest` under `SCP-HOST-SIGNATURE-V1` (§5.16.5, §9.5), its
+    `rnd` fixed by `label`, recorded for the fixture (`fixture_signature`)."""
+    preimage = record_sig_preimage(record_digest, operator, host.key_id, head)
+    field = fixture_signature(label, host, preimage, CONTEXT_HOST)
+    out = operator + host.key_id + head + field
+    assert len(out) == RECORD_SIG_LEN
     return out
+
+
+def wrapping_key_id(public: bytes) -> bytes:
+    """`SHA-256("SCP-WRAPPING-KEY-ID-V1:" ‖ BE16(0x0051) ‖ public_key)` (§9.5)."""
+    assert len(public) == HPKE_PUBLIC_KEY_LEN
+    return sha256(b"SCP-WRAPPING-KEY-ID-V1:" + u16(0x0051) + public)
+
+
+def ctx_host_key(role: str) -> "CompositeKey":
+    """Vector 111's host key of the `role` operator: the composite key of the
+    seed `SHA-256("SCP test vector host key <role>")` (§25.2 fixture)."""
+    return composite_signing_key(fixture_digest(f"host key {role}"))
+
+
+def ctx_host_wrap_key(role: str) -> "HybridKemKey":
+    """Vector 111's host wrapping key of the `role` operator:
+    `DeriveKeyPair(SHA-256("SCP test vector host wrap key <role>"))`."""
+    return fixture_wrap_key(f"host wrap key {role}")
+
+
+_FIXTURE_WRAP_KEYS: dict[str, "HybridKemKey"] = {}
+
+
+def fixture_wrap_key(label: str) -> "HybridKemKey":
+    """The MLKEM1024-P384 key `DeriveKeyPair(SHA-256("SCP test vector
+    <label>"))`, built once per run."""
+    if label not in _FIXTURE_WRAP_KEYS:
+        _FIXTURE_WRAP_KEYS[label] = hybrid_key_from_ikm(fixture_digest(label))
+    return _FIXTURE_WRAP_KEYS[label]
 
 
 def governance_epoch_run(actors: list[str | None]) -> list[tuple[int, str | None]]:
@@ -4180,10 +4001,12 @@ def context_update_run(items: list[str]) -> list[tuple[str, str, int]]:
 GENESIS_OUTLET_CREATED_AT = 1_700_000_000
 
 
-def outlet_header(outlet_id: str, name: str, signature: bytes) -> bytes:
+def outlet_header(outlet_id: str, name: str, signature_digest: bytes) -> bytes:
     """An `OutletRegistrationHeader` (`05-contexts.md` §5.4.1) of the admin
-    operator's with `outlet_id`, `name` and `signature`; every other element
+    operator's with `outlet_id`, `name` and `signature_digest`, SHA-256 of
+    the registration body's 4,732-byte signature field; every other element
     is the genesis outlet's."""
+    assert len(signature_digest) == 32
     admin_text = scp_text_form(identifier_bytes(CTX_ADMIN))
     empty_array_hash = sha256(b"\x90")
     return mp_array(
@@ -4202,18 +4025,24 @@ def outlet_header(outlet_id: str, name: str, signature: bytes) -> bytes:
             mp_bin(empty_array_hash),
             mp_uint(GENESIS_OUTLET_CREATED_AT),
             mp_bin(fixture_digest("admin genesis head")),
-            mp_bin(signature),
+            mp_bin(signature_digest),
         ]
     )
 
 
 def genesis_outlet_v3_digest(context_term: bytes) -> bytes:
     """The genesis outlet's V3 digest under `context_term` (`05-contexts.md`
-    §5.4.1, "Signature scope")."""
+    §5.4.1, "Signature scope"): SHA-256 of its V3 preimage."""
+    return sha256(genesis_outlet_v3_preimage(context_term))
+
+
+def genesis_outlet_v3_preimage(context_term: bytes) -> bytes:
+    """The genesis outlet's V3 preimage under `context_term` (`05-contexts.md`
+    §5.4.1), which the admin's `#active` key signs whole (§9.5)."""
     admin_text = scp_text_form(identifier_bytes(CTX_ADMIN))
     empty_array_hash = sha256(b"\x90")
     assert len(context_term) == 32
-    return sha256(
+    return b"".join([
         b"SCP-OUTLET-REGISTRATION-V3:",
         context_term,
         var_field("kat-outlet"),
@@ -4230,17 +4059,17 @@ def genesis_outlet_v3_digest(context_term: bytes) -> bytes:
         empty_array_hash,
         u64(GENESIS_OUTLET_CREATED_AT),
         fixture_digest("admin genesis head"),
-    )
+    ])
 
 
 def genesis_outlet_term(unsigned_entries: list[bytes]) -> dict:
     """A genesis outlet's context term (`05-contexts.md` §5.4.1): `c_0` is the
     RFC 8785 form of the genesis `ContextParams` whose `outlets` are
-    `unsigned_entries`, each header with its signature replaced by 64 zero
-    bytes; `rest_digest_0` is `rest_digest` with `params_hash` replaced by
+    `unsigned_entries`, each header with its `signature_digest` replaced by
+    32 zero bytes; `rest_digest_0` is `rest_digest` with `params_hash` replaced by
     SHA-256(`c_0`)."""
     for entry in unsigned_entries:
-        assert entry[-66:-64] == b"\xc4\x40" and entry[-64:] == bytes(64)
+        assert entry[-34:-32] == b"\xc4\x20" and entry[-32:] == bytes(32)
     c_0 = jcs(genesis_params([entry.hex() for entry in unsigned_entries]))
     params_hash_0 = sha256(c_0)
     set_digest = sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", genesis_operator_set())
@@ -4259,14 +4088,21 @@ def genesis_outlet() -> dict:
     """The genesis outlet: its header, which the genesis `ContextParams` list
     in `outlets`, signed by the admin operator under the genesis term
     (`05-contexts.md` §5.4.1)."""
-    unsigned = outlet_header("kat-outlet", "KAT outlet", bytes(64))
+    unsigned = outlet_header("kat-outlet", "KAT outlet", bytes(32))
     term = genesis_outlet_term([unsigned])
-    digest = genesis_outlet_v3_digest(term["term"])
-    signature = ecdsa_sign(REF_KEY_1.d, digest)
-    assert ecdsa_verify(REF_KEY_1.point, digest, signature)
-    header = outlet_header("kat-outlet", "KAT outlet", signature)
-    assert header[:-64] == unsigned[:-64]
-    return {"header": header, "digest": digest, "signature": signature, **term}
+    preimage = genesis_outlet_v3_preimage(term["term"])
+    digest = sha256(preimage)
+    admin_key = vector_101_operators()[identifier_bytes(CTX_ADMIN)][1]
+    signature = fixture_signature("vector_111.outlet", admin_key, preimage, CONTEXT_ACTIVE)
+    header = outlet_header("kat-outlet", "KAT outlet", sha256(signature))
+    assert header[:-32] == unsigned[:-32]
+    return {
+        "header": header,
+        "preimage": preimage,
+        "digest": digest,
+        "signature": signature,
+        **term,
+    }
 
 
 def genesis_outlet_header() -> bytes:
@@ -4365,8 +4201,12 @@ def vector_101_operators() -> dict:
     """Vector 101's two operators by identifier: role, signing key, genesis
     head digest and key position."""
     return {
-        identifier_bytes(CTX_ADMIN): ("admin", REF_KEY_1, fixture_digest("admin genesis head"), 3),
-        identifier_bytes(CTX_MEMBER): ("member", REF_KEY_2, fixture_digest("member genesis head"), 0),
+        identifier_bytes(CTX_ADMIN): (
+            "admin", composite_reference_key(1), fixture_digest("admin genesis head"), 3
+        ),
+        identifier_bytes(CTX_MEMBER): (
+            "member", composite_reference_key(2), fixture_digest("member genesis head"), 0
+        ),
     }
 
 
@@ -4378,7 +4218,7 @@ def parse_genesis_record(record: bytes) -> dict:
     §5.16.6 "Strict parsing" reads it: `operator_set`, whose `n` is bounded
     before any read by `n`; `genesis_rest` field by field; `n` signatures;
     and bytes after the last signature only when `pair_digest` is not zero,
-    `n` is 1 and those bytes are exactly 96. Returns `operator_set`,
+    `n` is 1 and those bytes are exactly 4,764. Returns `operator_set`,
     `operators`, `genesis_rest`, `pair_digest`, `signatures` and `tail`;
     fails on any byte that rule rejects. It does not run the "Standing pair"
     validity rule, which `check_standing_pair` runs."""
@@ -4414,10 +4254,10 @@ def parse_genesis_record(record: bytes) -> dict:
     take(8, "created_at_secs")
     take(32, "nonce")
     genesis_rest = record[set_end:pos]
-    signatures = take(64 * n, "signatures")
+    signatures = take(SCP_SIGNATURE_BYTES * n, "signatures")
     tail = record[pos:]
     if tail:
-        assert pair_digest != bytes(32) and n == 1 and len(tail) == 96, (
+        assert pair_digest != bytes(32) and n == 1 and len(tail) == 32 + SCP_SIGNATURE_BYTES, (
             f"genesis record: {len(tail)} bytes after the last signature, n = {n}, "
             f"pair_digest {'zero' if pair_digest == bytes(32) else 'not zero'}"
         )
@@ -4454,7 +4294,7 @@ def check_standing_pair(parsed: dict, pair: tuple[bytes, bytes] | None) -> None:
     if id_lo in parsed["operators"]:
         assert parsed["tail"] == b"", "standing pair: id_lo is an operator, so the record carries no consent tail"
     else:
-        assert len(parsed["tail"]) == 96, "standing pair: id_lo is not an operator, so the record needs a consent tail"
+        assert len(parsed["tail"]) == 32 + SCP_SIGNATURE_BYTES, "standing pair: id_lo is not an operator, so the record needs a consent tail"
 
 
 def genesis_operator_set() -> bytes:
@@ -4493,12 +4333,14 @@ def vector_101_genesis() -> dict:
     rest_digest = sha256(b"SCP-CONTEXT-GENESIS-REST-V1:", genesis_rest)
     genesis_hash = sha256(b"SCP-CONTEXT-GENESIS-V2:", set_digest, rest_digest)
     context_id = "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", genesis_hash).hex()
-    signatures = b""
-    for op in order:
-        key = ops[op][1]
-        signature = ecdsa_sign(key.d, genesis_hash)
-        assert ecdsa_verify(key.point, genesis_hash, signature)
-        signatures += signature
+    # Each operator's `#active` key signs the whole preimage of
+    # `genesis_hash` under `SCP-ACTIVE-SIGNATURE-V1` (§5.16.6, §9.5).
+    signed = b"SCP-CONTEXT-GENESIS-V2:" + set_digest + rest_digest
+    assert sha256(signed) == genesis_hash
+    signatures = b"".join(
+        fixture_signature(f"vector_101.signature_{ops[op][0]}", ops[op][1], signed, CONTEXT_ACTIVE)
+        for op in order
+    )
     record = operator_set + genesis_rest + signatures
     # Re-read the record as a strict reader does (§5.16.6, "Strict parsing"),
     # run the "Standing pair" rule on it (Vector 101 founds no pair), and
@@ -4520,6 +4362,7 @@ def vector_101_genesis() -> dict:
         "rest_digest": rest_digest,
         "genesis_hash": genesis_hash,
         "context_id": context_id,
+        "signed_preimage": signed,
         "record": record,
     }
 
@@ -4528,19 +4371,17 @@ def vector_103_confirmation() -> tuple[bytes, bytes]:
     """Vector 103's `founding_digest` and the admin operator's founding
     confirmation over it (`05-contexts.md` §5.16.7, "Founding
     confirmation"), which Vector 147's founding confirmations carry."""
-    admin_key = REF_KEY_1
     ops = vector_101_operators()
     admin = identifier_bytes(CTX_ADMIN)
+    admin_key = ops[admin][1]
     genesis_hash = vector_101_genesis()["genesis_hash"]
     entry_digest_2 = fixture_digest("founding entry digest 2")
     head = ops[admin][2]
-    founding_digest = sha256(
-        b"SCP-CONTEXT-FOUNDING-OK-V1:", genesis_hash, admin, head, entry_digest_2
-    )
-    signature = ecdsa_sign(admin_key.d, founding_digest)
-    assert ecdsa_verify(admin_key.point, founding_digest, signature)
+    preimage = b"SCP-CONTEXT-FOUNDING-OK-V1:" + genesis_hash + admin + head + entry_digest_2
+    founding_digest = sha256(preimage)
+    signature = fixture_signature("vector_103.confirmation", admin_key, preimage, CONTEXT_ACTIVE)
     confirmation = admin + head + entry_digest_2 + signature
-    assert len(confirmation) == 160
+    assert len(confirmation) == 32 + 32 + 32 + SCP_SIGNATURE_BYTES
     return founding_digest, confirmation
 
 
@@ -4595,6 +4436,9 @@ def emit_context_leaf_commits() -> None:
     emit_hex("vector_101.rest_digest", genesis["rest_digest"])
     emit_hex("vector_101.genesis_hash", genesis_hash)
     emit("vector_101.context_id", context_id)
+    emit_hex("vector_101.signed_preimage", genesis["signed_preimage"])
+    for op in order:
+        emit_signature_lines(f"vector_101.signature_{ops[op][0]}")
     emit("vector_101.genesis_record_len", len(genesis["record"]))
     emit_hex("vector_101.genesis_record_sha256", sha256(genesis["record"]))
 
@@ -4609,7 +4453,10 @@ def emit_context_leaf_commits() -> None:
     # --- Vector 103: the admin operator's founding confirmation.
     founding_digest, confirmation = vector_103_confirmation()
     emit_hex("vector_103.founding_digest", founding_digest)
-    emit_hex("vector_103.founding_confirmation", confirmation)
+    emit("vector_103.founding_confirmation_len", len(confirmation))
+    emit_hex("vector_103.founding_confirmation_head", confirmation[:96])
+    emit_signature_lines("vector_103.confirmation")
+    emit_hex("vector_103.founding_confirmation_sha256", sha256(confirmation))
 
     # --- Vector 104: a proposal ID with expires_epoch and a vote that approves it.
     action_bytes = json.dumps(
@@ -4627,7 +4474,13 @@ def emit_context_leaf_commits() -> None:
     emit("vector_104.proposal_preimage_len", len(proposal_preimage))
     emit_hex("vector_104.proposal_preimage", proposal_preimage)
     emit_hex("vector_104.proposal_id", proposal_id)
-    proposer_leaf_key_hash = sha256(composite_public_from_seed(VECTOR_37_LEAF_SEED))
+    # The MLS leaf keys are composite keys (§9.5): the proposer's is Vector
+    # 37's leaf `signature_key`, the voter's Vector 158's key. Each signs the
+    # whole preimage under SCP-LEAF-SIGNATURE-V1, and `leaf_key_hash` is
+    # SHA-256 of the leaf's composite `signature_key`.
+    proposer_leaf_key = composite_signing_key(VECTOR_37_LEAF_SEED)
+    voter_leaf_key = composite_signing_key(VECTOR_158_SEED)
+    proposer_leaf_key_hash = sha256(proposer_leaf_key.public)
     governance_proposal_preimage = canonical_preimage(
         "SCP-GOVERNANCE-PROPOSAL-V1:",
         var_field(context_id),
@@ -4639,7 +4492,10 @@ def emit_context_leaf_commits() -> None:
     emit("vector_104.governance_proposal_preimage_len", len(governance_proposal_preimage))
     emit_hex("vector_104.governance_proposal_preimage", governance_proposal_preimage)
     emit_hex("vector_104.governance_proposal_canonical_hash", governance_proposal_digest)
-    leaf_key_hash = sha256(composite_public_from_seed(VECTOR_158_SEED))
+    emit_composite_signature(
+        "vector_104.governance_proposal", proposer_leaf_key, governance_proposal_preimage, CONTEXT_LEAF
+    )
+    leaf_key_hash = sha256(voter_leaf_key.public)
     vote_preimage = canonical_preimage(
         "SCP-VOTE-V2:",
         var_field(context_id),
@@ -4654,6 +4510,7 @@ def emit_context_leaf_commits() -> None:
     emit("vector_104.vote_preimage_len", len(vote_preimage))
     emit_hex("vector_104.vote_preimage", vote_preimage)
     emit_hex("vector_104.vote_canonical_hash", vote_digest)
+    emit_composite_signature("vector_104.vote", voter_leaf_key, vote_preimage, CONTEXT_LEAF)
 
     # --- Vector 105: governance_epoch over Commits acting as A, A, B, K5, A.
     run = governance_epoch_run([ID_ALICE, ID_ALICE, ID_BOB, None, ID_ALICE])
@@ -4703,28 +4560,30 @@ def emit_context_leaf_commits() -> None:
     )
     claimant_head = fixture_digest("claimant head")
     role_name = b"member"
-    claim_digest = sha256(
-        b"SCP-CONTEXT-OPERATOR-CLAIM-V1:",
-        genesis_hash,
-        claimant,
-        claimant_head,
-        u64(9),
-        fixture_digest("claim head entry digest"),
-        set_digest,
-        u8(len(role_name)),
-        role_name,
+    claim_preimage = (
+        b"SCP-CONTEXT-OPERATOR-CLAIM-V1:"
+        + genesis_hash
+        + claimant
+        + claimant_head
+        + u64(9)
+        + fixture_digest("claim head entry digest")
+        + set_digest
+        + u8(len(role_name))
+        + role_name
     )
-    claim_signature = ecdsa_sign(REF_KEY_3.d, claim_digest)
-    assert ecdsa_verify(REF_KEY_3.point, claim_digest, claim_signature)
+    claim_digest = sha256(claim_preimage)
     emit_hex("vector_108.set_digest", set_digest)
+    emit("vector_108.claim_preimage_len", len(claim_preimage))
+    emit_hex("vector_108.claim_preimage", claim_preimage)
     emit_hex("vector_108.claim_digest", claim_digest)
-    emit_hex("vector_108.claim_signature", claim_signature)
+    # The claimant's `#active` key, §25.2's tertiary composite key, signs the
+    # whole preimage under SCP-ACTIVE-SIGNATURE-V1.
+    emit_composite_signature(
+        "vector_108.claim", composite_reference_key(3), claim_preimage, CONTEXT_ACTIVE
+    )
 
     # --- Vector 109: an equivocation proof whose entries carry full signature sets.
-    hosts = {
-        op: keypair_from_seed(REF_SEED_3, f"SCP test vector host key {ops[op][0]}".encode(), "host")
-        for op in order
-    }
+    hosts = {op: ctx_host_key(ops[op][0]) for op in order}
     position = 7
     previous = fixture_digest("equivocation previous entry")
     entries = []
@@ -4733,25 +4592,28 @@ def emit_context_leaf_commits() -> None:
         digest = sha256(
             b"SCP-CONTEXT-CHAIN-V2:", genesis_hash, u64(position), item_hash, previous
         )
-        signed = b"".join(record_sig(digest, op, hosts[op], ops[op][2]) for op in order)
+        signed = b"".join(
+            record_sig(f"vector_109.entry_{label}_{ops[op][0]}", digest, op, hosts[op], ops[op][2])
+            for op in order
+        )
         entry = genesis_hash + u64(position) + item_hash + previous + u32(len(order)) + signed
-        entries.append((digest, entry))
+        entries.append((digest, label, entry))
     entries.sort()
     for op in order:
-        emit_hex(f"vector_109.host_key_{ops[op][0]}", hosts[op].compressed)
-        # The private scalar, so a test signs record signatures under this
-        # host key without a seed label scp-crypto's `SeedLabel` lacks.
-        emit_hex(f"vector_109.host_scalar_{ops[op][0]}", hosts[op].d.to_bytes(32, "big"))
-    for i, (digest, entry) in enumerate(entries, 1):
+        emit_hex(f"vector_109.host_key_id_{ops[op][0]}", hosts[op].key_id)
+    for i, (digest, label, entry) in enumerate(entries, 1):
         emit_hex(f"vector_109.entry_digest_{i}", digest)
+        emit(f"vector_109.entry_{i}_item", label)
+        for op in order:
+            emit_signature_lines(f"vector_109.entry_{label}_{ops[op][0]}")
         emit(f"vector_109.chain_entry_{i}_len", len(entry))
         emit_hex(f"vector_109.chain_entry_{i}_sha256", sha256(entry))
-    core = b"\x01" + b"".join(u32(len(e)) + e for _, e in entries)
+    core = b"\x01" + b"".join(u32(len(e)) + e for _, _, e in entries)
     # The assignment tail (`09-security-model.md` §9.9.3): Vector 111's two
     # host assignments, in ascending operator order, which name these host
     # keys. `evidence_hash` is over `evidence_core` alone.
     _hosts, _wraps, assignments = vector_111_assignments()
-    assert all(assignments[op][1][32 + 8 : 32 + 8 + 33] == hosts[op].compressed for op in order)
+    assert all(assignments[op][1][32 + 8 : 32 + 8 + 32] == hosts[op].key_id for op in order)
     evidence = core + u32(len(order)) + b"".join(assignments[op][1] for op in order)
     emit("vector_109.evidence_len", len(evidence))
     emit_hex("vector_109.evidence_sha256", sha256(evidence))
@@ -4789,43 +4651,31 @@ def vector_111_assignments() -> tuple[dict, dict, dict]:
     ops = vector_101_operators()
     order = sorted(ops)
     genesis_hash = vector_101_genesis()["genesis_hash"]
-    # Host keys as Vector 109 derives them; host wrapping keys by the same rule.
-    hosts = {
-        op: keypair_from_seed(
-            REF_SEED_3, f"SCP test vector host key {ops[op][0]}".encode(), "host"
-        )
-        for op in order
-    }
-    wraps = {
-        op: keypair_from_seed(
-            REF_SEED_3, f"SCP test vector host wrap key {ops[op][0]}".encode(), "wrap"
-        )
-        for op in order
-    }
+    # Host keys and host wrapping keys from the §25.2 fixtures "host key
+    # <role>" and "host wrap key <role>".
+    hosts = {op: ctx_host_key(ops[op][0]) for op in order}
+    wraps = {op: ctx_host_wrap_key(ops[op][0]) for op in order}
     assignments = {}
     for op in order:
-        digest = sha256(
-            b"SCP-CONTEXT-HOST-ASSIGN-V1:",
-            genesis_hash,
-            op,
-            u64(0),
-            hosts[op].compressed,
-            wraps[op].compressed,
-            ops[op][2],
-        )
-        signature = ecdsa_sign(ops[op][1].d, digest)
-        assert ecdsa_verify(ops[op][1].point, digest, signature)
-        assignment = (
-            op
+        preimage = (
+            b"SCP-CONTEXT-HOST-ASSIGN-V1:"
+            + genesis_hash
+            + op
             + u64(0)
-            + hosts[op].compressed
-            + wraps[op].compressed
+            + hosts[op].key_id
+            + wrapping_key_id(wraps[op].public)
             + ops[op][2]
-            + signature
         )
-        assert len(assignment) == 202
-        assignments[op] = (digest, assignment)
+        signature = fixture_signature(
+            f"vector_111.assignment_{ops[op][0]}", ops[op][1], preimage, CONTEXT_ACTIVE
+        )
+        assignment = preimage[len(b"SCP-CONTEXT-HOST-ASSIGN-V1:") + 32 :] + signature
+        assert len(assignment) == HOST_ASSIGNMENT_LEN
+        assignments[op] = (sha256(preimage), assignment)
     return hosts, wraps, assignments
+
+
+HOST_ASSIGNMENT_LEN = 32 + 8 + 32 + 32 + 32 + 4732
 
 
 NODE_LIST_URLS = ["wss://node.example.com/scp/v1", "wss://node2.example.com/scp/v1"]
@@ -4861,7 +4711,7 @@ def parse_node_list_frame(frame: bytes) -> dict:
     sequence = int.from_bytes(take(8, "sequence"), "big")
     m = int.from_bytes(take(4, "m"), "big")
     assert m <= n, f"node-list frame: m = {m} exceeds n = {n}"
-    assignments = [take(202, f"assignment {i}") for i in range(m)]
+    assignments = [take(HOST_ASSIGNMENT_LEN, f"assignment {i}") for i in range(m)]
     e = int.from_bytes(take(4, "e"), "big")
     urls = []
     for i in range(e):
@@ -4869,7 +4719,7 @@ def parse_node_list_frame(frame: bytes) -> dict:
         urls.append(take(length, f"url {i}").decode("utf-8"))
     k = int.from_bytes(take(4, "k"), "big")
     assert k <= 16, f"node-list frame: k = {k} exceeds MAX_OPERATORS"
-    record_sigs = [take(161, f"record_sig {i}") for i in range(k)]
+    record_sigs = [take(RECORD_SIG_LEN, f"record_sig {i}") for i in range(k)]
     assert pos == len(frame), (
         f"node-list frame: {len(frame) - pos} bytes after the last record_sig"
     )
@@ -4972,7 +4822,10 @@ def emit_node_list() -> None:
     )
     assert len(preimage) == 17 + 32 + 8 + 4 + 64 + 32
     node_list_digest = sha256(preimage)
-    sigs = {op: record_sig(node_list_digest, op, hosts[op], ops[op][2]) for op in order}
+    sigs = {
+        op: record_sig(f"vector_49.record_sig_{ops[op][0]}", node_list_digest, op, hosts[op], ops[op][2])
+        for op in order
+    }
     record = (
         genesis_hash
         + operator_set
@@ -4984,9 +4837,11 @@ def emit_node_list() -> None:
         + u32(len(order))
         + b"".join(sigs[op] for op in order)
     )
-    assert len(record) == 32 + 104 + 32 + 8 + 4 + 404 + 4 + 33 + 34 + 4 + 322
+    assert len(record) == (
+        32 + 104 + 32 + 8 + 4 + 2 * HOST_ASSIGNMENT_LEN + 4 + 33 + 34 + 4 + 2 * RECORD_SIG_LEN
+    )
     frame = b"\x06" + record
-    assert len(frame) == 982
+    assert len(frame) == 19_648
 
     # Re-read the frame as a strict reader does and recompute every derived
     # value from what the parse returned.
@@ -5003,12 +4858,9 @@ def emit_node_list() -> None:
         sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", parsed["operator_set"]),
         parsed["rest_digest"],
     ), "operator_set and rest_digest recompute the frame's genesis_hash"
-    for raw in parsed["record_sigs"]:
-        operator, host_key, head, signature = raw[:32], raw[32:65], raw[65:97], raw[97:]
-        signer_digest = sha256(
-            b"SCP-CONTEXT-RECORD-SIG-V1:", node_list_digest, operator, host_key, head
-        )
-        assert ecdsa_verify(decode_point(host_key), signer_digest, signature)
+    for raw, op in zip(parsed["record_sigs"], order):
+        operator, host_key_id, head = raw[:32], raw[32:64], raw[64:96]
+        assert (operator, host_key_id, head) == (op, hosts[op].key_id, ops[op][2])
 
     emit_hex("vector_49.operator_set", operator_set)
     emit_hex("vector_49.rest_digest", rest_digest)
@@ -5025,9 +4877,10 @@ def emit_node_list() -> None:
     emit_hex("vector_49.preimage", preimage)
     emit_hex("vector_49.node_list_digest", node_list_digest)
     for op in order:
-        emit_hex(f"vector_49.record_sig_{ops[op][0]}", sigs[op])
+        emit_hex(f"vector_49.record_sig_{ops[op][0]}.head", sigs[op][:96])
+        emit_signature_lines(f"vector_49.record_sig_{ops[op][0]}")
     emit("vector_49.record_len", len(record))
-    emit_hex("vector_49.frame", frame)
+    emit_hex("vector_49.frame_sha256", sha256(frame))
     emit("vector_49.frame_len", len(frame))
     emit_hex("vector_49.routing_id", sha256(b"scp:nls:", genesis_hash))
 
@@ -5044,7 +4897,7 @@ def emit_founding_region_and_close() -> dict:
     baseline's nine fields, signed frame and `baseline_digest`, which Vector
     122 prints in full."""
     section("§25.37 Vectors 111-113 founding region, close notice and founding evidence")
-    admin_key = REF_KEY_1
+    admin_key = composite_reference_key(1)
     admin, member = identifier_bytes(CTX_ADMIN), identifier_bytes(CTX_MEMBER)
     ops = vector_101_operators()
     order = sorted(ops)
@@ -5059,36 +4912,51 @@ def emit_founding_region_and_close() -> dict:
     hosts, wraps, assignments = vector_111_assignments()
     all_assignments = b"".join(assignments[op][1] for op in order)
 
-    def signatures(digest: bytes) -> bytes:
-        return b"".join(record_sig(digest, op, hosts[op], ops[op][2]) for op in order)
+    def signatures(label: str, digest: bytes) -> bytes:
+        """Each operator's record signature over `digest`, in ascending
+        operator order, under the fixture labels `<label>_<role>`."""
+        return b"".join(
+            record_sig(f"{label}_{ops[op][0]}", digest, op, hosts[op], ops[op][2]) for op in order
+        )
 
     for op in order:
-        emit_hex(f"vector_111.host_wrap_key_{ops[op][0]}", wraps[op].compressed)
-        emit_hex(f"vector_111.assignment_digest_{ops[op][0]}", assignments[op][0])
-        emit_hex(f"vector_111.assignment_{ops[op][0]}", assignments[op][1])
+        role = ops[op][0]
+        emit_hex(f"vector_111.host_key_seed_{role}", fixture_digest(f"host key {role}"))
+        emit_hex(f"vector_111.host_key_id_{role}", hosts[op].key_id)
+        emit_hex(f"vector_111.host_wrap_key_ikm_{role}", fixture_digest(f"host wrap key {role}"))
+        emit_hex(f"vector_111.host_wrap_key_sha256_{role}", sha256(wraps[op].public))
+        emit_hex(f"vector_111.host_wrap_key_id_{role}", wrapping_key_id(wraps[op].public))
+        emit_hex(f"vector_111.assignment_digest_{role}", assignments[op][0])
+        emit(f"vector_111.assignment_{role}_len", len(assignments[op][1]))
+        emit_hex(f"vector_111.assignment_{role}_head", assignments[op][1][:136])
+        emit_signature_lines(f"vector_111.assignment_{role}")
 
     # The genesis outlet's registration header (§5.4.1), signed under the
     # genesis term, not under genesis_hash, which commits the signature.
     outlet = genesis_outlet()
     header, v3_digest, outlet_signature = outlet["header"], outlet["digest"], outlet["signature"]
     assert outlet["set_digest"] == genesis["set_digest"]
-    assert ecdsa_verify(admin_key.point, v3_digest, outlet_signature)
+    assert composite_verifies(admin_key.public, outlet["preimage"], CONTEXT_ACTIVE, outlet_signature)
     # Refusal: the header under genesis_hash, the term of a header a Commit
     # after genesis carries.
     under_genesis_hash = genesis_outlet_v3_digest(genesis_hash)
-    assert not ecdsa_verify(admin_key.point, under_genesis_hash, outlet_signature)
+    assert not composite_verifies(
+        admin_key.public, genesis_outlet_v3_preimage(genesis_hash), CONTEXT_ACTIVE, outlet_signature
+    )
     # Refusal: the header under the term of a sibling record whose outlets
     # list alone differs, here by a second genesis outlet.
     sibling = genesis_outlet_term(
         [
-            outlet_header("kat-outlet", "KAT outlet", bytes(64)),
-            outlet_header("kat-outlet-sibling", "KAT outlet sibling", bytes(64)),
+            outlet_header("kat-outlet", "KAT outlet", bytes(32)),
+            outlet_header("kat-outlet-sibling", "KAT outlet sibling", bytes(32)),
         ]
     )
     assert sibling["set_digest"] == outlet["set_digest"]
     assert sibling["term"] != outlet["term"]
     under_sibling = genesis_outlet_v3_digest(sibling["term"])
-    assert not ecdsa_verify(admin_key.point, under_sibling, outlet_signature)
+    assert not composite_verifies(
+        admin_key.public, genesis_outlet_v3_preimage(sibling["term"]), CONTEXT_ACTIVE, outlet_signature
+    )
     assert json.loads(c)["outlets"] == [header.hex()]
     emit("vector_111.context_params_len", len(c))
     emit("vector_111.context_params", c.decode())
@@ -5097,7 +4965,7 @@ def emit_founding_region_and_close() -> dict:
     emit_hex("vector_111.rest_digest_0", outlet["rest_digest_0"])
     emit_hex("vector_111.genesis_outlet_term", outlet["term"])
     emit_hex("vector_111.outlet_v3_digest", v3_digest)
-    emit_hex("vector_111.outlet_signature", outlet_signature)
+    emit_signature_lines("vector_111.outlet")
     emit_hex("vector_111.outlet_header", header)
     emit_hex("vector_111.outlet_digest_under_genesis_hash", under_genesis_hash)
     emit_hex("vector_111.sibling_rest_digest_0", sibling["rest_digest_0"])
@@ -5173,7 +5041,7 @@ def emit_founding_region_and_close() -> dict:
         "context_id": context_id,
         "genesis_hash": genesis_hash.hex(),
         "context_leaf_index": 0,
-        "context_leaf_key": hosts[admin].compressed.hex(),
+        "context_leaf_key": hosts[admin].key_id.hex(),
         "join_key_hash": sha256(b"SCP-CONTEXT-JOIN-KEY-V1:", join_key).hex(),
         "operator_set_hash": sha256(
             b"SCP-CONTEXT-OPERATOR-SET-V2:",
@@ -5236,13 +5104,16 @@ def emit_founding_region_and_close() -> dict:
         )
         body = u64(2) + entry_digest_2 + u32(len(values))
         body += b"".join(u32(len(v)) + v for v in values)
-        return digest, body + u32(2) + signatures(digest)
+        return digest, body + u32(2) + signatures(label, digest)
 
+    label = "vector_111.baseline"
     honest_digest, honest_frame = baseline(fields)
     emit_hex("vector_111.baseline_digest", honest_digest)
     emit("vector_111.baseline_frame_len", len(honest_frame))
     emit_hex("vector_111.baseline_frame_sha256", sha256(honest_frame))
     emit("vector_111.baseline_field_count", len(fields))
+    for op in order:
+        emit_signature_lines(f"vector_111.baseline_{ops[op][0]}")
 
     # --- Vector 113: founding evidence, tag 0x04, over a position-2 baseline
     # whose capability_ceiling adds media:voice (`09-security-model.md` §9.9.3
@@ -5257,32 +5128,37 @@ def emit_founding_region_and_close() -> dict:
         b"SCP-CONTEXT-CHAIN-V2:", genesis_hash, u64(1), item_hash_1, entry_digest_0
     )
     se = genesis_hash + u64(1) + item_hash_1 + entry_digest_0 + u32(2)
-    se += signatures(entry_digest_1)
+    se += signatures("vector_113.start_entry", entry_digest_1)
     off = list(fields)
     off[3] = jcs(sorted(ceiling + ["media:voice"], key=str.encode))
+    label = "vector_113.off_baseline"
     off_digest, _ = baseline(off)
     assert off_digest != honest_digest
 
-    def hash_form(values: list[bytes], digest: bytes) -> bytes:
+    def hash_form(values: list[bytes], sig_label: str, digest: bytes) -> bytes:
         return (
             u64(2)
             + entry_digest_2
             + u32(len(values))
             + b"".join(sha256(v) for v in values)
             + u32(2)
-            + signatures(digest)
+            + signatures(sig_label, digest)
         )
 
-    for label, values, digest in (
-        ("vector_113.evidence", off, off_digest),
-        ("vector_113.honest", fields, honest_digest),
+    for label, values, sig_label, digest in (
+        ("vector_113.evidence", off, "vector_113.off_baseline", off_digest),
+        ("vector_113.honest", fields, "vector_111.baseline", honest_digest),
     ):
-        parts = (genesis_record, c, si, se, hash_form(values, digest), u32(0))
+        parts = (genesis_record, c, si, se, hash_form(values, sig_label, digest), u32(0))
         evidence = b"\x04" + b"".join(u32(len(x)) + x for x in parts)
         emit(label + "_len", len(evidence))
         emit_hex(label + "_hash", sha256(b"SCP-CONTEXT-EVIDENCE-V1:", evidence))
     emit_hex("vector_113.off_baseline_digest", off_digest)
     emit_hex("vector_113.start_entry_digest_1", entry_digest_1)
+    for op in order:
+        emit_signature_lines(f"vector_113.start_entry_{ops[op][0]}")
+        emit_signature_lines(f"vector_113.off_baseline_{ops[op][0]}")
+    emit("vector_113.start_se_len", len(se))
     emit_hex("vector_113.start_se_sha256", sha256(se))
 
     # --- Vector 112: the TTL close at position 3, epoch 1, context leaf index 0.
@@ -5337,7 +5213,7 @@ def emit_founding_region_and_close() -> dict:
         + item_hash_3
         + entry_digest_2
         + u32(2)
-        + signatures(entry_digest_3)
+        + signatures("vector_112.entry", entry_digest_3)
     )
     notice = (
         u32(len(entry))
@@ -5406,8 +5282,10 @@ def emit_founding_region_and_close() -> dict:
     emit("vector_112.item_len", len(item))
     emit_hex("vector_112.item_hash", item_hash_3)
     emit_hex("vector_112.entry_digest_3", entry_digest_3)
+    for op in order:
+        emit_signature_lines(f"vector_112.entry_{ops[op][0]}")
+    emit("vector_112.entry_len", len(entry))
     emit_hex("vector_112.entry_sha256", sha256(entry))
-    emit_hex("vector_112.entry", entry)
     emit("vector_112.notice_len", len(notice))
     emit_hex("vector_112.notice_sha256", sha256(notice))
     emit_hex("vector_112.seal_key", seal_key)
@@ -5500,7 +5378,7 @@ JOIN_KEY_SEAL_LABELS = (
     "MISCONDUCT",
 )
 SEALED_RECORD_FIXTURE = b"SCP test vector sealed record"
-MAX_RECORD_CHUNK_BYTES = 261_120
+MAX_RECORD_CHUNK_BYTES = 260_096
 
 
 def join_key_seal(join_key: bytes, label: str, genesis_hash: bytes, salt: bytes, pt: bytes) -> bytes:
@@ -5508,56 +5386,6 @@ def join_key_seal(join_key: bytes, label: str, genesis_hash: bytes, salt: bytes,
     aad = genesis_hash, pt)` (§5.16.7 "Join-time key")."""
     key = hkdf(join_key, salt, f"SCP-CONTEXT-{label}-SEAL-V1".encode(), 32)
     return salt + aes_gcm_encrypt(key, bytes(12), pt, genesis_hash)
-
-
-def hpke_base_seal_fixed_ephemeral(
-    ephemeral: KeyPair, recipient: KeyPair, info: bytes, aad: bytes, pt: bytes
-) -> tuple[bytes, bytes]:
-    """RFC 9180 §4.1 and §5.1, Base mode, DHKEM(P-256, HKDF-SHA256),
-    HKDF-SHA256, AES-128-GCM, single shot (sequence 0), under a given
-    ephemeral key. Returns `(enc, ct)`."""
-    enc = ephemeral.uncompressed
-    dh = ecdh_p256(ephemeral.d, recipient.point)
-    assert dh == ecdh_p256(recipient.d, ephemeral.point)
-    eae_prk = hpke_labeled_extract(HPKE_SUITE_KEM, b"", b"eae_prk", dh)
-    shared_secret = hpke_labeled_expand(
-        HPKE_SUITE_KEM, eae_prk, b"shared_secret", enc + recipient.uncompressed, 32
-    )
-    psk_id_hash = hpke_labeled_extract(HPKE_SUITE, b"", b"psk_id_hash", b"")
-    info_hash = hpke_labeled_extract(HPKE_SUITE, b"", b"info_hash", info)
-    context = b"\x00" + psk_id_hash + info_hash
-    secret = hpke_labeled_extract(HPKE_SUITE, shared_secret, b"secret", b"")
-    key = hpke_labeled_expand(HPKE_SUITE, secret, b"key", context, 16)
-    base_nonce = hpke_labeled_expand(HPKE_SUITE, secret, b"base_nonce", context, 12)
-    return enc, aes128_gcm_encrypt(key, base_nonce, pt, aad)
-
-
-def check_hpke_base_against_rfc9180() -> None:
-    """RFC 9180 Appendix A.3.1 (DHKEM(P-256, HKDF-SHA256), HKDF-SHA256,
-    AES-128-GCM, Base mode), sequence number 0: the seal above reproduces the
-    RFC's `enc` and ciphertext, so Vector 119's grant rests on the RFC and
-    not only on this file."""
-    ephemeral = KeyPair(
-        int("4995788ef4b9d6132b249ce59a77281493eb39af373d236a1fe415cb0c2d7beb", 16), "A.3.1 skEm"
-    )
-    recipient = KeyPair(
-        int("f3ce7fdae57e1a310d87f1ebbde6f328be0a99cdbcadf4d6589cf29de4b8ffd2", 16), "A.3.1 skRm"
-    )
-    enc, ct = hpke_base_seal_fixed_ephemeral(
-        ephemeral,
-        recipient,
-        bytes.fromhex("4f6465206f6e2061204772656369616e2055726e"),
-        bytes.fromhex("436f756e742d30"),
-        bytes.fromhex("4265617574792069732074727574682c20747275746820626561757479"),
-    )
-    assert enc == bytes.fromhex(
-        "04a92719c6195d5085104f469a8b9814d5838ff72b60501e2c4466e5e67b325ac9"
-        "8536d7b61a1af4b78e5b7f951c0900be863c403ce65c9bfcb9382657222d18c4"
-    ), "RFC 9180 A.3.1 pkEm"
-    assert ct == bytes.fromhex(
-        "5ad590bb8baa577f8619db35a36311226a896e7342a6d836d8b7bcd2f20b6c7f"
-        "9076ac232e3ab2523f39513434"
-    ), "RFC 9180 A.3.1 sequence 0 ciphertext"
 
 
 def length_prefixed(*fields: bytes) -> bytes:
@@ -5584,20 +5412,31 @@ def emit_join_key_and_carrier() -> None:
         emit_hex(f"vector_119.{name}_key", hkdf(join_key, salt, f"SCP-CONTEXT-{label}-SEAL-V1".encode(), 32))
         emit_hex(f"vector_119.{name}_sealed", sealed)
 
-    check_hpke_base_against_rfc9180()
+    # The grant: single-shot HPKE Base to the joiner's `0xFF01` key, the
+    # MLKEM1024-P384 key whose 32-byte seed is the fixture "joiner wrap key",
+    # under §9.5's suite (KEM 0x0051, HKDF-SHA384, AES-256-GCM), with the 80
+    # encapsulation bytes `hpke_randomness("vector_119.grant")`.
     p_add = 3
     joiner = identifier_bytes(CTX_MEMBER)
     info = b"SCP-CONTEXT-JOIN-KEY-GRANT-V1:" + genesis_hash + u64(p_add) + joiner
     assert len(info) == 102
-    enc, ct = hpke_base_seal_fixed_ephemeral(REF_KEY_2, REF_KEY_1, info, b"", join_key)
+    recipient = HybridKemKey(fixture_digest("joiner wrap key"))
+    randomness = hpke_randomness("vector_119.grant")
+    enc, ct = hpke_pq_seal(recipient.public, randomness, info, b"", join_key)
+    assert hpke_pq_open(recipient, enc, info, b"", ct) == join_key
     grant = enc + ct
-    assert len(enc) == 65 and len(ct) == 48 and len(grant) == 113
+    assert len(enc) == 1665 and len(ct) == 48 and len(grant) == 1713
     emit("vector_119.p_add", p_add)
     emit_hex("vector_119.joiner", joiner)
-    emit_hex("vector_119.recipient_public_key", REF_KEY_1.uncompressed)
-    emit_hex("vector_119.ephemeral_scalar", REF_KEY_2.private_bytes)
+    emit("vector_119.recipient_public_key_len", len(recipient.public))
+    emit_hex("vector_119.recipient_public_key_sha256", sha256(recipient.public))
+    emit_hex("vector_119.recipient_wrapping_key_id", wrapping_key_id(recipient.public))
+    emit_hex("vector_119.encapsulation_randomness", randomness)
     emit_hex("vector_119.grant_info", info)
-    emit_hex("vector_119.join_key_seal", grant)
+    emit("vector_119.join_key_seal_len", len(grant))
+    emit_hex("vector_119.enc_sha256", sha256(enc))
+    emit_hex("vector_119.ct", ct)
+    emit_hex("vector_119.join_key_seal_sha256", sha256(grant))
 
     # --- Vector 120: founding evidence one byte past one chunk.
     c = context_params_c()
@@ -5615,10 +5454,10 @@ def emit_join_key_and_carrier() -> None:
     )
     assert len(bh) == 336
     head = length_prefixed(genesis_record, c, si, se, bh)
-    # The first blob's `A` is `tag`, `g`, `c`, `si`, `se`, `bh` (05-contexts.md
-    # §5.16.7, "Records larger than one blob"); `R` carries `tag` as its first
-    # byte, unprefixed.
-    a = length_prefixed(b"\x04", genesis_record, c, si, se, bh)
+    # The first blob's `A` is `tag`, `g`, `si`, `se`, `bh` (05-contexts.md
+    # §5.16.7, "Records larger than one blob", the founding-evidence row):
+    # `c` is in `R` only. `R` carries `tag` as its first byte, unprefixed.
+    a = length_prefixed(b"\x04", genesis_record, si, se, bh)
     record_len = MAX_RECORD_CHUNK_BYTES + 1
     v_fixed = 4 + (8 + 32) + (8 + 32) + 8
     filler = record_len - 1 - len(head) - 4 - v_fixed
@@ -5648,7 +5487,7 @@ def emit_join_key_and_carrier() -> None:
         join_key, "EVIDENCE", genesis_hash, fixture_digest("carrier first blob salt"), first
     )
     emit("vector_120.genesis_record_len", len(genesis_record))
-    emit_hex("vector_120.genesis_record", genesis_record)
+    emit_hex("vector_120.genesis_record_sha256", sha256(genesis_record))
     emit("vector_120.c_len", len(c))
     emit("vector_120.v_field_8_len", filler)
     emit("vector_120.record_len", record_len)
@@ -5838,8 +5677,9 @@ def emit_join_bundle_parts(founding: dict) -> None:
 
     _, confirmation = vector_103_confirmation()
     founding_confirmations = u32(1) + confirmation
-    assert len(founding_confirmations) == 164
-    emit_hex("vector_147.founding_confirmations", founding_confirmations)
+    assert len(founding_confirmations) == 4 + 96 + SCP_SIGNATURE_BYTES
+    emit("vector_147.founding_confirmations_len", len(founding_confirmations))
+    emit_hex("vector_147.founding_confirmations_sha256", sha256(founding_confirmations))
 
     # Vector 124's leaf at index 0 of a two-leaf tree whose second leaf is
     # the 32-byte fixture "vector 147 sibling leaf"; its path is the
@@ -5901,39 +5741,56 @@ def emit_submissions() -> None:
     payload = b"SCP test vector subscriber payload"
     sub_side = b""
     sub_ad = submit_ad(0x02, 0, head_position, head_entry_digest, 0, sub_side)
-    digest = sha256(
-        b"SCP-SUBSCRIBER-SUBMIT-V1:", genesis_hash, subscriber, key_state_head,
-        sub_ad, sha256(payload),
+    preimage = (
+        b"SCP-SUBSCRIBER-SUBMIT-V1:" + genesis_hash + subscriber + key_state_head
+        + sub_ad + sha256(payload)
     )
-    signature = ecdsa_sign(REF_KEY_3.d, digest)
-    assert ecdsa_verify(REF_KEY_3.point, digest, signature)
-    envelope = sub_ad + key_state_head + signature + u32(len(payload)) + payload
+    digest = sha256(preimage)
     emit_hex("vector_116.subscriber", subscriber)
     emit_hex("vector_116.key_state_head", key_state_head)
     emit_hex("vector_116.ad", sub_ad)
+    emit("vector_116.subscriber_preimage_len", len(preimage))
+    emit_hex("vector_116.subscriber_preimage", preimage)
     emit_hex("vector_116.subscriber_digest", digest)
-    emit_hex("vector_116.signature", signature)
+    # The subscriber's `#active` key, §25.2's tertiary composite key, signs
+    # the whole preimage under SCP-ACTIVE-SIGNATURE-V1 (§9.5).
+    signature = emit_composite_signature(
+        "vector_116.subscriber", composite_reference_key(3), preimage, CONTEXT_ACTIVE
+    )
+    envelope = sub_ad + key_state_head + signature + u32(len(payload)) + payload
+    assert len(envelope) == 99 + 32 + SCP_SIGNATURE_BYTES + 4 + len(payload)
     emit("vector_116.envelope_len", len(envelope))
-    emit_hex("vector_116.envelope", envelope)
+    emit_hex("vector_116.envelope_sha256", sha256(envelope))
     submission = submission_bytes(0x02, 0, genesis_hash, subscriber, 0, 0, sub_side, envelope)
     emit_hex("vector_116.submission_hash", sha256(submission))
 
 
 # The fixture wrapping key of Vector 118's bridged `NodeAddress`.
-ADDRESS_WRAP_KEY = keypair_from_seed(REF_SEED_3, b"SCP test vector address wrapping key", "wrap")
+# The MLKEM1024-P384 key whose 32-byte seed is the fixture "address wrapping key".
+ADDRESS_WRAP_KEY_SEED = fixture_digest("address wrapping key")
+ADDRESS_SUITE = 0xF014
 ADDRESS_DIRECT_URL = "wss://node.example.com/scp/v1"
 
 
-def answer_sigs(record_digest: bytes) -> bytes:
+def answer_sigs(label: str, record_digest: bytes) -> bytes:
     """`BE32(k) ‖ k × record_sig` by both Vector 101 operators over
     `record_digest`, each under its Vector 111 host key at the
-    `key_state_head` its assignment names, in ascending operator order."""
+    `key_state_head` its assignment names, in ascending operator order,
+    under the fixture labels `<label>_<role>`."""
     ops = vector_101_operators()
     hosts, _wraps, _assignments = vector_111_assignments()
     order = sorted(ops)
     return u32(len(order)) + b"".join(
-        record_sig(record_digest, op, hosts[op], ops[op][2]) for op in order
+        record_sig(f"{label}_{ops[op][0]}", record_digest, op, hosts[op], ops[op][2])
+        for op in order
     )
+
+
+def emit_answer_sig_lines(label: str) -> None:
+    """The signature lines of `answer_sigs(label, ...)`."""
+    ops = vector_101_operators()
+    for op in sorted(ops):
+        emit_signature_lines(f"{label}_{ops[op][0]}")
 
 
 def emit_reattestation_and_drop_proof() -> None:
@@ -5949,44 +5806,48 @@ def emit_reattestation_and_drop_proof() -> None:
     admin_key, admin_head = ops[admin][1], ops[admin][2]
 
     # (a) The admin's assignment of a new host pair at `assign_seq` 1.
-    host = keypair_from_seed(REF_SEED_3, b"SCP test vector host key admin 2", "host")
-    wrap = keypair_from_seed(REF_SEED_3, b"SCP test vector host wrap key admin 2", "wrap")
-    assignment_digest = sha256(
-        b"SCP-CONTEXT-HOST-ASSIGN-V1:",
-        genesis_hash,
-        admin,
-        u64(1),
-        host.compressed,
-        wrap.compressed,
-        admin_head,
+    host = composite_signing_key(fixture_digest("host key admin 2"))
+    wrap = fixture_wrap_key("host wrap key admin 2")
+    assignment_preimage = (
+        b"SCP-CONTEXT-HOST-ASSIGN-V1:"
+        + genesis_hash
+        + admin
+        + u64(1)
+        + host.key_id
+        + wrapping_key_id(wrap.public)
+        + admin_head
     )
-    assignment_signature = ecdsa_sign(admin_key.d, assignment_digest)
-    assert ecdsa_verify(admin_key.point, assignment_digest, assignment_signature)
+    assignment_digest = sha256(assignment_preimage)
+    emit_hex("vector_123.host_key_id_admin_2", host.key_id)
+    emit_hex("vector_123.host_wrap_key_id_admin_2", wrapping_key_id(wrap.public))
+    emit_hex("vector_123.assignment_digest", assignment_digest)
+    assignment_signature = emit_composite_signature(
+        "vector_123.assignment", admin_key, assignment_preimage, CONTEXT_ACTIVE
+    )
     assignment = (
-        admin + u64(1) + host.compressed + wrap.compressed + admin_head + assignment_signature
+        admin + u64(1) + host.key_id + wrapping_key_id(wrap.public) + admin_head + assignment_signature
     )
-    assert len(assignment) == 202
+    assert len(assignment) == HOST_ASSIGNMENT_LEN
     host_change = b"\x02" + assignment
     entry_digest_2 = fixture_digest("founding entry digest 2")
     entry_digest_3 = chain_entry_digest(genesis_hash, 3, host_change, entry_digest_2)
-    emit_hex("vector_123.host_key_admin_2", host.compressed)
-    emit_hex("vector_123.host_wrap_key_admin_2", wrap.compressed)
-    emit_hex("vector_123.assignment_digest", assignment_digest)
-    emit_hex("vector_123.host_change_item", host_change)
+    emit("vector_123.host_change_item_len", len(host_change))
+    emit_hex("vector_123.host_change_item_sha256", sha256(host_change))
     emit_hex("vector_123.entry_digest_3", entry_digest_3)
     entries = b""
     for op in order:
-        digest = sha256(
-            b"SCP-CONTEXT-HEAD-REATTEST-V1:", genesis_hash, u64(3), entry_digest_3, op, ops[op][2]
+        preimage = (
+            b"SCP-CONTEXT-HEAD-REATTEST-V1:" + genesis_hash + u64(3) + entry_digest_3 + op + ops[op][2]
         )
-        signature = ecdsa_sign(ops[op][1].d, digest)
-        assert ecdsa_verify(ops[op][1].point, digest, signature)
-        emit_hex(f"vector_123.reattest_digest_{ops[op][0]}", digest)
-        emit_hex(f"vector_123.reattest_signature_{ops[op][0]}", signature)
+        emit_hex(f"vector_123.reattest_digest_{ops[op][0]}", sha256(preimage))
+        signature = emit_composite_signature(
+            f"vector_123.reattest_{ops[op][0]}", ops[op][1], preimage, CONTEXT_ACTIVE
+        )
         entries += op + ops[op][2] + signature
     reattestation = u64(3) + entry_digest_3 + u32(len(order)) + entries
-    assert len(reattestation) == 300
-    emit_hex("vector_123.head_reattestation", reattestation)
+    assert len(reattestation) == 44 + 2 * (64 + SCP_SIGNATURE_BYTES)
+    emit("vector_123.head_reattestation_len", len(reattestation))
+    emit_hex("vector_123.head_reattestation_sha256", sha256(reattestation))
 
     # (b) A drop proof: Vector 117's first receipt names Vector 115's
     # message at position 10; the entry at position 10 orders another item.
@@ -5994,7 +5855,7 @@ def emit_reattestation_and_drop_proof() -> None:
     s = submissions["message"]
     submission_hash = sha256(s)
     receipt_digest = sha256(b"SCP-CONTEXT-RECEIPT-V2:", genesis_hash, u64(10), submission_hash)
-    r = u64(10) + submission_hash + answer_sigs(receipt_digest)
+    r = u64(10) + submission_hash + answer_sigs("vector_117.message_receipt", receipt_digest)
     hosts, _wraps, assignments = vector_111_assignments()
     item_hash = fixture_digest("drop item")
     previous = fixture_digest("drop previous entry")
@@ -6005,11 +5866,16 @@ def emit_reattestation_and_drop_proof() -> None:
         + item_hash
         + previous
         + u32(len(order))
-        + b"".join(record_sig(digest, op, hosts[op], ops[op][2]) for op in order)
+        + b"".join(
+            record_sig(f"vector_123.drop_entry_{ops[op][0]}", digest, op, hosts[op], ops[op][2])
+            for op in order
+        )
     )
     core = b"\x02" + u32(len(r)) + r + u32(len(e)) + e + u32(len(s)) + s
     evidence = core + u32(len(order)) + b"".join(assignments[op][1] for op in order)
     emit_hex("vector_123.drop_entry_digest", digest)
+    for op in order:
+        emit_signature_lines(f"vector_123.drop_entry_{ops[op][0]}")
     emit("vector_123.drop_entry_len", len(e))
     emit_hex("vector_123.drop_entry_sha256", sha256(e))
     emit("vector_123.drop_evidence_len", len(evidence))
@@ -6039,23 +5905,19 @@ def emit_misconduct_attestation() -> None:
     issuer_key, issuer_head = ops[issuer][1], ops[issuer][2]
     evidence_hash = emitted_hex("vector_109.evidence_hash")
     issued_at = CONTEXT_CREATED_AT + 86_400
-    digest = sha256(
-        b"SCP-CONTEXT-MISCONDUCT-V1:",
-        issuer,
-        issuer_head,
-        genesis_hash,
-        operator,
-        evidence_hash,
-        u64(issued_at),
-    )
-    signature = ecdsa_sign(issuer_key.d, digest)
-    assert ecdsa_verify(issuer_key.point, digest, signature)
-    attestation = issuer + issuer_head + genesis_hash + operator + evidence_hash + u64(issued_at) + signature
-    assert len(attestation) == 232
+    fields = issuer + issuer_head + genesis_hash + operator + evidence_hash + u64(issued_at)
+    preimage = b"SCP-CONTEXT-MISCONDUCT-V1:" + fields
+    digest = sha256(preimage)
     emit("vector_140.issued_at", issued_at)
+    emit("vector_140.preimage_len", len(preimage))
+    emit_hex("vector_140.preimage", preimage)
     emit_hex("vector_140.misconduct_digest", digest)
-    emit_hex("vector_140.signature", signature)
-    emit_hex("vector_140.attestation", attestation)
+    # The issuer's `#active` key signs the whole preimage (§7.4.2, §9.5).
+    signature = emit_composite_signature("vector_140.attestation", issuer_key, preimage, CONTEXT_ACTIVE)
+    attestation = fields + signature
+    assert len(attestation) == 168 + SCP_SIGNATURE_BYTES
+    emit("vector_140.attestation_len", len(attestation))
+    emit_hex("vector_140.attestation_sha256", sha256(attestation))
 
 
 def emit_answers_and_address_records() -> None:
@@ -6078,10 +5940,12 @@ def emit_answers_and_address_records() -> None:
 
     def receipt(label: str, position: int, submission_hash: bytes) -> None:
         digest = sha256(b"SCP-CONTEXT-RECEIPT-V2:", genesis_hash, u64(position), submission_hash)
-        body = u64(position) + submission_hash + answer_sigs(digest)
-        assert len(body) == 8 + 32 + 4 + 2 * 161
+        body = u64(position) + submission_hash + answer_sigs(f"vector_117.{label}", digest)
+        assert len(body) == 8 + 32 + 4 + 2 * RECORD_SIG_LEN
         emit_hex(f"vector_117.{label}.receipt_digest", digest)
-        emit_hex(f"vector_117.{label}.body", body)
+        emit_answer_sig_lines(f"vector_117.{label}")
+        emit(f"vector_117.{label}.body_len", len(body))
+        emit_hex(f"vector_117.{label}.body_sha256", sha256(body))
 
     def refusal(label: str, submission_hash: bytes, reason: int, detail: bytes) -> None:
         tail = (
@@ -6089,9 +5953,11 @@ def emit_answers_and_address_records() -> None:
             + reason.to_bytes(2, "big") + u32(len(detail)) + detail
         )
         digest = sha256(b"SCP-CONTEXT-REFUSAL-V2:", genesis_hash, tail)
-        body = tail + answer_sigs(digest)
+        body = tail + answer_sigs(f"vector_117.{label}", digest)
         emit_hex(f"vector_117.{label}.refusal_digest", digest)
-        emit_hex(f"vector_117.{label}.body", body)
+        emit_answer_sig_lines(f"vector_117.{label}")
+        emit(f"vector_117.{label}.body_len", len(body))
+        emit_hex(f"vector_117.{label}.body_sha256", sha256(body))
 
     receipt("message_receipt", 10, message_hash)
     refusal("message_refusal_11", message_hash, 11, b"")
@@ -6102,41 +5968,60 @@ def emit_answers_and_address_records() -> None:
     refusal("resubmission_refusal", resubmission_hash, 11, b"")
 
     # --- Vector 118: address records at sequence 1 under Vector 111's assignments.
-    hosts, _wraps, assignments = vector_111_assignments()
+    hosts, wraps, assignments = vector_111_assignments()
+    # `host_wrap_key` is the leaf operator's, the admin's (§5.16.5).
+    host_wrap_key = wraps[identifier_bytes(CTX_ADMIN)].public
     absent = sha256(b"\x00")
     url = ADDRESS_DIRECT_URL.encode()
     direct = u32(len(url)) + url + u32(32) + absent
     bridge_url = PUSH_BRIDGE_URL.encode()
     target = push_vector_bridge_target(INCEPTION_IDENTIFIER)
+    wrapping_key = HybridKemKey(ADDRESS_WRAP_KEY_SEED).public
     bridged = (
-        u32(len(bridge_url)) + bridge_url + u32(65) + target + ADDRESS_WRAP_KEY.compressed
+        u32(len(bridge_url)) + bridge_url + u32(32 + len(wrapping_key)) + target + wrapping_key
     )
     emit_hex("vector_118.bridge_target", target)
-    emit_hex("vector_118.wrapping_key", ADDRESS_WRAP_KEY.compressed)
+    emit_hex("vector_118.wrapping_key_seed", ADDRESS_WRAP_KEY_SEED)
+    emit("vector_118.wrapping_key_len", len(wrapping_key))
+    emit_hex("vector_118.wrapping_key_sha256", sha256(wrapping_key))
+    emit("vector_118.suite", f"0x{ADDRESS_SUITE:04X}")
     sequence = 1
     for label, route in (("direct", direct), ("bridged", bridged)):
         digest = sha256(
-            b"SCP-CONTEXT-ADDRESS-V3:",
+            b"SCP-CONTEXT-ADDRESS-V5:",
             genesis_hash,
             u64(sequence),
+            u16(ADDRESS_SUITE),
             u32(len(order)),
             b"".join(assignments[op][0] for op in order),
+            host_wrap_key,
             u32(len(route)),
             route,
         )
         record = (
             genesis_hash
             + u64(sequence)
+            + u16(ADDRESS_SUITE)
             + u32(len(order))
             + b"".join(assignments[op][1] for op in order)
+            + host_wrap_key
             + u32(len(route))
             + route
-            + answer_sigs(digest)
+            + answer_sigs(f"vector_118.{label}", digest)
         )
-        assert len(record) == 32 + 8 + 4 + 404 + 4 + len(route) + 4 + 322
-        emit_hex(f"vector_118.{label}.route_field", route)
+        assert len(record) == (
+            32 + 8 + 2 + 4 + 2 * HOST_ASSIGNMENT_LEN + 1665 + 4 + len(route) + 4 + 2 * RECORD_SIG_LEN
+        )
+        if label == "direct":
+            emit_hex(f"vector_118.{label}.route_field", route)
+        else:
+            emit(f"vector_118.{label}.route_field_len", len(route))
+            emit_hex(f"vector_118.{label}.route_field_head", route[: len(route) - len(wrapping_key)])
+            emit_hex(f"vector_118.{label}.route_field_sha256", sha256(route))
         emit_hex(f"vector_118.{label}.address_digest", digest)
-        emit_hex(f"vector_118.{label}.record", record)
+        emit_answer_sig_lines(f"vector_118.{label}")
+        emit(f"vector_118.{label}.record_len", len(record))
+        emit_hex(f"vector_118.{label}.record_sha256", sha256(record))
 # --- §25.40 Vectors 142-143: headless copyable next-set backups
 # (`09-security-model.md` §9.7.4.1 item 4) ---
 #
@@ -6380,9 +6265,15 @@ def next_set_backup_seal(
 
 def emit_headless_backups() -> None:
     section("§25.40 Vectors 141-143 headless copyable next-set backups")
+    # Each artifact carries a next-set key's 32-byte seed (§9.5 "Keys from
+    # seeds"), here §25.2's tertiary scalar's bytes read as a seed, and the
+    # commitment is the pre-rotation commitment of the SLH-DSA-SHA2-192s key
+    # that seed derives (§9.7.4.2 definitions).
     scalar = REF_KEY_3.private_bytes
-    commitment = sha256(PREROTATION_SEPARATOR + REF_KEY_3.compressed)
-    emit_hex("vector_142.scalar", scalar)
+    public = recovery_public_from_seed(scalar)
+    commitment = sha256(PREROTATION_SEPARATOR + public)
+    emit_hex("vector_142.seed", scalar)
+    emit_hex("vector_142.public_key", public)
     emit_hex("vector_142.commitment", commitment)
 
     # --- Vector 141: the encrypted offline backup. ---
@@ -6446,7 +6337,7 @@ def emit_head_route_records(close: dict) -> None:
     assert close["genesis_hash"] == genesis_hash
     join_key = fixture_digest("join key")
     entry, entry_digest_3 = close["entry"], close["entry_digest_3"]
-    assert len(entry) == 430
+    assert len(entry) == 104 + 4 + 2 * RECORD_SIG_LEN
     # The entry names position 3 and hashes to the digest the head names.
     assert entry[32:40] == u64(3)
     assert sha256(b"SCP-CONTEXT-CHAIN-V2:", entry[:104]) == entry_digest_3
@@ -6454,18 +6345,19 @@ def emit_head_route_records(close: dict) -> None:
     role, member_key, key_state_head, _ = vector_101_operators()[member]
     assert role == "member" and key_state_head == fixture_digest("member genesis head")
     position, last_sent_sequence, leaf_index = 3, 7, 1
-    head_digest = sha256(
-        b"SCP-CONTEXT-HEAD-V1:",
-        genesis_hash,
-        u64(position),
-        entry_digest_3,
-        u64(last_sent_sequence),
-        member,
-        u32(leaf_index),
-        key_state_head,
+    head_preimage = (
+        b"SCP-CONTEXT-HEAD-V1:"
+        + genesis_hash
+        + u64(position)
+        + entry_digest_3
+        + u64(last_sent_sequence)
+        + member
+        + u32(leaf_index)
+        + key_state_head
     )
-    signature = ecdsa_sign(member_key.d, head_digest)
-    assert ecdsa_verify(member_key.point, head_digest, signature)
+    head_digest = sha256(head_preimage)
+    # The member's `#active` key signs the whole preimage (§9.5).
+    signature = fixture_signature("vector_121.head", member_key, head_preimage, CONTEXT_ACTIVE)
     record = (
         u64(position)
         + entry_digest_3
@@ -6477,24 +6369,27 @@ def emit_head_route_records(close: dict) -> None:
         + u32(len(entry))
         + entry
     )
-    assert len(record) == 180 + 4 + 430
+    assert len(record) == 116 + SCP_SIGNATURE_BYTES + 4 + len(entry)
     head_salt = fixture_digest("head record seal salt")
     head_sealed = join_key_seal(join_key, "HEAD", genesis_hash, head_salt, b"\x00" + record)
     assert len(head_sealed) == 32 + 1 + len(record) + 16
     divergence = u32(len(entry)) + entry
-    assert len(divergence) == 434
     divergence_salt = fixture_digest("divergence post seal salt")
     divergence_sealed = join_key_seal(
         join_key, "DIVERGENCE", genesis_hash, divergence_salt, b"\x00" + divergence
     )
+    emit("vector_121.head_preimage_len", len(head_preimage))
+    emit_hex("vector_121.head_preimage", head_preimage)
     emit_hex("vector_121.head_digest", head_digest)
-    emit_hex("vector_121.signature", signature)
+    emit_signature_lines("vector_121.head")
     emit("vector_121.head_record_len", len(record))
-    emit_hex("vector_121.head_record", record)
+    emit_hex("vector_121.head_record_head", record[:116])
+    emit_hex("vector_121.head_record_sha256", sha256(record))
     emit("vector_121.head_sealed_len", len(head_sealed))
-    emit_hex("vector_121.head_sealed", head_sealed)
+    emit_hex("vector_121.head_sealed_sha256", sha256(head_sealed))
+    emit("vector_121.divergence_len", len(divergence))
     emit("vector_121.divergence_sealed_len", len(divergence_sealed))
-    emit_hex("vector_121.divergence_sealed", divergence_sealed)
+    emit_hex("vector_121.divergence_sealed_sha256", sha256(divergence_sealed))
 
 
 def context_item_hash(item: bytes) -> bytes:
@@ -6560,11 +6455,12 @@ def emit_context_records(founding: dict) -> None:
     si = founding["si"]
     assert si == b"\x01" + u32(2) + all_assignments
     emit("vector_122.start_item_len", len(si))
-    emit_hex("vector_122.start_item", si)
+    emit_hex("vector_122.start_item_sha256", sha256(si))
     emit_hex("vector_122.start_item_hash", context_item_hash(si))
     host_change = b"\x02" + member
-    assert len(host_change) == 203
-    emit_hex("vector_122.host_change_item", host_change)
+    assert len(host_change) == 1 + HOST_ASSIGNMENT_LEN
+    emit("vector_122.host_change_item_len", len(host_change))
+    emit_hex("vector_122.host_change_item_sha256", sha256(host_change))
     emit_hex("vector_122.host_change_item_hash", context_item_hash(host_change))
     move = b"\x03" + u32(2) + all_assignments
     move_digest = sha256(
@@ -6631,7 +6527,7 @@ def emit_context_records(founding: dict) -> None:
     )
     emit("vector_122.baseline_frame_len", len(frame))
     emit("vector_122.baseline_body_len", len(body))
-    emit_hex("vector_122.baseline_frame", frame)
+    emit_hex("vector_122.baseline_frame_sha256", sha256(frame))
     for name, field in zip(names, fields):
         emit_hex(f"vector_122.baseline_field_{name}_sha256", sha256(field))
     emit_hex("vector_122.baseline_item_hash", context_item_hash(b"\x04" + body))
@@ -6661,7 +6557,7 @@ def emit_broadcast_and_key_destruction() -> None:
     content_hash = sha256(VECTOR_148_ENCRYPTED_CONTENT)
     emit_hex("vector_148.encrypted_content", VECTOR_148_ENCRYPTED_CONTENT)
     emit_hex("vector_148.content_hash", content_hash)
-    sign_and_emit(
+    composite_sign_and_emit(
         "vector_148",
         canonical_preimage(
             "SCP-BROADCAST-ENVELOPE-V1:",
@@ -6685,7 +6581,7 @@ def emit_broadcast_and_key_destruction() -> None:
         + VECTOR_149_ATTESTATION_DATA
     )
     emit_hex("vector_149.key_state_head", VECTOR_149_KEY_STATE_HEAD)
-    sign_and_emit(
+    composite_sign_and_emit(
         "vector_149",
         canonical_preimage(
             "SCP-KEY-DESTRUCTION-V1:",
@@ -6697,7 +6593,7 @@ def emit_broadcast_and_key_destruction() -> None:
             var_field(platform),
         ),
     )
-    sign_and_emit(
+    composite_sign_and_emit(
         "vector_149.absent",
         canonical_preimage(
             "SCP-KEY-DESTRUCTION-V1:",
@@ -6730,9 +6626,9 @@ def emit_broadcast_epoch_advance() -> None:
         u64(41),
     )
     emit_hex("vector_151.drop_event", VECTOR_151_DROP_EVENT)
-    sign_and_emit("vector_151", head + fixed_field(VECTOR_151_DROP_EVENT))
+    composite_sign_and_emit("vector_151", head + fixed_field(VECTOR_151_DROP_EVENT))
     section("§25.42 Vector 152 BroadcastEpochAdvance without a drop event")
-    sign_and_emit("vector_152", head + absent_fixed())
+    composite_sign_and_emit("vector_152", head + absent_fixed())
 
 
 # Vector 153's published fields, RFC 10073 Appendix E: the entry
@@ -8561,6 +8457,7 @@ def emit_recovery_and_seed_vectors() -> None:
     d = (int.from_bytes(p384_input, "big") % (P384_N - 1)) + 1
     composite_pk = mldsa87_public_key(mldsa_seed) + p384_public(d)
     assert len(composite_pk) == 2689
+    assert composite_public_from_seed(seed) == composite_pk, "the key-event fixtures' derivation"
     emit_hex("vector_158.seed", seed)
     emit_hex("vector_158.mldsa_seed", mldsa_seed)
     emit_hex("vector_158.p384_input", p384_input)
@@ -8575,6 +8472,7 @@ def emit_recovery_and_seed_vectors() -> None:
     okm = hkdf_sha384(seed, b"SCP-RECOVERY-SLHDSA192S-SEED-V1", 72)
     recovery_pk = slh_keygen_internal(okm[:24], okm[24:48], okm[48:])
     assert recovery_pk[:24] == okm[48:]
+    assert recovery_public_from_seed(seed) == recovery_pk, "the key-event fixtures' derivation"
     emit_hex("vector_159.seed", seed)
     emit_hex("vector_159.sk_seed", okm[:24])
     emit_hex("vector_159.sk_prf", okm[24:48])
@@ -8716,8 +8614,638 @@ def emit_governance_signatures() -> None:
     emit_hex("vector_164.tag", sealed[-16:])
 
 
+# ---------------------------------------------------------------------------
+# Composite signing with fixed randomness, and MLKEM1024-P384 HPKE with fixed
+# encapsulation randomness (`09-security-model.md` §9.5).
+#
+# A composite signature is hedged: ML-DSA-87 draws 32 random bytes `rnd`
+# (FIPS 204 Algorithm 2), so one message under one key has many signatures.
+# A vector that prints one fixes `rnd`, and the ECDSA part follows RFC 6979
+# with SHA-384 as §9.5 states for a software signer, so the vector's bytes are
+# the output of the hedged algorithm under that one `rnd`. A verifier accepts
+# every such signature; a Rust test verifies the printed one and does not
+# expect to reproduce it, because `CompositeSigningKey::sign` draws its own
+# `rnd`. An HPKE vector fixes the KEM's 80 encapsulation bytes (ML-KEM-1024's
+# `m`, then the ephemeral P-384 scalar input), which `encapsulate_derand`
+# takes, so a Rust test reproduces its `enc` and opens its ciphertext.
+#
+# Every routine below is checked before it prints a byte: ML-DSA-87 signing
+# by the `cryptography` package's verifier and its key generation against
+# that package's, P-384 ECDSA by that package's verifier, and ML-KEM-1024
+# and the hybrid KEM against draft-ietf-hpke-pq-05 A.6.1 (Vector 154), whose
+# `enc`, `shared_secret` and first ciphertext they reproduce.
+# ---------------------------------------------------------------------------
+
+MLDSA_TAU, MLDSA_GAMMA1, MLDSA_OMEGA = 60, 1 << 19, 75
+MLDSA_GAMMA2 = (MLDSA_Q - 1) // 32
+MLDSA_BETA = MLDSA_TAU * MLDSA_ETA
+COMPOSITE_PREFIX = b"CompositeAlgorithmSignatures2025"
+COMPOSITE_LABEL = b"COMPSIG-MLDSA87-ECDSA-P384-SHA512"
+SCP_SIGNATURE_BYTES = 4732
+
+
+def _mldsa_centered(x: int, m: int) -> int:
+    """x mod± m: the representative in (−m/2, m/2]."""
+    r = x % m
+    return r - m if r > m // 2 else r
+
+
+def _mldsa_decompose(r: int) -> tuple[int, int]:
+    """FIPS 204 Algorithm 36 under γ2 = (q − 1)/32."""
+    rp = r % MLDSA_Q
+    r0 = _mldsa_centered(rp, 2 * MLDSA_GAMMA2)
+    if rp - r0 == MLDSA_Q - 1:
+        return 0, r0 - 1
+    return (rp - r0) // (2 * MLDSA_GAMMA2), r0
+
+
+def _mldsa_inf_norm(polys: list[list[int]]) -> int:
+    return max(abs(_mldsa_centered(c, MLDSA_Q)) for p in polys for c in p)
+
+
+def _mldsa_pointwise(a: list[int], b: list[int]) -> list[int]:
+    return [x * y % MLDSA_Q for x, y in zip(a, b)]
+
+
+def _mldsa_sample_in_ball(rho: bytes) -> list[int]:
+    """FIPS 204 Algorithm 29 over the whole `c̃`."""
+    stream = hashlib.shake_256(rho).digest(8 + 4096)
+    signs = int.from_bytes(stream[:8], "little")
+    c, at = [0] * 256, 8
+    for i in range(256 - MLDSA_TAU, 256):
+        while stream[at] > i:
+            at += 1
+        j = stream[at]
+        at += 1
+        c[i] = c[j]
+        c[j] = MLDSA_Q - 1 if (signs >> (i + MLDSA_TAU - 256)) & 1 else 1
+    return c
+
+
+class MlDsa87Key:
+    """An ML-DSA-87 key from its seed ξ (FIPS 204 Algorithm 6), with what
+    Algorithm 7 signs from."""
+
+    def __init__(self, xi: bytes) -> None:
+        assert len(xi) == 32
+        expanded = hashlib.shake_256(xi + bytes([MLDSA_K, MLDSA_L])).digest(128)
+        self.rho, rho_prime, self.k = expanded[:32], expanded[32:96], expanded[96:]
+        self.a_hat = [
+            [mldsa_rej_ntt_poly(self.rho + bytes([s, r])) for s in range(MLDSA_L)]
+            for r in range(MLDSA_K)
+        ]
+        s1 = [mldsa_rej_bounded_poly(rho_prime + r.to_bytes(2, "little")) for r in range(MLDSA_L)]
+        s2 = [
+            mldsa_rej_bounded_poly(rho_prime + (r + MLDSA_L).to_bytes(2, "little"))
+            for r in range(MLDSA_K)
+        ]
+        self.s1_hat = [mldsa_ntt(p) for p in s1]
+        self.s2_hat = [mldsa_ntt(p) for p in s2]
+        packed, t0 = bytearray(self.rho), []
+        for r in range(MLDSA_K):
+            t = [
+                (x + y) % MLDSA_Q
+                for x, y in zip(mldsa_ntt_inv(self._row(r, self.s1_hat)), s2[r])
+            ]
+            # Power2Round keeps r0 in (−2^12, 2^12], as `mldsa87_public_key` does.
+            low = [_mldsa_centered(x, 1 << MLDSA_D) for x in t]
+            t1 = [(x - y) >> MLDSA_D for x, y in zip(t, low)]
+            t0.append([y % MLDSA_Q for y in low])
+            bits = 0
+            for i, c in enumerate(t1):
+                bits |= c << (10 * i)
+            packed += bits.to_bytes(320, "little")
+        self.public = bytes(packed)
+        assert self.public == mldsa87_public_key(xi), "two ML-DSA-87 key generations differ"
+        self.t0_hat = [mldsa_ntt(p) for p in t0]
+        self.tr = hashlib.shake_256(self.public).digest(64)
+
+    def _row(self, r: int, vec_hat: list[list[int]]) -> list[int]:
+        acc = [0] * 256
+        for s in range(MLDSA_L):
+            row = self.a_hat[r][s]
+            col = vec_hat[s]
+            for i in range(256):
+                acc[i] += row[i] * col[i]
+        return [x % MLDSA_Q for x in acc]
+
+    def sign(self, message: bytes, context: bytes, rnd: bytes) -> bytes:
+        """FIPS 204 ML-DSA.Sign (Algorithm 2) with `rnd` given, so Algorithm 7
+        runs on M' = 0 ‖ |ctx| ‖ ctx ‖ M."""
+        assert len(rnd) == 32 and len(context) <= 255
+        m_prime = bytes([0, len(context)]) + context + message
+        mu = hashlib.shake_256(self.tr + m_prime).digest(64)
+        rho2 = hashlib.shake_256(self.k + rnd + mu).digest(64)
+        kappa = 0
+        while True:
+            y = []
+            for r in range(MLDSA_L):
+                v = hashlib.shake_256(rho2 + (kappa + r).to_bytes(2, "little")).digest(640)
+                bits = int.from_bytes(v, "little")
+                y.append(
+                    [(MLDSA_GAMMA1 - ((bits >> (20 * i)) & 0xFFFFF)) % MLDSA_Q for i in range(256)]
+                )
+            kappa += MLDSA_L
+            y_hat = [mldsa_ntt(p) for p in y]
+            w = [mldsa_ntt_inv(self._row(r, y_hat)) for r in range(MLDSA_K)]
+            w1_bits, w1_len = 0, 0
+            for poly in w:
+                for c in poly:
+                    w1_bits |= _mldsa_decompose(c)[0] << w1_len
+                    w1_len += 4
+            c_tilde = hashlib.shake_256(mu + w1_bits.to_bytes(w1_len // 8, "little")).digest(64)
+            c_hat = mldsa_ntt(_mldsa_sample_in_ball(c_tilde))
+            cs1 = [mldsa_ntt_inv(_mldsa_pointwise(c_hat, p)) for p in self.s1_hat]
+            cs2 = [mldsa_ntt_inv(_mldsa_pointwise(c_hat, p)) for p in self.s2_hat]
+            z = [[(a + b) % MLDSA_Q for a, b in zip(p, q)] for p, q in zip(y, cs1)]
+            w_minus = [[(a - b) % MLDSA_Q for a, b in zip(p, q)] for p, q in zip(w, cs2)]
+            if _mldsa_inf_norm(z) >= MLDSA_GAMMA1 - MLDSA_BETA:
+                continue
+            if max(abs(_mldsa_decompose(c)[1]) for p in w_minus for c in p) >= MLDSA_GAMMA2 - MLDSA_BETA:
+                continue
+            ct0 = [mldsa_ntt_inv(_mldsa_pointwise(c_hat, p)) for p in self.t0_hat]
+            if _mldsa_inf_norm(ct0) >= MLDSA_GAMMA2:
+                continue
+            # MakeHint(−ct0, w − cs2 + ct0): HighBits(w − cs2 + ct0) differs
+            # from HighBits(w − cs2).
+            hints = [
+                [
+                    int(_mldsa_decompose(wm + t)[0] != _mldsa_decompose(wm)[0])
+                    for wm, t in zip(wp, tp)
+                ]
+                for wp, tp in zip(w_minus, ct0)
+            ]
+            if sum(map(sum, hints)) > MLDSA_OMEGA:
+                continue
+            out = bytearray(c_tilde)
+            for poly in z:
+                bits = 0
+                for i, c in enumerate(poly):
+                    bits |= (MLDSA_GAMMA1 - _mldsa_centered(c, MLDSA_Q)) << (20 * i)
+                out += bits.to_bytes(640, "little")
+            hint = bytearray(MLDSA_OMEGA + MLDSA_K)
+            index = 0
+            for i, poly in enumerate(hints):
+                for j, bit in enumerate(poly):
+                    if bit:
+                        hint[index] = j
+                        index += 1
+                hint[MLDSA_OMEGA + i] = index
+            out += hint
+            assert len(out) == MLDSA87_SIGNATURE_LEN
+            return bytes(out)
+
+
+def p384_scalar_mult(k: int, point: tuple[int, int]) -> tuple[int, int]:
+    result, addend = None, point
+    while k:
+        if k & 1:
+            result = p384_add(result, addend)
+        addend = p384_add(addend, addend)
+        k >>= 1
+    assert result is not None
+    return result
+
+
+def p384_decode(encoded: bytes) -> tuple[int, int]:
+    assert len(encoded) == 97 and encoded[0] == 0x04
+    x, y = int.from_bytes(encoded[1:49], "big"), int.from_bytes(encoded[49:], "big")
+    assert (y * y - (x * x * x - 3 * x + P384_B)) % P384_P == 0
+    return x, y
+
+
+def p384_ecdsa_sign_rfc6979(d: int, digest: bytes) -> bytes:
+    """ECDSA on P-384 over a SHA-384 digest, nonce by RFC 6979 §3.2 with
+    HMAC-SHA384, returned as the strict low-`s` DER (§9.5)."""
+    assert len(digest) == 48 and 0 < d < P384_N
+    h = int.from_bytes(digest, "big")
+    x_octets = d.to_bytes(48, "big")
+    h_octets = (h % P384_N).to_bytes(48, "big")
+    v, key = b"\x01" * 48, b"\x00" * 48
+    key = hmac.new(key, v + b"\x00" + x_octets + h_octets, hashlib.sha384).digest()
+    v = hmac.new(key, v, hashlib.sha384).digest()
+    key = hmac.new(key, v + b"\x01" + x_octets + h_octets, hashlib.sha384).digest()
+    v = hmac.new(key, v, hashlib.sha384).digest()
+    while True:
+        v = hmac.new(key, v, hashlib.sha384).digest()
+        k = int.from_bytes(v, "big")
+        if 0 < k < P384_N:
+            r = p384_scalar_mult(k, (P384_GX, P384_GY))[0] % P384_N
+            s = pow(k, -1, P384_N) * (h + r * d) % P384_N
+            if r and s:
+                break
+        key = hmac.new(key, v + b"\x00", hashlib.sha384).digest()
+        v = hmac.new(key, v, hashlib.sha384).digest()
+    if s > P384_N // 2:
+        s = P384_N - s
+    body = der_integer(r) + der_integer(s)
+    return bytes([0x30, len(body)]) + body
+
+
+class CompositeKey:
+    """A composite signing key from its 32-byte seed (§9.5 "Keys from seeds",
+    Vector 158)."""
+
+    def __init__(self, seed: bytes) -> None:
+        assert len(seed) == 32 and seed != ZERO32
+        self.seed = seed
+        self.mldsa = MlDsa87Key(hkdf_sha384(seed, b"SCP-COMPOSITE-MLDSA87-SEED-V1", 32))
+        p384_input = hkdf_sha384(seed, b"SCP-COMPOSITE-P384-SCALAR-V1", 56)
+        self.d = (int.from_bytes(p384_input, "big") % (P384_N - 1)) + 1
+        self.public = self.mldsa.public + p384_public(self.d)
+        assert self.public == composite_public_from_seed(seed)
+        self.key_id = key_id(KEY_ALGORITHM_COMPOSITE, self.public)
+
+    def sign(self, message: bytes, context: bytes, rnd: bytes) -> bytes:
+        """The RFC 10073 signature of `message` under `context` (§9.5), its
+        ML-DSA-87 part hedged with `rnd`."""
+        m_prime = (
+            COMPOSITE_PREFIX
+            + COMPOSITE_LABEL
+            + bytes([len(context)])
+            + context
+            + hashlib.sha512(message).digest()
+        )
+        mldsa = self.mldsa.sign(m_prime, COMPOSITE_LABEL, rnd)
+        der = p384_ecdsa_sign_rfc6979(self.d, hashlib.sha384(m_prime).digest())
+        signature = mldsa + der
+        _cross_check_composite(self.public, m_prime, signature)
+        return signature
+
+    def sign_field(self, message: bytes, context: bytes, rnd: bytes) -> bytes:
+        """`sign`, as the 4,732-byte signature field: `BE16(len) ‖ signature ‖
+        zero bytes` (§9.5 "The signature field")."""
+        return signature_field(self.sign(message, context, rnd))
+
+
+def signature_field(signature: bytes) -> bytes:
+    assert len(signature) <= SCP_SIGNATURE_BYTES - 2
+    field = len(signature).to_bytes(2, "big") + signature
+    return field + bytes(SCP_SIGNATURE_BYTES - len(field))
+
+
+def composite_rnd(label: str) -> bytes:
+    """The fixed ML-DSA-87 `rnd` of the signature `label` names:
+    SHA-256("SCP test vector rnd <label>")."""
+    return sha256(b"SCP test vector rnd " + label.encode())
+
+
+_COMPOSITE_KEYS: dict[bytes, CompositeKey] = {}
+
+
+def composite_signing_key(seed: bytes) -> CompositeKey:
+    """The composite key of `seed`, built once per run."""
+    if seed not in _COMPOSITE_KEYS:
+        _COMPOSITE_KEYS[seed] = CompositeKey(seed)
+    return _COMPOSITE_KEYS[seed]
+
+
+def _cross_check_composite(public: bytes, m_prime: bytes, signature: bytes) -> None:
+    """Both parts verify under the `cryptography` package, which shares no
+    code with this script."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, mldsa
+
+    mldsa.MLDSA87PublicKey.from_public_bytes(public[:2592]).verify(
+        signature[:MLDSA87_SIGNATURE_LEN], m_prime, COMPOSITE_LABEL
+    )
+    point = p384_decode(public[2592:])
+    ec.EllipticCurvePublicNumbers(point[0], point[1], ec.SECP384R1()).public_key().verify(
+        signature[MLDSA87_SIGNATURE_LEN:], m_prime, ec.ECDSA(hashes.SHA384())
+    )
+
+
+# ---------------------------------------------------------------- ML-KEM-1024 (FIPS 203)
+MLKEM_Q, MLKEM_K, MLKEM_DU, MLKEM_DV = 3329, 4, 11, 5
+MLKEM_ZETAS = [pow(17, int(f"{i:07b}"[::-1], 2), MLKEM_Q) for i in range(128)]
+MLKEM_GAMMAS = [pow(17, 2 * int(f"{i:07b}"[::-1], 2) + 1, MLKEM_Q) for i in range(128)]
+
+
+def _mlkem_ntt(f: list[int]) -> list[int]:
+    a, i, length = list(f), 1, 128
+    while length >= 2:
+        for start in range(0, 256, 2 * length):
+            z = MLKEM_ZETAS[i]
+            i += 1
+            for j in range(start, start + length):
+                t = z * a[j + length] % MLKEM_Q
+                a[j + length] = (a[j] - t) % MLKEM_Q
+                a[j] = (a[j] + t) % MLKEM_Q
+        length //= 2
+    return a
+
+
+def _mlkem_ntt_inv(f: list[int]) -> list[int]:
+    a, i, length = list(f), 127, 2
+    while length <= 128:
+        for start in range(0, 256, 2 * length):
+            z = MLKEM_ZETAS[i]
+            i -= 1
+            for j in range(start, start + length):
+                t = a[j]
+                a[j] = (t + a[j + length]) % MLKEM_Q
+                a[j + length] = z * (a[j + length] - t) % MLKEM_Q
+        length *= 2
+    return [x * 3303 % MLKEM_Q for x in a]
+
+
+def _mlkem_mul(f: list[int], g: list[int]) -> list[int]:
+    h = [0] * 256
+    for i in range(128):
+        a0, a1, b0, b1 = f[2 * i], f[2 * i + 1], g[2 * i], g[2 * i + 1]
+        h[2 * i] = (a0 * b0 + a1 * b1 * MLKEM_GAMMAS[i]) % MLKEM_Q
+        h[2 * i + 1] = (a0 * b1 + a1 * b0) % MLKEM_Q
+    return h
+
+
+def _mlkem_add(f: list[int], g: list[int]) -> list[int]:
+    return [(x + y) % MLKEM_Q for x, y in zip(f, g)]
+
+
+def _mlkem_sample_ntt(seed: bytes) -> list[int]:
+    stream = hashlib.shake_128(seed).digest(1344)
+    out, at = [], 0
+    while len(out) < 256:
+        if at + 3 > len(stream):
+            stream = hashlib.shake_128(seed).digest(2 * len(stream))
+        d1 = stream[at] | ((stream[at + 1] & 0x0F) << 8)
+        d2 = (stream[at + 1] >> 4) | (stream[at + 2] << 4)
+        at += 3
+        for d in (d1, d2):
+            if d < MLKEM_Q and len(out) < 256:
+                out.append(d)
+    return out
+
+
+def _mlkem_cbd2(seed: bytes, nonce: int) -> list[int]:
+    bits = int.from_bytes(hashlib.shake_256(seed + bytes([nonce])).digest(128), "little")
+    out = []
+    for i in range(256):
+        x = ((bits >> (4 * i)) & 1) + ((bits >> (4 * i + 1)) & 1)
+        y = ((bits >> (4 * i + 2)) & 1) + ((bits >> (4 * i + 3)) & 1)
+        out.append((x - y) % MLKEM_Q)
+    return out
+
+
+def _mlkem_encode(poly: list[int], d: int) -> bytes:
+    bits = 0
+    for i, c in enumerate(poly):
+        bits |= c << (d * i)
+    return bits.to_bytes(32 * d, "little")
+
+
+def _mlkem_decode(data: bytes, d: int) -> list[int]:
+    bits, mask = int.from_bytes(data, "little"), (1 << d) - 1
+    return [(bits >> (d * i)) & mask for i in range(256)]
+
+
+def _mlkem_compress(x: int, d: int) -> int:
+    return ((x << d) + MLKEM_Q // 2) // MLKEM_Q % (1 << d)
+
+
+def _mlkem_decompress(y: int, d: int) -> int:
+    return (y * MLKEM_Q + (1 << (d - 1))) >> d
+
+
+def _mlkem_matrix(rho: bytes) -> list[list[list[int]]]:
+    """Â[i][j] = SampleNTT(ρ ‖ j ‖ i)."""
+    return [[_mlkem_sample_ntt(rho + bytes([j, i])) for j in range(MLKEM_K)] for i in range(MLKEM_K)]
+
+
+def mlkem1024_keygen(d: bytes, z: bytes) -> tuple[bytes, list[list[int]]]:
+    """ML-KEM.KeyGen_internal (FIPS 203 Algorithm 16): the encapsulation key
+    and ŝ, the decryption key's vector."""
+    g = hashlib.sha3_512(d + bytes([MLKEM_K])).digest()
+    rho, sigma = g[:32], g[32:]
+    a_hat = _mlkem_matrix(rho)
+    s_hat = [_mlkem_ntt(_mlkem_cbd2(sigma, n)) for n in range(MLKEM_K)]
+    e_hat = [_mlkem_ntt(_mlkem_cbd2(sigma, MLKEM_K + n)) for n in range(MLKEM_K)]
+    ek = b""
+    for i in range(MLKEM_K):
+        acc = e_hat[i]
+        for j in range(MLKEM_K):
+            acc = _mlkem_add(acc, _mlkem_mul(a_hat[i][j], s_hat[j]))
+        ek += _mlkem_encode(acc, 12)
+    ek += rho
+    assert len(ek) == 1568 and len(z) == 32
+    return ek, s_hat
+
+
+def mlkem1024_encaps(ek: bytes, m: bytes) -> tuple[bytes, bytes]:
+    """ML-KEM.Encaps_internal (FIPS 203 Algorithm 17): (K, c)."""
+    assert len(ek) == 1568 and len(m) == 32
+    g = hashlib.sha3_512(m + hashlib.sha3_256(ek).digest()).digest()
+    shared, r = g[:32], g[32:]
+    t_hat = [_mlkem_decode(ek[384 * i : 384 * (i + 1)], 12) for i in range(MLKEM_K)]
+    assert all(_mlkem_encode(t, 12) == ek[384 * i : 384 * (i + 1)] for i, t in enumerate(t_hat))
+    a_hat = _mlkem_matrix(ek[1536:])
+    y_hat = [_mlkem_ntt(_mlkem_cbd2(r, n)) for n in range(MLKEM_K)]
+    e1 = [_mlkem_cbd2(r, MLKEM_K + n) for n in range(MLKEM_K)]
+    e2 = _mlkem_cbd2(r, 2 * MLKEM_K)
+    c = b""
+    for i in range(MLKEM_K):
+        acc = [0] * 256
+        for j in range(MLKEM_K):
+            acc = _mlkem_add(acc, _mlkem_mul(a_hat[j][i], y_hat[j]))
+        u = _mlkem_add(_mlkem_ntt_inv(acc), e1[i])
+        c += _mlkem_encode([_mlkem_compress(x, MLKEM_DU) for x in u], MLKEM_DU)
+    acc = [0] * 256
+    for j in range(MLKEM_K):
+        acc = _mlkem_add(acc, _mlkem_mul(t_hat[j], y_hat[j]))
+    mu = [_mlkem_decompress(b, 1) for b in _mlkem_decode(m, 1)]
+    v = _mlkem_add(_mlkem_add(_mlkem_ntt_inv(acc), e2), mu)
+    c += _mlkem_encode([_mlkem_compress(x, MLKEM_DV) for x in v], MLKEM_DV)
+    assert len(c) == 1568
+    return shared, c
+
+
+class HybridKemKey:
+    """An MLKEM1024-P384 key from its 32-byte seed (draft-irtf-cfrg-hybrid-kems
+    §5.1.1, concrete-04 §3.1.1): SHAKE256(seed, 112) gives `d ‖ z`, then the
+    P-384 scalar, read big-endian."""
+
+    def __init__(self, seed: bytes) -> None:
+        assert len(seed) == 32
+        expanded = hashlib.shake_256(seed).digest(112)
+        self.seed = seed
+        self.d = int.from_bytes(expanded[64:], "big")
+        assert 0 < self.d < P384_N, "the seed names no P-384 scalar"
+        self.ek, _ = mlkem1024_keygen(expanded[:32], expanded[32:64])
+        self.point = p384_public(self.d)
+        self.public = self.ek + self.point
+        assert len(self.public) == HPKE_PUBLIC_KEY_LEN
+        from cryptography.hazmat.primitives.asymmetric import mlkem
+
+        self._cryptography = mlkem.MLKEM1024PrivateKey.from_seed_bytes(expanded[:64])
+        assert self._cryptography.public_key().public_bytes_raw() == self.ek, (
+            "the cryptography package derived a different ML-KEM-1024 key"
+        )
+
+    def decapsulate(self, enc: bytes) -> bytes:
+        """Decap through the `cryptography` package's ML-KEM-1024, which shares
+        no code with `mlkem1024_encaps`."""
+        ss_pq = self._cryptography.decapsulate(enc[:1568])
+        ephemeral = p384_decode(enc[1568:])
+        ss_t = p384_scalar_mult(self.d, ephemeral)[0].to_bytes(48, "big")
+        return hybrid_combine(ss_pq, ss_t, enc[1568:], self.point)
+
+
+def hybrid_key_from_ikm(ikm: bytes) -> HybridKemKey:
+    """HPKE `DeriveKeyPair(ikm)` for KEM `0x0051`: the seed is
+    `SHAKE256.LabeledDerive(ikm, "DeriveKeyPair", "", 32)`
+    (draft-ietf-hpke-pq-05 §4), the derivation `test_kel::wrap_key` runs."""
+    assert len(ikm) >= 32
+    suffix = b"HPKE-v1KEM" + u16(0x0051) + u16(13) + b"DeriveKeyPair" + u16(32)
+    return HybridKemKey(hashlib.shake_256(ikm + suffix).digest(32))
+
+
+def composite_reference_key(index: int) -> CompositeKey:
+    """§25.2's reference (1), secondary (2) or tertiary (3) composite key,
+    from that fixture's seed under §9.5 "Keys from seeds"."""
+    return composite_signing_key({1: REF_SEED_1, 2: REF_SEED_2, 3: REF_SEED_3}[index])
+
+
+def hybrid_combine(ss_pq: bytes, ss_t: bytes, ct_t: bytes, ek_t: bytes) -> bytes:
+    """`SHA3-256(ss_PQ ‖ ss_T ‖ ct_T ‖ ek_T ‖ "MLKEM1024-P384")` (concrete-04
+    §4.3)."""
+    return hashlib.sha3_256(ss_pq + ss_t + ct_t + ek_t + b"MLKEM1024-P384").digest()
+
+
+def hybrid_encaps(public: bytes, randomness: bytes) -> tuple[bytes, bytes]:
+    """`Encap` with its 80 bytes given: ML-KEM-1024's `m`, then the ephemeral
+    P-384 `RandomScalar` input (concrete-04 Appendix A). Returns (enc, shared)."""
+    assert len(public) == HPKE_PUBLIC_KEY_LEN and len(randomness) == 80
+    ss_pq, ct = mlkem1024_encaps(public[:1568], randomness[:32])
+    e = int.from_bytes(randomness[32:], "big")
+    assert 0 < e < P384_N
+    ephemeral = p384_public(e)
+    ss_t = p384_scalar_mult(e, p384_decode(public[1568:]))[0].to_bytes(48, "big")
+    return ct + ephemeral, hybrid_combine(ss_pq, ss_t, ephemeral, public[1568:])
+
+
+HPKE_PQ_SUITE = b"HPKE" + u16(0x0051) + u16(0x0002) + u16(0x0002)
+
+
+def hpke_pq_key_schedule(shared: bytes, info: bytes) -> tuple[bytes, bytes]:
+    """RFC 9180 `KeySchedule` in Base mode under HKDF-SHA384 and AES-256-GCM:
+    (key, base_nonce)."""
+
+    def extract(salt: bytes, label: bytes, ikm: bytes) -> bytes:
+        return hkdf_sha384_extract(salt, b"HPKE-v1" + HPKE_PQ_SUITE + label + ikm)
+
+    def expand(prk: bytes, label: bytes, ctx: bytes, length: int) -> bytes:
+        return hkdf_sha384_expand(
+            prk, u16(length) + b"HPKE-v1" + HPKE_PQ_SUITE + label + ctx, length
+        )
+
+    context = b"\x00" + extract(b"", b"psk_id_hash", b"") + extract(b"", b"info_hash", info)
+    secret = extract(shared, b"secret", b"")
+    return expand(secret, b"key", context, 32), expand(secret, b"base_nonce", context, 12)
+
+
+def hpke_pq_seal(
+    recipient: bytes, randomness: bytes, info: bytes, aad: bytes, pt: bytes
+) -> tuple[bytes, bytes]:
+    """Single-shot Base-mode HPKE seal to an MLKEM1024-P384 key with fixed
+    encapsulation randomness: (enc, ct ‖ tag)."""
+    enc, shared = hybrid_encaps(recipient, randomness)
+    key, nonce = hpke_pq_key_schedule(shared, info)
+    return enc, aes_gcm_encrypt(key, nonce, pt, aad)
+
+
+def hpke_pq_open(
+    recipient: HybridKemKey, enc: bytes, info: bytes, aad: bytes, ct: bytes
+) -> bytes:
+    key, nonce = hpke_pq_key_schedule(recipient.decapsulate(enc), info)
+    opened = aes_gcm_decrypt(key, nonce, ct, aad)
+    assert opened is not None, "the seal does not open"
+    return opened
+
+
+def hpke_randomness(label: str) -> bytes:
+    """The 80 fixed encapsulation bytes of the seal `label` names: the 32-byte
+    `m` SHA-256("SCP test vector kem m <label>") and the 48-byte scalar input
+    SHA-384("SCP test vector kem e <label>")."""
+    m = sha256(b"SCP test vector kem m " + label.encode())
+    e = hashlib.sha384(b"SCP test vector kem e " + label.encode()).digest()
+    assert 0 < int.from_bytes(e, "big") < P384_N
+    return m + e
+
+
+def check_post_quantum_primitives() -> None:
+    """Gates the routines above on published bytes before any vector uses
+    them: the hybrid KEM against draft-ietf-hpke-pq-05 A.6.1 (Vector 154),
+    ML-DSA-87 signing and P-384 ECDSA through `_cross_check_composite`."""
+    published = {name: bytes.fromhex(value) for name, value in VECTOR_154_PUBLISHED.items()}
+    recipient = HybridKemKey(published["skRm"])
+    assert recipient.public == published["pkRm"], "MLKEM1024-P384 key from skRm differs"
+    assert len(published["ikmE"]) == 80
+    enc, shared = hybrid_encaps(recipient.public, published["ikmE"])
+    assert enc == published["enc"], "hybrid Encap(ikmE) differs from the published enc"
+    assert shared == published["shared_secret"], "hybrid Encap shared secret differs"
+    assert recipient.decapsulate(enc) == shared, "hybrid Decap differs from Encap"
+    _, sealed = hpke_pq_seal(
+        recipient.public,
+        published["ikmE"],
+        published["info"],
+        published["encryptions[0].aad"],
+        published["encryptions[0].pt"],
+    )
+    assert sealed == published["encryptions[0].ct"], "HPKE seal differs from encryption 0"
+    key = composite_signing_key(VECTOR_158_SEED)
+    key.sign(b"SCP test vector composite self-test", CONTEXT_ACTIVE, composite_rnd("self-test"))
+
+
+# The composite signature fields the vectors print, by vector label. A field
+# is 4,732 bytes, so spec 25 prints each one's length, P-384 part and SHA-256,
+# and the full fields live in one fixture file, which a Rust test reads and
+# verifies. `--write-fixtures` writes it; every run prints its SHA-256, which
+# spec 25 prints and `check-test-vectors-p256.py` compares with the file.
+SIGNATURE_FIXTURE = "tests/conformance/vectors/composite_signatures.json"
+_SIGNATURE_FIELDS: dict[str, bytes] = {}
+
+
+def emit_composite_signature(
+    label: str, key: CompositeKey, message: bytes, context: bytes
+) -> bytes:
+    """Signs `message` under `context` with `key`, `rnd` fixed by `label`,
+    emits the signature's length, its P-384 DER and its field's SHA-256, and
+    records the field for the fixture. Returns the 4,732-byte field."""
+    assert label not in _SIGNATURE_FIELDS, f"{label}: two signatures under one label"
+    signature = key.sign(message, context, composite_rnd(label))
+    field = signature_field(signature)
+    _SIGNATURE_FIELDS[label] = field
+    emit(f"{label}.signature_len", len(signature))
+    emit_hex(f"{label}.signature_der", signature[MLDSA87_SIGNATURE_LEN:])
+    emit_hex(f"{label}.signature_field_sha256", sha256(field))
+    return field
+
+
+def signature_fixture_bytes() -> bytes:
+    """The fixture file's bytes: JSON with sorted keys, two-space indents and
+    a final newline, each field as lowercase hex."""
+    body = {
+        "generator": "scripts/gen-test-vectors-p256.py",
+        "signatures": {label: hexs(field) for label, field in _SIGNATURE_FIELDS.items()},
+    }
+    return (json.dumps(body, indent=2, sort_keys=True) + "\n").encode()
+
+
+def emit_signature_fixture(write: bool) -> None:
+    section("§25.1 Composite signature fixture")
+    raw = signature_fixture_bytes()
+    emit("composite_signatures.path", SIGNATURE_FIXTURE)
+    emit("composite_signatures.count", len(_SIGNATURE_FIELDS))
+    emit_hex("composite_signatures.sha256", sha256(raw))
+    if write:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", SIGNATURE_FIXTURE)
+        with open(path, "wb") as out:
+            out.write(raw)
+
+
 def main() -> int:
     self_test()
+    check_post_quantum_primitives()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
     _LINES.append(
         "cryptography cross-check: "
@@ -8740,15 +9268,14 @@ def main() -> int:
     emit_pseudonym_announcement()
     emit_trust_attestation()
     emit_keypackage_attestation()
-    emit_key_event_signatures()
-    emit_custody_registry_key_state()
-    emit_commitment_and_service_record()
-    emit_reveal_ranking_and_text_form()
+    v41 = emit_key_events()
+    emit_commitment_and_service_record(v41)
+    branches = emit_reveal_ranking_and_text_form(v41)
     emit_webpush()
     emit_challenge_vectors()
     emit_participation_seed()
     emit_push_signing_bytes()
-    key_positions = emit_key_positions()
+    key_positions = emit_key_positions(branches)
     emit_custody_probe()
     emit_device_attestation()
     emit_context_leaf_commits()
@@ -8773,6 +9300,7 @@ def main() -> int:
     emit_recovery_and_seed_vectors()
     emit_absence_proof()
     emit_governance_signatures()
+    emit_signature_fixture("--write-fixtures" in sys.argv[1:])
     print("\n".join(_LINES))
     return 0
 

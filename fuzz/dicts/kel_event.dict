@@ -1,16 +1,18 @@
 # Dictionary for key-event unit decoding (fuzz_kel_decode_event).
 # 09-security-model.md §9.7.4.2 and §9.10.12: a unit is BE32(len), the
-# signed preimage ("SCP-KEL-EVENT-V1:" then fields 1-12), then the
-# signature field, one indexed signature per named index.
+# signed preimage ("SCP-KEL-EVENT-V1:" then fields 1-13), then the
+# signature field, one indexed signature per named index: 4,732 bytes for
+# MlDsa87EcdsaP384Sha512 and 16,224 for SlhDsaSha2_192s.
 
 # Separators
 "SCP-KEL-EVENT-V1:"
 "SCP-KEL-ID-V1:"
 
-# Length prefixes: the separator alone, Vector 41's preimage, the cap
+# Length prefixes: the separator alone, the cap MAX_EVENT_BYTES (245,760),
+# one over, and the largest count
 "\x00\x00\x00\x11"
-"\x00\x00\x01\x44"
-"\x00\x01\x00\x00"
+"\x00\x03\xc0\x00"
+"\x00\x03\xc0\x01"
 "\xff\xff\xff\xff"
 
 # event_type (field 1): Inception, KeyState, CommitmentRollover,
@@ -22,25 +24,24 @@
 "\x05"
 
 # standing_root (field 5): absent 0x00, CoSigns 0x01, Lost 0x02, and the
-# first unregistered value 0x03. Signature forms (field 7): Raw 0x01,
-# WebAuthnAssertion 0x02, unregistered 0x03. Both reuse the bytes above,
-# plus the absent root:
+# first unregistered value 0x03. Signature algorithms (field 7):
+# MlDsa87EcdsaP384Sha512 0x01, SlhDsaSha2_192s 0x02, and MlKem1024P384 0x03,
+# which no signer group admits. All reuse the bytes above, plus the absent
+# root:
 "\x00"
 
 # KeyRole (each key-state entry): RootMember 0x01, Active 0x02, Host 0x03,
-# whose entry is 78 bytes with its host wrapping key, and the first
-# unregistered value 0x04. All reuse the bytes above.
+# whose entry is 76 bytes with its host_wrap_key_id, Device 0x04, and the
+# first unregistered value 0x05. All reuse the bytes above.
 
-# Counts at their caps: one, MAX_NEXT_SET_SIZE, one over
+# Counts at their caps: one, MAX_NEXT_SET_SIZE (5), one over,
+# MAX_ROOT_SET_SIZE (9), one over
 "\x00\x00\x00\x01"
-"\x00\x00\x00\x10"
-"\x00\x00\x00\x11"
+"\x00\x00\x00\x05"
+"\x00\x00\x00\x06"
+"\x00\x00\x00\x09"
+"\x00\x00\x00\x0a"
 
-# Assertion lengths: authenticatorData 37 and 256, clientDataJSON 1 and 512
-"\x00\x00\x00\x25"
-"\x00\x00\x01\x00"
-"\x00\x00\x02\x00"
-
-# clientDataJSON members
-"\"type\":\"webauthn.get\""
-"\"challenge\":\""
+# Indexed-signature lengths: a composite signature's BE16 length prefix at
+# its 4,730-byte maximum
+"\x12\x7a"
