@@ -36,13 +36,39 @@ impl SignedRecord for CarryingRecord {
     }
 }
 
-/// Spec 25's text and its blocks, read for vector inputs too long to repeat
-/// in a test. The module carries its own `#[cfg(test)]`, so the spec read
-/// sits in a test module the CI's prose routing finds by reading this file.
+/// The specs this crate's tests check the code against, and spec 25's blocks.
+///
+/// A test reads a spec when it runs, never through `include_str!`: CI runs the
+/// binary `main` already compiled on a change that edits only specs, and an
+/// included text would be the one `main` held. The module carries its own
+/// `#[cfg(test)]`, so the reads sit in a test module the CI's prose routing
+/// finds by reading this file. A spec that cannot be read fails the test.
 #[cfg(test)]
-pub(crate) mod spec_25 {
-    /// Spec 25, read for vector inputs too long to repeat in a test.
-    const SPEC_25: &str = include_str!("../../../../.docs/specs/25-test-vectors.md");
+#[allow(clippy::expect_used)]
+pub(crate) mod specs {
+    use std::path::{Path, PathBuf};
+    use std::sync::LazyLock;
+
+    /// The repository root.
+    fn workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("scp-protocol sits at crates/scp-protocol")
+            .to_path_buf()
+    }
+
+    /// Spec 09's text.
+    pub static SPEC_09: LazyLock<String> = LazyLock::new(|| {
+        std::fs::read_to_string(workspace_root().join(".docs/specs/09-security-model.md"))
+            .expect("spec 09 is readable")
+    });
+
+    /// Spec 25's text, read for vector inputs too long to repeat in a test.
+    pub static SPEC_25: LazyLock<String> = LazyLock::new(|| {
+        std::fs::read_to_string(workspace_root().join(".docs/specs/25-test-vectors.md"))
+            .expect("spec 25 is readable")
+    });
 
     /// The lines under `header` in spec 25 that carry its two-space indent,
     /// joined with the indent removed.
@@ -63,7 +89,7 @@ pub(crate) mod spec_25 {
     }
 }
 
-pub(crate) use spec_25::{spec_block, spec_bytes};
+pub(crate) use specs::{spec_block, spec_bytes};
 
 /// §25.2 reference scalar, reference key 1.
 pub(crate) const REFERENCE_SCALAR: &str =

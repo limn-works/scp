@@ -1448,7 +1448,8 @@ mod tests {
     /// `null` (§5.13.3 "Serialization").
     #[test]
     fn the_vector_111_extension_members_decode_and_write_back() {
-        const SPEC_25: &str = include_str!("../../../../.docs/specs/25-test-vectors.md");
+        use crate::context::test_fixtures::specs::SPEC_25;
+
         const HEADER: &str = "in RFC 8785 form (1297 bytes):\n\n```\n";
         let start = SPEC_25
             .find(HEADER)

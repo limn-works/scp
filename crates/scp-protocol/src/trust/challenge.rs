@@ -2327,7 +2327,8 @@ mod tests {
     /// separator the registry lacks, fails.
     #[test]
     fn challenge_domain_separators_match_spec_09_registry() {
-        const SPEC_09: &str = include_str!("../../../../.docs/specs/09-security-model.md");
+        use crate::context::test_fixtures::specs::SPEC_09;
+
         let start = SPEC_09.find("#### 9.18.2 Domain Separators").unwrap();
         let end = start + SPEC_09[start..].find("#### 9.18.3").unwrap();
         let registered: std::collections::BTreeSet<&str> = SPEC_09[start..end]

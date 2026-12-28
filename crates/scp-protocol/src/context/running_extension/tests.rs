@@ -15,18 +15,9 @@ use crate::context::nesting::ParentGovernanceConfig;
 use crate::context::params::GenesisParent;
 use crate::context::roles::{Capability, CapabilityCeiling};
 use crate::context::submission::HeldGenesis;
+use crate::context::test_fixtures::specs::SPEC_25;
 use crate::context::test_fixtures::two_operators;
 use crate::test_kel::TestResult;
-
-/// Spec 25's text. The module carries its own `#[cfg(test)]`, so the spec
-/// read sits in a test module the CI's prose routing finds by reading this
-/// file.
-#[cfg(test)]
-mod spec_25 {
-    /// Spec 25, read for Vectors 111 and 150.
-    pub(super) const SPEC_25: &str = include_str!("../../../../../.docs/specs/25-test-vectors.md");
-}
-use spec_25::SPEC_25;
 
 /// The line that introduces Vector 111's epoch-1 extension.
 const VECTOR_111_HEADER: &str = "in RFC 8785 form (1297 bytes):";
