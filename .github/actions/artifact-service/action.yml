@@ -1,0 +1,30 @@
+name: Give a step the run's own artifact service
+description: >-
+  Outputs the address and token of the service actions/upload-artifact and
+  actions/download-artifact use for the artifacts of the running workflow run. The runner
+  gives them to an action's own code and never to a `run:` step. The service does not count
+  against the hourly limit on API requests that all runs of the repository share, so
+  scripts/ci-await-artifact.py asks it rather than the API. Pass the outputs in the `env:` of
+  that one step.
+outputs:
+  url:
+    description: The service's base address.
+    value: ${{ steps.service.outputs.url }}
+  token:
+    description: A token for this workflow run's artifacts, masked in the log.
+    value: ${{ steps.service.outputs.token }}
+runs:
+  using: composite
+  steps:
+    - id: service
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+      with:
+        script: |
+          const { ACTIONS_RESULTS_URL: url, ACTIONS_RUNTIME_TOKEN: token } = process.env;
+          if (url && token) {
+            core.setSecret(token);
+            core.setOutput("url", url);
+            core.setOutput("token", token);
+          } else {
+            core.warning("the runner names no artifact service, so waiting steps ask the API");
+          }

@@ -35,9 +35,9 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: cache-warm-${{ github.ref }}
-  cancel-in-progress: false
+# Each job has a concurrency group of its own. In one group for the whole workflow,
+# `workspace-debug` ran 40 minutes, held every other group's next warm for as long, and
+# each push meanwhile cancelled the run that waited (run 52193033846).
 
 # Identical to ci.yml's `env:`: rust-cache hashes every CARGO*/RUST* variable into the
 # key, so a value that differed here would write an entry no ci.yml job restores, and
@@ -57,6 +57,9 @@ jobs:
   workspace-debug:
     name: Warm workspace-debug
     runs-on: ubuntu-latest
+    concurrency:
+      group: cache-warm-workspace-debug-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 120
     steps:
       - name: Free disk space when the runner is short of it
@@ -136,6 +139,9 @@ jobs:
   workspace-check:
     name: Warm workspace-check
     runs-on: ubuntu-latest
+    concurrency:
+      group: cache-warm-workspace-check-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -167,6 +173,9 @@ jobs:
   clippy-packages:
     name: Warm clippy-packages
     runs-on: ubuntu-latest
+    concurrency:
+      group: cache-warm-clippy-packages-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -209,6 +218,9 @@ jobs:
   workspace-ci-bridge:
     name: Warm workspace-ci-bridge
     runs-on: ubuntu-latest
+    concurrency:
+      group: cache-warm-workspace-ci-bridge-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -238,6 +250,9 @@ jobs:
   wasm32:
     name: Warm wasm32
     runs-on: ubuntu-latest
+    concurrency:
+      group: cache-warm-wasm32-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -294,6 +309,9 @@ jobs:
   clippy-examples:
     name: Warm clippy-examples
     runs-on: ubuntu-latest
+    concurrency:
+      group: cache-warm-clippy-examples-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 60
     steps:
       - name: Free disk space when the runner is short of it
@@ -331,6 +349,9 @@ jobs:
   python-wheel:
     name: Warm python-wheel
     runs-on: ubuntu-latest
+    concurrency:
+      group: cache-warm-python-wheel-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 45
     # python-wheel-build's job `env:`; rust-cache hashes RUSTFLAGS into the key.
     env:
@@ -368,6 +389,9 @@ jobs:
   fuzz:
     name: Warm fuzz
     runs-on: ubuntu-latest
+    concurrency:
+      group: cache-warm-fuzz-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -401,6 +425,9 @@ jobs:
   android-x86_64-testing:
     name: Warm android-x86_64-testing
     runs-on: ubuntu-latest
+    concurrency:
+      group: cache-warm-android-x86_64-testing-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 60
     steps:
       - name: Free disk space when the runner is short of it
@@ -468,6 +495,9 @@ jobs:
   gradle:
     name: Warm gradle
     runs-on: ubuntu-latest
+    concurrency:
+      group: cache-warm-gradle-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 60
     env:
       GRADLE_BUILD_ACTION_CACHE_KEY_JOB: kotlin
@@ -543,6 +573,9 @@ jobs:
   optional-features:
     name: Warm optional-features
     runs-on: ubuntu-latest
+    concurrency:
+      group: cache-warm-optional-features-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -604,6 +637,9 @@ jobs:
   apple-transport-platform:
     name: Warm apple-transport-platform
     runs-on: macos-latest
+    concurrency:
+      group: cache-warm-apple-transport-platform-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -641,6 +677,9 @@ jobs:
   apple-uniffi-ci-bridge:
     name: Warm apple-uniffi-ci-bridge
     runs-on: macos-latest
+    concurrency:
+      group: cache-warm-apple-uniffi-ci-bridge-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -660,6 +699,9 @@ jobs:
   apple-parity-ci-bridge:
     name: Warm apple-parity-ci-bridge
     runs-on: macos-latest
+    concurrency:
+      group: cache-warm-apple-parity-ci-bridge-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -688,6 +730,9 @@ jobs:
   sqlite-exit-windows:
     name: Warm sqlite-exit-windows
     runs-on: windows-latest
+    concurrency:
+      group: cache-warm-sqlite-exit-windows-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 30
     # ci.yml's sqlite-exit-windows sets this at its job level; rust-cache hashes it into
     # the key, so the writer sets the same value.
