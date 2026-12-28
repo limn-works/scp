@@ -3093,7 +3093,7 @@ mod tests {
         let storage = |group: &scp_mls::group::ScpMlsGroup| {
             group.provider().storage().values().read().unwrap().clone()
         };
-        assert!(storage(&old.mls_group) == storage(&now.mls_group));
+        assert_eq!(storage(&old.mls_group), storage(&now.mls_group));
     }
 
     /// A native snapshot without the `pending_signer_bytes` field does not
