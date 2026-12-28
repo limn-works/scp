@@ -389,17 +389,16 @@ fn receive_buffer_evicts_oldest_at_capacity_without_corrupting_state() {
     assert_eq!(leaves_before, 2, "ContextCreated + MemberJoined");
     let root_before = bob.client.event_log_root(CTX).expect("root");
 
-    let total = cap + EXTRA;
-    let first_payload = b"msg-0".to_vec();
-    let last_payload = format!("msg-{}", total - 1).into_bytes();
-    for i in 0..total {
-        let payload = format!("msg-{i}").into_bytes();
+    // Bob receives every message but NEVER drains, so the buffer must self-cap.
+    // Each receive writes the whole buffer to storage, so only the first message
+    // and those past the cap arrive over the relay; the rest are buffered directly.
+    let payload = |i: usize| format!("msg-{i}").into_bytes();
+    let mut receive = |bob: &mut Party, i: usize| {
         alice
             .client
-            .send_message(CTX, &payload)
+            .send_message(CTX, &payload(i))
             .expect("alice sends");
         let ct = app_ciphertext(&relay, alice.conn, CTX);
-        // Bob receives every message but NEVER drains — the buffer must self-cap.
         assert!(
             bob.client
                 .receive_message(CTX, &ct)
@@ -407,6 +406,19 @@ fn receive_buffer_evicts_oldest_at_capacity_without_corrupting_state() {
                 .application,
             "each is an application message"
         );
+    };
+    receive(&mut bob, 0);
+    bob.client
+        .buffer_events_for_testing(
+            CTX,
+            (1..cap).map(|i| ContextEvent::MessageReceived {
+                sender_did: ALICE_DID.to_owned().into(),
+                payload: payload(i),
+            }),
+        )
+        .expect("bob holds the context");
+    for i in cap..cap + EXTRA {
+        receive(&mut bob, i);
     }
 
     // The canonical event log recorded NO new leaf (application messages are
@@ -426,19 +438,18 @@ fn receive_buffer_evicts_oldest_at_capacity_without_corrupting_state() {
         "the receive buffer is capped at EVENT_BUFFER_CAP; overflow evicts oldest"
     );
 
-    // The OLDEST (first) message was evicted; the NEWEST (last) survived — FIFO.
-    let contains = |needle: &[u8]| {
-        drained.iter().any(|e| {
-            matches!(e, ContextEvent::MessageReceived { payload, .. } if payload.as_slice() == needle)
+    // The EXTRA OLDEST messages were evicted, and the rest survived in order — FIFO.
+    let survivors: Vec<Vec<u8>> = drained
+        .into_iter()
+        .map(|event| match event {
+            ContextEvent::MessageReceived { payload, .. } => payload.as_slice().to_vec(),
+            other => panic!("expected a received message, got {other:?}"),
         })
-    };
+        .collect();
+    let expected: Vec<Vec<u8>> = (EXTRA..cap + EXTRA).map(payload).collect();
     assert!(
-        !contains(&first_payload),
-        "the oldest buffered event was evicted at capacity"
-    );
-    assert!(
-        contains(&last_payload),
-        "the newest event survived — eviction is FIFO (oldest-first)"
+        survivors == expected,
+        "eviction is FIFO (oldest-first) and keeps every newer event"
     );
 
     // Convergence intact despite eviction: the convergent log/root never moved.

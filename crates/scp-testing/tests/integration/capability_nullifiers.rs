@@ -2917,12 +2917,23 @@ fn walk_file(
 // Step 3 gates: the detector
 // ===========================================================================
 
+/// Runs the gates that read the scanned tree over one scan. The scan parses every
+/// shipped crate, about 5 s, and each test runs in its own process under nextest,
+/// so a test per gate would repeat it.
+#[test]
+fn the_scanned_tree_passes_every_gate() -> Result<(), String> {
+    let scan = scan_workspace()?;
+    walk_parses_the_root_of_every_permitted_crate(&scan);
+    registry_resolves_in_the_scanned_tree(&scan)?;
+    detector_fires_on_the_testing_gated_no_op_impls_in_the_tree(&scan);
+    no_capability_trait_impl_is_a_security_nullifier(&scan);
+    Ok(())
+}
+
 /// SCP-CAPSEL-8012: no method of a registered trait, in a production impl or
 /// in the trait's own default, in any shipped crate, returns its accepting
 /// answer without reading an input or `self`.
-#[test]
-fn no_capability_trait_impl_is_a_security_nullifier() -> Result<(), String> {
-    let scan = scan_workspace()?;
+fn no_capability_trait_impl_is_a_security_nullifier(scan: &WorkspaceScan) {
     let findings: Vec<String> = scan
         .findings()
         .filter(|f| f.gating == Gating::Production)
@@ -2938,7 +2949,6 @@ fn no_capability_trait_impl_is_a_security_nullifier() -> Result<(), String> {
         findings.len(),
         findings.join("\n")
     );
-    Ok(())
 }
 
 /// Scope integrity: every registered name is defined in a scanned file, every
@@ -2947,9 +2957,7 @@ fn no_capability_trait_impl_is_a_security_nullifier() -> Result<(), String> {
 /// [`TRAITS_WITHOUT_PRODUCTION_IMPLS`] names it. A renamed trait or a broken
 /// walk would otherwise leave the predicate running against nothing while the
 /// gate passes.
-#[test]
-fn registry_resolves_in_the_scanned_tree() -> Result<(), String> {
-    let scan = scan_workspace()?;
+fn registry_resolves_in_the_scanned_tree(scan: &WorkspaceScan) -> Result<(), String> {
     let registry = Registry::load()?;
     let names = registry.names();
     let defined = scan.traits_defined();
@@ -3010,9 +3018,7 @@ fn registry_resolves_in_the_scanned_tree() -> Result<(), String> {
 
 /// Scope integrity: the walk parsed the root of every crate the
 /// shipped-feature-graph gate permits, so a broken walk fails by crate name.
-#[test]
-fn walk_parses_the_root_of_every_permitted_crate() -> Result<(), String> {
-    let scan = scan_workspace()?;
+fn walk_parses_the_root_of_every_permitted_crate(scan: &WorkspaceScan) {
     let missing: Vec<&String> = scan
         .permitted_crates
         .iter()
@@ -3027,16 +3033,13 @@ fn walk_parses_the_root_of_every_permitted_crate() -> Result<(), String> {
         scan.permitted_crates.len(),
         "the walk covered crates the permitted list does not name"
     );
-    Ok(())
 }
 
 /// A positive control on real source: the `testing`-gated no-op saga journal
 /// and context persistence, whose bodies return `Ok(..)` and read nothing,
 /// carry `#[async_trait]`-free `async fn`s, qualified error types and doc
 /// attributes, so a predicate that no longer fires on real code fails here.
-#[test]
-fn detector_fires_on_the_testing_gated_no_op_impls_in_the_tree() -> Result<(), String> {
-    let scan = scan_workspace()?;
+fn detector_fires_on_the_testing_gated_no_op_impls_in_the_tree(scan: &WorkspaceScan) {
     for owner in [
         "impl SagaJournal for NoOpSagaJournal",
         "impl ContextPersistence for NoOpContextPersistence",
@@ -3050,7 +3053,6 @@ fn detector_fires_on_the_testing_gated_no_op_impls_in_the_tree() -> Result<(), S
              `Ok(..)` without reading anything"
         );
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
