@@ -13,7 +13,7 @@ name: Crate snapshot
 #
 # The legs listed are the slowest of ci.yml. A leg absent here compiles every crate,
 # unless input `pairs` of its restore step names another leg's archive. Each
-# restore costs an API request per archive, and ci.yml's crate-snapshots job logs how many
+# restore costs an API request per archive, and ci.yml's `changes` job logs how many
 # this repository's workflows have left in the hour. The commands come from ci.yml itself,
 # so this file names only the legs.
 # scripts/tests/ci-crate-snapshot/ fails when a name matches no leg of ci.yml, or when a

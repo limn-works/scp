@@ -6613,6 +6613,8 @@ pub fn translate_timeout_events(
     ctx_events
 }
 
+pub mod ucan_gate;
+
 #[cfg(test)]
 mod class_s_tests;
 

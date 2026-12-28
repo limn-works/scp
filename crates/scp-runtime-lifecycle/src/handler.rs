@@ -576,21 +576,25 @@ fn handle_flush_snapshot_actor<'d>(
     // covers it atomically — the prior separate best-effort `persist_broadcast`
     // write is gone (ADR-049 §9 / §5.14.8 block-before-serve).
     futures::future::Either::Right(async move {
-        let persisted = deps
-            .persistence
-            .persist_context(&context_id, &snapshot)
-            .await
-            .map_err(|e| {
-                scp_runtime_types::metrics::record_persistence_failure();
-                tracing::warn!(
-                    context_id = %context_id,
-                    error = %e,
-                    "failed to persist context snapshot"
-                );
-                ContextError::PersistenceFailed(format!(
-                    "flushing the snapshot of {context_id} failed: {e}"
-                ))
-            });
+        // Through the actor's one snapshot writer, so this write lands in
+        // order with every other write of the context's snapshot.
+        let persisted = scp_runtime_core::context::snapshot::SnapshotWriter::write(
+            deps,
+            &context_id,
+            Box::new(snapshot),
+        )
+        .await
+        .map_err(|e| {
+            scp_runtime_types::metrics::record_persistence_failure();
+            tracing::warn!(
+                context_id = %context_id,
+                error = %e,
+                "failed to persist context snapshot"
+            );
+            ContextError::PersistenceFailed(format!(
+                "flushing the snapshot of {context_id} failed: {e}"
+            ))
+        });
         let outcome = match &persisted {
             Ok(()) => Outcome::ok(()),
             Err(e) => Outcome::err(outcome_error_sketch(e)),

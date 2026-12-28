@@ -2640,7 +2640,7 @@ mod tests {
         /// Whether and where an Invoke check refuses the run.
         invoke_refusal: InvokeRefusal,
         /// Whether a passing Invoke check records the agent token's nonce, as
-        /// the bridges' `OutletGrantNonceTracker` does. Off by default, so a
+        /// the bridges' context actor does. Off by default, so a
         /// test can make several calls.
         single_use_token: bool,
         /// Whether a passing Invoke check recorded the nonce. Every later

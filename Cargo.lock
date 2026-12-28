@@ -5330,6 +5330,7 @@ dependencies = [
  "scp-platform",
  "scp-protocol",
  "serde",
+ "serde_bytes",
  "serde_json",
  "sha2 0.10.9",
  "syn 2.0.117",

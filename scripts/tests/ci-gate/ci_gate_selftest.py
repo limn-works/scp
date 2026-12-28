@@ -1492,9 +1492,6 @@ def build_needs(jobs: dict, scenario: Scenario) -> dict:
     """
     needs = {}
     for job_id in set(jobs) - {"ci"}:
-        if job_id == "check-draft":
-            needs[job_id] = {"result": "success"}
-            continue
         if job_id == "changes":
             needs[job_id] = {"result": "success", "outputs": scenario.filters}
             continue
@@ -1508,7 +1505,7 @@ def check_scenario_table_covers(jobs: dict) -> None:
     conditional = {
         job_id
         for job_id, job in jobs.items()
-        if job.get("if") is not None and job_id not in ("ci", "changes", "check-draft")
+        if job.get("if") is not None and job_id not in ("ci", "changes")
     }
     for scenario in SCENARIOS.values():
         check(
@@ -4849,9 +4846,9 @@ def evaluate_condition(
         if token == "github.event_name":
             return event_name
         if token == "github.event.pull_request.draft":
-            # Held at false, so the enumeration covers the runs in which check-draft
-            # and `changes` run. On a draft pull request both skip, every job that
-            # needs either skips with it, and scripts/ci-aggregate-result.py returns 0 on exactly
+            # Held at false, so the enumeration covers the runs in which
+            # `changes` runs. On a draft pull request it skips, every job that
+            # needs it skips with it, and scripts/ci-aggregate-result.py returns 0 on exactly
             # that state, because GitHub blocks merging a draft and a merge queue
             # re-runs this workflow on a merge_group event where the gate applies. A
             # draft run therefore has no job whose skip a merge could ride, which is
@@ -5093,62 +5090,35 @@ def check_dependency_conditions(doc: dict) -> None:
     )
 
 
+# The `if:` of job `changes`, on which every path-filtered job's draft gate rests.
+DRAFT_CONDITION = (
+    "github.event_name == 'push' || github.event_name == 'merge_group' || "
+    "github.event.pull_request.draft == false"
+)
+
+
 def draft_condition_gaps(doc: dict) -> list[str]:
-    """Return each way job `changes` fails to carry job check-draft's `if:`.
+    """Return how job `changes`'s `if:` differs from DRAFT_CONDITION, if it does.
 
-    CRITERION: job `changes` carries an `if:` whose whitespace-normalised text equals
-    check-draft's, and that text reads `github.event.pull_request.draft`.
-
-    WHY: `changes` does not need check-draft, so that it starts when the run is
-    created. Every path-filtered job reaches the draft gate only through `changes`,
-    so `changes` without the draft `if:` runs on a draft pull request and every job
-    that needs it runs with it. scripts/ci-aggregate-result.py returns 0 for a
-    draft once it sees check-draft skipped, and fails a run in which check-draft
-    skipped and `changes` did not, so a divergence would also turn every draft run
-    red; this check reports it on the pull request that introduces it.
+    WHY: a path-filtered job reaches the draft gate only through `changes`, so without this
+    `if:` they all run on a draft pull request. A narrower one skips `changes` on a pull
+    request that is no draft, and scripts/ci-aggregate-result.py, which sees the skip and
+    not its reason, would then pass a run that tested nothing.
     """
-    jobs = doc["jobs"]
-    gate = jobs.get("check-draft", {}).get("if")
-    if gate is None or "github.event.pull_request.draft" not in str(gate):
-        return [f"check-draft carries no draft `if:` (it carries {gate!r})"]
-    condition = jobs.get("changes", {}).get("if")
-    if condition is None:
-        return ["changes carries no `if:`, so it runs on a draft pull request"]
-    if " ".join(str(condition).split()) != " ".join(str(gate).split()):
-        return [f"changes carries `if: {condition}`, not check-draft's `if: {gate}`"]
+    condition = doc["jobs"]["changes"].get("if")
+    if " ".join(str(condition).split()) != DRAFT_CONDITION:
+        return [f"changes carries `if: {condition}`, not `if: {DRAFT_CONDITION}`"]
     return []
 
 
 def check_draft_condition(doc: dict) -> None:
     gaps = draft_condition_gaps(doc)
-    check("ci.yml: job changes carries check-draft's `if:`", not gaps, "; ".join(gaps))
-    # Controls: `changes` without the `if:`, `changes` with a narrower one, and a
-    # check-draft whose `if:` changed while `changes` kept the old text each report.
-    absent = copy.deepcopy(doc)
-    del absent["jobs"]["changes"]["if"]
-    gaps = draft_condition_gaps(absent)
-    check(
-        "a changes job without the draft `if:` is reported",
-        any("changes carries no `if:`" in gap for gap in gaps),
-        f"{gaps}",
-    )
-    narrowed = copy.deepcopy(doc)
-    narrowed["jobs"]["changes"]["if"] = "github.event_name == 'push'"
-    gaps = draft_condition_gaps(narrowed)
-    check(
-        "a changes job whose `if:` differs from check-draft's is reported",
-        any("not check-draft's" in gap for gap in gaps),
-        f"{gaps}",
-    )
-    moved = copy.deepcopy(doc)
-    gate = moved["jobs"]["check-draft"]
-    gate["if"] = f"github.event_name != 'push' && ({gate['if']})"
-    gaps = draft_condition_gaps(moved)
-    check(
-        "a check-draft `if:` that changes alone no longer carries is reported",
-        any("not check-draft's" in gap for gap in gaps),
-        f"{gaps}",
-    )
+    check("ci.yml: job changes skips on a draft pull request and on nothing else", not gaps, "; ".join(gaps))
+    # Controls: no `if:`, one that never runs on a pull request, and one that skips a push.
+    for condition in (None, "github.event_name == 'push'", f"github.event_name != 'push' && ({DRAFT_CONDITION})"):
+        mutant = copy.deepcopy(doc)
+        mutant["jobs"]["changes"]["if"] = condition
+        check(f"a changes job with `if: {condition}` is reported", bool(draft_condition_gaps(mutant)))
 
 
 def narrow_condition(expression: str, clause_fragment: str) -> str:
@@ -5219,7 +5189,7 @@ def check_dependency_conditions_detect_a_conditionless_consumer(doc: dict) -> No
     # every run, and pointing it at a producer selected by one filter output gives the
     # shape a later change would create by having a gate job download a built artifact.
     del mutated["jobs"]["docs-checks"]["if"]
-    mutated["jobs"]["docs-checks"]["needs"] = ["check-draft", "pyo3-module"]
+    mutated["jobs"]["docs-checks"]["needs"] = ["changes", "pyo3-module"]
     gaps = dependency_condition_gaps(mutated)
     check(
         "a conditionless job whose dependency can skip is reported",
@@ -5248,7 +5218,7 @@ def check_dependency_conditions_read_a_status_guarded_consumer(doc: dict) -> Non
         ("!cancelled()", True),
     ):
         mutated = copy.deepcopy(doc)
-        mutated["jobs"]["docs-checks"]["needs"] = ["check-draft", "pyo3-module"]
+        mutated["jobs"]["docs-checks"]["needs"] = ["changes", "pyo3-module"]
         mutated["jobs"]["docs-checks"]["if"] = expression
         gaps = dependency_condition_gaps(mutated)
         named = [gap for gap in gaps if gap.startswith("docs-checks ")]
@@ -10070,7 +10040,12 @@ RUST_TEST_SHARDS = (
     (
         f"{NEXTEST} -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,"
         "scp-ffi/outlet-capability-test-grant,scp-platform/filesystem,"
-        "scp-testing/testing"
+        "scp-testing/testing --partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,"
+        "scp-ffi/outlet-capability-test-grant,scp-platform/filesystem,"
+        "scp-testing/testing --partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-ffi-napi -p scp-ffi-napi-test-stubs --features scp-ffi-napi/testing,"
@@ -10080,7 +10055,12 @@ RUST_TEST_SHARDS = (
     (
         f"{NEXTEST} -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,"
         "scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,"
-        "scp-testing/testing"
+        "scp-testing/testing --partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,"
+        "scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,"
+        "scp-testing/testing --partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-runtime -p scp-core --features scp-core/testing,"
@@ -11382,10 +11362,7 @@ def check_push_writer_mutants(live: dict) -> None:
         f"{gaps}",
     )
 
-    # Every writer reaches the draft gate through `changes`, which carries
-    # check-draft's `if:` instead of needing check-draft. A push skip on `changes`
-    # is reported as a dependency gap; a push skip on check-draft alone is reported
-    # as a divergence between the two draft conditions.
+    # Every writer reaches the draft gate through `changes`.
     draft = copy.deepcopy(doc)
     gate = draft["jobs"]["changes"]
     gate["if"] = f"github.event_name != 'push' && ({gate['if']})"
@@ -11393,15 +11370,6 @@ def check_push_writer_mutants(live: dict) -> None:
     check(
         "a push skip on changes, which every writer needs, is reported",
         any("and changes skips on event push" in gap for gap in gaps),
-        f"{gaps}",
-    )
-    draft = copy.deepcopy(doc)
-    gate = draft["jobs"]["check-draft"]
-    gate["if"] = f"github.event_name != 'push' && ({gate['if']})"
-    gaps = dependency_condition_gaps(draft) + draft_condition_gaps(draft)
-    check(
-        "a push skip on check-draft is reported",
-        any("not check-draft's" in gap for gap in gaps),
         f"{gaps}",
     )
 
@@ -11535,6 +11503,8 @@ def changed_path_outputs(doc: dict, path: str) -> dict[str, str]:
     filters = path_filters(doc["jobs"])
     outputs: dict[str, str] = {}
     for name, expression in (doc["jobs"]["changes"].get("outputs") or {}).items():
+        if name == "found":  # the map of compiled crates, which no `if:` reads
+            continue
         keys = STEP_FILTER_OUTPUT.findall(str(expression))
         if not keys or any(key not in filters for key in keys):
             raise ValueError(f"`changes` output {name!r} reads {keys}, not a filter key")
@@ -11612,8 +11582,12 @@ FILTER_BASES = {
 def untested_gaps(doc: dict) -> list[str]:
     """Return each way a merge-queue run could skip a job no run ran on the same files."""
     changes = doc["jobs"]["changes"]
+    # Every output says whether a filter matched but `found`, the map of compiled crates.
+    # A job whose `if:` read it would stop this check, because `selects` is not given it.
+    outputs = [name for name in changes["outputs"] if name != "found"]
     gaps = []
-    for name, expression in changes["outputs"].items():
+    for name in outputs:
+        expression = changes["outputs"][name]
         want = UNCLEARED_OUTPUTS.get(name) or TESTED_EXCEPTIONS.get(name) or TESTED_FORM.format(key=name)
         if expression != want:
             gaps.append(f"output {name} is {expression!r}, want {want!r}")
@@ -11626,7 +11600,6 @@ def untested_gaps(doc: dict) -> list[str]:
         gaps.append(f"the paths-filter steps compare with {[given.get('base') for given in steps.values()]}")
     if len({given["filters"] for given in steps.values()}) != 1:
         gaps.append("the paths-filter steps read different filters")
-    outputs = list(changes["outputs"])
     for chosen in [(name,) for name in outputs] + list(itertools.combinations(outputs, 2)):
         true = set(chosen)
         selected = {name: "true" if name in true else "false" for name in outputs}
@@ -13787,17 +13760,15 @@ def run_one_job_aggregate(expression: str, event: str) -> tuple[int, str]:
     """Run the aggregate over a workflow holding one job with this `if:`, skipped."""
     workflow = {
         "jobs": {
-            "check-draft": {"runs-on": "ubuntu-latest"},
             "changes": {
                 "if": "github.event.pull_request.draft == false",
                 "outputs": {"rust": "x", "python": "x"},
             },
             "probe": {"needs": "changes", "if": expression},
-            "ci": {"if": "always()", "needs": ["check-draft", "changes", "probe"]},
+            "ci": {"if": "always()", "needs": ["changes", "probe"]},
         }
     }
     needs = {
-        "check-draft": {"result": "success"},
         "changes": {"result": "success", "outputs": {"rust": "true", "python": "false"}},
         "probe": {"result": "skipped"},
     }
@@ -17816,7 +17787,7 @@ def run_coverage(inputs: Inputs) -> None:
     check(
         "every scenario supplies whichever filter outputs `changes` publishes",
         all(
-            set(scenario.filters) == set(jobs["changes"]["outputs"])
+            set(scenario.filters) == set(jobs["changes"]["outputs"]) - {"found"}
             for scenario in SCENARIOS.values()
         ),
         f"`changes` publishes {sorted(jobs['changes']['outputs'])}, scenarios supply "
@@ -18352,27 +18323,10 @@ def run_push_skips(inputs: Inputs) -> None:
     code, out = run_aggregate(needs, docs_pr.event)
     check("draft pull request, every job skipped -> exit 0", code == 0, out)
 
-    # `changes` carries check-draft's `if:` rather than needing it, so the two skip
-    # together. Either one skipping alone means their conditions diverged.
-    needs = build_needs(jobs, docs_pr)
-    for entry in needs.values():
-        entry["result"] = "skipped"
-    needs["changes"] = {"result": "success", "outputs": dict(docs_pr.filters)}
-    code, out = run_aggregate(needs, docs_pr.event)
-    check(
-        "check-draft skipped while changes ran -> exit 1",
-        code == 1 and "conditions diverged" in out,
-        f"exit {code}: {out}",
-    )
-
-    needs = build_needs(jobs, docs_pr)
-    needs["changes"] = {"result": "skipped", "outputs": {}}
-    code, out = run_aggregate(needs, docs_pr.event)
-    check(
-        "check-draft ran while changes skipped -> exit 1",
-        code == 1 and "changes: skipped" in out,
-        f"exit {code}: {out}",
-    )
+    # No event but pull_request has a draft to excuse a skip of `changes`.
+    for event in ("merge_group", "push", "workflow_dispatch"):
+        code, out = run_aggregate(needs, event)
+        check(f"every job skipped on {event} -> exit 1", code == 1 and "changes: skipped" in out, f"exit {code}: {out}")
 
     # The jobs that compile what docs-checks runs may skip only when it passed.
     prose_pr = SCENARIOS["rust-prose-protocol-only, pull_request"]

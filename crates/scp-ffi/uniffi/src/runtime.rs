@@ -9,8 +9,8 @@
 //!
 //! # Per-context UCAN state
 //!
-//! The `ContextManager` does not own UCAN revocation lists or nonce trackers.
-//! Those are validation-layer concerns that live on the `UniffiBridgeInstance`.
+//! The `ContextManager` does not own a bridge's UCAN revocation list, which
+//! lives on the `UniffiBridgeInstance`.
 //! A typed `Arc<DashMap<String, UcanContextState>>` on the instance owns them,
 //! keyed by context ID. This mirrors the NAPI bridge's `UcanContextState`
 //! pattern (see `crates/scp-ffi/napi/src/runtime.rs`).
@@ -44,12 +44,8 @@ use scp_ffi_common::error_codes as codes;
 use std::sync::Arc;
 
 use dashmap::DashMap;
-#[cfg(test)]
-use scp_clock::SystemClock;
 use scp_core::context::builder::ContextEventLogProvider;
 use scp_core::crypto::mls::provider::NodeMlsFactory;
-#[cfg(test)]
-use scp_core::crypto::ucan::nonce::NonceTracker;
 #[cfg(test)]
 use scp_core::crypto::ucan::revoke::RevocationList;
 use scp_core::store::ProtocolRepository;
@@ -1332,7 +1328,7 @@ impl UniffiBridgeInstance {
     /// registry. No-op if the context is already registered, and no-op if
     /// `context_id` carries a release mark.
     ///
-    /// The state is built, and its revocation list and nonce tracker rebuilt
+    /// The state is built, and its revocation list rebuilt
     /// from the durable record, before this call takes the registry entry, so
     /// the storage read never stalls the other keys in that shard. The
     /// release-mark check and the insert then run while this call holds the
@@ -1709,8 +1705,8 @@ impl UniffiBridgeInstance {
         }
     }
 
-    /// Builds the per-context UCAN validation state — the revocation list, the
-    /// nonce tracker, and the event log — for a context.
+    /// Builds the per-context UCAN validation state — the revocation list and
+    /// the event log — for a context.
     ///
     /// Shared by [`Self::ensure_ucan_registered`] (idempotent lazy path) and
     /// [`Self::register_ucan_occupied`] (atomic Welcome-join gate) so both
@@ -1719,7 +1715,7 @@ impl UniffiBridgeInstance {
     ///
     /// The state carries no capability ceiling and no context creator DID.
     ///
-    /// The revocation list and nonce tracker are rebuilt from this instance's
+    /// The revocation list is rebuilt from this instance's
     /// durable store before the state is returned, so a token revoked before
     /// the process restarted is already revoked in the state this returns. Both
     /// registration paths run through here, which is why hydration lives here
@@ -1767,60 +1763,6 @@ impl UniffiBridgeInstance {
         )
         .map_err(to_error)?
         .map_err(to_error)
-    }
-
-    /// Writes the nonce a validation run recorded to this instance's durable
-    /// store, through
-    /// [`scp_ffi_common::ucan_durable_state::persist_recorded_nonce`].
-    ///
-    /// Called after every UCAN-validation pipeline run that can record a
-    /// nonce, because that pipeline is the only writer of nonce state. A nonce
-    /// accepted now is therefore still refused after the bridge instance is
-    /// rebuilt. `recorded` is what the run's nonce adapter reported; when it
-    /// is `None` the run recorded nothing and this writes nothing. Otherwise
-    /// it writes that one nonce's key, and deletes expired nonce keys when the
-    /// record pruned the tracker.
-    ///
-    /// # Errors
-    ///
-    /// Returns `ScpError::Context` if the write fails. The caller propagates
-    /// the failure rather than reporting a validation whose replay record did
-    /// not become durable.
-    pub(crate) fn persist_ucan_nonces_blocking(
-        &self,
-        context_id: &str,
-        recorded: Option<scp_ffi_common::NonceRecorded>,
-    ) -> Result<(), crate::ScpError> {
-        let Some(recorded) = recorded else {
-            return Ok(());
-        };
-        let to_error = |msg: String| crate::ScpError::Context {
-            msg,
-            code: codes::CTX_2023.to_owned(),
-        };
-        // The write runs while this call holds the context's registry entry, so
-        // it reads the tracker entry the run just recorded.
-        self.with_ucan_state(context_id, |state| {
-            scp_ffi_common::ucan_durable_state::block_on_storage(
-                Some(crate::runtime()),
-                self.protocol_repository.persist_ucan_recorded_nonce(
-                    context_id,
-                    &state.nonce_tracker,
-                    recorded,
-                ),
-            )
-        })
-        .ok_or_else(|| to_error(format!("context '{context_id}' not found in UCAN registry")))?
-        .map_err(|e| {
-            to_error(format!(
-                "failed to persist UCAN nonce state for '{context_id}': {e}"
-            ))
-        })?
-        .map_err(|e| {
-            to_error(format!(
-                "failed to persist UCAN nonce state for '{context_id}': {e}"
-            ))
-        })
     }
 
     /// Per-instance equivalent of the module-level `with_ucan_state` free
@@ -2488,7 +2430,6 @@ mod tests {
             "test-ctx".to_owned(),
             UcanContextState {
                 revocation_list: RevocationList::new("test-ctx".to_owned()),
-                nonce_tracker: NonceTracker::new("test-ctx".to_owned(), SystemClock),
                 event_log: EventLog::new("test-ctx".to_owned()),
             },
         );

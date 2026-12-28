@@ -754,6 +754,43 @@ mod tests {
         Ok(())
     }
 
+    /// The RFC 6979 A.2.6 key derives its published public point, and its
+    /// SHA-384 signatures of "sample" and "test" are the published `r` with
+    /// `n - s` for the published `s`, which is above n/2 in both.
+    #[test]
+    fn rfc6979_a26_p384_sha384() -> TestResult {
+        const X: &str = "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba\
+                         9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5";
+        const PUBLIC: &str = "04\
+             ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e\
+             06aae5286b300c64def8f0ea9055866064a254515480bc13\
+             8015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9\
+             f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720";
+        const SAMPLE: &str = "3065023100\
+             94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa7\
+             3d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe46\
+             0230\
+             6610b514ea0e87315e01bf24d9fcec70ecf18bf5e69dbad9\
+             a727ea302393848fb4f04c6cd0423fdc7169525094629eab";
+        const TEST: &str = "3065023100\
+             8203b63d3c853e8d77227fb377bcf7b7b772e97892a80f36\
+             ab775d509d7a5feb0542a7f0812998da8f1dd3ca3cf023db\
+             0230\
+             222f89fbb72bd275bc50ba507c9031b21741f94b7a1649e4\
+             44e71e6edcfe09feeda66eae426701132db096e8860a83ce";
+
+        let mut x = [0u8; SCALAR_LEN];
+        hex::decode_to_slice(X, &mut x)?;
+        let scalar = P384Scalar::from_bytes(&x)?;
+        assert_eq!(hex::encode(scalar.public_key().to_uncompressed()), PUBLIC);
+        for (message, expected) in [("sample", SAMPLE), ("test", TEST)] {
+            let mut digest = [0u8; SCALAR_LEN];
+            digest.copy_from_slice(&Sha384::digest(message));
+            assert_eq!(hex::encode(sign_low_s_der(&scalar, &digest)?), expected);
+        }
+        Ok(())
+    }
+
     /// `ecdh_p384` agrees in both directions and differs for another peer;
     /// `P384Scalar` refuses zero and `n` or more.
     #[test]

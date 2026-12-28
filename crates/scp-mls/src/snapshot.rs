@@ -77,22 +77,27 @@ use crate::provider::is_signer_storage_key;
 /// build produce a byte-compatible encoding.
 ///
 /// Both fields are `Zeroizing`, so a dump wipes its key material when it
-/// drops; `Zeroizing`'s serde impls delegate to the inner value, so the
-/// encoding is that of the plain fields.
+/// drops. The buffers encode as [`stored_bytes`] says.
 #[derive(Serialize, Deserialize)]
 struct ProviderSignerDump {
     /// The raw key-value pairs from the `OpenMLS` `MemoryStorage`. Each pair is
     /// `(key_bytes, value_bytes)`. Includes MLS epoch secrets, HPKE private keys,
     /// and the key schedule; the signer travels only in `signer_bytes`.
+    #[serde(with = "stored_bytes::entries")]
     mls_storage_entries: ProviderStorageEntries,
     /// The MLS signer (`LeafSigner`) in its stored form. The provider storage
     /// holds no signer (`SignerStorageForbidden`), so it travels here.
+    #[serde(with = "stored_bytes::secret")]
     signer_bytes: Zeroizing<Vec<u8>>,
     /// The group's pending leaf signers (`17-persistence-and-storage.md`
     /// §17.9.1), each encoded as `signer_bytes` is. Absent from the encoding
     /// when there are none, so a dump without pending signers encodes as
     /// one written before the field existed; a pending-join dump has none.
-    #[serde(default, skip_serializing_if = "no_pending_signers")]
+    #[serde(
+        default,
+        skip_serializing_if = "no_pending_signers",
+        with = "stored_bytes::secrets"
+    )]
     pending_signer_bytes: PendingSignerBytes,
 }
 
@@ -243,9 +248,125 @@ pub fn decode_signers(
 }
 
 /// The `(key, value)` pairs of an in-memory provider's storage, the form
-/// [`capture_signer_and_storage`] returns them in. Wiped on drop, keys and
-/// values both; encodes as the plain `Vec` it wraps.
+/// [`capture_signer_and_storage`] returns them in.
+///
+/// Wiped on drop, keys and values both. A stored struct encodes it as
+/// [`stored_bytes::entries`] does.
 pub type ProviderStorageEntries = Zeroizing<Vec<(Vec<u8>, Vec<u8>)>>;
+
+/// How a stored struct encodes its byte buffers: each buffer is one
+/// `MessagePack` `bin`, copied whole.
+///
+/// serde encodes a plain `Vec<u8>` as an array of integers, which costs one
+/// call per byte and takes two bytes for every value above 127. Name one of
+/// these modules in `#[serde(with = "...")]` instead. Decoding accepts both
+/// forms, so a blob written as arrays still restores.
+pub mod stored_bytes {
+    /// One secret buffer.
+    pub mod secret {
+        use serde::{Deserializer, Serializer};
+        use zeroize::Zeroizing;
+
+        /// Encodes `bytes` as one `bin`.
+        ///
+        /// # Errors
+        ///
+        /// The serializer's error.
+        pub fn serialize<S: Serializer>(
+            bytes: &Zeroizing<Vec<u8>>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(bytes)
+        }
+
+        /// Decodes a `bin` or an array of integers.
+        ///
+        /// # Errors
+        ///
+        /// The deserializer's error, for any other value.
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Zeroizing<Vec<u8>>, D::Error> {
+            serde_bytes::deserialize(deserializer).map(Zeroizing::new)
+        }
+    }
+
+    /// A list of secret buffers.
+    pub mod secrets {
+        use serde::{Deserialize, Deserializer, Serializer};
+        use serde_bytes::{ByteBuf, Bytes};
+
+        use crate::snapshot::PendingSignerBytes;
+
+        /// Encodes each buffer as one `bin`.
+        ///
+        /// # Errors
+        ///
+        /// The serializer's error.
+        pub fn serialize<S: Serializer>(
+            list: &PendingSignerBytes,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq(list.iter().map(|bytes| Bytes::new(bytes)))
+        }
+
+        /// Decodes a list whose items are each a `bin` or an array of integers.
+        ///
+        /// # Errors
+        ///
+        /// The deserializer's error, for any other value.
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<PendingSignerBytes, D::Error> {
+            let list = Vec::<ByteBuf>::deserialize(deserializer)?;
+            Ok(PendingSignerBytes::new(
+                list.into_iter().map(ByteBuf::into_vec).collect(),
+            ))
+        }
+    }
+
+    /// The `(key, value)` pairs of a provider's storage.
+    pub mod entries {
+        use serde::{Deserialize, Deserializer, Serializer};
+        use serde_bytes::{ByteBuf, Bytes};
+
+        use crate::snapshot::ProviderStorageEntries;
+
+        /// Encodes each key and each value as one `bin`.
+        ///
+        /// # Errors
+        ///
+        /// The serializer's error.
+        pub fn serialize<S: Serializer>(
+            entries: &ProviderStorageEntries,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serializer.collect_seq(
+                entries
+                    .iter()
+                    .map(|(key, value)| (Bytes::new(key), Bytes::new(value))),
+            )
+        }
+
+        /// Decodes pairs whose keys and values are each a `bin` or an array of
+        /// integers.
+        ///
+        /// # Errors
+        ///
+        /// The deserializer's error, for any other value.
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<ProviderStorageEntries, D::Error> {
+            let entries = Vec::<(ByteBuf, ByteBuf)>::deserialize(deserializer)?;
+            Ok(ProviderStorageEntries::new(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key.into_vec(), value.into_vec()))
+                    .collect(),
+            ))
+        }
+    }
+}
 
 /// Captures `signer`'s named `MessagePack` encoding and a clone of
 /// `provider`'s storage entries, returned as `(signer_bytes,
@@ -664,15 +785,16 @@ mod tests {
         assert!(entries.iter().all(|(k, v)| values.get(k) == Some(v)));
     }
 
-    /// The dump's `Zeroizing` fields encode exactly as the plain `Vec` fields
-    /// they replaced, so blobs written before the change still restore and
-    /// blobs written after it still read as the plain layout.
+    /// A dump written with its buffers as arrays of integers still restores, a
+    /// dump written now reads as the plain layout, and its buffers take their
+    /// own length.
     #[test]
-    fn provider_signer_dump_encodes_like_plain_fields() {
+    fn provider_signer_dump_reads_both_byte_forms() {
         #[derive(Serialize, Deserialize)]
         struct Plain {
             mls_storage_entries: Vec<(Vec<u8>, Vec<u8>)>,
             signer_bytes: Vec<u8>,
+            pending_signer_bytes: Vec<Vec<u8>>,
         }
         let (_bundle, signer, provider) = generate_key_package(
             &credential(BOB),
@@ -680,17 +802,38 @@ mod tests {
             &SystemClock,
         )
         .unwrap();
-        let dump = ProviderSignerDump::pre_join(&provider, &signer).unwrap();
+        let mut dump = ProviderSignerDump::pre_join(&provider, &signer).unwrap();
+        dump.pending_signer_bytes = Zeroizing::new(vec![vec![0xFF; 300], vec![7]]);
         let plain = Plain {
             mls_storage_entries: dump.mls_storage_entries.to_vec(),
             signer_bytes: dump.signer_bytes.to_vec(),
+            pending_signer_bytes: dump.pending_signer_bytes.to_vec(),
         };
-        let wiping = rmp_serde::to_vec_named(&dump).unwrap();
-        assert_eq!(wiping, rmp_serde::to_vec_named(&plain).unwrap());
-        let back: ProviderSignerDump =
-            rmp_serde::from_slice(&rmp_serde::to_vec_named(&plain).unwrap()).unwrap();
-        assert_eq!(*back.signer_bytes, plain.signer_bytes);
-        assert_eq!(*back.mls_storage_entries, plain.mls_storage_entries);
+        let arrays = rmp_serde::to_vec_named(&plain).unwrap();
+        let written = rmp_serde::to_vec_named(&dump).unwrap();
+        let payload: usize = plain
+            .mls_storage_entries
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .chain(plain.pending_signer_bytes.iter().map(Vec::len))
+            .sum::<usize>()
+            + plain.signer_bytes.len();
+        // At most a 5-byte header for each buffer, and the field names.
+        let headers = 5 * (2 * plain.mls_storage_entries.len() + 3) + 100;
+        assert!(written.len() <= payload + headers);
+        for blob in [&arrays, &written] {
+            let back: ProviderSignerDump = rmp_serde::from_slice(blob).unwrap();
+            assert_eq!(*back.signer_bytes, plain.signer_bytes);
+            assert_eq!(*back.mls_storage_entries, plain.mls_storage_entries);
+            assert_eq!(*back.pending_signer_bytes, plain.pending_signer_bytes);
+        }
+        let read_as_plain: Plain = rmp_serde::from_slice(&written).unwrap();
+        assert_eq!(read_as_plain.signer_bytes, plain.signer_bytes);
+        assert_eq!(read_as_plain.mls_storage_entries, plain.mls_storage_entries);
+        assert_eq!(
+            read_as_plain.pending_signer_bytes,
+            plain.pending_signer_bytes
+        );
     }
 
     /// A storage key under openmls's signature-key-pair label, as

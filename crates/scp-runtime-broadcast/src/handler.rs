@@ -249,25 +249,27 @@ async fn handle_subscribe_broadcast(
         Err(_elapsed) => {
             // The timeout dropped a gated admission's persist, and the drop
             // ran its compensation, so memory lists no subscriber. A write the
-            // storage backend took before the drop can still land and list
-            // it; persisting the compensated state overwrites that write, so a
-            // restore after a crash does not bring the subscriber back.
-            let repersist = cell.commit_class_s_keep(deps, &context_id, |_| Ok(()));
-            match tokio::time::timeout(HANDLER_TIMEOUT, repersist).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::warn!(
-                    context_id = %context_id,
-                    error = %e,
-                    "subscribe: persisting the state of a timed-out admission failed"
-                ),
-                Err(_) => tracing::warn!(
-                    context_id = %context_id,
-                    "subscribe: persisting the state of a timed-out admission timed out"
-                ),
-            }
-            let err = ContextError::TransportTimeout(format!(
-                "subscribe_broadcast exceeded {HANDLER_TIMEOUT:?} budget for context {context_id}"
-            ));
+            // persist started keeps running in the actor's one snapshot writer
+            // and lists the subscriber; this write takes the next turn
+            // (`ActorDeps::snapshot_writer`) and stores the compensated state, so
+            // the stored snapshot a restore reads lists no subscriber. When
+            // this write does not land, the refusal says so.
+            let compensated = tokio::time::timeout(
+                HANDLER_TIMEOUT,
+                cell.commit_class_s_keep(deps, &context_id, |_| Ok(())),
+            )
+            .await;
+            let err = match compensated {
+                Ok(Ok(())) => ContextError::TransportTimeout(format!(
+                    "subscribe_broadcast exceeded {HANDLER_TIMEOUT:?} budget for context {context_id}"
+                )),
+                Ok(Err(e)) => e,
+                Err(_) => ContextError::PersistenceFailed(format!(
+                    "subscribe_broadcast exceeded {HANDLER_TIMEOUT:?} budget for context \
+                     {context_id}, and the state without the subscriber was not persisted \
+                     within another {HANDLER_TIMEOUT:?}"
+                )),
+            };
             let sketch = outcome_error_sketch(&err);
             (Outcome::err_mutated(sketch), Err(err))
         }
@@ -712,15 +714,17 @@ mod tests {
     }
 
     /// A context persistence whose writes fail while `fail_writes` is set,
-    /// and never complete while `hang_writes` is set. While `land_then_hang`
-    /// is set, the next write lands in `stored` and then never completes, as
-    /// a backend that took a write before its caller dropped the future.
+    /// and wait while `hang_writes` is set. While `land_late` is set, the next
+    /// write finishes one and a half handler budgets after it starts, as a
+    /// backend that took a write before its caller dropped the future; when
+    /// `fail_after_late_write` is set, every write after that one fails.
     /// Every write that succeeds lands in `stored`.
     #[derive(Default)]
     struct TestPersistence {
         fail_writes: Arc<std::sync::atomic::AtomicBool>,
         hang_writes: Arc<std::sync::atomic::AtomicBool>,
-        land_then_hang: Arc<std::sync::atomic::AtomicBool>,
+        land_late: Arc<std::sync::atomic::AtomicBool>,
+        fail_after_late_write: Arc<std::sync::atomic::AtomicBool>,
         stored: Arc<std::sync::RwLock<Option<scp_runtime_core::context::state::ContextSnapshot>>>,
     }
     impl TestPersistence {
@@ -738,12 +742,16 @@ mod tests {
             _: &str,
             snapshot: &scp_runtime_core::context::state::ContextSnapshot,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            if self.land_then_hang.swap(false, Ordering::SeqCst) {
+            if self.land_late.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(HANDLER_TIMEOUT * 3 / 2).await;
                 self.store(snapshot);
-                std::future::pending::<()>().await;
+                if self.fail_after_late_write.load(Ordering::SeqCst) {
+                    self.fail_writes.store(true, Ordering::SeqCst);
+                }
+                return Ok(());
             }
-            if self.hang_writes.load(Ordering::SeqCst) {
-                std::future::pending::<()>().await;
+            while self.hang_writes.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             if self.fail_writes.load(Ordering::SeqCst) {
                 return Err("injected context persist failure".into());
@@ -812,23 +820,27 @@ mod tests {
         (deps, fail_writes)
     }
 
-    /// [`build_deps`] over a persistence whose writes hang while the returned
-    /// flag is set.
-    /// Deps whose persistence lands the next write and then hangs while the
-    /// returned flag is set, plus the stored snapshot.
-    async fn build_deps_with_late_landing_write() -> (
+    /// Deps whose persistence finishes its next write late, plus the stored
+    /// snapshot; with `then_fail`, every write after that one fails.
+    async fn build_deps_with_late_landing_write(
+        then_fail: bool,
+    ) -> (
         ActorDeps,
-        Arc<std::sync::atomic::AtomicBool>,
         Arc<std::sync::RwLock<Option<scp_runtime_core::context::state::ContextSnapshot>>>,
     ) {
         let persistence = TestPersistence::default();
-        let land_then_hang = Arc::clone(&persistence.land_then_hang);
+        persistence.land_late.store(true, Ordering::SeqCst);
+        persistence
+            .fail_after_late_write
+            .store(then_fail, Ordering::SeqCst);
         let stored = Arc::clone(&persistence.stored);
         let (_supervisor, deps, _appended, _recorded) =
             build_supervisor_and_deps_over(persistence).await;
-        (deps, land_then_hang, stored)
+        (deps, stored)
     }
 
+    /// [`build_deps`] over a persistence whose writes wait while the returned
+    /// flag is set.
     async fn build_deps_with_persist_hang() -> (ActorDeps, Arc<std::sync::atomic::AtomicBool>) {
         let persistence = TestPersistence::default();
         let hang_writes = Arc::clone(&persistence.hang_writes);
@@ -1158,6 +1170,283 @@ mod tests {
         ));
     }
 
+    /// The presentation a bridge gate sends the context actor for `ucan`,
+    /// resolving [`CREATOR_DID`] to [`creator_key`].
+    fn bridge_presentation(
+        ctx_hex: &str,
+        ucan: UcanToken,
+    ) -> scp_runtime_core::context::actor::ucan_gate::UcanPresentation {
+        let keys = std::collections::HashMap::from([(
+            CREATOR_DID.to_owned(),
+            creator_key().verifying_key().to_bytes(),
+        )]);
+        scp_runtime_core::context::actor::ucan_gate::UcanPresentation {
+            context_id: ctx_hex.to_owned(),
+            token: ucan,
+            required: format!("scp:ctx:{ctx_hex}/messages:read")
+                .parse()
+                .expect("a capability URI"),
+            presenting_agent_did: SUBSCRIBER_DID.to_owned(),
+            proofs: std::collections::HashMap::new(),
+            did_resolver: Arc::new(
+                scp_protocol::crypto::ucan::validate::InMemoryDidResolver::from_keys(keys),
+            ),
+            revocation_list: scp_protocol::crypto::ucan::revoke::RevocationList::new(
+                ctx_hex.to_owned(),
+            ),
+        }
+    }
+
+    /// A grant a bridge gate presented to the context's actor is refused at
+    /// gated admission: both gates consult and write the context's one UCAN
+    /// nonce record (spec 07 §7.2.1).
+    #[tokio::test]
+    async fn a_grant_presented_at_a_bridge_gate_is_refused_at_admission() {
+        let (deps, _appends) = build_deps().await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        scp_runtime_governance::testing_access::present_ucan(
+            &mut cell,
+            &deps,
+            bridge_presentation(&ctx_hex, ucan.clone()),
+        )
+        .await
+        .expect("the first presentation of a fresh grant passes");
+
+        let result = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan)).await;
+
+        assert!(
+            matches!(&result, Err(ContextError::PermissionDenied(m)) if m.contains("nonce reused")),
+            "admission refuses a grant a bridge gate spent, got: {result:?}"
+        );
+        assert!(!crate::helpers::is_broadcast_subscriber(
+            &mut cell,
+            SUBSCRIBER_DID
+        ));
+    }
+
+    /// A grant gated admission spent is refused at a bridge gate, and a
+    /// read-only evaluation reports its nonce spent without recording it.
+    #[tokio::test]
+    async fn a_grant_spent_at_admission_is_refused_at_a_bridge_gate() {
+        let (deps, _appends) = build_deps().await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan.clone()))
+            .await
+            .expect("first admission");
+
+        let p = bridge_presentation(&ctx_hex, ucan.clone());
+        let evaluation = scp_runtime_governance::testing_access::evaluate_ucan_in_context(
+            &cell,
+            &deps,
+            scp_runtime_core::context::actor::ucan_gate::UcanEvaluation {
+                context_id: p.context_id,
+                token: p.token,
+                required: Some(p.required),
+                presenting_agent_did: p.presenting_agent_did,
+                proofs: p.proofs,
+                did_resolver: p.did_resolver,
+                revocation_list: p.revocation_list,
+            },
+        )
+        .expect("the context is active");
+        assert!(
+            evaluation.signatures_valid && !evaluation.nonce_valid,
+            "the evaluation sees the spent nonce: {evaluation:?}"
+        );
+
+        let refused = scp_runtime_governance::testing_access::present_ucan(
+            &mut cell,
+            &deps,
+            bridge_presentation(&ctx_hex, ucan),
+        )
+        .await;
+
+        assert!(
+            matches!(
+                &refused,
+                Err(
+                    scp_runtime_core::context::actor::ucan_gate::UcanGateRefusal::Ucan(
+                        scp_protocol::crypto::ucan::UcanError::NonceReused(_)
+                    )
+                )
+            ),
+            "a bridge gate refuses a grant admission spent, got: {refused:?}"
+        );
+    }
+
+    /// A presentation that step 9 records persists the record before the gate
+    /// answers, so the stored snapshot already refuses the grant.
+    #[tokio::test]
+    async fn a_presentation_persists_its_nonce_before_it_answers() {
+        let persistence = TestPersistence::default();
+        let stored = Arc::clone(&persistence.stored);
+        let (_supervisor, deps, _appended, _recorded) =
+            build_supervisor_and_deps_over(persistence).await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        let nnc = ucan.payload.nnc.clone();
+
+        scp_runtime_governance::testing_access::present_ucan(
+            &mut cell,
+            &deps,
+            bridge_presentation(&ctx_hex, ucan),
+        )
+        .await
+        .expect("a fresh grant passes");
+
+        let snapshot = stored
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the presentation wrote a snapshot");
+        assert!(
+            snapshot.ucan_nonce_tracker_state.contains_key(&nnc),
+            "the stored snapshot holds the presented nonce"
+        );
+    }
+
+    /// A clock that reads `base` for its first `jump_at` reads and
+    /// `base + 400` (past the 300 s nonce freshness window) after.
+    struct JumpingClock {
+        base: u64,
+        reads: AtomicUsize,
+        jump_at: AtomicUsize,
+    }
+
+    impl scp_clock::Clock for JumpingClock {
+        fn now_secs(&self) -> u64 {
+            if self.reads.fetch_add(1, Ordering::SeqCst) >= self.jump_at.load(Ordering::SeqCst) {
+                self.base + 400
+            } else {
+                self.base
+            }
+        }
+
+        fn now_millis(&self) -> u64 {
+            self.now_secs() * 1000
+        }
+    }
+
+    /// A nonce that ages past the freshness window after step 9 recorded it
+    /// is still persisted: the gate reads "recorded" from the tracker's own
+    /// entry, not from a re-run of the replay check, which would now refuse
+    /// the nonce as too old.
+    #[tokio::test]
+    async fn a_nonce_that_ages_after_its_record_is_still_persisted() {
+        let persistence = TestPersistence::default();
+        let stored = Arc::clone(&persistence.stored);
+        let (_supervisor, deps, _appended, _recorded) =
+            build_supervisor_and_deps_over(persistence).await;
+        let (mut state, ctx_hex) =
+            build_broadcast_state_with_authors(BroadcastAdmission::Gated, &[]);
+        let clock = Arc::new(JumpingClock {
+            base: scp_clock::Clock::now_secs(&scp_clock::SystemClock),
+            reads: AtomicUsize::new(0),
+            jump_at: AtomicUsize::new(usize::MAX),
+        });
+        state.governance_mut().class_s.ucan_nonce_tracker =
+            scp_protocol::crypto::ucan::nonce::NonceTracker::new(
+                ctx_hex.clone(),
+                Arc::clone(&clock) as Arc<dyn scp_clock::Clock>,
+            );
+        let mut cell = ClassSCell::new_for_test(state);
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        let nnc = ucan.payload.nnc.clone();
+        // Step 9's check-and-record reads the tracker's clock three times
+        // (the check, the record's re-check, the record's timestamp); every
+        // later read is past the window.
+        clock
+            .jump_at
+            .store(clock.reads.load(Ordering::SeqCst) + 3, Ordering::SeqCst);
+
+        scp_runtime_governance::testing_access::present_ucan(
+            &mut cell,
+            &deps,
+            bridge_presentation(&ctx_hex, ucan),
+        )
+        .await
+        .expect("the grant was fresh when step 9 recorded it");
+
+        let snapshot = stored
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the presentation wrote a snapshot");
+        assert!(
+            snapshot.ucan_nonce_tracker_state.contains_key(&nnc),
+            "the stored snapshot holds the nonce step 9 recorded"
+        );
+    }
+
+    /// A write a predecessor actor started cannot land after a write of its
+    /// successor for the same context: every actor's deps share the
+    /// Supervisor's one snapshot writer, which gives the context one write
+    /// turn. The predecessor's write takes 1.5 handler budgets at the backend
+    /// and its caller goes away; the successor then records a nonce and
+    /// writes at once. Without the shared turn the stale write would land last
+    /// and the stored snapshot would lose the nonce.
+    #[tokio::test]
+    async fn a_predecessor_actors_write_lands_before_its_successors_write() {
+        let persistence = TestPersistence::default();
+        let stored = Arc::clone(&persistence.stored);
+        let land_late = Arc::clone(&persistence.land_late);
+        let (supervisor, predecessor, _appended, _recorded) =
+            build_supervisor_and_deps_over(persistence).await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+
+        land_late.store(true, Ordering::SeqCst);
+        let held = {
+            let deps = predecessor.clone_for_spawn();
+            let snapshot =
+                Box::new(scp_runtime_core::context::snapshot::build_snapshot_from_state(&cell));
+            let ctx_hex = ctx_hex.clone();
+            tokio::spawn(async move {
+                scp_runtime_core::context::snapshot::SnapshotWriter::write(
+                    &deps, &ctx_hex, snapshot,
+                )
+                .await
+            })
+        };
+        // Let the write take its turn and reach the backend, then end the
+        // predecessor: its caller and its deps go away.
+        while land_late.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        held.abort();
+        drop(predecessor);
+
+        let successor = supervisor
+            .build_actor_deps_loaded(&DID("did:example:broadcast-actor".to_owned()))
+            .await
+            .expect("build_actor_deps");
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+        let nnc = ucan.payload.nnc.clone();
+        scp_runtime_governance::testing_access::present_ucan(
+            &mut cell,
+            &successor,
+            bridge_presentation(&ctx_hex, ucan),
+        )
+        .await
+        .expect("the successor's presentation passes");
+
+        let snapshot = stored
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("both writes landed");
+        assert!(
+            snapshot.ucan_nonce_tracker_state.contains_key(&nnc),
+            "the stored snapshot is the successor's, holding its nonce"
+        );
+        assert_eq!(
+            successor.snapshot_writer.contexts_in_turn(),
+            0,
+            "a drained turn leaves the writer's registry"
+        );
+    }
+
     /// A subscriber that unsubscribes and presents a new grant is admitted.
     #[tokio::test]
     async fn gated_resubscribe_with_a_new_token_succeeds() {
@@ -1249,17 +1538,16 @@ mod tests {
         );
     }
 
-    /// A write the storage backend took before the handler's timeout dropped
-    /// the admission's persist lists the subscriber; the handler then
-    /// persists the compensated state, so the stored snapshot a restore reads
-    /// lists no subscriber.
+    /// The admission's write lands after the handler's timeout dropped its
+    /// persist and listed the subscriber; the handler waits for that write and
+    /// then persists the compensated state, so the stored snapshot a restore
+    /// reads lists no subscriber.
     #[tokio::test(start_paused = true)]
-    async fn gated_subscribe_timed_out_after_the_write_landed_stores_no_subscriber() {
-        let (deps, land_then_hang, stored) = build_deps_with_late_landing_write().await;
+    async fn gated_subscribe_timed_out_before_a_late_write_stores_no_subscriber() {
+        let (deps, stored) = build_deps_with_late_landing_write(false).await;
         let (mut cell, ctx_hex) = build_gated_cell();
         let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
 
-        land_then_hang.store(true, Ordering::SeqCst);
         let result = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan)).await;
         assert!(
             matches!(result, Err(ContextError::TransportTimeout(_))),
@@ -1273,18 +1561,39 @@ mod tests {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-            .expect("the landed write and the persist after it each stored a snapshot");
+            .expect("the late write and the persist after it each stored a snapshot");
         let roster = stored
             .broadcast
             .expect("a broadcast context stores its roster");
         assert!(
             !roster.subscribers.contains_key(SUBSCRIBER_DID),
-            "the stored snapshot lists no subscriber of a timed-out admission"
+            "the compensated write lands after the late one, so the stored snapshot \
+             lists no subscriber"
         );
     }
 
-    /// A persist that outlasts the handler's timeout answers the admission
-    /// with `TransportTimeout`, and the timeout's drop of the persist runs the
+    /// When the compensated state cannot be persisted after a timed-out
+    /// admission, the handler answers `PersistenceFailed`, not a bare timeout.
+    #[tokio::test(start_paused = true)]
+    async fn gated_subscribe_timed_out_whose_compensation_fails_to_persist_says_so() {
+        let (deps, _stored) = build_deps_with_late_landing_write(true).await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+
+        let result = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan)).await;
+        assert!(
+            matches!(&result, Err(ContextError::PersistenceFailed(m)) if m.contains("injected")),
+            "a failed persist of the compensated state is the answer, got: {result:?}"
+        );
+        assert!(
+            !crate::helpers::is_broadcast_subscriber(&mut cell, SUBSCRIBER_DID),
+            "the timed-out admission leaves no registry entry"
+        );
+    }
+
+    /// A persist that outlasts the handler's timeout, behind which the
+    /// compensated state cannot be written either, answers the admission with
+    /// `PersistenceFailed`, and the timeout's drop of the persist runs the
     /// compensation: the registry does not list the subscriber, and the nonce
     /// record is kept, so the grant is not admitted again.
     #[tokio::test(start_paused = true)]
@@ -1297,8 +1606,9 @@ mod tests {
         hang_writes.store(true, Ordering::SeqCst);
         let result = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan.clone())).await;
         assert!(
-            matches!(result, Err(ContextError::TransportTimeout(_))),
-            "a persist past the handler budget answers a timeout, got: {result:?}"
+            matches!(&result, Err(ContextError::PersistenceFailed(m)) if m.contains("not persisted")),
+            "a persist past the handler budget, whose compensation cannot be persisted \
+             behind it, says so, got: {result:?}"
         );
         assert!(
             !crate::helpers::is_broadcast_subscriber(&mut cell, SUBSCRIBER_DID),

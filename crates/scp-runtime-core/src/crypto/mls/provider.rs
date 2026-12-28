@@ -101,9 +101,8 @@ scp_runtime_types::pub_under_testing! {
     /// export or restore path, early returns included. Buffers that serde
     /// allocates and frees while decoding the blob are wiped as they are freed by
     /// the wiping global allocator every shipped artifact installs (security model
-    /// spec §9.15, freed heap memory). `Zeroizing`'s
-    /// serde impls delegate to the inner value, so the encoding is that of the
-    /// plain fields.
+    /// spec §9.15, freed heap memory). The storage entries and signers encode as
+    /// [`scp_mls::snapshot::stored_bytes`] says.
     ///
     /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
     // ADR-049 PR-7 (crypto-state move, prep A): visibility elevated from private to
@@ -119,6 +118,7 @@ scp_runtime_types::pub_under_testing! {
     pub(crate) struct MlsCryptoSnapshot {
         /// The raw key-value pairs from the `OpenMLS` `MemoryStorage`.
         /// Each pair is `(key_bytes, value_bytes)`.
+        #[serde(with = "scp_mls::snapshot::stored_bytes::entries")]
         pub(crate) mls_storage_entries: scp_mls::snapshot::ProviderStorageEntries,
         /// The local member's AES-256 sender key (32 bytes).
         pub(crate) local_sender_key: SenderKey,
@@ -163,6 +163,7 @@ scp_runtime_types::pub_under_testing! {
         pub(crate) member_wrapping_keys: Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)>,
         /// The MLS leaf signer ([`scp_mls::LeafSigner`]) serialized via serde
         /// to bytes, its seed and its public key.
+        #[serde(with = "scp_mls::snapshot::stored_bytes::secret")]
         pub(crate) signer_bytes: Zeroizing<Vec<u8>>,
         /// The group's pending leaf signers (§17.9.1), each encoded as
         /// `signer_bytes` is, beside the signer and under the same protection:
@@ -170,6 +171,7 @@ scp_runtime_types::pub_under_testing! {
         /// the `Storage` backend encrypts at rest (§17.5). Required: a restore
         /// that dropped them would leave a pending own Commit or Update with no
         /// key to sign under after it merges.
+        #[serde(with = "scp_mls::snapshot::stored_bytes::secrets")]
         pub(crate) pending_signer_bytes: scp_mls::snapshot::PendingSignerBytes,
         /// The MLS group ID bytes. Required to call `MlsGroup::load` on restore.
         pub(crate) group_id: Vec<u8>,
@@ -3053,6 +3055,45 @@ mod tests {
         assert_eq!(owned.mls_group.epoch().unwrap(), epoch);
         assert!(owned.mls_group.inner().unwrap().pending_commit().is_some());
         assert_eq!(stored_signer(&owned.mls_group), (old_key, 0));
+    }
+
+    /// Rewrites every `bin` in `value` as an array of integers, the form
+    /// snapshots stored their buffers in before `stored_bytes`.
+    fn bins_to_arrays(value: &mut rmpv::Value) {
+        match value {
+            rmpv::Value::Binary(bytes) => {
+                *value = rmpv::Value::Array(bytes.iter().map(|b| (*b).into()).collect());
+            }
+            rmpv::Value::Array(items) => items.iter_mut().for_each(bins_to_arrays),
+            rmpv::Value::Map(fields) => fields.iter_mut().for_each(|(_, v)| bins_to_arrays(v)),
+            _ => {}
+        }
+    }
+
+    /// A native snapshot stored with its buffers as arrays of integers restores
+    /// the same group, signer and pending signers as one stored now.
+    #[tokio::test]
+    async fn native_snapshot_stored_as_integer_arrays_restores() {
+        let ctx_id = make_context_id();
+        let (state, _path_key) = context_with_pending_path_commit(&ctx_id).await;
+        let exported = state.export_crypto_state(Vec::new(), Vec::new()).unwrap();
+        let mut value: rmpv::Value = rmp_serde::from_slice(&exported).unwrap();
+        bins_to_arrays(&mut value);
+        let arrays = rmp_serde::to_vec_named(&value).unwrap();
+        assert!(arrays.len() > exported.len());
+
+        let (now, _) = NodeMlsFactory::build_restored_owned(&ctx_id, &exported).unwrap();
+        let (old, _) = NodeMlsFactory::build_restored_owned(&ctx_id, &arrays).unwrap();
+        assert_eq!(
+            old.mls_group.epoch().unwrap(),
+            now.mls_group.epoch().unwrap()
+        );
+        assert_eq!(stored_signer(&old.mls_group), stored_signer(&now.mls_group));
+        assert!(old.mls_group.inner().unwrap().pending_commit().is_some());
+        let storage = |group: &scp_mls::group::ScpMlsGroup| {
+            group.provider().storage().values().read().unwrap().clone()
+        };
+        assert_eq!(storage(&old.mls_group), storage(&now.mls_group));
     }
 
     /// A native snapshot without the `pending_signer_bytes` field does not

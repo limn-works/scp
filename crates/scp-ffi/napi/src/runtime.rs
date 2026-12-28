@@ -41,8 +41,6 @@ use scp_core::context::persistence::ContextPersistence;
 use scp_core::context::roles::ContextRoleState;
 use scp_core::context::state::ContextSnapshot;
 #[cfg(test)]
-use scp_core::crypto::ucan::nonce::NonceTracker;
-#[cfg(test)]
 use scp_core::crypto::ucan::revoke::RevocationList;
 use scp_core::store::ProtocolRepository;
 #[cfg(test)]
@@ -255,7 +253,7 @@ pub struct NapiBridgeInstance {
     /// Bridge-agnostic core state.
     pub(crate) core: CoreFields,
 
-    /// Per-context UCAN validation state (revocation lists, nonce trackers,
+    /// Per-context UCAN validation state (revocation lists,
     /// outlet registries, outlet handlers, session stores).
     ///
     /// Previously stored type-erased in `CoreFields::ucan_registry`. Post
@@ -957,7 +955,7 @@ pub fn supervisor(
 /// [`supervisor`] with the refusal kept as the typed [`ScpNapiError`], so a
 /// caller that returns `ScpNapiError` passes the `SCP-CTX-2000` refusal on
 /// as built instead of re-wrapping the rendered `napi::Error` text.
-fn typed_supervisor(
+pub(crate) fn typed_supervisor(
     bi: &NapiBridgeInstance,
 ) -> Result<&Arc<scp_core::context::supervisor::Supervisor>, ScpNapiError> {
     // Suspended: return error (recoverable — caller should resume()).
@@ -1823,8 +1821,8 @@ where
 // ---------------------------------------------------------------------------
 // Per-context UCAN state — retained for the UCAN validation pipeline
 //
-// The ContextManager does not own UCAN revocation lists or nonce trackers.
-// Those are validation-layer concerns that live in the bridge. We keep a
+// The ContextManager does not own a bridge's UCAN revocation list, which
+// lives in the bridge. We keep a
 // lightweight registry for them, keyed by context ID.
 // ---------------------------------------------------------------------------
 
@@ -1865,7 +1863,7 @@ pub(crate) fn ucan_registry(bi: &NapiBridgeInstance) -> &DashMap<String, UcanCon
 /// `user_ceiling` reaches this function for that grammar check alone. The state
 /// this function builds stores no role state, no ceiling, and no creator DID.
 ///
-/// The revocation list and nonce tracker are rebuilt from this instance's
+/// The revocation list is rebuilt from this instance's
 /// durable store before the state is returned (see
 /// [`load_ucan_state_blocking`]), so a token revoked before the process
 /// restarted is already revoked in the state this function hands back. Both
@@ -1961,47 +1959,6 @@ fn durable_state_error<'a>(
         message: format!("failed to {action} for '{context_id}': {e}"),
         code: codes::CTX_2023.to_owned(),
     }
-}
-
-/// Writes the nonce a validation run recorded to this instance's durable
-/// store, through
-/// [`scp_ffi_common::ucan_durable_state::persist_recorded_nonce`].
-///
-/// Called after every UCAN-validation pipeline run that can record a nonce,
-/// because that pipeline is the only writer of nonce state. A nonce accepted
-/// now is therefore still refused after the bridge instance is rebuilt.
-/// `recorded` is what the run's nonce adapter reported; when it is `None` the
-/// run recorded nothing and this writes nothing. Otherwise it writes that one
-/// nonce's key, and deletes expired nonce keys when the record pruned the
-/// tracker. The write runs while this call holds the context's registry entry,
-/// so it reads the tracker entry the run just recorded.
-///
-/// # Errors
-///
-/// Returns `ScpNapiError::Context` if the context holds no UCAN state on this
-/// instance or the write fails. The caller propagates the failure rather than
-/// reporting a validation whose replay record did not become durable.
-pub(crate) fn persist_ucan_nonces_blocking(
-    bi: &NapiBridgeInstance,
-    context_id: &str,
-    recorded: Option<scp_ffi_common::NonceRecorded>,
-) -> Result<(), ScpNapiError> {
-    let Some(recorded) = recorded else {
-        return Ok(());
-    };
-    let to_error = durable_state_error("persist UCAN nonce state", context_id);
-    with_context(bi, context_id, |rt| {
-        scp_ffi_common::ucan_durable_state::block_on_storage(
-            Some(crate::runtime()),
-            protocol_repository(bi).persist_ucan_recorded_nonce(
-                context_id,
-                &rt.core.nonce_tracker,
-                recorded,
-            ),
-        )
-        .map_err(to_error)?
-        .map_err(to_error)
-    })
 }
 
 /// Eagerly registers per-context FFI (UCAN validation) state for a
@@ -2287,7 +2244,7 @@ fn readmit_ticketed(bi: &NapiBridgeInstance, ticket: &ReleaseTicket) {
 /// taken after the mark went in, reports `Active`, this removes nothing, runs
 /// nothing, returns `false`, and settles this call's close, clearing the mark
 /// once no unsettled close remains on it, so the readmitted context keeps its
-/// revocation list, nonce tracker, outlets, and sessions. On any other
+/// revocation list, outlets, and sessions. On any other
 /// answer, a failed read included, it runs [`remove_context_while_released`]
 /// with `teardown` and returns its result: `true` when the mark stood under
 /// the generation this call set or joined, so the state was removed and
@@ -2800,7 +2757,6 @@ pub fn register_test_context(bi: &NapiBridgeInstance, context_id: &str) {
         core: scp_ffi_common::bridge_runtime::UcanContextStateCore {
             event_log: EventLog::new(context_id.to_owned()),
             revocation_list: RevocationList::new(context_id.to_owned()),
-            nonce_tracker: NonceTracker::new(context_id.to_owned(), SystemClock),
         },
         outlet_registry: OutletRegistry::new(),
         outlet_handlers: HashMap::new(),

@@ -202,18 +202,23 @@ hkdf = "0.12"
 # `default-features = false` drops `pem`/`std`, so pkcs8 and PEM stay out;
 # `alloc` is the only std-adjacent feature. 0.14 is the RustCrypto generation
 # whose crypto-bigint (0.7.6 or later) clears RUSTSEC-2026-0387, and the one the
-# pinned openmls uses. Its own `getrandom` feature stays off: scp-crypto draws
-# from a caller-supplied rand_core 0.6 source. getrandom 0.2 still reaches the
-# wasm32 graph through rand_core 0.6's `getrandom` feature, which rand 0.8 and
-# aes-gcm 0.10 (via crypto-common 0.1) enable, so it needs the `js` backend there.
-p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh", "arithmetic", "alloc"] }
+# pinned openmls uses. scp-crypto draws from a caller-supplied rand_core 0.6
+# source, never from its `getrandom` feature. `precomputed-tables` multiplies the
+# generator by a table built on first use, in constant time as without it.
+# getrandom 0.2 still reaches the wasm32 graph through rand_core 0.6's `getrandom`
+# feature, which rand 0.8 and aes-gcm 0.10 (via crypto-common 0.1) enable, so it
+# needs the `js` backend there.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh", "arithmetic", "alloc", "precomputed-tables"] }
 # P-384 (§9.3.1 check 3, §9.5), confined to scp-crypto by deny.toml: verification
 # of Apple's App Attest issuer signatures, the ECDSA part of the composite
 # signature, and the ECDH part of the MLKEM1024-P384 KEM. P-384 now signs and
 # agrees keys. The same 0.14 generation as p256, already in the graph through
 # hpke-rs-rust-crypto and openmls_basic_credential. `ecdsa` enables the curve arithmetic and
 # ECDSA; `ecdh` the Diffie-Hellman the KEM's group part runs.
-p384 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh"] }
+# `precomputed-tables` is as for p256: a test that mints key packages spent 35% of
+# its instructions multiplying this generator, 13% with the table. `std` gives the
+# tables of both curves their `LazyLock`.
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh", "precomputed-tables", "std"] }
 # ML-DSA-87 (FIPS 204), the post-quantum part of the composite signature
 # `id-MLDSA87-ECDSA-P384-SHA512` (§9.5, ADR-073 decision 12), confined to
 # scp-crypto by deny.toml. `zeroize` wipes the signing keys on drop; `rand_core`

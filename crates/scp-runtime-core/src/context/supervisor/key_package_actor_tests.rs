@@ -3732,10 +3732,10 @@ async fn send_reply_await_is_bounded_when_actor_never_replies() {
     );
 }
 
-/// A KeyPackage record's `Zeroizing` signer-state encodes as the plain
-/// `Vec<u8>` field it replaced, so stored records still decode.
+/// A KeyPackage record written with its buffers as arrays of integers still
+/// decodes, and one written now takes each buffer's own length.
 #[test]
-fn kp_record_encodes_like_plain_fields() {
+fn kp_record_reads_both_byte_forms() {
     #[derive(serde::Serialize)]
     struct Plain {
         public_bytes: Vec<u8>,
@@ -3743,19 +3743,24 @@ fn kp_record_encodes_like_plain_fields() {
         attested_by: [u8; 32],
     }
     let record = super::PersistedKeyPackage {
-        public_bytes: vec![0x11; 200],
-        signer_state: zeroize::Zeroizing::new(vec![0x5A; 300]),
+        public_bytes: vec![0xF1; 300],
+        signer_state: zeroize::Zeroizing::new(vec![0xAA; 300]),
         attested_by: [0x22; 32],
     };
     let plain = Plain {
-        public_bytes: vec![0x11; 200],
-        signer_state: vec![0x5A; 300],
-        attested_by: [0x22; 32],
+        public_bytes: record.public_bytes.clone(),
+        signer_state: record.signer_state.to_vec(),
+        attested_by: record.attested_by,
     };
-    assert_eq!(
-        rmp_serde::to_vec_named(&record).unwrap(),
-        rmp_serde::to_vec_named(&plain).unwrap()
-    );
+    let arrays = rmp_serde::to_vec_named(&plain).unwrap();
+    let written = rmp_serde::to_vec_named(&record).unwrap();
+    assert_eq!(arrays.len(), written.len() + 300 + 300);
+    for bytes in [arrays, written] {
+        let back: super::PersistedKeyPackage = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(back.public_bytes, record.public_bytes);
+        assert_eq!(*back.signer_state, *record.signer_state);
+        assert_eq!(back.attested_by, record.attested_by);
+    }
 }
 
 /// Spec 09 §9.7.1 and §9.16.1: every `KeyPackage` the store actor mints on

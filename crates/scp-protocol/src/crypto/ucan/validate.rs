@@ -750,13 +750,15 @@ fn parse_granted_caps(token: &UcanToken) -> Result<Vec<CapabilityUri>, UcanError
 /// DID resolution, the step-9 replay defense, revocation checking, proof
 /// resolution, capability ceiling, context creator DID, and presenting agent
 /// DID.
-pub struct ValidationContext<'a, D, R, P, S: BuildHasher> {
+pub struct ValidationContext<'a, D, R, P, S: BuildHasher, Rp = ReplayDefense<'a>> {
     /// DID resolver for public key lookup (steps 2, 3).
     pub did_resolver: &'a D,
     /// How step 9 runs (spec 07 §7.2.1): against the context's nonce tracker,
     /// or, at cross-context outlet invocation only, not at all, under a
-    /// witness that the §6.2.4 envelope check ran.
-    pub replay: ReplayDefense<'a>,
+    /// witness that the §6.2.4 envelope check ran. [`validate_ucan`] takes a
+    /// [`ReplayDefense`], which records; [`evaluate_ucan`] also takes a
+    /// [`crate::crypto::ucan::replay::ReplayProbe`], which cannot.
+    pub replay: Rp,
     /// Revocation checker (step 10).
     pub revocation_checker: &'a R,
     /// Proof resolver for delegation chains (step 3).
@@ -1136,16 +1138,17 @@ impl CapabilityValidation {
 /// for a token that fails every check. A token that cannot be parsed into the
 /// required inputs yields `tokens_valid: false` with all later fields `false`.
 #[must_use]
-pub fn evaluate_ucan<D, R, P, S>(
+pub fn evaluate_ucan<D, R, P, S, Rp>(
     token: &UcanToken,
     required_capability: Option<&CapabilityUri>,
-    ctx: &ValidationContext<'_, D, R, P, S>,
+    ctx: &ValidationContext<'_, D, R, P, S, Rp>,
 ) -> CapabilityValidation
 where
     D: DidResolver,
     R: RevocationChecker,
     P: ProofResolver,
     S: BuildHasher,
+    Rp: crate::crypto::ucan::replay::ReplayCheck,
 {
     let mut result = CapabilityValidation::NONE;
 
@@ -1233,12 +1236,10 @@ where
     // evaluate_ucan is safe to call repeatedly on the same token. At the
     // boundary spec 07 §7.2.1 exempts from step 9 no nonce check runs, so
     // `nonce_valid` and every later field stay `false` (§7.2.4).
-    let ReplayDefense::Tracked(tracker) = &ctx.replay else {
-        return result;
-    };
-    if tracker
-        .check_replay(&token.payload.nnc, token.payload.exp)
-        .is_err()
+    if ctx
+        .replay
+        .probe(&token.payload.nnc, token.payload.exp)
+        .is_none_or(|checked| checked.is_err())
     {
         return result;
     }
@@ -3658,15 +3659,16 @@ mod tests {
             super::super::nonce::NonceTracker::new(GATE_CONTEXT.to_owned(), Arc::clone(&self.clock))
         }
 
-        fn ctx<'a>(
-            &'a self,
-            replay: ReplayDefense<'a>,
+        fn ctx<Rp>(
+            &self,
+            replay: Rp,
         ) -> ValidationContext<
-            'a,
+            '_,
             InMemoryDidResolver,
             InMemoryRevocationChecker,
             InMemoryProofResolver,
             std::collections::hash_map::RandomState,
+            Rp,
         > {
             ValidationContext {
                 did_resolver: &self.did_resolver,
@@ -3823,5 +3825,53 @@ mod tests {
             &rig.ctx(ReplayDefense::Tracked(&mut tracker)),
         );
         assert!(tracked.nonce_valid && tracked.not_revoked && tracked.time_bounds_valid);
+    }
+
+    /// The read-only probe reports an unspent nonce valid and leaves it
+    /// spendable exactly once; after the spend it reports the nonce invalid.
+    #[test]
+    fn evaluate_under_the_read_only_probe_records_nothing() {
+        use super::super::replay::ReplayProbe;
+        let rig = GateRig::new();
+        let token = rig.token(GATE_NOW_MS);
+        let mut tracker = rig.tracker();
+        for _ in 0..3 {
+            let probed = evaluate_ucan(
+                &token,
+                Some(&read_capability()),
+                &rig.ctx(ReplayProbe::Tracked(&tracker)),
+            );
+            assert!(probed.nonce_valid, "an unspent nonce probes valid");
+        }
+        assert_eq!(tracker.len(), 0, "a probe records nothing");
+        validate_ucan(
+            &token,
+            &read_capability(),
+            &mut rig.ctx(ReplayDefense::Tracked(&mut tracker)),
+        )
+        .expect("the probed token is spendable");
+        assert!(
+            matches!(
+                validate_ucan(
+                    &token,
+                    &read_capability(),
+                    &mut rig.ctx(ReplayDefense::Tracked(&mut tracker)),
+                ),
+                Err(UcanError::NonceReused(_))
+            ),
+            "the token is spendable once"
+        );
+        let spent = evaluate_ucan(
+            &token,
+            Some(&read_capability()),
+            &rig.ctx(ReplayProbe::Tracked(&tracker)),
+        );
+        assert!(!spent.nonce_valid, "a spent nonce probes invalid");
+        let exempt = evaluate_ucan(
+            &token,
+            Some(&read_capability()),
+            &rig.ctx(ReplayProbe::CrossContextStoredProof),
+        );
+        assert!(!exempt.nonce_valid, "the exempt boundary checks no nonce");
     }
 }

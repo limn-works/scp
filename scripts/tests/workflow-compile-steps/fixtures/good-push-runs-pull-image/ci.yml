@@ -7,11 +7,6 @@ on:
   pull_request:
   merge_group:
 jobs:
-  check-draft:
-    if: github.event_name == 'push' || github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "Not a draft PR, proceeding"
   changes:
     if: github.event_name == 'push' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
@@ -59,7 +54,7 @@ jobs:
           cargo clippy -p a -- -D warnings
   ci:
     if: always() && github.event_name != 'push'
-    needs: [check-draft, changes, producer, test]
+    needs: [changes, producer, test]
     runs-on: ubuntu-latest
     steps:
       - run: python3 scripts/ci-aggregate-result.py

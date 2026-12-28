@@ -175,7 +175,52 @@ async fn dispatch_state(
             ))
             .await
         }
+        GovernanceCommand::PresentUcan { payload, reply } => {
+            Box::pin(handle_present_ucan_actor(cell, deps, *payload, reply)).await
+        }
+        GovernanceCommand::EvaluateUcan { payload, reply } => {
+            let result = crate::helpers::ucan_gate::evaluate_ucan_in_context(cell, deps, *payload);
+            let outcome = match &result {
+                Ok(_) => Outcome::ok(()),
+                Err(e) => Outcome::err(outcome_error_sketch(e)),
+            };
+            let _ = reply.send(result);
+            outcome
+        }
     }
+}
+
+/// Handle [`GovernanceCommand::PresentUcan`] (actor-shape): the spec 07
+/// §7.2.1 pipeline against the context's one UCAN nonce tracker, within the
+/// handler budget.
+async fn handle_present_ucan_actor(
+    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+    deps: &ActorDeps,
+    p: scp_runtime_core::context::actor::ucan_gate::UcanPresentation,
+    reply: scp_runtime_core::context::actor::ucan_gate::PresentUcanReply,
+) -> Outcome<()> {
+    use scp_runtime_core::context::actor::ucan_gate::UcanGateRefusal;
+    let context_id = p.context_id.clone();
+    let result = match tokio::time::timeout(
+        HANDLER_TIMEOUT,
+        crate::helpers::ucan_gate::present_ucan(cell, deps, p),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_elapsed) => Err(UcanGateRefusal::Context(ContextError::TransportTimeout(
+            format!("present_ucan exceeded {HANDLER_TIMEOUT:?} budget for context {context_id}"),
+        ))),
+    };
+    let outcome = match &result {
+        Ok(()) => Outcome::ok_mutated(()),
+        Err(UcanGateRefusal::Context(e)) => Outcome::err_mutated(outcome_error_sketch(e)),
+        Err(UcanGateRefusal::Ucan(e)) => {
+            Outcome::err_mutated(ContextError::PermissionDenied(format!("UCAN refused: {e}")))
+        }
+    };
+    let _ = reply.send(result);
+    outcome
 }
 
 // ---------------------------------------------------------------------------
