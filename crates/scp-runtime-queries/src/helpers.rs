@@ -922,6 +922,14 @@ mod equivocation_dedup_tests {
             Ok(None)
         }
 
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
+        }
+
         async fn init_event_log(
             &self,
             _id: &[u8; 32],
@@ -1238,6 +1246,14 @@ mod checkpoint_signer_tests {
             Ok(Some(Vec::new()))
         }
 
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
+        }
+
         fn event_log_merkle_root(
             &self,
             _id: &[u8; 32],
@@ -1291,6 +1307,14 @@ mod checkpoint_signer_tests {
             Err(scp_protocol::context::ContextError::EventLogFailed(
                 "read failed".to_owned(),
             ))
+        }
+
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
         }
 
         fn event_log_merkle_root(

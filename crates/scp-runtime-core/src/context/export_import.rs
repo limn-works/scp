@@ -2408,6 +2408,16 @@ mod tests {
         let ctx_id_bytes = scp_protocol::context::context_id_bytes("ctx-el-roundtrip");
         let provider = MerkleEventLogProvider::new();
         provider.init_event_log(&ctx_id_bytes).await.unwrap();
+        provider
+            .append_event(
+                &ctx_id_bytes,
+                scp_event_log::EventType::ContextCreated,
+                "",
+                scp_event_log::EventPayload::default(),
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
         append_test_event(&provider, &ctx_id_bytes, "Event1").await;
         append_test_event(&provider, &ctx_id_bytes, "Event2").await;
         append_test_event(&provider, &ctx_id_bytes, "Event3").await;

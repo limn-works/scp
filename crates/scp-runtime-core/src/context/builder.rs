@@ -571,10 +571,9 @@ pub trait ContextEventLogProvider: Send + Sync {
     /// (`07-trust-validation-and-capabilities.md` §7.3.1, "A log a
     /// renumbering prune produced").
     ///
-    /// The default answers [`scp_event_log::LogNumbering::Original`]: the
-    /// default [`Self::prune_before_checkpoint`] removes nothing, so a
-    /// provider that keeps it never renumbers. A provider that overrides the
-    /// prune overrides this too, answering from the record its prune writes.
+    /// The trait has no default: every provider states its answer, and a
+    /// provider whose prune renumbers answers from the record that prune
+    /// writes.
     ///
     /// # Errors
     ///
@@ -583,10 +582,7 @@ pub trait ContextEventLogProvider: Send + Sync {
     fn event_log_numbering(
         &self,
         context_id: &[u8; 32],
-    ) -> Result<scp_event_log::LogNumbering, ContextError> {
-        let _ = context_id;
-        Ok(scp_event_log::LogNumbering::Original)
-    }
+    ) -> Result<scp_event_log::LogNumbering, ContextError>;
 
     // -- Merkle proofs (ADR-011) ---------------------------------------------
 
@@ -1348,6 +1344,14 @@ mod tests {
             Ok(None)
         }
 
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
+        }
+
         async fn init_event_log(&self, _: &[u8; 32]) -> Result<(), ContextCreationError> {
             Ok(())
         }
@@ -1860,6 +1864,14 @@ mod tests {
         ) -> Result<Option<Vec<scp_event_log::Event>>, scp_protocol::context::ContextError>
         {
             Ok(None)
+        }
+
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
         }
 
         async fn init_event_log(&self, _: &[u8; 32]) -> Result<(), ContextCreationError> {

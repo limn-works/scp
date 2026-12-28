@@ -95,6 +95,14 @@ fn test_context_manager() -> Arc<scp_runtime_core::context::supervisor::Supervis
         ) -> Result<Option<Vec<scp_event_log::Event>>, ContextError> {
             Ok(None)
         }
+
+        fn event_log_numbering(
+            &self,
+            _context_id: &[u8; 32],
+        ) -> Result<scp_event_log::LogNumbering, ContextError> {
+            // This log is never pruned, so no prune renumbered it.
+            Ok(scp_event_log::LogNumbering::Original)
+        }
     }
 
     // ADR-049 §15: `ContextManager` is gone. Build the

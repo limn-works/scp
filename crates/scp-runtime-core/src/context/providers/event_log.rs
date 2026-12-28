@@ -465,8 +465,16 @@ impl MerkleEventLogProvider {
             ContextCreationError::EventLogFailed(format!("failed to deserialize event log: {e}"))
         })?;
 
-        // An export of a renumbered log is refused (§7.3.1), so an imported
-        // log keeps its numbering.
+        // A context's log begins with its `ContextCreated` event, and only a
+        // renumbering prune removes it, so a bundle that begins with another
+        // entry is malformed: an exported log is never renumbered (§7.3.1),
+        // and entries taken from a renumbered log never import as an
+        // original one.
+        if entries.first().map(|event| event.event_type) != Some(EventType::ContextCreated) {
+            return Err(ContextCreationError::EventLogFailed(
+                "event log bundle does not begin with the context's ContextCreated event".into(),
+            ));
+        }
         let log = rebuild_log_from_events(context_id, &entries, LogNumbering::Original)?;
 
         let write = self.lock_write_gate(context_id).await?;
@@ -2598,6 +2606,7 @@ mod tests {
         // Import source: a log long enough to need several stored units.
         let source = MerkleEventLogProvider::new();
         source.init_event_log(&ctx_id).await.unwrap();
+        append_context_created(&source, &ctx_id).await;
         for i in 0..300u64 {
             source
                 .append_event(
@@ -2892,6 +2901,53 @@ mod tests {
         assert_refuses_every_proof(&restarted, &ctx_id, &event_7, "after the restart");
     }
 
+    /// A bundle rebuilt from a renumbered log's entries begins with a
+    /// retained event, not `ContextCreated`, so the import refuses it as
+    /// malformed and the destination keeps no log (§7.3.1). Its control, the
+    /// export of the same log before the prune, imports.
+    #[tokio::test]
+    async fn an_import_of_a_renumbered_logs_entries_is_refused() {
+        let ctx_id = [62u8; 32];
+        let source = MerkleEventLogProvider::new();
+        source.init_event_log(&ctx_id).await.unwrap();
+        append_context_created(&source, &ctx_id).await;
+        append_n(&source, &ctx_id, 0xD0, 9).await;
+        let control = source.export_event_log_entries(&ctx_id).unwrap();
+        MerkleEventLogProvider::new()
+            .import_event_log_entries(&ctx_id, &control)
+            .await
+            .expect("control: an unpruned log's export imports");
+
+        let policy = scp_protocol::context::governance::PruningPolicy {
+            size_based: Some(scp_protocol::context::governance::SizeBasedPolicy {
+                max_event_count: 5,
+                max_storage_bytes: u64::MAX,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            source
+                .prune_before_checkpoint(&ctx_id, 10, &policy)
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        let renumbered = source.entries(&ctx_id).unwrap();
+        assert_eq!(renumbered[0].sequence, 0, "the prune renumbered the log");
+        let bundle = rmp_serde::to_vec_named(&renumbered).unwrap();
+
+        let dest = MerkleEventLogProvider::new();
+        let refused = dest.import_event_log_entries(&ctx_id, &bundle).await;
+        assert!(
+            matches!(refused, Err(ContextCreationError::EventLogFailed(_))),
+            "{refused:?}"
+        );
+        assert!(
+            dest.entries(&ctx_id).is_none(),
+            "the refused import keeps no log"
+        );
+    }
+
     /// Asserts that `provider` refuses every proof on `ctx_id`'s 5-event
     /// renumbered log, at the prover and on the runtime proof seam, and
     /// reports the log renumbered (§7.3.1).
@@ -2991,6 +3047,20 @@ mod tests {
         proves(&restarted, "after the restart");
     }
 
+    /// Appends the `ContextCreated` event a context's log begins with.
+    async fn append_context_created(provider: &MerkleEventLogProvider, ctx_id: &[u8; 32]) {
+        provider
+            .append_event(
+                ctx_id,
+                EventType::ContextCreated,
+                "",
+                EventPayload::default(),
+                1_600_000_000,
+            )
+            .await
+            .unwrap();
+    }
+
     async fn append_n(provider: &MerkleEventLogProvider, ctx_id: &[u8; 32], tag: u8, n: u8) {
         for i in 0..n {
             provider
@@ -3069,6 +3139,7 @@ mod tests {
         let ctx_id = [36u8; 32];
         let source = MerkleEventLogProvider::new();
         source.init_event_log(&ctx_id).await.unwrap();
+        append_context_created(&source, &ctx_id).await;
         append_n(&source, &ctx_id, 0xC0, 4).await;
         let import_data = source.export_event_log_entries(&ctx_id).unwrap();
 
