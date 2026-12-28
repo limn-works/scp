@@ -16,8 +16,8 @@ use scp_core::context::params::{CeilingPolicy, MemoryScope, PromotionPolicy};
 use scp_core::context::{
     Capability, CapabilityCeiling, ContextError, ContextHandle, ContextMode, ContextParams,
     ContextState, MembershipState, TemplateId, builtin_admin, builtin_author, builtin_member,
-    builtin_observer, builtin_subscriber, compute_ceiling_intersection, template_params,
-    validate_child_ttl, validate_nesting_depth,
+    builtin_observer, compute_ceiling_intersection, template_params, validate_child_ttl,
+    validate_nesting_depth,
 };
 
 // ---------------------------------------------------------------------------
@@ -474,11 +474,6 @@ async fn builtin_roles_capabilities() {
     assert_eq!(author.name, "author");
     assert!(author.capabilities.contains(&Capability::MessagesWrite));
     assert!(author.capabilities.contains(&Capability::MessagesRead));
-
-    let subscriber = builtin_subscriber(&ceiling);
-    assert_eq!(subscriber.name, "subscriber");
-    assert!(subscriber.capabilities.contains(&Capability::MessagesRead));
-    assert!(!subscriber.capabilities.contains(&Capability::MessagesWrite));
 }
 
 // ---------------------------------------------------------------------------

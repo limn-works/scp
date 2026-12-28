@@ -1306,7 +1306,7 @@ mod tests {
     fn project_member_left_round_trips_subject_did() {
         let p = MembershipChangePayload {
             subject_did: "did:key:erin".to_owned(),
-            role_name: "subscriber".to_owned(),
+            role_name: "author".to_owned(),
         };
         let encoded = encode_payload(&p).unwrap();
         let projection = project_payload(&EventType::MemberLeft, &encoded);

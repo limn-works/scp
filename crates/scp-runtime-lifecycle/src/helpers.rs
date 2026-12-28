@@ -253,6 +253,17 @@ pub async fn leave_context(
                 ));
             }
 
+            // Every refusal check runs before the first mutation, so a refused
+            // leave changes nothing: `commit_class_s_keep` keeps an `Err`
+            // closure's in-memory changes unpersisted. A DID that only the
+            // broadcast subscriber registry holds is no member (spec 05
+            // §5.6.1, §5.14.3) and is refused here, before any author key
+            // rotates; its departure is `unsubscribe_broadcast`.
+            state::require_active(&state.handle)?;
+            if !state.membership.contains(member_did) {
+                return Err(ContextError::MemberNotFound(member_did.to_string()));
+            }
+
             let is_broadcast = state.broadcast_context.is_some();
 
             // Crypto operations -- skip for broadcast mode (no MLS).
@@ -304,10 +315,6 @@ pub async fn leave_context(
                 Some(remove_output.commit_bytes)
             };
 
-            // State check + membership removal -- the actor owns state for the
-            // duration of this command, so no relock dance is required.
-            state::require_active(&state.handle)?;
-
             // For broadcast contexts, unsubscribe from the BroadcastContext.
             // rotate_keys=true for forward secrecy after departure.
             if let Some(ref mut bc) = state.broadcast_context {
@@ -334,9 +341,6 @@ pub async fn leave_context(
             // Clean teardown of every per-DID record (spec §5.6.1): membership,
             // role state, access key (§9.17.2, ADR-038), read exclusion and
             // pseudonym routing ID, inside this fail-closed persist (ADR-049 §9).
-            if !state.membership.contains(member_did) {
-                return Err(ContextError::MemberNotFound(member_did.to_string()));
-            }
             state.remove_member_state(&context_id, member_did);
 
             // §9.10.4.1: another member's leave triggers a rotation under

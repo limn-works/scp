@@ -2328,51 +2328,6 @@ async fn clear_committed_reservation_idempotent_removes_then_noops() {
     );
 }
 
-// ------------------------------------------------------------------
-// remove_subscriber (foundation #4 — broadcast-roster best-effort removal)
-// ------------------------------------------------------------------
-
-/// `ClassCMut::remove_subscriber` removes a broadcast subscriber from the
-/// roster (returns `true` when present, `false` when absent) through the
-/// best-effort Class-C view.
-#[tokio::test]
-async fn remove_subscriber_removes_from_roster() {
-    let deps = build_deps(Box::new(OkPersistence)).await;
-    let mut cell = ClassSCell::new_for_test(fresh_state(0x92));
-    let ctx = ctx_hex(0x92);
-    let sub = DID("did:example:broadcast-subscriber".to_owned());
-    let sub_for_f = sub.clone();
-
-    cell.commit_class_c_best_effort(&deps, &ctx, move |mut view| {
-        let mut m = view.membership_class_c_mut();
-        m.add_member(sub_for_f.clone(), "member".to_owned(), Vec::new());
-        assert!(
-            m.contains(sub_for_f.0.as_str()),
-            "subscriber present after add"
-        );
-        // Remove the broadcast subscriber through the scoped removal.
-        assert!(
-            view.remove_subscriber(&sub_for_f),
-            "remove_subscriber returns true for a present subscriber"
-        );
-        assert!(
-            !view.membership_class_c_mut().contains(sub_for_f.0.as_str()),
-            "subscriber gone after remove_subscriber"
-        );
-        // A second removal of the now-absent subscriber returns false.
-        assert!(
-            !view.remove_subscriber(&sub_for_f),
-            "remove_subscriber returns false for an absent subscriber"
-        );
-    })
-    .await;
-
-    assert!(
-        !cell.membership.contains(sub.0.as_str()),
-        "subscriber removed from the underlying roster"
-    );
-}
-
 /// Keep-direction: the mutation stays in memory whether or not the persist
 /// lands, so `commit_class_s_keep` advances the epoch on the persist-failure
 /// arm as well. A dispatch error after this combinator must keep the

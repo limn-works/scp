@@ -14,7 +14,6 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::context::ContextError;
-use crate::context::membership::ContextEvent;
 use crate::context::params::ContextMode;
 use crate::crypto::sender_keys::broadcast::{
     BroadcastKeyEpochAdvance, seal_broadcast_key_to_subscriber,
@@ -284,19 +283,15 @@ impl AuthorState {
 
 /// Result returned by [`BroadcastContext::subscribe`].
 ///
-/// Contains the current author key epochs so the new subscriber knows which
-/// epochs to request keys for, and the `MemberJoined` event that the caller
-/// must append to the context's event log and receive buffer.
+/// Carries the current author key epochs, so the new subscriber knows which
+/// epochs to request keys for. It carries no event: a registration is
+/// recorded only in the author's own subscriber registry, and no event-log
+/// leaf and no authors-group Commit records it (spec 05 §5.14.3, §5.14.10;
+/// ADR-066 decision 38 amendment).
 #[derive(Debug, Clone)]
 pub struct SubscriptionResult {
     /// Map of author DID to their current key epoch at time of subscription.
     pub author_epochs: HashMap<String, u64>,
-    /// The `MemberJoined` event for this subscription.
-    ///
-    /// The caller (`ContextManager`) is responsible for appending this event
-    /// to the context's event log and receive buffer. See spec section 5.14.3:
-    /// "Event log records registration via `MemberJoined` with role subscriber."
-    pub event: ContextEvent,
 }
 
 // ---------------------------------------------------------------------------
@@ -748,7 +743,7 @@ impl BroadcastContextClassCParts<'_> {
         // `broadcast_class_c_mut`, and `BroadcastContext::subscribe` /
         // `register_subscriber` via `class_c_parts`), so a governance-banned DID
         // is rejected BY CONSTRUCTION before the duplicate-subscriber check and
-        // before any roster mutation or `MemberJoined` event — no caller can
+        // before any registry mutation — no caller can
         // re-admit a banned subject by replaying a retained `messages:read` UCAN.
         // The ban is authority-only-clearable (`RestoreAccess`) and survives the
         // subject's own leave and admin-remove (see `BroadcastContext`
@@ -798,17 +793,7 @@ impl BroadcastContextClassCParts<'_> {
             .map(|(did, state)| (did.clone(), state.epoch))
             .collect();
 
-        // Spec section 5.14.3: "Event log records registration via
-        // MemberJoined with role subscriber."
-        let event = ContextEvent::MemberJoined {
-            member_did: DID(subscriber_did.to_owned()),
-            role_name: "subscriber".to_owned(),
-        };
-
-        Ok(SubscriptionResult {
-            author_epochs,
-            event,
-        })
+        Ok(SubscriptionResult { author_epochs })
     }
 
     /// Removes a subscriber (benign roster REMOVE + optional forward-secrecy key
@@ -827,34 +812,32 @@ impl BroadcastContextClassCParts<'_> {
                 "subscriber not found: {subscriber_did}"
             )));
         }
+        // Every refusal runs before the first mutation, so a refused
+        // unsubscribe leaves the registry and every author key untouched.
+        if rotate_keys && self.authors.values().any(|a| a.epoch == u64::MAX) {
+            return Err(ContextError::CryptoFailed(
+                "broadcast key epoch overflow".to_owned(),
+            ));
+        }
 
         self.subscribers.remove(subscriber_did);
 
         let mut key_rotations = Vec::new();
 
         if rotate_keys {
-            // Collect author DIDs first to avoid borrowing conflict.
-            let author_dids: Vec<String> = self.authors.keys().cloned().collect();
+            // `authors` is a `BTreeMap`, so the rotations arrive in DID order.
+            for (author_did, author) in self.authors.iter_mut() {
+                let new_epoch = author.epoch + 1;
+                let new_key = generate_sender_key();
+                author.epoch = new_epoch;
+                author.broadcast_key = new_key.clone();
 
-            for author_did in &author_dids {
-                // Safety: `author_did` was just collected from `self.authors.keys()`,
-                // so the entry is guaranteed to exist.
-                if let Some(author) = self.authors.get_mut(author_did.as_str()) {
-                    let new_epoch = author.epoch.checked_add(1).ok_or_else(|| {
-                        ContextError::CryptoFailed("broadcast key epoch overflow".to_owned())
-                    })?;
-
-                    let new_key = generate_sender_key();
-                    author.epoch = new_epoch;
-                    author.broadcast_key = new_key.clone();
-
-                    key_rotations.push(BlockResult {
-                        new_key,
-                        new_epoch,
-                        author_did: author_did.clone(),
-                        block_list: author.block_list.clone(),
-                    });
-                }
+                key_rotations.push(BlockResult {
+                    new_key,
+                    new_epoch,
+                    author_did: author_did.clone(),
+                    block_list: author.block_list.clone(),
+                });
             }
         }
 
@@ -1288,8 +1271,7 @@ impl BroadcastContext {
     ///    point).
     /// 3. Delegates to [`subscribe()`](Self::subscribe) for admission policy
     ///    enforcement (open vs gated) and UCAN validation.
-    /// 4. Returns a [`SubscriptionResult`] containing author epochs and
-    ///    the `MemberJoined` event.
+    /// 4. Returns a [`SubscriptionResult`] containing author epochs.
     ///
     /// # Errors
     ///
@@ -3064,7 +3046,7 @@ mod tests {
         let result = ctx
             .subscribe("did:example:bob", Some(&ucan2), 1000, Some(&mut val_ctx))
             .expect("re-subscribe after un-ban must succeed");
-        assert!(matches!(result.event, ContextEvent::MemberJoined { .. }));
+        assert_eq!(result.author_epochs.len(), ctx.author_dids().count());
         assert!(ctx.is_subscriber("did:example:bob"));
     }
 
@@ -4109,90 +4091,30 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // MemberJoined event emission (issue #143, spec section 5.14.3)
+    // A registration is recorded in the author's own registry only (spec 05
+    // §5.14.3, §5.14.10)
     // -----------------------------------------------------------------------
 
+    /// Each subscription lands in the author's registry and returns the
+    /// author epochs; `SubscriptionResult` has no event for a caller to
+    /// append, so a registration cannot become an event-log leaf.
     #[test]
-    fn subscribe_emits_member_joined_event_with_subscriber_role() {
+    fn subscribe_records_each_subscriber_in_the_author_registry() {
         let mut ctx = make_open_ctx();
         ctx.add_author("did:example:alice").unwrap();
 
-        let result = subscribe_open(&mut ctx, "did:example:bob", None, 1000).unwrap();
-
-        assert_eq!(
-            result.event,
-            ContextEvent::MemberJoined {
-                member_did: DID("did:example:bob".to_owned()),
-                role_name: "subscriber".to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn subscribe_multiple_each_emits_member_joined_event() {
-        let mut ctx = make_open_ctx();
-        ctx.add_author("did:example:alice").unwrap();
-
-        let r1 = subscribe_open(&mut ctx, "did:example:sub1", None, 1000).unwrap();
-        let r2 = subscribe_open(&mut ctx, "did:example:sub2", None, 1001).unwrap();
-        let r3 = subscribe_open(&mut ctx, "did:example:sub3", None, 1002).unwrap();
-
-        // Each subscription produces its own MemberJoined event with the
-        // correct subscriber DID.
-        assert_eq!(
-            r1.event,
-            ContextEvent::MemberJoined {
-                member_did: DID("did:example:sub1".to_owned()),
-                role_name: "subscriber".to_owned(),
-            }
-        );
-        assert_eq!(
-            r2.event,
-            ContextEvent::MemberJoined {
-                member_did: DID("did:example:sub2".to_owned()),
-                role_name: "subscriber".to_owned(),
-            }
-        );
-        assert_eq!(
-            r3.event,
-            ContextEvent::MemberJoined {
-                member_did: DID("did:example:sub3".to_owned()),
-                role_name: "subscriber".to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn subscribe_gated_emits_member_joined_event() {
-        let mut ctx = make_gated_ctx();
-        ctx.add_author("did:example:alice").unwrap();
-        let mut setup = GatedTestSetup::new();
-        let ucan = setup.make_ucan("ctx-gated-1", "did:example:bob");
-
-        let mut val_ctx = ValidationContext {
-            did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
-            revocation_checker: &setup.revocation_checker,
-            proof_resolver: &setup.proof_resolver,
-            ceiling: &setup.ceiling,
-            context_creator_did: &setup.issuer_did,
-            presenting_agent_did: "did:example:bob",
-            clock_skew_tolerance_secs: DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
-            clock: &scp_clock::SystemClock,
-            caveat_resolver: &TokenNbCaveatResolver,
-        };
-
-        let result = ctx
-            .subscribe("did:example:bob", Some(&ucan), 1000, Some(&mut val_ctx))
-            .unwrap();
-
-        assert_eq!(
-            result.event,
-            ContextEvent::MemberJoined {
-                member_did: DID("did:example:bob".to_owned()),
-                role_name: "subscriber".to_owned(),
-            }
-        );
+        for (i, did) in ["did:example:sub1", "did:example:sub2", "did:example:sub3"]
+            .into_iter()
+            .enumerate()
+        {
+            let result = subscribe_open(&mut ctx, did, None, 1000 + i as u64).unwrap();
+            assert_eq!(
+                result.author_epochs,
+                HashMap::from([("did:example:alice".to_owned(), 0)])
+            );
+            assert!(ctx.is_subscriber(did), "{did}");
+        }
+        assert_eq!(ctx.subscriber_count(), 3);
     }
 
     // =======================================================================
@@ -5231,71 +5153,6 @@ mod tests {
         assert_eq!(pre_block_still_ok, pre_block_msg);
     }
 
-    // =======================================================================
-    // Broadcast MemberJoined event log persistence
-    // =======================================================================
-
-    /// Verifies that a `MemberJoined` event produced by
-    /// `BroadcastContext::subscribe` can be persisted to an `EventLog` via
-    /// `append_unsigned_event`, maintaining hash-chain integrity and a
-    /// non-zero Merkle root.
-    ///
-    /// This is an integration smoke test bridging the broadcast subscription
-    /// layer (spec section 5.14.3) with the event log layer (ADR-011).
-    #[test]
-    fn broadcast_subscribe_member_joined_persists_to_event_log() {
-        use crate::context::membership::ContextEvent;
-        use scp_event_log::tree::{GENESIS_PREV_HASH, append_unsigned_event, event_count, root};
-        use scp_event_log::{Event, EventLog, EventPayload, EventType};
-
-        // 1. Create an open broadcast context and subscribe a DID.
-        let mut ctx = make_open_ctx();
-        let subscriber_did = "did:example:subscriber-1";
-        let result = subscribe_open(&mut ctx, subscriber_did, None, 1_700_000_000).unwrap();
-
-        // 2. Verify the subscription produced a MemberJoined event.
-        assert!(
-            matches!(
-                &result.event,
-                ContextEvent::MemberJoined {
-                    member_did,
-                    role_name,
-                } if member_did.0 == subscriber_did && role_name == "subscriber"
-            ),
-            "subscribe must produce MemberJoined with role 'subscriber'"
-        );
-
-        // 3. Convert the ContextEvent into an event-log Event.
-        //    In production, ContextManager would do this conversion and sign
-        //    the event. Here we use append_unsigned_event (the MCP FFI path).
-        let event = Event {
-            event_type: EventType::MemberJoined,
-            actor_did: DID(subscriber_did.to_owned()),
-            timestamp: 1_700_000_000,
-            sequence: 0,
-            payload: EventPayload {
-                data: b"role:subscriber".to_vec(),
-            },
-            prev_hash: GENESIS_PREV_HASH,
-            signature: Vec::new(),
-        };
-
-        // 4. Create an EventLog and append the unsigned event.
-        let mut log = EventLog::new("ctx-broadcast-1".to_owned());
-        let leaf_index = append_unsigned_event(&mut log, &event).unwrap();
-        assert_eq!(leaf_index, 0, "first event should be at index 0");
-
-        // 5. Verify the event log has exactly 1 entry.
-        assert_eq!(event_count(&log), 1, "event log should contain 1 event");
-
-        // 6. Verify the Merkle root is non-zero (a real commitment exists).
-        let merkle_root = root(&log);
-        assert_ne!(
-            merkle_root, [0u8; 32],
-            "Merkle root must be non-zero after appending an event"
-        );
-    }
-
     // -------------------------------------------------------------------
     // Snapshot persistence roundtrip tests
     // -------------------------------------------------------------------
@@ -6014,13 +5871,6 @@ mod tests {
 
         assert!(ctx.is_subscriber(sub_did));
         assert_eq!(result.author_epochs["did:example:alice"], 0);
-        assert_eq!(
-            result.event,
-            ContextEvent::MemberJoined {
-                member_did: DID(sub_did.to_owned()),
-                role_name: "subscriber".to_owned(),
-            }
-        );
     }
 
     #[test]
@@ -6184,13 +6034,7 @@ mod tests {
         let result = ctx.register_subscriber(&reg, Some(&mut val_ctx)).unwrap();
 
         assert!(ctx.is_subscriber(sub_did));
-        assert_eq!(
-            result.event,
-            ContextEvent::MemberJoined {
-                member_did: DID(sub_did.to_owned()),
-                role_name: "subscriber".to_owned(),
-            }
-        );
+        assert_eq!(result.author_epochs["did:example:alice"], 0);
     }
 
     #[test]
@@ -6571,6 +6415,34 @@ mod tests {
             ctx.authors.get("did:example:alice").unwrap().epoch,
             0,
             "alice's epoch must be unchanged after a failed rotate_all_author_keys"
+        );
+    }
+
+    /// An unsubscribe with rotation that would overflow an author's epoch is
+    /// refused before any mutation: the subscriber stays registered and no
+    /// author's epoch or key changes.
+    #[test]
+    fn unsubscribe_epoch_overflow_refuses_before_any_mutation() {
+        let mut ctx = make_open_ctx();
+        ctx.add_author("did:example:alice").unwrap();
+        ctx.add_author("did:example:overflow-author").unwrap();
+        subscribe_open(&mut ctx, "did:example:sub", None, 1_000).unwrap();
+        ctx.authors
+            .get_mut("did:example:overflow-author")
+            .unwrap()
+            .epoch = u64::MAX;
+        let alice_key_before = *ctx.authors["did:example:alice"].broadcast_key.as_bytes();
+
+        let result = ctx.unsubscribe("did:example:sub", true);
+        assert!(
+            matches!(&result, Err(ContextError::CryptoFailed(m)) if m.contains("epoch overflow")),
+            "{result:?}"
+        );
+        assert!(ctx.is_subscriber("did:example:sub"));
+        assert_eq!(ctx.authors["did:example:alice"].epoch, 0);
+        assert_eq!(
+            ctx.authors["did:example:alice"].broadcast_key.as_bytes(),
+            &alice_key_before
         );
     }
 

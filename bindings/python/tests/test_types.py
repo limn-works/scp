@@ -1164,9 +1164,9 @@ class TestScpGovernanceWrappers:
             )
 
 
-# The six names ``RESERVED_ROLE_NAMES`` in
+# The five names ``RESERVED_ROLE_NAMES`` in
 # ``crates/scp-protocol/src/context/roles.rs`` reserves, as bridges report them.
-RUST_RESERVED_ROLE_NAMES = ("admin", "moderator", "member", "observer", "author", "subscriber")
+RUST_RESERVED_ROLE_NAMES = ("admin", "moderator", "member", "observer", "author")
 
 
 class TestMemberRoleFromBridge:
@@ -1176,11 +1176,13 @@ class TestMemberRoleFromBridge:
     fails these tests alone.
     """
 
-    def test_author_and_subscriber_are_built_in_roles(self) -> None:
-        from scp_sdk.types import MemberRole
+    def test_author_is_built_in_and_subscriber_is_a_custom_role(self) -> None:
+        from scp_sdk.types import CustomRole, MemberRole
 
         assert MemberRole.from_bridge("author") is MemberRole.AUTHOR
-        assert MemberRole.from_bridge("subscriber") is MemberRole.SUBSCRIBER
+        # A subscriber holds no role (spec 05 section 5.6.1), so
+        # "subscriber" is an ordinary custom role name.
+        assert MemberRole.from_bridge("subscriber") == CustomRole(name="subscriber")
 
     def test_every_reserved_name_parses_to_its_built_in_role(self) -> None:
         from scp_sdk.types import MemberRole
@@ -1209,7 +1211,7 @@ class TestMemberRoleFromBridge:
         ("raw", "expected"),
         [
             ("author", "AUTHOR"),
-            ("subscriber", "SUBSCRIBER"),
+            ("subscriber", None),
             ("night-shift-reviewer", None),
         ],
     )
