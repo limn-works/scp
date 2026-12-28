@@ -23,10 +23,12 @@
 //! [`Storage::put_if`].
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
+
+use crate::error::ClientError;
 
 /// The revision of a stored value: the SHA-256 of its bytes.
 ///
@@ -252,6 +254,65 @@ impl Storage for MemoryStorage {
             .filter(|k| k.starts_with(prefix))
             .cloned()
             .collect())
+    }
+}
+
+/// A client's hold of its store (`17-persistence-and-storage.md` §17.6,
+/// "Browser Clients Run Storage In-Process"): taken with [`Storage::claim`]
+/// when the client is built, and given back when the client closes or
+/// drops. Every storage access of the client goes through [`Self::held`],
+/// so a closed client reads and writes nothing.
+pub struct StoreHold {
+    pub storage: Arc<dyn Storage>,
+    /// Whether this client still holds the store.
+    held: AtomicBool,
+}
+
+impl StoreHold {
+    /// Takes `storage` for one client.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::StoreHeld`] when another holder holds it, and
+    /// [`ClientError::StorageBackend`] when the store cannot be reached.
+    pub fn take(storage: Arc<dyn Storage>) -> Result<Self, ClientError> {
+        match storage
+            .claim()
+            .map_err(|e| ClientError::StorageBackend(format!("claiming the store: {e}")))?
+        {
+            Claim::Taken => Ok(Self {
+                storage,
+                held: AtomicBool::new(true),
+            }),
+            Claim::Held => Err(ClientError::StoreHeld),
+        }
+    }
+
+    /// The store, while this client holds it.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::ClientClosed`] once the client gave the store back.
+    pub fn held(&self) -> Result<&dyn Storage, ClientError> {
+        if self.held.load(Ordering::Acquire) {
+            Ok(self.storage.as_ref())
+        } else {
+            Err(ClientError::ClientClosed)
+        }
+    }
+
+    /// Gives the store back; the first call releases it, later ones change
+    /// nothing.
+    pub fn release(&self) {
+        if self.held.swap(false, Ordering::AcqRel) {
+            self.storage.release();
+        }
+    }
+}
+
+impl Drop for StoreHold {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 

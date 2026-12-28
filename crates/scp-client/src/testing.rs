@@ -1,5 +1,5 @@
 //! Test ports for [`ScpClientConfig`](crate::ScpClientConfig)'s node-list
-//! slots.
+//! slots and for [`MemberClientConfig`](crate::MemberClientConfig).
 //!
 //! They are under `#[cfg(any(test, feature = "testing"))]`: a build without
 //! `testing` cannot name them, so no shipped client runs over them.
@@ -9,7 +9,13 @@
 //! runs the tasks it is handed only when a test polls them, and keeps a
 //! virtual time that moves only when a test advances it: a sleep completes
 //! once that time reaches its end.
+//!
+//! [`KeyMemberSigner`] signs under one in-process P-256 key and refuses
+//! every other key. [`FixedAnchor`] names one signing anchor or one
+//! failure. [`ResolvedStates`] returns the key state a test placed under an
+//! identifier. [`CountingLink`] carries no byte and counts its calls.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,10 +23,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use scp_did::NodeUrl;
+use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
+use scp_crypto::signer::SignError;
+use scp_did::{Identifier, NodeUrl};
+use scp_kel::ResolvedState;
 
 use crate::node_list::{
     NodeListReadError, NodeListTimer, NodeSocketId, NodeSocketPort, TimerFuture,
+};
+use crate::ports::{
+    ContextLink, MemberSigner, PortFuture, ResolvedStateError, ResolvedStateSource, SigningAnchor,
+    SigningAnchorError, SigningAnchorSource,
 };
 use crate::relay_sink::RelaySink;
 
@@ -161,5 +174,145 @@ impl NodeListTimer for ManualTimer {
 
     fn refresh_failed(&self, error: &NodeListReadError) {
         locked(&self.state).failures.push(error.clone());
+    }
+}
+
+/// A member signer over one in-process P-256 key. It signs only under
+/// that key's public half and answers every other key with
+/// [`SignError::KeyUnavailable`].
+pub struct KeyMemberSigner {
+    key: P256SecretKey,
+    public: [u8; 33],
+}
+
+impl std::fmt::Debug for KeyMemberSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyMemberSigner")
+            .field("public", &self.public)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeyMemberSigner {
+    /// A signer over `key`.
+    #[must_use]
+    pub fn new(key: P256SecretKey) -> Self {
+        let public = key.public_key().to_compressed();
+        Self { key, public }
+    }
+}
+
+impl MemberSigner for KeyMemberSigner {
+    fn sign<'a>(
+        &'a self,
+        key: &'a [u8; 33],
+        digest: &'a [u8; 32],
+    ) -> PortFuture<'a, Result<[u8; 64], SignError>> {
+        Box::pin(async move {
+            if *key != self.public {
+                return Err(SignError::KeyUnavailable(
+                    "this test signer holds another key".to_owned(),
+                ));
+            }
+            sign_prehash_rfc6979(&self.key, digest).map_err(|e| SignError::Backend(e.to_string()))
+        })
+    }
+}
+
+/// A signing-anchor source that names one anchor, or one failure.
+#[derive(Debug)]
+pub struct FixedAnchor(Result<SigningAnchor, SigningAnchorError>);
+
+impl FixedAnchor {
+    /// A source that answers every read with `answer`.
+    #[must_use]
+    pub const fn new(answer: Result<SigningAnchor, SigningAnchorError>) -> Self {
+        Self(answer)
+    }
+}
+
+impl SigningAnchorSource for FixedAnchor {
+    fn signing_anchor(&self) -> PortFuture<'_, Result<SigningAnchor, SigningAnchorError>> {
+        let answer = self.0.clone();
+        Box::pin(async move { answer })
+    }
+}
+
+/// A resolved-state source that returns what a test placed under each
+/// identifier, and [`ResolvedStateError::Unavailable`] for any other.
+#[derive(Debug, Default)]
+pub struct ResolvedStates {
+    states: Mutex<HashMap<Identifier, Result<ResolvedState, ResolvedStateError>>>,
+}
+
+impl ResolvedStates {
+    /// Places `answer` under `identifier`, replacing what was there.
+    pub fn insert(
+        &self,
+        identifier: Identifier,
+        answer: Result<ResolvedState, ResolvedStateError>,
+    ) {
+        locked(&self.states).insert(identifier, answer);
+    }
+}
+
+impl ResolvedStateSource for ResolvedStates {
+    fn resolved_state<'a>(
+        &'a self,
+        identifier: &'a Identifier,
+    ) -> PortFuture<'a, Result<ResolvedState, ResolvedStateError>> {
+        let answer = locked(&self.states)
+            .get(identifier)
+            .cloned()
+            .unwrap_or_else(|| {
+                Err(ResolvedStateError::Unavailable(
+                    "this test source holds no state for the identifier".to_owned(),
+                ))
+            });
+        Box::pin(async move { answer })
+    }
+}
+
+/// A context link that carries no byte and counts the calls to each method.
+#[derive(Debug, Default)]
+pub struct CountingLink {
+    opens: AtomicUsize,
+    sends: AtomicUsize,
+    closes: AtomicUsize,
+}
+
+impl CountingLink {
+    /// How many times a client asked this link to open.
+    #[must_use]
+    pub fn opens(&self) -> usize {
+        self.opens.load(Ordering::SeqCst)
+    }
+
+    /// How many times a client asked this link to send.
+    #[must_use]
+    pub fn sends(&self) -> usize {
+        self.sends.load(Ordering::SeqCst)
+    }
+
+    /// How many times a client asked this link to close.
+    #[must_use]
+    pub fn closes(&self) -> usize {
+        self.closes.load(Ordering::SeqCst)
+    }
+}
+
+impl ContextLink for CountingLink {
+    fn open(&self, _url: &NodeUrl) -> Result<(), String> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        Err("this test link opens no connection".to_owned())
+    }
+
+    fn send(&self, _bytes: Vec<u8>) -> Result<(), String> {
+        self.sends.fetch_add(1, Ordering::SeqCst);
+        Err("this test link holds no connection".to_owned())
+    }
+
+    fn close(&self) {
+        self.closes.fetch_add(1, Ordering::SeqCst);
     }
 }
