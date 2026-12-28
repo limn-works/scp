@@ -48,8 +48,8 @@ use scp_transport::native::public_records::{
     DeletionKeys, PublicRecordStore, PublicRecords, RetainedPublish, admit_publish,
 };
 use scp_transport::native::storage::{
-    BlobStorage, BlobStorageBackend, ClaimRedemption, InMemoryBlobStorage, LifetimeFilter,
-    QueryCursor, StorageError, StoredBlob, StoredLifetime,
+    BlobStorage, BlobStorageBackend, ClaimRedemption, ClaimedStore, InMemoryBlobStorage,
+    LifetimeFilter, QueryCursor, StorageError, StoredBlob, StoredLifetime,
 };
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
@@ -380,7 +380,7 @@ impl Client {
             recipient_hint: None,
             lifetime,
             blob,
-            delete_token_hash: None,
+            delete_token_hash: lifetime.ttl().map(|_| [0xDC; 32]),
             write_key: None,
         })
         .await;
@@ -2405,12 +2405,18 @@ impl BlobStorage for CountingStorage {
         self.inner.set_branches(blob_id, branches).await
     }
 
-    async fn add_delete_claim(
+    async fn store_claimed(
         &self,
-        blob_id: &[u8; 32],
+        routing_id: [u8; 32],
+        blob_id: [u8; 32],
+        recipient_hint: Option<[u8; 32]>,
+        ttl: u32,
+        blob: Vec<u8>,
         claim: [u8; 32],
-    ) -> Result<bool, StorageError> {
-        self.inner.add_delete_claim(blob_id, claim).await
+    ) -> Result<ClaimedStore, StorageError> {
+        self.inner
+            .store_claimed(routing_id, blob_id, recipient_hint, ttl, blob, claim)
+            .await
     }
 
     async fn redeem_delete_claim(
@@ -2421,8 +2427,12 @@ impl BlobStorage for CountingStorage {
         self.inner.redeem_delete_claim(blob_id, claim).await
     }
 
-    async fn delete_claims(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError> {
-        self.inner.delete_claims(blob_id).await
+    async fn delete_claims(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StorageError> {
+        self.inner.delete_claims(routing_id, blob_id).await
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

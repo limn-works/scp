@@ -884,12 +884,15 @@ mod tests {
             .await
             .unwrap();
             let blob_id = adapter.send(&envelope(b"twice")).await.unwrap();
-            let claim = storage.delete_claims(blob_id.as_bytes()).await.unwrap();
+            let claim = storage
+                .delete_claims(&[0x3C; 32], blob_id.as_bytes())
+                .await
+                .unwrap();
             let held = store.tokens(&url.url, blob_id.as_bytes());
             assert_eq!(held.len(), 1);
             assert_eq!(
                 claim,
-                vec![crate::delete_token::delete_token_hash(
+                vec![scp_protocol::node::delete_claim::delete_token_hash(
                     blob_id.as_bytes(),
                     held[0].expose()
                 )]
@@ -949,7 +952,7 @@ mod tests {
         );
         assert_eq!(
             storage
-                .delete_claims(blob_id.as_bytes())
+                .delete_claims(&[0x3C; 32], blob_id.as_bytes())
                 .await
                 .unwrap()
                 .len(),

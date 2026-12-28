@@ -39,5 +39,6 @@ async fn delete_claims_survive_a_reopen() {
             RedbBlobStore::open_with_clock(&path, clock_fn.clone()).expect("redb should reopen");
         async move { reopened }
     })
-    .await;
+    .await
+    .expect("delete claims survive a reopen");
 }

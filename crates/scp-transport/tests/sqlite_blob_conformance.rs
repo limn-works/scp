@@ -50,5 +50,6 @@ async fn delete_claims_survive_a_reopen() {
         let reopened = open(clock_fn.clone());
         async move { reopened }
     })
-    .await;
+    .await
+    .expect("delete claims survive a reopen");
 }

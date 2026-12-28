@@ -11,24 +11,29 @@
 //! (`stored_at`, `blob_id`) order, resume after a [`QueryCursor`], and apply
 //! a [`LifetimeFilter`] in the `WHERE` clause.
 //!
-//! A TTL blob's delete claims (ADR-004 operation 1) ride in `delete_claims`,
+//! A row is keyed by (`routing_id`, `blob_id`) together, so the same bytes
+//! stored at two routing ids are two rows (spec §17.7 **Delete claims**);
+//! `idx_blob` serves the reads and writes that reach every row of one
+//! `blob_id`.
+//!
+//! A TTL row's delete claims (ADR-004 operation 1) ride in `delete_claims`,
 //! the 32-byte `delete_token_hash`es concatenated in the order they were
-//! added. `INSERT OR REPLACE` leaves the column out, so every store writes
-//! the row with no claim, and a delete or a purge drops the claims with the
-//! row. Each claim change runs in an `IMMEDIATE` transaction, so its check
-//! and its write are one step.
+//! added. A plain store writes the row with no claim, and a delete or a
+//! purge drops the claims with the row. `store_claimed` and
+//! `redeem_delete_claim` each run in one `IMMEDIATE` transaction, so the
+//! read that decides and the write it makes are one step.
 
 use scp_sqlite_pools::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::storage::{
-    ClaimRedemption, LifetimeFilter, MAX_DELETE_CLAIMS, QueryCursor, StorageError, StoredBlob,
-    StoredLifetime, lifetime_predicate,
+    ClaimRedemption, ClaimedStore, LifetimeFilter, MAX_DELETE_CLAIMS, QueryCursor, StorageError,
+    StoredBlob, StoredLifetime, lifetime_predicate, split_delete_claims,
 };
 
 /// Creates the `blobs` table and its indexes.
 pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS blobs (
-        blob_id BLOB PRIMARY KEY,
         routing_id BLOB NOT NULL,
+        blob_id BLOB NOT NULL,
         recipient_hint BLOB,
         blob_ttl INTEGER,
         admission INTEGER,
@@ -36,9 +41,11 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS blobs (
         stored_at INTEGER NOT NULL,
         expires_at INTEGER,
         blob BLOB NOT NULL,
-        delete_claims BLOB NOT NULL DEFAULT x''
+        delete_claims BLOB NOT NULL DEFAULT x'',
+        PRIMARY KEY (routing_id, blob_id)
     ) WITHOUT ROWID;
 
+    CREATE INDEX IF NOT EXISTS idx_blob ON blobs (blob_id);
     CREATE INDEX IF NOT EXISTS idx_routing ON blobs (routing_id, stored_at, blob_id);
     CREATE INDEX IF NOT EXISTS idx_expiry ON blobs (expires_at);";
 
@@ -99,36 +106,49 @@ fn read_row(row: &scp_sqlite_pools::Row<'_>) -> Result<StoredBlob, scp_sqlite_po
     })
 }
 
-/// Inserts or replaces a blob stored at `stored_at`.
-pub(super) fn store(conn: &Connection, stored: StoredBlob) -> Result<StoredBlob, StorageError> {
+/// Writes `stored` at its (`routing_id`, `blob_id`) with `claims` as its
+/// `delete_claims`, replacing the row held at that pair and no other.
+fn insert(conn: &Connection, stored: &StoredBlob, claims: &[u8]) -> Result<(), StorageError> {
     conn.execute(
         "INSERT OR REPLACE INTO blobs
-            (blob_id, routing_id, recipient_hint, blob_ttl, admission, stored_at, expires_at, blob, branches)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (routing_id, blob_id, recipient_hint, blob_ttl, admission, stored_at, expires_at, blob,
+             branches, delete_claims)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         scp_sqlite_pools::params![
-            stored.blob_id.as_slice(),
             stored.routing_id.as_slice(),
+            stored.blob_id.as_slice(),
             stored.recipient_hint.map(|h| h.to_vec()),
             stored.lifetime.ttl(),
             stored.lifetime.admission(),
             stored.stored_at,
             stored.lifetime.expires_at(stored.stored_at),
-            stored.blob,
+            stored.blob.as_slice(),
             stored.lifetime.branches(),
+            claims,
         ],
     )
     .map_err(|e| internal("insert", &e))?;
+    Ok(())
+}
+
+/// Stores `stored` at its pair with no delete claim.
+pub(super) fn store(conn: &Connection, stored: StoredBlob) -> Result<StoredBlob, StorageError> {
+    insert(conn, &stored, &[])?;
     Ok(stored)
 }
 
-/// Reads a live blob by id.
+/// Reads the live row [`super::storage::chosen_row`] picks among the rows
+/// of `blob_id`: the retained row, else the TTL row with the lowest
+/// (`stored_at`, `routing_id`).
 pub(super) fn get(
     conn: &Connection,
     blob_id: &[u8; 32],
     now: u64,
 ) -> Result<Option<StoredBlob>, StorageError> {
     conn.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM blobs WHERE blob_id = ?1 AND {LIVE}"
+        "SELECT {COLUMNS} FROM blobs WHERE blob_id = ?1 AND {LIVE}
+         ORDER BY (blob_ttl IS NOT NULL) ASC, stored_at ASC, routing_id ASC
+         LIMIT 1"
     ))
     .map_err(|e| internal("prepare", &e))?
     .query_row(scp_sqlite_pools::params![blob_id.as_slice(), now], read_row)
@@ -176,7 +196,8 @@ pub(super) fn query(
         .collect()
 }
 
-/// Deletes a blob by id; `true` when a row was removed.
+/// Deletes every row of `blob_id`, at every routing id; `true` when a row
+/// was removed.
 pub(super) fn delete(conn: &Connection, blob_id: &[u8; 32]) -> Result<bool, StorageError> {
     conn.execute(
         "DELETE FROM blobs WHERE blob_id = ?1",
@@ -186,8 +207,8 @@ pub(super) fn delete(conn: &Connection, blob_id: &[u8; 32]) -> Result<bool, Stor
     .map_err(|e| internal("delete", &e))
 }
 
-/// Rewrites a retained record's branch mark; `true` when a retained row
-/// with that id was rewritten.
+/// Rewrites the branch mark of every retained row of `blob_id`; `true` when
+/// one was rewritten.
 pub(super) fn set_branches(
     conn: &Connection,
     blob_id: &[u8; 32],
@@ -201,7 +222,7 @@ pub(super) fn set_branches(
     .map_err(|e| internal("set branches", &e))
 }
 
-/// Deletes every expired TTL blob, and no retained one.
+/// Deletes every expired TTL row, and no retained one.
 pub(super) fn purge_expired(conn: &Connection, now: u64) -> Result<usize, StorageError> {
     conn.execute(
         "DELETE FROM blobs WHERE expires_at IS NOT NULL AND expires_at <= ?1",
@@ -210,62 +231,80 @@ pub(super) fn purge_expired(conn: &Connection, now: u64) -> Result<usize, Storag
     .map_err(|e| internal("purge", &e))
 }
 
-/// Reads the `delete_claims` value of the row `blob_id` that `predicate`
-/// (over `?2 = now`) admits.
-fn read_claims(
+/// Reads the live row at (`routing_id`, `blob_id`) with its `delete_claims`
+/// value.
+fn read_live_at(
     conn: &Connection,
+    routing_id: &[u8; 32],
     blob_id: &[u8; 32],
     now: u64,
-    predicate: &str,
-) -> Result<Option<Vec<u8>>, StorageError> {
+) -> Result<Option<(StoredBlob, Vec<u8>)>, StorageError> {
     conn.prepare_cached(&format!(
-        "SELECT delete_claims FROM blobs WHERE blob_id = ?1 AND {predicate}"
+        "SELECT {COLUMNS}, delete_claims FROM blobs
+         WHERE routing_id = ?1 AND blob_id = ?3 AND {LIVE}"
     ))
     .map_err(|e| internal("prepare", &e))?
-    .query_row(scp_sqlite_pools::params![blob_id.as_slice(), now], |row| {
-        row.get::<_, Vec<u8>>(0)
-    })
+    .query_row(
+        scp_sqlite_pools::params![routing_id.as_slice(), now, blob_id.as_slice()],
+        |row| Ok((read_row(row)?, row.get::<_, Vec<u8>>(8)?)),
+    )
     .optional()
-    .map_err(|e| internal("read claims", &e))
+    .map_err(|e| internal("read row", &e))
 }
 
-/// Writes `claims` as the `delete_claims` of the row `blob_id`.
-fn write_claims(conn: &Connection, blob_id: &[u8; 32], claims: &[u8]) -> Result<(), StorageError> {
+/// Writes `claims` as the `delete_claims` of the row at the pair.
+fn write_claims(
+    conn: &Connection,
+    routing_id: &[u8; 32],
+    blob_id: &[u8; 32],
+    claims: &[u8],
+) -> Result<(), StorageError> {
     conn.execute(
-        "UPDATE blobs SET delete_claims = ?2 WHERE blob_id = ?1",
-        scp_sqlite_pools::params![blob_id.as_slice(), claims],
+        "UPDATE blobs SET delete_claims = ?3 WHERE routing_id = ?1 AND blob_id = ?2",
+        scp_sqlite_pools::params![routing_id.as_slice(), blob_id.as_slice(), claims],
     )
     .map_err(|e| internal("write claims", &e))?;
     Ok(())
 }
 
-/// Adds `claim` to the live TTL row `blob_id`; `false`, changing nothing,
-/// when no such row exists, it holds `claim`, or it holds
-/// [`MAX_DELETE_CLAIMS`].
-pub(super) fn add_delete_claim(
+/// The PUBLISH of a TTL row `stored` with `claim` (ADR-004 operation 1), in
+/// one `IMMEDIATE` transaction: stores the row with the one claim where no
+/// live row is held at its pair, replacing an expired one, or adds `claim`
+/// to the live TTL row there that holds claims.
+pub(super) fn store_claimed(
     conn: &mut Connection,
-    blob_id: &[u8; 32],
+    stored: StoredBlob,
     claim: [u8; 32],
-    now: u64,
-) -> Result<bool, StorageError> {
+) -> Result<ClaimedStore, StorageError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| internal("begin", &e))?;
-    let Some(mut held) = read_claims(&tx, blob_id, now, LIVE_TTL)? else {
-        return Ok(false);
+    let outcome = match read_live_at(&tx, &stored.routing_id, &stored.blob_id, stored.stored_at)? {
+        None => {
+            insert(&tx, &stored, &claim)?;
+            ClaimedStore::Stored(stored)
+        }
+        Some((held, _)) if held.lifetime.is_retained() => ClaimedStore::Unclaimable(held),
+        Some((held, mut claims)) => {
+            let parsed = split_delete_claims(&claims)?;
+            if parsed.is_empty() {
+                ClaimedStore::Unclaimable(held)
+            } else if parsed.len() >= MAX_DELETE_CLAIMS || parsed.contains(&claim) {
+                ClaimedStore::Unchanged(held)
+            } else {
+                claims.extend_from_slice(&claim);
+                write_claims(&tx, &held.routing_id, &held.blob_id, &claims)?;
+                ClaimedStore::Added(held)
+            }
+        }
     };
-    let claims = super::storage::split_delete_claims(&held)?;
-    if claims.len() >= MAX_DELETE_CLAIMS || claims.contains(&claim) {
-        return Ok(false);
-    }
-    held.extend_from_slice(&claim);
-    write_claims(&tx, blob_id, &held)?;
     tx.commit().map_err(|e| internal("commit", &e))?;
-    Ok(true)
+    Ok(outcome)
 }
 
-/// Removes `claim` from the live TTL row `blob_id`, deleting the row when
-/// it held the last claim.
+/// Removes `claim` from every live TTL row of `blob_id` that holds it, and
+/// deletes each such row left with no claim, in one `IMMEDIATE`
+/// transaction (ADR-004 operation 5).
 pub(super) fn redeem_delete_claim(
     conn: &mut Connection,
     blob_id: &[u8; 32],
@@ -275,36 +314,55 @@ pub(super) fn redeem_delete_claim(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| internal("begin", &e))?;
-    let Some(held) = read_claims(&tx, blob_id, now, LIVE_TTL)? else {
-        return Ok(ClaimRedemption::NoMatch);
+    let held: Vec<([u8; 32], Vec<u8>)> = {
+        let mut stmt = tx
+            .prepare_cached(&format!(
+                "SELECT routing_id, delete_claims FROM blobs WHERE blob_id = ?1 AND {LIVE_TTL}"
+            ))
+            .map_err(|e| internal("prepare", &e))?;
+        let rows = stmt
+            .query_map(scp_sqlite_pools::params![blob_id.as_slice(), now], |row| {
+                Ok((column32(row, 0, "routing_id")?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| internal("read claims", &e))?;
+        rows.map(|row| row.map_err(|e| internal("row", &e)))
+            .collect::<Result<_, _>>()?
     };
-    let mut claims = super::storage::split_delete_claims(&held)?;
-    let Some(at) = claims.iter().position(|held| held == claim) else {
-        return Ok(ClaimRedemption::NoMatch);
-    };
-    claims.remove(at);
-    let redemption = if claims.is_empty() {
-        delete(&tx, blob_id)?;
-        ClaimRedemption::Deleted
-    } else {
-        write_claims(&tx, blob_id, &claims.concat())?;
-        ClaimRedemption::Removed
-    };
+    let mut outcome = ClaimRedemption::NoMatch;
+    for (routing_id, bytes) in held {
+        let mut claims = split_delete_claims(&bytes)?;
+        let Some(at) = claims.iter().position(|held| held == claim) else {
+            continue;
+        };
+        claims.remove(at);
+        if claims.is_empty() {
+            tx.execute(
+                "DELETE FROM blobs WHERE routing_id = ?1 AND blob_id = ?2",
+                scp_sqlite_pools::params![routing_id.as_slice(), blob_id.as_slice()],
+            )
+            .map_err(|e| internal("delete", &e))?;
+            outcome = ClaimRedemption::Deleted;
+        } else {
+            write_claims(&tx, &routing_id, blob_id, &claims.concat())?;
+            if outcome == ClaimRedemption::NoMatch {
+                outcome = ClaimRedemption::Removed;
+            }
+        }
+    }
     tx.commit().map_err(|e| internal("commit", &e))?;
-    Ok(redemption)
+    Ok(outcome)
 }
 
-/// The delete claims of the live row `blob_id`, in the order added; empty
-/// when no live row has that id.
+/// The delete claims of the live row at (`routing_id`, `blob_id`), in the
+/// order added; empty when no live row is held there.
 pub(super) fn delete_claims(
     conn: &Connection,
+    routing_id: &[u8; 32],
     blob_id: &[u8; 32],
     now: u64,
 ) -> Result<Vec<[u8; 32]>, StorageError> {
-    read_claims(conn, blob_id, now, LIVE)?.map_or_else(
-        || Ok(Vec::new()),
-        |held| super::storage::split_delete_claims(&held),
-    )
+    read_live_at(conn, routing_id, blob_id, now)?
+        .map_or_else(|| Ok(Vec::new()), |(_, held)| split_delete_claims(&held))
 }
 
 /// Counts every stored row, expired or not.

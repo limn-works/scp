@@ -59,5 +59,6 @@ async fn delete_claims_survive_a_reopen() {
                 .expect("S3 store should reopen")
         }
     })
-    .await;
+    .await
+    .expect("delete claims survive a reopen");
 }

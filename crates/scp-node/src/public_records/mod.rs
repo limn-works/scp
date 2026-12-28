@@ -24,10 +24,10 @@
 //! - a TTL write holds a lock of its routing id that no retained write takes;
 //! - every write of one `blob_id` holds that `blob_id`'s lock, the
 //!   innermost, around its read and its write of that blob. A DELETE takes
-//!   none of these locks: it redeems a delete claim in the blob store's own
-//!   atomic step (`BlobStorage::redeem_delete_claim`), and a store writes
-//!   its row with no claim, so a DELETE racing a write removes at most the
-//!   row the claim was added to.
+//!   none of these locks: a TTL write stores its row with its claim, or adds
+//!   the claim, in one atomic step (`BlobStorage::store_claimed`), and a
+//!   DELETE redeems a claim in another (`BlobStorage::redeem_delete_claim`),
+//!   so no DELETE racing a write removes a row that still carries a claim.
 //!
 //! No path takes a `scp:did:` lock while it holds another routing id's lock,
 //! and no path holds two `blob_id` locks, so the order is acyclic.
@@ -72,7 +72,7 @@ use scp_relay_client::code;
 use scp_transport::native::public_records::{
     PublicRecordRefusal, PublicRecordStore, RetainedPublish, TtlPublish, refuse_retained_copy,
 };
-use scp_transport::native::storage::{BlobStorage, StoredBlob, StoredLifetime};
+use scp_transport::native::storage::{BlobStorage, ClaimedStore, StoredBlob, StoredLifetime};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub use quota::{QuotaClass, QuotaLimit, QuotaLimits};
@@ -388,25 +388,35 @@ impl PublicRecordStore for NodePublicRecords {
         &self,
         storage: &dyn BlobStorage,
         publish: TtlPublish,
-    ) -> Result<StoredBlob, PublicRecordRefusal> {
+    ) -> Result<ClaimedStore, PublicRecordRefusal> {
         let _routing = self.locks.lock(LockKey::Ttl(publish.routing_id)).await;
         if let QuotaLimit::Blobs(limit) = self.terms.quotas.ttl_blobs {
-            let bound = usize::try_from(limit).unwrap_or(usize::MAX);
-            let held =
-                selection::count_ttl(storage, &publish.routing_id, bound.saturating_add(1)).await?;
-            self.terms
-                .quotas
-                .charge(QuotaClass::TtlBlobs, held.saturating_add(1))?;
+            // A copy at a pair that already holds a live row adds a claim and
+            // no row, so only a new row is charged.
+            let held_here = storage
+                .delete_claims(&publish.routing_id, &publish.blob_id)
+                .await
+                .map_err(|e| storage_refusal("reading the delete claims", &e))?;
+            if held_here.is_empty() {
+                let bound = usize::try_from(limit).unwrap_or(usize::MAX);
+                let held =
+                    selection::count_ttl(storage, &publish.routing_id, bound.saturating_add(1))
+                        .await?;
+                self.terms
+                    .quotas
+                    .charge(QuotaClass::TtlBlobs, held.saturating_add(1))?;
+            }
         }
         let _blob = self.locks.lock(LockKey::Blob(publish.blob_id)).await;
         refuse_retained_copy(storage, &publish.blob_id).await?;
         storage
-            .store(
+            .store_claimed(
                 publish.routing_id,
                 publish.blob_id,
                 publish.recipient_hint,
-                StoredLifetime::Ttl(publish.ttl),
+                publish.ttl,
                 publish.blob,
+                publish.claim,
             )
             .await
             .map_err(|e| storage_refusal("storing the blob", &e))

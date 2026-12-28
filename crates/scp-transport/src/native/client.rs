@@ -1116,8 +1116,10 @@ impl NativeRelayClient {
             routing_id: *routing_id,
             recipient_hint: None,
             lifetime: scp_relay_client::BlobLifetime::Ttl(blob_ttl),
+            // A public record is not this client's to delete: its token is
+            // discarded (ADR-004 operation 1).
+            delete_token_hash: Some(scp_protocol::node::delete_claim::discarded_claim(&blob)),
             blob,
-            delete_token_hash: None,
             write_key: None,
         };
 
@@ -1505,8 +1507,10 @@ impl NativeRelayClient {
             routing_id,
             recipient_hint: None,
             lifetime: scp_relay_client::BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
+            // Cover traffic is never deleted: its token is discarded
+            // (ADR-004 operation 1).
+            delete_token_hash: Some(scp_protocol::node::delete_claim::discarded_claim(&payload)),
             blob: payload,
-            delete_token_hash: None,
             write_key: None,
         };
 
@@ -1575,7 +1579,7 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0x01],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         assign_ref_id(&mut msg, "test-1");
@@ -2103,7 +2107,7 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0x01],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
 
@@ -2140,7 +2144,7 @@ mod tests {
                     3600,
                 >()),
                 blob: vec![i],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             };
 
@@ -2195,7 +2199,7 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0xDE, 0xAD],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
 

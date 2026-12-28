@@ -204,7 +204,7 @@ async fn application_node_relay_publish_subscribe_roundtrip() {
         recipient_hint: None,
         lifetime: scp_relay_client::BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
         blob: payload.clone(),
-        delete_token_hash: None,
+        delete_token_hash: Some([0xDC; 32]),
         write_key: None,
     };
     pub_sink

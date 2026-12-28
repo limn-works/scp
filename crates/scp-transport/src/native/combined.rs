@@ -20,8 +20,8 @@ use scp_platform::{PlatformError, Storage};
 
 use super::sql_blob;
 use super::storage::{
-    BlobStorage, ClaimRedemption, LifetimeFilter, QueryCursor, StorageError, StoredBlob,
-    StoredLifetime,
+    BlobStorage, ClaimRedemption, ClaimedStore, LifetimeFilter, QueryCursor, StorageError,
+    StoredBlob, StoredLifetime,
 };
 
 // ---------------------------------------------------------------------------
@@ -436,13 +436,24 @@ impl BlobStorage for CombinedNodeStorage {
         sql_blob::set_branches(&*self.lock_conn()?, blob_id, branches)
     }
 
-    async fn add_delete_claim(
+    async fn store_claimed(
         &self,
-        blob_id: &[u8; 32],
+        routing_id: [u8; 32],
+        blob_id: [u8; 32],
+        recipient_hint: Option<[u8; 32]>,
+        ttl: u32,
+        blob: Vec<u8>,
         claim: [u8; 32],
-    ) -> Result<bool, StorageError> {
-        let now = (self.clock)();
-        sql_blob::add_delete_claim(&mut *self.lock_conn()?, blob_id, claim, now)
+    ) -> Result<ClaimedStore, StorageError> {
+        let stored = StoredBlob {
+            routing_id,
+            blob_id,
+            recipient_hint,
+            lifetime: StoredLifetime::Ttl(ttl),
+            stored_at: (self.clock)(),
+            blob,
+        };
+        sql_blob::store_claimed(&mut *self.lock_conn()?, stored, claim)
     }
 
     async fn redeem_delete_claim(
@@ -454,9 +465,13 @@ impl BlobStorage for CombinedNodeStorage {
         sql_blob::redeem_delete_claim(&mut *self.lock_conn()?, blob_id, claim, now)
     }
 
-    async fn delete_claims(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError> {
+    async fn delete_claims(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StorageError> {
         let now = (self.clock)();
-        sql_blob::delete_claims(&*self.lock_conn()?, blob_id, now)
+        sql_blob::delete_claims(&*self.lock_conn()?, routing_id, blob_id, now)
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

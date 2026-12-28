@@ -1448,7 +1448,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: blob.clone(),
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
 
@@ -1490,7 +1490,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![99u8; 50],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         let _ = send_and_recv(&connection, &publish).await;
@@ -1623,7 +1623,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
 
@@ -1683,7 +1683,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::MAX),
             blob: vec![1u8; 10],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         let responses = send_and_recv(&connection, &at_max).await;
@@ -1794,7 +1794,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![88u8; 20],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         let pub_responses = send_and_recv(&pub_conn, &publish_msg).await;
@@ -1880,7 +1880,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![77u8; 10],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         let _ = send_and_recv(&connection, &publish_msg).await;
@@ -2016,7 +2016,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![55u8; 30],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         let _ = send_and_recv(&connection, &publish_msg).await;
@@ -2091,7 +2091,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: blob_data.clone(),
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
 
@@ -2152,7 +2152,7 @@ mod tests {
                     recipient_hint: None,
                     lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                     blob: vec![0x42; 64],
-                    delete_token_hash: None,
+                    delete_token_hash: Some([0xDC; 32]),
                     write_key: None,
                 },
             )
@@ -2293,7 +2293,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob: vec![0x42; 64],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             },
         )
@@ -2364,7 +2364,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob,
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             },
         )
@@ -2546,7 +2546,7 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![0x42; 64],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
 
@@ -2641,7 +2641,7 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob: vec![0x42; 64],
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
             };
             let responses = send_and_recv(&connection, &publish).await;
@@ -2705,7 +2705,7 @@ mod tests {
                     recipient_hint: None,
                     lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                     blob,
-                    delete_token_hash: None,
+                    delete_token_hash: Some([0xDC; 32]),
                     write_key: None,
                 },
             )

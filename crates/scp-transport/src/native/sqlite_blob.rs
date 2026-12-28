@@ -18,8 +18,8 @@ use scp_sqlite_pools::{
 
 use super::sql_blob;
 use super::storage::{
-    BlobStorage, ClaimRedemption, ClockFn, LifetimeFilter, QueryCursor, StorageError, StoredBlob,
-    StoredLifetime, system_clock,
+    BlobStorage, ClaimRedemption, ClaimedStore, ClockFn, LifetimeFilter, QueryCursor, StorageError,
+    StoredBlob, StoredLifetime, system_clock,
 };
 
 /// `SQLite`-backed blob storage for relay-side encrypted message blobs.
@@ -33,8 +33,8 @@ use super::storage::{
 ///
 /// ```sql
 /// CREATE TABLE blobs (
-///     blob_id BLOB PRIMARY KEY,
 ///     routing_id BLOB NOT NULL,
+///     blob_id BLOB NOT NULL,
 ///     recipient_hint BLOB,
 ///     blob_ttl INTEGER,          -- NULL: a retained record
 ///     admission INTEGER,         -- a retained record's admission counter; NULL on a TTL blob
@@ -42,9 +42,11 @@ use super::storage::{
 ///     stored_at INTEGER NOT NULL,
 ///     expires_at INTEGER,        -- NULL: never expires
 ///     blob BLOB NOT NULL,
-///     delete_claims BLOB NOT NULL DEFAULT x'' -- a TTL blob's delete claims, 32 bytes each, in order added
+///     delete_claims BLOB NOT NULL DEFAULT x'', -- a TTL row's delete claims, 32 bytes each, in order added
+///     PRIMARY KEY (routing_id, blob_id) -- the same bytes at two routing ids are two rows
 /// ) WITHOUT ROWID;
 ///
+/// CREATE INDEX idx_blob ON blobs (blob_id);
 /// CREATE INDEX idx_routing ON blobs (routing_id, stored_at, blob_id);
 /// CREATE INDEX idx_expiry ON blobs (expires_at);
 /// ```
@@ -221,14 +223,25 @@ impl BlobStorage for SqliteBlobStore {
         sql_blob::set_branches(&*self.lock_conn()?, blob_id, branches)
     }
 
-    async fn add_delete_claim(
+    async fn store_claimed(
         &self,
-        blob_id: &[u8; 32],
+        routing_id: [u8; 32],
+        blob_id: [u8; 32],
+        recipient_hint: Option<[u8; 32]>,
+        ttl: u32,
+        blob: Vec<u8>,
         claim: [u8; 32],
-    ) -> Result<bool, StorageError> {
-        let now = (self.clock)();
+    ) -> Result<ClaimedStore, StorageError> {
+        let stored = StoredBlob {
+            routing_id,
+            blob_id,
+            recipient_hint,
+            lifetime: StoredLifetime::Ttl(ttl),
+            stored_at: (self.clock)(),
+            blob,
+        };
         let _gate = self.gate.lock().await;
-        sql_blob::add_delete_claim(&mut *self.lock_conn()?, blob_id, claim, now)
+        sql_blob::store_claimed(&mut *self.lock_conn()?, stored, claim)
     }
 
     async fn redeem_delete_claim(
@@ -241,10 +254,14 @@ impl BlobStorage for SqliteBlobStore {
         sql_blob::redeem_delete_claim(&mut *self.lock_conn()?, blob_id, claim, now)
     }
 
-    async fn delete_claims(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError> {
+    async fn delete_claims(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StorageError> {
         let now = (self.clock)();
         let _gate = self.gate.lock().await;
-        sql_blob::delete_claims(&*self.lock_conn()?, blob_id, now)
+        sql_blob::delete_claims(&*self.lock_conn()?, routing_id, blob_id, now)
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

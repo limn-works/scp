@@ -247,7 +247,7 @@ async fn scenario2_client_discovers_relay_via_well_known_and_subscribes() {
         recipient_hint: None,
         lifetime: scp_relay_client::BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
         blob: blob_content.clone(),
-        delete_token_hash: None,
+        delete_token_hash: Some([0xDC; 32]),
         write_key: None,
     };
     let publish_bytes = publish_msg.to_bytes().unwrap();

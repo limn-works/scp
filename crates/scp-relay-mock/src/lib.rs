@@ -94,6 +94,8 @@ pub struct PublishRecord {
     pub blob_ttl: Option<u32>,
     /// The wire `OuterEnvelope` bytes (the `blob` field of the `PUBLISH`).
     pub blob: Vec<u8>,
+    /// The `PUBLISH`'s `delete_token_hash` (ADR-004 operation 1).
+    pub delete_token_hash: Option<[u8; 32]>,
 }
 
 impl PublishRecord {
@@ -406,6 +408,7 @@ impl RelayState {
                 recipient_hint,
                 lifetime,
                 blob,
+                delete_token_hash,
                 ..
             } => {
                 let blob_ttl = lifetime.ttl().map(scp_relay_client::PublishTtl::secs);
@@ -423,6 +426,7 @@ impl RelayState {
                     routing_id,
                     blob_ttl,
                     blob,
+                    delete_token_hash,
                 });
                 self.stored
                     .entry(routing_id)

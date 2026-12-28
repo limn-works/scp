@@ -16,7 +16,7 @@
 //! See ADR-004 in `.docs/adrs/phase-1.md` for the full specification.
 
 use scp_clock::Clock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -387,13 +387,57 @@ pub fn split_delete_claims(bytes: &[u8]) -> Result<Vec<[u8; 32]>, StorageError> 
 /// What [`BlobStorage::redeem_delete_claim`] did (ADR-004 operation 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimRedemption {
-    /// No live TTL blob with that `blob_id` holds the claim; nothing
+    /// No live TTL row with that `blob_id` holds the claim; nothing
     /// changed.
     NoMatch,
-    /// The claim is removed and other claims remain, so the blob stays.
+    /// The claim is removed from every row that held it, and each of those
+    /// rows keeps another claim, so every row stays.
     Removed,
-    /// The claim was the blob's last, and the blob is deleted.
+    /// The claim was the last of at least one row, and each such row is
+    /// deleted.
     Deleted,
+}
+
+/// What [`BlobStorage::store_claimed`] did (ADR-004 operation 1). Each
+/// variant carries the row as the store holds it afterwards.
+#[derive(Debug, Clone)]
+pub enum ClaimedStore {
+    /// No live row was held at the pair, so the row is stored with the one
+    /// claim.
+    Stored(StoredBlob),
+    /// The live TTL row at the pair held other claims, and the claim is
+    /// added to them.
+    Added(StoredBlob),
+    /// The live TTL row at the pair already holds the claim or holds
+    /// [`MAX_DELETE_CLAIMS`]; nothing changed.
+    Unchanged(StoredBlob),
+    /// The live row at the pair is retained or holds no claim, so it accepts
+    /// none; nothing changed.
+    Unclaimable(StoredBlob),
+}
+
+impl ClaimedStore {
+    /// The row as the store holds it.
+    #[must_use]
+    pub const fn row(&self) -> &StoredBlob {
+        match self {
+            Self::Stored(row)
+            | Self::Added(row)
+            | Self::Unchanged(row)
+            | Self::Unclaimable(row) => row,
+        }
+    }
+
+    /// The row, consumed.
+    #[must_use]
+    pub fn into_row(self) -> StoredBlob {
+        match self {
+            Self::Stored(row)
+            | Self::Added(row)
+            | Self::Unchanged(row)
+            | Self::Unclaimable(row) => row,
+        }
+    }
 }
 
 /// A stream of blob body chunks.
@@ -402,22 +446,23 @@ pub type BlobBodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>>
 /// Trait defining the blob storage interface for the SCP native relay.
 ///
 /// Implementations must be `Send + Sync` to support concurrent access from
-/// multiple connection handlers. All methods are async to allow for
-/// future persistent backends (`SQLite`, redb).
+/// multiple connection handlers.
 ///
-/// # Phase 1
-///
-/// Phase 1 provides [`InMemoryBlobStorage`], a `HashMap`-backed implementation.
-/// Persistent backends are planned for later phases.
+/// A row is keyed by its `routing_id` and `blob_id` together
+/// (`17-persistence-and-storage.md` **Delete claims**): the same bytes
+/// stored at two routing ids are two rows, each with its own lifetime,
+/// `stored_at` and delete claims, and no write at one routing id changes a
+/// row at another (ADR-004 operation 1).
 #[async_trait::async_trait]
 pub trait BlobStorage: Send + Sync {
-    /// Stores a blob and returns the stored metadata.
+    /// Stores the row at (`routing_id`, `blob_id`), with no delete claim,
+    /// replacing a row held at that pair and no other row, and returns it.
     ///
     /// The `stored_at` timestamp is set by the storage implementation. A
     /// [`StoredLifetime::Retained`] blob never expires and
-    /// [`purge_expired`](Self::purge_expired) never removes it.
-    /// If a blob with the same `blob_id` already exists under the same
-    /// `routing_id`, the implementation may overwrite or ignore.
+    /// [`purge_expired`](Self::purge_expired) never removes it. A row stored
+    /// here holds no claim, so [`store_claimed`](Self::store_claimed) adds
+    /// none to it and no `DELETE` by token removes it.
     ///
     /// # Errors
     ///
@@ -432,9 +477,10 @@ pub trait BlobStorage: Send + Sync {
         blob: Vec<u8>,
     ) -> Result<StoredBlob, StorageError>;
 
-    /// Retrieves a specific blob by its `blob_id`.
+    /// Retrieves a live row with `blob_id`: the retained row when one is
+    /// held, else the TTL row with the lowest (`stored_at`, `routing_id`).
     ///
-    /// Returns `None` if the blob does not exist or has expired.
+    /// Returns `None` if no live row has that `blob_id`.
     async fn get(&self, blob_id: &[u8; 32]) -> Result<Option<StoredBlob>, StorageError>;
 
     /// Queries the live blobs of a `routing_id` whose lifetime `filter`
@@ -452,35 +498,43 @@ pub trait BlobStorage: Send + Sync {
         limit: u32,
     ) -> Result<Vec<StoredBlob>, StorageError>;
 
-    /// Deletes a blob by its `blob_id`. Best-effort; returns `true` if
-    /// the blob was found and removed.
+    /// Deletes every row with `blob_id`, at every routing id. Best-effort;
+    /// returns `true` if a row was found and removed.
     async fn delete(&self, blob_id: &[u8; 32]) -> Result<bool, StorageError>;
 
-    /// Adds `claim`, a `delete_token_hash`, to the delete claims of the live
-    /// TTL blob `blob_id` (ADR-004 operation 1).
+    /// The PUBLISH of a TTL blob, in one atomic step (ADR-004 operation 1):
+    /// where no live row is held at (`routing_id`, `blob_id`), stores the
+    /// row with `ttl` and the one delete claim `claim`, replacing an expired
+    /// row at the pair; where a live TTL row holding claims is held there,
+    /// adds `claim` to them, changing nothing else. A held row that already
+    /// holds `claim` or [`MAX_DELETE_CLAIMS`] is left as it is, and so is a
+    /// retained row or a row [`store`](Self::store) wrote with no claim. No
+    /// row at another routing id is read or changed.
     ///
-    /// A [`store`](Self::store) writes its blob with no claim, so a claim
-    /// lives exactly as long as the row it was added to; [`delete`](Self::delete)
-    /// and [`purge_expired`](Self::purge_expired) drop the blob's claims with
-    /// it. A persistent backend keeps claims across a restart.
-    ///
-    /// Returns `false`, changing nothing, when no live TTL blob has that
-    /// `blob_id`, the blob already holds `claim`, or it holds
-    /// [`MAX_DELETE_CLAIMS`].
+    /// A claim lives exactly as long as its row: [`delete`](Self::delete),
+    /// [`purge_expired`](Self::purge_expired) and a `store` over the pair
+    /// drop it. A persistent backend keeps claims across a restart.
     ///
     /// # Errors
     ///
-    /// [`StorageError::Internal`] when the backend fails the read or write.
-    async fn add_delete_claim(
+    /// [`StorageError::StorageFull`] when storing a new row would exceed the
+    /// backend's capacity; [`StorageError::Internal`] when the backend fails
+    /// the read or write.
+    async fn store_claimed(
         &self,
-        blob_id: &[u8; 32],
+        routing_id: [u8; 32],
+        blob_id: [u8; 32],
+        recipient_hint: Option<[u8; 32]>,
+        ttl: u32,
+        blob: Vec<u8>,
         claim: [u8; 32],
-    ) -> Result<bool, StorageError>;
+    ) -> Result<ClaimedStore, StorageError>;
 
-    /// Removes `claim` from the delete claims of the live TTL blob `blob_id`,
-    /// and deletes the blob when no claim remains (ADR-004 operation 5). The
-    /// check and the removal are one atomic step, so two `DELETE`s that
-    /// present the same token remove one claim.
+    /// Removes `claim` from every live TTL row with `blob_id` that holds it,
+    /// at every routing id, and deletes each such row that holds no claim
+    /// afterwards (ADR-004 operation 5). The check and the removal are one
+    /// atomic step, so two `DELETE`s that present the same token remove one
+    /// claim, and no claim another call adds meanwhile is lost.
     ///
     /// # Errors
     ///
@@ -491,32 +545,36 @@ pub trait BlobStorage: Send + Sync {
         claim: &[u8; 32],
     ) -> Result<ClaimRedemption, StorageError>;
 
-    /// The delete claims of the live blob `blob_id`, in the order they were
-    /// added; empty when no live blob has that `blob_id`.
+    /// The delete claims of the live row at (`routing_id`, `blob_id`), in
+    /// the order they were added; empty when no live row is held there.
     ///
     /// # Errors
     ///
     /// [`StorageError::Internal`] when the backend fails the read.
-    async fn delete_claims(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError>;
+    async fn delete_claims(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StorageError>;
 
-    /// Rewrites the branch mark of the retained record `blob_id`
+    /// Rewrites the branch mark of every retained row with `blob_id`
     /// ([`StoredLifetime::Retained`]'s `branches`), leaving its routing id,
     /// body, `stored_at` and admission counter as they are (spec §17.7
     /// "Retained records and the lifetime filter").
     ///
-    /// Returns `false` when no retained record has that `blob_id`; a TTL
-    /// blob carries no mark and is left untouched.
+    /// Returns `false` when no retained row has that `blob_id`; a TTL
+    /// row carries no mark and is left untouched.
     ///
     /// # Errors
     ///
     /// [`StorageError::Internal`] when the backend fails the write.
     async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError>;
 
-    /// Removes all blobs whose TTL has expired, and no retained blob.
-    /// Returns the number of blobs purged.
+    /// Removes every row whose TTL has expired, and no retained row.
+    /// Returns the number of rows purged.
     async fn purge_expired(&self) -> Result<usize, StorageError>;
 
-    /// Returns the total number of blobs currently stored.
+    /// Returns the total number of rows currently stored.
     ///
     /// Used by the dev API health/status endpoints to report storage
     /// metrics. Implementations should return the count of non-expired
@@ -577,7 +635,7 @@ pub trait BlobStorage: Send + Sync {
 #[derive(Debug, Clone)]
 struct BlobEntry {
     stored_blob: StoredBlob,
-    /// The blob's delete claims, in the order added.
+    /// The row's delete claims, in the order added.
     claims: Vec<[u8; 32]>,
 }
 
@@ -589,25 +647,85 @@ impl BlobEntry {
     }
 }
 
-/// Secondary index mapping `routing_id` to a list of `blob_id`s.
-type RoutingIndex = Arc<RwLock<HashMap<[u8; 32], Vec<[u8; 32]>>>>;
+/// The rows of an [`InMemoryBlobStorage`], under one lock so every
+/// operation sees and changes the rows and their index together.
+#[derive(Debug, Default)]
+struct Rows {
+    /// `blob_id` to the rows of that blob, by `routing_id`.
+    by_blob: HashMap<[u8; 32], HashMap<[u8; 32], BlobEntry>>,
+    /// `routing_id` to the `blob_id`s of its rows.
+    by_routing: HashMap<[u8; 32], HashSet<[u8; 32]>>,
+    /// The number of rows.
+    len: usize,
+}
 
-/// Default maximum number of blobs that can be stored.
+impl Rows {
+    fn row(&self, routing_id: &[u8; 32], blob_id: &[u8; 32]) -> Option<&BlobEntry> {
+        self.by_blob.get(blob_id)?.get(routing_id)
+    }
+
+    /// Inserts `entry` at its pair, replacing the row held there.
+    fn insert(&mut self, entry: BlobEntry) {
+        let routing_id = entry.stored_blob.routing_id;
+        let blob_id = entry.stored_blob.blob_id;
+        if self
+            .by_blob
+            .entry(blob_id)
+            .or_default()
+            .insert(routing_id, entry)
+            .is_none()
+        {
+            self.len += 1;
+        }
+        self.by_routing
+            .entry(routing_id)
+            .or_default()
+            .insert(blob_id);
+    }
+
+    /// Removes the row at the pair.
+    fn remove(&mut self, routing_id: &[u8; 32], blob_id: &[u8; 32]) -> Option<BlobEntry> {
+        let rows = self.by_blob.get_mut(blob_id)?;
+        let entry = rows.remove(routing_id)?;
+        if rows.is_empty() {
+            self.by_blob.remove(blob_id);
+        }
+        if let Some(ids) = self.by_routing.get_mut(routing_id) {
+            ids.remove(blob_id);
+            if ids.is_empty() {
+                self.by_routing.remove(routing_id);
+            }
+        }
+        self.len -= 1;
+        Some(entry)
+    }
+
+    /// The routing ids of the rows of `blob_id`.
+    fn routing_ids(&self, blob_id: &[u8; 32]) -> Vec<[u8; 32]> {
+        self.by_blob
+            .get(blob_id)
+            .map(|rows| rows.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether storing a row at the pair needs room for one more row.
+    fn is_new(&self, routing_id: &[u8; 32], blob_id: &[u8; 32]) -> bool {
+        self.row(routing_id, blob_id).is_none()
+    }
+}
+
+/// Default maximum number of rows that can be stored.
 const DEFAULT_MAX_BLOBS: usize = 100_000;
 
 /// In-memory blob storage backed by a `HashMap`.
 ///
-/// Suitable for development and testing. Not persistent -- all data is lost
-/// when the process exits.
+/// Not persistent: every row is lost when the process exits.
 ///
 /// Thread-safe via `Arc<RwLock<...>>`. Clone is cheap (shared inner state).
 #[derive(Clone)]
 pub struct InMemoryBlobStorage {
-    /// Map from `blob_id` to blob entry.
-    blobs: Arc<RwLock<HashMap<[u8; 32], BlobEntry>>>,
-    /// Secondary index: `routing_id` -> set of `blob_id`s.
-    routing_index: RoutingIndex,
-    /// Maximum number of blobs this storage will accept.
+    rows: Arc<RwLock<Rows>>,
+    /// Maximum number of rows this storage will accept.
     max_blobs: usize,
     /// Clock function for timestamps. Defaults to [`system_clock`].
     clock: ClockFn,
@@ -616,8 +734,7 @@ pub struct InMemoryBlobStorage {
 impl std::fmt::Debug for InMemoryBlobStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InMemoryBlobStorage")
-            .field("blobs", &self.blobs)
-            .field("routing_index", &self.routing_index)
+            .field("rows", &self.rows)
             .field("max_blobs", &self.max_blobs)
             .field("clock", &"<fn>")
             .finish()
@@ -631,12 +748,12 @@ impl InMemoryBlobStorage {
         Self::with_capacity(DEFAULT_MAX_BLOBS)
     }
 
-    /// Creates a new, empty in-memory blob storage with the given capacity limit.
+    /// Creates a new, empty in-memory blob storage with the given capacity
+    /// limit, in rows.
     #[must_use]
     pub fn with_capacity(max_blobs: usize) -> Self {
         Self {
-            blobs: Arc::new(RwLock::new(HashMap::new())),
-            routing_index: Arc::new(RwLock::new(HashMap::new())),
+            rows: Arc::new(RwLock::new(Rows::default())),
             max_blobs,
             clock: system_clock(),
         }
@@ -649,12 +766,19 @@ impl InMemoryBlobStorage {
     #[must_use]
     pub fn with_clock(clock: ClockFn) -> Self {
         Self {
-            blobs: Arc::new(RwLock::new(HashMap::new())),
-            routing_index: Arc::new(RwLock::new(HashMap::new())),
+            rows: Arc::new(RwLock::new(Rows::default())),
             max_blobs: DEFAULT_MAX_BLOBS,
             clock,
         }
     }
+}
+
+/// The row [`BlobStorage::get`] answers among the live rows of one
+/// `blob_id`: the retained row when one is held, else the TTL row with the
+/// lowest (`stored_at`, `routing_id`).
+pub fn chosen_row<'a>(rows: impl IntoIterator<Item = &'a StoredBlob>) -> Option<&'a StoredBlob> {
+    rows.into_iter()
+        .min_by_key(|row| (!row.lifetime.is_retained(), row.stored_at, row.routing_id))
 }
 
 impl Default for InMemoryBlobStorage {
@@ -675,71 +799,98 @@ impl BlobStorage for InMemoryBlobStorage {
         lifetime: StoredLifetime,
         blob: Vec<u8>,
     ) -> Result<StoredBlob, StorageError> {
-        let stored_at = (self.clock)();
-
         let stored_blob = StoredBlob {
             routing_id,
             blob_id,
             recipient_hint,
             lifetime,
-            stored_at,
+            stored_at: (self.clock)(),
             blob,
         };
-
-        let entry = BlobEntry {
+        let mut rows = self.rows.write().await;
+        if rows.len >= self.max_blobs && rows.is_new(&routing_id, &blob_id) {
+            return Err(StorageError::StorageFull);
+        }
+        rows.insert(BlobEntry {
             stored_blob: stored_blob.clone(),
             claims: Vec::new(),
-        };
-
-        let old_routing_id = {
-            let mut blobs = self.blobs.write().await;
-            // Enforce capacity limit. Overwrites of existing blob_ids are allowed.
-            if blobs.len() >= self.max_blobs && !blobs.contains_key(&blob_id) {
-                return Err(StorageError::StorageFull);
-            }
-            let old = blobs.insert(blob_id, entry);
-            old.map(|e| e.stored_blob.routing_id)
-        };
-
-        {
-            let mut index = self.routing_index.write().await;
-            // Remove stale routing index entry on overwrite.
-            if let Some(old_rid) = old_routing_id
-                && let Some(ids) = index.get_mut(&old_rid)
-            {
-                ids.retain(|id| id != &blob_id);
-                if ids.is_empty() {
-                    index.remove(&old_rid);
-                }
-            }
-            index.entry(routing_id).or_default().push(blob_id);
-        }
-
+        });
         Ok(stored_blob)
     }
 
-    async fn get(&self, blob_id: &[u8; 32]) -> Result<Option<StoredBlob>, StorageError> {
-        let blobs = self.blobs.read().await;
+    async fn store_claimed(
+        &self,
+        routing_id: [u8; 32],
+        blob_id: [u8; 32],
+        recipient_hint: Option<[u8; 32]>,
+        ttl: u32,
+        blob: Vec<u8>,
+        claim: [u8; 32],
+    ) -> Result<ClaimedStore, StorageError> {
         let now = (self.clock)();
-
-        Ok(blobs
-            .get(blob_id)
+        let mut rows = self.rows.write().await;
+        if let Some(entry) = rows
+            .by_blob
+            .get_mut(&blob_id)
+            .and_then(|rows| rows.get_mut(&routing_id))
             .filter(|entry| !entry.expired(now))
-            .map(|entry| entry.stored_blob.clone()))
+        {
+            let row = entry.stored_blob.clone();
+            if entry.stored_blob.lifetime.is_retained() || entry.claims.is_empty() {
+                return Ok(ClaimedStore::Unclaimable(row));
+            }
+            if entry.claims.len() >= MAX_DELETE_CLAIMS || entry.claims.contains(&claim) {
+                return Ok(ClaimedStore::Unchanged(row));
+            }
+            entry.claims.push(claim);
+            return Ok(ClaimedStore::Added(row));
+        }
+        if rows.len >= self.max_blobs && rows.is_new(&routing_id, &blob_id) {
+            return Err(StorageError::StorageFull);
+        }
+        let stored_blob = StoredBlob {
+            routing_id,
+            blob_id,
+            recipient_hint,
+            lifetime: StoredLifetime::Ttl(ttl),
+            stored_at: now,
+            blob,
+        };
+        rows.insert(BlobEntry {
+            stored_blob: stored_blob.clone(),
+            claims: vec![claim],
+        });
+        Ok(ClaimedStore::Stored(stored_blob))
+    }
+
+    async fn get(&self, blob_id: &[u8; 32]) -> Result<Option<StoredBlob>, StorageError> {
+        let now = (self.clock)();
+        let rows = self.rows.read().await;
+        let Some(held) = rows.by_blob.get(blob_id) else {
+            return Ok(None);
+        };
+        Ok(chosen_row(
+            held.values()
+                .filter(|entry| !entry.expired(now))
+                .map(|entry| &entry.stored_blob),
+        )
+        .cloned())
     }
 
     async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
-        let mut blobs = self.blobs.write().await;
-        let Some(entry) = blobs.get_mut(blob_id) else {
+        let mut rows = self.rows.write().await;
+        let Some(held) = rows.by_blob.get_mut(blob_id) else {
             return Ok(false);
         };
-        match &mut entry.stored_blob.lifetime {
-            StoredLifetime::Retained { branches: mark, .. } => {
+        let mut set = false;
+        for entry in held.values_mut() {
+            if let StoredLifetime::Retained { branches: mark, .. } = &mut entry.stored_blob.lifetime
+            {
                 *mark = branches;
-                Ok(true)
+                set = true;
             }
-            StoredLifetime::Ttl(_) => Ok(false),
         }
+        Ok(set)
     }
 
     async fn query(
@@ -749,22 +900,18 @@ impl BlobStorage for InMemoryBlobStorage {
         filter: LifetimeFilter,
         limit: u32,
     ) -> Result<Vec<StoredBlob>, StorageError> {
-        let blobs = self.blobs.read().await;
-        let index = self.routing_index.read().await;
         let now = (self.clock)();
-
-        let Some(blob_ids) = index.get(routing_id) else {
+        let rows = self.rows.read().await;
+        let Some(blob_ids) = rows.by_routing.get(routing_id) else {
             return Ok(Vec::new());
         };
-
         // Filter, order and limit over references, then copy only the bodies
         // the limit keeps.
         let mut kept: Vec<&StoredBlob> = blob_ids
             .iter()
             .filter_map(|id| {
-                let entry = blobs.get(id)?;
-                (entry.stored_blob.routing_id == *routing_id
-                    && !entry.expired(now)
+                let entry = rows.row(routing_id, id)?;
+                (!entry.expired(now)
                     && filter.admits(entry.stored_blob.lifetime)
                     && cursor.admits(entry.stored_blob.stored_at, &entry.stored_blob.blob_id))
                 .then_some(&entry.stored_blob)
@@ -772,48 +919,16 @@ impl BlobStorage for InMemoryBlobStorage {
             .collect();
         kept.sort_by_key(|blob| (blob.stored_at, blob.blob_id));
         kept.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-
         Ok(kept.into_iter().cloned().collect())
     }
 
     async fn delete(&self, blob_id: &[u8; 32]) -> Result<bool, StorageError> {
-        let mut blobs = self.blobs.write().await;
-
-        if let Some(entry) = blobs.remove(blob_id) {
-            let routing_id = entry.stored_blob.routing_id;
-            drop(blobs); // Release blobs lock before acquiring index lock.
-
-            let mut index = self.routing_index.write().await;
-            if let Some(ids) = index.get_mut(&routing_id) {
-                ids.retain(|id| id != blob_id);
-                if ids.is_empty() {
-                    index.remove(&routing_id);
-                }
-            }
-            Ok(true)
-        } else {
-            Ok(false)
+        let mut rows = self.rows.write().await;
+        let routing_ids = rows.routing_ids(blob_id);
+        for routing_id in &routing_ids {
+            rows.remove(routing_id, blob_id);
         }
-    }
-
-    async fn add_delete_claim(
-        &self,
-        blob_id: &[u8; 32],
-        claim: [u8; 32],
-    ) -> Result<bool, StorageError> {
-        let now = (self.clock)();
-        let mut blobs = self.blobs.write().await;
-        let Some(entry) = blobs
-            .get_mut(blob_id)
-            .filter(|entry| !entry.expired(now) && !entry.stored_blob.lifetime.is_retained())
-        else {
-            return Ok(false);
-        };
-        if entry.claims.len() >= MAX_DELETE_CLAIMS || entry.claims.contains(&claim) {
-            return Ok(false);
-        }
-        entry.claims.push(claim);
-        Ok(true)
+        Ok(!routing_ids.is_empty())
     }
 
     async fn redeem_delete_claim(
@@ -822,38 +937,40 @@ impl BlobStorage for InMemoryBlobStorage {
         claim: &[u8; 32],
     ) -> Result<ClaimRedemption, StorageError> {
         let now = (self.clock)();
-        let mut blobs = self.blobs.write().await;
-        let Some(entry) = blobs
-            .get_mut(blob_id)
-            .filter(|entry| !entry.expired(now) && !entry.stored_blob.lifetime.is_retained())
-        else {
-            return Ok(ClaimRedemption::NoMatch);
-        };
-        let Some(at) = entry.claims.iter().position(|held| held == claim) else {
-            return Ok(ClaimRedemption::NoMatch);
-        };
-        entry.claims.remove(at);
-        if !entry.claims.is_empty() {
-            return Ok(ClaimRedemption::Removed);
-        }
-        let routing_id = entry.stored_blob.routing_id;
-        blobs.remove(blob_id);
-        // Lock order: blobs, then the index, as in `purge_expired`.
-        let mut index = self.routing_index.write().await;
-        if let Some(ids) = index.get_mut(&routing_id) {
-            ids.retain(|id| id != blob_id);
-            if ids.is_empty() {
-                index.remove(&routing_id);
+        let mut rows = self.rows.write().await;
+        let mut outcome = ClaimRedemption::NoMatch;
+        for routing_id in rows.routing_ids(blob_id) {
+            let Some(entry) = rows
+                .by_blob
+                .get_mut(blob_id)
+                .and_then(|held| held.get_mut(&routing_id))
+                .filter(|entry| !entry.expired(now) && !entry.stored_blob.lifetime.is_retained())
+            else {
+                continue;
+            };
+            let Some(at) = entry.claims.iter().position(|held| held == claim) else {
+                continue;
+            };
+            entry.claims.remove(at);
+            if entry.claims.is_empty() {
+                rows.remove(&routing_id, blob_id);
+                outcome = ClaimRedemption::Deleted;
+            } else if outcome == ClaimRedemption::NoMatch {
+                outcome = ClaimRedemption::Removed;
             }
         }
-        Ok(ClaimRedemption::Deleted)
+        Ok(outcome)
     }
 
-    async fn delete_claims(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError> {
+    async fn delete_claims(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StorageError> {
         let now = (self.clock)();
-        let blobs = self.blobs.read().await;
-        Ok(blobs
-            .get(blob_id)
+        let rows = self.rows.read().await;
+        Ok(rows
+            .row(routing_id, blob_id)
             .filter(|entry| !entry.expired(now))
             .map(|entry| entry.claims.clone())
             .unwrap_or_default())
@@ -861,33 +978,26 @@ impl BlobStorage for InMemoryBlobStorage {
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {
         let now = (self.clock)();
-
-        // Single write lock to avoid TOCTOU: a concurrent store() with the same
-        // blob_id between a read-scan and write-remove could delete a renewed blob.
-        let mut blobs = self.blobs.write().await;
-        let mut index = self.routing_index.write().await;
-
-        let expired_ids: Vec<([u8; 32], [u8; 32])> = blobs
+        // One write lock, so a store of the same pair between a scan and the
+        // removal cannot be deleted as expired.
+        let mut rows = self.rows.write().await;
+        let expired: Vec<([u8; 32], [u8; 32])> = rows
+            .by_blob
             .iter()
-            .filter(|(_, entry)| entry.expired(now))
-            .map(|(blob_id, entry)| (*blob_id, entry.stored_blob.routing_id))
+            .flat_map(|(blob_id, held)| {
+                held.iter()
+                    .filter(|(_, entry)| entry.expired(now))
+                    .map(|(routing_id, _)| (*routing_id, *blob_id))
+            })
             .collect();
-
-        for (blob_id, routing_id) in &expired_ids {
-            blobs.remove(blob_id);
-            if let Some(ids) = index.get_mut(routing_id) {
-                ids.retain(|id| id != blob_id);
-                if ids.is_empty() {
-                    index.remove(routing_id);
-                }
-            }
+        for (routing_id, blob_id) in &expired {
+            rows.remove(routing_id, blob_id);
         }
-
-        Ok(expired_ids.len())
+        Ok(expired.len())
     }
 
     async fn count(&self) -> Result<usize, StorageError> {
-        Ok(self.blobs.read().await.len())
+        Ok(self.rows.read().await.len)
     }
 }
 
@@ -1164,12 +1274,19 @@ impl BlobStorage for BlobStorageBackend {
         dispatch!(self, set_branches(blob_id, branches))
     }
 
-    async fn add_delete_claim(
+    async fn store_claimed(
         &self,
-        blob_id: &[u8; 32],
+        routing_id: [u8; 32],
+        blob_id: [u8; 32],
+        recipient_hint: Option<[u8; 32]>,
+        ttl: u32,
+        blob: Vec<u8>,
         claim: [u8; 32],
-    ) -> Result<bool, StorageError> {
-        dispatch!(self, add_delete_claim(blob_id, claim))
+    ) -> Result<ClaimedStore, StorageError> {
+        dispatch!(
+            self,
+            store_claimed(routing_id, blob_id, recipient_hint, ttl, blob, claim)
+        )
     }
 
     async fn redeem_delete_claim(
@@ -1180,8 +1297,12 @@ impl BlobStorage for BlobStorageBackend {
         dispatch!(self, redeem_delete_claim(blob_id, claim))
     }
 
-    async fn delete_claims(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError> {
-        dispatch!(self, delete_claims(blob_id))
+    async fn delete_claims(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StorageError> {
+        dispatch!(self, delete_claims(routing_id, blob_id))
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

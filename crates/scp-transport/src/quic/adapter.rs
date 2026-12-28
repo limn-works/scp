@@ -144,7 +144,7 @@ impl QuicAdapter {
     /// [`connect`](Self::connect) with the delete tokens already keyed to
     /// their node.
     async fn connect_to_node(
-        relay_addr: std::net::SocketAddr,
+        node_addr: std::net::SocketAddr,
         server_name: &str,
         client_config: NodeQuicClientConfig,
         lifecycle: QuicLifecycleManager,
@@ -156,7 +156,7 @@ impl QuicAdapter {
         // break QUIC for IPv6 / dual-stack relays (the family mismatch surfaces
         // as a connect failure, then WS fallback + QUIC suppression). Mirror the
         // resolved address's family for the ephemeral client bind.
-        let bind_addr = match relay_addr {
+        let bind_addr = match node_addr {
             std::net::SocketAddr::V4(_) => {
                 std::net::SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
             }
@@ -169,7 +169,7 @@ impl QuicAdapter {
         endpoint.set_default_client_config(client_config.config);
 
         let connection = endpoint
-            .connect(relay_addr, server_name)
+            .connect(node_addr, server_name)
             .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?
             .await
             .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
@@ -1347,8 +1347,11 @@ mod tests {
         let held = store.tokens(&node, blob_id.as_bytes());
         assert_eq!(held.len(), 1);
         assert_eq!(
-            storage.delete_claims(blob_id.as_bytes()).await.unwrap(),
-            vec![crate::delete_token::delete_token_hash(
+            storage
+                .delete_claims(&[0x5D; 32], blob_id.as_bytes())
+                .await
+                .unwrap(),
+            vec![scp_protocol::node::delete_claim::delete_token_hash(
                 blob_id.as_bytes(),
                 held[0].expose()
             )]

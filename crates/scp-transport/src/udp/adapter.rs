@@ -579,8 +579,11 @@ mod tests {
         let held = store.tokens(&node, blob_id.as_bytes());
         assert_eq!(held.len(), 1);
         assert_eq!(
-            storage.delete_claims(blob_id.as_bytes()).await.unwrap(),
-            vec![crate::delete_token::delete_token_hash(
+            storage
+                .delete_claims(&[0x6E; 32], blob_id.as_bytes())
+                .await
+                .unwrap(),
+            vec![scp_protocol::node::delete_claim::delete_token_hash(
                 blob_id.as_bytes(),
                 held[0].expose()
             )]

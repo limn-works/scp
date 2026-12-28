@@ -8,11 +8,17 @@
 //! frames the bridge holds and one token bucket. It reads no payload byte.
 //!
 //! Every method returns the frames the bridge sends as [`Outbound`] values,
-//! and [`BridgeHub`] hands each to its connection's writer. A
-//! `BRIDGE_DATA` the bridge forwards stays counted against its session's
-//! buffer until the receiving connection's writer reports it written
-//! ([`BridgeHub::written`]), so the bridge holds at most one buffer's worth
-//! per session and direction.
+//! and [`BridgeHub`] hands each to its connection's writer, which reports
+//! each frame written ([`BridgeHub::written`]). A `BRIDGE_DATA` the bridge
+//! forwards stays counted against its session's buffer until then, so the
+//! bridge holds at most one buffer's worth per session and direction. Every
+//! other frame counts against its connection's backlog until then: the
+//! bridge queues at most one `BRIDGE_SESSION_CREDIT` per session and
+//! direction, and refuses a `BRIDGE_SESSION_OPEN` with `4031` while the
+//! registered connection's backlog holds [`CONTROL_BACKLOG`] frames, so a
+//! registered connection's queued control frames stay under
+//! [`CONTROL_BACKLOG`] plus three per session it holds, whatever rate peers
+//! open and close sessions at (§10.12.4 **Opening**).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -29,6 +35,13 @@ use super::source_prefix::{Ipv6SourcePrefix, SourcePrefix};
 /// The room a session payload has beyond `max_blob_size`, for the frame
 /// that carries a blob (§10.12.4 **Data**).
 pub const PAYLOAD_OVERHEAD: usize = 1024;
+
+/// The queued control frames at which the bridge refuses an open.
+///
+/// A control frame is every frame but a forwarded `BRIDGE_DATA`; while a
+/// registered connection's writer holds this many unwritten, the bridge
+/// refuses a `BRIDGE_SESSION_OPEN` to it with `4031` (§10.12.4 **Opening**).
+pub const CONTROL_BACKLOG: usize = 256;
 
 /// How often the bridge grants the credit its token buckets refilled.
 pub const CREDIT_TICK: Duration = Duration::from_millis(100);
@@ -65,12 +78,14 @@ pub enum Dir {
     Down,
 }
 
-/// Names one forwarded `BRIDGE_DATA` until its writer reports it written.
+/// Names one forwarded `BRIDGE_DATA`, or one `BRIDGE_SESSION_CREDIT`, until
+/// its writer reports it written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket {
     key: u64,
     dir: Dir,
-    len: u64,
+    /// The payload length of a `BRIDGE_DATA`; `None` for a credit.
+    len: Option<u64>,
 }
 
 /// One frame the bridge sends on connection `conn`.
@@ -178,6 +193,9 @@ struct Flow {
     queued_bytes: u64,
     /// Forwarded payload bytes the receiver's writer has not written yet.
     in_writer: u64,
+    /// A `BRIDGE_SESSION_CREDIT` to this direction's sender is in its
+    /// connection's writer, so the bridge queues no second one.
+    credit_queued: bool,
     bucket: Bucket,
 }
 
@@ -189,6 +207,7 @@ impl Flow {
             queued: VecDeque::new(),
             queued_bytes: 0,
             in_writer: 0,
+            credit_queued: false,
             bucket: Bucket::full(
                 u64::try_from(caps.max_payload).unwrap_or(u64::MAX),
                 caps.session_bytes_per_second,
@@ -271,6 +290,9 @@ pub struct SessionTable {
     /// Each registered connection's `tag_key`, drawn when it registers and
     /// dropped (and wiped) when it closes.
     registered: HashMap<u64, Zeroizing<[u8; 32]>>,
+    /// The control frames queued in each connection's writer and not yet
+    /// written.
+    backlog: HashMap<u64, usize>,
 }
 
 impl SessionTable {
@@ -288,6 +310,33 @@ impl SessionTable {
             prefix_sessions: HashMap::new(),
             prefix_buckets: HashMap::new(),
             registered: HashMap::new(),
+            backlog: HashMap::new(),
+        }
+    }
+
+    /// The control frames queued in connection `conn`'s writer and not yet
+    /// written.
+    #[must_use]
+    pub fn backlog(&self, conn: u64) -> usize {
+        self.backlog.get(&conn).copied().unwrap_or(0)
+    }
+
+    /// Records that `frame` entered its connection's writer: a control frame
+    /// joins the connection's backlog, and a credit marks its direction's
+    /// credit queued.
+    pub fn enqueued(&mut self, frame: &Outbound) {
+        if let Some(Ticket { len: Some(_), .. }) = frame.ticket {
+            return;
+        }
+        *self.backlog.entry(frame.conn).or_insert(0) += 1;
+        if let Some(Ticket {
+            key,
+            dir,
+            len: None,
+        }) = frame.ticket
+            && let Some(session) = self.sessions.get_mut(&key)
+        {
+            session.flow(dir).credit_queued = true;
         }
     }
 
@@ -359,7 +408,9 @@ impl SessionTable {
     /// `4000` when the peer's connection is a registered connection, `4003`
     /// when the session ID is not greater than every ID the peer opened on
     /// that connection, `4032` when no live registered connection holds the
-    /// target, and `4031` past a session cap. Each refusal opens nothing.
+    /// target, and `4031` past a session cap or while the registered
+    /// connection's backlog holds [`CONTROL_BACKLOG`] frames. Each refusal
+    /// opens nothing.
     pub fn open(&mut self, request: OpenRequest, now: Instant) -> Result<Vec<Outbound>, Refusal> {
         let OpenRequest {
             peer_conn,
@@ -389,7 +440,9 @@ impl SessionTable {
             return Err(code::BRIDGE_LIMIT_EXCEEDED);
         }
         let node_sessions = self.conn_sessions.get(&node_conn).map_or(0, HashSet::len);
-        if node_sessions >= self.caps.sessions_per_registered_connection {
+        if node_sessions >= self.caps.sessions_per_registered_connection
+            || self.backlog(node_conn) >= CONTROL_BACKLOG
+        {
             return Err(code::BRIDGE_LIMIT_EXCEEDED);
         }
         let source_tag = self
@@ -586,17 +639,33 @@ impl SessionTable {
         self.peer_high.remove(&conn);
         self.node_high.remove(&conn);
         self.registered.remove(&conn);
+        self.backlog.remove(&conn);
         out
     }
 
-    /// The writer of the receiving connection wrote the `BRIDGE_DATA`
-    /// `ticket` names, so its bytes leave the session's buffer and the
-    /// bridge may grant the sender more credit.
-    pub fn written(&mut self, ticket: Ticket, now: Instant) -> Vec<Outbound> {
+    /// The writer of connection `conn` wrote a frame: a control frame leaves
+    /// the connection's backlog; a forwarded `BRIDGE_DATA`'s bytes leave the
+    /// session's buffer; and after a data frame or a credit the bridge may
+    /// grant the sender more credit.
+    pub fn written(&mut self, conn: u64, ticket: Option<Ticket>, now: Instant) -> Vec<Outbound> {
         let mut out = Vec::new();
+        if !matches!(ticket, Some(Ticket { len: Some(_), .. }))
+            && let Some(queued) = self.backlog.get_mut(&conn)
+        {
+            *queued = queued.saturating_sub(1);
+            if *queued == 0 {
+                self.backlog.remove(&conn);
+            }
+        }
+        let Some(ticket) = ticket else {
+            return out;
+        };
         if let Some(session) = self.sessions.get_mut(&ticket.key) {
             let flow = session.flow(ticket.dir);
-            flow.in_writer = flow.in_writer.saturating_sub(ticket.len);
+            match ticket.len {
+                Some(len) => flow.in_writer = flow.in_writer.saturating_sub(len),
+                None => flow.credit_queued = false,
+            }
             self.grant(ticket.key, ticket.dir, now, &mut out);
         }
         out
@@ -635,6 +704,10 @@ impl SessionTable {
         };
         let sender = session.sender(dir);
         let flow = session.flow(dir);
+        if flow.credit_queued {
+            // The credit in the writer is granted again once it is written.
+            return;
+        }
         let room = buffer.saturating_sub(flow.committed());
         let tokens = flow.bucket.available(now).min(prefix_bucket.available(now));
         let grant = room.min(tokens).min(u64::from(u32::MAX));
@@ -647,14 +720,19 @@ impl SessionTable {
         flow.bucket.tokens -= grant;
         prefix_bucket.tokens -= grant;
         flow.sender_credit += grant;
-        out.push(Outbound::frame(
-            sender.conn,
-            RelayMessage::BridgeSessionCredit {
+        out.push(Outbound {
+            conn: sender.conn,
+            msg: RelayMessage::BridgeSessionCredit {
                 ref_id: None,
                 session_id: sender.sid,
                 bytes,
             },
-        ));
+            ticket: Some(Ticket {
+                key,
+                dir,
+                len: None,
+            }),
+        });
     }
 
     /// Forwards the frames of `dir` that the receiver's credit covers, in
@@ -683,7 +761,11 @@ impl SessionTable {
                     session_id: receiver.sid,
                     payload,
                 },
-                ticket: Some(Ticket { key, dir, len }),
+                ticket: Some(Ticket {
+                    key,
+                    dir,
+                    len: Some(len),
+                }),
             });
         }
     }
@@ -730,13 +812,15 @@ const fn close_frame(leg: Leg, close: u16) -> Outbound {
     )
 }
 
-/// One serialized frame for a connection's writer, with the ticket of a
-/// forwarded `BRIDGE_DATA`.
+/// One serialized frame for a connection's writer, which reports it to
+/// [`BridgeHub::written`] once written.
 #[derive(Debug)]
 pub struct WriterFrame {
     /// The serialized frame.
     pub bytes: Vec<u8>,
-    /// Reported to [`BridgeHub::written`] once the frame is written.
+    /// The connection whose writer holds it.
+    pub conn: u64,
+    /// The ticket of a forwarded `BRIDGE_DATA` or a credit.
     pub ticket: Option<Ticket>,
 }
 
@@ -777,7 +861,7 @@ impl BridgeHub {
     ) -> Result<(), Refusal> {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
         let out = f(&mut table)?;
-        self.send(out);
+        self.send(&mut table, out);
         drop(table);
         Ok(())
     }
@@ -799,11 +883,11 @@ impl BridgeHub {
         let _ = self.run(|table| Ok(table.connection_closed(conn)));
     }
 
-    /// Reports a forwarded `BRIDGE_DATA` written, and sends the credit it
-    /// frees.
-    pub fn written(&self, ticket: Ticket) {
+    /// Reports a frame written by its connection's writer, and sends the
+    /// credit it frees.
+    pub fn written(&self, conn: u64, ticket: Option<Ticket>) {
         let now = Instant::now();
-        let _ = self.run(|table| Ok(table.written(ticket, now)));
+        let _ = self.run(|table| Ok(table.written(conn, ticket, now)));
     }
 
     /// Grants the credit the buckets refilled.
@@ -812,10 +896,11 @@ impl BridgeHub {
         let _ = self.run(|table| Ok(table.tick(now)));
     }
 
-    /// Hands each frame to its connection's writer. A frame for a
-    /// connection with no writer is dropped, because that connection has
-    /// closed and its sessions are freed. Lock order: table, then writers.
-    fn send(&self, out: Vec<Outbound>) {
+    /// Hands each frame to its connection's writer and records it queued
+    /// in `table`. A frame for a connection with no writer is dropped,
+    /// because that connection has closed and its sessions are freed. Lock
+    /// order: table, then writers.
+    fn send(&self, table: &mut SessionTable, out: Vec<Outbound>) {
         if out.is_empty() {
             return;
         }
@@ -824,11 +909,16 @@ impl BridgeHub {
             let Ok(bytes) = frame.msg.to_bytes() else {
                 continue;
             };
-            if let Some(writer) = writers.get(&frame.conn) {
-                let _ = writer.send(WriterFrame {
-                    bytes,
-                    ticket: frame.ticket,
-                });
+            if let Some(writer) = writers.get(&frame.conn)
+                && writer
+                    .send(WriterFrame {
+                        bytes,
+                        conn: frame.conn,
+                        ticket: frame.ticket,
+                    })
+                    .is_ok()
+            {
+                table.enqueued(&frame);
             }
         }
     }

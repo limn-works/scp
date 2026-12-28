@@ -2,9 +2,11 @@
 //! 5, `10-infrastructure-and-self-hosting.md` §10.4 **Deletion is bound to
 //! the publisher**).
 //!
-//! A publisher draws a fresh 32-byte `delete_token` for each PUBLISH and
-//! sends only [`delete_token_hash`] of it; the node keeps the hash as one of
-//! the blob's delete claims, and a later `DELETE` presents the token.
+//! A publisher draws a fresh 32-byte [`DeleteToken`] for each PUBLISH and
+//! sends only its claim
+//! ([`delete_token_hash`](scp_protocol::node::delete_claim::delete_token_hash));
+//! the node keeps the hash as one of the row's delete claims, and a later
+//! `DELETE` presents the token.
 //!
 //! The publishing side keeps each token in a [`DeleteTokenStore`] until the
 //! blob's TTL ends. [`DeleteTokens`] is the one path every adapter that sends
@@ -14,65 +16,12 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
-use rand::RngCore;
+use scp_protocol::node::delete_claim::DeleteToken;
 use scp_relay_client::{DeleteProof, code, sanitize_relay_text};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::TransportError;
-
-/// The domain prefix of a delete claim (`09-security-model.md` §9.18.2).
-pub const DELETE_CLAIM_DOMAIN: &[u8] = b"scp-relay-delete-v1:";
-
-/// `SHA-256("scp-relay-delete-v1:" || blob_id || delete_token)`, with no
-/// length prefix on either input: the delete claim `delete_token` proves for
-/// `blob_id`.
-#[must_use]
-pub fn delete_token_hash(blob_id: &[u8; 32], delete_token: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(DELETE_CLAIM_DOMAIN);
-    hasher.update(blob_id);
-    hasher.update(delete_token);
-    hasher.finalize().into()
-}
-
-/// One PUBLISH's 32-byte `delete_token` (ADR-004 operation 1): a bearer
-/// secret that deletes the blob's copy at the node it was sent to. Wiped on
-/// drop, and `Debug` prints no byte of it.
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
-pub struct DeleteToken([u8; 32]);
-
-impl DeleteToken {
-    /// Draws a fresh token from the operating system's CSPRNG.
-    #[must_use]
-    pub fn draw() -> Self {
-        let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
-        let token = Self(bytes);
-        bytes.zeroize();
-        token
-    }
-
-    /// The token a store read back. `bytes` is the caller's copy, which it
-    /// wipes.
-    #[must_use]
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    /// The token's bytes, for the `DELETE` that presents it.
-    #[must_use]
-    pub const fn expose(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for DeleteToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DeleteToken(<redacted>)")
-    }
-}
 
 /// Where a publisher keeps the `delete_token` of each PUBLISH it sent, by the
 /// node it sent it to and the blob's `blob_id`, until the blob's TTL ends
@@ -89,11 +38,12 @@ impl fmt::Debug for DeleteToken {
 #[async_trait::async_trait]
 pub trait DeleteTokenStore: Send + Sync + fmt::Debug {
     /// Keeps `token` for `blob_id` at `node` for `ttl_secs` seconds from now.
-    /// A store already holding [`MAX_HELD_TOKENS`] live tokens for them keeps
-    /// none and returns `Ok`.
     ///
     /// # Errors
     ///
+    /// [`TransportError::delete_tokens_full`] when the store already holds
+    /// [`MAX_HELD_TOKENS`] live tokens for them, keeping none, so no PUBLISH
+    /// carries a claim whose token was discarded;
     /// [`TransportError::DeleteTokenStore`] when the backing storage fails.
     async fn keep(
         &self,
@@ -202,12 +152,14 @@ impl DeleteTokens {
     ///
     /// # Errors
     ///
+    /// [`TransportError::delete_tokens_full`] when the store holds the most
+    /// tokens one blob takes at this node, and
     /// [`TransportError::DeleteTokenStore`] when the store fails; the caller
     /// then sends no PUBLISH.
     pub async fn draw(&self, blob: &[u8], ttl_secs: u32) -> Result<DrawnToken, TransportError> {
         let blob_id: [u8; 32] = Sha256::digest(blob).into();
         let token = DeleteToken::draw();
-        let hash = delete_token_hash(&blob_id, token.expose());
+        let hash = token.claim(&blob_id);
         self.store
             .keep(&self.node, &blob_id, &token, ttl_secs)
             .await?;
@@ -437,9 +389,11 @@ impl<S: scp_platform::Storage + 'static> DeleteTokenStore for StorageDeleteToken
         }
         let key = Self::key(node, blob_id);
         let mut entries = self.read(&key, now).await?;
-        if entries.len() < MAX_HELD_TOKENS {
-            entries.push((token.clone(), now.saturating_add(u64::from(ttl_secs))));
+        if entries.len() >= MAX_HELD_TOKENS {
+            drop(next_sweep);
+            return Err(TransportError::delete_tokens_full());
         }
+        entries.push((token.clone(), now.saturating_add(u64::from(ttl_secs))));
         let written = self.write(&key, &entries).await;
         drop(next_sweep);
         written
@@ -461,12 +415,11 @@ impl<S: scp_platform::Storage + 'static> DeleteTokenStore for StorageDeleteToken
         blob_id: &[u8; 32],
         token: &DeleteToken,
     ) -> Result<(), TransportError> {
-        use subtle::ConstantTimeEq;
         let guard = self.next_sweep.lock().await;
         let now = self.clock.now_secs();
         let key = Self::key(node, blob_id);
         let mut entries = self.read(&key, now).await?;
-        entries.retain(|(held, _)| !bool::from(held.expose().ct_eq(token.expose())));
+        entries.retain(|(held, _)| !held.same(token));
         let written = self.write(&key, &entries).await;
         drop(guard);
         written
@@ -573,11 +526,12 @@ impl DeleteTokenStore for TestDeleteTokenStore {
     ) -> Result<(), TransportError> {
         self.with_held(|held| {
             let tokens = held.entry((node.to_owned(), *blob_id)).or_default();
-            if tokens.len() < MAX_HELD_TOKENS {
-                tokens.push(token.clone());
+            if tokens.len() >= MAX_HELD_TOKENS {
+                return Err(TransportError::delete_tokens_full());
             }
-        });
-        Ok(())
+            tokens.push(token.clone());
+            Ok(())
+        })
     }
 
     async fn held(
@@ -597,7 +551,7 @@ impl DeleteTokenStore for TestDeleteTokenStore {
         self.with_held(|held| {
             let key = (node.to_owned(), *blob_id);
             if let Some(tokens) = held.get_mut(&key) {
-                tokens.retain(|t| t != token);
+                tokens.retain(|t| !t.same(token));
                 if tokens.is_empty() {
                     held.remove(&key);
                 }
@@ -611,28 +565,7 @@ impl DeleteTokenStore for TestDeleteTokenStore {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-
-    /// The claim is the plain SHA-256 of the three byte strings
-    /// concatenated. Fails if the prefix, the order or a length prefix
-    /// changed.
-    #[test]
-    fn the_claim_hashes_prefix_blob_id_and_token_in_order() {
-        let mut input = b"scp-relay-delete-v1:".to_vec();
-        input.extend_from_slice(&[1; 32]);
-        input.extend_from_slice(&[2; 32]);
-        let expected: [u8; 32] = Sha256::digest(&input).into();
-        assert_eq!(delete_token_hash(&[1; 32], &[2; 32]), expected);
-        assert_ne!(delete_token_hash(&[2; 32], &[1; 32]), expected);
-    }
-
-    /// Two draws differ and `Debug` prints no token byte. Fails if `draw`
-    /// reused a value or `Debug` printed the secret.
-    #[test]
-    fn a_token_is_fresh_and_redacted() {
-        let (a, b) = (DeleteToken::draw(), DeleteToken::draw());
-        assert_ne!(a, b);
-        assert_eq!(format!("{a:?}"), "DeleteToken(<redacted>)");
-    }
+    use scp_protocol::node::delete_claim::delete_token_hash;
 
     fn tokens(store: &Arc<TestDeleteTokenStore>, node: &str) -> DeleteTokens {
         DeleteTokens::new(Arc::clone(store) as Arc<dyn DeleteTokenStore>, node)
@@ -760,6 +693,31 @@ mod tests {
         assert!(store.tokens("n", drawn.blob_id()).is_empty());
     }
 
+    /// The bytes of `tokens`, for an assertion (a token has no `==`).
+    fn exposed(tokens: &[DeleteToken]) -> Vec<[u8; 32]> {
+        tokens.iter().map(|token| *token.expose()).collect()
+    }
+
+    /// At the token cap, `draw` returns the typed error and no hash, so the
+    /// adapter sends no PUBLISH whose claim's token it discarded, and the
+    /// store still holds 16 tokens. Fails if `draw` returned a hash past the
+    /// cap.
+    #[tokio::test]
+    async fn a_draw_past_the_cap_returns_no_hash() {
+        let store = Arc::new(TestDeleteTokenStore::new());
+        let t = tokens(&store, "n");
+        for _ in 0..MAX_HELD_TOKENS {
+            t.draw(b"blob", 60).await.unwrap();
+        }
+        let refused = t.draw(b"blob", 60).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            TransportError::delete_tokens_full().to_string()
+        );
+        let blob_id: [u8; 32] = Sha256::digest(b"blob").into();
+        assert_eq!(store.tokens("n", &blob_id).len(), MAX_HELD_TOKENS);
+    }
+
     mod storage_store {
         use super::*;
         use scp_clock::TestClock;
@@ -779,33 +737,42 @@ mod tests {
             )
         }
 
-        /// Tokens persist per node and blob, come back in order, are capped
-        /// at the claim cap, and a released token is gone. Fails if two nodes
-        /// shared a record, the cap were not applied, or `release` dropped
-        /// the wrong token.
+        /// Tokens persist per node and blob, come back in order, a 17th is
+        /// refused with the typed error and kept nowhere, and a released
+        /// token is gone. Fails if two nodes shared a record, the cap were
+        /// not applied, the 17th were accepted silently, or `release`
+        /// dropped the wrong token.
         #[tokio::test]
-        async fn keeps_per_node_and_releases() {
+        async fn keeps_per_node_refuses_a_seventeenth_and_releases() {
             let (store, storage, _) = store();
             let tokens: Vec<DeleteToken> = (0..17u8)
                 .map(|i| DeleteToken::from_bytes([i; 32]))
                 .collect();
-            for token in &tokens {
+            for token in &tokens[..16] {
                 store.keep("a", &[1; 32], token, 60).await.unwrap();
             }
+            let full = store
+                .keep("a", &[1; 32], &tokens[16], 60)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                full.to_string(),
+                TransportError::delete_tokens_full().to_string()
+            );
             store.keep("b", &[1; 32], &tokens[0], 60).await.unwrap();
             assert_eq!(
-                store.held("a", &[1; 32]).await.unwrap(),
-                tokens[..16].to_vec()
+                exposed(&store.held("a", &[1; 32]).await.unwrap()),
+                exposed(&tokens[..16])
             );
             assert_eq!(
-                store.held("b", &[1; 32]).await.unwrap(),
-                vec![tokens[0].clone()]
+                exposed(&store.held("b", &[1; 32]).await.unwrap()),
+                exposed(&tokens[..1])
             );
 
             store.release("a", &[1; 32], &tokens[0]).await.unwrap();
             assert_eq!(
-                store.held("a", &[1; 32]).await.unwrap(),
-                tokens[1..16].to_vec()
+                exposed(&store.held("a", &[1; 32]).await.unwrap()),
+                exposed(&tokens[1..16])
             );
             assert_eq!(store.held("b", &[1; 32]).await.unwrap().len(), 1);
             assert_eq!(

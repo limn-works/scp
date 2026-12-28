@@ -9,7 +9,10 @@ use scp_relay_client::{MAX_BLOB_SIZE, RelayMessage, code};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-use super::{Dir, OpenRequest, Outbound, PAYLOAD_OVERHEAD, Refusal, SessionCaps, SessionTable};
+use super::{
+    BridgeHub, CONTROL_BACKLOG, Dir, OpenRequest, Outbound, PAYLOAD_OVERHEAD, Refusal, SessionCaps,
+    SessionTable,
+};
 use crate::relay::source_prefix::{Ipv6SourcePrefix, SourcePrefix};
 
 const MAX_PAYLOAD: usize = MAX_BLOB_SIZE + PAYLOAD_OVERHEAD;
@@ -547,7 +550,7 @@ fn a_receiver_without_credit_stalls_only_its_own_session() {
     );
     let ticket = out[0].ticket.unwrap();
     assert_eq!(table.held(11, 1, Dir::Up), Some(13));
-    let _ = table.written(ticket, now);
+    let _ = table.written(1, Some(ticket), now);
     assert_eq!(table.held(11, 1, Dir::Up), Some(0));
 }
 
@@ -707,4 +710,75 @@ fn connection_loss_frees_every_session_and_tells_the_other_end() {
         open_at(&mut table, 11, "192.0.2.2", 8, 1, now).unwrap_err(),
         code::BRIDGE_TARGET_NOT_FOUND
     );
+}
+
+/// A peer that opens and closes sessions in a loop toward a registered
+/// connection whose writer never drains (review sequence M3): the bridge
+/// refuses the open that would find [`CONTROL_BACKLOG`] frames queued with
+/// `4031`, every later open too, and the registered connection's queue
+/// stays at the bound however long the loop runs. Fails if the queue grew
+/// past the bound or an open went through over it.
+#[test]
+fn a_churning_peer_cannot_grow_a_stalled_registered_queue() {
+    let hub = BridgeHub::new(caps());
+    let (node_tx, node_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel();
+    hub.attach(1, node_tx);
+    hub.attach(10, peer_tx);
+    hub.with_table(|table| table.mark_registered(1));
+    let now = Instant::now();
+    let mut refused_at = None;
+    for sid in 1..=2_000_u64 {
+        let opened = hub.run(|table| open_at(table, 10, "192.0.2.1", sid, 1, now));
+        match opened {
+            Ok(()) => {
+                assert!(refused_at.is_none(), "an open went through over the bound");
+                hub.run(|table| table.close(10, sid, 0)).unwrap();
+            }
+            Err(refusal) => {
+                assert_eq!(refusal, code::BRIDGE_LIMIT_EXCEEDED);
+                refused_at.get_or_insert(sid);
+            }
+        }
+        assert!(
+            node_rx.len() <= CONTROL_BACKLOG + 3,
+            "queue {}",
+            node_rx.len()
+        );
+    }
+    assert!(refused_at.is_some(), "the churn was never refused");
+    assert_eq!(hub.with_table(|table| table.backlog(1)), node_rx.len());
+    assert!(hub.with_table(|table| table.is_empty()));
+}
+
+/// The bridge queues one credit per session and direction until the
+/// writer reports it written, then grants the refilled bucket again.
+/// Fails if a stalled writer collected one credit per tick.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_writer_holds_one_credit_per_direction() {
+    let hub = BridgeHub::new(caps());
+    let (node_tx, mut node_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel();
+    hub.attach(1, node_tx);
+    hub.attach(10, peer_tx);
+    hub.with_table(|table| table.mark_registered(1));
+    hub.run(|table| open_at(table, 10, "192.0.2.1", 1, 1, Instant::now()))
+        .unwrap();
+    // The open queued the BRIDGE_SESSION_OPEN and one credit to the node.
+    assert_eq!(node_rx.len(), 2);
+    for _ in 0..50 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        hub.tick();
+    }
+    assert_eq!(
+        node_rx.len(),
+        2,
+        "no second credit while the first is queued"
+    );
+    let open = node_rx.recv().await.unwrap();
+    hub.written(open.conn, open.ticket);
+    let credit = node_rx.recv().await.unwrap();
+    assert!(credit.ticket.is_some());
+    hub.written(credit.conn, credit.ticket);
+    assert_eq!(hub.with_table(|table| table.backlog(1)), 0);
 }

@@ -32,18 +32,23 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 
 use super::storage::{
-    BlobStorage, ClaimRedemption, ClockFn, LifetimeFilter, MAX_DELETE_CLAIMS, QueryCursor,
-    StorageError, StoredBlob, StoredLifetime, lifetime_predicate, system_clock,
+    BlobStorage, ClaimRedemption, ClaimedStore, ClockFn, LifetimeFilter, MAX_DELETE_CLAIMS,
+    QueryCursor, StorageError, StoredBlob, StoredLifetime, lifetime_predicate, split_delete_claims,
+    system_clock,
 };
 
 // ---------------------------------------------------------------------------
 // Schema
 // ---------------------------------------------------------------------------
 
+/// A row is keyed by (`routing_id`, `blob_id`) together, so the same bytes
+/// stored at two routing ids are two rows (spec §17.7 **Delete claims**);
+/// `idx_blob` serves the reads and writes that reach every row of one
+/// `blob_id`.
 const SCHEMA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS blobs (
-    blob_id BYTEA PRIMARY KEY,
     routing_id BYTEA NOT NULL,
+    blob_id BYTEA NOT NULL,
     recipient_hint BYTEA,
     blob_ttl INTEGER,
     admission BIGINT,
@@ -51,18 +56,39 @@ CREATE TABLE IF NOT EXISTS blobs (
     stored_at BIGINT NOT NULL,
     expires_at BIGINT,
     blob BYTEA NOT NULL,
-    delete_claims BYTEA NOT NULL DEFAULT ''::bytea
+    delete_claims BYTEA NOT NULL DEFAULT ''::bytea,
+    PRIMARY KEY (routing_id, blob_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_blob ON blobs (blob_id);
 CREATE INDEX IF NOT EXISTS idx_routing ON blobs (routing_id, stored_at, blob_id);
 CREATE INDEX IF NOT EXISTS idx_expiry ON blobs (expires_at);
 ";
 
-/// Reads the `delete_claims` of the live TTL row `$1` at `$2 = now` and
-/// locks the row until the transaction ends, so two claim changes on one
-/// row run one after the other and the second reads what the first wrote.
-const LOCK_CLAIMS_SQL: &str = "SELECT delete_claims FROM blobs \
-     WHERE blob_id = $1 AND blob_ttl IS NOT NULL AND expires_at > $2 FOR UPDATE";
+/// The columns [`read_blob`] reads.
+const COLUMNS: &str =
+    "routing_id, blob_id, recipient_hint, blob_ttl, admission, branches, stored_at, blob";
+
+/// Stores a TTL row with its one claim where no row is held at its pair,
+/// and replaces the row held there only when it has expired at `$9 = now`.
+/// A live row held there is left as it is but locked until the transaction
+/// ends (`ON CONFLICT DO UPDATE` locks the conflicting row whether or not
+/// its `WHERE` admits it), and the statement returns no row.
+const CLAIMED_INSERT_SQL: &str = "\
+INSERT INTO blobs (routing_id, blob_id, recipient_hint, blob_ttl, admission, stored_at, \
+                   expires_at, blob, branches, delete_claims) \
+VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, 0, $8) \
+ON CONFLICT (routing_id, blob_id) DO UPDATE SET \
+  recipient_hint = EXCLUDED.recipient_hint, \
+  blob_ttl = EXCLUDED.blob_ttl, \
+  admission = EXCLUDED.admission, \
+  stored_at = EXCLUDED.stored_at, \
+  expires_at = EXCLUDED.expires_at, \
+  blob = EXCLUDED.blob, \
+  branches = EXCLUDED.branches, \
+  delete_claims = EXCLUDED.delete_claims \
+WHERE blobs.expires_at IS NOT NULL AND blobs.expires_at <= $9 \
+RETURNING stored_at";
 
 fn pg_error(op: &str, e: &sqlx::Error) -> StorageError {
     StorageError::Internal(format!("postgres {op}: {e}"))
@@ -172,10 +198,9 @@ impl BlobStorage for PostgresBlobStore {
             .map_err(|e| StorageError::Internal(format!("admission counter out of range: {e}")))?;
 
         sqlx::query(
-            "INSERT INTO blobs (blob_id, routing_id, recipient_hint, blob_ttl, admission, stored_at, expires_at, blob, branches) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-             ON CONFLICT (blob_id) DO UPDATE SET \
-               routing_id = EXCLUDED.routing_id, \
+            "INSERT INTO blobs (blob_id, routing_id, recipient_hint, blob_ttl, admission, stored_at, expires_at, blob, branches, delete_claims) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, ''::bytea) \
+             ON CONFLICT (routing_id, blob_id) DO UPDATE SET \
                recipient_hint = EXCLUDED.recipient_hint, \
                blob_ttl = EXCLUDED.blob_ttl, \
                admission = EXCLUDED.admission, \
@@ -209,37 +234,22 @@ impl BlobStorage for PostgresBlobStore {
     }
 
     async fn get(&self, blob_id: &[u8; 32]) -> Result<Option<StoredBlob>, StorageError> {
-        let now = self.now();
-
-        let row = sqlx::query(
-            "SELECT routing_id, recipient_hint, blob_ttl, admission, branches, stored_at, blob \
-             FROM blobs WHERE blob_id = $1 AND (expires_at IS NULL OR expires_at > $2)",
-        )
+        // The row `chosen_row` picks: the retained row, else the TTL row with
+        // the lowest (`stored_at`, `routing_id`). `COLUMNS` is a literal.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM blobs \
+             WHERE blob_id = $1 AND (expires_at IS NULL OR expires_at > $2) \
+             ORDER BY (blob_ttl IS NOT NULL) ASC, stored_at ASC, routing_id ASC \
+             LIMIT 1"
+        )))
         .bind(blob_id.as_slice())
-        .bind(u64_to_i64(now))
+        .bind(u64_to_i64(self.now()))
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| StorageError::Internal(format!("postgres get: {e}")))?;
-
-        match row {
-            None => Ok(None),
-            Some(row) => {
-                let routing_id = bytes_to_array32(row.get::<Vec<u8>, _>("routing_id"))?;
-                let recipient_hint = optional_bytes_to_array32(row.get("recipient_hint"))?;
-                let lifetime = read_lifetime(&row)?;
-                let stored_at = i64_to_u64(row.get::<i64, _>("stored_at"));
-                let blob: Vec<u8> = row.get("blob");
-
-                Ok(Some(StoredBlob {
-                    routing_id,
-                    blob_id: *blob_id,
-                    recipient_hint,
-                    lifetime,
-                    stored_at,
-                    blob,
-                }))
-            }
-        }
+        .map_err(|e| pg_error("get", &e))?
+        .as_ref()
+        .map(read_blob)
+        .transpose()
     }
 
     async fn query(
@@ -254,11 +264,11 @@ impl BlobStorage for PostgresBlobStore {
         // $3 is the `stored_at` floor and $4 the cursor's `blob_id`, or NULL
         // for a cursor without one; a row at the floor passes only above it.
         // $6 is the lifetime filter's code. The text interpolates only
-        // `lifetime_predicate("$6")`, whose one argument is this literal, so no
+        // `COLUMNS` and `lifetime_predicate("$6")`, whose one argument is this literal, so no
         // runtime value reaches the SQL text and `AssertSqlSafe` asserts nothing
         // a reader cannot check here; every value is a bind parameter.
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT blob_id, recipient_hint, blob_ttl, admission, branches, stored_at, blob \
+            "SELECT {COLUMNS} \
              FROM blobs \
              WHERE routing_id = $1 AND (expires_at IS NULL OR expires_at > $2) \
                AND {} \
@@ -278,25 +288,7 @@ impl BlobStorage for PostgresBlobStore {
         .await
         .map_err(|e| StorageError::Internal(format!("postgres query: {e}")))?;
 
-        let mut results = Vec::with_capacity(rows.len());
-        for row in rows {
-            let blob_id = bytes_to_array32(row.get::<Vec<u8>, _>("blob_id"))?;
-            let recipient_hint = optional_bytes_to_array32(row.get("recipient_hint"))?;
-            let lifetime = read_lifetime(&row)?;
-            let stored_at = i64_to_u64(row.get::<i64, _>("stored_at"));
-            let blob: Vec<u8> = row.get("blob");
-
-            results.push(StoredBlob {
-                routing_id: *routing_id,
-                blob_id,
-                recipient_hint,
-                lifetime,
-                stored_at,
-                blob,
-            });
-        }
-
-        Ok(results)
+        rows.iter().map(read_blob).collect()
     }
 
     async fn delete(&self, blob_id: &[u8; 32]) -> Result<bool, StorageError> {
@@ -320,36 +312,74 @@ impl BlobStorage for PostgresBlobStore {
         Ok(result.rows_affected() > 0)
     }
 
-    async fn add_delete_claim(
+    async fn store_claimed(
         &self,
-        blob_id: &[u8; 32],
+        routing_id: [u8; 32],
+        blob_id: [u8; 32],
+        recipient_hint: Option<[u8; 32]>,
+        ttl: u32,
+        blob: Vec<u8>,
         claim: [u8; 32],
-    ) -> Result<bool, StorageError> {
-        let now = self.now();
+    ) -> Result<ClaimedStore, StorageError> {
+        let stored_at = self.now();
+        let lifetime = StoredLifetime::Ttl(ttl);
         let mut tx = self.pool.begin().await.map_err(|e| pg_error("begin", &e))?;
-        let Some(row) = sqlx::query(LOCK_CLAIMS_SQL)
+        // One statement stores the row or locks the live row held at the
+        // pair, so a concurrent `store_claimed` or `redeem_delete_claim` on
+        // that pair waits for this transaction and reads what it wrote.
+        let inserted = sqlx::query(CLAIMED_INSERT_SQL)
+            .bind(routing_id.as_slice())
             .bind(blob_id.as_slice())
-            .bind(u64_to_i64(now))
+            .bind(recipient_hint.as_ref().map(<[u8; 32]>::as_slice))
+            .bind(u32_to_i32(ttl))
+            .bind(u64_to_i64(stored_at))
+            .bind(lifetime.expires_at(stored_at).map(u64_to_i64))
+            .bind(blob.as_slice())
+            .bind(claim.as_slice())
+            .bind(u64_to_i64(stored_at))
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| pg_error("read claims", &e))?
-        else {
-            return Ok(false);
-        };
-        let mut held: Vec<u8> = row.get("delete_claims");
-        let claims = super::storage::split_delete_claims(&held)?;
-        if claims.len() >= MAX_DELETE_CLAIMS || claims.contains(&claim) {
-            return Ok(false);
-        }
-        held.extend_from_slice(&claim);
-        sqlx::query("UPDATE blobs SET delete_claims = $2 WHERE blob_id = $1")
+            .map_err(|e| pg_error("store claimed", &e))?;
+        let outcome = if inserted.is_some() {
+            ClaimedStore::Stored(StoredBlob {
+                routing_id,
+                blob_id,
+                recipient_hint,
+                lifetime,
+                stored_at,
+                blob,
+            })
+        } else {
+            // `COLUMNS` is a literal; every value is a bind parameter.
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT {COLUMNS}, delete_claims FROM blobs \
+                 WHERE routing_id = $1 AND blob_id = $2 FOR UPDATE"
+            )))
+            .bind(routing_id.as_slice())
             .bind(blob_id.as_slice())
-            .bind(&held)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| pg_error("write claims", &e))?;
+            .map_err(|e| pg_error("read row", &e))?
+            .ok_or_else(|| {
+                StorageError::Internal(
+                    "postgres store claimed: the locked row is not held".to_owned(),
+                )
+            })?;
+            let held = read_blob(&row)?;
+            let mut bytes: Vec<u8> = row.get("delete_claims");
+            let claims = split_delete_claims(&bytes)?;
+            if held.lifetime.is_retained() || claims.is_empty() {
+                ClaimedStore::Unclaimable(held)
+            } else if claims.len() >= MAX_DELETE_CLAIMS || claims.contains(&claim) {
+                ClaimedStore::Unchanged(held)
+            } else {
+                bytes.extend_from_slice(&claim);
+                write_claims(&mut tx, &routing_id, &blob_id, &bytes).await?;
+                ClaimedStore::Added(held)
+            }
+        };
         tx.commit().await.map_err(|e| pg_error("commit", &e))?;
-        Ok(true)
+        Ok(outcome)
     }
 
     async fn redeem_delete_claim(
@@ -359,46 +389,56 @@ impl BlobStorage for PostgresBlobStore {
     ) -> Result<ClaimRedemption, StorageError> {
         let now = self.now();
         let mut tx = self.pool.begin().await.map_err(|e| pg_error("begin", &e))?;
-        let Some(row) = sqlx::query(LOCK_CLAIMS_SQL)
-            .bind(blob_id.as_slice())
-            .bind(u64_to_i64(now))
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| pg_error("read claims", &e))?
-        else {
-            return Ok(ClaimRedemption::NoMatch);
-        };
-        let mut claims =
-            super::storage::split_delete_claims(&row.get::<Vec<u8>, _>("delete_claims"))?;
-        let Some(at) = claims.iter().position(|held| held == claim) else {
-            return Ok(ClaimRedemption::NoMatch);
-        };
-        claims.remove(at);
-        let redemption = if claims.is_empty() {
-            sqlx::query("DELETE FROM blobs WHERE blob_id = $1")
-                .bind(blob_id.as_slice())
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| pg_error("delete", &e))?;
-            ClaimRedemption::Deleted
-        } else {
-            sqlx::query("UPDATE blobs SET delete_claims = $2 WHERE blob_id = $1")
-                .bind(blob_id.as_slice())
-                .bind(claims.concat())
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| pg_error("write claims", &e))?;
-            ClaimRedemption::Removed
-        };
+        // Locks every live TTL row of the blob, in `routing_id` order so two
+        // redemptions of one blob take the locks in one order.
+        let rows = sqlx::query(
+            "SELECT routing_id, delete_claims FROM blobs \
+             WHERE blob_id = $1 AND blob_ttl IS NOT NULL AND expires_at > $2 \
+             ORDER BY routing_id FOR UPDATE",
+        )
+        .bind(blob_id.as_slice())
+        .bind(u64_to_i64(now))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| pg_error("read claims", &e))?;
+        let mut outcome = ClaimRedemption::NoMatch;
+        for row in rows {
+            let routing_id = bytes_to_array32(row.get::<Vec<u8>, _>("routing_id"))?;
+            let mut claims = split_delete_claims(&row.get::<Vec<u8>, _>("delete_claims"))?;
+            let Some(at) = claims.iter().position(|held| held == claim) else {
+                continue;
+            };
+            claims.remove(at);
+            if claims.is_empty() {
+                sqlx::query("DELETE FROM blobs WHERE routing_id = $1 AND blob_id = $2")
+                    .bind(routing_id.as_slice())
+                    .bind(blob_id.as_slice())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| pg_error("delete", &e))?;
+                outcome = ClaimRedemption::Deleted;
+            } else {
+                write_claims(&mut tx, &routing_id, blob_id, &claims.concat()).await?;
+                if outcome == ClaimRedemption::NoMatch {
+                    outcome = ClaimRedemption::Removed;
+                }
+            }
+        }
         tx.commit().await.map_err(|e| pg_error("commit", &e))?;
-        Ok(redemption)
+        Ok(outcome)
     }
 
-    async fn delete_claims(&self, blob_id: &[u8; 32]) -> Result<Vec<[u8; 32]>, StorageError> {
+    async fn delete_claims(
+        &self,
+        routing_id: &[u8; 32],
+        blob_id: &[u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StorageError> {
         let row = sqlx::query(
             "SELECT delete_claims FROM blobs \
-             WHERE blob_id = $1 AND (expires_at IS NULL OR expires_at > $2)",
+             WHERE routing_id = $1 AND blob_id = $2 \
+               AND (expires_at IS NULL OR expires_at > $3)",
         )
+        .bind(routing_id.as_slice())
         .bind(blob_id.as_slice())
         .bind(u64_to_i64(self.now()))
         .fetch_optional(&self.pool)
@@ -406,7 +446,7 @@ impl BlobStorage for PostgresBlobStore {
         .map_err(|e| pg_error("read claims", &e))?;
         row.map_or_else(
             || Ok(Vec::new()),
-            |row| super::storage::split_delete_claims(&row.get::<Vec<u8>, _>("delete_claims")),
+            |row| split_delete_claims(&row.get::<Vec<u8>, _>("delete_claims")),
         )
     }
 
@@ -480,7 +520,40 @@ const fn i32_to_u32(v: i32) -> u32 {
     if v < 0 { 0 } else { v as u32 }
 }
 
-/// Converts a `Vec<u8>` from a `BYTEA` column to a `[u8; 32]`.
+/// Writes `claims` as the `delete_claims` of the row at the pair.
+async fn write_claims(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    routing_id: &[u8; 32],
+    blob_id: &[u8; 32],
+    claims: &[u8],
+) -> Result<(), StorageError> {
+    sqlx::query("UPDATE blobs SET delete_claims = $3 WHERE routing_id = $1 AND blob_id = $2")
+        .bind(routing_id.as_slice())
+        .bind(blob_id.as_slice())
+        .bind(claims)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| pg_error("write claims", &e))?;
+    Ok(())
+}
+
+/// Reads a row of [`COLUMNS`].
+///
+/// # Errors
+///
+/// [`StorageError::Internal`] for an id column that is not 32 bytes or a
+/// lifetime [`read_lifetime`] refuses.
+fn read_blob(row: &sqlx::postgres::PgRow) -> Result<StoredBlob, StorageError> {
+    Ok(StoredBlob {
+        routing_id: bytes_to_array32(row.get::<Vec<u8>, _>("routing_id"))?,
+        blob_id: bytes_to_array32(row.get::<Vec<u8>, _>("blob_id"))?,
+        recipient_hint: optional_bytes_to_array32(row.get("recipient_hint"))?,
+        lifetime: read_lifetime(row)?,
+        stored_at: i64_to_u64(row.get::<i64, _>("stored_at")),
+        blob: row.get("blob"),
+    })
+}
+
 /// Reads the `blob_ttl` and `admission` columns: a TTL alone is a TTL blob
 /// and a counter alone a retained record.
 ///
@@ -503,6 +576,7 @@ fn read_lifetime(row: &sqlx::postgres::PgRow) -> Result<StoredLifetime, StorageE
     )
 }
 
+/// Converts a `Vec<u8>` from a `BYTEA` column to a `[u8; 32]`.
 fn bytes_to_array32(bytes: Vec<u8>) -> Result<[u8; 32], StorageError> {
     bytes
         .try_into()

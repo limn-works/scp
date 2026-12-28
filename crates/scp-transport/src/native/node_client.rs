@@ -1603,7 +1603,7 @@ mod tests {
                 routing_id,
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(PublishTtl::of::<3600>()),
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
                 blob: blob.clone(),
             })
@@ -1854,7 +1854,7 @@ mod tests {
                 routing_id: [0x35; 32],
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(PublishTtl::of::<60>()),
-                delete_token_hash: None,
+                delete_token_hash: Some([0xDC; 32]),
                 write_key: None,
                 blob: b"published".to_vec(),
             })
@@ -1930,7 +1930,7 @@ mod tests {
             routing_id,
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(PublishTtl::of::<3600>()),
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
             blob: bytes.to_vec(),
         }

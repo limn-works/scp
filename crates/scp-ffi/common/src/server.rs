@@ -1808,7 +1808,7 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![1],
-            delete_token_hash: None,
+            delete_token_hash: Some([0xDC; 32]),
             write_key: None,
         };
         ws.send(Message::Binary(publish.to_bytes().unwrap()))
