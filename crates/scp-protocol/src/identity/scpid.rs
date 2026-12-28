@@ -215,6 +215,42 @@ pub struct ScpIdResponse {
     pub signature: [u8; 64],
 }
 
+/// SCPID response signed by the client's composite `#active` key (§3.11.3,
+/// `09-security-model.md` §9.5).
+///
+/// The spec's final response, built beside [`ScpIdResponse`] with no
+/// production caller until SCP-406 swaps the call site: the same fields,
+/// with the 4,732-byte signature field over the whole `"SCP-DID-AUTH-V1:"`
+/// preimage under `SCP-ACTIVE-SIGNATURE-V1` (6,310 base64url characters on
+/// the wire).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompositeScpIdResponse {
+    /// Protocol identifier and version: `"scpid/1.0"`.
+    /// Rejected on deserialization if not equal to [`SCPID_PROTOCOL_VERSION`].
+    #[serde(deserialize_with = "deserialize_protocol")]
+    pub protocol: String,
+
+    /// The signer's identifier.
+    pub did: String,
+
+    /// Which verification method signed; only `#active` verifies.
+    pub signing_key_id: SigningKeyId,
+
+    /// Echo of the challenge nonce (hex-encoded on wire).
+    #[serde(with = "hex_serde_32")]
+    pub nonce: [u8; 32],
+
+    /// Echo of the challenge audience URI.
+    pub audience: String,
+
+    /// Unix timestamp (milliseconds) when the client signed (§3.11.3).
+    pub signed_at: u64,
+
+    /// The composite signature field over the whole preimage.
+    #[serde(with = "crate::crypto::signature_serde::text")]
+    pub signature: scp_crypto::signature_field::ScpSignature,
+}
+
 /// Result of a successful SCPID verification (§3.11.4 step 11).
 ///
 /// Returned by `scpid_verify` when all 11 verification steps pass.

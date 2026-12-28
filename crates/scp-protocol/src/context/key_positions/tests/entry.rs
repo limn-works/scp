@@ -15,9 +15,11 @@ use super::super::{
     PositionShape, ReplacedLeaf, StaleCause,
 };
 use super::standing::{recovered_x, recovery_recorded};
+use scp_crypto::composite::CompositePublicKey;
+
 use super::{
     AdderFixture, Commit, Grant, Receivers, TestResult, attested, body, committer, head_of,
-    held_by, identity_x, incept, member, points, tail, tree_of,
+    held_by, identity_x, incept, member, point, points, tail, tree_of,
 };
 use crate::context::key_positions::{AttestedKey, EpochTree};
 
@@ -42,7 +44,7 @@ const fn active<'a>(site: LeafSite<'a>, key: AttestedKey<'a>, leaf_index: u32) -
 fn every_site<'a>(
     adder: &'a AdderFixture,
     identifier: &'a scp_did::Identifier,
-    replaced: &'a [u8; 33],
+    replaced: &'a CompositePublicKey,
 ) -> [LeafSite<'a>; 7] {
     let replaced = ReplacedLeaf {
         identifier,
@@ -72,7 +74,7 @@ fn a_current_key_is_seated_and_a_superseded_key_is_refused() -> TestResult {
     let receivers = held_by(&x)?;
     let adder = inviting()?;
     let index = receivers.last_leaf_of(&x.identifier)?;
-    let [current, superseded] = points([12, 11]);
+    let [current, superseded] = points([12, 11])?;
     assert_eq!(
         receivers.entry(active(
             LeafSite::Add(adder.adder()),
@@ -110,7 +112,7 @@ fn a_current_key_is_seated_and_a_superseded_key_is_refused() -> TestResult {
 fn an_update_current_only_after_its_commits_extend() -> TestResult {
     let x = identity_x(3)?;
     let extended = x.clone().rotate(40)?;
-    let [old, new] = points([12, 40]);
+    let [old, new] = points([12, 40])?;
     let replaced = ReplacedLeaf {
         identifier: &x.identifier,
         active_key: &old,
@@ -156,7 +158,7 @@ fn a_contested_identity_keeps_its_key_and_takes_no_add() -> TestResult {
         receivers.position(&a.identifier)?.shape(),
         PositionShape::Contested
     );
-    let [under_a, under_b] = points([40, 41]);
+    let [under_a, under_b] = points([40, 41])?;
     let kept = ReplacedLeaf {
         identifier: &a.identifier,
         active_key: &under_a,
@@ -191,7 +193,7 @@ fn an_abandoned_identity_takes_no_add() -> TestResult {
     let x = identity_x(3)?;
     let mut receivers = held_by(&x)?;
     let index = receivers.last_leaf_of(&x.identifier)?;
-    let current = points([12])[0];
+    let current = point(12)?;
     let key = attested(&x.identifier, &current);
     let adder = inviting()?;
     assert_eq!(
@@ -229,7 +231,7 @@ fn a_re_attached_identity_is_seated_by_its_add() -> TestResult {
     assert_eq!(position.heads(), &Heads::Linear(head_of(&x)?));
     assert_eq!(position.presented(), []);
     let adder = inviting()?;
-    let current = points([12])[0];
+    let current = point(12)?;
     assert_eq!(
         receivers.entry(active(
             LeafSite::Add(adder.adder()),
@@ -265,7 +267,7 @@ fn presented_below_the_head() -> TestResult<(Receivers, scp_did::Identifier, sup
 /// rejects the same Add.
 #[test]
 fn an_add_seats_a_presented_tip_below_the_head() -> TestResult {
-    let latest = points([42])[0];
+    let latest = point(42)?;
     let proposer = member(0x0B);
     for (grant, expected) in [
         (Grant::Invite, Ok(LeafEntryVerdict::Seated)),
@@ -306,7 +308,7 @@ fn an_add_seats_a_presented_tip_below_the_head() -> TestResult {
 #[test]
 fn an_add_without_presented_tips_reads_no_capability() -> TestResult {
     let y = incept(0x31, 0x32, 0x33)?;
-    let key = points([0x32])[0];
+    let key = point(0x32)?;
     for grant in [Grant::NoInvite, Grant::Suspended, Grant::Invite] {
         let mut receivers = Receivers::new()?;
         receivers.commit(&Commit::at(1, &[], vec![tail(&y, 0)?]))?;
@@ -347,7 +349,7 @@ fn an_add_whose_presented_tips_tie_is_refused() -> TestResult {
         PositionShape::Contested
     );
     let adder = inviting()?;
-    let under_a = points([40])[0];
+    let under_a = point(40)?;
     let entry = active(
         LeafSite::Add(adder.adder()),
         attested(&a.identifier, &under_a),
@@ -371,7 +373,7 @@ fn a_replacement_keeps_the_replaced_leafs_identity() -> TestResult {
         &[x.identifier, y.identifier],
         vec![tail(&y, 0)?],
     ))?;
-    let [k1, ys] = points([41, 0x32]);
+    let [k1, ys] = points([41, 0x32])?;
     let tree = tree_of(committer(), &[y.identifier]);
     let epoch = receivers.created_epoch;
     let as_y = attested(&y.identifier, &ys);
@@ -415,7 +417,7 @@ fn the_role_decides_by_the_leaf_index() -> TestResult {
     let x = identity_x(3)?;
     let receivers = held_by(&x)?;
     let index = receivers.last_leaf_of(&x.identifier)?;
-    let current = points([12])[0];
+    let current = point(12)?;
     let key = attested(&x.identifier, &current);
     let host = |leaf_index| LeafEntry {
         site: LeafSite::Creation,
@@ -449,7 +451,7 @@ struct Row {
     name: &'static str,
     receivers: Receivers,
     identifier: scp_did::Identifier,
-    key: [u8; 33],
+    key: CompositePublicKey,
     algorithm: u8,
     /// The tree the Commit creates; X holds leaf index 2.
     tree: EpochTree,
@@ -473,18 +475,18 @@ impl Row {
         identifier: scp_did::Identifier,
         seed: u8,
         verdict: Result<LeafEntryVerdict, LeafEntryError>,
-    ) -> Self {
-        Self {
+    ) -> TestResult<Self> {
+        Ok(Self {
             name,
             receivers,
             identifier,
-            key: points([seed])[0],
+            key: point(seed)?,
             algorithm: 0x01,
             tree: tree_of(committer(), &[identifier]),
             adds: verdict,
             replacements: verdict,
             add: None,
-        }
+        })
     }
 }
 
@@ -514,14 +516,14 @@ fn rows() -> TestResult<Vec<Row>> {
     let crowded = [id; MAX_LEAVES_PER_IDENTITY + 1];
     let tenth = [id; MAX_LEAVES_PER_IDENTITY];
     Ok(vec![
-        Row::new("current", held_by(&x)?, id, 12, seated),
+        Row::new("current", held_by(&x)?, id, 12, seated)?,
         Row::new(
             "superseded",
             held_by(&x)?,
             id,
             11,
             stale(StaleCause::NotCurrentInRole),
-        ),
+        )?,
         Row {
             algorithm: 0x02,
             ..Row::new(
@@ -530,7 +532,7 @@ fn rows() -> TestResult<Vec<Row>> {
                 id,
                 12,
                 stale(StaleCause::AlgorithmUnsupported),
-            )
+            )?
         },
         Row::new(
             "abandoned",
@@ -538,14 +540,14 @@ fn rows() -> TestResult<Vec<Row>> {
             id,
             12,
             stale(StaleCause::Abandoned),
-        ),
+        )?,
         Row::new(
             "cut off",
             recovery_recorded(&recovered)?,
             recovered.identifier,
             41,
             stale(StaleCause::CutOffByRecovery),
-        ),
+        )?,
         Row {
             replacements: Err(LeafEntryError::ContestedKeyChange),
             ..Row::new(
@@ -554,7 +556,7 @@ fn rows() -> TestResult<Vec<Row>> {
                 a.identifier,
                 40,
                 Err(LeafEntryError::ContestedAdd),
-            )
+            )?
         },
         Row {
             add: Some(stale(StaleCause::Presented)),
@@ -564,7 +566,7 @@ fn rows() -> TestResult<Vec<Row>> {
                 presented,
                 42,
                 Err(LeafEntryError::PresentedOnNonAdd),
-            )
+            )?
         },
         Row::new(
             "no position",
@@ -572,7 +574,7 @@ fn rows() -> TestResult<Vec<Row>> {
             nobody,
             12,
             Err(LeafEntryError::NoPosition),
-        ),
+        )?,
         Row {
             tree: EpochTree::for_test(&[&[committer()], crowded.as_slice()].concat()),
             replacements: seated,
@@ -584,11 +586,11 @@ fn rows() -> TestResult<Vec<Row>> {
                 Err(LeafEntryError::TooManyLeaves {
                     after: MAX_LEAVES_PER_IDENTITY + 1,
                 }),
-            )
+            )?
         },
         Row {
             tree: EpochTree::for_test(&[&[committer()], tenth.as_slice()].concat()),
-            ..Row::new("ten leaves", held_by(&x)?, id, 12, seated)
+            ..Row::new("ten leaves", held_by(&x)?, id, 12, seated)?
         },
     ])
 }
@@ -601,7 +603,7 @@ fn rows() -> TestResult<Vec<Row>> {
 #[test]
 fn every_site_runs_the_same_current_check() -> TestResult {
     let adder = inviting()?;
-    let other = points([0x7E])[0];
+    let other = point(0x7E)?;
     for row in rows()? {
         let key = AttestedKey {
             active_key_algorithm: row.algorithm,
@@ -636,7 +638,7 @@ fn every_site_runs_the_same_current_check() -> TestResult {
 #[test]
 fn a_cut_off_leaf_is_replaced_only_by_a_current_leaf() -> TestResult {
     let x = recovered_x()?;
-    let [k, k1, k2] = points([40, 41, 42]);
+    let [k, k1, k2] = points([40, 41, 42])?;
     let mut receivers = recovery_recorded(&x)?;
     let tree = tree_of(committer(), &[x.identifier, x.identifier]);
     let epoch = receivers.created_epoch;

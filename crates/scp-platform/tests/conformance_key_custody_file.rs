@@ -37,4 +37,4 @@ async fn make_file_key_custody() -> FileKeyCustody {
     .expect("FileKeyCustody::open should succeed")
 }
 
-scp_testing::key_custody_conformance!(make_file_key_custody().await);
+scp_testing::key_custody_conformance!(make_file_key_custody().await, key_events: false);

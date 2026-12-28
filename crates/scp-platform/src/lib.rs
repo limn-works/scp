@@ -126,7 +126,7 @@ pub use scp_kel::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, MaybeSend, ProbeSignature,
     SigningChange,
 };
-pub use signer::CustodySigner;
+pub use signer::{CompositeCustodySigner, CustodySigner};
 pub use store_value::{
     CURRENT_STORE_VERSION, StoreValueError, StoredValue, from_stored_value_bytes,
     identity_document_key, sanitize_key_component, to_stored_value_bytes,
@@ -137,7 +137,8 @@ pub use traits::{
     KeyHandle, KeyRole, KeyType, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
     PassphraseSource, PreRotationCustody, PreRotationCustodyError, PreRotationCustodyKind,
     PreRotationKeyHandle, Pseudonym, PublicKey, Push, PushToken, RestoreMaterial, RestorePurpose,
-    SHAMIR_SHARE_BYTES, SHAMIR_SHARE_COUNT, SHAMIR_THRESHOLD, SharedSecret, Signature, Storage,
-    WakeSignal, mlkem1024p384_decapsulate, mlkem1024p384_enc, mlkem1024p384_key_from_seed,
-    refuse_key_event_mint, require_derive_source,
+    SHAMIR_SHARE_BYTES, SHAMIR_SHARE_COUNT, SHAMIR_THRESHOLD, Signature, Storage, WakeSignal,
+    composite_public_key, composite_seed, mlkem1024p384_decapsulate, mlkem1024p384_enc,
+    mlkem1024p384_key_from_seed, refuse_key_event_mint, require_derive_source,
+    sign_with_composite_seed,
 };

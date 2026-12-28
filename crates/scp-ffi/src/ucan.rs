@@ -1053,7 +1053,7 @@ pub(crate) fn build_proof_resolver(
     if let Some(tokens) = proof_tokens {
         for encoded in tokens {
             let token = parse_ucan(encoded).map_err(ScpPyError::from)?;
-            let cid = scp_core::crypto::ucan::mint::compute_cid(&token);
+            let cid = scp_core::crypto::ucan::revoke::ucan_identifier(&token.encoded);
             proofs.insert(cid, token);
         }
     }
@@ -1363,7 +1363,7 @@ mod tests {
                 events_before,
                 "a refused revocation must append no event-log leaf"
             );
-            let token_cid = scp_core::crypto::ucan::revoke::compute_revocation_cid(&token);
+            let token_cid = scp_core::crypto::ucan::revoke::ucan_identifier(&token);
             assert!(
                 !revoke_checker_reports_revoked(&scp, &context_id, &token_cid),
                 "a refused revocation must leave the revocation list without the token"
@@ -2118,9 +2118,7 @@ mod tests {
     fn persist_revocation_record(scp: &crate::scp::PyScp, context_id: &str, token: &str) {
         let mut revocations =
             scp_core::crypto::ucan::revoke::RevocationList::new(context_id.to_owned());
-        revocations.revoke(scp_core::crypto::ucan::revoke::compute_revocation_cid(
-            token,
-        ));
+        revocations.revoke(scp_core::crypto::ucan::revoke::ucan_identifier(token));
         crate::runtime()
             .expect("bridge runtime")
             .block_on(scp_ffi_common::ucan_durable_state::persist_revocation_list(

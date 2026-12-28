@@ -16,13 +16,13 @@ use scp_core::identity::recovery::{
     KeyRotationOutcome, PskRotationParams, RecoveryBackend, RecoveryError, RecoveryResult,
     RecoveryStepError, active_key_rotation_outcome, identity_key_rotation_outcome,
 };
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_did::DID;
-use scp_protocol::crypto::hpke::p256::P256Point;
 
-/// A valid P-256 device key, distinct per `seed`.
-fn device_key(seed: u8) -> P256Point {
-    P256Point::try_from(scp_crypto::p256::testing::valid_uncompressed_point(seed))
-        .expect("valid point")
+/// A valid MLKEM1024-P384 device wrapping key (§9.5 "HPKE"), distinct per
+/// `seed`.
+fn device_key(seed: u8) -> MlKem1024P384PublicKey {
+    scp_testing::helpers::wrapping_key_for(&format!("device-{seed}"))
 }
 
 // ---------------------------------------------------------------------------

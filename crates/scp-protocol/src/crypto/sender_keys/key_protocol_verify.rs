@@ -7,8 +7,9 @@
 //! expansion.
 //!
 //! Sender key distribution is sealed/opened with RFC 9180 HPKE via the shared
-//! [`crate::crypto::hpke::p256`] suite; the `build_hpke_info`/`build_hpke_aad`
-//! helpers below supply the §9.16.2 domain-separated `info`/`aad`.
+//! [`crate::crypto::hpke::mlkem1024p384`] suite (§9.5); the
+//! `build_hpke_info`/`build_hpke_aad` helpers below supply the §9.16.2
+//! domain-separated `info`/`aad`.
 //!
 //! Async signing operations that depend on `KeyCustody` remain in
 //! `key_protocol` (in `scp-runtime`).
@@ -16,13 +17,13 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 
-use rand::rngs::OsRng;
+use scp_crypto::mlkem1024p384::{
+    KemSharedSecret, MlKem1024P384Enc, MlKem1024P384PrivateKey, MlKem1024P384PublicKey,
+};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use super::{SenderKey, SenderKeyError};
-use crate::crypto::hpke;
-use crate::crypto::hpke::p256::P256Point;
+use crate::crypto::hpke::mlkem1024p384::{self, serde_enc, serde_public_key};
 use crate::serde_util::{serde_hpke_sealed_48, serde_signature_64};
 use scp_did::SigningKeyId;
 
@@ -30,25 +31,31 @@ use scp_did::SigningKeyId;
 // Wrapping keypair generation (§9.16.1)
 // ---------------------------------------------------------------------------
 
-/// Generates a stable DHKEM(P-256) wrapping keypair for sender key
-/// distribution (09 §9.5, §9.16.1).
+/// Generates an MLKEM1024-P384 wrapping key for sender key distribution
+/// (09 §9.5, §9.16.1), from a fresh seed of the operating system's random
+/// source.
 ///
-/// Each member maintains one keypair per context, published as the
-/// `scp_wrapping_key` MLS `LeafNode` extension. The keypair is used for HPKE
+/// Each member maintains one key per context, published as the
+/// `scp_wrapping_key` MLS `LeafNode` extension. The key is used for HPKE
 /// wrapping of sender key distributions (§9.16.2) and remains stable across
 /// MLS epoch advances, rotating only on identity key rotation (§9.12) or
 /// suspected compromise.
 ///
-/// Returns `(public_key, secret_key)`: the validated uncompressed P-256 point
-/// and the 32-byte big-endian scalar, wiped on drop. The runtime persists the
-/// scalar alone, one keypair per identity, and publishes the public key in the
-/// `LeafNode` extension via `make_wrapping_key_extension`.
+/// Returns `(public_key, private_key)`: the 1,665-byte public key and the
+/// private key, whose 32-byte seed ([`MlKem1024P384PrivateKey::seed`]) is the
+/// one value a custody persists (§9.5 "A private key is a 32-byte seed"). The
+/// runtime publishes the public key in the `LeafNode` extension.
 ///
 /// See spec §9.16.1.
-#[must_use]
-pub fn generate_wrapping_keypair() -> (P256Point, Zeroizing<[u8; 32]>) {
-    let key = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-    (P256Point::from(&key.public_key()), key.to_scalar_bytes())
+///
+/// # Errors
+///
+/// [`SenderKeyError::HpkeEncryptionFailed`] when the random source fails.
+pub fn generate_wrapping_keypair()
+-> Result<(MlKem1024P384PublicKey, MlKem1024P384PrivateKey), SenderKeyError> {
+    let key = MlKem1024P384PrivateKey::generate()
+        .map_err(|e| SenderKeyError::HpkeEncryptionFailed(e.to_string()))?;
+    Ok((key.public_key(), key))
 }
 
 // ---------------------------------------------------------------------------
@@ -133,7 +140,7 @@ pub struct SenderKeyEpochAdvance {
 /// Request for a sender's current key at a specific epoch.
 ///
 /// Sent as an MLS application message to the key holder. The requester
-/// includes a fresh DHKEM(P-256) wrapping public key so the responder can
+/// includes a fresh MLKEM1024-P384 wrapping public key so the responder can
 /// HPKE-encrypt the sender key material.
 ///
 /// Contains a cryptographic nonce and timestamp for replay protection.
@@ -147,9 +154,11 @@ pub struct SenderKeyRequest {
     pub sender_did: String,
     /// The epoch number being requested.
     pub epoch: u64,
-    /// Fresh DHKEM(P-256) public key for HPKE wrapping: a 65-byte
-    /// uncompressed point, validated (§9.5) when the request is decoded.
-    pub wrapping_pubkey: P256Point,
+    /// Fresh MLKEM1024-P384 public key for HPKE wrapping: 1,665 bytes,
+    /// validated (§9.5) when the request is decoded, which refuses any other
+    /// length.
+    #[serde(with = "serde_public_key")]
+    pub wrapping_pubkey: MlKem1024P384PublicKey,
     /// Cryptographic nonce for replay protection (16 bytes, generated with
     /// `OsRng`). The responder echoes this in [`SenderKeyResponse::request_nonce`]
     /// and rejects duplicate nonces within `NONCE_EXPIRY_SECS`.
@@ -181,13 +190,15 @@ pub struct SenderKeyResponse {
     /// The epoch of the distributed key.
     pub epoch: u64,
     /// HPKE ciphertext (`ct = ciphertext || tag`), 48 bytes: encrypted key
-    /// (32) + AES-128-GCM tag (16). The AEAD nonce is internal per RFC 9180.
+    /// (32) + AES-256-GCM tag (16). The AEAD nonce is internal per RFC 9180.
     #[serde(with = "serde_hpke_sealed_48")]
     pub hpke_sealed_key: [u8; 48],
-    /// The HPKE encapsulated key (`enc`, a 65-byte uncompressed ephemeral
-    /// P-256 public key) used to derive the KEM shared secret. Validated
-    /// (§9.5) when the response is decoded.
-    pub ephemeral_pubkey: P256Point,
+    /// The HPKE encapsulated key (`enc`, 1,665 bytes, §9.16.2 Seal step 3)
+    /// that the requester decapsulates. Its length and its P-384 part are
+    /// checked (§9.5) when the response is decoded, so a malformed `enc`
+    /// never reaches `KeyCustody::decapsulate`.
+    #[serde(with = "serde_enc")]
+    pub ephemeral_pubkey: MlKem1024P384Enc,
     /// Echo of the request nonce from [`SenderKeyRequest::nonce`], binding
     /// this response to the originating request.
     #[serde(with = "serde_bytes")]
@@ -570,52 +581,43 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// HPKE open (non-custody variant)
+// HPKE open (§9.16.2 Open steps 2 and 3)
 // ---------------------------------------------------------------------------
 
-/// Opens an HPKE-sealed sender key using the raw P-256 wrapping secret
-/// scalar (RFC 9180 Base mode, DHKEM(P-256), §9.5, §9.16.2).
+/// Opens an HPKE-sealed sender key from the KEM shared secret that
+/// `KeyCustody::decapsulate` returned for the response's `ephemeral_pubkey`
+/// (RFC 9180 Base mode, MLKEM1024-P384, §9.5, §9.16.2 Open).
 ///
-/// This is the non-custody (software-key) variant of
-/// `key_protocol::open_sender_key_response` (in `scp-runtime`), for use when
-/// the wrapping secret key is held in software (e.g. in `NodeMlsFactory`)
-/// rather than inside a `KeyCustody` boundary. Custody-held keys must use
-/// [`crate::crypto::hpke::p256::custody::open_with_external_dh`].
+/// The caller decoded the response, which validated `enc` (Open step 1), and
+/// asked custody to decapsulate it under the request's wrapping key (step 2);
+/// this function runs step 3. A shared secret from another key or another
+/// `enc` fails the AEAD, as ML-KEM rejects implicitly.
 ///
 /// # Arguments
 ///
 /// * `sealed` - The HPKE ciphertext `ct` (`ciphertext || tag`).
-/// * `ephemeral_pubkey` - The HPKE encapsulated key `enc` (sender's ephemeral
-///   65-byte P-256 public key), point-validated before key agreement.
-/// * `wrapping_secret` - The recipient's P-256 wrapping scalar (32 bytes).
+/// * `shared` - The KEM shared secret custody's decapsulation returned.
 /// * `context_id` - The SCP context identifier (hex string).
 /// * `sender_did` - The DID of the sender.
 /// * `epoch` - The sender key epoch.
 ///
 /// # Errors
 ///
-/// Returns [`SenderKeyError::HpkeDecryptionFailed`] if HPKE open fails (an
-/// invalid `enc` point or scalar, wrong key, wrong `info`/`aad`, or tampered
-/// `enc`/`ct`), or if the recovered plaintext is not exactly 32 bytes.
+/// Returns [`SenderKeyError::HpkeDecryptionFailed`] if HPKE open fails (wrong
+/// key, wrong `info`/`aad`, or tampered `enc`/`ct`), or if the recovered
+/// plaintext is not exactly 32 bytes.
 pub fn hpke_open_sender_key(
     sealed: &[u8],
-    ephemeral_pubkey: &P256Point,
-    wrapping_secret: &[u8; 32],
+    shared: &KemSharedSecret,
     context_id: &str,
     sender_did: &str,
     epoch: u64,
 ) -> Result<SenderKey, SenderKeyError> {
-    let info = build_hpke_info(context_id, sender_did, epoch);
-    let aad = build_hpke_aad(context_id, sender_did, epoch);
+    let info = build_hpke_info(context_id, sender_did, epoch)?;
+    let aad = build_hpke_aad(context_id, sender_did, epoch)?;
 
-    let plaintext = hpke::p256::open(
-        wrapping_secret,
-        ephemeral_pubkey.as_bytes(),
-        &info,
-        &aad,
-        sealed,
-    )
-    .map_err(|e| SenderKeyError::HpkeDecryptionFailed(e.to_string()))?;
+    let plaintext = mlkem1024p384::custody::open_with_shared_secret(shared, &info, &aad, sealed)
+        .map_err(|e| SenderKeyError::HpkeDecryptionFailed(e.to_string()))?;
 
     let key_bytes: [u8; 32] = plaintext.as_slice().try_into().map_err(|_| {
         SenderKeyError::HpkeDecryptionFailed(format!(
@@ -801,63 +803,72 @@ impl NonceDedup {
 // HPKE context binding helpers (§9.16.2)
 // ---------------------------------------------------------------------------
 
+/// `BE32(len(field)) || field`, refusing a field a BE32 prefix cannot name
+/// (§9.5.1), so no two inputs share one encoding.
+fn push_be32_prefixed(buf: &mut Vec<u8>, field: &[u8]) -> Result<(), SenderKeyError> {
+    let len = u32::try_from(field.len()).map_err(|_| {
+        SenderKeyError::HpkeEncryptionFailed("info field exceeds 2^32 - 1 bytes".to_owned())
+    })?;
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(field);
+    Ok(())
+}
+
 /// Builds the HPKE `info` parameter for sender-key HPKE encryption (spec §9.16.2).
 ///
-/// Contains a fixed prefix, context ID, sender DID, and epoch — length-prefixed to
-/// prevent boundary-shift collisions.
-#[must_use]
-pub fn build_hpke_info(context_id: &str, sender_did: &str, epoch: u64) -> Vec<u8> {
-    let ctx_bytes = context_id.as_bytes();
-    let did_bytes = sender_did.as_bytes();
-    // 4-byte BE length prefix per variable-length field prevents boundary-shift collisions.
-    let mut info =
-        Vec::with_capacity(HPKE_INFO_PREFIX.len() + 4 + ctx_bytes.len() + 4 + did_bytes.len() + 8);
+/// `"scp-sender-key-v1" || BE32(len(context_id)) || context_id ||
+/// BE32(len(sender_did)) || sender_did || BE64(epoch)`.
+///
+/// # Errors
+///
+/// [`SenderKeyError::HpkeEncryptionFailed`] for a field of 2^32 bytes or more.
+pub fn build_hpke_info(
+    context_id: &str,
+    sender_did: &str,
+    epoch: u64,
+) -> Result<Vec<u8>, SenderKeyError> {
+    let mut info = Vec::with_capacity(
+        HPKE_INFO_PREFIX.len() + 4 + context_id.len() + 4 + sender_did.len() + 8,
+    );
     info.extend_from_slice(HPKE_INFO_PREFIX);
-    #[allow(clippy::cast_possible_truncation)] // context_id/DID lengths << u32::MAX
-    let ctx_len = ctx_bytes.len() as u32;
-    info.extend_from_slice(&ctx_len.to_be_bytes());
-    info.extend_from_slice(ctx_bytes);
-    #[allow(clippy::cast_possible_truncation)]
-    let did_len = did_bytes.len() as u32;
-    info.extend_from_slice(&did_len.to_be_bytes());
-    info.extend_from_slice(did_bytes);
+    push_be32_prefixed(&mut info, context_id.as_bytes())?;
+    push_be32_prefixed(&mut info, sender_did.as_bytes())?;
     info.extend_from_slice(&epoch.to_be_bytes());
-    info
+    Ok(info)
 }
 
 /// Builds the HPKE `aad` (additional authenticated data) for sender-key HPKE encryption (spec §9.16.2).
 ///
-/// Contains context ID, sender DID, and epoch — length-prefixed to prevent
-/// boundary-shift collisions.
-#[must_use]
-pub fn build_hpke_aad(context_id: &str, sender_did: &str, epoch: u64) -> Vec<u8> {
-    let ctx_bytes = context_id.as_bytes();
-    let did_bytes = sender_did.as_bytes();
-    // 4-byte BE length prefix per variable-length field prevents boundary-shift collisions.
-    let mut aad = Vec::with_capacity(4 + ctx_bytes.len() + 4 + did_bytes.len() + 8);
-    #[allow(clippy::cast_possible_truncation)] // context_id/DID lengths << u32::MAX
-    let ctx_len = ctx_bytes.len() as u32;
-    aad.extend_from_slice(&ctx_len.to_be_bytes());
-    aad.extend_from_slice(ctx_bytes);
-    #[allow(clippy::cast_possible_truncation)]
-    let did_len = did_bytes.len() as u32;
-    aad.extend_from_slice(&did_len.to_be_bytes());
-    aad.extend_from_slice(did_bytes);
+/// `BE32(len(context_id)) || context_id || BE32(len(sender_did)) || sender_did
+/// || BE64(epoch)`.
+///
+/// # Errors
+///
+/// [`SenderKeyError::HpkeEncryptionFailed`] for a field of 2^32 bytes or more.
+pub fn build_hpke_aad(
+    context_id: &str,
+    sender_did: &str,
+    epoch: u64,
+) -> Result<Vec<u8>, SenderKeyError> {
+    let mut aad = Vec::with_capacity(4 + context_id.len() + 4 + sender_did.len() + 8);
+    push_be32_prefixed(&mut aad, context_id.as_bytes())?;
+    push_be32_prefixed(&mut aad, sender_did.as_bytes())?;
     aad.extend_from_slice(&epoch.to_be_bytes());
-    aad
+    Ok(aad)
 }
 
 // ---------------------------------------------------------------------------
 // HPKE seal (RFC 9180 Base mode, §9.16.2)
 // ---------------------------------------------------------------------------
 
-/// HPKE-seals a 32-byte sender key to a recipient's DHKEM(P-256) wrapping
-/// pubkey (RFC 9180 Base mode via [`crate::crypto::hpke::p256`], §9.5).
+/// HPKE-seals a 32-byte sender key to a recipient's MLKEM1024-P384 wrapping
+/// public key (RFC 9180 Base mode via [`crate::crypto::hpke::mlkem1024p384`],
+/// §9.5, §9.16.2 Seal).
 ///
 /// Returns `(sealed_ct, enc)` where `sealed_ct` is the HPKE ciphertext
 /// (`ciphertext || tag`, 48 bytes for a 32-byte plaintext) and `enc` is the
-/// 65-byte HPKE encapsulated key (the ephemeral P-256 public key). There is
-/// NO external nonce — the AEAD nonce is derived internally by RFC 9180.
+/// 1,665-byte HPKE encapsulated key. There is NO external nonce — the AEAD
+/// nonce is derived internally by RFC 9180.
 ///
 /// Context binding: both `info` and `aad` include `context_id`, `sender_did`,
 /// and `epoch` to prevent cross-context/cross-epoch replay (§9.16.2).
@@ -867,15 +878,15 @@ pub fn build_hpke_aad(context_id: &str, sender_did: &str, epoch: u64) -> Vec<u8>
 /// Returns [`SenderKeyError::HpkeEncryptionFailed`] if HPKE sealing fails.
 pub fn hpke_seal_sender_key(
     plaintext: &[u8; 32],
-    recipient_pub: &P256Point,
+    recipient_pub: &MlKem1024P384PublicKey,
     context_id: &str,
     sender_did: &str,
     epoch: u64,
-) -> Result<(Vec<u8>, P256Point), SenderKeyError> {
-    let info = build_hpke_info(context_id, sender_did, epoch);
-    let aad = build_hpke_aad(context_id, sender_did, epoch);
+) -> Result<(Vec<u8>, MlKem1024P384Enc), SenderKeyError> {
+    let info = build_hpke_info(context_id, sender_did, epoch)?;
+    let aad = build_hpke_aad(context_id, sender_did, epoch)?;
 
-    let (enc, ct) = hpke::p256::seal(recipient_pub, &info, &aad, plaintext)
+    let (enc, ct) = mlkem1024p384::seal(recipient_pub, &info, &aad, plaintext)
         .map_err(|e| SenderKeyError::HpkeEncryptionFailed(e.to_string()))?;
 
     Ok((ct, enc))
@@ -955,7 +966,7 @@ pub struct RequestHashInput {
 pub fn compute_request_hash(
     requester_did: &str,
     sender_did: &str,
-    wrapping_pubkey: &P256Point,
+    wrapping_pubkey: &MlKem1024P384PublicKey,
     nonce: &[u8; REQUEST_NONCE_SIZE],
     input: RequestHashInput,
 ) -> Result<Vec<u8>, SenderKeyError> {
@@ -1061,254 +1072,160 @@ pub(super) fn verify_ed25519_signature(
 mod tests {
     use std::collections::HashSet;
 
+    use zeroize::Zeroizing;
+
     use super::*;
 
-    /// A valid P-256 point for a wire field.
-    fn test_point(seed: u8) -> P256Point {
-        P256Point::try_from(scp_crypto::p256::testing::valid_uncompressed_point(seed)).unwrap()
+    /// A valid MLKEM1024-P384 public key for a wire field, from a nonzero
+    /// seed.
+    fn test_point(seed: u8) -> MlKem1024P384PublicKey {
+        test_private(seed).public_key()
+    }
+
+    /// The private key behind [`test_point`].
+    fn test_private(seed: u8) -> MlKem1024P384PrivateKey {
+        MlKem1024P384PrivateKey::from_seed(&Zeroizing::new([seed | 0x80; 32])).unwrap()
+    }
+
+    /// A valid 1,665-byte `enc` for a wire field: an encapsulation to
+    /// [`test_point`].
+    fn test_enc(seed: u8) -> MlKem1024P384Enc {
+        scp_crypto::mlkem1024p384::encapsulate(&test_point(seed))
+            .unwrap()
+            .0
+    }
+
+    /// The requester's §9.16.2 Open steps 2 and 3, decapsulating as the
+    /// software custody's `KeyCustody::decapsulate` does.
+    fn open_as_custody(
+        sealed: &[u8],
+        enc: &MlKem1024P384Enc,
+        key: &MlKem1024P384PrivateKey,
+        ctx: &str,
+        sender: &str,
+        epoch: u64,
+    ) -> Result<SenderKey, SenderKeyError> {
+        let shared = scp_crypto::mlkem1024p384::decapsulate(key, enc);
+        hpke_open_sender_key(sealed, &shared, ctx, sender, epoch)
     }
 
     // -------------------------------------------------------------------
     // HPKE helpers
     // -------------------------------------------------------------------
 
+    /// PQ-007 criterion 1, sender keys: a sender key sealed to a generated
+    /// MLKEM1024-P384 key opens through custody decapsulation, the seal is 48
+    /// bytes and its `enc` 1,665.
     #[test]
-    fn hpke_seal_and_open_roundtrip() {
+    fn sender_key_hpke_round_trips_mlkem1024p384() {
         let plaintext = [0xABu8; 32];
-        let ctx = "ctx-test";
-        let sender = "did:dht:alice";
-        let epoch = 1u64;
-
-        let recipient_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let recipient_public = recipient_secret.public_key();
-
-        let (sealed, ephemeral_pub) = hpke_seal_sender_key(
-            &plaintext,
-            &P256Point::from(&recipient_public),
-            ctx,
-            sender,
-            epoch,
-        )
-        .unwrap();
-
-        // ct is exactly 48 bytes: 32-byte key + 16-byte AEAD tag.
+        let (public, private) = generate_wrapping_keypair().unwrap();
+        let (sealed, enc) =
+            hpke_seal_sender_key(&plaintext, &public, "ctx-test", "did:dht:alice", 1).unwrap();
         assert_eq!(sealed.len(), 48);
-
-        let recovered = hpke_open_sender_key(
-            &sealed,
-            &ephemeral_pub,
-            &recipient_secret.to_scalar_bytes(),
-            ctx,
-            sender,
-            epoch,
-        )
-        .unwrap();
-
+        assert_eq!(enc.as_bytes().len(), 1665);
+        let recovered =
+            open_as_custody(&sealed, &enc, &private, "ctx-test", "did:dht:alice", 1).unwrap();
         assert_eq!(recovered.as_bytes(), &plaintext);
     }
 
+    /// One open of [`hpke_open_fails_on_every_binding_change`]: its name,
+    /// the sealed bytes, the `enc`, the opening key, and the `context_id`,
+    /// `sender_did` and `epoch` it opens under.
+    type OpenCase<'a> = (
+        &'a str,
+        &'a [u8],
+        &'a MlKem1024P384Enc,
+        &'a MlKem1024P384PrivateKey,
+        &'a str,
+        &'a str,
+        u64,
+    );
+
+    /// Another recipient, a tampered `ct`, another `enc`, and a changed
+    /// `context_id`, `sender_did` or `epoch` (§9.16.2 `info`/`aad`) each fail
+    /// the open.
     #[test]
-    fn hpke_rejects_wrong_recipient() {
+    fn hpke_open_fails_on_every_binding_change() {
         let plaintext = [0xCDu8; 32];
-        let ctx = "ctx-test";
-        let sender = "did:dht:alice";
-        let epoch = 1u64;
-
-        let recipient_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let recipient_public = recipient_secret.public_key();
-
-        let wrong_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-
-        let (sealed, ephemeral_pub) = hpke_seal_sender_key(
+        let recipient = test_private(1);
+        let (sealed, enc) = hpke_seal_sender_key(
             &plaintext,
-            &P256Point::from(&recipient_public),
-            ctx,
-            sender,
-            epoch,
-        )
-        .unwrap();
-
-        let result = hpke_open_sender_key(
-            &sealed,
-            &ephemeral_pub,
-            &wrong_secret.to_scalar_bytes(),
-            ctx,
-            sender,
-            epoch,
-        );
-
-        assert!(result.is_err(), "wrong recipient should fail HPKE open");
-    }
-
-    #[test]
-    fn hpke_rejects_tampered_ciphertext() {
-        let plaintext = [0x11u8; 32];
-        let ctx = "ctx-test";
-        let sender = "did:dht:alice";
-        let epoch = 7u64;
-
-        let recipient_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let recipient_public = recipient_secret.public_key();
-
-        let (mut sealed, ephemeral_pub) = hpke_seal_sender_key(
-            &plaintext,
-            &P256Point::from(&recipient_public),
-            ctx,
-            sender,
-            epoch,
-        )
-        .unwrap();
-        sealed[0] ^= 0x01;
-
-        assert!(
-            hpke_open_sender_key(
-                &sealed,
-                &ephemeral_pub,
-                &recipient_secret.to_scalar_bytes(),
-                ctx,
-                sender,
-                epoch,
-            )
-            .is_err(),
-            "tampered ciphertext should fail AEAD verification"
-        );
-    }
-
-    #[test]
-    fn hpke_rejects_tampered_enc() {
-        let plaintext = [0x22u8; 32];
-        let ctx = "ctx-test";
-        let sender = "did:dht:alice";
-        let epoch = 9u64;
-
-        let recipient_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let recipient_public = recipient_secret.public_key();
-
-        let (sealed, ephemeral_pub) = hpke_seal_sender_key(
-            &plaintext,
-            &P256Point::from(&recipient_public),
-            ctx,
-            sender,
-            epoch,
-        )
-        .unwrap();
-        // A malformed enc cannot be a `P256Point`; substitute another valid point.
-        let tampered = test_point(7);
-        assert_ne!(tampered, ephemeral_pub);
-
-        assert!(
-            hpke_open_sender_key(
-                &sealed,
-                &tampered,
-                &recipient_secret.to_scalar_bytes(),
-                ctx,
-                sender,
-                epoch,
-            )
-            .is_err(),
-            "tampered enc should fail HPKE open"
-        );
-    }
-
-    #[test]
-    fn verify_ed25519_rejects_invalid_pubkey_length() {
-        let result = verify_ed25519_signature(&[0u8; 16], &[0u8; 32], &[0u8; 64]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn verify_ed25519_rejects_invalid_signature_length() {
-        let result = verify_ed25519_signature(&[0u8; 32], &[0u8; 32], &[0u8; 32]);
-        assert!(result.is_err());
-    }
-
-    // -------------------------------------------------------------------
-    // HPKE context binding (§9.16.2, #395)
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn hpke_rejects_wrong_context_id() {
-        let plaintext = [0xEFu8; 32];
-        let sender = "did:dht:alice";
-        let epoch = 1u64;
-        let recipient_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let recipient_public = recipient_secret.public_key();
-
-        let (sealed, ephemeral_pub) = hpke_seal_sender_key(
-            &plaintext,
-            &P256Point::from(&recipient_public),
+            &recipient.public_key(),
             "ctx-A",
-            sender,
-            epoch,
-        )
-        .unwrap();
-
-        // Open with a different context_id — wrong info/aad → AEAD failure.
-        let result = hpke_open_sender_key(
-            &sealed,
-            &ephemeral_pub,
-            &recipient_secret.to_scalar_bytes(),
-            "ctx-B",
-            sender,
-            epoch,
-        );
-        assert!(result.is_err(), "wrong context_id should fail HPKE open");
-    }
-
-    #[test]
-    fn hpke_rejects_wrong_sender_did() {
-        let plaintext = [0xDDu8; 32];
-        let ctx = "ctx-test";
-        let epoch = 1u64;
-        let recipient_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let recipient_public = recipient_secret.public_key();
-
-        let (sealed, ephemeral_pub) = hpke_seal_sender_key(
-            &plaintext,
-            &P256Point::from(&recipient_public),
-            ctx,
             "did:dht:alice",
-            epoch,
-        )
-        .unwrap();
-
-        let result = hpke_open_sender_key(
-            &sealed,
-            &ephemeral_pub,
-            &recipient_secret.to_scalar_bytes(),
-            ctx,
-            "did:dht:bob",
-            epoch,
-        );
-        assert!(result.is_err(), "wrong sender_did should fail HPKE open");
-    }
-
-    #[test]
-    fn hpke_rejects_wrong_epoch() {
-        let plaintext = [0xBBu8; 32];
-        let ctx = "ctx-test";
-        let sender = "did:dht:alice";
-        let recipient_secret = scp_crypto::p256::P256SecretKey::random(&mut OsRng);
-        let recipient_public = recipient_secret.public_key();
-
-        let (sealed, ephemeral_pub) = hpke_seal_sender_key(
-            &plaintext,
-            &P256Point::from(&recipient_public),
-            ctx,
-            sender,
             1,
         )
         .unwrap();
-
-        let result = hpke_open_sender_key(
-            &sealed,
-            &ephemeral_pub,
-            &recipient_secret.to_scalar_bytes(),
-            ctx,
-            sender,
-            2,
-        );
-        assert!(result.is_err(), "wrong epoch should fail HPKE open");
+        let mut tampered = sealed.clone();
+        tampered[0] ^= 0x01;
+        let other_enc = test_enc(1);
+        let wrong = test_private(2);
+        let cases: [OpenCase<'_>; 6] = [
+            (
+                "recipient",
+                &sealed,
+                &enc,
+                &wrong,
+                "ctx-A",
+                "did:dht:alice",
+                1,
+            ),
+            (
+                "ciphertext",
+                &tampered,
+                &enc,
+                &recipient,
+                "ctx-A",
+                "did:dht:alice",
+                1,
+            ),
+            (
+                "enc",
+                &sealed,
+                &other_enc,
+                &recipient,
+                "ctx-A",
+                "did:dht:alice",
+                1,
+            ),
+            (
+                "context_id",
+                &sealed,
+                &enc,
+                &recipient,
+                "ctx-B",
+                "did:dht:alice",
+                1,
+            ),
+            (
+                "sender_did",
+                &sealed,
+                &enc,
+                &recipient,
+                "ctx-A",
+                "did:dht:bob",
+                1,
+            ),
+            (
+                "epoch",
+                &sealed,
+                &enc,
+                &recipient,
+                "ctx-A",
+                "did:dht:alice",
+                2,
+            ),
+        ];
+        for (what, ct, enc, key, ctx, sender, epoch) in cases {
+            assert!(
+                matches!(
+                    open_as_custody(ct, enc, key, ctx, sender, epoch),
+                    Err(SenderKeyError::HpkeDecryptionFailed(_))
+                ),
+                "{what}"
+            );
+        }
     }
 
     // -------------------------------------------------------------------
@@ -1567,7 +1484,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // length prefix prevents field boundary ambiguity
+    // length prefix prevents field boundary ambiguity: the Ed25519 hashes
     // -------------------------------------------------------------------
 
     #[test]
@@ -1601,7 +1518,7 @@ mod tests {
     /// The `SenderKeyRequest` preimage as it was before spec 09 §9.5.2 added
     /// `context_id`, built by hand: domain, `requester_did` (4-byte BE length + bytes),
     /// `sender_did` (same), `epoch` (8-byte BE), `wrapping_pubkey` (4-byte BE
-    /// length + 65 bytes), `nonce` (16 bytes), `timestamp` (8-byte BE).
+    /// length + 1,665 bytes), `nonce` (16 bytes), `timestamp` (8-byte BE).
     #[test]
     fn request_hash_matches_spec_field_table() {
         use sha2::{Digest, Sha256};
@@ -1616,7 +1533,7 @@ mod tests {
             preimage.extend_from_slice(did.as_bytes());
         }
         preimage.extend_from_slice(&epoch.to_be_bytes());
-        preimage.extend_from_slice(&65_u32.to_be_bytes());
+        preimage.extend_from_slice(&1665_u32.to_be_bytes());
         preimage.extend_from_slice(key.as_bytes());
         preimage.extend_from_slice(&nonce);
         preimage.extend_from_slice(&requested_at.to_be_bytes());
@@ -1657,6 +1574,87 @@ mod tests {
         assert_ne!(
             hash_a, hash_b,
             "shifting bytes between blocker_did and blocked_did must produce different hashes"
+        );
+    }
+
+    #[test]
+    fn verify_ed25519_rejects_invalid_pubkey_length() {
+        let result = verify_ed25519_signature(&[0u8; 16], &[0u8; 32], &[0u8; 64]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn verify_ed25519_rejects_invalid_signature_length() {
+        let result = verify_ed25519_signature(&[0u8; 32], &[0u8; 32], &[0u8; 32]);
+        assert!(result.is_err());
+    }
+
+    // -------------------------------------------------------------------
+    // length prefix prevents field boundary ambiguity: the §9.5.2 preimages
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn epoch_advance_preimage_boundary_shift_produces_different_preimage() {
+        use crate::crypto::sender_keys::in_group::{EpochAdvancePreimage, epoch_advance_digest};
+        let preimage = |context_id, sender_did| {
+            epoch_advance_digest(&EpochAdvancePreimage {
+                context_id,
+                sender_did,
+                epoch: 1,
+                signer_key_ref: SigningKeyId::Active,
+            })
+            .unwrap()
+        };
+        assert_ne!(
+            preimage("ctx-AB", "did:key:CD"),
+            preimage("ctx-ABC", "did:key:D"),
+            "shifting bytes between context_id and sender_did must change the preimage"
+        );
+    }
+
+    #[test]
+    fn key_request_preimage_boundary_shift_produces_different_preimage() {
+        use crate::crypto::sender_keys::in_group::{KeyRequestPreimage, key_request_digest};
+        let nonce = [0u8; REQUEST_NONCE_SIZE];
+        let key = test_point(0xAA);
+        let preimage = |requester_did, sender_did| {
+            key_request_digest(&KeyRequestPreimage {
+                context_id: "ctx-1",
+                requester_did,
+                sender_did,
+                epoch: 1,
+                wrapping_pubkey: &key,
+                nonce: &nonce,
+                timestamp: 100,
+            })
+            .unwrap()
+        };
+        assert_ne!(
+            preimage("did:key:AB", "did:key:CD"),
+            preimage("did:key:ABC", "did:key:D"),
+            "shifting bytes between requester_did and sender_did must change the preimage"
+        );
+    }
+
+    #[test]
+    fn block_notification_preimage_boundary_shift_produces_different_preimage() {
+        use crate::crypto::sender_keys::in_group::{
+            BlockNotificationPreimage, block_notification_digest,
+        };
+        let preimage = |blocker, blocked| {
+            block_notification_digest(&BlockNotificationPreimage {
+                context_id: "ctx-1",
+                blocker,
+                blocked,
+                signing_key_id: SigningKeyId::Active,
+                timestamp: 100,
+            })
+            .unwrap()
+        };
+        assert_ne!(
+            preimage("did:key:AB", "did:key:CD"),
+            preimage("did:key:ABC", "did:key:D"),
+            "shifting bytes between blocker_did and blocked_did must change the preimage"
         );
     }
 
@@ -1735,7 +1733,7 @@ mod tests {
             request_nonce: [u8; REQUEST_NONCE_SIZE],
         }
 
-        let valid_enc = scp_crypto::p256::testing::valid_uncompressed_point(6).to_vec();
+        let valid_enc = test_enc(6).as_bytes().to_vec();
 
         // 47 bytes — too short.
         let fake_short = FakeResponse {
@@ -1766,16 +1764,20 @@ mod tests {
         let result_long = rmp_serde::from_slice::<SenderKeyResponse>(&serialized_long);
         assert!(result_long.is_err(), "should reject 49-byte sealed key");
 
-        // `enc` is a 65-byte DHKEM(P-256) point: a 32-byte (X25519-sized),
-        // 66-byte or all-zero 65-byte `ephemeral_pubkey` is rejected, a valid
-        // point accepted.
+        // PQ-007 criterion 3: `enc` is 1,665 bytes (§9.16.2 Seal step 3). A
+        // 65-byte (P-256-sized), 1,664-byte or 1,666-byte `ephemeral_pubkey`,
+        // or one whose P-384 part is off the curve, is refused; a valid `enc`
+        // is accepted.
         let mut too_long = valid_enc.clone();
         too_long.push(0);
+        let mut off_curve = valid_enc.clone();
+        *off_curve.last_mut().unwrap() ^= 0x01;
         for (case, enc, ok) in [
-            ("32 bytes", valid_enc[1..33].to_vec(), false),
-            ("66 bytes", too_long, false),
-            ("65 zero bytes", vec![0u8; 65], false),
-            ("valid point", valid_enc.clone(), true),
+            ("65 bytes", valid_enc[..65].to_vec(), false),
+            ("1,664 bytes", valid_enc[..1664].to_vec(), false),
+            ("1,666 bytes", too_long, false),
+            ("off the curve", off_curve, false),
+            ("valid enc", valid_enc.clone(), true),
         ] {
             let fake = FakeResponse {
                 sender_did: "did:dht:alice".to_owned(),
@@ -1788,7 +1790,7 @@ mod tests {
             let result = rmp_serde::from_slice::<SenderKeyResponse>(&bytes);
             assert_eq!(result.is_ok(), ok, "{case}");
             if let Err(e) = result {
-                assert!(e.to_string().contains("65-byte"), "{case}: {e}");
+                assert!(e.to_string().contains("1,665-byte"), "{case}: {e}");
             }
         }
     }
@@ -1866,13 +1868,62 @@ mod tests {
         assert_eq!(deserialized.signature, request.signature);
     }
 
+    /// PQ-007 criterion 3: a request's `wrapping_pubkey` is 1,665 bytes. A
+    /// 65-byte (P-256-sized), 1,664-byte or 1,666-byte key, or one whose
+    /// P-384 point is off the curve, is refused on decode; a valid key is
+    /// accepted.
+    #[test]
+    fn sender_key_request_refuses_a_wrapping_key_of_another_length() {
+        #[derive(serde::Serialize)]
+        struct FakeRequest {
+            requester_did: String,
+            sender_did: String,
+            epoch: u64,
+            #[serde(with = "serde_bytes")]
+            wrapping_pubkey: Vec<u8>,
+            #[serde(with = "serde_bytes")]
+            nonce: [u8; REQUEST_NONCE_SIZE],
+            timestamp: u64,
+            #[serde(with = "serde_signature_64")]
+            signature: [u8; 64],
+        }
+        let valid = test_point(0x11).as_bytes().to_vec();
+        let mut too_long = valid.clone();
+        too_long.push(0);
+        let mut off_curve = valid.clone();
+        *off_curve.last_mut().unwrap() ^= 0x01;
+        for (case, key, ok) in [
+            ("65 bytes", valid[..65].to_vec(), false),
+            ("1,664 bytes", valid[..1664].to_vec(), false),
+            ("1,666 bytes", too_long, false),
+            ("off the curve", off_curve, false),
+            ("valid key", valid.clone(), true),
+        ] {
+            let fake = FakeRequest {
+                requester_did: "did:dht:bob".to_owned(),
+                sender_did: "did:dht:alice".to_owned(),
+                epoch: 7,
+                wrapping_pubkey: key,
+                nonce: [0x22; REQUEST_NONCE_SIZE],
+                timestamp: 1_700_000_000,
+                signature: [0x33; 64],
+            };
+            let bytes = rmp_serde::to_vec_named(&fake).unwrap();
+            let result = rmp_serde::from_slice::<SenderKeyRequest>(&bytes);
+            assert_eq!(result.is_ok(), ok, "{case}");
+            if let Err(e) = result {
+                assert!(e.to_string().contains("1,665-byte"), "{case}: {e}");
+            }
+        }
+    }
+
     #[test]
     fn sender_key_response_msgpack_roundtrip() {
         let response = SenderKeyResponse {
             sender_did: "did:dht:alice".to_owned(),
             epoch: 3,
             hpke_sealed_key: [0x44; 48],
-            ephemeral_pubkey: test_point(0x55),
+            ephemeral_pubkey: test_enc(0x55),
             request_nonce: [0x66; REQUEST_NONCE_SIZE],
         };
         let bytes = rmp_serde::to_vec_named(&response).unwrap();
@@ -1961,7 +2012,7 @@ mod tests {
             sender_did: "did:dht:alice".to_owned(),
             epoch: 2,
             hpke_sealed_key: [0xEE; 48],
-            ephemeral_pubkey: test_point(0xFF),
+            ephemeral_pubkey: test_enc(0xFF),
             request_nonce: [0x11; REQUEST_NONCE_SIZE],
         };
         let msg = SenderKeyDistributionMessage::KeyResponse(response);
@@ -2006,7 +2057,7 @@ mod tests {
             sender_did: "did:dht:alice".to_owned(),
             epoch: 1,
             signer_key_ref: SigningKeyId::Active,
-            signature: [0; 64],
+            signature: [0u8; 64],
         });
         let request = SenderKeyDistributionMessage::KeyRequest(SenderKeyRequest {
             requester_did: "did:dht:bob".to_owned(),
@@ -2015,13 +2066,13 @@ mod tests {
             wrapping_pubkey: test_point(0),
             nonce: [0; REQUEST_NONCE_SIZE],
             timestamp: 0,
-            signature: [0; 64],
+            signature: [0u8; 64],
         });
         let response = SenderKeyDistributionMessage::KeyResponse(SenderKeyResponse {
             sender_did: "did:dht:alice".to_owned(),
             epoch: 1,
             hpke_sealed_key: [0; 48],
-            ephemeral_pubkey: test_point(0),
+            ephemeral_pubkey: test_enc(0),
             request_nonce: [0; REQUEST_NONCE_SIZE],
         });
         let block = SenderKeyDistributionMessage::BlockNotification(BlockNotification {
@@ -2030,7 +2081,7 @@ mod tests {
             blocked: "did:dht:dave".to_owned(),
             signing_key_id: SigningKeyId::Active,
             timestamp: 0,
-            signature: [0; 64],
+            signature: [0u8; 64],
         });
 
         // All four variants should serialize and deserialize back to the same
@@ -2115,7 +2166,7 @@ mod tests {
             sender_did: "did:dht:alice".to_owned(),
             epoch: 3,
             hpke_sealed_key: [0x44; 48],
-            ephemeral_pubkey: test_point(0x55),
+            ephemeral_pubkey: test_enc(0x55),
             request_nonce: [0x66; REQUEST_NONCE_SIZE],
         };
         let mut map: serde_json::Map<String, serde_json::Value> =

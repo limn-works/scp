@@ -400,8 +400,6 @@ fn own_check(
     end: usize,
 ) -> Vec<DiscardedOwnEvent> {
     let prefix = &chain[..end.min(chain.len())];
-    // Stub — see PQ-014: R3's signature checks run in the form main's
-    // key-event log verifies today.
     let validation = validate_entry(identifier, prefix);
     let mut discards: Vec<DiscardedOwnEvent> = validation
         .discarded

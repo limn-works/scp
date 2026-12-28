@@ -34,18 +34,13 @@ final class ContextJoinFromWelcomeTests: XCTestCase {
     /// checks fire before the bundle is opened, so the value need only parse).
     private static let sampleCreatorDid = "did:dht:z6MkCreatorForWelcomeJoinTest"
 
-    /// The P-256 generator, SEC1-uncompressed: a valid 65-byte DHKEM(P-256)
-    /// `enc` (spec 05 §5.12.3.1), so a join with it passes the runtime's `enc`
-    /// check and fails at a later gate.
-    private static let p256Generator = Data(
-        [0x04]
-            + [0x6B, 0x17, 0xD1, 0xF2, 0xE1, 0x2C, 0x42, 0x47, 0xF8, 0xBC, 0xE6, 0xE5,
-               0x63, 0xA4, 0x40, 0xF2, 0x77, 0x03, 0x7D, 0x81, 0x2D, 0xEB, 0x33, 0xA0,
-               0xF4, 0xA1, 0x39, 0x45, 0xD8, 0x98, 0xC2, 0x96]
-            + [0x4F, 0xE3, 0x42, 0xE2, 0xFE, 0x1A, 0x7F, 0x9B, 0x8E, 0xE7, 0xEB, 0x4A,
-               0x7C, 0x0F, 0x9E, 0x16, 0x2B, 0xCE, 0x33, 0x57, 0x6B, 0x31, 0x5E, 0xCE,
-               0xCB, 0xB6, 0x40, 0x68, 0x37, 0xBF, 0x51, 0xF5] as [UInt8]
-    )
+    /// A valid 1,665-byte MLKEM1024-P384 `enc` (spec 09 §9.5), encapsulated to
+    /// a key nobody in the test holds, so a join with it passes the runtime's
+    /// `enc` check and fails at a later gate.
+    private static func wellFormedEnc() throws -> Data {
+        let unrelated = try mlkem1024p384PublicKey(seed: Data(repeating: 0x3C, count: 32))
+        return try testingMlkem1024p384Encapsulate(hostPublic: unrelated).enc
+    }
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -218,10 +213,10 @@ final class ContextJoinFromWelcomeTests: XCTestCase {
             let contextId = await ctx.contextId
             switch outcome {
             case let .sealed(bundle, _):
-                // Sealed to the invitee's DHKEM(P-256) wrapping key: a 65-byte
-                // uncompressed point.
-                XCTAssertEqual(bundle.enc.count, 65, "a DHKEM(P-256) enc is 65 bytes")
-                XCTAssertEqual(bundle.enc.first, 0x04, "an uncompressed SEC1 point")
+                // Sealed to the invitee's MLKEM1024-P384 wrapping key: 1,568
+                // ML-KEM bytes, then an uncompressed P-384 point.
+                XCTAssertEqual(bundle.enc.count, 1665, "an MLKEM1024-P384 enc is 1,665 bytes")
+                XCTAssertEqual(bundle.enc[bundle.enc.startIndex + 1568], 0x04, "an uncompressed SEC1 P-384 point")
                 XCTAssertFalse(bundle.ciphertext.isEmpty, "sealed bundle ciphertext must be non-empty")
                 XCTAssertEqual(bundle.contextId, contextId)
                 XCTAssertEqual(bundle.creatorDid, creator.did())
@@ -273,7 +268,7 @@ final class ContextJoinFromWelcomeTests: XCTestCase {
                 identity: loaded,
                 sealed: self.makeSealed(
                     creatorDid: Self.sampleCreatorDid,
-                    enc: Self.p256Generator,
+                    enc: Self.wellFormedEnc(),
                     ciphertext: Data([0x00, 0x01, 0x02])
                 ),
                 reservationId: "unused-reservation-id"
@@ -292,7 +287,7 @@ final class ContextJoinFromWelcomeTests: XCTestCase {
                 identity: joiner,
                 sealed: makeSealed(
                     creatorDid: "not-a-did",
-                    enc: Self.p256Generator,
+                    enc: Self.wellFormedEnc(),
                     ciphertext: Data([0x00])
                 ),
                 reservationId: "unused-reservation-id"
@@ -306,15 +301,25 @@ final class ContextJoinFromWelcomeTests: XCTestCase {
     }
 
     /// A custodied joiner with a real reservation but an HPKE `enc` that is not
-    /// a 65-byte uncompressed P-256 point is rejected by the runtime
+    /// a 1,665-byte MLKEM1024-P384 encapsulation is rejected by the runtime
     /// (`ScpError.Validation`, `SCP-VALID-7005`) before any custody call or the reservation is
-    /// consumed (spec 09 §9.16.2 Open step 1). The retired 32-byte X25519
-    /// width is rejected like any other length.
-    func testJoinFromWelcomeRejectsAnEncThatIsNotAP256Point() async throws {
+    /// consumed (spec 09 §9.16.2 Open step 1). The retired 32-byte X25519 and
+    /// 65-byte P-256 widths are rejected like any other length, and so is a
+    /// well-sized `enc` whose P-384 part lacks its uncompressed tag.
+    func testJoinFromWelcomeRejectsAnEncThatIsNotAnMlKemEncapsulation() async throws {
         let joiner = try await createInMemoryIdentity(scp)
         let reservation = try await scp.reserveKeyPackage(identity: joiner)
+        let valid = try Self.wellFormedEnc()
+        var untagged = valid
+        untagged[untagged.startIndex + 1568] = 0x02
 
-        for enc in [Data([0x00, 0x01, 0x02]), Data(repeating: 0x00, count: 32)] {
+        for enc in [
+            Data([0x00, 0x01, 0x02]),
+            Data(repeating: 0x00, count: 32),
+            Data(repeating: 0x04, count: 65),
+            valid.prefix(1664),
+            untagged
+        ] {
             do {
                 _ = try await Context.joinFromWelcome(
                     scp: scp,
@@ -335,7 +340,7 @@ final class ContextJoinFromWelcomeTests: XCTestCase {
         }
     }
 
-    /// With a custodied joiner, a real reservation, and a valid P-256 `enc`, a bogus
+    /// With a custodied joiner, a real reservation, and a valid MLKEM1024-P384 `enc`, a bogus
     /// (garbage) sealed bundle reaches the real HPKE opener and is rejected with
     /// an `ScpError` — the join does not silently succeed.
     func testJoinFromWelcomeRejectsBogusBundle() async throws {
@@ -348,7 +353,7 @@ final class ContextJoinFromWelcomeTests: XCTestCase {
                 identity: joiner,
                 sealed: makeSealed(
                     creatorDid: Self.sampleCreatorDid,
-                    enc: Self.p256Generator,
+                    enc: Self.wellFormedEnc(),
                     ciphertext: Data(repeating: 0xEE, count: 64)
                 ),
                 reservationId: reservation.reservationId

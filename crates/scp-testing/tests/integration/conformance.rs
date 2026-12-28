@@ -1132,7 +1132,7 @@ async fn conf_024_ucan_delegation_chain() {
 #[tokio::test]
 async fn conf_025_ucan_revocation() {
     use scp_core::crypto::ucan::mint::{MintParams, mint_ucan};
-    use scp_core::crypto::ucan::revoke::compute_revocation_cid;
+    use scp_core::crypto::ucan::revoke::ucan_identifier;
 
     println!("=== CONF-025: UCAN Revocation ===");
 
@@ -1166,8 +1166,8 @@ async fn conf_025_ucan_revocation() {
     .await
     .expect("mint UCAN");
 
-    print_step(2, "Compute revocation CID from the real encoded token");
-    let revocation_cid = compute_revocation_cid(&token.encoded);
+    print_step(2, "Compute the UCAN identifier from the real encoded token");
+    let revocation_cid = ucan_identifier(&token.encoded);
     assert!(
         !revocation_cid.is_empty(),
         "revocation CID must be non-empty"
@@ -1182,7 +1182,7 @@ async fn conf_025_ucan_revocation() {
     );
 
     print_step(4, "Different token produces different CID");
-    let other_cid = compute_revocation_cid("eyJhbGciOiJFZERTQSJ9.other.sig");
+    let other_cid = ucan_identifier("eyJhbGciOiJFZERTQSJ9.other.sig");
     assert_ne!(
         revocation_cid, other_cid,
         "different tokens must produce different CIDs"
@@ -1193,13 +1193,13 @@ async fn conf_025_ucan_revocation() {
     );
 
     print_step(5, "Same token always produces same CID (deterministic)");
-    let cid_again = compute_revocation_cid(&token.encoded);
+    let cid_again = ucan_identifier(&token.encoded);
     assert_eq!(
         revocation_cid, cid_again,
         "CID computation must be deterministic"
     );
 
-    println!("  PASS: UCAN revocation verified via compute_revocation_cid");
+    println!("  PASS: UCAN revocation verified via ucan_identifier");
 }
 
 /// CONF-026: Capability Attenuation (Subset Delegation)
@@ -1820,7 +1820,7 @@ fn conf_043_outlet_registration_v3_shape() {
         );
         assert_eq!(
             vector.operator_public_key,
-            hex::encode(orv::reference_signing_key().public_key().to_compressed())
+            hex::encode(orv::reference_signing_key().public_key().as_bytes())
         );
     }
     print_step(4, "Each read bit, all four, and the two capabilities");
@@ -1844,16 +1844,20 @@ fn conf_043_outlet_registration_v3_shape() {
 /// Layer: Context | Tier: Full | Spec: §5.4.1, §25.24.3 | Story: SCP-OUT-040
 ///
 /// Rebuilds each registration from its JSON `input`, then checks the Rust
-/// core against the fixture: its V3 preimage byte for byte, its signature
-/// under the §25.2 key, its header byte for byte, and the header decoder's
-/// re-encoding and digest.
+/// core against the fixture: its V3 preimage byte for byte, the fixture's
+/// composite signature over that whole preimage under the §25.2 key (§9.5),
+/// a fresh signature of the core's that verifies the same way, its header
+/// byte for byte, and the header decoder's re-encoding and digest. The
+/// composite signs with a randomized ML-DSA-87 part, so the core's own
+/// signature is checked by verification, never by its bytes.
 #[test]
 fn conf_044_outlet_registration_v3_sign_verify() {
     use scp_core::context::outlets::{
         OutletContext, OutletRegistrationHeader, UnsignedOutletRegistration,
     };
     use scp_core::context::submission::HeldGenesis;
-    use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+    use scp_crypto::composite::CompositePublicKey;
+    use scp_crypto::signature_field::ScpSignature;
     use scp_testing::conformance::outlet_registration as orv;
 
     println!("=== CONF-044: Outlet Registration V3 Sign-Verify ===");
@@ -1877,24 +1881,35 @@ fn conf_044_outlet_registration_v3_sign_verify() {
         let digest: [u8; 32] = Sha256::digest(&preimage).into();
         assert_eq!(hex::encode(digest), vector.expected_canonical_hash);
 
-        let public_key = P256PublicKey::from_sec1(
+        let public_key = CompositePublicKey::from_bytes(
             &hex::decode(&vector.operator_public_key).expect("public key hex"),
         )
-        .expect("operator_public_key is a P-256 point");
-        let fixture_signature = hex::decode(&vector.expected_signature).expect("signature hex");
-        verify_prehash_strict(&public_key, &digest, &fixture_signature)
-            .unwrap_or_else(|e| panic!("vector '{}' signature: {e:?}", vector.name));
-
-        assert_eq!(unsigned.digest(), digest);
-        let registration = unsigned
-            .sign(&orv::reference_signing_key())
-            .unwrap_or_else(|e| panic!("vector '{}' must sign: {e:?}", vector.name));
-        assert_eq!(
-            hex::encode(registration.signature()),
-            vector.expected_signature,
-            "vector '{}': RFC 6979 gives the fixture's signature",
+        .expect("operator_public_key is a composite public key");
+        let fixture_signature =
+            ScpSignature::decode(&hex::decode(&vector.expected_signature).expect("signature hex"))
+                .expect("expected_signature is a 4,732-byte signature field");
+        assert!(
+            orv::verifies_as_operator(&public_key, &preimage, &fixture_signature),
+            "vector '{}': the fixture's signature does not verify over the preimage",
             vector.name
         );
+        assert!(
+            !orv::verifies_as_operator(&public_key, &digest, &fixture_signature),
+            "vector '{}': the fixture's signature verifies over the preimage's SHA-256",
+            vector.name
+        );
+
+        assert_eq!(unsigned.digest(), digest);
+        let fresh = unsigned
+            .clone()
+            .sign(&orv::reference_signing_key())
+            .unwrap_or_else(|e| panic!("vector '{}' must sign: {e:?}", vector.name));
+        assert!(
+            orv::verifies_as_operator(&public_key, &preimage, fresh.signature()),
+            "vector '{}': the core's signature does not verify over the preimage",
+            vector.name
+        );
+        let registration = unsigned.with_signature(fixture_signature.clone());
         let header_bytes = registration.header().encode();
         assert_eq!(
             hex::encode(&header_bytes),
@@ -1919,7 +1934,11 @@ fn conf_044_outlet_registration_v3_sign_verify() {
         );
         assert_eq!(registration.digest(&other), other_digest);
         assert!(
-            verify_prehash_strict(&public_key, &other_digest, &fixture_signature).is_err(),
+            !orv::verifies_as_operator(
+                &public_key,
+                &registration.preimage(&other),
+                &fixture_signature
+            ),
             "vector '{}' verifies under another context's term",
             vector.name
         );
@@ -1933,7 +1952,8 @@ fn conf_044_outlet_registration_v3_sign_verify() {
 fn conf_045_outlet_registration_v1_v2_rejected() {
     use scp_core::context::outlets::{OutletContext, UnsignedOutletRegistration};
     use scp_core::context::submission::HeldGenesis;
-    use scp_crypto::p256::{sign_prehash_rfc6979, verify_prehash_strict};
+    use scp_crypto::SignatureContext;
+    use scp_crypto::signature_field::ScpSignature;
     use scp_testing::conformance::outlet_registration as orv;
 
     println!("=== CONF-045: V1 and V2 Rejection Corpus ===");
@@ -1956,9 +1976,11 @@ fn conf_045_outlet_registration_v1_v2_rejected() {
 
         let terms = orv::registration_from_json_input(&vector.input).expect("input");
         let context = OutletContext::Committed(HeldGenesis::for_testing(hex32(&file.context_term)));
-        let v3 = UnsignedOutletRegistration::new(terms, &context, hex32(&vector.key_state_head))
-            .expect("valid terms")
-            .digest();
+        let unsigned =
+            UnsignedOutletRegistration::new(terms, &context, hex32(&vector.key_state_head))
+                .expect("valid terms");
+        let v3_preimage = unsigned.preimage();
+        let v3 = unsigned.digest();
         assert_eq!(
             hex::encode(v3),
             entry.v3_canonical_hash,
@@ -1966,10 +1988,14 @@ fn conf_045_outlet_registration_v1_v2_rejected() {
             entry.name
         );
 
-        let v2_signature = sign_prehash_rfc6979(&key, &v2_hash).expect("sign v2");
+        let v2_signature = key
+            .sign(&v2, SignatureContext::Active)
+            .map_err(|e| e.to_string())
+            .and_then(|s| ScpSignature::from_composite(&s).map_err(|e| e.to_string()))
+            .expect("sign the V2 preimage");
         assert!(
-            verify_prehash_strict(&key.public_key(), &v3, &v2_signature).is_err(),
-            "a signature over the V2 digest of '{}' verifies under V3",
+            !orv::verifies_as_operator(&key.public_key(), &v3_preimage, &v2_signature),
+            "a signature over the V2 preimage of '{}' verifies under V3",
             entry.name
         );
     }
@@ -1983,16 +2009,19 @@ fn conf_046_outlet_registration_v3_matches_generator() {
     use scp_testing::conformance::outlet_registration as orv;
 
     println!("=== CONF-046: V3 Vectors Match Generator ===");
-    let on_disk = std::fs::read_to_string(orv::vectors_path()).expect("read vector file");
-    let regenerated =
-        serde_json::to_string_pretty(&orv::build_vector_file()).expect("serialize") + "\n";
+    // The composite signature is randomized (§9.5), so the file and a fresh
+    // generation agree on every value but each vector's signature and the
+    // header that names it; CONF-044 checks those two by verification.
+    let on_disk = orv::signature_free(load_outlet_registration_vector_file());
+    let regenerated = orv::signature_free(orv::build_vector_file());
     assert!(
-        on_disk == regenerated,
+        serde_json::to_string_pretty(&on_disk).expect("serialize")
+            == serde_json::to_string_pretty(&regenerated).expect("serialize"),
         "outlet_registration_v3.json differs from the generator; run \
          `cargo test -p scp-testing --test conformance \
          conf_outlet_registration_v3_regen -- --ignored --nocapture`"
     );
-    println!("  PASS: the file is the generator's output byte for byte");
+    println!("  PASS: the file is the generator's output but for its signatures");
 }
 
 /// Regenerator (ignored by default). Run with:

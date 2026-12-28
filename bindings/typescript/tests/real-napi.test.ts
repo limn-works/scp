@@ -31,7 +31,7 @@ import {
   ValidationError,
 } from "../src/errors";
 import type { BridgeContextHandle } from "../src/internal/bridge";
-import { __getNativeScp, SCP } from "../src/scp";
+import { __getNativeScp, mlkem1024p384PublicKey, SCP } from "../src/scp";
 import type { Relay } from "../src/server";
 import type {
   BehavioralRecord,
@@ -115,24 +115,14 @@ async function rejectionCode(promise: Promise<unknown>): Promise<string> {
 }
 
 /**
- * Generates a DHKEM(P-256) wrapping keypair (32-byte secret scalar + 65-byte
- * uncompressed public point, spec §9.5) for broadcast key-distribution tests.
- * Uses WebCrypto ECDH P-256: the public key is exported raw (65 bytes) and the
- * scalar is the JWK `d` field — no third-party dependency.
+ * Generates an MLKEM1024-P384 wrapping keypair (a random 32-byte seed and its
+ * 1,665-byte public key, spec §9.5) for broadcast key-distribution tests. The
+ * SDK's `mlkem1024p384PublicKey` helper derives the public key, so the test
+ * needs no third-party dependency.
  */
-async function generateP256WrappingKeyPair(): Promise<{
-  secret: Uint8Array;
-  publicKey: Uint8Array;
-}> {
-  const pair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
-    "deriveBits",
-  ])) as CryptoKeyPair;
-  const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
-  return {
-    publicKey,
-    secret: new Uint8Array(Buffer.from(jwk.d as string, "base64url")),
-  };
+function generateWrappingKeyPair(): { secret: Uint8Array; publicKey: Uint8Array } {
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  return { secret, publicKey: mlkem1024p384PublicKey(secret) };
 }
 
 // ---------------------------------------------------------------------------
@@ -2782,9 +2772,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
 
       await napi.broadcastSubscribe(ctx, subscriber.did);
 
-      // Real DHKEM(P-256) wrapping keypair for the subscriber (HPKE recipient).
-      const { secret, publicKey } = await generateP256WrappingKeyPair();
-      expect(publicKey.length).toBe(65);
+      // Real MLKEM1024-P384 wrapping keypair for the subscriber (HPKE recipient).
+      const { secret, publicKey } = generateWrappingKeyPair();
+      expect(publicKey.length).toBe(1665);
       const sealedJson = await napi.broadcastHandleKeyRequest(
         ctx,
         identity.did,
@@ -2817,7 +2807,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       );
 
       // `stranger` never subscribed — the author returns no key material.
-      const { publicKey } = await generateP256WrappingKeyPair();
+      const { publicKey } = generateWrappingKeyPair();
       const decision = await napi.broadcastHandleKeyRequest(
         ctx,
         identity.did,
@@ -2827,7 +2817,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       expect(decision).toBeNull();
     });
 
-    test("handle key request rejects a wrapping key that is not a 65-byte P-256 point", async () => {
+    test("handle key request rejects a wrapping key that is not a 1,665-byte MLKEM1024-P384 public key", async () => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const subscriber = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
@@ -2843,16 +2833,18 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       );
       await napi.broadcastSubscribe(ctx, subscriber.did);
 
-      // A 32-byte key (the retired X25519 width), a 64-byte key (the point
-      // without its 0x04 tag) and a 65-byte value off the curve are each a
-      // validation error with SCP-VALID-7007.
-      const offCurve = new Uint8Array(65);
-      offCurve[0] = 0x04;
-      for (const key of [new Uint8Array(32), new Uint8Array(64), offCurve]) {
+      // A 32-byte key (the retired X25519 width), a 65-byte key (the retired
+      // P-256 point width), a key one byte short and a 1,665-byte value that
+      // fails §9.5 key validation are each a validation error with
+      // SCP-VALID-7007.
+      const p256Width = new Uint8Array(65);
+      p256Width[0] = 0x04;
+      const invalid = new Uint8Array(1665).fill(0xff);
+      for (const key of [new Uint8Array(32), p256Width, new Uint8Array(1664), invalid]) {
         await expect(
           napi.broadcastHandleKeyRequest(ctx, identity.did, subscriber.did, key),
         ).rejects.toThrow(
-          /^\[SCP-VALID-7007\] validation error: wrapping_pubkey must be a 65-byte uncompressed P-256 point/,
+          /^\[SCP-VALID-7007\] validation error: wrapping_pubkey must be a 1665-byte MLKEM1024-P384 public key/,
         );
       }
     });

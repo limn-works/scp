@@ -9,6 +9,7 @@
 //! holds both components at every position, because R3's check order reads
 //! them; replay composes them and never re-reads an event.
 
+use scp_crypto::composite::CompositePublicKey;
 use scp_did::{EntryRole, Identifier, KeyCondition, KeyState, StandingCommitment};
 
 use super::chain::{StandingState, ValidatedChain};
@@ -59,22 +60,31 @@ pub struct ReplayedState {
     /// its commitment cannot disagree.
     key_state: KeyState,
     /// The one `Current` `#active` key, which R3 resolved in the snapshot.
-    active_key: [u8; 33],
+    active_key: CompositePublicKey,
     /// The count of `Current` root members, which R3 bounds.
     root_count: u32,
 }
 
 impl ReplayedState {
-    fn compose(identifier: Identifier, standing: &StandingState<'_>) -> Self {
+    /// Each `KeyEntry.public_key` is the key the installing event's field 13
+    /// carried, which the check order tied to the entry's `key_id`
+    /// (`VerifiedSigningKey`) and the chain keeps by `key_id`; `None` on a
+    /// `Device` entry alone (§9.7.4.2 definitions, `KeyEntry`).
+    fn compose(chain: &ValidatedChain, standing: &StandingState<'_>) -> Self {
         Self {
-            identifier,
+            identifier: chain.identifier(),
             head_digest: standing.digest,
             head_sequence: standing.sequence,
-            key_state: standing
-                .snapshot
-                .clone()
-                .into_key_state(standing.commitment.clone()),
-            active_key: standing.resolved.active,
+            key_state: standing.snapshot.clone().into_key_state(
+                standing.commitment.clone(),
+                |entry| {
+                    entry
+                        .is_signing()
+                        .then(|| chain.signing_key(&entry.key_id).cloned())
+                        .flatten()
+                },
+            ),
+            active_key: standing.resolved.active.clone(),
             root_count: standing.resolved.root_count,
         }
     }
@@ -107,20 +117,20 @@ impl ReplayedState {
     /// with none or with two (§9.7.4.2, "more than one key `Current` in the
     /// `Active` role"), so every replayed state has exactly one.
     #[must_use]
-    pub const fn active_key(&self) -> &[u8; 33] {
+    pub const fn active_key(&self) -> &CompositePublicKey {
         &self.active_key
     }
 
-    /// The key state's `Current` `RootMember` keys, in the key state's own
-    /// list order.
-    pub fn root_members(&self) -> impl Iterator<Item = &[u8; 33]> {
+    /// The `key_id`s of the key state's `Current` `RootMember` keys, in the
+    /// key state's own list order.
+    pub fn root_members(&self) -> impl Iterator<Item = &[u8; 32]> {
         self.key_state
             .keys
             .iter()
             .filter(|entry| {
                 entry.role == EntryRole::RootMember && entry.condition == KeyCondition::Current
             })
-            .map(|entry| &entry.key)
+            .map(|entry| &entry.key_id)
     }
 
     /// How many keys [`root_members`](Self::root_members) yields. R3 bounds
@@ -155,7 +165,7 @@ pub struct NotOnChain {
 /// any other fork is the state of a chain the verifier did not adopt.
 #[must_use]
 pub fn replay(chain: &ValidatedChain) -> ReplayedState {
-    ReplayedState::compose(chain.identifier(), &chain.head_state())
+    ReplayedState::compose(chain, &chain.head_state())
 }
 
 /// The key state at the chain's event whose preimage digest is `digest`
@@ -173,6 +183,6 @@ pub fn key_state_at(
 ) -> Result<ReplayedState, NotOnChain> {
     chain
         .state_at(digest)
-        .map(|standing| ReplayedState::compose(chain.identifier(), &standing))
+        .map(|standing| ReplayedState::compose(chain, &standing))
         .ok_or(NotOnChain { digest: *digest })
 }

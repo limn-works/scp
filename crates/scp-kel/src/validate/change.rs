@@ -2,20 +2,23 @@
 //! through step 8 against the chain it extends, or R2 for an inception
 //! (§9.7.4.2 R10).
 
+use scp_crypto::key_id::SigningPublicKey;
 use scp_did::KeyEntry;
 
 use super::check::Accepted;
-use crate::signature::KEY_EVENT_CHALLENGE_LEN;
-use crate::{Continuation, EventKind, InstalledRootSet, SignerGroupRole, key_event_challenge};
+use crate::{Continuation, EventKind, InstalledRootSet, SignerGroupRole};
 
 /// One member of a signer group's key set: the index a signer names and
 /// the key it verifies against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NamedKey {
     /// The index.
     pub index: u8,
-    /// The compressed P-256 key at that index.
-    pub key: [u8; 33],
+    /// The key at that index: a root member's composite key, as the event
+    /// that installed it carried it in field 13, or a revealed next-set key
+    /// whose commitment matched (§9.7.4.2, *The key set each signer group
+    /// verifies against*).
+    pub key: SigningPublicKey,
 }
 
 /// One signer group of a validated change: the key set it verifies against
@@ -40,9 +43,12 @@ pub struct ChangeEffect {
     pub kind: EventKind,
     /// The event's sequence.
     pub sequence: u64,
-    /// Every key the event installs, as its snapshot lists it.
+    /// Every key the event installs, as its snapshot lists it, with the
+    /// public key field 13 carries for it (`None` on a `Device` entry).
     pub installed_keys: Vec<KeyEntry>,
-    /// Every key the event drops, with the condition it drops it in.
+    /// Every key the event drops, with the condition it drops it in and
+    /// the public key the installing event carried (`None` on a `Device`
+    /// entry).
     pub dropped_keys: Vec<KeyEntry>,
     /// The commitment the event fixes, or its abandonment; `None` on a
     /// `KeyState`.
@@ -115,12 +121,6 @@ impl ValidatedChange {
     #[must_use]
     pub const fn digest(&self) -> [u8; 32] {
         self.digest
-    }
-
-    /// The `WebAuthn` challenge a passkey signs: `"SCP-KEY-EVENT-V1:" ‖ D`.
-    #[must_use]
-    pub const fn key_event_challenge(&self) -> [u8; KEY_EVENT_CHALLENGE_LEN] {
-        key_event_challenge(&self.digest)
     }
 
     /// Each signer group's key set, threshold and named indices, in the

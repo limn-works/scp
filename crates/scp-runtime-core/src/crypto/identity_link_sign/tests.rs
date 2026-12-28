@@ -1,6 +1,6 @@
-//! SCP-407 criterion 6: an identity link attestation signed through a
-//! custody-backed P-256 [`CommandSigner`] verifies under the issuer's current
-//! key.
+//! An identity link attestation signed through a custody-backed composite
+//! [`CompositeCommandSigner`] verifies under the issuer's current key (PQ-014
+//! criterion 1).
 
 use std::borrow::Cow;
 use std::time::SystemTime;
@@ -9,7 +9,7 @@ use scp_did::DID;
 use scp_protocol::identity::attestation::{
     ATTESTATION_TYPE_IDENTITY_LINK, AttestationClaim, AttestationEvidence, VerificationMethod,
 };
-use scp_protocol::identity::attestation_p256::verify_identity_link_p256;
+use scp_protocol::identity::attestation_composite::verify_identity_link_composite;
 use scp_protocol::test_kel::TestResult;
 use scp_protocol::trust::attestation::RevocationStatus;
 
@@ -17,10 +17,10 @@ use super::*;
 use crate::test_signer::custody_identity;
 
 #[tokio::test]
-async fn identity_link_p256_signer_round_trips() -> TestResult {
+async fn identity_link_composite_signer_round_trips() -> TestResult {
     let issuer = custody_identity().await?;
     let did = DID::from(issuer.identity.identifier.to_string());
-    let signed = sign_identity_link_p256(
+    let signed = sign_identity_link(
         IdentityLinkAttestation {
             id: IdentityLinkAttestation::compute_id(&did, "github", "octocat", 1_000),
             attestation_type: Cow::Borrowed(ATTESTATION_TYPE_IDENTITY_LINK),
@@ -42,7 +42,7 @@ async fn identity_link_p256_signer_round_trips() -> TestResult {
     )
     .await?;
     assert_eq!(
-        verify_identity_link_p256(&signed, &issuer.identity.resolved()?, SystemTime::now()),
+        verify_identity_link_composite(&signed, &issuer.identity.resolved()?, SystemTime::now()),
         Ok(())
     );
     Ok(())

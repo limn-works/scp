@@ -36,7 +36,7 @@ use scp_did::SigningKeyId;
 
 use super::capability::{CapabilityUri, check_capability_match, verify_ceiling_compliance};
 use super::replay::ReplayDefense;
-use super::revoke::compute_revocation_cid;
+use super::revoke::ucan_identifier;
 use super::{UcanError, UcanHeader, UcanPayload, UcanToken};
 
 /// Maximum token lifetime: 24 hours in seconds (spec section 9.5).
@@ -568,16 +568,16 @@ pub fn ancestor_counter_caps(
     token: &UcanToken,
     proof_resolver: &impl ProofResolver,
 ) -> Result<Vec<crate::trust::caveat_counters::ChainCounterCap>, UcanError> {
-    use crate::crypto::ucan::revoke::compute_revocation_cid;
+    use crate::crypto::ucan::revoke::ucan_identifier;
     use crate::trust::caveat_counters::{ChainCounterCap, MAX_CHAIN_COUNTER_TOKENS};
 
     let mut visited: HashSet<String> = HashSet::new();
-    visited.insert(compute_revocation_cid(&token.encoded));
+    visited.insert(ucan_identifier(&token.encoded));
     let mut frontier: Vec<String> = token.payload.prf.clone();
     let mut caps = Vec::new();
     while let Some(proof_cid) = frontier.pop() {
         let parent = proof_resolver.resolve_proof(&proof_cid)?;
-        let parent_cid = compute_revocation_cid(&parent.encoded);
+        let parent_cid = ucan_identifier(&parent.encoded);
         if !visited.insert(parent_cid.clone()) {
             continue;
         }
@@ -927,7 +927,7 @@ where
     // Step 10: Revocation — verify token CID not revoked.
     // Uses the revocation CID (SHA-256 of the raw encoded JWT) to match
     // the format used by revoke_ucan.
-    let revocation_cid = compute_revocation_cid(&token.encoded);
+    let revocation_cid = ucan_identifier(&token.encoded);
     if ctx.revocation_checker.is_revoked(&revocation_cid) {
         return Err(UcanError::TokenRevoked(revocation_cid));
     }
@@ -1246,7 +1246,7 @@ where
     result.nonce_valid = true;
 
     // Step 10: revocation.
-    let revocation_cid = compute_revocation_cid(&token.encoded);
+    let revocation_cid = ucan_identifier(&token.encoded);
     if ctx.revocation_checker.is_revoked(&revocation_cid) {
         return result;
     }
@@ -1577,7 +1577,7 @@ fn verify_chain_recursive(
 
         // Verify parent token has not been revoked (spec 7.2).
         // Same wrapping rationale as expiry above (issue #1026).
-        let parent_revocation_cid = compute_revocation_cid(&parent.encoded);
+        let parent_revocation_cid = ucan_identifier(&parent.encoded);
         if revocation_checker.is_revoked(&parent_revocation_cid) {
             return Err(UcanError::DelegationChainBroken(format!(
                 "parent token failed: token revoked: {parent_revocation_cid}"
@@ -3136,7 +3136,7 @@ mod tests {
     /// skips an ancestor that carries none.
     #[test]
     fn ancestor_counter_caps_returns_every_capped_ancestor() {
-        use crate::crypto::ucan::revoke::compute_revocation_cid;
+        use crate::crypto::ucan::revoke::ucan_identifier;
         let capped = InvocationCaveats {
             max_calls: Some(10),
             origin_kind: Some(crate::context::outlets::OutletKind::Action),
@@ -3158,7 +3158,7 @@ mod tests {
         assert_eq!(
             caps,
             vec![crate::trust::caveat_counters::ChainCounterCap {
-                ucan_cid: compute_revocation_cid("hdr.ROOT.sig"),
+                ucan_cid: ucan_identifier("hdr.ROOT.sig"),
                 caveats: capped,
             }],
             "the root carries a cap; the mid carries none"

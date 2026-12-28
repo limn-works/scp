@@ -417,12 +417,13 @@ jobs:
           tool: nextest
           fallback: none
       # fuzz-build.
-      - name: Check the fuzz crate and compile its library tests
+      - name: Check the fuzz crate and compile its library tests and seed check
         if: steps.cache.outputs.cache-hit != 'true'
         working-directory: fuzz
         run: |
           cargo check --locked
           cargo nextest run --no-run --lib
+          cargo build --locked --example seed_check
 
   android-x86_64-testing:
     name: Warm android-x86_64-testing

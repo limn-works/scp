@@ -498,6 +498,14 @@ opt-level = 3
 [profile.dev.package.scp-alloc]
 opt-level = 3
 
+# SLH-DSA-SHA2-192s signing runs thousands of SHA-256 compressions; tests that
+# sign reveals (§9.7.4.2) stay fast only with the hash and the tree code optimized.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
 # ── Release profile ─────────────────────────────────────────────────────────
 # `debug-assertions = false` is the cargo release default; this line changes no
 # behavior and keeps the setting explicit. The shipped browser wasm is a

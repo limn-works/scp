@@ -1507,7 +1507,7 @@ fn required_creation_members(
 /// it from the field names plus one example, with no positional-argument
 /// footgun. Mirrors the runtime wire type
 /// [`SealedInvitation`](scp_core::context::invitation_helpers::SealedInvitation):
-/// `enc` is the RFC 9180 DHKEM(P-256) encapsulated key (65 bytes) and `ciphertext` is
+/// `enc` is the 1,665-byte MLKEM1024-P384 encapsulated key (09 §9.5) and `ciphertext` is
 /// the HPKE ciphertext (`ct = ciphertext || tag`) of the serialized, signed
 /// `ActorInvitationBundle`. Both are opaque bytes — the joiner does not interpret
 /// them; the runtime opens the bundle and authenticates it.
@@ -1518,8 +1518,8 @@ pub struct PySealedInvitation {
     context_id: String,
     /// Binding hint: the creator DID the bundle was sealed by.
     creator_did: String,
-    /// RFC 9180 DHKEM(P-256) encapsulated key (`enc`): a 65-byte
-    /// uncompressed point. The join validates it before any custody call
+    /// HPKE encapsulated key (`enc`): the 1,665-byte MLKEM1024-P384
+    /// encapsulation (09 §9.5). The join validates it before any custody call
     /// (spec 09 §9.16.2, fail-closed).
     enc: Vec<u8>,
     /// RFC 9180 HPKE ciphertext (`ct = ciphertext || tag`).
@@ -1604,7 +1604,7 @@ impl PyInviteMemberOutcome {
                 bundle: PySealedInvitation {
                     context_id: bundle.context_id,
                     creator_did: bundle.creator_did.to_string(),
-                    enc: bundle.enc,
+                    enc: bundle.enc.as_bytes().to_vec(),
                     ciphertext: bundle.ciphertext,
                 },
                 delivered,
@@ -3608,6 +3608,16 @@ impl crate::scp::PyScp {
         validate::validate_did(&owning_did)?;
         validate::validate_did(&sealed.creator_did)?;
         validate::validate_context_id(&sealed.context_id)?;
+        // Spec 09 §9.16.2 Open step 1: the host's `enc` bytes become the
+        // 1,665-byte MLKEM1024-P384 `enc` here, before any custody call or
+        // registry change; another form raises `SCP-VALID-7005`.
+        let sealed_bundle_enc =
+            scp_crypto::mlkem1024p384::MlKem1024P384Enc::from_bytes(&sealed.enc).map_err(|e| {
+                typed_supervisor_failure(
+                    "context_join_from_welcome",
+                    &scp_core::context::ContextError::InvitationEncMalformed(e.to_string()),
+                )
+            })?;
 
         // NOTE: the joiner no longer supplies `params`/`welcome_bytes`. The
         // authoritative params + Welcome now travel INSIDE the signed, sealed
@@ -3658,7 +3668,7 @@ impl crate::scp::PyScp {
         let req = scp_core::context::supervisor::WelcomeJoinRequest {
             creator_did: scp_did::DID(sealed.creator_did.clone()),
             context_id: sealed.context_id.clone(),
-            sealed_bundle_enc: sealed.enc.clone(),
+            sealed_bundle_enc,
             sealed_bundle_ct: sealed.ciphertext.clone(),
             reservation_id: reservation,
             local_pseudonym: Some(local_pseudonym),
@@ -5791,8 +5801,8 @@ impl crate::scp::PyScp {
     }
 
     /// Handles a broadcast key request from a subscriber, sealing the author's
-    /// current broadcast key to the requester's `wrapping_pubkey`, a 65-byte
-    /// uncompressed DHKEM(P-256) point (HPKE Base mode, §5.14.2, §9.5). The raw broadcast key never crosses the FFI
+    /// current broadcast key to the requester's `wrapping_pubkey`, a 1,665-byte
+    /// MLKEM1024-P384 public key (HPKE Base mode, §5.14.2, 09 §9.5). The raw broadcast key never crosses the FFI
     /// boundary — only the sealed material is returned.
     ///
     /// # Returns
@@ -5806,7 +5816,7 @@ impl crate::scp::PyScp {
     /// # Errors
     ///
     /// Returns `ValidationError` with `SCP-VALID-7007` if `wrapping_pubkey` is
-    /// not a 65-byte uncompressed P-256 point, or `RuntimeError` if the
+    /// not a valid MLKEM1024-P384 public key, or `RuntimeError` if the
     /// operation fails.
     #[pyo3(signature = (handle, author_did, requester_did, wrapping_pubkey))]
     pub fn broadcast_handle_key_request(
@@ -5866,7 +5876,7 @@ impl crate::scp::PyScp {
     }
 
     /// Opens an HPKE-sealed broadcast key (§5.14.2) using a software-held
-    /// 32-byte DHKEM(P-256) wrapping scalar, returning the raw 32-byte AES-256
+    /// 32-byte MLKEM1024-P384 wrapping seed, returning the raw 32-byte AES-256
     /// broadcast key.
     ///
     /// Pure crypto — no handle, no `self` state. The `sealed_json` is the
@@ -7380,12 +7390,15 @@ mod tests {
                 inner: std::sync::Arc::clone(&bi_arc),
             };
             let err = Python::with_gil(|_py| {
-                // A valid 65-byte P-256 `enc`, so the failure isolates the
+                // A valid 1,665-byte MLKEM1024-P384 `enc` (Vector 154), so the failure isolates the
                 // custody gate rather than the runtime's enc validation.
                 let sealed = __sealed(
                     &"0".repeat(64),
                     "did:dht:z6MkSomeCreator",
-                    scp_crypto::p256::testing::valid_uncompressed_point(1).to_vec(),
+                    scp_crypto::mlkem1024p384::testing::hex_bytes(
+                        scp_crypto::mlkem1024p384::testing::ENC,
+                    )
+                    .expect("the Vector 154 enc is valid hex"),
                     b"not-a-real-bundle".to_vec(),
                 );
                 scp.context_join_from_welcome(
@@ -7404,16 +7417,13 @@ mod tests {
         });
     }
 
-    /// Spec 09 §9.16.2 Open step 1: the join validates the HPKE `enc` as a
-    /// 65-byte uncompressed P-256 point before any custody call or the
-    /// irreversible `KeyPackage` consume. The bridge passes `enc` through
-    /// unchanged; the runtime's rejection reaches the caller and the failed
-    /// join leaves no FFI state.
+    /// Spec 09 §9.16.2 Open step 1: the bridge converts the host's HPKE `enc`
+    /// bytes to a 1,665-byte MLKEM1024-P384 encapsulation before any custody
+    /// call or the irreversible `KeyPackage` consume. Another form raises
+    /// `SCP-VALID-7005` and the failed join leaves no FFI state.
     ///
     /// Each §9.5 must-fail form is driven through the real entry point with a
-    /// locally-custodied joiner, so the custody gate passes. Were the runtime
-    /// check removed, every row would instead fail at the bogus reservation
-    /// with a different message, not "invitation enc".
+    /// locally-custodied joiner.
     #[test]
     #[cfg(feature = "testing")]
     fn context_join_from_welcome_rejects_a_malformed_enc() {
@@ -7426,7 +7436,21 @@ mod tests {
             let joiner_did = joiner.did().to_owned();
             let ctx_id = "c".repeat(64);
 
-            for (name, enc) in scp_crypto::p256::testing::invalid_point_encodings(2) {
+            for (name, enc) in {
+                let valid = scp_crypto::mlkem1024p384::testing::hex_bytes(
+                    scp_crypto::mlkem1024p384::testing::ENC,
+                )
+                .expect("the Vector 154 enc is valid hex");
+                let mut bad_tag = valid.clone();
+                bad_tag[scp_crypto::mlkem1024p384::MLKEM1024_CIPHERTEXT_LEN] = 0x02;
+                vec![
+                    ("empty", Vec::new()),
+                    ("65 bytes", vec![0x04; 65]),
+                    ("one byte short", valid[..valid.len() - 1].to_vec()),
+                    ("one byte long", [valid.as_slice(), &[0]].concat()),
+                    ("a P-384 part that is not uncompressed", bad_tag),
+                ]
+            } {
                 let sealed = __sealed(
                     &ctx_id,
                     "did:dht:z6MkEncLenCreator",
@@ -7444,7 +7468,7 @@ mod tests {
                     .to_string();
                 assert!(
                     err.contains("SCP-VALID-7005"),
-                    "{name}: expected the runtime's enc rejection as SCP-VALID-7005, got: {err}"
+                    "{name}: expected the bridge's enc refusal as SCP-VALID-7005, got: {err}"
                 );
                 assert!(
                     crate::runtime::with_ffi_state(&bi, &ctx_id, |_| Ok(())).is_err(),
@@ -7492,12 +7516,15 @@ mod tests {
                     in_flight: false,
                 },
             );
-            // A valid 65-byte P-256 `enc`, so the failure is the runtime join
+            // A valid 1,665-byte MLKEM1024-P384 `enc` (Vector 154), so the failure is the runtime join
             // itself (bogus reservation + ciphertext).
             let sealed = __sealed(
                 &ctx_id,
                 "did:dht:z6MkRollbackCreator",
-                scp_crypto::p256::testing::valid_uncompressed_point(3).to_vec(),
+                scp_crypto::mlkem1024p384::testing::hex_bytes(
+                    scp_crypto::mlkem1024p384::testing::ENC,
+                )
+                .expect("the Vector 154 enc is valid hex"),
                 b"bogus-bundle-ciphertext".to_vec(),
             );
 
@@ -7578,7 +7605,10 @@ mod tests {
             let sealed = __sealed(
                 &ctx_id,
                 "did:dht:z6MkDestroyedWrappingCreator",
-                scp_crypto::p256::testing::valid_uncompressed_point(5).to_vec(),
+                scp_crypto::mlkem1024p384::testing::hex_bytes(
+                    scp_crypto::mlkem1024p384::testing::ENC,
+                )
+                .expect("the Vector 154 enc is valid hex"),
                 b"bogus-bundle-ciphertext".to_vec(),
             );
             let err = scp
@@ -7596,13 +7626,29 @@ mod tests {
         });
     }
 
+    /// An invitation's `enc` is an MLKEM1024-P384 encapsulation: 1,665 bytes,
+    /// whose P-384 part is an uncompressed SEC1 point.
+    #[cfg(feature = "testing")]
+    fn assert_mlkem_enc(enc: &[u8]) {
+        assert_eq!(
+            enc.len(),
+            scp_crypto::mlkem1024p384::ENC_LEN,
+            "an MLKEM1024-P384 enc is 1,665 bytes"
+        );
+        assert_eq!(
+            enc[scp_crypto::mlkem1024p384::MLKEM1024_CIPHERTEXT_LEN],
+            0x04,
+            "the enc's P-384 part is an uncompressed SEC1 point"
+        );
+    }
+
     /// Bob invites Alice from a second instance and Alice joins (spec 05
     /// §5.12.3.1, spec 09 §9.16.2). Bob's invite verifies Alice's `KeyPackage`
-    /// attestation and seals to her 0xFF01 DHKEM(P-256) key, so `enc` is a
-    /// 65-byte uncompressed point. Alice's join opens it through `dh_agree` on
-    /// her custody wrapping handle and registers the context. With
-    /// `alice_host`, Alice's keys live in that Python host, and the host must
-    /// have agreed with exactly the sealed `enc`.
+    /// attestation and seals to her 0xFF01 MLKEM1024-P384 key, so `enc` is
+    /// the 1,665-byte encapsulation (spec 09 §9.5). Alice's join opens it
+    /// through `decapsulate` on her custody wrapping handle and registers the
+    /// context. With `alice_host`, Alice's keys live in that Python host, and
+    /// the host must have decapsulated exactly the sealed `enc`.
     #[cfg(feature = "testing")]
     fn invite_then_join_across_two_instances(alice_host: Option<Py<PyAny>>) {
         pyo3::prepare_freethreaded_python();
@@ -7678,12 +7724,7 @@ mod tests {
                 .expect("bob invites alice");
             assert_eq!(invite.bundle.context_id, ctx_id);
             assert_eq!(invite.bundle.creator_did, bob_did);
-            assert_eq!(
-                invite.bundle.enc.len(),
-                65,
-                "a DHKEM(P-256) enc is a 65-byte uncompressed point"
-            );
-            assert_eq!(invite.bundle.enc[0], 0x04, "uncompressed SEC1 tag");
+            assert_mlkem_enc(&invite.bundle.enc);
             let enc = invite.bundle.enc.clone();
 
             let handle = alice
@@ -7695,15 +7736,15 @@ mod tests {
                 "the joined context is registered on alice's instance"
             );
             if let Some(host) = &alice_host {
-                let peers: Vec<Vec<u8>> = host
+                let decapsulated: Vec<Vec<u8>> = host
                     .bind(py)
-                    .getattr("dh_peers")
+                    .getattr("decapsulated")
                     .and_then(|p| p.extract())
-                    .expect("the host records each agreement's peer");
+                    .expect("the host records each decapsulated enc");
                 assert_eq!(
-                    peers,
+                    decapsulated,
                     vec![enc],
-                    "the join agrees once, on the wrapping key, with the sealed enc"
+                    "the join decapsulates once, on the wrapping key, the sealed enc"
                 );
             }
             shut_down_and_drain(py, &alice);
@@ -7715,12 +7756,13 @@ mod tests {
     /// bridge's in-memory custody.
     #[test]
     #[cfg(feature = "testing")]
-    fn invite_then_join_across_two_instances_opens_the_p256_sealed_invitation() {
+    fn invite_then_join_across_two_instances_opens_the_mlkem1024p384_sealed_invitation() {
         invite_then_join_across_two_instances(None);
     }
 
     /// [`invite_then_join_across_two_instances`] with Alice's keys in a
-    /// `P256Custody` Python host, which agrees by real P-256 ECDH.
+    /// `P256Custody` Python host, which decapsulates through the bridge's
+    /// MLKEM1024-P384 helper.
     #[test]
     #[cfg(feature = "testing")]
     fn invite_then_join_across_two_instances_opens_through_a_host_custody() {
@@ -7757,12 +7799,15 @@ mod tests {
             crate::runtime::register_context(&bi, &ctx_id, "did:dht:z6MkOccupiedCreator", &[])
                 .unwrap();
 
-            // A valid 65-byte P-256 `enc`, so the only defect is the occupied
+            // A valid 1,665-byte MLKEM1024-P384 `enc` (Vector 154), so the only defect is the occupied
             // slot, checked BEFORE the KeyPackage consume.
             let sealed = __sealed(
                 &ctx_id,
                 "did:dht:z6MkOccupiedCreator",
-                scp_crypto::p256::testing::valid_uncompressed_point(4).to_vec(),
+                scp_crypto::mlkem1024p384::testing::hex_bytes(
+                    scp_crypto::mlkem1024p384::testing::ENC,
+                )
+                .expect("the Vector 154 enc is valid hex"),
                 b"bogus-bundle-ciphertext".to_vec(),
             );
 
@@ -8035,7 +8080,7 @@ mod tests {
             let owner = scp_did::DID(did);
             let (verified, custody_wrap) = crate::actor_wait::block_on_released(py, async {
                 (
-                    sup.verify_key_package_attestation(&owner, &kp).await,
+                    Box::pin(sup.verify_key_package_attestation(&owner, &kp)).await,
                     sup.wrapping_public_key(&owner).await,
                 )
             })
@@ -8044,7 +8089,9 @@ mod tests {
                 *verified
                     .expect("the attestation verifies against the identity's #active key")
                     .as_bytes(),
-                custody_wrap.expect("the identity has a custody wrapping key"),
+                *custody_wrap
+                    .expect("the identity has a custody wrapping key")
+                    .as_bytes(),
                 "0xFF01 is the identity's custody wrapping key"
             );
         });
@@ -10179,10 +10226,10 @@ import threading
 from fake_custody import P256Custody
 
 class SlowAgreeCustody(P256Custody):
-    # Signals when an HPKE dh_agree starts, holds it until the test sets
-    # release_agree, signals that the hold is over, then answers with the
-    # P-256 ECDH of its key. release_agree starts set, so setup agrees
-    # without holding; the test clears it before the agree it watches.
+    # Signals when an MLKEM1024-P384 decapsulate starts, holds it until the
+    # test sets release_agree, signals that the hold is over, then answers
+    # with the KEM's shared secret. release_agree starts set, so setup opens
+    # without holding; the test clears it before the open it watches.
 
     def __init__(self):
         super().__init__()
@@ -10191,13 +10238,13 @@ class SlowAgreeCustody(P256Custody):
         self.release_agree.set()
         self.agree_done = threading.Event()
 
-    def dh_agree(self, key_id, peer_public):
-        if self._types.get(key_id) == 'hpke-p256':
+    def decapsulate(self, key_id, enc):
+        if self._types.get(key_id) == 'hpke-mlkem1024-p384':
             self.agree_started.set()
             if not self.release_agree.wait(120.0):
-                raise RuntimeError('the test never released the agree')
+                raise RuntimeError('the test never released the decapsulate')
             self.agree_done.set()
-        return super().dh_agree(key_id, peer_public)
+        return super().decapsulate(key_id, enc)
 ";
 
     /// Alice's side of the two-thread test: her instance, her Python host,
@@ -10406,7 +10453,7 @@ class SlowAgreeCustody(P256Custody):
 
     /// Spec 09 §9.16.1 with a host custody: Alice's wrapping key lives in a
     /// Python callback custody, so the actor turn that opens Bob's sender-key
-    /// `KeyResponse` waits on the Python `dh_agree`. While that callback is
+    /// `KeyResponse` waits on the Python `decapsulate`. While that callback is
     /// held, a second host thread holding the GIL asks the same actor for its
     /// member count. The test releases the callback only once that request
     /// sits in the actor's mailbox behind the agree turn, so the two waits
@@ -10463,7 +10510,7 @@ class SlowAgreeCustody(P256Custody):
         let thread_b = std::thread::spawn(move || {
             let count = Python::with_gil(|py| {
                 let started = wait_for_event(py, &b_agree_started);
-                assert!(started, "alice's actor calls the Python dh_agree");
+                assert!(started, "alice's actor calls the Python decapsulate");
                 let is_set = |event: &Py<PyAny>| {
                     event
                         .bind(py)
@@ -10488,7 +10535,7 @@ class SlowAgreeCustody(P256Custody):
         // runs and A queues nothing, so a waiting command is B's, and B waits
         // on the held turn.
         let started = Python::with_gil(|py| wait_for_event(py, &agree_started));
-        assert!(started, "alice's actor calls the Python dh_agree");
+        assert!(started, "alice's actor calls the Python decapsulate");
         let deadline =
             scp_ffi_common::deadline::deadline_after(std::time::Duration::from_secs(120))
                 .into_std();
@@ -12068,11 +12115,11 @@ class SignOnlyCustody:
     def destroy_key(self, key_id):
         return None
 
-    def dh_agree(self, key_id, peer_public):
-        raise RuntimeError('sign-only custody: dh_agree unsupported')
-
     def decapsulate(self, key_id, enc):
         raise RuntimeError('sign-only custody: decapsulate unsupported')
+
+    def sign_composite(self, key_id, message, context):
+        raise RuntimeError('sign-only custody: sign_composite unsupported')
 
     def derive_pseudonym(self, key_id, context_id):
         raise RuntimeError('sign-only custody: derive_pseudonym unsupported')

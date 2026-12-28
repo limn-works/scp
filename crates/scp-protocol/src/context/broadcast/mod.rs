@@ -24,11 +24,18 @@ use crate::crypto::sender_keys::{
 };
 use crate::crypto::ucan::UcanToken;
 use crate::crypto::ucan::capability::CapabilityUri;
-use crate::crypto::ucan::revoke::compute_revocation_cid;
+use crate::crypto::ucan::revoke::ucan_identifier;
 use crate::crypto::ucan::validate::{
     DidResolver, ProofResolver, RevocationChecker, ValidationContext, validate_ucan,
 };
 use scp_did::DID;
+
+mod composite;
+pub use composite::{
+    CompositeRegistrationSignError, CompositeSubscriberRegistration,
+    composite_subscriber_registration_preimage, sign_composite_subscriber_registration,
+    verify_composite_subscriber_registration,
+};
 
 // ---------------------------------------------------------------------------
 // BroadcastAdmission
@@ -67,11 +74,11 @@ pub enum BroadcastAdmission {
 pub struct SubscriberRegistration {
     /// The subscriber's DID (identity).
     pub subscriber_did: DID,
-    /// DHKEM(P-256) public key for HPKE key wrapping (05 §5.14.3
-    /// `HpkeP256PublicKey`): a 65-byte uncompressed point, validated (09 §9.5)
-    /// when the registration is decoded. Authors use this to encrypt broadcast
-    /// key material for the subscriber.
-    pub wrapping_pubkey: crate::crypto::hpke::p256::P256Point,
+    /// The subscriber's 1,665-byte MLKEM1024-P384 wrapping key (05 §5.14.3,
+    /// 09 §9.5), validated when the registration is decoded; a key of any
+    /// other length is refused. Authors seal broadcast key material to it.
+    #[serde(with = "crate::crypto::hpke::mlkem1024p384::serde_public_key")]
+    pub wrapping_pubkey: scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     /// Optional UCAN token. Required for gated broadcast contexts
     /// (`gated-broadcast` template) — must grant `messages:read`.
     /// `None` for open broadcast contexts (`public-broadcast` template).
@@ -97,7 +104,7 @@ impl SubscriberRegistration {
     pub fn signing_input(
         context_id: &str,
         subscriber_did: &DID,
-        wrapping_pubkey: &crate::crypto::hpke::p256::P256Point,
+        wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
         timestamp: u64,
     ) -> Vec<u8> {
         let wrapping_pubkey = wrapping_pubkey.as_bytes();
@@ -115,7 +122,7 @@ impl SubscriberRegistration {
         #[allow(clippy::cast_possible_truncation)]
         input.extend_from_slice(&(did_bytes.len() as u32).to_be_bytes());
         input.extend_from_slice(did_bytes);
-        // wrapping_pubkey is fixed-size (65 bytes) and timestamp is fixed-size (8 bytes)
+        // wrapping_pubkey is fixed-size (1,665 bytes) and timestamp is fixed-size (8 bytes)
         // so no length prefix needed.
         input.extend_from_slice(wrapping_pubkey);
         input.extend_from_slice(&timestamp.to_be_bytes());
@@ -213,7 +220,7 @@ pub struct SubscriberRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmittedGrant {
     /// The revocation CID of the grant and of every proof in its delegation
-    /// chain (`compute_revocation_cid` of each token's encoding).
+    /// chain (`ucan_identifier` of each token's encoding).
     pub revocation_cids: Vec<String>,
     /// The earliest `exp` across the grant and its delegation chain.
     pub exp: u64,
@@ -240,7 +247,7 @@ impl AdmittedGrant {
                     "gated broadcast grant chain is too deep".to_owned(),
                 ));
             }
-            revocation_cids.push(compute_revocation_cid(&current.encoded));
+            revocation_cids.push(ucan_identifier(&current.encoded));
             exp = exp.min(current.payload.exp);
             for cid in &current.payload.prf {
                 let parent = proof_resolver.resolve_proof(cid).map_err(|e| {
@@ -508,12 +515,12 @@ pub struct AuthorKeyRotation {
 #[derive(Clone, PartialEq, Eq)]
 pub enum KeyRequestDecision {
     /// Grant: subscriber is authorized. The author's current broadcast key
-    /// has been HPKE-sealed (RFC 9180 Base mode, §5.14.2) to the requester's
-    /// DHKEM(P-256) `wrapping_pubkey` — the raw AES-256 key never leaves the
-    /// protocol layer (it is not present in this variant).
+    /// has been HPKE-sealed (RFC 9180 Base mode under MLKEM1024-P384, §5.14.2,
+    /// 09 §9.5) to the requester's `wrapping_pubkey` — the raw AES-256 key
+    /// never leaves the protocol layer (it is not present in this variant).
     Grant {
-        /// HPKE encapsulated key (65-byte uncompressed P-256 point).
-        enc: crate::crypto::hpke::p256::P256Point,
+        /// HPKE encapsulated key, 1,665 bytes.
+        enc: scp_crypto::mlkem1024p384::MlKem1024P384Enc,
         /// HPKE ciphertext: 32-byte sealed key + 16-byte AEAD tag (48 bytes).
         ct: Vec<u8>,
         /// The current key epoch.
@@ -554,9 +561,10 @@ impl std::fmt::Debug for KeyRequestDecision {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealedBroadcastKey {
-    /// HPKE encapsulated key (65-byte uncompressed P-256 point), validated
-    /// (§9.5) when the sealed key is decoded.
-    pub enc: crate::crypto::hpke::p256::P256Point,
+    /// HPKE encapsulated key, 1,665 bytes, validated (§9.5) when the sealed
+    /// key is decoded; an `enc` of any other length is refused.
+    #[serde(with = "crate::crypto::hpke::mlkem1024p384::serde_enc")]
+    pub enc: scp_crypto::mlkem1024p384::MlKem1024P384Enc,
     /// HPKE ciphertext (sealed key || tag, exactly 48 bytes for a legitimate
     /// payload). Deserialized from attacker-supplied JSON, so the serde-level
     /// [`serde_bounded_bytes`](crate::serde_util::serde_bounded_bytes) cap rejects multi-gigabyte allocations before any
@@ -586,12 +594,12 @@ pub struct SealedBroadcastKey {
 ///
 /// Returned by [`BroadcastContext::publish_metadata`]. A caller fills a
 /// [`SigningPayloadFields`] with these values, the nonce, the ciphertext and
-/// the provenance, signs [`broadcast_envelope_digest`] of the ten §9.5.2
-/// fields under its P-256 `#active` key through its key custody, and then
-/// passes the signature to [`BroadcastContext::publish`].
+/// the provenance, signs [`build_broadcast_signing_payload`] of the ten
+/// §9.5.2 fields under its `Ed25519` `#active` key through its key custody,
+/// and then passes the signature to [`BroadcastContext::publish`].
 ///
 /// [`SigningPayloadFields`]: crate::crypto::sender_keys::SigningPayloadFields
-/// [`broadcast_envelope_digest`]: crate::crypto::sender_keys::broadcast_envelope_digest
+/// [`build_broadcast_signing_payload`]: crate::crypto::sender_keys::build_broadcast_signing_payload
 #[derive(Debug)]
 pub struct BroadcastPublishMetadata<'a> {
     /// The context ID for this broadcast message.
@@ -1340,8 +1348,8 @@ impl BroadcastContext {
     ///
     /// 1. Verifies the Ed25519 signature on the registration against the
     ///    subscriber's Active Signing Key (resolved via `DidResolver`).
-    /// 2. Validates the wrapping public key (a 65-byte uncompressed P-256
-    ///    point).
+    /// 2. Validates the wrapping public key (a 1,665-byte MLKEM1024-P384
+    ///    public key, §9.5).
     /// 3. Delegates to [`subscribe()`](Self::subscribe) for admission policy
     ///    enforcement (open vs gated) and UCAN validation.
     /// 4. Returns a [`SubscriptionResult`] containing author epochs.
@@ -2160,7 +2168,7 @@ impl BroadcastContext {
         &self,
         author_did: &str,
         requester_did: &str,
-        wrapping_pubkey: &crate::crypto::hpke::p256::P256Point,
+        wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
         revocation_checker: &dyn RevocationChecker,
         now_secs: u64,
     ) -> KeyRequestDecision {
@@ -2228,8 +2236,8 @@ impl BroadcastContext {
             };
         }
 
-        // Seal the broadcast key to the requester's DHKEM(P-256) wrapping pubkey
-        // (HPKE Base mode, §5.14.2). The raw key MUST NOT leave this layer —
+        // Seal the broadcast key to the requester's MLKEM1024-P384 wrapping
+        // key (HPKE Base mode, §5.14.2, 09 §9.5). The raw key MUST NOT leave this layer —
         // only the sealed `enc`/`ct` are returned to the caller/FFI boundary.
         // A seal failure is an INTERNAL error, not an authorization denial, so
         // it uses a distinct reason and does NOT leak block-list status.
@@ -2446,11 +2454,26 @@ where
 )]
 mod tests {
     use super::*;
-    use crate::crypto::hpke::p256::P256Point;
+    use scp_crypto::mlkem1024p384::{
+        MlKem1024P384Enc, MlKem1024P384PrivateKey, MlKem1024P384PublicKey, decapsulate, encapsulate,
+    };
+    use zeroize::Zeroizing;
 
-    /// A valid P-256 wrapping key derived from `seed`.
-    fn wp(seed: u8) -> P256Point {
-        P256Point::try_from(scp_crypto::p256::testing::valid_uncompressed_point(seed)).unwrap()
+    /// The MLKEM1024-P384 wrapping key whose private half derives from the
+    /// seed `[seed | 0x80; 32]` (the all-zero seed is refused).
+    fn wrapping_secret(seed: u8) -> MlKem1024P384PrivateKey {
+        MlKem1024P384PrivateKey::from_seed(&Zeroizing::new([seed | 0x80; 32])).unwrap()
+    }
+
+    /// The public half of the key [`wrapping_secret`] derives from `seed`.
+    fn wp(seed: u8) -> MlKem1024P384PublicKey {
+        wrapping_secret(seed).public_key()
+    }
+
+    /// A valid 1,665-byte `enc`, encapsulated to the key [`wp`] derives from
+    /// `seed`.
+    fn test_enc(seed: u8) -> MlKem1024P384Enc {
+        encapsulate(&wp(seed)).unwrap().0
     }
 
     #[test]
@@ -2459,9 +2482,9 @@ mod tests {
         // round-trip fidelity, the array-of-numbers JSON shape that the
         // Python/TypeScript bridges assert, and `deny_unknown_fields` rejection
         // of extra fields from hostile JSON.
-        let enc = scp_crypto::p256::testing::valid_uncompressed_point(1);
+        let enc = *test_enc(1).as_bytes();
         let original = SealedBroadcastKey {
-            enc: crate::crypto::hpke::p256::P256Point::try_from(enc).unwrap(),
+            enc: MlKem1024P384Enc::from_bytes(&enc).unwrap(),
             ct: vec![2u8; 48],
             epoch: 7,
             author_did: "did:example:a".to_owned(),
@@ -2495,7 +2518,7 @@ mod tests {
         );
 
         // deny_unknown_fields: an object carrying an extra unknown field must be
-        // rejected on deserialize. Build valid 65/48-number arrays programmatically
+        // rejected on deserialize. Build valid 1,665/48-number arrays programmatically
         // for readability.
         let enc_arr = enc.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
         let ct_arr = (0..48).map(|_| "2").collect::<Vec<_>>().join(",");
@@ -2518,17 +2541,23 @@ mod tests {
         assert_eq!(clean.epoch, 7);
         assert_eq!(clean.ct.len(), 48);
 
-        // A 32-number (X25519-sized) `enc` is rejected: `enc` is a 65-byte
-        // DHKEM(P-256) point.
-        let short_enc = (0..32).map(|_| "1").collect::<Vec<_>>().join(",");
-        let short_json = format!(
-            "{{\"enc\":[{short_enc}],\"ct\":[{ct_arr}],\"epoch\":7,\"author_did\":\"did:example:a\",\"context_id\":\"ctx-1\"}}"
-        );
-        assert!(serde_json::from_str::<SealedBroadcastKey>(&short_json).is_err());
+        // PQ-007 criterion 3: an `enc` of any length but 1,665 is refused,
+        // the old 65-byte P-256 form included.
+        for len in [32, 65, 1664, 1666] {
+            let short_enc = (0..len).map(|_| "1").collect::<Vec<_>>().join(",");
+            let short_json = format!(
+                "{{\"enc\":[{short_enc}],\"ct\":[{ct_arr}],\"epoch\":7,\"author_did\":\"did:example:a\",\"context_id\":\"ctx-1\"}}"
+            );
+            let err = serde_json::from_str::<SealedBroadcastKey>(&short_json)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("1,665-byte"), "{len}: {err}");
+        }
 
-        // A 65-number `enc` that is not on the curve is rejected at decode.
+        // A 1,665-number `enc` whose P-384 part is off the curve is rejected
+        // at decode.
         let mut off_curve = enc;
-        off_curve[64] ^= 0x01;
+        off_curve[1664] ^= 0x01;
         let off_arr = off_curve
             .iter()
             .map(u8::to_string)
@@ -2540,7 +2569,7 @@ mod tests {
         let err = serde_json::from_str::<SealedBroadcastKey>(&off_json)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("P-256 point"), "{err}");
+        assert!(err.contains("1,665-byte"), "{err}");
     }
 
     use crate::context::governance::AccessScope;
@@ -2969,7 +2998,7 @@ mod tests {
                 "ctx-gated-1",
                 "did:example:bob",
                 &bob_key,
-                scp_crypto::p256::testing::valid_uncompressed_point(7),
+                wp(7),
                 2000,
                 Some(ucan.clone()),
             );
@@ -4382,14 +4411,14 @@ mod tests {
         ctx.add_author("did:example:alice").unwrap();
         subscribe_open(&mut ctx, "did:example:bob", None, 1000).unwrap();
 
-        // The subscriber's P-256 wrapping keypair travels with the request.
-        let subscriber_secret = scp_crypto::p256::P256SecretKey::random(&mut rand::rngs::OsRng);
-        let subscriber_pub = subscriber_secret.public_key();
+        // The subscriber's MLKEM1024-P384 wrapping key travels with the
+        // request.
+        let subscriber_secret = MlKem1024P384PrivateKey::generate().unwrap();
 
         let decision = ctx.handle_key_request(
             "did:example:alice",
             "did:example:bob",
-            &P256Point::from(&subscriber_pub),
+            &subscriber_secret.public_key(),
             &InMemoryRevocationChecker::new(),
             0,
         );
@@ -4398,13 +4427,13 @@ mod tests {
                 assert_eq!(epoch, 0);
                 // ct is the 32-byte sealed key + 16-byte AEAD tag.
                 assert_eq!(ct.len(), 48);
+                assert_eq!(enc.as_bytes().len(), 1665);
                 // Full round-trip: open the sealed key and confirm it matches
                 // the author's actual broadcast key (raw key never crossed the
                 // boundary — only the sealed `enc`/`ct` did).
                 let recovered = open_broadcast_key(
                     &ct,
-                    &enc,
-                    &subscriber_secret.to_scalar_bytes(),
+                    &decapsulate(&subscriber_secret, &enc),
                     ctx.context_id(),
                     "did:example:alice",
                     epoch,
@@ -4515,8 +4544,7 @@ mod tests {
         ctx.add_author("did:example:alice").unwrap();
         ctx.add_author("did:example:evil").unwrap(); // evil is an author (like the creator)
 
-        let secret = scp_crypto::p256::P256SecretKey::random(&mut rand::rngs::OsRng);
-        let pubkey = P256Point::from(&secret.public_key());
+        let pubkey = MlKem1024P384PrivateKey::generate().unwrap().public_key();
 
         // Baseline: as an author, evil may request alice's key (author bypass).
         assert!(
@@ -4601,8 +4629,7 @@ mod tests {
         ctx.add_author("did:example:alice").unwrap();
         ctx.add_author("did:example:evil").unwrap();
 
-        let secret = scp_crypto::p256::P256SecretKey::random(&mut rand::rngs::OsRng);
-        let pubkey = P256Point::from(&secret.public_key());
+        let pubkey = MlKem1024P384PrivateKey::generate().unwrap().public_key();
 
         ctx.governance_ban_subscriber("did:example:evil", AccessScope::Read)
             .unwrap();
@@ -4875,15 +4902,14 @@ mod tests {
         assert_eq!(sub_result.author_epochs["did:example:alice"], 0);
         assert!(ctx.is_subscriber("did:example:bob"));
 
-        // Step 2: Key request succeeds. The subscriber's P-256 wrapping
-        // keypair travels with the request; the Grant carries only the
+        // Step 2: Key request succeeds. The subscriber's MLKEM1024-P384
+        // wrapping key travels with the request; the Grant carries only the
         // HPKE-sealed key material.
-        let subscriber_secret = scp_crypto::p256::P256SecretKey::random(&mut rand::rngs::OsRng);
-        let subscriber_pub = subscriber_secret.public_key();
+        let subscriber_secret = MlKem1024P384PrivateKey::generate().unwrap();
         let key_decision = ctx.handle_key_request(
             "did:example:alice",
             "did:example:bob",
-            &P256Point::from(&subscriber_pub),
+            &subscriber_secret.public_key(),
             &InMemoryRevocationChecker::new(),
             0,
         );
@@ -4896,8 +4922,7 @@ mod tests {
         // Step 3: Open the sealed key, then decrypt a broadcast message with it.
         let received_key = crate::crypto::sender_keys::broadcast::open_broadcast_key(
             &ct,
-            &enc,
-            &subscriber_secret.to_scalar_bytes(),
+            &decapsulate(&subscriber_secret, &enc),
             ctx.context_id(),
             "did:example:alice",
             epoch,
@@ -5031,9 +5056,7 @@ mod tests {
             ),
             KeyRequestDecision::Grant { .. }
         ));
-        revoked
-            .revoked
-            .insert(compute_revocation_cid(&ucan.encoded));
+        revoked.revoked.insert(ucan_identifier(&ucan.encoded));
         assert!(matches!(
             ctx.handle_key_request(
                 "did:example:alice",
@@ -5077,7 +5100,7 @@ mod tests {
         assert_eq!(
             grant,
             Some(AdmittedGrant {
-                revocation_cids: vec![compute_revocation_cid(&ucan.encoded)],
+                revocation_cids: vec![ucan_identifier(&ucan.encoded)],
                 exp: ucan.payload.exp,
             })
         );
@@ -5166,7 +5189,7 @@ mod tests {
         // The Grant variant carries only sealed HPKE material (enc/ct), never
         // the raw key. Its Debug output prints only lengths + epoch — no bytes.
         let decision = KeyRequestDecision::Grant {
-            enc: wp(0),
+            enc: test_enc(0),
             ct: vec![0xCD; 48],
             epoch: 5,
         };
@@ -5764,8 +5787,7 @@ mod tests {
         assert_eq!(ctx.get_author("did:example:alice").unwrap().epoch, 1);
 
         // Legitimate sub1 (not banned) requests alice's key → GRANTED at epoch 1.
-        let secret = scp_crypto::p256::P256SecretKey::random(&mut rand::rngs::OsRng);
-        let pubkey = P256Point::from(&secret.public_key());
+        let pubkey = MlKem1024P384PrivateKey::generate().unwrap().public_key();
         match ctx.handle_key_request(
             "did:example:alice",
             "did:example:sub1",
@@ -5808,8 +5830,7 @@ mod tests {
 
         // sub1 re-subscribes and requests alice's key → CURRENT epoch (1), not stale.
         subscribe_open(&mut ctx, "did:example:sub1", None, 2000).unwrap();
-        let secret = scp_crypto::p256::P256SecretKey::random(&mut rand::rngs::OsRng);
-        let pubkey = P256Point::from(&secret.public_key());
+        let pubkey = MlKem1024P384PrivateKey::generate().unwrap().public_key();
         match ctx.handle_key_request(
             "did:example:alice",
             "did:example:sub1",
@@ -6048,15 +6069,13 @@ mod tests {
         context_id: &str,
         subscriber_did: &str,
         signing_key: &ed25519_dalek::SigningKey,
-        wrapping_pubkey: [u8; 65],
+        wrapping_pubkey: MlKem1024P384PublicKey,
         timestamp: u64,
         ucan: Option<UcanToken>,
     ) -> SubscriberRegistration {
         use ed25519_dalek::Signer;
 
         let did = DID(subscriber_did.to_owned());
-        let wrapping_pubkey =
-            crate::crypto::hpke::p256::P256Point::try_from(wrapping_pubkey).unwrap();
         let signing_input =
             SubscriberRegistration::signing_input(context_id, &did, &wrapping_pubkey, timestamp);
         let signature = signing_key.sign(&signing_input);
@@ -6076,15 +6095,15 @@ mod tests {
         seed: [u8; 32],
         did_str: &str,
         did_resolver: &mut InMemoryDidResolver,
-    ) -> (ed25519_dalek::SigningKey, [u8; 65]) {
+    ) -> (ed25519_dalek::SigningKey, MlKem1024P384PublicKey) {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
         let verifying_key = signing_key.verifying_key();
         did_resolver
             .keys
             .insert(did_str.to_owned(), verifying_key.to_bytes());
 
-        // A deterministic, valid DHKEM(P-256) wrapping key for testing.
-        let wrapping_pubkey = scp_crypto::p256::testing::valid_uncompressed_point(seed[0]);
+        // A deterministic, valid MLKEM1024-P384 wrapping key for testing.
+        let wrapping_pubkey = wp(seed[0]);
 
         (signing_key, wrapping_pubkey)
     }
@@ -6097,16 +6116,13 @@ mod tests {
     fn subscriber_registration_struct_has_required_fields() {
         let reg = SubscriberRegistration {
             subscriber_did: DID("did:example:test".to_owned()),
-            wrapping_pubkey: crate::crypto::hpke::p256::P256Point::try_from(
-                scp_crypto::p256::testing::valid_uncompressed_point(0),
-            )
-            .unwrap(),
+            wrapping_pubkey: wp(0),
             ucan: None,
             timestamp: 1_700_000_000,
             signature: vec![0u8; 64],
         };
         assert_eq!(reg.subscriber_did.0, "did:example:test");
-        assert_eq!(reg.wrapping_pubkey.as_bytes().len(), 65);
+        assert_eq!(reg.wrapping_pubkey.as_bytes().len(), 1665);
         assert!(reg.ucan.is_none());
         assert_eq!(reg.timestamp, 1_700_000_000);
         assert_eq!(reg.signature.len(), 64);
@@ -6115,10 +6131,7 @@ mod tests {
     #[test]
     fn subscriber_registration_signing_input_is_deterministic() {
         let did = DID("did:example:sub".to_owned());
-        let pubkey = crate::crypto::hpke::p256::P256Point::try_from(
-            scp_crypto::p256::testing::valid_uncompressed_point(42),
-        )
-        .unwrap();
+        let pubkey = wp(42);
         let ts = 1_700_000_000u64;
 
         let input1 = SubscriberRegistration::signing_input("ctx-1", &did, &pubkey, ts);
@@ -6302,13 +6315,14 @@ mod tests {
 
     #[test]
     fn subscriber_registration_rejects_invalid_wrapping_key_at_decode() {
-        // A registration whose wrapping key is not a 65-byte uncompressed
-        // P-256 point (05 §5.14.3 `HpkeP256PublicKey`, 09 §9.5) does not
-        // decode, so it never reaches signature verification or admission.
-        let good = scp_crypto::p256::testing::valid_uncompressed_point(1);
+        // PQ-007 criterion 3: a registration whose wrapping key is not a
+        // valid 1,665-byte MLKEM1024-P384 public key (05 §5.14.3, 09 §9.5)
+        // does not decode, so it never reaches signature verification or
+        // admission.
+        let good = *wp(1).as_bytes();
         let valid = SubscriberRegistration {
             subscriber_did: DID("did:example:subscriber".to_owned()),
-            wrapping_pubkey: crate::crypto::hpke::p256::P256Point::try_from(good).unwrap(),
+            wrapping_pubkey: wp(1),
             ucan: None,
             timestamp: 1_700_000_000,
             signature: vec![0u8; 64],
@@ -6316,13 +6330,21 @@ mod tests {
         let valid_json = serde_json::to_value(&valid).unwrap();
         // Positive control: the valid registration decodes.
         serde_json::from_value::<SubscriberRegistration>(valid_json.clone()).unwrap();
-        for (case, bad_pubkey) in scp_crypto::p256::testing::invalid_point_encodings(1) {
+        let mut off_curve = good.to_vec();
+        off_curve[1664] ^= 0x01;
+        let cases = [
+            ("65 bytes", vec![0x04; 65]),
+            ("1,664 bytes", good[..1664].to_vec()),
+            ("1,666 bytes", [good.as_slice(), &[0]].concat()),
+            ("off-curve P-384 part", off_curve),
+        ];
+        for (case, bad_pubkey) in cases {
             let mut json = valid_json.clone();
             json["wrapping_pubkey"] = serde_json::json!(bad_pubkey);
             let err = serde_json::from_value::<SubscriberRegistration>(json)
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("P-256 point"), "{case}: {err}");
+            assert!(err.contains("1,665-byte"), "{case}: {err}");
         }
     }
 
@@ -6552,10 +6574,7 @@ mod tests {
     fn subscriber_registration_serde_roundtrip() {
         let reg = SubscriberRegistration {
             subscriber_did: DID("did:example:test".to_owned()),
-            wrapping_pubkey: crate::crypto::hpke::p256::P256Point::try_from(
-                scp_crypto::p256::testing::valid_uncompressed_point(42),
-            )
-            .unwrap(),
+            wrapping_pubkey: wp(42),
             ucan: None,
             timestamp: 1_700_000_000,
             signature: vec![0xAA; 64],
@@ -6574,10 +6593,7 @@ mod tests {
     fn subscriber_registration_msgpack_roundtrip() {
         let reg = SubscriberRegistration {
             subscriber_did: DID("did:example:msgpack-test".to_owned()),
-            wrapping_pubkey: crate::crypto::hpke::p256::P256Point::try_from(
-                scp_crypto::p256::testing::valid_uncompressed_point(77),
-            )
-            .unwrap(),
+            wrapping_pubkey: wp(77),
             ucan: None,
             timestamp: 1_700_000_000,
             signature: vec![0xBB; 64],

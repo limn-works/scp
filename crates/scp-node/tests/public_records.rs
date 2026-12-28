@@ -9,40 +9,46 @@
 //! within the per-operator branch bound.
 //!
 //! Every fixture is built on the crates' public encoders: each identity's
-//! log is a P-256 inception signed by its one root key, and every record is
-//! signed by the key its admission rule names.
+//! log is an inception signed by its one composite root key, every key is
+//! the composite key `scp_protocol::test_kel::key` derives from a one-byte
+//! seed, and every record is signed by the key its admission rule names.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::CompositePublicKey;
+use scp_crypto::key_id::SigningAlgorithm;
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
 use scp_dht::InMemoryDhtClient;
 use scp_did::{
     CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
-    KeyCondition, KeyEntry, KeyRole, NodeUrl,
+    KeyCondition, KeyRole, NodeUrl,
 };
 use scp_identity::DidCache;
 use scp_identity::dht::DidDht;
 use scp_kel::{
-    Continuation, EventPreimage, InceptionFields, KeyStateFields, KeyStateSnapshot, RoutingKind,
-    SignatureForm, SignerGroup, encode_preimage, node_list_routing_id, prerotation_commitment,
-    routing_id,
+    Continuation, EventPreimage, InceptionFields, IndexedSignature, KeyStateFields,
+    KeyStateSnapshot, RoutingKind, SignerGroup, SnapshotEntry, encode_preimage,
+    node_list_routing_id, routing_id,
 };
 use scp_node::public_records::{NodePublicRecords, PublicRecordTerms, QuotaLimit, QuotaLimits};
 use scp_node::{ApplicationNode, DhtMode, IdentitySource, Node, NodeConfig, Reach};
 use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::testing::InMemoryKeyCustody;
-use scp_protocol::context::genesis::OperatorSet;
-use scp_protocol::context::host_assignment::{CompressedPoint, HostAssignment};
+use scp_protocol::context::genesis::{MAX_OPERATORS, OperatorSet};
+use scp_protocol::context::host_assignment::{HOST_ASSIGNMENT_LEN, HostAssignment};
 use scp_protocol::node::{
     NodeListConfig, NodeListRecord, NodeRecordKind, ReceivedNodeListRecord, SCP_NODE_TYPE,
     SERVICE_RECORD_FRAME_VERSION, ServiceEntry, ServiceRecord, classify_node_record,
     encode_key_event_frame, encode_service_record, join_frame,
 };
+use scp_protocol::test_kel::{commitment, key, key_id, public_key, wrap_key_id};
 use scp_relay_client::{BlobLifetime, ClientMessage, RelayMessage, code};
 use scp_transport::native::public_records::{
     DeletionKeys, PublicRecordStore, PublicRecords, RetainedPublish, admit_publish,
@@ -57,34 +63,76 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-fn key(seed: u8) -> P256SecretKey {
-    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[seed; 32])
+/// Composite signatures by signing seed, context and message, each made
+/// once. A composite signature is randomized (`09-security-model.md` §9.5),
+/// and these tests build one record twice from one input and compare the
+/// two byte for byte, or count two frames of one statement as one record: a
+/// fixture that signs one message twice hands out the first signature.
+#[derive(Default)]
+struct Signatures(Mutex<HashMap<Signing, ScpSignature>>);
+
+/// What one signature is made from: the signing key's seed, the context
+/// string and the whole message.
+type Signing = (u8, SignatureContext, Vec<u8>);
+
+impl Signatures {
+    /// The signature of `seed`'s key over the whole `message` under
+    /// `context`, in its 4,732-byte field.
+    fn sign(&self, seed: u8, context: SignatureContext, message: &[u8]) -> ScpSignature {
+        self.0
+            .lock()
+            .unwrap()
+            .entry((seed, context, message.to_vec()))
+            .or_insert_with(|| {
+                ScpSignature::from_composite(&key(seed).unwrap().sign(message, context).unwrap())
+                    .unwrap()
+            })
+            .clone()
+    }
 }
 
-fn point(key: &P256SecretKey) -> [u8; 33] {
-    key.public_key().to_compressed()
-}
-
-fn sign(key: &P256SecretKey, digest: &[u8; 32]) -> [u8; 64] {
-    sign_prehash_rfc6979(key, digest).unwrap()
-}
-
-const fn entry(key: [u8; 33], role: EntryRole) -> KeyEntry {
-    KeyEntry {
-        key,
+/// A `Current` entry of `key` in `role`.
+fn entry(key: &CompositePublicKey, role: EntryRole) -> SnapshotEntry {
+    SnapshotEntry {
+        key_id: *key.key_id().as_bytes(),
         role,
         condition: KeyCondition::Current,
         compromised_from: 0,
-        custody_type: CustodyType::Passkey,
-        key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        custody_type: CustodyType::Software,
+        key_algorithm: KeyAlgorithm::MlDsa87EcdsaP384Sha512,
     }
 }
 
+/// The `Current` entry of `seed`'s key in `role`.
+fn seed_entry(seed: u8, role: EntryRole) -> SnapshotEntry {
+    entry(&public_key(seed).unwrap(), role)
+}
+
+/// The `Host` role whose host wrapping key is `wrap_seed`'s.
+fn host_role(wrap_seed: u8) -> EntryRole {
+    EntryRole::Host {
+        wrap_key_id: wrap_key_id(wrap_seed).unwrap(),
+    }
+}
+
+/// The one-member composite root group, index 0.
 fn root_group() -> SignerGroup {
     SignerGroup {
         indices: vec![0],
-        forms: vec![SignatureForm::Raw],
+        algorithms: vec![SigningAlgorithm::MlDsa87EcdsaP384Sha512],
     }
+}
+
+/// A commitment to `next_seed`'s SLH-DSA key, one next key at threshold 1.
+fn fixes_commitment(next_seed: u8) -> Continuation {
+    Continuation::FixesCommitment(FixedCommitment {
+        commitments: vec![CommitmentEntry {
+            commitment: commitment(next_seed).unwrap(),
+            custody_type: CustodyType::Software,
+            key_algorithm: KeyAlgorithm::SlhDsaSha2_192s,
+        }],
+        next_threshold: 1,
+    })
 }
 
 /// One signed event: its unit, its digest and its sequence.
@@ -95,20 +143,20 @@ struct Event {
     sequence: u64,
 }
 
-/// `BE32(len) ‖ signed preimage ‖ the signer's raw signature`.
+/// `BE32(len) ‖ signed preimage ‖` the root slot's indexed signature,
+/// `signer`'s composite signature over the whole signed preimage under
+/// `Root` (§9.7.4.2), with the event's digest and identifier.
 fn signed_event(
+    signatures: &Signatures,
     preimage: &EventPreimage,
-    signer: &P256SecretKey,
+    signer: u8,
 ) -> (Vec<u8>, [u8; 32], Identifier) {
     let encoded = encode_preimage(preimage).unwrap();
-    let preimage_bytes = encoded.signed_preimage();
-    let digest: [u8; 32] = Sha256::digest(&preimage_bytes).into();
-    let mut unit = u32::try_from(preimage_bytes.len())
-        .unwrap()
-        .to_be_bytes()
-        .to_vec();
-    unit.extend_from_slice(&preimage_bytes);
-    unit.extend_from_slice(&sign(signer, &digest));
+    let bytes = encoded.signed_preimage();
+    let signature = IndexedSignature::from(signatures.sign(signer, SignatureContext::Root, &bytes));
+    let mut unit = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
+    unit.extend_from_slice(&bytes);
+    unit.extend_from_slice(signature.as_bytes());
     let identifier = encoded
         .inception_identifier()
         .unwrap_or(preimage.identifier);
@@ -116,25 +164,25 @@ fn signed_event(
 }
 
 /// An identity whose log is one inception: a 1-of-1 root and one `#active`
-/// key that also signs its service record.
+/// key that also signs its service record, each named by its seed.
 struct Identity {
-    root: P256SecretKey,
-    active: P256SecretKey,
+    root: u8,
+    active: u8,
     id: Identifier,
     inception: Event,
     snapshot: KeyStateSnapshot,
+    signatures: Signatures,
 }
 
 impl Identity {
     fn new(seed: u8) -> Self {
-        let root = key(seed);
-        let active = key(seed.wrapping_add(1));
-        let next = key(seed.wrapping_add(2));
+        let (root, active) = (seed, seed.wrapping_add(1));
+        let installed = vec![public_key(root).unwrap(), public_key(active).unwrap()];
         let snapshot = KeyStateSnapshot {
             root_threshold: 1,
             keys: vec![
-                entry(point(&root), EntryRole::RootMember),
-                entry(point(&active), EntryRole::Active),
+                entry(&installed[0], EntryRole::RootMember),
+                entry(&installed[1], EntryRole::Active),
             ],
             service_key_role: KeyRole::Active,
             delegator: Identifier::ZERO,
@@ -142,16 +190,11 @@ impl Identity {
         let preimage = EventPreimage::inception(InceptionFields {
             root_group: root_group(),
             key_state: snapshot.clone(),
-            continuation: Continuation::FixesCommitment(FixedCommitment {
-                commitments: vec![CommitmentEntry {
-                    commitment: prerotation_commitment(&point(&next)),
-                    custody_type: CustodyType::Passkey,
-                    key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-                }],
-                next_threshold: 1,
-            }),
+            continuation: fixes_commitment(seed.wrapping_add(2)),
+            installed_keys: installed,
         });
-        let (unit, digest, id) = signed_event(&preimage, &root);
+        let signatures = Signatures::default();
+        let (unit, digest, id) = signed_event(&signatures, &preimage, root);
         Self {
             root,
             active,
@@ -162,38 +205,35 @@ impl Identity {
                 sequence: 0,
             },
             snapshot,
+            signatures,
         }
     }
 
     /// A `KeyState` at sequence 1 that rotates `#active` to `successor`'s
     /// key, signed by `signer` in the root slot: two successors give two
     /// forks.
-    fn key_state(&self, successor: u8, signer: &P256SecretKey) -> Event {
-        self.replace_active_signed(&key(successor), KeyCondition::Superseded, signer)
+    fn key_state(&self, successor: u8, signer: u8) -> Event {
+        self.replace_active_signed(successor, KeyCondition::Superseded, signer)
     }
 
     /// A `KeyState` at sequence 1, signed by the root, that installs
     /// `successor` as `#active` and drops the inception's `#active` as
     /// `dropped`: `Superseded` for a rotation, `Compromised` (from the
     /// inception) for a compromise.
-    fn replace_active(&self, successor: &P256SecretKey, dropped: KeyCondition) -> Event {
-        self.replace_active_signed(successor, dropped, &self.root)
+    fn replace_active(&self, successor: u8, dropped: KeyCondition) -> Event {
+        self.replace_active_signed(successor, dropped, self.root)
     }
 
     /// [`Self::replace_active`] signed by `signer` in the root slot.
-    fn replace_active_signed(
-        &self,
-        successor: &P256SecretKey,
-        dropped: KeyCondition,
-        signer: &P256SecretKey,
-    ) -> Event {
+    fn replace_active_signed(&self, successor: u8, dropped: KeyCondition, signer: u8) -> Event {
+        let installed = public_key(successor).unwrap();
         let mut snapshot = self.snapshot.clone();
         snapshot.keys = vec![
-            entry(point(&self.root), EntryRole::RootMember),
-            entry(point(successor), EntryRole::Active),
-            KeyEntry {
+            seed_entry(self.root, EntryRole::RootMember),
+            entry(&installed, EntryRole::Active),
+            SnapshotEntry {
                 condition: dropped,
-                ..entry(point(&self.active), EntryRole::Active)
+                ..seed_entry(self.active, EntryRole::Active)
             },
         ];
         let preimage = EventPreimage::key_state(KeyStateFields {
@@ -203,8 +243,9 @@ impl Identity {
             root_group: root_group(),
             key_state: snapshot,
             seals: Vec::new(),
+            installed_keys: vec![installed],
         });
-        let (unit, digest, _) = signed_event(&preimage, signer);
+        let (unit, digest, _) = signed_event(&self.signatures, &preimage, signer);
         Event {
             unit,
             digest,
@@ -222,17 +263,18 @@ impl Identity {
         encode_key_event_frame(&self.id, events[0].sequence, &units).unwrap()
     }
 
-    /// A service record at `sequence`, signed by `signer`.
-    fn service_record(&self, sequence: u64, signer: &P256SecretKey) -> Vec<u8> {
+    /// A service record at `sequence`, signed by `signer`'s key.
+    fn service_record(&self, sequence: u64, signer: u8) -> Vec<u8> {
         self.service_record_at(sequence, signer, &format!("node{sequence}"))
     }
 
     /// A service record at `sequence` naming the endpoint host `host`,
-    /// signed by `signer`: two hosts give two records at one sequence. The
-    /// frame is joined without the writer's check, as a publisher holding
-    /// any key can send it, so a node test can serve a record its identity
-    /// never designated a key for.
-    fn service_record_at(&self, sequence: u64, signer: &P256SecretKey, host: &str) -> Vec<u8> {
+    /// signed by `signer`'s key over the whole signed preimage under
+    /// `Active`: two hosts give two records at one sequence. The frame is
+    /// joined without the writer's check, as a publisher holding any key
+    /// can send it, so a node test can serve a record its identity never
+    /// designated a key for.
+    fn service_record_at(&self, sequence: u64, signer: u8, host: &str) -> Vec<u8> {
         let encoded = encode_service_record(&ServiceRecord {
             identifier: self.id,
             sequence,
@@ -243,18 +285,23 @@ impl Identity {
             }],
         })
         .unwrap();
+        let signature = self.signatures.sign(
+            signer,
+            SignatureContext::Active,
+            encoded.signed_preimage().as_bytes(),
+        );
         let mut value = encoded.fields().to_vec();
-        value.extend_from_slice(&sign(signer, &encoded.signing_digest()));
+        value.extend_from_slice(signature.as_bytes());
         join_frame(SERVICE_RECORD_FRAME_VERSION, self.id.as_bytes(), &value)
     }
 }
 
-/// Three identities and a key no identity lists.
+/// Three identities and the seed of a key no identity lists.
 struct World {
     owner: Identity,
     other: Identity,
     subject: Identity,
-    outsider: P256SecretKey,
+    outsider: u8,
 }
 
 impl World {
@@ -263,7 +310,7 @@ impl World {
             owner: Identity::new(0x10),
             other: Identity::new(0x20),
             subject: Identity::new(0x30),
-            outsider: key(0x40),
+            outsider: 0x40,
         }
     }
 }
@@ -471,8 +518,8 @@ async fn did_admits_logs_by_r10_and_keeps_every_held_chain() {
     let mut client = Client::connect(&node).await;
     let subject = &world.subject;
     let routing = subject.did_routing();
-    let fork_a = subject.key_state(0xA1, &subject.root);
-    let fork_b = subject.key_state(0xA2, &subject.root);
+    let fork_a = subject.key_state(0xA1, subject.root);
+    let fork_b = subject.key_state(0xA2, subject.root);
 
     // An extension before the node holds its predecessor.
     assert_eq!(
@@ -526,7 +573,7 @@ async fn node_keeps_every_valid_branch() {
     let mut expected = vec![inception];
     for at in 0..scp_kel::constants::MAX_RETAINED_SUFFIXES {
         let successor = 0xB0 + u8::try_from(at).unwrap();
-        let branch = subject.frame(&[&subject.key_state(successor, &subject.root)]);
+        let branch = subject.frame(&[&subject.key_state(successor, subject.root)]);
         assert_eq!(client.retain(routing, branch.clone()).await, Reply::Ok);
         expected.push(branch);
     }
@@ -562,7 +609,7 @@ async fn did_refuses_a_frame_with_an_r3_failure_with_4044() {
     let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
     let mut client = Client::connect(&node).await;
     let subject = &world.subject;
-    let forged = subject.key_state(0xA1, &world.outsider);
+    let forged = subject.key_state(0xA1, world.outsider);
     assert_eq!(
         client
             .retain(
@@ -597,7 +644,7 @@ async fn svc_admits_the_designated_key_and_keeps_the_highest_sequence() {
     // No log held yet.
     assert_eq!(
         client
-            .retain(routing, subject.service_record(1, &subject.active))
+            .retain(routing, subject.service_record(1, subject.active))
             .await,
         Reply::Err(code::DID_RECORD_REJECTED)
     );
@@ -609,33 +656,33 @@ async fn svc_admits_the_designated_key_and_keeps_the_highest_sequence() {
     );
     assert_eq!(
         client
-            .retain(routing, subject.service_record(1, &subject.active))
+            .retain(routing, subject.service_record(1, subject.active))
             .await,
         Reply::Ok
     );
     assert_eq!(
         client
-            .retain(routing, subject.service_record(2, &subject.active))
+            .retain(routing, subject.service_record(2, subject.active))
             .await,
         Reply::Ok
     );
     // The root key is not the designated service key.
     assert_eq!(
         client
-            .retain(routing, subject.service_record(3, &subject.root))
+            .retain(routing, subject.service_record(3, subject.root))
             .await,
         Reply::Err(code::DID_RECORD_REJECTED)
     );
     // Sequence 1 again: the selection keeps sequence 2 in its place.
     assert_eq!(
         client
-            .retain(routing, subject.service_record(1, &subject.active))
+            .retain(routing, subject.service_record(1, subject.active))
             .await,
         Reply::Err(code::DID_RECORD_REJECTED)
     );
     assert_eq!(
         client.query(routing).await,
-        vec![subject.service_record(2, &subject.active)]
+        vec![subject.service_record(2, subject.active)]
     );
 }
 
@@ -652,9 +699,9 @@ async fn svc_admits_under_every_retained_fork_and_keeps_one_record_per_key() {
     let subject = &world.subject;
     let did = subject.did_routing();
     let svc = routing_id(RoutingKind::ServiceRecord, &subject.id);
-    let (key_a, key_b) = (key(0xA1), key(0xA2));
-    let fork_a = subject.key_state(0xA1, &subject.root);
-    let fork_b = subject.key_state(0xA2, &subject.root);
+    let (key_a, key_b) = (0xA1, 0xA2);
+    let fork_a = subject.key_state(0xA1, subject.root);
+    let fork_b = subject.key_state(0xA2, subject.root);
     for frame in [
         subject.frame(&[&subject.inception]),
         subject.frame(&[&fork_a]),
@@ -663,7 +710,7 @@ async fn svc_admits_under_every_retained_fork_and_keeps_one_record_per_key() {
         assert_eq!(client.retain(did, frame).await, Reply::Ok);
     }
 
-    for signer in [&key_a, &key_b] {
+    for signer in [key_a, key_b] {
         assert_eq!(
             client.retain(svc, subject.service_record(1, signer)).await,
             Reply::Ok
@@ -672,21 +719,21 @@ async fn svc_admits_under_every_retained_fork_and_keeps_one_record_per_key() {
     let mut served = client.query(svc).await;
     served.sort();
     let mut expected = vec![
-        subject.service_record(1, &key_a),
-        subject.service_record(1, &key_b),
+        subject.service_record(1, key_a),
+        subject.service_record(1, key_b),
     ];
     expected.sort();
     assert_eq!(served, expected);
 
     assert_eq!(
-        client.retain(svc, subject.service_record(2, &key_b)).await,
+        client.retain(svc, subject.service_record(2, key_b)).await,
         Reply::Ok
     );
     let mut served = client.query(svc).await;
     served.sort();
     let mut expected = vec![
-        subject.service_record(1, &key_a),
-        subject.service_record(2, &key_b),
+        subject.service_record(1, key_a),
+        subject.service_record(2, key_b),
     ];
     expected.sort();
     assert_eq!(served, expected);
@@ -919,7 +966,7 @@ async fn node_retains_the_svc_kind_with_no_ttl() {
     let stored = admit_retained(
         &storage,
         routing_id(RoutingKind::ServiceRecord, &subject.id),
-        &subject.service_record(1, &subject.active),
+        &subject.service_record(1, subject.active),
     )
     .await;
     assert!(stored.lifetime.is_retained());
@@ -956,7 +1003,7 @@ async fn a_full_retained_class_refuses_with_5001_and_leaves_ttl_writes() {
             .await,
         Reply::Ok
     );
-    let fork = subject.key_state(0xA1, &subject.root);
+    let fork = subject.key_state(0xA1, subject.root);
     assert_eq!(
         client.retain(routing, subject.frame(&[&fork])).await,
         Reply::Err(code::STORAGE_FULL)
@@ -1016,7 +1063,7 @@ async fn did_refuses_a_frame_opening_on_a_held_inception_with_4040() {
             .await,
         Reply::Ok
     );
-    let fork_a = subject.key_state(0xA1, &subject.root);
+    let fork_a = subject.key_state(0xA1, subject.root);
     assert_eq!(
         client
             .retain(
@@ -1158,8 +1205,8 @@ async fn svc_tie_at_one_sequence_keeps_the_first_admitted() {
     assert_tie_keeps_the_first_admitted(
         &[(owner.did_routing(), owner.frame(&[&owner.inception]))],
         routing_id(RoutingKind::ServiceRecord, &owner.id),
-        &owner.service_record_at(1, &owner.active, "first"),
-        &owner.service_record_at(1, &owner.active, "second"),
+        &owner.service_record_at(1, owner.active, "first"),
+        &owner.service_record_at(1, owner.active, "second"),
     )
     .await;
 }
@@ -1173,8 +1220,8 @@ async fn svc_tie_at_one_sequence_keeps_the_first_admitted() {
 async fn the_log_cache_extends_a_prefix_and_rebuilds_on_divergence() {
     let world = World::new();
     let owner = &world.owner;
-    let successor = key(0x1A);
-    let rotation = owner.replace_active(&successor, KeyCondition::Superseded);
+    let successor = 0x1A;
+    let rotation = owner.replace_active(successor, KeyCondition::Superseded);
     let rotation_frame = owner.frame(&[&rotation]);
     let svc = routing_id(RoutingKind::ServiceRecord, &owner.id);
 
@@ -1196,9 +1243,7 @@ async fn the_log_cache_extends_a_prefix_and_rebuilds_on_divergence() {
     // The first store's cached log is the inception alone; the successor
     // signs only under the rotation it must read from the blob store.
     assert_eq!(
-        cached
-            .retain(svc, owner.service_record(1, &successor))
-            .await,
+        cached.retain(svc, owner.service_record(1, successor)).await,
         Reply::Ok
     );
 
@@ -1212,15 +1257,13 @@ async fn the_log_cache_extends_a_prefix_and_rebuilds_on_divergence() {
             .restarted()
             .retain(
                 owner.did_routing(),
-                owner.frame(&[&owner.key_state(0xA1, &owner.root)])
+                owner.frame(&[&owner.key_state(0xA1, owner.root)])
             )
             .await,
         Reply::Ok
     );
     assert_eq!(
-        cached
-            .retain(svc, owner.service_record(2, &successor))
-            .await,
+        cached.retain(svc, owner.service_record(2, successor)).await,
         Reply::Err(code::DID_RECORD_REJECTED)
     );
 }
@@ -1230,15 +1273,17 @@ async fn the_log_cache_extends_a_prefix_and_rebuilds_on_divergence() {
 // ---------------------------------------------------------------------------
 
 /// A context operator holding `host_count` host pairs, in ascending order of
-/// host key, whose inception lists the first `listed` of them `Current`
-/// beside a 1-of-1 root and one `#active` key.
+/// host `key_id`, whose inception lists the first `listed` of them `Current`
+/// beside a 1-of-1 root and one `#active` key. Every key is named by its
+/// seed; a host pair is `(host key seed, host wrapping key seed)`.
 struct Operator {
-    root: P256SecretKey,
-    active: P256SecretKey,
-    hosts: Vec<(P256SecretKey, [u8; 33])>,
+    root: u8,
+    active: u8,
+    hosts: Vec<(u8, u8)>,
     id: Identifier,
     inception: Event,
     snapshot: KeyStateSnapshot,
+    signatures: Signatures,
 }
 
 impl Operator {
@@ -1247,25 +1292,26 @@ impl Operator {
     }
 
     fn listing(seed: u8, host_count: u8, listed: usize) -> Self {
-        let root = key(seed);
-        let active = key(seed.wrapping_add(1));
-        let next = key(seed.wrapping_add(2));
-        let mut hosts: Vec<(P256SecretKey, [u8; 33])> = (0..host_count)
-            .map(|i| {
-                let host = key(seed.wrapping_add(3 + 2 * i));
-                let wrap = point(&key(seed.wrapping_add(4 + 2 * i)));
-                (host, wrap)
-            })
+        let (root, active) = (seed, seed.wrapping_add(1));
+        let mut hosts: Vec<(u8, u8)> = (0..host_count)
+            .map(|i| (seed.wrapping_add(3 + 2 * i), seed.wrapping_add(4 + 2 * i)))
             .collect();
-        hosts.sort_by_key(|(host, _)| point(host));
+        hosts.sort_by_key(|(host, _)| key_id(*host).unwrap());
+        let mut installed = vec![public_key(root).unwrap(), public_key(active).unwrap()];
+        installed.extend(
+            hosts[..listed]
+                .iter()
+                .map(|(host, _)| public_key(*host).unwrap()),
+        );
         let mut keys = vec![
-            entry(point(&root), EntryRole::RootMember),
-            entry(point(&active), EntryRole::Active),
+            entry(&installed[0], EntryRole::RootMember),
+            entry(&installed[1], EntryRole::Active),
         ];
         keys.extend(
             hosts[..listed]
                 .iter()
-                .map(|(host, wrap)| entry(point(host), EntryRole::Host { wrap_key: *wrap })),
+                .zip(&installed[2..])
+                .map(|((_, wrap), host)| entry(host, host_role(*wrap))),
         );
         let snapshot = KeyStateSnapshot {
             root_threshold: 1,
@@ -1276,16 +1322,11 @@ impl Operator {
         let preimage = EventPreimage::inception(InceptionFields {
             root_group: root_group(),
             key_state: snapshot.clone(),
-            continuation: Continuation::FixesCommitment(FixedCommitment {
-                commitments: vec![CommitmentEntry {
-                    commitment: prerotation_commitment(&point(&next)),
-                    custody_type: CustodyType::Passkey,
-                    key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-                }],
-                next_threshold: 1,
-            }),
+            continuation: fixes_commitment(seed.wrapping_add(2)),
+            installed_keys: installed,
         });
-        let (unit, digest, id) = signed_event(&preimage, &root);
+        let signatures = Signatures::default();
+        let (unit, digest, id) = signed_event(&signatures, &preimage, root);
         Self {
             root,
             active,
@@ -1297,6 +1338,7 @@ impl Operator {
                 sequence: 0,
             },
             snapshot,
+            signatures,
         }
     }
 
@@ -1310,11 +1352,21 @@ impl Operator {
     }
 
     /// A key-event frame of a `KeyState` at sequence 1 whose key state is
-    /// the inception's with `added` appended, and the event's preimage
-    /// digest: two calls with different entries give two forks.
-    fn extend_frame(&self, added: &[KeyEntry]) -> (Vec<u8>, [u8; 32]) {
+    /// the inception's with one `Current` host entry per pair of `added`
+    /// appended, and the event's preimage digest: two calls with different
+    /// pairs give two forks.
+    fn extend_frame(&self, added: &[(u8, u8)]) -> (Vec<u8>, [u8; 32]) {
+        let installed: Vec<CompositePublicKey> = added
+            .iter()
+            .map(|(host, _)| public_key(*host).unwrap())
+            .collect();
         let mut snapshot = self.snapshot.clone();
-        snapshot.keys.extend_from_slice(added);
+        snapshot.keys.extend(
+            added
+                .iter()
+                .zip(&installed)
+                .map(|((_, wrap), host)| entry(host, host_role(*wrap))),
+        );
         let preimage = EventPreimage::key_state(KeyStateFields {
             identifier: self.id,
             sequence: 1,
@@ -1322,41 +1374,28 @@ impl Operator {
             root_group: root_group(),
             key_state: snapshot,
             seals: Vec::new(),
+            installed_keys: installed,
         });
-        let (unit, digest, _) = signed_event(&preimage, &self.root);
+        let (unit, digest, _) = signed_event(&self.signatures, &preimage, self.root);
         (
             encode_key_event_frame(&self.id, 1, &[unit.as_slice()]).unwrap(),
             digest,
         )
     }
 
-    /// The `Current` host entry of host pair `at`.
-    fn host_entry(&self, at: usize) -> KeyEntry {
-        let (host, wrap) = &self.hosts[at];
-        entry(point(host), EntryRole::Host { wrap_key: *wrap })
-    }
-
-    /// A key-event frame of a `KeyState` at sequence 1 that installs a new
-    /// host pair and lists host `dropped` `Superseded`, keeping every other
-    /// entry `Current`.
-    fn supersede_host_frame(&self, dropped: usize, successor: &P256SecretKey) -> Vec<u8> {
+    /// A key-event frame of a `KeyState` at sequence 1 that installs
+    /// `successor`'s key as a new host key and lists host `dropped`
+    /// `Superseded`, keeping every other entry `Current`.
+    fn supersede_host_frame(&self, dropped: usize, successor: u8) -> Vec<u8> {
+        let (old_key, old_wrap) = self.hosts[dropped];
+        let old = seed_entry(old_key, host_role(old_wrap));
+        let installed = public_key(successor).unwrap();
         let mut snapshot = self.snapshot.clone();
-        let old = point(&self.hosts[dropped].0);
-        snapshot.keys.retain(|held| held.key != old);
-        snapshot.keys.push(entry(
-            point(successor),
-            EntryRole::Host {
-                wrap_key: point(&key(0xEE)),
-            },
-        ));
-        snapshot.keys.push(KeyEntry {
+        snapshot.keys.retain(|held| held.key_id != old.key_id);
+        snapshot.keys.push(entry(&installed, host_role(0xEE)));
+        snapshot.keys.push(SnapshotEntry {
             condition: KeyCondition::Superseded,
-            ..entry(
-                old,
-                EntryRole::Host {
-                    wrap_key: self.hosts[dropped].1,
-                },
-            )
+            ..old
         });
         let preimage = EventPreimage::key_state(KeyStateFields {
             identifier: self.id,
@@ -1365,8 +1404,9 @@ impl Operator {
             root_group: root_group(),
             key_state: snapshot,
             seals: Vec::new(),
+            installed_keys: vec![installed],
         });
-        let (unit, _, _) = signed_event(&preimage, &self.root);
+        let (unit, _, _) = signed_event(&self.signatures, &preimage, self.root);
         encode_key_event_frame(&self.id, 1, &[unit.as_slice()]).unwrap()
     }
 }
@@ -1376,11 +1416,11 @@ impl Operator {
 struct NodeListContext {
     operator_set: OperatorSet,
     rest_digest: [u8; 32],
+    signatures: Signatures,
 }
 
-/// One record signature of a node-list record: the operator, the index of
-/// the host pair its assignment names, and the key that signs the
-/// assignment (the operator's `#active` key, unless a test forges it).
+/// One record signature of a node-list record: the operator, and the index
+/// of the host pair its assignment names.
 struct Signer<'a> {
     operator: &'a Operator,
     host: usize,
@@ -1399,6 +1439,7 @@ impl NodeListContext {
         Self {
             operator_set: OperatorSet::new(operator_threshold, &ids, ids[0]).unwrap(),
             rest_digest: [0x5d; 32],
+            signatures: Signatures::default(),
         }
     }
 
@@ -1413,24 +1454,31 @@ impl NodeListContext {
         node_list_routing_id(&self.genesis_hash())
     }
 
+    /// `assigning`'s `Active` signature over the whole preimage of
+    /// `assignment`'s `assignment_digest` in this context (§9.5).
+    fn sign_assignment(&self, assignment: &HostAssignment, assigning: u8) -> ScpSignature {
+        self.signatures.sign(
+            assigning,
+            SignatureContext::Active,
+            &assignment.signed_preimage(&self.genesis_hash()),
+        )
+    }
+
     /// `signer`'s assignment of its host pair at its inception, signed by
-    /// `assigning`. Its `assign_seq` is the host pair's index, so an
+    /// `assigning`'s key. Its `assign_seq` is the host pair's index, so an
     /// operator's assignment of a later host pair supersedes its assignment
     /// of an earlier one (`05-contexts.md` §5.16.5 "Host assignment").
-    fn assignment(&self, signer: &Signer<'_>, assigning: &P256SecretKey) -> HostAssignment {
-        let (host, wrap) = &signer.operator.hosts[signer.host];
+    fn assignment(&self, signer: &Signer<'_>, assigning: u8) -> HostAssignment {
+        let (host, wrap) = signer.operator.hosts[signer.host];
         let mut assignment = HostAssignment {
             operator: signer.operator.id,
             assign_seq: u64::try_from(signer.host).unwrap(),
-            host_key: CompressedPoint::from(&host.public_key()),
-            host_wrap_key: CompressedPoint::new(*wrap).unwrap(),
+            host_key_id: key_id(host).unwrap(),
+            host_wrap_key_id: wrap_key_id(wrap).unwrap(),
             key_state_head: signer.operator.inception.digest,
-            signature: [0; 64],
+            signature: ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES]).unwrap(),
         };
-        assignment.signature = sign(
-            assigning,
-            &assignment.assignment_digest(&self.genesis_hash()),
-        );
+        assignment.signature = self.sign_assignment(&assignment, assigning);
         assignment
     }
 
@@ -1440,7 +1488,7 @@ impl NodeListContext {
     fn record(&self, sequence: u64, url: &str, signers: &[Signer<'_>]) -> Vec<u8> {
         let assignments = signers
             .iter()
-            .map(|signer| self.assignment(signer, &signer.operator.active))
+            .map(|signer| self.assignment(signer, signer.operator.active))
             .collect();
         self.signed(sequence, url, assignments, signers)
     }
@@ -1470,8 +1518,8 @@ impl NodeListContext {
         let mut sigs: Vec<Vec<u8>> = signers
             .iter()
             .map(|signer| {
-                let host = &signer.operator.hosts[signer.host].0;
-                record_sig(&digest, signer.operator, host)
+                let host = signer.operator.hosts[signer.host].0;
+                self.record_sig(&digest, signer.operator, host)
             })
             .collect();
         sigs.sort();
@@ -1481,25 +1529,31 @@ impl NodeListContext {
         }
         frame
     }
-}
 
-/// `operator ‖ host_key ‖ key_state_head ‖ Sign(host, signer_digest)` over
-/// `node_list_digest` (`05-contexts.md` §5.16.5 "Record signature").
-fn record_sig(node_list_digest: &[u8; 32], operator: &Operator, host: &P256SecretKey) -> Vec<u8> {
-    let head = operator.inception.digest;
-    let signer_digest: [u8; 32] = Sha256::new()
-        .chain_update(b"SCP-CONTEXT-RECORD-SIG-V1:")
-        .chain_update(node_list_digest)
-        .chain_update(operator.id.as_bytes())
-        .chain_update(point(host))
-        .chain_update(head)
-        .finalize()
-        .into();
-    let mut sig = operator.id.as_bytes().to_vec();
-    sig.extend_from_slice(&point(host));
-    sig.extend_from_slice(&head);
-    sig.extend_from_slice(&sign(host, &signer_digest));
-    sig
+    /// `operator ‖ host_key_id ‖ key_state_head ‖` the signature field of
+    /// `host`'s key over the whole preimage of `signer_digest` under `Host`
+    /// (`05-contexts.md` §5.16.5 "Record signature"), where that preimage is
+    /// `"SCP-CONTEXT-RECORD-SIG-V1:" ‖ node_list_digest ‖ operator ‖
+    /// host_key_id ‖ key_state_head`, the layout
+    /// `scp_protocol::context::chain` writes.
+    fn record_sig(&self, node_list_digest: &[u8; 32], operator: &Operator, host: u8) -> Vec<u8> {
+        let head = operator.inception.digest;
+        let host_key_id = key_id(host).unwrap();
+        let mut preimage = b"SCP-CONTEXT-RECORD-SIG-V1:".to_vec();
+        preimage.extend_from_slice(node_list_digest);
+        preimage.extend_from_slice(operator.id.as_bytes());
+        preimage.extend_from_slice(&host_key_id);
+        preimage.extend_from_slice(&head);
+        let mut sig = operator.id.as_bytes().to_vec();
+        sig.extend_from_slice(&host_key_id);
+        sig.extend_from_slice(&head);
+        sig.extend_from_slice(
+            self.signatures
+                .sign(host, SignatureContext::Host, &preimage)
+                .as_bytes(),
+        );
+        sig
+    }
 }
 
 /// Two operators, A with five host pairs and B with one, a context over
@@ -1717,14 +1771,15 @@ fn raw_node_list(genesis_hash: [u8; 32], value: &[u8]) -> ([u8; 32], Vec<u8>) {
     )
 }
 
-/// N5: `n` of 0 and of 17.
+/// N5: `n` of 0 and of `MAX_OPERATORS` + 1 (9).
 #[tokio::test]
-async fn nls_refuses_an_operator_count_outside_one_to_sixteen_with_4040() {
+async fn nls_refuses_an_operator_count_outside_one_to_max_operators_with_4040() {
     let node = Direct::new(terms(QuotaLimits::UNBOUNDED));
-    for n in [0u32, 17] {
+    let over = u32::try_from(MAX_OPERATORS + 1).unwrap();
+    for n in [0u32, over] {
         let mut value = 1u32.to_be_bytes().to_vec();
         value.extend_from_slice(&n.to_be_bytes());
-        value.extend_from_slice(&vec![0x11; 32 * 18]);
+        value.extend_from_slice(&vec![0x11; 32 * (MAX_OPERATORS + 2)]);
         let (routing, frame) = raw_node_list([0x21; 32], &value);
         assert_eq!(
             node.retain(routing, frame).await,
@@ -1796,7 +1851,10 @@ async fn nls_refuses_an_unlisted_or_repeated_assignment_operator_with_4040() {
         ],
     );
     let mut twice = both;
-    twice.copy_within(at_assignment..at_assignment + 32, at_assignment + 202);
+    twice.copy_within(
+        at_assignment..at_assignment + 32,
+        at_assignment + HOST_ASSIGNMENT_LEN,
+    );
     world.assert_refused(twice).await;
 }
 
@@ -1809,7 +1867,7 @@ async fn nls_refuses_an_assignment_whose_signature_fails_with_4040() {
         operator: &world.a,
         host: 0,
     };
-    let forged = world.context.assignment(&signer, &world.a.root);
+    let forged = world.context.assignment(&signer, world.a.root);
     world
         .assert_refused(world.context.signed(1, URL, vec![forged], &[signer]))
         .await;
@@ -1853,12 +1911,15 @@ async fn nls_refuses_an_assignment_of_an_operator_with_no_held_log_with_4040() {
 }
 
 /// Offset of the signature inside a one-signer record's one record
-/// signature: the last 64 bytes of the frame.
+/// signature field: the last 4,732 bytes of the frame, `BE16(len) ‖
+/// signature ‖ zero fill` (`09-security-model.md` §9.5).
 const fn first_signature_at(frame: &[u8]) -> usize {
-    frame.len() - 64
+    frame.len() - SCP_SIGNATURE_BYTES
 }
 
-/// N11: a record signature whose signature does not verify.
+/// N11: a record signature whose signature does not verify: one byte of
+/// its ML-DSA-87 part flipped, past the field's length prefix, so the field
+/// still decodes.
 #[tokio::test]
 async fn nls_refuses_a_record_sig_that_does_not_verify_with_4040() {
     let world = NodeListWorld::new().await;
@@ -1881,7 +1942,7 @@ async fn nls_refuses_a_record_sig_whose_host_key_no_assignment_names_with_4040()
         operator: &world.a,
         host: 0,
     };
-    let assignment = world.context.assignment(&a, &world.a.active);
+    let assignment = world.context.assignment(&a, world.a.active);
     let b = Signer {
         operator: &world.b,
         host: 0,
@@ -1900,7 +1961,7 @@ async fn nls_refuses_a_record_with_no_record_sig_with_4040() {
             operator: &world.a,
             host: 0,
         },
-        &world.a.active,
+        world.a.active,
     );
     world
         .assert_refused(world.context.signed(1, URL, vec![assignment], &[]))
@@ -1915,10 +1976,7 @@ async fn nls_refuses_a_record_whose_host_key_is_superseded_at_the_head_with_4040
     assert_eq!(
         world
             .node
-            .retain(
-                world.a.did_routing(),
-                world.a.supersede_host_frame(0, &key(0xE0))
-            )
+            .retain(world.a.did_routing(), world.a.supersede_host_frame(0, 0xE0))
             .await,
         Reply::Ok
     );
@@ -2085,10 +2143,7 @@ async fn nls_drops_a_superseded_host_keys_branch_at_the_next_write() {
     assert_eq!(
         world
             .node
-            .retain(
-                world.a.did_routing(),
-                world.a.supersede_host_frame(0, &key(0xE0))
-            )
+            .retain(world.a.did_routing(), world.a.supersede_host_frame(0, 0xE0))
             .await,
         Reply::Ok
     );
@@ -2203,7 +2258,7 @@ impl ThreeOperators {
             .iter()
             .map(|at| {
                 self.context
-                    .assignment(&self.signer(*at), &self.ops[*at].active)
+                    .assignment(&self.signer(*at), self.ops[*at].active)
             })
             .collect();
         let signers: Vec<Signer<'_>> = signing.iter().map(|at| self.signer(*at)).collect();
@@ -2310,14 +2365,8 @@ async fn nls_bound_never_evicts_a_held_branch_on_a_forked_log() {
         node.retain(a.did_routing(), a.inception_frame()).await,
         Reply::Ok
     );
-    let unrelated = entry(
-        point(&key(0xE5)),
-        EntryRole::Host {
-            wrap_key: point(&key(0xE6)),
-        },
-    );
-    let (c1, _) = a.extend_frame(&[unrelated]);
-    let (c2, c2_head) = a.extend_frame(&(1..5).map(|at| a.host_entry(at)).collect::<Vec<_>>());
+    let (c1, _) = a.extend_frame(&[(0xE5, 0xE6)]);
+    let (c2, c2_head) = a.extend_frame(&a.hosts[1..5]);
     for fork in [c1, c2] {
         assert_eq!(node.retain(a.did_routing(), fork).await, Reply::Ok);
     }
@@ -2325,13 +2374,10 @@ async fn nls_bound_never_evicts_a_held_branch_on_a_forked_log() {
     // C2, so their assignments are at C2's head.
     let record = |sequence: u64, host: usize| {
         let signer = Signer { operator: &a, host };
-        let mut assignment = context.assignment(&signer, &a.active);
+        let mut assignment = context.assignment(&signer, a.active);
         if host > 0 {
             assignment.key_state_head = c2_head;
-            assignment.signature = sign(
-                &a.active,
-                &assignment.assignment_digest(&context.genesis_hash()),
-            );
+            assignment.signature = context.sign_assignment(&assignment, a.active);
         }
         context.signed(sequence, URL, vec![assignment], &[signer])
     };
@@ -2481,7 +2527,7 @@ async fn nls_refuses_an_unsigned_or_unassigned_frame_before_reading_a_log() {
         operator: &world.a,
         host: 0,
     };
-    let assignment = world.context.assignment(&a, &world.a.active);
+    let assignment = world.context.assignment(&a, world.a.active);
     let unsigned = world.context.signed(1, URL, vec![assignment], &[]);
     let unassigned = world.context.signed(1, URL, Vec::new(), &[a]);
     for frame in [unsigned, unassigned] {
@@ -2529,10 +2575,7 @@ async fn nls_refusal_names_why_the_selection_drops_the_record() {
     assert_eq!(
         world
             .node
-            .retain(
-                world.b.did_routing(),
-                world.b.supersede_host_frame(0, &key(0xE0))
-            )
+            .retain(world.b.did_routing(), world.b.supersede_host_frame(0, 0xE0))
             .await,
         Reply::Ok
     );
@@ -2726,17 +2769,18 @@ async fn nls_a_record_kept_through_two_branches_loses_one_and_stays() {
     assert_eq!(node.mark(&a_only).await, 1);
 }
 
-/// G2: a frame carrying sixteen forged assignments, one per operator of a
-/// sixteen-operator context whose logs the node holds, is refused with
-/// `4040` after exactly one key-event log read: the node loads each
-/// assignment's operator log only as it checks that assignment, and the
+/// G2: a frame carrying `MAX_OPERATORS` (8) forged assignments, one per
+/// operator of an eight-operator context whose logs the node holds, is
+/// refused with `4040` after exactly one key-event log read: the node loads
+/// each assignment's operator log only as it checks that assignment, and the
 /// first check fails.
 ///
 /// Mutant (run, then restored): every operator's log loaded before any
-/// assignment is checked, so the store counts sixteen reads.
+/// assignment is checked, so the store counts eight reads.
 #[tokio::test]
-async fn nls_refuses_sixteen_forged_assignments_after_one_log_read() {
-    let operators: Vec<Operator> = (0u8..16)
+async fn nls_refuses_max_operators_forged_assignments_after_one_log_read() {
+    let count = u8::try_from(MAX_OPERATORS).unwrap();
+    let operators: Vec<Operator> = (0..count)
         .map(|at| Operator::new(0x08 + 5 * at, 1))
         .collect();
     let refs: Vec<&Operator> = operators.iter().collect();
@@ -2755,10 +2799,10 @@ async fn nls_refuses_sixteen_forged_assignments_after_one_log_read() {
         );
     }
     let restarted = node.restarted();
-    let forger = key(0xF0);
+    let forger = 0xF0;
     let assignments = operators
         .iter()
-        .map(|operator| context.assignment(&Signer { operator, host: 0 }, &forger))
+        .map(|operator| context.assignment(&Signer { operator, host: 0 }, forger))
         .collect();
     let frame = context.signed(
         1,
@@ -2845,10 +2889,7 @@ async fn nls_refuses_copies_counting_a_rotated_signer() {
     assert_eq!(
         world
             .node
-            .retain(
-                rotated.did_routing(),
-                rotated.supersede_host_frame(0, &key(0xE1))
-            )
+            .retain(rotated.did_routing(), rotated.supersede_host_frame(0, 0xE1))
             .await,
         Reply::Ok
     );
@@ -2958,19 +2999,16 @@ async fn nls_refuses_copied_honest_and_forged_assignments_after_one_log_read() {
         );
     }
     let restarted = node.restarted();
-    let forger_assigning = key(0xF0);
-    let forger_hosts = [key(0xF1), key(0xF2)];
+    let forger_assigning = 0xF0;
+    let forger_hosts = [0xF1, 0xF2];
     let mut assignments: Vec<HostAssignment> = operators[..2]
         .iter()
-        .map(|operator| context.assignment(&Signer { operator, host: 0 }, &operator.active))
+        .map(|operator| context.assignment(&Signer { operator, host: 0 }, operator.active))
         .collect();
     for (operator, host) in operators[2..].iter().zip(&forger_hosts) {
-        let mut forged = context.assignment(&Signer { operator, host: 0 }, &forger_assigning);
-        forged.host_key = CompressedPoint::from(&host.public_key());
-        forged.signature = sign(
-            &forger_assigning,
-            &forged.assignment_digest(&context.genesis_hash()),
-        );
+        let mut forged = context.assignment(&Signer { operator, host: 0 }, forger_assigning);
+        forged.host_key_id = key_id(*host).unwrap();
+        forged.signature = context.sign_assignment(&forged, forger_assigning);
         assignments.push(forged);
     }
     let unsigned = frame_with_sigs(&context, 1, assignments.clone(), Vec::new());
@@ -2980,7 +3018,7 @@ async fn nls_refuses_copied_honest_and_forged_assignments_after_one_log_read() {
     let sigs = operators[2..]
         .iter()
         .zip(&forger_hosts)
-        .map(|(operator, host)| record_sig(&digest, operator, host))
+        .map(|(operator, host)| context.record_sig(&digest, operator, *host))
         .collect();
     let frame = frame_with_sigs(&context, 1, assignments, sigs);
     let before = counting.reads();

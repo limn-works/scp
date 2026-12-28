@@ -3,7 +3,7 @@
 //! One SQLite file, opened with no key statement, holds two tables:
 //!
 //! ```text
-//! wraps(state_key_seq PRIMARY KEY, enc (65), ct (48))
+//! wraps(state_key_seq PRIMARY KEY, wrap (6,445))
 //! objects(state_key_seq, object_kind, object_id (32), nonce (12), ciphertext,
 //!         PRIMARY KEY(state_key_seq, object_kind, object_id))
 //! ```
@@ -95,11 +95,8 @@ const META_NAME: &[u8] = b"meta";
 /// that would make the count reach 2^32 is refused.
 pub const WRITE_BOUND: u64 = (1 << 32) - 1;
 
-/// Length of a storage key wrap's `enc`, bytes.
-const WRAP_ENC_LEN: usize = 65;
-
-/// Length of a storage key wrap's `ct`, bytes.
-const WRAP_CT_LEN: usize = scp_protocol::context::state_wrap::WRAP_CT_LEN;
+/// Length of a storage key wrap, `storage_key_seal ‖ signature`, bytes.
+const WRAP_LEN: usize = scp_protocol::context::state_wrap::STORAGE_KEY_WRAP_LEN;
 
 /// AES-256-GCM nonce length, bytes.
 const NONCE_LEN: usize = 12;
@@ -161,13 +158,17 @@ impl std::fmt::Debug for StorageKey {
     }
 }
 
-/// A storage key wrap as the store keeps it: the HPKE `enc` and `ct`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct StoredWrap {
-    /// The HPKE `enc`, a 65-byte uncompressed P-256 point.
-    pub(super) enc: [u8; WRAP_ENC_LEN],
-    /// The sealed storage key and its tag.
-    pub(super) ct: [u8; WRAP_CT_LEN],
+/// A storage key wrap as the store keeps it: the 6,445 bytes of
+/// `storage_key_seal ‖ signature` (`05-contexts.md` §5.16.2 item 8), which
+/// this module neither decodes nor opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StoredWrap(pub(super) Box<[u8; WRAP_LEN]>);
+
+impl StoredWrap {
+    /// The wrap's bytes.
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
 }
 
 /// The kind of a stored object, its one-byte `object_kind`.
@@ -338,8 +339,10 @@ pub enum ContextStoreError {
     #[error("host custody: {0}")]
     Custody(#[source] ContextError),
 
-    /// Host custody reported a public key that is not a valid P-256 point.
-    #[error("host custody reported an invalid host wrapping key")]
+    /// Host custody reported a host wrapping key that is not a valid
+    /// MLKEM1024-P384 key, or a host key that is not a valid composite key
+    /// (`09-security-model.md` §9.5).
+    #[error("host custody reported an invalid host key or host wrapping key")]
     InvalidCustodyKey,
 
     /// The HPKE seal of a new wrap failed.
@@ -352,8 +355,8 @@ pub enum ContextStoreError {
         source: HpkeError,
     },
 
-    /// A wrap did not open through custody in Auth mode with the host
-    /// wrapping key as sender: on open, the wrap of the highest
+    /// A wrap's host-key signature did not verify, or its seal did not open
+    /// through the host custody's `decapsulate`: on open, the wrap of the highest
     /// `state_key_seq`, after which the store deleted nothing and tried no
     /// lower `state_key_seq`; on create or rotate, the new wrap, which the
     /// store then did not keep.
@@ -377,7 +380,7 @@ pub enum ContextStoreError {
         object_id: [u8; 32],
     },
 
-    /// The highest wrap's `enc` or `ct` column has the wrong length.
+    /// The highest wrap's column is not 6,445 bytes.
     #[error("storage key wrap of state_key_seq {state_key_seq} is malformed: {detail}")]
     MalformedWrap {
         /// The wrap's `state_key_seq`.
@@ -794,8 +797,7 @@ impl SealedStore {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS wraps (\
                 state_key_seq INTEGER PRIMARY KEY, \
-                enc BLOB NOT NULL, \
-                ct BLOB NOT NULL\
+                wrap BLOB NOT NULL\
              );\
              CREATE TABLE IF NOT EXISTS objects (\
                 state_key_seq INTEGER NOT NULL, \
@@ -818,30 +820,25 @@ impl SealedStore {
 
     /// The highest stored `state_key_seq` and its wrap.
     fn highest_wrap(conn: &Connection) -> Result<Option<(u64, StoredWrap)>, ContextStoreError> {
-        let row: Option<(u64, Vec<u8>, Vec<u8>)> = conn
+        let row: Option<(u64, Vec<u8>)> = conn
             .query_row(
-                "SELECT state_key_seq, enc, ct FROM wraps ORDER BY state_key_seq DESC LIMIT 1",
+                "SELECT state_key_seq, wrap FROM wraps ORDER BY state_key_seq DESC LIMIT 1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(sql("read highest wrap"))?;
-        let Some((state_key_seq, enc, ct)) = row else {
+        let Some((state_key_seq, wrap)) = row else {
             return Ok(None);
         };
-        let malformed = |detail| ContextStoreError::MalformedWrap {
-            state_key_seq,
-            detail,
-        };
-        let enc = enc
-            .as_slice()
-            .try_into()
-            .map_err(|_| malformed("wrap enc is not 65 bytes"))?;
-        let ct = ct
-            .as_slice()
-            .try_into()
-            .map_err(|_| malformed("wrap ct is not 48 bytes"))?;
-        Ok(Some((state_key_seq, StoredWrap { enc, ct })))
+        let wrap: Box<[u8; WRAP_LEN]> =
+            wrap.into_boxed_slice()
+                .try_into()
+                .map_err(|_| ContextStoreError::MalformedWrap {
+                    state_key_seq,
+                    detail: "wrap is not 6,445 bytes",
+                })?;
+        Ok(Some((state_key_seq, StoredWrap(wrap))))
     }
 
     /// Truncates the write-ahead log, so no earlier page image of a deleted
@@ -976,7 +973,7 @@ impl SealedStore {
         file: EmptyStoreFile,
         genesis_hash: [u8; 32],
         storage_key: StorageKey,
-        wrap: StoredWrap,
+        wrap: &StoredWrap,
     ) -> Result<Self, ContextStoreError> {
         let mut store = Self {
             conn: file.conn,
@@ -992,8 +989,8 @@ impl SealedStore {
         store.in_transaction("begin create", "commit create", |tx| {
             changes(
                 tx,
-                "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (0, ?1, ?2)",
-                params![wrap.enc.as_slice(), wrap.ct.as_slice()],
+                "INSERT INTO wraps (state_key_seq, wrap) VALUES (0, ?1)",
+                params![wrap.as_bytes()],
             )
             .map_err(sql("insert wrap"))?;
             Self::insert_row(tx, 0, META_KIND, &meta_row)
@@ -1010,8 +1007,8 @@ impl SealedStore {
     ///
     /// [`ContextStoreError::StoreInUse`] when the file is open as a store
     /// elsewhere, [`ContextStoreError::NoStorageKeyWrap`] when the file holds
-    /// no wrap, [`ContextStoreError::MalformedWrap`] when the wrap's columns
-    /// have the wrong length, and the connection and `SQLite` errors.
+    /// no wrap, [`ContextStoreError::MalformedWrap`] when the wrap's column
+    /// has the wrong length, and the connection and `SQLite` errors.
     pub(super) fn open_file(
         fence: &ConnectionFence,
         path: &Path,
@@ -1411,9 +1408,9 @@ impl SealedStore {
     pub(super) fn rotate(
         &mut self,
         new_key: StorageKey,
-        new_wrap: StoredWrap,
+        new_wrap: &StoredWrap,
     ) -> Result<FreshStorageKey, ContextStoreError> {
-        let resealed = self.reseal_under(new_key, &new_wrap)?;
+        let resealed = self.reseal_under(new_key, new_wrap)?;
         self.adopt(resealed);
         self.delete_other_seqs()
             .map_err(|source| ContextStoreError::OldSeqNotDeleted {
@@ -1472,8 +1469,8 @@ impl SealedStore {
             Self::insert_row(tx, new_seq, META_KIND, &meta_row)?;
             changes(
                 tx,
-                "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (?1, ?2, ?3)",
-                params![new_seq, new_wrap.enc.as_slice(), new_wrap.ct.as_slice()],
+                "INSERT INTO wraps (state_key_seq, wrap) VALUES (?1, ?2)",
+                params![new_seq, new_wrap.as_bytes()],
             )
             .map_err(sql("insert wrap"))?;
             Ok(new_index)

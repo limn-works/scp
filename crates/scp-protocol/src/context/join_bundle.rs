@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! add_entry              = chain_entry ‖ BE32(len(item)) ‖ item
-//! founding_confirmations = BE32(c) ‖ c × founding_confirmation (160)
+//! founding_confirmations = BE32(c) ‖ c × founding_confirmation (4,828)
 //! contested_branches     = per Contested position, ascending:
 //!                          BE32(len(id)) ‖ id ‖ BE32(b) ‖ b × (BE32(f) ‖ f × (BE32(len) ‖ frame))
 //! checkpoint_leaves[i]   = BE32(len(leaf)) ‖ leaf ‖ proof
@@ -100,7 +100,7 @@ pub enum JoinBundleError {
     #[error("baseline: {0}")]
     Baseline(BaselineError),
     /// `join_key_seal` is not `JOIN_KEY_GRANT_LEN` bytes.
-    #[error("join_key_seal is {0} bytes, not 113")]
+    #[error("join_key_seal is {0} bytes, not 1,713")]
     JoinKeySealLength(usize),
     /// More than `MAX_OPERATORS` founding confirmations.
     #[error("{0} founding confirmations exceed MAX_OPERATORS")]
@@ -117,6 +117,10 @@ pub enum JoinBundleError {
     /// Bytes follow the last founding confirmation.
     #[error("{0} bytes follow the founding confirmations")]
     FoundingTrailingBytes(usize),
+    /// A founding confirmation's signature field breaks a rule of
+    /// `09-security-model.md` §9.5 "The signature field".
+    #[error("founding confirmation: {0}")]
+    FoundingConfirmation(super::head_route::HeadRouteError),
     /// A checkpoint leaf ends inside `BE32(len(leaf))`, the leaf or its
     /// proof.
     #[error("a checkpoint leaf ends before its proof does")]
@@ -284,9 +288,9 @@ impl FoundingConfirmations {
                 .take(FOUNDING_CONFIRMATION_LEN)
                 .ok_or(JoinBundleError::FoundingTruncated)?;
             // `take` returned exactly the confirmation's length, so the
-            // codec's one refusal cannot occur.
-            let confirmation = FoundingConfirmation::decode(raw)
-                .map_err(|_| JoinBundleError::FoundingTruncated)?;
+            // codec refuses only a malformed signature field.
+            let confirmation =
+                FoundingConfirmation::decode(raw).map_err(JoinBundleError::FoundingConfirmation)?;
             if let Some(last) = confirmations.last() {
                 match last
                     .operator
@@ -428,7 +432,8 @@ pub struct InvitationBundleConfig {
     pub add_entry: Vec<u8>,
     /// `baseline_body ‖ BE32(k) ‖ k × record_sig` (§5.16.6).
     pub baseline: Vec<u8>,
-    /// `enc (65) ‖ ct (48)`: the join-time key sealed to the joiner.
+    /// `enc (1,665) ‖ ct (48)`, 1,713 bytes: the join-time key sealed to the
+    /// joiner.
     pub join_key_seal: Vec<u8>,
     /// The founding confirmations the context holds when `p_add` exceeds
     /// 2, none otherwise.
@@ -606,7 +611,7 @@ impl InvitationBundle {
         &self.baseline
     }
 
-    /// The join-time key sealed to the joiner, `enc (65) ‖ ct (48)`.
+    /// The join-time key sealed to the joiner, `enc (1,665) ‖ ct (48)`.
     #[must_use]
     pub const fn join_key_seal(&self) -> &[u8; JOIN_KEY_GRANT_LEN] {
         &self.join_key_seal

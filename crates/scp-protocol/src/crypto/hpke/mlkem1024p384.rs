@@ -314,6 +314,82 @@ pub fn accept_public_key(
     Ok(key)
 }
 
+/// `#[serde(with = ...)]` for a field holding a [`MlKem1024P384PublicKey`].
+///
+/// The field is the 1,665 raw bytes through `serde_bytes` (a binary string in
+/// `MessagePack`). Decoding runs §9.5 key validation, so a field of any other
+/// length, a failing ML-KEM-1024 modulus check or an invalid P-384 point is
+/// refused at the decoder.
+pub mod serde_public_key {
+    use super::MlKem1024P384PublicKey;
+
+    /// Writes the 1,665-byte encoding.
+    ///
+    /// # Errors
+    ///
+    /// The serializer's own error.
+    pub fn serialize<S: serde::Serializer>(
+        key: &MlKem1024P384PublicKey,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serde_bytes::serialize(key.as_bytes().as_slice(), serializer)
+    }
+
+    /// Reads and validates a 1,665-byte public key.
+    ///
+    /// # Errors
+    ///
+    /// A custom error naming the length read when §9.5 validation fails.
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<MlKem1024P384PublicKey, D::Error> {
+        let bytes: serde_bytes::ByteBuf = serde_bytes::deserialize(deserializer)?;
+        MlKem1024P384PublicKey::from_bytes(&bytes).map_err(|e| {
+            serde::de::Error::custom(format!(
+                "expected a 1,665-byte MLKEM1024-P384 public key, got {} bytes: {e}",
+                bytes.len()
+            ))
+        })
+    }
+}
+
+/// `#[serde(with = ...)]` for a field holding a [`MlKem1024P384Enc`].
+///
+/// The field is the 1,665 raw bytes through `serde_bytes`. Decoding checks the length and the
+/// P-384 part (§9.5), so a malformed `enc` never reaches a decapsulation.
+pub mod serde_enc {
+    use super::MlKem1024P384Enc;
+
+    /// Writes the 1,665-byte `enc`.
+    ///
+    /// # Errors
+    ///
+    /// The serializer's own error.
+    pub fn serialize<S: serde::Serializer>(
+        enc: &MlKem1024P384Enc,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serde_bytes::serialize(enc.as_bytes().as_slice(), serializer)
+    }
+
+    /// Reads and checks a 1,665-byte `enc`.
+    ///
+    /// # Errors
+    ///
+    /// A custom error naming the length read when §9.5 validation fails.
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<MlKem1024P384Enc, D::Error> {
+        let bytes: serde_bytes::ByteBuf = serde_bytes::deserialize(deserializer)?;
+        MlKem1024P384Enc::from_bytes(&bytes).map_err(|e| {
+            serde::de::Error::custom(format!(
+                "expected a 1,665-byte MLKEM1024-P384 enc, got {} bytes: {e}",
+                bytes.len()
+            ))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use scp_crypto::mlkem1024p384::KemError;

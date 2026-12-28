@@ -11,7 +11,8 @@
 
 #![cfg(feature = "testing")]
 
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::SignatureContext;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::DID;
 use scp_protocol::context::HeldGenesis;
 use scp_protocol::context::first_seen::FirstSeenSet;
@@ -48,7 +49,9 @@ fn outside_code_verifies_a_record_and_holds_its_values() -> TestResult {
         created_at_secs: 1_700_000_000,
         nonce: [0x4e; 32],
     })?;
-    let signature = sign_prehash_rfc6979(&test_kel::key(0x41), &unsigned.genesis_hash())?;
+    let signature = ScpSignature::from_composite(
+        &test_kel::key(0x41)?.sign(&unsigned.signed_preimage(), SignatureContext::Active)?,
+    )?;
     let bytes = unsigned
         .into_record(vec![signature], None)?
         .encode()
@@ -97,7 +100,9 @@ fn outside_test_code_holds_a_fixture_record_as_verified() -> TestResult {
         created_at_secs: 1_700_000_000,
         nonce: [0x4f; 32],
     })?;
-    let signature = sign_prehash_rfc6979(&test_kel::key(0x51), &unsigned.genesis_hash())?;
+    let signature = ScpSignature::from_composite(
+        &test_kel::key(0x51)?.sign(&unsigned.signed_preimage(), SignatureContext::Active)?,
+    )?;
     let record = unsigned.into_record(vec![signature], None)?;
     let hash = record.genesis_hash();
     let decoded = GenesisRecord::decode(record.encode(), record.params().clone())?;

@@ -1,37 +1,40 @@
 //! Fork rank, set resolution and the accepted-chain holder
 //! (`09-security-model.md` §9.7.4.2 R6, R7, R9) over chains that fork from
-//! Vector 41, each suffix signed here.
+//! the harness's F1 inception, each suffix signed here.
 //!
 //! These tests sit in the crate because the retention tests drive
 //! `RetentionSet` and the holder with bounds small enough to reach, which
-//! only the crate can construct. They compile the integration tests' spec 25 fixtures by path.
+//! only the crate can construct. They compile the integration tests' chain
+//! support by path.
 //!
 //! Every expected rank and resolution is the test's own model of R6, read
 //! from the kinds of the events a test built: a suffix ranks by its first
 //! `CommitmentRollover` or `RootRecovery` past the fork, rank 1 for a
 //! rollover or a `{CoSigns}` recovery (both carry a standing-root group),
 //! rank 2 for a `{Lost}` recovery, and rank 3 where it holds none.
+//!
+//! A reveal signs with SLH-DSA-SHA2-192s, which takes seconds in a debug
+//! build, so each test builds its keys once, keeps every unit it signed by
+//! the digest of the fields it signed, and each generated case holds at
+//! most two reveals.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use proptest::prelude::*;
-use scp_did::KeyCondition;
+use proptest::test_runner::{Config, TestRunner};
 
 use self::chain_support::{
-    Base, Error, Key, Recovery, Ring, Wire, fixes, group, key_state_on, rotated, sha256, signed,
-    unit, unit_of, v41, v41_next, v41_v54, v41_v55, v42,
+    Base, Error, Fixture, Recovery, Ring, Wire, f1, f2, fixes, inception, key_state_on,
+    rollover_on, root_group, rotated, sha256, sign_inception, sign_on,
 };
-use self::fixtures::{
-    TestResult, V41_DIGEST, V42_AUTHENTICATOR_DATA, V54_DIGEST, V55_DIGEST, v41_snapshot,
-};
+use self::fixtures::TestResult;
 use super::holder::{AcceptedChainHolder, HoldError, HoldOutcome};
 use super::{
     Admission, ChainPairing, Divergence, ForkRank, Rerank, ResolveError, SetResolution, TieClass,
     UnrelatedChains, pair_chains, resolve_set,
 };
-use crate::{
-    AssertionSignature, CommitmentRolloverFields, EntryVerdict, EventPreimage, IndexedSignature,
-    KeyStateSnapshot, SignatureForm, SignerGroupRole, StandingRootSigning, ValidatedChain,
-    key_event_challenge, validate_entry,
-};
+use crate::{EntryVerdict, EventPreimage, StandingRootSigning, ValidatedChain, validate_entry};
 
 #[expect(
     dead_code,
@@ -47,17 +50,26 @@ mod fixtures;
 #[path = "../../tests/kel/chain_support.rs"]
 mod chain_support;
 
-/// The kind of one event a test builds past Vector 41.
+/// The proptest cases each generated property runs. A case signs at most
+/// two SLH-DSA reveals.
+const CASES: u32 = 16;
+
+/// The reveals one generated case may hold.
+const REVEAL_BUDGET: usize = 2;
+
+/// The kind of one event a test builds past the inception.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// A `KeyState` signed by the standing root, changing the interval.
+    /// A `KeyState` signed by the standing root, rotating `#active`.
     KeyState,
-    /// A `CommitmentRollover` revealing the standing commitment, signed by
-    /// the standing root.
+    /// A `CommitmentRollover` revealing the standing commitment's first
+    /// member, signed by the standing root.
     Reveal,
-    /// A `RootRecovery{CoSigns}` revealing the standing commitment.
+    /// A `RootRecovery{CoSigns}` revealing the standing commitment's first
+    /// member.
     CoSigns,
-    /// A `RootRecovery{Lost}` revealing the standing commitment.
+    /// A `RootRecovery{Lost}` revealing the standing commitment's first
+    /// member.
     Lost,
 }
 
@@ -72,6 +84,20 @@ impl Kind {
     }
 }
 
+/// Turns every reveal of `kinds` past `budget` reveals into a `KeyState`,
+/// spending `budget` on the reveals it keeps.
+fn bound_reveals(kinds: &mut [Kind], budget: &mut usize) {
+    for kind in kinds {
+        if kind.rank().is_some() {
+            if *budget == 0 {
+                *kind = Kind::KeyState;
+            } else {
+                *budget -= 1;
+            }
+        }
+    }
+}
+
 /// The model's tie class: R7's mapping, written here.
 const fn model_class(rank: ForkRank) -> TieClass {
     match rank {
@@ -81,131 +107,133 @@ const fn model_class(rank: ForkRank) -> TieClass {
     }
 }
 
-/// The keys these tests sign with: the fixtures' ring and every key a
-/// label names.
+/// The keys one test signs with: the F1 fixture, its inception validated
+/// once, every key a label names, and every unit signed so far by the
+/// digest of its fields. Signing is hedged (§9.5), so the cache gives one
+/// event one unit wherever a test builds it twice.
 struct Keys {
-    ring: Ring,
-    labelled: Vec<Key>,
+    fixture: Fixture,
+    inception: ValidatedChain,
+    labels: HashMap<String, [u8; 32]>,
+    units: HashMap<[u8; 32], Vec<u8>>,
 }
 
 impl Keys {
     fn new() -> Result<Self, Error> {
+        let fixture = f1()?;
+        let inception = chain_of(&fixture.base)?;
         Ok(Self {
-            ring: Ring::new()?,
-            labelled: Vec::new(),
+            fixture,
+            inception,
+            labels: HashMap::new(),
+            units: HashMap::new(),
         })
     }
 
-    /// The point of the key `SHA-256(label)`, which this set then signs
-    /// with.
-    fn point(&mut self, label: &str) -> [u8; 33] {
-        let key = Key::labelled(label);
-        let point = key.point;
-        if self.key(&point).is_none() {
-            self.labelled.push(key);
-        }
-        point
+    const fn ring(&self) -> &Ring {
+        &self.fixture.ring
     }
 
-    fn key(&self, point: &[u8; 33]) -> Option<&Key> {
-        self.ring
-            .key(point)
-            .or_else(|| self.labelled.iter().find(|key| key.point == *point))
+    /// The identifier F1's inception derives.
+    const fn identifier(&self) -> scp_did::Identifier {
+        self.fixture.base.identifier
     }
 
-    /// A unit over `preimage`, each slot signed by the key it names past
-    /// `base`'s head: the revealed key for a reveal index, field 9's member
-    /// for a replacement-root index, the standing root's otherwise.
-    fn sign(&self, base: &Base, preimage: &EventPreimage) -> Result<Vec<u8>, Error> {
-        let roles = preimage.signer_group_roles().unwrap_or(&[]);
-        let installed: &[[u8; 33]] = preimage
-            .installed_root_set
-            .as_ref()
-            .map_or(&[], |root| root.members.as_slice());
-        let mut slots = Vec::new();
-        for (group, role) in preimage.signer_groups.iter().zip(roles) {
-            for (position, index) in group.indices.iter().enumerate() {
-                let point = match role {
-                    SignerGroupRole::Reveal => preimage.revealed_keys.get(position),
-                    SignerGroupRole::ReplacementRoot => installed.get(usize::from(*index)),
-                    SignerGroupRole::Root | SignerGroupRole::StandingRoot => {
-                        base.root.get(usize::from(*index))
-                    }
-                };
-                slots.push(point.and_then(|point| self.key(point)));
-            }
+    /// The inception's digest.
+    const fn inception_head(&self) -> [u8; 32] {
+        self.fixture.base.head
+    }
+
+    /// The `key_id` of the composite key `SHA-256(label)` seeds, which the
+    /// ring then signs with.
+    fn composite(&mut self, label: &str) -> Result<[u8; 32], Error> {
+        let name = format!("composite:{label}");
+        if let Some(key_id) = self.labels.get(&name) {
+            return Ok(*key_id);
         }
-        unit(&Wire::of(preimage).fields(), &slots)
+        let key_id = self.fixture.ring.composite(label)?;
+        self.labels.insert(name, key_id);
+        Ok(key_id)
+    }
+
+    /// The `key_id` of the SLH-DSA key `SHA-256(label)` seeds.
+    fn recovery(&mut self, label: &str) -> Result<[u8; 32], Error> {
+        let name = format!("recovery:{label}");
+        if let Some(key_id) = self.labels.get(&name) {
+            return Ok(*key_id);
+        }
+        let key_id = self.fixture.ring.recovery(label)?;
+        self.labels.insert(name, key_id);
+        Ok(key_id)
+    }
+
+    /// The unit over `preimage`, each slot signed by the key it names past
+    /// `base`'s head, signed once per distinct field bytes.
+    fn sign(&mut self, base: &Base, preimage: &EventPreimage) -> Result<Vec<u8>, Error> {
+        let digest = sha256(&[&Wire::of(preimage).fields()]);
+        if let Some(unit) = self.units.get(&digest) {
+            return Ok(unit.clone());
+        }
+        let unit = sign_on(self.ring(), base, preimage)?;
+        self.units.insert(digest, unit.clone());
+        Ok(unit)
     }
 }
 
-/// A chain under construction past Vector 41, with the model's view of it:
-/// each event's kind and identity, and each position's digest as computed
-/// here.
+/// A chain under construction past the inception, with the model's view of
+/// it: each event's kind and identity, and each position's digest as
+/// computed here.
 #[derive(Clone)]
 struct Branch {
     base: Base,
     chain: ValidatedChain,
-    /// The standing snapshot.
-    snapshot: KeyStateSnapshot,
-    /// The key the standing commitment names.
-    next: [u8; 33],
-    /// The kind of the event at each position past Vector 41.
+    /// The SLH-DSA key the standing commitment's first member names.
+    next: [u8; 32],
+    /// The kind of the event at each position past the inception.
     kinds: Vec<Kind>,
-    /// Who built the event at each position past Vector 41, and where: two
-    /// branches hold one event where they hold one identity.
+    /// Who built the event at each position past the inception, and where:
+    /// two branches hold one event where they hold one identity.
     ids: Vec<(u32, u32)>,
-    /// The head digest at each position, Vector 41's first.
+    /// The head digest at each position, the inception's first.
     digests: Vec<[u8; 32]>,
-    /// The length of the unit at each position, Vector 41's first.
+    /// The length of the unit at each position, the inception's first.
     unit_lens: Vec<u64>,
 }
 
-/// A snapshot naming only the `Current` keys of `snapshot`.
-fn current_only(snapshot: &KeyStateSnapshot) -> KeyStateSnapshot {
-    let mut out = snapshot.clone();
-    out.keys
-        .retain(|entry| entry.condition == KeyCondition::Current);
-    out
-}
-
 impl Branch {
-    /// Vector 41 alone.
-    fn v41() -> Result<Self, Error> {
-        let base = v41()?;
-        let chain = chain_of(&base)?;
+    /// The inception alone.
+    fn inception(keys: &Keys) -> Result<Self, Error> {
+        let base = keys.fixture.base.clone();
         let unit_len = base.units.first().map_or(0, Vec::len);
         Ok(Self {
             digests: vec![base.head],
             unit_lens: vec![u64::try_from(unit_len)?],
-            chain,
+            chain: keys.inception.clone(),
             base,
-            snapshot: v41_snapshot()?,
-            next: v41_next()?,
+            next: *keys
+                .fixture
+                .next
+                .first()
+                .ok_or("F1 commits to a next set")?,
             kinds: Vec::new(),
             ids: Vec::new(),
         })
     }
 
     /// The branch's head digest.
-    fn head(&self) -> [u8; 32] {
+    const fn head(&self) -> [u8; 32] {
         self.base.head
     }
 
-    /// Appends the signed unit over `preimage`, after which `root` stands.
-    fn append(
-        &mut self,
-        preimage: &EventPreimage,
-        unit: Vec<u8>,
-        root: Vec<[u8; 33]>,
-    ) -> TestResult {
+    /// Appends the signed unit over `preimage`.
+    fn append(&mut self, preimage: &EventPreimage, unit: Vec<u8>) -> TestResult {
         self.chain = self
             .chain
             .clone()
             .extend(&unit)
             .map_err(|(_, discarded)| format!("{discarded:?}"))?;
         self.unit_lens.push(u64::try_from(unit.len())?);
-        self.base = self.base.then(&Wire::of(preimage).fields(), unit, root);
+        self.base = self.base.then(preimage, &Wire::of(preimage).fields(), unit);
         self.digests.push(self.base.head);
         assert_eq!(self.chain.head_digest(), self.base.head);
         Ok(())
@@ -216,94 +244,89 @@ impl Branch {
     fn push(&mut self, keys: &mut Keys, kind: Kind, owner: u32) -> TestResult {
         let position = u32::try_from(self.ids.len())? + 1;
         let label = |role: &str| format!("rank-{owner}-{position}-{role}");
-        match kind {
+        let preimage = match kind {
             Kind::KeyState => {
-                let snapshot = rotated(&self.snapshot, &label("active"));
-                let preimage = key_state_on(&self.base, snapshot.clone());
-                let unit = keys.sign(&self.base, &preimage)?;
-                self.append(&preimage, unit, self.base.root.clone())?;
-                self.snapshot = current_only(&snapshot);
+                let active = keys.composite(&label("active"))?;
+                key_state_on(
+                    keys.ring(),
+                    &self.base,
+                    rotated(&self.base.snapshot, active),
+                )?
             }
             Kind::Reveal => {
-                let fresh = keys.point(&label("next"));
-                let preimage = EventPreimage::commitment_rollover(CommitmentRolloverFields {
-                    identifier: self.base.identifier,
-                    sequence: self.base.len(),
-                    predecessor_digest: self.base.head,
-                    reveal_group: group(&[0]),
-                    standing_root_group: group(&[0]),
-                    revealed_keys: vec![self.next],
-                    continuation: fixes(&[fresh], 1),
-                });
-                let unit = keys.sign(&self.base, &preimage)?;
-                self.append(&preimage, unit, self.base.root.clone())?;
+                let fresh = keys.recovery(&label("next"))?;
+                let continuation = fixes(keys.ring(), &[fresh], 1)?;
+                let preimage =
+                    rollover_on(keys.ring(), &self.base, &[0], &[self.next], continuation)?;
                 self.next = fresh;
+                preimage
             }
             Kind::CoSigns | Kind::Lost => {
-                let root = keys.point(&label("root"));
-                let fresh = keys.point(&label("next"));
+                let root = keys.composite(&label("root"))?;
+                let active = keys.composite(&label("active"))?;
+                let fresh = keys.recovery(&label("next"))?;
                 let preimage = Recovery {
+                    ring: keys.ring(),
                     base: &self.base,
-                    previous: &self.snapshot,
                     signing: if kind == Kind::CoSigns {
                         StandingRootSigning::CoSigns {
-                            standing_root_group: group(&[0]),
+                            standing_root_group: root_group(&[0]),
                         }
                     } else {
                         StandingRootSigning::Lost
                     },
                     reveal: &[0],
-                    revealed: vec![self.next],
+                    revealed: &[self.next],
                     k_prime: &[root],
                     k_threshold: 1,
-                    active: keys.point(&label("active")),
-                    continuation: fixes(&[fresh], 1),
+                    active,
+                    continuation: fixes(keys.ring(), &[fresh], 1)?,
                 }
                 .preimage()?;
-                let unit = keys.sign(&self.base, &preimage)?;
-                self.append(&preimage, unit, vec![root])?;
-                self.snapshot =
-                    current_only(preimage.key_state.as_ref().ok_or("a recovery's snapshot")?);
                 self.next = fresh;
+                preimage
             }
-        }
+        };
+        let unit = keys.sign(&self.base, &preimage)?;
+        self.append(&preimage, unit)?;
         self.kinds.push(kind);
         self.ids.push((owner, position));
         Ok(())
     }
 
-    /// Vector 41 followed by `kinds`, all built by `owner`.
+    /// The inception followed by `kinds`, all built by `owner`.
     fn of(keys: &mut Keys, kinds: &[Kind], owner: u32) -> Result<Self, Error> {
-        let mut branch = Self::v41()?;
+        let mut branch = Self::inception(keys)?;
         for kind in kinds {
             branch.push(keys, *kind, owner)?;
         }
         Ok(branch)
     }
 
-    /// The model's fork with `other`: the count of events both hold, the
-    /// fork position past them, and the digest of the last.
+    /// The model's fork with `other`: the count of events past the
+    /// inception both hold, the fork position past them, and the digest of
+    /// the last.
     fn fork(&self, other: &Self) -> (usize, u64, [u8; 32]) {
-        let past_v41 = self
+        let shared = self
             .ids
             .iter()
             .zip(&other.ids)
             .take_while(|(left, right)| left == right)
             .count();
-        let digest = self.digests.get(past_v41).copied().unwrap_or_default();
+        let digest = self.digests.get(shared).copied().unwrap_or_default();
         (
-            past_v41,
-            u64::try_from(past_v41).unwrap_or(u64::MAX) + 1,
+            shared,
+            u64::try_from(shared).unwrap_or(u64::MAX) + 1,
             digest,
         )
     }
 
-    /// The model's rank of this branch's suffix past its first `past_v41`
-    /// events after Vector 41.
-    fn rank_past(&self, past_v41: usize) -> ForkRank {
+    /// The model's rank of this branch's suffix past its first `shared`
+    /// events after the inception.
+    fn rank_past(&self, shared: usize) -> ForkRank {
         self.kinds
             .iter()
-            .skip(past_v41)
+            .skip(shared)
             .find_map(|kind| kind.rank())
             .unwrap_or(ForkRank::Rank3)
     }
@@ -326,15 +349,37 @@ fn chain_of(base: &Base) -> Result<ValidatedChain, Error> {
     }
 }
 
+/// A valid chain of an identifier other than F1's: the F2 inception.
+fn other_identifier() -> Result<ValidatedChain, Error> {
+    chain_of(&f2()?.base)
+}
+
+/// An inception over F1's keys whose root group repeats index 0, an R3
+/// indicator, signed by F1's root: its preimage recomputes to its own
+/// identifier and fails R3, so that identifier names no valid chain.
+fn invalid_inception(keys: &Keys) -> Result<Vec<u8>, Error> {
+    let fixture = &keys.fixture;
+    let continuation = fixes(&fixture.ring, &fixture.next, 1)?;
+    let preimage = inception(
+        &fixture.ring,
+        &fixture.roots,
+        1,
+        &[0, 0],
+        fixture.active,
+        continuation,
+    )?;
+    sign_inception(&fixture.ring, &preimage)
+}
+
 /// The model's resolution of branches none of which leads another: R6's
 /// winner, else every unbeaten branch and the strictest pair among them.
 fn model(branches: &[&Branch]) -> Result<SetResolution, Error> {
     let compare = |i: usize, j: usize| -> Option<(ForkRank, ForkRank, u64, [u8; 32])> {
         let (left, right) = (branches.get(i)?, branches.get(j)?);
-        let (past_v41, fork_position, digest) = left.fork(right);
+        let (shared, fork_position, digest) = left.fork(right);
         Some((
-            left.rank_past(past_v41),
-            right.rank_past(past_v41),
+            left.rank_past(shared),
+            right.rank_past(shared),
             fork_position,
             digest,
         ))
@@ -385,14 +430,25 @@ fn arb_kind() -> impl Strategy<Value = Kind> {
     ]
 }
 
-/// A trunk past Vector 41 and two to four suffixes, each forking from the
-/// trunk at positions 1 to 4 with one to three events of its own.
+/// One to six kinds holding at most [`REVEAL_BUDGET`] reveals.
+fn arb_kinds() -> impl Strategy<Value = Vec<Kind>> {
+    proptest::collection::vec(arb_kind(), 1..=6).prop_map(|mut kinds| {
+        let mut budget = REVEAL_BUDGET;
+        bound_reveals(&mut kinds, &mut budget);
+        kinds
+    })
+}
+
+/// A trunk past the inception and two to four suffixes, each forking from
+/// the trunk at positions 1 to 4 with one to three events of its own.
 #[derive(Debug, Clone)]
 struct ForkTree {
     trunk: Vec<Kind>,
     suffixes: Vec<(usize, Vec<Kind>)>,
 }
 
+/// A fork tree holding at most [`REVEAL_BUDGET`] reveals across its trunk
+/// and every suffix.
 fn arb_fork_tree() -> impl Strategy<Value = ForkTree> {
     proptest::collection::vec(arb_kind(), 0..=3).prop_flat_map(|trunk| {
         let forks = trunk.len();
@@ -400,15 +456,22 @@ fn arb_fork_tree() -> impl Strategy<Value = ForkTree> {
             (0..=forks, proptest::collection::vec(arb_kind(), 1..=3)),
             2..=4,
         );
-        (Just(trunk), suffixes).prop_map(|(trunk, suffixes)| ForkTree { trunk, suffixes })
+        (Just(trunk), suffixes).prop_map(|(mut trunk, mut suffixes)| {
+            let mut budget = REVEAL_BUDGET;
+            bound_reveals(&mut trunk, &mut budget);
+            for (_, own) in &mut suffixes {
+                bound_reveals(own, &mut budget);
+            }
+            ForkTree { trunk, suffixes }
+        })
     })
 }
 
 impl ForkTree {
     /// Every frame of each suffix, the trunk's first: the suffix's chain
-    /// through each position past Vector 41.
+    /// through each position past the inception.
     fn frames(&self, keys: &mut Keys) -> Result<Vec<Vec<Branch>>, Error> {
-        let mut trunk = vec![Branch::v41()?];
+        let mut trunk = vec![Branch::inception(keys)?];
         for kind in &self.trunk {
             let mut next = trunk.last().ok_or("the trunk")?.clone();
             next.push(keys, *kind, 0)?;
@@ -428,7 +491,7 @@ impl ForkTree {
     }
 }
 
-/// A rank-3 suffix on Vector 41 that no generated suffix equals.
+/// A rank-3 suffix on the inception that no generated suffix equals.
 fn comparator(keys: &mut Keys) -> Result<ValidatedChain, Error> {
     Ok(Branch::of(keys, &[Kind::KeyState], 99)?.chain)
 }
@@ -440,27 +503,31 @@ fn diverged(pairing: ChainPairing) -> Result<Divergence, Error> {
     }
 }
 
-fn fail(error: &Error) -> TestCaseError {
-    TestCaseError::fail(error.to_string())
-}
-
-fn v41_digest() -> [u8; 32] {
-    let mut digest = [0; 32];
-    if let Ok(bytes) = hex::decode(V41_DIGEST) {
-        digest.copy_from_slice(&bytes);
-    }
-    digest
+/// Runs `property` over [`CASES`] values of `strategy`, every case signing
+/// with one [`Keys`] built before the first case.
+fn run_cases<S>(strategy: &S, property: impl Fn(&mut Keys, S::Value) -> TestResult) -> TestResult
+where
+    S: Strategy,
+    S::Value: std::fmt::Debug,
+{
+    let keys = RefCell::new(Keys::new()?);
+    let mut runner = TestRunner::new(Config::with_cases(CASES));
+    runner
+        .run(strategy, |value| {
+            property(&mut keys.borrow_mut(), value)
+                .map_err(|error| TestCaseError::fail(error.to_string()))
+        })
+        .map_err(|failure| failure.to_string().into())
 }
 
 /// AC1: once a suffix reveals C, extending it never changes its rank, and
 /// every prefix carries the rank the model gives.
-fn rank_is_fixed(kinds: &[Kind]) -> TestResult {
-    let mut keys = Keys::new()?;
-    let other = comparator(&mut keys)?;
-    let mut branch = Branch::v41()?;
+fn rank_is_fixed(keys: &mut Keys, kinds: &[Kind]) -> TestResult {
+    let other = comparator(keys)?;
+    let mut branch = Branch::inception(keys)?;
     let mut fixed = None;
     for kind in kinds {
-        branch.push(&mut keys, *kind, 1)?;
+        branch.push(keys, *kind, 1)?;
         let divergence = diverged(pair_chains(&branch.chain, &other)?)?;
         let rank = divergence.ranks[0];
         assert_eq!(
@@ -471,7 +538,7 @@ fn rank_is_fixed(kinds: &[Kind]) -> TestResult {
         );
         assert_eq!(divergence.ranks[1], ForkRank::Rank3);
         assert_eq!(divergence.fork_position, 1);
-        assert_eq!(divergence.shared_prefix_head, v41_digest());
+        assert_eq!(divergence.shared_prefix_head, keys.inception_head());
         match fixed {
             Some(fixed) => assert_eq!(rank, fixed, "{kinds:?} changed rank"),
             None if rank != ForkRank::Rank3 => fixed = Some(rank),
@@ -481,24 +548,33 @@ fn rank_is_fixed(kinds: &[Kind]) -> TestResult {
     Ok(())
 }
 
-/// AC1's must-fail input: Vector 55's `{Lost}` then a root-signed rollover
+/// AC1's must-fail input: a `{Lost}` recovery then a root-signed rollover
 /// of the commitment the `{Lost}` itself fixed stays rank 2.
 #[test]
 fn lost_recovery_then_its_own_rollover_stays_rank_2() -> TestResult {
-    rank_is_fixed(&[Kind::Lost, Kind::Reveal, Kind::KeyState])
+    rank_is_fixed(
+        &mut Keys::new()?,
+        &[Kind::Lost, Kind::Reveal, Kind::KeyState],
+    )
 }
 
 /// The other side: a rollover then a `{Lost}` stays rank 1.
 #[test]
 fn rollover_then_lost_recovery_stays_rank_1() -> TestResult {
-    rank_is_fixed(&[Kind::Reveal, Kind::Lost, Kind::CoSigns])
+    rank_is_fixed(
+        &mut Keys::new()?,
+        &[Kind::Reveal, Kind::Lost, Kind::KeyState],
+    )
 }
 
-/// A rank-3 suffix ranks 1 once it reveals Vector 41's commitment under
-/// Vector 41's root.
+/// A rank-3 suffix ranks 1 once it reveals the inception's commitment
+/// under the inception's root.
 #[test]
 fn key_state_then_root_signed_reveal_ranks_1() -> TestResult {
-    rank_is_fixed(&[Kind::KeyState, Kind::KeyState, Kind::Reveal, Kind::KeyState])
+    rank_is_fixed(
+        &mut Keys::new()?,
+        &[Kind::KeyState, Kind::KeyState, Kind::Reveal, Kind::KeyState],
+    )
 }
 
 /// Every ordering of `items`.
@@ -520,9 +596,8 @@ fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
 
 /// AC2: `resolve_set` over a fork tree's leaves is the model's resolution,
 /// in every input order.
-fn resolves_as_the_model(tree: &ForkTree) -> TestResult {
-    let mut keys = Keys::new()?;
-    let frames = tree.frames(&mut keys)?;
+fn resolves_as_the_model(keys: &mut Keys, tree: &ForkTree) -> TestResult {
+    let frames = tree.frames(keys)?;
     let leaves: Vec<&Branch> = frames
         .iter()
         .map(|frames| frames.last().ok_or("a suffix has an event"))
@@ -554,13 +629,12 @@ fn already_held(heads: &[[u8; 32]]) -> Rerank {
 /// winner among the chains held so far, otherwise the unbeaten chain
 /// received first. A chain is received with its first frame no held chain
 /// holds, and a frame extending a held chain keeps that chain's place.
-fn accepted_follows_every_frame(tree: &ForkTree, choices: &[u8]) -> TestResult {
-    let mut keys = Keys::new()?;
-    let frames = tree.frames(&mut keys)?;
-    let v41 = Branch::v41()?;
+fn accepted_follows_every_frame(keys: &mut Keys, tree: &ForkTree, choices: &[u8]) -> TestResult {
+    let frames = tree.frames(keys)?;
+    let inception = Branch::inception(keys)?;
     let mut holder = AcceptedChainHolder::new();
-    assert_eq!(holder.hold(v41.chain.clone())?, first_held());
-    let mut held: Vec<Branch> = vec![v41];
+    assert_eq!(holder.hold(inception.chain.clone())?, first_held());
+    let mut held: Vec<Branch> = vec![inception];
     let mut delivered = vec![0_usize; frames.len()];
     let mut choices = choices.iter().cycle();
     loop {
@@ -606,28 +680,27 @@ fn accepted_follows_every_frame(tree: &ForkTree, choices: &[u8]) -> TestResult {
     }
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+#[test]
+fn rank_is_fixed_once_suffix_reveals() -> TestResult {
+    run_cases(&arb_kinds(), |keys, kinds| rank_is_fixed(keys, &kinds))
+}
 
-    #[test]
-    fn rank_is_fixed_once_suffix_reveals(
-        kinds in proptest::collection::vec(arb_kind(), 1..=6),
-    ) {
-        rank_is_fixed(&kinds).map_err(|error| fail(&error))?;
-    }
+#[test]
+fn resolve_set_ignores_input_order() -> TestResult {
+    run_cases(&arb_fork_tree(), |keys, tree| {
+        resolves_as_the_model(keys, &tree)
+    })
+}
 
-    #[test]
-    fn resolve_set_ignores_input_order(tree in arb_fork_tree()) {
-        resolves_as_the_model(&tree).map_err(|error| fail(&error))?;
-    }
-
-    #[test]
-    fn accepted_chain_ignores_arrival_order_except_first_held_tie(
-        tree in arb_fork_tree(),
-        choices in proptest::collection::vec(any::<u8>(), 1..32),
-    ) {
-        accepted_follows_every_frame(&tree, &choices).map_err(|error| fail(&error))?;
-    }
+#[test]
+fn accepted_chain_ignores_arrival_order_except_first_held_tie() -> TestResult {
+    let strategy = (
+        arb_fork_tree(),
+        proptest::collection::vec(any::<u8>(), 1..32),
+    );
+    run_cases(&strategy, |keys, (tree, choices)| {
+        accepted_follows_every_frame(keys, &tree, &choices)
+    })
 }
 
 /// AC3's must-fail inputs, fixed: two rank-1 suffixes tie terminally, and
@@ -635,6 +708,7 @@ proptest! {
 /// extends before and after it.
 #[test]
 fn held_first_tie_survives_extensions_in_any_frame_order() -> TestResult {
+    let mut keys = Keys::new()?;
     let tree = ForkTree {
         trunk: Vec::new(),
         suffixes: vec![
@@ -644,14 +718,14 @@ fn held_first_tie_survives_extensions_in_any_frame_order() -> TestResult {
     };
     // A first, then B, then A's extensions last: under head-digest identity
     // A's extensions would count as received after B.
-    accepted_follows_every_frame(&tree, &[0, 1, 1, 0, 0])?;
+    accepted_follows_every_frame(&mut keys, &tree, &[0, 1, 1, 0, 0])?;
     // B first, then A and its extensions: B stays.
-    accepted_follows_every_frame(&tree, &[1, 0, 0, 0, 0])
+    accepted_follows_every_frame(&mut keys, &tree, &[1, 0, 0, 0, 0])
 }
 
 /// R6's composite tie takes the strictest pair: A and B tie at rank 1 at
 /// position 2, and each ties D at rank 1 at position 1, so the tie names
-/// position 1 and Vector 41 even though A and B come first.
+/// position 1 and the inception even though A and B come first.
 #[test]
 fn composite_tie_takes_the_earliest_fork() -> TestResult {
     let mut keys = Keys::new()?;
@@ -681,7 +755,7 @@ fn composite_tie_takes_the_earliest_fork() -> TestResult {
     assert_eq!(class, TieClass::Rank1Terminal);
     assert_eq!(heads.len(), 3);
     assert_eq!(fork_position, 1);
-    assert_eq!(shared_prefix_head, v41_digest());
+    assert_eq!(shared_prefix_head, keys.inception_head());
     Ok(())
 }
 
@@ -725,7 +799,7 @@ fn two_lost_recoveries_tie_at_rank_2_terminally() -> TestResult {
         SetResolution::Tie {
             class: TieClass::Rank2Terminal,
             heads,
-            shared_prefix_head: v41_digest(),
+            shared_prefix_head: keys.inception_head(),
             fork_position: 1,
         }
     );
@@ -768,17 +842,19 @@ fn tie_class_is_the_strictest_pairs() -> TestResult {
     Ok(())
 }
 
-/// AC7: Vector 54 (rank 1) beats Vector 55 (rank 2) at fork position 1, in
-/// either argument order and either input order.
+/// AC7: a root-signed rollover on the inception (rank 1) beats a `{Lost}`
+/// recovery on it (rank 2) at fork position 1, in either argument order and
+/// either input order.
 #[test]
 fn vector_54_beats_vector_55_in_either_order() -> TestResult {
-    let v54 = chain_of(&v41_v54()?)?;
-    let v55 = chain_of(&v41_v55()?)?;
-    let v54_digest: [u8; 32] = fixtures::array(V54_DIGEST)?;
+    let mut keys = Keys::new()?;
+    let rollover = Branch::of(&mut keys, &[Kind::Reveal], 1)?;
+    let lost = Branch::of(&mut keys, &[Kind::Lost], 2)?;
+    let (v54, v55) = (rollover.chain, lost.chain);
     assert_eq!(
         pair_chains(&v54, &v55)?,
         ChainPairing::Diverged(Divergence {
-            shared_prefix_head: v41_digest(),
+            shared_prefix_head: keys.inception_head(),
             fork_position: 1,
             ranks: [ForkRank::Rank1, ForkRank::Rank2],
         })
@@ -786,7 +862,7 @@ fn vector_54_beats_vector_55_in_either_order() -> TestResult {
     assert_eq!(
         pair_chains(&v55, &v54)?,
         ChainPairing::Diverged(Divergence {
-            shared_prefix_head: v41_digest(),
+            shared_prefix_head: keys.inception_head(),
             fork_position: 1,
             ranks: [ForkRank::Rank2, ForkRank::Rank1],
         })
@@ -794,22 +870,27 @@ fn vector_54_beats_vector_55_in_either_order() -> TestResult {
     for chains in [[v54.clone(), v55.clone()], [v55, v54]] {
         assert_eq!(
             resolve_set(&chains)?,
-            SetResolution::Winner { head: v54_digest }
+            SetResolution::Winner {
+                head: rollover.base.head
+            }
         );
     }
     Ok(())
 }
 
-/// R9 at a store: Vector 54 displaces an earlier-held Vector 55, and a later
-/// Vector 55 is held as a rank-2 divergent suffix.
+/// R9 at a store: the rollover displaces an earlier-held `{Lost}` recovery,
+/// and a later `{Lost}` recovery is held as a rank-2 divergent suffix.
 #[test]
 fn holder_accepts_vector_54_in_either_arrival_order() -> TestResult {
-    let v41 = chain_of(&v41()?)?;
-    let v54 = chain_of(&v41_v54()?)?;
-    let v55_base = v41_v55()?;
-    let v55 = chain_of(&v55_base)?;
-    let v54_digest: [u8; 32] = fixtures::array(V54_DIGEST)?;
-    let v55_digest: [u8; 32] = fixtures::array(V55_DIGEST)?;
+    let mut keys = Keys::new()?;
+    let inception = Branch::inception(&keys)?;
+    let rollover = Branch::of(&mut keys, &[Kind::Reveal], 1)?;
+    let lost = Branch::of(&mut keys, &[Kind::Lost], 2)?;
+    let (v41, v54, v55) = (
+        inception.chain.clone(),
+        rollover.chain.clone(),
+        lost.chain.clone(),
+    );
 
     let mut holder = AcceptedChainHolder::new();
     assert_eq!(holder.accepted(), None);
@@ -819,17 +900,17 @@ fn holder_accepts_vector_54_in_either_arrival_order() -> TestResult {
     assert_eq!(
         holder.hold(v54.clone())?,
         HoldOutcome::AcceptedReplaced {
-            displaced: v55_digest,
+            displaced: lost.head(),
             admission: Some(Admission::Retained {
                 rank: ForkRank::Rank1,
                 evicted: Vec::new(),
             }),
-            rerank: already_held(&[v54_digest]),
+            rerank: already_held(&[rollover.head()]),
         }
     );
     let set = holder.retention().ok_or("a retention set")?;
     let [suffix] = set.suffixes() else {
-        return Err("Vector 55 is the one retained suffix".into());
+        return Err("the `{Lost}` recovery is the one retained suffix".into());
     };
     assert_eq!(
         (
@@ -838,14 +919,13 @@ fn holder_accepts_vector_54_in_either_arrival_order() -> TestResult {
             suffix.fork_position(),
             suffix.observed()
         ),
-        (v55_digest, ForkRank::Rank2, 1, 0)
+        (lost.head(), ForkRank::Rank2, 1, 0)
     );
-    let v55_unit_len = v55_base.units.last().map(Vec::len).ok_or("V55's unit")?;
-    assert_eq!(set.retained_bytes(), u64::try_from(v55_unit_len)?);
+    assert_eq!(Some(set.retained_bytes()), lost.unit_lens.last().copied());
     assert_eq!(set.basis_observed(), 1);
     assert_eq!(
         holder.accepted().map(ValidatedChain::head_digest),
-        Some(v54_digest)
+        Some(rollover.head())
     );
 
     let mut holder = AcceptedChainHolder::new();
@@ -853,7 +933,7 @@ fn holder_accepts_vector_54_in_either_arrival_order() -> TestResult {
     assert_eq!(
         holder.hold(v54)?,
         HoldOutcome::AcceptedExtended {
-            rerank: already_held(&[v41_digest()]),
+            rerank: already_held(&[inception.head()]),
         }
     );
     assert_eq!(
@@ -867,7 +947,7 @@ fn holder_accepts_vector_54_in_either_arrival_order() -> TestResult {
     );
     assert_eq!(
         holder.accepted().map(ValidatedChain::head_digest),
-        Some(v54_digest)
+        Some(rollover.head())
     );
     Ok(())
 }
@@ -937,75 +1017,71 @@ fn held_first_tie_displaces_a_rank_1_chain() -> TestResult {
     Ok(())
 }
 
-/// Unpadded base64url, the encoding of a `clientDataJSON` challenge.
-fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let mut word = [0_u8; 3];
-        word[..chunk.len()].copy_from_slice(chunk);
-        let bits = u32::from(word[0]) << 16 | u32::from(word[1]) << 8 | u32::from(word[2]);
-        for at in 0..=chunk.len() {
-            let index = (bits >> (18 - 6 * at)) & 0x3f;
-            out.push(char::from(ALPHABET[index as usize]));
-        }
-    }
-    out
+/// One `KeyState` on the inception signed twice, and a `KeyState`
+/// extending the second copy. Composite signing is hedged (§9.5), so the
+/// two units of one preimage differ in their signature bytes, share the
+/// digest and, every signature length fixed by its algorithm, share the
+/// length.
+struct Copies {
+    /// The first unit of the shared event.
+    first: Vec<u8>,
+    /// The second unit of the shared event.
+    second: Vec<u8>,
+    /// The inception, then the first copy.
+    held: Base,
+    /// The inception, then the second copy.
+    copied: Base,
+    /// The inception, the second copy, and its extension.
+    extension: Base,
+    /// The length of the extension's own unit.
+    next_len: usize,
 }
 
-/// A `KeyState` on Vector 41 whose root signs in the assertion form, as
-/// two units of one preimage: the assertions differ in `clientDataJSON`'s
-/// origin, so the units differ in bytes and length and share the digest.
-fn assertion_copies(keys: &Keys) -> Result<(EventPreimage, Vec<u8>, Vec<u8>), Error> {
-    let base = v41()?;
-    let snapshot = rotated(&v41_snapshot()?, "rank-assertion-active");
-    let mut preimage = key_state_on(&base, snapshot);
-    let root = preimage.signer_groups.first_mut().ok_or("a root group")?;
-    root.forms = vec![SignatureForm::WebAuthnAssertion];
-    let signed = signed(&Wire::of(&preimage).fields());
-    let challenge = base64url(&key_event_challenge(&sha256(&[&signed])));
-    let root_key = base
-        .root
-        .first()
-        .and_then(|point| keys.key(point))
-        .ok_or("the root key")?;
-    let authenticator = hex::decode(V42_AUTHENTICATOR_DATA)?;
-    let copy = |origin: &str| -> Result<Vec<u8>, Error> {
-        let client_data = format!(
-            r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"{origin}","crossOrigin":false}}"#
-        )
-        .into_bytes();
-        let message = [authenticator.as_slice(), &sha256(&[&client_data])].concat();
-        let signature = root_key.sign(&message)?;
-        let assertion = AssertionSignature::new(authenticator.clone(), client_data, signature)?;
-        unit_of(
-            &signed,
-            &IndexedSignature::WebAuthnAssertion(assertion).to_bytes(),
-        )
-    };
-    Ok((
-        preimage,
-        copy("https://ctx.network")?,
-        copy("https://a-longer-origin.ctx.network")?,
-    ))
+fn copies(keys: &mut Keys) -> Result<Copies, Error> {
+    let base = keys.fixture.base.clone();
+    let active = keys.composite("rank-copy-active")?;
+    let preimage = key_state_on(keys.ring(), &base, rotated(&base.snapshot, active))?;
+    let first = sign_on(keys.ring(), &base, &preimage)?;
+    let second = sign_on(keys.ring(), &base, &preimage)?;
+    if first == second {
+        return Err("hedged signing gave two equal units".into());
+    }
+    assert_eq!(first.len(), second.len());
+    let fields = Wire::of(&preimage).fields();
+    let held = base.then(&preimage, &fields, first.clone());
+    let copied = base.then(&preimage, &fields, second.clone());
+    let extension_active = keys.composite("rank-extension-active")?;
+    let next = key_state_on(
+        keys.ring(),
+        &copied,
+        rotated(&copied.snapshot, extension_active),
+    )?;
+    let next_unit = keys.sign(&copied, &next)?;
+    let next_len = next_unit.len();
+    let extension = copied.then(&next, &Wire::of(&next).fields(), next_unit);
+    Ok(Copies {
+        first,
+        second,
+        held,
+        copied,
+        extension,
+        next_len,
+    })
 }
 
 /// R9's copy identity: an extension carrying a byte-different copy of a held
-/// event keeps the held copy, so the byte bound counts the copy held first.
+/// event keeps the held copy, so the chain and the byte bound read the copy
+/// held first.
 #[test]
 fn extension_keeps_the_held_copy_of_a_shared_event() -> TestResult {
     let mut keys = Keys::new()?;
-    let (preimage, first, second) = assertion_copies(&keys)?;
-    assert_ne!(first.len(), second.len());
-    let v41 = v41()?;
-    let fields = Wire::of(&preimage).fields();
-    let held = v41.then(&fields, first.clone(), v41.root.clone());
-    let copied = v41.then(&fields, second, v41.root.clone());
-    let held_snapshot = preimage.key_state.as_ref().ok_or("a KeyState's snapshot")?;
-    let next = key_state_on(&copied, rotated(held_snapshot, "rank-extension-active"));
-    let next_unit = keys.sign(&copied, &next)?;
-    let next_len = next_unit.len();
-    let extension = copied.then(&Wire::of(&next).fields(), next_unit, v41.root);
+    let Copies {
+        first,
+        held,
+        extension,
+        next_len,
+        ..
+    } = copies(&mut keys)?;
 
     let mut holder = AcceptedChainHolder::new();
     assert_eq!(holder.hold(chain_of(&held)?)?, first_held());
@@ -1026,6 +1102,11 @@ fn extension_keeps_the_held_copy_of_a_shared_event() -> TestResult {
     };
     assert_eq!(displaced, extension.head);
     let set = holder.retention().ok_or("a retention set")?;
+    let [suffix] = set.suffixes() else {
+        return Err("the extension is the one retained suffix".into());
+    };
+    let kept = suffix.chain().events().nth(1).ok_or("the shared event")?;
+    assert_eq!(kept.unit, first.as_slice());
     assert_eq!(set.retained_bytes(), u64::try_from(first.len() + next_len)?);
     Ok(())
 }
@@ -1034,8 +1115,9 @@ fn extension_keeps_the_held_copy_of_a_shared_event() -> TestResult {
 /// them with a typed error and the holder keeps what it held.
 #[test]
 fn chains_of_two_identifiers_are_refused() -> TestResult {
-    let v41 = chain_of(&v41()?)?;
-    let v42 = chain_of(&v42()?)?;
+    let keys = Keys::new()?;
+    let v41 = keys.inception;
+    let v42 = other_identifier()?;
     let unrelated = UnrelatedChains {
         left: v41.identifier(),
         right: v42.identifier(),
@@ -1069,25 +1151,17 @@ mod retention;
 
 mod verdict;
 
-/// `from`, whose head snapshot is `head`, extended by `count` `KeyState`
-/// events, the i-th rotating `#active` to the key `"{label}-{i}"` seeds,
-/// with the head snapshot the run ends on.
-fn key_state_run(
-    keys: &Keys,
-    from: &Base,
-    head: &KeyStateSnapshot,
-    count: u32,
-    label: &str,
-) -> Result<(Base, KeyStateSnapshot), Error> {
+/// `from` extended by `count` `KeyState` events, the i-th rotating
+/// `#active` to the composite key `"{label}-{i}"` seeds.
+fn key_state_run(keys: &mut Keys, from: &Base, count: u32, label: &str) -> Result<Base, Error> {
     let mut base = from.clone();
-    let mut snapshot = head.clone();
     for step in 1..=count {
-        snapshot = rotated(&snapshot, &format!("{label}-{step}"));
-        let preimage = key_state_on(&base, snapshot.clone());
+        let active = keys.composite(&format!("{label}-{step}"))?;
+        let preimage = key_state_on(keys.ring(), &base, rotated(&base.snapshot, active))?;
         let unit = keys.sign(&base, &preimage)?;
-        base = base.then(&Wire::of(&preimage).fields(), unit, base.root.clone());
+        base = base.then(&preimage, &Wire::of(&preimage).fields(), unit);
     }
-    Ok((base, snapshot))
+    Ok(base)
 }
 
 /// The units of `base` from position `from` on.
@@ -1096,17 +1170,18 @@ fn units_from(base: &Base, from: usize) -> Vec<&[u8]> {
 }
 
 /// `03-identity.md` §3.10.10 `RetainedLog` and `RetainedChain`: a log
-/// admits Vector 41, then Vector 55, then Vector 54 as three frames, and
-/// retains both chains in the order it first held each, each read at its
-/// head and at a past event, with an event off the chain refused.
+/// admits the inception, then a `{Lost}` recovery on it, then a rollover on
+/// it as three frames, and retains both chains in the order it first held
+/// each, each read at its head and at a past event, with an event off the
+/// chain refused.
 #[test]
 fn retained_log_reads_every_chain_it_holds() -> TestResult {
     use crate::{NotOnChain, RetainedChain, RetainedLog, key_state_at, replay};
 
-    let v54 = v41_v54()?;
-    let v55 = v41_v55()?;
-    let v54_digest: [u8; 32] = fixtures::array(V54_DIGEST)?;
-    let v55_digest: [u8; 32] = fixtures::array(V55_DIGEST)?;
+    let mut keys = Keys::new()?;
+    let v54 = Branch::of(&mut keys, &[Kind::Reveal], 1)?.base;
+    let v55 = Branch::of(&mut keys, &[Kind::Lost], 2)?.base;
+    let inception = keys.inception_head();
 
     let mut log = RetainedLog::new(v54.identifier);
     assert_eq!(log.retained(), [] as [RetainedChain; 0]);
@@ -1125,15 +1200,15 @@ fn retained_log_reads_every_chain_it_holds() -> TestResult {
             .iter()
             .map(RetainedChain::head_digest)
             .collect::<Vec<_>>(),
-        vec![v55_digest, v54_digest]
+        vec![v55.head, v54.head]
     );
     for (held, base) in retained.iter().zip([&v55, &v54]) {
         let chain = chain_of(base)?;
         assert_eq!(held.identifier(), &chain.identifier());
         assert_eq!(held.key_state(), replay(&chain).key_state());
         assert_eq!(held.head_sequence(), 1);
-        let past = key_state_at(&chain, &v41_digest())?.key_state().clone();
-        assert_eq!(held.key_state_at(&v41_digest())?, past);
+        let past = key_state_at(&chain, &inception)?.key_state().clone();
+        assert_eq!(held.key_state_at(&inception)?, past);
         assert_eq!(
             held.key_state_at(&[0x5A; 32]),
             Err(NotOnChain { digest: [0x5A; 32] })
@@ -1149,8 +1224,9 @@ fn retained_log_reads_every_chain_it_holds() -> TestResult {
 fn retained_log_refuses_frames_frame_admission_refuses() -> TestResult {
     use crate::{FrameRefusal, RetainedChain, RetainedLog};
 
-    let keys = Keys::new()?;
-    let (run, _) = key_state_run(&keys, &v41()?, &v41_snapshot()?, 2, "rank-run")?;
+    let mut keys = Keys::new()?;
+    let start = keys.fixture.base.clone();
+    let run = key_state_run(&mut keys, &start, 2, "rank-run")?;
     let mut log = RetainedLog::new(run.identifier);
     let empty: [&[u8]; 0] = [];
     assert_eq!(log.admit(&empty), Err(FrameRefusal::Empty));
@@ -1159,7 +1235,7 @@ fn retained_log_refuses_frames_frame_admission_refuses() -> TestResult {
         Err(FrameRefusal::Unanchored)
     );
     assert_eq!(
-        log.admit(&units_from(&v42()?, 0)),
+        log.admit(&units_from(&f2()?.base, 0)),
         Err(FrameRefusal::Unanchored)
     );
     assert_eq!(log.admit(&units_from(&run, 0)[..2])?, first_held());
@@ -1195,11 +1271,12 @@ fn retained_log_refuses_frames_frame_admission_refuses() -> TestResult {
 fn retained_log_refuses_a_unit_that_does_not_extend_the_one_before() -> TestResult {
     use crate::{EventDefect, FrameRefusal, RetainedChain, RetainedLog};
 
-    let keys = Keys::new()?;
-    let (e4, e4_head) = key_state_run(&keys, &v41()?, &v41_snapshot()?, 4, "rank-e")?;
-    let (e5, e5_head) = key_state_run(&keys, &e4, &e4_head, 1, "rank-e5")?;
-    let (f5, _) = key_state_run(&keys, &e4, &e4_head, 1, "rank-f5")?;
-    let (g6, _) = key_state_run(&keys, &e5, &e5_head, 1, "rank-g6")?;
+    let mut keys = Keys::new()?;
+    let start = keys.fixture.base.clone();
+    let e4 = key_state_run(&mut keys, &start, 4, "rank-e")?;
+    let e5 = key_state_run(&mut keys, &e4, 1, "rank-e5")?;
+    let f5 = key_state_run(&mut keys, &e4, 1, "rank-f5")?;
+    let g6 = key_state_run(&mut keys, &e5, 1, "rank-g6")?;
     let mut log = RetainedLog::new(e5.identifier);
     assert_eq!(log.admit(&units_from(&e5, 0))?, first_held());
 

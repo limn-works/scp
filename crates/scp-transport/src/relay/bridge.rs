@@ -63,6 +63,8 @@ use ed25519_dalek::VerifyingKey;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
+use scp_protocol::crypto::anchored_key::{AnchoredKeyError, FreshState, current_active};
+
 use super::push_gate::LiveRelayUrl;
 use crate::error::TransportError;
 
@@ -167,6 +169,14 @@ pub enum BridgeAuthError {
         /// The server's current time.
         server_ts: u64,
     },
+    /// A composite registrant's key state could not supply its key: the
+    /// resolution is not fresh at the verifier's clock, it is another
+    /// identity's, or it lists no single composite `Current` `#active` key
+    /// (§10.12.4 step 1).
+    KeyState(AnchoredKeyError),
+    /// The verifier's clock reads a time before the Unix epoch, so no
+    /// timestamp can be within the replay window of it.
+    ClockBeforeEpoch,
 }
 
 impl std::fmt::Display for BridgeAuthError {
@@ -191,6 +201,8 @@ impl std::fmt::Display for BridgeAuthError {
                      server_ts={server_ts}, window={BRIDGE_REGISTER_REPLAY_WINDOW_SECS}s"
                 )
             }
+            Self::KeyState(e) => write!(f, "registrant key state: {e}"),
+            Self::ClockBeforeEpoch => write!(f, "the verifier's clock precedes the Unix epoch"),
         }
     }
 }
@@ -248,6 +260,232 @@ pub fn verify_bridge_registration(
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Composite BRIDGE_REGISTER (§10.12.4), beside the Ed25519 registration
+// ---------------------------------------------------------------------------
+//
+// The registration the production path signs and verifies is the Ed25519
+// `BridgeRegistration` above. `CompositeBridgeRegistration` is the §10.12.4
+// structure, with its composite signer and verifier and no production caller;
+// SCP-406 moves the `BRIDGE_REGISTER` frame onto it.
+
+/// Length of the composite `BRIDGE_REGISTER` preimage (§10.12.4: 95 bytes).
+///
+/// The 23-byte prefix, the 32-byte identifier, the 32-byte routing id and the
+/// 8-byte timestamp.
+pub const COMPOSITE_BRIDGE_REGISTER_PREIMAGE_LEN: usize =
+    BRIDGE_REGISTER_SIGN_PREFIX.len() + 32 + 32 + 8;
+
+const _: () = assert!(COMPOSITE_BRIDGE_REGISTER_PREIMAGE_LEN == 95);
+
+/// The signed fields of a `BRIDGE_REGISTER` under §10.12.4.
+///
+/// The registrant's identifier and a 4,732-byte signature field over
+/// [`composite_bridge_register_preimage`] under `SCP-ACTIVE-SIGNATURE-V1`
+/// (`09-security-model.md` §9.5). It carries no public key: the verifier
+/// reads the key the identifier's resolved key state lists `Current` in the
+/// `#active` role (§10.12.4 step 1).
+///
+/// Its `MessagePack` form names the fields as the frame does. Decoding refuses
+/// a `signature` that is not a §9.5 signature field.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompositeBridgeRegistration {
+    /// The routing ID to register.
+    #[serde(with = "serde_bytes")]
+    pub routing_id: [u8; 32],
+
+    /// The registrant's 32-byte inception-derived identifier (§9.7.4.2 R13).
+    #[serde(with = "serde_bytes")]
+    pub identifier: [u8; 32],
+
+    /// The signature field over the preimage.
+    #[serde(with = "scp_protocol::crypto::signature_serde::bytes")]
+    pub signature: scp_crypto::signature_field::ScpSignature,
+
+    /// Unix timestamp (seconds) inside the preimage; within 60 seconds of
+    /// the verifier's clock.
+    pub timestamp: u64,
+}
+
+impl CompositeBridgeRegistration {
+    /// The `MessagePack` map of the registration's fields.
+    ///
+    /// # Errors
+    ///
+    /// The encoder's.
+    pub fn to_msgpack(&self) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+        rmp_serde::to_vec_named(self)
+    }
+
+    /// Decodes the `MessagePack` map, refusing a signature field of another
+    /// length or form.
+    ///
+    /// # Errors
+    ///
+    /// The decoder's, for a malformed map or signature field.
+    pub fn from_msgpack(bytes: &[u8]) -> Result<Self, rmp_serde::decode::Error> {
+        rmp_serde::from_slice(bytes)
+    }
+}
+
+/// The composite `BRIDGE_REGISTER` preimage, 95 bytes (§10.12.4).
+///
+/// `"SCP-BRIDGE-REGISTER-V1:" || identifier || routing_id || BE64(timestamp)`
+/// (§10.12.4 "Authentication"). A signer signs these bytes, never a digest of
+/// them.
+#[must_use]
+pub fn composite_bridge_register_preimage(
+    identifier: &[u8; 32],
+    routing_id: &[u8; 32],
+    timestamp: u64,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(COMPOSITE_BRIDGE_REGISTER_PREIMAGE_LEN);
+    buf.extend_from_slice(BRIDGE_REGISTER_SIGN_PREFIX);
+    buf.extend_from_slice(identifier);
+    buf.extend_from_slice(routing_id);
+    buf.extend_from_slice(&timestamp.to_be_bytes());
+    buf
+}
+
+/// The identity routing id of `identifier`, `SHA-256("scp:did:" ||
+/// identifier)` (§10.12.4.1, §9.7.4.2 R13).
+#[must_use]
+pub fn identity_routing_id(identifier: &[u8; 32]) -> [u8; 32] {
+    scp_kel::routing_id(
+        scp_kel::RoutingKind::KeyEvents,
+        &scp_did::Identifier::from_bytes(*identifier),
+    )
+}
+
+/// Seconds since the Unix epoch at `now`, or `None` for a clock before it.
+fn unix_secs(now: SystemTime) -> Option<u64> {
+    now.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+/// The composite key `registrant` lists `Current` in the `#active` role at
+/// its head, when `registrant` is `identifier`'s and fresh at `now`
+/// (§10.12.4 step 1; `09-security-model.md` §9.7.1 attestation class): the one
+/// key read of the composite signer and verifier.
+fn registrant_active_key(
+    registrant: &scp_kel::ResolvedState,
+    identifier: &[u8; 32],
+    now: SystemTime,
+) -> Result<scp_crypto::composite::CompositePublicKey, AnchoredKeyError> {
+    let fresh = FreshState::check(registrant, now)?;
+    current_active(&fresh, &scp_did::Identifier::from_bytes(*identifier))
+}
+
+/// Why a composite registration was not signed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CompositeBridgeSignError {
+    /// The registrant's key state is not fresh at `now` or lists no single
+    /// composite `Current` `#active` key.
+    #[error("registrant key state: {0}")]
+    KeyState(AnchoredKeyError),
+    /// The signer's key is not the key the registrant's key state lists
+    /// `Current` in the `#active` role, so no verifier would accept the
+    /// registration.
+    #[error("the signer's key is not the registrant's Current #active key")]
+    NotCurrentActive,
+    /// The clock reads a time before the Unix epoch.
+    #[error("the clock precedes the Unix epoch")]
+    ClockBeforeEpoch,
+    /// The signer's own failure.
+    #[error(transparent)]
+    Sign(#[from] scp_crypto::SignError),
+}
+
+/// Signs a composite registration of `registrant`'s identifier at `now`.
+///
+/// The registration names the identity routing id of the identifier, and
+/// `signer` must hold the key `registrant` lists `Current` in the `#active`
+/// role (a custody signs through `scp_platform::CompositeCustodySigner`).
+///
+/// # Errors
+///
+/// [`CompositeBridgeSignError::KeyState`] for a stale state or one with no
+/// single composite `#active` key, [`CompositeBridgeSignError::NotCurrentActive`]
+/// for a signer holding another key, before any signing, and the signer's
+/// [`SignError`](scp_crypto::SignError).
+pub async fn sign_composite_bridge_registration<S: scp_crypto::CompositeSigner + ?Sized>(
+    signer: &S,
+    registrant: &scp_kel::ResolvedState,
+    now: SystemTime,
+) -> Result<CompositeBridgeRegistration, CompositeBridgeSignError> {
+    let identifier = *registrant.identifier().as_bytes();
+    let active = registrant_active_key(registrant, &identifier, now)
+        .map_err(CompositeBridgeSignError::KeyState)?;
+    if active != *signer.public_key() {
+        return Err(CompositeBridgeSignError::NotCurrentActive);
+    }
+    let timestamp = unix_secs(now).ok_or(CompositeBridgeSignError::ClockBeforeEpoch)?;
+    let routing_id = identity_routing_id(&identifier);
+    let preimage = composite_bridge_register_preimage(&identifier, &routing_id, timestamp);
+    let signature = signer
+        .sign(&preimage, scp_crypto::SignatureContext::Active)
+        .await?;
+    Ok(CompositeBridgeRegistration {
+        routing_id,
+        identifier,
+        signature,
+        timestamp,
+    })
+}
+
+/// Verifies a composite registration (§10.12.4) against `registrant`, the
+/// key state the verifier resolved for the registration's identifier, at
+/// `now`, the verifier's clock.
+///
+/// In order: the timestamp is within `BRIDGE_REGISTER_REPLAY_WINDOW_SECS` of
+/// `now`; the identifier derives the claimed `routing_id`; `registrant` is
+/// fresh at `now`, is the identifier's, and lists one composite `Current`
+/// `#active` key; and the composite signature verifies over
+/// [`composite_bridge_register_preimage`] under that key and
+/// `SCP-ACTIVE-SIGNATURE-V1`. The key comes from the state alone, so a
+/// signature under any other key, a retired or never-listed one included,
+/// fails.
+///
+/// # Errors
+///
+/// [`BridgeAuthError::ClockBeforeEpoch`], [`BridgeAuthError::TimestampExpired`],
+/// [`BridgeAuthError::RoutingIdMismatch`], [`BridgeAuthError::KeyState`]
+/// (`StaleKeyState`, `IdentityMismatch` or `ActiveKey`) and
+/// [`BridgeAuthError::InvalidSignature`], the first that applies.
+pub fn verify_composite_bridge_registration(
+    registration: &CompositeBridgeRegistration,
+    registrant: &scp_kel::ResolvedState,
+    now: SystemTime,
+) -> Result<(), BridgeAuthError> {
+    let server_ts = unix_secs(now).ok_or(BridgeAuthError::ClockBeforeEpoch)?;
+    if server_ts.abs_diff(registration.timestamp) > BRIDGE_REGISTER_REPLAY_WINDOW_SECS {
+        return Err(BridgeAuthError::TimestampExpired {
+            registration_ts: registration.timestamp,
+            server_ts,
+        });
+    }
+    let derived = identity_routing_id(&registration.identifier);
+    if derived != registration.routing_id {
+        return Err(BridgeAuthError::RoutingIdMismatch {
+            claimed: registration.routing_id,
+            derived,
+        });
+    }
+    let key = registrant_active_key(registrant, &registration.identifier, now)
+        .map_err(BridgeAuthError::KeyState)?;
+    let preimage = composite_bridge_register_preimage(
+        &registration.identifier,
+        &registration.routing_id,
+        registration.timestamp,
+    );
+    scp_crypto::composite::verify(
+        &key,
+        &preimage,
+        scp_crypto::SignatureContext::Active,
+        registration.signature.signature(),
+    )
+    .map_err(|e| BridgeAuthError::InvalidSignature(format!("signature verification failed: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,5 +1454,333 @@ mod tests {
         let other_reg = make_registration(&other_key, now);
         let result2 = registry.register(&other_reg, 2).await;
         assert!(result2.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod composite_tests {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use scp_crypto::SignatureContext;
+    use scp_crypto::composite::{CompositeSignature, CompositeSigningKey, MLDSA87_SIGNATURE_LEN};
+    use scp_crypto::signature_field::ScpSignature;
+    use scp_kel::ResolvedState;
+    use scp_protocol::test_kel::{Identity, freshness_edges, incept, key};
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// The seed of the registrant's `Current` `#active` key.
+    const ACTIVE: u8 = 2;
+
+    /// The registrant: root seed 1, `#active` seed [`ACTIVE`], next seed 3.
+    fn registrant() -> TestResult<Identity> {
+        incept(1, ACTIVE, 3)
+    }
+
+    fn secs(at: SystemTime) -> TestResult<u64> {
+        Ok(at.duration_since(UNIX_EPOCH)?.as_secs())
+    }
+
+    /// `SHA-256("scp:did:" || identifier)`, recomposed from §10.12.4.1.
+    fn oracle_routing_id(identifier: &[u8; 32]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"scp:did:")
+            .chain_update(identifier)
+            .finalize()
+            .into()
+    }
+
+    /// A registration of `identity` timestamped `timestamp`, whose signature
+    /// field is `sign`'s output under the key of `seed` over its preimage.
+    fn registration_with(
+        identity: &Identity,
+        seed: u8,
+        timestamp: u64,
+        sign: impl FnOnce(&CompositeSigningKey, &[u8]) -> TestResult<CompositeSignature>,
+    ) -> TestResult<CompositeBridgeRegistration> {
+        let identifier = *identity.identifier.as_bytes();
+        let routing_id = oracle_routing_id(&identifier);
+        let preimage = composite_bridge_register_preimage(&identifier, &routing_id, timestamp);
+        Ok(CompositeBridgeRegistration {
+            routing_id,
+            identifier,
+            signature: ScpSignature::from_composite(&sign(&key(seed)?, &preimage)?)?,
+            timestamp,
+        })
+    }
+
+    /// A registration of `identity` at `now` whose signature is the key of
+    /// `seed`'s, over the whole preimage under `SCP-ACTIVE-SIGNATURE-V1`.
+    fn signed_by(
+        identity: &Identity,
+        seed: u8,
+        now: SystemTime,
+    ) -> TestResult<CompositeBridgeRegistration> {
+        registration_with(identity, seed, secs(now)?, |key, m| {
+            Ok(key.sign(m, SignatureContext::Active)?)
+        })
+    }
+
+    /// The registrant's state resolved at `now`, and `now`.
+    fn resolved(identity: &Identity) -> TestResult<(ResolvedState, SystemTime)> {
+        let now = SystemTime::now();
+        Ok((identity.resolved_at(now)?, now))
+    }
+
+    /// The preimage is 95 bytes and equals the bytes its definition names.
+    #[test]
+    fn composite_bridge_register_preimage_is_95_bytes_built_from_its_definition() {
+        let preimage =
+            composite_bridge_register_preimage(&[0x42; 32], &[0xAA; 32], 0x0102_0304_0506_0708);
+        let mut expected = b"SCP-BRIDGE-REGISTER-V1:".to_vec();
+        expected.extend_from_slice(&[0x42; 32]);
+        expected.extend_from_slice(&[0xAA; 32]);
+        expected.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(preimage.len(), 95);
+        assert_eq!(preimage, expected);
+    }
+
+    /// A registration signed through the `CompositeSigner` trait by the key
+    /// the registrant's state lists `Current` `#active` verifies against that
+    /// state, at the oracle's routing id; its `MessagePack` map names no
+    /// public key, and the decoded registration verifies 60 seconds later.
+    #[tokio::test]
+    async fn composite_registration_signed_by_the_current_active_key_is_accepted() -> TestResult {
+        let identity = registrant()?;
+        let (state, now) = resolved(&identity)?;
+        let reg = sign_composite_bridge_registration(&key(ACTIVE)?, &state, now).await?;
+        assert_eq!(reg.identifier, *identity.identifier.as_bytes());
+        assert_eq!(reg.routing_id, oracle_routing_id(&reg.identifier));
+        assert_eq!(reg.timestamp, secs(now)?);
+        assert_eq!(reg.signature.as_bytes().len(), 4732);
+        verify_composite_bridge_registration(&reg, &state, now)?;
+
+        let wire = reg.to_msgpack()?;
+        let rmpv::Value::Map(fields) = rmpv::decode::read_value(&mut wire.as_slice())? else {
+            return Err("the registration encodes as a map".into());
+        };
+        let names: Vec<_> = fields.iter().filter_map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            ["routing_id", "identifier", "signature", "timestamp"]
+        );
+
+        let decoded = CompositeBridgeRegistration::from_msgpack(&wire)?;
+        assert_eq!(decoded, reg);
+        verify_composite_bridge_registration(&decoded, &state, now + Duration::from_secs(60))?;
+        Ok(())
+    }
+
+    /// A registration signed by a key the state does not list `Current` in
+    /// the `#active` role is refused: a key it never listed, its root key,
+    /// and its `#active` key before a rotation retired it. The signer refuses
+    /// each before signing.
+    #[tokio::test]
+    async fn composite_registration_refuses_a_key_that_is_not_the_current_active_key() -> TestResult
+    {
+        let identity = registrant()?;
+        let (state, now) = resolved(&identity)?;
+        let rotated = registrant()?.rotate(4)?;
+        // Resolved at the same `now`: a state resolved after the verifier's
+        // clock reads as stale (`FreshState::check`).
+        let rotated_state = rotated.resolved_at(now)?;
+        for (who, state, seed) in [
+            (&identity, &state, 9),
+            (&identity, &state, 1),
+            (&rotated, &rotated_state, ACTIVE),
+        ] {
+            let verdict =
+                verify_composite_bridge_registration(&signed_by(who, seed, now)?, state, now);
+            assert!(
+                matches!(verdict, Err(BridgeAuthError::InvalidSignature(_))),
+                "seed {seed}: {verdict:?}"
+            );
+            assert_eq!(
+                sign_composite_bridge_registration(&key(seed)?, state, now).await,
+                Err(CompositeBridgeSignError::NotCurrentActive)
+            );
+        }
+        verify_composite_bridge_registration(&signed_by(&rotated, 4, now)?, &rotated_state, now)?;
+        Ok(())
+    }
+
+    /// A state resolved the freshness bound before the verifier's clock is
+    /// refused before any signature work, and one a nanosecond younger is
+    /// accepted; the signer refuses the stale state too.
+    #[tokio::test]
+    async fn composite_registration_refuses_a_stale_key_state() -> TestResult {
+        let identity = registrant()?;
+        let at = SystemTime::now();
+        let state = identity.resolved_at(at)?;
+        let (last_fresh, first_stale) = freshness_edges(at);
+        verify_composite_bridge_registration(
+            &signed_by(&identity, ACTIVE, last_fresh)?,
+            &state,
+            last_fresh,
+        )?;
+        assert_eq!(
+            verify_composite_bridge_registration(
+                &signed_by(&identity, ACTIVE, first_stale)?,
+                &state,
+                first_stale
+            ),
+            Err(BridgeAuthError::KeyState(AnchoredKeyError::StaleKeyState))
+        );
+        assert_eq!(
+            sign_composite_bridge_registration(&key(ACTIVE)?, &state, first_stale).await,
+            Err(CompositeBridgeSignError::KeyState(
+                AnchoredKeyError::StaleKeyState
+            ))
+        );
+        Ok(())
+    }
+
+    /// A registration naming one identity, checked against another
+    /// identity's key state that lists the signing key `Current` `#active`,
+    /// is refused as another identity's.
+    #[test]
+    fn composite_registration_refuses_another_identitys_key_state() -> TestResult {
+        let identity = registrant()?;
+        let other = incept(5, ACTIVE, 6)?;
+        assert_ne!(other.identifier, identity.identifier);
+        let (other_state, now) = resolved(&other)?;
+        assert_eq!(
+            verify_composite_bridge_registration(
+                &signed_by(&identity, ACTIVE, now)?,
+                &other_state,
+                now
+            ),
+            Err(BridgeAuthError::KeyState(
+                AnchoredKeyError::IdentityMismatch
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn composite_registration_refuses_a_signature_over_the_preimage_digest() -> TestResult {
+        let identity = registrant()?;
+        let (state, now) = resolved(&identity)?;
+        let reg = registration_with(&identity, ACTIVE, secs(now)?, |key, m| {
+            Ok(key.sign(&Sha256::digest(m), SignatureContext::Active)?)
+        })?;
+        assert!(matches!(
+            verify_composite_bridge_registration(&reg, &state, now),
+            Err(BridgeAuthError::InvalidSignature(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn composite_registration_refuses_a_signature_under_another_context() -> TestResult {
+        let identity = registrant()?;
+        let (state, now) = resolved(&identity)?;
+        let reg = registration_with(&identity, ACTIVE, secs(now)?, |key, m| {
+            Ok(key.sign(m, SignatureContext::Host)?)
+        })?;
+        assert!(matches!(
+            verify_composite_bridge_registration(&reg, &state, now),
+            Err(BridgeAuthError::InvalidSignature(_))
+        ));
+        Ok(())
+    }
+
+    /// The ML-DSA-87 part of a signature over another message and the P-384
+    /// part of one over this preimage: the P-384 part alone verifies.
+    #[test]
+    fn composite_registration_refuses_a_signature_whose_p384_part_alone_verifies() -> TestResult {
+        let identity = registrant()?;
+        let (state, now) = resolved(&identity)?;
+        let reg = registration_with(&identity, ACTIVE, secs(now)?, |key, m| {
+            let genuine = key.sign(m, SignatureContext::Active)?;
+            let other = key.sign(b"another message", SignatureContext::Active)?;
+            let mut spliced = other.as_bytes()[..MLDSA87_SIGNATURE_LEN].to_vec();
+            spliced.extend_from_slice(&genuine.as_bytes()[MLDSA87_SIGNATURE_LEN..]);
+            Ok(CompositeSignature::from_published_bytes(spliced))
+        })?;
+        assert!(matches!(
+            verify_composite_bridge_registration(&reg, &state, now),
+            Err(BridgeAuthError::InvalidSignature(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn composite_registration_refuses_another_routing_id_and_a_stale_timestamp() -> TestResult {
+        let identity = registrant()?;
+        let (state, now) = resolved(&identity)?;
+        let mut reg = signed_by(&identity, ACTIVE, now)?;
+        assert!(matches!(
+            verify_composite_bridge_registration(&reg, &state, now + Duration::from_secs(61)),
+            Err(BridgeAuthError::TimestampExpired { .. })
+        ));
+        reg.routing_id = [0xFF; 32];
+        assert!(matches!(
+            verify_composite_bridge_registration(&reg, &state, now),
+            Err(BridgeAuthError::RoutingIdMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    /// The registration's `MessagePack` map with the signature field given
+    /// as raw bytes.
+    fn raw(identifier: [u8; 32], signature: Vec<u8>, timestamp: u64) -> TestResult<Vec<u8>> {
+        #[derive(serde::Serialize)]
+        struct Raw {
+            #[serde(with = "serde_bytes")]
+            routing_id: [u8; 32],
+            #[serde(with = "serde_bytes")]
+            identifier: [u8; 32],
+            #[serde(with = "serde_bytes")]
+            signature: Vec<u8>,
+            timestamp: u64,
+        }
+        Ok(rmp_serde::to_vec_named(&Raw {
+            routing_id: oracle_routing_id(&identifier),
+            identifier,
+            signature,
+            timestamp,
+        })?)
+    }
+
+    /// Decoding refuses a signature field with a nonzero fill byte, a `len`
+    /// above 4,730, or 4,731 bytes.
+    #[test]
+    fn composite_registration_refuses_a_malformed_signature_field_at_decode() -> TestResult {
+        let identity = registrant()?;
+        let reg = signed_by(&identity, ACTIVE, SystemTime::now())?;
+        let field = reg.signature.as_bytes().to_vec();
+        assert_eq!(
+            CompositeBridgeRegistration::from_msgpack(&raw(
+                reg.identifier,
+                field.clone(),
+                reg.timestamp
+            )?)?,
+            reg
+        );
+        // A `len` shorter than the signature leaves nonzero signature bytes
+        // in the fill.
+        let mut nonzero_fill = field.clone();
+        nonzero_fill[..2].copy_from_slice(&4000u16.to_be_bytes());
+        let mut long_len = field.clone();
+        long_len[..2].copy_from_slice(&4731u16.to_be_bytes());
+        let short = field
+            .get(..4731)
+            .ok_or("field shorter than 4,731 bytes")?
+            .to_vec();
+        for bad in [nonzero_fill, long_len, short] {
+            assert!(
+                CompositeBridgeRegistration::from_msgpack(&raw(
+                    reg.identifier,
+                    bad,
+                    reg.timestamp
+                )?)
+                .is_err()
+            );
+        }
+        Ok(())
     }
 }

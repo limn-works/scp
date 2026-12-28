@@ -9501,18 +9501,19 @@ fn every_bridge_self_join_mints_an_attested_key_package() {
 }
 
 /// Spec 09 §9.16.2 Open: the Welcome join loads the joiner's wrapping key,
-/// runs the KEM Diffie-Hellman through custody on its handle, and opens the
-/// invitation, all before it takes `bootstrap_spawn_lock`, so a slow custody
-/// never holds the node-wide bootstrap lock.
+/// runs the KEM decapsulation through custody on its handle (ADR-073
+/// decision 7), and opens the invitation, all before it takes
+/// `bootstrap_spawn_lock`, so a slow custody never holds the node-wide
+/// bootstrap lock.
 #[test]
-fn spawn_actor_from_welcome_agrees_through_the_wrapping_key_before_the_bootstrap_lock() {
+fn spawn_actor_from_welcome_decapsulates_through_the_wrapping_key_before_the_bootstrap_lock() {
     let body = extract_fn_body(SUPERVISOR_SRC, "spawn_actor_from_welcome")
         .expect("supervisor.rs must define spawn_actor_from_welcome");
     let mut from = 0;
     for step in [
         ".load_wrapping_key(",
-        ".agree(",
-        "hpke_open_invitation_with_external_dh(",
+        ".decapsulate(",
+        "hpke_open_invitation(",
         "bootstrap_spawn_lock.lock()",
     ] {
         let Some(at) = body[from..].find(step) else {

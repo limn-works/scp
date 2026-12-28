@@ -21,15 +21,14 @@
 
 use std::collections::HashSet;
 
-use arbitrary::Arbitrary;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signer, SigningKey};
 use libfuzzer_sys::fuzz_target;
-use scp_fuzz::FixedClock;
+use scp_fuzz::{FixedClock, FuzzValidationInput};
 use scp_clock::Clock;
 use scp_protocol::crypto::ucan::capability::CapabilityUri;
-use scp_protocol::crypto::ucan::revoke::compute_revocation_cid;
+use scp_protocol::crypto::ucan::revoke::ucan_identifier;
 use scp_protocol::crypto::ucan::replay::ReplayDefense;
 use scp_protocol::crypto::ucan::validate::{
     DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, InMemoryDidResolver, InMemoryNonceTracker,
@@ -64,25 +63,6 @@ const FUZZ_CONTEXT_ID: &str = "fuzz-ctx-001";
 /// bytes, preventing the revocation and expiry invariant paths from being
 /// exercised.
 const FUZZ_CAPABILITY: &str = "messages:write";
-
-// ---------------------------------------------------------------------------
-// Fuzz-controlled validation parameters
-// ---------------------------------------------------------------------------
-
-/// Fuzz-controlled parameters for the validation context.
-///
-/// The token is always correctly signed; only the context (clock, ceiling,
-/// revocation) is fuzzed. This exercises the validation pipeline gates.
-#[derive(Debug, Arbitrary)]
-struct FuzzValidationInput {
-    /// Whether the token should appear to be expired
-    /// (`exp + skew_tolerance <= now`).
-    expired: bool,
-    /// Lifetime of the token in seconds (capped to 24h for validity).
-    lifetime_secs: u8,
-    /// Whether to mark the token as revoked.
-    revoked: bool,
-}
 
 /// Build a correctly-signed UCAN token using the fuzz keypair.
 ///
@@ -179,10 +159,10 @@ fuzz_target!(|input: FuzzValidationInput| {
     let mut nonce_tracker = InMemoryNonceTracker::new();
 
     // Optionally mark the token as revoked.
-    // `compute_revocation_cid` produces bare hex SHA-256 — no prefix.
+    // `ucan_identifier` produces bare hex SHA-256 of the signing input — no prefix.
     let mut rev_checker = InMemoryRevocationChecker::new();
     if input.revoked {
-        let cid = compute_revocation_cid(&token.encoded);
+        let cid = ucan_identifier(&token.encoded);
         rev_checker.revoked.insert(cid);
     }
 

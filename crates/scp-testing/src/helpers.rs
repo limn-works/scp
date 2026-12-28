@@ -14,6 +14,7 @@
 //! - [`test_node_config`] — fully-configured domain-mode `NodeConfig`
 //! - [`test_no_domain_node_config`] — no-domain mode `NodeConfig` with mock NAT
 //! - [`create_test_identity`] — creates a test `ScpIdentity` + `DidDocument`
+//! - [`wrapping_key_for`] — the MLKEM1024-P384 wrapping key a label names
 
 #![forbid(unsafe_code)]
 
@@ -194,4 +195,27 @@ pub async fn create_test_identity()
 -> Result<(ScpIdentity, DidDocument, Arc<InMemoryKeyCustody>), Box<dyn std::error::Error>> {
     let (identity, document, custody, _did_dht) = DidDht::create_in_memory().await?;
     Ok((identity, document, custody))
+}
+
+/// The MLKEM1024-P384 wrapping public key a label names.
+///
+/// It is the 1,665-byte key (`09-security-model.md` §9.5 "HPKE", §9.16.1) every
+/// MLS group and `KeyPackage` fixture publishes in its leaf's `0xFF01` extension.
+///
+/// The seed is `SHA-256("scp-testing-wrapping-key:" ‖ label)`. `from_seed`
+/// refuses only the all-zero seed (`scp_crypto::seed`), and a refused seed is
+/// hashed again, so every label names a key without a panic path.
+#[must_use]
+pub fn wrapping_key_for(label: &str) -> scp_crypto::mlkem1024p384::MlKem1024P384PublicKey {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"scp-testing-wrapping-key:");
+    hasher.update(label.as_bytes());
+    let mut seed = zeroize::Zeroizing::new(<[u8; 32]>::from(hasher.finalize()));
+    loop {
+        if let Ok(key) = scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey::from_seed(&seed) {
+            return key.public_key();
+        }
+        seed = zeroize::Zeroizing::new(<[u8; 32]>::from(Sha256::digest(seed.as_slice())));
+    }
 }

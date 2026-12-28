@@ -33,7 +33,7 @@
 //! inception key to another custody key. V's first branch rotates once and
 //! its second rotates twice, and V's leaves are attested under the second
 //! branch's last key. H is the leaf operator of a context leaf. Every
-//! attestation is signed through a [`CustodySigner`].
+//! attestation is signed through a [`CompositeCustodySigner`].
 //!
 //! **Forged leaves.** A forged leaf is built by `openmls` twice under one
 //! random tape: pass 1 records every draw and reads the leaf's keys; the
@@ -58,14 +58,13 @@ use openmls_traits::OpenMlsProvider;
 use openmls_traits::crypto::OpenMlsCrypto as _;
 use openmls_traits::random::OpenMlsRand;
 use scp_clock::{Clock, SystemClock};
-use scp_crypto::SigAlg;
-use scp_crypto::p256::{P256SecretKey, SeedLabel};
-use scp_did::{CustodyType, DID, Identifier, KeyAlgorithm, KeyCondition};
+use scp_crypto::composite::CompositePublicKey;
+use scp_did::{CustodyType, DID, Identifier, KeyCondition};
 use scp_event_log::leaf::{Actor, ContextLeafInputs, Event};
 use scp_event_log::payload::{MembershipChangePayload, encode_payload};
 use scp_event_log::{EventPayload, EventType};
 use scp_platform::testing::InMemoryKeyCustody;
-use scp_platform::{CustodySigner, KeyCustody, KeyType};
+use scp_platform::{CompositeCustodySigner, KeyCustody, KeyType};
 use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::state::{GenesisGovernance, GovernanceState};
 use scp_protocol::context::governance::wire::GovernanceBody;
@@ -79,7 +78,8 @@ use scp_protocol::context::params::{CeilingPolicy, ContextMode, MemoryScope};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::context::{ActorContextExtension, ScpContextGenesis};
 use scp_protocol::node::key_events::{decode_key_event_frame, encode_key_event_frame};
-use scp_protocol::test_kel::{Identity, Inception, incept_from, key};
+use scp_protocol::test_kel::{Identity, Inception, commitment, incept_from};
+use sha2::{Digest as _, Sha256};
 
 use super::{LeafCheck, LeafCheckError, LeafCheckSite};
 use crate::attested_mint::{
@@ -93,8 +93,9 @@ use crate::governance_leaf_block::GovernanceLeafBlockInput;
 use crate::group::{
     PendingSigners, SCP_CIPHERSUITE, SCP_MAX_PAST_EPOCHS, ScpMlsGroup, join_group_from_bytes,
 };
+use crate::keypackage_attestation::composite::InitKeyBinding;
 use crate::keypackage_attestation::{MAX_KEYPACKAGE_ATTESTATION_LIFETIME, leaf_encryption_key};
-use crate::leaf_attestation::LeafAttestation;
+use crate::leaf_attestation::{LeafAttestation, UnsignedLeafAttestation};
 use crate::lifetime::key_package_lifetime;
 use crate::provider::{InMemoryMlsProvider, InMemoryMlsStorage};
 use crate::wrapping_extension::make_wrapping_key_extension;
@@ -105,7 +106,7 @@ pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send 
 /// A check's verdict.
 pub(super) type Verdict = Result<LeafEntryVerdict, LeafCheckError>;
 
-type Custody = CustodySigner<InMemoryKeyCustody>;
+type Custody = CompositeCustodySigner<InMemoryKeyCustody>;
 
 const BLOCK: GovernanceLeafBlockInput<'static> = GovernanceLeafBlockInput::empty("ctx:leaf-checks");
 
@@ -128,27 +129,25 @@ pub(super) const V_INDEX: u32 = 2;
 /// An identifier no governance state of the fixture names.
 const NON_MEMBER: Identifier = Identifier::from_bytes([0xD0; 32]);
 
-/// An attesting custody port and the compressed key the custody reports
+/// An attesting custody port and the composite key the custody reports
 /// for it.
 pub(super) struct Port {
     pub(super) signer: Custody,
-    pub(super) key: [u8; 33],
+    pub(super) key: CompositePublicKey,
 }
 
-/// A port over a P-256 key a fresh in-memory custody generates.
+/// A port over a composite key a fresh in-memory custody generates.
 pub(super) async fn port() -> TestResult<Port> {
     let custody = Arc::new(InMemoryKeyCustody::new());
-    let handle = custody.generate_keypair(KeyType::P256Signing).await?;
-    let key = <[u8; 33]>::try_from(custody.public_key(&handle).await?.into_bytes().as_slice())?;
-    let signer = CustodySigner::new(custody, handle, SigAlg::EcdsaP256Sha256).await?;
+    let handle = custody.generate_keypair(KeyType::CompositeSigning).await?;
+    let key = CompositePublicKey::from_bytes(custody.public_key(&handle).await?.as_bytes())?;
+    let signer = CompositeCustodySigner::new(custody, handle).await?;
     Ok(Port { signer, key })
 }
 
-/// A fresh uncompressed P-256 wrapping key.
-pub(super) fn wrapping_key() -> [u8; 65] {
-    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &rand::random())
-        .public_key()
-        .to_uncompressed()
+/// A fresh MLKEM1024-P384 wrapping key.
+pub(super) fn wrapping_key() -> scp_crypto::mlkem1024p384::MlKem1024P384PublicKey {
+    crate::test_wrapping::fresh_wrapping_key()
 }
 
 /// An identity a checked leaf belongs to: its identifier, the role its
@@ -159,7 +158,7 @@ pub(super) struct Subject {
     pub(super) identifier: Identifier,
     pub(super) role: LeafRole,
     pub(super) port: Port,
-    pub(super) wrapping: [u8; 65],
+    pub(super) wrapping: scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     pub(super) key_package: Option<KeyPackage>,
 }
 
@@ -183,7 +182,7 @@ fn copy_signer(signer: &LeafSigner) -> LeafSigner {
 async fn minted(
     identifier: &Identifier,
     port: &Port,
-    wrapping: &[u8; 65],
+    wrapping: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     clock: &dyn Clock,
 ) -> TestResult<crate::attested_mint::MintedKeyPackage> {
     Ok(mint_attested_key_package(KeyPackageMint {
@@ -377,7 +376,7 @@ async fn member(identifier: Identifier, port: Port) -> TestResult<Subject> {
 /// `Superseded`.
 fn rotated(identity: Identity, port: &Port) -> TestResult<Identity> {
     identity
-        .rotate_to(port.key, KeyCondition::Superseded)
+        .rotate_to(port.key.clone(), KeyCondition::Superseded)
         .map_err(|e| e.to_string().into())
 }
 
@@ -387,7 +386,7 @@ fn rotated(identity: Identity, port: &Port) -> TestResult<Identity> {
 async fn found_and_join(
     host: &Identifier,
     host_port: &Port,
-    host_wrapping: &[u8; 65],
+    host_wrapping: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     x_key_package: KeyPackage,
     x_minted: crate::attested_mint::MintedKeyPackage,
 ) -> TestResult<(LeafNode, ScpMlsGroup)> {
@@ -429,12 +428,10 @@ async fn found_and_join(
 /// seeds the root key, so each log has its own identifier.
 fn log(port: &Port, root: u8) -> TestResult<Identity> {
     incept_from(Inception {
-        root: key(root),
-        active: port.key,
+        root,
+        active: port.key.clone(),
         host: None,
-        commitment: scp_kel::prerotation_commitment(&scp_protocol::test_kel::point(
-            root.wrapping_add(0x80),
-        )),
+        commitment: commitment(root.wrapping_add(0x80)).map_err(|e| e.to_string())?,
         custody_type: CustodyType::Software,
     })
     .map_err(|e| e.to_string().into())
@@ -900,15 +897,16 @@ pub(super) enum Break {
     ExpiresAtIssued,
     /// Check 12: the window is one second longer than the cap.
     WindowTooLong,
-    /// Check 4: `leaf_signature_key` names another key.
+    /// Check 4: the preimage's `leaf_signature_key` names another key, so
+    /// the signature is over other bytes than the leaf gives.
     SignatureKey,
     /// Check 4b: the capabilities omit `0xF000`.
     NoF000,
-    /// Check 5: `leaf_encryption_key` names another key.
+    /// Check 5: the preimage's `leaf_encryption_key` names another key.
     EncryptionKey,
     /// Check 6: the leaf carries no `0xFF01`.
     WrappingAbsent,
-    /// Check 6: the attestation's `wrapping_key` is not the leaf's.
+    /// Check 6: the leaf's `0xFF01` is not the wrapping key signed.
     WrappingOther,
     /// The credential bytes are not a leaf credential.
     CredentialGarbage,
@@ -916,11 +914,14 @@ pub(super) enum Break {
     CredentialIdentifier,
     /// Check 10: the credential names the other role.
     CredentialRole,
+    /// The body's binding byte is the other source's: `0x00` on a
+    /// `key_package` leaf, `0x01` on an `update` or `commit` leaf.
+    Binding,
     /// Check 11: `expires_at` is one second before `Lifetime.not_after`.
     Window,
-    /// Check 7: the attestation's `init_key` is its `leaf_encryption_key`,
-    /// as a harvested context-leaf or Update attestation's is, and the
-    /// `KeyPackage`'s `init_key` is another key.
+    /// Check 7: field 4 is `SHA-256(leaf_encryption_key)`, as a harvested
+    /// context-leaf attestation's is, and the `KeyPackage`'s `init_key` is
+    /// another key.
     InitKey,
     /// Check 8: the `KeyPackage`'s `init_key` is its leaf's
     /// `encryption_key`.
@@ -933,13 +934,13 @@ pub(super) enum Break {
 
 /// What a forged leaf is built from.
 struct Forge<'a> {
-    attestation: Option<&'a (dyn Fn(&mut LeafAttestation) + Sync)>,
+    attestation: Option<&'a (dyn Fn(&mut UnsignedLeafAttestation) + Sync)>,
     signing: &'a Port,
     subject: &'a Subject,
     role: LeafRole,
     credential: Vec<u8>,
     capabilities: Capabilities,
-    leaf_wrapping: Option<[u8; 65]>,
+    leaf_wrapping: Option<scp_crypto::mlkem1024p384::MlKem1024P384PublicKey>,
     attest: bool,
     algorithm_byte: Option<u8>,
     init_equals_encryption: bool,
@@ -969,41 +970,54 @@ fn capabilities_without_f000() -> Capabilities {
     )
 }
 
-/// A fresh uncompressed P-256 point, which no leaf of a test holds.
-fn other_point() -> [u8; 65] {
+/// A fresh MLKEM1024-P384 key, which no leaf of a test holds.
+fn other_point() -> scp_crypto::mlkem1024p384::MlKem1024P384PublicKey {
     wrapping_key()
 }
 
 /// A fresh composite key, which no leaf of a test holds.
-fn other_signature_key(attestation: &mut LeafAttestation) {
+fn other_signature_key(attestation: &mut UnsignedLeafAttestation) {
     if let Ok(signer) = crate::leaf_key::LeafSigner::generate() {
         attestation.leaf_signature_key = *signer.public();
     }
 }
 
 /// A fresh MLKEM1024-P384 key, which no leaf of a test holds.
-fn other_encryption_key(attestation: &mut LeafAttestation) {
+fn other_encryption_key(attestation: &mut UnsignedLeafAttestation) {
     if let Ok(key) = scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey::generate() {
         attestation.leaf_encryption_key = *key.public_key().as_bytes();
     }
 }
 
-fn expires_at_issued(attestation: &mut LeafAttestation) {
+fn expires_at_issued(attestation: &mut UnsignedLeafAttestation) {
     attestation.expires_at = attestation.issued_at;
 }
 
-fn window_too_long(attestation: &mut LeafAttestation) {
+fn window_too_long(attestation: &mut UnsignedLeafAttestation) {
     attestation.expires_at = attestation
         .issued_at
         .saturating_add(MAX_KEYPACKAGE_ATTESTATION_LIFETIME + 1);
 }
 
-fn window_short_by_one(attestation: &mut LeafAttestation) {
+fn window_short_by_one(attestation: &mut UnsignedLeafAttestation) {
     attestation.expires_at = attestation.expires_at.saturating_sub(1);
 }
 
-fn init_key_is_encryption_key(attestation: &mut LeafAttestation) {
-    attestation.init_key = attestation.leaf_encryption_key;
+fn init_key_is_encryption_key(attestation: &mut UnsignedLeafAttestation) {
+    attestation.init_key_binding = InitKeyBinding::KeyPackage {
+        init_key_hash: Sha256::digest(attestation.leaf_encryption_key).into(),
+    };
+}
+
+/// The other source's binding byte: `0x00` for a `0x01` body, and `0x01`
+/// over `SHA-256(leaf_encryption_key)` for a `0x00` body.
+fn other_binding(attestation: &mut UnsignedLeafAttestation) {
+    attestation.init_key_binding = match attestation.init_key_binding {
+        InitKeyBinding::KeyPackage { .. } => InitKeyBinding::LeafOnly,
+        InitKeyBinding::LeafOnly => InitKeyBinding::KeyPackage {
+            init_key_hash: Sha256::digest(attestation.leaf_encryption_key).into(),
+        },
+    };
 }
 
 const fn other_role(role: LeafRole) -> LeafRole {
@@ -1029,7 +1043,7 @@ impl Fixture {
             role,
             credential: credential(&subject.identifier, role)?,
             capabilities: scp_leaf_capabilities(),
-            leaf_wrapping: Some(subject.wrapping),
+            leaf_wrapping: Some(subject.wrapping.clone()),
             attest: true,
             algorithm_byte: None,
             init_equals_encryption: false,
@@ -1054,6 +1068,7 @@ impl Fixture {
             Some(Break::CredentialRole) => {
                 forge.credential = credential(&subject.identifier, other_role(role))?;
             }
+            Some(Break::Binding) => forge.attestation = Some(&other_binding),
             Some(Break::Window) => forge.attestation = Some(&window_short_by_one),
             Some(Break::InitKey) => forge.attestation = Some(&init_key_is_encryption_key),
             Some(Break::InitEqualsEncryption) => forge.init_equals_encryption = true,
@@ -1081,7 +1096,7 @@ impl Fixture {
             };
             let bundle = KeyPackage::builder()
                 .leaf_node_capabilities(forge.capabilities.clone())
-                .leaf_node_extensions(leaf_extensions(forge.leaf_wrapping, ff03)?)
+                .leaf_node_extensions(leaf_extensions(forge.leaf_wrapping.as_ref(), ff03)?)
                 .key_package_lifetime(lifetime)
                 .build(
                     SCP_CIPHERSUITE,
@@ -1104,7 +1119,7 @@ impl Fixture {
             keys.init = keys.encryption;
         }
         let window = (lifetime.not_before(), lifetime.not_after());
-        let body = forge.body(&keys, window).await?;
+        let body = forge.body(&keys, true, window).await?;
         let replaying = Tape::replaying(draws);
         let (key_package, rebuilt) = build(&replaying, body.as_deref())?;
         if rebuilt != keys {
@@ -1153,7 +1168,7 @@ impl Fixture {
             };
             let mut parameters = LeafNodeParameters::builder()
                 .with_capabilities(forge.capabilities.clone())
-                .with_extensions(leaf_extensions(forge.leaf_wrapping, ff03)?);
+                .with_extensions(leaf_extensions(forge.leaf_wrapping.as_ref(), ff03)?);
             if forge.reuse_signer {
                 parameters = parameters
                     .with_credential_with_key(credential_with_key(&forge.credential, old_signer));
@@ -1209,7 +1224,7 @@ impl Fixture {
         let recording = Tape::recording();
         let (_, keys) = build(&recording, None)?;
         let window = (lifetime.not_before(), lifetime.not_after());
-        let body = forge.body(&keys, window).await?;
+        let body = forge.body(&keys, false, window).await?;
         let replaying = Tape::replaying(recording.into_draws()?);
         let (leaf, rebuilt) = build(&replaying, body.as_deref())?;
         if rebuilt != keys {
@@ -1227,36 +1242,53 @@ enum Replacement {
 
 impl Forge<'_> {
     /// The `0xFF03` body over `keys`, or `None` when the leaf carries none.
-    async fn body(&self, keys: &Keys, window: (u64, u64)) -> TestResult<Option<Vec<u8>>> {
+    /// `key_package` names the leaf's source: field 4 is `SHA-256` of
+    /// `keys.init` on a `key_package` leaf, the binding byte `0x00` on
+    /// another (§9.5.2).
+    async fn body(
+        &self,
+        keys: &Keys,
+        key_package: bool,
+        window: (u64, u64),
+    ) -> TestResult<Option<Vec<u8>>> {
         if !self.attest {
             return Ok(None);
         }
-        let mut attestation = LeafAttestation {
+        let init_key_binding = if key_package {
+            InitKeyBinding::KeyPackage {
+                init_key_hash: Sha256::digest(keys.init).into(),
+            }
+        } else {
+            InitKeyBinding::LeafOnly
+        };
+        let mut unsigned = UnsignedLeafAttestation {
             identifier: self.subject.identifier,
             leaf_signature_key: keys.signature,
             leaf_encryption_key: keys.encryption,
-            init_key: keys.init,
-            wrapping_key: self.subject.wrapping,
+            init_key_binding,
+            wrapping_key: self.subject.wrapping.clone(),
             role: self.role,
-            active_key: self.subject.port.key,
-            active_key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+            active_key: self.subject.port.key.clone(),
             issued_at: window.0,
             expires_at: window.1,
-            signature: [0; 64],
         };
         if let Some(edit) = self.attestation {
-            edit(&mut attestation);
+            edit(&mut unsigned);
         }
-        attestation.signature = self
+        let signature = self
             .signing
             .signer
-            .sign(&attestation.signing_hash())
+            .sign(&unsigned.signing_preimage(), unsigned.signing_context())
             .await?;
-        let mut body = attestation.to_extension_body();
+        let mut body = unsigned.with_signature(signature).to_extension_body();
         if let Some(byte) = self.algorithm_byte {
-            // Field 8 sits before the two `BE64` window fields and the
-            // 64-byte signature.
-            let offset = body.len().checked_sub(64 + 16 + 1).ok_or("short body")?;
+            // Field 8 follows `BE32(len) ‖ role` and the 2,689-byte
+            // `active_key` (§9.5.2).
+            let role_len = match self.role {
+                LeafRole::Active => 7,
+                LeafRole::Host => 5,
+            };
+            let offset = 4 + role_len + scp_crypto::composite::PUBLIC_KEY_LEN;
             *body.get_mut(offset).ok_or("short body")? = byte;
         }
         Ok(Some(body))
@@ -1266,12 +1298,12 @@ impl Forge<'_> {
 /// The leaf extensions: `0xFF01` when `wrapping` is given, and `0xFF03`
 /// carrying `ff03` when it is given.
 fn leaf_extensions(
-    wrapping: Option<[u8; 65]>,
+    wrapping: Option<&scp_crypto::mlkem1024p384::MlKem1024P384PublicKey>,
     ff03: Option<&[u8]>,
 ) -> TestResult<Extensions<LeafNode>> {
     let mut extensions = Vec::new();
     if let Some(wrapping) = wrapping {
-        extensions.push(make_wrapping_key_extension(&wrapping));
+        extensions.push(make_wrapping_key_extension(wrapping));
     }
     if let Some(body) = ff03 {
         extensions.push(Extension::Unknown(

@@ -37,7 +37,7 @@ use crate::context::genesis::{CommitmentMismatch, CommittedGenesis};
 use crate::context::host_assignment::{
     HostAssignment, HostAssignmentError, VerifiedAssignment, current_assignment_in,
 };
-use crate::crypto::anchored_key::{FreshState, Resolution};
+use crate::crypto::anchored_key::{AnchoredHost, FreshState, Resolution, host_entry_at};
 
 mod persist;
 mod refresh;
@@ -64,10 +64,20 @@ pub enum NodeListRejection {
     /// assignment ("What a node keeps").
     #[error("a record signature's host key is one no carried assignment names")]
     UnassignedSignature,
-    /// A record signature does not verify under its own host key ("What a
-    /// node keeps").
+    /// A record signature does not verify under the host key its
+    /// `host_key_id` names, read from a chain the node retains for its
+    /// operator ("What a node keeps").
     #[error("a record signature does not verify: {0}")]
     Signature(RecordSigError),
+    /// No chain the node retains for a record signature's operator lists the
+    /// host key its `host_key_id` names at its `key_state_head`, so no public
+    /// key exists to verify it under ("What a node keeps": "with no log of
+    /// an operator held, the node refuses the frame").
+    #[error("no retained chain of operator {operator} lists the record signature's host key")]
+    HostKeyUnlisted {
+        /// The operator.
+        operator: Identifier,
+    },
     /// The record does not decode, including its own commitment check and
     /// the operator-set rules of step 1, and the URL rules of step 3.
     #[error("the node-list record does not decode: {0}")]
@@ -162,7 +172,7 @@ impl AdoptedStates {
 #[derive(Debug, Clone)]
 pub struct AcceptedSigners<C> {
     assignments: Vec<VerifiedAssignment>,
-    counted: Vec<(Identifier, [u8; 33])>,
+    counted: Vec<(Identifier, [u8; 32])>,
     chains: BTreeMap<Identifier, Vec<C>>,
 }
 
@@ -174,10 +184,10 @@ impl<C> AcceptedSigners<C> {
         &self.assignments
     }
 
-    /// The (`operator`, `host_key`) of each counted record signature, in
+    /// The (`operator`, `host_key_id`) of each counted record signature, in
     /// ascending byte order of operators.
     #[must_use]
-    pub fn counted(&self) -> &[(Identifier, [u8; 33])] {
+    pub fn counted(&self) -> &[(Identifier, [u8; 32])] {
         &self.counted
     }
 
@@ -190,25 +200,67 @@ impl<C> AcceptedSigners<C> {
 
 /// The checks "What a node keeps" runs before it reads any key-event log.
 ///
-/// Each is for availability only: the record carries a record signature, and
-/// each record signature verifies under its own host key, which a carried
-/// assignment of its operator names.
+/// Each is for availability only: the record carries a record signature,
+/// and each record signature's `host_key_id` is one a carried assignment of
+/// its operator names. Whether each signature verifies needs its key, which
+/// only a retained chain holds, so [`verify_own_signatures`] decides that
+/// after step 2 has read the chains.
 ///
 /// # Errors
 ///
-/// [`NodeListRejection::Unsigned`], [`NodeListRejection::UnassignedSignature`]
-/// and [`NodeListRejection::Signature`], for the first signature that fails.
+/// [`NodeListRejection::Unsigned`] and [`NodeListRejection::UnassignedSignature`],
+/// for the first signature that fails.
 pub fn check_own_signatures(record: &ReceivedNodeListRecord) -> Result<(), NodeListRejection> {
     if record.record_sigs().is_empty() {
         return Err(NodeListRejection::Unsigned);
     }
     for sig in record.record_sigs() {
         if !record.assignments().iter().any(|assignment| {
-            assignment.operator == sig.operator && assignment.host_key == sig.host_key
+            assignment.operator == sig.operator && assignment.host_key_id == sig.host_key_id
         }) {
             return Err(NodeListRejection::UnassignedSignature);
         }
-        sig.verify_own_key(record)
+    }
+    Ok(())
+}
+
+/// "What a node keeps": every record signature verifies "under the host key
+/// its `host_key_id` names, whose public key the node reads from a chain it
+/// retains for that operator" (§9.6.3).
+///
+/// `chains` are the chains step 2 read, by operator
+/// ([`AcceptedSigners::into_chains`]), so the check reads no log twice; a
+/// signature's key is the host entry its `host_key_id` names at its
+/// `key_state_head` on any of its operator's chains, read at `now`.
+///
+/// # Errors
+///
+/// [`NodeListRejection::HostKeyUnlisted`] when no chain of the operator
+/// lists the key, and [`NodeListRejection::Signature`] when the signature
+/// does not verify under it, for the first signature that fails.
+pub fn verify_own_signatures<C: Resolution>(
+    record: &ReceivedNodeListRecord,
+    chains: &BTreeMap<Identifier, Vec<C>>,
+    now: SystemTime,
+) -> Result<(), NodeListRejection> {
+    for sig in record.record_sigs() {
+        let key = chains
+            .get(&sig.operator)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|chain| FreshState::check(chain, now).ok())
+            .find_map(|fresh| {
+                host_entry_at(&fresh, &sig.operator, &sig.key_state_head, &sig.host_key_id)
+                    .ok()
+                    .map(|anchored| match anchored {
+                        AnchoredHost::Uncompromised(entry)
+                        | AnchoredHost::Compromised { entry, .. } => entry.key,
+                    })
+            })
+            .ok_or(NodeListRejection::HostKeyUnlisted {
+                operator: sig.operator,
+            })?;
+        sig.verify_under_key(record, &key)
             .map_err(NodeListRejection::Signature)?;
     }
     Ok(())
@@ -240,7 +292,7 @@ fn accepted_under<C: Resolution>(
         .filter(|other| other.operator == operator)
         .filter_map(|other| other.accept_current_in(genesis_hash, &fresh).ok())
         .collect();
-    pool.push(verified);
+    pool.push(verified.clone());
     match current_assignment_in(genesis_hash, &pool, chain) {
         Ok(current)
             if current
@@ -354,9 +406,10 @@ impl<'r, C: Resolution> SignerCheck<'r, C> {
                 carried
                     .iter()
                     .find(|assignment| {
-                        assignment.operator == sig.operator && assignment.host_key == sig.host_key
+                        assignment.operator == sig.operator
+                            && assignment.host_key_id == sig.host_key_id
                     })
-                    .map(|assignment| (at, *assignment))
+                    .map(|assignment| (at, assignment.clone()))
             })
             .collect();
         let named_count = u32::try_from(named.len()).unwrap_or(u32::MAX);
@@ -368,12 +421,17 @@ impl<'r, C: Resolution> SignerCheck<'r, C> {
         }
         let order: Vec<HostAssignment> = named
             .iter()
-            .map(|(_, assignment)| *assignment)
-            .chain(carried.iter().copied().filter(|assignment| {
-                !named
+            .map(|(_, assignment)| assignment.clone())
+            .chain(
+                carried
                     .iter()
-                    .any(|(_, first)| first.operator == assignment.operator)
-            }))
+                    .filter(|assignment| {
+                        !named
+                            .iter()
+                            .any(|(_, first)| first.operator == assignment.operator)
+                    })
+                    .cloned(),
+            )
             .collect();
         Ok(Self {
             record,
@@ -422,7 +480,7 @@ impl<'r, C: Resolution> SignerCheck<'r, C> {
         let Some(assignment) = self
             .order
             .get(self.next)
-            .copied()
+            .cloned()
             .filter(|assignment| pending.index == self.next && assignment.operator == operator)
         else {
             return Err(NodeListRejection::OperatorUnresolved { operator });
@@ -535,7 +593,7 @@ impl<'r, C: Resolution> SignerCheck<'r, C> {
     }
 
     /// The signatures that count at the chains fed, and the threshold.
-    fn count(&self) -> (Vec<(Identifier, [u8; 33])>, u32) {
+    fn count(&self) -> (Vec<(Identifier, [u8; 32])>, u32) {
         (
             count_signatures(
                 self.record,
@@ -548,13 +606,13 @@ impl<'r, C: Resolution> SignerCheck<'r, C> {
         )
     }
 
-    fn accepted(self, counted: Vec<(Identifier, [u8; 33])>) -> AcceptedSigners<C> {
+    fn accepted(self, counted: Vec<(Identifier, [u8; 32])>) -> AcceptedSigners<C> {
         AcceptedSigners {
             assignments: self
                 .record
                 .assignments()
                 .iter()
-                .filter_map(|assignment| self.verified.get(&assignment.operator).copied())
+                .filter_map(|assignment| self.verified.get(&assignment.operator).cloned())
                 .collect(),
             counted,
             chains: self.read,
@@ -619,9 +677,9 @@ fn count_signatures<C: Resolution>(
     read: &BTreeMap<Identifier, Vec<C>>,
     passing: &BTreeMap<Identifier, Vec<usize>>,
     offered_at: &BTreeMap<Identifier, SystemTime>,
-) -> Vec<(Identifier, [u8; 33])> {
+) -> Vec<(Identifier, [u8; 32])> {
     let record_digest = record.node_list_digest();
-    let mut counted: Vec<(Identifier, [u8; 33])> = Vec::new();
+    let mut counted: Vec<(Identifier, [u8; 32])> = Vec::new();
     for (at, assignment) in named {
         let Some(sig) = record.record_sigs().get(*at) else {
             continue;
@@ -636,12 +694,12 @@ fn count_signatures<C: Resolution>(
                     .get(*index)
                     .and_then(|chain| FreshState::check(chain, now).ok())
                     .is_some_and(|fresh| {
-                        counts(sig, &record_digest, &assignment.host_key, &fresh, None)
+                        counts(sig, &record_digest, &assignment.host_key_id, &fresh, None)
                     })
             })
         });
         if counts_once {
-            counted.push((sig.operator, sig.host_key));
+            counted.push((sig.operator, sig.host_key_id));
         }
     }
     counted
@@ -690,7 +748,7 @@ impl AcceptedNodeList {
 
 /// An operator's adopted head, persisted as its floor for later launches
 /// (§9.6.3 step 3), and its current assignment in the node-list context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorFloor {
     /// The preimage digest of the adopted head.
     pub head: [u8; 32],

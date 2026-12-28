@@ -1,11 +1,12 @@
 //! `KeyHistoryAdvance` verification: the body codec, Inception, Attach,
 //! ranking, status and the Commit bounds (§9.7.1; SCP-401 AC1).
 
+use scp_crypto::signature_field::SCP_SIGNATURE_BYTES;
 use scp_kel::CheckStep;
 
 use super::super::{
-    AdvanceDecodeError, MAX_KEY_ADVANCE_BYTES_PER_COMMIT, MAX_KEY_ADVANCES_PER_COMMIT,
-    PositionShape,
+    ADVANCE_LENGTH_PREFIX_BYTES, AdvanceDecodeError, MAX_KEY_ADVANCE_BYTES_PER_COMMIT,
+    MAX_KEY_ADVANCES_PER_COMMIT, MAX_KEY_EVENT_FRAME_BYTES, PositionShape,
 };
 use super::{
     Commit, Grant, Identity, KeyAdvanceError, KeyHistoryAdvance, Receivers, TestResult, body,
@@ -109,8 +110,9 @@ fn advance_body_round_trips_and_refuses_bad_lengths() -> TestResult {
     Ok(())
 }
 
-/// A body of exactly 131,072 bytes passes the size bound and is read: its
-/// prefix declares 0 and 131,068 bytes follow, so it fails on its length.
+/// A body of exactly `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` bytes passes the
+/// size bound and is read: its prefix declares 0 and the bound less 4 bytes
+/// follow, so it fails on its length.
 #[test]
 fn a_body_at_the_size_bound_is_read_past_the_bound() {
     let at_bound = vec![0; MAX_KEY_ADVANCE_BYTES_PER_COMMIT];
@@ -273,9 +275,7 @@ fn an_event_that_fails_the_check_order_is_refused() -> TestResult {
     let h = branch_h(&x)?;
     let mut receivers = holding(&x)?;
 
-    let mut forged = t.units().get(6).ok_or("event 6")?.clone();
-    let last = forged.last_mut().ok_or("a signature")?;
-    *last ^= 0x01;
+    let forged = flip_last_signature(t.units().get(6).ok_or("event 6")?.clone())?;
     let frame = encode_key_event_frame(&x.identifier, 6, &[&forged])?;
     assert_eq!(
         receivers.refuse(&on_x(&x, 2, vec![raw_body(&frame)?]))?,
@@ -534,6 +534,10 @@ fn advances_apply_in_order_and_derive_one_leaf_per_identity() -> TestResult {
 
 /// Test 12. The count and the byte total are checked before any body is
 /// decoded: these bodies are not frames, and the bounds refuse them first.
+/// The byte bound is two full-frame advances (§9.18.17
+/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT`): two bodies of
+/// `MAX_KEY_EVENT_FRAME_BYTES` plus the 4-byte length prefix each pass it
+/// and reach the decoder, and one byte more is refused with `AdvanceBytes`.
 #[test]
 fn the_commit_bounds_are_checked_before_any_body_is_decoded() -> TestResult {
     let mut receivers = Receivers::new()?;
@@ -542,11 +546,13 @@ fn the_commit_bounds_are_checked_before_any_body_is_decoded() -> TestResult {
         receivers.refuse(&Commit::at(1, &[], fourteen))?,
         KeyAdvanceError::TooManyAdvances { count: 14 }
     );
-    let half = MAX_KEY_ADVANCE_BYTES_PER_COMMIT / 2;
-    let over = vec![vec![0xFF; half], vec![0xFF; half + 1]];
+    let full = MAX_KEY_EVENT_FRAME_BYTES + ADVANCE_LENGTH_PREFIX_BYTES;
+    let over = vec![vec![0xFF; full], vec![0xFF; full + 1]];
     assert_eq!(
         receivers.refuse(&Commit::at(1, &[], over))?,
-        KeyAdvanceError::AdvanceBytes { total: 131_073 }
+        KeyAdvanceError::AdvanceBytes {
+            total: MAX_KEY_ADVANCE_BYTES_PER_COMMIT + 1
+        }
     );
     // At the bounds the bodies are decoded, and the first is refused.
     let thirteen = vec![vec![0xFF]; MAX_KEY_ADVANCES_PER_COMMIT];
@@ -554,7 +560,7 @@ fn the_commit_bounds_are_checked_before_any_body_is_decoded() -> TestResult {
         receivers.refuse(&Commit::at(1, &[], thirteen))?,
         undecodable(0, AdvanceDecodeError::BodyTruncated { len: 1 })
     );
-    let exact = vec![vec![0xFF; half], vec![0xFF; half]];
+    let exact = vec![vec![0xFF; full], vec![0xFF; full]];
     assert!(matches!(
         receivers.refuse(&Commit::at(1, &[], exact))?,
         KeyAdvanceError::Decode {
@@ -631,27 +637,27 @@ fn a_suspended_member_invite_grants_nothing() -> TestResult {
     Ok(())
 }
 
-/// A key for `index` from a space wider than [`crate::test_kel::key`]'s 256
-/// seeds: spec 25's seed-to-scalar rule over the seed `0xA5` followed by
+/// The public key of a composite key for `index`, from a space wider than
+/// [`crate::test_kel::key`]'s 256 seeds: the seed `0xA5` repeated, ending in
 /// `index` big-endian, for a log that installs more keys than that names.
-fn wide_key(index: u32) -> scp_crypto::p256::P256SecretKey {
-    let mut seed = [0xA5; 32];
+fn wide_key(index: u32) -> TestResult<scp_crypto::composite::CompositePublicKey> {
+    let mut seed = zeroize::Zeroizing::new([0xA5; 32]);
     seed[28..].copy_from_slice(&index.to_be_bytes());
-    scp_crypto::p256::P256SecretKey::from_seed(scp_crypto::p256::SeedLabel::TestVectorKey, &seed)
+    Ok(scp_crypto::seed::CompositeSeed::from_bytes(&seed)?
+        .signing_key()?
+        .public_key())
 }
 
 /// Test 14. A 2,000-event history, staged over successive Commits each
-/// within 13 advances and 131,072 bytes, leaves X pending and Linear at event
+/// within `MAX_KEY_ADVANCES_PER_COMMIT` advances and
+/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` bytes, leaves X pending and Linear at event
 /// 1,999 when the Add's Commit is built, and the Add's seating clears the
 /// staging.
 #[test]
 fn a_two_thousand_event_history_is_staged_over_successive_commits() -> TestResult {
     let mut x = incept(1, 2, 3)?;
     for index in 1..2_000u32 {
-        x = x.rotate_to(
-            wide_key(index).public_key().to_compressed(),
-            scp_did::KeyCondition::Superseded,
-        )?;
+        x = x.rotate_to(wide_key(index)?, scp_did::KeyCondition::Superseded)?;
     }
     let mut receivers = Receivers::new()?;
     let mut from = 0usize;
@@ -981,22 +987,24 @@ fn padded(unit: &[u8], pad: usize) -> TestResult<Vec<u8>> {
     Ok(padded)
 }
 
-/// `encode` of a frame whose body is exactly 131,072 bytes succeeds, and
-/// the body decodes back to the frame; one byte more is refused.
+/// `encode` of a frame at the §9.10.12 frame bound,
+/// `MAX_KEY_EVENT_FRAME_BYTES`, succeeds, and the body decodes back to the
+/// frame; the frame encoder refuses one byte more. The body is the frame and
+/// its 4-byte prefix, within `MAX_KEY_ADVANCE_BYTES_PER_COMMIT`, so a frame
+/// the encoder builds always fits [`KeyHistoryAdvance::encode`]'s bound.
 #[test]
-fn a_frame_whose_body_is_at_the_size_bound_encodes() -> TestResult {
+fn a_frame_at_the_frame_bound_encodes_as_an_advance() -> TestResult {
     let x = identity_x(2)?;
-    let frame_of = |extra: usize| -> TestResult<Vec<u8>> {
-        let units = x.units();
-        let plain: usize = units.iter().map(Vec::len).sum();
-        let bare = encode_key_event_frame(
-            &x.identifier,
-            0,
-            &units.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-        )?;
-        let overhead = bare.len() - plain;
-        let target = MAX_KEY_ADVANCE_BYTES_PER_COMMIT - 4 + extra;
-        let pad = target - overhead - plain;
+    let units = x.units();
+    let plain: usize = units.iter().map(Vec::len).sum();
+    let bare = encode_key_event_frame(
+        &x.identifier,
+        0,
+        &units.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+    )?;
+    let overhead = bare.len() - plain;
+    let frame_of = |extra: usize| -> TestResult<Result<Vec<u8>, KeyEventFrameError>> {
+        let pad = MAX_KEY_EVENT_FRAME_BYTES + extra - overhead - plain;
         let shares = [pad / 3, pad / 3, pad - 2 * (pad / 3)];
         let units = units
             .iter()
@@ -1007,21 +1015,60 @@ fn a_frame_whose_body_is_at_the_size_bound_encodes() -> TestResult {
             &x.identifier,
             0,
             &units.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-        )?)
+        ))
     };
-    let bytes = frame_of(0)?;
+    let bytes = frame_of(0)??;
+    assert_eq!(bytes.len(), MAX_KEY_EVENT_FRAME_BYTES);
     let frame = decode_key_event_frame(&bytes)?;
     let body = KeyHistoryAdvance::encode(&frame)?;
-    assert_eq!(body.len(), MAX_KEY_ADVANCE_BYTES_PER_COMMIT);
+    assert_eq!(
+        body.len(),
+        MAX_KEY_EVENT_FRAME_BYTES + ADVANCE_LENGTH_PREFIX_BYTES
+    );
+    assert_eq!(body.len() * 2, MAX_KEY_ADVANCE_BYTES_PER_COMMIT);
+    assert!(body.len() <= MAX_KEY_ADVANCE_BYTES_PER_COMMIT);
     assert_eq!(KeyHistoryAdvance::decode(&body)?.frame(), &frame);
 
-    let over = frame_of(1)?;
     assert_eq!(
-        KeyHistoryAdvance::encode(&decode_key_event_frame(&over)?),
-        Err(super::super::AdvanceTooLarge {
-            len: MAX_KEY_ADVANCE_BYTES_PER_COMMIT + 1
-        })
+        frame_of(1)?,
+        Err(KeyEventFrameError::Prefix(
+            crate::node::frame::FramePrefixError::ValueTooLarge(
+                crate::node::frame::MAX_RECORD_FRAME_VALUE_LEN + 1
+            )
+        ))
     );
+    Ok(())
+}
+
+/// The two §9.18.17 bounds recomputed from their parts. A key-event frame
+/// is its 33-byte prefix (`version` and `identifier`) and a `value` of at
+/// most `Max blob size` − 33 bytes (§9.10.12), 262,144 bytes in all, and it
+/// holds one event of `MAX_EVENT_BYTES` beside the 20-byte `value` header
+/// and the event's 4-byte length prefix, which this test measures from the
+/// encoder. `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` is two advance bodies each
+/// carrying such a frame behind the body's 4-byte length prefix (§9.5.1),
+/// 524,296 bytes (§9.7.1, "Where advances ride").
+#[test]
+fn the_advance_byte_bound_is_two_full_frame_advances() -> TestResult {
+    let blob = crate::envelope::did_record::MAX_BLOB_SIZE;
+    let prefix = 1 + 32;
+    assert_eq!(MAX_KEY_EVENT_FRAME_BYTES, prefix + (blob - prefix));
+    assert_eq!(MAX_KEY_EVENT_FRAME_BYTES, 262_144);
+    assert_eq!(ADVANCE_LENGTH_PREFIX_BYTES, 4);
+    assert_eq!(
+        MAX_KEY_ADVANCE_BYTES_PER_COMMIT,
+        2 * (MAX_KEY_EVENT_FRAME_BYTES + ADVANCE_LENGTH_PREFIX_BYTES)
+    );
+    assert_eq!(MAX_KEY_ADVANCE_BYTES_PER_COMMIT, 524_296);
+
+    let x = identity_x(0)?;
+    let unit = x.units().first().ok_or("the inception")?;
+    let frame = encode_key_event_frame(&x.identifier, 0, &[unit.as_slice()])?;
+    let frame_overhead = frame.len() - unit.len();
+    assert_eq!(frame_overhead, prefix + 20);
+    let unit_prefix = 4;
+    let largest_event = usize::try_from(scp_kel::constants::MAX_EVENT_BYTES)?;
+    assert!(frame_overhead + unit_prefix + largest_event <= MAX_KEY_EVENT_FRAME_BYTES);
     Ok(())
 }
 
@@ -1029,12 +1076,28 @@ fn a_frame_whose_body_is_at_the_size_bound_encodes() -> TestResult {
 // SCP-403 criterion 1, "Recording": branches carried by value
 // ---------------------------------------------------------------------------
 
-/// `body` with its last byte changed: the frame's last event's signature
-/// field no longer verifies under the identity's keys at the fork point.
-fn fabricated(mut body: Vec<u8>) -> TestResult<Vec<u8>> {
-    let last = body.last_mut().ok_or("an empty body")?;
-    *last ^= 0x01;
-    Ok(body)
+/// `bytes` with one byte flipped inside the signature that ends them: the
+/// byte 64 bytes into the signature that follows the last composite
+/// signature field's `BE16(len)`. The last byte of a composite field is
+/// zero fill, which the reader refuses as a malformed field before any
+/// signature is checked, so a flip there tests the codec, not the
+/// signature check.
+fn flip_last_signature(mut bytes: Vec<u8>) -> TestResult<Vec<u8>> {
+    let at = bytes
+        .len()
+        .checked_sub(SCP_SIGNATURE_BYTES)
+        .ok_or("bytes shorter than a signature field")?
+        + 2
+        + 64;
+    *bytes.get_mut(at).ok_or("no signature byte")? ^= 0x01;
+    Ok(bytes)
+}
+
+/// `body` with a byte of its last signature changed: the frame's last
+/// event's signature no longer verifies under the identity's keys at the
+/// fork point.
+fn fabricated(body: Vec<u8>) -> TestResult<Vec<u8>> {
+    flip_last_signature(body)
 }
 
 /// The chain heads both receivers keep for `identifier`, asserting the two
@@ -1112,7 +1175,8 @@ fn a_real_branch_by_value_is_accepted() -> TestResult {
 }
 
 /// A branch longer than one Commit's advance bytes is recorded across
-/// successive Commits, each within 13 advances and 131,072 bytes: the first
+/// successive Commits, each within `MAX_KEY_ADVANCES_PER_COMMIT` advances
+/// and `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` bytes: the first
 /// makes X Contested, the next extend that branch's tip, and both receivers
 /// hold the same frames.
 #[test]
@@ -1121,10 +1185,7 @@ fn a_long_branch_spans_two_commits() -> TestResult {
     let a = branch_k(&x, 40)?;
     let mut b = x.clone();
     for index in 1..=800u32 {
-        b = b.rotate_to(
-            wide_key(index).public_key().to_compressed(),
-            scp_did::KeyCondition::Superseded,
-        )?;
+        b = b.rotate_to(wide_key(index)?, scp_did::KeyCondition::Superseded)?;
     }
     let length = b.units().len();
     let total: usize = (6..length)

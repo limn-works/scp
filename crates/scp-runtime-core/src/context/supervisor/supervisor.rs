@@ -2079,10 +2079,12 @@ pub struct WelcomeJoinRequest {
     /// `info`/`aad`. Cross-checked against `bundle.creator_did` after the open.
     pub creator_did: DID,
     /// RFC 9180 HPKE encapsulated key (`enc`) of the sealed invitation
-    /// bundle: the 65-byte uncompressed DHKEM(P-256) point (§9.16.2). The
-    /// join validates it before any custody call; any other form is
-    /// [`ContextError::CryptoFailed`].
-    pub sealed_bundle_enc: Vec<u8>,
+    /// bundle: the 1,665-byte MLKEM1024-P384 encapsulation (§9.16.2). The
+    /// type holds only a 1,665-byte `enc` with a valid P-384 point, so the
+    /// join never reaches a custody call with another form; a bridge that
+    /// takes `enc` as host bytes refuses another form as
+    /// [`ContextError::InvitationEncMalformed`].
+    pub sealed_bundle_enc: scp_crypto::mlkem1024p384::MlKem1024P384Enc,
     /// RFC 9180 HPKE ciphertext (`ct`) of the MessagePack-serialized
     /// [`ActorInvitationBundle`](scp_protocol::context::ActorInvitationBundle).
     pub sealed_bundle_ct: Vec<u8>,
@@ -2276,7 +2278,7 @@ pub struct Supervisor {
     /// The 13 domain handlers (ADR-070 §3). Core reaches domain code only
     /// through this value; every actor's `ActorDeps::domains` shares it.
     pub(crate) domains: Arc<crate::context::domains::DomainHandlers>,
-    /// Per-identity DHKEM(P-256) wrapping keys (spec 09 §9.16.1), the only
+    /// Per-identity MLKEM1024-P384 wrapping keys (spec 09 §9.5, §9.16.1), the only
     /// writer of each identity's key. [`Self::load_wrapping_key`] fills an
     /// entry from durable storage (or generates and stores one) at every entry
     /// point that builds an actor for the identity, before any lock is taken;
@@ -4017,7 +4019,7 @@ impl Supervisor {
         if let Some(record) = record {
             let key = IdentityWrappingKey::new(custody, record.handle, record.public);
             return match key.read_public().await {
-                Ok(public) if public == record.public => Ok((key, load_guard)),
+                Ok(public) if public == *key.public() => Ok((key, load_guard)),
                 // Custody answered, and the handle is not this key: lost,
                 // destroyed, or replaced. A custody that did not answer says
                 // nothing about the handle, so its failure passes through.
@@ -4112,8 +4114,11 @@ impl Supervisor {
     /// # Errors
     ///
     /// The errors of [`Self::load_wrapping_key`].
-    pub async fn wrapping_public_key(&self, identity: &DID) -> Result<[u8; 65], ContextError> {
-        Ok(*self.load_wrapping_key(identity).await?.public())
+    pub async fn wrapping_public_key(
+        &self,
+        identity: &DID,
+    ) -> Result<scp_crypto::mlkem1024p384::MlKem1024P384PublicKey, ContextError> {
+        Ok(self.load_wrapping_key(identity).await?.public().clone())
     }
 
     /// Mints one `KeyPackage` for `owner` outside the `KeyPackage` store and
@@ -4149,7 +4154,7 @@ impl Supervisor {
         use crate::crypto::mls::attestation_signer::{
             KeyPackageAttestationSigner, mint_attested_key_package,
         };
-        let wrapping = *self.load_wrapping_key(owning_did).await?.public();
+        let wrapping = self.load_wrapping_key(owning_did).await?.public().clone();
         let mls = Arc::clone(
             self.crypto_ref()
                 .ok_or_else(|| ContextError::NotInitialized(PROVIDER_NOT_INITIALIZED.to_owned()))?
@@ -16916,7 +16921,7 @@ impl Supervisor {
     /// validates, its credential names `owner`, its leaf carries `0xFF01` and
     /// `0xFF03`, and the `0xFF03` attestation verifies against `owner`'s
     /// `#active` key resolved through this supervisor's key resolver. Returns
-    /// the leaf's `0xFF01` wrapping key as a validated P-256 point.
+    /// the leaf's `0xFF01` wrapping key as a validated MLKEM1024-P384 key.
     /// `invite_member` seals to that key only after this returns.
     ///
     /// # Errors
@@ -16925,7 +16930,7 @@ impl Supervisor {
     ///   resolver, crypto provider, or clock.
     /// - [`ContextError::InvalidKeyPackage`] when the `KeyPackage` does not
     ///   validate, names another identity, carries no `0xFF01` or no
-    ///   `0xFF03`, its `0xFF01` is not a valid P-256 point, or its
+    ///   `0xFF03`, or its
     ///   attestation does not verify; the message ends with
     ///   the [`AttestationRuntimeVerifyError`](scp_runtime_types::crypto::mls::attestation_verification::AttestationRuntimeVerifyError)
     ///   in the last case.
@@ -16933,7 +16938,7 @@ impl Supervisor {
         &self,
         owner: &DID,
         key_package: &[u8],
-    ) -> Result<scp_protocol::crypto::hpke::p256::P256Point, ContextError> {
+    ) -> Result<scp_crypto::mlkem1024p384::MlKem1024P384PublicKey, ContextError> {
         use crate::context::manager_methods::PROVIDER_NOT_INITIALIZED;
         use scp_runtime_types::crypto::mls::attestation_verification::verify_add_attestation;
         let resolver = self.key_resolver()?;
@@ -16967,10 +16972,10 @@ impl Supervisor {
             .map_err(|e| {
                 ContextError::InvalidKeyPackage(format!("KeyPackage attestation rejected: {e}"))
             })?;
-        scp_protocol::crypto::hpke::p256::P256Point::try_from(wrapping_key).map_err(|e| {
-            ContextError::InvalidKeyPackage(format!(
-                "KeyPackage scp_wrapping_key (0xFF01) is not a valid P-256 point: {e}"
-            ))
+        // Spec 09 §9.5: the `0xFF01` bytes are a 1,665-byte MLKEM1024-P384 key
+        // whose last 97 bytes must be a P-384 point on the curve.
+        scp_crypto::mlkem1024p384::MlKem1024P384PublicKey::from_bytes(&wrapping_key).map_err(|e| {
+            ContextError::InvalidKeyPackage(format!("KeyPackage wrapping key rejected: {e}"))
         })
     }
 
@@ -16990,8 +16995,8 @@ impl Supervisor {
     /// 2. Verifies the invitee's KeyPackage (§9.7.1) through
     ///    [`Self::verify_key_package_attestation`]: its `0xFF03` attestation
     ///    must verify against the invitee's resolved `#active` key. The
-    ///    HPKE recipient key is the leaf's attested `0xFF01` DHKEM(P-256)
-    ///    wrapping key (§9.16.1).
+    ///    HPKE recipient key is the leaf's attested `0xFF01` MLKEM1024-P384
+    ///    wrapping key (§9.5, §9.16.1).
     /// 3. Only a `SingleAdmin` context is supported (a voting model returns
     ///    `Err(ContextError::InvalidState)` up front — no proposal, no add —
     ///    because governed-context invitations are not yet implemented). Routes
@@ -17021,7 +17026,7 @@ impl Supervisor {
     ///    supplied by the FFI boundary (same trust model as the governance
     ///    proposal path, which also takes a raw `&SigningKey`).
     /// 6. HPKE-seals the MessagePack-serialized bundle to the invitee's
-    ///    `0xFF01` key (RFC 9180 Base mode, DHKEM(P-256), `info`/`aad` per
+    ///    `0xFF01` key (RFC 9180 Base mode, MLKEM1024-P384, `info`/`aad` per
     ///    §5.12.3.1).
     /// 7. Fork C: publishes the sealed
     ///    [`SealedInvitation`](scp_runtime_types::context::invitation_helpers::SealedInvitation)
@@ -17291,7 +17296,7 @@ impl Supervisor {
             let sealed = scp_runtime_types::context::invitation_helpers::SealedInvitation {
                 context_id: context_id.clone(),
                 creator_did: creator_did.clone(),
-                enc: enc.as_bytes().to_vec(),
+                enc,
                 ciphertext,
             };
             let payload = sealed.to_wire_bytes().map_err(|e| {
@@ -17497,7 +17502,7 @@ impl Supervisor {
         let WelcomeJoinRequest {
             context_id: hint_context_id,
             creator_did: hint_creator_did,
-            sealed_bundle_enc,
+            sealed_bundle_enc: enc,
             sealed_bundle_ct,
             reservation_id,
             local_pseudonym,
@@ -17517,11 +17522,10 @@ impl Supervisor {
         // custody budget (`SIGN_TIMEOUT`, ADR-049 Decision 7a); a failure here
         // has consumed nothing.
         //
-        // 1. The enc is validated before any custody call (§9.16.2 Open step
-        //    1): a malformed point is rejected without touching the wrapping
-        //    key or the reservation.
-        let enc = scp_protocol::crypto::hpke::p256::validate_enc(&sealed_bundle_enc)
-            .map_err(|e| ContextError::InvitationEncMalformed(e.to_string()))?;
+        // 1. The enc was checked before the request existed (§9.16.2 Open
+        //    step 1): `MlKem1024P384Enc` holds only a 1,665-byte enc with a
+        //    valid P-384 point, so no other form reaches the wrapping key or
+        //    the reservation.
         // 2. The joiner's wrapping key, loaded from its custody handle record.
         let wrapping_key = self.load_wrapping_key(&owning_did).await?;
         // 3. The `0xFF01` the inviter sealed to: the reserved KeyPackage's own.
@@ -17538,44 +17542,41 @@ impl Supervisor {
         //    (`pkRm`), and the supervisor's recorded wrapping key. A
         //    disagreement means the reservation, the custody, or the record
         //    names another key; nothing is opened or consumed. A custody
-        //    public key that is not a valid 65-byte P-256 point disagrees too.
+        //    public key that is not a valid 1,665-byte MLKEM1024-P384 key
+        //    disagrees too.
         let pk_rm = wrapping_key.read_public().await.map_err(|e| match e {
             ContextError::Custody(_) => e,
             other => ContextError::InvalidKeyPackage(format!(
-                "spawn-from-Welcome: the custody wrapping key is not a P-256 point: {other}"
+                "spawn-from-Welcome: the custody wrapping key is not an MLKEM1024-P384 key: {other}"
             )),
         })?;
-        if reserved_wrapping_key.as_bytes() != &pk_rm || &pk_rm != wrapping_key.public() {
+        if reserved_wrapping_key != pk_rm || &pk_rm != wrapping_key.public() {
             return Err(ContextError::InvalidKeyPackage(
                 "spawn-from-Welcome: the reserved KeyPackage's scp_wrapping_key, the custody \
                  wrapping key, and the recorded wrapping key disagree"
                     .to_owned(),
             ));
         }
-        // 5. The KEM Diffie-Hellman runs inside custody on the wrapping handle;
-        //    no wrapping scalar exists in the runtime.
-        let dh = wrapping_key.agree(&enc).await?;
+        // 5. The KEM decapsulation runs inside custody on the wrapping handle
+        //    (ADR-073 decision 7); no wrapping private key exists in the
+        //    runtime.
+        let shared = wrapping_key.decapsulate(&enc).await?;
         // 6. The rest of the RFC 9180 open (`ExtractAndExpand`, `KeySchedule`,
         //    AEAD) is software. `info`/`aad` are rebuilt from the UNTRUSTED
         //    `hint_context_id` / `hint_creator_did`; a successful AEAD open
         //    PROVES the sealer used identical values, and the signed bundle is
         //    cross-checked against them below. `bundle_wire` holds the
         //    plaintext `context_metadata_key` (§9.10.4.B) and zeroes on drop.
-        let bundle_wire =
-            scp_protocol::crypto::envelope_seal::hpke_open_invitation_with_external_dh(
-                &sealed_bundle_ct,
-                &dh,
-                &reserved_wrapping_key,
-                &enc,
-                &hint_context_id,
-                hint_creator_did.as_ref(),
-            )
-            .map_err(|e| {
-                ContextError::CryptoFailed(format!(
-                    "spawn-from-Welcome: invitation open failed: {e}"
-                ))
-            })?;
-        drop(dh);
+        let bundle_wire = scp_protocol::crypto::envelope_seal::hpke_open_invitation(
+            &sealed_bundle_ct,
+            &shared,
+            &hint_context_id,
+            hint_creator_did.as_ref(),
+        )
+        .map_err(|e| {
+            ContextError::CryptoFailed(format!("spawn-from-Welcome: invitation open failed: {e}"))
+        })?;
+        drop(shared);
 
         // 7. Serialize the rest of the join against every other bootstrap for
         // this id (the `CreateContext` / `ImportContext` / `RestoreContext`

@@ -113,12 +113,12 @@ impl RetainedChain {
     }
 
     /// The `from` of the `Compromised` entry an event of the retained chain
-    /// lists for `key`, read as
+    /// lists for the key whose `key_id` is `key_id`, read as
     /// [`ResolvedState::compromised_from`](crate::ResolvedState::compromised_from)
     /// reads it.
     #[must_use]
-    pub fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
-        self.chain.compromised_from(key)
+    pub fn compromised_from(&self, key_id: &[u8; 32]) -> Option<u64> {
+        self.chain.compromised_from(key_id)
     }
 
     /// Whether the retained chain's event at `sequence` has the preimage
@@ -184,8 +184,8 @@ impl ChainView for RetainedChain {
             .ok_or(NotOnChain { digest: *digest })
     }
 
-    fn compromised_from(&self, key: &[u8; 33]) -> Option<u64> {
-        self.chain.compromised_from(key)
+    fn compromised_from(&self, key_id: &[u8; 32]) -> Option<u64> {
+        self.chain.compromised_from(key_id)
     }
 
     fn latest_root_recovery(&self) -> Option<u64> {
@@ -194,13 +194,13 @@ impl ChainView for RetainedChain {
             .map(|recovery| recovery.sequence)
     }
 
-    fn first_non_current_after(&self, key: &[u8; 33], after: u64) -> Option<u64> {
-        self.chain.first_drop_after(key, after)
+    fn first_non_current_after(&self, key_id: &[u8; 32], after: u64) -> Option<u64> {
+        self.chain.first_drop_after(key_id, after)
     }
 
-    fn drops_at(&self, digest: &[u8; 32], key: &[u8; 33]) -> bool {
+    fn drops_at(&self, digest: &[u8; 32], key_id: &[u8; 32]) -> bool {
         self.sequence_of(digest)
-            .is_ok_and(|position| self.chain.drops_at(key, position))
+            .is_ok_and(|position| self.chain.drops_at(key_id, position))
     }
 }
 

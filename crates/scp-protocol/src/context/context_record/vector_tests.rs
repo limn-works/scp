@@ -1,13 +1,11 @@
-//! Spec 25 Vector 122: the context records of Vector 111's context and the
-//! move record's digest (`05-contexts.md` §5.16.2, §5.16.3). Every expected
-//! value is read from spec 25.
+//! Spec 25 Vector 122: the phase records, which no key enters
+//! (`05-contexts.md` §5.16.3). The start, host-change and move records
+//! carry assignments under randomized composite signatures (PQ-015), so
+//! `context_record/tests.rs` checks their layout and `move_record_digest`
+//! from its definition. Every expected value is read from spec 25.
 
 use super::*;
-use crate::context::chain::{ChainItem, item_hash};
-use crate::context::submission::ItemKind;
-use crate::context::test_fixtures::{
-    fixture, spec_bytes, vector_101_genesis_hash, vector_111_signers,
-};
+use crate::context::test_fixtures::{fixture, spec_bytes, vector_101_genesis_hash};
 use crate::test_kel::TestResult;
 
 /// A 32-byte value spec 25 prints under `header`.
@@ -15,79 +13,6 @@ fn spec_digest(header: &str) -> TestResult<[u8; 32]> {
     Ok(spec_bytes(header)?
         .try_into()
         .map_err(|_| format!("{header:?} is not 32 bytes"))?)
-}
-
-/// The `item_hash` of the context record `item`.
-fn record_item_hash(item: &[u8]) -> TestResult<[u8; 32]> {
-    Ok(item_hash(
-        &vector_101_genesis_hash()?,
-        ChainItem::Context {
-            kind: ItemKind::ContextRecord,
-            item: ItemBytes::new(item)?,
-        },
-    )?)
-}
-
-/// Vector 111's two assignments, member first.
-fn vector_111_list() -> TestResult<AssignmentList> {
-    let [(member, _), (admin, _)] = vector_111_signers()?;
-    Ok(AssignmentList::new(vec![member, admin])?)
-}
-
-/// The start record of Vector 111's two assignments is Vector 113's `si`,
-/// as Vector 122 prints it, with its `item_hash`.
-///
-/// Mutant (run, then restored): `AssignmentList::write` emits the
-/// assignments in reverse order.
-#[test]
-fn start_record_is_vector_113_si() -> TestResult {
-    let expected = spec_bytes("start record si (409 bytes):")?;
-    let record = ContextRecord::Start(vector_111_list()?);
-    let item = record.encode()?;
-    assert_eq!(item.as_slice(), expected);
-    assert_eq!(ContextRecord::decode(item.as_item())?, record);
-    assert_eq!(
-        record_item_hash(&expected)?,
-        spec_digest("start record si item_hash:")?
-    );
-    Ok(())
-}
-
-/// The member's host-change record is Vector 122's.
-#[test]
-fn host_change_record_matches_vector_122() -> TestResult {
-    let expected = spec_bytes("host-change record, member (203 bytes):")?;
-    let [(member, _), _] = vector_111_signers()?;
-    let record = ContextRecord::HostChange(member);
-    assert_eq!(record.encode()?.as_slice(), expected);
-    assert_eq!(ContextRecord::decode(ItemBytes::new(&expected)?)?, record);
-    assert_eq!(
-        record_item_hash(&expected)?,
-        spec_digest("host-change record item_hash:")?
-    );
-    Ok(())
-}
-
-/// The move record of Vector 111's two assignments has Vector 122's
-/// `item_hash`, and its `move_record_digest` at position 3 is Vector 122's.
-///
-/// Mutants (run, then restored): the digest omits `BE32(m)`; the digest
-/// hashes each 202-byte assignment in place of its `assignment_digest`.
-#[test]
-fn move_record_digest_matches_vector_122() -> TestResult {
-    let list = vector_111_list()?;
-    let record = ContextRecord::Move(list.clone());
-    let item = record.encode()?;
-    assert_eq!(
-        record_item_hash(item.as_slice())?,
-        spec_digest("move record item_hash:")?
-    );
-    assert_eq!(ContextRecord::decode(item.as_item())?, record);
-    assert_eq!(
-        move_record_digest(&vector_101_genesis_hash()?, 3, &list),
-        spec_digest("move_record_digest, position 3:")?
-    );
-    Ok(())
 }
 
 /// Each of Vector 122's six phase records decodes to the fields its text

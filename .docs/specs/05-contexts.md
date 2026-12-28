@@ -2315,9 +2315,9 @@ Where `context_id` and `author_did` are UTF-8 bytes (4-byte BE length prefix + b
 
 **Signature formula:**
 ```
-composite_sign(active_signing_key, SHA-256(
+composite_sign(active_signing_key,
     "SCP-BROADCAST-ENVELOPE-V1:" || version || len(context_id) || context_id || len(author_did) || author_did || len(signing_key_id) || signing_key_id || sequence || key_epoch || timestamp || nonce || content_hash || provenance_hash
-))
+)
 ```
 
 Where:
@@ -2332,7 +2332,7 @@ Where:
 
 The domain separator `"SCP-BROADCAST-ENVELOPE-V1:"` prevents cross-protocol payload confusion. `content_hash` is what binds the signature to the content. The broadcast key is symmetric and every subscriber of an open context holds it (§5.14.4), so a key holder can keep every other signed field byte-identical, nonce included, encrypt chosen plaintext under the same key, nonce and AAD, and compute a valid tag; only a hash of the ciphertext in the preimage makes that envelope fail the author's signature.
 
-**Send path:** validate UCAN (`messages:write`) → assign sequence number → generate random 12-byte nonce → AES-256-GCM encrypt plaintext with author broadcast key using nonce and AAD → hash provenance and the ciphertext → sign (the domain-separated hash of version, context_id, author_did, signing_key_id, sequence, key_epoch, timestamp, nonce, content_hash, provenance_hash) → serialize BroadcastEnvelope (cleartext metadata + encrypted payload) → submit it inside an authors-group application message of kind 0x02 to the running context (§5.16.5), which appends it and serves it to every subscriber's context link (§5.16.7).
+**Send path:** validate UCAN (`messages:write`) → assign sequence number → generate random 12-byte nonce → AES-256-GCM encrypt plaintext with author broadcast key using nonce and AAD → hash provenance and the ciphertext → sign (the domain-separated preimage of version, context_id, author_did, signing_key_id, sequence, key_epoch, timestamp, nonce, content_hash, provenance_hash) → serialize BroadcastEnvelope (cleartext metadata + encrypted payload) → submit it inside an authors-group application message of kind 0x02 to the running context (§5.16.5), which appends it and serves it to every subscriber's context link (§5.16.7).
 
 **Post storage.** A running context stores each envelope it appends, sealed under its storage key (§5.16.2 item 8), and a subscriber reads earlier envelopes through CatchUp frames on its context link (§5.16.7).
 

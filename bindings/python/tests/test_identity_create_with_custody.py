@@ -7,9 +7,11 @@ provider's ``sign`` callback), and the resulting :class:`Identity` carries a
 ``did:dht:`` value plus the provider-derived verifying key.
 
 The provider's Ed25519 keys come from a compact pure-Python RFC 8032
-implementation, and its ``hpke-p256`` keys (the identity wrapping key) from
-``cryptography``'s ``SECP256R1`` ECDH, a test dependency. The numbers are real
-keys: ``DidDht::create`` self-certifies the document, so a fake signature
+implementation. Its ``composite-signing`` and ``hpke-mlkem1024-p384`` keys are
+32-byte seeds it stores and runs through the SDK's host helpers
+(``composite_public_key``, ``sign_with_composite_seed`` and the MLKEM1024-P384
+pair), as a platform key store with no such algorithm does (spec §17.8). The
+numbers are real keys: ``DidDht::create`` self-certifies the document, so a fake signature
 would fail document validation. This proves the full delegation contract
 (generate → public_key → sign), not just argument plumbing.
 
@@ -26,17 +28,17 @@ import os
 from typing import Literal
 
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
 
 from scp_sdk import (
     CustodyKeyRole,
     CustodyKeyType,
     CustodyPublicKey,
     CustodyType,
+    composite_public_key,
     mlkem1024p384_decapsulate,
     mlkem1024p384_public_key,
     p256_software_pseudonym_point,
+    sign_with_composite_seed,
 )
 from scp_sdk.errors import KeyNotFoundError, ScpError, ValidationError
 from scp_sdk.outlets import OutletRegistrationPolicy
@@ -140,42 +142,22 @@ def ed25519_sign(sk: bytes, msg: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-# RFC 5903 §8.1, the ECDH vector ``scp_crypto::p256::testing`` pins as
-# ``ECDH_VECTOR_*``: the initiator scalar, both public points, and the shared
-# x-coordinate.
-ECDH_VECTOR_SCALAR_I = "c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433"
-ECDH_VECTOR_PUBLIC_I = (
-    "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c3772581180"
-    "5271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3"
-)
-ECDH_VECTOR_PUBLIC_R = (
-    "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf63"
-    "56fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab"
-)
-ECDH_VECTOR_SHARED_X = "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de"
-
-
-def _uncompressed(key: ec.EllipticCurvePublicKey) -> bytes:
-    return key.public_bytes(
-        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
-    )
-
-
-def _p256_agree(private: ec.EllipticCurvePrivateKey, peer_public: bytes) -> bytes:
-    """The 32-byte x-coordinate with a 65-byte uncompressed peer point."""
-    peer = bytes(peer_public)
-    if len(peer) != 65 or peer[0] != 0x04:
-        raise ValueError(f"hpke-p256 peer must be a 65-byte uncompressed point, got {len(peer)}")
-    point = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), peer)
-    return private.exchange(ec.ECDH(), point)
+# §25 Vector 158: the composite key of the 32-byte seed 0x00..0x1f, pinned by
+# the SHA-256 of its 2,689-byte public key.
+COMPOSITE_VECTOR_SEED = bytes(range(32))
+COMPOSITE_VECTOR_PUBLIC_SHA256 = "58fb00a1fd829a41cfe58ec7cb0c622a1eb6d7a20e3821f00854713d7a6e6baa"
+# The composite signature field's length (spec 09 §9.5).
+COMPOSITE_SIGNATURE_LEN = 4732
 
 
 class _FakeKeychain:
-    """In-memory :class:`KeyCustodyProvider` backed by real Ed25519 and P-256 keys.
+    """In-memory :class:`KeyCustodyProvider` backed by real Ed25519, composite
+    and MLKEM1024-P384 keys.
 
     Stands in for a platform keystore. Key ids are numeric strings; the seed
-    bytes never leave this object, which only signs, agrees and derives,
-    mirroring how a real keychain would behave.
+    bytes leave this object only into the SDK's host helpers, and it only
+    signs, decapsulates and derives, mirroring how a real keychain would
+    behave.
     """
 
     def __init__(
@@ -192,8 +174,9 @@ class _FakeKeychain:
         # Ed25519 pseudonym shape, which the bridge must reject (§9.10.4).
         self._fault = fault
         self._seeds: dict[str, bytes] = {}
-        # HPKE P-256 keys (the identity wrapping key).
-        self._hpke: dict[str, ec.EllipticCurvePrivateKey] = {}
+        # Composite signing keys: the 32-byte seed, as a platform store holds
+        # it (spec §17.8).
+        self._composite: dict[str, bytearray] = {}
         # MLKEM1024-P384 HPKE keys: the 32-byte seed, as a platform store
         # holds it (spec §17.8).
         self._kem: dict[str, bytearray] = {}
@@ -204,7 +187,7 @@ class _FakeKeychain:
         self._next = 1
 
     def generate_keypair(self, key_type: CustodyKeyType, role: CustodyKeyRole) -> str:
-        if key_type not in ("ed25519", "hpke-p256", "hpke-mlkem1024-p384"):
+        if key_type not in ("ed25519", "composite-signing", "hpke-mlkem1024-p384"):
             raise ValueError(f"this keychain holds no {key_type} keys")
         kid = str(self._next)
         self._next += 1
@@ -212,8 +195,8 @@ class _FakeKeychain:
         if key_type == "hpke-mlkem1024-p384":
             self._kem[kid] = bytearray(os.urandom(32))
             return kid
-        if key_type == "hpke-p256":
-            self._hpke[kid] = ec.generate_private_key(ec.SECP256R1())
+        if key_type == "composite-signing":
+            self._composite[kid] = bytearray(os.urandom(32))
             return kid
         # Deterministic-per-id seed keeps the test reproducible while still
         # producing a valid Ed25519 key.
@@ -223,6 +206,13 @@ class _FakeKeychain:
     def sign(self, key_id: str, message: bytes) -> bytes:
         return ed25519_sign(self._seeds[key_id], bytes(message))
 
+    def sign_composite(self, key_id: str, message: bytes, context: str) -> bytes:
+        if key_id in self._composite:
+            return sign_with_composite_seed(self._composite[key_id], bytes(message), context)
+        if key_id in self._seeds or key_id in self._kem:
+            raise ValueError(f"key {key_id} is not a composite-signing key")
+        raise KeyNotFoundError(f"unknown key id: {key_id}")
+
     def get_public_key(self, key_id: str) -> CustodyPublicKey:
         if key_id in self._kem:
             return CustodyPublicKey(
@@ -230,10 +220,10 @@ class _FakeKeychain:
                 public_key=mlkem1024p384_public_key(self._kem[key_id]),
                 role=self._roles[key_id],
             )
-        if key_id in self._hpke:
+        if key_id in self._composite:
             return CustodyPublicKey(
-                key_type="hpke-p256",
-                public_key=_uncompressed(self._hpke[key_id].public_key()),
+                key_type="composite-signing",
+                public_key=composite_public_key(self._composite[key_id]),
                 role=self._roles[key_id],
             )
         if key_id not in self._seeds:
@@ -246,23 +236,16 @@ class _FakeKeychain:
 
     def destroy_key(self, key_id: str) -> None:
         self._seeds.pop(key_id, None)
-        self._hpke.pop(key_id, None)
-        seed = self._kem.pop(key_id, None)
-        if seed is not None:
-            seed[:] = bytes(len(seed))
+        for held in (self._composite, self._kem):
+            seed = held.pop(key_id, None)
+            if seed is not None:
+                seed[:] = bytes(len(seed))
         self._roles.pop(key_id, None)
-
-    def dh_agree(self, key_id: str, peer_public: bytes) -> bytes:
-        if key_id in self._hpke:
-            return _p256_agree(self._hpke[key_id], peer_public)
-        if key_id in self._seeds:
-            raise ValueError(f"key {key_id} is ed25519; it cannot agree")
-        raise KeyNotFoundError(f"unknown key id: {key_id}")
 
     def decapsulate(self, key_id: str, enc: bytes) -> bytes:
         if key_id in self._kem:
             return mlkem1024p384_decapsulate(self._kem[key_id], bytes(enc))
-        if key_id in self._seeds or key_id in self._hpke:
+        if key_id in self._seeds or key_id in self._composite:
             raise ValueError(f"key {key_id} is not an MLKEM1024-P384 key")
         raise KeyNotFoundError(f"unknown key id: {key_id}")
 
@@ -299,38 +282,39 @@ class _FakeKeychain:
 # ---------------------------------------------------------------------------
 
 
-def test_fake_keychain_hpke_p256_agrees_symmetrically_and_matches_the_vector() -> None:
-    """The keychain's hpke-p256 keys are real P-256 (RFC 5903 §8.1 vector)."""
+def test_fake_keychain_composite_key_matches_vector_158_and_signs() -> None:
+    """The keychain's composite-signing key is a stored seed the SDK helpers
+    run: a generated key's public key is the 2,689-byte key of its seed, the
+    §25 Vector 158 seed gives that vector's public key, and ``sign_composite``
+    returns a 4,732-byte signature field."""
     keychain = _FakeKeychain()
-    a = keychain.generate_keypair("hpke-p256", "operational")
-    b = keychain.generate_keypair("hpke-p256", "operational")
-    a_pub = keychain.get_public_key(a)
-    b_pub = keychain.get_public_key(b)
-    assert a_pub.key_type == "hpke-p256"
-    assert len(a_pub.public_key) == 65
-    assert keychain.dh_agree(a, b_pub.public_key) == keychain.dh_agree(b, a_pub.public_key)
+    key = keychain.generate_keypair("composite-signing", "operational")
+    public = keychain.get_public_key(key)
+    assert public.key_type == "composite-signing"
+    assert public.role == "operational"
+    assert len(public.public_key) == 2689
+    assert public.public_key == composite_public_key(keychain._composite[key])
 
-    fixed = ec.derive_private_key(int(ECDH_VECTOR_SCALAR_I, 16), ec.SECP256R1())
-    assert _uncompressed(fixed.public_key()).hex() == ECDH_VECTOR_PUBLIC_I
-    assert _p256_agree(fixed, bytes.fromhex(ECDH_VECTOR_PUBLIC_R)).hex() == ECDH_VECTOR_SHARED_X
-    # The keychain's agreement with the vector's point is the one the
-    # vector's scalar computes against the keychain's point.
-    assert keychain.dh_agree(a, bytes.fromhex(ECDH_VECTOR_PUBLIC_I)) == _p256_agree(
-        fixed, a_pub.public_key
-    )
+    keychain._composite[key][:] = COMPOSITE_VECTOR_SEED
+    vector_public = keychain.get_public_key(key).public_key
+    assert hashlib.sha256(vector_public).hexdigest() == COMPOSITE_VECTOR_PUBLIC_SHA256
+    field = keychain.sign_composite(key, b"preimage", "SCP-ACTIVE-SIGNATURE-V1")
+    assert len(field) == COMPOSITE_SIGNATURE_LEN
 
 
-def test_fake_keychain_hpke_p256_refuses_bad_peers_and_ed25519_keys() -> None:
+def test_fake_keychain_composite_refuses_other_keys_bad_contexts_and_destroyed_keys() -> None:
+    """``sign_composite`` refuses a key of another type, a context string §9.5
+    does not register, and a destroyed key, which is key-not-found."""
     keychain = _FakeKeychain()
-    a = keychain.generate_keypair("hpke-p256", "operational")
-    point = bytes.fromhex(ECDH_VECTOR_PUBLIC_I)
-    off_curve = point[:64] + bytes([point[64] ^ 1])
-    for bad in (point[1:33], point[1:], point + b"\x00", off_curve, bytes(65)):
-        with pytest.raises(ValueError):
-            keychain.dh_agree(a, bad)
+    key = keychain.generate_keypair("composite-signing", "operational")
     ed = keychain.generate_keypair("ed25519", "identity")
     with pytest.raises(ValueError):
-        keychain.dh_agree(ed, point)
+        keychain.sign_composite(ed, b"preimage", "SCP-ACTIVE-SIGNATURE-V1")
+    with pytest.raises(ScpError, match=r"^\[SCP-CRYPTO-4060\]"):
+        keychain.sign_composite(key, b"preimage", "SCP-NOT-A-REGISTERED-CONTEXT")
+    keychain.destroy_key(key)
+    with pytest.raises(KeyNotFoundError):
+        keychain.sign_composite(key, b"preimage", "SCP-ACTIVE-SIGNATURE-V1")
 
 
 def test_fake_keychain_mlkem1024p384_generates_stores_and_decapsulates() -> None:
@@ -484,26 +468,25 @@ async def test_host_reporting_the_retired_x25519_key_type_fails_with_4060(scp) -
     assert 'unknown key type "x25519"' in message, message
 
 
-def test_custody_key_type_names_the_five_types_the_bridge_parses() -> None:
+def test_custody_key_type_names_the_four_types_the_bridge_parses() -> None:
     """``CustodyKeyType`` names exactly the host key types the bridge parses,
-    the key-event type of spec 09 §9.7.4.1 (SCP-345) among them."""
+    the composite key-event type of spec 09 §9.7.4.2 among them."""
     import typing
 
     assert set(typing.get_args(CustodyKeyType)) == {
         "ed25519",
-        "p256",
-        "hpke-p256",
-        "p256-key-event",
+        "composite-signing",
+        "composite-key-event",
         "hpke-mlkem1024-p384",
     }
 
 
 @pytest.mark.asyncio
 async def test_host_reporting_its_identity_key_as_a_key_event_key_fails_with_4060(scp) -> None:
-    """A host whose ``get_public_key`` reports ``"p256-key-event"`` for the
-    Ed25519 identity key it was asked to mint fails the operation with
-    ``SCP-CRYPTO-4060``: the bridge parses the key-event type and refuses an
-    answer whose type disagrees with the key it requested and recorded."""
+    """A host whose ``get_public_key`` reports ``"composite-key-event"`` for
+    the Ed25519 identity key it was asked to mint fails the operation with
+    ``SCP-CRYPTO-4061``: the bridge parses the key-event type and refuses it,
+    since a host-callback custody holds no key-event key (spec §17.8)."""
 
     class _ReportsKeyEvent(_FakeKeychain):
         def get_public_key(self, key_id: str) -> CustodyPublicKey:
@@ -511,13 +494,14 @@ async def test_host_reporting_its_identity_key_as_a_key_event_key_fails_with_406
             if real.key_type != "ed25519":
                 return real
             return CustodyPublicKey(
-                key_type="p256-key-event", public_key=real.public_key, role=real.role
+                key_type="composite-key-event", public_key=real.public_key, role=real.role
             )
 
     with pytest.raises(ScpError) as excinfo:
         await scp.identity_create_with_custody(_ReportsKeyEvent())
     message = str(excinfo.value)
-    assert message.startswith("[SCP-CRYPTO-4060]"), message
+    assert message.startswith("[SCP-CRYPTO-4061]"), message
+    assert "holds no key-event key" in message, message
     assert "unknown key type" not in message, message
 
 

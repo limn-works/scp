@@ -842,14 +842,14 @@ fn assignment_pool<'c>(
                         .is_ok()
                 });
             if verifies {
-                pool.insert(digest, *assignment);
+                pool.insert(digest, assignment.clone());
             }
         }
     }
     state
         .operators
         .values()
-        .filter_map(|floor| floor.assignment)
+        .filter_map(|floor| floor.assignment.clone())
         .chain(pool.into_values())
         .collect()
 }
@@ -885,7 +885,7 @@ fn step_two<E>(
                 let assignments = accepted
                     .assignments()
                     .iter()
-                    .map(|verified| *verified.assignment())
+                    .map(|verified| verified.assignment().clone())
                     .collect();
                 passing.push((candidate, assignments));
             }

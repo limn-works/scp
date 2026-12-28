@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use openmls::prelude::KeyPackageBundle;
 use scp_clock::Clock;
+use scp_crypto::mlkem1024p384::{MlKem1024P384PrivateKey, MlKem1024P384PublicKey};
 use scp_event_log::{Event, EventType};
 use scp_mls::group::{
     add_member_with_convergent_timestamp, create_group, destroy_group, generate_key_package,
@@ -59,7 +60,9 @@ use zeroize::Zeroizing;
 
 use crate::catch_up::{CatchUp, OWED_WALK_RETRY, PageAnswer, hex_routing_id};
 use crate::context::PerContextState;
-use crate::crypto_state::{ContextCryptoState, Inbound, RecvChannel, SenderKeyDistribution};
+use crate::crypto_state::{
+    ContextCryptoState, Inbound, RecvChannel, SenderKeyDistribution, wrapping_key_from_seed,
+};
 use crate::error::ClientError;
 use crate::node_list::{
     NodeInbox, NodeListReader, NodeListReaderConfig, NodeListReading, NodeListTimer, NodePageError,
@@ -82,19 +85,17 @@ use scp_relay_client::relay_error_text;
 struct PendingJoin {
     signer: LeafSigner,
     provider: InMemoryMlsProvider,
-    /// The stable wrapping public key embedded in this join's published
-    /// `KeyPackage` leaf (§9.16.1). Adopted into the joined context's crypto state
-    /// so the key peers HPKE-seal sender keys to matches the one this member can
-    /// HPKE-open with. A 65-byte uncompressed DHKEM(P-256) point (§9.5).
-    wrapping_public: scp_protocol::crypto::hpke::p256::P256Point,
-    /// The matching wrapping secret. Zeroized on drop.
-    wrapping_secret: Zeroizing<[u8; 32]>,
+    /// The stable MLKEM1024-P384 wrapping key whose public half this join's
+    /// published `KeyPackage` leaf embeds (§9.5, §9.16.1). Adopted into the
+    /// joined context's crypto state so the key peers HPKE-seal sender keys to
+    /// matches the one this member HPKE-opens with. Wiped on drop.
+    wrapping_key: MlKem1024P384PrivateKey,
 }
 
 /// The persisted form of a pending join: the `scp-mls` pending-join blob plus the
-/// stable wrapping keypair this member published in its `KeyPackage` leaf.
+/// seed of the stable wrapping key this member published in its `KeyPackage` leaf.
 ///
-/// The wrapping keypair MUST survive a tab-reopen-mid-join, or the completed join
+/// The wrapping key MUST survive a tab-reopen-mid-join, or the completed join
 /// would install a *different* wrapping key than the one peers already HPKE-seal
 /// to (from the published `KeyPackage`), and the joiner could never open their
 /// distributions. The `scp-mls` pending blob (its own `MessagePack`) is embedded
@@ -107,28 +108,13 @@ struct PersistedPendingJoin {
     /// record drops (security model spec §9.15 step 2). zeroize's `serde`
     /// feature encodes it as the plain byte sequence a `Vec<u8>` field encodes as.
     mls_blob: Zeroizing<Vec<u8>>,
-    /// The published wrapping public key: a 65-byte uncompressed DHKEM(P-256)
-    /// point (§9.5). Decoding rejects any other length; restore checks it
-    /// against the secret.
-    wrapping_public: scp_protocol::crypto::hpke::p256::P256Point,
-    /// The matching 32-byte P-256 wrapping scalar, wiped when the record drops;
-    /// it encodes as the plain array a `[u8; 32]` field encodes as.
-    wrapping_secret: Zeroizing<[u8; 32]>,
+    /// The 32-byte seed of the published MLKEM1024-P384 wrapping key, the form
+    /// §9.5 gives a private key. Restore expands it, so the key the join opens
+    /// with and the key its `KeyPackage` published come from one value. Wiped
+    /// when the record drops; it encodes as the plain array a `[u8; 32]` field
+    /// encodes as.
+    wrapping_seed: Zeroizing<[u8; 32]>,
 }
-
-impl Drop for PersistedPendingJoin {
-    fn drop(&mut self) {
-        // Exists only as a move guard: `wrapping_secret` is inline, so restore must
-        // `mem::take` it, which zeroes its slot, and a partial move out is a
-        // compile error (E0509). Every field wipes itself through its type.
-    }
-}
-
-#[expect(drop_bounds, reason = "asserts the E0509 move guard")]
-const _: fn() = || {
-    const fn guard<T: Drop>() {}
-    guard::<PersistedPendingJoin>();
-};
 
 // Security-model spec §9.18.7: the adder's minimum remaining KeyPackage
 // lifetime covers the relay maximum blob TTL plus the lifetime margin, so an
@@ -179,7 +165,7 @@ pub struct AddMemberOutput {
     /// sender-key distribution INVARIANT 1) so it can HPKE-seal its sender key to
     /// every existing member. This replaces a bare member-DID list: the DIDs are
     /// the directory keys, so there is no parallel collection to drift.
-    pub wrapping_keys: Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)>,
+    pub wrapping_keys: Vec<(String, MlKem1024P384PublicKey)>,
     /// The adder's own §9.16 sender key, HPKE-sealed to the new joiner (one
     /// distribution). The adder is the committer, so no bystander mirrors this add
     /// for it — the adder must seal to the joiner itself, or the joiner would never
@@ -659,20 +645,16 @@ impl ScpClient {
             return Err(ClientError::ContextAlreadyExists(context_id.to_owned()));
         }
         let credential = self.credential()?;
-        // ADR-057 §9.16.1: generate this context's stable wrapping keypair once,
-        // publish the public key in the creator's own MLS leaf `scp_wrapping_key`
-        // extension, and seed the crypto state with the matching secret so peers
-        // can HPKE-seal sender keys to it. ADR-057 §Prereq-1: the creator's own MLS
-        // leaf `Lifetime` is stamped from the hardened driver clock.
-        // The secret arrives in `Zeroizing` and moves into the crypto state.
-        let (wrapping_public, wrapping_secret) = generate_wrapping_keypair();
-        let mls_group = create_group(&credential, wrapping_public.as_bytes(), self.clock.as_ref())?;
-        let crypto = ContextCryptoState::from_group_with_wrapping(
-            context_id,
-            mls_group,
-            wrapping_public,
-            wrapping_secret,
-        );
+        // ADR-057 §9.16.1: generate this context's stable MLKEM1024-P384 wrapping
+        // key once (§9.5), publish its public half in the creator's own MLS leaf
+        // `scp_wrapping_key` extension, and move the private key into the crypto
+        // state so peers can HPKE-seal sender keys to it. ADR-057 §Prereq-1: the
+        // creator's own MLS leaf `Lifetime` is stamped from the hardened driver
+        // clock.
+        let (wrapping_public, wrapping_key) = generate_wrapping_keypair()?;
+        let mls_group = create_group(&credential, &wrapping_public, self.clock.as_ref())?;
+        let crypto =
+            ContextCryptoState::from_group_with_wrapping(context_id, mls_group, wrapping_key);
         let creator_did = self.signer.did().to_owned();
         let mut state = PerContextState::new(context_id, &creator_did, crypto);
 
@@ -720,17 +702,16 @@ impl ScpClient {
         context_id: &str,
     ) -> Result<Vec<u8>, ClientError> {
         let credential = self.credential()?;
-        // ADR-057 §9.16.1: generate this join's stable wrapping keypair and publish
-        // the public key in the KeyPackage leaf `scp_wrapping_key` extension, so
-        // the adder and every bystander can HPKE-seal their sender keys to it. The
-        // secret is retained (and persisted below) so the joined context opens with
-        // the SAME key. ADR-057 §Prereq-1: the KeyPackage `Lifetime` is stamped
-        // from the hardened driver clock.
-        // The secret arrives in `Zeroizing`; the persisted blob copies it (and
-        // zeroizes on drop) and the retained `PendingJoin` takes it.
-        let (wrapping_public, wrapping_secret) = generate_wrapping_keypair();
+        // ADR-057 §9.16.1: generate this join's stable MLKEM1024-P384 wrapping key
+        // (§9.5) and publish its public half in the KeyPackage leaf
+        // `scp_wrapping_key` extension, so the adder and every bystander can
+        // HPKE-seal their sender keys to it. The private key is retained, and its
+        // seed persisted below, so the joined context opens with the SAME key.
+        // ADR-057 §Prereq-1: the KeyPackage `Lifetime` is stamped from the
+        // hardened driver clock.
+        let (wrapping_public, wrapping_key) = generate_wrapping_keypair()?;
         let (bundle, signer, provider): (KeyPackageBundle, _, InMemoryMlsProvider) =
-            generate_key_package(&credential, wrapping_public.as_bytes(), self.clock.as_ref())?;
+            generate_key_package(&credential, &wrapping_public, self.clock.as_ref())?;
 
         let kp_bytes = bundle
             .key_package()
@@ -738,7 +719,7 @@ impl ScpClient {
             .map_err(|e| ClientError::Codec(format!("serializing key package: {e}")))?;
 
         // Persist the pending-join material (the private KeyPackage half PLUS the
-        // wrapping keypair) BEFORE returning the public key package, so a crash
+        // wrapping key's seed) BEFORE returning the public key package, so a crash
         // after handing the KP to the adder but before persistence cannot orphan
         // the join — a reopened tab restores this pending material and can still
         // complete the join with the SAME wrapping key it published.
@@ -750,12 +731,11 @@ impl ScpClient {
         // The blob's wiping buffer moves (no copy) into
         // `PersistedPendingJoin::mls_blob`, which is `Zeroizing` too.
         let mls_blob = serialize_pending_join(&provider, &signer, self.signer.did(), context_id)?;
-        // The encoding holds the signer and the wrapping secret, so it is
+        // The encoding holds the signer and the wrapping seed, so it is
         // wiped on drop (security model spec §9.15 step 2 and freed heap memory).
         let mut pending_blob = rmp_serde::to_vec_named(&PersistedPendingJoin {
             mls_blob,
-            wrapping_public,
-            wrapping_secret: wrapping_secret.clone(),
+            wrapping_seed: Zeroizing::new(*wrapping_key.seed()),
         })
         .map(Zeroizing::new)
         .map_err(|e| ClientError::StorageCorrupt(format!("serializing pending join: {e}")))?;
@@ -773,8 +753,7 @@ impl ScpClient {
             PendingJoin {
                 signer,
                 provider,
-                wrapping_public,
-                wrapping_secret,
+                wrapping_key,
             },
         );
 
@@ -931,13 +910,13 @@ impl ScpClient {
         context_id: &str,
         welcome_bytes: &[u8],
         prior_event_log: &[Event],
-        wrapping_keys: &[(String, scp_protocol::crypto::hpke::p256::P256Point)],
+        wrapping_keys: &[(String, MlKem1024P384PublicKey)],
     ) -> Result<Vec<SenderKeyDistribution>, ClientError> {
         if self.contexts.contains_key(context_id) {
             return Err(ClientError::ContextAlreadyExists(context_id.to_owned()));
         }
-        // §9.5: every directory key is a `P256Point`, validated where the
-        // untrusted directory was decoded, so a bad key never reaches this point
+        // §9.5: every directory key is an `MlKem1024P384PublicKey`, validated
+        // where the untrusted directory was decoded, so a bad key never reaches this point
         // and the pending material below is consumed only for valid input.
         // CONTRACT — pending join material is single-use PER ATTEMPT (consume, not
         // preserve-on-failure). The in-memory pending is removed HERE, *before* the
@@ -964,12 +943,11 @@ impl ScpClient {
             }
         })?;
 
-        // Adopt the wrapping keypair this join published in its KeyPackage leaf, so
+        // Adopt the wrapping key this join published in its KeyPackage leaf, so
         // the joined context HPKE-opens distributions with the SAME key peers
-        // sealed to (read before `pending`'s MLS material is moved into the join).
-        // Held in `Zeroizing` and moved into the crypto state.
-        let wrapping_public = pending.wrapping_public;
-        let wrapping_secret = Zeroizing::new(*pending.wrapping_secret);
+        // sealed to (moved out before `pending`'s MLS material moves into the
+        // join).
+        let wrapping_key = pending.wrapping_key;
 
         // `join_group_from_bytes` is the wire-path variant: it deserializes the
         // Welcome (as `MlsMessageIn`) internally, so the driver never has to
@@ -991,12 +969,9 @@ impl ScpClient {
             pending.signer,
             self.clock.as_ref(),
         )?;
-        let crypto = ContextCryptoState::from_group_with_wrapping(
-            context_id,
-            mls_group,
-            wrapping_public,
-            wrapping_secret,
-        );
+        let crypto =
+            ContextCryptoState::from_group_with_wrapping(context_id, mls_group, wrapping_key);
+        let wrapping_public = crypto.wrapping_public();
         let self_did = self.signer.did().to_owned();
 
         // Start from an EMPTY log and replay the adder's stream verbatim, so the
@@ -1040,7 +1015,7 @@ impl ScpClient {
         // (bystander→joiner) do NOT share this gap: they read the wrapping key from
         // a validated KeyPackage / Add proposal.
         for (member_did, member_wrapping_key) in wrapping_keys {
-            state.admit_member_record(member_did, *member_wrapping_key)?;
+            state.admit_member_record(member_did, member_wrapping_key.clone())?;
         }
         state.admit_member_record(&self_did, wrapping_public)?;
 
@@ -2476,10 +2451,9 @@ impl ScpClient {
         blob: &[u8],
     ) -> Result<PendingJoin, ClientError> {
         // Unwrap the scp-client pending envelope (the scp-mls blob + the
-        // published wrapping keypair). The wrapping secret moves out below,
-        // leaving zeros in `persisted`'s slot; `persisted` wipes the blob
-        // when this function returns.
-        let mut persisted: PersistedPendingJoin = rmp_serde::from_slice(blob).map_err(|e| {
+        // published wrapping key's seed). `persisted` wipes both when this
+        // function returns.
+        let persisted: PersistedPendingJoin = rmp_serde::from_slice(blob).map_err(|e| {
             ClientError::StorageCorrupt(format!(
                 "deserializing pending join under key '{key}': {e}"
             ))
@@ -2504,23 +2478,18 @@ impl ScpClient {
                  '{bound_context_id}'"
             )));
         }
-        // §9.5: the persisted wrapping secret must be a valid P-256 scalar whose
-        // public key is exactly the persisted point, or the completed join would
-        // open with a key no peer seals to. Fail closed.
-        scp_crypto::p256::check_keypair(
-            &persisted.wrapping_secret,
-            persisted.wrapping_public.as_bytes(),
-        )
-        .map_err(|e| {
+        // §9.5: the persisted seed expands to the wrapping key; a seed that
+        // names no key, or the all-zero seed of a wiped slot, fails closed
+        // rather than completing a join that opens with a key no peer seals to.
+        let wrapping_key = wrapping_key_from_seed(&persisted.wrapping_seed).map_err(|e| {
             ClientError::StorageCorrupt(format!(
-                "pending join under key '{key}' carries an invalid wrapping keypair: {e}"
+                "pending join under key '{key}' carries an invalid wrapping key: {e}"
             ))
         })?;
         Ok(PendingJoin {
             signer,
             provider,
-            wrapping_public: persisted.wrapping_public,
-            wrapping_secret: std::mem::take(&mut persisted.wrapping_secret),
+            wrapping_key,
         })
     }
 
@@ -2666,15 +2635,11 @@ mod pending_join_encoding_tests {
     fn record() -> PersistedPendingJoin {
         PersistedPendingJoin {
             mls_blob: Zeroizing::new(vec![0xA5; 300]),
-            wrapping_public: scp_protocol::crypto::hpke::p256::P256Point::try_from(
-                scp_crypto::p256::testing::valid_uncompressed_point(0x11),
-            )
-            .unwrap(),
-            wrapping_secret: Zeroizing::new([0x5A; 32]),
+            wrapping_seed: Zeroizing::new([0x5A; 32]),
         }
     }
 
-    /// The `Zeroizing` blob and wrapping secret encode as the `MessagePack` a
+    /// The `Zeroizing` blob and wrapping seed encode as the `MessagePack` a
     /// plain `Vec<u8>` and `[u8; 32]` field encode as, and decode back to the
     /// same bytes.
     #[test]
@@ -2682,20 +2647,29 @@ mod pending_join_encoding_tests {
         #[derive(Serialize)]
         struct Plain {
             mls_blob: Vec<u8>,
-            wrapping_public: scp_protocol::crypto::hpke::p256::P256Point,
-            wrapping_secret: [u8; 32],
+            wrapping_seed: [u8; 32],
         }
         let persisted = record();
         let plain = Plain {
             mls_blob: persisted.mls_blob.to_vec(),
-            wrapping_public: persisted.wrapping_public,
-            wrapping_secret: *persisted.wrapping_secret,
+            wrapping_seed: *persisted.wrapping_seed,
         };
         let bytes = rmp_serde::to_vec_named(&persisted).unwrap();
         assert_eq!(bytes, rmp_serde::to_vec_named(&plain).unwrap());
         let back: PersistedPendingJoin = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(*back.mls_blob, *persisted.mls_blob);
-        assert_eq!(*back.wrapping_secret, *persisted.wrapping_secret);
+        assert_eq!(*back.wrapping_seed, *persisted.wrapping_seed);
+    }
+
+    /// A persisted all-zero seed, the value of a wiped slot, expands to no
+    /// wrapping key.
+    #[test]
+    fn all_zero_pending_wrapping_seed_is_refused() {
+        assert!(matches!(
+            wrapping_key_from_seed(&Zeroizing::new([0u8; 32])),
+            Err(crate::crypto_state::WrappingSeedError::AllZero)
+        ));
+        assert!(wrapping_key_from_seed(&record().wrapping_seed).is_ok());
     }
 }
 
@@ -2724,14 +2698,11 @@ mod ingest_emit_tests {
     /// A single-member encrypted context for ALICE with a distinct local
     /// pseudonym (so a peer announcement never collides with ALICE's own).
     fn alice_state() -> PerContextState {
-        let crypto = crate::crypto_state::ContextCryptoState::from_group(
+        let (wrapping_public, wrapping_key) = generate_wrapping_keypair().unwrap();
+        let crypto = crate::crypto_state::ContextCryptoState::from_group_with_wrapping(
             CTX,
-            create_group(
-                &credential(ALICE),
-                &scp_crypto::p256::testing::uncompressed_point_for(ALICE),
-                &SystemClock,
-            )
-            .unwrap(),
+            create_group(&credential(ALICE), &wrapping_public, &SystemClock).unwrap(),
+            wrapping_key,
         );
         let mut state = PerContextState::new(CTX, ALICE, crypto);
         state.set_local_pseudonym([0x01u8; 32]);
@@ -2948,6 +2919,8 @@ mod received_proposal_tests {
     use scp_mls::ScpCredential;
     use scp_mls::group::{generate_key_package_with_context_params, propose_add_member_bare};
 
+    use scp_protocol::crypto::sender_keys::generate_wrapping_keypair;
+
     use super::{ScpClient, ScpClientConfig};
     use crate::testing::{ClosedNodeSockets, ManualTimer};
     use crate::{LocalSigner, MemoryStorage, RelaySink};
@@ -3004,10 +2977,12 @@ mod received_proposal_tests {
         // Carol's KeyPackage is minted under the wall clock.
         let carol_credential = ScpCredential::new(CAROL.to_owned(), None, SigningKeyId::Active)
             .expect("Carol's credential");
+        let (carol_wrapping_key, _carol_wrapping_private) =
+            generate_wrapping_keypair().expect("Carol's wrapping key");
         let (carol_bundle, _carol_signer, _carol_provider) =
             generate_key_package_with_context_params(
                 &carol_credential,
-                &scp_crypto::p256::testing::uncompressed_point_for(CAROL),
+                &carol_wrapping_key,
                 &SystemClock,
             )
             .expect("Carol's KeyPackage");
@@ -3048,5 +3023,57 @@ mod received_proposal_tests {
             members_before,
             "a proposal leaves Bob's member set unchanged"
         );
+    }
+
+    /// PQ-007 criterion 4 (§9.5 "HPKE", §9.16.2): through this file's
+    /// production path, Bob's join publishes a generated MLKEM1024-P384
+    /// wrapping key in his `KeyPackage`, Alice's `add_member` seals her sender
+    /// key to it, and Bob's `receive_message` opens the seal and installs
+    /// exactly Alice's key.
+    #[test]
+    fn client_hpke_round_trips_mlkem1024p384() -> Result<(), Box<dyn std::error::Error>> {
+        let now = SystemClock.now_secs();
+        let mut alice = client(ALICE, Arc::new(TestClock::new(now)));
+        alice.create_context(CTX)?;
+        let mut bob = client(BOB, Arc::new(TestClock::new(now)));
+        let bob_kp = bob.generate_key_package_for_join(CTX)?;
+        let add_bob = alice.add_member(CTX, &bob_kp)?;
+        let bob_key = add_bob
+            .wrapping_keys
+            .iter()
+            .find_map(|(did, key)| (did == BOB).then_some(key))
+            .ok_or("no directory entry for Bob")?;
+        assert_eq!(
+            bob_key.as_bytes().len(),
+            scp_crypto::mlkem1024p384::PUBLIC_KEY_LEN
+        );
+        bob.join_context_encrypted(
+            CTX,
+            &add_bob.welcome,
+            &add_bob.event_log,
+            &add_bob.wrapping_keys,
+        )?;
+
+        let [distribution] = add_bob.sender_key_distributions.as_slice() else {
+            return Err("the adder seals exactly one distribution, to the joiner".into());
+        };
+        assert_eq!(distribution.target_did, BOB);
+        bob.receive_message(CTX, &distribution.ciphertext)?;
+
+        let alice_key = alice
+            .contexts
+            .get(CTX)
+            .ok_or("Alice's context")?
+            .crypto
+            .local_sender_key
+            .clone();
+        let bob_crypto = &bob.contexts.get(CTX).ok_or("Bob's context")?.crypto;
+        assert_eq!(bob_crypto.wrapping_public(), *bob_key);
+        let installed = bob_crypto
+            .sender_key_store
+            .get(CTX, ALICE)
+            .ok_or("Bob installed no key for Alice")?;
+        assert_eq!(installed.as_bytes(), alice_key.as_bytes());
+        Ok(())
     }
 }

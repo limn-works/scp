@@ -2,14 +2,16 @@
 //! custody (`05-contexts.md` §5.16.2 items 8 and 9).
 //!
 //! The store draws every storage key from the operating system's random
-//! source itself and wraps it to the leaf operator's host wrapping key in
-//! HPKE Auth mode, with that key as both sender and recipient, so only the
-//! custody that holds the key opens the wrap. Custody never exports the key:
-//! it answers the DH agreements the wrap needs through
-//! [`KeyAgreementCustody`], and `scp_protocol::context::state_wrap` does the
-//! rest over the DH outputs. The store opens every wrap it seals through
-//! custody before it keeps it, so it never keeps a wrap its custody cannot
-//! open.
+//! source itself, seals it to the leaf operator's host wrapping key in
+//! MLKEM1024-P384 Base mode, and has the host key sign the seal under the
+//! host signature context (`09-security-model.md` §9.5), so only the custody
+//! that holds the host wrapping key opens the wrap, and the store opens only
+//! a wrap its own host key signed. Custody never exports either key: it
+//! answers the decapsulation the open needs through [`DecapsulationCustody`],
+//! the host key signs through a [`CompositeCommandSigner`], and
+//! `scp_protocol::context::state_wrap` does the rest. The store verifies and
+//! opens every wrap it seals before it keeps it, so it never keeps a wrap its
+//! custody cannot open.
 //!
 //! [`create_context_store`], [`open_context_store`] and
 //! [`rotate_context_store`] are the only ways to create, open and rotate a
@@ -33,13 +35,15 @@
 //! ```compile_fail,E0451
 //! // A `HostWrapping` comes only from `HostWrapping::new`, which reads its
 //! // key from custody.
+//! # use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 //! # use scp_platform::traits::KeyHandle;
-//! # use scp_protocol::crypto::hpke::p256::P256Point;
-//! # use scp_runtime_core::crypto::wrapping::KeyAgreementCustody;
-//! # fn f<'a>(custody: &'a dyn KeyAgreementCustody, handle: &'a KeyHandle, key: P256Point) {
+//! # use scp_runtime_core::context::actor::composite_signer::CompositeCommandSigner;
+//! # use scp_runtime_core::crypto::wrapping::DecapsulationCustody;
+//! # fn f<'a>(custody: &'a dyn DecapsulationCustody, handle: &'a KeyHandle, host_key: &'a CompositeCommandSigner, key: MlKem1024P384PublicKey) {
 //! let host = scp_runtime_core::context::store::HostWrapping {
 //!     custody,
 //!     handle,
+//!     host_key,
 //!     host_wrap_key: key,
 //! };
 //! # }
@@ -64,14 +68,15 @@
 //!
 //! ```no_run
 //! # use scp_platform::traits::KeyHandle;
-//! # use scp_runtime_core::crypto::wrapping::KeyAgreementCustody;
+//! # use scp_runtime_core::context::actor::composite_signer::CompositeCommandSigner;
+//! # use scp_runtime_core::crypto::wrapping::DecapsulationCustody;
 //! # use scp_sqlite_pools::ConnectionFence;
 //! use scp_runtime_core::context::store::{
 //!     ContextStoreConfig, HostWrapping, ObjectKind, create_context_store, open_context_store,
 //!     rotate_context_store,
 //! };
-//! # async fn f(custody: &dyn KeyAgreementCustody, handle: &KeyHandle, fence: ConnectionFence) -> Result<(), Box<dyn std::error::Error>> {
-//! let host = HostWrapping::new(custody, handle).await?;
+//! # async fn f(custody: &dyn DecapsulationCustody, handle: &KeyHandle, host_key: &CompositeCommandSigner, fence: ConnectionFence) -> Result<(), Box<dyn std::error::Error>> {
+//! let host = HostWrapping::new(custody, handle, host_key).await?;
 //! let config = ContextStoreConfig {
 //!     path: "context.db".into(),
 //!     genesis_hash: [0x47; 32],
@@ -90,10 +95,12 @@
 
 use std::path::PathBuf;
 
+use scp_crypto::SignatureContext;
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_platform::traits::KeyHandle;
-use scp_protocol::context::state_wrap::{self, StateWrapError, StorageKeyWrap};
-use scp_protocol::crypto::hpke::p256::auth::AuthDh;
-use scp_protocol::crypto::hpke::p256::{P256Point, ValidatedEnc};
+use scp_protocol::context::state_wrap::{
+    self, STORAGE_KEY_WRAP_LEN, StateWrapError, StorageKeyWrap,
+};
 use scp_sqlite_pools::{ConnectionEnd, ConnectionFence};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -101,7 +108,8 @@ use zeroize::Zeroizing;
 
 use self::sealed::{Closing, SealedStore, StorageKey, StoredWrap};
 pub use self::sealed::{ContextStoreError, FreshStorageKey, ObjectKind, WRITE_BOUND};
-use crate::crypto::wrapping::{KeyAgreementCustody, custody_bounded};
+use crate::context::actor::composite_signer::CompositeCommandSigner;
+use crate::crypto::wrapping::{DecapsulationCustody, custody_bounded};
 
 mod sealed;
 
@@ -122,120 +130,130 @@ pub struct ContextStoreConfig {
     pub fence: ConnectionFence,
 }
 
-/// The host wrapping key that seals and opens a store's wraps: its custody,
-/// the custody's handle, and the key's public point, which
-/// [`HostWrapping::new`] reads from that custody for that handle.
+/// The host keys that seal, sign and open a store's wraps.
+///
+/// They are the custody of the host wrapping key and its handle, the key's public key, which
+/// [`HostWrapping::new`] reads from that custody for that handle, and the
+/// signer of the host key, which signs each seal and whose public key each
+/// open verifies the seal's signature under (`05-contexts.md` §5.16.2 item 8).
 pub struct HostWrapping<'a> {
-    custody: &'a dyn KeyAgreementCustody,
+    custody: &'a dyn DecapsulationCustody,
     handle: &'a KeyHandle,
-    host_wrap_key: P256Point,
+    host_key: &'a CompositeCommandSigner,
+    host_wrap_key: MlKem1024P384PublicKey,
 }
 
 impl std::fmt::Debug for HostWrapping<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostWrapping")
+            .field("host_key", self.host_key)
             .field("host_wrap_key", &self.host_wrap_key)
             .finish_non_exhaustive()
     }
 }
 
 impl<'a> HostWrapping<'a> {
-    /// The host wrapping key that `handle` holds in `custody`.
+    /// The host wrapping key that `handle` holds in `custody`, with
+    /// `host_key`, the signer of the host key listed beside it.
     ///
     /// # Errors
     ///
     /// [`ContextStoreError::Custody`] when custody refuses or does not answer
     /// within the custody budget, and [`ContextStoreError::InvalidCustodyKey`]
-    /// when it reports a public key that is not a valid P-256 point.
+    /// when it reports a public key that is not a valid MLKEM1024-P384 key
+    /// (`09-security-model.md` §9.5).
     pub async fn new(
-        custody: &'a dyn KeyAgreementCustody,
+        custody: &'a dyn DecapsulationCustody,
         handle: &'a KeyHandle,
+        host_key: &'a CompositeCommandSigner,
     ) -> Result<Self, ContextStoreError> {
         let public = custody_bounded(custody.public_key(handle), "public_key")
             .await
             .map_err(ContextStoreError::Custody)?;
-        let host_wrap_key = P256Point::try_from(public.as_bytes())
+        let host_wrap_key = MlKem1024P384PublicKey::from_bytes(public.as_bytes())
             .map_err(|_| ContextStoreError::InvalidCustodyKey)?;
         Ok(Self {
             custody,
             handle,
+            host_key,
             host_wrap_key,
         })
     }
 
-    /// The host wrapping key's public point.
+    /// The host wrapping key's public key.
     #[must_use]
-    pub const fn host_wrap_key(&self) -> &P256Point {
+    pub const fn host_wrap_key(&self) -> &MlKem1024P384PublicKey {
         &self.host_wrap_key
     }
 
-    /// One DH agreement of the host wrapping key with `peer`, under the
-    /// custody budget.
-    async fn agree(&self, peer: &P256Point) -> Result<Zeroizing<[u8; 32]>, ContextStoreError> {
-        let peer = ValidatedEnc::from(*peer);
-        custody_bounded(self.custody.dh_agree(self.handle, &peer), "dh_agree")
-            .await
-            .map_err(ContextStoreError::Custody)
-    }
-
-    /// Wraps `storage_key` for `state_key_seq` of the context `genesis_hash`
-    /// with the DH of the host wrapping key with itself, then opens the wrap
-    /// through custody and returns it only if it opens.
+    /// Seals `storage_key` for `state_key_seq` of the context `genesis_hash`
+    /// to the host wrapping key and has the host key sign the seal under the
+    /// host context, then verifies and opens the wrap through custody and
+    /// returns it only if it opens.
     async fn wrap(
         &self,
         genesis_hash: &[u8; 32],
         state_key_seq: u64,
         storage_key: &StorageKey,
     ) -> Result<StoredWrap, ContextStoreError> {
-        let dh_self = self.agree(&self.host_wrap_key).await?;
-        let wrap = state_wrap::seal_wrap(
-            &dh_self,
+        let seal = state_wrap::seal_wrap(
             &self.host_wrap_key,
             genesis_hash,
             state_key_seq,
             storage_key.as_bytes(),
         )
-        .map_err(wrap_error)?;
-        let stored = StoredWrap {
-            enc: *wrap.enc.as_bytes(),
-            ct: wrap.ct,
-        };
-        // An HPKE Auth open that succeeds returns the sealed storage key, so
-        // the open alone shows that custody opens this wrap.
+        .map_err(wrap_error(state_key_seq))?;
+        let signature = self
+            .host_key
+            .sign_bounded_message(
+                &seal.signed_bytes(genesis_hash, state_key_seq),
+                SignatureContext::Host,
+            )
+            .await
+            .map_err(ContextStoreError::Custody)?;
+        let bytes: Box<[u8; STORAGE_KEY_WRAP_LEN]> = StorageKeyWrap { seal, signature }
+            .to_bytes()
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| ContextStoreError::WrapOpenFailed { state_key_seq })?;
+        let stored = StoredWrap(bytes);
+        // An open that succeeds verified the host key's signature and
+        // returned the sealed storage key, so it alone shows that custody
+        // opens this wrap.
         self.open(genesis_hash, state_key_seq, &stored).await?;
         Ok(stored)
     }
 
-    /// Opens `wrap`, the wrap of `state_key_seq` of the context
-    /// `genesis_hash`.
+    /// Verifies `wrap`, the wrap of `state_key_seq` of the context
+    /// `genesis_hash`, under the host key, then opens it through one custody
+    /// `decapsulate`.
     async fn open(
         &self,
         genesis_hash: &[u8; 32],
         state_key_seq: u64,
         wrap: &StoredWrap,
     ) -> Result<StorageKey, ContextStoreError> {
-        let enc = P256Point::try_from(wrap.enc)
-            .map_err(|_| ContextStoreError::WrapOpenFailed { state_key_seq })?;
-        let ephemeral = self.agree(&enc).await?;
-        let sender = self.agree(&self.host_wrap_key).await?;
-        let key = state_wrap::open_wrap(
-            AuthDh {
-                ephemeral: &ephemeral,
-                sender: &sender,
-            },
-            &self.host_wrap_key,
-            genesis_hash,
-            state_key_seq,
-            &StorageKeyWrap { enc, ct: wrap.ct },
+        let wrap =
+            StorageKeyWrap::from_bytes(wrap.as_bytes()).map_err(wrap_error(state_key_seq))?;
+        let verified = wrap
+            .verify(self.host_key.public_key(), genesis_hash, state_key_seq)
+            .map_err(wrap_error(state_key_seq))?;
+        let shared = custody_bounded(
+            self.custody.decapsulate(self.handle, verified.enc()),
+            "decapsulate",
         )
-        .map_err(wrap_error)?;
+        .await
+        .map_err(ContextStoreError::Custody)?;
+        let key = state_wrap::open_wrap(&shared, &verified).map_err(wrap_error(state_key_seq))?;
         Ok(StorageKey::from_bytes(key))
     }
 }
 
-/// A wrap failure as the store reports it.
-fn wrap_error(error: StateWrapError) -> ContextStoreError {
-    match error {
+/// A wrap failure of the wrap of `state_key_seq` as the store reports it:
+/// a seal failure as itself, and a wrap that does not decode, verify or open
+/// as [`ContextStoreError::WrapOpenFailed`].
+fn wrap_error(state_key_seq: u64) -> impl Fn(StateWrapError) -> ContextStoreError {
+    move |error| match error {
         StateWrapError::Seal {
             state_key_seq,
             source,
@@ -243,9 +261,11 @@ fn wrap_error(error: StateWrapError) -> ContextStoreError {
             state_key_seq,
             source,
         },
-        StateWrapError::OpenFailed { state_key_seq } => {
-            ContextStoreError::WrapOpenFailed { state_key_seq }
-        }
+        StateWrapError::Length(_)
+        | StateWrapError::Enc
+        | StateWrapError::SignatureField
+        | StateWrapError::Signature { .. }
+        | StateWrapError::OpenFailed { .. } => ContextStoreError::WrapOpenFailed { state_key_seq },
     }
 }
 
@@ -847,7 +867,7 @@ pub async fn create_context_store(
     let storage_key = StorageKey::random();
     let wrap = host.wrap(&genesis_hash, 0, &storage_key).await?;
     let store =
-        blocking(move || SealedStore::create(file, genesis_hash, storage_key, wrap).map(Box::new))
+        blocking(move || SealedStore::create(file, genesis_hash, storage_key, &wrap).map(Box::new))
             .await?;
     Ok(ContextSealedStorage::new(store))
 }
@@ -913,7 +933,7 @@ pub async fn rotate_context_store(
     // `&mut store` is held from reading the next seq to the rotation's end,
     // so the wrap is sealed for the seq the rotation commits.
     store
-        .on_blocking_pool(move |body| body.rotate(new_key, new_wrap))
+        .on_blocking_pool(move |body| body.rotate(new_key, &new_wrap))
         .await
 }
 

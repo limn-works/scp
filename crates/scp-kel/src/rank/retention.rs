@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use scp_crypto::composite::CompositePublicKey;
 use scp_did::{Identifier, ServiceKeyDesignationError, designated_service_key};
 
 use super::{
@@ -403,7 +404,7 @@ pub enum RestoreError {
 pub struct ContestedBasis {
     identifier: Identifier,
     events: Vec<[u8; 32]>,
-    designation: Result<[u8; 33], ServiceKeyDesignationError>,
+    designation: Result<CompositePublicKey, ServiceKeyDesignationError>,
 }
 
 impl ContestedBasis {
@@ -413,7 +414,8 @@ impl ContestedBasis {
         Self {
             identifier: prefix.identifier(),
             events: prefix.event_digests().collect(),
-            designation: designated_service_key(key_state.service_key_role, &key_state.keys),
+            designation: designated_service_key(key_state.service_key_role, &key_state.keys)
+                .cloned(),
         }
     }
 
@@ -441,8 +443,10 @@ impl ContestedBasis {
     ///
     /// The designation's [`ServiceKeyDesignationError`] where the prefix's
     /// key state designates no key.
-    pub const fn designated_service_key(&self) -> Result<[u8; 33], ServiceKeyDesignationError> {
-        self.designation
+    pub fn designated_service_key(
+        &self,
+    ) -> Result<&CompositePublicKey, ServiceKeyDesignationError> {
+        self.designation.as_ref().map_err(|error| *error)
     }
 }
 

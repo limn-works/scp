@@ -1,21 +1,17 @@
 //! Spec 25 Vector 122's printing of Vector 111's signed baseline at
-//! position 2 (`05-contexts.md` §5.16.6 "Join bundle"). Every expected value
-//! is read from spec 25.
+//! position 2 (`05-contexts.md` §5.16.6 "Join bundle"). The frame's
+//! genesis record, host assignments and record signatures carry the
+//! composite signatures the §25.1 fixture holds, so every field and the
+//! frame are known answers. Every expected value is read from spec 25.
 
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::context::chain::{ChainItem, item_hash};
-use crate::context::context_record::ContextRecord;
-use crate::context::submission::{ItemBytes, ItemKind};
 use crate::context::test_fixtures::specs::SPEC_25;
 use crate::context::test_fixtures::{
-    fixture, spec_block, spec_bytes, vector_101_genesis_hash, vector_111_signers,
+    spec_block, spec_bytes, vector_101_genesis_hash, vector_122_baseline_body, vector_122_frame,
 };
 use crate::test_kel::TestResult;
-
-/// The header of the frame Vector 122 prints.
-const FRAME: &str = "baseline frame, position 2 (3061 bytes):";
 
 /// The nine field names in §5.16.6 order, as Vector 122's headers spell them.
 const NAMES: [&str; 9] = [
@@ -53,26 +49,6 @@ fn bytes_in(text: &str, header: &str) -> TestResult<Vec<u8>> {
     Ok(hex::decode(block.strip_prefix("0x").unwrap_or(&block))?)
 }
 
-/// The 32-byte hexadecimal value of `"{member}":"…"` in the indented JSON
-/// that `text` prints across wrapped lines.
-fn json_hash_in(text: &str, member: &str) -> TestResult<[u8; 32]> {
-    let joined: String = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("  "))
-        .collect();
-    let key = format!("\"{member}\":\"");
-    let at = joined
-        .find(&key)
-        .ok_or_else(|| format!("no member {member:?}"))?
-        + key.len();
-    let value = joined
-        .get(at..at + 64)
-        .ok_or_else(|| format!("{member:?} is cut short"))?;
-    Ok(hex::decode(value)?
-        .try_into()
-        .map_err(|_| format!("{member:?} is not 32 bytes"))?)
-}
-
 /// A 32-byte value spec 25 prints under `header`.
 fn spec_digest(header: &str) -> TestResult<[u8; 32]> {
     Ok(spec_bytes(header)?
@@ -80,113 +56,33 @@ fn spec_digest(header: &str) -> TestResult<[u8; 32]> {
         .map_err(|_| format!("{header:?} is not 32 bytes"))?)
 }
 
-/// Vector 122's frame, read as a signed baseline of Vector 101's context.
-fn read_frame() -> TestResult<(Vec<u8>, ReceivedBaselineFrame)> {
-    let bytes = spec_bytes(FRAME)?;
-    let frame = ReceivedBaselineFrame::decode(vector_101_genesis_hash()?, &bytes)?;
-    Ok((bytes, frame))
-}
-
-/// The frame is 3,061 bytes with the SHA-256 Vector 111 prints, and reads
-/// back as itself; its `baseline_digest` is Vector 111's, its `p_add` 2 and
-/// its `entry_digest` the fixture "founding entry digest 2".
-///
-/// Mutant (run, then restored): the frame writes `k` as `BE8`.
-#[test]
-fn baseline_frame_matches_vector_111() -> TestResult {
-    let (bytes, frame) = read_frame()?;
-    assert_eq!(bytes.len(), 3061);
-    let sha: [u8; 32] = Sha256::digest(&bytes).into();
+/// Vector 122's body over its key-free field values, whose operator set is
+/// Vector 101's as Vector 101 prints it.
+fn key_free_body() -> TestResult<BaselineBody> {
+    let body = vector_122_baseline_body()?;
     assert_eq!(
-        sha,
-        spec_digest("Baseline frame body: 3061 bytes, SHA-256")?
+        body.fields().operator_set.encode(),
+        bytes_in(
+            section("Vector 101: a genesis record with roles and a creator")?,
+            "operator_set (104 bytes):",
+        )?
     );
-    assert_eq!(frame.encode(), bytes);
-    assert_eq!(frame.baseline_digest(), spec_digest("baseline_digest:")?);
-    assert_eq!(frame.body().p_add(), 2);
-    assert_eq!(
-        frame.body().entry_digest(),
-        &fixture("founding entry digest 2")
-    );
-    assert_eq!(frame.signatures().len(), 2);
-    Ok(())
+    Ok(body)
 }
 
-/// The body Rust builds from the values Vectors 101 and 111 print, with its
-/// governance policy and key positions taken from the printed frame (which
-/// `baseline_fields_match_vectors_101_102_111` pins), is the frame's first
-/// bytes; both operators' record signatures
-/// over it, under their Vector 109 host keys, give the printed frame.
-///
-/// Mutant (run, then restored): the writer swaps `governance_policy` and
-/// `capability_ceiling`.
+/// Each of the nine fields' SHA-256 is the one Vector 122 prints, the
+/// genesis record, key positions and assignments included.
 #[test]
-fn baseline_body_is_vector_111_frame_prefix() -> TestResult {
-    let (bytes, read) = read_frame()?;
-    let printed = read.body().fields();
-    let signers = vector_111_signers()?;
-    let body = BaselineBody::new(BaselineBodyConfig {
-        p_add: 2,
-        entry_digest: fixture("founding entry digest 2"),
-        fields: BaselineFields {
-            genesis_record: spec_bytes("genesis record (g, 446 bytes):")?,
-            governance_state: GovernanceStateValue::decode(
-                spec_block("governance_state:")?.as_bytes(),
-            )?,
-            governance_policy: printed.governance_policy.clone(),
-            capability_ceiling: spec_block("capability_ceiling:")?.into_bytes(),
-            economic_policy: b"null".to_vec(),
-            key_positions: printed.key_positions.clone(),
-            open_proposals: b"[]".to_vec(),
-            host_assignments: AssignmentList::new(vec![signers[0].0, signers[1].0])?,
-            operator_set: OperatorSet::decode_exact(&bytes_in(
-                section("Vector 101: a genesis record with roles and a creator")?,
-                "operator_set (104 bytes):",
-            )?)?,
-        },
-    })?;
-    let encoded = body.encode();
-    assert_eq!(encoded, bytes[..encoded.len()]);
-    let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, body);
-    for (assignment, host) in &signers {
-        let sig = RecordSig::sign_for_testing(
-            &frame,
-            assignment.operator,
-            host,
-            assignment.key_state_head,
-        )?;
-        frame.push_signature(sig)?;
-    }
-    assert_eq!(frame.encode(), bytes);
-    Ok(())
-}
-
-/// Each field's SHA-256 is the one Vector 122 prints, and `baseline_digest`
-/// over the nine hashes alone, as a verifier holding the hash form `bh`
-/// computes it, is Vector 111's.
-///
-/// Mutant (run, then restored): `field_hashes` hashes `BE32(len(f)) ‖ f` in
-/// place of `f`.
-#[test]
-fn baseline_digest_matches_vector_111() -> TestResult {
-    let (_, frame) = read_frame()?;
-    let hashes = frame.body().field_hashes();
-    for (name, hash) in NAMES.iter().zip(hashes) {
+fn baseline_field_hashes_match_vector_122() -> TestResult {
+    let hashes = key_free_body()?.field_hashes();
+    for at in 0..NAMES.len() {
         assert_eq!(
-            hash,
-            spec_digest(&format!("baseline field {name} SHA-256:"))?,
-            "{name}"
+            hashes[at],
+            spec_digest(&format!("baseline field {} SHA-256:", NAMES[at]))?,
+            "{}",
+            NAMES[at]
         );
     }
-    assert_eq!(
-        baseline_digest(
-            &vector_101_genesis_hash()?,
-            2,
-            &fixture("founding entry digest 2"),
-            &hashes
-        ),
-        spec_digest("baseline_digest:")?
-    );
     Ok(())
 }
 
@@ -195,8 +91,8 @@ fn baseline_digest_matches_vector_111() -> TestResult {
 /// by `baseline_governance_state_non_canonical_rejected`).
 #[test]
 fn baseline_governance_state_is_vector_111() -> TestResult {
-    let (_, frame) = read_frame()?;
-    let state = &frame.body().fields().governance_state;
+    let body = key_free_body()?;
+    let state = &body.fields().governance_state;
     assert_eq!(
         state.as_bytes(),
         spec_block("governance_state:")?.as_bytes()
@@ -206,70 +102,17 @@ fn baseline_governance_state_is_vector_111() -> TestResult {
     Ok(())
 }
 
-/// The baseline record `0x04 ‖ body` reads as the frame's body and has the
-/// `item_hash` Vector 122 prints.
-///
-/// Mutant (run, then restored): the record writer appends a `BE32(k)`
-/// signature count to the 0x04 item.
+/// The signed frame carries the body and both record signatures over its
+/// `baseline_digest`, the digest Vector 111 prints, and its bytes are the
+/// ones Vector 122 prints (checked in `vector_122_frame`).
 #[test]
-fn baseline_record_matches_vector_122() -> TestResult {
-    let (_, frame) = read_frame()?;
-    let record = ContextRecord::Baseline(Box::new(frame.body().clone()));
-    let item = record.encode()?;
-    let mut expected = vec![0x04];
-    expected.extend_from_slice(&frame.body().encode());
-    assert_eq!(item.as_slice(), expected);
-    assert_eq!(ContextRecord::decode(item.as_item())?, record);
-    let hash = item_hash(
-        &vector_101_genesis_hash()?,
-        ChainItem::Context {
-            kind: ItemKind::ContextRecord,
-            item: ItemBytes::new(&expected)?,
-        },
-    )?;
-    assert_eq!(hash, spec_digest("baseline record item_hash:")?);
-    Ok(())
-}
-
-/// Four fields of Vector 122's printed frame are the values other vectors
-/// print for them, read from those vectors: field 0 is the genesis
-/// record Vector 120 prints in full, with Vector 101's SHA-256; field 2
-/// hashes to the extension's `governance_policy_hash` and field 5 to its
-/// `key_positions_hash` (Vector 111), which is Vector 102's; and field 8 is
-/// Vector 101's `operator_set`.
-#[test]
-fn baseline_fields_match_vectors_101_102_111() -> TestResult {
-    let (_, frame) = read_frame()?;
-    let fields = frame.body().fields();
-    let sha = |bytes: &[u8]| -> [u8; 32] { Sha256::digest(bytes).into() };
-    let vector_101 = section("Vector 101: a genesis record with roles and a creator")?;
-    let vector_111 = section("Vector 111: the founding region")?;
+fn baseline_frame_matches_vector_122() -> TestResult {
+    let frame = vector_122_frame()?;
+    assert_eq!(frame.body(), &vector_122_baseline_body()?);
     assert_eq!(
-        fields.genesis_record,
-        spec_bytes("genesis record (g, 446 bytes):")?
+        frame.body().baseline_digest(&vector_101_genesis_hash()?),
+        spec_digest("baseline_digest:")?
     );
-    assert_eq!(
-        sha(&fields.genesis_record).to_vec(),
-        bytes_in(vector_101, "genesis_record: 446 bytes, SHA-256")?
-    );
-    assert_eq!(
-        sha(&fields.governance_policy),
-        json_hash_in(vector_111, "governance_policy_hash")?
-    );
-    assert_eq!(
-        sha(&fields.key_positions),
-        json_hash_in(vector_111, "key_positions_hash")?
-    );
-    assert_eq!(
-        sha(&fields.key_positions).to_vec(),
-        bytes_in(
-            section("Vector 102: the founding key positions")?,
-            "key_positions_hash = SHA-256(JCS(positions)):"
-        )?
-    );
-    assert_eq!(
-        fields.operator_set.encode(),
-        bytes_in(vector_101, "operator_set (104 bytes):")?
-    );
+    assert_eq!(frame.signatures().len(), 2);
     Ok(())
 }

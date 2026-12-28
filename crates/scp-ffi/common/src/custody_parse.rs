@@ -4,8 +4,8 @@
 //! `KeyCustodyProvider` (a Python object / JS callback record / `UniFFI`
 //! callback interface) to scp-platform's [`KeyCustody`](scp_platform::KeyCustody) trait. The provider
 //! protocol speaks in raw byte arrays and opaque key-id strings; the adapters
-//! must translate those into the typed [`KeyHandle`] / [`Pseudonym`] /
-//! `[u8; 32]` surface. That translation — and the error messages it produces on
+//! must translate those into the typed [`KeyHandle`] / [`Pseudonym`]
+//! surface. That translation — and the error messages it produces on
 //! malformed provider returns — is mechanism-independent: it is identical
 //! across all three bridges.
 //!
@@ -66,20 +66,6 @@ pub fn parse_handle(method: &str, key_id: &str) -> Result<KeyHandle, PlatformErr
         )));
     }
     Ok(KeyHandle::new(id))
-}
-
-/// Coerces a 32-byte custody return into a fixed array.
-///
-/// # Errors
-///
-/// Returns [`PlatformError::CustodyError`] if `bytes` is not exactly 32 bytes.
-pub fn expect_32(method: &str, bytes: &[u8]) -> Result<[u8; 32], PlatformError> {
-    bytes.try_into().map_err(|_| {
-        PlatformError::CustodyError(format!(
-            "KeyCustodyProvider.{method} returned {} bytes, expected 32",
-            bytes.len()
-        ))
-    })
 }
 
 /// Validates the point a host's `derive_pseudonym` or
@@ -153,8 +139,8 @@ mod tests {
             ),
             (
                 PlatformError::WrongKeyType {
-                    expected: scp_platform::traits::KeyType::P256Signing,
-                    actual: scp_platform::traits::KeyType::HpkeP256,
+                    expected: scp_platform::traits::KeyType::CompositeSigning,
+                    actual: scp_platform::traits::KeyType::HpkeMlKem1024P384,
                 },
                 codes::CRYPTO_4060,
             ),
@@ -229,28 +215,6 @@ mod tests {
                 assert_eq!(
                     msg,
                     "KeyCustodyProvider.generate_keypair returned a non-numeric key_id: not-a-number"
-                );
-            }
-            other => panic!("expected CustodyError, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn expect_32_accepts_exactly_32() {
-        let bytes = [7u8; 32];
-        let arr = expect_32("dh_agree", &bytes).expect("32 bytes coerces");
-        assert_eq!(arr, bytes);
-    }
-
-    #[test]
-    fn expect_32_rejects_wrong_length_with_exact_message() {
-        let bytes = [0u8; 31];
-        let err = expect_32("dh_agree", &bytes).expect_err("31 bytes is rejected");
-        match err {
-            PlatformError::CustodyError(msg) => {
-                assert_eq!(
-                    msg,
-                    "KeyCustodyProvider.dh_agree returned 31 bytes, expected 32"
                 );
             }
             other => panic!("expected CustodyError, got {other:?}"),

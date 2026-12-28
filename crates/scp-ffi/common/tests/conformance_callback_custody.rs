@@ -4,21 +4,22 @@
 //! callback flows in `scp_ffi_common::callback_custody`, driven by the
 //! software `FakeHost` and backed by a custody record store. Each bridge's
 //! `CallbackKeyCustody` is these flows with one closure per host callback, so
-//! the 31 tests cover the rules every bridge shares, the key-event key's
-//! (SCP-345) included. The `create_unwind` tests check, over the same flows,
+//! the 31 tests cover the rules every bridge shares, the refusal of every
+//! key-event operation included (`17-persistence-and-storage.md` §17.8). The
+//! `create_unwind` tests check, over the same flows,
 //! that a create whose identity entry fails to persist destroys the keys it
 //! minted (spec §17.3).
 
 #![cfg(all(feature = "custody", feature = "testing"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use scp_crypto::SignatureContext;
 use scp_crypto::mlkem1024p384::KemSharedSecret;
+use scp_crypto::signature_field::ScpSignature;
 use scp_ffi_common::callback_custody::{
     self as flow, CallbackKeyRegistry, CustodyRecords, fake_host::FakeHost,
 };
-use scp_platform::traits::{
-    CustodyType, KeyCustody, KeyHandle, KeyType, PublicKey, SharedSecret, Signature,
-};
+use scp_platform::traits::{CustodyType, KeyCustody, KeyHandle, KeyType, PublicKey, Signature};
 use scp_platform::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, PlatformError,
     ProbeSignature, Pseudonym, SigningChange,
@@ -50,34 +51,19 @@ impl KeyEventSigner for FakeHostCustody {
 
     async fn sign_change(
         &self,
-        member: &KeyHandle,
+        _member: &KeyHandle,
         change: &SigningChange,
+        _context: SignatureContext,
     ) -> Result<IndexedSignature, KeyEventSignError> {
-        let h = &self.host;
-        flow::sign_change(
-            &self.registry,
-            member,
-            change,
-            |id, data| async move { h.sign(&id, &data) },
-            |id: String| async move { h.get_public_key(&id) },
-        )
-        .await
+        flow::sign_change(change)
     }
 
     async fn sign_probe(
         &self,
-        member: &KeyHandle,
+        _member: &KeyHandle,
         probe: &CustodyProbe,
     ) -> Result<ProbeSignature, KeyEventSignError> {
-        let h = &self.host;
-        flow::sign_probe(
-            &self.registry,
-            member,
-            probe,
-            |id, data| async move { h.sign(&id, &data) },
-            |id: String| async move { h.get_public_key(&id) },
-        )
-        .await
+        flow::sign_probe(probe)
     }
 }
 
@@ -95,14 +81,7 @@ impl KeyCustody for FakeHostCustody {
     }
 
     async fn generate_key_event_keypair(&self) -> Result<KeyHandle, PlatformError> {
-        let h = &self.host;
-        flow::generate_key_event(
-            &self.registry,
-            |t, r| async move { h.generate_keypair(t, r) },
-            |id: String| async move { h.get_public_key(&id) },
-            |id: String| async move { h.destroy_key(&id) },
-        )
-        .await
+        flow::generate_key_event()
     }
 
     async fn generate_identity_keypair(&self) -> Result<KeyHandle, PlatformError> {
@@ -123,6 +102,24 @@ impl KeyCustody for FakeHostCustody {
             key,
             data,
             |id, data| async move { h.sign(&id, &data) },
+            |id: String| async move { h.get_public_key(&id) },
+        )
+        .await
+    }
+
+    async fn sign_composite(
+        &self,
+        key: &KeyHandle,
+        message: &[u8],
+        context: SignatureContext,
+    ) -> Result<ScpSignature, PlatformError> {
+        let h = &self.host;
+        flow::sign_composite(
+            &self.registry,
+            key,
+            message,
+            context,
+            |id, data, context| async move { h.sign_composite(&id, &data, &context) },
             |id: String| async move { h.get_public_key(&id) },
         )
         .await
@@ -157,22 +154,6 @@ impl KeyCustody for FakeHostCustody {
             }
             h.destroy_key(&id)
         })
-        .await
-    }
-
-    async fn dh_agree(
-        &self,
-        key: &KeyHandle,
-        peer_public: &[u8],
-    ) -> Result<SharedSecret, PlatformError> {
-        let h = &self.host;
-        flow::dh_agree(
-            &self.registry,
-            key,
-            peer_public,
-            |id, peer| async move { h.dh_agree(&id, &peer) },
-            |id: String| async move { h.get_public_key(&id) },
-        )
         .await
     }
 
@@ -233,7 +214,9 @@ impl KeyCustody for FakeHostCustody {
 // No callback host imports seed bytes, so every bridge adapter refuses
 // `import_ed25519_signing_key` as `Unsupported`, as this one does by the
 // trait's default.
-scp_testing::key_custody_conformance!(FakeHostCustody::new(), imports: false);
+// No callback host holds a key-event key until PQ-012 stores seed
+// envelopes, so the key-event cases require the `Unsupported` refusal.
+scp_testing::key_custody_conformance!(FakeHostCustody::new(), imports: false, key_events: false);
 
 #[cfg(feature = "resolvers")]
 mod create_unwind {

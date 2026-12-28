@@ -140,7 +140,8 @@ pub enum NodeListError {
     /// `k` exceeds `MAX_OPERATORS`, read before any signature byte.
     #[error("{0} record signatures exceed MAX_OPERATORS")]
     TooManySignatures(u32),
-    /// A record signature's `host_key` is no P-256 point.
+    /// A record signature does not decode: its signature field breaks a
+    /// §9.5 field rule.
     #[error("record signature: {0}")]
     RecordSig(RecordSigError),
     /// A record signature's operator sorts before the one ahead of it.

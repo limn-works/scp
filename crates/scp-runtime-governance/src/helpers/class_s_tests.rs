@@ -925,7 +925,9 @@ fn three_field_key_package(did: &str) -> Vec<u8> {
     .expect("credential");
     let (bundle, _signer, _provider) = scp_mls::group::generate_key_package_with_context_params(
         &credential,
-        &scp_crypto::p256::testing::uncompressed_point_for(did),
+        &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+            .expect("an MLKEM1024-P384 key pair generates")
+            .0,
         &scp_clock::SystemClock,
     )
     .expect("key package");
@@ -1133,7 +1135,9 @@ async fn three_field_cell(
     // and only an encrypted context has the MLS group the membership and key
     // executors need, so the builder creates the group under the params
     // without the policy, and the handle then holds the params with it.
-    let wrapping = scp_protocol::crypto::sender_keys::generate_wrapping_keypair().0;
+    let wrapping = scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+        .expect("an MLKEM1024-P384 key pair generates")
+        .0;
     let (_, owned) = deps
         .create_context(
             ctx_hex(byte),
@@ -1143,7 +1147,7 @@ async fn three_field_cell(
             },
             scp_runtime_core::context::builder::ContextCreator {
                 did: THREE_FIELD_ADMIN,
-                wrapping_public_key: wrapping.as_bytes(),
+                wrapping_public_key: &wrapping,
             },
             1_700_000_000,
         )

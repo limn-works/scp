@@ -122,9 +122,9 @@ scp-relay-client = { path = "../scp-relay-client" }
 # `hex`. scp-kel has no async runtime: it declares future-returning methods and
 # runs none, and draws its custody-probe nonce from getrandom's wasm32 backend,
 # inside the ADR-057 fence.
-# `sha2` recomputes Vector 42's two assertion hashes on each target, so the
-# indexed-signature KAT checks the WebAuthn message as well as the verdict.
-scp-kel = { path = "../scp-kel" }
+# `testing` compiles `CustodyProbe::new`, so Vector 83's printed nonces give
+# the printed probe messages on each target.
+scp-kel = { path = "../scp-kel", features = ["testing"] }
 hex = { workspace = true }
 sha2 = { workspace = true }
 
@@ -132,8 +132,9 @@ sha2 = { workspace = true }
 # `scp-crypto::pseudonym` derivation (§9.10.4.A, ADR-057 Option A) on BOTH native
 # and wasm32, asserting byte-parity against the §25.19 golden vectors. A
 # types-only dev edge to a leaf already in the wasm tree — inside the fence.
-# `testing` adds `p256::testing::uncompressed_point_for`, the wrapping public key
-# the MLS group fixtures publish in their leaf (spec 09 §9.16.1).
+# The KAT turns a §25.19 vector seed into the identity scalar the derivation
+# takes with `p256::P256SecretKey::from_seed(SeedLabel::TestVectorKey, ..)`,
+# which `testing` does not gate.
 scp-crypto = { path = "../scp-crypto", version = "=0.1.0-beta.2", features = ["testing"] }
 
 # The cross-target determinism KAT round-trips committed golden MLS wire blobs

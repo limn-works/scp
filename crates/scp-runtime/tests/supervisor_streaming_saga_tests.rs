@@ -2584,7 +2584,7 @@ async fn xctx_streaming_saga_refuses_a_carried_token_other_than_the_resolved_tok
     let creator_key = SigningKey::from_bytes(&[0x5C; 32]);
     let creator_vk = creator_key.verifying_key();
     let token = ss_capped_token(&creator_key);
-    let capped_cid = scp_protocol::crypto::ucan::revoke::compute_revocation_cid(&token.encoded);
+    let capped_cid = scp_protocol::crypto::ucan::revoke::ucan_identifier(&token.encoded);
     for carried_cid in [SS_UCAN_CID.to_owned(), capped_cid] {
         let captured = Arc::new(AtomicUsize::new(0));
         let journal: Arc<dyn SagaJournal> = Arc::new(ProtocolRepositorySagaJournal::new(Arc::new(

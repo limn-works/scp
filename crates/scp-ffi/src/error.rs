@@ -639,7 +639,6 @@ impl From<scp_core::crypto::mls::error::MlsError> for ScpPyError {
         use scp_core::crypto::mls::error::MlsError as E;
         let code = match &e {
             E::LeafAttestationDecode(_) => codes::CRYPTO_4068,
-            E::AttestationSignerNotP256 => codes::CRYPTO_4069,
             // A custody refusal keeps the custody failure's own code.
             E::AttestationSign(scp_crypto::SignError::Custody(failure)) => {
                 return Self::custody_failure(format!("attested leaf mint failed: {e}"), failure);
@@ -1502,8 +1501,8 @@ mod tests {
             scp_platform::PlatformError::KeyNotFound,
             scp_platform::PlatformError::PseudonymRejected("x".to_owned()),
             scp_platform::PlatformError::WrongKeyType {
-                expected: scp_platform::traits::KeyType::P256Signing,
-                actual: scp_platform::traits::KeyType::HpkeP256,
+                expected: scp_platform::traits::KeyType::CompositeSigning,
+                actual: scp_platform::traits::KeyType::HpkeMlKem1024P384,
             },
             scp_platform::PlatformError::NotIdentityKey,
             scp_platform::PlatformError::StorageError("io".to_owned()),
@@ -1702,10 +1701,9 @@ mod tests {
         );
     }
 
-    /// The attested-mint errors (spec 09 §9.7.1): a signer without a P-256
-    /// key reports `SCP-CRYPTO-4069`, a custody refusal to sign reports the
-    /// custody failure's own code and class, and any other sign failure
-    /// reports `SCP-CRYPTO-4070`.
+    /// The attested-mint errors (spec 09 §9.7.1): a custody refusal to sign
+    /// reports the custody failure's own code and class, and any other sign
+    /// failure reports `SCP-CRYPTO-4070`.
     #[test]
     fn attested_mint_errors_map_to_their_codes() {
         use scp_core::crypto::mls::error::MlsError;
@@ -1718,10 +1716,6 @@ mod tests {
             ScpPyError::CryptoError { code, .. } => code,
             other => panic!("expected CryptoError, got {other:?}"),
         };
-        assert_eq!(
-            crypto_code(MlsError::AttestationSignerNotP256.into()),
-            "SCP-CRYPTO-4069"
-        );
         assert_eq!(
             crypto_code(MlsError::AttestationSign(SignError::Backend("enclave".to_owned())).into()),
             "SCP-CRYPTO-4070"
@@ -1779,12 +1773,10 @@ mod tests {
             },
             TreeKeyError::SignerMismatch,
             TreeKeyError::NotActive,
-            TreeKeyError::ActiveKeyInvalid,
             TreeKeyError::SignatureInvalid,
             TreeKeyError::LeafKeyHashMismatch,
             TreeKeyError::LeafKeyInvalid,
             TreeKeyError::LeafSignatureInvalid,
-            TreeKeyError::ActiveSignaturePending,
             TreeKeyError::EpochMismatch {
                 envelope_epoch: 2,
                 epoch: 1,
@@ -1804,12 +1796,10 @@ mod tests {
                 | TreeKeyError::Contested { .. }
                 | TreeKeyError::SignerMismatch
                 | TreeKeyError::NotActive
-                | TreeKeyError::ActiveKeyInvalid
                 | TreeKeyError::SignatureInvalid
                 | TreeKeyError::LeafKeyHashMismatch
                 | TreeKeyError::LeafKeyInvalid
                 | TreeKeyError::LeafSignatureInvalid
-                | TreeKeyError::ActiveSignaturePending
                 | TreeKeyError::EpochMismatch { .. }
                 | TreeKeyError::PreimageUnencodable
                 | TreeKeyError::ContextMismatch
@@ -1853,31 +1843,34 @@ mod tests {
         use scp_core::context::ContextError;
         use scp_core::crypto::anchored_key::AnchoredKeyError;
         use scp_core::crypto::class_arm::ClassArmError;
-        use scp_core::trust::participation_p256::{
-            ParticipationProfileP256, sign_participation_p256, verify_participation_p256,
+        use scp_core::trust::participation_composite::{
+            ParticipationProfileFields, sign_participation_profile, verify_participation_profile,
         };
+        use scp_core::trust::participation_seed::ParticipationSeed;
         let code_of = |error: ClassArmError| match ScpPyError::from(ContextError::from(error)) {
             ScpPyError::CryptoError { code, .. } => code,
             other => panic!("expected CryptoError, got {other:?}"),
         };
-        let mut profile = ParticipationProfileP256 {
-            subject_did: scp_did::DID::from("scp:subject"),
-            signer_public_key: [0; 33],
-            participation_duration_secs: 1,
-            governance_actions_against: 0,
-            governance_actions_by: 0,
-            outlet_invocation_count: 0,
-            context_creation_count: 0,
-            role_progression_count: 0,
-            attestation_count: 0,
-            updated_at: 1_700_000_000,
-            event_log_root: [0; 32],
-            signature: [0; 64],
-        };
-        sign_participation_p256(&mut profile, &[7; 32], "ctx:a").unwrap();
-        let key = profile.signer_public_key;
-        profile.participation_duration_secs += 1;
-        let rejected = verify_participation_p256(&profile, &key).unwrap_err();
+        let seed = ParticipationSeed::generate("ctx:a").unwrap();
+        let mut profile = sign_participation_profile(
+            ParticipationProfileFields {
+                subject_did: scp_did::DID::from("scp:subject"),
+                participation_duration_secs: 1,
+                governance_actions_against: 0,
+                governance_actions_by: 0,
+                outlet_invocation_count: 0,
+                context_creation_count: 0,
+                role_progression_count: 0,
+                attestation_count: 0,
+                updated_at: 1_700_000_000,
+                event_log_root: [0; 32],
+            },
+            &seed,
+        )
+        .unwrap();
+        let key = profile.signer_public_key.clone();
+        profile.fields.participation_duration_secs += 1;
+        let rejected = verify_participation_profile(&profile, &key).unwrap_err();
         assert_eq!(rejected, ClassArmError::SignatureInvalid);
         assert_eq!(code_of(rejected), "SCP-CRYPTO-4074");
 
@@ -1923,7 +1916,7 @@ mod tests {
                 error:
                     scp_core::crypto::mls::leaf_attestation::LeafAttestationDecodeError::RoleUnknown,
             },
-            LeafMapError::LeafKeyNotP256 { leaf_index: 0 },
+            LeafMapError::LeafKeyNotComposite { leaf_index: 0 },
             LeafMapError::Storage("storage lock poisoned".to_owned()),
             LeafMapError::Group(Box::new(MlsError::GroupDestroyed)),
             LeafMapError::NoContextParams,
@@ -1938,7 +1931,7 @@ mod tests {
                 | LeafMapError::EpochAlreadyMapped(_)
                 | LeafMapError::LeafNotAttested { .. }
                 | LeafMapError::LeafAttestation { .. }
-                | LeafMapError::LeafKeyNotP256 { .. }
+                | LeafMapError::LeafKeyNotComposite { .. }
                 | LeafMapError::Storage(_)
                 | LeafMapError::Group(_)
                 | LeafMapError::NoContextParams

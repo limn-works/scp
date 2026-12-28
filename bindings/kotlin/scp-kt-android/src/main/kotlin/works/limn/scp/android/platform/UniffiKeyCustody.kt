@@ -39,15 +39,18 @@ import uniffi.scp.ScpException as BridgeException
  * exception (carried as the cause), the bridge reports as the custody error `SCP-CRYPTO-4060`.
  * Coroutine cancellation propagates unchanged.
  *
- * The adapter holds Ed25519, P-256 signing, HPKE P-256 and MLKEM1024-P384 keys. A P-256
- * signature is Keystore's DER over the bridge's
- * 32-byte digest; the bridge converts it to raw low-s and verifies it.
+ * The adapter holds Ed25519, composite signing and MLKEM1024-P384 keys. [signComposite] opens a
+ * composite key's sealed seed and signs through the bridge's `signWithCompositeSeed`; the
+ * bridge verifies the field under the reported public key.
  *
  * @param inner The custody whose keys this adapter exposes.
  */
 class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCustodyProvider {
     override suspend fun sign(keyId: String, message: ByteArray): ByteArray =
         bridged { inner.sign(inner.resolveKeyHandle(keyId), message) }
+
+    override suspend fun signComposite(keyId: String, message: ByteArray, context: String): ByteArray =
+        bridged { inner.signComposite(inner.resolveKeyHandle(keyId), message, context) }
 
     /**
      * The key's type, public key and recorded role. A key [inner] holds with no recorded role,
@@ -60,9 +63,7 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
         val publicKey = inner.publicKey(handle)
         val keyType = when (keyTypeOf(keyId, handle)) {
             KeyType.ED25519 -> CustodyKeyType.ED25519
-            KeyType.P256 -> CustodyKeyType.P256
-            KeyType.HPKE_P256 -> CustodyKeyType.HPKE_P256
-            KeyType.P256_KEY_EVENT -> CustodyKeyType.P256_KEY_EVENT
+            KeyType.COMPOSITE_SIGNING -> CustodyKeyType.COMPOSITE_SIGNING
             KeyType.HPKE_MLKEM1024_P384 -> CustodyKeyType.HPKE_ML_KEM1024_P384
         }
         val role = when (inner.roleOf(keyId)) {
@@ -73,10 +74,7 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
         CustodyPublicKey(keyType = keyType, publicKey = publicKey, role = role)
     }
 
-    /**
-     * Destroys the key [keyId], including a P-256 key whose mint is still pending and a Keystore
-     * alias that has no record, so a key left by a failed or interrupted mint is destroyable.
-     */
+    /** Destroys the key [keyId], whichever store holds it. */
     override suspend fun destroyKey(keyId: String) {
         bridged { inner.destroyKeyById(keyId) }
     }
@@ -85,9 +83,7 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
     override suspend fun generateKeypair(keyType: CustodyKeyType, role: CustodyKeyRole): String = bridged {
         val androidType = when (keyType) {
             CustodyKeyType.ED25519 -> KeyType.ED25519
-            CustodyKeyType.P256 -> KeyType.P256
-            CustodyKeyType.HPKE_P256 -> KeyType.HPKE_P256
-            CustodyKeyType.P256_KEY_EVENT -> KeyType.P256_KEY_EVENT
+            CustodyKeyType.COMPOSITE_SIGNING -> KeyType.COMPOSITE_SIGNING
             CustodyKeyType.HPKE_ML_KEM1024_P384 -> KeyType.HPKE_MLKEM1024_P384
         }
         val androidRole = when (role) {
@@ -96,9 +92,6 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
         }
         inner.generateKeypair(androidType, androidRole).id
     }
-
-    override suspend fun dhAgree(keyId: String, peerPublic: ByteArray): ByteArray =
-        bridged { inner.dhAgree(inner.resolveKeyHandle(keyId), peerPublic) }
 
     // The enc is checked before the key id is resolved, so no key store is read for a
     // malformed enc (spec §9.5).
@@ -123,10 +116,9 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
     }
 
     /**
-     * The custody class of [keyId]: for a P-256 key the class its record holds, read from
-     * `KeyInfo` at mint; `"hardware"` for a Keystore Ed25519 key (which does not read
-     * `KeyInfo`); `"software"` for a software key; and `"in_memory"` for an id [inner] does not
-     * hold, or whose mint is pending. This member is synchronous and cannot throw to the bridge,
+     * The custody class of [keyId]: `"hardware"` for a Keystore Ed25519 key (which does not read
+     * `KeyInfo`); `"software"` for a software Ed25519 key or a sealed seed; and `"in_memory"` for
+     * an id [inner] does not hold. This member is synchronous and cannot throw to the bridge,
      * so an unknown id reports the weakest custody.
      */
     override fun custodyType(keyId: String): String =
@@ -142,15 +134,14 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
         )
 
     /**
-     * The type of [keyId]: from its record for a P-256 key, from `softwareKeyTypes` for a
-     * software Ed25519 key, MLKEM1024-P384 for a key `mlkemKeys` holds, and Ed25519 for a
-     * Keystore key without a record, the only type [AndroidKeyCustody] keeps there. Anything
-     * else is `SCP-CRYPTO-4060`.
+     * The type of [keyId]: the kind of its sealed seed for a composite signing or
+     * MLKEM1024-P384 key, from `softwareKeyTypes` for a software Ed25519 key, and Ed25519 for a
+     * Keystore key, the only type [AndroidKeyCustody] keeps there. Anything else is
+     * `SCP-CRYPTO-4060`.
      */
     private fun keyTypeOf(keyId: String, handle: KeyHandle): KeyType =
-        inner.keyRecords.get(keyId)?.type
+        inner.seedTypeOf(keyId)
             ?: inner.softwareKeyTypes[keyId]
-            ?: KeyType.HPKE_MLKEM1024_P384.takeIf { inner.mlkemKeys.contains(keyId) }
             ?: if (handle.custodyType == CustodyType.HARDWARE) {
                 KeyType.ED25519
             } else {

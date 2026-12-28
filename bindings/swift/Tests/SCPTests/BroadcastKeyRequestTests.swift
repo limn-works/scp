@@ -2,7 +2,7 @@
 import XCTest
 
 /// The requester wrapping key of a broadcast key request (spec §5.14.2, §9.5)
-/// is a 65-byte uncompressed P-256 point. Any other value is a caller-input
+/// is a 1,665-byte MLKEM1024-P384 public key. Any other value is a caller-input
 /// error that every SDK reports as the same validation class with code
 /// `SCP-VALID-7007`.
 ///
@@ -17,20 +17,12 @@ final class BroadcastKeyRequestTests: XCTestCase {
 
     private static let invalidFormatCode = "SCP-VALID-7007"
 
-    /// The uncompressed P-256 base point G (SEC 2 §2.4.2), a valid point.
-    private static let p256G: Data = {
-        let hex = "04"
-            + "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
-            + "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
-        var bytes = [UInt8]()
-        var index = hex.startIndex
-        while index < hex.endIndex {
-            let next = hex.index(index, offsetBy: 2)
-            bytes.append(UInt8(hex[index ..< next], radix: 16) ?? 0)
-            index = next
-        }
-        return Data(bytes)
-    }()
+    /// The length of an MLKEM1024-P384 public key (spec §9.5).
+    private static let publicKeyLength = 1665
+
+    /// The offset of the public key's P-384 part, whose first byte is the
+    /// uncompressed SEC1 tag `0x04`.
+    private static let pointOffset = 1568
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -66,21 +58,26 @@ final class BroadcastKeyRequestTests: XCTestCase {
         )
     }
 
-    /// A 64-byte key (the point without its `0x04` tag) and a 65-byte value
-    /// off the curve each throw `ScpError.Validation` with `SCP-VALID-7007`. A
-    /// valid point, the positive control, is granted the sealed key.
-    func testWrappingKeyThatIsNotAP256PointIsAValidationErrorWithValid7007() async throws {
-        XCTAssertEqual(Self.p256G.count, 65)
+    /// A key one byte short, a key one byte long, a key whose P-384 part lacks
+    /// its uncompressed tag, and the 65-byte P-256 point the retired suite
+    /// used each throw `ScpError.Validation` with `SCP-VALID-7007`. A valid
+    /// MLKEM1024-P384 public key, the positive control, is granted the sealed
+    /// key.
+    func testWrappingKeyThatIsNotAnMlKemPublicKeyIsAValidationErrorWithValid7007() async throws {
+        let valid = try mlkem1024p384PublicKey(seed: Data(repeating: 0x5A, count: 32))
+        XCTAssertEqual(valid.count, Self.publicKeyLength)
         let author = try await createInMemoryIdentity(scp)
         let subscriber = try await createInMemoryIdentity(scp)
         let ctx = try await Context.create(scp: scp, identity: author, params: makeBroadcastParams())
         try await ctx.broadcastSubscribe(subscriberDid: subscriber.did())
 
-        var offCurve = Data(count: 65)
-        offCurve[0] = 0x04
+        var untagged = valid
+        untagged[untagged.startIndex + Self.pointOffset] = 0x02
         let cases: [(String, Data)] = [
-            ("64 bytes", Self.p256G.subdata(in: 1 ..< 65)),
-            ("off curve", offCurve)
+            ("one byte short", valid.prefix(Self.publicKeyLength - 1)),
+            ("one byte long", valid + Data([0])),
+            ("P-384 tag", untagged),
+            ("65 bytes", Data(repeating: 0x04, count: 65))
         ]
         for (name, key) in cases {
             do {
@@ -93,7 +90,7 @@ final class BroadcastKeyRequestTests: XCTestCase {
             } catch let ScpError.Validation(msg, code) {
                 XCTAssertEqual(code, Self.invalidFormatCode, name)
                 XCTAssertTrue(
-                    msg.contains("must be a 65-byte uncompressed P-256 point"),
+                    msg.contains("must be a 1665-byte MLKEM1024-P384 public key"),
                     "\(name): \(msg)"
                 )
             } catch {
@@ -104,7 +101,7 @@ final class BroadcastKeyRequestTests: XCTestCase {
         let sealed = try await ctx.broadcastHandleKeyRequest(
             authorDid: author.did(),
             requesterDid: subscriber.did(),
-            wrappingPubkey: Self.p256G
+            wrappingPubkey: valid
         )
         XCTAssertNotNil(sealed, "a registered subscriber with a valid wrapping key is granted the key")
     }

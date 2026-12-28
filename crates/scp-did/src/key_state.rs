@@ -9,6 +9,9 @@
 
 use std::fmt;
 
+use scp_crypto::composite::CompositePublicKey;
+use scp_crypto::key_id::SigningPublicKey;
+
 use crate::identifier::Identifier;
 
 /// A one-byte discriminator that is not a registered value of its
@@ -113,6 +116,9 @@ name_bound_enum! {
         /// `Current` in this role at once, and each entry carries a host
         /// wrapping key ([`EntryRole::Host`]).
         Host = 0x03,
+        /// A device's wrapping-key entry: the `wrapping_key_id` of one member
+        /// device's stable wrapping key. It signs nothing.
+        Device = 0x04,
     }
 }
 
@@ -131,11 +137,15 @@ pub enum EntryRole {
     Active,
     /// A host key.
     Host {
-        /// The host wrapping key, a 33-byte SEC1 compressed DHKEM(P-256)
-        /// point held in the same host custody as the entry's key
-        /// (`05-contexts.md` §5.16.5, "Host key").
-        wrap_key: [u8; 33],
+        /// The `wrapping_key_id` of the host wrapping key, an MLKEM1024-P384
+        /// key held in the same host custody as the entry's key
+        /// (`05-contexts.md` §5.16.5, "Host key"; `09-security-model.md`
+        /// §9.5).
+        wrap_key_id: [u8; 32],
     },
+    /// A device's wrapping-key entry, whose `key_id` is the device's
+    /// `wrapping_key_id` (§9.7.4.2, "Key role").
+    Device,
 }
 
 impl EntryRole {
@@ -146,16 +156,17 @@ impl EntryRole {
             Self::RootMember => KeyRole::RootMember,
             Self::Active => KeyRole::Active,
             Self::Host { .. } => KeyRole::Host,
+            Self::Device => KeyRole::Device,
         }
     }
 
-    /// The host wrapping key a `Host` entry carries, and `None` for every
-    /// other role.
+    /// The host wrapping key's `wrapping_key_id` a `Host` entry carries, and
+    /// `None` for every other role.
     #[must_use]
-    pub const fn wrap_key(&self) -> Option<[u8; 33]> {
+    pub const fn wrap_key_id(&self) -> Option<[u8; 32]> {
         match self {
-            Self::Host { wrap_key } => Some(*wrap_key),
-            Self::RootMember | Self::Active => None,
+            Self::Host { wrap_key_id } => Some(*wrap_key_id),
+            Self::RootMember | Self::Active | Self::Device => None,
         }
     }
 }
@@ -205,16 +216,25 @@ name_bound_enum! {
 name_bound_enum! {
     /// A key's algorithm (`09-security-model.md` §9.7.4.2, "Key algorithm").
     KeyAlgorithm {
-        /// ECDSA over P-256 with SHA-256, the one value registered for v1.
-        EcdsaP256Sha256 = 0x01,
+        /// The composite signature `id-MLDSA87-ECDSA-P384-SHA512` (§9.5): every
+        /// root member, `#active` key and host key.
+        MlDsa87EcdsaP384Sha512 = 0x01,
+        /// SLH-DSA-SHA2-192s (§9.5): every next-set member.
+        SlhDsaSha2_192s = 0x02,
+        /// The MLKEM1024-P384 HPKE KEM (§9.5): a device's wrapping key.
+        MlKem1024P384 = 0x03,
     }
 }
 
-/// One key the key state names (`09-security-model.md` §9.7.4.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// One key the key state names (`09-security-model.md` §9.7.4.2, `KeyEntry`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KeyEntry {
-    /// The 33-byte SEC1 compressed public key.
-    pub key: [u8; 33],
+    /// The key's `key_id` (§9.5); on a `Device` entry, the device wrapping
+    /// key's `wrapping_key_id`.
+    pub key_id: [u8; 32],
+    /// The key the installing event carried, which the verifier read in its
+    /// replay; `None` on a `Device` entry alone.
+    pub public_key: Option<SigningPublicKey>,
     /// What the key may do, with the host wrapping key a `Host` entry
     /// carries.
     pub role: EntryRole,
@@ -280,7 +300,7 @@ pub struct KeyState {
     /// The signing threshold t of the standing root.
     pub root_threshold: u32,
     /// One entry per key the state names: every root member, the `#active`
-    /// key, and every host key.
+    /// key, every host key and every device wrapping key.
     pub keys: Vec<KeyEntry>,
     /// The role whose `Current` key signs the service record.
     pub service_key_role: KeyRole,
@@ -307,9 +327,13 @@ pub enum ServiceKeyDesignationError {
     /// More than one key is `Current` in the role, a state R3 discards.
     #[error("more than one key is Current in the service-key role")]
     SeveralCurrentKeys,
+    /// The `Current` key carries no composite public key, which R3 refuses
+    /// for an `Active` entry.
+    #[error("the service key is not a composite public key")]
+    NotComposite,
 }
 
-/// The 33-byte key a key state's `service_key_role` and `keys` designate to
+/// The composite key a key state's `service_key_role` and `keys` designate to
 /// sign the identity's service record.
 ///
 /// It is the one key listed `Current` in that role, which is `Active`
@@ -326,21 +350,25 @@ pub enum ServiceKeyDesignationError {
 pub fn designated_service_key(
     service_key_role: KeyRole,
     keys: &[KeyEntry],
-) -> Result<[u8; 33], ServiceKeyDesignationError> {
+) -> Result<&CompositePublicKey, ServiceKeyDesignationError> {
     if service_key_role != KeyRole::Active {
         return Err(ServiceKeyDesignationError::RoleNotActive(service_key_role));
     }
     let mut current = keys.iter().filter(|entry| {
         entry.condition == KeyCondition::Current && entry.role.kind() == KeyRole::Active
     });
-    let key = current
+    let entry = current
         .next()
-        .ok_or(ServiceKeyDesignationError::NoCurrentKey)?
-        .key;
+        .ok_or(ServiceKeyDesignationError::NoCurrentKey)?;
     if current.next().is_some() {
         return Err(ServiceKeyDesignationError::SeveralCurrentKeys);
     }
-    Ok(key)
+    match &entry.public_key {
+        Some(SigningPublicKey::MlDsa87EcdsaP384Sha512(key)) => Ok(key),
+        Some(SigningPublicKey::SlhDsaSha2_192s(_)) | None => {
+            Err(ServiceKeyDesignationError::NotComposite)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +410,7 @@ mod tests {
                 (KeyRole::RootMember, 0x01),
                 (KeyRole::Active, 0x02),
                 (KeyRole::Host, 0x03),
+                (KeyRole::Device, 0x04),
             ],
             KeyRole::to_byte,
         );
@@ -412,19 +441,37 @@ mod tests {
         );
         assert_byte_table(
             DiscriminatorKind::KeyAlgorithm,
-            &[(KeyAlgorithm::EcdsaP256Sha256, 0x01)],
+            &[
+                (KeyAlgorithm::MlDsa87EcdsaP384Sha512, 0x01),
+                (KeyAlgorithm::SlhDsaSha2_192s, 0x02),
+                (KeyAlgorithm::MlKem1024P384, 0x03),
+            ],
             KeyAlgorithm::to_byte,
         );
     }
 
+    fn composite_key(byte: u8) -> CompositePublicKey {
+        let Ok(seed) =
+            scp_crypto::seed::CompositeSeed::from_bytes(&zeroize::Zeroizing::new([byte; 32]))
+        else {
+            unreachable!("a nonzero seed")
+        };
+        let Ok(key) = seed.signing_key() else {
+            unreachable!("every seed derives a key")
+        };
+        key.public_key()
+    }
+
     fn entry(byte: u8, role: EntryRole, condition: KeyCondition) -> KeyEntry {
+        let key = composite_key(byte);
         KeyEntry {
-            key: [byte; 33],
+            key_id: *key.key_id().as_bytes(),
+            public_key: Some(SigningPublicKey::MlDsa87EcdsaP384Sha512(key)),
             role,
             condition,
             compromised_from: 0,
             custody_type: CustodyType::Software,
-            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+            key_algorithm: KeyAlgorithm::MlDsa87EcdsaP384Sha512,
         }
     }
 
@@ -439,7 +486,9 @@ mod tests {
                 entry(3, EntryRole::Active, KeyCondition::Current),
                 entry(
                     4,
-                    EntryRole::Host { wrap_key: [5; 33] },
+                    EntryRole::Host {
+                        wrap_key_id: [5; 32],
+                    },
                     KeyCondition::Current,
                 ),
             ],
@@ -459,13 +508,13 @@ mod tests {
         let state = state();
         assert_eq!(
             designated_service_key(state.service_key_role, &state.keys),
-            Ok([3; 33])
+            Ok(&composite_key(3))
         );
     }
 
     #[test]
     fn a_state_designating_no_key_is_refused() {
-        for role in [KeyRole::RootMember, KeyRole::Host] {
+        for role in [KeyRole::RootMember, KeyRole::Host, KeyRole::Device] {
             let mut other_role = state();
             other_role.service_key_role = role;
             assert_eq!(
@@ -495,7 +544,12 @@ mod tests {
         assert_eq!(KeyRole::Host.to_string(), "Host");
         assert_eq!(KeyCondition::Compromised.to_string(), "Compromised");
         assert_eq!(CustodyType::Fido2Token.to_string(), "Fido2Token");
-        assert_eq!(KeyAlgorithm::EcdsaP256Sha256.to_string(), "EcdsaP256Sha256");
+        assert_eq!(
+            KeyAlgorithm::MlDsa87EcdsaP384Sha512.to_string(),
+            "MlDsa87EcdsaP384Sha512"
+        );
+        assert_eq!(KeyAlgorithm::SlhDsaSha2_192s.to_string(), "SlhDsaSha2_192s");
+        assert_eq!(KeyRole::Device.to_string(), "Device");
     }
 
     #[test]

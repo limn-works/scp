@@ -28,29 +28,21 @@ enum class KeyType(val wire: String) {
     /** Ed25519 signing key (identity keys, active signing keys). */
     ED25519("ed25519"),
 
-    /** P-256 signing key: signs a 32-byte digest and returns DER (spec 09 §9.5). */
-    P256("p256"),
-
-    /** P-256 agreement key for DHKEM(P-256) HPKE (spec 09 §9.5, RFC 9180 §7.1). */
-    HPKE_P256("hpke-p256"),
-
     /**
-     * P-256 key-event key: signs only the 32-byte digests of key-event-log changes and custody
-     * probes and returns DER (spec 09 §9.7.4.1, SCP-345). Recorded as its own type, so it never
-     * signs as a [P256] key after a restart.
+     * Composite ML-DSA-87 + ECDSA P-384 signing key (spec 09 §9.5): signs only through
+     * [KeyCustodyProvider.signComposite]. No Android key store signs with the composite, so its
+     * 32-byte seed is sealed under a Keystore AES-256-GCM key of its own and the sealed bytes sit
+     * in the adapter's EncryptedSharedPreferences (spec 17 §17.8); the public key is 2,689 bytes.
      */
-    P256_KEY_EVENT("p256-key-event"),
+    COMPOSITE_SIGNING("composite-signing"),
 
     /**
      * MLKEM1024-P384 HPKE key (ADR-073 decision 7): decapsulates only. No Android key store
-     * runs ML-KEM, so its 32-byte seed sits in the adapter's EncryptedSharedPreferences under
-     * the Keystore AES-256-GCM master key (spec 17 §17.8); the public key is 1,665 bytes.
+     * runs ML-KEM, so its 32-byte seed is sealed under a Keystore AES-256-GCM key of its own and
+     * the sealed bytes sit in the adapter's EncryptedSharedPreferences (spec 17 §17.8); the
+     * public key is 1,665 bytes.
      */
     HPKE_MLKEM1024_P384("hpke-mlkem1024-p384"),
-    ;
-
-    /** Whether this type is an ECDSA P-256 key, signing or key event, held in Keystore. */
-    val isP256Ecdsa: Boolean get() = this == P256 || this == P256_KEY_EVENT
 }
 
 /**
@@ -72,10 +64,9 @@ enum class KeyRole {
  * The custody type for a given key, indicating where the key material is stored
  * and how it is protected.
  *
- * See ADR-006 for the custody model. For a P-256 or HPKE P-256 key, [AndroidKeyCustody]
- * records the custody class when it mints the key, from the security level Keystore's
- * `KeyInfo` reports, and reports the recorded class. For an Ed25519 key it reports
- * [HARDWARE] for a Keystore key and [SOFTWARE] for a Bouncy Castle key. No Android adapter
+ * See ADR-006 for the custody model. For an Ed25519 key [AndroidKeyCustody] reports
+ * [HARDWARE] for a Keystore key and [SOFTWARE] for a Bouncy Castle key; a composite signing or
+ * MLKEM1024-P384 key, whose seed the app opens to use, is always [SOFTWARE]. No Android adapter
  * reports [IN_MEMORY] for a key it holds; [UniffiKeyCustody] reports `"in_memory"` for an id
  * it does not hold, the weakest class the bridge reads.
  */
@@ -88,20 +79,18 @@ enum class CustodyType {
 
     /**
      * Key material is held by Android Keystore in secure hardware, which does not hand the
-     * private bytes to the app. A P-256 or HPKE P-256 key reports this value only when
-     * `KeyInfo` places it in the TEE, in StrongBox, or at an unknown secure level. A Keystore
-     * Ed25519 key reports it without [AndroidKeyCustody] reading `KeyInfo`, so for that key the
-     * value does not show whether Keystore put it in the TEE or, on a device whose KeyMint runs
-     * in software, in software.
+     * private bytes to the app. A Keystore Ed25519 key reports it without [AndroidKeyCustody]
+     * reading `KeyInfo`, so the value does not show whether Keystore put it in the TEE or, on a
+     * device whose KeyMint runs in software, in software.
      */
     HARDWARE,
 
     /**
-     * Key material is held in software: by Bouncy Castle in the app process, or by a Keystore
-     * whose `KeyInfo` reports a software security level (an emulator, or a device whose KeyMint
-     * runs in software). [AndroidKeyCustody] commits the private key seed of each software
-     * Ed25519 key it generates (API 26-32) and the private scalar of each software HPKE P-256
-     * key (API 26-30) to an on-disk EncryptedSharedPreferences file.
+     * Key material is used in the app process: a Bouncy Castle Ed25519 key, or a composite
+     * signing or MLKEM1024-P384 seed opened from its Keystore seal for each operation.
+     * [AndroidKeyCustody] commits the private key seed of each software Ed25519 key it generates
+     * (API 26-32), and the sealed seed of each composite signing and MLKEM1024-P384 key, to an
+     * on-disk EncryptedSharedPreferences file.
      */
     SOFTWARE,
 }
@@ -112,13 +101,12 @@ enum class CustodyType {
  * @property id Unique identifier for the key. For Android Keystore keys, this maps to
  *   alias `scp.key.$id`. For software keys, this maps to an in-memory entry and, for a
  *   software Ed25519 key that [KeyCustodyProvider.generateKeypair] creates (API 26-32), also to
- *   the EncryptedSharedPreferences entry `scp.ed25519.$id`; for a software HPKE P-256 key
- *   (API 26-30), to the entry `scp.p256.$id`. A P-256 or HPKE P-256 key also has the record
- *   `scp.keymeta.$id`, which names its type, its store, its custody class and its role.
- * @property custodyType The custody class: for a P-256 or HPKE P-256 key, the class recorded
- *   at mint; otherwise [CustodyType.HARDWARE] for Keystore and [CustodyType.SOFTWARE] for
- *   Bouncy Castle. [AndroidKeyCustody] routes a P-256 or HPKE P-256 key by its record, never
- *   by this field.
+ *   the EncryptedSharedPreferences entry `scp.ed25519.$id`. A composite signing key maps to the
+ *   sealed seed `scp.composite-signing.$id` and the Keystore AES key of the same alias, and an
+ *   MLKEM1024-P384 key to `scp.mlkem1024p384.$id` likewise.
+ * @property custodyType The custody class: [CustodyType.HARDWARE] for a Keystore Ed25519 key,
+ *   [CustodyType.SOFTWARE] otherwise. [AndroidKeyCustody] routes a composite signing or
+ *   MLKEM1024-P384 key by its sealed seed, never by this field.
  */
 data class KeyHandle(
     val id: String,
@@ -138,9 +126,9 @@ data class KeyHandle(
  * @property confirmed Always `true` in an attestation [AndroidKeyCustody] returns: it confirms
  *   each deletion by re-fetch and throws [ScpException] with code `SCP-CRYPTO-4060` when one is
  *   not confirmed, so it never returns `false`. For a Keystore key, the re-fetch asks Keystore
- *   whether it still holds the alias. For a persisted software key (a software Ed25519 seed or a
- *   software HPKE P-256 scalar), the removal is written with `commit()`, which returns after the
- *   write reaches disk, and the re-fetch reads the entry back.
+ *   whether it still holds the alias. For a persisted key (a software Ed25519 seed, or a sealed
+ *   composite signing or MLKEM1024-P384 seed), the removal is written with `commit()`, which
+ *   returns after the write reaches disk, and the re-fetch reads the entry back.
  */
 data class DestructionAttestation(
     val method: DestructionMethod,
@@ -173,10 +161,10 @@ enum class DestructionMethod {
  * SCP-specific exception with structured error codes.
  *
  * Error codes follow the pattern `SCP-{DOMAIN}-{NUMBER}`:
- * - `SCP-CRYPTO-4006`: Key not found (a software or Keystore lookup, any key type, a P-256
- *   key whose mint has not settled, or a Keystore identity's pseudonym secret)
+ * - `SCP-CRYPTO-4006`: Key not found (a software or Keystore lookup, any key type, or a
+ *   Keystore identity's pseudonym secret)
  * - `SCP-CRYPTO-4060`: Every other [KeyCustodyProvider] failure of [AndroidKeyCustody]: a key
- *   of the wrong type for the operation, an input of the wrong length or an invalid peer point,
+ *   of the wrong type for the operation, an input of the wrong length,
  *   a deletion that cannot be confirmed, a preferences write that does not commit, and any
  *   Keystore, JCA or Bouncy Castle exception, carried as the cause. No other exception leaves
  *   an [AndroidKeyCustody] method.
@@ -310,17 +298,12 @@ interface PushProvider {
  *
  * Abstracts key generation, signing, key agreement, and pseudonym derivation
  * behind a uniform interface. The Android implementation ([AndroidKeyCustody]) holds Ed25519,
- * P-256 signing and HPKE P-256 keys (ADR-027):
+ * composite signing and MLKEM1024-P384 keys (ADR-027):
  *
- * - P-256 signing keys in Android Keystore at every supported API level, signing the bridge's
- *   32-byte digest with `NONEwithECDSA` under a `DIGEST_NONE` key.
- * - HPKE P-256 agreement keys in Android Keystore (`PURPOSE_AGREE_KEY`) from API 31, and as a
- *   Bouncy Castle scalar committed to EncryptedSharedPreferences on API 26-30. The store is
- *   chosen by the API level alone, never by catching a failed Keystore create.
  * - Ed25519 keys in Android Keystore on API 33+ and in Bouncy Castle on API 26-32.
- *
- * Each P-256 and HPKE P-256 key has a record, committed when it is minted, that names its type,
- * its store and its custody class; every later operation on the key follows the record.
+ * - Composite signing and MLKEM1024-P384 keys as 32-byte seeds, each sealed under a Keystore
+ *   AES-256-GCM key of its own, the sealed bytes committed to EncryptedSharedPreferences
+ *   (spec 17 §17.8); the bridge's Rust helpers sign and decapsulate with the opened seed.
 
  * This interface matches neither Rust declaration. It is not the `scp-ffi-uniffi`
  * `KeyCustodyProvider` callback protocol, whose key ids are u64 strings; [UniffiKeyCustody]
@@ -336,8 +319,7 @@ interface PushProvider {
  * - Parameters: its methods name a key by a [KeyHandle], a data class of a `String` id and a
  *   [CustodyType]. The Rust trait's `KeyHandle` is a different type, an opaque `u64`, and the
  *   UniFFI callback's methods take a `String` key ID. [generateKeypair] takes a [KeyType] enum,
- *   as the Rust trait's takes a `KeyType` enum of the same key types (Ed25519, P-256 signing and
- *   HPKE P-256), while the UniFFI
+ *   as the Rust trait's takes a `KeyType` enum, while the UniFFI
  *   callback's takes a `String` key type. [deriveRotatablePseudonym] takes `pseudonymEpoch` as
  *   a signed `Long`, while both Rust declarations take a `u64`, which UniFFI generates in Kotlin
  *   as `ULong`.
@@ -346,9 +328,8 @@ interface PushProvider {
  *   [destroyKey] returns a [DestructionAttestation], while both Rust declarations return
  *   nothing. The pseudonym methods return a [ByteArray] holding a 33-byte compressed P-256
  *   point, as the UniFFI callback returns bytes, while the Rust trait returns a `Pseudonym`.
- *   [sign], [publicKey] and
- *   [dhAgree] return a [ByteArray], as the UniFFI callback's methods return bytes, while the
- *   Rust trait returns a `Signature`, a `PublicKey` and a `SharedSecret`.
+ *   [sign], [signComposite] and [publicKey] return a [ByteArray], as the UniFFI callback's
+ *   methods return bytes, while the Rust trait returns signature and public key types.
  * - Synchrony: its methods are synchronous. Every method of both Rust declarations is `async`
  *   except `custody_type`, which is synchronous in both.
  * - Errors: its methods throw this file's [ScpException]. The UniFFI callback declares
@@ -366,12 +347,8 @@ interface PushProvider {
  */
 interface KeyCustodyProvider {
     /**
-     * Generate a new keypair of the specified type, in the store the interface KDoc names.
-     *
-     * A P-256 or HPKE P-256 mint commits the key's record before it creates the key and settles
-     * the record's custody class after. A mint that fails deletes what it created and its record;
-     * when it cannot confirm the deletion it keeps the record and throws `SCP-CRYPTO-4060` naming
-     * the key id, which [destroyKey] then removes.
+     * Generate a new keypair of the specified type, in the store the interface KDoc names. A
+     * mint that fails leaves neither the key nor its role.
      *
      * @param keyType The type of key to generate.
      * @return An opaque [KeyHandle] referencing the generated key.
@@ -381,26 +358,42 @@ interface KeyCustodyProvider {
     fun generateKeypair(keyType: KeyType): KeyHandle
 
     /**
-     * Sign data with an Ed25519 or P-256 signing key.
+     * Sign data with an Ed25519 key.
      *
-     * @param keyHandle Handle to an Ed25519 or P-256 key.
-     * @param data For an Ed25519 key, the message. For a P-256 key, the 32-byte digest the
-     *   bridge computed (§9.5.1), signed as given with no second hash.
-     * @return For an Ed25519 key, the 64-byte signature. For a P-256 key, the DER-encoded ECDSA
-     *   signature Keystore produced; the bridge converts it to raw low-s and verifies it.
+     * @param keyHandle Handle to an Ed25519 key.
+     * @param data The message.
+     * @return The 64-byte Ed25519 signature.
      * @throws ScpException with code `SCP-CRYPTO-4006` if key not found.
-     * @throws ScpException with code `SCP-CRYPTO-4060` if the key is HPKE P-256, or
-     *   a P-256 [data] is not 32 bytes.
+     * @throws ScpException with code `SCP-CRYPTO-4060` if the key is not Ed25519; a composite
+     *   signing key signs through [signComposite].
      */
     fun sign(keyHandle: KeyHandle, data: ByteArray): ByteArray
+
+    /**
+     * Sign the whole [message] with a composite signing key under the §9.5 context string
+     * [context] (spec 09 §9.5, §9.5.1).
+     *
+     * The key's seed is opened from its Keystore seal, passed to the bridge's
+     * `signWithCompositeSeed`, which derives the key, signs and wipes its own copies, and wiped.
+     *
+     * @param keyHandle Handle to a composite signing key.
+     * @param message The whole message, never a digest of it.
+     * @param context The §9.5 context string of the key's role (`""` for MLS content,
+     *   `"SCP-ACTIVE-SIGNATURE-V1"` and the like).
+     * @return The 4,732-byte composite signature field.
+     * @throws ScpException with code `SCP-CRYPTO-4006` if key not found.
+     * @throws ScpException with code `SCP-CRYPTO-4060` if the key is not a composite signing
+     *   key or a store fails, and the bridge helper's code for a context string §9.5 does not
+     *   register.
+     */
+    fun signComposite(keyHandle: KeyHandle, message: ByteArray, context: String): ByteArray
 
     /**
      * Return the raw public key bytes for a handle.
      *
      * @param keyHandle Handle to any key type.
-     * @return The raw 32-byte key (Ed25519), the 33-byte compressed SEC1 point (P-256),
-     *   the 65-byte uncompressed SEC1 point (HPKE P-256), or the 1,665-byte MLKEM1024-P384
-     *   public key.
+     * @return The raw 32-byte key (Ed25519), the 2,689-byte composite signing public key, or
+     *   the 1,665-byte MLKEM1024-P384 public key.
      * @throws ScpException with code `SCP-CRYPTO-4006` if key not found.
      */
     fun publicKey(keyHandle: KeyHandle): ByteArray
@@ -409,11 +402,10 @@ interface KeyCustodyProvider {
      * Destroy key material associated with a handle.
      *
      * Every deletion is confirmed by re-fetch: a Keystore alias by `containsAlias`, a persisted
-     * software seed or scalar by reading the entry back after a `commit()` removal. After this
+     * software or sealed seed by reading the entry back after a `commit()` removal. After this
      * call, operations with the same handle throw [ScpException] with code `SCP-CRYPTO-4006`.
-     * A P-256 or HPKE P-256 key's record is removed only after its key material is confirmed
-     * gone, so a destroy that fails can be retried. A key whose mint never settled (a
-     * `pending` record) and a Keystore alias `scp.key.<id>` with no record are destroyed too.
+     * A sealed seed's Keystore AES key is deleted with it, so a copy of the sealed bytes no
+     * longer opens.
      *
      * Each [AndroidKeyCustody] instance keeps its own in-memory map of software keys, so another
      * instance in the same process that already loaded a software key keeps using it until that
@@ -433,23 +425,6 @@ interface KeyCustodyProvider {
      *   store fails.
      */
     fun destroyKey(keyHandle: KeyHandle): DestructionAttestation
-
-    /**
-     * Perform Diffie-Hellman key agreement with an HPKE P-256 key.
-     *
-     * No method of this interface returns the private key. The returned secret is a [ByteArray]
-     * that [AndroidKeyCustody] does not wipe; the caller owns it.
-     *
-     * @param keyHandle Handle to an HPKE P-256 key. An Ed25519 or P-256 signing key never
-     *   agrees.
-     * @param peerPublic The peer's 65-byte uncompressed SEC1 point, checked on the curve before
-     *   the key is used.
-     * @return The 32-byte shared secret: the P-256 x-coordinate left-padded to 32 bytes.
-     * @throws ScpException with code `SCP-CRYPTO-4006` if no key sits under [keyHandle].
-     * @throws ScpException with code `SCP-CRYPTO-4060` for a key that never agrees, a
-     *   [peerPublic] of the wrong length or off the curve.
-     */
-    fun dhAgree(keyHandle: KeyHandle, peerPublic: ByteArray): ByteArray
 
     /**
      * Decapsulate an MLKEM1024-P384 HPKE encapsulation (ADR-073 decision 7).

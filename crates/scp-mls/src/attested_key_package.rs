@@ -35,8 +35,8 @@ use openmls_traits::OpenMlsProvider;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::random::OpenMlsRand;
 use scp_clock::Clock;
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_did::{DID, SigningKeyId};
-use scp_protocol::crypto::hpke::p256::P256Point;
 use zeroize::Zeroizing;
 
 use crate::capabilities::scp_leaf_capabilities;
@@ -163,7 +163,7 @@ impl OpenMlsProvider for MintProvider<'_> {
 /// no `Clone`. [`KeyPackageDraft::finish`] consumes it.
 pub struct KeyPackageDraft {
     credential: ScpCredential,
-    wrapping_pubkey: [u8; 65],
+    wrapping_pubkey: MlKem1024P384PublicKey,
     lifetime: Lifetime,
     signer: LeafSigner,
     ikm: Zeroizing<[[u8; IKM_LEN]; IKM_DRAWS]>,
@@ -283,19 +283,15 @@ impl KeyPackageDraft {
 ///
 /// # Errors
 ///
-/// - [`MlsError::ExtensionError`] if `wrapping_pubkey` is not a valid
-///   uncompressed P-256 point.
 /// - [`MlsError::CredentialSerializationFailed`] if `owning_did` is longer
 ///   than a credential admits.
 /// - [`MlsError::KeyPackageGenerationFailed`] if the signer cannot be made,
 ///   the operating-system random source fails, or key derivation fails.
 pub fn prepare_key_package(
     owning_did: &DID,
-    wrapping_pubkey: &[u8; 65],
+    wrapping_pubkey: &MlKem1024P384PublicKey,
     clock: &dyn Clock,
 ) -> Result<KeyPackageDraft, MlsError> {
-    P256Point::try_from(*wrapping_pubkey)
-        .map_err(|e| MlsError::ExtensionError(format!("wrapping key: {e}")))?;
     let credential = ScpCredential::new(owning_did.0.clone(), None, SigningKeyId::Active)?;
 
     let lifetime = key_package_lifetime(clock);
@@ -318,7 +314,7 @@ pub fn prepare_key_package(
 /// both run this one derivation.
 fn plan_key_package(
     credential: ScpCredential,
-    wrapping_pubkey: &[u8; 65],
+    wrapping_pubkey: &MlKem1024P384PublicKey,
     lifetime: Lifetime,
     signer: LeafSigner,
     ikm: Zeroizing<[[u8; IKM_LEN]; IKM_DRAWS]>,
@@ -333,7 +329,7 @@ fn plan_key_package(
         leaf_signature_key: signature_key,
         leaf_encryption_key: encryption_key,
         init_key,
-        wrapping_key: *wrapping_pubkey,
+        wrapping_key: *wrapping_pubkey.as_bytes(),
         signing_key_id: SigningKeyId::Active,
         issued_at: lifetime.not_before(),
         expires_at: lifetime.not_after(),
@@ -342,7 +338,7 @@ fn plan_key_package(
 
     Ok(KeyPackageDraft {
         credential,
-        wrapping_pubkey: *wrapping_pubkey,
+        wrapping_pubkey: wrapping_pubkey.clone(),
         lifetime,
         signer,
         ikm,
@@ -376,7 +372,7 @@ mod tests {
 
     fn draft() -> Result<KeyPackageDraft, Box<dyn std::error::Error>> {
         let did = DID("did:dht:z6Mkalice".to_owned());
-        let wrapping = scp_crypto::p256::testing::uncompressed_point_for(&did.0);
+        let wrapping = crate::test_wrapping::wrapping_key_for(&did.0);
         Ok(prepare_key_package(&did, &wrapping, &SystemClock)?)
     }
 
@@ -510,24 +506,41 @@ mod tests {
         Ok(())
     }
 
-    /// A generated attested `KeyPackage` encodes in at most
+    /// A `KeyPackage` that SCP-405's mint makes, which carries the
+    /// 7,482-byte composite body of `09-security-model.md` §9.5.2 with the
+    /// 1,665-byte wrapping key in field 5, encodes in at most
     /// [`MAX_KEY_PACKAGE_BYTES`], so [`MAX_PUBLISHED_KEY_PACKAGES`] fit one
-    /// set frame (`09-security-model.md` §9.18.16).
-    #[test]
-    fn attested_key_package_fits_the_set_frame_share() -> TestResult {
+    /// set frame (§9.18.16).
+    #[tokio::test]
+    async fn attested_key_package_fits_the_set_frame_share() -> TestResult {
+        use crate::attested_mint::{KeyPackageMint, mint_attested_key_package};
+        use crate::keypackage_attestation::SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE;
+        use crate::keypackage_attestation::composite::ACTIVE_KEY_PACKAGE_BODY_LEN;
         use tls_codec::Serialize as _;
 
-        let did = DID("did:dht:z6MkKeyPackageSize".to_owned());
-        let wrapping = scp_crypto::p256::testing::uncompressed_point_for(&did.0);
-        let draft = prepare_key_package(&did, &wrapping, &SystemClock)?;
-        let identity = SigningKey::from_bytes(&[0x07; 32]);
-        let signature = identity.sign(&draft.signing_hash()).to_bytes();
-        let (bundle, signer, _provider) = draft.finish(signature, &identity.verifying_key())?;
-        let leaf = bundle.key_package().leaf_node();
-        assert_eq!(leaf.signature_key().as_slice(), signer.public());
+        let identifier: scp_did::Identifier =
+            "scp:gomjxlxjt4kesb5fghb6tpykrvhsxdduwwlo3uwgmvh2jhoqvjyq".parse()?;
+        let wrapping = crate::test_wrapping::wrapping_key_for("key-package-size");
+        let signer = crate::test_signing::composite_key()?;
+        let minted = mint_attested_key_package(KeyPackageMint {
+            identifier: &identifier,
+            wrapping_key: &wrapping,
+            clock: &SystemClock,
+            signer: &signer,
+        })
+        .await?;
+        let key_package = minted.bundle.key_package();
+        let leaf = key_package.leaf_node();
+        assert_eq!(leaf.signature_key().as_slice(), minted.leaf_signer.public());
         assert_eq!(leaf.signature_key().as_slice().len(), 2_689);
-        assert_eq!(bundle.key_package().hpke_init_key().as_slice().len(), 1_665);
-        let encoded = bundle.key_package().tls_serialize_detached()?;
+        assert_eq!(key_package.hpke_init_key().as_slice().len(), 1_665);
+        let body = leaf
+            .extensions()
+            .unknown(SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE)
+            .ok_or("leaf carries no 0xFF03")?;
+        assert_eq!(body.0.len(), ACTIVE_KEY_PACKAGE_BODY_LEN);
+        assert_eq!(minted.attestation.wrapping_key, wrapping);
+        let encoded = key_package.tls_serialize_detached()?;
         assert!(
             encoded.len() <= MAX_KEY_PACKAGE_BYTES,
             "KeyPackage is {} bytes",

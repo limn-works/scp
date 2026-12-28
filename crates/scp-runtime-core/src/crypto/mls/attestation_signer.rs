@@ -22,10 +22,10 @@ use crate::context::actor::signer::CommandSigner;
 use scp_runtime_types::crypto::mls::attestation_verification::resolve_active_key;
 use scp_runtime_types::crypto::mls::backend::{GeneratedKeyPackage, MlsBackend};
 
-// Stub — see PQ-014: the runtime mints the eight-field body under the
-// Ed25519 `#active` key; PQ-014 mints the ten-field composite body of
-// `scp_mls::keypackage_attestation::composite` under the composite `#active`
-// key.
+// Stub — see SCP-406: the runtime mints the eight-field body under the
+// Ed25519 `#active` key; SCP-406 criterion 6 has every runtime minter call the
+// mint functions of `scp_mls::keypackage_attestation::composite`, which mint
+// the ten-field composite body under the composite `#active` key.
 /// Signs `KeyPackage` attestations for one owner with the owner's `#active`
 /// key, through custody.
 ///
@@ -186,7 +186,7 @@ async fn resolve_current_active(
 pub(crate) async fn mint_attested_key_package(
     mls: &dyn MlsBackend,
     signer: &KeyPackageAttestationSigner,
-    wrapping_pubkey: &[u8; 65],
+    wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
 ) -> Result<GeneratedKeyPackage, ContextError> {
     let draft = mls
         .prepare_key_package(&signer.owner, wrapping_pubkey)
@@ -263,7 +263,7 @@ mod tests {
             .await
             .expect("the reported key is the resolved #active key");
         let mls = ProductionMlsBackend::new(Arc::new(scp_clock::SystemClock));
-        let wrapping = scp_crypto::p256::testing::uncompressed_point_for(&owner().0);
+        let wrapping = scp_protocol::test_kel::wrap_key(0x33).expect("wrapping key");
 
         let err = mint_attested_key_package(&mls, &signer, &wrapping)
             .await

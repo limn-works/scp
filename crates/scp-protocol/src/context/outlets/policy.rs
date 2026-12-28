@@ -615,7 +615,7 @@ mod tests {
             operator().head,
         )
         .unwrap()
-        .sign(&key(1))
+        .sign(&key(1).unwrap())
         .unwrap()
         .header()
     }

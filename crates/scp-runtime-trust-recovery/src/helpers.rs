@@ -169,11 +169,11 @@ pub async fn recovery_advance_epoch(
     //    fails closed before anything ratchets. If this fails (or its
     //    fail-closed persist fails) the error `?`-propagates and the bookkeeping
     //    counter is NOT incremented — disposition preserved.
-    let wrapping_public_key = *deps.my_wrapping_key()?.public();
+    let wrapping_public_key = deps.my_wrapping_key()?.public().clone();
     let epoch_commit_bytes = cell
         .commit_class_s_keep(deps, context_id, |mut v| {
             v.rest_mut()
-                .advance_epoch(wrapping_public_key, deps.clock.as_ref())
+                .advance_epoch(&wrapping_public_key, deps.clock.as_ref())
                 .map(|out| out.commit_bytes)
         })
         .await?;

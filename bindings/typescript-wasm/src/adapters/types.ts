@@ -56,13 +56,13 @@ export interface JsNodeSocketPort {
 }
 
 /**
- * The type of a custody key: `"ed25519"`, `"p256"` (ECDSA P-256 signing),
- * `"hpke-p256"` (P-256 ECDH for HPKE) or `"hpke-mlkem1024-p384"` (the
- * MLKEM1024-P384 HPKE KEM, ADR-073 decision 7). The same strings as the native
- * SDK's `CustodyKeyType`, less `"p256-key-event"`, which the browser never
- * mints through `generateKeypair`.
+ * The type of a custody key: `"ed25519"`, `"composite-signing"` (the
+ * composite ML-DSA-87 + ECDSA P-384 signing key of spec 09 §9.5) or
+ * `"hpke-mlkem1024-p384"` (the MLKEM1024-P384 HPKE KEM, ADR-073 decision 7).
+ * The same strings as the native SDK's `CustodyKeyType`; the browser never
+ * mints a `"composite-key-event"` key through `generateKeypair`.
  */
-export type CustodyKeyType = "ed25519" | "p256" | "hpke-p256" | "hpke-mlkem1024-p384";
+export type CustodyKeyType = "ed25519" | "composite-signing" | "hpke-mlkem1024-p384";
 
 /**
  * On-device key custody — the driver's `Signer`
@@ -70,7 +70,7 @@ export type CustodyKeyType = "ed25519" | "p256" | "hpke-p256" | "hpke-mlkem1024-
  *
  * In this slice only {@link JsKeyCustody.did} has a driver call site (the bound
  * DID becomes the participant identity). `sign` / `getPublicKey` /
- * `generateKeypair` / `destroyKey` / `dhAgree` / `decapsulate` are the typed
+ * `generateKeypair` / `destroyKey` / `decapsulate` are the typed
  * custody SEAM the MLS-signing-key→WebCrypto move and the move of the browser's
  * HPKE seals to MLKEM1024-P384 consume next; they are declared so an embedder
  * satisfies the whole contract, but no driver call site exists yet (the MLS key
@@ -78,7 +78,9 @@ export type CustodyKeyType = "ed25519" | "p256" | "hpke-p256" | "hpke-mlkem1024-
  * `"hpke-mlkem1024-p384"` key is the one key type the browser custody holds
  * today: its 32-byte seed under the store `17-persistence-and-storage.md`
  * §17.8 names for the browser, a non-extractable WebCrypto AES-256-GCM key in
- * IndexedDB. WebCrypto and IndexedDB are asynchronous, so the methods that
+ * IndexedDB. The browser's composite MLS signing key is a `LeafSigner` that
+ * `scp-mls` holds in wasm linear memory, so no composite seed reaches this
+ * custody. WebCrypto and IndexedDB are asynchronous, so the methods that
  * reach that store return a `Promise`. The browser default is
  * {@link WebCryptoCustody}.
  *
@@ -101,74 +103,37 @@ export interface JsKeyCustody {
    * bytes. The private key never leaves the custody backend.
    *
    * An `"ed25519"` key signs `data` itself and returns the 64-byte signature.
-   * A `"p256"` key receives the 32-byte digest as `data` and signs that digest
-   * with no second SHA-256 (spec 09 §9.5.1), returning either the 64-byte raw
-   * `r || s` or DER, with either `s`. The native bridges pass that result
-   * through the shared `scp_ffi_common::callback_custody` flow, which
-   * normalises it to low-`s` and verifies it strictly under the key's public
-   * key. This browser seam has no Rust caller yet and checks nothing: a result
-   * is not converted from DER, normalised or verified until the slice that
-   * wires a caller routes it through that flow. An `"hpke-p256"` key does not
-   * sign.
-   *
-   * The P-256 nonce rules, quoted from spec 09 §9.5:
-   *
-   * > A signer that runs in software, other than a platform signer, MUST
-   * > derive its per-signature nonce deterministically under RFC 6979 with
-   * > SHA-256.
-   *
-   * > A platform signer MAY draw its per-signature nonce from the operating
-   * > system's random source in place of RFC 6979, and from no other source.
-   * > A platform signer is one of two signers that the operating system
-   * > provides and SCP's code does not implement. The first is Android
-   * > Keystore at whatever security level the device provides, including the
-   * > software Keystore of an emulator or a low-end device. The second is
-   * > Apple's Security framework or CryptoKit on an Apple platform without a
-   * > Secure Enclave, such as the Simulator or an Intel Mac without a T2 chip.
-   *
-   * §9.5 also states that a hardware signer draws its own nonce.
-   *
-   * Three facts about a WebCrypto P-256 key. §9.5 names two platform
-   * signers, and WebCrypto is neither. WebCrypto does not specify RFC 6979,
-   * and browsers draw randomized nonces. WebCrypto `ECDSA` hashes its input
-   * and has no prehash mode, so a WebCrypto key cannot sign the 32-byte
-   * digest this method receives as §9.5 requires. {@link WebCryptoCustody}
-   * leaves this method failing closed.
+   * The native bridges pass a host's signature through the shared
+   * `scp_ffi_common::callback_custody` flow, which verifies it strictly under
+   * the key's public key. This browser seam has no Rust caller yet and checks
+   * nothing: a result is not verified until the slice that wires a caller
+   * routes it through that flow. A `"composite-signing"` key signs through the
+   * native contract's `signComposite`, which this seam does not declare: the
+   * browser's composite signing key lives in `scp-mls`, so the slice that
+   * moves it into custody adds that method. {@link WebCryptoCustody} leaves
+   * this method failing closed.
    *
    * SEAM: no driver call site in this slice.
    */
   sign(keyId: string, data: Uint8Array): Uint8Array;
 
   /**
-   * Raw public key bytes for `keyId`: 32 bytes for `"ed25519"`, the 33-byte
-   * compressed SEC1 point for `"p256"`, the 65-byte uncompressed SEC1 point
-   * for `"hpke-p256"`, and the 1,665-byte KEM encoding for
-   * `"hpke-mlkem1024-p384"`. Rejects with key-not-found (`SCP-CRYPTO-4006`)
+   * Raw public key bytes for `keyId`: 32 bytes for `"ed25519"`, the 2,689-byte
+   * composite encoding for `"composite-signing"`, and the 1,665-byte KEM
+   * encoding for `"hpke-mlkem1024-p384"`. Rejects with key-not-found (`SCP-CRYPTO-4006`)
    * if `keyId` names no key. SEAM.
    */
   getPublicKey(keyId: string): Promise<Uint8Array>;
 
   /**
-   * Generates a keypair of type `keyType` (`"ed25519"`, `"p256"` for ECDSA
-   * P-256 signing, `"hpke-p256"` for P-256 ECDH under HPKE, or
-   * `"hpke-mlkem1024-p384"` for the MLKEM1024-P384 KEM) and resolves to its
-   * opaque `keyId`. SEAM.
+   * Generates a keypair of type `keyType` (`"ed25519"`, `"composite-signing"`
+   * for the composite signing key, or `"hpke-mlkem1024-p384"` for the
+   * MLKEM1024-P384 KEM) and resolves to its opaque `keyId`. SEAM.
    */
   generateKeypair(keyType: CustodyKeyType): Promise<string>;
 
   /** Destroys the key identified by `keyId`, zeroing its material. Idempotent. SEAM. */
   destroyKey(keyId: string): Promise<void>;
-
-  /**
-   * DH agreement against `peerPublic`, returning the 32-byte shared secret:
-   * P-256 ECDH for an `"hpke-p256"` key (65-byte uncompressed SEC1 peer
-   * point; the secret is the x-coordinate). An `"ed25519"` or `"p256"` key
-   * does not agree. Before calling the host, the native bridges reject a
-   * P-256 peer that is not a 65-byte uncompressed point on the curve; after the call they reject a result that is not 32 bytes. This
-   * browser seam has no Rust caller yet and validates neither the peer nor
-   * the result. SEAM.
-   */
-  dhAgree(keyId: string, peerPublic: Uint8Array): Uint8Array;
 
   /**
    * Resolves to the 32-byte KEM shared secret of `enc` under the

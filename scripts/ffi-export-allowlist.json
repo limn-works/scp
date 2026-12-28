@@ -40,6 +40,36 @@
   ],
   "pyo3": [
     {
+      "name": "py_testing_key_event_seed_generate",
+      "path": "crates/scp-ffi/src/custody.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Mints a fresh seed of the kind given; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
+    {
+      "name": "py_testing_sign_key_event",
+      "path": "crates/scp-ffi/src/custody.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Signs a whole \u00a79.5.1 preimage under a \u00a79.5 context string with the seed given; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
+    {
+      "name": "public_key",
+      "path": "crates/scp-ffi/src/custody.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Getter for the seed's public key; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
+    {
+      "name": "kind",
+      "path": "crates/scp-ffi/src/custody.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Getter for the seed's kind; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
+    {
+      "name": "__repr__",
+      "path": "crates/scp-ffi/src/custody.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Redacted repr that prints the kind only; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
+    {
       "name": "__aiter__",
       "path": "crates/scp-ffi/src/context.rs",
       "kind": "dunder",
@@ -612,6 +642,30 @@
   ],
   "uniffi": [
     {
+      "name": "testing_key_event_seed_generate",
+      "path": "crates/scp-ffi/uniffi/src/bridge.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Mints a fresh seed of the kind given; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
+    {
+      "name": "testing_sign_key_event",
+      "path": "crates/scp-ffi/uniffi/src/bridge.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Signs a whole \u00a79.5.1 preimage under a \u00a79.5 context string with the seed given; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
+    {
+      "name": "public_key",
+      "path": "crates/scp-ffi/uniffi/src/bridge.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Getter for the seed's public key; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
+    {
+      "name": "kind",
+      "path": "crates/scp-ffi/uniffi/src/bridge.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Getter for the seed's kind; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
+    {
       "name": "audience",
       "path": "crates/scp-ffi/uniffi/src/bridge.rs",
       "kind": "getter",
@@ -804,10 +858,10 @@
       "reason": "SCP-307 test hook; feature-gated (testing). Method that signs through the adapter, which verifies the host signature strictly and normalizes it to raw low-s; a method of TestingCallbackCustody, which wraps a Swift or Kotlin KeyCustodyProvider in the production UniFFI callback custody adapter so SDK tests reach that adapter's checks, its custody-type mapping and its error codes. Not a protocol operation."
     },
     {
-      "name": "dh_agree",
+      "name": "sign_composite",
       "path": "crates/scp-ffi/uniffi/src/testing_custody.rs",
       "kind": "test-fixture",
-      "reason": "SCP-307 test hook; feature-gated (testing). Method that agrees through the adapter, whose peer and shared-secret checks run on the host's output; a method of TestingCallbackCustody, which wraps a Swift or Kotlin KeyCustodyProvider in the production UniFFI callback custody adapter so SDK tests reach that adapter's checks, its custody-type mapping and its error codes. Not a protocol operation."
+      "reason": "PQ-011 test hook; feature-gated (testing). Method that signs a whole message under a 09-security-model.md §9.5 context string through the adapter's sign_composite, which verifies the host's 4,732-byte composite signature field under the key; a method of TestingCallbackCustody, which wraps a Swift or Kotlin KeyCustodyProvider in the production UniFFI callback custody adapter so SDK tests reach that adapter's checks, its custody-type mapping and its error codes. Not a protocol operation."
     },
     {
       "name": "decapsulate",
@@ -834,16 +888,10 @@
       "reason": "SCP-345 test hook; feature-gated (testing). Method that builds a new TestingCallbackCustody around another host provider over this one's custody records, as identity_load_with_custody rebuilds an identity's adapter over the namespace its stored entry holds, so a Swift or Kotlin test reopens keys the first adapter minted and recorded. Not a protocol operation."
     },
     {
-      "name": "testing_p256_verify_strict",
+      "name": "testing_composite_verify",
       "path": "crates/scp-ffi/uniffi/src/testing_custody.rs",
       "kind": "test-fixture",
-      "reason": "SCP-307 test oracle; feature-gated (testing). Verifies a raw 64-byte P-256 signature over a 32-byte digest under a 33-byte compressed or 65-byte uncompressed SEC1 key with the strict low-s verifier the bridge uses, so a Swift or Kotlin test checks a host signature against Rust rather than against the platform library that made it. Not a protocol operation."
-    },
-    {
-      "name": "testing_p256_ecdh",
-      "path": "crates/scp-ffi/uniffi/src/testing_custody.rs",
-      "kind": "test-fixture",
-      "reason": "SCP-307 test oracle; feature-gated (testing). Computes the P-256 ECDH x-coordinate from a peer's 32-byte scalar and a host's 65-byte public key, so a Swift or Kotlin test checks a host key's dh_agree against Rust rather than against the platform library that made it. Not a protocol operation."
+      "reason": "PQ-011 test oracle; feature-gated (testing). Verifies a 4,732-byte composite ML-DSA-87 + ECDSA P-384 signature field over a message under a 09-security-model.md §9.5 context string and a 2,689-byte composite public key, so a Swift or Kotlin test checks a host composite signature against Rust rather than against the code that made it. Not a protocol operation."
     },
     {
       "name": "testing_mlkem1024p384_encapsulate",
@@ -855,10 +903,34 @@
       "name": "testing_share_did_resolver",
       "path": "crates/scp-ffi/uniffi/src/testing_custody.rs",
       "kind": "test-fixture",
-      "reason": "SCP-307 test hook; feature-gated (testing). Makes one instance resolve DIDs through another instance's DHT client, as two processes sharing the Mainline DHT do, so a Swift or Kotlin test can invite an identity whose custody is a host KeyCustodyProvider from a second instance and open the sealed invitation through the host's dh_agree. Not a protocol operation."
+      "reason": "SCP-307 test hook; feature-gated (testing). Makes one instance resolve DIDs through another instance's DHT client, as two processes sharing the Mainline DHT do, so a Swift or Kotlin test can invite an identity whose custody is a host KeyCustodyProvider from a second instance and open the sealed invitation through the host's decapsulate. Not a protocol operation."
     }
   ],
   "napi": [
+    {
+      "name": "testing_key_event_seed_generate",
+      "path": "crates/scp-ffi/napi/src/custody.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Mints a fresh seed of the kind given; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
+    {
+      "name": "testing_sign_key_event",
+      "path": "crates/scp-ffi/napi/src/custody.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Signs a whole \u00a79.5.1 preimage under a \u00a79.5 context string with the seed given; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
+    {
+      "name": "public_key",
+      "path": "crates/scp-ffi/napi/src/custody.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Getter for the seed's public key; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
+    {
+      "name": "kind",
+      "path": "crates/scp-ffi/napi/src/custody.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 harness key-event signer; feature-gated (testing). Getter for the seed's kind; TestingKeyEventSeed holds a composite or recovery key-event seed in Rust memory so SDK harness custodies sign key events, which no host-callback custody does (17-persistence-and-storage.md \u00a717.8). Absent from a production build. Not a protocol operation."
+    },
     {
       "name": "ceiling",
       "path": "crates/scp-ffi/napi/src/context.rs",
@@ -1220,16 +1292,16 @@
       "reason": "SCP-307 test hook; feature-gated (testing). Method of TestingCallbackCustody, which wraps a JS custody provider in the production napi callback custody adapter so TypeScript tests reach that adapter's checks and error codes. Signs through the adapter; a host failure is SCP-CRYPTO-4006 for key-not-found or SCP-CRYPTO-4060. Not a protocol operation."
     },
     {
+      "name": "sign_composite",
+      "path": "crates/scp-ffi/napi/src/testing.rs",
+      "kind": "test-fixture",
+      "reason": "PQ-011 test hook; feature-gated (testing). Method of TestingCallbackCustody, which wraps a JS custody provider in the production napi callback custody adapter so TypeScript tests reach that adapter's checks and error codes. Signs a whole message under a 09-security-model.md §9.5 context string through the adapter's sign_composite, which verifies the host's composite signature field; a host failure is SCP-CRYPTO-4006 for key-not-found or SCP-CRYPTO-4060. Not a protocol operation."
+    },
+    {
       "name": "destroy_key",
       "path": "crates/scp-ffi/napi/src/testing.rs",
       "kind": "test-fixture",
       "reason": "SCP-307 test hook; feature-gated (testing). Method of TestingCallbackCustody, which wraps a JS custody provider in the production napi callback custody adapter so TypeScript tests reach that adapter's checks and error codes. Destroys a key through the adapter; a host failure is SCP-CRYPTO-4006 for key-not-found or SCP-CRYPTO-4060. Not a protocol operation."
-    },
-    {
-      "name": "dh_agree",
-      "path": "crates/scp-ffi/napi/src/testing.rs",
-      "kind": "test-fixture",
-      "reason": "SCP-307 test hook; feature-gated (testing). Method of TestingCallbackCustody, which wraps a JS custody provider in the production napi callback custody adapter so TypeScript tests reach that adapter's checks and error codes. Returns the shared secret the adapter read from the host's dhAgree, so a test shows the bridge reads the secret intact before the TypeScript adapter zeroes its copy; the peer key reaches the adapter unchanged, so the adapter's own peer check for the key's type (the 65-byte uncompressed point for hpke-p256) runs, and its refusal or a host failure is SCP-CRYPTO-4006 for key-not-found or SCP-CRYPTO-4060. Not a protocol operation."
     },
     {
       "name": "decapsulate",

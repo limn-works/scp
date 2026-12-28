@@ -15,12 +15,8 @@
 // The HMAC key is a private-derived `pseudonym_secret`, NEVER the public key
 // (public-key keying would be a membership-enumeration oracle). For software
 // custody, `pseudonym_secret = HKDF-SHA256(ed25519_private_seed,
-// salt="scp-pseudonym-secret-v1")` until the identity key moves to P-256
-// (SCP-315), which is cross-platform
-// deterministic; for
-// hardware custody (Secure Enclave) it is a device-local secret and the
-// pseudonym is device-local by design. The earlier ADR-027 amendment proposing
-// public-key keying was rejected.
+// salt="scp-pseudonym-secret-v1")`, which is cross-platform deterministic.
+// The earlier ADR-027 amendment proposing public-key keying was rejected.
 //
 // v1 (static):   seed = HMAC-SHA256(pseudonym_secret, contextId || "scp-pseudonym")
 // v2 (rotatable): seed = HMAC-SHA256(pseudonym_secret,
@@ -123,9 +119,9 @@
             try await custody.destroyKey(handle)
         }
 
-        @Test("sign with an HPKE P-256 key throws wrongKeyType")
-        func signHpkeP256Fails() async throws {
-            let handle = try await custody.generateKeypair(keyType: "hpke-p256")
+        @Test("sign with a composite signing key throws wrongKeyType")
+        func signCompositeKeyFails() async throws {
+            let handle = try await custody.generateKeypair(keyType: "composite-signing")
             expectWrongKeyType(await #expect(throws: PlatformError.self) {
                 _ = try await custody.sign(handle, data: Data("test".utf8))
             })
@@ -238,43 +234,6 @@
             })
         }
 
-        // MARK: - dhAgree
-
-        @Test("dhAgree with HPKE P-256 keys produces matching shared secrets")
-        func dhAgreeProducesMatchingSecrets() async throws {
-            let aliceHandle = try await custody.generateKeypair(keyType: "hpke-p256")
-            let bobHandle = try await custody.generateKeypair(keyType: "hpke-p256")
-
-            let alicePub = try await custody.publicKey(aliceHandle)
-            let bobPub = try await custody.publicKey(bobHandle)
-
-            let secretAB = try await custody.dhAgree(aliceHandle, peerPublic: bobPub)
-            let secretBA = try await custody.dhAgree(bobHandle, peerPublic: alicePub)
-
-            #expect(secretAB.count == 32, "shared secret must be 32 bytes")
-            #expect(secretAB == secretBA, "both sides must compute the same shared secret")
-
-            // Cleanup
-            try await custody.destroyKey(aliceHandle)
-            try await custody.destroyKey(bobHandle)
-        }
-
-        @Test("dhAgree with Ed25519 key throws wrongKeyType")
-        func dhAgreeEd25519Fails() async throws {
-            let handle = try await custody.generateKeypair(keyType: "ed25519")
-            let peer = Data(repeating: 0, count: 32)
-            await #expect {
-                _ = try await custody.dhAgree(handle, peerPublic: peer)
-            } throws: { error in
-                if case PlatformError.wrongKeyType = error {
-                    return true
-                }
-                return false
-            }
-            // Cleanup
-            try await custody.destroyKey(handle)
-        }
-
         // MARK: - decapsulate
 
         /// An MLKEM1024-P384 key the adapter generates holds its seed in the
@@ -304,13 +263,13 @@
             })
         }
 
-        @Test("decapsulate refuses a signing key and an HPKE P-256 key with wrongKeyType")
+        @Test("decapsulate refuses an Ed25519 key and a composite signing key with wrongKeyType")
         func decapsulateRefusesOtherKeyTypes() async throws {
             // A well-formed enc, so the refusal is the key type's and not the enc check's.
             let kem = try await custody.generateKeypair(keyType: "hpke-mlkem1024-p384")
             let enc = try testingMlkem1024p384Encapsulate(hostPublic: await custody.publicKey(kem)).enc
             try await custody.destroyKey(kem)
-            for keyType in ["ed25519", "hpke-p256"] {
+            for keyType in ["ed25519", "composite-signing"] {
                 let handle = try await custody.generateKeypair(keyType: keyType)
                 await #expect {
                     _ = try await custody.decapsulate(handle, enc: enc)
@@ -390,9 +349,9 @@
             try await custody.destroyKey(handle)
         }
 
-        @Test("derivePseudonym with an HPKE P-256 key throws wrongKeyType")
-        func derivePseudonymHpkeP256Fails() async throws {
-            let handle = try await custody.generateKeypair(keyType: "hpke-p256")
+        @Test("derivePseudonym with a composite signing key throws wrongKeyType")
+        func derivePseudonymCompositeKeyFails() async throws {
+            let handle = try await custody.generateKeypair(keyType: "composite-signing")
             expectWrongKeyType(await #expect(throws: PlatformError.self) {
                 _ = try await custody.derivePseudonym(handle, contextId: Data("ctx".utf8))
             })
@@ -456,7 +415,7 @@
         @Test("each generateKeypair call returns a unique handle")
         func uniqueHandles() async throws {
             let handle1 = try await custody.generateKeypair(keyType: "ed25519")
-            let handle2 = try await custody.generateKeypair(keyType: "hpke-p256")
+            let handle2 = try await custody.generateKeypair(keyType: "composite-signing")
             let handle3 = try await custody.generateKeypair(keyType: "ed25519")
 
             #expect(handle1 != handle2)
@@ -587,9 +546,9 @@
             try await custody.destroyKey(handle)
         }
 
-        @Test("deriveRotatablePseudonym with an HPKE P-256 key throws wrongKeyType")
-        func deriveRotatablePseudonymHpkeP256Fails() async throws {
-            let handle = try await custody.generateKeypair(keyType: "hpke-p256")
+        @Test("deriveRotatablePseudonym with a composite signing key throws wrongKeyType")
+        func deriveRotatablePseudonymCompositeKeyFails() async throws {
+            let handle = try await custody.generateKeypair(keyType: "composite-signing")
             expectWrongKeyType(await #expect(throws: PlatformError.self) {
                 _ = try await custody.deriveRotatablePseudonym(
                     handle, contextId: Data("ctx".utf8), pseudonymEpoch: 1
@@ -902,37 +861,6 @@
             try await provider.destroyKey(keyId: keyId)
         }
 
-        @Test("an operational HPKE P-256 key reports its role and agrees with a CryptoKit peer")
-        func operationalHpkeP256Agreement() async throws {
-            let keyId = try await provider.generateKeypair(keyType: .hpkeP256, role: .operational)
-            let reported = try await provider.getPublicKey(keyId: keyId)
-            #expect(reported.keyType == .hpkeP256)
-            #expect(reported.role == .operational)
-
-            let peer = P256.KeyAgreement.PrivateKey()
-            let shared = try await provider.dhAgree(keyId: keyId, peerPublic: peer.publicKey.x963Representation)
-            let expected = try peer.sharedSecretFromKeyAgreement(
-                with: P256.KeyAgreement.PublicKey(x963Representation: reported.publicKey)
-            ).withUnsafeBytes { Data($0) }
-            #expect(shared == expected)
-            try await provider.destroyKey(keyId: keyId)
-        }
-
-        /// `dhAgree` refuses an Ed25519 key id: an Ed25519 key never agrees,
-        /// so the bridge reports the custody failure code.
-        @Test("dhAgree on an Ed25519 key id is refused")
-        func ed25519AgreementIsRefused() async throws {
-            let seed = try hexToData("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
-            let peerPublic = try hexToData("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
-            let keyId = try storeIdentitySeed(seed)
-
-            let code = await cryptoCode {
-                _ = try await provider.dhAgree(keyId: keyId, peerPublic: peerPublic)
-            }
-            #expect(code == "SCP-CRYPTO-4060")
-            try await provider.destroyKey(keyId: keyId)
-        }
-
         @Test("both pseudonym members return the 33-byte §25.19 point unchanged")
         func pseudonymOutputIsTheCompressedPoint() async throws {
             let contextId = Data("context-alpha".utf8)
@@ -953,13 +881,18 @@
         @Test("every keyed member reports an unknown id as SCP-CRYPTO-4006")
         func unknownIdIsKeyNotFound() async {
             let unknown = String(UInt64.random(in: .min ... .max))
-            let peer = P256.KeyAgreement.PrivateKey().publicKey.x963Representation
             let context = Data("ctx".utf8)
+            // A well-formed tag, so the enc passes the pre-check and the key lookup refuses.
+            var enc = Data(count: 1665)
+            enc[1568] = 0x04
             let notFound = "SCP-CRYPTO-4006"
             #expect(await cryptoCode { _ = try await provider.sign(keyId: unknown, message: context) } == notFound)
             #expect(await cryptoCode { _ = try await provider.getPublicKey(keyId: unknown) } == notFound)
             #expect(await cryptoCode { try await provider.destroyKey(keyId: unknown) } == notFound)
-            #expect(await cryptoCode { _ = try await provider.dhAgree(keyId: unknown, peerPublic: peer) } == notFound)
+            #expect(await cryptoCode {
+                _ = try await provider.signComposite(keyId: unknown, message: context, context: "SCP-ACTIVE-SIGNATURE-V1")
+            } == notFound)
+            #expect(await cryptoCode { _ = try await provider.decapsulate(keyId: unknown, enc: enc) } == notFound)
             #expect(await cryptoCode { _ = try await provider.derivePseudonym(keyId: unknown, contextId: context) } == notFound)
             #expect(await cryptoCode {
                 _ = try await provider.deriveRotatablePseudonym(keyId: unknown, contextId: context, pseudonymEpoch: 1)
@@ -980,10 +913,16 @@
 
         @Test("a wrong-type operation is the custody error SCP-CRYPTO-4060")
         func wrongTypeIsCustodyError() async throws {
-            let keyId = try await provider.generateKeypair(keyType: .hpkeP256, role: .operational)
+            let keyId = try await provider.generateKeypair(keyType: .compositeSigning, role: .operational)
             let code = await cryptoCode { _ = try await provider.sign(keyId: keyId, message: Data("m".utf8)) }
             #expect(code == "SCP-CRYPTO-4060")
+            let ed25519 = try await provider.generateKeypair(keyType: .ed25519, role: .operational)
+            let compositeCode = await cryptoCode {
+                _ = try await provider.signComposite(keyId: ed25519, message: Data("m".utf8), context: "SCP-ACTIVE-SIGNATURE-V1")
+            }
+            #expect(compositeCode == "SCP-CRYPTO-4060")
             try await provider.destroyKey(keyId: keyId)
+            try await provider.destroyKey(keyId: ed25519)
         }
 
         /// The adapter itself is the provider: `identityCreateWithCustody`

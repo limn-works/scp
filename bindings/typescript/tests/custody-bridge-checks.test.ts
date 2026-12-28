@@ -24,7 +24,13 @@
  * and never reach the process as an uncaught exception or an unhandled
  * rejection.
  *
- * The secret-wipe test fails if `dhAgree` in
+ * The composite tests fail if `signComposite` in
+ * `src/internal/custody-adapter.ts` or `sign_composite` in the napi bridge
+ * hands the host anything but the caller's key id, message and §9.5 context
+ * string, or if the bridge returns a host signature field it did not verify
+ * under the key's composite public key (spec 09 §9.5).
+ *
+ * The secret-wipe tests fail if `decapsulate` in
  * `src/internal/custody-adapter.ts` stops zero-filling the adapter's copy of
  * the host secret once napi-rs has read it, wipes it before the bridge reads
  * it (the bridge would then return zeros), or writes to the host's buffer.
@@ -47,7 +53,7 @@ import {
   mlkem1024p384PublicKey,
   p256SoftwarePseudonymPoint,
 } from "../src/scp";
-import { ECDH_VECTOR_PUBLIC_I, ECDH_VECTOR_SCALAR_I, HpkeP256Keys } from "./hpke-p256-keys";
+import { COMPOSITE_SIGNATURE_LEN, CompositeKeys } from "./host-seed-keys";
 import {
   MLKEM_VECTOR_ENC,
   MLKEM_VECTOR_SEED,
@@ -73,8 +79,11 @@ interface TestingCustody {
    * first use of a recorded key asks `provider.getPublicKey`.
    */
   reopen(provider: unknown): TestingCustody;
-  /** Returns the 32-byte shared secret the bridge read from the host. */
-  dhAgree(keyId: string, peerPublic: Buffer): Promise<Buffer>;
+  /**
+   * Returns the 4,732-byte composite signature field the bridge read from
+   * the host and verified.
+   */
+  signComposite(keyId: string, message: Buffer, context: string): Promise<Buffer>;
   /** Returns the 32-byte KEM shared secret the bridge read from the host. */
   decapsulate(keyId: string, enc: Buffer): Promise<Buffer>;
   destroyKey(keyId: string): Promise<void>;
@@ -102,17 +111,21 @@ function testingCustodyCtor(): TestingCustodyCtor {
   return suite.addon;
 }
 
-/** A host fault the keychain injects into signing or derivation. */
-type Fault = "signThrows" | "sign4001" | "legacy32";
+/**
+ * A host fault the keychain injects into signing or derivation:
+ * `compositeTampered` flips the last byte of each composite signature field,
+ * and `compositeShort` drops it.
+ */
+type Fault = "signThrows" | "sign4001" | "legacy32" | "compositeTampered" | "compositeShort";
 
 /**
- * A host keychain of Ed25519 identity seeds, real HPKE P-256 keys and
+ * A host keychain of Ed25519 identity seeds, and composite signing and
  * MLKEM1024-P384 seeds it runs through the SDK helpers; it stores no
  * pseudonym.
  */
 class StoreKeychain implements KeyCustodyProvider {
   seeds = new Map<string, Uint8Array>();
-  hpke = new HpkeP256Keys();
+  composite = new CompositeKeys();
   /** MLKEM1024-P384 key id -> its 32-byte seed (spec §17.8). */
   kem = new Map<string, Uint8Array>();
   /** How many times the bridge called `decapsulate`. */
@@ -120,17 +133,21 @@ class StoreKeychain implements KeyCustodyProvider {
   /** Key id -> the role `generateKeypair` minted it in. */
   roles = new Map<string, CustodyKeyRole>();
   next = 1;
-  /** How many times the bridge called `dhAgree`. */
-  dhAgreeCalls = 0;
+  /** How many times the bridge called `signComposite`. */
+  signCompositeCalls = 0;
 
   constructor(readonly fault?: Fault) {}
 
   generateKeypair(keyType: CustodyKeyType, role: CustodyKeyRole): string {
-    if (keyType !== "ed25519" && keyType !== "hpke-p256" && keyType !== "hpke-mlkem1024-p384") {
+    if (
+      keyType !== "ed25519" &&
+      keyType !== "composite-signing" &&
+      keyType !== "hpke-mlkem1024-p384"
+    ) {
       throw new Error(`this keychain holds no ${keyType} keys`);
     }
     const kid = String(this.next++);
-    if (keyType === "hpke-p256") this.hpke.generate(kid);
+    if (keyType === "composite-signing") this.composite.generate(kid);
     else if (keyType === "hpke-mlkem1024-p384") {
       this.kem.set(kid, new Uint8Array(crypto.randomBytes(32)));
     } else this.seeds.set(kid, new Uint8Array(crypto.randomBytes(32)));
@@ -159,6 +176,21 @@ class StoreKeychain implements KeyCustodyProvider {
     return new Uint8Array(crypto.sign(null, Buffer.from(message), this.#privateKey(keyId)));
   }
 
+  signComposite(keyId: string, message: Uint8Array, context: string): Uint8Array {
+    this.signCompositeCalls++;
+    if (!this.composite.has(keyId)) {
+      // An Ed25519 seed cannot sign here; an unknown id is the contract's key-not-found.
+      this.#seed(keyId);
+      throw new Error(`key ${keyId} is not a composite-signing key`);
+    }
+    const field = this.composite.sign(keyId, message, context);
+    if (this.fault === "compositeShort") return field.subarray(0, field.length - 1);
+    if (this.fault === "compositeTampered") {
+      field[field.length - 1] = (field[field.length - 1] as number) ^ 1;
+    }
+    return field;
+  }
+
   getPublicKey(keyId: string): CustodyPublicKey {
     const kemSeed = this.kem.get(keyId);
     if (kemSeed !== undefined) {
@@ -168,10 +200,10 @@ class StoreKeychain implements KeyCustodyProvider {
         role: roleOf(this.roles, keyId),
       };
     }
-    if (this.hpke.has(keyId)) {
+    if (this.composite.has(keyId)) {
       return {
-        keyType: "hpke-p256",
-        publicKey: this.hpke.publicKey(keyId),
+        keyType: "composite-signing",
+        publicKey: this.composite.publicKey(keyId),
         role: roleOf(this.roles, keyId),
       };
     }
@@ -187,18 +219,10 @@ class StoreKeychain implements KeyCustodyProvider {
 
   destroyKey(keyId: string): void {
     this.seeds.delete(keyId);
-    this.hpke.delete(keyId);
+    this.composite.delete(keyId);
     this.kem.get(keyId)?.fill(0);
     this.kem.delete(keyId);
     this.roles.delete(keyId);
-  }
-
-  dhAgree(keyId: string, peerPublic: Uint8Array): Uint8Array {
-    this.dhAgreeCalls++;
-    if (this.hpke.has(keyId)) return this.hpke.agree(keyId, peerPublic);
-    // An Ed25519 seed cannot agree; an unknown id is the contract's key-not-found.
-    this.#seed(keyId);
-    throw new Error(`key ${keyId} is ed25519; it cannot agree`);
   }
 
   decapsulate(keyId: string, enc: Uint8Array): Uint8Array {
@@ -230,110 +254,6 @@ function roleOf(roles: Map<string, CustodyKeyRole>, keyId: string): CustodyKeyRo
   const role = roles.get(keyId);
   if (role === undefined) throw new KeyNotFoundError(`no role recorded for ${keyId}`);
   return role;
-}
-
-/**
- * A host keychain of ECDSA P-256 signing keys that answers in DER. Node signs
- * only over a message, never over a digest, so the test registers the
- * preimage of every digest it hands the bridge, and `sign` signs that
- * preimage with SHA-256: the signature covers exactly the digest the bridge
- * passed.
- */
-class P256Keychain implements KeyCustodyProvider {
-  keys = new Map<string, crypto.KeyObject>();
-  hpke = new HpkeP256Keys();
-  roles = new Map<string, CustodyKeyRole>();
-  /** Hex SHA-256 digest -> the message it hashes. */
-  preimages = new Map<string, Buffer>();
-  next = 1;
-  /** How many times the bridge called `dhAgree`. */
-  dhAgreeCalls = 0;
-
-  generateKeypair(keyType: CustodyKeyType, role: CustodyKeyRole): string {
-    if (keyType !== "p256" && keyType !== "hpke-p256") {
-      throw new Error(`this keychain holds p256 and hpke-p256 keys, not ${keyType}`);
-    }
-    const kid = String(this.next++);
-    if (keyType === "hpke-p256") this.hpke.generate(kid);
-    else {
-      this.keys.set(kid, crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey);
-    }
-    this.roles.set(kid, role);
-    return kid;
-  }
-
-  #key(keyId: string): crypto.KeyObject {
-    const key = this.keys.get(keyId);
-    if (key === undefined) throw new KeyNotFoundError(`unknown key id: ${keyId}`);
-    return key;
-  }
-
-  /** Returns the SHA-256 digest of `message` and records its preimage. */
-  digestOf(message: Buffer): Buffer {
-    const digest = crypto.createHash("sha256").update(message).digest();
-    this.preimages.set(digest.toString("hex"), message);
-    return digest;
-  }
-
-  sign(keyId: string, digest: Uint8Array): Uint8Array {
-    const message = this.preimages.get(Buffer.from(digest).toString("hex"));
-    if (message === undefined) throw new Error("the bridge passed a digest the test never made");
-    return new Uint8Array(
-      crypto.sign("sha256", message, { key: this.#key(keyId), dsaEncoding: "der" }),
-    );
-  }
-
-  getPublicKey(keyId: string): CustodyPublicKey {
-    if (this.hpke.has(keyId)) {
-      return {
-        keyType: "hpke-p256",
-        publicKey: this.hpke.publicKey(keyId),
-        role: roleOf(this.roles, keyId),
-      };
-    }
-    const jwk = crypto.createPublicKey(this.#key(keyId)).export({ format: "jwk" }) as {
-      x: string;
-      y: string;
-    };
-    const x = Buffer.from(jwk.x, "base64url");
-    const y = Buffer.from(jwk.y, "base64url");
-    // The 33-byte compressed SEC1 point: 0x02 or 0x03 by the parity of y.
-    const prefix = 0x02 | ((y[y.length - 1] ?? 0) & 1);
-    return {
-      keyType: "p256",
-      publicKey: new Uint8Array(Buffer.concat([Buffer.from([prefix]), x])),
-      role: roleOf(this.roles, keyId),
-    };
-  }
-
-  destroyKey(keyId: string): void {
-    this.keys.delete(keyId);
-    this.hpke.delete(keyId);
-    this.roles.delete(keyId);
-  }
-
-  dhAgree(keyId: string, peerPublic: Uint8Array): Uint8Array {
-    this.dhAgreeCalls++;
-    if (this.hpke.has(keyId)) return this.hpke.agree(keyId, peerPublic);
-    this.#key(keyId);
-    throw new Error(`key ${keyId} is a p256 signing key; it cannot agree`);
-  }
-
-  decapsulate(): Uint8Array {
-    throw new Error("unused");
-  }
-
-  derivePseudonym(): Uint8Array {
-    throw new Error("unused");
-  }
-
-  deriveRotatablePseudonym(): Uint8Array {
-    throw new Error("unused");
-  }
-
-  custodyType(_keyId: string): string {
-    return "software";
-  }
 }
 
 function adapter(host: KeyCustodyProvider): TestingCustody {
@@ -420,58 +340,54 @@ suite.describe("napi callback custody", () => {
     expect(host.roles.get(identity)).toBe("identity");
   });
 
-  test("a p256 host's DER signature over the bridge's digest verifies as low-s r || s", async () => {
-    const host = new P256Keychain();
+  test("a composite-signing host signs through the bridge, and the bridge returns only a field that verifies", async () => {
+    const host = new StoreKeychain();
     const custody = adapter(host);
-    const key = await custody.generateOperationalKeypair("p256");
-    const digest = host.digestOf(MESSAGE);
-    const signature = await custody.sign(key, digest);
-    expect(signature.length).toBe(64);
-    // The bridge normalises to low-s: s <= n / 2.
-    const halfOrder = BigInt("0x7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8");
-    expect(BigInt(`0x${signature.subarray(32).toString("hex")}`) <= halfOrder).toBe(true);
-    const publicKey = crypto.createPublicKey(host.keys.get(key) as crypto.KeyObject);
-    expect(
-      crypto.verify("sha256", MESSAGE, { key: publicKey, dsaEncoding: "ieee-p1363" }, signature),
-    ).toBe(true);
+    const key = await custody.generateOperationalKeypair("composite-signing");
+    const field = await custody.signComposite(key, MESSAGE, "SCP-ACTIVE-SIGNATURE-V1");
+    expect(field.length).toBe(COMPOSITE_SIGNATURE_LEN);
+    expect(host.signCompositeCalls).toBe(1);
+    // A field the host altered, or one byte short, fails the bridge's check
+    // under the key's composite public key.
+    for (const fault of ["compositeTampered", "compositeShort"] as const) {
+      const faulty = new StoreKeychain(fault);
+      const faultyCustody = adapter(faulty);
+      const faultyKey = await faultyCustody.generateOperationalKeypair("composite-signing");
+      const refused = await rejectionOf(() =>
+        faultyCustody.signComposite(faultyKey, MESSAGE, "SCP-ACTIVE-SIGNATURE-V1"),
+      );
+      expect({ fault, refused: refused instanceof CryptoError, code: refused.code }).toEqual({
+        fault,
+        refused: true,
+        code: "SCP-CRYPTO-4060",
+      });
+      expect(faulty.signCompositeCalls).toBe(1);
+    }
   });
 
-  test("an hpke-p256 host key agrees through the bridge with the 65-byte point, matching the pinned vector's scalar", async () => {
-    for (const host of [new P256Keychain(), new StoreKeychain()]) {
-      const custody = adapter(host);
-      const key = await custody.generateOperationalKeypair("hpke-p256");
-      const own = host.getPublicKey(key).publicKey;
-      expect(own.length).toBe(65);
-      const peer = Buffer.from(ECDH_VECTOR_PUBLIC_I, "hex");
-      const shared = await custody.dhAgree(key, peer);
-      expect(host.dhAgreeCalls).toBe(1);
-      const vector = crypto.createECDH("prime256v1");
-      vector.setPrivateKey(Buffer.from(ECDH_VECTOR_SCALAR_I, "hex"));
-      expect(shared.toString("hex")).toBe(vector.computeSecret(Buffer.from(own)).toString("hex"));
-      // A compressed peer, a 32-byte peer, and a 65-byte uncompressed point
-      // that is off the curve are each refused before the host is asked.
-      const compressed = Buffer.from(vector.getPublicKey(null, "compressed"));
-      const offCurve = Buffer.from(peer);
-      offCurve[64] = (offCurve[64] as number) ^ 1;
-      // The flipped y no longer satisfies the curve equation for x, so only
-      // the bridge's on-curve check, not its length check, can refuse it.
-      expect(offCurve.length).toBe(65);
-      expect(offCurve[0]).toBe(0x04);
-      expect(() => vector.computeSecret(offCurve)).toThrow();
-      const badPeers: [string, Buffer][] = [
-        ["compressed", compressed],
-        ["32-byte", peer.subarray(1, 33)],
-        ["off-curve", offCurve],
-      ];
-      for (const [label, bad] of badPeers) {
-        const refused = await rejectionOf(() => custody.dhAgree(key, bad));
-        expect(refused).toBeInstanceOf(CryptoError);
-        // Keyed by the peer, so a failure names the one that reached the host.
-        expect({ peer: label, hostCalls: host.dhAgreeCalls }).toEqual({
-          peer: label,
-          hostCalls: 1,
-        });
-      }
+  test("an unregistered context, an Ed25519 key or an MLKEM1024-P384 key never reaches the host's signComposite", async () => {
+    const host = new StoreKeychain();
+    const custody = adapter(host);
+    const key = await custody.generateOperationalKeypair("composite-signing");
+    const ed = await custody.generateOperationalKeypair("ed25519");
+    const kem = await custody.generateOperationalKeypair("hpke-mlkem1024-p384");
+    const cases: [string, string, string][] = [
+      ["unregistered context", key, "SCP-NOT-A-REGISTERED-CONTEXT"],
+      ["ed25519 key", ed, "SCP-ACTIVE-SIGNATURE-V1"],
+      ["mlkem1024-p384 key", kem, "SCP-ACTIVE-SIGNATURE-V1"],
+    ];
+    for (const [label, keyId, context] of cases) {
+      const refused = await rejectionOf(() => custody.signComposite(keyId, MESSAGE, context));
+      // Keyed by the case, so a failure names the one that reached the host.
+      expect({
+        label,
+        refused: refused instanceof CryptoError,
+        hostCalls: host.signCompositeCalls,
+      }).toEqual({
+        label,
+        refused: true,
+        hostCalls: 0,
+      });
     }
   });
 
@@ -667,70 +583,73 @@ suite.describe("napi callback custody", () => {
     }
   });
 
-  test("the bridge reads the host's shared secret intact, then the adapter's copy is zeroed", async () => {
+  test("the bridge reads the host's KEM shared secret intact, then the adapter's copy is zeroed", async () => {
     // A secret no wipe or truncation produces: 32 distinct non-zero bytes.
     const secret = Uint8Array.from({ length: 32 }, (_, i) => 0xa0 + i);
-    // A valid uncompressed P-256 peer point, which the bridge checks first.
-    const peerEcdh = crypto.createECDH("prime256v1");
-    const peer = peerEcdh.generateKeys();
+    // Vector 154's valid enc, which the bridge checks first.
+    const enc = Buffer.from(MLKEM_VECTOR_ENC, "hex");
     const seen: unknown[][] = [];
-    // An HPKE P-256 key the host holds: the adapter resolves it through
-    // `getPublicKey`, since `dhAgree` refuses a signing key.
-    const hostEcdh = crypto.createECDH("prime256v1");
-    const hostPublic = hostEcdh.generateKeys();
-    const { custody, keyId } = await reopenedWith("hpke-p256", {
+    // An MLKEM1024-P384 key the host holds: the adapter resolves it through
+    // `getPublicKey`, since `decapsulate` refuses a signing key.
+    const hostPublic = mlkem1024p384PublicKey(new Uint8Array(crypto.randomBytes(32)));
+    const { custody, keyId } = await reopenedWith("hpke-mlkem1024-p384", {
       getPublicKey: () => ({
-        keyType: "hpke-p256",
-        publicKey: new Uint8Array(hostPublic),
+        keyType: "hpke-mlkem1024-p384",
+        publicKey: hostPublic,
         role: "operational",
       }),
-      dhAgree: (...args: unknown[]) => {
+      decapsulate: (...args: unknown[]) => {
         seen.push(args);
         return secret;
       },
     });
-    const shared = await custody.dhAgree(keyId, peer);
+    const shared = await custody.decapsulate(keyId, enc);
     expect(Buffer.from(shared).toString("hex")).toBe(Buffer.from(secret).toString("hex"));
-    expect(seen).toEqual([[keyId, new Uint8Array(peer)]]);
+    expect(seen).toEqual([[keyId, new Uint8Array(enc)]]);
     // The host's own buffer is the host's to wipe.
     expect(secret.every((b, i) => b === 0xa0 + i)).toBe(true);
   });
 
-  test("getPublicKey: the adapter passes a p256-key-event answer to the bridge and refuses an unknown type", () => {
-    // Spec 09 §9.7.4.1 (SCP-345): a key-event key reports its own type, which
-    // the bridge checks against the record it wrote at mint.
+  test("getPublicKey: the adapter passes a composite-signing answer to the bridge and refuses a retired or unknown type", () => {
+    // Spec 09 §9.5: a composite signing key reports its own type, which the
+    // bridge checks against the record it wrote at mint. A host holds no
+    // key-event key (spec §17.8), and the P-256 types are retired.
     const answer = (keyType: string) =>
       toNativeCustodyProvider(
         Object.assign(new StoreKeychain(), {
           getPublicKey: () => ({
             keyType,
-            publicKey: new Uint8Array(33).fill(2),
+            publicKey: new Uint8Array(2689).fill(2),
             role: "operational",
           }),
         }) as KeyCustodyProvider,
       ).getPublicKey("1");
-    const keyEvent = answer("p256-key-event");
-    if (!keyEvent.ok) throw new Error(`host call failed: ${keyEvent.message}`);
-    expect(keyEvent.value.keyType).toBe("p256-key-event");
-    expect(keyEvent.value.role).toBe("operational");
-    expect(keyEvent.value.publicKey).toHaveLength(33);
-    const unknown = answer("p256-keyevent");
-    expect(unknown.ok).toBe(false);
+    const composite = answer("composite-signing");
+    if (!composite.ok) throw new Error(`host call failed: ${composite.message}`);
+    expect(composite.value.keyType).toBe("composite-signing");
+    expect(composite.value.role).toBe("operational");
+    expect(composite.value.publicKey).toHaveLength(2689);
+    for (const refused of ["p256", "hpke-p256", "p256-key-event", "composite-key-event"]) {
+      expect({ keyType: refused, ok: answer(refused).ok }).toEqual({ keyType: refused, ok: false });
+    }
   });
 
-  test("dhAgree: the adapter's copy of the host secret is zero after the bridge's synchronous read", async () => {
-    const secret = Uint8Array.from({ length: 32 }, (_, i) => 0x40 + i);
+  test("signComposite: the adapter hands the host the key id, message and context, and returns its field", () => {
+    const field = Uint8Array.from({ length: COMPOSITE_SIGNATURE_LEN }, (_, i) => i & 0xff);
+    const seen: unknown[][] = [];
     const provider = Object.assign(new StoreKeychain(), {
-      dhAgree: () => secret,
+      signComposite: (...args: unknown[]) => {
+        seen.push(args);
+        return field;
+      },
     }) as KeyCustodyProvider;
-    const record = toNativeCustodyProvider(provider);
-    const result = record.dhAgree(["1", Array.from(Buffer.alloc(32, 1))]);
+    const result = toNativeCustodyProvider(provider).signComposite([
+      "1",
+      Array.from(MESSAGE),
+      "SCP-ACTIVE-SIGNATURE-V1",
+    ]);
     if (!result.ok) throw new Error(`host call failed: ${result.message}`);
-    const copy = result.value;
-    // What napi-rs copies into Rust as the callback returns.
-    expect(copy).toEqual(Array.from(secret));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(copy).toEqual(new Array(32).fill(0));
-    expect(secret.every((b, i) => b === 0x40 + i)).toBe(true);
+    expect(result.value).toEqual(Array.from(field));
+    expect(seen).toEqual([["1", new Uint8Array(MESSAGE), "SCP-ACTIVE-SIGNATURE-V1"]]);
   });
 });

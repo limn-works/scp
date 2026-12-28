@@ -151,6 +151,67 @@ impl SigningPublicKey {
     }
 }
 
+/// A received public key whose `key_id` matched the one its record names
+/// (§9.5: a party "MUST validate the key and recompute the value before it
+/// uses the key").
+///
+/// [`from_bytes_with_id`](Self::from_bytes_with_id) is its one constructor, so
+/// code that takes this type holds a key that was decoded, validated and tied
+/// to its `key_id`, and writes no comparison of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VerifiedSigningKey {
+    key: SigningPublicKey,
+    key_id: KeyId,
+}
+
+/// Why a received key was not tied to its `key_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum VerifiedSigningKeyError {
+    /// The bytes are not a valid key of the algorithm.
+    #[error(transparent)]
+    Key(SigningPublicKeyError),
+    /// The key is valid, and its `key_id` differs from the one named.
+    #[error("public key does not match its key_id")]
+    KeyIdMismatch,
+}
+
+impl VerifiedSigningKey {
+    /// Decodes and validates `bytes` as a key of `algorithm`, recomputes its
+    /// `key_id` and compares it with `expected`.
+    ///
+    /// # Errors
+    ///
+    /// [`VerifiedSigningKeyError::Key`] for an invalid key, and
+    /// [`VerifiedSigningKeyError::KeyIdMismatch`] where the recomputed
+    /// `key_id` differs from `expected`.
+    pub fn from_bytes_with_id(
+        algorithm: SigningAlgorithm,
+        bytes: &[u8],
+        expected: &KeyId,
+    ) -> Result<Self, VerifiedSigningKeyError> {
+        let key =
+            SigningPublicKey::from_bytes(algorithm, bytes).map_err(VerifiedSigningKeyError::Key)?;
+        let key_id = key.key_id();
+        if key_id != *expected {
+            return Err(VerifiedSigningKeyError::KeyIdMismatch);
+        }
+        Ok(Self { key, key_id })
+    }
+
+    /// The key.
+    #[must_use]
+    pub const fn key(&self) -> &SigningPublicKey {
+        &self.key
+    }
+
+    /// The key's `key_id`.
+    #[must_use]
+    pub const fn key_id(&self) -> &KeyId {
+        &self.key_id
+    }
+}
+
 impl CompositePublicKey {
     /// The key's `key_id` under `MlDsa87EcdsaP384Sha512` (§9.5).
     #[must_use]
@@ -186,6 +247,40 @@ mod tests {
         for byte in [0x00, 0x03, 0xff] {
             assert_eq!(SigningAlgorithm::from_byte(byte), None);
         }
+    }
+
+    /// A received key ties to the `key_id` it hashes to, and to no other; an
+    /// invalid key fails before any comparison.
+    #[test]
+    fn from_bytes_with_id_checks_the_key_id() -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = [0x5a; 48];
+        let key_id = SlhDsaPublicKey::from_bytes(&bytes)?.key_id();
+        let verified = VerifiedSigningKey::from_bytes_with_id(
+            SigningAlgorithm::SlhDsaSha2_192s,
+            &bytes,
+            &key_id,
+        )?;
+        assert_eq!(verified.key_id(), &key_id);
+        assert_eq!(verified.key().as_bytes(), &bytes);
+        let mut other = *key_id.as_bytes();
+        other[0] ^= 1;
+        assert_eq!(
+            VerifiedSigningKey::from_bytes_with_id(
+                SigningAlgorithm::SlhDsaSha2_192s,
+                &bytes,
+                &KeyId::from_bytes(other),
+            ),
+            Err(VerifiedSigningKeyError::KeyIdMismatch)
+        );
+        assert!(matches!(
+            VerifiedSigningKey::from_bytes_with_id(
+                SigningAlgorithm::SlhDsaSha2_192s,
+                &bytes[..47],
+                &key_id,
+            ),
+            Err(VerifiedSigningKeyError::Key(_))
+        ));
+        Ok(())
     }
 
     /// A `key_id` binds the algorithm byte: one 48-byte string read as an

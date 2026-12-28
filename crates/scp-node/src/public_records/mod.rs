@@ -484,93 +484,24 @@ mod tests {
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-    /// An identity whose one root key signs each event, its inception
-    /// unit, and the snapshot its sequence-1 forks change.
+    /// An identity whose one composite root key signs each event
+    /// (`scp_protocol::test_kel`), with its identifier and inception unit.
     struct Forking {
-        root: scp_crypto::p256::P256SecretKey,
+        identity: scp_protocol::test_kel::Identity,
         id: Identifier,
         inception: Vec<u8>,
-        inception_digest: [u8; 32],
-        snapshot: scp_kel::KeyStateSnapshot,
     }
 
     impl Forking {
-        fn key(seed: u8) -> scp_crypto::p256::P256SecretKey {
-            use scp_crypto::p256::{P256SecretKey, SeedLabel};
-            P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[seed; 32])
-        }
-
-        fn entry(seed: u8, role: scp_did::EntryRole) -> scp_did::KeyEntry {
-            scp_did::KeyEntry {
-                key: Self::key(seed).public_key().to_compressed(),
-                role,
-                condition: scp_did::KeyCondition::Current,
-                compromised_from: 0,
-                custody_type: scp_did::CustodyType::Passkey,
-                key_algorithm: scp_did::KeyAlgorithm::EcdsaP256Sha256,
-            }
-        }
-
-        fn root_group() -> scp_kel::SignerGroup {
-            scp_kel::SignerGroup {
-                indices: vec![0],
-                forms: vec![scp_kel::SignatureForm::Raw],
-            }
-        }
-
-        /// `(unit, event digest, inception identifier)`: `BE32(len) ‖
-        /// signed preimage ‖ the root's raw signature`.
-        fn signed(
-            root: &scp_crypto::p256::P256SecretKey,
-            preimage: &scp_kel::EventPreimage,
-        ) -> TestResult<(Vec<u8>, [u8; 32], Option<Identifier>)> {
-            use sha2::{Digest, Sha256};
-            let encoded = scp_kel::encode_preimage(preimage)?;
-            let bytes = encoded.signed_preimage();
-            let digest: [u8; 32] = Sha256::digest(&bytes).into();
-            let mut unit = u32::try_from(bytes.len())?.to_be_bytes().to_vec();
-            unit.extend_from_slice(&bytes);
-            unit.extend_from_slice(&scp_crypto::p256::sign_prehash_rfc6979(root, &digest)?);
-            Ok((unit, encoded.event_digest(), encoded.inception_identifier()))
-        }
-
         /// An inception with one root member, one `#active` key and a
         /// commitment to one next key.
         fn new() -> TestResult<Self> {
-            use scp_did::{CommitmentEntry, CustodyType, FixedCommitment, KeyAlgorithm, KeyRole};
-            use scp_kel::{Continuation, EventPreimage, InceptionFields, KeyStateSnapshot};
-            let root = Self::key(0x30);
-            let snapshot = KeyStateSnapshot {
-                root_threshold: 1,
-                keys: vec![
-                    Self::entry(0x30, scp_did::EntryRole::RootMember),
-                    Self::entry(0x31, scp_did::EntryRole::Active),
-                ],
-                service_key_role: KeyRole::Active,
-                delegator: Identifier::ZERO,
-            };
-            let next = Self::key(0x32).public_key().to_compressed();
-            let (inception, inception_digest, id) = Self::signed(
-                &root,
-                &EventPreimage::inception(InceptionFields {
-                    root_group: Self::root_group(),
-                    key_state: snapshot.clone(),
-                    continuation: Continuation::FixesCommitment(FixedCommitment {
-                        commitments: vec![CommitmentEntry {
-                            commitment: scp_kel::prerotation_commitment(&next),
-                            custody_type: CustodyType::Passkey,
-                            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-                        }],
-                        next_threshold: 1,
-                    }),
-                }),
-            )?;
+            let identity = scp_protocol::test_kel::incept(0x30, 0x31, 0x32)?;
+            let inception = identity.units().first().ok_or("an inception unit")?.clone();
             Ok(Self {
-                root,
-                id: id.ok_or("an inception derives its identifier")?,
+                id: identity.identifier,
                 inception,
-                inception_digest,
-                snapshot,
+                identity,
             })
         }
 
@@ -578,28 +509,10 @@ mod tests {
         /// key, listing the inception's `#active` `Superseded`: its frame, its
         /// digest and its unit.
         fn fork(&self, active_seed: u8) -> TestResult<(Vec<u8>, [u8; 32], Vec<u8>)> {
-            let mut superseded = Self::entry(0x31, scp_did::EntryRole::Active);
-            superseded.condition = scp_did::KeyCondition::Superseded;
-            let (unit, digest, _) = Self::signed(
-                &self.root,
-                &scp_kel::EventPreimage::key_state(scp_kel::KeyStateFields {
-                    identifier: self.id,
-                    sequence: 1,
-                    predecessor_digest: self.inception_digest,
-                    root_group: Self::root_group(),
-                    key_state: scp_kel::KeyStateSnapshot {
-                        keys: vec![
-                            Self::entry(0x30, scp_did::EntryRole::RootMember),
-                            Self::entry(active_seed, scp_did::EntryRole::Active),
-                            superseded,
-                        ],
-                        ..self.snapshot.clone()
-                    },
-                    seals: Vec::new(),
-                }),
-            )?;
+            let forked = self.identity.clone().rotate(active_seed)?;
+            let unit = forked.units().get(1).ok_or("a sequence-1 unit")?.clone();
             let frame = scp_protocol::node::encode_key_event_frame(&self.id, 1, &[&unit])?;
-            Ok((frame, digest, unit))
+            Ok((frame, forked.head, unit))
         }
 
         /// The retained PUBLISH of `blob` at the identity's `scp:did:` id.

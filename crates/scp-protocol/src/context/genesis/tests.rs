@@ -63,9 +63,9 @@ const VECTOR_101_OPERATOR_SET: &str = "0000000200000002\
 const VECTOR_101_SET_DIGEST: &str =
     "0478b4ae56341b01a2b401bafb14d7272749104e4f3541a16f4751cc28fd4130";
 const VECTOR_101_REST_DIGEST: &str =
-    "4fb428e02e1fb92841ce1c444c7673284586da5a82340dad99f01e81540bd136";
+    "019d6b9658a2646074cbbbcbfbe6079bb637350902fc3f97801beda7e9dfebf3";
 const VECTOR_101_GENESIS_HASH: &str =
-    "e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e12";
+    "b846d8f0ac7611fa67bd69717e95e5e944e9096d11f18a693001ea6f1d198ce9";
 const VECTOR_108_SET_DIGEST: &str =
     "fc5008fdff3ec7883d9ad59005fe7b0d24236863e4ca07597b046f2522ab8afb";
 
@@ -162,18 +162,21 @@ fn decode_round_trips_one_operator_and_reports_its_length() -> TestResult {
     Ok(())
 }
 
+/// PQ-015: an operator set of `MAX_OPERATORS` (8) operators reads and
+/// reports its 296 bytes.
 #[test]
-fn decode_round_trips_sixteen_operators_and_reports_its_length() -> TestResult {
-    let ops = ascending(16);
-    let bytes = wire(9, 16, &ops, ops[15]);
+fn decode_round_trips_eight_operators_and_reports_its_length() -> TestResult {
+    assert_eq!(MAX_OPERATORS, 8);
+    let ops = ascending(8);
+    let bytes = wire(5, 8, &ops, ops[7]);
     let mut input = bytes.clone();
     input.extend_from_slice(&[0xee; 5]);
     let (set, consumed) = OperatorSet::decode(&input)?;
-    assert_eq!(consumed, 552);
+    assert_eq!(consumed, 296);
     assert_eq!(set.encode(), bytes);
-    assert_eq!(set.operator_threshold(), 9);
+    assert_eq!(set.operator_threshold(), 5);
     assert_eq!(set.operators(), identifiers(&ops).as_slice());
-    assert_eq!(set.leaf_operator(), Identifier::from_bytes(ops[15]));
+    assert_eq!(set.leaf_operator(), Identifier::from_bytes(ops[7]));
     Ok(())
 }
 
@@ -188,17 +191,22 @@ fn decode_rejects_zero_operators() {
     );
 }
 
+/// PQ-015: an operator set of 9 is refused at genesis, as the genesis
+/// record's reader decodes it (`05-contexts.md` §5.16.6, "`n` is 1 to
+/// `MAX_OPERATORS` (8)").
+///
+/// Mutant (run, then restored): `MAX_OPERATORS` back at 16.
 #[test]
-fn decode_rejects_seventeen_operators() {
-    let ops = ascending(17);
-    let bytes = wire(1, 17, &ops, ops[0]);
+fn decode_rejects_nine_operators() {
+    let ops = ascending(9);
+    let bytes = wire(1, 9, &ops, ops[0]);
     assert_eq!(
         OperatorSet::decode(&bytes),
-        Err(GenesisError::OperatorCount(17))
+        Err(GenesisError::OperatorCount(9))
     );
 }
 
-/// `n` whose low byte lies in 1 to 16 (0x102 and 0x10001) over bytes that
+/// `n` whose low byte lies in 1 to 8 (0x102 and 0x10001) over bytes that
 /// hold two operators and a leaf: the reader refuses the whole `n`.
 #[test]
 fn decode_rejects_counts_whose_low_byte_is_in_range() {
@@ -273,10 +281,10 @@ fn decode_exact_reports_truncation() -> TestResult {
     Ok(())
 }
 
-/// 16 identifiers in ascending byte order that share bytes 0 to 30 and
+/// 8 identifiers in ascending byte order that share bytes 0 to 30 and
 /// differ only at byte 31, which holds the position plus one.
 fn ascending_at_last_byte() -> Vec<[u8; 32]> {
-    (1..=16)
+    (1..=8)
         .map(|last| {
             let mut id = [0x11; 32];
             id[31] = last;
@@ -285,20 +293,20 @@ fn ascending_at_last_byte() -> Vec<[u8; 32]> {
         .collect()
 }
 
-/// Runs each row's 16 listed operators through `decode` and `new`, with
+/// Runs each row's 8 listed operators through `decode` and `new`, with
 /// threshold 1 and the operator at position 2 as leaf, and asserts that
 /// both refuse it with the row's variant and `index`.
 fn assert_rows_refused(rows: [(Vec<[u8; 32]>, GenesisError); 2]) {
     for (listed, expected) in rows {
         let leaf = listed[2];
-        let decoded = OperatorSet::decode(&wire(1, 16, &listed, leaf)).map(|(set, _)| set);
+        let decoded = OperatorSet::decode(&wire(1, 8, &listed, leaf)).map(|(set, _)| set);
         assert_eq!(decoded, Err(expected), "decode, {expected:?}");
         let built = OperatorSet::new(1, &identifiers(&listed), Identifier::from_bytes(leaf));
         assert_eq!(built, Err(expected), "new, {expected:?}");
     }
 }
 
-/// A descending pair at index 1 and at index 15 of a 16-operator set whose
+/// A descending pair at index 1 and at index 7 of an 8-operator set whose
 /// identifiers differ only at byte 31.
 #[test]
 fn decode_and_new_reject_unsorted_operators_at_each_position() {
@@ -309,11 +317,11 @@ fn decode_and_new_reject_unsorted_operators_at_each_position() {
     };
     assert_rows_refused([
         (swapped(1), GenesisError::OperatorsOutOfOrder { index: 1 }),
-        (swapped(15), GenesisError::OperatorsOutOfOrder { index: 15 }),
+        (swapped(7), GenesisError::OperatorsOutOfOrder { index: 7 }),
     ]);
 }
 
-/// A repeated pair at index 1 and at index 15 of a 16-operator set whose
+/// A repeated pair at index 1 and at index 7 of an 8-operator set whose
 /// identifiers differ only at byte 31.
 #[test]
 fn decode_and_new_reject_repeated_operators_at_each_position() {
@@ -324,7 +332,7 @@ fn decode_and_new_reject_repeated_operators_at_each_position() {
     };
     assert_rows_refused([
         (repeated(1), GenesisError::RepeatedOperator { index: 1 }),
-        (repeated(15), GenesisError::RepeatedOperator { index: 15 }),
+        (repeated(7), GenesisError::RepeatedOperator { index: 7 }),
     ]);
 }
 
@@ -387,12 +395,14 @@ fn new_rejects_zero_operators() {
     );
 }
 
+/// PQ-015: an operator set of 9 is refused where an operator change
+/// builds one, through `OperatorSet::new`, the one constructor of a set.
 #[test]
-fn new_rejects_seventeen_operators() {
-    let ops = identifiers(&ascending(17));
+fn new_rejects_nine_operators() {
+    let ops = identifiers(&ascending(9));
     assert_eq!(
         OperatorSet::new(1, &ops, ops[0]),
-        Err(GenesisError::OperatorCount(17))
+        Err(GenesisError::OperatorCount(9))
     );
 }
 
@@ -406,10 +416,10 @@ fn new_rejects_258_operators() {
 }
 
 #[test]
-fn new_accepts_sixteen_operators_and_equals_the_decoded_set() -> TestResult {
-    let ops = ascending(16);
-    let built = OperatorSet::new(9, &identifiers(&ops), Identifier::from_bytes(ops[15]))?;
-    let (decoded, _) = OperatorSet::decode(&wire(9, 16, &ops, ops[15]))?;
+fn new_accepts_eight_operators_and_equals_the_decoded_set() -> TestResult {
+    let ops = ascending(8);
+    let built = OperatorSet::new(5, &identifiers(&ops), Identifier::from_bytes(ops[7]))?;
+    let (decoded, _) = OperatorSet::decode(&wire(5, 8, &ops, ops[7]))?;
     assert_eq!(built, decoded);
     Ok(())
 }
@@ -523,23 +533,27 @@ fn check_commitment_refuses_a_changed_input() -> TestResult {
     Ok(())
 }
 
-/// Vector 111's `operator_set_hash`, the one its `0xFF02` extension
-/// carries: Vector 101's operator set and the member then admin assignment
-/// digests.
+/// `operator_set_hash` = SHA-256(`"SCP-CONTEXT-OPERATOR-SET-V2:"` ‖
+/// operator set ‖ `BE32(m)` ‖ m × `assignment_digest`), spelled out over
+/// Vector 101's operator set and two fixture digests (§5.16.4).
 ///
 /// Mutants (run, then restored): the V1 separator in place of the V2 one,
 /// and the preimage without `BE32(m)`.
 #[test]
-fn operator_set_hash_matches_vector_111() -> TestResult {
-    use crate::context::test_fixtures::{VECTOR_111_ADMIN_DIGEST, VECTOR_111_MEMBER_DIGEST};
+fn operator_set_hash_preimage_is_tag_set_count_digests() -> TestResult {
+    let set = vector_101_set()?;
     let digests = [
-        hex32(VECTOR_111_MEMBER_DIGEST)?,
-        hex32(VECTOR_111_ADMIN_DIGEST)?,
+        crate::context::test_fixtures::fixture("member assignment digest"),
+        crate::context::test_fixtures::fixture("admin assignment digest"),
     ];
-    assert_eq!(
-        hex::encode(operator_set_hash_over(&vector_101_set()?, &digests)),
-        "a453528c7f90c94a6cc41360df89c14fdf258c2b8880c0042efa83b2cd793e89"
-    );
+    let mut preimage = b"SCP-CONTEXT-OPERATOR-SET-V2:".to_vec();
+    preimage.extend_from_slice(&set.encode());
+    preimage.extend_from_slice(&2u32.to_be_bytes());
+    for digest in &digests {
+        preimage.extend_from_slice(digest);
+    }
+    let expected: [u8; 32] = Sha256::digest(&preimage).into();
+    assert_eq!(operator_set_hash_over(&set, &digests), expected);
     Ok(())
 }
 
@@ -598,17 +612,17 @@ fn operator_set_hash_refuses_mismatched_assignments() -> TestResult {
         })
     );
     assert_eq!(
-        operator_set_hash(&set, &[in_force[1], in_force[0]]),
+        operator_set_hash(&set, &[in_force[1].clone(), in_force[0].clone()]),
         Err(GenesisRecordError::AssignmentOperator { index: 0 })
     );
     let (_, other_context) = assignments_in_force([0x62; 32], 9)?;
     assert_eq!(
-        operator_set_hash(&set, &[in_force[0], other_context[1]]),
+        operator_set_hash(&set, &[in_force[0].clone(), other_context[1].clone()]),
         Err(GenesisRecordError::AssignmentContext { index: 1 })
     );
     let (_, other_position) = assignments_in_force(genesis_hash, 10)?;
     assert_eq!(
-        operator_set_hash(&set, &[in_force[0], other_position[1]]),
+        operator_set_hash(&set, &[in_force[0].clone(), other_position[1].clone()]),
         Err(GenesisRecordError::AssignmentPosition { index: 1 })
     );
     Ok(())
@@ -650,7 +664,7 @@ fn mls_group_id_matches_vector_112() -> TestResult {
     )?);
     assert_eq!(
         hex::encode(mls_group_id(&hex32(VECTOR_101_GENESIS_HASH)?, &key)),
-        "e8956c44dc29827edd260f9db2661d0b3cd5a4358dc867b7810a4b383b5a61a3"
+        "de694bac97e7eaf5d4959e477a17149cda6b5e78e3197171a53a163d45d7bbd1"
     );
     Ok(())
 }

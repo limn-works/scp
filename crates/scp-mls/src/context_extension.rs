@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn create_group_with_context_embeds_extension_for_creator() {
         let cred = test_credential("alice");
-        let wrapping_key = scp_crypto::p256::testing::valid_uncompressed_point(0xAA);
+        let wrapping_key = crate::test_wrapping::wrapping_key(0xAA);
         let ctx_ext = sample_context_extension("ctx:creator");
 
         let group =
@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn wrapping_only_group_has_no_context_extension() {
         let cred = test_credential("alice");
-        let wrapping_key = scp_crypto::p256::testing::valid_uncompressed_point(0xAA);
+        let wrapping_key = crate::test_wrapping::wrapping_key(0xAA);
         let group = crate::group::create_group(&cred, &wrapping_key, &SystemClock).unwrap();
 
         let read_back = group.group_context_extension().unwrap();
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn a_key_package_without_0xff02_is_rejected_by_a_context_group() {
         let alice_cred = test_credential("alice");
-        let alice_wrapping = scp_crypto::p256::testing::valid_uncompressed_point(0xAA);
+        let alice_wrapping = crate::test_wrapping::wrapping_key(0xAA);
         let ctx_ext = sample_context_extension("ctx:valn0502");
         let mut alice_group = crate::group::create_group_with_context(
             &alice_cred,
@@ -374,7 +374,7 @@ mod tests {
             ))
             .leaf_node_extensions(
                 Extensions::single(crate::wrapping_extension::make_wrapping_key_extension(
-                    &scp_crypto::p256::testing::valid_uncompressed_point(0xBB),
+                    &crate::test_wrapping::wrapping_key(0xBB),
                 ))
                 .unwrap(),
             )
@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn context_params_key_package_declares_the_scp_capabilities_and_carries_wrapping_key() {
         let cred = test_credential("kp-caps");
-        let wrapping = scp_crypto::p256::testing::valid_uncompressed_point(0x5A);
+        let wrapping = crate::test_wrapping::wrapping_key(0x5A);
         let (kp, _s, _p) =
             crate::group::generate_key_package_with_context_params(&cred, &wrapping, &SystemClock)
                 .unwrap();
@@ -423,7 +423,7 @@ mod tests {
                 kp.key_package().leaf_node().extensions()
             )
             .unwrap(),
-            Some(scp_protocol::crypto::hpke::p256::P256Point::try_from(wrapping).unwrap()),
+            Some(wrapping),
         );
     }
 
@@ -437,7 +437,7 @@ mod tests {
     #[test]
     fn context_extension_survives_welcome_join() {
         let alice_cred = test_credential("alice");
-        let alice_wrapping = scp_crypto::p256::testing::valid_uncompressed_point(0xAA);
+        let alice_wrapping = crate::test_wrapping::wrapping_key(0xAA);
         let ctx_ext = sample_context_extension("ctx:through-join");
 
         let mut alice_group = crate::group::create_group_with_context(
@@ -449,7 +449,7 @@ mod tests {
         .unwrap();
 
         let bob_cred = test_credential("bob");
-        let bob_wrapping = scp_crypto::p256::testing::valid_uncompressed_point(0xBB);
+        let bob_wrapping = crate::test_wrapping::wrapping_key(0xBB);
         let (bob_kp, bob_signer, bob_provider) =
             crate::group::generate_key_package_with_context_params(
                 &bob_cred,
@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn context_extension_survives_later_commits() {
         let alice_cred = test_credential("alice");
-        let alice_wrapping = scp_crypto::p256::testing::valid_uncompressed_point(0xAA);
+        let alice_wrapping = crate::test_wrapping::wrapping_key(0xAA);
         let ctx_ext = sample_context_extension("ctx:multi-commit");
 
         let mut alice_group = crate::group::create_group_with_context(
@@ -511,7 +511,7 @@ mod tests {
 
         // Add Bob (epoch 1).
         let bob_cred = test_credential("bob");
-        let bob_wrapping = scp_crypto::p256::testing::valid_uncompressed_point(0xBB);
+        let bob_wrapping = crate::test_wrapping::wrapping_key(0xBB);
         let (bob_kp, bob_signer, bob_provider) =
             crate::group::generate_key_package_with_context_params(
                 &bob_cred,
@@ -529,7 +529,7 @@ mod tests {
 
         // Add Carol (epoch 2) — a later commit distributed to existing members.
         let carol_cred = test_credential("carol");
-        let carol_wrapping = scp_crypto::p256::testing::valid_uncompressed_point(0xCC);
+        let carol_wrapping = crate::test_wrapping::wrapping_key(0xCC);
         let (carol_kp, _carol_signer, _carol_provider) =
             crate::group::generate_key_package_with_context_params(
                 &carol_cred,
@@ -590,7 +590,7 @@ mod tests {
             .expect("the fixture carries the field");
         let group = crate::group::create_group_with_raw_context_params(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::valid_uncompressed_point(0xAA),
+            &crate::test_wrapping::wrapping_key(0xAA),
             scp_protocol::jcs::to_vec(&json, scp_protocol::jcs::IntegerBound::Exact).unwrap(),
             &SystemClock,
         )
@@ -620,7 +620,7 @@ mod tests {
         };
         let group = crate::group::create_group_with_raw_context_params(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::valid_uncompressed_point(0xAA),
+            &crate::test_wrapping::wrapping_key(0xAA),
             scp_protocol::jcs::to_vec(&ext, scp_protocol::jcs::IntegerBound::Exact).unwrap(),
             &SystemClock,
         )
@@ -651,7 +651,7 @@ mod tests {
     fn rule_11_pair(context_id: &str) -> (ScpMlsGroup, ScpMlsGroup) {
         let mut alice = crate::group::create_group_with_context(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::valid_uncompressed_point(0xAA),
+            &crate::test_wrapping::wrapping_key(0xAA),
             &sample_context_extension(context_id),
             &SystemClock,
         )
@@ -659,7 +659,7 @@ mod tests {
         let (bob_kp, bob_signer, bob_provider) =
             crate::group::generate_key_package_with_context_params(
                 &test_credential("bob"),
-                &scp_crypto::p256::testing::valid_uncompressed_point(0xBB),
+                &crate::test_wrapping::wrapping_key(0xBB),
                 &SystemClock,
             )
             .unwrap();
@@ -908,12 +908,8 @@ mod tests {
         RunningFields {
             genesis_hash: [0x61; 32],
             context_leaf_index: 0,
-            context_leaf_key: scp_protocol::context::ContextLeafKey::from(
-                &scp_crypto::p256::P256PublicKey::from_sec1(
-                    &scp_crypto::p256::testing::valid_uncompressed_point(0xAB),
-                )
-                .unwrap(),
-            ),
+            // The `key_id` of a composite host key (§5.16.3).
+            context_leaf_key: scp_protocol::test_kel::key_id(0xAB).unwrap(),
             join_key_hash: [0x4a; 32],
             operator_set_hash: [0x51; 32],
             governance_epoch: 2,

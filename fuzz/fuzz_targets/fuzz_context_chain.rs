@@ -3,8 +3,9 @@
 
 //! B1, a running context's chain records as a member receives them
 //! (`05-contexts.md` §5.16.5 "Host assignment", "Chain entry" and "Record
-//! signature"): a 202-byte host assignment, a chain entry with its record
-//! signatures, and one 161-byte record signature.
+//! signature"): a 4,868-byte host assignment, a chain entry with its record
+//! signatures (a 104-byte header, `BE32(n)` and at most 8 record signatures,
+//! 38,732 bytes), and one 4,828-byte record signature.
 //!
 //! The same bytes reach all three decoders. Seeds are spec 25 Vector 109's
 //! two chain entries and one of their record signatures, Vector 111's two

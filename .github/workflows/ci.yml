@@ -885,6 +885,9 @@ jobs:
               # that rewrites that command and changes nothing else would otherwise
               # skip the one job that runs it.
               - '.github/workflows/ci.yml'
+              # fuzz-build's seed check reads every target's `max_len` from this
+              # file, so a change that lowers one reaches the check.
+              - '.github/workflows/fuzz.yml'
               # fuzz-build installs its nightly through this action and downloads
               # fuzz/Cargo.lock's crates through the next one, and the `fuzz` output
               # reads this filter alone. It restores its cache through the third.
@@ -6503,11 +6506,11 @@ jobs:
   # Runs scp-kt-android's src/androidTest suite on an x86_64 emulator against the real
   # Android Keystore, EncryptedSharedPreferences and the packaged SQLCipher library
   # (ADR-027, SCP-307). The JVM suite in
-  # kotlin-test runs the same adapter against a fake Keystore, which cannot show that
-  # Keystore accepts the P-256 signing and agreement specs, that the API-level probe picks
-  # the store a device supports, or that the recorded custody equals what KeyInfo reports.
-  # API 30 is the last level without Keystore ECDH, so its leg runs the software HPKE
-  # store; API 33 runs the Keystore agreement store.
+  # kotlin-test runs the same adapter against a fake Keystore, which cannot show that the
+  # device's Keystore accepts the AES-256-GCM spec that seals each composite signing and
+  # MLKEM1024-P384 seed (spec 17 §17.8), or that a seal opens again after a new instance
+  # reopens the real encrypted file. API 30 and API 33 cover a level below and a level
+  # at the Keystore Ed25519 cutover.
   #
   # Job uniffi-cdylib-android builds the library and the bindings both legs test. This job
   # names only `changes` in `needs`: while that one compiles, it boots the emulator and
@@ -6660,10 +6663,6 @@ jobs:
             echo "::error::src/main/jniLibs exists; the testing cdylib must reach no main source set"
             exit 1
           fi
-      # An AOSP emulator's KeyMint runs in software, so
-      # `expectSoftwareKeyInfo=true` makes custodyMatchesKeyInfo also assert that KeyInfo
-      # reported a non-secure level: a comparison that only ever saw "hardware" would pass
-      # against an adapter that always reports "hardware".
       - name: Run the instrumented tests
         working-directory: bindings/kotlin
         run: |
@@ -6701,7 +6700,7 @@ jobs:
           adb -s emulator-5554 shell settings put global window_animation_scale 0.0
           adb -s emulator-5554 shell settings put global transition_animation_scale 0.0
           adb -s emulator-5554 shell settings put global animator_duration_scale 0.0
-          ./gradlew :scp-kt-android:connectedDebugAndroidTest -Pscp.uniffi.prebuiltBindings=true -Pandroid.testInstrumentationRunnerArguments.expectSoftwareKeyInfo=true
+          ./gradlew :scp-kt-android:connectedDebugAndroidTest -Pscp.uniffi.prebuiltBindings=true
       # `BUILD SUCCESSFUL` proves nothing about what ran. This step fails unless every
       # expected test ran on this leg, none was skipped, and none failed.
       - name: Check the instrumented test results
@@ -6714,11 +6713,10 @@ jobs:
           import xml.etree.ElementTree as ET
 
           expected = {
-              "p256SignVerifiesStrictly",
-              "hpkeAgreementMatchesOracle",
-              "custodyMatchesKeyInfo",
-              "keysSurviveANewInstance",
-              "destroyRemovesEverything",
+              "compositeSignVerifiesThroughTheBridge",
+              "compositeKeySurvivesANewInstance",
+              "mlkemDecapsulateMatchesTheBridgeSeal",
+              "destroyRemovesTheKeystoreKeyAndTheSealedSeed",
               "aSecondInstanceReadsWhatTheFirstWrote",
               "theFileOnDiskIsEncrypted",
               "anotherKeyDoesNotOpenTheFile",
@@ -7191,6 +7189,15 @@ jobs:
       - name: Run fuzz crate library tests
         working-directory: fuzz
         run: cargo nextest run --no-tests=fail --lib -E 'test(=tests::arb_message_type_discriminants_match_production)'
+      # Every seed in `fuzz/corpus/<target>/` reaches its target's accept path
+      # or is listed in `fuzz/refusal-seeds.txt`, every corpus directory and
+      # `[[bin]]` names a target the check knows, and every `max_len` in
+      # fuzz.yml is at least its target's longest seed. A seed that no decoder
+      # accepts leaves libFuzzer mutating from inputs refused at the first
+      # check, and a `max_len` below a seed truncates it.
+      - name: Check fuzz seeds against their decoders
+        working-directory: fuzz
+        run: cargo run --locked --example seed_check
 
   # ── Bridge parity (ADR-046) ────────────────────────────────────────
   # Cross-bridge runtime parity harness: drives PyO3 (in-process) and

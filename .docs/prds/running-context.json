@@ -1360,7 +1360,7 @@
         "crates/scp-platform/tests/conformance_key_custody_file.rs",
         "crates/scp-platform/tests/conformance_key_custody_sqlite.rs",
         "crates/scp-ffi/common/tests/conformance_callback_custody.rs",
-        "bindings/swift/Tests/SCPTests/Platform/AppleKeyCustodyP256Tests.swift",
+        "bindings/swift/Tests/SCPTests/Platform/AppleKeyCustodyCompositeTests.swift",
         ".github/workflows/ci.yml",
         ".github/workflows/cache-warm.yml",
         ".github/workflows/docs.yml",

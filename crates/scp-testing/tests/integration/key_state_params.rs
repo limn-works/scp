@@ -86,7 +86,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-did/src/key_state.rs",
         "struct KeyState",
-        "fcfd6d8b68805111d06025ca51f3c62d06c60b0c64bbe01741c6cafd9764f43f",
+        "a99a2f185a110651079aff139e16e43aa81203d0788ea97a0edb6f0e3425f06d",
         "the defining item",
     ),
     allow(
@@ -110,19 +110,19 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/error.rs",
         "enum BodyField",
-        "2832d73c7f86b5473b1b50eb7121153d95fcc5f4db256647a1376ffe86dbcd7d",
+        "b35dbbc27291bd0be8bc9515199139956d2e9bdf16130b0777ef9d1517a1f6de",
         "enum variant `EventKind::KeyState` / `BodyField::KeyState`, not the type",
     ),
     allow(
         "crates/scp-kel/src/error.rs",
         "impl Display for BodyField",
-        "caa28ed21d281fd2fc3fae48cb4646196b2b9744ec59ab9a482873553c1ecd51",
+        "045403d009c43646afd075b8ef13d74c0dc75f4a2357b06e29d2ac1ba46995df",
         "enum variant `EventKind::KeyState` / `BodyField::KeyState`, not the type",
     ),
     allow(
         "crates/scp-kel/src/event.rs",
         "use",
-        "748fad9882d4c41f8f7e3de1ad1b5622a61b27106442e73e6a235311faaa4a18",
+        "220587fbeabed90ba6fa7d46c7f7e89bf5fc0eb85bb5acbbfad77117df39d1cc",
         "imports the type for `KeyStateSnapshot::into_key_state`; takes no input",
     ),
     allow(
@@ -146,19 +146,19 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/event.rs",
         "impl KeyStateSnapshot",
-        "a8b5fe7bf68b87de3bb6b2ca9002ad4f1300dbf6713885e9f6a44af0b1cdc4bb",
+        "70a3e5bdce514a1d37737ec1c34b38d66e3876c4e3232e28418d3096693aace4",
         "`into_key_state` is `pub(crate)` and returns a `KeyState`; only `replay` and `key_state_at` call it, each on a `ValidatedChain`",
     ),
     allow(
         "crates/scp-kel/src/event.rs",
         "impl EventPreimage",
-        "0500d170271b494448847066af1a14d8beaaa6102aa02461252e8c9da0f794a6",
+        "f37c0c2b6a4ffda637de57c4d4c6b07cb740467ded56600375c9a96728792df1",
         "enum variant `EventKind::KeyState` / `BodyField::KeyState`, not the type",
     ),
     allow(
         "crates/scp-kel/src/lib.rs",
         "use",
-        "d0379e4821d7888ea61552718517d6526775b95d95cbc701c35326cb7ae107d2",
+        "7cc70a25ee29f2c4fffa00ecbae4f68910b20cd2c14df3a5a1cc09412f1869a0",
         "re-exports `ReplayedState` from its defining crate; takes no input",
     ),
     allow(
@@ -176,7 +176,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/preimage.rs",
         "impl EncodedPreimage",
-        "3224c719a1d6682fca9da22d71df58f387ea57c06b59782df23a52f7a3b149fd",
+        "2095dea9b24d67bc542fd4d033e5ebba00875cb2093da3b3829b549e0229e0f0",
         "enum variant `EventKind::KeyState` / `BodyField::KeyState`, not the type",
     ),
     allow(
@@ -188,7 +188,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/preimage.rs",
         "fn read_key_entry",
-        "9e66a156b2232347520147491330938e1b1b27055713dfc6a590b35b355cdde4",
+        "e8bea505887427bf7b2cee47852620d18bd9cf0ffd07fffad9423af98e520c95",
         "enum variant `EventKind::KeyState` / `BodyField::KeyState`, not the type",
     ),
     allow(
@@ -212,13 +212,13 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/retained.rs",
         "impl RetainedChain",
-        "5a668f1b60039c05bfc594b656f0e89d257a2d4117429b790e3dec6922f8a00b",
+        "c640dbac0cd009ca26ff280925c6f67f83b42cfd8dc6dae8e3a410c903dfd950",
         "store admission over chains retained under R9 (§9.10.12); availability only, never a party's trust decision",
     ),
     allow(
         "crates/scp-kel/src/validate/content.rs",
         "fn check_sentinels",
-        "7611bc6798af661e56f249f77e6c4b1353f22bff93838fd5e93c158654d3364b",
+        "885838b1cd92a8a976e894843a9721d4ddcab6f8299165b9f135aada33afa4eb",
         "enum variant `EventKind::KeyState` / `BodyField::KeyState`, not the type",
     ),
     allow(
@@ -236,25 +236,25 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/validate/replay.rs",
         "struct ReplayedState",
-        "7b177092f52185801eec1b12cdeb38b3fb67fc729b4005b08c6ee453b3430ad4",
+        "1d8cc74ecd729119bc5e11c0fb4da2e51a658b4def1f8db648548ec62aa56902",
         "the defining item; private fields, no public constructor",
     ),
     allow(
         "crates/scp-kel/src/validate/replay.rs",
         "impl ReplayedState",
-        "7172f285595a491ec2b27646f162c834767c14583f8fca94431c14d9e14e3e7a",
+        "7b3a92111636f1e17534c4ea1680ed2d9ecfcdd5032fe1af02c561ce674ef060",
         "the defining impl; its accessors return state a `ValidatedChain` derived and take none in",
     ),
     allow(
         "crates/scp-kel/src/validate/replay.rs",
         "fn replay",
-        "d8f622da831f609e11b7b1646e6b1075e8ccc0cffcb2f7fa51ed4dcad7295f3a",
+        "622defc6da82c19e63c8d71fdfb343cb53acfa4f34ea2947b93e1d089a4a28ec",
         "returns a `ReplayedState` derived from the `ValidatedChain` it takes",
     ),
     allow(
         "crates/scp-kel/src/validate/replay.rs",
         "fn key_state_at",
-        "28654554755f1b3310a595653906946d7fb1935c33a59366dc6f908a303e90e5",
+        "aacffd38c75b20677ce69f8eea2c5bc618e12a5977451234c834f20a7362cb54",
         "returns a `ReplayedState` derived from the `ValidatedChain` it takes",
     ),
     allow(
@@ -284,7 +284,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/verdict.rs",
         "impl ResolvedState",
-        "1e1f2ed91112155dd67a7a91dcf99f84e2ce906df474190d61367aac963126a7",
+        "e06d1ce65118eea01856da9896d8cc8f39bc4e30e9e6f661489f40f95fffb01b",
         "`key_state` and `key_state_at` return states of the chain resolution accepted; takes none in",
     ),
     allow(
@@ -296,7 +296,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-protocol/src/crypto/key_continuity.rs",
         "impl PartyBlock",
-        "e685171a8fd9b5cd12f1783e07a700a1fc6eff5de28728699da56edf0b1e50cc",
+        "755d7609c2897fdb3390bff57a39e7c4d4f85ab0d32452bca9c4d1ff50aa7020",
         "private block builder over a `ReplayedState` for the §9.11 fingerprint, a display value that gates nothing",
     ),
     allow(
@@ -304,6 +304,36 @@ const ALLOWLIST: &[Allowed] = &[
         "fn compute_key_continuity_fingerprint",
         "1a30d320845207027b708b801b358682b41ceda93595ede93ec13e5feefaa06a",
         "§9.11 fingerprint, a display value that gates nothing; it reads `ReplayedState` because one party is the device's own adopted log",
+    ),
+    allow(
+        "crates/scp-transport/src/relay/bridge.rs",
+        "enum BridgeAuthError",
+        "ddf152d0dff598bcc5e0027d549f2f2b0b275ba9f82400be11e81a3857b41413",
+        "enum variant `BridgeAuthError::KeyState` / `CompositeBridgeSignError::KeyState`, not the type",
+    ),
+    allow(
+        "crates/scp-transport/src/relay/bridge.rs",
+        "impl Display for BridgeAuthError",
+        "80ef48bfc193be8fd1fa641d788a4d1fddab33e1ba066da3a6d9681792846c16",
+        "enum variant `BridgeAuthError::KeyState` / `CompositeBridgeSignError::KeyState`, not the type",
+    ),
+    allow(
+        "crates/scp-transport/src/relay/bridge.rs",
+        "enum CompositeBridgeSignError",
+        "a422bba0bbd5bb3eef42f3b8ed96c28db00c1b09015788bc8c125680689e6f73",
+        "enum variant `BridgeAuthError::KeyState` / `CompositeBridgeSignError::KeyState`, not the type",
+    ),
+    allow(
+        "crates/scp-transport/src/relay/bridge.rs",
+        "fn sign_composite_bridge_registration",
+        "a0bb1ff9f464fd395901df16ae107cf6ccf4aae2028977ebe8e0ea0b0d4c6cc5",
+        "maps an `AnchoredKeyError` into the variant `CompositeBridgeSignError::KeyState`, not the type; the key state it reads is the `ResolvedState` its caller resolved",
+    ),
+    allow(
+        "crates/scp-transport/src/relay/bridge.rs",
+        "fn verify_composite_bridge_registration",
+        "5098c36b38d1ed4eb61c89cdadba2261cad8a6c65ba1dee5691246bf2411aabd",
+        "maps an `AnchoredKeyError` into the variant `BridgeAuthError::KeyState`, not the type; the key state it reads is the `ResolvedState` its caller resolved",
     ),
 ];
 

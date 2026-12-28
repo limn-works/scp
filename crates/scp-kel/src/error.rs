@@ -3,12 +3,13 @@
 //! Each names the field or list it was reading, so the verifier maps a
 //! decode failure to its R3 cause without re-parsing (`09-security-model.md`
 //! §9.7.4.2). The decode errors split where the check order splits: a
-//! [`HeaderError`] is step 4 (fields 1 through 7, the form-list lengths and
+//! [`HeaderError`] is step 4 (fields 1 through 7, the algorithm lists and
 //! the encoded length), a [`BodyError`] is the decode of fields 8 through
-//! 12, and each admits only the failures its own stage can produce.
+//! 13, and each admits only the failures its own stage can produce.
 
 use std::fmt;
 
+use scp_crypto::key_id::SigningAlgorithm;
 use scp_did::{KeyCondition, UnknownDiscriminator};
 
 use crate::event::{EventKind, SignerGroupRole};
@@ -30,8 +31,8 @@ pub enum HeaderField {
     StandingRoot,
     /// Field 6, the signer index lists.
     SignerIndices,
-    /// Field 7, the signature-form lists.
-    SignatureForms,
+    /// Field 7, the signature-algorithm lists.
+    SignatureAlgorithms,
 }
 
 impl fmt::Display for HeaderField {
@@ -43,12 +44,12 @@ impl fmt::Display for HeaderField {
             Self::PredecessorDigest => "predecessor_digest",
             Self::StandingRoot => "standing_root",
             Self::SignerIndices => "signer index list",
-            Self::SignatureForms => "signature-form list",
+            Self::SignatureAlgorithms => "signature-algorithm list",
         })
     }
 }
 
-/// One of the preimage's body fields, 8 through 12 (§9.7.4.2), named where
+/// One of the preimage's body fields, 8 through 13 (§9.7.4.2), named where
 /// the body runs out of bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BodyField {
@@ -62,6 +63,8 @@ pub enum BodyField {
     Seals,
     /// Field 12, the continuation.
     Continuation,
+    /// Field 13, the installed keys.
+    InstalledKeys,
 }
 
 impl fmt::Display for BodyField {
@@ -72,6 +75,7 @@ impl fmt::Display for BodyField {
             Self::KeyState => "key-state snapshot",
             Self::Seals => "key-event seals",
             Self::Continuation => "continuation",
+            Self::InstalledKeys => "installed keys",
         })
     }
 }
@@ -94,20 +98,20 @@ impl fmt::Display for SignerGroupRole {
 pub enum SignerList {
     /// The group's signer index list (field 6).
     Indices(SignerGroupRole),
-    /// The group's signature-form list (field 7).
-    Forms(SignerGroupRole),
+    /// The group's signature-algorithm list (field 7).
+    Algorithms(SignerGroupRole),
 }
 
 impl fmt::Display for SignerList {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Indices(role) => write!(f, "{role}'s signer index list"),
-            Self::Forms(role) => write!(f, "{role}'s signature-form list"),
+            Self::Algorithms(role) => write!(f, "{role}'s signature-algorithm list"),
         }
     }
 }
 
-/// A count-prefixed list of the body (§9.7.4.2 fields 8 through 12).
+/// A count-prefixed list of the body (§9.7.4.2 fields 8 through 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BodyList {
     /// The revealed keys (field 8).
@@ -120,6 +124,8 @@ pub enum BodyList {
     Seals,
     /// The continuation's commitment list (field 12).
     Commitments,
+    /// The installed keys (field 13).
+    InstalledKeys,
 }
 
 impl fmt::Display for BodyList {
@@ -130,6 +136,7 @@ impl fmt::Display for BodyList {
             Self::SnapshotKeys => "snapshot key list",
             Self::Seals => "key-event seals",
             Self::Commitments => "commitment list",
+            Self::InstalledKeys => "installed keys",
         })
     }
 }
@@ -140,7 +147,7 @@ impl fmt::Display for BodyList {
 pub enum ListField {
     /// A list of fields 6 and 7.
     Signer(SignerList),
-    /// A list of fields 8 through 12.
+    /// A list of fields 8 through 13.
     Body(BodyList),
 }
 
@@ -195,16 +202,16 @@ impl fmt::Display for DidDiscriminatorField {
 }
 
 /// A header byte that is one of this crate's own discriminators
-/// ([`EventKind`], `StandingRootDeclaration`, `SignatureForm`; §9.7.4.2
-/// fields 1, 5 and 7).
+/// ([`EventKind`], `StandingRootDeclaration`, and field 7's
+/// `SigningAlgorithm`; §9.7.4.2 fields 1, 5 and 7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeaderDiscriminator {
     /// Field 1, `event_type`.
     EventType,
     /// Field 5, `standing_root`.
     StandingRoot,
-    /// One entry of a field 7 signature-form list.
-    SignatureForm,
+    /// One entry of a field 7 signature-algorithm list.
+    SignatureAlgorithm,
 }
 
 impl fmt::Display for HeaderDiscriminator {
@@ -212,33 +219,50 @@ impl fmt::Display for HeaderDiscriminator {
         f.write_str(match self {
             Self::EventType => "event_type",
             Self::StandingRoot => "standing_root",
-            Self::SignatureForm => "signature form",
+            Self::SignatureAlgorithm => "signature algorithm",
         })
     }
 }
 
-/// A signer group whose form list differs in length from its index list.
+/// A signer group whose algorithm list differs in length from its index
+/// list.
 ///
 /// §9.7.4.2's check order fails it at step 4. The encoded length sums one
-/// form's ceiling per named index, so it is undefined for such a group, and
-/// the signature-field walk has no form for some index or no index for
-/// some form.
+/// signature length per named index, so it is undefined for such a group,
+/// and the signature-field walk has no algorithm for some index or no index
+/// for some algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
-#[error("the {role} names {indices} indices but {forms} forms")]
-pub struct FormListLength {
+#[error("the {role} names {indices} indices but {algorithms} algorithms")]
+pub struct AlgorithmListLength {
     /// The group.
     pub role: SignerGroupRole,
     /// The index list's length.
     pub indices: usize,
-    /// The form list's length.
-    pub forms: usize,
+    /// The algorithm list's length.
+    pub algorithms: usize,
+}
+
+/// A signer group whose algorithm list names an algorithm the group does
+/// not admit (§9.7.4.2 R3; the check order's step 4).
+///
+/// A root, K′ or standing-root group admits `MlDsa87EcdsaP384Sha512` alone,
+/// and the reveal group `SlhDsaSha2_192s` alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("the {role} names {algorithm:?} at position {position}, which it does not admit")]
+pub struct AlgorithmNotAdmitted {
+    /// The group.
+    pub role: SignerGroupRole,
+    /// The entry's position in the group's algorithm list.
+    pub position: usize,
+    /// The algorithm it names.
+    pub algorithm: SigningAlgorithm,
 }
 
 /// Why a preimage cannot be encoded.
 ///
 /// The encoder refuses exactly the preimages whose bytes the decoder would
 /// reject or decode to a different value, reading the decoder's own count
-/// bounds, form-list check and length ceiling, so `encode_preimage`
+/// bounds, algorithm-list checks and length ceiling, so `encode_preimage`
 /// succeeding means `decode_preimage` of its bytes returns the same
 /// preimage. It does not apply the rest of R3's defect list: a writer may
 /// encode a defective preimage, and the verifier classifies it.
@@ -263,14 +287,18 @@ pub enum EncodeError {
         /// The registered maximum.
         max: u32,
     },
-    /// A signer group's form list differs in length from its index list,
-    /// which the decoder rejects at step 4.
+    /// A signer group's algorithm list differs in length from its index
+    /// list, which the decoder rejects at step 4.
     #[error(transparent)]
-    FormListLength(FormListLength),
+    AlgorithmListLength(AlgorithmListLength),
+    /// A signer group names an algorithm it does not admit, which the
+    /// decoder rejects at step 4.
+    #[error(transparent)]
+    AlgorithmNotAdmitted(AlgorithmNotAdmitted),
     /// The event's encoded length exceeds `MAX_EVENT_BYTES` (§9.18.17;
     /// §9.7.4.2 step 4): the signed preimage, separator included, plus the
-    /// reserved ceiling of each named index's form, 64 bytes for `Raw` and
-    /// 840 for `WebAuthnAssertion`.
+    /// signature length of each named index's algorithm, 4,732 bytes for
+    /// `MlDsa87EcdsaP384Sha512` and 16,224 for `SlhDsaSha2_192s`.
     #[error("the event's encoded length is {encoded_len} bytes, over MAX_EVENT_BYTES")]
     EventTooLong {
         /// The encoded length, exactly.
@@ -317,9 +345,9 @@ pub enum EncodeError {
 
 /// Why an event's header fails the check order's step 4 (§9.7.4.2).
 ///
-/// Fields 1 through 7 do not decode, a form list differs in length from
-/// its index list, or the encoded length exceeds `MAX_EVENT_BYTES`, checked
-/// in that order. Every variant reads only the signed preimage, which the
+/// Fields 1 through 7 do not decode, an algorithm list differs in length
+/// from its index list or names an algorithm its group does not admit, or
+/// the encoded length exceeds `MAX_EVENT_BYTES`, checked in that order. Every variant reads only the signed preimage, which the
 /// event's digest binds, so every one is an illegality failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HeaderError {
@@ -363,22 +391,26 @@ pub enum HeaderError {
     /// (§9.7.4.2 fields 5 and 6).
     #[error("a RootRecovery carries no standing_root declaration")]
     RootRecoveryWithoutStandingRoot,
-    /// A signer group's form list differs in length from its index list.
+    /// A signer group's algorithm list differs in length from its index
+    /// list.
     #[error(transparent)]
-    FormListLength(FormListLength),
+    AlgorithmListLength(AlgorithmListLength),
+    /// A signer group names an algorithm it does not admit.
+    #[error(transparent)]
+    AlgorithmNotAdmitted(AlgorithmNotAdmitted),
     /// The event's encoded length exceeds `MAX_EVENT_BYTES` (§9.18.17): the
-    /// signed preimage, separator included, plus the reserved ceiling of each
-    /// named index's form, 64 bytes for `Raw` and 840 for
-    /// `WebAuthnAssertion`.
+    /// signed preimage, separator included, plus the signature length of
+    /// each named index's algorithm, 4,732 bytes for `MlDsa87EcdsaP384Sha512`
+    /// and 16,224 for `SlhDsaSha2_192s`.
     #[error("the event's encoded length is {encoded_len} bytes, over MAX_EVENT_BYTES")]
     EventTooLong {
         /// The encoded length, exactly: it is computed only once fields 1
-        /// through 7 decode and every form list has passed.
+        /// through 7 decode and every algorithm list has passed.
         encoded_len: u64,
     },
 }
 
-/// Why fields 8 through 12 of an event whose header passed do not decode
+/// Why fields 8 through 13 of an event whose header passed do not decode
 /// (§9.7.4.2, the decode of step 8, and at chain position zero the content
 /// step 3 reads).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -439,8 +471,8 @@ pub enum BodyError {
         /// The nonzero position it carries.
         compromised_from: u64,
     },
-    /// Bytes remain after field 12.
-    #[error("{count} bytes follow the continuation")]
+    /// Bytes remain after field 13.
+    #[error("{count} bytes follow the installed keys")]
     TrailingBytes {
         /// How many.
         count: usize,
@@ -452,7 +484,7 @@ pub enum BodyError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DecodeError {
     /// The input begins with the `"SCP-KEL-EVENT-V1:"` separator: it is the
-    /// signed preimage, and the decoder reads the twelve field bytes that
+    /// signed preimage, and the decoder reads the thirteen field bytes that
     /// follow the separator.
     #[error(
         "the input begins with the SCP-KEL-EVENT-V1: separator; decode the field bytes after it"
@@ -461,7 +493,7 @@ pub enum DecodeError {
     /// The header fails step 4.
     #[error(transparent)]
     Header(#[from] HeaderError),
-    /// Fields 8 through 12 do not decode.
+    /// Fields 8 through 13 do not decode.
     #[error(transparent)]
     Body(#[from] BodyError),
 }

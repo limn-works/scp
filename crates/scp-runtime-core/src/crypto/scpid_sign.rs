@@ -1,52 +1,57 @@
-//! The P-256 signer of an SCPID response, `"SCP-DID-AUTH-V1:"`
-//! (`03-identity.md` §3.11.3; SCP-407 criterion 6).
+//! The composite signer of an SCPID response, `"SCP-DID-AUTH-V1:"`
+//! (`03-identity.md` §3.11.3; `09-security-model.md` §9.5, PQ-014).
 //!
-//! The identity answers a challenge under its `#active` key through the
-//! command's [`CommandSigner`]. A relying party checks the response with
-//! `scp_runtime_types::identity::scpid_p256::verify_scpid_response_p256`.
+//! The identity answers a challenge by signing the response's whole
+//! preimage under its `#active` key and `SCP-ACTIVE-SIGNATURE-V1` through the
+//! command's [`CompositeCommandSigner`]. The preimage is
+//! `scp_protocol::crypto::family_digests::scpid_response_digest`'s, the one a
+//! relying party rebuilds to verify.
 
 use scp_did::SigningKeyId;
 use scp_protocol::context::ContextError;
+use scp_protocol::crypto::family_digests::{ScpIdResponseFields, scpid_response_digest};
 use scp_runtime_types::identity::scpid::{
-    SCPID_PROTOCOL_VERSION, ScpIdChallenge, ScpIdResponse, scpid_response_digest,
-    scpid_signing_time,
+    CompositeScpIdResponse, SCPID_PROTOCOL_VERSION, ScpIdChallenge, scpid_signing_time,
 };
 
-use crate::context::actor::signer::CommandSigner;
+use crate::context::actor::composite_signer::CompositeCommandSigner;
 
-/// Answers `challenge` as `did`, signed now under the P-256 `#active` key.
+/// Answers `challenge` as `did`, signed now under the composite `#active`
+/// key.
+///
+/// The response carries the 4,732-byte signature field. It has no
+/// production caller: the production response is the Ed25519
+/// `ScpIdResponse` until SCP-406 moves its call sites.
 ///
 /// # Errors
 ///
 /// [`ContextError::CryptoFailed`] when `did` is empty, the challenge has
 /// expired or names another protocol, the preimage cannot be built, or the
-/// signer is not P-256; [`ContextError::Custody`] when custody refuses or
-/// does not answer within the budget.
-pub async fn scpid_sign_p256(
+/// signer fails; [`ContextError::Custody`] when custody refuses or does not
+/// answer within the budget.
+pub async fn scpid_sign(
     did: &str,
     challenge: &ScpIdChallenge,
-    signer: &CommandSigner,
-) -> Result<ScpIdResponse, ContextError> {
-    let failed = |e: scp_runtime_types::identity::scpid::ScpIdError| {
-        ContextError::CryptoFailed(e.to_string())
-    };
-    let signed_at = scpid_signing_time(did, challenge).map_err(failed)?;
-    let digest = scpid_response_digest(
+    signer: &CompositeCommandSigner,
+) -> Result<CompositeScpIdResponse, ContextError> {
+    let signed_at = scpid_signing_time(did, challenge)
+        .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+    let preimage = scpid_response_digest(&ScpIdResponseFields {
         did,
-        SigningKeyId::Active,
-        &challenge.nonce,
-        &challenge.audience,
+        signing_key_id: SigningKeyId::Active,
+        nonce: &challenge.nonce,
+        audience: &challenge.audience,
         signed_at,
-    )
-    .map_err(failed)?;
-    Ok(ScpIdResponse {
+    })
+    .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+    Ok(CompositeScpIdResponse {
         protocol: SCPID_PROTOCOL_VERSION.to_owned(),
         did: did.to_owned(),
         signing_key_id: SigningKeyId::Active,
         nonce: challenge.nonce,
         audience: challenge.audience.clone(),
         signed_at,
-        signature: signer.sign_bounded_p256(&digest).await?,
+        signature: signer.sign_bounded(&preimage).await?,
     })
 }
 

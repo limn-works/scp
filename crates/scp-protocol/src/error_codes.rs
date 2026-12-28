@@ -208,9 +208,7 @@ pub const fn tree_key_error_code(e: &TreeKeyError) -> &'static str {
         | TreeKeyError::LeafKeyHashMismatch
         | TreeKeyError::LeafKeyInvalid
         | TreeKeyError::LeafSignatureInvalid
-        | TreeKeyError::ActiveSignaturePending
         | TreeKeyError::NotActive
-        | TreeKeyError::ActiveKeyInvalid
         | TreeKeyError::SignatureInvalid
         | TreeKeyError::EpochMismatch { .. }
         | TreeKeyError::PreimageUnencodable
@@ -364,7 +362,6 @@ mod tests {
             TreeKeyError::SignerMismatch,
             TreeKeyError::LeafKeyHashMismatch,
             TreeKeyError::NotActive,
-            TreeKeyError::ActiveKeyInvalid,
             TreeKeyError::SignatureInvalid,
             TreeKeyError::PreimageUnencodable,
             TreeKeyError::ContextMismatch,

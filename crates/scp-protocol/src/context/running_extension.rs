@@ -19,27 +19,23 @@
 use std::fmt;
 
 use scp_did::Identifier;
-use serde::de::{self, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::genesis::{GenesisRecordError, OperatorSet, operator_set_hash};
 use super::group_context_extension::{
     MAX_TTL_SECS, ScpContextBindingError, check_creation_timestamp_range, check_parent_structure,
 };
-use super::host_assignment::{AssignmentInForce, CompressedPoint};
+use super::host_assignment::AssignmentInForce;
 use super::nesting::ContextId;
 use super::refusal_reason::RefusalReason;
 
 /// The `context_leaf_key` member: what names the context leaf's attesting
 /// host key (§5.16.3 "Group context fields").
 ///
-/// §5.16.3 makes it the 32-byte `key_id` of that host key
-/// (`09-security-model.md` §9.5). The code still holds host keys in their
-/// P-256 form, as spec 25 prints them until the code changes, so the member
-/// is the 33-byte compressed point. One alias, so the change to the key id
-/// changes one type.
-// Stub — see PQ-015
-pub type ContextLeafKey = CompressedPoint;
+/// It is the 32-byte `key_id` of that host key (§5.16.3,
+/// `09-security-model.md` §9.5), the `host_key_id` of the host assignment
+/// that lists it.
+pub type ContextLeafKey = [u8; 32];
 
 /// The largest `binding_epoch` or `governance_epoch` an extension may carry.
 ///
@@ -65,10 +61,9 @@ pub struct ScpContextExtension {
     pub genesis_hash: [u8; 32],
     /// The context leaf's leaf index (§5.16.3).
     pub context_leaf_index: u32,
-    /// The context leaf's attesting host key (§5.16.3) in its P-256 form,
-    /// written as 66 lowercase hexadecimal characters; PQ-015 makes it the
-    /// key's 32-byte `key_id`.
-    #[serde(with = "context_leaf_key_hex")]
+    /// The `key_id` of the context leaf's attesting host key (§5.16.3),
+    /// written as 64 lowercase hexadecimal characters.
+    #[serde(with = "crate::serde_util::lower_hex_32")]
     pub context_leaf_key: ContextLeafKey,
     /// The join-time key's hash (§5.16.7, "Join-time key").
     #[serde(with = "crate::serde_util::lower_hex_32")]
@@ -269,51 +264,6 @@ fn required_option_u64<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u64>, D::Error> {
     Option::<u64>::deserialize(deserializer)
-}
-
-/// A [`ContextLeafKey`] as a JSON string of 66 lowercase hexadecimal
-/// characters, read only from that form and only when the bytes are a
-/// compressed P-256 point.
-mod context_leaf_key_hex {
-    use super::{ContextLeafKey, Deserializer, Serializer, Visitor, de, fmt};
-
-    /// The length of the hexadecimal form of 33 bytes.
-    const HEX_LEN: usize = 66;
-
-    pub(super) fn serialize<S: Serializer>(
-        key: &ContextLeafKey,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex::encode(key.as_bytes()))
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<ContextLeafKey, D::Error> {
-        deserializer.deserialize_str(LowerHexPoint)
-    }
-
-    struct LowerHexPoint;
-
-    impl Visitor<'_> for LowerHexPoint {
-        type Value = ContextLeafKey;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("66 lowercase hexadecimal characters of a compressed P-256 point")
-        }
-
-        fn visit_str<E: de::Error>(self, text: &str) -> Result<ContextLeafKey, E> {
-            if text.len() != HEX_LEN {
-                return Err(E::invalid_length(text.len(), &self));
-            }
-            if !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-                return Err(E::invalid_value(de::Unexpected::Str(text), &self));
-            }
-            let mut bytes = [0u8; 33];
-            hex::decode_to_slice(text, &mut bytes).map_err(E::custom)?;
-            ContextLeafKey::new(bytes).map_err(E::custom)
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

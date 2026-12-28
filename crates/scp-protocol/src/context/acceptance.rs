@@ -6,7 +6,8 @@
 //! operator set in force sign it, and each counted signature meets three
 //! conditions:
 //!
-//! 1. it verifies under its named host key;
+//! 1. it verifies under its named host key, which the member takes from
+//!    the operator's key state by its `host_key_id`;
 //! 2. that host key is the one its operator's signer assignment names, and
 //!    it is `Current` in a host role at the latest state the member adopted
 //!    for that operator;
@@ -35,11 +36,13 @@
 
 use std::time::SystemTime;
 
-use scp_crypto::p256::verify_prehash_strict;
 use scp_did::Identifier;
 use scp_kel::{ChainView, ResolvedState};
 
-use super::chain::{HostKeyStanding, ReceivedRecordSig, SignedRecord, SignerRule, signer_digest};
+use super::chain::{
+    HostKeyStanding, ReceivedRecordSig, SignedRecord, SignerRule, signer_digest,
+    verify_record_signature,
+};
 use super::first_seen::{FirstSeenMark, FirstSeenSet};
 use super::genesis::OperatorSet;
 use super::host_assignment::{AssignmentInForce, CurrentAssignment};
@@ -168,7 +171,7 @@ pub struct AcceptedRecord {
     record_digest: [u8; 32],
     genesis_hash: [u8; 32],
     counted: Vec<Identifier>,
-    signers: Vec<(Identifier, [u8; 33])>,
+    signers: Vec<(Identifier, [u8; 32])>,
     marks: Vec<FirstSeenMark>,
 }
 
@@ -191,10 +194,10 @@ impl AcceptedRecord {
         &self.counted
     }
 
-    /// The (`operator`, `host_key`) signers of the counted signatures, in
-    /// ascending byte order of operators.
+    /// The (`operator`, `host_key_id`) signers of the counted signatures,
+    /// in ascending byte order of operators.
     #[must_use]
-    pub fn counted_signers(&self) -> &[(Identifier, [u8; 33])] {
+    pub fn counted_signers(&self) -> &[(Identifier, [u8; 32])] {
         &self.signers
     }
 
@@ -211,11 +214,12 @@ impl AcceptedRecord {
 /// One signer assignment as the check reads it.
 struct Signer {
     operator: Identifier,
-    host_key: [u8; 33],
+    host_key_id: [u8; 32],
 }
 
 /// Checks the pairing of `signers` with `rule`, the context of each, and
-/// one signer per operator, and returns each signer's (operator, host key).
+/// one signer per operator, and returns each signer's (operator,
+/// `host_key_id`).
 fn signers_of(
     signers: SignerAssignments<'_>,
     rule: SignerRule<'_>,
@@ -239,7 +243,7 @@ fn signers_of(
                 if in_force.position() == position {
                     Ok(Signer {
                         operator: *in_force.operator(),
-                        host_key: *in_force.host_key(),
+                        host_key_id: *in_force.host_key_id(),
                     })
                 } else {
                     Err(AcceptanceError::PositionMismatch)
@@ -254,7 +258,7 @@ fn signers_of(
                 }) {
                     Ok(Signer {
                         operator: *current.operator(),
-                        host_key: *current.host_key(),
+                        host_key_id: *current.host_key_id(),
                     })
                 } else {
                     Err(AcceptanceError::NotCarried)
@@ -278,9 +282,12 @@ fn signers_of(
 }
 
 /// Whether `sig` meets §5.16.5's three conditions for its operator, read
-/// from that operator's own key state only: `host_key` is the host key the
-/// operator's signer assignment names, and `last_head` the key-state head of
-/// the last record accepted from that operator, where condition 3 binds.
+/// from that operator's own key state only: `host_key_id` is the `key_id` of
+/// the host key the operator's signer assignment names, and `last_head` the
+/// key-state head of the last record accepted from that operator, where
+/// condition 3 binds. The key the signature verifies under is the one the
+/// operator's state installs in the `Host` role for that `key_id`, and a key
+/// whose `key_id` differs is refused.
 ///
 /// Live acceptance and `09-security-model.md` §9.6.3 step 2, over a chain a
 /// party resolved or a chain a node retains, all count here, each over a
@@ -288,17 +295,17 @@ fn signers_of(
 pub(crate) fn counts<S: ChainView + ?Sized>(
     sig: &ReceivedRecordSig,
     record_digest: &[u8; 32],
-    host_key: &[u8; 33],
+    host_key_id: &[u8; 32],
     fresh: &FreshState<'_, S>,
     last_head: Option<&[u8; 32]>,
 ) -> bool {
     let state = fresh.state();
     // Condition 2: the signer assignment names the host key, and the
     // operator's own state lists it `Current` in a host role.
-    if sig.host_key != *host_key {
+    if sig.host_key_id != *host_key_id {
         return false;
     }
-    let Ok(entry) = current_host(fresh, &sig.operator, &sig.host_key) else {
+    let Ok(entry) = current_host(fresh, &sig.operator, &sig.host_key_id) else {
         return false;
     };
     // Condition 3: the head is on the operator's log, at or after the last
@@ -312,15 +319,14 @@ pub(crate) fn counts<S: ChainView + ?Sized>(
             _ => return false,
         }
     }
-    // Condition 1: the signature verifies under the host key in low-S form.
-    verify_prehash_strict(
+    // Condition 1: the signature verifies under the host key, whose
+    // `key_id` is the one the signature names.
+    verify_record_signature(
         &entry.key,
-        &signer_digest(
-            record_digest,
-            &sig.operator,
-            &sig.host_key,
-            &sig.key_state_head,
-        ),
+        record_digest,
+        &sig.operator,
+        &sig.host_key_id,
+        &sig.key_state_head,
         &sig.signature,
     )
     .is_ok()
@@ -368,7 +374,7 @@ pub fn accept_live(
         }
     }
     let record_digest = record.record_digest();
-    let mut counted: Vec<(Identifier, [u8; 33])> = Vec::new();
+    let mut counted: Vec<(Identifier, [u8; 32])> = Vec::new();
     let mut marks: Vec<FirstSeenMark> = Vec::new();
     for sig in sigs {
         if counted
@@ -399,17 +405,17 @@ pub fn accept_live(
         if counts(
             sig,
             &record_digest,
-            &signer.host_key,
+            &signer.host_key_id,
             &fresh,
             last_head.map(|head| &head.key_state_head),
         ) {
-            counted.push((sig.operator, sig.host_key));
+            counted.push((sig.operator, sig.host_key_id));
             // `counts` verified the signature under a host key the
             // operator's fresh state lists `Current`.
             marks.push(FirstSeenMark::verified(signer_digest(
                 &record_digest,
                 &sig.operator,
-                &sig.host_key,
+                &sig.host_key_id,
                 &sig.key_state_head,
             )));
         }
@@ -533,7 +539,7 @@ fn accept_anchored(
         }
     }
     let record_digest = record.record_digest();
-    let mut counted: Vec<(Identifier, [u8; 33])> = Vec::new();
+    let mut counted: Vec<(Identifier, [u8; 32])> = Vec::new();
     let mut marks: Vec<FirstSeenMark> = Vec::new();
     for sig in sigs {
         if counted
@@ -541,7 +547,7 @@ fn accept_anchored(
             .any(|(operator, _)| *operator == sig.operator)
             || !input.operator_set.operators().contains(&sig.operator)
             || !input.in_force.iter().any(|in_force| {
-                *in_force.operator() == sig.operator && *in_force.host_key() == sig.host_key
+                *in_force.operator() == sig.operator && *in_force.host_key_id() == sig.host_key_id
             })
         {
             continue;
@@ -557,7 +563,7 @@ fn accept_anchored(
         {
             continue;
         }
-        counted.push((sig.operator, sig.host_key));
+        counted.push((sig.operator, sig.host_key_id));
         marks.extend(verified.first_seen_mark());
     }
     counted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));

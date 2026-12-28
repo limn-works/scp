@@ -609,12 +609,11 @@ fn remove_commit_is_rejected_fail_closed_without_skew() {
     let base = SystemClock.now_secs();
     let alice_cred = ScpCredential::new(ALICE_DID.to_owned(), None, SigningKeyId::Active)
         .expect("alice credential");
-    let mut alice_group = create_group(
-        &alice_cred,
-        &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
-        &SystemClock,
-    )
-    .expect("Alice's raw MLS group");
+    let (alice_wrapping_public, _alice_wrapping_key) =
+        scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+            .expect("Alice's wrapping key");
+    let mut alice_group = create_group(&alice_cred, &alice_wrapping_public, &SystemClock)
+        .expect("Alice's raw MLS group");
 
     let relay = Relay::new();
     let mut bob = relay.new_party(BOB_DID, BOB_OFFSET);
@@ -650,9 +649,10 @@ fn remove_commit_is_rejected_fail_closed_without_skew() {
     // is rejected pre-merge (ADR-057 sender-key distribution INVARIANT 3) before it
     // can reach the remove scenario.
     let (carol_wrapping_public, _carol_wrapping_secret) =
-        scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
+        scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+            .expect("Carol's wrapping key");
     let (carol_bundle, _carol_signer, _carol_provider): (_, LeafSigner, _) =
-        generate_key_package(&carol_cred, carol_wrapping_public.as_bytes(), &SystemClock)
+        generate_key_package(&carol_cred, &carol_wrapping_public, &SystemClock)
             .expect("carol key package");
     let carol_kp_in = scp_mls::wire::parse_key_package_in(
         &carol_bundle

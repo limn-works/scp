@@ -99,6 +99,10 @@ pub mod lifetime;
 pub mod provider;
 pub mod ratchet;
 pub mod snapshot;
+#[cfg(test)]
+mod test_signing;
+#[cfg(test)]
+mod test_wrapping;
 pub mod tree_install;
 pub mod wire;
 pub mod wrapping_extension;
@@ -133,6 +137,7 @@ pub use keypackage_attestation::{
 };
 pub use leaf_attestation::{
     LeafAttestation, LeafAttestationDecodeError, LeafAttestationField, LeafSignatureInvalid,
+    UnsignedLeafAttestation,
 };
 pub use leaf_checks::{
     AddSite, LeafCheck, LeafCheckError, LeafCheckSite, SenderFreshnessError, check_attested_leaf,
@@ -169,9 +174,9 @@ pub use tree_install::{
     TreeInstall, TreeInstallError, TreeInstallOutcome, TreeInstallRefusal, held_tips, install_tree,
 };
 pub use wrapping_extension::{
-    SCP_WRAPPING_KEY_EXTENSION_TYPE, extract_member_wrapping_key, extract_own_wrapping_key,
-    extract_wrapping_key, find_leaf_index_by_did, leaf_node_params_with_wrapping_key,
-    make_wrapping_key_extension,
+    SCP_WRAPPING_KEY_EXTENSION_TYPE, WRAPPING_KEY_SIZE, decode_wrapping_key,
+    extract_member_wrapping_key, extract_own_wrapping_key, extract_wrapping_key,
+    find_leaf_index_by_did, leaf_node_params_with_wrapping_key, make_wrapping_key_extension,
 };
 
 // The in-memory MLS provider holds all key material in process memory,

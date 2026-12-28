@@ -13,9 +13,9 @@
 //! `id_lo` is the identifier lower under unsigned byte comparison, and its
 //! whole block comes first. A party's root set is its key state's `Current`
 //! `RootMember` entries in the key state's own list order, and its `#active`
-//! key is the key state's one `Current` `Active` entry. Every key is a raw
-//! 33-byte SEC1 compressed point and carries no length prefix; the root-set
-//! count follows §9.5.1's repeated-field rule. `25-test-vectors.md` §25.9
+//! key is the key state's one `Current` `Active` entry. Every key is written
+//! as its 32-byte `key_id` (§9.5) with no length prefix; the root-set count
+//! follows §9.5.1's repeated-field rule. `25-test-vectors.md` §25.9
 //! Vectors 20 and 38 pin the bytes.
 //!
 //! Each party is a [`ReplayedState`]: the key state its validated key event
@@ -53,8 +53,8 @@ pub struct SameIdentifier {
 struct PartyBlock<'a> {
     identifier: Identifier,
     root_count: u32,
-    root_members: Vec<&'a [u8; 33]>,
-    active: &'a [u8; 33],
+    root_members: Vec<&'a [u8; 32]>,
+    active: [u8; 32],
 }
 
 impl<'a> PartyBlock<'a> {
@@ -64,7 +64,7 @@ impl<'a> PartyBlock<'a> {
             identifier: state.identifier(),
             root_count: state.root_count(),
             root_members: state.root_members().collect(),
-            active: state.active_key(),
+            active: *state.active_key().key_id().as_bytes(),
         }
     }
 
@@ -128,7 +128,6 @@ pub fn compute_key_continuity_fingerprint(
 
 #[cfg(test)]
 mod tests {
-    use scp_crypto::p256::{P256SecretKey, SeedLabel};
     use scp_did::{
         CustodyType, EntryRole, FixedCommitment, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole,
         KeyState, StandingCommitment,
@@ -165,24 +164,24 @@ mod tests {
         (identifier, key_state): (&Identifier, &'a KeyState),
     ) -> Result<PartyBlock<'a>, KeyStateFault> {
         let identifier = *identifier;
-        let root_members: Vec<&[u8; 33]> = key_state
+        let root_members: Vec<&[u8; 32]> = key_state
             .keys
             .iter()
             .filter(|entry| {
                 entry.role == EntryRole::RootMember && entry.condition == KeyCondition::Current
             })
-            .map(|entry| &entry.key)
+            .map(|entry| &entry.key_id)
             .collect();
-        let active: Vec<&[u8; 33]> = key_state
+        let active: Vec<&[u8; 32]> = key_state
             .keys
             .iter()
             .filter(|entry| {
                 entry.role == EntryRole::Active && entry.condition == KeyCondition::Current
             })
-            .map(|entry| &entry.key)
+            .map(|entry| &entry.key_id)
             .collect();
         let active = match active.as_slice() {
-            [key] => *key,
+            [key] => **key,
             [] => return Err(KeyStateFault::NoActiveKey { identifier }),
             many => {
                 return Err(KeyStateFault::MultipleActiveKeys {
@@ -225,20 +224,21 @@ mod tests {
     const ID_LOW: Identifier = Identifier::from_bytes([0x10; 32]);
     const ID_HIGH: Identifier = Identifier::from_bytes([0xe0; 32]);
 
-    const fn point(tag: u8) -> [u8; 33] {
-        let mut key = [tag; 33];
-        key[0] = 0x02;
-        key
+    /// The `key_id` `[tag; 32]`, which the construction writes as it is.
+    const fn point(tag: u8) -> [u8; 32] {
+        [tag; 32]
     }
 
-    fn entry(key: [u8; 33], role: EntryRole, condition: KeyCondition) -> KeyEntry {
+    /// An entry naming `key_id`; the construction reads no public key.
+    fn entry(key_id: [u8; 32], role: EntryRole, condition: KeyCondition) -> KeyEntry {
         KeyEntry {
-            key,
+            key_id,
+            public_key: None,
             role,
             condition,
             compromised_from: 0,
             custody_type: CustodyType::Software,
-            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+            key_algorithm: KeyAlgorithm::MlDsa87EcdsaP384Sha512,
         }
     }
 
@@ -257,7 +257,7 @@ mod tests {
 
     /// A key state with the given `Current` root members and `Current`
     /// `#active` key.
-    fn current(root: &[[u8; 33]], active: [u8; 33]) -> KeyState {
+    fn current(root: &[[u8; 32]], active: [u8; 32]) -> KeyState {
         let mut keys: Vec<KeyEntry> = root
             .iter()
             .map(|&key| entry(key, EntryRole::RootMember, KeyCondition::Current))
@@ -268,7 +268,7 @@ mod tests {
 
     /// One party's block as the preimage writes it: identifier, root members,
     /// `#active` key.
-    type Block<'a> = (&'a Identifier, &'a [[u8; 33]], [u8; 33]);
+    type Block<'a> = (&'a Identifier, &'a [[u8; 32]], [u8; 32]);
 
     fn expected(blocks: [Block<'_>; 2]) -> [u8; 32] {
         let mut preimage = KEY_CONTINUITY_SEPARATOR.to_vec();
@@ -403,45 +403,45 @@ mod tests {
         Identifier::from_bytes(Sha256::digest(format!("SCP test vector identifier {role}")).into())
     }
 
-    fn vector_key(seed: u8) -> [u8; 33] {
-        P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[seed; 32])
-            .public_key()
-            .to_compressed()
+    /// The `key_id` of spec 25's composite key for `seed`: the key the seed
+    /// `[seed; 32]` derives (§9.5).
+    fn vector_key(seed: u8) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+        Ok(
+            *scp_crypto::seed::CompositeSeed::from_bytes(&zeroize::Zeroizing::new([seed; 32]))?
+                .signing_key()?
+                .public_key()
+                .key_id()
+                .as_bytes(),
+        )
     }
 
-    /// §25.9 Vector 20's printed preimage (259 bytes).
-    const VECTOR_20_PREIMAGE: &str = concat!(
-        "5343502d4b45592d434f4e54494e554954592d56313abcdcea594dbb12037950",
-        "ee2d0f356300ea8e37d9dfb01b87c6249033e871095e0000000202542c432f5a",
-        "8f756764e2f18c8125e5338e61ba1540057f8c6ee666b07c7aa8d102b945d8e0",
-        "97faded7a70e6c18134caf2a9521bc2b05af0becdf99adc9212789d002e264c9",
-        "3973b59b7699221aff574dcde04a79347335c4f9c4a643c7525cd9b975f30cba",
-        "f928e7bd22a3d2f4aecf6573120a0cdddd8600aa685f61e7f72c78e856000000",
-        "0102c4ed969c4a9e294576355bbeb14270e54b51bf6f00b6d1b587676fd0865e",
-        "e8a8027a3f3aad1b66ab82d3d67a2e3af15f89f304c4b6369accc5715dda72d2",
-        "800512",
-    );
-
-    /// §25.9 Vector 20's fingerprint, and Vector 38's.
-    const VECTOR_20_FINGERPRINT: &str =
-        "c6cdaa8eeb6d04798e308ee0f7c1ecdc29874f8f4411c7c9df921539ad975466";
-
-    /// §25.9 Vectors 20 and 38. Party A's two-member root set at threshold 1
-    /// fails a count read from the threshold, and the printed preimage hashes
-    /// to the printed fingerprint, so the construction's bytes are the
-    /// spec's.
+    /// §25.9 Vectors 20 and 38: party A's two-member root set at threshold 1
+    /// fails a count read from the threshold. The preimage is 254 bytes, the
+    /// separator and two blocks of `key_id`s laid out as §9.11 states, and
+    /// the fingerprint is the same in either argument order.
     #[test]
     fn vectors_20_and_38() -> Result<(), Box<dyn std::error::Error>> {
         let id_a = fixture_identifier("A");
         let id_b = fixture_identifier("B");
-        let state_a = current(&[vector_key(0x41), vector_key(0x42)], vector_key(0x43));
-        let state_b = current(&[vector_key(0x44)], vector_key(0x45));
-        let want: [u8; 32] = hex::decode(VECTOR_20_FINGERPRINT)?
-            .try_into()
-            .map_err(|_| "32 bytes")?;
-        let preimage = hex::decode(VECTOR_20_PREIMAGE)?;
-        assert_eq!(preimage.len(), 259);
-        assert_eq!(<[u8; 32]>::from(Sha256::digest(&preimage)), want);
+        let (a1, a2, a_active) = (vector_key(0x41)?, vector_key(0x42)?, vector_key(0x43)?);
+        let (b1, b_active) = (vector_key(0x44)?, vector_key(0x45)?);
+        let state_a = current(&[a1, a2], a_active);
+        let state_b = current(&[b1], b_active);
+        let [lower, higher]: [Block<'_>; 2] = if id_a < id_b {
+            [(&id_a, &[a1, a2], a_active), (&id_b, &[b1], b_active)]
+        } else {
+            [(&id_b, &[b1], b_active), (&id_a, &[a1, a2], a_active)]
+        };
+        let want = expected([lower, higher]);
+        assert_eq!(
+            hex::encode(want),
+            "aed70a7c52cfb5b4990611dd4bac2959c551dec5a5a184d764534a4c76faced0",
+            "the fingerprint spec 25 prints"
+        );
+        assert_eq!(
+            KEY_CONTINUITY_SEPARATOR.len() + (32 + 4 + 2 * 32 + 32) + (32 + 4 + 32 + 32),
+            254
+        );
         assert_eq!(
             fingerprint_of((&id_a, &state_a), (&id_b, &state_b)),
             Ok(want)
@@ -462,7 +462,7 @@ mod tests {
 
         use super::super::{SameIdentifier, compute_key_continuity_fingerprint};
         use super::fingerprint_of;
-        use crate::test_kel::{incept, point};
+        use crate::test_kel::{incept, key, key_id};
 
         type Error = Box<dyn std::error::Error>;
 
@@ -493,18 +493,19 @@ mod tests {
             assert_eq!(after.head_sequence(), 1);
             // The rotation supersedes the old `#active` key and leaves the
             // new one the state's one `Current` `#active` key (R8).
+            let old_id = key_id(0x52)?;
             let old = after
                 .key_state()
                 .keys
                 .iter()
-                .find(|entry| entry.key == point(0x52))
+                .find(|entry| entry.key_id == old_id)
                 .ok_or("the old #active key is listed after the rotation")?;
             assert_eq!(
                 (old.role, old.condition),
                 (EntryRole::Active, KeyCondition::Superseded)
             );
-            assert_eq!(before.active_key(), &point(0x52));
-            assert_eq!(after.active_key(), &point(0x54));
+            assert_eq!(before.active_key(), &key(0x52)?.public_key());
+            assert_eq!(after.active_key(), &key(0x54)?.public_key());
             let before_fp = compute_key_continuity_fingerprint(&before, &bob)?;
             let after_fp = compute_key_continuity_fingerprint(&after, &bob)?;
             assert_ne!(before_fp, after_fp);

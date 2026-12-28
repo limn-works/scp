@@ -1,6 +1,8 @@
 //! In-memory [`NextSetCustody`] for tests (SCP-345).
 //!
-//! Holds P-256 next-set keys in a `HashMap` keyed by an opaque
+//! Holds next-set keys as their SLH-DSA-SHA2-192s seeds
+//! (`09-security-model.md` §9.5, "Keys from seeds") in a `HashMap` keyed by
+//! an opaque
 //! [`NextSetKeyHandle`], with no state shared with
 //! [`InMemoryKeyCustody`](crate::testing::InMemoryKeyCustody) or
 //! [`InMemoryPreRotationCustody`](crate::testing::InMemoryPreRotationCustody).
@@ -21,7 +23,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use scp_crypto::p256::P256SecretKey;
+use scp_crypto::SignatureContext;
+use scp_crypto::seed::RecoverySeed;
+use scp_crypto::slh_dsa::SlhDsaPublicKey;
 use scp_kel::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, ProbeSignature,
     SigningChange,
@@ -30,14 +34,20 @@ use tokio::sync::Mutex;
 
 use crate::traits::{
     BackupArtifact, BackupRequest, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
-    PreRotationCustodyKind, RestoreMaterial, RestorePurpose, generate_p256_os_rng,
-    sign_key_event_digest,
+    PreRotationCustodyKind, RestoreMaterial, RestorePurpose, sign_recovery_key_event,
 };
 
-/// In-memory [`NextSetCustody`] for tests: software P-256 keys, raw-arm
-/// signatures, [`PreRotationCustodyKind::InMemory`].
+/// One next-set key: its seed and the public key the seed derives, kept so a
+/// reveal derives no key.
+struct HeldKey {
+    seed: RecoverySeed,
+    public: SlhDsaPublicKey,
+}
+
+/// In-memory [`NextSetCustody`] for tests: software SLH-DSA-SHA2-192s keys,
+/// [`PreRotationCustodyKind::InMemory`].
 pub struct InMemoryNextSetCustody {
-    keys: Mutex<HashMap<u64, P256SecretKey>>,
+    keys: Mutex<HashMap<u64, HeldKey>>,
     next_id: AtomicU64,
     /// Drawn at construction, because the custody keeps no durable store
     /// (`09-security-model.md` §9.7.4.1, "Handles and the custody id").
@@ -74,65 +84,74 @@ impl InMemoryNextSetCustody {
         }
     }
 
-    /// Signs `digest` with the key under `member`, giving the raw form.
-    async fn sign_digest(
+    /// Signs `message` under `context` with the key under `member`.
+    async fn sign_message(
         &self,
         member: &NextSetKeyHandle,
-        digest: &[u8; 32],
-    ) -> Result<[u8; 64], KeyEventSignError> {
+        message: &[u8],
+        context: SignatureContext,
+    ) -> Result<scp_crypto::slh_dsa::SlhDsaSignature, KeyEventSignError> {
         // One statement, so the guard drops as soon as the signature exists.
         let signed = self
             .keys
             .lock()
             .await
             .get(&member.id())
-            .map(|key| sign_key_event_digest(key, digest));
-        Ok(signed.ok_or(KeyEventSignError::MemberNotFound)??)
+            .map(|key| sign_recovery_key_event(&key.seed, message, context));
+        signed.ok_or(KeyEventSignError::MemberNotFound)?
     }
 }
 
 impl KeyEventSigner for InMemoryNextSetCustody {
     type Member = NextSetKeyHandle;
 
-    /// Signs the change's digest `D` (the raw arm).
+    /// Signs the change's signed preimage under `context`, which must be
+    /// `SignatureContext::Recovery` (§9.5 "Recovery signature").
     async fn sign_change(
         &self,
         member: &NextSetKeyHandle,
         change: &SigningChange,
+        context: SignatureContext,
     ) -> Result<IndexedSignature, KeyEventSignError> {
-        let signature = self.sign_digest(member, &change.digest()).await?;
-        Ok(IndexedSignature::Raw { signature })
+        let signature = self
+            .sign_message(member, change.signed_preimage(), context)
+            .await?;
+        Ok(IndexedSignature::SlhDsa(signature))
     }
 
-    /// Signs the probe's raw digest (§9.7.4.1 item 5, step d).
+    /// Signs the probe's message under `SignatureContext::Recovery`
+    /// (§9.7.4.1 item 5, step d).
     async fn sign_probe(
         &self,
         member: &NextSetKeyHandle,
         probe: &CustodyProbe,
     ) -> Result<ProbeSignature, KeyEventSignError> {
-        let signature = self.sign_digest(member, &probe.raw_digest()).await?;
-        Ok(ProbeSignature::raw(signature))
+        let signature = self
+            .sign_message(member, &probe.message(), SignatureContext::Recovery)
+            .await?;
+        Ok(ProbeSignature::slh_dsa(&signature))
     }
 }
 
 impl NextSetCustody for InMemoryNextSetCustody {
     async fn generate(&self) -> Result<NextSetKeyHandle, NextSetCustodyError> {
-        let key =
-            generate_p256_os_rng().map_err(|e| NextSetCustodyError::Unavailable(e.to_string()))?;
+        let seed = RecoverySeed::generate()
+            .map_err(|e| NextSetCustodyError::Unavailable(e.to_string()))?;
+        let public = seed.signing_key().public_key();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.keys.lock().await.insert(id, key);
+        self.keys.lock().await.insert(id, HeldKey { seed, public });
         Ok(NextSetKeyHandle::new(id))
     }
 
     async fn reveal_public_key(
         &self,
         handle: &NextSetKeyHandle,
-    ) -> Result<[u8; 33], NextSetCustodyError> {
+    ) -> Result<SlhDsaPublicKey, NextSetCustodyError> {
         self.keys
             .lock()
             .await
             .get(&handle.id())
-            .map(|key| key.public_key().to_compressed())
+            .map(|key| key.public)
             .ok_or(NextSetCustodyError::HandleNotFound)
     }
 

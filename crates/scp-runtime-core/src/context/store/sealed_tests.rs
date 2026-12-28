@@ -42,10 +42,9 @@ fn random_key() -> (StorageKey, [u8; 32]) {
 }
 
 fn random_wrap() -> StoredWrap {
-    StoredWrap {
-        enc: random_bytes::<65>(),
-        ct: random_bytes::<48>(),
-    }
+    let mut bytes = Box::new([0u8; WRAP_LEN]);
+    OsRng.fill_bytes(bytes.as_mut_slice());
+    StoredWrap(bytes)
 }
 
 /// Opens the store at `path` as the parent module's open does, with the
@@ -103,7 +102,7 @@ fn fresh_store() -> Result<(Fixture, SealedStore), Box<dyn std::error::Error>> {
         SealedStore::create_file(&fence, &path)?,
         GENESIS,
         key,
-        wrap0,
+        &wrap0,
     )?;
     Ok((
         Fixture {
@@ -147,6 +146,35 @@ fn file_bytes(path: &Path) -> Vec<u8> {
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The length of one piece [`wrap_pieces_in`] looks for.
+const WRAP_PIECE: usize = 64;
+
+/// How many of `wrap`'s 64-byte pieces `haystack` holds, and how many there
+/// are. A 6,445-byte wrap passes one 4,096-byte page, so SQLite stores it on
+/// overflow pages, each beginning with a 4-byte pointer: the wrap is never
+/// one run of bytes in the file, and each page break splits at most one
+/// piece.
+fn wrap_pieces_in(haystack: &[u8], wrap: &StoredWrap) -> (usize, usize) {
+    let pieces: Vec<&[u8]> = wrap.as_bytes().chunks(WRAP_PIECE).collect();
+    let found = pieces
+        .iter()
+        .filter(|piece| contains(haystack, piece))
+        .count();
+    (found, pieces.len())
+}
+
+/// `haystack` holds `wrap`: every piece but those the at most three page
+/// breaks of a wrap's span split.
+fn holds_wrap(haystack: &[u8], wrap: &StoredWrap) -> bool {
+    let (found, total) = wrap_pieces_in(haystack, wrap);
+    found + 3 >= total
+}
+
+/// `haystack` holds no piece of `wrap`.
+fn holds_no_part_of(haystack: &[u8], wrap: &StoredWrap) -> bool {
+    wrap_pieces_in(haystack, wrap).0 == 0
 }
 
 /// A new storage key, a stand-in wrap of it, and the key's bytes.
@@ -218,7 +246,7 @@ fn object_id_is_keyed() -> TestResult {
     assert_ne!(hex::encode(&before), VECTOR_NAME_SHA256);
 
     let (new_key, new_wrap, _) = rotation();
-    store.rotate(new_key, new_wrap)?;
+    store.rotate(new_key, &new_wrap)?;
     let after = stored_id(&*store.conn.lock()?)?;
     assert_ne!(before, after, "a rotation re-keys every object id");
     assert_eq!(
@@ -545,7 +573,7 @@ fn rotate_reseals_every_row_then_deletes_old() -> TestResult {
     }
     store.put(ObjectKind::MlsState, "group", b"mls")?;
     let (new_key, wrap1, key1) = rotation();
-    let fresh = store.rotate(new_key, wrap1)?;
+    let fresh = store.rotate(new_key, &wrap1)?;
     assert_eq!(fresh.state_key_seq(), 1);
     assert_eq!(store.state_key_seq(), 1);
     assert_eq!(
@@ -599,7 +627,7 @@ fn rotate_reseals_every_row_then_deletes_old() -> TestResult {
 }
 
 /// After a rotation, neither the database, its write-ahead log nor its
-/// shared-memory file holds the old wrap's 65-byte `enc`.
+/// shared-memory file holds the old wrap's bytes.
 #[test]
 fn rotation_leaves_no_old_wrap_bytes() -> TestResult {
     let (fixture, mut store) = fresh_store()?;
@@ -607,18 +635,18 @@ fn rotation_leaves_no_old_wrap_bytes() -> TestResult {
         store.put(ObjectKind::Chain, &format!("entry/{i}"), &[0x11; 200])?;
     }
     assert!(
-        contains(&file_bytes(&fixture.path), &fixture.wrap0.enc),
+        holds_wrap(&file_bytes(&fixture.path), &fixture.wrap0),
         "control"
     );
     let (new_key, wrap1, _) = rotation();
-    store.rotate(new_key, wrap1)?;
+    store.rotate(new_key, &wrap1)?;
     let bytes = file_bytes(&fixture.path);
-    assert!(contains(&bytes, &wrap1.enc), "the new wrap is stored");
-    assert!(!contains(&bytes, &fixture.wrap0.enc), "old enc found");
+    assert!(holds_wrap(&bytes, &wrap1), "the new wrap is stored");
+    assert!(holds_no_part_of(&bytes, &fixture.wrap0), "old wrap found");
     drop(store);
     assert!(
-        !contains(&file_bytes(&fixture.path), &fixture.wrap0.enc),
-        "old enc found after close"
+        holds_no_part_of(&file_bytes(&fixture.path), &fixture.wrap0),
+        "old wrap found after close"
     );
     Ok(())
 }
@@ -669,7 +697,7 @@ fn write_bound_counts_rewrites_after_delete() -> TestResult {
     ));
     // A rotation starts a new count.
     let (new_key, new_wrap, _) = rotation();
-    store.rotate(new_key, new_wrap)?;
+    store.rotate(new_key, &new_wrap)?;
     store.put(ObjectKind::Chain, "entry/0", b"x")?;
     Ok(())
 }
@@ -738,37 +766,33 @@ fn name_length_boundary() -> TestResult {
 }
 
 /// Wrap lengths at their bounds, through the writer and the reader: a wrap
-/// row whose `enc` is 64 or 66 bytes or whose `ct` is 47 or 49 bytes is
-/// refused at open as `MalformedWrap` at its seq, and 65 and 48 open.
+/// row of 6,444 or 6,446 bytes is refused at open as `MalformedWrap` at its
+/// seq, and 6,445 opens.
 #[test]
 fn wrap_length_boundary() -> TestResult {
-    for (enc_len, ct_len) in [(64, 48), (65, 48), (66, 48), (65, 47), (65, 49)] {
+    for len in [WRAP_LEN - 1, WRAP_LEN, WRAP_LEN + 1] {
         let (fixture, store) = fresh_store()?;
         drop(store);
         let guarded = raw(&fixture.path)?;
         let conn = guarded.lock()?;
-        let (enc, ct): (Vec<u8>, Vec<u8>) = conn.query_row(
-            "SELECT enc, ct FROM wraps WHERE state_key_seq = 0",
+        let mut wrap: Vec<u8> = conn.query_row(
+            "SELECT wrap FROM wraps WHERE state_key_seq = 0",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )?;
-        let mut enc = enc;
-        let mut ct = ct;
-        enc.resize(enc_len, 0);
-        ct.resize(ct_len, 0);
+        wrap.resize(len, 0);
         conn.execute(
-            "UPDATE wraps SET enc = ?1, ct = ?2 WHERE state_key_seq = 0",
-            params![enc, ct],
+            "UPDATE wraps SET wrap = ?1 WHERE state_key_seq = 0",
+            params![wrap],
         )?;
         drop(conn);
         drop(guarded);
         let opened = SealedStore::open_file(&fixture.fence, &fixture.path);
-        let label = format!("enc {enc_len}, ct {ct_len}");
-        if (enc_len, ct_len) == (65, 48) {
+        let label = format!("wrap {len}");
+        if len == WRAP_LEN {
             let file = opened?;
             assert_eq!(file.state_key_seq, 0, "{label}");
-            assert_eq!(file.wrap.enc, fixture.wrap0.enc, "{label}");
-            assert_eq!(file.wrap.ct, fixture.wrap0.ct, "{label}");
+            assert_eq!(file.wrap, fixture.wrap0, "{label}");
         } else {
             assert!(
                 matches!(
@@ -835,7 +859,7 @@ fn rotate_cleanup_failure_keeps_new_seq() -> TestResult {
          BEGIN SELECT RAISE(ABORT, 'kept'); END;",
     )?;
     let (new_key, wrap1, key1) = rotation();
-    let result = store.rotate(new_key, wrap1);
+    let result = store.rotate(new_key, &wrap1);
     assert!(
         matches!(
             &result,
@@ -872,7 +896,7 @@ fn rotate_cleanup_failure_keeps_new_seq() -> TestResult {
         );
     }
     let (new_key, wrap2, _) = rotation();
-    assert_eq!(store.rotate(new_key, wrap2)?.state_key_seq(), 2);
+    assert_eq!(store.rotate(new_key, &wrap2)?.state_key_seq(), 2);
     assert_eq!(wraps_and_rows(&store, 1)?, (1, 0));
     Ok(())
 }
@@ -891,7 +915,7 @@ fn reseal_failure_commits_nothing() -> TestResult {
     let key_before = store.storage_key_bytes_for_test();
     let (new_key, wrap1, _) = rotation();
     assert!(matches!(
-        store.rotate(new_key, wrap1),
+        store.rotate(new_key, &wrap1),
         Err(ContextStoreError::Sqlite { .. })
     ));
     assert_eq!(store.state_key_seq(), 0);
@@ -914,23 +938,23 @@ fn planted_next_wrap_refuses_rotation() -> TestResult {
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
     let planted = random_wrap();
     store.conn.lock()?.execute(
-        "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (1, ?1, ?2)",
-        params![planted.enc.as_slice(), planted.ct.as_slice()],
+        "INSERT INTO wraps (state_key_seq, wrap) VALUES (1, ?1)",
+        params![planted.as_bytes()],
     )?;
     let (new_key, wrap1, _) = rotation();
     assert!(matches!(
-        store.rotate(new_key, wrap1),
+        store.rotate(new_key, &wrap1),
         Err(ContextStoreError::Sqlite { .. })
     ));
     assert_eq!(store.state_key_seq(), 0);
     let stored: Vec<u8> = store.conn.lock()?.query_row(
-        "SELECT enc FROM wraps WHERE state_key_seq = 1",
+        "SELECT wrap FROM wraps WHERE state_key_seq = 1",
         [],
         |row| row.get(0),
     )?;
     assert_eq!(
         stored,
-        planted.enc.to_vec(),
+        planted.as_bytes().to_vec(),
         "the planted wrap is unchanged"
     );
     assert_eq!(wraps_and_rows(&store, 1)?.1, 0);
@@ -1124,12 +1148,8 @@ fn store_at_seq(seq: u64) -> Result<(Fixture, SealedStore), Box<dyn std::error::
     let meta = store.sealed_meta(&store.keys, seq, 1)?;
     SealedStore::insert_row(&*store.conn.lock()?, seq, META_KIND, &meta)?;
     store.conn.lock()?.execute(
-        "INSERT INTO wraps (state_key_seq, enc, ct) VALUES (?1, ?2, ?3)",
-        params![
-            seq,
-            fixture.wrap0.enc.as_slice(),
-            fixture.wrap0.ct.as_slice()
-        ],
+        "INSERT INTO wraps (state_key_seq, wrap) VALUES (?1, ?2)",
+        params![seq, fixture.wrap0.as_bytes()],
     )?;
     Ok((fixture, store))
 }
@@ -1145,14 +1165,14 @@ fn state_key_seq_boundary() -> TestResult {
     let (fixture, mut store) = store_at_seq(top - 1)?;
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
     let (new_key, wrap_top, key_top) = rotation();
-    assert_eq!(store.rotate(new_key, wrap_top)?.state_key_seq(), top);
+    assert_eq!(store.rotate(new_key, &wrap_top)?.state_key_seq(), top);
     drop(store);
 
     let (asked, mut store) = reopen(&fixture.path, &[(wrap_top, key_top)])?;
     assert_eq!(asked, top);
     let (new_key, new_wrap, _) = rotation();
     assert!(matches!(
-        store.rotate(new_key, new_wrap),
+        store.rotate(new_key, &new_wrap),
         Err(ContextStoreError::Sqlite { .. })
     ));
     assert_eq!(store.state_key_seq(), top);
@@ -1178,7 +1198,7 @@ fn delete_then_rotate_keeps_other_names() -> TestResult {
     assert!(store.delete(ObjectKind::Chain, "entry/0")?);
     assert_eq!(store.list_names(ObjectKind::Chain, "entry/")?, ["entry/1"]);
     let (new_key, new_wrap, _) = rotation();
-    store.rotate(new_key, new_wrap)?;
+    store.rotate(new_key, &new_wrap)?;
     assert_eq!(
         store.get(ObjectKind::Chain, "entry/1")?.map(|v| v.to_vec()),
         Some(b"one".to_vec())
@@ -1213,7 +1233,7 @@ fn delete_prefix_after_rotate_reaches_disk() -> TestResult {
     let (fixture, mut store) = fresh_store()?;
     store.put(ObjectKind::Chain, "a/0", b"x")?;
     let (new_key, wrap1, key1) = rotation();
-    store.rotate(new_key, wrap1)?;
+    store.rotate(new_key, &wrap1)?;
     assert_eq!(store.delete_prefix(ObjectKind::Chain, "a/")?, 1);
     drop(store);
     let (_, store) = reopen(&fixture.path, &[(wrap1, key1)])?;
@@ -1274,7 +1294,7 @@ fn reseal_failure_mid_transaction_commits_nothing() -> TestResult {
     )?;
     let (new_key, new_wrap, _) = rotation();
     assert!(matches!(
-        store.rotate(new_key, new_wrap),
+        store.rotate(new_key, &new_wrap),
         Err(ContextStoreError::ObjectOpenFailed {
             state_key_seq: 0,
             ..
@@ -1323,19 +1343,16 @@ fn reopen_after_crash_leaves_no_old_wrap_bytes() -> TestResult {
     let crashed = fixture.path.with_file_name("crashed.db");
     copy_as_crashed(&fixture.path, &crashed)?;
     drop(store);
-    assert!(
-        contains(&file_bytes(&crashed), &fixture.wrap0.enc),
-        "control"
-    );
+    assert!(holds_wrap(&file_bytes(&crashed), &fixture.wrap0), "control");
 
     let (asked, store) = reopen(&crashed, &[(wrap1, key1)])?;
     assert_eq!((asked, store.state_key_seq()), (1, 1));
-    assert!(!contains(&file_bytes(&crashed), &fixture.wrap0.enc));
+    assert!(holds_no_part_of(&file_bytes(&crashed), &fixture.wrap0));
     Ok(())
 }
 
 /// A crash after a cleanup's delete committed and before its truncate leaves
-/// the old wrap's `enc` in the write-ahead log; the reopen truncates it, so
+/// the old wrap's bytes in the write-ahead log; the reopen truncates it, so
 /// no file holds it while the store runs.
 #[test]
 fn crash_between_delete_and_truncate_leaves_no_old_wrap_bytes() -> TestResult {
@@ -1353,14 +1370,11 @@ fn crash_between_delete_and_truncate_leaves_no_old_wrap_bytes() -> TestResult {
     let crashed = fixture.path.with_file_name("crashed.db");
     copy_as_crashed(&fixture.path, &crashed)?;
     drop(store);
-    assert!(
-        contains(&file_bytes(&crashed), &fixture.wrap0.enc),
-        "control"
-    );
+    assert!(holds_wrap(&file_bytes(&crashed), &fixture.wrap0), "control");
 
     let (asked, store) = reopen(&crashed, &[(wrap1, key1)])?;
     assert_eq!((asked, store.state_key_seq()), (1, 1));
-    assert!(!contains(&file_bytes(&crashed), &fixture.wrap0.enc));
+    assert!(holds_no_part_of(&file_bytes(&crashed), &fixture.wrap0));
     for i in 0..5 {
         assert!(
             store

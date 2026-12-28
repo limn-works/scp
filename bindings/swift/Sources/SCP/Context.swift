@@ -401,7 +401,7 @@ public actor Context {
     ///   the bundle's DIDs or context id are malformed; or
     ///   ``ScpError/Context(msg:code:)`` if the reservation id is malformed,
     ///   the context id already collides on this instance, or the spawn fails
-    ///   (an HPKE `enc` that is not a 65-byte uncompressed P-256 point,
+    ///   (an HPKE `enc` that is not a 1,665-byte MLKEM1024-P384 encapsulation,
     ///   bad/forged/duplicate/replayed bundle, non-encrypted context,
     ///   first-writer-wins collision, or fail-closed persist failure).
     public static func joinFromWelcome(

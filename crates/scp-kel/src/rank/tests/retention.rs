@@ -1,10 +1,10 @@
 //! R9's retention: identity by digest, extension in place, the held copy,
 //! both bounds, the eviction rule, persistence, and the holder that keeps
 //! its divergent suffixes under them (`09-security-model.md` §9.7.4.2 R9),
-//! over chains that fork from Vector 41.
+//! over chains that fork from the inception.
 //!
-//! The accepted basis is Vector 41 followed by owner 0's `KeyState`, so a
-//! suffix forking at Vector 41 ranks by its own first reveal: rank 1 for a
+//! The accepted basis is the inception followed by owner 0's `KeyState`, so a
+//! suffix forking at the inception ranks by its own first reveal: rank 1 for a
 //! rollover or a `{CoSigns}` recovery, rank 2 for a `{Lost}` recovery and
 //! rank 3 for none.
 
@@ -20,22 +20,20 @@ use super::super::{
     Admission, AdoptedBasis, BasisKind, ForkRank, PersistedSuffix, Rerank, RestoreError,
     RetentionBasis, RetentionError, RetentionSet,
 };
-use super::chain_support::{group, identifier_of, sign_inception, signed_of, vector};
-use super::fixtures::V41_PREIMAGE;
+use super::chain_support::{identifier_of, signed_of};
 use super::{
-    Branch, Error, Keys, Kind, TestResult, Wire, assertion_copies, chain_of, first_held,
-    key_state_on, v41_digest,
+    Branch, Copies, Error, Keys, Kind, TestResult, chain_of, copies, first_held, invalid_inception,
+    other_identifier,
 };
-use super::{rotated, v41};
 use crate::ValidatedChain;
 
-/// The accepted basis: Vector 41, then owner 0's `KeyState`.
+/// The accepted basis: the inception, then owner 0's `KeyState`.
 fn basis(keys: &mut Keys) -> Result<Branch, Error> {
     Branch::of(keys, &[Kind::KeyState], 0)
 }
 
-/// An accepted basis every rank-2 and rank-3 fork at Vector 41 loses to:
-/// Vector 41, then owner 0's root-signed rollover. No such fork is a tied
+/// An accepted basis every rank-2 and rank-3 fork at the inception loses to:
+/// the inception, then owner 0's root-signed rollover. No such fork is a tied
 /// head, so R9's tied-head rule leaves the rank rule and the tie-break
 /// alone to decide its eviction.
 fn beating_basis(keys: &mut Keys) -> Result<Branch, Error> {
@@ -79,7 +77,7 @@ fn retain(set: &mut RetentionSet, chain: &ValidatedChain) -> TestResult {
     }
 }
 
-/// The bytes the byte bound counts for a suffix forking at Vector 41.
+/// The bytes the byte bound counts for a suffix forking at the inception.
 fn suffix_bytes(branch: &Branch) -> u64 {
     branch.unit_lens.iter().skip(1).sum()
 }
@@ -223,8 +221,8 @@ fn refused_extension_leaves_the_prefix_held() -> TestResult {
 /// displaced accepted chain becomes a suffix. Persisting and restoring the
 /// moved set gives back the basis, every suffix and every moment.
 ///
-/// A is Vector 41 → a1 → a2, each owner 0's `KeyState`; S forks from A at
-/// a2 with a `{Lost}` recovery; W forks at Vector 41 with a rollover. Past
+/// A is the inception → a1 → a2, each owner 0's `KeyState`; S forks from A at
+/// a2 with a `{Lost}` recovery; W forks at the inception with a rollover. Past
 /// W's fork, A and S share a1, which the byte bound counts once.
 ///
 /// Mutant (run, then restored): `persisted` cuts every chain's units
@@ -233,7 +231,7 @@ fn refused_extension_leaves_the_prefix_held() -> TestResult {
 fn persist_restore_after_adoption() -> TestResult {
     let mut keys = Keys::new()?;
     let a = Branch::of(&mut keys, &[Kind::KeyState, Kind::KeyState], 0)?;
-    let mut s = Branch::v41()?;
+    let mut s = Branch::inception(&keys)?;
     s.push(&mut keys, Kind::KeyState, 0)?;
     s.push(&mut keys, Kind::Lost, 3)?;
     let w = Branch::of(&mut keys, &[Kind::Reveal], 2)?;
@@ -297,16 +295,14 @@ fn persist_restore_after_adoption() -> TestResult {
 fn byte_different_copy_served_second_never_displaces_the_held_copy() -> TestResult {
     let mut keys = Keys::new()?;
     let basis = basis(&mut keys)?;
-    let (preimage, first, second) = assertion_copies(&keys)?;
-    assert_ne!(first, second);
-    let v41 = v41()?;
-    let fields = Wire::of(&preimage).fields();
-    let held = v41.then(&fields, first.clone(), v41.root.clone());
-    let copied = v41.then(&fields, second.clone(), v41.root.clone());
-    let held_snapshot = preimage.key_state.as_ref().ok_or("a KeyState's snapshot")?;
-    let next = key_state_on(&copied, rotated(held_snapshot, "rank-extension-active"));
-    let next_unit = keys.sign(&copied, &next)?;
-    let extension = copied.then(&Wire::of(&next).fields(), next_unit, v41.root);
+    let Copies {
+        first,
+        second,
+        held,
+        copied,
+        extension,
+        ..
+    } = copies(&mut keys)?;
 
     let mut set = registered(&basis);
     retain(&mut set, &chain_of(&held)?)?;
@@ -335,15 +331,13 @@ fn byte_different_copy_served_second_never_displaces_the_held_copy() -> TestResu
 fn moved_basis_keeps_the_held_copy() -> TestResult {
     let mut keys = Keys::new()?;
     let basis = basis(&mut keys)?;
-    let (preimage, first, second) = assertion_copies(&keys)?;
-    let v41 = v41()?;
-    let fields = Wire::of(&preimage).fields();
-    let held = v41.then(&fields, first.clone(), v41.root.clone());
-    let copied = v41.then(&fields, second.clone(), v41.root.clone());
-    let held_snapshot = preimage.key_state.as_ref().ok_or("a KeyState's snapshot")?;
-    let next = key_state_on(&copied, rotated(held_snapshot, "rank-extension-active"));
-    let next_unit = keys.sign(&copied, &next)?;
-    let extension = copied.then(&Wire::of(&next).fields(), next_unit, v41.root);
+    let Copies {
+        first,
+        second,
+        held,
+        extension,
+        ..
+    } = copies(&mut keys)?;
 
     let mut set = registered(&basis);
     retain(&mut set, &chain_of(&held)?)?;
@@ -508,7 +502,7 @@ fn rank_one_candidate_over_the_byte_bound_evicts_rank_two_and_three() -> TestRes
 }
 
 /// R9: "The byte bound counts each retained event once". Two rank-1
-/// siblings share a rollover and three key states past Vector 41 and differ
+/// siblings share a rollover and three key states past the inception and differ
 /// in their last event: the second is admitted where the distinct bytes
 /// fit, though the two suffixes' own bytes summed would not, and refused
 /// one byte below.
@@ -616,7 +610,7 @@ fn same_digest_arrival_is_already_held() -> TestResult {
         suffix.chain.clone(),
         prefix,
         basis.chain,
-        Branch::v41()?.chain,
+        Branch::inception(&keys)?.chain,
     ] {
         assert_eq!(set.admit(candidate)?, Admission::AlreadyHeld);
     }
@@ -644,7 +638,7 @@ fn accepted_extension_and_other_identifier_are_typed_errors() -> TestResult {
         Err(RetentionError::ExtendsAccepted { head })
     );
     assert_eq!(set, before);
-    let other = chain_of(&super::v42()?)?;
+    let other = other_identifier()?;
     assert!(matches!(
         set.admit(other),
         Err(RetentionError::Unrelated(_))
@@ -661,7 +655,7 @@ fn accepted_extension_and_other_identifier_are_typed_errors() -> TestResult {
 #[test]
 fn contested_prefix_retains_the_tied_heads_past_it() -> TestResult {
     let mut keys = Keys::new()?;
-    let prefix = Branch::v41()?;
+    let prefix = Branch::inception(&keys)?;
     let left = Branch::of(&mut keys, &[Kind::Reveal], 1)?;
     let right = Branch::of(&mut keys, &[Kind::Reveal], 2)?;
     let mut set = RetentionSet::new(RetentionBasis::ContestedPrefix(prefix.chain.clone()));
@@ -707,7 +701,7 @@ fn contested_prefix_retains_the_tied_heads_past_it() -> TestResult {
 #[test]
 fn restore_refuses_a_basis_the_verifier_did_not_adopt() -> TestResult {
     let mut keys = Keys::new()?;
-    let prefix = Branch::v41()?;
+    let prefix = Branch::inception(&keys)?;
     let mut set = RetentionSet::new(RetentionBasis::ContestedPrefix(prefix.chain.clone()));
     retain(&mut set, &Branch::of(&mut keys, &[Kind::Reveal], 1)?.chain)?;
     retain(&mut set, &Branch::of(&mut keys, &[Kind::Reveal], 2)?.chain)?;
@@ -759,7 +753,9 @@ fn restore_refuses_a_basis_the_verifier_did_not_adopt() -> TestResult {
             head: basis.head(),
         })
     );
-    let stale = AdoptedBasis::Accepted { head: v41_digest() };
+    let stale = AdoptedBasis::Accepted {
+        head: keys.inception_head(),
+    };
     assert_eq!(
         RetentionSet::restore(&identifier, &accepted_set, stale),
         Err(RestoreError::BasisDisagrees {
@@ -772,7 +768,7 @@ fn restore_refuses_a_basis_the_verifier_did_not_adopt() -> TestResult {
 }
 
 /// `restore` refuses an accepted basis that R9 would not hold as accepted
-/// over its retained suffixes: A, owner 0's `KeyState` past Vector 41,
+/// over its retained suffixes: A, owner 0's `KeyState` past the inception,
 /// against a retained rollover X, which R6 ranks 1 to A's 3. `admit` keeps
 /// X without comparing it to the basis; the holder would have adopted it.
 ///
@@ -807,8 +803,8 @@ fn restore_refuses_an_accepted_basis_a_suffix_beats() -> TestResult {
 /// observed it"); the other tied head keeps its own, and the new accepted
 /// chain, which no held chain leads, takes the next moment.
 ///
-/// P is Vector 41 → owner 0's `KeyState`; the tied heads L and R each add a
-/// rollover; W forks at Vector 41 with a rollover of its own.
+/// P is the inception → owner 0's `KeyState`; the tied heads L and R each add a
+/// rollover; W forks at the inception with a rollover of its own.
 ///
 /// Mutants (each run, then restored): an extension takes its own moment
 /// instead of the extended suffix's, so L reads 1; and the new basis takes
@@ -904,13 +900,15 @@ fn failed_rerank_leaves_the_set_unchanged() -> TestResult {
     retain(&mut set, &Branch::of(&mut keys, &[Kind::Lost], 1)?.chain)?;
     let before = set.clone();
     assert_eq!(
-        set.rerank(RetentionBasis::ContestedPrefix(Branch::v41()?.chain)),
+        set.rerank(RetentionBasis::ContestedPrefix(
+            Branch::inception(&keys)?.chain
+        )),
         Err(RetentionError::ContestedAfterAccepted {
             accepted: basis.head()
         })
     );
     assert_eq!(set, before);
-    let other = chain_of(&super::v42()?)?;
+    let other = other_identifier()?;
     assert!(matches!(
         set.rerank(RetentionBasis::Accepted(other)),
         Err(RetentionError::Unrelated(_))
@@ -954,9 +952,7 @@ fn restore_fails_closed() -> TestResult {
         Err(RestoreError::Discarded(_))
     ));
 
-    let mut invalid = vector(V41_PREIMAGE)?;
-    invalid.signer_groups = vec![group(&[0, 0])];
-    let unit = sign_inception(&keys.ring, &invalid)?;
+    let unit = invalid_inception(&keys)?;
     let invalid_identifier = identifier_of(signed_of(&unit)?);
     let mut lone = saved.clone();
     lone.units = vec![unit.into()];
@@ -1004,15 +1000,17 @@ fn restore_fails_closed() -> TestResult {
     );
 
     let mut short = saved.clone();
-    short.basis.head = v41_digest();
+    short.basis.head = keys.inception_head();
     assert_eq!(
         RetentionSet::restore(
             &identifier,
             &short,
-            AdoptedBasis::Accepted { head: v41_digest() }
+            AdoptedBasis::Accepted {
+                head: keys.inception_head()
+            }
         ),
         Err(RestoreError::Retention(RetentionError::ExtendsAccepted {
-            head: v41_digest()
+            head: keys.inception_head()
         }))
     );
 
@@ -1154,7 +1152,7 @@ fn plan_evictions_holds_the_eviction_rule() {
 /// bound's four slots; and two pairs of siblings share a body past their
 /// fork, one rank 1 and one rank 2.
 fn flood_pool(keys: &mut Keys) -> Result<(Branch, Vec<ValidatedChain>), Error> {
-    let mut trunk = vec![Branch::v41()?];
+    let mut trunk = vec![Branch::inception(keys)?];
     for _ in 0..3 {
         let mut next = trunk.last().ok_or("the trunk")?.clone();
         next.push(keys, Kind::KeyState, 0)?;
@@ -1186,7 +1184,7 @@ fn flood_pool(keys: &mut Keys) -> Result<(Branch, Vec<ValidatedChain>), Error> {
         owner += 1;
     }
     for body in [[Kind::Reveal, Kind::KeyState], [Kind::Lost, Kind::KeyState]] {
-        let mut shared = Branch::v41()?;
+        let mut shared = Branch::inception(keys)?;
         for kind in body {
             shared.push(keys, kind, owner)?;
             pool.push(shared.clone().chain);
@@ -1664,7 +1662,7 @@ fn contested_basis_is_the_recorded_shared_prefix() -> TestResult {
     let a = Branch::of(&mut keys, &[Kind::Reveal], 0)?;
     assert_eq!(registered(&a).contested_basis(), None);
 
-    let prefix = Branch::v41()?;
+    let prefix = Branch::inception(&keys)?;
     let set = RetentionSet::new(RetentionBasis::ContestedPrefix(prefix.chain.clone()));
     let got = set
         .contested_basis()

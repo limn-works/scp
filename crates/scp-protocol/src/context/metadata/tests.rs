@@ -7,11 +7,11 @@
 use scp_did::{DID, Identifier};
 
 use super::*;
-use crate::context::baseline::{BaselineBodyConfig, BaselineFields, ReceivedBaselineFrame};
+use crate::context::baseline::{BaselineBodyConfig, BaselineFields};
 use crate::context::governance::state::GovernanceStateValue;
 use crate::context::host_assignment::AssignmentList;
 use crate::context::params::{GenesisParams, VECTOR_111_C};
-use crate::context::test_fixtures::{spec_bytes, vector_101_genesis_hash};
+use crate::context::test_fixtures::vector_122_baseline_body;
 use crate::economy::{Amount, CostSchedule, CurrencyCode};
 use crate::test_kel::TestResult;
 
@@ -140,14 +140,10 @@ const STRUCTURAL_FIELDS: [&str; 17] = [
     "allow_automatic_access_revocation",
 ];
 
-/// Vector 111's baseline body, read from the frame spec 25 Vector 122
-/// prints.
+/// Vector 111's baseline body at `p_add` 2, built from Vector 122's
+/// key-free field values and Vector 101's signed genesis record.
 pub(crate) fn vector_111_baseline() -> TestResult<BaselineBody> {
-    let frame = ReceivedBaselineFrame::decode(
-        vector_101_genesis_hash()?,
-        &spec_bytes("baseline frame, position 2 (3061 bytes):")?,
-    )?;
-    Ok(frame.body().clone())
+    vector_122_baseline_body()
 }
 
 /// Vector 101's genesis record, the baseline's field 0, decoded with
@@ -304,7 +300,7 @@ fn structural_metadata_rejects_each_operator_set_rule() -> TestResult {
 fn derive_reads_current_set_from_baseline_and_genesis_set_from_record() -> TestResult {
     let baseline = vector_111_baseline()?;
     let genesis = vector_101_genesis(&baseline)?;
-    let member = baseline.fields().host_assignments.as_slice()[0];
+    let member = baseline.fields().host_assignments.as_slice()[0].clone();
     let current = OperatorSet::new(1, &[member.operator], member.operator)?;
     let moved = rebuilt(&baseline, |fields| {
         fields.host_assignments = AssignmentList::new(vec![member])?;

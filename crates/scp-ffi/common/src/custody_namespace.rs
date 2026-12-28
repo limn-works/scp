@@ -401,10 +401,9 @@ mod tests {
         let mut id = 0;
         for key_type in [
             KeyType::Ed25519,
-            KeyType::P256Signing,
-            KeyType::HpkeP256,
-            KeyType::P256KeyEvent,
+            KeyType::CompositeSigning,
             KeyType::HpkeMlKem1024P384,
+            KeyType::CompositeKeyEvent,
         ] {
             for role in [KeyRole::Operational, KeyRole::Identity] {
                 id += 1;
@@ -427,10 +426,43 @@ mod tests {
         ns[15] = 0xab;
         let records = store(&storage, CustodyNamespace::from_bytes(ns));
         records
-            .put(KeyHandle::new(42), KeyType::HpkeP256, KeyRole::Identity)
+            .put(
+                KeyHandle::new(42),
+                KeyType::HpkeMlKem1024P384,
+                KeyRole::Identity,
+            )
             .await?;
         let key = "custody/record/0f0000000000000000000000000000ab/42";
-        assert_eq!(storage.retrieve(key).await?, Some(vec![0x01, 3, 0x01]));
+        assert_eq!(storage.retrieve(key).await?, Some(vec![0x01, 5, 0x01]));
+        // §17.3: a composite signing key is code 6, a composite key-event
+        // key code 7.
+        records
+            .put(
+                KeyHandle::new(43),
+                KeyType::CompositeSigning,
+                KeyRole::Identity,
+            )
+            .await?;
+        records
+            .put(
+                KeyHandle::new(44),
+                KeyType::CompositeKeyEvent,
+                KeyRole::Operational,
+            )
+            .await?;
+        let composite = "custody/record/0f0000000000000000000000000000ab/43";
+        let key_event = "custody/record/0f0000000000000000000000000000ab/44";
+        assert_eq!(
+            storage.retrieve(composite).await?,
+            Some(vec![0x01, 6, 0x01])
+        );
+        assert_eq!(
+            storage.retrieve(key_event).await?,
+            Some(vec![0x01, 7, 0x00])
+        );
+        for stale in [composite, key_event] {
+            storage.delete(stale).await?;
+        }
         assert_eq!(
             storage.list_keys("custody/record/").await?,
             vec![key.to_owned()]
@@ -448,14 +480,14 @@ mod tests {
         let records = store(&storage, NS_A);
         let handle = KeyHandle::new(7);
         records
-            .put(handle, KeyType::P256Signing, KeyRole::Operational)
+            .put(handle, KeyType::CompositeSigning, KeyRole::Operational)
             .await?;
         records
-            .put(handle, KeyType::P256Signing, KeyRole::Operational)
+            .put(handle, KeyType::CompositeSigning, KeyRole::Operational)
             .await?;
         for (key_type, role) in [
-            (KeyType::HpkeP256, KeyRole::Operational),
-            (KeyType::P256Signing, KeyRole::Identity),
+            (KeyType::HpkeMlKem1024P384, KeyRole::Operational),
+            (KeyType::CompositeSigning, KeyRole::Identity),
         ] {
             assert!(matches!(
                 records.put(handle, key_type, role).await,
@@ -464,7 +496,7 @@ mod tests {
         }
         assert_eq!(
             records.get(handle).await?,
-            Some(record(KeyType::P256Signing, KeyRole::Operational))
+            Some(record(KeyType::CompositeSigning, KeyRole::Operational))
         );
         Ok(())
     }
@@ -481,11 +513,11 @@ mod tests {
         assert_eq!(records.get(handle).await?, None);
         records.remove(handle).await?;
         records
-            .put(handle, KeyType::HpkeP256, KeyRole::Operational)
+            .put(handle, KeyType::HpkeMlKem1024P384, KeyRole::Operational)
             .await?;
         assert_eq!(
             records.get(handle).await?,
-            Some(record(KeyType::HpkeP256, KeyRole::Operational))
+            Some(record(KeyType::HpkeMlKem1024P384, KeyRole::Operational))
         );
         Ok(())
     }
@@ -496,23 +528,24 @@ mod tests {
         let a = store(&storage, NS_A);
         let b = store(&storage, NS_B);
         let handle = KeyHandle::new(1);
-        a.put(handle, KeyType::P256Signing, KeyRole::Operational)
+        a.put(handle, KeyType::CompositeSigning, KeyRole::Operational)
             .await?;
         // The same id in another namespace takes a different record.
-        b.put(handle, KeyType::HpkeP256, KeyRole::Identity).await?;
+        b.put(handle, KeyType::HpkeMlKem1024P384, KeyRole::Identity)
+            .await?;
         assert_eq!(
             a.get(handle).await?,
-            Some(record(KeyType::P256Signing, KeyRole::Operational))
+            Some(record(KeyType::CompositeSigning, KeyRole::Operational))
         );
         assert_eq!(
             b.get(handle).await?,
-            Some(record(KeyType::HpkeP256, KeyRole::Identity))
+            Some(record(KeyType::HpkeMlKem1024P384, KeyRole::Identity))
         );
         a.remove(handle).await?;
         assert_eq!(a.get(handle).await?, None);
         assert_eq!(
             b.get(handle).await?,
-            Some(record(KeyType::HpkeP256, KeyRole::Identity))
+            Some(record(KeyType::HpkeMlKem1024P384, KeyRole::Identity))
         );
         assert_ne!(a.key(handle), b.key(handle));
         Ok(())
@@ -523,14 +556,19 @@ mod tests {
         let storage = Arc::new(InMemoryStorage::new());
         let records = store(&storage, NS_A);
         let handle = KeyHandle::new(5);
-        let cases: [(&str, Vec<u8>); 7] = [
-            ("unknown version 0", vec![0x00, 2, 0x00]),
-            ("unknown version 2", vec![0x02, 2, 0x00]),
+        // §17.3: codes 1 to 4 are retired, 3 the HPKE P-256 type among them;
+        // 8 was never assigned.
+        let cases: [(&str, Vec<u8>); 10] = [
+            ("unknown version 0", vec![0x00, 6, 0x00]),
+            ("unknown version 2", vec![0x02, 6, 0x00]),
             ("retired type code 1", vec![0x01, 1, 0x00]),
-            ("unknown type code 6", vec![0x01, 6, 0x00]),
-            ("unknown role", vec![0x01, 2, 0x02]),
-            ("short", vec![0x01, 2]),
-            ("long", vec![0x01, 2, 0x00, 0x00]),
+            ("retired type code 2", vec![0x01, 2, 0x00]),
+            ("retired type code 3", vec![0x01, 3, 0x00]),
+            ("retired type code 4", vec![0x01, 4, 0x00]),
+            ("unknown type code 8", vec![0x01, 8, 0x00]),
+            ("unknown role", vec![0x01, 6, 0x02]),
+            ("short", vec![0x01, 6]),
+            ("long", vec![0x01, 6, 0x00, 0x00]),
         ];
         for (name, value) in cases {
             storage.store(&records.key(handle), &value).await?;
@@ -546,7 +584,7 @@ mod tests {
             assert!(
                 matches!(
                     records
-                        .put(handle, KeyType::P256Signing, KeyRole::Operational)
+                        .put(handle, KeyType::CompositeSigning, KeyRole::Operational)
                         .await,
                     Err(PlatformError::CustodyError(_))
                 ),
@@ -570,12 +608,12 @@ mod tests {
             let (first, second) = (Arc::clone(&records), Arc::clone(&records));
             let a = tokio::spawn(async move {
                 first
-                    .put(handle, KeyType::P256Signing, KeyRole::Operational)
+                    .put(handle, KeyType::CompositeSigning, KeyRole::Operational)
                     .await
             });
             let b = tokio::spawn(async move {
                 second
-                    .put(handle, KeyType::HpkeP256, KeyRole::Identity)
+                    .put(handle, KeyType::HpkeMlKem1024P384, KeyRole::Identity)
                     .await
             });
             let (a, b) = (a.await?, b.await?);
@@ -586,9 +624,9 @@ mod tests {
             );
             let stored = records.get(handle).await?;
             let winner = if a.is_ok() {
-                record(KeyType::P256Signing, KeyRole::Operational)
+                record(KeyType::CompositeSigning, KeyRole::Operational)
             } else {
-                record(KeyType::HpkeP256, KeyRole::Identity)
+                record(KeyType::HpkeMlKem1024P384, KeyRole::Identity)
             };
             assert_eq!(stored, Some(winner));
         }
@@ -661,18 +699,18 @@ mod tests {
         )?;
         let handle = KeyHandle::new(9);
         let (put_a, put_b) = tokio::join!(
-            a.put(handle, KeyType::P256Signing, KeyRole::Operational),
-            b.put(handle, KeyType::HpkeP256, KeyRole::Identity),
+            a.put(handle, KeyType::CompositeSigning, KeyRole::Operational),
+            b.put(handle, KeyType::HpkeMlKem1024P384, KeyRole::Identity),
         );
         put_a?;
         put_b?;
         assert_eq!(
             a.get(handle).await?,
-            Some(record(KeyType::P256Signing, KeyRole::Operational))
+            Some(record(KeyType::CompositeSigning, KeyRole::Operational))
         );
         assert_eq!(
             b.get(handle).await?,
-            Some(record(KeyType::HpkeP256, KeyRole::Identity))
+            Some(record(KeyType::HpkeMlKem1024P384, KeyRole::Identity))
         );
         assert_eq!(storage.list_keys("custody/record/").await?.len(), 2);
         Ok(())
@@ -692,7 +730,7 @@ mod tests {
         first
             .put(
                 KeyHandle::new(1),
-                KeyType::P256KeyEvent,
+                KeyType::CompositeKeyEvent,
                 KeyRole::Operational,
             )
             .await?;
@@ -719,7 +757,7 @@ mod tests {
         );
         assert_eq!(
             reopened.get(KeyHandle::new(1)).await?,
-            Some(record(KeyType::P256KeyEvent, KeyRole::Operational)),
+            Some(record(KeyType::CompositeKeyEvent, KeyRole::Operational)),
             "a reopened namespace reads the records its earlier store wrote"
         );
         Ok(())

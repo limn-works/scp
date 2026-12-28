@@ -25,9 +25,12 @@ use std::time::SystemTime;
 use scp_did::{EntryRole, Identifier, KeyCondition};
 use scp_kel::{ChainView, ResolvedState};
 
-use super::broadcast::{BroadcastEnvelope, SigningPayloadFields, broadcast_envelope_digest};
+use scp_crypto::composite::CompositePublicKey;
+use scp_crypto::signature_field::ScpSignature;
+
+use super::broadcast::{SigningPayloadFields, broadcast_envelope_preimage};
 use crate::crypto::anchored_key::AnchoredKeyError;
-use crate::crypto::canonical::{CanonicalError, CanonicalField, PreimageDigest};
+use crate::crypto::canonical::{CanonicalError, CanonicalField, SignedPreimage};
 use crate::crypto::class_arm::{
     ClassArmError, ContentInvalidCause, ContentVerdict, UnverifiedReason, current_active_verifies,
     held_key_verifying, same_identity, verify_attestation_arm,
@@ -58,13 +61,13 @@ pub struct BroadcastEpochAdvanceFields<'a> {
     pub drop_event: Option<&'a [u8; 32]>,
 }
 
-/// The digest the author's `#active` P-256 key signs over an advance
-/// (§5.14.8).
+/// The preimage the author's `#active` composite key signs whole over an
+/// advance (§5.14.8; `09-security-model.md` §9.5, §9.5.2).
 ///
-/// `SHA-256("SCP-BROADCAST-EPOCH-ADVANCE-V1:" ‖ BE32(len(context_id)) ‖
-/// context_id ‖ BE32(len(author_did)) ‖ author_did ‖ BE64(epoch) ‖
-/// BE64(bound_epoch) ‖ BE64(last_sequence) ‖ drop_event)`, where an absent
-/// `drop_event` is the 32 bytes `SHA-256(0x00)` bare (§9.5.1).
+/// `"SCP-BROADCAST-EPOCH-ADVANCE-V1:" ‖ BE32(len(context_id)) ‖ context_id ‖
+/// BE32(len(author_did)) ‖ author_did ‖ BE64(epoch) ‖ BE64(bound_epoch) ‖
+/// BE64(last_sequence) ‖ drop_event`, where an absent `drop_event` is the 32
+/// bytes `SHA-256(0x00)` bare (§9.5.1).
 ///
 /// # Errors
 ///
@@ -72,8 +75,8 @@ pub struct BroadcastEpochAdvanceFields<'a> {
 /// bytes.
 pub fn broadcast_epoch_advance_digest(
     fields: &BroadcastEpochAdvanceFields<'_>,
-) -> Result<PreimageDigest, CanonicalError> {
-    PreimageDigest::canonical(
+) -> Result<SignedPreimage, CanonicalError> {
+    SignedPreimage::canonical(
         BROADCAST_EPOCH_ADVANCE_DOMAIN,
         &[
             CanonicalField::VarBytes(fields.context_id.as_bytes()),
@@ -121,11 +124,11 @@ impl BroadcastStep {
 
     /// Whether `envelope` lies below this step: same context and author,
     /// `key_epoch` below the step, sequence at or below the recorded one.
-    const fn admits(&self, envelope: &BroadcastEnvelope) -> bool {
+    const fn admits(&self, envelope: &SigningPayloadFields<'_>) -> bool {
         envelope.key_epoch < self.epoch && envelope.sequence <= self.last_sequence
     }
 
-    fn covers(&self, envelope: &BroadcastEnvelope) -> bool {
+    fn covers(&self, envelope: &SigningPayloadFields<'_>) -> bool {
         self.context_id == envelope.context_id && self.author_did == envelope.author_did
     }
 
@@ -136,13 +139,14 @@ impl BroadcastStep {
     /// such as a `CommitmentRollover`, whose position's snapshot still lists
     /// the dropped key, drops nothing, so an advance naming it records no
     /// step for `key` (`09-security-model.md` §9.7.1).
-    fn retires(&self, key: &[u8; 33], state: &ResolvedState) -> bool {
+    fn retires(&self, key: &CompositePublicKey, state: &ResolvedState) -> bool {
+        let key_id = *key.key_id().as_bytes();
         self.drop_event
-            .filter(|event| state.drops_at(event, key))
+            .filter(|event| state.drops_at(event, &key_id))
             .and_then(|event| state.keys_at(&event).ok())
             .is_some_and(|keys| {
                 keys.iter().any(|entry| {
-                    entry.key == *key
+                    entry.key_id == key_id
                         && entry.role == EntryRole::Active
                         && entry.condition != KeyCondition::Current
                 })
@@ -162,7 +166,7 @@ impl BroadcastStep {
 /// preimage cannot be built; otherwise [`verify_attestation_arm`]'s errors.
 pub fn verify_broadcast_epoch_advance(
     fields: &BroadcastEpochAdvanceFields<'_>,
-    signature: &[u8; 64],
+    signature: &ScpSignature,
     author: &Identifier,
     state: &ResolvedState,
     now: SystemTime,
@@ -170,9 +174,9 @@ pub fn verify_broadcast_epoch_advance(
     if fields.author_did != author.to_string() {
         return Err(ClassArmError::Key(AnchoredKeyError::IdentityMismatch));
     }
-    let digest =
+    let preimage =
         broadcast_epoch_advance_digest(fields).map_err(|_| ClassArmError::PreimageUnencodable)?;
-    verify_attestation_arm(author, state, now, &digest, signature)?;
+    verify_attestation_arm(author, state, now, &preimage, signature)?;
     Ok(BroadcastStep {
         context_id: fields.context_id.to_owned(),
         author_did: fields.author_did.to_owned(),
@@ -186,15 +190,21 @@ pub fn verify_broadcast_epoch_advance(
 /// hold, as the subscriber's own evidence records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetiredAuthorKey {
-    /// The key's SEC1 compressed bytes.
-    pub key: [u8; 33],
+    /// The composite key.
+    pub key: CompositePublicKey,
     /// A `key_state_head` of the author's chain at which the key was the
     /// `Current` `#active` key.
     pub held_at: [u8; 32],
 }
 
-/// Verifies `envelope`'s signature for `author`, whose key state is `state`,
-/// under the broadcast arm.
+/// Verifies `signature`, the author's `#active` composite signature over the
+/// envelope's signed fields `envelope`, for `author`, whose key state is
+/// `state`, under the broadcast arm.
+///
+/// It has no production caller: the production envelope carries main's
+/// `Ed25519` signature, which [`open_broadcast`](super::open_broadcast)
+/// verifies, until SCP-406 moves its call sites. No wire struct carries
+/// `signature`.
 ///
 /// A chunk under the author's current `#active` key is `Valid`. A chunk
 /// under a key of `retired` is judged against the steps of `steps` at that
@@ -215,7 +225,8 @@ pub struct RetiredAuthorKey {
 /// [`ClassArmError::AfterBoundary`] for a chunk under a retired key that
 /// lies at or above a step at its rotation.
 pub fn verify_broadcast_envelope(
-    envelope: &BroadcastEnvelope,
+    envelope: &SigningPayloadFields<'_>,
+    signature: &ScpSignature,
     author: &Identifier,
     state: &ResolvedState,
     now: SystemTime,
@@ -231,17 +242,17 @@ pub fn verify_broadcast_envelope(
             reason: UnverifiedReason::NoFreshKeyState,
         });
     }
-    let digest = broadcast_envelope_digest(&SigningPayloadFields::of(envelope))
-        .map_err(|_| ClassArmError::PreimageUnencodable)?;
-    if current_active_verifies(state.head_keys(), &digest, &envelope.signature) {
+    let preimage =
+        broadcast_envelope_preimage(envelope).map_err(|_| ClassArmError::PreimageUnencodable)?;
+    if current_active_verifies(state.head_keys(), &preimage, signature) {
         return Ok(ContentVerdict::Valid);
     }
     let held = held_key_verifying(
         state,
         retired,
         |r| (&r.key, &r.held_at),
-        &digest,
-        &envelope.signature,
+        &preimage,
+        signature,
     )?;
     let no_boundary = Ok(ContentVerdict::Invalid {
         cause: ContentInvalidCause::NoBoundary,

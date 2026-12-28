@@ -1167,7 +1167,7 @@ pub enum LifecycleCommand {
     /// Mirrors the per-context body of the legacy
     /// `shutdown_all_contexts_legacy`. Destroys per-context sender keys,
     /// MLS groups, and event logs in that order (release secrets before
-    /// tearing down structure; `SenderKey`s and the MLS Ed25519 signer
+    /// tearing down structure; `SenderKey`s and the MLS leaf signer
     /// zeroize on drop, and the MLS provider-storage values zeroize on
     /// drop). Does NOT send leave messages or notify remote peers — used
     /// by `scp_ffi_common::BridgeInstance::shutdown` for process exit /
@@ -1614,9 +1614,9 @@ pub struct UnsubscribeBroadcastPayload {
 /// variant-size uniformity — payload `Vec<u8>` may be large.
 ///
 /// The payload carries the author's `CommandSigner` (ADR-049 Decision 7a).
-/// The handler reserves the author's broadcast sequence, signs the 32-byte
-/// broadcast signing payload through `CommandSigner::sign_bounded_ed25519`, and seals in one actor
-/// turn. A failed sign rolls the reservation back in the same turn.
+/// The handler reserves the author's broadcast sequence, signs the
+/// broadcast envelope's whole preimage through `CommandSigner::sign_bounded`, and seals in one
+/// actor turn. A failed sign rolls the reservation back in the same turn.
 pub struct PublishBroadcastPayload {
     /// Context identifier string.
     pub context_id: String,
@@ -1624,7 +1624,7 @@ pub struct PublishBroadcastPayload {
     pub author_did: scp_did::DID,
     /// Plaintext payload bytes.
     pub payload: Vec<u8>,
-    /// The author's signer, an Ed25519 signer over the author's custody key.
+    /// The author's signer, the composite `#active` key in the author's custody.
     pub signer: crate::context::actor::signer::CommandSigner,
 }
 
@@ -1637,7 +1637,7 @@ pub struct PublishBroadcastContentPayload {
     pub author_did: scp_did::DID,
     /// Structured broadcast content.
     pub content: scp_protocol::context::BroadcastContent,
-    /// The author's signer, an Ed25519 signer over the author's custody key.
+    /// The author's signer, the composite `#active` key in the author's custody.
     pub signer: crate::context::actor::signer::CommandSigner,
 }
 
@@ -1662,7 +1662,7 @@ pub struct BroadcastBlockPayload {
 /// `PublishBroadcast` / `PublishBroadcastContent` carry the author's
 /// `CommandSigner` (ADR-049 Decision 7a) and ride the per-context actor
 /// mailbox like every other variant. The handler reserves the sequence,
-/// signs through `CommandSigner::sign_bounded_ed25519`, and seals in one actor turn, rolling the
+/// signs through `CommandSigner::sign_bounded`, and seals in one actor turn, rolling the
 /// reservation back when the sign or the seal fails.
 pub enum BroadcastCommand {
     /// Subscribe a DID to a broadcast context. Mirrors
@@ -1745,11 +1745,11 @@ pub enum BroadcastCommand {
         author_did: scp_did::DID,
         /// Requester DID.
         requester_did: scp_did::DID,
-        /// Requester's DHKEM(P-256) wrapping public key, a validated
-        /// uncompressed point (§9.5). The broadcast key is HPKE-sealed to this
-        /// key inside the protocol handler (§5.14.2); the raw key never leaves
-        /// the protocol layer.
-        wrapping_pubkey: scp_protocol::crypto::hpke::p256::P256Point,
+        /// Requester's MLKEM1024-P384 wrapping public key, validated when
+        /// decoded (§9.5). The broadcast key is HPKE-sealed to this key inside
+        /// the protocol handler (§5.14.2); the raw key never leaves the
+        /// protocol layer.
+        wrapping_pubkey: scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
         /// Oneshot reply channel. See
         /// [`HandleBroadcastKeyRequestReply`].
         reply: HandleBroadcastKeyRequestReply,
@@ -2254,7 +2254,7 @@ pub enum OutletsCommand {
         /// §7.3.8 validated-narrowed effective invocation caveats bundled with
         /// the revocation CID (the owned Class-S counter key) of the delegation
         /// that carried them, resolved by the FFI bridge (via
-        /// `TokenNbCaveatResolver` + `compute_revocation_cid`) from the ONE
+        /// `TokenNbCaveatResolver` + `ucan_identifier`) from the ONE
         /// VALIDATED INVOCATION UCAN — the token granting the `outlet_call:*` /
         /// `outlet_query:*` capability, captured at the bridge's
         /// `validate_outlet_invocation_ucan` site. NOT sourced from

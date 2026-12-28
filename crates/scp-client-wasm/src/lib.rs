@@ -66,7 +66,7 @@ use scp_client::{ClientError, ContextStatus, NodeSocketId, ScpClient, ScpClientC
 use scp_client::{NodeListTimer, NodeSocketPort, RelaySink, Signer, Storage};
 #[cfg(target_arch = "wasm32")]
 use scp_clock::Clock;
-use scp_protocol::crypto::hpke::p256::P256Point;
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use wasm_bindgen::prelude::*;
 
 use crate::error::{WASM_INPUT_VALIDATION_CODE, map_err};
@@ -147,8 +147,8 @@ impl WasmAddMemberOutput {
     }
 
     /// The adder's serialized member-wrapping-key directory after the add — the
-    /// authoritative member set as `(did, wrapping_key)` pairs, each key a 65-byte
-    /// uncompressed DHKEM(P-256) point (ADR-057 sender-key distribution; §9.5).
+    /// authoritative member set as `(did, wrapping_key)` pairs, each key a
+    /// 1,665-byte MLKEM1024-P384 public key (ADR-057 sender-key distribution; §9.5).
     /// The joiner feeds it back via
     /// [`WasmScpClient::join_context_encrypted`] so it can seal its sender key to
     /// every existing member.
@@ -1300,9 +1300,11 @@ fn deserialize_event_log(bytes: &[u8]) -> Result<Vec<scp_event_log::Event>, JsVa
 
 /// Serializes the adder's member-wrapping-key directory for transport to the
 /// joiner (`MessagePack`, width-/endianness-independent — same transport idiom as
-/// the event-log stream). Each key is the 65-byte uncompressed DHKEM(P-256)
-/// point, encoded as binary (§9.5).
-fn serialize_wrapping_keys(wrapping_keys: &[(String, P256Point)]) -> Result<Vec<u8>, JsValue> {
+/// the event-log stream). Each entry is the DID and the 1,665-byte
+/// MLKEM1024-P384 public key, encoded as binary (§9.5).
+fn serialize_wrapping_keys(
+    wrapping_keys: &[(String, MlKem1024P384PublicKey)],
+) -> Result<Vec<u8>, JsValue> {
     encode_wrapping_keys(wrapping_keys).map_err(|e| {
         JsValue::from_str(&format!(
             "[{WASM_INPUT_VALIDATION_CODE}] serializing wrapping keys: {e}"
@@ -1311,9 +1313,12 @@ fn serialize_wrapping_keys(wrapping_keys: &[(String, P256Point)]) -> Result<Vec<
 }
 
 /// Deserializes the member-wrapping-key directory the joiner adopts. Each key
-/// decodes as a [`P256Point`], so a key that is not a valid 65-byte
-/// uncompressed P-256 point is rejected here, before the join (§9.5).
-fn deserialize_wrapping_keys(bytes: &[u8]) -> Result<Vec<(String, P256Point)>, JsValue> {
+/// runs §9.5 key validation, so a key of another length, with a failing
+/// ML-KEM-1024 modulus check or an invalid P-384 point is rejected here,
+/// before the join.
+fn deserialize_wrapping_keys(
+    bytes: &[u8],
+) -> Result<Vec<(String, MlKem1024P384PublicKey)>, JsValue> {
     decode_wrapping_keys(bytes).map_err(|e| {
         JsValue::from_str(&format!(
             "[{WASM_INPUT_VALIDATION_CODE}] deserializing wrapping keys: {e}"
@@ -1324,17 +1329,22 @@ fn deserialize_wrapping_keys(bytes: &[u8]) -> Result<Vec<(String, P256Point)>, J
 /// The target-independent `MessagePack` encoding behind
 /// [`serialize_wrapping_keys`].
 fn encode_wrapping_keys(
-    wrapping_keys: &[(String, P256Point)],
+    wrapping_keys: &[(String, MlKem1024P384PublicKey)],
 ) -> Result<Vec<u8>, rmp_serde::encode::Error> {
-    rmp_serde::to_vec(wrapping_keys)
+    let mut out = Vec::new();
+    scp_client::serde_wrapping_directory::serialize(
+        wrapping_keys,
+        &mut rmp_serde::Serializer::new(&mut out),
+    )?;
+    Ok(out)
 }
 
 /// The target-independent `MessagePack` decoding behind
 /// [`deserialize_wrapping_keys`].
 fn decode_wrapping_keys(
     bytes: &[u8],
-) -> Result<Vec<(String, P256Point)>, rmp_serde::decode::Error> {
-    rmp_serde::from_slice(bytes)
+) -> Result<Vec<(String, MlKem1024P384PublicKey)>, rmp_serde::decode::Error> {
+    scp_client::serde_wrapping_directory::deserialize(&mut rmp_serde::Deserializer::new(bytes))
 }
 
 /// The variant name of a non-`MessageReceived` context event (forward-safety
@@ -1372,56 +1382,53 @@ mod pure_wrapper_tests {
 
     use super::*;
 
-    /// The member-wrapping-key directory round-trips with its 65-byte P-256
-    /// points intact (§9.5).
+    /// A directory of `MessagePack` `[ ["d", bin16(key)] ]`, the encoding
+    /// `encode_wrapping_keys` writes for one member `"d"`.
+    fn directory_entry(key: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0x91, 0x92, 0xa1, b'd', 0xc5];
+        bytes.extend_from_slice(&u16::try_from(key.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(key);
+        bytes
+    }
+
+    /// The member-wrapping-key directory round-trips with its 1,665-byte
+    /// MLKEM1024-P384 keys intact (§9.5), in the encoding `directory_entry`
+    /// spells out.
     #[test]
-    fn wrapping_key_directory_round_trips_65_byte_points() {
-        let (key, _secret) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
-        let directory = vec![("did:key:zDirectoryMember".to_owned(), key)];
+    fn wrapping_key_directory_round_trips_mlkem1024p384_keys() {
+        let (key, _private) =
+            scp_protocol::crypto::sender_keys::generate_wrapping_keypair().unwrap();
+        let directory = vec![("d".to_owned(), key)];
         let bytes = encode_wrapping_keys(&directory).unwrap();
+        assert_eq!(bytes, directory_entry(directory[0].1.as_bytes()));
         assert_eq!(decode_wrapping_keys(&bytes).unwrap(), directory);
     }
 
-    /// A directory entry whose key is 32 bytes (the retired X25519 width) is
-    /// rejected at decode, never padded into a 65-byte key (§9.5).
+    /// A directory key one byte short, or whose P-384 part is not on the
+    /// curve, is rejected at decode (§9.5); a valid key in the same encoding
+    /// decodes.
     #[test]
-    fn wrapping_key_directory_rejects_32_byte_key() {
-        // MessagePack: [ ["d", bin8(32 bytes)] ].
-        let mut bytes = vec![0x91, 0x92, 0xa1, b'd', 0xc4, 0x20];
-        bytes.extend_from_slice(&[0x42; 32]);
-        let msg = decode_wrapping_keys(&bytes).unwrap_err().to_string();
-        assert!(msg.contains("got 32 bytes"), "got: {msg}");
-    }
-
-    /// A 65-byte directory key led by `0x04` that is not on the curve, or a
-    /// 64-byte key, is rejected at decode (§9.5); a valid point in the same
-    /// encoding decodes.
-    #[test]
-    fn wrapping_key_directory_rejects_invalid_points() {
-        // MessagePack: [ ["d", bin8(n bytes)] ].
-        let entry = |key: &[u8]| {
-            let mut bytes = vec![
-                0x91,
-                0x92,
-                0xa1,
-                b'd',
-                0xc4,
-                u8::try_from(key.len()).unwrap(),
-            ];
-            bytes.extend_from_slice(key);
-            bytes
-        };
-        let (valid, _secret) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
+    fn wrapping_key_directory_rejects_invalid_keys() {
+        use scp_crypto::mlkem1024p384::{MLKEM1024_ENCAPSULATION_KEY_LEN, PUBLIC_KEY_LEN};
+        let (valid, _private) =
+            scp_protocol::crypto::sender_keys::generate_wrapping_keypair().unwrap();
         assert_eq!(
-            decode_wrapping_keys(&entry(valid.as_bytes())).unwrap(),
-            vec![("d".to_owned(), valid)]
+            decode_wrapping_keys(&directory_entry(valid.as_bytes())).unwrap(),
+            vec![("d".to_owned(), valid.clone())]
         );
 
-        let mut off_curve = [0u8; 65];
-        off_curve[0] = 0x04;
-        for bad in [&off_curve[..], &valid.as_bytes()[..64]] {
-            let msg = decode_wrapping_keys(&entry(bad)).unwrap_err().to_string();
-            assert!(msg.contains("P-256 point"), "{}-byte key: {msg}", bad.len());
+        let mut off_curve = valid.as_bytes().to_vec();
+        off_curve[MLKEM1024_ENCAPSULATION_KEY_LEN..].fill(0);
+        off_curve[MLKEM1024_ENCAPSULATION_KEY_LEN] = 0x04;
+        for bad in [&off_curve[..], &valid.as_bytes()[..PUBLIC_KEY_LEN - 1]] {
+            let msg = decode_wrapping_keys(&directory_entry(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                msg.contains("MLKEM1024-P384 public key"),
+                "{}-byte key: {msg}",
+                bad.len()
+            );
         }
     }
 

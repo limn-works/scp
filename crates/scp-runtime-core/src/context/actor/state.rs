@@ -638,11 +638,11 @@ pub struct ContextCryptoState {
     /// (provider.rs:223).
     pub nonce_dedup: NonceDedup,
 
-    /// Remote members' DHKEM(P-256) wrapping public keys (65-byte
-    /// uncompressed points, §9.16.1), keyed by DID. Populated from key
+    /// Remote members' MLKEM1024-P384 wrapping public keys (1,665 bytes,
+    /// §9.5, §9.16.1), keyed by DID. Populated from key
     /// packages during `add_member`. Mirrors legacy
     /// `NodeMlsFactory::ContextCryptoState::member_wrapping_keys`.
-    pub member_wrapping_keys: HashMap<String, scp_protocol::crypto::hpke::p256::P256Point>,
+    pub member_wrapping_keys: HashMap<String, scp_crypto::mlkem1024p384::MlKem1024P384PublicKey>,
 
     /// Receive-side sequence tracking for MLS replay detection.
     /// Maps `sender_did` -> (`last_epoch`, `last_sequence`).
@@ -2173,7 +2173,7 @@ fn hex_encode_context_id(id: &[u8; 32]) -> String {
 //     struct (`send_sequence`) lives on [`PerContextState::send_tracker`], so
 //     `seal` / `export_crypto_state` reach it there;
 //   * node-resident data the provider read off its own fields (`local_did`, the
-//     DHKEM(P-256) wrapping keypair, the injected [`Clock`]) enters as METHOD
+//     MLKEM1024-P384 wrapping keypair, the injected [`Clock`]) enters as METHOD
 //     PARAMETERS — never stored on [`ContextCryptoState`].
 //
 /// The §9 Class-C COALESCED send/receive crypto orchestration (ADR-049 §15
@@ -3012,7 +3012,7 @@ impl PerContextState {
     /// eagerly freed via `destroy_group` — consistent with the close/TTL
     /// teardown seam. On these rollback branches the owner drops on the very
     /// next line regardless, so this is defense-in-depth (`destroy_group` drops
-    /// the Ed25519 signer, whose private key zeroizes on drop, a line earlier
+    /// the leaf signer, whose seed zeroizes on drop, a line earlier
     /// than the bare drop would).
     ///
     /// # Returns — the OBSERVED disposal outcome (#2199)
@@ -3117,15 +3117,16 @@ impl PerContextState {
     }
 
     /// Advances the MLS epoch (Update + self-Commit), verbatim from the
-    /// former provider `advance_epoch`. The DHKEM(P-256) wrapping public key
-    /// (65-byte point) enters as a parameter (node-resident).
+    /// former provider `advance_epoch`. The 1,665-byte MLKEM1024-P384 wrapping
+    /// public key (`09-security-model.md` §9.5) enters as a parameter
+    /// (node-resident).
     ///
     /// # Errors
     ///
     /// [`ContextError::CryptoFailed`] on a mode/group mismatch or MLS failure.
     pub fn advance_epoch(
         &mut self,
-        wrapping_public_key: [u8; 65],
+        wrapping_public_key: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
         clock: &dyn Clock,
     ) -> Result<AdvanceEpochOutput, ContextError> {
         let context_id = self.handle.context_id();
@@ -3135,7 +3136,7 @@ impl PerContextState {
         })?;
         let update = scp_mls::ratchet::propose_update_with_wrapping_key(
             mls_group,
-            &wrapping_public_key,
+            wrapping_public_key,
             &scp_mls::GovernanceLeafBlockInput::empty(context_id),
             clock,
         )
@@ -3528,7 +3529,7 @@ impl PerContextState {
 
         // HPKE-seal our sender key to the target member's wrapping pubkey and
         // queue a SenderKeyResponse for transport delivery.
-        let recipient = crypto.member_wrapping_keys.get(member_did).copied();
+        let recipient = crypto.member_wrapping_keys.get(member_did).cloned();
         if let Some(recipient_wrapping_pub) = recipient {
             let (sealed_vec, ephemeral_pub) =
                 scp_runtime_types::crypto::sender_keys::key_protocol::hpke_seal_sender_key(
@@ -3644,10 +3645,10 @@ impl PerContextState {
 
         // 4. HPKE-seal new key to each remaining member's wrapping pubkey and
         //    queue distributions (§9.16.2).
-        let member_keys: Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)> = crypto
+        let member_keys: Vec<(String, scp_crypto::mlkem1024p384::MlKem1024P384PublicKey)> = crypto
             .member_wrapping_keys
             .iter()
-            .map(|(did, key)| (did.clone(), *key))
+            .map(|(did, key)| (did.clone(), key.clone()))
             .collect();
 
         for (member_did, wrapping_pub) in &member_keys {
@@ -3841,7 +3842,7 @@ impl PerContextState {
     /// Exports the per-context crypto state as an opaque, restore-compatible
     /// byte blob, verbatim from the former provider `export_crypto_state`. The
     /// two floor collections are caller-sourced (authoritative Class-M
-    /// registry). The blob carries no DHKEM(P-256) wrapping key: that key is
+    /// registry). The blob carries no MLKEM1024-P384 wrapping key: that key is
     /// one per identity (spec 09 §9.16.1; spec 10 §10.8.1(4)) and persists on
     /// its own. The send-side sequence counter is read from
     /// [`PerContextState::send_tracker`] (the actor's home for the provider's
@@ -3914,7 +3915,7 @@ impl PerContextState {
             member_wrapping_keys: crypto
                 .member_wrapping_keys
                 .iter()
-                .map(|(k, v)| (k.clone(), *v))
+                .map(|(k, v)| crate::crypto::mls::provider::MemberWrappingKey(k.clone(), v.clone()))
                 .collect(),
             // Caller-sourced recv floors, unpacked into persisted
             // `(did, epoch, sequence)` triples with an explicit named-field
@@ -3958,7 +3959,7 @@ impl PerContextState {
     ///
     /// #2148 (birth-into-actor): the provider's `destroy_mls_group` is DELETED;
     /// this actor-owned method is the sole group-teardown path. It eagerly frees
-    /// the group (via `destroy_group`; the Ed25519 signer zeroizes on drop) and
+    /// the group (via `destroy_group`; the leaf signer zeroizes on drop) and
     /// nulls the GROUP handle (`crypto.mls_group = None`); the sibling crypto
     /// material (`sender_key`, `sender_key_store`, `member_wrapping_keys`,
     /// epoch/sequence) stays RESIDENT and its old `sender_key` is NOT zeroized.
@@ -5033,7 +5034,14 @@ mod tests {
         assert_ne!(hex::encode(id_bytes), TEXT_ID);
 
         let alice_did = "did:dht:z6MkTextIdAlice";
-        let alice_wrapping = scp_crypto::p256::testing::uncompressed_point_for(alice_did);
+        // A wrapping key derived from the DID, so each member's is fixed.
+        let wrapping_key_for = |did: &str| {
+            use sha2::Digest as _;
+            scp_crypto::mlkem1024p384::derive_key_pair(&sha2::Sha256::digest(did.as_bytes()))
+                .unwrap()
+                .public_key()
+        };
+        let alice_wrapping = wrapping_key_for(alice_did);
         let owned = crate::crypto::mls::provider::NodeMlsFactory::new(
             alice_did.to_owned(),
             Arc::new(SystemClock),
@@ -5057,7 +5065,7 @@ mod tests {
             .unwrap();
             let (bundle, signer, provider) = scp_mls::group::generate_key_package(
                 &credential,
-                &scp_crypto::p256::testing::uncompressed_point_for(did),
+                &wrapping_key_for(did),
                 &SystemClock,
             )
             .unwrap();
@@ -5098,7 +5106,7 @@ mod tests {
             .remove_member(alice_did, carol_did, &SystemClock)
             .unwrap();
         bob_receives(&remove.commit_bytes);
-        let advance = alice.advance_epoch(alice_wrapping, &SystemClock).unwrap();
+        let advance = alice.advance_epoch(&alice_wrapping, &SystemClock).unwrap();
         bob_receives(&advance.commit_bytes);
         assert_eq!(bob.epoch().unwrap(), 5);
     }

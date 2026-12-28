@@ -275,7 +275,7 @@ fn a_group_seals_and_opens_its_own_field() -> TestResult {
     )?;
     let group = create_group(
         &credential,
-        &scp_crypto::p256::testing::uncompressed_point_for(&identifier.to_string()),
+        &crate::test_wrapping::wrapping_key_for(&identifier.to_string()),
         &SystemClock,
     )?;
     let signatures = one_of_each()?;

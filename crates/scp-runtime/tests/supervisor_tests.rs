@@ -59,7 +59,7 @@ use scp_runtime_types::context::supervisor::saga_journal::ProtocolRepositorySaga
 use scp_runtime_types::context::supervisor::saga_journal::{
     JournalEntry, SagaId, SagaJournal, SagaState,
 };
-use scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody;
+use scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody;
 use scp_runtime_types::crypto::mls::storage_adapter::{
     OpenMlsStorageAdapter, SpawnBlockingStorageAdapter,
 };
@@ -403,9 +403,10 @@ async fn verify_key_package_attestation_without_a_key_resolver_is_not_initialize
         clock,
     );
     assert!(s.crypto_ref_for_test().is_some() && s.clock_ref_for_test().is_some());
-    let refused = s
-        .verify_key_package_attestation(&DID::from("did:dht:z6MkInvitee"), b"not a key package")
-        .await;
+    let refused = Box::pin(
+        s.verify_key_package_attestation(&DID::from("did:dht:z6MkInvitee"), b"not a key package"),
+    )
+    .await;
     assert!(
         matches!(refused, Err(ContextError::NotInitialized(_))),
         "a supervisor with no key resolver must not verify an attestation, got {refused:?}"
@@ -557,28 +558,27 @@ async fn stored_wrapping_record(sup: &Supervisor, did: &str) -> Option<Vec<u8>> 
         .unwrap()
 }
 
-/// The public point custody reports for `handle`.
-async fn custody_public(custody: &DhCountingCustody, handle: &scp_platform::KeyHandle) -> [u8; 65] {
+/// The wrapping public key custody reports for `handle`.
+async fn custody_public(
+    custody: &KemCountingCustody,
+    handle: &scp_platform::KeyHandle,
+) -> scp_crypto::mlkem1024p384::MlKem1024P384PublicKey {
     use scp_platform::traits::KeyCustody as _;
-    custody
-        .inner
-        .public_key(handle)
-        .await
-        .unwrap()
-        .as_bytes()
-        .try_into()
-        .unwrap()
+    scp_crypto::mlkem1024p384::MlKem1024P384PublicKey::from_bytes(
+        custody.inner.public_key(handle).await.unwrap().as_bytes(),
+    )
+    .unwrap()
 }
 
-/// The first load of an identity generates a P-256 key in custody and
-/// stores only its handle and public point (spec 09 §9.16.1): the record
-/// names the custody's handle, carries the public point custody reports
+/// The first load of an identity generates an MLKEM1024-P384 key in custody
+/// and stores only its handle and public key (spec 09 §9.16.1): the record
+/// names the custody's handle, carries the public key custody reports
 /// for it, and holds no field for key material. Later loads return the
 /// same key, and another identity gets its own.
 #[tokio::test]
 async fn load_wrapping_key_generates_a_custody_handle_and_stores_only_the_handle() {
     let storage = Arc::new(InMemoryStorage::new());
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let sup = supervisor_over_storage(Arc::clone(&storage), &custody);
     let alice = DID("did:example:wrap-alice".to_owned());
     let bob = DID("did:example:wrap-bob".to_owned());
@@ -586,8 +586,8 @@ async fn load_wrapping_key_generates_a_custody_handle_and_stores_only_the_handle
     let key = sup.load_wrapping_key_for_test(&alice).await.unwrap();
     assert_eq!(custody.generate_calls(), 1, "one key is generated");
     assert_eq!(
-        *key.public(),
-        custody_public(&custody, key.handle_for_test()).await
+        key.public(),
+        &custody_public(&custody, key.handle_for_test()).await
     );
     let again = sup.load_wrapping_key_for_test(&alice).await.unwrap();
     assert!(Arc::ptr_eq(&key, &again), "one key per identity");
@@ -604,7 +604,7 @@ async fn load_wrapping_key_generates_a_custody_handle_and_stores_only_the_handle
         scp_platform::store_value::from_stored_value_bytes(&bytes).unwrap();
     assert_eq!(stored.v, 1);
     assert_eq!(&stored.handle, key.handle_for_test());
-    assert_eq!(stored.public.as_slice(), key.public().as_slice());
+    assert_eq!(&stored.public, key.public());
     let record = scp_runtime_core::store::wrapping_key::load_wrapping_key_handle_for_test(
         sup.mls_storage_ref_for_test().unwrap().as_ref(),
         &alice,
@@ -613,7 +613,7 @@ async fn load_wrapping_key_generates_a_custody_handle_and_stores_only_the_handle
     .unwrap()
     .unwrap();
     assert_eq!(&record.handle, key.handle_for_test());
-    assert_eq!(record.public, *key.public());
+    assert_eq!(&record.public, key.public());
 
     let bob_key = sup.load_wrapping_key_for_test(&bob).await.unwrap();
     assert_ne!(
@@ -630,12 +630,12 @@ async fn load_wrapping_key_generates_a_custody_handle_and_stores_only_the_handle
 #[tokio::test]
 async fn load_wrapping_key_reloads_the_same_handle_after_restart() {
     let storage = Arc::new(InMemoryStorage::new());
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let alice = DID("did:example:wrap-restart".to_owned());
 
     let first = supervisor_over_storage(Arc::clone(&storage), &custody);
     let key = first.load_wrapping_key_for_test(&alice).await.unwrap();
-    let (handle, public) = (*key.handle_for_test(), *key.public());
+    let (handle, public) = (*key.handle_for_test(), key.public().clone());
     drop(key);
     first.shutdown_all_contexts().await;
     drop(first);
@@ -647,7 +647,7 @@ async fn load_wrapping_key_reloads_the_same_handle_after_restart() {
         &handle,
         "a restart loads the stored handle"
     );
-    assert_eq!(*reloaded.public(), public);
+    assert_eq!(reloaded.public(), &public);
     assert_eq!(
         custody.generate_calls(),
         1,
@@ -662,14 +662,14 @@ async fn load_wrapping_key_reloads_the_same_handle_after_restart() {
 async fn load_wrapping_key_refuses_a_record_whose_handle_the_custody_does_not_hold() {
     let storage = Arc::new(InMemoryStorage::new());
     let did = DID("did:example:wrap-lost-custody".to_owned());
-    let original = Arc::new(DhCountingCustody::new());
+    let original = Arc::new(KemCountingCustody::new());
     let first = supervisor_over_storage(Arc::clone(&storage), &original);
     first.load_wrapping_key_for_test(&did).await.unwrap();
     let before = stored_wrapping_record(&first, &did.0).await;
     first.shutdown_all_contexts().await;
     drop(first);
 
-    let other = Arc::new(DhCountingCustody::new());
+    let other = Arc::new(KemCountingCustody::new());
     let sup = supervisor_over_storage(storage, &other);
     let err = sup.load_wrapping_key_for_test(&did).await.unwrap_err();
     assert!(
@@ -685,24 +685,24 @@ async fn load_wrapping_key_refuses_a_record_whose_handle_the_custody_does_not_ho
     assert!(sup.wrapping_keys_for_test().get(&did).is_none());
 }
 
-/// A stored record whose public point differs from the point custody
+/// A stored record whose public key differs from the key custody
 /// reports for its handle fails closed with `WrappingKeyHandleInvalid`,
 /// and no key is generated.
 #[tokio::test]
 async fn load_wrapping_key_refuses_a_record_whose_public_key_differs_from_the_record() {
     use scp_platform::traits::KeyCustody as _;
     let storage = Arc::new(InMemoryStorage::new());
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let sup = supervisor_over_storage(Arc::clone(&storage), &custody);
     let did = DID("did:example:wrap-swapped".to_owned());
     let held = custody
         .inner
-        .generate_keypair(scp_platform::traits::KeyType::HpkeP256)
+        .generate_keypair(scp_platform::traits::KeyType::HpkeMlKem1024P384)
         .await
         .unwrap();
     let other = custody
         .inner
-        .generate_keypair(scp_platform::traits::KeyType::HpkeP256)
+        .generate_keypair(scp_platform::traits::KeyType::HpkeMlKem1024P384)
         .await
         .unwrap();
     let swapped = custody_public(&custody, &other).await;
@@ -729,7 +729,7 @@ async fn load_wrapping_key_refuses_a_record_whose_public_key_differs_from_the_re
 fn persisted_own_wrapping_key(
     contexts: &DashMap<String, scp_runtime_core::context::state::ContextSnapshot>,
     context_id: &str,
-) -> Option<[u8; 65]> {
+) -> Option<scp_crypto::mlkem1024p384::MlKem1024P384PublicKey> {
     let mls_state = contexts
         .get(context_id)
         .expect("context persisted")
@@ -740,9 +740,7 @@ fn persisted_own_wrapping_key(
         &mls_state,
     )
     .unwrap();
-    scp_mls::wrapping_extension::extract_own_wrapping_key(&owned.mls_group)
-        .unwrap()
-        .map(|key| *key.as_bytes())
+    scp_mls::wrapping_extension::extract_own_wrapping_key(&owned.mls_group).unwrap()
 }
 
 /// One identity publishes one wrapping key (spec 09 §9.16.1): two
@@ -776,9 +774,15 @@ async fn contexts_of_one_identity_share_its_wrapping_key_across_a_restore() {
         .unwrap();
     }
     let key = sup.load_wrapping_key_for_test(&identity).await.unwrap();
-    let owner = *key.public();
-    assert_eq!(persisted_own_wrapping_key(&contexts, &ctx_a), Some(owner));
-    assert_eq!(persisted_own_wrapping_key(&contexts, &ctx_b), Some(owner));
+    let owner = key.public().clone();
+    assert_eq!(
+        persisted_own_wrapping_key(&contexts, &ctx_a),
+        Some(owner.clone())
+    );
+    assert_eq!(
+        persisted_own_wrapping_key(&contexts, &ctx_b),
+        Some(owner.clone())
+    );
 
     assert!(sup.despawn_actor(&ctx_a).await);
     sup.restore_context(&ctx_a).await.unwrap();
@@ -787,13 +791,16 @@ async fn contexts_of_one_identity_share_its_wrapping_key_across_a_restore() {
         Arc::ptr_eq(&key, &after),
         "the restore keeps the owner's loaded key"
     );
-    assert_eq!(*after.public(), owner, "the restore keeps the owner's key");
+    assert_eq!(after.public(), &owner, "the restore keeps the owner's key");
     assert_eq!(
         sup.wrapping_keys_for_test().len(),
         1,
         "no key is loaded for another DID"
     );
-    assert_eq!(persisted_own_wrapping_key(&contexts, &ctx_a), Some(owner));
+    assert_eq!(
+        persisted_own_wrapping_key(&contexts, &ctx_a),
+        Some(owner.clone())
+    );
 }
 
 /// A context's relay set (§5.12.3.1 `relay_urls`, PUSH-025) is the
@@ -1458,16 +1465,16 @@ async fn known_context_ids_list_live_and_down_contexts_only() {
 }
 
 /// The `0xFF01` wrapping key a `KeyPackage`'s leaf publishes.
-fn key_package_wrapping_key(kp_bytes: &[u8]) -> Option<[u8; 65]> {
+fn key_package_wrapping_key(
+    kp_bytes: &[u8],
+) -> Option<scp_crypto::mlkem1024p384::MlKem1024P384PublicKey> {
     use openmls::prelude::{OpenMlsProvider as _, ProtocolVersion};
     let provider = scp_mls::InMemoryMlsProvider::default();
     let verified = scp_mls::wire::parse_key_package_in(kp_bytes)
         .unwrap()
         .validate(provider.crypto(), ProtocolVersion::Mls10)
         .unwrap();
-    scp_mls::wrapping_extension::extract_wrapping_key(verified.leaf_node().extensions())
-        .unwrap()
-        .map(|key| *key.as_bytes())
+    scp_mls::wrapping_extension::extract_wrapping_key(verified.leaf_node().extensions()).unwrap()
 }
 
 /// A fixed `#active` key for the `KeyPackage`-attestation tests, and the
@@ -1501,8 +1508,13 @@ async fn production_key_package_carries_the_owner_wrapping_key() {
     let sup = supervisor_with_resolver(Arc::clone(&resolver));
     let signer = scp_runtime_core::context::actor::CommandSigner::local_ed25519(key);
     let (_reservation, kp_bytes) = sup.reserve_key_package(did.clone(), &signer).await.unwrap();
-    let owner = *sup.load_wrapping_key_for_test(&did).await.unwrap().public();
-    assert_eq!(key_package_wrapping_key(&kp_bytes), Some(owner));
+    let owner = sup
+        .load_wrapping_key_for_test(&did)
+        .await
+        .unwrap()
+        .public()
+        .clone();
+    assert_eq!(key_package_wrapping_key(&kp_bytes), Some(owner.clone()));
     let validated = sup
         .crypto_ref_for_test()
         .unwrap()
@@ -1519,7 +1531,7 @@ async fn production_key_package_carries_the_owner_wrapping_key() {
         resolver,
         &scp_clock::SystemClock,
         &validated.leaf,
-        &owner,
+        owner.as_bytes(),
         attestation,
     )
     .await
@@ -1656,7 +1668,7 @@ async fn load_wrapping_key_fails_closed_on_an_old_format_record() {
         key: Vec<u8>,
     }
     let storage = Arc::new(InMemoryStorage::new());
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let sup = supervisor_over_storage(Arc::clone(&storage), &custody);
     let did = DID("did:example:wrap-corrupt".to_owned());
     let bytes =
@@ -1686,7 +1698,7 @@ async fn load_wrapping_key_fails_closed_on_an_old_format_record() {
 #[tokio::test]
 async fn load_wrapping_key_stores_the_generated_key_when_its_caller_is_dropped() {
     let storage = Arc::new(InMemoryStorage::new());
-    let (custody, gate) = DhCountingCustody::with_generate_gate();
+    let (custody, gate) = KemCountingCustody::with_generate_gate();
     let custody = Arc::new(custody);
     let sup = supervisor_over_storage(Arc::clone(&storage), &custody);
     let did = DID("did:example:wrap-dropped".to_owned());
@@ -1714,7 +1726,7 @@ async fn load_wrapping_key_stores_the_generated_key_when_its_caller_is_dropped()
     .unwrap()
     .expect("the dropped load stored its record");
     assert_eq!(record.handle, *key.handle_for_test());
-    assert_eq!(record.public, *key.public());
+    assert_eq!(&record.public, key.public());
 }
 
 /// A custody that never answers `generate` fails the load with
@@ -1723,7 +1735,7 @@ async fn load_wrapping_key_stores_the_generated_key_when_its_caller_is_dropped()
 #[tokio::test(start_paused = true)]
 async fn load_wrapping_key_times_out_when_custody_never_answers_generate() {
     let storage = Arc::new(InMemoryStorage::new());
-    let (custody, _gate) = DhCountingCustody::with_generate_gate();
+    let (custody, _gate) = KemCountingCustody::with_generate_gate();
     let custody = Arc::new(custody);
     let sup = supervisor_over_storage(Arc::clone(&storage), &custody);
     let did = DID("did:example:wrap-generate-timeout".to_owned());
@@ -1754,7 +1766,7 @@ async fn load_wrapping_key_destroys_the_generated_key_when_its_record_cannot_be_
         )),
     );
     storage.fail_store_prefix("wrapping_key/");
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let sup = supervisor_over_storage(Arc::clone(&storage), &custody);
     let did = DID("did:example:wrap-store-fails".to_owned());
 
@@ -1775,7 +1787,7 @@ async fn load_wrapping_key_destroys_the_generated_key_when_its_record_cannot_be_
 }
 
 /// Whether custody still holds `handle`.
-async fn custody_holds(custody: &DhCountingCustody, handle: &scp_platform::KeyHandle) -> bool {
+async fn custody_holds(custody: &KemCountingCustody, handle: &scp_platform::KeyHandle) -> bool {
     use scp_platform::traits::KeyCustody as _;
     match custody.inner.public_key(handle).await {
         Ok(_) => true,
@@ -1796,7 +1808,7 @@ async fn a_record_write_that_commits_and_errors_is_removed_before_its_key_is_des
         )),
     );
     storage.fail_after_commit_prefix("wrapping_key/");
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let sup = supervisor_over_storage(Arc::clone(&storage), &custody);
     let did = DID("did:example:wrap-store-commits-then-fails".to_owned());
 
@@ -1839,7 +1851,7 @@ async fn a_committed_record_that_cannot_be_removed_keeps_its_key() {
     );
     storage.fail_after_commit_prefix("wrapping_key/");
     storage.fail_delete_prefix("wrapping_key/");
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let sup = supervisor_over_storage(Arc::clone(&storage), &custody);
     let did = DID("did:example:wrap-store-commits-delete-fails".to_owned());
 
@@ -1868,7 +1880,7 @@ async fn a_committed_record_that_cannot_be_removed_keeps_its_key() {
 #[tokio::test]
 async fn load_wrapping_key_passes_a_custody_refusal_through_on_a_stored_record() {
     let storage = Arc::new(InMemoryStorage::new());
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let did = DID("did:example:wrap-refused-record".to_owned());
     let first = supervisor_over_storage(Arc::clone(&storage), &custody);
     first.load_wrapping_key_for_test(&did).await.unwrap();
@@ -1876,7 +1888,7 @@ async fn load_wrapping_key_passes_a_custody_refusal_through_on_a_stored_record()
     drop(first);
 
     custody.set_public_key_fault(Some(
-        scp_runtime_types::crypto::dh_counting_custody::PublicKeyFault::Refuse(
+        scp_runtime_types::crypto::kem_counting_custody::PublicKeyFault::Refuse(
             "the device is locked".to_owned(),
         ),
     ));
@@ -1895,14 +1907,14 @@ async fn load_wrapping_key_passes_a_custody_refusal_through_on_a_stored_record()
     );
 }
 
-/// A custody that reports a public key that is not a 65-byte uncompressed
-/// P-256 point fails a fresh load with `CryptoFailed` and the generated key
+/// A custody that reports a public key that is not a 1,665-byte
+/// MLKEM1024-P384 key fails a fresh load with `CryptoFailed` and the generated key
 /// is destroyed; for a stored record the same answer is
 /// `WrappingKeyHandleInvalid`.
 #[tokio::test]
-async fn load_wrapping_key_refuses_a_custody_public_key_that_is_not_a_p256_point() {
+async fn load_wrapping_key_refuses_a_custody_public_key_that_is_not_an_mlkem1024_p384_key() {
     let storage = Arc::new(InMemoryStorage::new());
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let fresh = DID("did:example:wrap-bad-point-fresh".to_owned());
     let stored = DID("did:example:wrap-bad-point-stored".to_owned());
     let first = supervisor_over_storage(Arc::clone(&storage), &custody);
@@ -1911,7 +1923,7 @@ async fn load_wrapping_key_refuses_a_custody_public_key_that_is_not_a_p256_point
     drop(first);
 
     custody.set_public_key_fault(Some(
-        scp_runtime_types::crypto::dh_counting_custody::PublicKeyFault::Bytes(vec![4; 64]),
+        scp_runtime_types::crypto::kem_counting_custody::PublicKeyFault::Bytes(vec![4; 1664]),
     ));
     let sup = supervisor_over_storage(Arc::clone(&storage), &custody);
     let err = sup.load_wrapping_key_for_test(&fresh).await.unwrap_err();
@@ -1930,7 +1942,7 @@ async fn load_wrapping_key_refuses_a_custody_public_key_that_is_not_a_p256_point
     assert!(stored_wrapping_record(&sup, &fresh.0).await.is_none());
 
     custody.set_public_key_fault(Some(
-        scp_runtime_types::crypto::dh_counting_custody::PublicKeyFault::Bytes(vec![4; 64]),
+        scp_runtime_types::crypto::kem_counting_custody::PublicKeyFault::Bytes(vec![4; 1664]),
     ));
     let err = sup.load_wrapping_key_for_test(&stored).await.unwrap_err();
     assert!(
@@ -1944,7 +1956,7 @@ async fn load_wrapping_key_refuses_a_custody_public_key_that_is_not_a_p256_point
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_first_loads_of_one_identity_generate_one_key() {
     let storage = Arc::new(InMemoryStorage::new());
-    let (custody, gate) = DhCountingCustody::with_generate_gate();
+    let (custody, gate) = KemCountingCustody::with_generate_gate();
     let custody = Arc::new(custody);
     let sup = supervisor_over_storage(Arc::clone(&storage), &custody);
     let did = DID("did:example:wrap-concurrent".to_owned());
@@ -2431,9 +2443,9 @@ fn take_into_actor(
     let owned = crypto
         .create_mls_group_with_context(
             ext,
-            scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-                .0
-                .as_bytes(),
+            &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .unwrap()
+                .0,
         )
         .expect("birth owned crypto material");
     let mut state =
@@ -2546,7 +2558,9 @@ async fn with_providers_attaches_consumed_init_key_store() {
     let generated = backend
         .mint_attested_for_test(
             &joiner,
-            &scp_crypto::p256::testing::uncompressed_point_for(&joiner.did),
+            &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .unwrap()
+                .0,
         )
         .await
         .expect("generate kp");
@@ -2561,7 +2575,9 @@ async fn with_providers_attaches_consumed_init_key_store() {
     let mut group = backend
         .create_group(
             &inviter,
-            &scp_crypto::p256::testing::uncompressed_point_for(&inviter.did),
+            &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .unwrap()
+                .0,
         )
         .await
         .expect("create group");
@@ -7462,9 +7478,9 @@ fn rule9_snapshot(
         .create_mls_group_with_raw_context_params(
             scp_protocol::jcs::to_vec(&json, scp_protocol::jcs::IntegerBound::Exact)
                 .expect("extension bytes"),
-            scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-                .0
-                .as_bytes(),
+            &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .unwrap()
+                .0,
         )
         .expect("birth the fixture group");
     let mut state = PerContextState::new_for_test_encrypted(
@@ -10988,7 +11004,9 @@ fn actor_merges_add_under_receiver_clock(
     let (carol_bundle, carol_signer, _carol_provider) =
         scp_mls::group::generate_key_package_with_context_params(
             &carol_credential,
-            &scp_crypto::p256::testing::uncompressed_point_for(carol),
+            &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .unwrap()
+                .0,
             &SystemClock,
         )
         .expect("Carol's KeyPackage");
@@ -11199,13 +11217,13 @@ fn recv_floor_gate_catch_up_after_epoch_rotation_e2e() {
 
 /// Spec 09 §9.16.1: a `KeyResponse` on the production receive seam opens
 /// through the owning identity's wrapping key in custody. Bob's loaded key
-/// lives in a `DhCountingCustody`; Alice seals her rotated sender key to
-/// it. Delivering the MLS-wrapped `KeyResponse` runs exactly one `HpkeP256`
-/// `dh_agree`, and the opened key is installed: Alice's next application
+/// lives in a `KemCountingCustody`; Alice seals her rotated sender key to
+/// it. Delivering the MLS-wrapped `KeyResponse` runs exactly one
+/// `HpkeMlKem1024P384` `decapsulate`, and the opened key is installed: Alice's next application
 /// message at the rotated epoch opens on Bob's state.
 #[cfg(feature = "testing")]
 #[tokio::test]
-async fn key_response_opens_through_custody_dh_agree() {
+async fn key_response_opens_through_custody_decapsulate() {
     const ALICE: &str = "did:dht:z6MkAliceDhAgreeAliceDhAgreeAliceDhAgr1";
     const BOB: &str = "did:dht:z6MkBobDhAgreeBobDhAgreeBobDhAgreeBobD1";
     let ctx_str = "e2e-key-response-opens-through-custody";
@@ -11218,7 +11236,7 @@ async fn key_response_opens_through_custody_dh_agree() {
         ..
     } = stand_up_two_party(ctx_str, ALICE, BOB, scp_runtime::domain_handlers());
 
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let bob_key = test_wrapping_key(&custody)
         .await
         .expect("bob's wrapping key is created in custody");
@@ -11234,10 +11252,9 @@ async fn key_response_opens_through_custody_dh_agree() {
     // Alice records Bob's custody key as his wrapping key, rotates, and so
     // seals her new sender key to it.
     let alice_cs = alice_actor.mode.crypto_mut().expect("encrypted context");
-    alice_cs.member_wrapping_keys.insert(
-        BOB.to_owned(),
-        scp_protocol::crypto::hpke::p256::P256Point::try_from(*bob_key.public()).unwrap(),
-    );
+    alice_cs
+        .member_wrapping_keys
+        .insert(BOB.to_owned(), bob_key.public().clone());
     alice_actor.rotate_sender_key(ALICE, None).unwrap();
     let rotated_epoch = alice_actor.local_sender_key_epoch();
     let msgs = alice_actor
@@ -11267,9 +11284,9 @@ async fn key_response_opens_through_custody_dh_agree() {
         "a KeyResponse surfaces no envelope, got {opened:?}"
     );
     assert_eq!(
-        custody.dh_calls(),
+        custody.decapsulate_calls(),
         1,
-        "exactly one dh_agree per KeyResponse"
+        "exactly one decapsulate per KeyResponse"
     );
 
     let app = alice_seals_content(
@@ -11294,18 +11311,18 @@ async fn key_response_opens_through_custody_dh_agree() {
     };
     assert_eq!(opened.receive_floor.epoch, rotated_epoch);
     assert_eq!(
-        custody.dh_calls(),
+        custody.decapsulate_calls(),
         1,
-        "an application open runs no dh_agree"
+        "an application open runs no decapsulate"
     );
 }
 
 /// The `KeyResponse` arm refuses a response from its public fields before
 /// any custody call: one that names a sender other than its MLS sender,
 /// and one whose epoch is at or below Bob's recorded floor for Alice. Each
-/// delivery fails closed and Bob's custody records zero `dh_agree` calls.
-/// `key_response_opens_through_custody_dh_agree` is the positive control:
-/// the same delivery, unmodified and above the floor, runs one `dh_agree`.
+/// delivery fails closed and Bob's custody records zero `decapsulate` calls.
+/// `key_response_opens_through_custody_decapsulate` is the positive control:
+/// the same delivery, unmodified and above the floor, runs one `decapsulate`.
 #[cfg(feature = "testing")]
 #[tokio::test]
 async fn key_response_public_checks_run_before_custody() {
@@ -11324,7 +11341,7 @@ async fn key_response_public_checks_run_before_custody() {
         ..
     } = stand_up_two_party(ctx_str, ALICE, BOB, scp_runtime::domain_handlers());
 
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let bob_key = test_wrapping_key(&custody)
         .await
         .expect("bob's wrapping key is created in custody");
@@ -11338,10 +11355,9 @@ async fn key_response_public_checks_run_before_custody() {
         .expect("build bob's actor deps over his loaded key");
 
     let alice_cs = alice_actor.mode.crypto_mut().expect("encrypted context");
-    alice_cs.member_wrapping_keys.insert(
-        BOB.to_owned(),
-        scp_protocol::crypto::hpke::p256::P256Point::try_from(*bob_key.public()).unwrap(),
-    );
+    alice_cs
+        .member_wrapping_keys
+        .insert(BOB.to_owned(), bob_key.public().clone());
     alice_actor.rotate_sender_key(ALICE, None).unwrap();
     let rotated_epoch = alice_actor.local_sender_key_epoch();
     let msgs = alice_actor
@@ -11388,7 +11404,7 @@ async fn key_response_public_checks_run_before_custody() {
         matches!(&wrong_sender, Err(ContextError::CryptoFailed(m)) if m.contains("sender DID mismatch")),
         "a response naming another sender fails closed: {wrong_sender:?}"
     );
-    assert_eq!(custody.dh_calls(), 0, "no dh_agree for a wrong sender");
+    assert_eq!(custody.decapsulate_calls(), 0, "wrong sender opened");
 
     bob_sup
         .check_and_advance_sender_epoch_for_test(
@@ -11413,14 +11429,14 @@ async fn key_response_public_checks_run_before_custody() {
              {stale:?}"
     );
     assert_eq!(
-        custody.dh_calls(),
+        custody.decapsulate_calls(),
         1,
         "a response at the floor is opened once, to compare its key with the installed key"
     );
 }
 
 /// Bob's side of a two-party context whose wrapping key lives in a
-/// `DhCountingCustody` and is published to Alice: Alice's state, Bob's
+/// `KemCountingCustody` and is published to Alice: Alice's state, Bob's
 /// state, deps and supervisor, and the context id bytes.
 async fn alice_and_bob_with_counting_custody(
     ctx_str: &str,
@@ -11440,7 +11456,7 @@ async fn alice_and_bob_with_counting_custody(
         ctx_bytes,
         ..
     } = stand_up_two_party(ctx_str, alice, bob, scp_runtime::domain_handlers());
-    let custody = Arc::new(DhCountingCustody::new());
+    let custody = Arc::new(KemCountingCustody::new());
     let bob_key = test_wrapping_key(&custody)
         .await
         .expect("bob's wrapping key is created in custody");
@@ -11457,10 +11473,7 @@ async fn alice_and_bob_with_counting_custody(
         .crypto_mut()
         .expect("encrypted context")
         .member_wrapping_keys
-        .insert(
-            bob.to_owned(),
-            scp_protocol::crypto::hpke::p256::P256Point::try_from(*bob_key.public()).unwrap(),
-        );
+        .insert(bob.to_owned(), bob_key.public().clone());
     (alice_actor, bob_actor, bob_deps, bob_sup, ctx_bytes)
 }
 
@@ -11681,10 +11694,7 @@ async fn key_response_to_bob<C: scp_platform::traits::KeyCustody + 'static>(
         .crypto_mut()
         .expect("encrypted context")
         .member_wrapping_keys
-        .insert(
-            KR_BOB.to_owned(),
-            scp_protocol::crypto::hpke::p256::P256Point::try_from(*bob_key.public()).unwrap(),
-        );
+        .insert(KR_BOB.to_owned(), bob_key.public().clone());
     KeyResponseToBob {
         alice_actor,
         bob_actor,
@@ -11726,7 +11736,7 @@ async fn key_response_fails_closed_when_custody_cannot_agree() {
     let storage = Arc::new(InMemoryStorage::new());
     let custody = Arc::new(
         scp_runtime_types::crypto::key_loss_custody::KeyLossCustody::new(
-            scp_runtime_types::crypto::key_loss_custody::KeyLoss::OnDhAgree,
+            scp_runtime_types::crypto::key_loss_custody::KeyLoss::OnDecapsulate,
         ),
     );
     let KeyResponseToBob {
@@ -11795,7 +11805,7 @@ async fn key_response_opens_then_a_reload_reports_the_wrapping_handle_invalid() 
     let storage = Arc::new(InMemoryStorage::new());
     let custody = Arc::new(
         scp_runtime_types::crypto::key_loss_custody::KeyLossCustody::new(
-            scp_runtime_types::crypto::key_loss_custody::KeyLoss::AfterDhAgree,
+            scp_runtime_types::crypto::key_loss_custody::KeyLoss::AfterDecapsulate,
         ),
     );
     let KeyResponseToBob {
@@ -11936,7 +11946,9 @@ async fn a_removed_senders_past_epoch_key_response_installs_nothing() {
     let (carol_bundle, _signer, _provider) =
         scp_mls::group::generate_key_package_with_context_params(
             &carol_credential,
-            &scp_crypto::p256::testing::uncompressed_point_for(CAROL),
+            &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .unwrap()
+                .0,
             &scp_clock::SystemClock,
         )
         .expect("carol's key package");
@@ -13354,9 +13366,10 @@ impl scp_platform::KeyEventSigner for LockCheckingCustody {
         &self,
         member: &scp_platform::KeyHandle,
         change: &scp_platform::SigningChange,
+        context: scp_crypto::SignatureContext,
     ) -> Result<scp_platform::IndexedSignature, scp_platform::KeyEventSignError> {
         self.check("sign_change");
-        self.inner.sign_change(member, change).await
+        self.inner.sign_change(member, change, context).await
     }
 
     async fn sign_probe(
@@ -13414,13 +13427,13 @@ impl scp_platform::traits::KeyCustody for LockCheckingCustody {
         self.inner.destroy_key(key).await
     }
 
-    async fn dh_agree(
+    async fn sign_composite(
         &self,
         key: &scp_platform::KeyHandle,
-        peer_public: &[u8],
-    ) -> Result<scp_platform::traits::SharedSecret, scp_platform::PlatformError> {
-        self.check("dh_agree");
-        self.inner.dh_agree(key, peer_public).await
+        preimage: &[u8],
+        context: scp_crypto::SignatureContext,
+    ) -> Result<scp_crypto::signature_field::ScpSignature, scp_platform::PlatformError> {
+        self.inner.sign_composite(key, preimage, context).await
     }
 
     async fn decapsulate(
@@ -13516,13 +13529,15 @@ async fn drive_join_open_before_spawn_lock(
     // wrapping key. The sealed bytes are no bundle, so the join fails at
     // the bundle decode, under `bootstrap_spawn_lock`, after the open.
     let owner_key = sup.load_wrapping_key_for_test(identity).await.unwrap();
-    let reserved =
-        scp_protocol::crypto::hpke::p256::P256Point::try_from(*owner_key.public()).unwrap();
+    let reserved = owner_key.public().clone();
     let (store_tx, mut store_rx) = tokio::sync::mpsc::channel(4);
-    let store = tokio::spawn(async move {
-        while let Some(cmd) = store_rx.recv().await {
-            if let KeyPackageCommand::ReservedWrappingKey { reply, .. } = cmd {
-                let _ = reply.send(Ok(reserved));
+    let store = tokio::spawn({
+        let reserved = reserved.clone();
+        async move {
+            while let Some(cmd) = store_rx.recv().await {
+                if let KeyPackageCommand::ReservedWrappingKey { reply, .. } = cmd {
+                    let _ = reply.send(Ok(reserved.clone()));
+                }
             }
         }
     });
@@ -13548,7 +13563,7 @@ async fn drive_join_open_before_spawn_lock(
             WelcomeJoinRequest {
                 context_id: join_ctx,
                 creator_did: DID(creator.to_owned()),
-                sealed_bundle_enc: enc.as_bytes().to_vec(),
+                sealed_bundle_enc: enc,
                 sealed_bundle_ct: ct,
                 reservation_id: ReservationId::new_random(),
                 local_pseudonym: None,
@@ -13568,7 +13583,7 @@ async fn drive_join_open_before_spawn_lock(
 /// `bootstrap_spawn_lock`. Each driver below starts with no key loaded, so
 /// it reaches custody: `CreateContext`, Restore, Import, `standing_context`,
 /// `reserve_key_package`, `clear_poison` and `spawn_actor_from_welcome`,
-/// whose invitation open (`public_key`, `dh_agree`) runs before it takes
+/// whose invitation open (`public_key`, `decapsulate`) runs before it takes
 /// `bootstrap_spawn_lock`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_wrapping_custody_call_runs_under_write_lock_or_bootstrap_spawn_lock() {
@@ -14586,9 +14601,9 @@ fn sender_key_pull_receive_path_binds_identity_and_wire_format() {
     let bob_sk = scp_runtime_core::crypto::mls::two_party_test_support::bob_signing_key_for_test();
     let build_request = |requester_did: &str,
                          nonce: [u8; 16]|
-     -> (Vec<u8>, zeroize::Zeroizing<[u8; 32]>) {
+     -> (Vec<u8>, scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey) {
         let (wrapping_pub, wrapping_secret) =
-            scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
+            scp_protocol::crypto::sender_keys::generate_wrapping_keypair().unwrap();
         let timestamp = scp_clock::SystemClock.now_secs();
         let hash = scp_protocol::crypto::sender_keys::key_protocol_verify::compute_request_hash(
             requester_did,
@@ -14711,10 +14726,11 @@ fn sender_key_pull_receive_path_binds_identity_and_wire_format() {
         resp.request_nonce, [2u8; 16],
         "the answer echoes the request nonce"
     );
+    let shared =
+        scp_crypto::mlkem1024p384::decapsulate(&bob_ephemeral_secret, &resp.ephemeral_pubkey);
     let recovered = scp_protocol::crypto::sender_keys::hpke_open_sender_key(
         &resp.hpke_sealed_key,
-        &resp.ephemeral_pubkey,
-        &bob_ephemeral_secret,
+        &shared,
         &ctx_hex,
         &resp.sender_did,
         resp.epoch,
@@ -17128,7 +17144,9 @@ async fn broadcast_key_request_denies_read_excluded_even_if_subscriber() {
         &deps,
         &author,
         &requester,
-        &scp_protocol::crypto::sender_keys::generate_wrapping_keypair().0,
+        &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+            .unwrap()
+            .0,
     )
     .expect("serve consult returns a decision");
     assert!(
@@ -17268,7 +17286,9 @@ async fn broadcast_per_author_block_survives_crash_before_coalesce() {
     let decision = restored_bc.handle_key_request(
         author.as_ref(),
         blocked.as_ref(),
-        &scp_protocol::crypto::sender_keys::generate_wrapping_keypair().0,
+        &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+            .unwrap()
+            .0,
         &scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
         0,
     );
@@ -17452,7 +17472,9 @@ async fn broadcast_governance_ban_survives_crash_before_coalesce() {
     let decision = restored_bc.handle_key_request(
         author.as_ref(),
         banned.as_ref(),
-        &scp_protocol::crypto::sender_keys::generate_wrapping_keypair().0,
+        &scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+            .unwrap()
+            .0,
         &scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
         0,
     );

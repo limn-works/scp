@@ -23,7 +23,7 @@ pub mod sender_keys;
 
 pub mod trust_sign;
 
-pub mod ucan_es256;
+pub mod ucan_sign;
 
 pub mod wrapping;
 

@@ -14,11 +14,12 @@
 //! refuses only a repeat, while the decoders refuse bytes out of order.
 //!
 //! [`OutletRegistration`] is the signed registration §5.4.1 defines: the
-//! terms, the operator's `key_state_head`, and its P-256 signature over the
-//! V3 digest, which covers the term of the context the operator signed for
+//! terms, the operator's `key_state_head`, and its composite `#active`
+//! signature (`09-security-model.md` §9.5) over the whole V3 preimage, which
+//! covers the term of the context the operator signed for
 //! ([`OutletContext`]); the registration does not carry the term, and a
 //! verifier supplies its own context's. An [`UnsignedOutletRegistration`] holds checked terms and the
-//! head; the operator's key signs its digest, in memory through
+//! head; the operator's key signs its preimage, in memory through
 //! [`UnsignedOutletRegistration::sign`] or where custody holds it, and
 //! [`UnsignedOutletRegistration::with_signature`] attaches that signature.
 //! [`verify_outlet_registration_signature`] checks the signature as
@@ -33,15 +34,17 @@ use std::io;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use scp_crypto::p256::{
-    P256Error, P256SecretKey, SIGNATURE_LEN, sign_prehash_rfc6979, verify_prehash_strict,
-};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::CompositeSigningKey;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::{DID, Identifier};
 use scp_kel::ResolvedState;
 
 use super::hash::{OutletContext, outlet_registration_v3_digest, outlet_registration_v3_preimage};
 use crate::context::submission::FirstSeen;
 use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, FreshState, active_at};
+use crate::crypto::canonical::SignedPreimage;
+use crate::crypto::class_arm::verifies;
 
 use super::message_catalog::{
     CATALOG_MAX_ENTRIES, MessageTemplate, MessageTemplateError, validate_key, validate_template,
@@ -650,19 +653,24 @@ pub enum OutletSignatureError {
         /// The position the `Compromised` entry names.
         from: u64,
     },
-    /// `signature` does not verify over the V3 digest under that key.
-    #[error("the operator signature does not verify over the V3 digest: {0}")]
-    Signature(#[from] P256Error),
+    /// `signature` is not that key's composite signature over the V3
+    /// preimage under `SCP-ACTIVE-SIGNATURE-V1` (§9.5).
+    #[error("the operator signature does not verify over the V3 preimage")]
+    Signature,
+    /// The operator's signature could not be made.
+    #[error("the operator signature could not be made: {0}")]
+    Signing(String),
 }
 
 /// Checked terms, the context they are offered in and the operator's
 /// `key_state_head`, waiting for the operator's signature over
-/// [`Self::digest`] (§5.4.1).
+/// [`Self::preimage`] (§5.4.1).
 ///
 /// [`Self::new`] runs [`OutletRegistrationTerms::try_new`], so no operator
-/// signs terms a decoder would refuse. The operator's `#active` P-256 key
-/// signs [`Self::digest`] as a prehash: [`Self::sign`] does it with a key in
-/// memory, and a key held in custody signs the digest where it lives, after
+/// signs terms a decoder would refuse. The operator's `#active` composite key
+/// signs [`Self::preimage`] whole under `SCP-ACTIVE-SIGNATURE-V1`
+/// (`09-security-model.md` §9.5): [`Self::sign`] does it with a key in
+/// memory, and a key held in custody signs the preimage where it lives, after
 /// which [`Self::with_signature`] attaches the signature. `scp-protocol` is
 /// synchronous and custody signs asynchronously, so the two steps are
 /// separate.
@@ -676,16 +684,11 @@ pub struct UnsignedOutletRegistration {
 #[cfg(any(test, feature = "testing"))]
 impl OutletRegistrationTerms {
     /// The header of these terms at a zero `key_state_head` with an all-zero
-    /// signature, for a fixture that needs header bytes and verifies no
-    /// signature. Compiled only under `test` or the `testing` feature.
+    /// `signature_digest`, for a fixture that needs header bytes and verifies
+    /// no signature. Compiled only under `test` or the `testing` feature.
     #[must_use]
     pub fn header_for_test(&self) -> super::header::OutletRegistrationHeader {
-        OutletRegistration {
-            terms: self.clone(),
-            key_state_head: [0; 32],
-            signature: [0; SIGNATURE_LEN],
-        }
-        .header()
+        super::header::OutletRegistrationHeader::of_terms(self, [0; 32], [0; 32])
     }
 }
 
@@ -715,35 +718,46 @@ impl UnsignedOutletRegistration {
         &self.terms
     }
 
-    /// The V3 preimage (§5.4.1), the bytes whose SHA-256 the operator signs.
+    /// The V3 preimage (§5.4.1), the message the operator's `#active` key
+    /// signs whole (`09-security-model.md` §9.5).
     #[must_use]
     pub fn preimage(&self) -> Vec<u8> {
         outlet_registration_v3_preimage(&self.terms, &self.context_term, &self.key_state_head)
     }
 
-    /// The V3 digest the operator signs as a prehash.
+    /// The V3 digest, SHA-256 of [`Self::preimage`]: the name of the signed
+    /// structure, not the signed message (§9.5).
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         outlet_registration_v3_digest(&self.terms, &self.context_term, &self.key_state_head)
     }
 
-    /// Signs [`Self::digest`] with `key`, the operator's `#active` key at
-    /// `key_state_head`, using an RFC 6979 nonce.
+    /// Signs [`Self::preimage`] with `key`, the operator's `#active` key at
+    /// `key_state_head`, under `SCP-ACTIVE-SIGNATURE-V1` (§9.5).
     ///
     /// # Errors
     ///
-    /// [`P256Error`] when signing fails.
-    pub fn sign(self, key: &P256SecretKey) -> Result<OutletRegistration, P256Error> {
-        let signature = sign_prehash_rfc6979(key, &self.digest())?;
+    /// [`OutletSignatureError::Signing`] when signing fails.
+    pub fn sign(
+        self,
+        key: &CompositeSigningKey,
+    ) -> Result<OutletRegistration, OutletSignatureError> {
+        let signature = key
+            .sign(&self.preimage(), SignatureContext::Active)
+            .map_err(|e| OutletSignatureError::Signing(e.to_string()))
+            .and_then(|signature| {
+                ScpSignature::from_composite(&signature)
+                    .map_err(|e| OutletSignatureError::Signing(e.to_string()))
+            })?;
         Ok(self.with_signature(signature))
     }
 
     /// The registration with `signature`, the operator's signature over
-    /// [`Self::digest`] made where its key lives. Whether it holds is
+    /// [`Self::preimage`] made where its key lives. Whether it holds is
     /// [`verify_outlet_registration_signature`]'s to decide, as for a decoded
     /// registration.
     #[must_use]
-    pub fn with_signature(self, signature: [u8; SIGNATURE_LEN]) -> OutletRegistration {
+    pub fn with_signature(self, signature: ScpSignature) -> OutletRegistration {
         OutletRegistration {
             terms: self.terms,
             key_state_head: self.key_state_head,
@@ -753,11 +767,11 @@ impl UnsignedOutletRegistration {
 }
 
 /// A signed outlet registration (§5.4.1): the terms, the operator's
-/// `key_state_head` and its P-256 `signature` over the V3 digest.
+/// `key_state_head` and its composite `signature` over the V3 preimage.
 ///
 /// [`UnsignedOutletRegistration`] and the decoder are the only constructors,
-/// so every value's terms meet every bound of §5.4.1 and carry a 64-byte
-/// signature and a 32-byte head. Neither proves the signature: a decoded
+/// so every value's terms meet every bound of §5.4.1 and carry a 4,732-byte
+/// signature field and a 32-byte head. Neither proves the signature: a decoded
 /// signature is as stored and an attached one as the signer returned it, and
 /// [`verify_outlet_registration_signature`] decides whether it holds. The
 /// wire form is flat, as §5.4.1 lists the fields.
@@ -766,17 +780,19 @@ impl UnsignedOutletRegistration {
 /// that skipped the checks with a signature:
 ///
 /// ```compile_fail,E0451
+/// use scp_crypto::signature_field::ScpSignature;
 /// use scp_protocol::context::outlets::{OutletRegistration, OutletRegistrationTerms};
-/// fn forge(terms: OutletRegistrationTerms) -> OutletRegistration {
-///     OutletRegistration { terms, key_state_head: [0; 32], signature: [0; 64] }
+/// fn forge(terms: OutletRegistrationTerms, signature: ScpSignature) -> OutletRegistration {
+///     OutletRegistration { terms, key_state_head: [0; 32], signature }
 /// }
 /// ```
 ///
 /// The positive control reads them:
 ///
 /// ```
+/// use scp_crypto::signature_field::ScpSignature;
 /// use scp_protocol::context::outlets::{OutletRegistration, OutletRegistrationTerms};
-/// fn read(registration: &OutletRegistration) -> (&OutletRegistrationTerms, &[u8; 64]) {
+/// fn read(registration: &OutletRegistration) -> (&OutletRegistrationTerms, &ScpSignature) {
 ///     (registration.terms(), registration.signature())
 /// }
 /// ```
@@ -785,7 +801,7 @@ impl UnsignedOutletRegistration {
 pub struct OutletRegistration {
     terms: OutletRegistrationTerms,
     key_state_head: [u8; 32],
-    signature: [u8; SIGNATURE_LEN],
+    signature: ScpSignature,
 }
 
 impl OutletRegistration {
@@ -801,15 +817,20 @@ impl OutletRegistration {
         &self.key_state_head
     }
 
-    /// The operator's P-256 signature over [`Self::digest`].
+    /// The operator's composite signature over [`Self::preimage`].
     #[must_use]
-    pub const fn signature(&self) -> &[u8; SIGNATURE_LEN] {
+    pub const fn signature(&self) -> &ScpSignature {
         &self.signature
     }
 
-    /// The V3 digest the operator signed if it signed for `context`: SHA-256
-    /// of the V3 preimage of the terms under `context`'s term at
-    /// `key_state_head` (§5.4.1).
+    /// The V3 preimage the operator signed if it signed for `context`: the
+    /// terms under `context`'s term at `key_state_head` (§5.4.1).
+    #[must_use]
+    pub fn preimage(&self, context: &OutletContext) -> Vec<u8> {
+        outlet_registration_v3_preimage(&self.terms, &context.term(), &self.key_state_head)
+    }
+
+    /// The V3 digest, SHA-256 of [`Self::preimage`] (§5.4.1).
     #[must_use]
     pub fn digest(&self, context: &OutletContext) -> [u8; 32] {
         outlet_registration_v3_digest(&self.terms, &context.term(), &self.key_state_head)
@@ -870,7 +891,7 @@ impl VerifiedOutletRegistration {
 /// (§5.4, §9.7.1) for `context`, the verifier's own context, and returns it
 /// as a [`VerifiedOutletRegistration`].
 ///
-/// The digest covers `context`'s term, so a registration signed for another
+/// The preimage covers `context`'s term, so a registration signed for another
 /// context fails with [`OutletSignatureError::Signature`]. The key is the `#active` key `Current` in `operator`, the operator's
 /// resolved key state, at the registration's `key_state_head`. A key the
 /// operator's chain now lists `Superseded` or `Retired` keeps the signature
@@ -911,12 +932,14 @@ pub fn verify_outlet_registration_signature(
         }
     };
     let context_term = context.term();
-    let digest = outlet_registration_v3_digest(
+    let preimage = SignedPreimage::from_preimage_bytes(outlet_registration_v3_preimage(
         &registration.terms,
         &context_term,
         &registration.key_state_head,
-    );
-    verify_prehash_strict(&key, &digest, &registration.signature)?;
+    ));
+    if !verifies(&key, &preimage, &registration.signature) {
+        return Err(OutletSignatureError::Signature);
+    }
     Ok(VerifiedOutletRegistration {
         registration,
         context_term,
@@ -943,8 +966,8 @@ struct SignedRegistrationWire {
     message_catalog: Vec<MessageTemplate>,
     registered_at: u64,
     key_state_head: [u8; 32],
-    #[serde(with = "crate::serde_util::serde_signature_64")]
-    signature: [u8; SIGNATURE_LEN],
+    #[serde(with = "crate::crypto::signature_serde::bytes")]
+    signature: ScpSignature,
 }
 
 impl From<OutletRegistration> for SignedRegistrationWire {
@@ -1391,6 +1414,7 @@ mod signed_tests {
     use crate::context::outlets::registry::register_outlet;
     use crate::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
     use crate::context::submission::HeldGenesis;
+    use crate::crypto::forgeries::{Forgery, sign_active};
     use crate::economy::types::{Amount, CurrencyCode};
     use crate::test_kel::{Identity, TestResult, incept, key};
 
@@ -1440,7 +1464,7 @@ mod signed_tests {
     fn sign(terms: OutletRegistrationTerms, operator: &Identity) -> OutletRegistration {
         UnsignedOutletRegistration::new(terms, &CONTEXT, operator.head)
             .unwrap()
-            .sign(&key(1))
+            .sign(&key(1).unwrap())
             .unwrap()
     }
 
@@ -1453,7 +1477,7 @@ mod signed_tests {
         OutletRegistration {
             terms,
             key_state_head: registration.key_state_head,
-            signature: registration.signature,
+            signature: registration.signature.clone(),
         }
     }
 
@@ -1534,9 +1558,7 @@ mod signed_tests {
     fn signature_refused(registration: &OutletRegistration, operator: &Identity) {
         assert_eq!(
             verify(registration, operator),
-            Err(OutletSignatureError::Signature(
-                P256Error::VerificationFailed
-            ))
+            Err(OutletSignatureError::Signature)
         );
     }
 
@@ -1564,12 +1586,50 @@ mod signed_tests {
         let registration = sign(terms(&op), &op);
         assert_eq!(registration.key_state_head(), &op.head);
         verify(&registration, &op)?;
-        let signed = scp_crypto::p256::verify_prehash_strict(
-            &key(1).public_key(),
-            &sha(&hand_preimage(registration.terms(), &op.head)),
-            registration.signature(),
-        );
-        assert_eq!(signed, Ok(()));
+        scp_crypto::composite::verify(
+            &key(1)?.public_key(),
+            &hand_preimage(registration.terms(), &op.head),
+            scp_crypto::SignatureContext::Active,
+            registration.signature().signature(),
+        )?;
+        Ok(())
+    }
+
+    /// PQ-014 criterion 1: the operator's signature over the V3 digest, the
+    /// preimage's SHA-256, is refused (`09-security-model.md` §9.5).
+    #[test]
+    fn a_registration_signed_over_the_digest_is_refused() -> TestResult {
+        forgery_refused(Forgery::OverDigest)
+    }
+
+    /// The operator's signature under `SCP-HOST-SIGNATURE-V1` is refused.
+    #[test]
+    fn a_registration_signed_under_another_context_is_refused() -> TestResult {
+        forgery_refused(Forgery::OtherContext)
+    }
+
+    /// A signature whose P-384 part alone verifies is refused.
+    #[test]
+    fn a_registration_whose_p384_part_alone_verifies_is_refused() -> TestResult {
+        forgery_refused(Forgery::P384Only)
+    }
+
+    /// The operator's `forgery` over the V3 preimage is refused, where its
+    /// genuine signature verifies.
+    fn forgery_refused(forgery: Forgery) -> TestResult {
+        let op = operator()?;
+        let unsigned = UnsignedOutletRegistration::new(terms(&op), &CONTEXT, op.head)?;
+        let preimage = unsigned.preimage();
+        let genuine = unsigned
+            .clone()
+            .with_signature(sign_active(&key(1)?, &preimage)?);
+        verify(&genuine, &op)?;
+        let forged = unsigned.with_signature(forgery.sign(
+            &key(1)?,
+            &preimage,
+            scp_crypto::SignatureContext::Active,
+        )?);
+        signature_refused(&forged, &op);
         Ok(())
     }
 
@@ -1680,7 +1740,7 @@ mod signed_tests {
         v2.extend_from_slice(&sha(&cost_bytes()));
         v2.extend_from_slice(&sha(&[0x91, 0x92, 0xa1, b'k', 0xa1, b't']));
         v2.extend_from_slice(&1_700_000_000_u64.to_be_bytes());
-        let v2_signature = scp_crypto::p256::sign_prehash_rfc6979(&key(1), &sha(&v2))?;
+        let v2_signature = sign_active(&key(1)?, &v2)?;
         let registration = OutletRegistration {
             terms,
             key_state_head: op.head,
@@ -1849,7 +1909,7 @@ mod signed_tests {
         )?;
         assert_eq!(verified.registration(), &registration);
         assert_eq!(verified.into_registration(), registration);
-        let forged = UnsignedOutletRegistration::new(terms, &CONTEXT, head)?.sign(&key(9))?;
+        let forged = UnsignedOutletRegistration::new(terms, &CONTEXT, head)?.sign(&key(9)?)?;
         assert_eq!(
             verify_outlet_registration_signature(
                 forged,
@@ -1858,9 +1918,7 @@ mod signed_tests {
                 SystemTime::now(),
                 FirstSeen::Recorded
             ),
-            Err(OutletSignatureError::Signature(
-                P256Error::VerificationFailed
-            ))
+            Err(OutletSignatureError::Signature)
         );
         Ok(())
     }
@@ -1887,9 +1945,7 @@ mod signed_tests {
                     SystemTime::now(),
                     FirstSeen::Unrecorded,
                 ),
-                Err(OutletSignatureError::Signature(
-                    P256Error::VerificationFailed
-                ))
+                Err(OutletSignatureError::Signature)
             );
         }
         verify(&registration, &op)?;
@@ -1908,7 +1964,7 @@ mod signed_tests {
         let genesis =
             OutletContext::Genesis(HeldGenesisOutletTerm::for_testing([0x01; 32], [0x02; 32]));
         let registration =
-            UnsignedOutletRegistration::new(terms(&op), &genesis, op.head)?.sign(&key(1))?;
+            UnsignedOutletRegistration::new(terms(&op), &genesis, op.head)?.sign(&key(1)?)?;
         let verified = verify_outlet_registration_signature(
             registration,
             &genesis,
@@ -1939,7 +1995,7 @@ mod signed_tests {
     fn a_signature_by_another_key_is_refused() -> TestResult {
         let op = operator()?;
         let registration =
-            UnsignedOutletRegistration::new(terms(&op), &CONTEXT, op.head)?.sign(&key(9))?;
+            UnsignedOutletRegistration::new(terms(&op), &CONTEXT, op.head)?.sign(&key(9)?)?;
         signature_refused(&registration, &op);
         Ok(())
     }
@@ -1977,7 +2033,7 @@ mod signed_tests {
     fn a_head_off_the_operators_chain_is_refused() -> TestResult {
         let op = operator()?;
         let registration =
-            UnsignedOutletRegistration::new(terms(&op), &CONTEXT, [0x55; 32])?.sign(&key(1))?;
+            UnsignedOutletRegistration::new(terms(&op), &CONTEXT, [0x55; 32])?.sign(&key(1)?)?;
         assert_eq!(
             verify(&registration, &op),
             Err(OutletSignatureError::OperatorKey(
@@ -1999,12 +2055,12 @@ mod signed_tests {
         Ok(())
     }
 
-    /// A key in custody signs the digest where it lives and the signature is
-    /// attached: the registration equals the one an in-memory key signs, and
-    /// it verifies. The unsigned registration's digest is the SHA-256 of its
-    /// preimage, the bytes §5.4.1 lists.
+    /// A key in custody signs the preimage where it lives and the signature
+    /// is attached: the registration carries the in-memory signer's terms and
+    /// head, and it verifies. The unsigned registration's digest is the
+    /// SHA-256 of its preimage, the bytes §5.4.1 lists.
     #[test]
-    fn a_signature_made_elsewhere_over_the_digest_attaches_and_verifies() -> TestResult {
+    fn a_signature_made_elsewhere_over_the_preimage_attaches_and_verifies() -> TestResult {
         let op = operator()?;
         let unsigned = UnsignedOutletRegistration::new(terms(&op), &CONTEXT, op.head)?;
         assert_eq!(
@@ -2012,10 +2068,13 @@ mod signed_tests {
             hand_preimage(unsigned.terms(), &op.head)
         );
         assert_eq!(unsigned.digest(), sha(&unsigned.preimage()));
-        let signature = sign_prehash_rfc6979(&key(1), &unsigned.digest())?;
+        let signature = sign_active(&key(1)?, &unsigned.preimage())?;
         let attached = unsigned.clone().with_signature(signature);
-        assert_eq!(attached, unsigned.sign(&key(1))?);
+        let in_memory = unsigned.sign(&key(1)?)?;
+        assert_eq!(attached.terms(), in_memory.terms());
+        assert_eq!(attached.key_state_head(), in_memory.key_state_head());
         verify(&attached, &op)?;
+        verify(&in_memory, &op)?;
         Ok(())
     }
 

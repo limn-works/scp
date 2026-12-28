@@ -2,13 +2,13 @@
 //!
 //! [`NodeMlsFactory`] bridges the historical inherent API to the actor-era
 //! [`MlsBackend`] primitives. HPKE calls go
-//! straight to `scp_protocol::crypto::hpke::p256`.
+//! straight to `scp_protocol::crypto::hpke::mlkem1024p384`.
 //!
 //! #2148 (ADR-049 birth-into-actor) — provider per-context-state DISSOLUTION.
 //! The provider holds NO per-context state: the `contexts` / `broadcast_keys`
 //! `DashMap`s and the `taken_context_ids` `DashSet` are DELETED. The provider is
 //! now a node-level MLS-birth / HPKE helper — local DID, injected clock, and
-//! MLS/HPKE backends. The DHKEM(P-256) wrapping keypair is per identity (spec 09
+//! MLS/HPKE backends. The MLKEM1024-P384 wrapping keypair is per identity (spec 09
 //! §9.16.1) and owned by the supervisor; the methods that use it take it as a
 //! parameter. The birth constructors
 //! ([`NodeMlsFactory::create_mls_group_with_context`],
@@ -58,13 +58,27 @@ use scp_runtime_types::crypto::mls::production_backend::ProductionMlsBackend;
 // ---------------------------------------------------------------------------
 
 scp_runtime_types::pub_under_testing! {
+    /// One remote member's wrapping public key in an [`MlsCryptoSnapshot`]:
+    /// the member's DID and its 1,665-byte MLKEM1024-P384 key, which decode
+    /// refuses at any other length or with an invalid P-384 point (§9.5).
+    ///
+    /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
+    #[derive(Serialize, Deserialize)]
+    pub(crate) struct MemberWrappingKey(
+        pub(crate) String,
+        #[serde(with = "scp_protocol::crypto::hpke::mlkem1024p384::serde_public_key")]
+        pub(crate) scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
+    );
+}
+
+scp_runtime_types::pub_under_testing! {
     /// Serializable snapshot of per-context MLS cryptographic state.
     ///
     /// Captures all state needed to resume MLS encryption/decryption after a
     /// process restart: the `OpenMLS` `MemoryStorage` contents (MLS group tree,
     /// epoch secrets, key schedule, etc.), the local sender key, the sender
     /// key store entries, the sender key epoch counter, and per-member
-    /// DHKEM(P-256) wrapping public keys.
+    /// MLKEM1024-P384 wrapping public keys.
     ///
     /// The MLS group state is serialized as the raw key-value pairs from the
     /// `OpenMLS` `MemoryStorage` backing the group. On restore, these are
@@ -158,9 +172,10 @@ scp_runtime_types::pub_under_testing! {
         /// so a sequence reset does not create nonce reuse.
         #[serde(default)]
         pub(crate) send_sequence: u64,
-        /// Remote members' DHKEM(P-256) wrapping public keys: `(did, pubkey)`
-        /// pairs, each a validated uncompressed point (§9.5, checked on decode).
-        pub(crate) member_wrapping_keys: Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)>,
+        /// Remote members' MLKEM1024-P384 wrapping public keys, one
+        /// [`MemberWrappingKey`] per member, each a 1,665-byte key checked on
+        /// decode (§9.5).
+        pub(crate) member_wrapping_keys: Vec<MemberWrappingKey>,
         /// The MLS leaf signer ([`scp_mls::LeafSigner`]) serialized via serde
         /// to bytes, its seed and its public key.
         #[serde(with = "scp_mls::snapshot::stored_bytes::secret")]
@@ -412,8 +427,8 @@ pub struct OwnedMlsCryptoState {
     pub sender_key_rotation_pending: bool,
     /// Nonce dedup cache for sender-key requests (replay protection).
     pub nonce_dedup: NonceDedup,
-    /// Remote members' DHKEM(P-256) wrapping public keys (by DID).
-    pub member_wrapping_keys: HashMap<String, scp_protocol::crypto::hpke::p256::P256Point>,
+    /// Remote members' MLKEM1024-P384 wrapping public keys (by DID).
+    pub member_wrapping_keys: HashMap<String, scp_crypto::mlkem1024p384::MlKem1024P384PublicKey>,
 }
 
 // SECURITY: Redacts the MLS group (holds OpenMLS epoch secrets) and
@@ -524,7 +539,7 @@ pub struct RestoredFloors {
 ///
 /// # Wrapping keypair
 ///
-/// The factory holds no DHKEM(P-256) wrapping keypair. That keypair is one per
+/// The factory holds no MLKEM1024-P384 wrapping keypair. That keypair is one per
 /// identity (spec 09 §9.16.1; spec 10 §10.8.1(4)) and its only owner is the
 /// supervisor's per-identity map; every method here that publishes or opens
 /// with it takes it as a parameter.
@@ -722,7 +737,7 @@ impl NodeMlsFactory {
     pub fn create_mls_group_with_context(
         &self,
         context_extension: &scp_protocol::context::ActorContextExtension,
-        wrapping_public_key: &[u8; 65],
+        wrapping_public_key: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     ) -> Result<OwnedMlsCryptoState, ContextCreationError> {
         let credential = self.make_credential()?;
         let mls_group = group::create_group_with_context(
@@ -751,7 +766,7 @@ impl NodeMlsFactory {
     pub fn create_mls_group_with_raw_context_params(
         &self,
         raw_context_params: Vec<u8>,
-        wrapping_public_key: &[u8; 65],
+        wrapping_public_key: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     ) -> Result<OwnedMlsCryptoState, ContextCreationError> {
         let credential = self.make_credential()?;
         let mls_group = scp_mls::group::create_group_with_raw_context_params(
@@ -822,7 +837,7 @@ impl NodeMlsFactory {
     #[cfg(any(test, feature = "testing"))]
     pub fn create_bare_group_owned(
         &self,
-        wrapping_public_key: &[u8; 65],
+        wrapping_public_key: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     ) -> Result<OwnedMlsCryptoState, ContextCreationError> {
         let credential = self.make_credential()?;
         let mls_group = group::create_group(&credential, wrapping_public_key, self.clock.as_ref())
@@ -954,8 +969,10 @@ impl NodeMlsFactory {
     /// 2. its public `epoch` lies in the window above `sender_epoch_floor`
     ///    (`admit_sender_epoch` with
     ///    [`MAX_EPOCH_ADVANCE`](scp_protocol::crypto::sender_keys::MAX_EPOCH_ADVANCE));
-    /// 3. `enc` is the point validated at decode (spec 09 §9.16.2 Open step 1);
-    /// 4. the wrapping key agrees in custody (Open step 2);
+    /// 3. `enc` is the 1,665-byte encapsulation checked at decode (spec 09
+    ///    §9.16.2 Open step 1);
+    /// 4. custody decapsulates `enc` under the wrapping key (Open step 2,
+    ///    ADR-073 decision 7);
     /// 5. HPKE opens (Open step 3).
     ///
     /// Steps 1 and 2 read public fields only, so a response that cannot be
@@ -970,8 +987,8 @@ impl NodeMlsFactory {
     ///
     /// [`ContextError::CryptoFailed`] if the response names another sender,
     /// its epoch is at or below the floor or beyond the ceiling, or the HPKE
-    /// open fails; [`ContextError::Custody`] if the custody agreement fails or
-    /// times out.
+    /// open fails; [`ContextError::Custody`] if the custody decapsulation
+    /// fails or times out.
     pub async fn open_incoming_sender_key(
         wrapping: &crate::crypto::wrapping::IdentityWrappingKey,
         context_id: &[u8; 32],
@@ -989,16 +1006,13 @@ impl NodeMlsFactory {
             response.epoch,
             scp_protocol::crypto::sender_keys::MAX_EPOCH_ADVANCE,
         )?;
-        let enc = scp_protocol::crypto::hpke::p256::ValidatedEnc::from(response.ephemeral_pubkey);
-        let dh = wrapping.agree(&enc).await?;
-        let sender_key =
-            scp_runtime_types::crypto::sender_keys::key_protocol::open_sender_key_response_with_dh(
-                &dh,
-                wrapping.public(),
-                &hex::encode(context_id),
-                response,
-            )
-            .map_err(|e| ContextError::CryptoFailed(format!("HPKE open failed: {e}")))?;
+        let shared = wrapping.decapsulate(&response.ephemeral_pubkey).await?;
+        let sender_key = scp_runtime_types::crypto::sender_keys::key_protocol::open_sender_key_response_with_shared_secret(
+            &shared,
+            &hex::encode(context_id),
+            response,
+        )
+        .map_err(|e| ContextError::CryptoFailed(format!("HPKE open failed: {e}")))?;
         Ok((sender_key, response.epoch))
     }
 
@@ -1193,8 +1207,14 @@ impl NodeMlsFactory {
         }
 
         // Reconstruct member wrapping keys.
-        let member_wrapping_keys: HashMap<String, scp_protocol::crypto::hpke::p256::P256Point> =
-            snapshot.member_wrapping_keys.drain(..).collect();
+        let member_wrapping_keys: HashMap<
+            String,
+            scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
+        > = snapshot
+            .member_wrapping_keys
+            .drain(..)
+            .map(|MemberWrappingKey(did, key)| (did, key))
+            .collect();
 
         // Take the local_sender_key and leave a zeroed placeholder. SenderKey
         // implements ZeroizeOnDrop, so the placeholder is cleaned when snapshot
@@ -1333,12 +1353,12 @@ mod tests {
         NodeMlsFactory::new(TEST_DID.to_string(), Arc::new(SystemClock))
     }
 
-    /// Some valid wrapping public point, for tests that publish a wrapping key
+    /// Some valid wrapping public key, for tests that publish a wrapping key
     /// but never open with it.
-    fn wrapping_public() -> [u8; 65] {
-        *scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+    fn wrapping_public() -> scp_crypto::mlkem1024p384::MlKem1024P384PublicKey {
+        scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+            .expect("wrapping key")
             .0
-            .as_bytes()
     }
 
     fn make_context_id() -> [u8; 32] {
@@ -1387,7 +1407,7 @@ mod tests {
     fn take_into_actor_with(
         provider: &NodeMlsFactory,
         ctx: &[u8; 32],
-        wrapping_public_key: &[u8; 65],
+        wrapping_public_key: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     ) -> PerContextState {
         let owned = provider
             .create_bare_group_owned(wrapping_public_key)
@@ -1531,7 +1551,7 @@ mod tests {
         .unwrap();
         let (bob_kp_bundle, _bob_signer, _bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &scp_protocol::test_kel::wrap_key(0xB0).expect("wrapping key"),
             &SystemClock,
         )
         .unwrap();
@@ -1560,7 +1580,7 @@ mod tests {
         .unwrap();
         let (bob_kp_bundle, _bob_signer, _bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &scp_protocol::test_kel::wrap_key(0xB0).expect("wrapping key"),
             &SystemClock,
         )
         .unwrap();
@@ -1605,7 +1625,7 @@ mod tests {
         .unwrap();
         let (bob_kp_bundle, _bob_signer, _bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &scp_protocol::test_kel::wrap_key(0xB0).expect("wrapping key"),
             &SystemClock,
         )
         .unwrap();
@@ -1660,7 +1680,7 @@ mod tests {
         .unwrap();
         let (bundle, _signer, _provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &scp_protocol::test_kel::wrap_key(0xB0).expect("wrapping key"),
             &TestClock::new(minted_at),
         )
         .unwrap();
@@ -1724,7 +1744,7 @@ mod tests {
         let bob_cred = ScpCredential::new(bob_did.to_string(), None, SigningKeyId::Active).unwrap();
         let (bob_kp_bundle, _bob_signer, _bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &scp_protocol::test_kel::wrap_key(0xB0).expect("wrapping key"),
             &SystemClock,
         )
         .unwrap();
@@ -1771,7 +1791,7 @@ mod tests {
         // Epoch advance moved onto `PerContextState::advance_epoch`, which sources
         // the node-resident wrapping public key as a parameter.
         let mut actor = take_into_actor(&provider, &ctx_id);
-        let output = actor.advance_epoch(wrapping_public(), &SystemClock);
+        let output = actor.advance_epoch(&wrapping_public(), &SystemClock);
         assert!(output.is_ok(), "advance_epoch failed: {output:?}");
         let output = output.unwrap();
         assert!(
@@ -1856,7 +1876,7 @@ mod tests {
             .expect("group present");
         let extracted = scp_mls::wrapping_extension::extract_own_wrapping_key(group).unwrap();
         assert_eq!(
-            extracted.map(|key| *key.as_bytes()),
+            extracted,
             Some(wrapping),
             "own leaf node must contain the wrapping public key it was born with"
         );
@@ -1890,12 +1910,10 @@ mod tests {
         ctx_id: &[u8; 32],
         epoch: u64,
     ) -> SenderKeyResponse {
-        let wrapping_pk =
-            scp_protocol::crypto::hpke::p256::P256Point::try_from(*wrapping.public()).unwrap();
         let (sealed_vec, ephemeral_pub) =
             scp_runtime_types::crypto::sender_keys::key_protocol::hpke_seal_sender_key(
                 &[42u8; 32],
-                &wrapping_pk,
+                wrapping.public(),
                 &hex::encode(ctx_id),
                 TEST_DID,
                 epoch,
@@ -1911,9 +1929,9 @@ mod tests {
     }
 
     /// The chokepoint refuses a response from its public fields alone, with no
-    /// custody `dh_agree`, when it names another sender, carries an epoch at
+    /// custody `decapsulate`, when it names another sender, carries an epoch at
     /// or below the floor, or one beyond the ceiling. The same response opens
-    /// for its real sender above the floor with exactly one `dh_agree`
+    /// for its real sender above the floor with exactly one `decapsulate`
     /// (positive control), so each refusal is the public check and not a
     /// failed open.
     #[tokio::test]
@@ -1922,7 +1940,7 @@ mod tests {
 
         let ctx_id = make_context_id();
         let custody =
-            Arc::new(scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody::new());
+            Arc::new(scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody::new());
         let wrapping = crate::crypto::wrapping::test_wrapping_key(&custody)
             .await
             .unwrap();
@@ -1940,7 +1958,11 @@ mod tests {
             matches!(&wrong_sender, Err(ContextError::CryptoFailed(m)) if m.contains("sender DID mismatch")),
             "a response naming another sender is refused: {wrong_sender:?}"
         );
-        assert_eq!(custody.dh_calls(), 0, "no dh_agree for a wrong sender");
+        assert_eq!(
+            custody.decapsulate_calls(),
+            0,
+            "no decapsulate for a wrong sender"
+        );
 
         for floor in [3, 4] {
             let stale = NodeMlsFactory::open_incoming_sender_key(
@@ -1953,9 +1975,9 @@ mod tests {
             );
         }
         assert_eq!(
-            custody.dh_calls(),
+            custody.decapsulate_calls(),
             0,
-            "no dh_agree for an epoch at or below the floor"
+            "no decapsulate for an epoch at or below the floor"
         );
 
         let overshoot = sealed_response(&wrapping, &ctx_id, MAX_EPOCH_ADVANCE + 1);
@@ -1967,9 +1989,9 @@ mod tests {
             "an epoch beyond the ceiling is refused: {refused:?}"
         );
         assert_eq!(
-            custody.dh_calls(),
+            custody.decapsulate_calls(),
             0,
-            "no dh_agree for an epoch beyond the ceiling"
+            "no decapsulate for an epoch beyond the ceiling"
         );
 
         let (key, epoch) =
@@ -1979,9 +2001,9 @@ mod tests {
         assert_eq!(epoch, 3);
         assert_eq!(key.as_bytes(), &[42u8; 32]);
         assert_eq!(
-            custody.dh_calls(),
+            custody.decapsulate_calls(),
             1,
-            "exactly one dh_agree for an admissible response"
+            "exactly one decapsulate for an admissible response"
         );
     }
 
@@ -2032,10 +2054,7 @@ mod tests {
                 .set_unchecked(&ctx_id_hex, bob, generate_sender_key());
             state.member_wrapping_keys.insert(
                 bob.to_owned(),
-                scp_protocol::crypto::hpke::p256::P256Point::try_from(
-                    scp_crypto::p256::testing::valid_uncompressed_point(0xAA),
-                )
-                .unwrap(),
+                scp_protocol::test_kel::wrap_key(0xAA).unwrap(),
             );
             state.sender_key_epoch = 42;
         }
@@ -2046,7 +2065,7 @@ mod tests {
             (
                 state.sender_key.clone().expect("local sender key present"),
                 state.sender_key_epoch,
-                state.member_wrapping_keys.get(bob).copied().unwrap(),
+                state.member_wrapping_keys.get(bob).cloned().unwrap(),
                 state
                     .sender_key_store
                     .get(&ctx_id_hex, bob)
@@ -2155,10 +2174,7 @@ mod tests {
                 .set_unchecked(&ctx_id_hex, bob, generate_sender_key());
             state.member_wrapping_keys.insert(
                 bob.to_owned(),
-                scp_protocol::crypto::hpke::p256::P256Point::try_from(
-                    scp_crypto::p256::testing::valid_uncompressed_point(0xAA),
-                )
-                .unwrap(),
+                scp_protocol::test_kel::wrap_key(0xAA).unwrap(),
             );
         }
 
@@ -2217,11 +2233,8 @@ mod tests {
             .map(|k| k.as_bytes().to_vec());
         assert_eq!(owned_bob, Some(orig_bob_key));
         assert_eq!(
-            owned
-                .member_wrapping_keys
-                .get(bob)
-                .map(|key| *key.as_bytes()),
-            Some(scp_crypto::p256::testing::valid_uncompressed_point(0xAA))
+            owned.member_wrapping_keys.get(bob),
+            Some(&scp_protocol::test_kel::wrap_key(0xAA).unwrap())
         );
         assert!(owned.pending_distributions.is_empty());
         assert_eq!(
@@ -2939,16 +2952,14 @@ mod tests {
     /// not yet merged. Returns the actor state and that leaf's key.
     async fn context_with_pending_path_commit(ctx_id: &[u8; 32]) -> (PerContextState, Vec<u8>) {
         use scp_platform::testing::InMemoryKeyCustody;
-        use scp_platform::{CustodySigner, KeyCustody, KeyType};
+        use scp_platform::{CompositeCustodySigner, KeyCustody, KeyType};
 
         let custody = Arc::new(InMemoryKeyCustody::new());
         let handle = custody
-            .generate_keypair(KeyType::P256Signing)
+            .generate_keypair(KeyType::CompositeSigning)
             .await
             .unwrap();
-        let port = CustodySigner::new(custody, handle, scp_crypto::SigAlg::EcdsaP256Sha256)
-            .await
-            .unwrap();
+        let port = CompositeCustodySigner::new(custody, handle).await.unwrap();
         let ext = provider_context_extension("ctx:pending-leaf-signer");
         let group = scp_mls::attested_mint::found_attested_group(
             scp_mls::attested_mint::ContextLeafFounding {

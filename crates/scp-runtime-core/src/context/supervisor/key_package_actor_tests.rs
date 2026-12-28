@@ -246,7 +246,7 @@ async fn real_welcome_for(mls: &Arc<dyn MlsBackend>, kp_public_bytes: &[u8]) -> 
     let mut group = mls
         .create_group(
             &inviter,
-            &scp_crypto::p256::testing::uncompressed_point_for(&inviter.did),
+            &scp_protocol::test_kel::wrap_key(0x5D).expect("wrapping key"),
         )
         .await
         .unwrap();
@@ -438,7 +438,7 @@ async fn second_join_same_init_key_rejected_at_backend() {
     let generated = mls
         .mint_attested_for_test(
             &joiner,
-            &scp_crypto::p256::testing::uncompressed_point_for(&joiner.did),
+            &scp_protocol::test_kel::wrap_key(0x5E).expect("wrapping key"),
         )
         .await
         .unwrap();
@@ -487,7 +487,7 @@ async fn join_without_consumed_store_fails_closed() {
     let generated = mls
         .mint_attested_for_test(
             &joiner,
-            &scp_crypto::p256::testing::uncompressed_point_for(&joiner.did),
+            &scp_protocol::test_kel::wrap_key(0x5E).expect("wrapping key"),
         )
         .await
         .unwrap();
@@ -519,7 +519,7 @@ async fn join_with_mismatched_public_bytes_rejected() {
     let generated = mls
         .mint_attested_for_test(
             &joiner,
-            &scp_crypto::p256::testing::uncompressed_point_for(&joiner.did),
+            &scp_protocol::test_kel::wrap_key(0x5E).expect("wrapping key"),
         )
         .await
         .unwrap();
@@ -527,7 +527,7 @@ async fn join_with_mismatched_public_bytes_rejected() {
     let other = mls
         .mint_attested_for_test(
             &joiner,
-            &scp_crypto::p256::testing::uncompressed_point_for(&joiner.did),
+            &scp_protocol::test_kel::wrap_key(0x5E).expect("wrapping key"),
         )
         .await
         .unwrap();
@@ -3353,7 +3353,7 @@ impl MlsBackend for FailingBackend {
     async fn create_group(
         &self,
         credential: &ScpCredential,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     ) -> Result<ScpMlsGroup, MlsError> {
         self.inner.create_group(credential, wrapping_pubkey).await
     }
@@ -3392,7 +3392,7 @@ impl MlsBackend for FailingBackend {
     async fn advance_epoch(
         &self,
         group: &mut ScpMlsGroup,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
         block: &scp_mls::GovernanceLeafBlockInput<'_>,
     ) -> Result<Vec<u8>, MlsError> {
         self.inner
@@ -3411,7 +3411,7 @@ impl MlsBackend for FailingBackend {
     async fn prepare_key_package(
         &self,
         owning_did: &DID,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     ) -> Result<KeyPackageDraft, MlsError> {
         loop {
             let cur = self.remaining.load(Ordering::Acquire);
@@ -3445,7 +3445,7 @@ impl MlsBackend for FailingBackend {
     async fn reserved_wrapping_key(
         &self,
         signer_state: &SignerState,
-    ) -> Result<Option<scp_protocol::crypto::hpke::p256::P256Point>, MlsError> {
+    ) -> Result<Option<scp_crypto::mlkem1024p384::MlKem1024P384PublicKey>, MlsError> {
         self.inner.reserved_wrapping_key(signer_state).await
     }
     async fn join_from_welcome(
@@ -3986,11 +3986,11 @@ async fn a_signer_for_a_rotated_active_key_burns_the_old_pool_and_refills() {
         .await
         .expect("the rotated signer reserves");
     assert!(
-        attested_by(&public_bytes, &alice_rotated_key()).await,
+        Box::pin(attested_by(&public_bytes, &alice_rotated_key())).await,
         "the reserved KeyPackage is attested by the new #active key"
     );
     assert!(
-        !attested_by(&public_bytes, &alice_identity_key()).await,
+        !Box::pin(attested_by(&public_bytes, &alice_identity_key())).await,
         "and not by the old one"
     );
     handle
@@ -4005,7 +4005,7 @@ async fn a_signer_for_a_rotated_active_key_burns_the_old_pool_and_refills() {
     assert_eq!(pooled.len(), MIN_BUFFER - 1);
     for (kp_ref, public) in &pooled {
         assert!(!old_refs.contains(kp_ref), "no old-key entry is listed");
-        assert!(attested_by(public, &alice_rotated_key()).await);
+        assert!(Box::pin(attested_by(public, &alice_rotated_key())).await);
     }
     let index = live_index(&storage, &alice()).await;
     for kp_ref in &old_refs {
@@ -4170,7 +4170,7 @@ async fn a_signer_resolved_before_a_rotation_neither_replaces_the_new_signer_nor
         })
         .await
         .expect("the new key's signer reserves");
-    assert!(attested_by(&public_bytes, &alice_rotated_key()).await);
+    assert!(Box::pin(attested_by(&public_bytes, &alice_rotated_key())).await);
     handle
         .send(|reply| KeyPackageCommand::Replenish { reply })
         .await

@@ -1,7 +1,7 @@
 //! In-memory [`KeyCustody`] implementation for testing.
 //!
-//! Stores Ed25519 and P-256 keypairs in `HashMap`s indexed by opaque
-//! integer handles. Supports optional seeded RNG for deterministic key generation.
+//! Stores Ed25519 and P-256 keypairs, MLKEM1024-P384 keys and composite seeds in
+//! `HashMap`s indexed by opaque integer handles. Supports optional seeded RNG for deterministic key generation.
 //! See ADR-006 in `.docs/adrs/phase-1.md`.
 
 use std::collections::HashMap;
@@ -12,6 +12,8 @@ use rand::{CryptoRng, RngCore, SeedableRng};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
+use scp_crypto::SignatureContext;
+use scp_crypto::seed::CompositeSeed;
 use scp_kel::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, ProbeSignature,
     SigningChange,
@@ -19,11 +21,12 @@ use scp_kel::{
 
 use crate::error::PlatformError;
 use crate::traits::{
-    CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret,
-    Signature, mlkem1024p384_decapsulate, mlkem1024p384_enc, mlkem1024p384_key_from_seed,
-    refuse_key_event_mint, sign_key_event_digest,
+    CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, Signature,
+    composite_public_key, composite_seed, mlkem1024p384_decapsulate, mlkem1024p384_enc,
+    mlkem1024p384_key_from_seed, refuse_key_event_mint, sign_with_composite_seed,
 };
 use scp_crypto::mlkem1024p384::KemSharedSecret;
+use scp_crypto::signature_field::ScpSignature;
 
 /// The error for using a key of type `actual` where `expected` is required.
 const fn wrong_type(actual: KeyType, expected: KeyType) -> PlatformError {
@@ -37,13 +40,39 @@ struct KeyRecord {
     role: KeyRole,
 }
 
-/// Internal key storage. P-256 signing and HPKE keys share `p256_keys`, and
-/// MLKEM1024-P384 keys sit in `mlkem_keys`; the handle's entry in `records`
-/// says which operations it permits and whether it may derive.
+/// Signs `message` with the composite key `seed` derives, under `context`:
+/// the key-event signature of a root member, a K′ member or an `#active`
+/// key-event key (`09-security-model.md` §9.5 "Keys from seeds", §9.7.4.2
+/// R10). The expanded key lives only for this call and drops before it
+/// returns.
+///
+/// # Errors
+///
+/// [`KeyEventSignError::WrongKeyType`](scp_kel::KeyEventSignError::WrongKeyType)
+/// for [`SignatureContext::Recovery`](scp_crypto::SignatureContext::Recovery),
+/// the one context a composite key does not take, and a
+/// [`Substrate`](scp_kel::KeyEventSignError::Substrate) failure when the
+/// derivation, the signature or its field encoding fails.
+fn sign_composite_key_event(
+    seed: &CompositeSeed,
+    message: &[u8],
+    context: SignatureContext,
+) -> Result<ScpSignature, KeyEventSignError> {
+    if matches!(context, SignatureContext::Recovery) {
+        return Err(KeyEventSignError::WrongKeyType);
+    }
+    sign_with_composite_seed(seed, message, context).map_err(KeyEventSignError::from)
+}
+
+/// Internal key storage. MLKEM1024-P384 keys sit in `mlkem_keys`, and
+/// composite signing and key-event keys in
+/// `composite_seeds` as their seeds (§9.5 "Keys from seeds"); the handle's
+/// entry in `records` says which operations it permits and whether it may
+/// derive.
 struct KeyStore {
     ed25519_keys: HashMap<u64, SigningKey>,
-    p256_keys: HashMap<u64, P256SecretKey>,
     mlkem_keys: HashMap<u64, MlKem1024P384PrivateKey>,
+    composite_seeds: HashMap<u64, CompositeSeed>,
     records: HashMap<u64, KeyRecord>,
 }
 
@@ -51,8 +80,8 @@ impl KeyStore {
     fn new() -> Self {
         Self {
             ed25519_keys: HashMap::new(),
-            p256_keys: HashMap::new(),
             mlkem_keys: HashMap::new(),
+            composite_seeds: HashMap::new(),
             records: HashMap::new(),
         }
     }
@@ -77,7 +106,7 @@ impl KeyStore {
     }
 
     /// The Ed25519 seed of a pseudonym-derivation source, after the role and
-    /// (until SCP-315) curve check.
+    /// type check (§9.10.4.A).
     fn derive_source(&self, key_id: u64) -> Result<Zeroizing<[u8; 32]>, PlatformError> {
         let KeyRecord { key_type, role } = self.lookup(KeyHandle::new(key_id))?;
         crate::traits::require_derive_source(role, key_type)?;
@@ -88,27 +117,26 @@ impl KeyStore {
         Ok(Zeroizing::new(signing_key.to_bytes()))
     }
 
-    /// Signs `digest` with the key-event key under `key_id`, giving the raw
-    /// form. Any other key type is `WrongKeyType`; an unknown or destroyed
-    /// handle is `MemberNotFound`.
-    fn sign_key_event(&self, key_id: u64, digest: &[u8; 32]) -> Result<[u8; 64], PlatformError> {
+    /// The seed under `key_id` when its key is of `expected` type, one of
+    /// the two composite types. Any other key type is `WrongKeyType`; an
+    /// unknown or destroyed handle is `KeyNotFound`.
+    fn composite_seed_of(
+        &self,
+        key_id: u64,
+        expected: KeyType,
+    ) -> Result<&CompositeSeed, PlatformError> {
         let key_type = self.lookup_type(KeyHandle::new(key_id))?;
-        if key_type != KeyType::P256KeyEvent {
-            return Err(wrong_type(key_type, KeyType::P256KeyEvent));
+        if key_type != expected {
+            return Err(wrong_type(key_type, expected));
         }
-        sign_key_event_digest(self.p256_key(key_id)?, digest)
+        self.composite_seeds
+            .get(&key_id)
+            .ok_or(PlatformError::KeyNotFound)
     }
 
     /// The generated MLKEM1024-P384 key behind `key_id`.
     fn mlkem_key(&self, key_id: u64) -> Result<&MlKem1024P384PrivateKey, PlatformError> {
         self.mlkem_keys
-            .get(&key_id)
-            .ok_or(PlatformError::KeyNotFound)
-    }
-
-    /// The generated P-256 key behind `key_id`.
-    fn p256_key(&self, key_id: u64) -> Result<&P256SecretKey, PlatformError> {
-        self.p256_keys
             .get(&key_id)
             .ok_or(PlatformError::KeyNotFound)
     }
@@ -173,8 +201,7 @@ impl InMemoryKeyCustody {
     /// This is the byte-level seed API used by cross-bridge parity testing
     /// (ADR-046): bridges that accept a 32-byte seed from the harness feed it
     /// directly into this constructor so that every bridge's
-    /// `generate_keypair` call sequence yields byte-identical Ed25519 signing
-    /// keys. Callers with a narrower source of entropy (e.g. a u64
+    /// `generate_keypair` call sequence yields byte-identical keys. Callers with a narrower source of entropy (e.g. a u64
     /// determinism fixture) must zero-pad into a full `[u8; 32]` at the
     /// call site — the library no longer does this implicitly.
     ///
@@ -184,15 +211,18 @@ impl InMemoryKeyCustody {
     /// deterministic byte stream. `KeyCustody::generate_keypair` consumes
     /// exactly 32 bytes from the RNG per call (via `fill_bytes`), whatever the
     /// key type, and feeds them into `ed25519_dalek::SigningKey::from_bytes`
-    /// (Ed25519) or `P256SecretKey::from_scalar_bytes` (both P-256 types). The first
+    /// (Ed25519), the MLKEM1024-P384 seed expansion, or
+    /// `CompositeSeed::from_bytes` (a
+    /// composite signing or key-event key's seed). The first
     /// handle therefore has private key `seed_stream[0..32]`, the second has
     /// `seed_stream[32..64]`, and so on. This contract is the basis of the
     /// cross-bridge byte-exact identity parity test.
     ///
-    /// A P-256 draw that is not a valid scalar (zero or `>= n`, probability
-    /// about 2^-32) fails the call with [`PlatformError::CustodyError`]
-    /// rather than drawing again, so the stream position never depends on
-    /// the key material.
+    /// An all-zero composite seed (probability 2^-256), or an MLKEM1024-P384
+    /// seed that names no key (probability below 2^-190), fails the call with
+    /// [`PlatformError::CustodyError`] rather than
+    /// drawing again, so the stream position never depends on the key
+    /// material.
     #[must_use]
     pub fn from_seed_bytes(seed: [u8; 32]) -> Self {
         let rng = rand::rngs::StdRng::from_seed(seed);
@@ -221,9 +251,8 @@ impl InMemoryKeyCustody {
     ) -> Result<Pseudonym, PlatformError> {
         let store = self.store.lock().await;
         // Software custody (§9.10.4.A): the ikm is the identity private
-        // seed, never the public key. Only an identity key derives, and
-        // until the identity key moves to P-256 (SCP-315) it is Ed25519, so
-        // its 32-byte seed is the ikm.
+        // seed, never the public key. Only an identity key derives, and it
+        // is Ed25519, so its 32-byte seed is the ikm.
         let ikm = store.derive_source(key_id)?;
         drop(store);
         Ok(Pseudonym::new(derive_pseudonym(&ikm, context_id, version)))
@@ -243,6 +272,29 @@ impl InMemoryKeyCustody {
         handle
     }
 
+    /// Imports `seed` as a [`KeyType::CompositeSigning`] key in `role` and
+    /// returns a handle to it.
+    ///
+    /// A test uses this where a composite signing key must match a fixed seed,
+    /// such as a key whose public key a test's key resolver returns.
+    ///
+    /// # Errors
+    ///
+    /// [`PlatformError::CustodyError`] for the all-zero seed.
+    pub async fn import_composite_seed(
+        &self,
+        seed: &Zeroizing<[u8; 32]>,
+        role: KeyRole,
+    ) -> Result<KeyHandle, PlatformError> {
+        let seed = composite_seed(seed)?;
+        let handle = self.next_handle();
+        let mut store = self.store.lock().await;
+        store.composite_seeds.insert(handle.id(), seed);
+        store.record(handle, KeyType::CompositeSigning, role);
+        drop(store);
+        Ok(handle)
+    }
+
     /// Mints a key of `key_type` in `role`. Consumes exactly 32 RNG bytes
     /// in either role (ADR-046).
     async fn generate(&self, key_type: KeyType, role: KeyRole) -> Result<KeyHandle, PlatformError> {
@@ -256,19 +308,16 @@ impl InMemoryKeyCustody {
                 let signing_key = SigningKey::from_bytes(&key_bytes);
                 store.ed25519_keys.insert(handle.id(), signing_key);
             }
-            KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent => {
-                let key = P256SecretKey::from_scalar_bytes(&key_bytes).map_err(|e| {
-                    PlatformError::CustodyError(format!(
-                        "RNG draw is not a valid P-256 scalar: {e}"
-                    ))
-                })?;
-                store.p256_keys.insert(handle.id(), key);
-            }
             KeyType::HpkeMlKem1024P384 => {
                 // The 32 RNG bytes are the key's seed (§9.5, "Keys from
                 // seeds"), so the stream position never depends on the key.
                 let key = mlkem1024p384_key_from_seed(&key_bytes)?;
                 store.mlkem_keys.insert(handle.id(), key);
+            }
+            KeyType::CompositeSigning | KeyType::CompositeKeyEvent => {
+                store
+                    .composite_seeds
+                    .insert(handle.id(), composite_seed(&key_bytes)?);
             }
         }
         store.record(handle, key_type, role);
@@ -285,7 +334,6 @@ impl Default for InMemoryKeyCustody {
 }
 
 use scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey;
-use scp_crypto::p256::P256SecretKey;
 use scp_crypto::pseudonym::{PseudonymVersion, derive_pseudonym};
 
 // Trait uses RPITIT with explicit `+ Send` bound; async fn in trait
@@ -305,7 +353,7 @@ impl KeyCustody for InMemoryKeyCustody {
     fn generate_key_event_keypair(
         &self,
     ) -> impl Future<Output = Result<KeyHandle, PlatformError>> + Send {
-        self.generate(KeyType::P256KeyEvent, KeyRole::Operational)
+        self.generate(KeyType::CompositeKeyEvent, KeyRole::Operational)
     }
 
     fn generate_identity_keypair(
@@ -323,25 +371,35 @@ impl KeyCustody for InMemoryKeyCustody {
         async move {
             let store = self.store.lock().await;
             let key_type = store.lookup_type(KeyHandle::new(key_id))?;
-
-            match key_type {
-                KeyType::Ed25519 => {}
-                KeyType::P256Signing => {
-                    return crate::traits::sign_p256_digest(store.p256_key(key_id)?, data);
-                }
-                KeyType::HpkeP256 | KeyType::P256KeyEvent | KeyType::HpkeMlKem1024P384 => {
-                    return Err(wrong_type(key_type, KeyType::P256Signing));
-                }
+            if key_type != KeyType::Ed25519 {
+                return Err(wrong_type(key_type, KeyType::Ed25519));
             }
-
             let signing_key = store
                 .ed25519_keys
                 .get(&key_id)
                 .ok_or(PlatformError::KeyNotFound)?;
-
             let signature = signing_key.sign(data);
             drop(store);
             Ok(Signature::new(signature.to_bytes().to_vec()))
+        }
+    }
+
+    fn sign_composite(
+        &self,
+        key: &KeyHandle,
+        preimage: &[u8],
+        context: SignatureContext,
+    ) -> impl Future<Output = Result<ScpSignature, PlatformError>> + Send {
+        let key_id = key.id();
+        async move {
+            let store = self.store.lock().await;
+            let signature = sign_with_composite_seed(
+                store.composite_seed_of(key_id, KeyType::CompositeSigning)?,
+                preimage,
+                context,
+            );
+            drop(store);
+            signature
         }
     }
 
@@ -363,20 +421,9 @@ impl KeyCustody for InMemoryKeyCustody {
                     let verifying_key: VerifyingKey = signing_key.verifying_key();
                     Ok(PublicKey::new(verifying_key.to_bytes().to_vec()))
                 }
-                KeyType::P256Signing | KeyType::P256KeyEvent => Ok(PublicKey::new(
-                    store
-                        .p256_key(key_id)?
-                        .public_key()
-                        .to_compressed()
-                        .to_vec(),
-                )),
-                KeyType::HpkeP256 => Ok(PublicKey::new(
-                    store
-                        .p256_key(key_id)?
-                        .public_key()
-                        .to_uncompressed()
-                        .to_vec(),
-                )),
+                KeyType::CompositeSigning | KeyType::CompositeKeyEvent => {
+                    composite_public_key(store.composite_seed_of(key_id, key_type)?)
+                }
                 KeyType::HpkeMlKem1024P384 => Ok(PublicKey::new(
                     store.mlkem_key(key_id)?.public_key().as_bytes().to_vec(),
                 )),
@@ -398,40 +445,17 @@ impl KeyCustody for InMemoryKeyCustody {
                 KeyType::Ed25519 => {
                     store.ed25519_keys.remove(&key_id);
                 }
-                KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent => {
-                    store.p256_keys.remove(&key_id);
-                }
                 KeyType::HpkeMlKem1024P384 => {
                     store.mlkem_keys.remove(&key_id);
+                }
+                KeyType::CompositeSigning | KeyType::CompositeKeyEvent => {
+                    store.composite_seeds.remove(&key_id);
                 }
             }
             store.records.remove(&key_id);
             drop(store);
 
             Ok(())
-        }
-    }
-
-    fn dh_agree(
-        &self,
-        key: &KeyHandle,
-        peer_public: &[u8],
-    ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send {
-        let key_id = key.id();
-        let peer_public = peer_public.to_vec();
-        async move {
-            let store = self.store.lock().await;
-            let key_type = store.lookup_type(KeyHandle::new(key_id))?;
-
-            match key_type {
-                KeyType::HpkeP256 => {
-                    crate::traits::p256_dh_agree(store.p256_key(key_id)?, &peer_public)
-                }
-                KeyType::Ed25519
-                | KeyType::P256Signing
-                | KeyType::P256KeyEvent
-                | KeyType::HpkeMlKem1024P384 => Err(wrong_type(key_type, KeyType::HpkeP256)),
-            }
         }
     }
 
@@ -451,10 +475,9 @@ impl KeyCustody for InMemoryKeyCustody {
                 KeyType::HpkeMlKem1024P384 => {
                     Ok(mlkem1024p384_decapsulate(store.mlkem_key(key_id)?, &enc))
                 }
-                KeyType::Ed25519
-                | KeyType::P256Signing
-                | KeyType::HpkeP256
-                | KeyType::P256KeyEvent => Err(wrong_type(key_type, KeyType::HpkeMlKem1024P384)),
+                KeyType::Ed25519 | KeyType::CompositeSigning | KeyType::CompositeKeyEvent => {
+                    Err(wrong_type(key_type, KeyType::HpkeMlKem1024P384))
+                }
             }
         }
     }
@@ -543,32 +566,39 @@ impl KeyCustody for InMemoryKeyCustody {
 impl KeyEventSigner for InMemoryKeyCustody {
     type Member = KeyHandle;
 
-    /// Signs the change's digest `D` with a key-event key (the raw arm).
+    /// Signs the change's signed preimage under `context` with a key-event
+    /// key's composite key (§9.7.4.2 R10).
     async fn sign_change(
         &self,
         member: &KeyHandle,
         change: &SigningChange,
+        context: SignatureContext,
     ) -> Result<IndexedSignature, KeyEventSignError> {
-        let signature = self
-            .store
-            .lock()
-            .await
-            .sign_key_event(member.id(), &change.digest())?;
-        Ok(IndexedSignature::Raw { signature })
+        let store = self.store.lock().await;
+        let signature = sign_composite_key_event(
+            store.composite_seed_of(member.id(), KeyType::CompositeKeyEvent)?,
+            change.signed_preimage(),
+            context,
+        );
+        drop(store);
+        Ok(IndexedSignature::Composite(signature?))
     }
 
-    /// Signs the probe's raw digest with a key-event key.
+    /// Signs the probe's message under `SignatureContext::Root` with a
+    /// key-event key's composite key (§9.7.4.1 item 5, step d).
     async fn sign_probe(
         &self,
         member: &KeyHandle,
         probe: &CustodyProbe,
     ) -> Result<ProbeSignature, KeyEventSignError> {
-        let signature = self
-            .store
-            .lock()
-            .await
-            .sign_key_event(member.id(), &probe.raw_digest())?;
-        Ok(ProbeSignature::raw(signature))
+        let store = self.store.lock().await;
+        let signature = sign_composite_key_event(
+            store.composite_seed_of(member.id(), KeyType::CompositeKeyEvent)?,
+            &probe.message(),
+            SignatureContext::Root,
+        );
+        drop(store);
+        Ok(ProbeSignature::composite(signature?))
     }
 }
 
@@ -588,8 +618,9 @@ mod tests {
 
     use super::*;
     use hmac::{Hmac, Mac};
-    use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+    use scp_crypto::composite::{CompositePublicKey, verify};
     use scp_crypto::pseudonym::{derive_pseudonym_secret, pseudonym_from_context_seed};
+    use scp_crypto::signature_field::SCP_SIGNATURE_BYTES;
     use sha2::Sha256;
 
     /// The identity key draws the same 32 RNG bytes as an Ed25519
@@ -650,22 +681,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dh_agree_with_ed25519_key_fails() {
-        let custody = InMemoryKeyCustody::new();
-        let handle = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
-        let peer = [0u8; 32];
-        let result = custody.dh_agree(&handle, &peer).await;
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            PlatformError::WrongKeyType { expected, actual } => {
-                assert_eq!(expected, KeyType::HpkeP256);
-                assert_eq!(actual, KeyType::Ed25519);
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
     async fn derive_pseudonym_is_deterministic() {
         let custody = InMemoryKeyCustody::from_seed_bytes(seed_from_u64(42));
         let handle = custody.generate_identity_keypair().await.unwrap();
@@ -705,7 +720,10 @@ mod tests {
     #[tokio::test]
     async fn derive_pseudonym_with_hpke_key_fails() {
         let custody = InMemoryKeyCustody::new();
-        let handle = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
+        let handle = custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .unwrap();
         let result = custody.derive_pseudonym(&handle, b"ctx").await;
         assert!(
             matches!(result, Err(PlatformError::NotIdentityKey)),
@@ -803,11 +821,46 @@ mod tests {
         assert!(verifying_key.verify(data, &signature).is_ok());
     }
 
+    /// `sign_composite` returns the 4,732-byte field, which verifies over the message
+    /// and context given and under no other context or message (§9.5).
+    #[tokio::test]
+    async fn composite_signature_verifies_over_message_and_context() {
+        let custody = InMemoryKeyCustody::new();
+        let handle = custody
+            .generate_keypair(KeyType::CompositeSigning)
+            .await
+            .unwrap();
+        let data = b"important message";
+
+        let sig = custody
+            .sign_composite(&handle, data, SignatureContext::Active)
+            .await
+            .unwrap();
+        assert_eq!(sig.as_bytes().len(), SCP_SIGNATURE_BYTES);
+        let public =
+            CompositePublicKey::from_bytes(custody.public_key(&handle).await.unwrap().as_bytes())
+                .unwrap();
+        verify(&public, data, SignatureContext::Active, sig.signature()).unwrap();
+        assert!(verify(&public, data, SignatureContext::Host, sig.signature()).is_err());
+        assert!(
+            verify(
+                &public,
+                b"other message",
+                SignatureContext::Active,
+                sig.signature()
+            )
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn handles_are_unique_across_key_types() {
         let custody = InMemoryKeyCustody::new();
         let h1 = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
-        let h2 = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
+        let h2 = custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .unwrap();
         let h3 = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
 
         assert_ne!(h1.id(), h2.id());
@@ -885,7 +938,10 @@ mod tests {
     #[tokio::test]
     async fn derive_rotatable_pseudonym_with_hpke_key_fails() {
         let custody = InMemoryKeyCustody::new();
-        let handle = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
+        let handle = custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .unwrap();
         let result = custody.derive_rotatable_pseudonym(&handle, b"ctx", 0).await;
         assert!(
             matches!(result, Err(PlatformError::NotIdentityKey)),
@@ -1005,10 +1061,10 @@ mod tests {
     }
 
     /// ADR-046: every `generate_keypair` consumes exactly 32 RNG bytes,
-    /// whatever the key type, so P-256 keys take `seed_stream[32k..32k+32]`
-    /// as their scalar and never shift the handles generated after them.
+    /// whatever the key type, so a composite key takes `seed_stream[32k..32k+32]`
+    /// as its seed and never shifts the handles generated after it.
     #[tokio::test]
-    async fn p256_generation_consumes_exactly_32_rng_bytes() {
+    async fn composite_generation_consumes_exactly_32_rng_bytes() {
         let seed = [7u8; 32];
         let mut stream = rand::rngs::StdRng::from_seed(seed);
         let mut draws = [[0u8; 32]; 3];
@@ -1017,122 +1073,84 @@ mod tests {
         }
 
         let custody = InMemoryKeyCustody::from_seed_bytes(seed);
-        let p256 = custody
-            .generate_keypair(KeyType::P256Signing)
+        let composite = custody
+            .generate_keypair(KeyType::CompositeSigning)
             .await
             .unwrap();
         let ed = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
-        let hpke = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
+        let hpke = custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .unwrap();
 
-        let expect_p256 = P256SecretKey::from_scalar_bytes(&draws[0]).unwrap();
+        let expect_composite =
+            composite_public_key(&composite_seed(&Zeroizing::new(draws[0])).unwrap()).unwrap();
         assert_eq!(
-            custody.public_key(&p256).await.unwrap().as_bytes(),
-            expect_p256.public_key().to_compressed().as_slice()
+            custody.public_key(&composite).await.unwrap(),
+            expect_composite
         );
         assert_eq!(
             custody.public_key(&ed).await.unwrap().as_bytes(),
             SigningKey::from_bytes(&draws[1]).verifying_key().as_bytes()
         );
-        let expect_hpke = P256SecretKey::from_scalar_bytes(&draws[2]).unwrap();
+        let expect_hpke = mlkem1024p384_key_from_seed(&draws[2]).unwrap();
         assert_eq!(
             custody.public_key(&hpke).await.unwrap().as_bytes(),
-            expect_hpke.public_key().to_uncompressed().as_slice()
+            expect_hpke.public_key().as_bytes()
         );
     }
 
-    /// A pinned key and digest whose raw RFC 6979 signature has a high
-    /// `s`. The custody must return the low-s form, which differs from the
-    /// raw signature and verifies strictly.
+    /// `sign_composite` refuses a key-event handle and an Ed25519 handle with
+    /// the wrong-key-type error, and the recovery context, which only an
+    /// SLH-DSA key takes (§9.5); `sign` refuses a composite handle.
     #[tokio::test]
-    async fn p256_sign_normalises_a_pinned_high_s_signature() {
-        let seed = [7u8; 32];
-        let mut scalar = [0u8; 32];
-        rand::rngs::StdRng::from_seed(seed).fill_bytes(&mut scalar);
-        let raw_signer = P256SecretKey::from_scalar_bytes(&scalar).unwrap();
-
-        let digest = [HIGH_S_DIGEST_BYTE; 32];
-        let raw =
-            scp_crypto::p256::sign_prehash_rfc6979_unnormalized(&raw_signer, &digest).unwrap();
-        let low = scp_crypto::p256::normalize_low_s(&raw).unwrap();
-        assert_ne!(raw, low, "the pinned digest's raw RFC 6979 s must be high");
-
-        let custody = InMemoryKeyCustody::from_seed_bytes(seed);
-        let handle = custody
-            .generate_keypair(KeyType::P256Signing)
-            .await
-            .unwrap();
-        let pk = P256PublicKey::from_sec1(custody.public_key(&handle).await.unwrap().as_bytes())
-            .unwrap();
-        let sig = custody.sign(&handle, &digest).await.unwrap();
-        assert_ne!(sig.as_bytes(), raw.as_slice());
-        assert_eq!(sig.as_bytes(), low.as_slice());
-        verify_prehash_strict(&pk, &digest, sig.as_bytes()).unwrap();
-    }
-
-    /// First byte `b` such that the digest `[b; 32]` gives a high raw `s`
-    /// under the key `StdRng::from_seed([7; 32])` draws first.
-    const HIGH_S_DIGEST_BYTE: u8 = 0;
-
-    #[tokio::test]
-    async fn p256_signing_key_signs_digests_only() {
+    async fn each_sign_refuses_the_other_key_types_and_the_recovery_context() {
         let custody = InMemoryKeyCustody::new();
-        let handle = custody
-            .generate_keypair(KeyType::P256Signing)
-            .await
-            .unwrap();
-        let pk_bytes = custody.public_key(&handle).await.unwrap();
-        assert_eq!(pk_bytes.as_bytes().len(), 33);
-        let pk = P256PublicKey::from_sec1(pk_bytes.as_bytes()).unwrap();
-
-        // 64 distinct digests: RFC 6979 yields a high raw s for about half,
-        // so every one verifying strictly shows the low-s normalisation.
-        for i in 0..64u8 {
-            let digest = [i; 32];
-            let sig = custody.sign(&handle, &digest).await.unwrap();
-            verify_prehash_strict(&pk, &digest, sig.as_bytes()).unwrap();
-        }
-
+        let key_event = custody.generate_key_event_keypair().await.unwrap();
         assert!(matches!(
-            custody.sign(&handle, &[0u8; 33]).await,
-            Err(PlatformError::CustodyError(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn hpke_p256_dh_agree_matches_ecdh_and_rejects_bad_peers() {
-        let custody = InMemoryKeyCustody::new();
-        let handle = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
-        let pk_bytes = custody.public_key(&handle).await.unwrap();
-        assert_eq!(pk_bytes.as_bytes().len(), 65);
-        let own_pk = P256PublicKey::from_sec1(pk_bytes.as_bytes()).unwrap();
-
-        let peer = P256SecretKey::from_scalar_bytes(&[3u8; 32]).unwrap();
-        let expected = scp_crypto::p256::ecdh_p256(&peer, &own_pk);
-        let shared = custody
-            .dh_agree(&handle, &peer.public_key().to_uncompressed())
-            .await
-            .unwrap();
-        assert_eq!(shared.as_bytes(), &*expected);
-
-        // A compressed point (RFC 9180 §7.1.1 takes only the uncompressed
-        // form), an off-curve 65-byte point, a 32-byte key, and
-        // the empty slice are all refused.
-        let compressed = peer.public_key().to_compressed();
-        let mut off_curve = peer.public_key().to_uncompressed();
-        off_curve[64] ^= 1;
-        for bad in [&compressed[..], off_curve.as_slice(), &[9u8; 32], &[]] {
-            assert!(matches!(
-                custody.dh_agree(&handle, bad).await,
-                Err(PlatformError::CustodyError(_))
-            ));
-        }
-
-        assert!(matches!(
-            custody.sign(&handle, &[0u8; 32]).await,
+            custody
+                .sign_composite(&key_event, b"m", SignatureContext::Root)
+                .await,
             Err(PlatformError::WrongKeyType {
-                expected: KeyType::P256Signing,
-                actual: KeyType::HpkeP256
+                expected: KeyType::CompositeSigning,
+                actual: KeyType::CompositeKeyEvent
             })
         ));
+        let ed = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
+        assert!(matches!(
+            custody
+                .sign_composite(&ed, b"m", SignatureContext::Active)
+                .await,
+            Err(PlatformError::WrongKeyType {
+                expected: KeyType::CompositeSigning,
+                actual: KeyType::Ed25519
+            })
+        ));
+        let signing = custody
+            .generate_keypair(KeyType::CompositeSigning)
+            .await
+            .unwrap();
+        assert!(matches!(
+            custody
+                .sign_composite(&signing, b"m", SignatureContext::Recovery)
+                .await,
+            Err(PlatformError::CustodyError(_))
+        ));
+        for refused in [signing, key_event] {
+            let actual = if refused == signing {
+                KeyType::CompositeSigning
+            } else {
+                KeyType::CompositeKeyEvent
+            };
+            let result = custody.sign(&refused, b"m").await;
+            assert!(
+                matches!(
+                    result,
+                    Err(PlatformError::WrongKeyType { expected: KeyType::Ed25519, actual: a })
+                        if a == actual
+                ),
+                "{result:?}"
+            );
+        }
     }
 }

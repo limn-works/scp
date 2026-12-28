@@ -378,9 +378,9 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
                     ("generate_key_event_keypair", OK),
                     ("generate_identity_keypair", OK),
                     ("sign", OK),
+                    ("sign_composite", OK),
                     ("public_key", OK),
                     ("destroy_key", OK),
-                    ("dh_agree", OK),
                     ("decapsulate", OK),
                     ("derive_pseudonym", OK),
                     ("derive_rotatable_pseudonym", OK),
@@ -418,10 +418,10 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
                 crates: &["scp-ffi-uniffi"],
                 methods: &[
                     ("sign", OK),
+                    ("sign_composite", OK),
                     ("get_public_key", OK),
                     ("destroy_key", OK),
                     ("generate_keypair", OK),
-                    ("dh_agree", OK),
                     ("decapsulate", OK),
                     ("derive_pseudonym", OK),
                     ("derive_rotatable_pseudonym", OK),
@@ -434,14 +434,9 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
                 methods: &[("sign_change", OK), ("sign_probe", OK)],
             },
             RegisteredTrait {
-                name: "KeyAgreementCustody",
-                crates: &["scp-runtime-core"],
-                methods: &[("public_key", OK), ("dh_agree", OK)],
-            },
-            RegisteredTrait {
                 name: "WrappingCustody",
                 crates: &["scp-runtime-core"],
-                methods: &[("generate_hpke_p256", OK), ("destroy_key", OK)],
+                methods: &[("generate_hpke_mlkem1024p384", OK), ("destroy_key", OK)],
             },
             RegisteredTrait {
                 name: "CustodyRecordStore",

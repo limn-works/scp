@@ -26,16 +26,24 @@
 //! registration) or message preview. Apple/Google learn only that
 //! the device received a notification at a specific time.
 
+use std::str::FromStr;
+use std::time::SystemTime;
+
+use scp_crypto::signature_field::ScpSignature;
+use scp_kel::ResolvedState;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use scp_did::{
-    ABSENT_BRIDGE_TARGET, BridgeTarget, DID, NodeUrl, NodeUrlError, RelayService,
+    ABSENT_BRIDGE_TARGET, BridgeTarget, DID, Identifier, NodeUrl, NodeUrlError, RelayService,
     canonical_node_url,
 };
 
-use crate::crypto::canonical::{CanonicalError, CanonicalField, canonical_hash_bytes};
-use crate::serde_util::{serde_bounded_bytes, serde_signature_64};
+use crate::crypto::canonical::{
+    CanonicalError, CanonicalField, SignedPreimage, canonical_hash_bytes,
+};
+use crate::crypto::class_arm::{ClassArmError, verify_attestation_arm};
+use crate::serde_util::serde_bounded_bytes;
 
 // ---------------------------------------------------------------------------
 // Domain separators (§9.18.2)
@@ -195,10 +203,12 @@ pub struct PushRegistration {
     pub routing_ids: Vec<[u8; 32]>,
     /// Registration timestamp (Unix seconds).
     pub timestamp: u64,
-    /// P-256 signature by the registrant's `Current` `#active` key over the
-    /// SHA-256 of [`push_registration_signing_bytes`].
-    #[serde(with = "serde_signature_64")]
-    pub signature: [u8; 64],
+    /// The registrant's `Current` `#active` key's composite signature over
+    /// the whole [`push_registration_signing_bytes`], under
+    /// `SCP-ACTIVE-SIGNATURE-V1`, in the 4,732-byte field (§9.5); on the
+    /// wire its 6,310-character text form.
+    #[serde(with = "crate::crypto::signature_serde::text")]
+    pub signature: ScpSignature,
 }
 
 impl PushRegistration {
@@ -271,10 +281,12 @@ pub struct PushDeregistration {
     pub token: Vec<u8>,
     /// Deregistration timestamp (Unix seconds).
     pub timestamp: u64,
-    /// P-256 signature by the registrant's `Current` `#active` key over the
-    /// SHA-256 of [`push_deregistration_signing_bytes`].
-    #[serde(with = "serde_signature_64")]
-    pub signature: [u8; 64],
+    /// The registrant's `Current` `#active` key's composite signature over
+    /// the whole [`push_deregistration_signing_bytes`], under
+    /// `SCP-ACTIVE-SIGNATURE-V1`, in the 4,732-byte field (§9.5); on the
+    /// wire its 6,310-character text form.
+    #[serde(with = "crate::crypto::signature_serde::text")]
+    pub signature: ScpSignature,
 }
 
 impl PushDeregistration {
@@ -422,8 +434,8 @@ impl From<&RelayService> for PushRelay {
 /// The bytes are `"SCP-PUSH-REGISTER-V1:" || BE32(len) || registrant ||
 /// platform_tag || BE32(len) || token || BE32(count) || routing_ids ||
 /// BE64(timestamp) || BE32(len) || canonical relay_url || bridge_target`.
-/// `signature` is not read. The signer signs, and the verifier checks, the
-/// SHA-256 of these bytes. `relay` already holds the canonical URL, so every
+/// `signature` is not read. The signer signs, and the verifier checks, these
+/// bytes whole, with no SHA-256 step (§9.5). `relay` already holds the canonical URL, so every
 /// spelling of one relay URL yields one preimage.
 ///
 /// `bridge_target` is the target of the tier 3 entry whose push routing ID
@@ -492,6 +504,86 @@ pub fn push_deregistration_signing_bytes(
             CanonicalField::VarBytes(url.as_bytes()),
             CanonicalField::Fixed32(&target),
         ],
+    )?)
+}
+
+// ---------------------------------------------------------------------------
+// Signature verification (§9.5.2, §9.7.1 attestation class)
+// ---------------------------------------------------------------------------
+
+/// Why a push message's signature does not verify.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PushSignatureError {
+    /// The message breaks a §22.11.4 field rule, so no preimage exists.
+    #[error("push message is malformed: {0}")]
+    Malformed(#[from] PushMessageError),
+    /// `registrant` is not an identifier's `scp:` text form
+    /// (`03-identity.md` §3.1), so no key state names its key.
+    #[error("push registrant is not an identifier")]
+    RegistrantNotIdentifier,
+    /// The attestation arm refused: `state` is another identity's or not
+    /// fresh, or the signature does not verify under the `Current` `#active`
+    /// key.
+    #[error("push message signature: {0}")]
+    Signature(#[from] ClassArmError),
+}
+
+/// The registrant's identifier, read from its text form.
+fn registrant_identifier(registrant: &DID) -> Result<Identifier, PushSignatureError> {
+    Identifier::from_str(&registrant.0).map_err(|_| PushSignatureError::RegistrantNotIdentifier)
+}
+
+/// Verifies a registration's signature for `relay`, the relay entry whose
+/// push routing ID the message arrived at.
+///
+/// It reads `state`, the registrant's resolved key state, fresh at `now`
+/// (§9.5.2: "The registrant signs both preimages with the key its key state
+/// lists `Current` in the `#active` role, under the attestation class of
+/// §9.7.1").
+///
+/// # Errors
+///
+/// [`PushSignatureError`].
+pub fn verify_push_registration(
+    registration: &PushRegistration,
+    relay: &PushRelay,
+    state: &ResolvedState,
+    now: SystemTime,
+) -> Result<(), PushSignatureError> {
+    let signer = registrant_identifier(&registration.registrant)?;
+    let preimage =
+        SignedPreimage::from_preimage_bytes(push_registration_signing_bytes(registration, relay)?);
+    Ok(verify_attestation_arm(
+        &signer,
+        state,
+        now,
+        &preimage,
+        &registration.signature,
+    )?)
+}
+
+/// [`verify_push_registration`] for a deregistration.
+///
+/// # Errors
+///
+/// [`PushSignatureError`].
+pub fn verify_push_deregistration(
+    deregistration: &PushDeregistration,
+    relay: &PushRelay,
+    state: &ResolvedState,
+    now: SystemTime,
+) -> Result<(), PushSignatureError> {
+    let signer = registrant_identifier(&deregistration.registrant)?;
+    let preimage = SignedPreimage::from_preimage_bytes(push_deregistration_signing_bytes(
+        deregistration,
+        relay,
+    )?);
+    Ok(verify_attestation_arm(
+        &signer,
+        state,
+        now,
+        &preimage,
+        &deregistration.signature,
     )?)
 }
 
@@ -1065,10 +1157,18 @@ mod serde_routing_ids {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use proptest::prelude::*;
+    use scp_crypto::SignatureContext;
 
     use super::*;
+    use crate::crypto::forgeries::{Forgery, sign_active};
+    use crate::test_kel::{Identity, incept, key};
 
     const REGISTRANT: &str = "did:dht:z6Mkp5HpCyHSafDFTtqRzbKWJsxVLaGz1sQojsLVQfHQ9u8m";
+
+    /// A signature field no check in these decode tests reads.
+    fn filler() -> ScpSignature {
+        sign_active(&key(9).unwrap(), b"filler").unwrap()
+    }
 
     fn registration(routing_ids: Vec<[u8; 32]>) -> PushRegistration {
         PushRegistration {
@@ -1077,7 +1177,7 @@ mod tests {
             token: vec![0xA1, 0xB2, 0xC3],
             routing_ids,
             timestamp: 1_700_000_000,
-            signature: [0x55; 64],
+            signature: filler(),
         }
     }
 
@@ -1092,7 +1192,7 @@ mod tests {
             platform: PushPlatform::Fcm,
             token: vec![0xD4, 0xE5],
             timestamp: 1_700_000_100,
-            signature: [0x66; 64],
+            signature: filler(),
         }
     }
 
@@ -1182,9 +1282,9 @@ mod tests {
             token: &'a [u8],
             routing_ids: Vec<serde_bytes::ByteBuf>,
             timestamp: u64,
-            #[serde(with = "serde_bytes")]
-            signature: &'a [u8],
+            signature: &'a str,
         }
+        let text = filler().to_text();
 
         assert!(matches!(
             PushRegistration::from_msgpack(&[0xFF, 0x00]),
@@ -1195,14 +1295,15 @@ mod tests {
             Err(PushMessageError::Decode(_))
         ));
 
-        // A 31-byte routing ID and a 63-byte signature both fail to decode.
+        // A 31-byte routing ID and a signature text one character short both
+        // fail to decode.
         let short_id = Raw {
             registrant: REGISTRANT,
             platform: PushPlatform::Apns,
             token: &[1],
             routing_ids: vec![serde_bytes::ByteBuf::from(vec![0u8; 31])],
             timestamp: 1,
-            signature: &[0u8; 64],
+            signature: &text,
         };
         let bytes = rmp_serde::to_vec_named(&short_id).unwrap();
         assert!(matches!(
@@ -1211,7 +1312,7 @@ mod tests {
         ));
         let short_sig = Raw {
             routing_ids: vec![serde_bytes::ByteBuf::from(vec![0u8; 32])],
-            signature: &[0u8; 63],
+            signature: &text[1..],
             ..short_id
         };
         let bytes = rmp_serde::to_vec_named(&short_sig).unwrap();
@@ -1221,7 +1322,7 @@ mod tests {
         ));
         // Control: the same encoding with correct lengths decodes.
         let correct = Raw {
-            signature: &[0u8; 64],
+            signature: &text,
             ..short_sig
         };
         let bytes = rmp_serde::to_vec_named(&correct).unwrap();
@@ -1299,7 +1400,7 @@ mod tests {
     fn signing_bytes_ignore_the_signature_field() {
         let a = registration(vec![[1; 32]]);
         let mut b = a.clone();
-        b.signature = [0; 64];
+        b.signature = sign_active(&key(8).unwrap(), b"other").unwrap();
         assert_eq!(
             push_registration_signing_bytes(&a, &relay("wss://r.example")).unwrap(),
             push_registration_signing_bytes(&b, &relay("wss://r.example")).unwrap()
@@ -1340,7 +1441,7 @@ mod tests {
             platform: reg.platform,
             token: reg.token.clone(),
             timestamp: reg.timestamp,
-            signature: reg.signature,
+            signature: reg.signature.clone(),
         };
         assert_ne!(
             push_registration_signing_bytes(&reg, &relay("wss://r.example")).unwrap(),
@@ -1377,7 +1478,7 @@ mod tests {
     const BRIDGE_URL: &str = "wss://bridge.example.com/scp/v1";
     /// Vector 70c's `bridge_target` in `25-test-vectors.md` §25.28.
     const BRIDGE_TARGET_HEX: &str =
-        "94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a";
+        "12de2f623eb40ac3fd26c36710f3c8ba5d46229168d408749004bdba50dadc2a";
 
     fn target(bytes: [u8; 32]) -> BridgeTarget {
         BridgeTarget::new(bytes).unwrap()
@@ -1406,7 +1507,7 @@ mod tests {
         let bridge = bridge_entry(BRIDGE_URL, vector_target());
         assert_eq!(
             hex::encode(relay_service_push_routing_id(&bridge)),
-            "c2dfbc3abb9778b00d92a9af594818575c37dc177f497877c955c3f0af3de703"
+            "fea8408fb738327d468c006f78bb6d181c2fb6bca05a4bc6acc8caf1ed295394"
         );
         assert_eq!(
             relay_service_push_routing_id(&bridge),
@@ -1431,7 +1532,7 @@ mod tests {
         let own = PushRelay::direct(BRIDGE_URL).unwrap();
         assert_eq!(
             hex::encode(own.brokered_push_routing_id(vector_target())),
-            "c2dfbc3abb9778b00d92a9af594818575c37dc177f497877c955c3f0af3de703"
+            "fea8408fb738327d468c006f78bb6d181c2fb6bca05a4bc6acc8caf1ed295394"
         );
         let other_target = BridgeTarget::new([0x11; 32]).unwrap();
         assert_eq!(
@@ -1535,6 +1636,125 @@ mod tests {
         assert_eq!(ABSENT_BRIDGE_TARGET, want);
     }
 
+    /// An identity whose `#active` key is `key(2)`, and a registration and a
+    /// deregistration it names as registrant.
+    fn signed_messages(
+        identity: &Identity,
+    ) -> Result<(PushRegistration, PushDeregistration), Box<dyn std::error::Error>> {
+        let mut reg = registration(vec![[1; 32]]);
+        reg.registrant = DID::from(identity.identifier.to_string().as_str());
+        let mut dereg = deregistration();
+        dereg.registrant = reg.registrant.clone();
+        reg.signature = sign_active(
+            &key(2)?,
+            &push_registration_signing_bytes(&reg, &relay("wss://r.example"))?,
+        )?;
+        dereg.signature = sign_active(
+            &key(2)?,
+            &push_deregistration_signing_bytes(&dereg, &relay("wss://r.example"))?,
+        )?;
+        Ok((reg, dereg))
+    }
+
+    /// §9.5.2, attestation class: each message verifies under the
+    /// registrant's `Current` `#active` key at the relay it was signed for,
+    /// and at no other relay.
+    #[test]
+    fn push_messages_verify_under_the_current_active_key_at_their_relay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let identity = incept(1, 2, 3)?;
+        let state = identity.resolved()?;
+        // Read before `now`: a state read after it is not fresh at `now`.
+        let rotated = identity.clone().rotate(4)?.resolved()?;
+        let now = SystemTime::now();
+        let (reg, dereg) = signed_messages(&identity)?;
+        let here = relay("wss://r.example");
+        let elsewhere = relay("wss://s.example");
+        verify_push_registration(&reg, &here, &state, now)?;
+        verify_push_deregistration(&dereg, &here, &state, now)?;
+        let refused = Err(PushSignatureError::Signature(
+            ClassArmError::SignatureInvalid,
+        ));
+        assert_eq!(
+            verify_push_registration(&reg, &elsewhere, &state, now),
+            refused
+        );
+        assert_eq!(
+            verify_push_deregistration(&dereg, &elsewhere, &state, now),
+            refused
+        );
+        assert_eq!(
+            verify_push_registration(&reg, &here, &rotated, now),
+            refused
+        );
+        Ok(())
+    }
+
+    /// PQ-014 criterion 1: each push message's verifier refuses `#active`'s
+    /// signature over the preimage's SHA-256.
+    #[test]
+    fn push_verifiers_refuse_a_signature_over_the_digest() -> Result<(), Box<dyn std::error::Error>>
+    {
+        refuse_forgery(Forgery::OverDigest)
+    }
+
+    /// PQ-014 criterion 1: each push message's verifier refuses `#active`'s
+    /// signature under another context string.
+    #[test]
+    fn push_verifiers_refuse_another_context() -> Result<(), Box<dyn std::error::Error>> {
+        refuse_forgery(Forgery::OtherContext)
+    }
+
+    /// PQ-014 criterion 1: each push message's verifier refuses a signature
+    /// whose P-384 part alone verifies.
+    #[test]
+    fn push_verifiers_refuse_a_p384_only_signature() -> Result<(), Box<dyn std::error::Error>> {
+        refuse_forgery(Forgery::P384Only)
+    }
+
+    fn refuse_forgery(forgery: Forgery) -> Result<(), Box<dyn std::error::Error>> {
+        let identity = incept(1, 2, 3)?;
+        let state = identity.resolved()?;
+        let now = SystemTime::now();
+        let here = relay("wss://r.example");
+        let (mut reg, mut dereg) = signed_messages(&identity)?;
+        reg.signature = forgery.sign(
+            &key(2)?,
+            &push_registration_signing_bytes(&reg, &here)?,
+            SignatureContext::Active,
+        )?;
+        dereg.signature = forgery.sign(
+            &key(2)?,
+            &push_deregistration_signing_bytes(&dereg, &here)?,
+            SignatureContext::Active,
+        )?;
+        let refused = Err(PushSignatureError::Signature(
+            ClassArmError::SignatureInvalid,
+        ));
+        assert_eq!(verify_push_registration(&reg, &here, &state, now), refused);
+        assert_eq!(
+            verify_push_deregistration(&dereg, &here, &state, now),
+            refused
+        );
+        Ok(())
+    }
+
+    /// A registrant that is not an identifier's text form names no key.
+    #[test]
+    fn a_registrant_that_is_no_identifier_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let identity = incept(1, 2, 3)?;
+        assert_eq!(
+            verify_push_registration(
+                &registration(vec![[1; 32]]),
+                &relay("wss://r.example"),
+                &identity.resolved()?,
+                SystemTime::now(),
+            ),
+            Err(PushSignatureError::RegistrantNotIdentifier)
+        );
+        Ok(())
+    }
+
     proptest! {
         #[test]
         fn registration_roundtrips_through_msgpack(
@@ -1553,7 +1773,7 @@ mod tests {
                 token,
                 routing_ids: ids,
                 timestamp,
-                signature: [7; 64],
+                signature: filler(),
             };
             let bytes = reg.to_msgpack().unwrap();
             prop_assert_eq!(PushRegistration::from_msgpack(&bytes).unwrap(), reg);

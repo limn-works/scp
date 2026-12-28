@@ -698,16 +698,17 @@ impl TestingCallbackCustody {
         env.spawn_future(async move { this.run_sign(key_id, data).await })
     }
 
-    /// The JS entry point of [`Self::run_dh_agree`].
-    #[napi(js_name = "dhAgree")]
-    pub fn dh_agree<'env>(
+    /// The JS entry point of [`Self::run_sign_composite`].
+    #[napi(js_name = "signComposite")]
+    pub fn sign_composite<'env>(
         &self,
         env: &'env napi::Env,
         key_id: String,
-        peer_public: Buffer,
+        message: Buffer,
+        context: String,
     ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
         let this = self.clone();
-        env.spawn_future(async move { this.run_dh_agree(key_id, peer_public).await })
+        env.spawn_future(async move { this.run_sign_composite(key_id, message, context).await })
     }
 
     /// The JS entry point of [`Self::run_decapsulate`].
@@ -817,7 +818,8 @@ impl TestingCallbackCustody {
         Ok(Buffer::from(pseudonym.routing_id().to_vec()))
     }
 
-    /// Signs `data` with `key_id` through the adapter's `sign`.
+    /// Signs `data` with the Ed25519 key `key_id` through the adapter's
+    /// `sign`.
     ///
     /// # Errors
     ///
@@ -833,25 +835,30 @@ impl TestingCallbackCustody {
             .map_err(custody_err)
     }
 
-    /// Runs the adapter's `dh_agree` for `key_id` against `peer_public` and
-    /// returns the 32-byte shared secret the bridge read from the host.
-    ///
-    /// `peer_public` reaches the adapter unchanged, so the adapter's own check
-    /// of its length and encoding for the key's type (the 65-byte
-    /// uncompressed point for `hpke-p256`) is the one that runs.
+    /// Signs the whole `message` with the composite key `key_id` under the
+    /// §9.5 context string `context` through the adapter's `sign_composite`,
+    /// and returns the 4,732-byte signature field that verified under the
+    /// key.
     ///
     /// # Errors
     ///
-    /// The code
-    /// [`custody_failure_code`](scp_core::error_codes::custody_failure_code)
-    /// assigns to the custody error, as production reports it.
-    pub async fn run_dh_agree(&self, key_id: String, peer_public: Buffer) -> napi::Result<Buffer> {
+    /// The code [`custody_failure_code`](scp_core::error_codes::custody_failure_code)
+    /// assigns to the custody error, as production reports it, which
+    /// includes a context string §9.5 does not register.
+    pub async fn run_sign_composite(
+        &self,
+        key_id: String,
+        message: Buffer,
+        context: String,
+    ) -> napi::Result<Buffer> {
         use scp_platform::KeyCustody;
         let key = testing_handle(&key_id)?;
+        let context =
+            scp_ffi_common::callback_custody::signature_context(&context).map_err(custody_err)?;
         self.adapter()?
-            .dh_agree(&key, &peer_public)
+            .sign_composite(&key, &message, context)
             .await
-            .map(|shared| Buffer::from(shared.as_bytes().to_vec()))
+            .map(|signature| Buffer::from(signature.as_bytes().to_vec()))
             .map_err(custody_err)
     }
 

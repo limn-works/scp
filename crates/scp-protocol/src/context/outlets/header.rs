@@ -9,13 +9,15 @@
 //! `[outlet_id, kind_byte, reads_context, declared_capabilities, name,
 //! description_hash, operator_did, schema_hash, implementation_hash,
 //! test_vectors_hash, cost, catalog_hash, registered_at, key_state_head,
-//! signature]`, each element in its shortest form. [`OutletRegistrationHeader::decode`]
+//! signature_digest]`, each element in its shortest form. `signature_digest`
+//! is SHA-256 of the registration body's 4,732-byte signature field, so the
+//! header names the signature without carrying it, and a member verifies
+//! the signature on the body (§5.4). [`OutletRegistrationHeader::decode`]
 //! refuses any other bytes: it re-encodes what it read and compares, so two
 //! byte strings never decode to one header.
 
 use sha2::{Digest, Sha256};
 
-use scp_crypto::p256::SIGNATURE_LEN;
 use scp_did::DID;
 
 use super::hash::{
@@ -24,7 +26,9 @@ use super::hash::{
     write_bin, write_nil, write_str, write_uint,
 };
 use super::policy::OutletField;
-use super::registration::{ContextReadAreas, OutletRegistration, RegistrationError, check_carried};
+use super::registration::{
+    ContextReadAreas, OutletRegistration, OutletRegistrationTerms, RegistrationError, check_carried,
+};
 use super::registry::OutletCost;
 use super::{MAX_OUTLET_COST_BYTES, OutletId, OutletKind};
 use crate::economy::types::{Amount, CurrencyCode};
@@ -60,8 +64,8 @@ pub enum OutletHeaderField {
     RegisteredAt,
     /// Element 13, `key_state_head`.
     KeyStateHead,
-    /// Element 14, `signature`.
-    Signature,
+    /// Element 14, `signature_digest`.
+    SignatureDigest,
 }
 
 /// Why bytes are not an outlet registration header (§5.4.1).
@@ -73,7 +77,7 @@ pub enum OutletHeaderError {
     /// An element is not of the type §5.4.1 gives it, or ends early.
     #[error("header element {0:?} is malformed")]
     Field(OutletHeaderField),
-    /// A hash, `key_state_head` or `signature` has another length.
+    /// A hash, `key_state_head` or `signature_digest` has another length.
     #[error("header element {field:?} holds {actual} bytes, not {expected}")]
     Length {
         /// The element.
@@ -107,14 +111,16 @@ pub enum OutletHeaderError {
 }
 
 /// An outlet registration header (§5.4.1): the V3 terms with each hash
-/// computed, the operator's `key_state_head` and its signature.
+/// computed, the operator's `key_state_head`, and SHA-256 of the body's
+/// signature field.
 ///
 /// [`OutletRegistration::header`] and [`Self::decode`] build it, so every
 /// field it carries whole meets the bounds the registration body meets
 /// (`registration::check_carried`): `outlet_id`'s grammar, `name`'s length,
 /// `reads_context`'s bits, `declared_capabilities`' rules, `cost` at most
-/// [`MAX_OUTLET_COST_BYTES`], and the Query cost floor. The signature is as
-/// signed or as read: verifying it is the receiver's.
+/// [`MAX_OUTLET_COST_BYTES`], and the Query cost floor. The header carries no
+/// signature: a member verifies the registration body's and accepts that body
+/// only when its header equals this one, `signature_digest` included (§5.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutletRegistrationHeader {
     outlet_id: OutletId,
@@ -131,17 +137,32 @@ pub struct OutletRegistrationHeader {
     catalog_hash: [u8; 32],
     registered_at: u64,
     key_state_head: [u8; 32],
-    signature: [u8; SIGNATURE_LEN],
+    signature_digest: [u8; 32],
 }
 
 impl OutletRegistration {
     /// The header of this registration (§5.4.1): each term hashed as the
-    /// preimage hashes it, `cost` as its `MessagePack` bytes, and the
-    /// registration's `key_state_head` and signature.
+    /// preimage hashes it, `cost` as its `MessagePack` bytes, the
+    /// registration's `key_state_head`, and SHA-256 of its 4,732-byte
+    /// signature field as `signature_digest`.
     #[must_use]
     pub fn header(&self) -> OutletRegistrationHeader {
-        let terms = self.terms();
-        OutletRegistrationHeader {
+        OutletRegistrationHeader::of_terms(
+            self.terms(),
+            *self.key_state_head(),
+            Sha256::digest(self.signature().as_bytes()).into(),
+        )
+    }
+}
+
+impl OutletRegistrationHeader {
+    /// The header of `terms` at `key_state_head` with `signature_digest`.
+    pub(super) fn of_terms(
+        terms: &OutletRegistrationTerms,
+        key_state_head: [u8; 32],
+        signature_digest: [u8; 32],
+    ) -> Self {
+        Self {
             outlet_id: terms.outlet_id.clone(),
             kind: terms.kind,
             reads_context: terms.reads_context,
@@ -155,13 +176,11 @@ impl OutletRegistration {
             cost: terms.cost.clone(),
             catalog_hash: catalog_hash(&terms.message_catalog),
             registered_at: terms.registered_at,
-            key_state_head: *self.key_state_head(),
-            signature: *self.signature(),
+            key_state_head,
+            signature_digest,
         }
     }
-}
 
-impl OutletRegistrationHeader {
     /// Decodes a header from exactly its §5.4.1 bytes.
     ///
     /// # Errors
@@ -203,7 +222,7 @@ impl OutletRegistrationHeader {
         let catalog_hash = read_hash(&mut rd, OutletHeaderField::CatalogHash)?;
         let registered_at = read_uint(&mut rd, OutletHeaderField::RegisteredAt)?;
         let key_state_head = read_hash(&mut rd, OutletHeaderField::KeyStateHead)?;
-        let signature = read_fixed::<SIGNATURE_LEN>(&mut rd, OutletHeaderField::Signature)?;
+        let signature_digest = read_hash(&mut rd, OutletHeaderField::SignatureDigest)?;
         check_carried(
             &outlet_id,
             kind,
@@ -226,7 +245,7 @@ impl OutletRegistrationHeader {
             catalog_hash,
             registered_at,
             key_state_head,
-            signature,
+            signature_digest,
         };
         if header.encode() != bytes {
             return Err(OutletHeaderError::NonCanonical);
@@ -259,21 +278,29 @@ impl OutletRegistrationHeader {
         write_bin(&mut buf, &self.catalog_hash);
         write_uint(&mut buf, self.registered_at);
         write_bin(&mut buf, &self.key_state_head);
-        write_bin(&mut buf, &self.signature);
+        write_bin(&mut buf, &self.signature_digest);
         buf
     }
 
-    /// The header's bytes with `signature` replaced by 64 zero bytes: the
-    /// bytes whose lowercase hexadecimal is this header's entry in `c_0`, the
-    /// genesis `ContextParams` a genesis outlet's context term commits
+    /// The header's bytes with `signature_digest` replaced by 32 zero bytes:
+    /// the bytes whose lowercase hexadecimal is this header's entry in `c_0`,
+    /// the genesis `ContextParams` a genesis outlet's context term commits
     /// (§5.4.1, "Signature scope"; [`OutletContext::Genesis`]).
     #[must_use]
-    pub fn encode_with_zeroed_signature(&self) -> Vec<u8> {
+    pub fn encode_with_zeroed_signature_digest(&self) -> Vec<u8> {
         Self {
-            signature: [0; SIGNATURE_LEN],
+            signature_digest: [0; 32],
             ..self.clone()
         }
         .encode()
+    }
+
+    /// The V3 preimage the operator signed, built from the header and the
+    /// receiver's `context` (§5.4.1): the message the operator's `#active`
+    /// key signs whole (`09-security-model.md` §9.5).
+    #[must_use]
+    pub fn preimage(&self, context: &OutletContext) -> Vec<u8> {
+        v3_preimage_from_hashes(&self.v3_terms(context))
     }
 
     /// The V3 digest the operator signed, computed from the header and the
@@ -281,7 +308,12 @@ impl OutletRegistrationHeader {
     /// of the registration the header came from, under the same context.
     #[must_use]
     pub fn digest(&self, context: &OutletContext) -> [u8; 32] {
-        Sha256::digest(v3_preimage_from_hashes(&V3Terms {
+        Sha256::digest(self.preimage(context)).into()
+    }
+
+    /// The V3 terms of the header under `context`'s term.
+    fn v3_terms(&self, context: &OutletContext) -> V3Terms<'_> {
+        V3Terms {
             context_term: context.term(),
             outlet_id: self.outlet_id.as_bytes(),
             kind_byte: self.kind.canonical_byte(),
@@ -297,8 +329,7 @@ impl OutletRegistrationHeader {
             catalog_hash: self.catalog_hash,
             registered_at: self.registered_at,
             key_state_head: self.key_state_head,
-        }))
-        .into()
+        }
     }
 
     /// Whether `field`'s term of the V3 preimage differs between this
@@ -376,10 +407,11 @@ impl OutletRegistrationHeader {
         &self.key_state_head
     }
 
-    /// The operator's P-256 signature over [`Self::digest`].
+    /// SHA-256 of the registration body's 4,732-byte signature field
+    /// (§5.4.1).
     #[must_use]
-    pub const fn signature(&self) -> &[u8; SIGNATURE_LEN] {
-        &self.signature
+    pub const fn signature_digest(&self) -> &[u8; 32] {
+        &self.signature_digest
     }
 }
 
@@ -498,7 +530,10 @@ fn read_hash(rd: &mut &[u8], field: OutletHeaderField) -> Result<[u8; 32], Outle
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use scp_crypto::p256::{P256SecretKey, SeedLabel, verify_prehash_strict};
+    use scp_crypto::SignatureContext;
+    use scp_crypto::composite::{CompositeSigningKey, verify};
+    use scp_crypto::seed::CompositeSeed;
+    use zeroize::Zeroizing;
 
     use super::*;
     use crate::context::outlets::HeldGenesisOutletTerm;
@@ -507,6 +542,7 @@ mod tests {
     use crate::context::outlets::{OutletRegistrationTerms, UnsignedOutletRegistration};
     use crate::context::submission::HeldGenesis;
     use crate::context::test_fixtures::vector_101_genesis_hash;
+    use crate::crypto::forgeries::sign_active;
     use crate::economy::types::{Amount, CurrencyCode};
     use crate::test_kel::{TestResult, incept, key};
 
@@ -517,12 +553,12 @@ mod tests {
     /// Vector 111's `rest_digest_0`: `rest_digest` over `c_0`, the genesis
     /// `ContextParams` with the outlet's signature zeroed.
     const VECTOR_111_REST_DIGEST_0: &str =
-        "28f98dc94b84ba2db74befb9aafbb4bf70f2068cfe60cfecb84a41c665670aa9";
+        "1ae3ca9865052c0ac84fc8673c1ccf677ccbf7c1de6d6236876b123aab7200a0";
 
     /// The `rest_digest_0` of Vector 111's sibling record, whose `outlets`
     /// list adds `kat-outlet-sibling`.
     const VECTOR_111_SIBLING_REST_DIGEST_0: &str =
-        "25b0b3760971f91f243886b6b57d466fa1754cded129e6ba8b09d04ad3898938";
+        "18822c509aa1c211d93d22f726eadf3fe74d747efa41c2eab03bc40242d78598";
 
     fn hash32(text: &str) -> [u8; 32] {
         hex::decode(text).unwrap().try_into().unwrap()
@@ -540,30 +576,53 @@ mod tests {
     const COMMITTED: OutletContext = OutletContext::Committed(HeldGenesis::for_testing([0x42; 32]));
 
     /// Vector 111's genesis outlet header (`25-test-vectors.md`, "Vector 111:
-    /// the founding region"), the one entry of its genesis `outlets`.
-    const VECTOR_111_HEADER: [&str; 8] = [
+    /// the founding region") through element 13, `key_state_head`: the 14
+    /// terms PQ-014 leaves as they are. Element 14 is now `signature_digest`,
+    /// so the vector's full header bytes change with its signature.
+    const VECTOR_111_TERMS: [&str; 7] = [
         "9faa6b61742d6f75746c6574000190aa4b4154206f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248",
         "e5daef9b98eacd3165fd9a87d9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75626b",
         "77357337327568726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e95db0188",
         "f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076cea",
         "f246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bff",
         "d069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d504",
-        "18c4012d6db1c44063b2a1163e0253627a3a5a40c2b0c9fbcc4ed9c4eb1aafa84135034688892a8252f13c2d841beaa5",
-        "3508bcbc8d4e8ae0b99776d6767bc369ccd4002ce2231404",
+        "18c4012d6db1",
     ];
 
+    /// Vector 111's `c_0` entry: its terms with a zero `signature_digest`
+    /// (§5.4.1, "Signature scope"), which no signature changes.
     fn vector_111_header() -> Vec<u8> {
-        hex::decode(VECTOR_111_HEADER.concat()).unwrap()
+        let mut bytes = hex::decode(VECTOR_111_TERMS.concat()).unwrap();
+        bytes.extend_from_slice(&[0xc4, 0x20]);
+        bytes.extend_from_slice(&[0; 32]);
+        bytes
     }
 
-    /// The §25.2 reference key, Vector 111's admin operator's `#active`.
-    fn reference_key() -> P256SecretKey {
+    /// The composite key of the §25.2 reference seed, Vector 111's admin
+    /// operator's `#active` (`09-security-model.md` §9.5, "Keys from seeds").
+    fn reference_key() -> TestResult<CompositeSigningKey> {
         let seed: [u8; 32] =
-            hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
-                .unwrap()
+            hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
                 .try_into()
-                .unwrap();
-        P256SecretKey::from_seed(SeedLabel::TestVectorKey, &seed)
+                .map_err(|_| "a seed is 32 bytes")?;
+        Ok(CompositeSeed::from_bytes(&Zeroizing::new(seed))?.signing_key()?)
+    }
+
+    /// Whether `signature` is `key`'s `#active` signature over the header's
+    /// preimage under `context`.
+    fn verifies_under(
+        key: &CompositeSigningKey,
+        header: &OutletRegistrationHeader,
+        context: &OutletContext,
+        signature: &scp_crypto::signature_field::ScpSignature,
+    ) -> bool {
+        verify(
+            &key.public_key(),
+            &header.preimage(context),
+            SignatureContext::Active,
+            signature.signature(),
+        )
+        .is_ok()
     }
 
     fn sha(bytes: &[u8]) -> [u8; 32] {
@@ -616,61 +675,69 @@ mod tests {
         let genesis = genesis_context(VECTOR_111_REST_DIGEST_0);
         assert_eq!(
             hex::encode(genesis.term()),
-            "c2565810987fa2731794e9a9f001f1ee0f62a9c668dabab1cb610f7c5225cd16"
+            "590269d8364d67a796b54d20c6a46ad07afb8d0442336b0f175dffe1fba5c681"
         );
         assert_eq!(
             hex::encode(header.digest(&genesis)),
-            "5a6427abd31c9a92beb837c37e58dc6391ffcbc684a3823930a751295d71d9e3"
+            "838482363007d3e909735b67c5f42d27e1f6a72ed2c2a163f6364ae7b4b19f80"
         );
     }
 
-    /// Vector 111's signature verifies under its genesis term, and its two
-    /// refusals hold: under Vector 101's `genesis_hash`, the term of a header
-    /// a Commit after genesis carries, and under the term of the sibling
-    /// record whose `outlets` list alone differs.
+    /// The admin operator's signature over Vector 111's preimage under its
+    /// genesis term verifies, and its two refusals hold: under Vector 101's
+    /// `genesis_hash`, the term of a header a Commit after genesis carries,
+    /// and under the term of the sibling record whose `outlets` list alone
+    /// differs. Another key's signature verifies under none.
     #[test]
     fn vector_111s_signature_verifies_under_its_genesis_term_and_no_other() -> TestResult {
         let header = OutletRegistrationHeader::decode(&vector_111_header())?;
-        let public = reference_key().public_key();
-        let genesis = header.digest(&genesis_context(VECTOR_111_REST_DIGEST_0));
+        let admin = reference_key()?;
+        let genesis = genesis_context(VECTOR_111_REST_DIGEST_0);
+        let signature = sign_active(&admin, &header.preimage(&genesis))?;
+        assert!(verifies_under(&admin, &header, &genesis, &signature));
+        assert!(!verifies_under(&key(1)?, &header, &genesis, &signature));
+        let committed =
+            OutletContext::Committed(HeldGenesis::for_testing(vector_101_genesis_hash()?));
         assert_eq!(
-            verify_prehash_strict(&public, &genesis, header.signature()),
-            Ok(())
+            hex::encode(header.digest(&committed)),
+            "011b533b7cd089baa1be46b21f95809e7ce143c1d53e67e8fb12e45b25334e6a"
         );
-        assert!(verify_prehash_strict(&key(1).public_key(), &genesis, header.signature()).is_err());
-        let committed = header.digest(&OutletContext::Committed(HeldGenesis::for_testing(
-            vector_101_genesis_hash()?,
-        )));
+        assert!(!verifies_under(&admin, &header, &committed, &signature));
+        let sibling = genesis_context(VECTOR_111_SIBLING_REST_DIGEST_0);
         assert_eq!(
-            hex::encode(committed),
-            "8882206bd294c2f6c9ee164849979f56ce829a7abefc81515a811453c383483d"
+            hex::encode(sibling.term()),
+            "39391d04bc41ac5743237548d11582aad330e3044d015e18f449a2eb8341cb43"
         );
-        assert!(verify_prehash_strict(&public, &committed, header.signature()).is_err());
-        let sibling_context = genesis_context(VECTOR_111_SIBLING_REST_DIGEST_0);
         assert_eq!(
-            hex::encode(sibling_context.term()),
-            "e2fbc777acddbcba576c6457c174b3b7e900415e159ab83ae162974cfa30d0e9"
+            hex::encode(header.digest(&sibling)),
+            "682166f1bf7aec97241a1722b50377b5945fb994a39e4e0618c732b70e81709a"
         );
-        let sibling = header.digest(&sibling_context);
-        assert_eq!(
-            hex::encode(sibling),
-            "9aef0e0a7eb42c857350a4f3def76eba464bdcc6fe6caf7c917577e1cf08c21c"
-        );
-        assert!(verify_prehash_strict(&public, &sibling, header.signature()).is_err());
+        assert!(!verifies_under(&admin, &header, &sibling, &signature));
         Ok(())
     }
 
-    /// The zeroed encoding is the header's bytes with the signature's 64
-    /// bytes, the last 128 hexadecimal characters of a `c_0` entry, zeroed.
+    /// The header's digest is SHA-256 of its preimage, the message signed
+    /// whole (§9.5).
     #[test]
-    fn the_zeroed_encoding_zeroes_the_signature_and_nothing_else() -> TestResult {
-        let bytes = vector_111_header();
-        let header = OutletRegistrationHeader::decode(&bytes)?;
-        let zeroed = header.encode_with_zeroed_signature();
-        let cut = bytes.len() - SIGNATURE_LEN;
+    fn the_header_digest_is_the_sha256_of_its_preimage() -> TestResult {
+        let header = OutletRegistrationHeader::decode(&vector_111_header())?;
+        let genesis = genesis_context(VECTOR_111_REST_DIGEST_0);
+        assert_eq!(header.digest(&genesis), sha(&header.preimage(&genesis)));
+        Ok(())
+    }
+
+    /// The zeroed encoding is the header's bytes with `signature_digest`'s
+    /// 32 bytes, the last 64 hexadecimal characters of a `c_0` entry, zeroed.
+    #[test]
+    fn the_zeroed_encoding_zeroes_the_signature_digest_and_nothing_else() -> TestResult {
+        let header = signed_registration(None)?.header();
+        let bytes = header.encode();
+        let zeroed = header.encode_with_zeroed_signature_digest();
+        let cut = bytes.len() - 32;
         assert_eq!(zeroed.len(), bytes.len());
         assert_eq!(zeroed[..cut], bytes[..cut]);
-        assert_eq!(zeroed[cut..], [0; SIGNATURE_LEN]);
+        assert_eq!(zeroed[cut..], [0; 32]);
+        assert_ne!(bytes[cut..], [0; 32]);
         assert_eq!(header.encode(), bytes);
         Ok(())
     }
@@ -699,7 +766,7 @@ mod tests {
             &COMMITTED,
             op.head,
         )?;
-        Ok(unsigned.sign(&key(1))?)
+        Ok(unsigned.sign(&key(1)?)?)
     }
 
     fn usd_cost(payee_len: usize) -> OutletCost {
@@ -720,7 +787,10 @@ mod tests {
             let decoded = OutletRegistrationHeader::decode(&header.encode())?;
             assert_eq!(decoded, header);
             assert_eq!(decoded.digest(&COMMITTED), registration.digest(&COMMITTED));
-            assert_eq!(decoded.signature(), registration.signature());
+            assert_eq!(
+                decoded.signature_digest(),
+                &sha(registration.signature().as_bytes())
+            );
         }
         Ok(())
     }
@@ -764,7 +834,7 @@ mod tests {
         one(&|b| write_bin(b, &header.catalog_hash));
         one(&|b| write_uint(b, header.registered_at));
         one(&|b| write_bin(b, &header.key_state_head));
-        one(&|b| write_bin(b, &header.signature));
+        one(&|b| write_bin(b, &header.signature_digest));
         assert_eq!(elements.concat().len() + 1, vector_111_header().len());
         elements[index] = element.to_vec();
         let mut bytes = vec![0x9f];
@@ -849,18 +919,22 @@ mod tests {
         }
     }
 
+    /// A `signature_digest` of 31 bytes, or a 64-byte P-256 signature in its
+    /// place, is refused.
     #[test]
-    fn a_signature_of_63_bytes_is_refused() {
-        let mut short = vec![0xc4, 63];
-        short.extend_from_slice(&[0; 63]);
-        assert_eq!(
-            OutletRegistrationHeader::decode(&with_element(14, &short)),
-            Err(OutletHeaderError::Length {
-                field: OutletHeaderField::Signature,
-                actual: 63,
-                expected: 64
-            })
-        );
+    fn a_signature_digest_of_another_length_is_refused() {
+        for actual in [31_u8, 64] {
+            let mut element = vec![0xc4, actual];
+            element.extend_from_slice(&vec![0; usize::from(actual)]);
+            assert_eq!(
+                OutletRegistrationHeader::decode(&with_element(14, &element)),
+                Err(OutletHeaderError::Length {
+                    field: OutletHeaderField::SignatureDigest,
+                    actual: usize::from(actual),
+                    expected: 32
+                })
+            );
+        }
     }
 
     #[test]
@@ -981,7 +1055,7 @@ mod tests {
         let bytes = vector_111_header();
         assert_eq!(
             OutletRegistrationHeader::decode(&bytes[..bytes.len() - 1]),
-            Err(OutletHeaderError::Field(OutletHeaderField::Signature))
+            Err(OutletHeaderError::Field(OutletHeaderField::SignatureDigest))
         );
     }
 

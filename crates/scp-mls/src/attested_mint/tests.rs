@@ -6,11 +6,11 @@ use std::sync::Arc;
 use crate::crypto_provider::ScpMlsCrypto;
 use openmls::prelude::{ExtensionType, ProposalType, ProtocolVersion};
 use scp_clock::{SystemClock, TestClock};
-use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
-use scp_crypto::{CustodyFailure, CustodyFailureKind, LocalEd25519Signer};
+use scp_crypto::composite::CompositeSigningKey;
+use scp_crypto::{CustodyFailure, CustodyFailureKind};
 use scp_did::DID;
 use scp_platform::testing::InMemoryKeyCustody;
-use scp_platform::{CustodySigner, KeyCustody, KeyType};
+use scp_platform::{CompositeCustodySigner, KeyCustody, KeyType};
 use scp_protocol::context::key_positions::KeyPositions;
 use scp_protocol::context::params::{CeilingPolicy, ContextMode};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
@@ -18,6 +18,7 @@ use scp_protocol::context::{GovernanceModelConfig, ScpContextGenesis};
 use tls_codec::Serialize as _;
 
 use super::*;
+use crate::test_signing::{self, Forgery};
 use crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE;
 
 pub(super) type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -31,22 +32,24 @@ fn identifier() -> Result<Identifier, Box<dyn std::error::Error>> {
     Ok(IDENTIFIER.parse()?)
 }
 
-/// A fresh uncompressed P-256 wrapping key.
-pub(super) fn wrapping_key() -> [u8; 65] {
-    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &rand::random())
-        .public_key()
-        .to_uncompressed()
+/// A fresh MLKEM1024-P384 wrapping key.
+pub(super) fn wrapping_key() -> scp_crypto::mlkem1024p384::MlKem1024P384PublicKey {
+    crate::test_wrapping::fresh_wrapping_key()
 }
 
-/// A custody signer over a P-256 key the in-memory custody generated, and
-/// the public key the custody reports for that key.
-pub(super) async fn custody_signer()
--> Result<(CustodySigner<InMemoryKeyCustody>, [u8; 33]), Box<dyn std::error::Error>> {
+/// A custody signer over a composite key the in-memory custody generated,
+/// and the public key the custody reports for that key.
+pub(super) async fn custody_signer() -> Result<
+    (
+        CompositeCustodySigner<InMemoryKeyCustody>,
+        CompositePublicKey,
+    ),
+    Box<dyn std::error::Error>,
+> {
     let custody = Arc::new(InMemoryKeyCustody::new());
-    let handle = custody.generate_keypair(KeyType::P256Signing).await?;
-    let public_key =
-        <[u8; 33]>::try_from(custody.public_key(&handle).await?.into_bytes().as_slice())?;
-    let signer = CustodySigner::new(custody, handle, SigAlg::EcdsaP256Sha256).await?;
+    let handle = custody.generate_keypair(KeyType::CompositeSigning).await?;
+    let public_key = CompositePublicKey::from_bytes(custody.public_key(&handle).await?.as_bytes())?;
+    let signer = CompositeCustodySigner::new(custody, handle).await?;
     Ok((signer, public_key))
 }
 
@@ -71,69 +74,43 @@ pub(super) fn context_extension() -> Result<ActorContextExtension, Box<dyn std::
     })?)
 }
 
-/// A port whose key is a P-256 key it holds, and whose signature is over
-/// `digest` XOR `tweak`.
+/// A port over a composite key it holds, which signs genuinely, makes one
+/// of the [`Forgery`] signatures, or refuses.
 pub(super) struct LocalPort {
-    pub(super) key: P256SecretKey,
-    pub(super) tweak: u8,
+    pub(super) key: CompositeSigningKey,
+    pub(super) forgery: Option<Forgery>,
     pub(super) refuse: Option<SignError>,
 }
 
 impl LocalPort {
-    pub(super) fn new() -> Self {
-        Self {
-            key: P256SecretKey::from_seed(SeedLabel::TestVectorKey, &rand::random()),
-            tweak: 0,
+    pub(super) fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            key: test_signing::composite_key()?,
+            forgery: None,
             refuse: None,
-        }
+        })
     }
 }
 
 impl AttestationSigner for LocalPort {
-    fn attesting_key(&self) -> Option<[u8; 33]> {
-        Some(self.key.public_key().to_compressed())
+    fn attesting_key(&self) -> &CompositePublicKey {
+        self.key.public_key_ref()
     }
 
-    async fn sign(&self, digest: &[u8; 32]) -> Result<[u8; 64], SignError> {
+    async fn sign(
+        &self,
+        preimage: &[u8],
+        context: SignatureContext,
+    ) -> Result<ScpSignature, SignError> {
         if let Some(refusal) = &self.refuse {
             return Err(refusal.clone());
         }
-        let mut signed = *digest;
-        signed[0] ^= self.tweak;
-        sign_prehash_rfc6979(&self.key, &signed).map_err(|e| SignError::Backend(e.to_string()))
-    }
-}
-
-/// A port whose key is 33 bytes that are not a P-256 point.
-struct OffCurvePort;
-
-impl AttestationSigner for OffCurvePort {
-    fn attesting_key(&self) -> Option<[u8; 33]> {
-        let mut key = [0xFF; 33];
-        key[0] = 0x02;
-        Some(key)
-    }
-
-    async fn sign(&self, _digest: &[u8; 32]) -> Result<[u8; 64], SignError> {
-        Err(SignError::Backend("not reached".to_owned()))
-    }
-}
-
-/// A signer that reports Ed25519 as its algorithm and a valid compressed
-/// P-256 point as its key, so only the algorithm says it is not P-256.
-struct MislabelledSigner(P256SecretKey);
-
-impl ScpSigner for MislabelledSigner {
-    fn algorithm(&self) -> SigAlg {
-        SigAlg::Ed25519
-    }
-
-    fn public_key(&self) -> Vec<u8> {
-        self.0.public_key().to_compressed().to_vec()
-    }
-
-    async fn sign(&self, digest: &[u8; 32]) -> Result<[u8; 64], SignError> {
-        sign_prehash_rfc6979(&self.0, digest).map_err(|e| SignError::Backend(e.to_string()))
+        self.forgery
+            .map_or_else(
+                || test_signing::sign(&self.key, preimage, context),
+                |forgery| forgery.sign(&self.key, preimage, context),
+            )
+            .map_err(|e| SignError::Backend(e.to_string()))
     }
 }
 
@@ -143,13 +120,13 @@ fn assert_attests_leaf(
     leaf: &LeafNode,
     attestation: &LeafAttestation,
     role: LeafRole,
-    active_key: [u8; 33],
-    wrapping: &[u8; 65],
+    active_key: &CompositePublicKey,
+    wrapping: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
 ) -> TestResult {
-    let carried = LeafAttestation::extract(leaf.extensions())?.ok_or("no 0xFF03")?;
+    let carried = LeafAttestation::extract(leaf)?.ok_or("no 0xFF03")?;
     assert_eq!(&carried, attestation);
     assert_eq!(carried.role, role);
-    assert_eq!(carried.active_key, active_key);
+    assert_eq!(&carried.active_key, active_key);
     assert_eq!(carried.identifier, identifier()?);
     assert_eq!(carried.wrapping_key, *wrapping);
     assert_eq!(
@@ -218,12 +195,12 @@ async fn key_package_mint_signs_through_custody() -> TestResult {
         key_package.leaf_node(),
         &minted.attestation,
         LeafRole::Active,
-        active_key,
+        &active_key,
         &wrapping,
     )?;
     assert_eq!(
-        minted.attestation.init_key,
-        leaf_public_key(key_package.hpke_init_key().as_slice())?
+        minted.attestation.init_key_binding,
+        key_package_binding(&leaf_public_key(key_package.hpke_init_key().as_slice())?)
     );
     assert_eq!(
         minted.attestation.issued_at,
@@ -266,9 +243,14 @@ async fn founding_mint_signs_through_custody() -> TestResult {
     let inner = group.inner()?;
     assert_eq!(inner.own_leaf_index(), LeafNodeIndex::new(0));
     let leaf = inner.own_leaf_node().ok_or("no own leaf")?;
-    let attestation = LeafAttestation::extract(leaf.extensions())?.ok_or("no 0xFF03")?;
-    assert_attests_leaf(leaf, &attestation, LeafRole::Host, active_key, &wrapping)?;
-    assert_eq!(attestation.init_key, attestation.leaf_encryption_key);
+    let attestation = LeafAttestation::extract(leaf)?.ok_or("no 0xFF03")?;
+    assert_attests_leaf(leaf, &attestation, LeafRole::Host, &active_key, &wrapping)?;
+    // A context leaf has no `KeyPackage`: field 4 is
+    // `SHA-256(leaf_encryption_key)` under binding byte `0x01` (§9.5.2).
+    assert_eq!(
+        attestation.init_key_binding,
+        key_package_binding(&attestation.leaf_encryption_key)
+    );
     let LeafNodeSource::KeyPackage(lifetime) = leaf.leaf_node_source() else {
         return Err("the context leaf has no lifetime".into());
     };
@@ -285,7 +267,7 @@ async fn founding_mint_signs_through_custody() -> TestResult {
 /// `0xF000` as a proposal type of every leaf (`05-contexts.md` §5.13.3).
 #[tokio::test]
 async fn founded_group_requires_ff01_ff02_f000() -> TestResult {
-    let port = LocalPort::new();
+    let port = LocalPort::new()?;
     let id = identifier()?;
     let ext = context_extension()?;
     let group = found_attested_group(ContextLeafFounding {
@@ -335,9 +317,9 @@ pub(super) fn perturb(draws: &mut RecordedDraws) -> TestResult {
 /// `KeyPackage` mint refuses it.
 #[tokio::test]
 async fn key_package_mint_refuses_a_divergent_build() -> TestResult {
-    let port = LocalPort::new();
+    let port = LocalPort::new()?;
     let id = identifier()?;
-    let active_key = port_key(&port)?;
+    let active_key = port.attesting_key().clone();
     let mut draft = draft_key_package(&id, &wrapping_key(), &TestClock::new(NOW), active_key)?;
     let attestation = sign_draft(&draft.attestation, &port).await?;
     perturb(&mut draft.draws)?;
@@ -352,7 +334,7 @@ async fn key_package_mint_refuses_a_divergent_build() -> TestResult {
 /// founding mint refuses it.
 #[tokio::test]
 async fn founding_mint_refuses_a_divergent_build() -> TestResult {
-    let port = LocalPort::new();
+    let port = LocalPort::new()?;
     let id = identifier()?;
     let ext = context_extension()?;
     let wrapping = wrapping_key();
@@ -364,7 +346,7 @@ async fn founding_mint_refuses_a_divergent_build() -> TestResult {
         clock: &clock,
         host_signer: &port,
     };
-    let mut draft = draft_context_leaf(&founding, port_key(&port)?)?;
+    let mut draft = draft_context_leaf(&founding, port.attesting_key().clone())?;
     let attestation = sign_draft(&draft.leaf.attestation, &port).await?;
     perturb(&mut draft.leaf.draws)?;
     assert!(matches!(
@@ -379,10 +361,14 @@ async fn founding_mint_refuses_a_divergent_build() -> TestResult {
 /// mint still refuses it: only the unconsumed-draw check decides this.
 #[tokio::test]
 async fn key_package_mint_refuses_an_unconsumed_draw() -> TestResult {
-    let port = LocalPort::new();
+    let port = LocalPort::new()?;
     let id = identifier()?;
-    let mut draft =
-        draft_key_package(&id, &wrapping_key(), &TestClock::new(NOW), port_key(&port)?)?;
+    let mut draft = draft_key_package(
+        &id,
+        &wrapping_key(),
+        &TestClock::new(NOW),
+        port.attesting_key().clone(),
+    )?;
     let attestation = sign_draft(&draft.attestation, &port).await?;
     draft.draws.0.push(Zeroizing::new(vec![0; 32]));
     assert!(matches!(
@@ -396,7 +382,7 @@ async fn key_package_mint_refuses_an_unconsumed_draw() -> TestResult {
 /// unconsumed, though the keys it built match the attestation.
 #[tokio::test]
 async fn founding_mint_refuses_an_unconsumed_draw() -> TestResult {
-    let port = LocalPort::new();
+    let port = LocalPort::new()?;
     let id = identifier()?;
     let ext = context_extension()?;
     let wrapping = wrapping_key();
@@ -408,7 +394,7 @@ async fn founding_mint_refuses_an_unconsumed_draw() -> TestResult {
         clock: &clock,
         host_signer: &port,
     };
-    let mut draft = draft_context_leaf(&founding, port_key(&port)?)?;
+    let mut draft = draft_context_leaf(&founding, port.attesting_key().clone())?;
     let attestation = sign_draft(&draft.leaf.attestation, &port).await?;
     draft.leaf.draws.0.push(Zeroizing::new(vec![0; 32]));
     assert!(matches!(
@@ -446,95 +432,61 @@ fn replay_refuses_an_extra_draw_and_reports_an_unconsumed_one() -> TestResult {
     Ok(())
 }
 
-/// A port whose key is Ed25519, whose algorithm is not P-256, or whose
-/// key is 33 bytes off the curve, is refused before anything is built.
-#[tokio::test]
-async fn mint_refuses_a_port_that_is_not_p256() -> TestResult {
+/// A port whose signature is `forgery` is refused in both mints, so neither
+/// builds a leaf (PQ-014 criterion 1).
+async fn mint_refuses(forgery: Forgery) -> TestResult {
     let id = identifier()?;
     let wrapping = wrapping_key();
     let clock = TestClock::new(NOW);
-    let ed25519 = LocalEd25519Signer::from_seed(&[7; 32]);
-    assert!(matches!(
-        mint_attested_key_package(KeyPackageMint {
-            identifier: &id,
-            wrapping_key: &wrapping,
-            clock: &clock,
-            signer: &ed25519,
-        })
-        .await,
-        Err(MlsError::AttestationSignerNotP256)
-    ));
-    assert!(matches!(
-        mint_attested_key_package(KeyPackageMint {
-            identifier: &id,
-            wrapping_key: &wrapping,
-            clock: &clock,
-            signer: &OffCurvePort,
-        })
-        .await,
-        Err(MlsError::AttestationSignerNotP256)
-    ));
-    let mislabelled = MislabelledSigner(P256SecretKey::from_seed(
-        SeedLabel::TestVectorKey,
-        &rand::random(),
-    ));
-    assert!(matches!(
-        mint_attested_key_package(KeyPackageMint {
-            identifier: &id,
-            wrapping_key: &wrapping,
-            clock: &clock,
-            signer: &mislabelled,
-        })
-        .await,
-        Err(MlsError::AttestationSignerNotP256)
-    ));
     let ext = context_extension()?;
-    assert!(matches!(
-        found_attested_group(ContextLeafFounding {
-            leaf_operator: &id,
-            wrapping_key: &wrapping,
-            context_extension: &ext,
-            clock: &clock,
-            host_signer: &ed25519,
-        })
-        .await,
-        Err(MlsError::AttestationSignerNotP256)
-    ));
+    let mut port = LocalPort::new()?;
+    port.forgery = Some(forgery);
+    assert!(
+        matches!(
+            mint_attested_key_package(KeyPackageMint {
+                identifier: &id,
+                wrapping_key: &wrapping,
+                clock: &clock,
+                signer: &port,
+            })
+            .await,
+            Err(MlsError::KeyPackageAttestationSignatureInvalid)
+        ),
+        "{forgery:?}"
+    );
+    assert!(
+        matches!(
+            found_attested_group(ContextLeafFounding {
+                leaf_operator: &id,
+                wrapping_key: &wrapping,
+                context_extension: &ext,
+                clock: &clock,
+                host_signer: &port,
+            })
+            .await,
+            Err(MlsError::KeyPackageAttestationSignatureInvalid)
+        ),
+        "{forgery:?}"
+    );
     Ok(())
 }
 
-/// A port that signs another digest than the attestation's signing hash is
-/// refused, in both mints.
+/// A port signature over the SHA-256 of the preimage is refused.
 #[tokio::test]
-async fn mint_refuses_a_signature_over_another_digest() -> TestResult {
-    let id = identifier()?;
-    let wrapping = wrapping_key();
-    let clock = TestClock::new(NOW);
-    let mut port = LocalPort::new();
-    port.tweak = 1;
-    assert!(matches!(
-        mint_attested_key_package(KeyPackageMint {
-            identifier: &id,
-            wrapping_key: &wrapping,
-            clock: &clock,
-            signer: &port,
-        })
-        .await,
-        Err(MlsError::KeyPackageAttestationSignatureInvalid)
-    ));
-    let ext = context_extension()?;
-    assert!(matches!(
-        found_attested_group(ContextLeafFounding {
-            leaf_operator: &id,
-            wrapping_key: &wrapping,
-            context_extension: &ext,
-            clock: &clock,
-            host_signer: &port,
-        })
-        .await,
-        Err(MlsError::KeyPackageAttestationSignatureInvalid)
-    ));
-    Ok(())
+async fn mint_refuses_signature_over_digest() -> TestResult {
+    mint_refuses(Forgery::OverDigest).await
+}
+
+/// A port signature under another role's context string is refused.
+#[tokio::test]
+async fn mint_refuses_signature_under_other_context_string() -> TestResult {
+    mint_refuses(Forgery::OtherContext).await
+}
+
+/// A port signature whose P-384 part alone verifies is refused.
+#[tokio::test]
+async fn mint_refuses_signature_p384_part_only() -> TestResult {
+    mint_refuses(Forgery::P384Only).await
 }
 
 /// A port that fails to sign reports its `SignError` unchanged, and a
@@ -548,7 +500,7 @@ async fn mint_reports_the_port_sign_failure() -> TestResult {
         kind: CustodyFailureKind::TimedOut,
         detail: "timed out".to_owned(),
     };
-    let mut port = LocalPort::new();
+    let mut port = LocalPort::new()?;
     port.refuse = Some(SignError::Custody(failure.clone()));
     match mint_attested_key_package(KeyPackageMint {
         identifier: &id,
@@ -564,8 +516,8 @@ async fn mint_reports_the_port_sign_failure() -> TestResult {
     }
 
     let custody = Arc::new(InMemoryKeyCustody::new());
-    let handle = custody.generate_keypair(KeyType::P256Signing).await?;
-    let signer = CustodySigner::new(Arc::clone(&custody), handle, SigAlg::EcdsaP256Sha256).await?;
+    let handle = custody.generate_keypair(KeyType::CompositeSigning).await?;
+    let signer = CompositeCustodySigner::new(Arc::clone(&custody), handle).await?;
     custody.destroy_key(&handle).await?;
     let ext = context_extension()?;
     assert!(matches!(
@@ -578,28 +530,6 @@ async fn mint_reports_the_port_sign_failure() -> TestResult {
         })
         .await,
         Err(MlsError::AttestationSign(_))
-    ));
-    Ok(())
-}
-
-/// A wrapping key that is not an uncompressed P-256 point is refused before
-/// the port signs.
-#[tokio::test]
-async fn mint_refuses_a_wrapping_key_off_the_curve() -> TestResult {
-    let id = identifier()?;
-    let mut port = LocalPort::new();
-    port.refuse = Some(SignError::Backend("must not be asked".to_owned()));
-    let mut wrapping = [0xFF; 65];
-    wrapping[0] = 0x04;
-    assert!(matches!(
-        mint_attested_key_package(KeyPackageMint {
-            identifier: &id,
-            wrapping_key: &wrapping,
-            clock: &TestClock::new(NOW),
-            signer: &port,
-        })
-        .await,
-        Err(MlsError::ExtensionError(_))
     ));
     Ok(())
 }

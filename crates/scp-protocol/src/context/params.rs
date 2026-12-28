@@ -1075,7 +1075,7 @@ pub const fn default_stream_max_duration_secs() -> u32 {
 /// peer set how many epoch secrets the other keeps.
 pub const STANDING_PAIR_EPOCH_RETENTION: NonZeroU32 = NonZeroU32::MIN.saturating_add(7);
 
-/// Spec 25 Vector 111's `c`, 2270 bytes, with one genesis outlet, for
+/// Spec 25 Vector 111's `c`, 2206 bytes, with one genesis outlet, for
 /// tests in this crate and in crates that store or carry a `c`. Compiled
 /// only under `test` or the `testing` feature.
 #[cfg(any(test, feature = "testing"))]
@@ -1099,13 +1099,12 @@ pub const VECTOR_111_C: &str = concat!(
     r#"7e95db0188f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c9"#,
     r#"88b8c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246"#,
     r#"b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae4"#,
-    r#"6e36190d456fb0e4bd3bb550d50418c4012d6db1c44063b2a1163e0253627a3a5a40c2b0c9fbcc4ed9c4eb1aaf"#,
-    r#"a84135034688892a8252f13c2d841beaa53508bcbc8d4e8ae0b99776d6767bc369ccd4002ce2231404"],"pare"#,
-    r#"nts":[],"participation_requirements":[],"predecessor_root":null,"projection_policy":null,""#,
-    r#"promotion_policy":"NoPromotion","pseudonym_rotation":null,"roles":[],"session_cap":null,"s"#,
-    r#"tream_cancel_ack_secs":5,"stream_credit_stall_secs":30,"stream_max_duration_secs":900,"str"#,
-    r#"eam_seal_idle_secs":45,"stream_ucan_recheck_secs":10,"stream_window_default":32,"template_"#,
-    r#"id":null,"ttl":3600}"#,
+    r#"6e36190d456fb0e4bd3bb550d50418c4012d6db1c420e9b9475f9b09ed2ab28fc998c4c19ca5465a9e9b0bfa69"#,
+    r#"366628ff8554072afb"],"parents":[],"participation_requirements":[],"predecessor_root":null,"#,
+    r#""projection_policy":null,"promotion_policy":"NoPromotion","pseudonym_rotation":null,"roles"#,
+    r#"":[],"session_cap":null,"stream_cancel_ack_secs":5,"stream_credit_stall_secs":30,"stream_m"#,
+    r#"ax_duration_secs":900,"stream_seal_idle_secs":45,"stream_ucan_recheck_secs":10,"stream_win"#,
+    r#"dow_default":32,"template_id":null,"ttl":3600}"#,
 );
 
 #[cfg(any(test, feature = "testing"))]

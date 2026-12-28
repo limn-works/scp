@@ -5,20 +5,22 @@
 //! [`GenesisRecord::verify`] is the one way to a [`VerifiedGenesis`]
 //! outside tests: it reads each operator's `#active` key at that
 //! operator's `key_state_head` from the operator's resolved key state,
-//! verifies the operator's signature over `genesis_hash` under it, and runs
+//! verifies the operator's composite signature over the preimage of
+//! `genesis_hash` under it with the `#active` context string, and runs
 //! the standing-pair validity rule. A pair record verifies only under
 //! [`PairCheck::Pair`], so a verifier that does not hold both identifiers of
 //! the pair accepts no pair record.
 
 use std::time::SystemTime;
 
-use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{self, CompositePublicKey};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 
 use super::{
-    ConsentTail, GenesisRecord, GenesisRecordError, context_id, mls_group_id, pair_digest,
-    standing_consent_digest,
+    ConsentTail, GenesisRecord, GenesisRecordError, context_id, genesis_signed_preimage,
+    mls_group_id, pair_digest, standing_consent_digest, standing_consent_preimage,
 };
 use crate::context::first_seen::{FirstSeenMark, FirstSeenSet, genesis_sig_key};
 use crate::context::params::{GenesisParams, STANDING_PAIR_EPOCH_RETENTION};
@@ -198,6 +200,7 @@ impl GenesisRecord {
         }
         let consent = check_pair(&self, check.pair)?;
         let genesis_hash = self.genesis_hash();
+        let signed = genesis_signed_preimage(&self.set_digest(), &self.rest_digest());
         let mut marks = Vec::with_capacity(operators.len() + 1);
         for (index, ((operator, state), (entry, signature))) in operators
             .iter()
@@ -222,8 +225,13 @@ impl GenesisRecord {
                     GenesisRecordError::CompromisedUnrecorded { index, from }
                 }
             })?;
-            verify_prehash_strict(&key, &genesis_hash, signature)
-                .map_err(|_| GenesisRecordError::OperatorSignature { index })?;
+            composite::verify(
+                &key,
+                &signed,
+                SignatureContext::Active,
+                signature.signature(),
+            )
+            .map_err(|_| GenesisRecordError::OperatorSignature { index })?;
             if uncompromised {
                 marks.push(FirstSeenMark::verified(mark));
             }
@@ -243,8 +251,13 @@ impl GenesisRecord {
                     GenesisRecordError::ConsentCompromisedUnrecorded { from }
                 }
             })?;
-            verify_prehash_strict(&key, &digest, &tail.consent)
-                .map_err(|_| GenesisRecordError::ConsentSignature)?;
+            composite::verify(
+                &key,
+                &standing_consent_preimage(&genesis_hash, &id_lo, &tail.key_state_head),
+                SignatureContext::Active,
+                tail.consent.signature(),
+            )
+            .map_err(|_| GenesisRecordError::ConsentSignature)?;
             if uncompromised {
                 marks.push(FirstSeenMark::verified(digest));
             }
@@ -274,7 +287,7 @@ fn anchored_key(
     signer: &Identifier,
     key_state_head: &[u8; 32],
     first_seen: FirstSeen,
-) -> Result<(P256PublicKey, bool), KeyRefusal> {
+) -> Result<(CompositePublicKey, bool), KeyRefusal> {
     match (
         FreshState::check(state, now)
             .and_then(|fresh| active_at(&fresh, signer, key_state_head))

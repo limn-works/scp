@@ -27,10 +27,8 @@ fn cred(name: &str) -> TestResult<ScpCredential> {
     )?)
 }
 
-fn wrapping_key(name: &str) -> TestResult<[u8; 65]> {
-    Ok(scp_crypto::p256::testing::uncompressed_point_for(
-        &cred(name)?.did,
-    ))
+fn wrapping_key(name: &str) -> TestResult<scp_crypto::mlkem1024p384::MlKem1024P384PublicKey> {
+    Ok(crate::test_wrapping::wrapping_key_for(&cred(name)?.did))
 }
 
 fn key_package(name: &str) -> TestResult<(KeyPackageIn, LeafSigner, InMemoryMlsProvider)> {

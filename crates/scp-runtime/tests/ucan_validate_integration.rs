@@ -22,7 +22,7 @@ use scp_platform::traits::{KeyCustody, KeyType};
 
 use scp_protocol::crypto::ucan::capability::CapabilityUri;
 use scp_protocol::crypto::ucan::nonce;
-use scp_protocol::crypto::ucan::revoke::compute_revocation_cid;
+use scp_protocol::crypto::ucan::revoke::ucan_identifier;
 use scp_protocol::crypto::ucan::validate::{
     CapabilityValidation, DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, InMemoryDidResolver,
     InMemoryNonceTracker, InMemoryProofResolver, InMemoryRevocationChecker, NonceTracker,
@@ -1079,7 +1079,7 @@ async fn validate_ucan_rejects_revoked_token() {
     let mut revocation_checker = InMemoryRevocationChecker::new();
     revocation_checker
         .revoked
-        .insert(compute_revocation_cid(&token.encoded));
+        .insert(ucan_identifier(&token.encoded));
 
     let proof_resolver = InMemoryProofResolver::new();
     let ceiling = default_ceiling();
@@ -1126,7 +1126,7 @@ async fn validate_ucan_revocation_uses_content_hash_cid() {
     let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
         .await
         .unwrap();
-    let revocation_cid = compute_revocation_cid(&token.encoded);
+    let revocation_cid = ucan_identifier(&token.encoded);
 
     let resolver = InMemoryDidResolver {
         keys: std::iter::once((issuer_did.clone(), pk_bytes)).collect(),
@@ -2139,7 +2139,7 @@ async fn evaluate_ucan_reports_revoked_token() {
         .unwrap();
 
     // Revoke the token by inserting its content-hash CID into the checker.
-    let revocation_cid = compute_revocation_cid(&token.encoded);
+    let revocation_cid = ucan_identifier(&token.encoded);
     let mut revocation_checker = InMemoryRevocationChecker::new();
     revocation_checker.revoked.insert(revocation_cid);
 

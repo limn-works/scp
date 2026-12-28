@@ -12,13 +12,16 @@ use sha2::{Digest, Sha256};
 use scp_platform::traits::{KeyCustody, KeyHandle};
 
 use super::{InnerEnvelope, InnerEnvelopeParams};
+use crate::context::actor::composite_signer::CompositeCommandSigner;
 use crate::context::actor::signer::CommandSigner;
 use scp_protocol::context::ContextError;
 use scp_protocol::envelope::EnvelopeError;
 
 // These functions are in the inner envelope module.
-use scp_protocol::envelope::inner::in_group;
-use scp_protocol::envelope::inner::{compute_canonical_hash, compute_provenance_hash};
+use scp_protocol::envelope::inner::in_group::CompositeInnerEnvelope;
+use scp_protocol::envelope::inner::{
+    compute_canonical_hash, compute_provenance_hash, inner_envelope_preimage,
+};
 use scp_protocol::envelope::padding::pad_to_bucket;
 
 // ---------------------------------------------------------------------------
@@ -138,35 +141,53 @@ pub async fn create_inner_envelope_signed(
         .map_err(|e| ContextError::CryptoFailed(e.to_string()))
 }
 
-/// Creates an inner envelope signed under the sender's P-256 `#active` key.
+/// Creates the composite inner envelope of `params`, signed under the
+/// sender's composite `#active` key through `signer`.
 ///
-/// The sign goes through the command's [`CommandSigner`], for a context
-/// whose members verify it under the tree-key arm (`09-security-model.md`
-/// §9.7.1, "Sent directly"; §9.5.1).
+/// It is for a context whose members verify it under the tree-key arm with
+/// [`verify_inner_envelope_in_group`](scp_protocol::envelope::inner::in_group::verify_inner_envelope_in_group)
+/// (`09-security-model.md` §9.7.1, "Sent directly").
 ///
-/// The digest is the §13.2.1 canonical hash, built by
-/// [`inner_envelope_digest`](scp_protocol::envelope::inner::in_group::inner_envelope_digest)
-/// and signed through [`CommandSigner::sign_bounded_p256`] within the custody
-/// budget. The arm accepts only `#active` (§9.7.1, check 6), so an envelope
-/// naming another role is refused before custody is asked.
+/// The signer signs the whole `"SCP-INNER-ENVELOPE-V1:"` preimage of
+/// [`inner_envelope_preimage`] under `SCP-ACTIVE-SIGNATURE-V1`, with no
+/// SHA-256 step (§9.5, §9.5.2), within the custody budget. No production path sends this form
+/// until SCP-406; the production send path is
+/// [`create_inner_envelope_signed`].
 ///
 /// # Errors
 ///
 /// - [`ContextError::CryptoFailed`] when provenance serialization fails or the payload exceeds
-///   the largest bucket, or when the signer's algorithm is not P-256.
+///   the largest bucket.
 /// - [`ContextError::Custody`] when custody refuses the sign or does not
 ///   answer within the budget.
-pub async fn create_inner_envelope_signed_p256(
+pub async fn create_inner_envelope_composite(
     params: &InnerEnvelopeParams<'_>,
-    signer: &CommandSigner,
-) -> Result<InnerEnvelope, ContextError> {
+    signer: &CompositeCommandSigner,
+) -> Result<CompositeInnerEnvelope, ContextError> {
     let digest =
         inner_envelope_digest(params).map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
-    let preimage = in_group::inner_envelope_digest(params, &digest.payload, &digest.provenance)
+    let preimage = inner_envelope_preimage(params, &digest.payload, &digest.provenance)
         .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
-    let signature = signer.sign_bounded_p256(&preimage).await?;
-    assemble_inner_envelope(params, &digest, signature)
-        .map_err(|e| ContextError::CryptoFailed(e.to_string()))
+    let signature = signer.sign_bounded(&preimage).await?;
+    let payload =
+        pad_to_bucket(params.payload).map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+    Ok(CompositeInnerEnvelope {
+        version: params.version,
+        context_id: params.context_id.to_owned(),
+        sender_did: params.sender_did.to_owned(),
+        epoch: params.epoch,
+        generation: params.generation,
+        sequence: params.sequence,
+        timestamp: params.timestamp,
+        message_type: params.message_type,
+        payload_hash: digest.payload,
+        payload,
+        provenance: params.provenance.clone(),
+        provenance_hash: digest.provenance,
+        signing_key_id: params.signing_key_id,
+        signature,
+        extensions: HashMap::new(),
+    })
 }
 
 /// Creates an inner envelope signed with a raw Ed25519 signing key.
@@ -1286,87 +1307,141 @@ mod tests {
         );
     }
 
-    /// A signer that signs the digest itself as a prehash, by RFC 6979 under
-    /// one P-256 scalar: the signer of spec 25's P-256 vectors.
-    struct Rfc6979Signer(scp_crypto::p256::P256SecretKey);
+    mod composite {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
 
-    impl scp_crypto::ScpSigner for Rfc6979Signer {
-        fn algorithm(&self) -> scp_crypto::SigAlg {
-            scp_crypto::SigAlg::EcdsaP256Sha256
+        use scp_did::Identifier;
+        use scp_protocol::context::tree_key::{
+            HeldRef, LEAF_SIGNATURE_KEY_LEN, LeafMap, LeafMapEntry, LeafMaps, LeafStatus,
+            TreeKeyError,
+        };
+        use scp_protocol::envelope::inner::in_group::verify_inner_envelope_in_group;
+        use scp_runtime_types::crypto::forgeries::{Forgery, seeded_key};
+
+        use super::*;
+
+        type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+        const CONTEXT: &str = "ctx:composite-inner";
+        const AT: HeldRef = HeldRef {
+            epoch: 4,
+            leaf_index: 2,
+        };
+
+        /// The sender's composite key, the identifier it signs for, and the
+        /// maps whose entry at [`AT`] holds its public key at `Current`.
+        fn sender() -> TestResult<(scp_crypto::composite::CompositeSigningKey, String, LeafMaps)> {
+            let key = seeded_key(0x42)?;
+            let identifier = Identifier::from_bytes([0x37; 32]);
+            let mut maps = LeafMaps::default();
+            maps.install(
+                AT.epoch,
+                LeafMap::new(BTreeMap::from([(
+                    AT.leaf_index,
+                    LeafMapEntry {
+                        identifier,
+                        active_key: key.public_key(),
+                        signature_key: Box::new([0x5A; LEAF_SIGNATURE_KEY_LEN]),
+                        status: LeafStatus::Current,
+                        closed: false,
+                    },
+                )])),
+            )?;
+            Ok((key, identifier.to_string(), maps))
         }
 
-        fn public_key(&self) -> Vec<u8> {
-            self.0.public_key().to_compressed().to_vec()
-        }
-
-        fn sign(
-            &self,
-            digest: &[u8; 32],
-        ) -> impl std::future::Future<Output = Result<[u8; 64], scp_crypto::SignError>> + Send
-        {
-            std::future::ready(
-                scp_crypto::p256::sign_prehash_rfc6979(&self.0, digest)
-                    .map_err(|e| scp_crypto::SignError::Backend(e.to_string())),
-            )
-        }
-    }
-
-    /// Bytes of a hex string, for the vector values below.
-    fn unhex(text: &str) -> Vec<u8> {
-        (0..text.len())
-            .step_by(2)
-            .filter_map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
-            .collect()
-    }
-
-    /// Spec 25 Vector 5, "Minimal InnerEnvelope": signed through
-    /// `create_inner_envelope_signed_p256` under the §25.2 reference key
-    /// `scalar_1`, the envelope carries Vector 5's signature, and its hashes
-    /// are Vector 5's. Values from `scripts/gen-test-vectors-p256.py`.
-    #[tokio::test]
-    async fn inner_envelope_p256_reproduces_vector_5() -> Result<(), Box<dyn std::error::Error>> {
-        let scalar: [u8; 32] =
-            unhex("6f0712104c3f61ba04526a822836d3f4a13be12e09a8c3c7586b2da0c795998b")
-                .as_slice()
-                .try_into()?;
-        let key = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&scalar)?;
-        assert_eq!(
-            key.public_key().to_compressed().to_vec(),
-            unhex("033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f3027")
-        );
-        let signer = CommandSigner::new(std::sync::Arc::new(Rfc6979Signer(key)));
-        let inner = create_inner_envelope_signed_p256(
-            &InnerEnvelopeParams {
+        fn params(sender_did: &str, signing_key_id: SigningKeyId) -> InnerEnvelopeParams<'_> {
+            InnerEnvelopeParams {
                 version: SCP_INNER_ENVELOPE_VERSION,
-                context_id: "test-context-01",
-                sender_did: "scp:hv6a3pfs4qcibthh3kaekzhfo2xxqlfnie7ups6hvcsqsmkipyla",
-                epoch: 1,
-                generation: 0,
-                sequence: 0,
-                timestamp: 1_700_000_000,
+                context_id: CONTEXT,
+                sender_did,
+                epoch: AT.epoch,
+                generation: 5,
+                sequence: 6,
+                timestamp: 1_700_000_000_000,
                 message_type: MessageType::Content,
-                payload: b"hello world",
-                provenance: None,
-                signing_key_id: SigningKeyId::Active,
-            },
-            &signer,
-        )
-        .await?;
-        assert_eq!(
-            inner.payload_hash.to_vec(),
-            unhex("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
-        );
-        assert_eq!(
-            inner.provenance_hash.to_vec(),
-            unhex("6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d")
-        );
-        assert_eq!(
-            inner.signature.to_vec(),
-            unhex(
-                "e497dc3efd4154502252aefe673479166c0550d7b85255caa9dacab08178eb21\
-                 09bb6c4226340c1bed189e7c5c187ae54f484dd174954a6debd301823116bf46"
-            )
-        );
-        Ok(())
+                payload: b"composite round trip",
+                provenance: Some(Provenance {
+                    source: "test-outlet".into(),
+                    upstream_hash: Some("abc123".into()),
+                }),
+                signing_key_id,
+            }
+        }
+
+        /// An envelope signed through `create_inner_envelope_composite`
+        /// verifies under the tree-key arm against the sender leaf's entry,
+        /// carries the padded payload, and fails under another context.
+        #[tokio::test]
+        async fn composite_inner_envelope_round_trips() -> TestResult {
+            let (key, name, maps) = sender()?;
+            let signer = CompositeCommandSigner::new(Arc::new(key));
+            let inner =
+                create_inner_envelope_composite(&params(&name, SigningKeyId::Active), &signer)
+                    .await?;
+            assert_eq!(inner.signing_key_id, SigningKeyId::Active);
+            assert_eq!(
+                inner.payload_hash,
+                <[u8; 32]>::from(Sha256::digest(b"composite round trip"))
+            );
+            assert_eq!(strip_padding(&inner.payload)?, b"composite round trip");
+            assert_eq!(
+                verify_inner_envelope_in_group(&inner, &maps, AT, CONTEXT),
+                Ok(())
+            );
+            assert_eq!(
+                verify_inner_envelope_in_group(&inner, &maps, AT, "ctx:another"),
+                Err(TreeKeyError::ContextMismatch)
+            );
+            Ok(())
+        }
+
+        /// PQ-014 criterion 1: the verifier refuses `forgery` of the
+        /// sender's signature over the envelope's preimage, and accepts the
+        /// genuine signature it replaced.
+        async fn composite_inner_envelope_refuses(forgery: Forgery) -> TestResult {
+            let (key, name, maps) = sender()?;
+            let signer = CompositeCommandSigner::new(Arc::new(seeded_key(0x42)?));
+            let params = params(&name, SigningKeyId::Active);
+            let genuine = create_inner_envelope_composite(&params, &signer).await?;
+            assert_eq!(
+                verify_inner_envelope_in_group(&genuine, &maps, AT, CONTEXT),
+                Ok(())
+            );
+            let preimage =
+                inner_envelope_preimage(&params, &genuine.payload_hash, &genuine.provenance_hash)?;
+            let mut forged = genuine;
+            forged.signature = forgery.sign(
+                &key,
+                preimage.as_bytes(),
+                scp_crypto::SignatureContext::Active,
+            )?;
+            assert_eq!(
+                verify_inner_envelope_in_group(&forged, &maps, AT, CONTEXT),
+                Err(TreeKeyError::SignatureInvalid),
+                "{forgery:?} verified"
+            );
+            Ok(())
+        }
+
+        /// A signature over the preimage's SHA-256 is refused.
+        #[tokio::test]
+        async fn composite_inner_envelope_refuses_signature_over_digest() -> TestResult {
+            composite_inner_envelope_refuses(Forgery::OverDigest).await
+        }
+
+        /// A signature under another context string is refused.
+        #[tokio::test]
+        async fn composite_inner_envelope_refuses_signature_under_other_context_string()
+        -> TestResult {
+            composite_inner_envelope_refuses(Forgery::OtherContext).await
+        }
+
+        /// A signature whose P-384 part alone verifies is refused.
+        #[tokio::test]
+        async fn composite_inner_envelope_refuses_signature_p384_part_only() -> TestResult {
+            composite_inner_envelope_refuses(Forgery::P384Only).await
+        }
     }
 }

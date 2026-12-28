@@ -462,8 +462,8 @@ mod tests {
         );
         assert_eq!(
             StreamSignerCustodyCategory::from(&PlatformError::WrongKeyType {
-                expected: KeyType::P256Signing,
-                actual: KeyType::HpkeP256,
+                expected: KeyType::CompositeSigning,
+                actual: KeyType::HpkeMlKem1024P384,
             }),
             StreamSignerCustodyCategory::WrongKeyType
         );

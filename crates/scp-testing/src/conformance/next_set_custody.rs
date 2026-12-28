@@ -13,7 +13,9 @@
 
 use std::future::Future;
 
-use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::key_id::{SigningAlgorithm, SigningPublicKey};
+use scp_crypto::slh_dsa::SlhDsaPublicKey;
 use scp_kel::{prerotation_commitment, verify_indexed};
 use scp_platform::{
     ArtifactRefusal, BackupArtifact, BackupRequest, CustodyProbe, ENCRYPTED_BACKUP_BYTES,
@@ -21,10 +23,7 @@ use scp_platform::{
     PassphraseSource, PreRotationCustodyKind, ProbeSignature, RestoreMaterial, RestorePurpose,
     SHAMIR_SHARE_BYTES, SigningChange,
 };
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
-
-use super::key_custody::{V41_DIGEST_HEX, V41_PREIMAGE_HEX};
 
 /// A conformance case found the custody out of contract.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -64,20 +63,31 @@ fn context<E: std::fmt::Debug>(check: &str) -> impl FnOnce(E) -> ConformanceFail
     move |error| failure_saw(check, &error)
 }
 
-/// Spec 25 Vector 41's inception change, whose digest `D` is
-/// [`V41_DIGEST_HEX`].
+/// The fixture inception every case signs,
+/// [`inception_change`](super::key_custody::inception_change).
 ///
 /// # Errors
 ///
-/// [`ConformanceFailure`] when the fixture no longer decodes to that change.
-pub fn v41_change() -> Result<SigningChange, ConformanceFailure> {
-    let preimage = hex::decode(V41_PREIMAGE_HEX).map_err(context("Vector 41's preimage"))?;
-    let change = SigningChange::inception(&preimage).map_err(context("Vector 41's preimage"))?;
-    ensure(
-        hex::encode(change.digest()) == V41_DIGEST_HEX,
-        "Vector 41's digest drifted",
-    )?;
-    Ok(change)
+/// [`ConformanceFailure`] when the fixture no longer builds.
+pub fn fixture_change() -> Result<SigningChange, ConformanceFailure> {
+    super::key_custody::inception_change().map_err(context("the fixture inception"))
+}
+
+/// A next-set key as the key an indexed signature verifies under.
+const fn recovery_key(public: SlhDsaPublicKey) -> SigningPublicKey {
+    SigningPublicKey::SlhDsaSha2_192s(public)
+}
+
+/// `custody`'s signature of `change` under `SignatureContext::Recovery`,
+/// the one context a next-set key signs under (`09-security-model.md` §9.5).
+async fn sign_recovery<C: NextSetCustody>(
+    custody: &C,
+    handle: &NextSetKeyHandle,
+    change: &SigningChange,
+) -> Result<IndexedSignature, KeyEventSignError> {
+    custody
+        .sign_change(handle, change, SignatureContext::Recovery)
+        .await
 }
 
 /// A handle no conforming custody issues in these cases: each case generates
@@ -146,10 +156,10 @@ fn material_of(artifact: &BackupArtifact) -> RestoreMaterial {
 }
 
 /// Generates a key on a headless custody and seals it by the custody's own
-/// method: the sealed handle, the artifact and the revealed point.
+/// method: the sealed handle, the artifact and the revealed public key.
 async fn seal_one<C: NextSetCustody>(
     custody: &C,
-) -> Result<(NextSetKeyHandle, BackupArtifact, [u8; 33]), ConformanceFailure> {
+) -> Result<(NextSetKeyHandle, BackupArtifact, SlhDsaPublicKey), ConformanceFailure> {
     let handle = custody.generate().await.map_err(context("generate"))?;
     let artifact = custody
         .seal_backup(&handle, request_for(custody.custody_kind()))
@@ -190,7 +200,7 @@ async fn check_unrestored<C: NextSetCustody>(
     handle: &NextSetKeyHandle,
     what: &str,
 ) -> Result<(), ConformanceFailure> {
-    let change = custody.sign_change(handle, &v41_change()?).await;
+    let change = sign_recovery(custody, handle, &fixture_change()?).await;
     if !matches!(change, Err(KeyEventSignError::NotRestored)) {
         return Err(failure_saw(format!("sign_change {what}"), &change));
     }
@@ -202,37 +212,39 @@ async fn check_unrestored<C: NextSetCustody>(
     Ok(())
 }
 
-/// The handles are distinct, and each reveals a distinct 33-byte compressed
-/// SEC1 point that decodes.
+/// The handles are distinct, each reveals its SLH-DSA-SHA2-192s public key
+/// on every call, and the two keys differ.
 ///
 /// # Errors
 ///
 /// [`ConformanceFailure`] naming the first check that fails.
-pub async fn generate_then_reveal_gives_compressed_point<C: NextSetCustody>(
+pub async fn generate_then_reveal_gives_a_recovery_key<C: NextSetCustody>(
     custody: &C,
 ) -> Result<(), ConformanceFailure> {
     let first = generate_ready(custody).await?;
     let second = generate_ready(custody).await?;
     ensure(first != second, "two generates returned one handle")?;
-    let point = custody
+    let key = custody
         .reveal_public_key(&first)
         .await
         .map_err(context("reveal_public_key"))?;
-    ensure(
-        matches!(point[0], 0x02 | 0x03),
-        "the revealed key is not a compressed point",
-    )?;
-    P256PublicKey::from_sec1(&point).map_err(context("the revealed point"))?;
+    let again = custody
+        .reveal_public_key(&first)
+        .await
+        .map_err(context("reveal_public_key"))?;
+    ensure(key == again, "one key revealed two public keys")?;
     let other = custody
         .reveal_public_key(&second)
         .await
         .map_err(context("reveal_public_key"))?;
-    ensure(point != other, "two keys revealed one point")
+    ensure(key != other, "two keys revealed one public key")
 }
 
-/// A change signature verifies under the revealed key over `D`, in the form
-/// it carries, and a raw one is not a signature over the hash of the
-/// assertion challenge.
+/// A change signature under `Recovery` verifies under the revealed key.
+///
+/// It is an SLH-DSA signature over the change's signed preimage, and a
+/// request under `Root` is refused with `WrongKeyType`
+/// (`09-security-model.md` §9.5, "Recovery signature").
 ///
 /// # Errors
 ///
@@ -241,24 +253,26 @@ pub async fn sign_change_verifies<C: NextSetCustody>(
     custody: &C,
 ) -> Result<(), ConformanceFailure> {
     let handle = generate_ready(custody).await?;
-    let point = custody
+    let key = custody
         .reveal_public_key(&handle)
         .await
         .map_err(context("reveal_public_key"))?;
-    let change = v41_change()?;
-    let signature = custody
-        .sign_change(&handle, &change)
+    let change = fixture_change()?;
+    let signature = sign_recovery(custody, &handle, &change)
         .await
         .map_err(context("sign_change"))?;
-    verify_indexed(&point, &change.digest(), signature.form(), &signature)
-        .map_err(context("the change signature over D"))?;
-    if let IndexedSignature::Raw { signature } = signature {
-        let key = P256PublicKey::from_sec1(&point).map_err(context("the revealed point"))?;
-        let challenge_hash: [u8; 32] = Sha256::digest(change.key_event_challenge()).into();
-        ensure(
-            verify_prehash_strict(&key, &challenge_hash, &signature).is_err(),
-            "the raw signature covers the assertion challenge's hash, not D",
-        )?;
+    verify_indexed(
+        &recovery_key(key),
+        change.signed_preimage(),
+        SigningAlgorithm::SlhDsaSha2_192s,
+        &signature,
+    )
+    .map_err(context("the change signature over the signed preimage"))?;
+    let under_root = custody
+        .sign_change(&handle, &change, SignatureContext::Root)
+        .await;
+    if !matches!(under_root, Err(KeyEventSignError::WrongKeyType)) {
+        return Err(failure_saw("sign_change under Root", &under_root));
     }
     Ok(())
 }
@@ -273,17 +287,20 @@ pub async fn sign_probe_signs_the_probe_preimage_only<C: NextSetCustody>(
     custody: &C,
 ) -> Result<(), ConformanceFailure> {
     let handle = generate_ready(custody).await?;
-    let point = custody
-        .reveal_public_key(&handle)
-        .await
-        .map_err(context("reveal_public_key"))?;
+    let point = recovery_key(
+        custody
+            .reveal_public_key(&handle)
+            .await
+            .map_err(context("reveal_public_key"))?,
+    );
     let probe = CustodyProbe::fresh().map_err(context("CustodyProbe::fresh"))?;
     let signature = custody
         .sign_probe(&handle, &probe)
         .await
         .map_err(context("sign_probe"))?;
-    // `verify` recomputes the probe's digest or challenge, so a signature
-    // over the nonce, an event digest or a key-event challenge fails here.
+    // `verify` recomputes the probe's message and context, so a signature
+    // over the nonce, an event's preimage or under another context fails
+    // here.
     signature
         .verify(&probe, &point)
         .map_err(context("the probe signature"))?;
@@ -292,18 +309,24 @@ pub async fn sign_probe_signs_the_probe_preimage_only<C: NextSetCustody>(
         signature.verify(&other, &point).is_err(),
         "the probe signature verifies against another probe",
     )?;
-    let over_event = match custody
-        .sign_change(&handle, &v41_change()?)
-        .await
-        .map_err(context("sign_change"))?
-    {
-        IndexedSignature::Raw { signature } => ProbeSignature::raw(signature),
-        IndexedSignature::WebAuthnAssertion(assertion) => ProbeSignature::assertion(assertion),
-    };
+    let over_event = as_probe_signature(
+        sign_recovery(custody, &handle, &fixture_change()?)
+            .await
+            .map_err(context("sign_change"))?,
+    );
     ensure(
         over_event.verify(&probe, &point).is_err(),
         "a change signature verifies as a probe signature",
     )
+}
+
+/// The same signature bytes as a probe signature.
+#[must_use]
+pub fn as_probe_signature(signature: IndexedSignature) -> ProbeSignature {
+    match signature {
+        IndexedSignature::Composite(signature) => ProbeSignature::composite(signature),
+        IndexedSignature::SlhDsa(signature) => ProbeSignature::slh_dsa(&signature),
+    }
 }
 
 /// After `destroy`, the key signs nothing, reveals nothing, seals nothing
@@ -323,15 +346,13 @@ pub async fn destroy_prevents_sign<C: NextSetCustody>(
     let custody_id = custody.custody_id();
     let handle = generate_ready(custody).await?;
     let kept = generate_ready(custody).await?;
-    let change = v41_change()?;
-    custody
-        .sign_change(&handle, &change)
+    let change = fixture_change()?;
+    sign_recovery(custody, &handle, &change)
         .await
         .map_err(context("sign_change before destroy"))?;
     custody.destroy(&handle).await.map_err(context("destroy"))?;
     check_gone(custody, &handle, &change, "a destroyed handle").await?;
-    custody
-        .sign_change(&kept, &change)
+    sign_recovery(custody, &kept, &change)
         .await
         .map_err(context("sign_change by the key destroy left"))?;
     for _ in 0..REISSUE_PROBES {
@@ -368,7 +389,7 @@ pub async fn invalid_handle_errors<C: NextSetCustody>(
 ) -> Result<(), ConformanceFailure> {
     generate_ready(custody).await?;
     let unknown = NextSetKeyHandle::new(UNISSUED);
-    check_gone(custody, &unknown, &v41_change()?, "an unissued handle").await
+    check_gone(custody, &unknown, &fixture_change()?, "an unissued handle").await
 }
 
 /// Calls every method that takes a handle and requires each to refuse it.
@@ -383,7 +404,7 @@ async fn check_gone<C: NextSetCustody>(
 ) -> Result<(), ConformanceFailure> {
     let probe = CustodyProbe::fresh().map_err(context("CustodyProbe::fresh"))?;
     let kind = custody.custody_kind();
-    let sign_change = custody.sign_change(handle, change).await;
+    let sign_change = sign_recovery(custody, handle, change).await;
     if !matches!(sign_change, Err(KeyEventSignError::MemberNotFound)) {
         return Err(failure_saw(format!("sign_change on {what}"), &sign_change));
     }
@@ -456,7 +477,7 @@ fn every_material() -> [RestoreMaterial; 3] {
 /// (`09-security-model.md` §9.7.4.1 item 4): before the seal the key
 /// reveals nothing (`BackupNotSealed`) and signs nothing (`NotRestored`);
 /// the seal emits one artifact, and a second seal or a seal of a restored
-/// handle gives `BackupWindowClosed`; the sealed key reveals its point and
+/// handle gives `BackupWindowClosed`; the sealed key reveals its key and
 /// its own handle signs nothing.
 ///
 /// # Errors
@@ -526,8 +547,7 @@ pub async fn seal_backup_refused_off_headless_or_outside_window<C: NextSetCustod
             ));
         }
     }
-    custody
-        .sign_change(&handle, &v41_change()?)
+    sign_recovery(custody, &handle, &fixture_change()?)
         .await
         .map_err(context("sign_change after a refused seal"))?;
     Ok(())
@@ -542,7 +562,7 @@ pub async fn seal_backup_refused_off_headless_or_outside_window<C: NextSetCustod
 /// it refuses its own artifact against another commitment, with
 /// `CommitmentMismatch`, or for the encrypted backup, whose associated data
 /// binds the commitment, with `ArtifactRefused(TagMismatch)`; against the
-/// true commitment it restores a handle that reveals the sealed point
+/// true commitment it restores a handle that reveals the sealed key
 /// (`09-security-model.md` §9.7.4.1 item 4, restore).
 ///
 /// # Errors
@@ -608,7 +628,7 @@ pub async fn restore_refuses_commitment_mismatch<C: NextSetCustody>(
             .reveal_public_key(&restored)
             .await
             .map_err(context("reveal_public_key of a restored handle"))?;
-        ensure(revealed == point, "a restored handle reveals another point")?;
+        ensure(revealed == point, "a restored handle reveals another key")?;
     }
     Ok(())
 }
@@ -622,7 +642,7 @@ pub async fn restore_refuses_commitment_mismatch<C: NextSetCustody>(
 /// fails first. On a headless custody each restore's handle differs from
 /// the sealed handle and from the earlier restore's; the `Probe` handle
 /// signs its one probe, after which `destroy` of it returns `Ok`; and the
-/// sealed key still reveals its point.
+/// sealed key still reveals its key.
 ///
 /// # Errors
 ///
@@ -681,7 +701,7 @@ async fn headless_restore_returns_a_fresh_handle<C: NextSetCustody>(
         .sign_probe(&probe_handle, &probe)
         .await
         .map_err(context("sign_probe by a Probe restore"))?
-        .verify(&probe, &point)
+        .verify(&probe, &recovery_key(point))
         .map_err(context("the probe signature of a Probe restore"))?;
     custody
         .destroy(&probe_handle)
@@ -690,14 +710,14 @@ async fn headless_restore_returns_a_fresh_handle<C: NextSetCustody>(
     let revealed = custody.reveal_public_key(&sealed).await.map_err(context(
         "reveal_public_key of the sealed key after the restores",
     ))?;
-    ensure(revealed == point, "the sealed key reveals another point")
+    ensure(revealed == point, "the sealed key reveals another key")
 }
 
 /// A handle a `Probe` restore returns signs one probe and no change
 /// (`09-security-model.md` §9.7.4.1 item 4, restore).
 ///
 /// `sign_change` gives `NotRestored` at once, one `sign_probe` verifies against the sealed
-/// point, and a second `sign_probe` and a later `sign_change` give
+/// key, and a second `sign_probe` and a later `sign_change` give
 /// `NotRestored`. A custody that is not headless refuses every `Probe`
 /// restore with `MethodNotOffered`.
 ///
@@ -731,8 +751,8 @@ pub async fn probe_restore_refuses_sign_change<C: NextSetCustody>(
         )
         .await
         .map_err(context("restore under Probe"))?;
-    let change = v41_change()?;
-    let first = custody.sign_change(&handle, &change).await;
+    let change = fixture_change()?;
+    let first = sign_recovery(custody, &handle, &change).await;
     if !matches!(first, Err(KeyEventSignError::NotRestored)) {
         return Err(failure_saw("sign_change by a Probe restore", &first));
     }
@@ -741,7 +761,7 @@ pub async fn probe_restore_refuses_sign_change<C: NextSetCustody>(
         .sign_probe(&handle, &probe)
         .await
         .map_err(context("the one sign_probe of a Probe restore"))?
-        .verify(&probe, &point)
+        .verify(&probe, &recovery_key(point))
         .map_err(context("the probe signature of a Probe restore"))?;
     let second = custody.sign_probe(&handle, &probe).await;
     if !matches!(second, Err(KeyEventSignError::NotRestored)) {
@@ -750,7 +770,7 @@ pub async fn probe_restore_refuses_sign_change<C: NextSetCustody>(
             &second,
         ));
     }
-    let later = custody.sign_change(&handle, &change).await;
+    let later = sign_recovery(custody, &handle, &change).await;
     if !matches!(later, Err(KeyEventSignError::NotRestored)) {
         return Err(failure_saw("sign_change after the probe signature", &later));
     }
@@ -814,7 +834,7 @@ where
 macro_rules! __next_set_custody_cases {
     (@each $mode:ident ($($args:tt)*)) => {
         $crate::__next_set_custody_cases! { @$mode ($($args)*) {
-            generate_then_reveal_gives_compressed_point
+            generate_then_reveal_gives_a_recovery_key
             sign_change_verifies
             sign_probe_signs_the_probe_preimage_only
             destroy_prevents_sign
@@ -931,7 +951,10 @@ mod tests {
     };
     use zeroize::Zeroizing;
 
-    use super::{run_every_case, v41_change};
+    use scp_crypto::SignatureContext;
+    use scp_crypto::slh_dsa::SlhDsaPublicKey;
+
+    use super::{as_probe_signature, fixture_change, run_every_case};
 
     crate::next_set_custody_conformance!(InMemoryNextSetCustody::new());
 
@@ -941,8 +964,8 @@ mod tests {
     enum Flaw {
         /// None: the positive control.
         Unbroken,
-        /// `sign_probe` signs Vector 41's event digest `D` in place of the
-        /// probe's digest.
+        /// `sign_probe` signs the fixture change's signed preimage in place
+        /// of the probe's message.
         ProbeSignsD,
         /// `seal_backup` emits an artifact for a handle the custody does not
         /// hold.
@@ -1014,9 +1037,10 @@ mod tests {
             &self,
             member: &NextSetKeyHandle,
             change: &SigningChange,
+            context: SignatureContext,
         ) -> impl Future<Output = Result<IndexedSignature, KeyEventSignError>> + MaybeSend {
             let member = self.inner_of(*member);
-            async move { self.inner.sign_change(&member, change).await }
+            async move { self.inner.sign_change(&member, change, context).await }
         }
 
         async fn sign_probe(
@@ -1028,13 +1052,12 @@ mod tests {
             if self.flaw != Flaw::ProbeSignsD {
                 return self.inner.sign_probe(member, probe).await;
             }
-            let change = v41_change().map_err(|_| KeyEventSignError::MemberNotFound)?;
-            match self.inner.sign_change(member, &change).await? {
-                IndexedSignature::Raw { signature } => Ok(ProbeSignature::raw(signature)),
-                IndexedSignature::WebAuthnAssertion(assertion) => {
-                    Ok(ProbeSignature::assertion(assertion))
-                }
-            }
+            let change = fixture_change().map_err(|_| KeyEventSignError::MemberNotFound)?;
+            let signed = self
+                .inner
+                .sign_change(member, &change, SignatureContext::Recovery)
+                .await?;
+            Ok(as_probe_signature(signed))
         }
     }
 
@@ -1062,7 +1085,7 @@ mod tests {
         async fn reveal_public_key(
             &self,
             handle: &NextSetKeyHandle,
-        ) -> Result<[u8; 33], NextSetCustodyError> {
+        ) -> Result<SlhDsaPublicKey, NextSetCustodyError> {
             self.inner.reveal_public_key(&self.inner_of(*handle)).await
         }
 
@@ -1179,7 +1202,7 @@ mod tests {
         /// `destroy` of a probe handle whose one signature returned answers
         /// `HandleNotFound`.
         SpentProbeDestroyNotFound,
-        /// An unsealed key reveals a point.
+        /// An unsealed key reveals a public key.
         RevealsBeforeSeal,
     }
 
@@ -1256,11 +1279,12 @@ mod tests {
             &self,
             member: &NextSetKeyHandle,
             change: &SigningChange,
+            context: SignatureContext,
         ) -> Result<IndexedSignature, KeyEventSignError> {
             if self.flaw == HeadlessFlaw::ProbeSignsTwice && self.probe(*member).is_some() {
                 return Err(KeyEventSignError::NotRestored);
             }
-            self.inner.sign_change(member, change).await
+            self.inner.sign_change(member, change, context).await
         }
 
         async fn sign_probe(
@@ -1287,12 +1311,13 @@ mod tests {
         async fn reveal_public_key(
             &self,
             handle: &NextSetKeyHandle,
-        ) -> Result<[u8; 33], NextSetCustodyError> {
+        ) -> Result<SlhDsaPublicKey, NextSetCustodyError> {
             let point = self.inner.reveal_public_key(handle).await;
             if self.flaw == HeadlessFlaw::RevealsBeforeSeal
                 && matches!(point, Err(NextSetCustodyError::BackupNotSealed))
             {
-                return Ok([0x02; 33]);
+                return SlhDsaPublicKey::from_bytes(&[0x02; 48])
+                    .map_err(|e| NextSetCustodyError::Unavailable(e.to_string()));
             }
             point
         }
@@ -1414,7 +1439,7 @@ mod tests {
     /// The ten cases in list order, each failing the check given for it.
     fn expected(failing: &[(&str, &str)]) -> Vec<(&'static str, Option<String>)> {
         [
-            "generate_then_reveal_gives_compressed_point",
+            "generate_then_reveal_gives_a_recovery_key",
             "sign_change_verifies",
             "sign_probe_signs_the_probe_preimage_only",
             "destroy_prevents_sign",
@@ -1484,7 +1509,7 @@ mod tests {
         assert_eq!(
             checks(Flaw::HeadlessKind).await,
             expected(&[
-                ("generate_then_reveal_gives_compressed_point", FIRST_USE),
+                ("generate_then_reveal_gives_a_recovery_key", FIRST_USE),
                 ("sign_change_verifies", FIRST_USE),
                 ("sign_probe_signs_the_probe_preimage_only", FIRST_USE),
                 ("destroy_prevents_sign", FIRST_USE),
@@ -1554,7 +1579,7 @@ mod tests {
             checks(Flaw::HeadlessAnyMethod).await,
             expected(&[
                 (
-                    "generate_then_reveal_gives_compressed_point",
+                    "generate_then_reveal_gives_a_recovery_key",
                     "two generates returned one handle"
                 ),
                 (

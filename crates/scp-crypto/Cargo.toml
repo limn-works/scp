@@ -1,7 +1,7 @@
 [package]
 name = "scp-crypto"
 version = "0.1.0-beta.2"
-description = "Low-level cryptographic anchor (Ed25519 verification, P-256 primitives, P-384, the ML-DSA-87 and P-384 composite signature, SLH-DSA-SHA2-192s, the MLKEM1024-P384 KEM, and ML-KEM-768) for SCP (Shared Context Protocol)"
+description = "Low-level cryptographic anchor (Ed25519 verification, the P-256 push-token, WebPush and pseudonym primitives, P-384, the ML-DSA-87 and P-384 composite signature, SLH-DSA-SHA2-192s, the MLKEM1024-P384 KEM, and ML-KEM-768) for SCP (Shared Context Protocol)"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -10,8 +10,8 @@ keywords = ["protocol", "cryptography", "ed25519", "p256", "ml-kem"]
 categories = ["cryptography"]
 
 [features]
-# Test support only: `p256::sign_prehash_rfc6979_unnormalized`, the raw RFC 6979
-# signature before low-s normalisation, for tests that pin a high-s input, and
+# Test support only: `p256::testing`, the shared valid-P-256-point fixtures and
+# the RFC 5903 ECDH vector,
 # `p384::{P384SecretKey, sign_prehash_der}`, which issue test certificate chains,
 # and `composite::verify_with_context_bytes`, which verifies a published vector
 # under a context string §9.5 does not register.
@@ -19,6 +19,8 @@ categories = ["cryptography"]
 testing = []
 
 [dependencies]
+# The signature field's JSON form, unpadded base64url (§9.5 "The signature field").
+base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
 # HMAC and HKDF over SHA-256 and SHA-384 (`kdf`), for the pseudonym, seed,
 # P-256 seed-to-scalar and WebPush derivations and for every other crate:
@@ -30,8 +32,11 @@ hmac-zeroize = { package = "hmac", version = "0.13", features = ["zeroize"] }
 sha2-zeroize = { package = "sha2", version = "0.11", default-features = false, features = ["zeroize"] }
 sha2 = { workspace = true }
 zeroize = { workspace = true }
-# P-256 primitives (§9.5, §9.10.4): signing, strict/lenient verification, ECDH,
-# SEC1 point validation, and the FIPS 186-5 A.2.1 seed-to-scalar step.
+# P-256 primitives for the uses outside standards fix (§9.5, §9.10.4.A): ES256
+# signing and strict/lenient verification of the push provider tokens (VAPID,
+# RFC 8292, and the APNs provider JWT), the ECDH of WebPush encryption
+# (RFC 8291), SEC1 point validation, and the pseudonym's FIPS 186-5 A.2.1
+# seed-to-scalar step. No SCP identity signs with P-256.
 p256 = { workspace = true }
 # P-384 (§9.3.1 App Attest check 3, §9.5): verification of the App Attestation
 # Root CA and its intermediate, the ECDSA part of the composite signature
@@ -90,7 +95,6 @@ rand = { workspace = true }
 hex = { workspace = true }
 proptest = "1"
 serde_json = { workspace = true }
-base64 = { workspace = true }
 
 [lints]
 workspace = true

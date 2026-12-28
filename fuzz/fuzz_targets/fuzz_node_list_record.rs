@@ -8,7 +8,7 @@
 //!
 //! Seeds are spec 25 Vector 49's frame, a frame whose operator count is 0,
 //! and Vector 49's prefix before its record signatures with a signature
-//! count of 16 and no signature after it.
+//! count of 9, one past `MAX_OPERATORS`, and no signature after it.
 //!
 //! I1: no input panics the decoder. Every input it accepts re-encodes to
 //! exactly its bytes, because the form is canonical: fixed-width fields,

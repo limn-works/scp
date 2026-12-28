@@ -20,7 +20,7 @@
 //! exists. A [`SetDigest`] comes only from [`set_digest`], so
 //! [`genesis_hash`] commits only to a set that passed them.
 //!
-//! [`OperatorSet::decode`] rejects an `n` outside 1 to 16 before it reads an
+//! [`OperatorSet::decode`] rejects an `n` outside 1 to 8 before it reads an
 //! operator, and it allocates nothing: the operators sit in a fixed array of
 //! [`MAX_OPERATORS`] slots (`09-security-model.md` §9.10.12, "it sizes no
 //! allocation from `n`").
@@ -71,11 +71,13 @@ pub const STANDING_CONSENT_TAG: &[u8; 24] = b"SCP-STANDING-CONSENT-V1:";
 pub const PREDECESSOR_LEN: usize = 136;
 
 /// The bytes of a standing pair's consent tail, `key_state_head (32) ‖
-/// consent (64)` (§5.16.6 "Strict parsing").
-pub const CONSENT_TAIL_LEN: usize = 32 + 64;
+/// consent (4,732)` (§5.16.6 "Strict parsing").
+pub const CONSENT_TAIL_LEN: usize = 32 + scp_crypto::signature_field::SCP_SIGNATURE_BYTES;
 
-/// The most operators an operator set lists (§5.16.6, "`n` is 1 to 16").
-pub const MAX_OPERATORS: usize = 16;
+/// The most operators an operator set lists, and the most record signatures
+/// one record carries (§5.16.6, "`n` is 1 to `MAX_OPERATORS` (8)";
+/// `09-security-model.md` §9.18.11).
+pub const MAX_OPERATORS: usize = 8;
 
 /// The bytes of `operator_threshold` and `n`.
 const OPERATOR_SET_PREFIX_LEN: usize = 4 + 4;
@@ -108,7 +110,7 @@ pub enum GenesisError {
         consumed: usize,
     },
     /// `n` lies outside 1 to [`MAX_OPERATORS`].
-    #[error("operator set lists {0} operators, outside 1 to 16")]
+    #[error("operator set lists {0} operators, outside 1 to 8")]
     OperatorCount(u64),
     /// The operator at `index` sorts below the one before it.
     #[error("operator {index} sorts below the operator before it")]
@@ -136,7 +138,7 @@ pub enum GenesisError {
 }
 
 /// A context's genesis operator set (§5.16.4, §5.16.6): its operators in
-/// ascending byte order with none repeated, from 1 to 16 of them, a
+/// ascending byte order with none repeated, from 1 to 8 of them, a
 /// threshold from 1 to their count, and a leaf operator among them.
 ///
 /// Only [`OperatorSet::new`], [`OperatorSet::decode`] and
@@ -196,7 +198,7 @@ impl OperatorSet {
     /// of a node-list record (`09-security-model.md` §9.6.3). A caller whose
     /// input holds the set alone uses [`OperatorSet::decode_exact`].
     ///
-    /// The reader rejects `n` outside 1 to 16 before it reads an operator,
+    /// The reader rejects `n` outside 1 to 8 before it reads an operator,
     /// and it allocates nothing.
     ///
     /// # Errors
@@ -204,7 +206,7 @@ impl OperatorSet {
     /// [`GenesisError::Truncated`] when `bytes` end before the set does: its
     /// `needed` is 8 when `bytes` end inside `operator_threshold` or `n`, and
     /// 40 + 32n after that. [`GenesisError::OperatorCount`] when `n` lies
-    /// outside 1 to 16, and every error [`OperatorSet::new`] returns for the
+    /// outside 1 to 8, and every error [`OperatorSet::new`] returns for the
     /// fields read.
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize), GenesisError> {
         let truncated = |needed| GenesisError::Truncated {
@@ -294,7 +296,7 @@ impl OperatorSet {
     }
 
     /// Runs the operator-set checks of §5.16.6 "Public commitment" on a set
-    /// whose count already lies within 1 to 16.
+    /// whose count already lies within 1 to 8.
     fn check(&self) -> Result<(), GenesisError> {
         let listed = self.operators();
         for (index, pair) in listed.windows(2).enumerate() {
@@ -381,12 +383,21 @@ pub fn set_digest(operator_set: &OperatorSet) -> SetDigest {
 /// (§5.16.6).
 #[must_use]
 pub fn genesis_hash(set_digest: &SetDigest, rest_digest: &[u8; 32]) -> [u8; 32] {
-    Sha256::new()
-        .chain_update(GENESIS_TAG)
-        .chain_update(set_digest.as_bytes())
-        .chain_update(rest_digest)
-        .finalize()
-        .into()
+    Sha256::digest(genesis_signed_preimage(set_digest, rest_digest)).into()
+}
+
+/// The preimage of `genesis_hash`, the bytes each genesis operator signs.
+///
+/// It is [`GENESIS_TAG`] ‖ `set_digest` ‖ `rest_digest`, which each
+/// operator's `#active` key signs under `SCP-ACTIVE-SIGNATURE-V1` (`09-security-model.md` §9.5, "A
+/// signature over a §9.5.1 structure signs the whole §9.5.1 preimage").
+#[must_use]
+pub fn genesis_signed_preimage(set_digest: &SetDigest, rest_digest: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(GENESIS_TAG.len() + 64);
+    out.extend_from_slice(GENESIS_TAG);
+    out.extend_from_slice(set_digest.as_bytes());
+    out.extend_from_slice(rest_digest);
+    out
 }
 
 /// Recomputes `genesis_hash` from a genesis operator set and `rest_digest`
@@ -516,25 +527,41 @@ pub fn pair_digest(a: &Identifier, b: &Identifier) -> Option<[u8; 32]> {
     )
 }
 
-/// The digest `id_lo` signs to consent to a standing pair's genesis record
-/// whose operators exclude it (§5.16.6 "Standing pair").
-///
-/// The digest is SHA-256([`STANDING_CONSENT_TAG`] ‖ `genesis_hash` ‖
-/// `id_lo` ‖ `key_state_head`), `key_state_head` being `id_lo`'s at
-/// signing.
+/// The digest naming `id_lo`'s consent to a standing pair's genesis record
+/// whose operators exclude it (§5.16.6 "Standing pair"): SHA-256 of
+/// [`standing_consent_preimage`].
 #[must_use]
 pub fn standing_consent_digest(
     genesis_hash: &[u8; 32],
     id_lo: &Identifier,
     key_state_head: &[u8; 32],
 ) -> [u8; 32] {
-    Sha256::new()
-        .chain_update(STANDING_CONSENT_TAG)
-        .chain_update(genesis_hash)
-        .chain_update(id_lo.as_bytes())
-        .chain_update(key_state_head)
-        .finalize()
-        .into()
+    Sha256::digest(standing_consent_preimage(
+        genesis_hash,
+        id_lo,
+        key_state_head,
+    ))
+    .into()
+}
+
+/// The standing consent preimage, the bytes `id_lo` signs.
+///
+/// It is [`STANDING_CONSENT_TAG`] ‖ `genesis_hash` ‖ `id_lo` ‖
+/// `key_state_head`, `key_state_head` being `id_lo`'s at signing, which
+/// `id_lo`'s `#active` key signs under `SCP-ACTIVE-SIGNATURE-V1`
+/// (`09-security-model.md` §9.5).
+#[must_use]
+pub fn standing_consent_preimage(
+    genesis_hash: &[u8; 32],
+    id_lo: &Identifier,
+    key_state_head: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(STANDING_CONSENT_TAG.len() + 96);
+    out.extend_from_slice(STANDING_CONSENT_TAG);
+    out.extend_from_slice(genesis_hash);
+    out.extend_from_slice(id_lo.as_bytes());
+    out.extend_from_slice(key_state_head);
+    out
 }
 
 /// `operator_set` and `rest_digest` recompute a genesis hash other than the

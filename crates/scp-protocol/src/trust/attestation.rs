@@ -1288,7 +1288,21 @@ pub fn check_threshold_attestation(
 /// I-JSON numeric constraint, if evidence, claim, or revocation-status
 /// serialization fails, or if the canonical hash cannot be constructed.
 pub fn canonical_attestation_bytes(attestation: &Attestation) -> Result<Vec<u8>, TrustError> {
-    use crate::crypto::canonical::{CanonicalField, canonical_hash};
+    use sha2::Digest as _;
+    Ok(sha2::Sha256::digest(attestation_preimage_bytes(attestation)?).to_vec())
+}
+
+/// The whole §9.5.2 `"SCP-ATTESTATION-V1:"` preimage of `attestation`, whose
+/// SHA-256 [`canonical_attestation_bytes`] returns: the bytes a composite
+/// issuer signs (`09-security-model.md` §9.5, "A signature over a §9.5.1
+/// structure signs the whole §9.5.1 preimage"). The field rules are
+/// [`canonical_attestation_bytes`]'s.
+///
+/// # Errors
+///
+/// As [`canonical_attestation_bytes`].
+pub(crate) fn attestation_preimage_bytes(attestation: &Attestation) -> Result<Vec<u8>, TrustError> {
+    use crate::crypto::canonical::{CanonicalField, canonical_hash_bytes};
 
     // Serialize evidence as MessagePack bytes (named/sorted keys) if present.
     let evidence_bytes = attestation
@@ -1327,8 +1341,8 @@ pub fn canonical_attestation_bytes(attestation: &Attestation) -> Result<Vec<u8>,
         .map_err(|err| TrustError::CanonicalizationFailed {
             reason: format!("claim serialization failed: {err}"),
         })?;
-    Ok(canonical_hash(
-        "SCP-ATTESTATION-V1:",
+    canonical_hash_bytes(
+        b"SCP-ATTESTATION-V1:",
         &[
             CanonicalField::VarBytes(attestation.id.as_bytes()),
             CanonicalField::U16(super::attestation_type_tag(&attestation.attestation_type)),
@@ -1343,8 +1357,7 @@ pub fn canonical_attestation_bytes(attestation: &Attestation) -> Result<Vec<u8>,
     )
     .map_err(|e| TrustError::CanonicalizationFailed {
         reason: format!("canonical hash failed: {e}"),
-    })?
-    .to_vec())
+    })
 }
 
 /// Validates that evidence is present and appropriate for the attestation type.

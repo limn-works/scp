@@ -156,11 +156,12 @@ pub struct SealedInvitation {
     pub context_id: String,
     /// Binding hint: the creator did used to build the HPKE `info`/`aad`.
     pub creator_did: DID,
-    /// HPKE encapsulated key (`enc`): the 65-byte uncompressed DHKEM(P-256)
-    /// point (spec 09 §9.16.2), validated by the joiner before any custody
-    /// call.
-    #[serde(with = "serde_bytes")]
-    pub enc: Vec<u8>,
+    /// HPKE encapsulated key (`enc`): the 1,665-byte MLKEM1024-P384
+    /// encapsulated key (spec 09 §9.5, §9.16.2). Decoding checks its length
+    /// and P-384 part, so [`Self::from_wire_bytes`] refuses an `enc` of any
+    /// other form before the joiner sees it.
+    #[serde(with = "scp_protocol::crypto::hpke::mlkem1024p384::serde_enc")]
+    pub enc: scp_crypto::mlkem1024p384::MlKem1024P384Enc,
     /// HPKE ciphertext (`ct = ciphertext || tag`) of the serialized bundle.
     #[serde(with = "serde_bytes")]
     pub ciphertext: Vec<u8>,
@@ -268,16 +269,122 @@ mod tests {
         assert_eq!(snapshot.operational.name.as_deref(), Some("visible"));
     }
 
+    /// The Vector 154 `enc`: 1,665 bytes with a valid P-384 part.
+    fn vector_enc() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        Ok(scp_crypto::mlkem1024p384::testing::hex_bytes(
+            scp_crypto::mlkem1024p384::testing::ENC,
+        )?)
+    }
+
+    /// The [`SealedInvitation`] wire form with `enc` as unchecked bytes, so a
+    /// test can write an `enc` the real type cannot hold.
+    #[derive(Serialize)]
+    struct RawSealedInvitation<'a> {
+        context_id: &'a str,
+        creator_did: &'a str,
+        #[serde(with = "serde_bytes")]
+        enc: &'a [u8],
+        #[serde(with = "serde_bytes")]
+        ciphertext: &'a [u8],
+    }
+
+    /// The delivery envelope carrying `enc` as written.
+    fn raw_wire(enc: &[u8]) -> Result<Vec<u8>, rmp_serde::encode::Error> {
+        rmp_serde::to_vec_named(&RawSealedInvitation {
+            context_id: "ctx:x",
+            creator_did: "did:dht:z6MkCreator",
+            enc,
+            ciphertext: &[1, 2, 3],
+        })
+    }
+
     #[test]
-    fn sealed_invitation_wire_round_trip() {
+    fn sealed_invitation_wire_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         let inv = SealedInvitation {
             context_id: "ctx:x".to_owned(),
             creator_did: DID::from("did:dht:z6MkCreator"),
-            enc: scp_crypto::p256::testing::valid_uncompressed_point(9).to_vec(),
+            enc: scp_crypto::mlkem1024p384::MlKem1024P384Enc::from_bytes(&vector_enc()?)?,
             ciphertext: vec![1, 2, 3, 4, 5],
         };
-        let bytes = inv.to_wire_bytes().unwrap();
-        let decoded = SealedInvitation::from_wire_bytes(&bytes).unwrap();
+        let bytes = inv.to_wire_bytes()?;
+        let decoded = SealedInvitation::from_wire_bytes(&bytes)?;
         assert_eq!(decoded, inv);
+        Ok(())
+    }
+
+    /// PQ-007 criterion 3: the decoder reads `enc` as the 1,665-byte
+    /// MLKEM1024-P384 encapsulated key and refuses one byte fewer or more.
+    #[test]
+    fn sealed_invitation_refuses_a_kem_field_of_another_length()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let valid = vector_enc()?;
+        assert_eq!(valid.len(), 1_665);
+        let decoded = SealedInvitation::from_wire_bytes(&raw_wire(&valid)?)?;
+        assert_eq!(decoded.enc.as_bytes().as_slice(), valid.as_slice());
+
+        let short = &valid[..1_664];
+        let long = [valid.as_slice(), &[0x04]].concat();
+        for enc in [short, long.as_slice()] {
+            let err = SealedInvitation::from_wire_bytes(&raw_wire(enc)?)
+                .err()
+                .ok_or_else(|| format!("an enc of {} bytes decoded", enc.len()))?;
+            assert!(
+                err.contains(&format!("got {} bytes", enc.len())),
+                "an enc of {} bytes is refused for its length, got: {err}",
+                enc.len()
+            );
+        }
+        Ok(())
+    }
+
+    /// Spec 09 §9.5, §9.16.2 Open step 1: the decoder refuses every
+    /// malformed `enc` form, so a [`SealedInvitation`] that reaches the joiner
+    /// holds a 1,665-byte `enc` whose last 97 bytes are a P-384 point.
+    #[test]
+    fn sealed_invitation_refuses_a_malformed_enc() -> Result<(), Box<dyn std::error::Error>> {
+        use scp_crypto::mlkem1024p384::{ENC_LEN, MLKEM1024_CIPHERTEXT_LEN};
+
+        let good = vector_enc()?;
+
+        // The enc is the ML-KEM-1024 ciphertext followed by an uncompressed
+        // P-384 point `0x04 || x || y`; `point` is the offset of its tag byte.
+        let point = MLKEM1024_CIPHERTEXT_LEN;
+        // p, the P-384 field prime.
+        let p = scp_crypto::mlkem1024p384::testing::hex_bytes(
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+        )?;
+        let with = |edit: &dyn Fn(&mut [u8])| {
+            let mut enc = good.clone();
+            edit(&mut enc);
+            enc
+        };
+        let compressed =
+            |tag: u8| [&good[..point], &[tag][..], &good[point + 1..point + 49]].concat();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("a 65-byte P-256 enc", good[..65].to_vec()),
+            ("a single 0x00", vec![0x00]),
+            ("the point led by 0x00", with(&|e| e[point] = 0x00)),
+            ("a 0x02 compressed point", compressed(0x02)),
+            ("a 0x03 compressed point", compressed(0x03)),
+            (
+                "x = p",
+                with(&|e| e[point + 1..point + 49].copy_from_slice(&p)),
+            ),
+            (
+                "y = p",
+                with(&|e| e[point + 49..point + 97].copy_from_slice(&p)),
+            ),
+            ("off the curve", with(&|e| e[ENC_LEN - 1] ^= 0x01)),
+        ];
+        for (name, enc) in cases {
+            let refused = SealedInvitation::from_wire_bytes(&raw_wire(&enc)?).is_err();
+            assert!(refused, "{name}: the decoder refuses the enc");
+        }
+        assert!(
+            SealedInvitation::from_wire_bytes(&raw_wire(&good)?).is_ok(),
+            "the well-formed enc decodes"
+        );
+        Ok(())
     }
 }

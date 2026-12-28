@@ -57,12 +57,10 @@ def _make_scp(native_mock: MagicMock | None = None) -> MagicMock:
 # A syntactically-valid 64-hex context id (ADR-056) for FFI-boundary validation.
 _HEX_CTX_ID = "a" * 64
 _CREATOR_DID = "did:dht:z6MkCreatorAbc"
-# The P-256 generator, SEC1-uncompressed: a valid 65-byte DHKEM(P-256) `enc`
-# (spec 05 §5.12.3.1), so a join with it passes the runtime's `enc` check.
-_P256_G = bytes.fromhex(
-    "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
-    "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
-)
+# An `enc` of the MLKEM1024-P384 encapsulation's 1,665 bytes (spec 09 §9.5)
+# for the mock delegation tests, which forward it opaquely. The real-FFI join
+# test uses §25 Vector 154's valid `enc`, which passes the runtime's check.
+_MOCK_ENC = bytes(range(256)) * 6 + bytes(range(129))
 
 
 def _sealed() -> SealedInvitation:
@@ -70,7 +68,7 @@ def _sealed() -> SealedInvitation:
     return SealedInvitation(
         context_id=_HEX_CTX_ID,
         creator_did=_CREATOR_DID,
-        enc=_P256_G,
+        enc=_MOCK_ENC,
         ciphertext=b"sealed-bundle-ct",
     )
 
@@ -221,7 +219,7 @@ class TestInviteMemberDelegation:
     @staticmethod
     def _native_sealed_outcome(
         *,
-        enc: bytes = _P256_G,
+        enc: bytes = _MOCK_ENC,
         ciphertext: bytes = b"ct",
         delivered: bool = True,
     ) -> SimpleNamespace:
@@ -263,7 +261,7 @@ class TestInviteMemberDelegation:
 
         native = MagicMock()
         native.invite_member.return_value = self._native_sealed_outcome(
-            enc=_P256_G,
+            enc=_MOCK_ENC,
             ciphertext=b"sealed-ct",
             delivered=False,
         )
@@ -279,7 +277,7 @@ class TestInviteMemberDelegation:
         assert isinstance(outcome.bundle, SealedInvitation)
         assert outcome.bundle.context_id == _HEX_CTX_ID
         assert outcome.bundle.creator_did == _CREATOR_DID
-        assert outcome.bundle.enc == _P256_G
+        assert outcome.bundle.enc == _MOCK_ENC
         assert outcome.bundle.ciphertext == b"sealed-ct"
         assert outcome.delivered is False
 
@@ -336,12 +334,15 @@ class TestJoinerHandshakeRealFfi:
     async def test_context_join_from_welcome_rejects_non_custodied_joiner(self, scp) -> None:
         # The joiner's routing pseudonym is DERIVED from its local custody. A
         # non-custodied joiner hard-fails at the derivation seam BEFORE the
-        # single-use KeyPackage is consumed. `enc` is a valid P-256 point so the
-        # rejection is the custody gate, not the runtime's `enc` check.
+        # single-use KeyPackage is consumed. `enc` is §25 Vector 154's valid
+        # MLKEM1024-P384 encapsulation, so the rejection is the custody gate,
+        # not the runtime's `enc` check.
+        from tests.test_mlkem1024p384_host_helpers import ENC
+
         sealed = SealedInvitation(
             context_id=_HEX_CTX_ID,
             creator_did=_CREATOR_DID,
-            enc=_P256_G,
+            enc=ENC,
             ciphertext=b"not-a-real-sealed-bundle",
         )
         with pytest.raises(Exception, match="SCP-IDENT-1054"):
@@ -443,11 +444,12 @@ class TestInviteMemberRealFfi:
         assert isinstance(outcome.bundle, SealedInvitation)
         assert outcome.bundle.context_id == ctx.context_id
         assert outcome.bundle.creator_did == creator.did
-        # The bundle is sealed to the invitee KeyPackage's DHKEM(P-256)
-        # wrapping key: `enc` is a 65-byte uncompressed point.
+        # The bundle is sealed to the invitee KeyPackage's MLKEM1024-P384
+        # wrapping key: `enc` is the 1,665-byte encapsulation (spec 09 §9.5),
+        # whose P-384 part, its last 97 bytes, is an uncompressed point.
         assert isinstance(outcome.bundle.enc, (bytes, bytearray))
-        assert len(outcome.bundle.enc) == 65
-        assert outcome.bundle.enc[0] == 0x04
+        assert len(outcome.bundle.enc) == 1665
+        assert outcome.bundle.enc[1665 - 97] == 0x04
         assert isinstance(outcome.bundle.ciphertext, (bytes, bytearray))
         assert len(outcome.bundle.ciphertext) > 0
         assert isinstance(outcome.delivered, bool)

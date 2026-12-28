@@ -38,4 +38,4 @@ async fn make_sqlite_key_custody() -> SqliteKeyCustody {
         .expect("SqliteKeyCustody::new should succeed")
 }
 
-scp_testing::key_custody_conformance!(make_sqlite_key_custody().await);
+scp_testing::key_custody_conformance!(make_sqlite_key_custody().await, key_events: false);

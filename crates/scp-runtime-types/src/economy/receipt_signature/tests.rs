@@ -5,11 +5,13 @@
 
 use std::time::SystemTime;
 
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::SignatureContext;
 use scp_did::DID;
 use scp_protocol::crypto::class_arm::ContentInvalidCause;
 use scp_protocol::economy::types::{Amount, CurrencyCode};
-use scp_protocol::test_kel::{Identity, TestResult, incept, key, point};
+use scp_protocol::test_kel::{Identity, TestResult, incept, key, public_key};
+
+use crate::crypto::forgeries::{Forgery, sign_active};
 
 use super::*;
 
@@ -37,17 +39,38 @@ fn receipt(payer: &Identity, context_id: Option<&str>, seed: u8) -> TestResult<P
         anchored: false,
         signature: Vec::new(),
     };
-    receipt.signature =
-        sign_prehash_rfc6979(&key(seed), payment_receipt_digest(&receipt)?.as_bytes())?.to_vec();
+    let preimage = payment_receipt_digest(&receipt)?;
+    receipt.signature = sign_active(&key(seed)?, preimage.as_bytes())
+        .map_err(|e| e.to_string())?
+        .as_bytes()
+        .to_vec();
     Ok(receipt)
 }
 
-fn watched(attested_at: [u8; 32]) -> Vec<WatchedKey> {
-    vec![WatchedKey {
-        key: point(2),
+/// [`receipt`] with its signature replaced by `forgery` of key `seed` over
+/// the receipt's preimage.
+fn forged(
+    payer: &Identity,
+    context_id: Option<&str>,
+    seed: u8,
+    forgery: Forgery,
+) -> TestResult<PaymentReceipt> {
+    let mut receipt = receipt(payer, context_id, seed)?;
+    let preimage = payment_receipt_digest(&receipt)?;
+    receipt.signature = forgery
+        .sign(&key(seed)?, preimage.as_bytes(), SignatureContext::Active)
+        .map_err(|e| e.to_string())?
+        .as_bytes()
+        .to_vec();
+    Ok(receipt)
+}
+
+fn watched(attested_at: [u8; 32]) -> TestResult<Vec<WatchedKey>> {
+    Ok(vec![WatchedKey {
+        key: public_key(2)?,
         attested_at,
         boundary: Some(BOUNDARY),
-    }]
+    }])
 }
 
 #[test]
@@ -74,7 +97,7 @@ fn receipt_superseded_key_before_boundary_valid() -> TestResult {
             &receipt(&payer, Some("ctx:shop"), 2)?,
             &payer.resolved()?,
             SystemTime::now(),
-            &watched(inception),
+            &watched(inception)?,
             BOUNDARY - 1
         ),
         Ok(ContentVerdict::Valid)
@@ -90,7 +113,7 @@ fn receipt_superseded_key_after_boundary_rejected() -> TestResult {
             &receipt(&payer, Some("ctx:shop"), 2)?,
             &payer.resolved()?,
             SystemTime::now(),
-            &watched(inception),
+            &watched(inception)?,
             BOUNDARY
         ),
         Err(ClassArmError::AfterBoundary)
@@ -142,7 +165,7 @@ fn receipt_without_context_retired_key_rejected() -> TestResult {
             &receipt(&payer, None, 2)?,
             &payer.resolved()?,
             SystemTime::now(),
-            &watched(inception),
+            &watched(inception)?,
             BOUNDARY - 1
         ),
         Err(ClassArmError::SignatureInvalid)
@@ -174,8 +197,9 @@ fn absent_context_id_takes_the_length_prefixed_sentinel() -> TestResult {
     preimage.extend(lp(&Sha256::digest([0x00]))?);
     preimage.extend(lp(b"x402")?);
     preimage.extend_from_slice(&1_700_000_000u64.to_be_bytes());
+    assert_eq!(payment_receipt_digest(&receipt)?.as_bytes(), &preimage[..]);
     let expected: [u8; 32] = Sha256::digest(&preimage).into();
-    assert_eq!(payment_receipt_digest(&receipt)?.as_bytes(), &expected);
+    assert_eq!(payment_receipt_digest(&receipt)?.digest(), expected);
     Ok(())
 }
 
@@ -191,4 +215,51 @@ fn the_signature_covers_the_action_type() -> TestResult {
         })
     );
     Ok(())
+}
+
+/// PQ-014 criterion 1: the current key's signature over the receipt
+/// preimage's digest, under another context string, or with only its P-384
+/// part valid is refused, under the attestation arm (no context) and the
+/// content arm (a context) alike.
+fn receipt_forgery_refused(forgery: Forgery) -> TestResult {
+    let (payer, _) = rotated()?;
+    let resolved = payer.resolved()?;
+    assert_eq!(
+        verify_payment_receipt(
+            &forged(&payer, None, 4, forgery)?,
+            &resolved,
+            SystemTime::now(),
+            &[],
+            0
+        ),
+        Err(ClassArmError::SignatureInvalid),
+        "{forgery:?} without a context"
+    );
+    assert_ne!(
+        verify_payment_receipt(
+            &forged(&payer, Some("ctx:shop"), 4, forgery)?,
+            &resolved,
+            SystemTime::now(),
+            &[],
+            9
+        ),
+        Ok(ContentVerdict::Valid),
+        "{forgery:?} in a context"
+    );
+    Ok(())
+}
+
+#[test]
+fn receipt_signed_over_the_digest_refused() -> TestResult {
+    receipt_forgery_refused(Forgery::OverDigest)
+}
+
+#[test]
+fn receipt_signed_under_another_context_refused() -> TestResult {
+    receipt_forgery_refused(Forgery::OtherContext)
+}
+
+#[test]
+fn receipt_with_only_its_p384_part_valid_refused() -> TestResult {
+    receipt_forgery_refused(Forgery::P384Only)
 }

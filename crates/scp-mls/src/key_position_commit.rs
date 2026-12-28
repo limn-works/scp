@@ -166,12 +166,13 @@ pub fn commit_key_positions(
 /// carries no re-seat request; it carries no Add, so it carries no re-join
 /// proof; and its `signatures` field is empty. Each of the four fields is a
 /// zero `BE32` length.
-///
-/// A block whose `KeyPositionRecorded` leaves name signature digests needs
-/// those signatures in `signatures` (`07-trust-validation-and-capabilities.md`
-/// §7.3.1.1, "Signatures beside the block"), and a receiver refuses the
-/// Commit without them; the member-leaf signer that produces them does not
-/// exist until PQ-014, so this committer carries none.
+// Stub — see SCP-336. A block whose `KeyPositionRecorded` leaves name
+// signature digests needs those signatures in `signatures`
+// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Signatures beside the
+// block"), and a receiver refuses the Commit without them. The `#active`
+// signer of a member-authored leaf, `MemberSigner`, is SCP-336's; the leaf-key
+// signer `ScpMlsGroup::sign_leaf_record` signs only proposal and vote records.
+// Until SCP-336 the committer seals no signature into the side.
 const KEY_POSITION_SIDE: [u8; 16] = [0; 16];
 
 /// Each advance's `KeyHistoryAdvance` body, refusing an oversized body and

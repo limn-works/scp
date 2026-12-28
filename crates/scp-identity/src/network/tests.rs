@@ -8,7 +8,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::SignatureContext;
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
 use scp_did::{Identifier, KeyCondition, NodeUrl};
 use scp_kel::{RoutingKind, SourceExhaustion, node_list_routing_id, routing_id};
 use scp_platform::Storage;
@@ -18,14 +19,16 @@ use scp_protocol::context::chain::{RecordSigRequest, RecordSigRequestConfig, Sig
 use scp_protocol::context::genesis::{
     CommitmentMismatch, OperatorSet, ReaderGenesis, genesis_hash_from_commitment,
 };
-use scp_protocol::context::host_assignment::{HostAssignment, current_assignment};
+use scp_protocol::context::host_assignment::{
+    HOST_ASSIGNMENT_LEN, HostAssignment, current_assignment,
+};
 use scp_protocol::context::submission::HeldGenesis;
 use scp_protocol::node::{
     NodeListConfig, NodeListError, NodeListPointer, NodeListPointerConfig, NodeListRecord,
     NodeListRejection, NodeListSource, PageBlob, PageQuery, PersistedListError, ReadFailure,
     ReceivedNodeListRecord, RefreshOutcome, ShortRead, encode_key_event_frame,
 };
-use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key, point};
+use scp_protocol::test_kel::{Identity, TestResult, incept, key, key_id, wrap_key_id};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -330,15 +333,18 @@ impl Ctx {
         let mut assignment = HostAssignment {
             operator: op.id(),
             assign_seq,
-            host_key: host_point(key_seed),
-            host_wrap_key: host_point(wrap_seed),
+            host_key_id: key_id(key_seed)?,
+            host_wrap_key_id: wrap_key_id(wrap_seed)?,
             key_state_head: op.log.head,
-            signature: [0; 64],
+            // The all-zero field carries no signature; the line below
+            // replaces it, because the preimage leaves the field out.
+            signature: ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?,
         };
-        assignment.signature = sign_prehash_rfc6979(
-            &key(op.active),
-            &assignment.assignment_digest(&self.genesis_hash()),
-        )?;
+        // `#active` signs the whole assignment preimage (§9.5).
+        assignment.signature = ScpSignature::from_composite(&key(op.active)?.sign(
+            &assignment.signed_preimage(&self.genesis_hash()),
+            SignatureContext::Active,
+        )?)?;
         Ok(assignment)
     }
 
@@ -405,12 +411,17 @@ impl Ctx {
                 operator_state: &state,
                 now: SystemTime::now(),
             })?;
-            let host = signer
-                .hosts
-                .iter()
-                .find(|(seed, _)| point(*seed) == carried.host_key)
-                .ok_or("the assignment names no host pair of the signer")?;
-            let signature = sign_prehash_rfc6979(&key(host.0), &request.digest())?;
+            let mut host = None;
+            for (seed, _) in &signer.hosts {
+                if key_id(*seed)? == carried.host_key_id {
+                    host = Some(*seed);
+                }
+            }
+            let host = host.ok_or("the assignment names no host pair of the signer")?;
+            // The host key signs the whole `signer_digest` preimage (§9.5).
+            let signature = ScpSignature::from_composite(
+                &key(host)?.sign(&request.signed_preimage(), SignatureContext::Host)?,
+            )?;
             sigs.push(request.signed(signature)?);
         }
         for sig in sigs {
@@ -420,27 +431,28 @@ impl Ctx {
     }
 }
 
-/// `operator ‖ host_key ‖ key_state_head ‖ Sign(host, signer_digest)` over
-/// `node_list_digest`, written by hand (`05-contexts.md` §5.16.5 "Record
-/// signature").
+/// `operator ‖ host_key_id ‖ key_state_head ‖ signature field`, the host
+/// key's composite signature over the whole `signer_digest` preimage for
+/// `node_list_digest` under `SCP-HOST-SIGNATURE-V1`, written by hand
+/// (`05-contexts.md` §5.16.5 "Record signature"; §9.5).
 fn raw_sig(
     digest: &[u8; 32],
     operator: &Identifier,
     host_seed: u8,
     head: &[u8; 32],
 ) -> TestResult<Vec<u8>> {
-    let signer_digest: [u8; 32] = Sha256::new()
-        .chain_update(b"SCP-CONTEXT-RECORD-SIG-V1:")
-        .chain_update(digest)
-        .chain_update(operator.as_bytes())
-        .chain_update(point(host_seed))
-        .chain_update(head)
-        .finalize()
-        .into();
+    let host_key_id = key_id(host_seed)?;
+    let mut preimage = b"SCP-CONTEXT-RECORD-SIG-V1:".to_vec();
+    preimage.extend_from_slice(digest);
+    preimage.extend_from_slice(operator.as_bytes());
+    preimage.extend_from_slice(&host_key_id);
+    preimage.extend_from_slice(head);
+    let signature =
+        ScpSignature::from_composite(&key(host_seed)?.sign(&preimage, SignatureContext::Host)?)?;
     let mut sig = operator.as_bytes().to_vec();
-    sig.extend_from_slice(&point(host_seed));
+    sig.extend_from_slice(&host_key_id);
     sig.extend_from_slice(head);
-    sig.extend_from_slice(&sign_prehash_rfc6979(&key(host_seed), &signer_digest)?);
+    sig.extend_from_slice(signature.as_bytes());
     Ok(sig)
 }
 
@@ -687,7 +699,10 @@ fn service_record(urls: &[&str]) -> TestResult<scp_protocol::node::VerifiedServi
             .collect(),
     };
     let encoded = encode_service_record(&record)?;
-    let signature = sign_prehash_rfc6979(&key(a.active), &encoded.signing_digest())?;
+    let signature = ScpSignature::from_composite(&key(a.active)?.sign(
+        encoded.signed_preimage().as_bytes(),
+        SignatureContext::Active,
+    )?)?;
     let signed = encode_service_record_frame(encoded, &signature, &a.log.retained()?)?;
     Ok(decode_service_record_frame(signed.frame())?.verify(&a.log.resolved()?)?)
 }
@@ -967,7 +982,8 @@ async fn step2_two_assignments_one_operator_refused() -> TestResult {
     let mut frame = ctx.record(1, &[LISTED_A], &[&a, &b])?;
     let first = at_assignments(2);
     let first_operator: [u8; 32] = frame[first..first + 32].try_into()?;
-    frame[first + 202..first + 234].copy_from_slice(&first_operator);
+    let second = first + HOST_ASSIGNMENT_LEN;
+    frame[second..second + 32].copy_from_slice(&first_operator);
     assert_eq!(
         refused_with(&ctx, &[&a, &b], frame).await?,
         vec![NodeListRejection::Decode(

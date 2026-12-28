@@ -2,14 +2,31 @@
 //! contested position built from its frames and its `KeyPositionRecorded`
 //! payload, the derived-leaf comparison, and `key_positions_hash`
 //! (SCP-401 AC1 test 16; §5.13.3 "Key positions"). Every expected value is
-//! read from spec 25's text.
+//! read from spec 25's text. Vector 80's events are rebuilt from their seed
+//! labels and signed here, because signing is hedged and spec 25 prints no
+//! signature for them.
 
-use scp_did::Identifier;
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::CompositeSigningKey;
+use scp_crypto::key_id::SigningAlgorithm;
+use scp_crypto::seed::{CompositeSeed, RecoverySeed};
+use scp_crypto::signature_field::ScpSignature;
+use scp_crypto::slh_dsa::SlhDsaSigningKey;
+use scp_did::{
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyRole,
+};
 use scp_event_log::EventPayload;
 use scp_event_log::leaf::Event;
 use scp_event_log::payload::{HeadPair, Heads, KeyPositionRecordedPayload, Staging};
+use scp_kel::{
+    CommitmentRolloverFields, Continuation, EncodedPreimage, EventPreimage, InceptionFields,
+    IndexedSignature, KeyStateSnapshot, RootRecoveryFields, SignerGroup, SnapshotEntry,
+    StandingRootSigning, encode_preimage, prerotation_commitment,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use super::super::{Entry, IntegerField, KeyMergeError, PositionShape, RecoveredAt, Reseat};
 use super::{
@@ -43,17 +60,6 @@ fn block(label: &str) -> TestResult<&'static str> {
     Ok(&rest[open..close])
 }
 
-/// The hex after `label` on its line in Vector 80's first code block.
-fn frame_hex(label: &str) -> TestResult<Vec<u8>> {
-    let vector = section("### Vector 80:")?;
-    let at = vector.find(label).ok_or("Vector 80 prints the frame")?;
-    let line = vector[at..]
-        .lines()
-        .find(|line| line.trim_start().starts_with("0x02"))
-        .ok_or("the frame's hex line")?;
-    Ok(hex::decode(line.trim().trim_start_matches("0x"))?)
-}
-
 /// The one `0x`-prefixed hex value of the block after `label`.
 fn block_hex(label: &str) -> TestResult<Vec<u8>> {
     Ok(hex::decode(block(label)?.trim().trim_start_matches("0x"))?)
@@ -70,26 +76,6 @@ fn block_value(block_label: &str, label: &str) -> TestResult<String> {
     } else {
         inline.to_owned()
     })
-}
-
-/// Vector 41's inception unit: `BE32(len) ‖ preimage ‖ the raw signature`.
-fn vector_41_unit() -> TestResult<Vec<u8>> {
-    let vector = section("### Vector 41:")?;
-    let hex_after = |label: &str| -> TestResult<Vec<u8>> {
-        let at = vector.find(label).ok_or("Vector 41 prints the label")?;
-        let text: String = vector[at..]
-            .lines()
-            .skip(1)
-            .take_while(|line| !line.trim().is_empty() && !line.trim().starts_with("```"))
-            .map(str::trim)
-            .collect();
-        Ok(hex::decode(text)?)
-    };
-    let preimage = hex_after("Preimage (324 bytes)")?;
-    let mut unit = u32::try_from(preimage.len())?.to_be_bytes().to_vec();
-    unit.extend_from_slice(&preimage);
-    unit.extend_from_slice(&hex_after("Indexed signature:")?);
-    Ok(unit)
 }
 
 /// A position line of the `key_positions_hash` blocks, read as a position.
@@ -275,6 +261,20 @@ fn positions_of(positions: Vec<KeyPosition>) -> KeyPositions {
     }
 }
 
+/// `value` with a comma between each group of three digits, as spec 25
+/// prints a byte count.
+fn thousands(value: usize) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 /// The 32-byte value of a `0x`-prefixed hex string.
 fn hex32(text: &str) -> TestResult<[u8; 32]> {
     Ok(hex::decode(text.trim_start_matches("0x"))?
@@ -292,47 +292,264 @@ fn route(event: &Event) -> TestResult<KeyPositionLeaf<'_>> {
     }
 }
 
-/// Vector 80's identity: Vector 41's inception, with the two branch frames.
+/// The key whose seed is `SHA-256(label)`, the seed rule spec 25 gives
+/// each of Vectors 41, 53 and 54's keys (§25.26, "Keys").
+fn label_seed(label: &str) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(Sha256::digest(label.as_bytes()).into())
+}
+
+fn composite_key(label: &str) -> TestResult<CompositeSigningKey> {
+    Ok(CompositeSeed::from_bytes(&label_seed(label))?.signing_key()?)
+}
+
+fn recovery_key(label: &str) -> TestResult<SlhDsaSigningKey> {
+    Ok(RecoverySeed::from_bytes(&label_seed(label))?.signing_key())
+}
+
+/// A `Current` passkey entry for the composite `key` in `role`, as every
+/// key of Vectors 41 and 54 is declared.
+fn passkey(key: &CompositeSigningKey, role: EntryRole) -> SnapshotEntry {
+    SnapshotEntry {
+        key_id: *key.public_key().key_id().as_bytes(),
+        role,
+        condition: KeyCondition::Current,
+        compromised_from: 0,
+        custody_type: CustodyType::Passkey,
+        key_algorithm: KeyAlgorithm::MlDsa87EcdsaP384Sha512,
+    }
+}
+
+/// A one-key, threshold-1 commitment to the passkey SLH-DSA `next`.
+fn commits_to(next: &SlhDsaSigningKey) -> Continuation {
+    Continuation::FixesCommitment(FixedCommitment {
+        commitments: vec![CommitmentEntry {
+            commitment: prerotation_commitment(&next.public_key()),
+            custody_type: CustodyType::Passkey,
+            key_algorithm: KeyAlgorithm::SlhDsaSha2_192s,
+        }],
+        next_threshold: 1,
+    })
+}
+
+/// A snapshot of `keys` at root threshold 1, the `Active` service role and
+/// no delegator.
+fn snapshot_of(keys: Vec<SnapshotEntry>) -> KeyStateSnapshot {
+    KeyStateSnapshot {
+        root_threshold: 1,
+        keys,
+        service_key_role: KeyRole::Active,
+        delegator: Identifier::ZERO,
+    }
+}
+
+/// The group naming index 0 under `algorithm`.
+fn index_0(algorithm: SigningAlgorithm) -> SignerGroup {
+    SignerGroup {
+        indices: vec![0],
+        algorithms: vec![algorithm],
+    }
+}
+
+/// One key that fills a signature slot.
+enum Slot<'a> {
+    Composite(&'a CompositeSigningKey),
+    Recovery(&'a SlhDsaSigningKey),
+}
+
+/// `preimage` encoded, with its unit: `BE32(len) ‖ signed preimage ‖` one
+/// indexed signature per slot in group order, each over the whole signed
+/// preimage under its algorithm's key-event context (§9.7.4.2). Composite
+/// and SLH-DSA signing are hedged, so each call signs afresh.
+fn signed_unit(
+    preimage: &EventPreimage,
+    slots: &[Slot<'_>],
+) -> TestResult<(EncodedPreimage, Vec<u8>)> {
+    let encoded = encode_preimage(preimage)?;
+    let signed = encoded.signed_preimage();
+    let mut unit = u32::try_from(signed.len())?.to_be_bytes().to_vec();
+    unit.extend_from_slice(&signed);
+    for slot in slots {
+        let signature = match slot {
+            Slot::Composite(key) => IndexedSignature::from(ScpSignature::from_composite(
+                &key.sign(&signed, SignatureContext::Root)?,
+            )?),
+            Slot::Recovery(key) => {
+                IndexedSignature::from(&key.sign(&signed, SignatureContext::Recovery)?)
+            }
+        };
+        unit.extend_from_slice(signature.as_bytes());
+    }
+    Ok((encoded, unit))
+}
+
+/// The 32-byte digest Vector 80's first code block prints after `label`.
+fn printed_digest(label: &str) -> TestResult<[u8; 32]> {
+    let text = section("### Vector 80:")?;
+    let at = text.find(label).ok_or("the block prints the digest")?;
+    let line = text[at + label.len()..]
+        .lines()
+        .next()
+        .ok_or("a digest line")?;
+    hex32(line.trim())
+}
+
+/// The 57-byte frame head Vector 80 prints under `label`: the two hex lines
+/// after the `head` line that follows it.
+fn printed_head(label: &str) -> TestResult<Vec<u8>> {
+    let text = section("### Vector 80:")?;
+    let at = text.find(label).ok_or("Vector 80 prints the frame")?;
+    let lines: Vec<&str> = text[at..]
+        .lines()
+        .skip_while(|line| !line.trim_start().starts_with("head"))
+        .skip(1)
+        .take(2)
+        .map(str::trim)
+        .collect();
+    Ok(hex::decode(lines.concat())?)
+}
+
+/// Vector 80's identity: Vector 41's inception, with the two branch frames,
+/// each a `KeyHistoryAdvance` body.
 struct Fixture {
     identifier: Identifier,
     inception: Vec<u8>,
     rollover: Vec<u8>,
     recovery: Vec<u8>,
+    /// The rollover's key-event frame, the body of `rollover` after its
+    /// `BE32` length.
+    rollover_frame: Vec<u8>,
+    /// The recovery's key-event frame.
+    recovery_frame: Vec<u8>,
 }
 
+/// Vector 80's three events rebuilt from their seed labels and signed
+/// afresh: Vector 41's inception, Vector 53's `CommitmentRollover` (d1) and
+/// Vector 54's `RootRecovery{CoSigns}` (d2). Spec 25 prints no signature for
+/// them, because signing is hedged; it prints each preimage digest, each
+/// branch frame's length and its 57-byte head, which this checks.
 fn fixture() -> TestResult<Fixture> {
-    let rollover = frame_hex("Key-event frame (§9.10.12) of the rollover")?;
-    let identifier = Identifier::from_bytes(
-        rollover
-            .get(1..33)
-            .ok_or("a frame names its identifier")?
-            .try_into()?,
+    let root = composite_key("scp-25-v41-root")?;
+    let active = composite_key("scp-25-v41-active")?;
+    let next = recovery_key("scp-25-v41-next")?;
+    let inception_state = snapshot_of(vec![
+        passkey(&root, EntryRole::RootMember),
+        passkey(&active, EntryRole::Active),
+    ]);
+    let (inception, inception_unit) = signed_unit(
+        &EventPreimage::inception(InceptionFields {
+            root_group: index_0(SigningAlgorithm::MlDsa87EcdsaP384Sha512),
+            key_state: inception_state.clone(),
+            continuation: commits_to(&next),
+            installed_keys: vec![root.public_key(), active.public_key()],
+        }),
+        &[Slot::Composite(&root)],
+    )?;
+    let identifier = inception
+        .inception_identifier()
+        .ok_or("an inception derives its identifier")?;
+    let fork_point = inception.event_digest();
+    assert_eq!(
+        fork_point,
+        printed_digest("fork point (Vector 41 inception) digest:")?
     );
-    let unit = vector_41_unit()?;
-    let inception = encode_key_event_frame(&identifier, 0, &[unit.as_slice()])?;
-    let recovery = frame_hex("Key-event frame of the recovery")?;
+
+    let (rollover, rollover_unit) = signed_unit(
+        &EventPreimage::commitment_rollover(CommitmentRolloverFields {
+            identifier,
+            sequence: 1,
+            predecessor_digest: fork_point,
+            reveal_group: index_0(SigningAlgorithm::SlhDsaSha2_192s),
+            standing_root_group: index_0(SigningAlgorithm::MlDsa87EcdsaP384Sha512),
+            revealed_keys: vec![next.public_key()],
+            continuation: commits_to(&recovery_key("scp-25-v53-next")?),
+        }),
+        &[Slot::Recovery(&next), Slot::Composite(&root)],
+    )?;
+    assert_eq!(
+        rollover.event_digest(),
+        printed_digest("rollover branch digest d1:")?
+    );
+
+    let k_prime = composite_key("scp-25-v54-root")?;
+    let new_active = composite_key("scp-25-v54-active")?;
+    let mut keys = vec![
+        passkey(&k_prime, EntryRole::RootMember),
+        passkey(&new_active, EntryRole::Active),
+    ];
+    keys.extend(inception_state.keys.iter().map(|entry| SnapshotEntry {
+        condition: KeyCondition::Superseded,
+        ..*entry
+    }));
+    let (recovery, recovery_unit) = signed_unit(
+        &EventPreimage::root_recovery(RootRecoveryFields {
+            identifier,
+            sequence: 1,
+            predecessor_digest: fork_point,
+            standing_root_signing: StandingRootSigning::CoSigns {
+                standing_root_group: index_0(SigningAlgorithm::MlDsa87EcdsaP384Sha512),
+            },
+            reveal_group: index_0(SigningAlgorithm::SlhDsaSha2_192s),
+            replacement_root_group: index_0(SigningAlgorithm::MlDsa87EcdsaP384Sha512),
+            revealed_keys: vec![next.public_key()],
+            installed_keys: vec![k_prime.public_key(), new_active.public_key()],
+            key_state: snapshot_of(keys),
+            continuation: commits_to(&recovery_key("scp-25-v54-next")?),
+        }),
+        // The reveal, the installed set K′, then the standing root.
+        &[
+            Slot::Recovery(&next),
+            Slot::Composite(&k_prime),
+            Slot::Composite(&root),
+        ],
+    )?;
+    assert_eq!(
+        recovery.event_digest(),
+        printed_digest("recovery branch digest d2:")?
+    );
+
+    let rollover_frame = encode_key_event_frame(&identifier, 1, &[rollover_unit.as_slice()])?;
+    assert_eq!(rollover_frame.len(), 21_235);
+    assert_eq!(
+        rollover_frame.get(..57),
+        Some(printed_head("Key-event frame (§9.10.12) of the rollover")?.as_slice())
+    );
+    let recovery_frame = encode_key_event_frame(&identifier, 1, &[recovery_unit.as_slice()])?;
+    assert_eq!(recovery_frame.len(), 31_604);
+    assert_eq!(
+        recovery_frame.get(..57),
+        Some(printed_head("Key-event frame of the recovery")?.as_slice())
+    );
+    let inception_frame = encode_key_event_frame(&identifier, 0, &[inception_unit.as_slice()])?;
     Ok(Fixture {
         identifier,
-        inception: KeyHistoryAdvance::encode(&decode_key_event_frame(&inception)?)?,
-        rollover: KeyHistoryAdvance::encode(&decode_key_event_frame(&rollover)?)?,
-        recovery: KeyHistoryAdvance::encode(&decode_key_event_frame(&recovery)?)?,
+        inception: KeyHistoryAdvance::encode(&decode_key_event_frame(&inception_frame)?)?,
+        rollover: KeyHistoryAdvance::encode(&decode_key_event_frame(&rollover_frame)?)?,
+        recovery: KeyHistoryAdvance::encode(&decode_key_event_frame(&recovery_frame)?)?,
+        rollover_frame,
+        recovery_frame,
     })
 }
 
+/// The `KeyHistoryAdvance` body is its one field, `BE32(21,235)` and the
+/// rollover frame: 21,239 bytes. The frame ends in hedged signatures, so
+/// spec 25 fixes no SHA-256 of the body; the body decodes to the vector's
+/// identity and one event.
 #[test]
 fn vector_80_advance_body() -> TestResult {
     let fixture = fixture()?;
-    assert_eq!(fixture.rollover.len(), 392);
+    assert_eq!(fixture.rollover.len(), 21_239);
     let vector = section("### Vector 80:")?;
     let at = vector
         .find("**A `KeyHistoryAdvance`.**")
         .ok_or("the body paragraph")?;
     let line = vector[at..].lines().next().ok_or("a line")?;
-    let start = line.find("SHA-256 `").ok_or("a digest")? + "SHA-256 `".len();
-    let expected = hex32(line.get(start..start + 64).ok_or("64 hex digits")?)?;
+    assert!(
+        line.contains("BE32(21,235)") && line.contains("21,239 bytes"),
+        "{line}"
+    );
     assert_eq!(
-        <[u8; 32]>::from(Sha256::digest(&fixture.rollover)),
-        expected
+        fixture.rollover.get(..4),
+        Some(&21_235_u32.to_be_bytes()[..])
     );
     let advance = KeyHistoryAdvance::decode(&fixture.rollover)?;
     assert_eq!(advance.identifier(), fixture.identifier);
@@ -684,11 +901,17 @@ fn vector_80_positions_decode_as_recorded_positions() -> TestResult {
             .map(str::trim)
             .ok_or_else(|| "the block prints the position".into())
     };
+    // The order the vector prints, which is the identifiers' byte order.
+    let order = block_value(label, "order by the UTF-8 bytes of the identifier:")?;
+    let names: Vec<&str> = order.split(',').map(str::trim).collect();
+    assert_eq!(names.len(), 3, "{order}");
     let form = format!(
-        "[{},{},{}]",
-        line("contested")?,
-        line("linear")?,
-        line("unheld")?
+        "[{}]",
+        names
+            .iter()
+            .map(|name| line(name))
+            .collect::<TestResult<Vec<&str>>>()?
+            .join(",")
     );
     let recorded =
         super::super::RecordedPositions::decode(form.as_bytes()).map_err(|e| format!("{e:?}"))?;
@@ -707,40 +930,66 @@ fn vector_80_positions_decode_as_recorded_positions() -> TestResult {
 #[test]
 fn vector_150_contested_branches() -> TestResult {
     let vector = section("### Vector 150:")?;
-    let start = vector
-        .find("contested_branches (")
-        .ok_or("Vector 150 prints the field")?;
-    let printed: String = vector[start..]
-        .lines()
-        .skip(1)
-        .take_while(|line| !line.starts_with("SHA-256"))
-        .map(str::trim)
-        .collect();
-    let printed = hex::decode(printed)?;
-    let at = vector
-        .find("identifier:")
-        .ok_or("Vector 150 prints the identifier")?;
-    let identifier: Identifier = vector[at..]
-        .lines()
-        .nth(1)
+    let after = |label: &str| -> TestResult<Vec<&str>> {
+        let at = vector
+            .find(label)
+            .ok_or_else(|| format!("Vector 150 prints {label}"))?;
+        Ok(vector[at..].lines().skip(1).map(str::trim).collect())
+    };
+    let identifier: Identifier = after("identifier:")?
+        .first()
         .ok_or("the identifier line")?
-        .trim()
         .parse()?;
-    let rollover = frame_hex("Key-event frame (§9.10.12) of the rollover")?;
-    let recovery = frame_hex("Key-event frame of the recovery")?;
+    let fixture = fixture()?;
+    assert_eq!(identifier, fixture.identifier);
+    let rollover = fixture.rollover_frame;
+    let recovery = fixture.recovery_frame;
+    // Branch 0 is the rollover, branch 1 the recovery: the heads' ascending
+    // order, which the vector prints.
+    let head_of_branch = |label: &str| -> TestResult<[u8; 32]> {
+        hex32(after(label)?.first().ok_or("a head line")?)
+    };
+    let heads = [
+        head_of_branch("branch 0 head (rollover):")?,
+        head_of_branch("branch 1 head (recovery):")?,
+    ];
+    assert!(heads[0] < heads[1]);
     let field = super::super::ContestedBranches::new(vec![(
         identifier,
-        vec![vec![recovery.clone()], vec![rollover.clone()]],
+        vec![vec![rollover.clone()], vec![recovery.clone()]],
     )])?;
-    assert_eq!(field.encode(), printed);
-    assert_eq!(super::super::ContestedBranches::decode(&printed)?, field);
+    let encoded = field.encode();
+    assert!(
+        vector.contains(&format!(
+            "contested_branches: {} bytes",
+            thousands(encoded.len())
+        )),
+        "{} bytes",
+        encoded.len()
+    );
+    // The printed head: BE32(56) ‖ identifier ‖ BE32(2) ‖ BE32(1) ‖
+    // BE32(len(branch 0's frame)); then the frames.
+    let head = hex::decode(
+        after("head, BE32(56)")?
+            .iter()
+            .take_while(|line| !line.starts_with("then"))
+            .copied()
+            .collect::<String>(),
+    )?;
+    let mut expected = head;
+    expected.extend_from_slice(&rollover);
+    expected.extend_from_slice(&1u32.to_be_bytes());
+    expected.extend_from_slice(&u32::try_from(recovery.len())?.to_be_bytes());
+    expected.extend_from_slice(&recovery);
+    assert_eq!(encoded, expected);
+    assert_eq!(super::super::ContestedBranches::decode(&encoded)?, field);
     // The same branches swapped are the field in another order: the reader
     // and the writer refuse them, so the vector's bytes are the one encoding.
     let text = identifier.to_string();
     let mut swapped = u32::try_from(text.len())?.to_be_bytes().to_vec();
     swapped.extend_from_slice(text.as_bytes());
     swapped.extend_from_slice(&2u32.to_be_bytes());
-    for frame in [&rollover, &recovery] {
+    for frame in [&recovery, &rollover] {
         swapped.extend_from_slice(&1u32.to_be_bytes());
         swapped.extend_from_slice(&u32::try_from(frame.len())?.to_be_bytes());
         swapped.extend_from_slice(frame);
@@ -750,7 +999,7 @@ fn vector_150_contested_branches() -> TestResult {
     assert_eq!(
         super::super::ContestedBranches::new(vec![(
             identifier,
-            vec![vec![rollover], vec![recovery]],
+            vec![vec![recovery], vec![rollover]],
         )]),
         refused
     );

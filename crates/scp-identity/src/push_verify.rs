@@ -25,7 +25,7 @@
 //!   [`PushVerifyError::VerifierUnavailable`], so a push-enabled relay answers
 //!   `5003` and accepts nothing unverified.
 //! - `TestPushVerifier`, compiled only under `cfg(test)` or the `testing`
-//!   feature, which checks a real P-256 signature against a key the test
+//!   feature, which checks a real composite signature against a key the test
 //!   supplies.
 //!
 //! No verifier that returns `Ok` without checking a signature exists in any
@@ -33,6 +33,7 @@
 
 use std::fmt::Debug;
 
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::DID;
 use scp_protocol::discovery::push::{
     PushDeregistration, PushMessageError, PushRegistration, PushRelay,
@@ -60,9 +61,10 @@ impl PushMessage<'_> {
         }
     }
 
-    /// The message's 64-byte P-256 signature (`r || s`).
+    /// The message's composite signature by the registrant's `#active` key,
+    /// in its 4,732-byte field (`09-security-model.md` §9.5).
     #[must_use]
-    pub const fn signature(&self) -> &[u8; 64] {
+    pub const fn signature(&self) -> &ScpSignature {
         match self {
             Self::Registration(m) => &m.signature,
             Self::Deregistration(m) => &m.signature,
@@ -196,7 +198,9 @@ pub trait PushSignatureVerifier: sealed::Sealed + Debug + Send + Sync {
     /// the `"scp-push-registration"` form, and the preimage then ends with the
     /// absent sentinel. An implementation builds
     /// the preimage with [`PushMessage::signing_bytes`] and checks the
-    /// signature over the SHA-256 of those bytes.
+    /// composite signature over those whole bytes under
+    /// `SCP-ACTIVE-SIGNATURE-V1`, never over their SHA-256
+    /// (`09-security-model.md` §9.5, "Composite signature").
     ///
     /// # Errors
     ///
@@ -244,32 +248,41 @@ pub use test_verifier::TestPushVerifier;
 mod test_verifier {
     use std::collections::HashMap;
 
-    use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+    use scp_crypto::SignatureContext;
+    use scp_crypto::composite::{CompositePublicKey, verify};
     use scp_did::DID;
     use scp_protocol::discovery::push::PushRelay;
-    use sha2::{Digest, Sha256};
 
     use super::{PushMessage, PushSignatureVerifier, PushVerifyError, sealed};
 
-    /// A test verifier that checks a real P-256 signature against the key the
-    /// test supplies for each registrant.
+    /// A test verifier that checks a real composite signature against the
+    /// key the test supplies for each registrant.
     ///
     /// Compiled only under `cfg(test)` or the `testing` feature, so no shipped
     /// build contains it. It never accepts a message whose signature it has
     /// not verified: a registrant it holds no key for is
     /// [`PushVerifyError::IdentifierUnresolvable`], and a signature that does
-    /// not verify under the strict §9.5.1 rule (low `s` included) is
-    /// [`PushVerifyError::SignatureInvalid`].
-    #[derive(Debug, Clone)]
+    /// not verify over the whole §9.5.2 preimage under
+    /// `SCP-ACTIVE-SIGNATURE-V1`, with both parts and the low-`s` rule of
+    /// §9.5, is [`PushVerifyError::SignatureInvalid`].
+    #[derive(Clone)]
     pub struct TestPushVerifier {
-        keys: HashMap<DID, P256PublicKey>,
+        keys: HashMap<DID, CompositePublicKey>,
+    }
+
+    impl std::fmt::Debug for TestPushVerifier {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("TestPushVerifier")
+                .field("registrants", &self.keys.len())
+                .finish()
+        }
     }
 
     impl TestPushVerifier {
         /// Builds a verifier that holds `keys`, each the `Current` `#active`
         /// key of its registrant.
         #[must_use]
-        pub fn new(keys: impl IntoIterator<Item = (DID, P256PublicKey)>) -> Self {
+        pub fn new(keys: impl IntoIterator<Item = (DID, CompositePublicKey)>) -> Self {
             Self {
                 keys: keys.into_iter().collect(),
             }
@@ -291,82 +304,133 @@ mod test_verifier {
                 .keys
                 .get(registrant)
                 .ok_or(PushVerifyError::IdentifierUnresolvable)?;
-            let digest: [u8; 32] = Sha256::digest(&preimage).into();
-            verify_prehash_strict(key, &digest, message.signature())
-                .map_err(|_| PushVerifyError::SignatureInvalid)?;
+            verify(
+                key,
+                &preimage,
+                SignatureContext::Active,
+                message.signature().signature(),
+            )
+            .map_err(|_| PushVerifyError::SignatureInvalid)?;
             Ok(registrant.clone())
         }
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use std::sync::Arc;
 
-    use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979, verify_prehash_lenient};
+    use scp_crypto::SignatureContext;
+    use scp_crypto::composite::{CompositeSigningKey, MLDSA87_SIGNATURE_LEN};
+    use scp_crypto::seed::CompositeSeed;
+    use scp_crypto::signature_field::SCP_SIGNATURE_BYTES;
     use scp_did::{BridgeEndpoint, BridgeTarget, RelayService};
     use scp_protocol::discovery::push::PushPlatform;
     use sha2::{Digest, Sha256};
+    use zeroize::Zeroizing;
 
     use super::*;
+
+    type TestError = Box<dyn std::error::Error>;
+    type TestResult = Result<(), TestError>;
 
     const RELAY: &str = "wss://relay.example";
     const OTHER_RELAY: &str = "wss://other.example";
     const REGISTRANT: &str = "did:dht:z6Mkp5HpCyHSafDFTtqRzbKWJsxVLaGz1sQojsLVQfHQ9u8m";
 
-    fn secret(seed: u8) -> P256SecretKey {
-        P256SecretKey::from_scalar_bytes(&[seed; 32]).unwrap()
+    /// The composite `#active` key whose seed is `SHA-256(label)`.
+    fn secret(label: &str) -> Result<CompositeSigningKey, TestError> {
+        let seed = Zeroizing::new(Sha256::digest(label.as_bytes()).into());
+        Ok(CompositeSeed::from_bytes(&seed)?.signing_key()?)
     }
 
-    fn sign(key: &P256SecretKey, preimage: &[u8]) -> [u8; 64] {
-        let digest: [u8; 32] = Sha256::digest(preimage).into();
-        sign_prehash_rfc6979(key, &digest).unwrap()
+    /// `key`'s `#active` signature over the whole `preimage`, in its field.
+    fn sign(key: &CompositeSigningKey, preimage: &[u8]) -> Result<ScpSignature, TestError> {
+        Ok(ScpSignature::from_composite(
+            &key.sign(preimage, SignatureContext::Active)?,
+        )?)
+    }
+
+    /// The field `signature` with byte `at` of the RFC 10073 signature
+    /// flipped.
+    fn flipped(signature: &ScpSignature, at: usize) -> Result<ScpSignature, TestError> {
+        let mut bytes = *signature.as_bytes();
+        *bytes.get_mut(2 + at).ok_or("a signature byte")? ^= 0x01;
+        Ok(ScpSignature::decode(&bytes)?)
+    }
+
+    /// A field holding `signature`, `BE16(len) ‖ signature ‖ zero bytes`
+    /// (`09-security-model.md` §9.5, "The signature field").
+    fn field_of(signature: &[u8]) -> Result<ScpSignature, TestError> {
+        let mut bytes = vec![0u8; SCP_SIGNATURE_BYTES];
+        bytes[..2].copy_from_slice(&u16::try_from(signature.len())?.to_be_bytes());
+        bytes
+            .get_mut(2..2 + signature.len())
+            .ok_or("a signature longer than the field")?
+            .copy_from_slice(signature);
+        Ok(ScpSignature::decode(&bytes)?)
     }
 
     /// The [`PushRelay`] of a relay reached at its `"scp-push-registration"` ID.
-    fn relay(url: &str) -> PushRelay {
-        PushRelay::direct(url).unwrap()
+    fn relay(url: &str) -> Result<PushRelay, TestError> {
+        Ok(PushRelay::direct(url)?)
     }
 
-    fn registration(key: &P256SecretKey, relay_url: &str) -> PushRegistration {
-        registration_for(key, &relay(relay_url))
-    }
-
-    fn registration_for(key: &P256SecretKey, relay: &PushRelay) -> PushRegistration {
-        let mut msg = PushRegistration {
+    fn unsigned_registration() -> Result<PushRegistration, TestError> {
+        Ok(PushRegistration {
             registrant: DID::from(REGISTRANT),
             platform: PushPlatform::Apns,
             token: vec![0xA1, 0xB2, 0xC3],
             routing_ids: vec![[0x11; 32], [0x22; 32]],
             timestamp: 1_700_000_000,
-            signature: [0; 64],
-        };
-        msg.signature = sign(key, &push_registration_signing_bytes(&msg, relay).unwrap());
-        msg
+            signature: field_of(&[])?,
+        })
     }
 
-    fn deregistration(key: &P256SecretKey, relay_url: &str) -> PushDeregistration {
-        deregistration_for(key, &relay(relay_url))
-    }
-
-    fn deregistration_for(key: &P256SecretKey, relay: &PushRelay) -> PushDeregistration {
-        let mut msg = PushDeregistration {
+    fn unsigned_deregistration() -> Result<PushDeregistration, TestError> {
+        Ok(PushDeregistration {
             registrant: DID::from(REGISTRANT),
             platform: PushPlatform::Fcm,
             token: vec![0xD4, 0xE5],
             timestamp: 1_700_000_100,
-            signature: [0; 64],
-        };
-        msg.signature = sign(
-            key,
-            &push_deregistration_signing_bytes(&msg, relay).unwrap(),
-        );
-        msg
+            signature: field_of(&[])?,
+        })
+    }
+
+    fn registration(
+        key: &CompositeSigningKey,
+        relay_url: &str,
+    ) -> Result<PushRegistration, TestError> {
+        registration_for(key, &relay(relay_url)?)
+    }
+
+    fn registration_for(
+        key: &CompositeSigningKey,
+        relay: &PushRelay,
+    ) -> Result<PushRegistration, TestError> {
+        let mut msg = unsigned_registration()?;
+        msg.signature = sign(key, &push_registration_signing_bytes(&msg, relay)?)?;
+        Ok(msg)
+    }
+
+    fn deregistration(
+        key: &CompositeSigningKey,
+        relay_url: &str,
+    ) -> Result<PushDeregistration, TestError> {
+        deregistration_for(key, &relay(relay_url)?)
+    }
+
+    fn deregistration_for(
+        key: &CompositeSigningKey,
+        relay: &PushRelay,
+    ) -> Result<PushDeregistration, TestError> {
+        let mut msg = unsigned_deregistration()?;
+        msg.signature = sign(key, &push_deregistration_signing_bytes(&msg, relay)?)?;
+        Ok(msg)
     }
 
     /// The verifier the relay holds: a trait object behind `Arc` (ADR-062).
-    fn test_verifier(key: &P256SecretKey) -> Arc<dyn PushSignatureVerifier> {
+    fn test_verifier(key: &CompositeSigningKey) -> Arc<dyn PushSignatureVerifier> {
         Arc::new(TestPushVerifier::new([(
             DID::from(REGISTRANT),
             key.public_key(),
@@ -374,22 +438,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stub_rejects_validly_signed_messages_with_5003() {
-        let key = secret(7);
-        let reg = registration(&key, RELAY);
-        let dereg = deregistration(&key, RELAY);
+    async fn stub_rejects_validly_signed_messages_with_5003() -> TestResult {
+        let key = secret("push-registrant")?;
+        let reg = registration(&key, RELAY)?;
+        let dereg = deregistration(&key, RELAY)?;
         // Control: the test verifier accepts both, so the stub's refusal is
         // not caused by a bad signature.
         let control = test_verifier(&key);
         assert!(
             control
-                .verify(PushMessage::Registration(&reg), &relay(RELAY))
+                .verify(PushMessage::Registration(&reg), &relay(RELAY)?)
                 .await
                 .is_ok()
         );
         assert!(
             control
-                .verify(PushMessage::Deregistration(&dereg), &relay(RELAY))
+                .verify(PushMessage::Deregistration(&dereg), &relay(RELAY)?)
                 .await
                 .is_ok()
         );
@@ -399,40 +463,46 @@ mod tests {
             PushMessage::Registration(&reg),
             PushMessage::Deregistration(&dereg),
         ] {
-            let err = stub.verify(message, &relay(RELAY)).await.unwrap_err();
+            let err = stub
+                .verify(message, &relay(RELAY)?)
+                .await
+                .err()
+                .ok_or("the stub accepted a message")?;
             assert_eq!(err, PushVerifyError::VerifierUnavailable);
             assert_eq!(err.wire_code(), 5003);
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn stub_rejects_malformed_and_unsigned_messages_with_verifier_unavailable() {
-        let key = secret(7);
-        let mut empty_routes = registration(&key, RELAY);
+    async fn stub_rejects_malformed_and_unsigned_messages_with_verifier_unavailable() -> TestResult
+    {
+        let key = secret("push-registrant")?;
+        let mut empty_routes = registration(&key, RELAY)?;
         empty_routes.routing_ids.clear();
-        let mut unsigned = registration(&key, RELAY);
-        unsigned.signature = [0; 64];
+        let unsigned = unsigned_registration()?;
         let stub = KelPushVerifier;
         for message in [
             PushMessage::Registration(&empty_routes),
             PushMessage::Registration(&unsigned),
         ] {
             assert_eq!(
-                stub.verify(message, &relay(RELAY)).await,
+                stub.verify(message, &relay(RELAY)?).await,
                 Err(PushVerifyError::VerifierUnavailable)
             );
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_verifier_accepts_messages_signed_by_the_supplied_key() {
-        let key = secret(7);
+    async fn test_verifier_accepts_messages_signed_by_the_supplied_key() -> TestResult {
+        let key = secret("push-registrant")?;
         let verifier = test_verifier(&key);
-        let reg = registration(&key, RELAY);
-        let dereg = deregistration(&key, RELAY);
+        let reg = registration(&key, RELAY)?;
+        let dereg = deregistration(&key, RELAY)?;
         assert_eq!(
             verifier
-                .verify(PushMessage::Registration(&reg), &relay(RELAY))
+                .verify(PushMessage::Registration(&reg), &relay(RELAY)?)
                 .await,
             Ok(DID::from(REGISTRANT))
         );
@@ -441,31 +511,122 @@ mod tests {
             verifier
                 .verify(
                     PushMessage::Deregistration(&dereg),
-                    &relay("WSS://Relay.Example:443/")
+                    &relay("WSS://Relay.Example:443/")?
                 )
                 .await,
             Ok(DID::from(REGISTRANT))
         );
+        Ok(())
+    }
+
+    /// PQ-014 criterion 1's three refusals, for both push families: a
+    /// signature over the SHA-256 of the preimage, one made under another
+    /// context string, and one whose P-384 part alone verifies
+    /// (`09-security-model.md` §9.5, "Composite signature").
+    #[tokio::test]
+    async fn test_verifier_refuses_a_signature_over_the_preimage_digest() -> TestResult {
+        let key = secret("push-registrant")?;
+        let verifier = test_verifier(&key);
+        let held = relay(RELAY)?;
+        let mut reg = unsigned_registration()?;
+        let digest = Sha256::digest(push_registration_signing_bytes(&reg, &held)?);
+        reg.signature = sign(&key, &digest)?;
+        let mut dereg = unsigned_deregistration()?;
+        let digest = Sha256::digest(push_deregistration_signing_bytes(&dereg, &held)?);
+        dereg.signature = sign(&key, &digest)?;
+        for message in [
+            PushMessage::Registration(&reg),
+            PushMessage::Deregistration(&dereg),
+        ] {
+            assert_eq!(
+                verifier.verify(message, &held).await,
+                Err(PushVerifyError::SignatureInvalid)
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_verifier_rejects_a_signature_made_for_another_relay_url() {
-        let key = secret(7);
+    async fn test_verifier_refuses_a_signature_under_another_context() -> TestResult {
+        let key = secret("push-registrant")?;
         let verifier = test_verifier(&key);
-        let reg = registration(&key, OTHER_RELAY);
-        let dereg = deregistration(&key, OTHER_RELAY);
+        let held = relay(RELAY)?;
+        for context in [
+            SignatureContext::Root,
+            SignatureContext::Host,
+            SignatureContext::Participation,
+        ] {
+            let mut reg = unsigned_registration()?;
+            reg.signature = ScpSignature::from_composite(
+                &key.sign(&push_registration_signing_bytes(&reg, &held)?, context)?,
+            )?;
+            let mut dereg = unsigned_deregistration()?;
+            dereg.signature = ScpSignature::from_composite(
+                &key.sign(&push_deregistration_signing_bytes(&dereg, &held)?, context)?,
+            )?;
+            for message in [
+                PushMessage::Registration(&reg),
+                PushMessage::Deregistration(&dereg),
+            ] {
+                assert_eq!(
+                    verifier.verify(message, &held).await,
+                    Err(PushVerifyError::SignatureInvalid),
+                    "{context:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_verifier_refuses_a_signature_whose_p384_part_alone_verifies() -> TestResult {
+        let key = secret("push-registrant")?;
+        let verifier = test_verifier(&key);
+        let held = relay(RELAY)?;
+        // The ML-DSA-87 part of a signature over another message, then the
+        // P-384 part of the genuine signature over this preimage.
+        let splice = |preimage: &[u8]| -> Result<ScpSignature, TestError> {
+            let genuine = key.sign(preimage, SignatureContext::Active)?;
+            let other = key.sign(b"another message", SignatureContext::Active)?;
+            let mut spliced = other.as_bytes()[..MLDSA87_SIGNATURE_LEN].to_vec();
+            spliced.extend_from_slice(&genuine.as_bytes()[MLDSA87_SIGNATURE_LEN..]);
+            field_of(&spliced)
+        };
+        let mut reg = unsigned_registration()?;
+        reg.signature = splice(&push_registration_signing_bytes(&reg, &held)?)?;
+        let mut dereg = unsigned_deregistration()?;
+        dereg.signature = splice(&push_deregistration_signing_bytes(&dereg, &held)?)?;
+        for message in [
+            PushMessage::Registration(&reg),
+            PushMessage::Deregistration(&dereg),
+        ] {
+            assert_eq!(
+                verifier.verify(message, &held).await,
+                Err(PushVerifyError::SignatureInvalid)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_verifier_rejects_a_signature_made_for_another_relay_url() -> TestResult {
+        let key = secret("push-registrant")?;
+        let verifier = test_verifier(&key);
+        let reg = registration(&key, OTHER_RELAY)?;
+        let dereg = deregistration(&key, OTHER_RELAY)?;
         assert_eq!(
             verifier
-                .verify(PushMessage::Registration(&reg), &relay(RELAY))
+                .verify(PushMessage::Registration(&reg), &relay(RELAY)?)
                 .await,
             Err(PushVerifyError::SignatureInvalid)
         );
         assert_eq!(
             verifier
-                .verify(PushMessage::Deregistration(&dereg), &relay(RELAY))
+                .verify(PushMessage::Deregistration(&dereg), &relay(RELAY)?)
                 .await,
             Err(PushVerifyError::SignatureInvalid)
         );
+        Ok(())
     }
 
     /// §10.7.1 step 3: the relay rebuilds the preimage with the target of the
@@ -474,22 +635,22 @@ mod tests {
     /// the bridge URL with no target, and a sentinel-signed message fails at a
     /// tier 3 entry.
     #[tokio::test]
-    async fn test_verifier_binds_the_bridge_target() {
+    async fn test_verifier_binds_the_bridge_target() -> TestResult {
         const BRIDGE: &str = "wss://bridge.example.com/scp/v1";
-        let key = secret(7);
+        let key = secret("push-registrant")?;
         let verifier = test_verifier(&key);
-        let entry = |t: u8| {
-            PushRelay::from(&RelayService::bridge(
-                BridgeEndpoint::new(BRIDGE).unwrap(),
-                BridgeTarget::new([t; 32]).unwrap(),
-            ))
+        let entry = |t: u8| -> Result<PushRelay, TestError> {
+            Ok(PushRelay::from(&RelayService::bridge(
+                BridgeEndpoint::new(BRIDGE)?,
+                BridgeTarget::new([t; 32])?,
+            )))
         };
-        let held_a = entry(0xA1);
-        let held_b = entry(0xB2);
-        let held_none = relay(BRIDGE);
+        let held_a = entry(0xA1)?;
+        let held_b = entry(0xB2)?;
+        let held_none = relay(BRIDGE)?;
 
-        let reg = registration_for(&key, &held_a);
-        let dereg = deregistration_for(&key, &held_a);
+        let reg = registration_for(&key, &held_a)?;
+        let dereg = deregistration_for(&key, &held_a)?;
         for message in [
             PushMessage::Registration(&reg),
             PushMessage::Deregistration(&dereg),
@@ -507,8 +668,8 @@ mod tests {
             }
         }
 
-        let reg = registration_for(&key, &held_none);
-        let dereg = deregistration_for(&key, &held_none);
+        let reg = registration_for(&key, &held_none)?;
+        let dereg = deregistration_for(&key, &held_none)?;
         for message in [
             PushMessage::Registration(&reg),
             PushMessage::Deregistration(&dereg),
@@ -522,32 +683,41 @@ mod tests {
                 Err(PushVerifyError::SignatureInvalid)
             );
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_verifier_rejects_each_tampered_field() {
-        let key = secret(7);
+    async fn test_verifier_rejects_each_tampered_field() -> TestResult {
+        let key = secret("push-registrant")?;
         let verifier = test_verifier(&key);
-        let signed = registration(&key, RELAY);
-        let tampers: [fn(&mut PushRegistration); 5] = [
+        let signed = registration(&key, RELAY)?;
+        let tampers: [fn(&mut PushRegistration); 4] = [
             |m| m.platform = PushPlatform::Fcm,
             |m| m.token.push(0x00),
             |m| m.routing_ids[1][0] ^= 1,
             |m| m.timestamp += 1,
-            |m| m.signature[10] ^= 1,
         ];
-        for tamper in tampers {
-            let mut msg = signed.clone();
-            tamper(&mut msg);
+        let mut flipped_signature = signed.clone();
+        flipped_signature.signature = flipped(&signed.signature, 10)?;
+        let mut cases: Vec<PushRegistration> = tampers
+            .iter()
+            .map(|tamper| {
+                let mut msg = signed.clone();
+                tamper(&mut msg);
+                msg
+            })
+            .collect();
+        cases.push(flipped_signature);
+        for msg in &cases {
             assert_eq!(
                 verifier
-                    .verify(PushMessage::Registration(&msg), &relay(RELAY))
+                    .verify(PushMessage::Registration(msg), &relay(RELAY)?)
                     .await,
                 Err(PushVerifyError::SignatureInvalid)
             );
         }
 
-        let signed = deregistration(&key, RELAY);
+        let signed = deregistration(&key, RELAY)?;
         let tampers: [fn(&mut PushDeregistration); 3] = [
             |m| m.platform = PushPlatform::Apns,
             |m| m.token[0] ^= 1,
@@ -558,22 +728,23 @@ mod tests {
             tamper(&mut msg);
             assert_eq!(
                 verifier
-                    .verify(PushMessage::Deregistration(&msg), &relay(RELAY))
+                    .verify(PushMessage::Deregistration(&msg), &relay(RELAY)?)
                     .await,
                 Err(PushVerifyError::SignatureInvalid)
             );
         }
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_verifier_rejects_a_message_signed_by_another_key() {
-        let verifier = test_verifier(&secret(7));
-        let wrong = secret(9);
+    async fn test_verifier_rejects_a_message_signed_by_another_key() -> TestResult {
+        let verifier = test_verifier(&secret("push-registrant")?);
+        let wrong = secret("push-another-key")?;
         assert_eq!(
             verifier
                 .verify(
-                    PushMessage::Registration(&registration(&wrong, RELAY)),
-                    &relay(RELAY)
+                    PushMessage::Registration(&registration(&wrong, RELAY)?),
+                    &relay(RELAY)?
                 )
                 .await,
             Err(PushVerifyError::SignatureInvalid)
@@ -581,103 +752,73 @@ mod tests {
         assert_eq!(
             verifier
                 .verify(
-                    PushMessage::Deregistration(&deregistration(&wrong, RELAY)),
-                    &relay(RELAY)
+                    PushMessage::Deregistration(&deregistration(&wrong, RELAY)?),
+                    &relay(RELAY)?
                 )
                 .await,
             Err(PushVerifyError::SignatureInvalid)
         );
+        Ok(())
     }
 
+    /// A field that carries no signature, `len` 0 and only filling, decodes
+    /// and is refused at verification.
     #[tokio::test]
-    async fn test_verifier_rejects_an_unchecked_or_high_s_signature() {
-        let key = secret(7);
+    async fn test_verifier_rejects_an_empty_signature() -> TestResult {
+        let key = secret("push-registrant")?;
         let verifier = test_verifier(&key);
-        let mut msg = registration(&key, RELAY);
-        msg.signature = [0; 64];
         assert_eq!(
             verifier
-                .verify(PushMessage::Registration(&msg), &relay(RELAY))
+                .verify(
+                    PushMessage::Registration(&unsigned_registration()?),
+                    &relay(RELAY)?
+                )
                 .await,
             Err(PushVerifyError::SignatureInvalid)
         );
-
-        // The high-s twin (r, n - s) of a valid signature verifies under plain
-        // ECDSA; §9.5 requires the verifier to reject it.
-        let msg = registration(&key, RELAY);
-        let mut high = msg.clone();
-        high.signature = high_s_twin(&msg.signature);
-        assert_ne!(high.signature, msg.signature);
-        let digest: [u8; 32] =
-            Sha256::digest(push_registration_signing_bytes(&high, &relay(RELAY)).unwrap()).into();
-        assert!(
-            verify_prehash_lenient(&key.public_key(), &digest, &high.signature).is_ok(),
-            "the twin must be a valid high-s signature for the test to mean anything"
-        );
-        assert_eq!(
-            verifier
-                .verify(PushMessage::Registration(&high), &relay(RELAY))
-                .await,
-            Err(PushVerifyError::SignatureInvalid)
-        );
-    }
-
-    /// Returns `(r, n - s)` for a low-s signature `(r, s)`.
-    fn high_s_twin(sig: &[u8; 64]) -> [u8; 64] {
-        // The P-256 group order n, big-endian.
-        const N: [u8; 32] = [
-            0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-            0xFF, 0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2,
-            0xFC, 0x63, 0x25, 0x51,
-        ];
-        let mut out = *sig;
-        let mut borrow = 0i16;
-        for i in (0..32).rev() {
-            let diff = i16::from(N[i]) - i16::from(sig[32 + i]) - borrow;
-            borrow = i16::from(diff < 0);
-            out[32 + i] = u8::try_from(diff.rem_euclid(256)).unwrap();
-        }
-        out
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_verifier_rejects_an_unknown_registrant_as_unresolvable() {
-        let key = secret(7);
+    async fn test_verifier_rejects_an_unknown_registrant_as_unresolvable() -> TestResult {
+        let key = secret("push-registrant")?;
         let verifier =
             TestPushVerifier::new([(DID::from("did:dht:someone-else"), key.public_key())]);
         assert_eq!(
             verifier
                 .verify(
-                    PushMessage::Registration(&registration(&key, RELAY)),
-                    &relay(RELAY)
+                    PushMessage::Registration(&registration(&key, RELAY)?),
+                    &relay(RELAY)?
                 )
                 .await,
             Err(PushVerifyError::IdentifierUnresolvable)
         );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn test_verifier_rejects_malformed_messages_before_any_key_lookup() {
-        let key = secret(7);
+    async fn test_verifier_rejects_malformed_messages_before_any_key_lookup() -> TestResult {
+        let key = secret("push-registrant")?;
         let verifier = test_verifier(&key);
-        let mut msg = registration(&key, RELAY);
+        let mut msg = registration(&key, RELAY)?;
         msg.routing_ids.clear();
         assert_eq!(
             verifier
-                .verify(PushMessage::Registration(&msg), &relay(RELAY))
+                .verify(PushMessage::Registration(&msg), &relay(RELAY)?)
                 .await,
             Err(PushVerifyError::Malformed(
                 PushMessageError::EmptyRoutingIds
             ))
         );
-        let mut msg = deregistration(&key, RELAY);
+        let mut msg = deregistration(&key, RELAY)?;
         msg.token.clear();
         assert_eq!(
             verifier
-                .verify(PushMessage::Deregistration(&msg), &relay(RELAY))
+                .verify(PushMessage::Deregistration(&msg), &relay(RELAY)?)
                 .await,
             Err(PushVerifyError::Malformed(PushMessageError::EmptyToken))
         );
+        Ok(())
     }
 
     #[test]

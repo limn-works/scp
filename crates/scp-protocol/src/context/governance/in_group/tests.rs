@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use scp_crypto::composite::{CompositeSigningKey, MIN_SIGNATURE_LEN};
-use scp_crypto::p256::P256SecretKey;
 use scp_did::{Identifier, SigningKeyId};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -42,9 +41,14 @@ fn did(n: u8) -> DID {
     DID::from(id(n).to_string())
 }
 
-/// The MLS leaf key `n`: the scalar `[n; 32]`.
-fn leaf(n: u8) -> TestResult<P256SecretKey> {
-    Ok(P256SecretKey::from_scalar_bytes(&[n; 32])?)
+/// Member `n`'s attested `active_key`: the composite key of the seed
+/// `[n; 32]` with its last byte flipped, so it differs from leaf key `n`.
+fn active_key(n: u8) -> TestResult<scp_crypto::composite::CompositePublicKey> {
+    let mut seed = Zeroizing::new([n; 32]);
+    seed[31] ^= 0xFF;
+    Ok(scp_crypto::seed::CompositeSeed::from_bytes(&seed)?
+        .signing_key()?
+        .public_key())
 }
 
 /// Leaf key `n`'s composite signing key, from the seed `[n; 32]`.
@@ -96,7 +100,7 @@ fn entry(member: u8, status: LeafStatus) -> TestResult<LeafMapEntry> {
 fn entry_keyed(member: u8, tree_key: u8, status: LeafStatus) -> TestResult<LeafMapEntry> {
     Ok(LeafMapEntry {
         identifier: id(member),
-        active_key: leaf(member)?.public_key().to_compressed(),
+        active_key: active_key(member)?,
         signature_key: Box::new(signature_key(tree_key)?),
         status,
         closed: false,

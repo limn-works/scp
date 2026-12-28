@@ -1447,7 +1447,7 @@ mod tests {
         let c = scp_protocol::context::params::VECTOR_111_C
             .as_bytes()
             .to_vec();
-        assert_eq!(c.len(), 2270);
+        assert_eq!(c.len(), 2206);
         let mut snapshot = make_context_snapshot();
         snapshot.context_params =
             scp_protocol::context::GenesisParams::from_wire(c.clone()).unwrap();

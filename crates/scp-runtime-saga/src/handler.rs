@@ -6347,7 +6347,7 @@ mod tests {
                 vec![],
             )
             .await;
-            let cid = scp_protocol::crypto::ucan::revoke::compute_revocation_cid(&token.encoded);
+            let cid = scp_protocol::crypto::ucan::revoke::ucan_identifier(&token.encoded);
             let (mut cell, req) = caveated_target(ctx_byte, &creator_did, token, now_ms).await;
             let (tx, rx) = oneshot::channel();
             let _ = prepare_b_streaming(
@@ -6402,7 +6402,7 @@ mod tests {
             vec![],
         )
         .await;
-        let cid = scp_protocol::crypto::ucan::revoke::compute_revocation_cid(&token.encoded);
+        let cid = scp_protocol::crypto::ucan::revoke::ucan_identifier(&token.encoded);
         let (mut cell, req) = caveated_target(0x65, &creator_did, token, now_ms).await;
 
         let (tx, rx) = oneshot::channel();
@@ -6593,8 +6593,7 @@ mod tests {
             vec![],
         )
         .await;
-        let parent_cid =
-            scp_protocol::crypto::ucan::revoke::compute_revocation_cid(&parent.encoded);
+        let parent_cid = scp_protocol::crypto::ucan::revoke::ucan_identifier(&parent.encoded);
         let child = caveated_outlet_ucan(
             0x67,
             &delegator_did,

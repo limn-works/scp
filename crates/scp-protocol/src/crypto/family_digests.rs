@@ -1,15 +1,15 @@
 //! The §9.5.2 preimage builders of the families whose signers and verifiers
 //! sit in another crate (`09-security-model.md` §9.5.1, §9.18.2; SCP-407).
 //!
-//! [`PreimageDigest`] has no constructor outside this crate that takes a
+//! [`SignedPreimage`] has no constructor outside this crate that takes a
 //! domain or raw fields, so a custody signer that takes one signs only a
 //! registered separator's preimage. Each builder here takes its family's
 //! typed fields and writes that family's separator.
 
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_did::SigningKeyId;
 
-use crate::crypto::canonical::{CanonicalError, CanonicalField, PreimageDigest};
-use crate::crypto::hpke::p256::P256Point;
+use crate::crypto::canonical::{CanonicalError, CanonicalField, SignedPreimage};
 use crate::economy::types::CurrencyCode;
 use crate::identity::scpid::SCPID_DOMAIN_SEPARATOR;
 
@@ -37,7 +37,7 @@ pub struct PaymentReceiptFields<'a> {
     pub timestamp: u64,
 }
 
-/// The `"SCP-RECEIPT-V1:"` digest of `fields` (§19.15.5); an absent
+/// The `"SCP-RECEIPT-V1:"` preimage of `fields` (§19.15.5); an absent
 /// `context_id` takes the length-prefixed sentinel of §9.5.1.
 ///
 /// # Errors
@@ -45,8 +45,8 @@ pub struct PaymentReceiptFields<'a> {
 /// [`CanonicalError::FieldTooLarge`] when a field exceeds its length prefix.
 pub fn payment_receipt_digest(
     fields: &PaymentReceiptFields<'_>,
-) -> Result<PreimageDigest, CanonicalError> {
-    PreimageDigest::canonical(
+) -> Result<SignedPreimage, CanonicalError> {
+    SignedPreimage::canonical(
         "SCP-RECEIPT-V1:",
         &[
             CanonicalField::Fixed32(fields.receipt_id),
@@ -72,22 +72,22 @@ pub struct AccessKeyRequestFields<'a> {
     pub requester_did: &'a str,
     /// The request's timestamp.
     pub timestamp: u64,
-    /// The requester's 65-byte DHKEM(P-256) wrapping key, written with no
-    /// prefix.
-    pub wrapping_pubkey: &'a P256Point,
+    /// The requester's 1,665-byte MLKEM1024-P384 wrapping key (§9.5), written
+    /// with no prefix.
+    pub wrapping_pubkey: &'a MlKem1024P384PublicKey,
     /// The request's 16-byte nonce, written with no prefix.
     pub nonce: &'a [u8; 16],
 }
 
-/// The `"SCP-ACCESS-KEY-REQUEST-V1:"` digest of `fields` (§9.5.2).
+/// The `"SCP-ACCESS-KEY-REQUEST-V1:"` preimage of `fields` (§9.5.2).
 ///
 /// # Errors
 ///
 /// [`CanonicalError::FieldTooLarge`] when a field exceeds its length prefix.
 pub fn access_key_request_digest(
     fields: &AccessKeyRequestFields<'_>,
-) -> Result<PreimageDigest, CanonicalError> {
-    PreimageDigest::canonical(
+) -> Result<SignedPreimage, CanonicalError> {
+    SignedPreimage::canonical(
         "SCP-ACCESS-KEY-REQUEST-V1:",
         &[
             CanonicalField::VarBytes(fields.context_id.as_bytes()),
@@ -115,15 +115,15 @@ pub struct ScpIdResponseFields<'a> {
     pub signed_at: u64,
 }
 
-/// The `"SCP-DID-AUTH-V1:"` digest of `fields` (§3.11.3).
+/// The `"SCP-DID-AUTH-V1:"` preimage of `fields` (§3.11.3).
 ///
 /// # Errors
 ///
 /// [`CanonicalError::FieldTooLarge`] when a field exceeds its length prefix.
 pub fn scpid_response_digest(
     fields: &ScpIdResponseFields<'_>,
-) -> Result<PreimageDigest, CanonicalError> {
-    PreimageDigest::canonical(
+) -> Result<SignedPreimage, CanonicalError> {
+    SignedPreimage::canonical(
         SCPID_DOMAIN_SEPARATOR,
         &[
             CanonicalField::VarBytes(fields.did.as_bytes()),

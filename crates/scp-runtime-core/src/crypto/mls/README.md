@@ -36,8 +36,8 @@ inject test doubles:
   per-context crypto state — a `DashMap` of per-context MLS state and a
   `DashMap` of broadcast sender keys — and delegates every raw MLS primitive to
   one injected trait object, `mls_backend: Arc<dyn MlsBackend>` (`backend.rs`).
-  HPKE is a direct call to `scp_protocol::crypto::hpke::p256`. Each identity's
-  DHKEM(P-256) wrapping keypair is owned by the supervisor's per-DID map, not
+  HPKE is a direct call to `scp_protocol::crypto::hpke::mlkem1024p384`. Each
+  identity's MLKEM1024-P384 wrapping keypair is owned by the supervisor's per-DID map, not
   by the provider (spec 09 §9.16.1).
   Build the production provider with `NodeMlsFactory::new(local_did, clock)`
   — `clock` is an `Arc<dyn scp_clock::Clock>` (e.g. `Arc::new(scp_clock::SystemClock)`)
@@ -93,7 +93,7 @@ through the backend traits above.
 - **`scp_mls::epoch_grace`** — `EpochGraceStore`. When a Commit advances the
   epoch, old-epoch key material is retained briefly so in-flight messages
   under the prior epoch still decrypt.
-- **`scp_mls::wrapping_extension`** — the 65-byte DHKEM(P-256) **wrapping key** each member
+- **`scp_mls::wrapping_extension`** — the 1,665-byte MLKEM1024-P384 **wrapping key** each member
   publishes in its `LeafNode` `scp_wrapping_key` extension (§9.16.1).
 - **Sender keys** (`crypto/sender_keys/`, sibling runtime module) — per-author
   AES-256-GCM keys distributed via HPKE using each member's published wrapping

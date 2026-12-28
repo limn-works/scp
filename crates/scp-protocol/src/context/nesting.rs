@@ -200,8 +200,8 @@ pub struct ChildCreationProposal {
     /// Unix milliseconds: `created_at` plus the timeout.
     pub expires_at: u64,
     /// The governance approval signature under the admin's `#active` key,
-    /// a raw `r ‖ s` P-256 signature.
-    pub approval_signature: [u8; 64],
+    /// a 4,732-byte signature field (`09-security-model.md` §9.5).
+    pub approval_signature: scp_crypto::signature_field::ScpSignature,
 }
 
 // ---------------------------------------------------------------------------
@@ -1687,7 +1687,11 @@ mod tests {
     /// with no rest pattern, so a ninth field, such as `child_params`, does
     /// not compile here.
     #[test]
-    fn child_creation_proposal_fields_are_the_spec_fields() {
+    fn child_creation_proposal_fields_are_the_spec_fields() -> crate::test_kel::TestResult {
+        let expected_signature = scp_crypto::signature_field::ScpSignature::from_composite(
+            &crate::test_kel::key(0x09)?.sign(b"approval", scp_crypto::SignatureContext::Active)?,
+        )?;
+        let approval_signature = expected_signature.clone();
         let proposal = ChildCreationProposal {
             proposal_id: uuid::Uuid::nil(),
             match_hash: [7; 32],
@@ -1696,7 +1700,7 @@ mod tests {
             parent_context_id: "A".to_owned(),
             created_at: 1_000,
             expires_at: 2_000,
-            approval_signature: [9; 64],
+            approval_signature,
         };
         let ChildCreationProposal {
             proposal_id,
@@ -1714,6 +1718,7 @@ mod tests {
         assert_eq!(proposer_did, Identifier::from_bytes([1; 32]));
         assert_eq!(parent_context_id, "A");
         assert_eq!((created_at, expires_at), (1_000, 2_000));
-        assert_eq!(approval_signature, [9; 64]);
+        assert_eq!(approval_signature, expected_signature);
+        Ok(())
     }
 }

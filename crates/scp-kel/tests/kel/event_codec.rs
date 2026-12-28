@@ -1,40 +1,40 @@
 //! `decode_event` (`09-security-model.md` §9.7.4.2, the check order;
 //! §9.10.12) and the encoded-length ceiling (§9.18.17 `MAX_EVENT_BYTES`):
-//! one test per stage outcome, the spec 25 round trips with their decoded
-//! values, the walk and the form-list check at every group and position of
-//! Vector 54's layout, the received preimage's identifier and inception
-//! zero checks, `MAX_EVENT_BYTES` at step 4, and every unit of the fuzz
-//! seed corpus. Each negative test mutates one byte or one length of a spec
-//! 25 event unit. Every expected identifier, key and digest is a §25
-//! constant or a SHA-256 this file computes, never a value scp-kel returns.
+//! one test per stage outcome, round trips of each event kind with their
+//! decoded values, the walk and the algorithm-list check at every group and
+//! position of a two-signer `RootRecovery`, the received preimage's
+//! identifier and inception zero checks, `MAX_EVENT_BYTES` at step 4, and
+//! every unit of the fuzz seed corpus.
+//! Each negative test mutates one byte or one length of an event unit the
+//! harness builds on F1 (`chain_support::f1`). Every expected identifier,
+//! key and digest is one the harness computes with `sha2`, never a value
+//! scp-kel returns.
+//!
+//! The walk reads each indexed signature's length and §9.5's composite
+//! field rules and verifies nothing, so every unit here but F1's signed
+//! inception and `KeyState` carries filler signatures, and no test signs
+//! with SLH-DSA.
 
 use std::path::{Path, PathBuf};
 
+use scp_crypto::key_id::SigningAlgorithm;
+use scp_crypto::signature_field::SignatureFieldError as CompositeFieldError;
 use scp_did::KeyCondition;
 use scp_kel::constants::MAX_EVENT_BYTES;
 use scp_kel::{
-    BodyError, Continuation, DecodeError, EncodeError, EventKind, EventPreimage, EventUnit,
-    FormListLength, HeaderDiscriminator, HeaderError, HeaderField, InceptionHeaderDefect,
-    IndexedSignaturePart, IndexedSignatureReadError, SignatureFieldError, SignatureForm,
-    SignerGroup, SignerGroupRole, SignerList, StandingRootDeclaration, decode_event,
+    AlgorithmListLength, AlgorithmNotAdmitted, BodyError, Continuation, DecodeError, EncodeError,
+    EventKind, EventPreimage, EventUnit, HeaderDiscriminator, HeaderError, HeaderField,
+    InceptionHeaderDefect, IndexedSignatureReadError, InstalledKey, SignatureFieldError,
+    SignerGroupRole, SignerList, StandingRootDeclaration, StandingRootSigning, decode_event,
     decode_preimage, encode_preimage,
 };
-use sha2::{Digest, Sha256};
 
-use crate::fixtures::{
-    SEPARATOR_LEN, TestResult, V41_DIGEST, V41_IDENTIFIER, V41_PREIMAGE, V41_ROOT, V41_SIGNATURE,
-    V42_AUTHENTICATOR_DATA, V42_CLIENT_DATA_JSON_HEX, V42_DIGEST, V42_IDENTIFIER,
-    V42_INDEXED_SIGNATURE, V42_PREIMAGE, V47A_POINT, V47B_POINT, V50_DIGEST, V50_PREIMAGE,
-    V50_SIGNATURE, V51_DIGEST, V51_INCEPTION_DIGEST, V51_INCEPTION_PREIMAGE,
-    V51_INCEPTION_SIGNATURE, V51_PREIMAGE, V51_SIGNATURE, V53_DIGEST, V53_PREIMAGE,
-    V53_SIGNATURE_FIELD, V54_DIGEST, V54_PREIMAGE, V54_SIGNATURE_FIELD, V55_DIGEST, V55_PREIMAGE,
-    V55_SIGNATURE_FIELD, V68_DIGEST, V68_PREIMAGE, V68_REVEAL_SIGNATURE, V68_ROOT_SIGNATURE,
-    V69_DIGEST, V69_PREIMAGE, V69_ROOT_SIGNATURE, array, assert_event_round_trip, bytes,
-    event_unit, fields, identifier, read_unit, v41_inception, v50_key_state, v51_inception,
-    v51_key_state, v68_rollover, v69_key_state,
+use crate::chain_support::{
+    COMPOSITE_KEY_LEN, Error, Fixture, Recovery, Wire, digest_of, f1, f2, fixes, group,
+    identifier_of, key_state_on, reveal_group, rollover_on, root_group, rotated, sign_on,
+    signature_field_at, signed, signed_of, unit, unit_of,
 };
-
-type Error = Box<dyn std::error::Error>;
+use crate::fixtures::{SEPARATOR_LEN, TestResult, assert_event_round_trip, read_unit};
 
 /// The 4-byte preimage length prefix that opens every event unit.
 const PREFIX: usize = 4;
@@ -48,42 +48,23 @@ const PREDECESSOR: usize = 41;
 const STANDING_ROOT: usize = 73;
 /// The first signer group's index count, field 6.
 const FIRST_INDEX_COUNT: usize = 74;
-/// A one-group event's form count and form: after its index count and one
-/// index (Vectors 41 and 50).
-const ONE_GROUP_FORM_COUNT: usize = 79;
-const V41_FORM: usize = 83;
-/// Vector 41's first key entry's role byte, in field 10: the entry starts
-/// at 137 and its 33-byte key precedes the role.
-const V41_ENTRY_0_ROLE: usize = 137 + 33;
-/// The ceilings §9.18.17 reserves for one indexed signature of each form.
-const RAW_CEILING: usize = 64;
-const ASSERTION_CEILING: usize = 840;
-
-// Spec 25 values Vectors 53 to 55 print that no shared fixture names.
-/// Vector 53's next commitment.
-const V53_NEXT_COMMITMENT: &str =
-    "bf945a74e57e4b861cdba9a78df32004adc443e983e957b9aa9749ade24be4bd";
-/// Vector 54's installed K′ member, its `#active` key and next commitment.
-const V54_ROOT: &str = "034c3e84e8da62f05b0a280d5a0426e24bde13c6fa023c567333bece3bc1497c53";
-const V54_ACTIVE: &str = "026188be77992cb98024f995da162f844f534e4a7f8fca8dc7b1d0cb4b54ce4c64";
-const V54_NEXT_COMMITMENT: &str =
-    "41def207e7438655edf2766aa2fe0c96ef5f898233fb5ba16c56a3f7765aa8bd";
-/// Vector 55's installed K′ member, its `#active` key and next commitment.
-const V55_ROOT: &str = "026bf1355bb40ab86b1f3d2e776e08da67e754a5dfeeb706b67d7483d09451c4ce";
-const V55_ACTIVE: &str = "03b7fe460356f0d94ff2bb085ed16157ae327b7769f2823ca829077110f05fb4a5";
-const V55_NEXT_COMMITMENT: &str =
-    "cb05862aec3a89bd73c5e2d10a61d6483d945c72036bdf62dd880a9ff7d4d6f0";
-
-/// The repository root, two levels above this crate's manifest. A path outside
-/// this crate is formed only as `workspace_root().join` of a literal, the form
-/// scripts/tests/ci-gate/ci_gate_selftest.py reads to route a change to it here.
-fn workspace_root() -> Result<PathBuf, Error> {
-    Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .ok_or("scp-kel sits at crates/scp-kel")?
-        .to_path_buf())
-}
+/// A one-group event's algorithm count and algorithm: after its index count
+/// and one index (an `Inception` or a `KeyState`).
+const ONE_GROUP_ALGORITHM_COUNT: usize = 79;
+const ONE_GROUP_ALGORITHM: usize = 83;
+/// A two-group event's second algorithm list's one algorithm: field 6's two
+/// lists of 4 + 1 bytes, then the first algorithm list's count and entry,
+/// then the second's count (a `CommitmentRollover`).
+const ROLLOVER_REVEAL_ALGORITHM: usize = 88;
+/// F1's inception's first key entry's role byte, in field 10: field 9 holds
+/// one 32-byte member and the entries start at 136, and the 32-byte
+/// `key_id` precedes the role.
+const ENTRY_0_ROLE: usize = 136 + 32;
+/// The bytes §9.18.17 gives one indexed signature of each algorithm.
+const COMPOSITE_SIGNATURE_LEN: usize = 4732;
+const SLH_DSA_SIGNATURE_LEN: usize = 16_224;
+/// The largest `len` §9.5 admits in a composite signature field.
+const MAX_COMPOSITE_LEN: u16 = 4730;
 
 fn max_event_bytes() -> Result<usize, Error> {
     Ok(usize::try_from(MAX_EVENT_BYTES)?)
@@ -94,36 +75,54 @@ fn len64(len: usize) -> Result<u64, Error> {
     Ok(u64::try_from(len)?)
 }
 
-/// `SHA-256("SCP-KEL-ID-V1:" ‖ raw)`, computed here.
-fn expected_raw_identifier(raw: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"SCP-KEL-ID-V1:");
-    hasher.update(raw);
-    hasher.finalize().into()
+/// The signature length of `algorithm`, from §9.18.17.
+const fn signature_bytes(algorithm: SigningAlgorithm) -> usize {
+    match algorithm {
+        SigningAlgorithm::MlDsa87EcdsaP384Sha512 => COMPOSITE_SIGNATURE_LEN,
+        SigningAlgorithm::SlhDsaSha2_192s => SLH_DSA_SIGNATURE_LEN,
+    }
 }
 
-fn v41_unit() -> Result<Vec<u8>, Error> {
-    event_unit(V41_PREIMAGE, V41_SIGNATURE)
+/// One indexed signature of `algorithm` the walk reads whole: 16,224 bytes
+/// of `tag` for SLH-DSA, and for the composite the field
+/// `BE16(4730) ‖ 4,730 bytes of tag`, whose `len` and empty fill §9.5
+/// admits.
+fn filler(algorithm: SigningAlgorithm, tag: u8) -> Vec<u8> {
+    match algorithm {
+        SigningAlgorithm::MlDsa87EcdsaP384Sha512 => {
+            let mut out = MAX_COMPOSITE_LEN.to_be_bytes().to_vec();
+            out.resize(COMPOSITE_SIGNATURE_LEN, tag);
+            out
+        }
+        SigningAlgorithm::SlhDsaSha2_192s => vec![tag; SLH_DSA_SIGNATURE_LEN],
+    }
 }
 
-fn v42_unit() -> Result<Vec<u8>, Error> {
-    event_unit(V42_PREIMAGE, V42_INDEXED_SIGNATURE)
+/// A signature field for `preimage` holding one filler signature per named
+/// index, in group order then index-list order, each with its own tag.
+fn filled_field(preimage: &EventPreimage) -> Vec<u8> {
+    let mut field = Vec::new();
+    let algorithms = preimage
+        .signer_groups
+        .iter()
+        .flat_map(|group| &group.algorithms);
+    for (tag, algorithm) in (0x10u8..).zip(algorithms) {
+        field.extend_from_slice(&filler(*algorithm, tag));
+    }
+    field
 }
 
-/// A unit over a signed preimage and a signature field.
-fn unit_of(signed: &[u8], signature_field: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut unit = u32::try_from(signed.len())?.to_be_bytes().to_vec();
-    unit.extend_from_slice(signed);
-    unit.extend_from_slice(signature_field);
-    Ok(unit)
+/// A unit over `preimage`'s harness-written fields and its filled field.
+fn filled_unit(preimage: &EventPreimage) -> Result<Vec<u8>, Error> {
+    unit_of(
+        &signed(&Wire::of(preimage).fields()),
+        &filled_field(preimage),
+    )
 }
 
 /// A unit over field bytes, behind the separator, and a signature field.
 fn unit_of_fields(field_bytes: &[u8], signature_field: &[u8]) -> Result<Vec<u8>, Error> {
-    unit_of(
-        &[b"SCP-KEL-EVENT-V1:".as_slice(), field_bytes].concat(),
-        signature_field,
-    )
+    unit_of(&signed(field_bytes), signature_field)
 }
 
 fn set(unit: &mut [u8], at: usize, value: u8) -> TestResult {
@@ -139,7 +138,7 @@ fn set_be32(unit: &mut [u8], at: usize, value: u32) -> TestResult {
 }
 
 /// Replaces the list whose count sits at `offset` in `bytes`, holding `old`
-/// elements of `element.len()` bytes, with `elements`.
+/// elements of `element_len` bytes, with `elements`.
 fn splice_list(
     bytes: &[u8],
     offset: usize,
@@ -153,6 +152,50 @@ fn splice_list(
     out.extend_from_slice(elements);
     out.extend_from_slice(bytes.get(end..).ok_or("list past the end")?);
     Ok(out)
+}
+
+/// F1's signed inception unit.
+fn inception_unit(f: &Fixture) -> Result<Vec<u8>, Error> {
+    Ok(f.base.units.first().ok_or("F1 has no inception")?.clone())
+}
+
+/// A `KeyState` after F1's inception that keeps F1's snapshot, installs no
+/// key and carries one seal.
+fn key_state(f: &Fixture) -> Result<EventPreimage, Error> {
+    let mut preimage = key_state_on(&f.ring, &f.base, f.base.snapshot.clone())?;
+    preimage.seals = vec![[5; 32]];
+    Ok(preimage)
+}
+
+/// A `CommitmentRollover` after F1's inception revealing F1's first next
+/// key and fixing its second.
+fn rollover(f: &Fixture) -> Result<EventPreimage, Error> {
+    let next = f.next.get(..1).ok_or("F1 has no next key")?;
+    let committed = f.next.get(1..).ok_or("F1 has one next key")?;
+    rollover_on(&f.ring, &f.base, &[0], next, fixes(&f.ring, committed, 1)?)
+}
+
+/// A `RootRecovery` after F1's inception under `signing`, revealing F1's
+/// first next key and installing the composite keys `k_prime` and `active`
+/// of `f`'s ring.
+fn recovery(
+    f: &Fixture,
+    signing: StandingRootSigning,
+    k_prime: [u8; 32],
+    active: [u8; 32],
+) -> Result<EventPreimage, Error> {
+    Recovery {
+        ring: &f.ring,
+        base: &f.base,
+        signing,
+        reveal: &[0],
+        revealed: f.next.get(..1).ok_or("F1 has no next key")?,
+        k_prime: &[k_prime],
+        k_threshold: 1,
+        active,
+        continuation: Continuation::Abandons,
+    }
+    .preimage()
 }
 
 /// Asserts step 1 failed.
@@ -193,213 +236,171 @@ const fn walk_error(
     }
 }
 
+const fn truncated(algorithm: SigningAlgorithm, remaining: usize) -> IndexedSignatureReadError {
+    IndexedSignatureReadError::Truncated {
+        algorithm,
+        remaining,
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Round trips: every stage succeeds on each spec 25 event.
+// Round trips: every stage succeeds on each kind of event.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn vector_41_round_trips() -> TestResult {
-    let preimage = assert_event_round_trip(V41_PREIMAGE, V41_DIGEST, V41_SIGNATURE)?;
-    assert_eq!(preimage, v41_inception(SignatureForm::Raw)?);
+fn an_inception_round_trips() -> TestResult {
+    let f = f1()?;
+    let unit = inception_unit(&f)?;
+    let signed = signed_of(&unit)?;
+    let preimage = assert_event_round_trip(&unit, signed, &digest_of(signed))?;
+    assert_eq!(preimage.kind, EventKind::Inception);
+    assert_eq!(identifier_of(signed), f.base.identifier);
+    let snapshot = preimage.key_state.as_ref().ok_or("no snapshot")?;
+    assert_eq!(snapshot, &f.base.snapshot);
+    let written: Vec<InstalledKey> = f
+        .ring
+        .installs(&[*f.roots.first().ok_or("no root")?, f.active])?
+        .iter()
+        .map(InstalledKey::from)
+        .collect();
+    assert_eq!(preimage.installed_keys, written);
     Ok(())
 }
 
+/// A `KeyState` signed by F1's root that rotates `#active` and carries one
+/// seal: field 13 carries the one key it installs.
 #[test]
-fn vector_42_round_trips_walking_the_assertion_form() -> TestResult {
-    let preimage = assert_event_round_trip(V42_PREIMAGE, V42_DIGEST, V42_INDEXED_SIGNATURE)?;
-    assert_eq!(preimage, v41_inception(SignatureForm::WebAuthnAssertion)?);
-    Ok(())
-}
-
-#[test]
-fn vector_50_round_trips() -> TestResult {
-    let preimage = assert_event_round_trip(V50_PREIMAGE, V50_DIGEST, V50_SIGNATURE)?;
-    assert_eq!(preimage, v50_key_state()?);
-    Ok(())
-}
-
-#[test]
-fn vector_51_inception_and_key_state_round_trip() -> TestResult {
-    let inception = assert_event_round_trip(
-        V51_INCEPTION_PREIMAGE,
-        V51_INCEPTION_DIGEST,
-        V51_INCEPTION_SIGNATURE,
-    )?;
-    assert_eq!(inception, v51_inception()?);
-    let key_state = assert_event_round_trip(V51_PREIMAGE, V51_DIGEST, V51_SIGNATURE)?;
-    assert_eq!(key_state, v51_key_state()?);
-    Ok(())
-}
-
-/// The values one of Vectors 53 to 55 prints for its header, its groups and
-/// its body.
-struct Layout {
-    kind: EventKind,
-    standing_root: Option<StandingRootDeclaration>,
-    roles: &'static [SignerGroupRole],
-    /// The installed K′ member, where the event installs one.
-    root: Option<&'static str>,
-    /// The snapshot's keys and conditions, in snapshot order.
-    keys: &'static [(&'static str, KeyCondition)],
-    next_commitment: &'static str,
-}
-
-/// Asserts a group-layout vector round-trips (`assert_event_round_trip`,
-/// which re-encodes the body), then compares its decoded values with the
-/// ones spec 25 prints: each is an event at sequence 1 after Vector 41,
-/// whose groups each name member 0 in the raw form, signed in the printed
-/// order, and which reveals §25.2's tertiary key and fixes one commitment
-/// with next threshold 1.
-fn assert_layout(
-    preimage_hex: &str,
-    digest_hex: &str,
-    field_hex: &str,
-    layout: &Layout,
-) -> TestResult {
-    let preimage = assert_event_round_trip(preimage_hex, digest_hex, field_hex)?;
-    let read = read_unit(&event_unit(preimage_hex, field_hex)?)?;
-    let header = read.header();
-    assert_eq!(header.kind(), layout.kind);
-    assert_eq!(header.identifier_field(), identifier(V41_IDENTIFIER)?);
-    assert_eq!(header.sequence(), 1);
-    assert_eq!(header.predecessor_digest(), &array::<32>(V41_DIGEST)?);
-    assert_eq!(header.standing_root(), layout.standing_root);
+fn a_key_state_round_trips() -> TestResult {
+    let mut f = f1()?;
+    let active = f.ring.composite("f1-active-2")?;
+    let mut preimage = key_state_on(&f.ring, &f.base, rotated(&f.base.snapshot, active))?;
+    preimage.seals = vec![[5; 32]];
+    let fields = Wire::of(&preimage).fields();
+    let unit = sign_on(&f.ring, &f.base, &preimage)?;
+    let signed = signed(&fields);
+    let decoded = assert_event_round_trip(&unit, &signed, &digest_of(&signed))?;
+    assert_eq!(decoded, preimage);
     assert_eq!(
-        header.encoded_len(),
-        len64(bytes(preimage_hex)?.len() + RAW_CEILING * layout.roles.len())?
+        decoded.installed_keys,
+        vec![InstalledKey::from(f.ring.get(&active)?.composite_key()?)]
     );
+    Ok(())
+}
 
-    let printed = bytes(field_hex)?;
+/// Asserts `preimage`, written by the harness with a filled signature
+/// field, round-trips (`assert_event_round_trip`, which re-encodes the body
+/// and the walk), decodes to `preimage`, and carries the header values an
+/// event at sequence 1 after F1's inception carries: F1's identifier and
+/// head digest, `standing_root`, the groups `roles` names in walk order, and
+/// an encoded length of the signed preimage plus each named signature's
+/// length.
+fn assert_layout(
+    f: &Fixture,
+    preimage: &EventPreimage,
+    standing_root: Option<StandingRootDeclaration>,
+    roles: &[SignerGroupRole],
+) -> TestResult {
+    let signed = signed(&Wire::of(preimage).fields());
+    let field = filled_field(preimage);
+    let unit = unit_of(&signed, &field)?;
+    let decoded = assert_event_round_trip(&unit, &signed, &digest_of(&signed))?;
+    assert_eq!(&decoded, preimage);
+
+    let read = read_unit(&unit)?;
+    let header = read.header();
+    assert_eq!(header.identifier_field(), f.base.identifier);
+    assert_eq!(header.sequence(), 1);
+    assert_eq!(header.predecessor_digest(), &f.base.head);
+    assert_eq!(header.standing_root(), standing_root);
     let walked: Vec<SignerGroupRole> = read
         .walked_groups()
         .map_err(Clone::clone)?
         .map(|group| group.role())
         .collect();
-    assert_eq!(walked, layout.roles);
-    for (group, printed) in read
-        .walked_groups()
-        .map_err(Clone::clone)?
-        .zip(printed.chunks(RAW_CEILING))
-    {
-        let [signer] = group.group().signers() else {
-            return Err("each group names one signer".into());
-        };
-        assert_eq!((signer.index(), signer.form()), (0, SignatureForm::Raw));
-        let [signature] = group.signatures() else {
-            return Err("each group carries one signature".into());
-        };
-        assert_eq!(signature.index(), 0);
-        assert_eq!(signature.signature().form(), SignatureForm::Raw);
-        assert_eq!(signature.signature().to_bytes(), printed);
-    }
-
-    assert_eq!(preimage.revealed_keys, vec![array::<33>(V47A_POINT)?]);
-    match layout.root {
-        None => assert_eq!(preimage.installed_root_set, None),
-        Some(root) => {
-            let installed = preimage.installed_root_set.as_ref().ok_or("no K′")?;
-            assert_eq!(installed.members, vec![array::<33>(root)?]);
-            assert_eq!(installed.threshold, 1);
-        }
-    }
-    let keys: Vec<([u8; 33], KeyCondition)> = preimage
-        .key_state
+    assert_eq!(walked, roles);
+    let signatures: usize = roles
         .iter()
-        .flat_map(|snapshot| &snapshot.keys)
-        .map(|entry| (entry.key, entry.condition))
-        .collect();
-    let expected: Vec<([u8; 33], KeyCondition)> = layout
-        .keys
-        .iter()
-        .map(|(key, condition)| Ok((array::<33>(key)?, *condition)))
-        .collect::<Result<_, Error>>()?;
-    assert_eq!(keys, expected);
-    assert_eq!(preimage.seals, [] as [[u8; 32]; 0]);
-    let Some(Continuation::FixesCommitment(commitment)) = &preimage.continuation else {
-        return Err("each vector fixes a commitment".into());
-    };
-    let commitments: Vec<[u8; 32]> = commitment
-        .commitments
-        .iter()
-        .map(|entry| entry.commitment)
-        .collect();
-    assert_eq!(commitments, vec![array::<32>(layout.next_commitment)?]);
-    assert_eq!(commitment.next_threshold, 1);
+        .map(|role| signature_bytes(role.admits()))
+        .sum();
+    assert_eq!(header.encoded_len(), len64(signed.len() + signatures)?);
+    assert_eq!(field.len(), signatures);
     Ok(())
 }
 
 #[test]
-fn vector_53_round_trips_with_its_printed_values() -> TestResult {
+fn a_commitment_rollover_round_trips_with_its_values() -> TestResult {
+    let f = f1()?;
+    let preimage = rollover(&f)?;
     assert_layout(
-        V53_PREIMAGE,
-        V53_DIGEST,
-        V53_SIGNATURE_FIELD,
-        &Layout {
-            kind: EventKind::CommitmentRollover,
-            standing_root: None,
-            roles: &[SignerGroupRole::Reveal, SignerGroupRole::StandingRoot],
-            root: None,
-            keys: &[],
-            next_commitment: V53_NEXT_COMMITMENT,
-        },
-    )
+        &f,
+        &preimage,
+        None,
+        &[SignerGroupRole::Reveal, SignerGroupRole::StandingRoot],
+    )?;
+    assert_eq!(
+        preimage.revealed_keys,
+        f.ring.reveals(f.next.get(..1).ok_or("no next key")?)?
+    );
+    assert_eq!(preimage.key_state, None);
+    assert_eq!(preimage.installed_keys, [] as [scp_kel::InstalledKey; 0]);
+    Ok(())
 }
 
+/// A co-signed `RootRecovery` and a lost one, each installing K′ and a new
+/// `#active` and listing F1's two keys `Superseded`.
 #[test]
-fn vector_54_round_trips_with_its_printed_values() -> TestResult {
-    assert_layout(
-        V54_PREIMAGE,
-        V54_DIGEST,
-        V54_SIGNATURE_FIELD,
-        &Layout {
-            kind: EventKind::RootRecovery,
-            standing_root: Some(StandingRootDeclaration::CoSigns),
-            roles: &[
+fn a_root_recovery_round_trips_with_its_values() -> TestResult {
+    let mut f = f1()?;
+    let k_prime = f.ring.composite("f1-k-prime")?;
+    let active = f.ring.composite("f1-active-2")?;
+    let root = *f.roots.first().ok_or("no root")?;
+    for (signing, standing_root, roles) in [
+        (
+            StandingRootSigning::CoSigns {
+                standing_root_group: root_group(&[0]),
+            },
+            StandingRootDeclaration::CoSigns,
+            &[
                 SignerGroupRole::Reveal,
                 SignerGroupRole::ReplacementRoot,
                 SignerGroupRole::StandingRoot,
-            ],
-            root: Some(V54_ROOT),
-            keys: &[
-                (V54_ROOT, KeyCondition::Current),
-                (V54_ACTIVE, KeyCondition::Current),
-                (V41_ROOT, KeyCondition::Superseded),
-                (V47B_POINT, KeyCondition::Superseded),
-            ],
-            next_commitment: V54_NEXT_COMMITMENT,
-        },
-    )
-}
-
-#[test]
-fn vector_55_round_trips_with_its_printed_values() -> TestResult {
-    assert_layout(
-        V55_PREIMAGE,
-        V55_DIGEST,
-        V55_SIGNATURE_FIELD,
-        &Layout {
-            kind: EventKind::RootRecovery,
-            standing_root: Some(StandingRootDeclaration::Lost),
-            roles: &[SignerGroupRole::Reveal, SignerGroupRole::ReplacementRoot],
-            root: Some(V55_ROOT),
-            keys: &[
-                (V55_ROOT, KeyCondition::Current),
-                (V55_ACTIVE, KeyCondition::Current),
-                (V41_ROOT, KeyCondition::Superseded),
-                (V47B_POINT, KeyCondition::Superseded),
-            ],
-            next_commitment: V55_NEXT_COMMITMENT,
-        },
-    )
-}
-
-#[test]
-fn vectors_68_and_69_round_trip() -> TestResult {
-    let reveal_then_root = format!("{V68_REVEAL_SIGNATURE}{V68_ROOT_SIGNATURE}");
-    let rollover = assert_event_round_trip(V68_PREIMAGE, V68_DIGEST, &reveal_then_root)?;
-    assert_eq!(rollover, v68_rollover()?);
-    let key_state = assert_event_round_trip(V69_PREIMAGE, V69_DIGEST, V69_ROOT_SIGNATURE)?;
-    assert_eq!(key_state, v69_key_state()?);
+            ][..],
+        ),
+        (
+            StandingRootSigning::Lost,
+            StandingRootDeclaration::Lost,
+            &[SignerGroupRole::Reveal, SignerGroupRole::ReplacementRoot][..],
+        ),
+    ] {
+        let preimage = recovery(&f, signing, k_prime, active)?;
+        assert_layout(&f, &preimage, Some(standing_root), roles)?;
+        let installed = preimage.installed_root_set.as_ref().ok_or("no K′")?;
+        assert_eq!(installed.members, vec![k_prime]);
+        assert_eq!(installed.threshold, 1);
+        let keys: Vec<([u8; 32], KeyCondition)> = preimage
+            .key_state
+            .iter()
+            .flat_map(|snapshot| &snapshot.keys)
+            .map(|entry| (entry.key_id, entry.condition))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (k_prime, KeyCondition::Current),
+                (active, KeyCondition::Current),
+                (root, KeyCondition::Superseded),
+                (f.active, KeyCondition::Superseded),
+            ]
+        );
+        assert_eq!(
+            preimage.installed_keys,
+            f.ring
+                .installs(&[k_prime, active])?
+                .iter()
+                .map(InstalledKey::from)
+                .collect::<Vec<_>>()
+        );
+    }
     Ok(())
 }
 
@@ -407,8 +408,10 @@ fn vectors_68_and_69_round_trip() -> TestResult {
 /// `consumed` ends, and the end of `value` fails step 1.
 #[test]
 fn consecutive_units_read_at_each_consumed_offset() -> TestResult {
-    let first = v41_unit()?;
-    let second = event_unit(V50_PREIMAGE, V50_SIGNATURE)?;
+    let f = f1()?;
+    let first = inception_unit(&f)?;
+    let second_preimage = key_state(&f)?;
+    let second = sign_on(&f.ring, &f.base, &second_preimage)?;
     let value = [first.as_slice(), second.as_slice()].concat();
     let unit = read_unit(&value)?;
     let consumed = unit.signature_field().map_err(Clone::clone)?.consumed();
@@ -418,7 +421,7 @@ fn consecutive_units_read_at_each_consumed_offset() -> TestResult {
     };
     assert_eq!(
         next.raw().signed_preimage(),
-        bytes(V50_PREIMAGE)?.as_slice()
+        signed(&Wire::of(&second_preimage).fields())
     );
     assert_eq!(
         next.signature_field().map_err(Clone::clone)?.consumed(),
@@ -428,18 +431,27 @@ fn consecutive_units_read_at_each_consumed_offset() -> TestResult {
     Ok(())
 }
 
+/// The repository root, two levels above this crate's manifest. A path outside
+/// this crate is formed only as `workspace_root().join` of a literal, the form
+/// scripts/tests/ci-gate/ci_gate_selftest.py reads to route a change to it here.
+fn workspace_root() -> Result<PathBuf, Error> {
+    Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .ok_or("scp-kel sits at crates/scp-kel")?
+        .to_path_buf())
+}
+
 /// The seeds `fuzz_kel_decode_event`'s corpus tracks, by file name.
-const SEEDS: [&str; 10] = [
-    "vector_41",
-    "vector_42",
-    "vector_50",
-    "vector_51_inception",
-    "vector_51_key_state",
-    "vector_53",
-    "vector_54",
-    "vector_55",
-    "vector_114",
-    "vectors_41_then_50",
+const SEEDS: [&str; 8] = [
+    "inception",
+    "key_state",
+    "key_state_hosts_and_device",
+    "commitment_rollover",
+    "abandoning_rollover",
+    "root_recovery_cosigns",
+    "root_recovery_lost",
+    "inception_then_key_state",
 ];
 
 /// Every unit of every seed of `fuzz_kel_decode_event`'s corpus decodes its
@@ -469,12 +481,12 @@ fn every_seed_corpus_unit_decodes_its_body() -> TestResult {
 
 #[test]
 fn a_prefix_running_past_value_fails_step_1() -> TestResult {
-    let unit = v41_unit()?;
+    let unit = inception_unit(&f1()?)?;
     // Three bytes hold no 4-byte prefix.
-    assert_step_1_failed(&unit[..3], 0);
+    assert_step_1_failed(unit.get(..3).ok_or("short")?, 0);
     // The prefix declares one byte more than `value` holds after it.
-    let preimage_len = bytes(V41_PREIMAGE)?.len();
-    assert_step_1_failed(&unit[..PREFIX + preimage_len - 1], 0);
+    let preimage_len = signature_field_at(&unit)? - PREFIX;
+    assert_step_1_failed(unit.get(..PREFIX + preimage_len - 1).ok_or("short")?, 0);
     // A prefix of u32::MAX.
     let mut huge = unit.clone();
     set_be32(&mut huge, 0, u32::MAX)?;
@@ -485,11 +497,12 @@ fn a_prefix_running_past_value_fails_step_1() -> TestResult {
     Ok(())
 }
 
-/// Vector 41's unit followed by one stuffed byte: `consumed` is Vector 41's
-/// unit alone, and the stuffed byte, read as the next unit, fails step 1.
+/// F1's inception unit followed by one stuffed byte: `consumed` is the
+/// inception unit alone, and the stuffed byte, read as the next unit, fails
+/// step 1.
 #[test]
 fn a_stuffed_byte_is_not_consumed_and_fails_as_the_next_unit() -> TestResult {
-    let unit = v41_unit()?;
+    let unit = inception_unit(&f1()?)?;
     let mut value = unit.clone();
     value.push(0x00);
     let read = read_unit(&value)?;
@@ -503,8 +516,9 @@ fn a_stuffed_byte_is_not_consumed_and_fails_as_the_next_unit() -> TestResult {
 
 #[test]
 fn a_flipped_separator_byte_fails_step_2() -> TestResult {
+    let inception = inception_unit(&f1()?)?;
     for at in [PREFIX, PREFIX + SEPARATOR_LEN - 1] {
-        let mut unit = v41_unit()?;
+        let mut unit = inception.clone();
         let byte = *unit.get(at).ok_or("short unit")?;
         set(&mut unit, at, byte ^ 0x01)?;
         assert_eq!(decode_event(&unit, 0), EventUnit::NoSeparator);
@@ -518,7 +532,7 @@ fn a_flipped_separator_byte_fails_step_2() -> TestResult {
 
 #[test]
 fn an_unregistered_event_type_fails_the_header() -> TestResult {
-    let mut unit = v41_unit()?;
+    let mut unit = inception_unit(&f1()?)?;
     set(&mut unit, FIELDS + KIND, 0x05)?;
     assert_header_failed(
         &unit,
@@ -531,7 +545,7 @@ fn an_unregistered_event_type_fails_the_header() -> TestResult {
 
 #[test]
 fn an_unregistered_standing_root_fails_the_header() -> TestResult {
-    let mut unit = v41_unit()?;
+    let mut unit = inception_unit(&f1()?)?;
     set(&mut unit, FIELDS + STANDING_ROOT, 0x03)?;
     assert_header_failed(
         &unit,
@@ -544,29 +558,80 @@ fn an_unregistered_standing_root_fails_the_header() -> TestResult {
 
 #[test]
 fn a_root_recovery_without_standing_root_fails_the_header() -> TestResult {
-    let mut unit = event_unit(V54_PREIMAGE, V54_SIGNATURE_FIELD)?;
+    let mut f = f1()?;
+    let k_prime = f.ring.composite("f1-k-prime")?;
+    let active = f.ring.composite("f1-active-2")?;
+    let signing = StandingRootSigning::CoSigns {
+        standing_root_group: root_group(&[0]),
+    };
+    let mut unit = filled_unit(&recovery(&f, signing, k_prime, active)?)?;
     set(&mut unit, FIELDS + STANDING_ROOT, 0x00)?;
     assert_header_failed(&unit, &HeaderError::RootRecoveryWithoutStandingRoot)
 }
 
 #[test]
-fn an_unregistered_form_fails_the_header() -> TestResult {
-    let mut unit = v41_unit()?;
-    set(&mut unit, FIELDS + V41_FORM, 0x03)?;
+fn an_unregistered_signature_algorithm_fails_the_header() -> TestResult {
+    let mut unit = inception_unit(&f1()?)?;
+    set(&mut unit, FIELDS + ONE_GROUP_ALGORITHM, 0x03)?;
     assert_header_failed(
         &unit,
         &HeaderError::UnknownDiscriminator {
-            field: HeaderDiscriminator::SignatureForm,
+            field: HeaderDiscriminator::SignatureAlgorithm,
             value: 0x03,
         },
+    )
+}
+
+/// A root group naming SLH-DSA, and a reveal group naming the composite,
+/// each fail the header at the entry's position (§9.7.4.2 R3, step 4).
+#[test]
+fn an_algorithm_its_group_does_not_admit_fails_the_header() -> TestResult {
+    let f = f1()?;
+    let mut unit = inception_unit(&f)?;
+    set(
+        &mut unit,
+        FIELDS + ONE_GROUP_ALGORITHM,
+        SigningAlgorithm::SlhDsaSha2_192s.to_byte(),
+    )?;
+    assert_header_failed(
+        &unit,
+        &HeaderError::AlgorithmNotAdmitted(AlgorithmNotAdmitted {
+            role: SignerGroupRole::Root,
+            position: 0,
+            algorithm: SigningAlgorithm::SlhDsaSha2_192s,
+        }),
+    )?;
+    let mut unit = filled_unit(&rollover(&f)?)?;
+    assert_eq!(
+        unit.get(FIELDS + ROLLOVER_REVEAL_ALGORITHM),
+        Some(&SigningAlgorithm::SlhDsaSha2_192s.to_byte())
+    );
+    set(
+        &mut unit,
+        FIELDS + ROLLOVER_REVEAL_ALGORITHM,
+        SigningAlgorithm::MlDsa87EcdsaP384Sha512.to_byte(),
+    )?;
+    assert_header_failed(
+        &unit,
+        &HeaderError::AlgorithmNotAdmitted(AlgorithmNotAdmitted {
+            role: SignerGroupRole::Reveal,
+            position: 0,
+            algorithm: SigningAlgorithm::MlDsa87EcdsaP384Sha512,
+        }),
     )
 }
 
 /// A preimage cut inside field 3 fails the header naming the field.
 #[test]
 fn a_preimage_ending_inside_the_header_fails_it() -> TestResult {
-    let preimage = bytes(V41_PREIMAGE)?;
-    let unit = unit_of(&preimage[..SEPARATOR_LEN + SEQUENCE + 2], &[])?;
+    let f = f1()?;
+    let signed = signed(&Wire::of(&key_state(&f)?).fields());
+    let unit = unit_of(
+        signed
+            .get(..SEPARATOR_LEN + SEQUENCE + 2)
+            .ok_or("short preimage")?,
+        &[],
+    )?;
     assert_header_failed(
         &unit,
         &HeaderError::Truncated {
@@ -575,46 +640,52 @@ fn a_preimage_ending_inside_the_header_fails_it() -> TestResult {
     )
 }
 
-/// Vector 53's reveal group names 17 indices, over `MAX_NEXT_SET_SIZE`.
+/// A rollover whose reveal group names six indices, over
+/// `MAX_NEXT_SET_SIZE`.
 #[test]
 fn a_reveal_index_list_over_its_cap_fails_the_header() -> TestResult {
-    let mut unit = event_unit(V53_PREIMAGE, V53_SIGNATURE_FIELD)?;
-    set_be32(&mut unit, FIELDS + FIRST_INDEX_COUNT, 17)?;
+    let mut unit = filled_unit(&rollover(&f1()?)?)?;
+    set_be32(&mut unit, FIELDS + FIRST_INDEX_COUNT, 6)?;
     assert_header_failed(
         &unit,
         &HeaderError::CountOverMax {
             list: SignerList::Indices(SignerGroupRole::Reveal),
-            count: 17,
-            max: 16,
+            count: 6,
+            max: 5,
         },
     )
 }
 
-/// Vector 41's form list emptied, then given a second form: at chain
-/// position zero the form-list check fails the header as it does at every
-/// later position.
+/// F1's inception's algorithm list emptied, then given a second entry: at
+/// chain position zero the algorithm-list check fails the header as it
+/// does at every later position.
 #[test]
-fn a_form_list_whose_length_differs_from_its_index_list_fails_the_header() -> TestResult {
-    for forms in [&[][..], &[0x01, 0x01][..]] {
-        let field_bytes = splice_list(&fields(V41_PREIMAGE)?, ONE_GROUP_FORM_COUNT, 1, 1, forms)?;
+fn an_algorithm_list_whose_length_differs_from_its_index_list_fails_the_header() -> TestResult {
+    let f = f1()?;
+    let unit = inception_unit(&f)?;
+    let at = signature_field_at(&unit)?;
+    let field_bytes = unit.get(FIELDS..at).ok_or("short unit")?;
+    let signature_field = unit.get(at..).ok_or("short unit")?;
+    for algorithms in [&[][..], &[0x01, 0x01][..]] {
+        let spliced = splice_list(field_bytes, ONE_GROUP_ALGORITHM_COUNT, 1, 1, algorithms)?;
         assert_header_failed(
-            &unit_of_fields(&field_bytes, &bytes(V41_SIGNATURE)?)?,
-            &HeaderError::FormListLength(FormListLength {
+            &unit_of_fields(&spliced, signature_field)?,
+            &HeaderError::AlgorithmListLength(AlgorithmListLength {
                 role: SignerGroupRole::Root,
                 indices: 1,
-                forms: forms.len(),
+                algorithms: algorithms.len(),
             }),
         )?;
     }
     Ok(())
 }
 
-/// A defect in fields 8 to 12 leaves the header and the walk standing: the
+/// A defect in fields 8 to 13 leaves the header and the walk standing: the
 /// stages stay apart, so the verifier sees which check failed.
 #[test]
 fn a_body_defect_leaves_the_header_and_the_walk() -> TestResult {
-    let mut unit = v41_unit()?;
-    set(&mut unit, FIELDS + V41_ENTRY_0_ROLE, 0x09)?;
+    let mut unit = inception_unit(&f1()?)?;
+    set(&mut unit, FIELDS + ENTRY_0_ROLE, 0x09)?;
     let read = read_unit(&unit)?;
     assert!(matches!(
         read.preimage(),
@@ -628,85 +699,96 @@ fn a_body_defect_leaves_the_header_and_the_walk() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
-// Steps 4 and 5 over every group and position of Vector 54's layout.
+// Steps 4 and 5 over every group and position of a co-signed RootRecovery
+// whose three groups each name two signers.
 // ---------------------------------------------------------------------------
 
-/// Vector 54's three groups, each naming two signers in the raw form.
-const V54_ROLES: [SignerGroupRole; 3] = [
+const TWO_SIGNER_ROLES: [SignerGroupRole; 3] = [
     SignerGroupRole::Reveal,
     SignerGroupRole::ReplacementRoot,
     SignerGroupRole::StandingRoot,
 ];
 /// Each group's two indices, distinct across the event.
-const V54_INDICES: [[u8; 2]; 3] = [[1, 4], [2, 5], [3, 6]];
-/// Where each group's form count sits in the two-signer layout's field
+const TWO_SIGNER_INDICES: [[u8; 2]; 3] = [[1, 4], [2, 5], [3, 6]];
+/// Where each group's algorithm count sits in the two-signer layout's field
 /// bytes: field 6 holds three lists of 4 + 2 bytes from offset 74.
-const V54_FORM_COUNTS: [usize; 3] = [92, 98, 104];
+const TWO_SIGNER_ALGORITHM_COUNTS: [usize; 3] = [92, 98, 104];
 
-/// The field bytes of Vector 54 with each group naming its two indices.
-fn v54_two_signer_fields() -> Result<Vec<u8>, Error> {
-    let mut preimage = decode_preimage(&fields(V54_PREIMAGE)?)?.into_preimage();
-    for (group, indices) in preimage.signer_groups.iter_mut().zip(V54_INDICES) {
-        *group = SignerGroup {
-            indices: indices.to_vec(),
-            forms: vec![SignatureForm::Raw; 2],
-        };
+/// A co-signed `RootRecovery` after F1's inception with each group naming
+/// its two indices, and its harness-written field bytes.
+fn two_signer_recovery() -> Result<(EventPreimage, Vec<u8>), Error> {
+    let mut f = f1()?;
+    let k_prime = f.ring.composite("f1-k-prime")?;
+    let active = f.ring.composite("f1-active-2")?;
+    let signing = StandingRootSigning::CoSigns {
+        standing_root_group: root_group(&[0]),
+    };
+    let mut preimage = recovery(&f, signing, k_prime, active)?;
+    for ((slot, role), indices) in preimage
+        .signer_groups
+        .iter_mut()
+        .zip(TWO_SIGNER_ROLES)
+        .zip(TWO_SIGNER_INDICES)
+    {
+        *slot = group(role, &indices);
     }
-    let field_bytes = encode_preimage(&preimage)?.fields().to_vec();
-    for at in V54_FORM_COUNTS {
-        assert_eq!(field_bytes.get(at..at + 6), Some(&[0, 0, 0, 2, 1, 1][..]));
+    let field_bytes = Wire::of(&preimage).fields();
+    for (at, role) in TWO_SIGNER_ALGORITHM_COUNTS.iter().zip(TWO_SIGNER_ROLES) {
+        let algorithm = role.admits().to_byte();
+        assert_eq!(
+            field_bytes.get(*at..at + 6),
+            Some(&[0, 0, 0, 2, algorithm, algorithm][..])
+        );
     }
-    Ok(field_bytes)
-}
-
-/// Six distinct 64-byte raw signatures, one per named signer in walk order.
-fn six_signatures() -> Vec<u8> {
-    (0u8..6).flat_map(|signer| [signer + 0x10; 64]).collect()
+    Ok((preimage, field_bytes))
 }
 
 /// The walk fails at whichever group and position the signature field runs
-/// out, naming that group's role, the position and the index there.
+/// out, naming that group's role, the position and the index there, with
+/// the algorithm and the bytes left.
 #[test]
 fn the_walk_names_the_role_position_and_index_where_it_fails() -> TestResult {
-    let field_bytes = v54_two_signer_fields()?;
-    let signatures = six_signatures();
+    let (preimage, field_bytes) = two_signer_recovery()?;
+    let signatures = filled_field(&preimage);
     let whole = read_unit(&unit_of_fields(&field_bytes, &signatures)?)?;
     assert_eq!(whole.walked_groups().map_err(Clone::clone)?.len(), 3);
-    for (group, (role, indices)) in V54_ROLES.iter().zip(V54_INDICES).enumerate() {
+    let mut start = 0;
+    for (role, indices) in TWO_SIGNER_ROLES.iter().zip(TWO_SIGNER_INDICES) {
+        let algorithm = role.admits();
+        let len = signature_bytes(algorithm);
         for (position, index) in indices.into_iter().enumerate() {
-            let walked = 2 * group + position;
-            let cut = &signatures[..RAW_CEILING * walked + 63];
+            let cut = signatures.get(..start + len - 1).ok_or("short field")?;
             assert_walk_failed(
                 &unit_of_fields(&field_bytes, cut)?,
-                &walk_error(
-                    *role,
-                    position,
-                    index,
-                    IndexedSignatureReadError::Truncated {
-                        part: IndexedSignaturePart::RawSignature,
-                        remaining: 63,
-                    },
-                ),
+                &walk_error(*role, position, index, truncated(algorithm, len - 1)),
             )?;
+            start += len;
         }
     }
+    assert_eq!(start, signatures.len());
     Ok(())
 }
 
-/// Each group's form list emptied, cut to one form, and given a third
-/// form fails the header naming that group, before any walk.
+/// Each group's algorithm list emptied, cut to one entry, and given a third
+/// entry fails the header naming that group, before any walk.
 #[test]
-fn the_form_list_check_names_each_group() -> TestResult {
-    let field_bytes = v54_two_signer_fields()?;
-    for (role, at) in V54_ROLES.iter().zip(V54_FORM_COUNTS) {
-        for forms in [&[][..], &[0x01][..], &[0x01, 0x01, 0x01][..]] {
-            let mismatched = splice_list(&field_bytes, at, 2, 1, forms)?;
+fn the_algorithm_list_check_names_each_group() -> TestResult {
+    let (preimage, field_bytes) = two_signer_recovery()?;
+    let signatures = filled_field(&preimage);
+    for (role, at) in TWO_SIGNER_ROLES.iter().zip(TWO_SIGNER_ALGORITHM_COUNTS) {
+        let algorithm = role.admits().to_byte();
+        for algorithms in [
+            &[][..],
+            &[algorithm][..],
+            &[algorithm, algorithm, algorithm][..],
+        ] {
+            let mismatched = splice_list(&field_bytes, at, 2, 1, algorithms)?;
             assert_header_failed(
-                &unit_of_fields(&mismatched, &six_signatures())?,
-                &HeaderError::FormListLength(FormListLength {
+                &unit_of_fields(&mismatched, &signatures)?,
+                &HeaderError::AlgorithmListLength(AlgorithmListLength {
                     role: *role,
                     indices: 2,
-                    forms: forms.len(),
+                    algorithms: algorithms.len(),
                 }),
             )?;
         }
@@ -715,165 +797,119 @@ fn the_form_list_check_names_each_group() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
-// Step 5: the signature-field walk in each form.
+// Step 5: the signature-field walk under each algorithm.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_raw_signature_cut_short_fails_the_walk() -> TestResult {
-    let unit = v41_unit()?;
+fn a_composite_signature_cut_short_fails_the_walk() -> TestResult {
+    let unit = inception_unit(&f1()?)?;
     assert_walk_failed(
-        &unit[..unit.len() - 1],
+        unit.get(..unit.len() - 1).ok_or("short unit")?,
         &walk_error(
             SignerGroupRole::Root,
             0,
             0,
-            IndexedSignatureReadError::Truncated {
-                part: IndexedSignaturePart::RawSignature,
-                remaining: 63,
-            },
+            truncated(
+                SigningAlgorithm::MlDsa87EcdsaP384Sha512,
+                COMPOSITE_SIGNATURE_LEN - 1,
+            ),
         ),
     )
 }
 
-/// Vector 53 with its standing-root group's signature stripped.
+/// A rollover with its standing-root group's signature stripped, and with
+/// its reveal signature cut by one byte.
 #[test]
 fn a_stripped_second_group_fails_the_walk_at_that_group() -> TestResult {
-    let unit = event_unit(V53_PREIMAGE, V53_SIGNATURE_FIELD)?;
+    let unit = filled_unit(&rollover(&f1()?)?)?;
     assert_walk_failed(
-        &unit[..unit.len() - 64],
+        unit.get(..unit.len() - COMPOSITE_SIGNATURE_LEN)
+            .ok_or("short unit")?,
         &walk_error(
             SignerGroupRole::StandingRoot,
             0,
             0,
-            IndexedSignatureReadError::Truncated {
-                part: IndexedSignaturePart::RawSignature,
-                remaining: 0,
-            },
+            truncated(SigningAlgorithm::MlDsa87EcdsaP384Sha512, 0),
+        ),
+    )?;
+    let reveal_end = signature_field_at(&unit)? + SLH_DSA_SIGNATURE_LEN;
+    assert_walk_failed(
+        unit.get(..reveal_end - 1).ok_or("short unit")?,
+        &walk_error(
+            SignerGroupRole::Reveal,
+            0,
+            0,
+            truncated(SigningAlgorithm::SlhDsaSha2_192s, SLH_DSA_SIGNATURE_LEN - 1),
         ),
     )
 }
 
-/// Offsets into Vector 42's unit: the signature field, its
-/// `clientDataJSON` length prefix, and the field's length.
-struct V42Layout {
-    field: usize,
-    client_data_len: usize,
-    field_len: usize,
-}
-
-fn v42_layout() -> Result<V42Layout, Error> {
-    let field = PREFIX + bytes(V42_PREIMAGE)?.len();
-    let authenticator = bytes(V42_AUTHENTICATOR_DATA)?.len();
-    let client_data = bytes(V42_CLIENT_DATA_JSON_HEX)?.len();
-    Ok(V42Layout {
-        field,
-        client_data_len: field + 4 + authenticator,
-        field_len: 4 + authenticator + 4 + client_data + 64,
-    })
-}
-
-fn assert_v42_walk_fails(at: usize, length: u32, error: IndexedSignatureReadError) -> TestResult {
-    let mut unit = v42_unit()?;
-    set_be32(&mut unit, at, length)?;
-    assert_walk_failed(&unit, &walk_error(SignerGroupRole::Root, 0, 0, error))
-}
-
-/// A declared length within its bound that runs past the field.
+/// A composite field whose `len` is 4,731, one over §9.5's bound, and one
+/// whose `len` is 0 with a nonzero byte in its fill, each fail the walk
+/// with the composite field's own error.
 #[test]
-fn an_assertion_length_running_past_the_field_fails_the_walk() -> TestResult {
-    let layout = v42_layout()?;
-    assert_eq!(v42_unit()?.len(), layout.field + layout.field_len);
-    // clientDataJSON declared at its 512-byte bound.
-    assert_v42_walk_fails(
-        layout.client_data_len,
-        512,
-        IndexedSignatureReadError::Truncated {
-            part: IndexedSignaturePart::ClientDataJson,
-            remaining: layout.field_len - (layout.client_data_len + 4 - layout.field),
-        },
-    )?;
-    // authenticatorData declared at its 256-byte bound, with 100 bytes left.
-    let mut unit = v42_unit()?;
-    set_be32(&mut unit, layout.field, 256)?;
-    assert_walk_failed(
-        &unit[..layout.field + 4 + 100],
-        &walk_error(
-            SignerGroupRole::Root,
-            0,
-            0,
-            IndexedSignatureReadError::Truncated {
-                part: IndexedSignaturePart::AuthenticatorData,
-                remaining: 100,
-            },
-        ),
-    )?;
-    // The 64-byte signature cut by one byte.
-    let unit = v42_unit()?;
-    assert_walk_failed(
-        &unit[..unit.len() - 1],
-        &walk_error(
-            SignerGroupRole::Root,
-            0,
-            0,
-            IndexedSignatureReadError::Truncated {
-                part: IndexedSignaturePart::AssertionSignature,
-                remaining: 63,
-            },
-        ),
-    )
-}
+fn a_malformed_composite_signature_field_fails_the_walk() -> TestResult {
+    let f = f1()?;
+    let preimage = key_state(&f)?;
+    let fields = Wire::of(&preimage).fields();
+    // A slot no key fills carries 4,732 zero bytes: `len` 0, all fill.
+    let empty = unit(&fields, &[(SigningAlgorithm::MlDsa87EcdsaP384Sha512, None)])?;
+    let at = signature_field_at(&empty)?;
+    read_unit(&empty)?.signature_field().map_err(Clone::clone)?;
 
-/// 36 and 257 bytes of `authenticatorData`, 0 and 513 of `clientDataJSON`,
-/// each declared in the walked field (§9.18.17).
-#[test]
-fn each_assertion_length_bound_fails_the_walk() -> TestResult {
-    let layout = v42_layout()?;
-    for len in [36, 257] {
-        assert_v42_walk_fails(
-            layout.field,
-            len,
-            IndexedSignatureReadError::AuthenticatorDataLength {
-                len: usize::try_from(len)?,
-            },
-        )?;
-    }
-    for len in [0, 513] {
-        assert_v42_walk_fails(
-            layout.client_data_len,
-            len,
-            IndexedSignatureReadError::ClientDataJsonLength {
-                len: usize::try_from(len)?,
-            },
+    let mut over = empty.clone();
+    over.get_mut(at..at + 2)
+        .ok_or("short unit")?
+        .copy_from_slice(&(MAX_COMPOSITE_LEN + 1).to_be_bytes());
+    let mut filled = empty;
+    set(&mut filled, at + 2, 0x01)?;
+    for (unit, error) in [
+        (
+            over,
+            CompositeFieldError::SignatureLength(usize::from(MAX_COMPOSITE_LEN) + 1),
+        ),
+        (filled, CompositeFieldError::NonzeroFill(2)),
+    ] {
+        assert_walk_failed(
+            &unit,
+            &walk_error(
+                SignerGroupRole::Root,
+                0,
+                0,
+                IndexedSignatureReadError::CompositeField(error),
+            ),
         )?;
     }
     Ok(())
 }
 
-/// A group naming 16 indices over an empty signature field fails at its
-/// first signature, in each form, with nothing sized from the count.
+/// A root group naming 16 indices, and a reveal group naming
+/// `MAX_NEXT_SET_SIZE` (5), each over an empty signature field, fail at the
+/// first signature with nothing sized from the count.
 #[test]
-fn sixteen_indices_over_an_empty_signature_field_fail_at_the_first() -> TestResult {
-    for (form, part) in [
-        (SignatureForm::Raw, IndexedSignaturePart::RawSignature),
+fn named_indices_over_an_empty_signature_field_fail_at_the_first() -> TestResult {
+    let f = f1()?;
+    let mut many_roots = key_state(&f)?;
+    *many_roots.signer_groups.first_mut().ok_or("no group")? =
+        root_group(&(0..16).collect::<Vec<u8>>());
+    let mut many_reveals = rollover(&f)?;
+    *many_reveals.signer_groups.first_mut().ok_or("no group")? = reveal_group(&[0; 5]);
+    for (preimage, role, algorithm) in [
         (
-            SignatureForm::WebAuthnAssertion,
-            IndexedSignaturePart::AuthenticatorDataLength,
+            many_roots,
+            SignerGroupRole::Root,
+            SigningAlgorithm::MlDsa87EcdsaP384Sha512,
+        ),
+        (
+            many_reveals,
+            SignerGroupRole::Reveal,
+            SigningAlgorithm::SlhDsaSha2_192s,
         ),
     ] {
-        let mut preimage = v50_key_state()?;
-        *preimage.signer_groups.first_mut().ok_or("no group")? = SignerGroup {
-            indices: (0..16).collect(),
-            forms: vec![form; 16],
-        };
         let encoded = encode_preimage(&preimage)?;
         assert_walk_failed(
             &unit_of(&encoded.signed_preimage(), &[])?,
-            &walk_error(
-                SignerGroupRole::Root,
-                0,
-                0,
-                IndexedSignatureReadError::Truncated { part, remaining: 0 },
-            ),
+            &walk_error(role, 0, 0, truncated(algorithm, 0)),
         )?;
     }
     Ok(())
@@ -884,35 +920,32 @@ fn sixteen_indices_over_an_empty_signature_field_fail_at_the_first() -> TestResu
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_raw_identifier_reproduces_vectors_41_and_42() -> TestResult {
-    assert_eq!(
-        read_unit(&v41_unit()?)?.raw().identifier(),
-        identifier(V41_IDENTIFIER)?
-    );
-    assert_eq!(
-        read_unit(&v42_unit()?)?.raw().identifier(),
-        identifier(V42_IDENTIFIER)?
-    );
+fn the_raw_identifier_reproduces_the_inception_identifier() -> TestResult {
+    for f in [f1()?, f2()?] {
+        assert_eq!(
+            read_unit(&inception_unit(&f)?)?.raw().identifier(),
+            f.base.identifier
+        );
+    }
     Ok(())
 }
 
-/// Vector 41's preimage with one byte appended inside its prefix: the body
-/// fails to decode, and the identifier is still the hash of the bytes
+/// F1's inception preimage with one byte appended inside its prefix: the
+/// body fails to decode, and the identifier is still the hash of the bytes
 /// received, as is the digest.
 #[test]
 fn the_raw_identifier_exists_for_an_inception_whose_body_fails() -> TestResult {
-    let mut raw = bytes(V41_PREIMAGE)?;
+    let f = f1()?;
+    let unit = inception_unit(&f)?;
+    let at = signature_field_at(&unit)?;
+    let mut raw = unit.get(PREFIX..at).ok_or("short unit")?.to_vec();
     raw.push(0x00);
-    let read = read_unit(&unit_of(&raw, &bytes(V41_SIGNATURE)?)?)?;
+    let read = read_unit(&unit_of(&raw, unit.get(at..).ok_or("short unit")?)?)?;
     assert_eq!(read.preimage(), Err(&BodyError::TrailingBytes { count: 1 }));
     assert_eq!(read.raw().signed_preimage(), raw.as_slice());
-    assert_eq!(
-        read.raw().identifier().as_bytes(),
-        &expected_raw_identifier(&raw)
-    );
-    assert_ne!(read.raw().identifier(), identifier(V41_IDENTIFIER)?);
-    let digest: [u8; 32] = Sha256::digest(&raw).into();
-    assert_eq!(read.raw().event_digest(), digest);
+    assert_eq!(read.raw().identifier(), identifier_of(&raw));
+    assert_ne!(read.raw().identifier(), f.base.identifier);
+    assert_eq!(read.raw().event_digest(), digest_of(&raw));
     Ok(())
 }
 
@@ -925,13 +958,9 @@ fn zero_checks(unit: &[u8]) -> Result<Result<(), InceptionHeaderDefect>, Error> 
 }
 
 #[test]
-fn the_inception_zero_checks_pass_vectors_41_42_and_51() -> TestResult {
-    for unit in [
-        v41_unit()?,
-        v42_unit()?,
-        event_unit(V51_INCEPTION_PREIMAGE, V51_INCEPTION_SIGNATURE)?,
-    ] {
-        zero_checks(&unit)??;
+fn the_inception_zero_checks_pass_fixture_inceptions() -> TestResult {
+    for f in [f1()?, f2()?] {
+        zero_checks(&inception_unit(&f)?)??;
     }
     Ok(())
 }
@@ -940,13 +969,14 @@ fn the_inception_zero_checks_pass_vectors_41_42_and_51() -> TestResult {
 /// field.
 #[test]
 fn the_inception_zero_checks_cover_every_header_byte() -> TestResult {
+    let inception = inception_unit(&f1()?)?;
     for at in IDENTIFIER..STANDING_ROOT {
         let defect = match at {
             IDENTIFIER..SEQUENCE => InceptionHeaderDefect::NonzeroIdentifier,
             SEQUENCE..PREDECESSOR => InceptionHeaderDefect::NonzeroSequence,
             _ => InceptionHeaderDefect::NonzeroPredecessor,
         };
-        let mut unit = v41_unit()?;
+        let mut unit = inception.clone();
         set(&mut unit, FIELDS + at, 0x01)?;
         assert_eq!(zero_checks(&unit)?, Err(defect), "byte {at}");
     }
@@ -957,6 +987,8 @@ fn the_inception_zero_checks_cover_every_header_byte() -> TestResult {
 /// is not `Inception` is named before any zero field.
 #[test]
 fn the_inception_zero_checks_name_the_first_field_in_order() -> TestResult {
+    let f = f1()?;
+    let inception = inception_unit(&f)?;
     let rows = [
         (
             &[IDENTIFIER + 31, SEQUENCE][..],
@@ -972,13 +1004,13 @@ fn the_inception_zero_checks_name_the_first_field_in_order() -> TestResult {
         ),
     ];
     for (bytes_at, defect) in rows {
-        let mut unit = v41_unit()?;
+        let mut unit = inception.clone();
         for at in bytes_at {
             set(&mut unit, FIELDS + at, 0x01)?;
         }
         assert_eq!(zero_checks(&unit)?, Err(defect));
     }
-    let mut unit = v41_unit()?;
+    let mut unit = inception;
     set(&mut unit, FIELDS + KIND, 0x02)?;
     set(&mut unit, FIELDS + IDENTIFIER, 0x01)?;
     assert_eq!(
@@ -986,7 +1018,7 @@ fn the_inception_zero_checks_name_the_first_field_in_order() -> TestResult {
         Err(InceptionHeaderDefect::NotInception { value: 0x02 })
     );
     assert_eq!(
-        zero_checks(&event_unit(V50_PREIMAGE, V50_SIGNATURE)?)?,
+        zero_checks(&sign_on(&f.ring, &f.base, &key_state(&f)?)?)?,
         Err(InceptionHeaderDefect::NotInception { value: 0x02 })
     );
     Ok(())
@@ -996,20 +1028,28 @@ fn the_inception_zero_checks_name_the_first_field_in_order() -> TestResult {
 /// one that ends right after field 4 passes: the checks read no later field.
 #[test]
 fn the_inception_zero_checks_read_only_fields_1_to_4() -> TestResult {
-    let preimage = bytes(V41_PREIMAGE)?;
+    let unit = inception_unit(&f1()?)?;
+    let preimage = unit
+        .get(PREFIX..signature_field_at(&unit)?)
+        .ok_or("short unit")?;
     for (len, field) in [
         (KIND, HeaderField::EventType),
         (IDENTIFIER + 10, HeaderField::Identifier),
         (SEQUENCE + 2, HeaderField::Sequence),
         (STANDING_ROOT - 1, HeaderField::PredecessorDigest),
     ] {
-        let unit = unit_of(&preimage[..SEPARATOR_LEN + len], &[])?;
+        let cut = unit_of(preimage.get(..SEPARATOR_LEN + len).ok_or("short")?, &[])?;
         assert_eq!(
-            zero_checks(&unit)?,
+            zero_checks(&cut)?,
             Err(InceptionHeaderDefect::Truncated { field })
         );
     }
-    zero_checks(&unit_of(&preimage[..SEPARATOR_LEN + STANDING_ROOT], &[])?)??;
+    zero_checks(&unit_of(
+        preimage
+            .get(..SEPARATOR_LEN + STANDING_ROOT)
+            .ok_or("short")?,
+        &[],
+    )?)??;
     Ok(())
 }
 
@@ -1017,73 +1057,66 @@ fn the_inception_zero_checks_read_only_fields_1_to_4() -> TestResult {
 // MAX_EVENT_BYTES: the encoded length on the encoder and at step 4.
 // ---------------------------------------------------------------------------
 
-/// Vector 50's `KeyState` with `group` as its root group, its revealed keys
-/// and seals sized so the event's encoded length is `encoded_len`: the
-/// signed preimage plus `ceiling` for the group. Revealed keys add 33 bytes
-/// and seals 32, so some count of each lands on every length past the base.
-fn sized_key_state(
-    encoded_len: usize,
-    group: SignerGroup,
-    ceiling: usize,
-) -> Result<EventPreimage, Error> {
-    let mut preimage = v50_key_state()?;
-    *preimage.signer_groups.first_mut().ok_or("no group")? = group;
+/// F1's `KeyState` sized so the event's encoded length is `encoded_len`:
+/// the signed preimage plus the one composite signature its root group
+/// names. Seals add 32 bytes and installed keys 2,689, one more than a
+/// multiple of 32, so some count of installed keys under 32 and some count
+/// of seals land on every length past the base.
+fn sized_key_state(f: &Fixture, encoded_len: usize) -> Result<EventPreimage, Error> {
+    let mut preimage = key_state(f)?;
     preimage.seals.clear();
+    let key = InstalledKey::from(f.ring.get(&f.active)?.composite_key()?);
     let base = encode_preimage(&preimage)?.signed_preimage().len();
-    let target = encoded_len - ceiling;
+    let target = encoded_len - COMPOSITE_SIGNATURE_LEN;
     let extra = target.checked_sub(base).ok_or("target under the base")?;
     let keys = (0..32)
-        .find(|keys| extra >= 33 * keys && (extra - 33 * keys) % 32 == 0)
+        .find(|keys| {
+            extra >= COMPOSITE_KEY_LEN * keys
+                && (extra - COMPOSITE_KEY_LEN * keys).is_multiple_of(32)
+        })
         .ok_or("no key and seal count reaches the target")?;
-    preimage.revealed_keys = vec![[2; 33]; keys];
-    preimage.seals = vec![[5; 32]; (extra - 33 * keys) / 32];
+    preimage.installed_keys = vec![key; keys];
+    preimage.seals = vec![[5; 32]; (extra - COMPOSITE_KEY_LEN * keys) / 32];
     Ok(preimage)
 }
 
-fn one_index(form: SignatureForm) -> SignerGroup {
-    SignerGroup {
-        indices: vec![0],
-        forms: vec![form],
-    }
-}
-
-/// Accepted at exactly `MAX_EVENT_BYTES` and rejected at one byte more, for
-/// each form's ceiling, with the exact encoded length.
+/// Accepted at exactly `MAX_EVENT_BYTES` and rejected at one byte more,
+/// with the exact encoded length.
 #[test]
 fn the_encoder_bounds_the_encoded_length() -> TestResult {
+    let f = f1()?;
     let max = max_event_bytes()?;
-    for (form, ceiling) in [
-        (SignatureForm::Raw, RAW_CEILING),
-        (SignatureForm::WebAuthnAssertion, ASSERTION_CEILING),
-    ] {
-        let at_max = sized_key_state(max, one_index(form), ceiling)?;
-        let encoded = encode_preimage(&at_max)?;
-        assert_eq!(encoded.signed_preimage().len() + ceiling, max);
-        let over = sized_key_state(max + 1, one_index(form), ceiling)?;
-        assert_eq!(
-            encode_preimage(&over),
-            Err(EncodeError::EventTooLong {
-                encoded_len: len64(max + 1)?
-            })
-        );
-    }
+    let at_max = sized_key_state(&f, max)?;
+    let encoded = encode_preimage(&at_max)?;
+    assert_eq!(
+        encoded.signed_preimage().len() + COMPOSITE_SIGNATURE_LEN,
+        max
+    );
+    let over = sized_key_state(&f, max + 1)?;
+    assert_eq!(
+        encode_preimage(&over),
+        Err(EncodeError::EventTooLong {
+            encoded_len: len64(max + 1)?
+        })
+    );
     Ok(())
 }
 
 /// The field bytes of `preimage` with one more 32-byte seal, by byte
 /// surgery, since the encoder refuses to emit it. A `KeyState`'s field 12
-/// is the four-byte sentinel, so the seals end four bytes from the end and
-/// their count sits before them.
+/// is the four-byte sentinel and field 13 a count and its keys, so the
+/// seals end that many bytes from the end and their count sits before them.
 fn with_one_more_seal(preimage: &EventPreimage) -> Result<Vec<u8>, Error> {
     let mut field_bytes = encode_preimage(preimage)?.fields().to_vec();
+    let after_seals = 4 + 4 + COMPOSITE_KEY_LEN * preimage.installed_keys.len();
     let seals = preimage.seals.len();
-    let count_at = field_bytes.len() - 4 - 32 * seals - 4;
+    let end = field_bytes.len() - after_seals;
+    let count_at = end - 32 * seals - 4;
     let count = field_bytes
         .get(count_at..count_at + 4)
         .ok_or("short fields")?;
     assert_eq!(count, u32::try_from(seals)?.to_be_bytes());
     set_be32(&mut field_bytes, count_at, u32::try_from(seals + 1)?)?;
-    let end = field_bytes.len() - 4;
     field_bytes.splice(end..end, [5; 32]);
     Ok(field_bytes)
 }
@@ -1092,50 +1125,55 @@ fn with_one_more_seal(preimage: &EventPreimage) -> Result<Vec<u8>, Error> {
 /// fails with the exact encoded length and no walk or body runs.
 #[test]
 fn step_4_bounds_the_encoded_length() -> TestResult {
+    let f = f1()?;
     let max = max_event_bytes()?;
-    for (form, ceiling) in [
-        (SignatureForm::Raw, RAW_CEILING),
-        (SignatureForm::WebAuthnAssertion, ASSERTION_CEILING),
-    ] {
-        let at_max = sized_key_state(max, one_index(form), ceiling)?;
-        let encoded = encode_preimage(&at_max)?;
-        assert_eq!(decode_preimage(encoded.fields())?.preimage(), &at_max);
-        let unit = unit_of(&encoded.signed_preimage(), &[0; 64])?;
-        let read = read_unit(&unit)?;
-        assert_eq!(read.header().encoded_len(), len64(max)?);
-        assert_eq!(read.preimage(), Ok(&at_max));
-        if form == SignatureForm::Raw {
-            assert_eq!(
-                read.signature_field().map_err(Clone::clone)?.consumed(),
-                unit.len()
-            );
-        }
+    let at_max = sized_key_state(&f, max)?;
+    let encoded = encode_preimage(&at_max)?;
+    assert_eq!(decode_preimage(encoded.fields())?.preimage(), &at_max);
+    let unit = unit_of(&encoded.signed_preimage(), &[0; COMPOSITE_SIGNATURE_LEN])?;
+    let read = read_unit(&unit)?;
+    assert_eq!(read.header().encoded_len(), len64(max)?);
+    assert_eq!(read.preimage(), Ok(&at_max));
+    assert_eq!(
+        read.signature_field().map_err(Clone::clone)?.consumed(),
+        unit.len()
+    );
 
-        // One byte over: 31 bytes under, plus one 32-byte seal.
-        let under = sized_key_state(max - 31, one_index(form), ceiling)?;
-        let field_bytes = with_one_more_seal(&under)?;
-        let over = HeaderError::EventTooLong {
-            encoded_len: len64(max + 1)?,
-        };
-        assert_eq!(
-            decode_preimage(&field_bytes),
-            Err(DecodeError::Header(over.clone()))
-        );
-        assert_header_failed(&unit_of_fields(&field_bytes, &[0; 64])?, &over)?;
-    }
-    Ok(())
+    // One byte over: 31 bytes under, plus one 32-byte seal.
+    let under = sized_key_state(&f, max - 31)?;
+    let field_bytes = with_one_more_seal(&under)?;
+    let over = HeaderError::EventTooLong {
+        encoded_len: len64(max + 1)?,
+    };
+    assert_eq!(
+        decode_preimage(&field_bytes),
+        Err(DecodeError::Header(over.clone()))
+    );
+    assert_header_failed(
+        &unit_of_fields(&field_bytes, &[0; COMPOSITE_SIGNATURE_LEN])?,
+        &over,
+    )
 }
 
-/// A group naming 79 assertion-form indices reserves 79 × 840 bytes, past
-/// `MAX_EVENT_BYTES` on its own: step 4 fails before the walk, so no unit
-/// names more signatures to verify than one legal-size event carries.
+/// A root group naming 52 composite indices reserves 52 × 4,732 bytes,
+/// past `MAX_EVENT_BYTES` on its own: step 4 fails before the walk, so no
+/// unit names more signatures to verify than one legal-size event carries.
 #[test]
 fn a_unit_naming_more_signatures_than_a_legal_event_carries_is_not_walked() -> TestResult {
-    let mut field_bytes = fields(V50_PREIMAGE)?;
-    // The form list first, so the index list's offset still holds.
-    field_bytes = splice_list(&field_bytes, ONE_GROUP_FORM_COUNT, 1, 1, &[0x02; 79])?;
-    field_bytes = splice_list(&field_bytes, FIRST_INDEX_COUNT, 1, 1, &[0; 79])?;
-    let encoded_len = SEPARATOR_LEN + field_bytes.len() + 79 * ASSERTION_CEILING;
+    let f = f1()?;
+    let key_state = key_state(&f)?;
+    let mut field_bytes = Wire::of(&key_state).fields();
+    let composite = SigningAlgorithm::MlDsa87EcdsaP384Sha512.to_byte();
+    // The algorithm list first, so the index list's offset still holds.
+    field_bytes = splice_list(
+        &field_bytes,
+        ONE_GROUP_ALGORITHM_COUNT,
+        1,
+        1,
+        &[composite; 52],
+    )?;
+    field_bytes = splice_list(&field_bytes, FIRST_INDEX_COUNT, 1, 1, &[0; 52])?;
+    let encoded_len = SEPARATOR_LEN + field_bytes.len() + 52 * COMPOSITE_SIGNATURE_LEN;
     assert!(encoded_len > max_event_bytes()?);
     assert_header_failed(
         &unit_of_fields(&field_bytes, &[])?,
@@ -1144,11 +1182,8 @@ fn a_unit_naming_more_signatures_than_a_legal_event_carries_is_not_walked() -> T
         },
     )?;
     // The same group cut to fit is walked, and fails at its first signature.
-    let mut preimage = v50_key_state()?;
-    *preimage.signer_groups.first_mut().ok_or("no group")? = SignerGroup {
-        indices: vec![0; 77],
-        forms: vec![SignatureForm::WebAuthnAssertion; 77],
-    };
+    let mut preimage = key_state;
+    *preimage.signer_groups.first_mut().ok_or("no group")? = root_group(&[0; 51]);
     let encoded = encode_preimage(&preimage)?;
     assert_walk_failed(
         &unit_of(&encoded.signed_preimage(), &[])?,
@@ -1156,11 +1191,7 @@ fn a_unit_naming_more_signatures_than_a_legal_event_carries_is_not_walked() -> T
             SignerGroupRole::Root,
             0,
             0,
-            IndexedSignatureReadError::Truncated {
-                part: IndexedSignaturePart::AuthenticatorDataLength,
-                remaining: 0,
-            },
+            truncated(SigningAlgorithm::MlDsa87EcdsaP384Sha512, 0),
         ),
-    )?;
-    Ok(())
+    )
 }

@@ -11,7 +11,7 @@
 //! summary and §17.8 differ, §17.8 governs.
 //!
 //! The key file stores zero or more encrypted key entries, each containing
-//! one Ed25519 or P-256 private key. The file begins with a global
+//! one 32-byte private key or seed. The file begins with a global
 //! header and is followed by a sequence of key entries:
 //!
 //! ```text
@@ -25,12 +25,12 @@
 //! ├────────────────────────────────────────────────┤
 //! │ Entry 0:                                       │
 //! │   key_type: u8       (0x01 = Ed25519,          │
-//! │                       0x02 = retired,          │
-//! │                       0x03 = P-256 signing,    │
-//! │                       0x04 = P-256 HPKE,       │
-//! │                       0x05 = P-256 key event,  │
 //! │                       0x06 = HPKE MLKEM1024-   │
-//! │                              P384 seed)        │
+//! │                              P384 seed,        │
+//! │                       0x07 = composite         │
+//! │                              signing seed;     │
+//! │                       0x02 to 0x05 and         │
+//! │                       0x08 are refused)        │
 //! │   role: u8           (0x00 = operational,      │
 //! │                       0x01 = identity)         │
 //! │   entry_id: [u8]     (16 bytes, random)        │
@@ -44,9 +44,8 @@
 //! The Argon2id salt is generated once when the file is created and reused
 //! for all entries. Each entry has a unique AES-256-GCM nonce. The
 //! ciphertext is the 32-byte private key encrypted under AES-256-GCM;
-//! the tag (16 bytes) is appended by the AEAD. A P-256 entry's 32 bytes are
-//! the big-endian scalar; a read rejects one that is zero or not below the
-//! group order `n`.
+//! the tag (16 bytes) is appended by the AEAD. A composite or KEM entry's
+//! 32 bytes are the key's seed; a read rejects a seed that names no key.
 //!
 //! The role byte records whether an entry is an operational key or an
 //! identity key. Only an entry whose role byte is `0x01` may be a
@@ -87,8 +86,9 @@
 //! second custody object rewrites the file under the same passphrase, so the
 //! first object's map outlives the entry it names while the file it now reads
 //! still carries a valid HMAC. [`SigningKey::from_bytes`] accepts any 32 bytes,
-//! so without the stored-byte comparison a stale Ed25519 handle turns a P-256
-//! scalar into an Ed25519 signing key and returns a signature. Without
+//! so without the stored-byte comparison a stale handle reads another type's
+//! 32 bytes as its own key, and every 32-byte string is a valid composite
+//! seed (§17.8). Without
 //! the associated data, a writer who moves one entry's ciphertext behind
 //! another entry's identifier hands that ciphertext an identity it never
 //! committed to.
@@ -164,8 +164,8 @@
 //!    A matching commitment with a mismatched HMAC proves something modified
 //!    this file after custody wrote it — a header transplanted from another
 //!    file, a rewritten entry count that hides keys, a reordered entry that
-//!    redirects a handle, a flipped `key_type` byte that reads a P-256 scalar
-//!    as an Ed25519 signing key, or a flipped ciphertext bit. An operator
+//!    redirects a handle, a flipped `key_type` byte that reads one key type's
+//!    bytes as another's, or a flipped ciphertext bit. An operator
 //!    answers a modified file by restoring a backup, so this condition carries
 //!    its own message instead of reading as a wrong passphrase.
 //!
@@ -181,7 +181,7 @@
 //!   iterations, 64 MiB memory).
 //! - All in-memory key material is wrapped in [`Zeroizing`] and cleared
 //!   on drop.
-//! - Each `sign` / `public_key` / `dh_agree` call decrypts the key,
+//! - Each `sign` / `public_key` / `decapsulate` call decrypts the key,
 //!   performs the operation, and zeroizes the plaintext immediately.
 //!
 //! See GitHub issue #391 and ADR-006.
@@ -202,10 +202,12 @@ use zeroize::Zeroizing;
 use crate::error::PlatformError;
 use crate::file_lock::ExclusiveFileLock;
 use crate::traits::{
-    CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, SharedSecret,
-    Signature,
+    CustodyType, KeyCustody, KeyHandle, KeyRole, KeyType, Pseudonym, PublicKey, Signature,
+    composite_public_key, composite_seed, sign_with_composite_seed,
 };
 use scp_crypto::mlkem1024p384::KemSharedSecret;
+use scp_crypto::seed::CompositeSeed;
+use scp_crypto::signature_field::ScpSignature;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -226,8 +228,8 @@ const SALT_LEN: usize = 16;
 /// AES-256-GCM nonce length in bytes.
 const NONCE_LEN: usize = 12;
 
-/// Private key length in bytes (an Ed25519 seed or a big-endian P-256
-/// scalar).
+/// Private key length in bytes (an Ed25519 seed, or a 32-byte KEM or
+/// composite seed).
 const KEY_LEN: usize = 32;
 
 /// AES-256-GCM authentication tag length in bytes.
@@ -304,15 +306,18 @@ const KEY_TYPE_ED25519: u8 = 0x01;
 // Key type byte 0x02 named the retired X25519 key type. No key type takes
 // it, so `StoredKeyType::from_byte` refuses an entry that carries it.
 
-/// Key type byte for a P-256 signing key ([`KeyType::P256Signing`]).
-const KEY_TYPE_P256_SIGNING: u8 = 0x03;
+// Key type byte 0x03 named the retired P-256 signing type and 0x04 the
+// retired HPKE P-256 type (§17.8). No stored type takes either, so
+// `StoredKeyType::from_byte` refuses an entry that carries one.
 
-/// Key type byte for a P-256 HPKE key ([`KeyType::HpkeP256`]).
-const KEY_TYPE_P256_HPKE: u8 = 0x04;
+/// Key type byte for a composite signing key ([`KeyType::CompositeSigning`]):
+/// the entry holds the key's 32-byte seed (§17.8, ADR-073 decision 1).
+const KEY_TYPE_COMPOSITE_SIGNING: u8 = 0x07;
 
-/// Key type byte for a P-256 key-event key ([`KeyType::P256KeyEvent`];
-/// §17.8, SCP-345).
-const KEY_TYPE_P256_KEY_EVENT: u8 = 0x05;
+// Key type byte 0x05 named the retired P-256 key-event type, and 0x08 names
+// the composite key-event type a key file never holds (§17.8, "No root
+// member in a key file"). No stored type takes either, so
+// `StoredKeyType::from_byte` refuses an entry that carries one.
 
 /// Key type byte for an MLKEM1024-P384 HPKE key
 /// ([`KeyType::HpkeMlKem1024P384`]): the entry holds the KEM's 32-byte seed
@@ -327,9 +332,7 @@ const KEY_TYPE_HPKE_MLKEM1024_P384: u8 = 0x06;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoredKeyType {
     Ed25519,
-    P256Signing,
-    HpkeP256,
-    P256KeyEvent,
+    CompositeSigning,
     HpkeMlKem1024P384,
 }
 
@@ -337,20 +340,23 @@ impl StoredKeyType {
     const fn to_byte(self) -> u8 {
         match self {
             Self::Ed25519 => KEY_TYPE_ED25519,
-            Self::P256Signing => KEY_TYPE_P256_SIGNING,
-            Self::HpkeP256 => KEY_TYPE_P256_HPKE,
-            Self::P256KeyEvent => KEY_TYPE_P256_KEY_EVENT,
+            Self::CompositeSigning => KEY_TYPE_COMPOSITE_SIGNING,
             Self::HpkeMlKem1024P384 => KEY_TYPE_HPKE_MLKEM1024_P384,
         }
     }
 
-    const fn from_key_type(key_type: KeyType) -> Self {
+    /// The stored type of `key_type`.
+    ///
+    /// # Errors
+    ///
+    /// [`PlatformError::Unsupported`] for [`KeyType::CompositeKeyEvent`],
+    /// which a key file never holds (§17.8, "No root member in a key file").
+    const fn from_key_type(key_type: KeyType) -> Result<Self, PlatformError> {
         match key_type {
-            KeyType::Ed25519 => Self::Ed25519,
-            KeyType::P256Signing => Self::P256Signing,
-            KeyType::HpkeP256 => Self::HpkeP256,
-            KeyType::P256KeyEvent => Self::P256KeyEvent,
-            KeyType::HpkeMlKem1024P384 => Self::HpkeMlKem1024P384,
+            KeyType::Ed25519 => Ok(Self::Ed25519),
+            KeyType::CompositeSigning => Ok(Self::CompositeSigning),
+            KeyType::HpkeMlKem1024P384 => Ok(Self::HpkeMlKem1024P384),
+            KeyType::CompositeKeyEvent => Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL)),
         }
     }
 
@@ -359,9 +365,7 @@ impl StoredKeyType {
     const fn to_key_type(self) -> KeyType {
         match self {
             Self::Ed25519 => KeyType::Ed25519,
-            Self::P256Signing => KeyType::P256Signing,
-            Self::HpkeP256 => KeyType::HpkeP256,
-            Self::P256KeyEvent => KeyType::P256KeyEvent,
+            Self::CompositeSigning => KeyType::CompositeSigning,
             Self::HpkeMlKem1024P384 => KeyType::HpkeMlKem1024P384,
         }
     }
@@ -369,9 +373,7 @@ impl StoredKeyType {
     fn from_byte(b: u8) -> Result<Self, PlatformError> {
         match b {
             KEY_TYPE_ED25519 => Ok(Self::Ed25519),
-            KEY_TYPE_P256_SIGNING => Ok(Self::P256Signing),
-            KEY_TYPE_P256_HPKE => Ok(Self::HpkeP256),
-            KEY_TYPE_P256_KEY_EVENT => Ok(Self::P256KeyEvent),
+            KEY_TYPE_COMPOSITE_SIGNING => Ok(Self::CompositeSigning),
             KEY_TYPE_HPKE_MLKEM1024_P384 => Ok(Self::HpkeMlKem1024P384),
             _ => Err(PlatformError::CustodyError(format!(
                 "unknown key type byte: {b:#04x}"
@@ -879,8 +881,8 @@ fn verify_file(data: &[u8], mac_key: &Zeroizing<[u8; DIGEST_LEN]>) -> Result<usi
 
 /// Encrypted file-backed implementation of [`KeyCustody`].
 ///
-/// Stores Ed25519, P-256 signing and P-256 HPKE private keys
-/// encrypted at rest using
+/// Stores Ed25519 keys, MLKEM1024-P384 keys, and composite
+/// signing seeds, encrypted at rest using
 /// AES-256-GCM with a key derived from a user-provided passphrase via
 /// Argon2id. This is the universal fallback custody for non-HSM platforms.
 ///
@@ -1523,8 +1525,8 @@ impl KeyFile {
     ///
     /// `expected_key_type` is what a caller's handle map recorded, and
     /// `data[offset]` is what the file says now. Comparing those two before
-    /// decrypting is what stops [`SigningKey::from_bytes`] from turning an
-    /// P-256 scalar into an Ed25519 signing key, which it does without
+    /// decrypting is what stops [`SigningKey::from_bytes`] from turning a
+    /// KEM or composite seed into an Ed25519 signing key, which it does without
     /// complaint for any 32 bytes. The associated data this function rebuilds —
     /// `key_type | role | entry_id`, per §17.8 of
     /// `.docs/specs/17-persistence-and-storage.md` — then makes AES-256-GCM
@@ -1616,7 +1618,7 @@ impl KeyFile {
     /// Reads a key file from disk and authenticates its bytes before returning
     /// them.
     ///
-    /// Every read path — `sign`, `public_key`, `dh_agree`, `destroy_key`,
+    /// Every read path — `sign`, `public_key`, `decapsulate`, `destroy_key`,
     /// `append_entry`, and key import — goes through here, so a writer who
     /// modifies a file between construction and a later call gets detected on
     /// that call. A verified length equals `HEADER_SIZE + count * ENTRY_SIZE`
@@ -1978,7 +1980,7 @@ impl KeyFile {
     }
 
     /// The Ed25519 seed of a pseudonym-derivation source, after the role and
-    /// (until SCP-315) curve check, read under a `handle_map` lock the caller
+    /// type check (§9.10.4.A), read under a `handle_map` lock the caller
     /// holds.
     fn derive_source_locked(
         &self,
@@ -1994,7 +1996,7 @@ impl KeyFile {
         crate::traits::require_derive_source(role, loaded.key_type())?;
         match loaded {
             LoadedKey::Ed25519(seed) => Ok(seed),
-            other @ (LoadedKey::P256(..) | LoadedKey::MlKem(_)) => {
+            other @ (LoadedKey::Composite(_) | LoadedKey::MlKem(_)) => {
                 Err(wrong_type(other.key_type(), KeyType::Ed25519))
             }
         }
@@ -2020,17 +2022,9 @@ impl KeyFile {
         let key_bytes = self.decrypt_entry(&data, &entry_id, key_type, role)?;
         Ok(match key_type {
             StoredKeyType::Ed25519 => LoadedKey::Ed25519(key_bytes),
-            StoredKeyType::P256Signing => LoadedKey::P256(
-                KeyType::P256Signing,
-                crate::traits::p256_key_from_stored(&key_bytes)?,
-            ),
-            StoredKeyType::HpkeP256 => LoadedKey::P256(
-                KeyType::HpkeP256,
-                crate::traits::p256_key_from_stored(&key_bytes)?,
-            ),
-            StoredKeyType::P256KeyEvent => LoadedKey::P256(
-                KeyType::P256KeyEvent,
-                crate::traits::p256_key_from_stored(&key_bytes)?,
+            StoredKeyType::CompositeSigning => LoadedKey::Composite(
+                composite_seed(&key_bytes)
+                    .map_err(|e| PlatformError::StorageError(format!("stored seed: {e}")))?,
             ),
             StoredKeyType::HpkeMlKem1024P384 => {
                 LoadedKey::MlKem(crate::traits::mlkem1024p384_key_from_seed(&key_bytes)?)
@@ -2051,9 +2045,9 @@ impl FileKeyCustody {
         version: PseudonymVersion,
     ) -> Result<Pseudonym, PlatformError> {
         // Software custody (§9.10.4.A): the ikm is the identity private
-        // seed, never the public key. Only an identity key derives, and
-        // until the identity key moves to P-256 (SCP-315) it is Ed25519, so
-        // its 32-byte seed is the ikm. The `handle_map` lock is held across
+        // seed, never the public key. Only an identity key derives, and it is
+        // Ed25519, so its 32-byte seed is the ikm. The `handle_map` lock is
+        // held across
         // the lookup and the file read so a concurrent `destroy_key` cannot
         // rewrite the file between them.
         let ikm = self
@@ -2063,7 +2057,7 @@ impl FileKeyCustody {
     }
 
     /// Loads the key material for a handle: its file entry decrypted (and,
-    /// for P-256, scalar-checked) under the `handle_map` lock, which is held
+    /// for a seed, expanded) under the `handle_map` lock, which is held
     /// across the lookup and the file read so a concurrent `destroy_key`
     /// cannot rewrite the file between them (TOCTOU).
     async fn load_key(&self, key_id: u64) -> Result<LoadedKey, PlatformError> {
@@ -2084,16 +2078,15 @@ impl FileKeyCustody {
 }
 
 use scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey;
-use scp_crypto::p256::P256SecretKey;
 use scp_crypto::pseudonym::{PseudonymVersion, derive_pseudonym};
 
 /// Decrypted key material for one handle. The byte arrays are zeroized on
-/// drop, and `P256SecretKey` zeroizes its scalar on drop.
+/// drop, and `CompositeSeed`
+/// wipes its seed on drop.
 enum LoadedKey {
     Ed25519(Zeroizing<[u8; KEY_LEN]>),
-    /// A P-256 key and its public type (`P256Signing`, `HpkeP256` or
-    /// `P256KeyEvent`).
-    P256(KeyType, P256SecretKey),
+    /// A composite signing key's seed (§17.8).
+    Composite(CompositeSeed),
     /// An MLKEM1024-P384 key expanded from its stored seed, which its own
     /// fields wipe on drop.
     MlKem(MlKem1024P384PrivateKey),
@@ -2103,7 +2096,7 @@ impl LoadedKey {
     const fn key_type(&self) -> KeyType {
         match self {
             Self::Ed25519(_) => KeyType::Ed25519,
-            Self::P256(key_type, _) => *key_type,
+            Self::Composite(_) => KeyType::CompositeSigning,
             Self::MlKem(_) => KeyType::HpkeMlKem1024P384,
         }
     }
@@ -2114,46 +2107,31 @@ const fn wrong_type(actual: KeyType, expected: KeyType) -> PlatformError {
     PlatformError::WrongKeyType { expected, actual }
 }
 
-impl FileKeyCustody {
-    /// Signs `digest` with the stored scalar of the key-event key under
-    /// `key_id`, giving the raw form; any other key type is `WrongKeyType`.
-    async fn sign_key_event(
-        &self,
-        key_id: u64,
-        digest: &[u8; 32],
-    ) -> Result<[u8; 64], PlatformError> {
-        match self.load_key(key_id).await? {
-            LoadedKey::P256(KeyType::P256KeyEvent, key) => {
-                crate::traits::sign_key_event_digest(&key, digest)
-            }
-            other => Err(wrong_type(other.key_type(), KeyType::P256KeyEvent)),
-        }
-    }
-}
+/// What `FileKeyCustody` names when it refuses a key-event key: a key file
+/// holds no root member and no `#active` key, because its passphrase can be
+/// guessed offline (§17.8, "No root member in a key file").
+const KEY_EVENT_REFUSAL: &str = "a key file holds no key-event key (§17.8)";
 
+/// A key file holds no key-event key, so both methods refuse every member
+/// (§17.8, "No root member in a key file").
 impl scp_kel::KeyEventSigner for FileKeyCustody {
     type Member = KeyHandle;
 
-    /// Signs the change's digest `D` with a key-event key (the raw arm).
     async fn sign_change(
         &self,
-        member: &KeyHandle,
-        change: &scp_kel::SigningChange,
+        _member: &KeyHandle,
+        _change: &scp_kel::SigningChange,
+        _context: scp_crypto::SignatureContext,
     ) -> Result<scp_kel::IndexedSignature, scp_kel::KeyEventSignError> {
-        let signature = self.sign_key_event(member.id(), &change.digest()).await?;
-        Ok(scp_kel::IndexedSignature::Raw { signature })
+        Err(scp_kel::KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
     }
 
-    /// Signs the probe's raw digest with a key-event key.
     async fn sign_probe(
         &self,
-        member: &KeyHandle,
-        probe: &scp_kel::CustodyProbe,
+        _member: &KeyHandle,
+        _probe: &scp_kel::CustodyProbe,
     ) -> Result<scp_kel::ProbeSignature, scp_kel::KeyEventSignError> {
-        let signature = self
-            .sign_key_event(member.id(), &probe.raw_digest())
-            .await?;
-        Ok(scp_kel::ProbeSignature::raw(signature))
+        Err(scp_kel::KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
     }
 }
 
@@ -2171,10 +2149,12 @@ impl KeyCustody for FileKeyCustody {
         }
     }
 
+    /// Refuses: a key file holds no key-event key (§17.8, "No root member in
+    /// a key file").
     fn generate_key_event_keypair(
         &self,
     ) -> impl Future<Output = Result<KeyHandle, PlatformError>> + Send {
-        self.generate(KeyType::P256KeyEvent, KeyRole::Operational)
+        std::future::ready(Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL)))
     }
 
     fn generate_identity_keypair(
@@ -2196,12 +2176,25 @@ impl KeyCustody for FileKeyCustody {
                     let signature = signing_key.sign(data);
                     Ok(Signature::new(signature.to_bytes().to_vec()))
                 }
-                LoadedKey::P256(KeyType::P256Signing, key) => {
-                    crate::traits::sign_p256_digest(&key, data)
+                other @ (LoadedKey::Composite(_) | LoadedKey::MlKem(_)) => {
+                    Err(wrong_type(other.key_type(), KeyType::Ed25519))
                 }
-                LoadedKey::P256(actual, _) => Err(wrong_type(actual, KeyType::P256Signing)),
-                LoadedKey::MlKem(_) => {
-                    Err(wrong_type(KeyType::HpkeMlKem1024P384, KeyType::P256Signing))
+            }
+        }
+    }
+
+    fn sign_composite(
+        &self,
+        key: &KeyHandle,
+        preimage: &[u8],
+        context: scp_crypto::SignatureContext,
+    ) -> impl Future<Output = Result<ScpSignature, PlatformError>> + Send {
+        let key_id = key.id();
+        async move {
+            match self.load_key(key_id).await? {
+                LoadedKey::Composite(seed) => sign_with_composite_seed(&seed, preimage, context),
+                other @ (LoadedKey::Ed25519(_) | LoadedKey::MlKem(_)) => {
+                    Err(wrong_type(other.key_type(), KeyType::CompositeSigning))
                 }
             }
         }
@@ -2219,12 +2212,7 @@ impl KeyCustody for FileKeyCustody {
                     let vk: VerifyingKey = signing_key.verifying_key();
                     PublicKey::new(vk.to_bytes().to_vec())
                 }
-                LoadedKey::P256(KeyType::HpkeP256, key) => {
-                    PublicKey::new(key.public_key().to_uncompressed().to_vec())
-                }
-                LoadedKey::P256(_, key) => {
-                    PublicKey::new(key.public_key().to_compressed().to_vec())
-                }
+                LoadedKey::Composite(seed) => composite_public_key(&seed)?,
                 LoadedKey::MlKem(key) => PublicKey::new(key.public_key().as_bytes().to_vec()),
             })
         }
@@ -2241,25 +2229,6 @@ impl KeyCustody for FileKeyCustody {
         }
     }
 
-    fn dh_agree(
-        &self,
-        key: &KeyHandle,
-        peer_public: &[u8],
-    ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send {
-        let key_id = key.id();
-        let peer_public = peer_public.to_vec();
-        async move {
-            match self.load_key(key_id).await? {
-                LoadedKey::P256(KeyType::HpkeP256, key) => {
-                    crate::traits::p256_dh_agree(&key, &peer_public)
-                }
-                other @ (LoadedKey::Ed25519(_) | LoadedKey::P256(..) | LoadedKey::MlKem(_)) => {
-                    Err(wrong_type(other.key_type(), KeyType::HpkeP256))
-                }
-            }
-        }
-    }
-
     fn decapsulate(
         &self,
         key: &KeyHandle,
@@ -2272,7 +2241,7 @@ impl KeyCustody for FileKeyCustody {
             let enc = enc?;
             match self.load_key(key_id).await? {
                 LoadedKey::MlKem(key) => Ok(crate::traits::mlkem1024p384_decapsulate(&key, &enc)),
-                other @ (LoadedKey::Ed25519(_) | LoadedKey::P256(..)) => {
+                other @ (LoadedKey::Ed25519(_) | LoadedKey::Composite(_)) => {
                     Err(wrong_type(other.key_type(), KeyType::HpkeMlKem1024P384))
                 }
             }
@@ -2363,8 +2332,10 @@ impl KeyFile {
                 rand::rngs::OsRng.fill_bytes(key_bytes.as_mut());
                 key_bytes
             }
-            KeyType::P256Signing | KeyType::HpkeP256 | KeyType::P256KeyEvent => {
-                crate::traits::generate_p256_os_rng()?.to_scalar_bytes()
+            KeyType::CompositeSigning => {
+                let seed = CompositeSeed::generate()
+                    .map_err(|e| PlatformError::CustodyError(format!("composite seed: {e}")))?;
+                Zeroizing::new(*seed.as_bytes())
             }
             KeyType::HpkeMlKem1024P384 => {
                 let key = MlKem1024P384PrivateKey::generate().map_err(|e| {
@@ -2374,8 +2345,11 @@ impl KeyFile {
                 seed.copy_from_slice(key.seed());
                 seed
             }
+            KeyType::CompositeKeyEvent => {
+                return Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL));
+            }
         };
-        let stored_type = StoredKeyType::from_key_type(key_type);
+        let stored_type = StoredKeyType::from_key_type(key_type)?;
         let (entry_id, lock) = self.append_entry(stored_type, role, &key_bytes)?;
         let handle = KeyHandle::new(handle_id_for(&entry_id));
         map.entries.insert(
@@ -2552,21 +2526,66 @@ impl KeyFile {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use scp_crypto::SignatureContext;
     use tempfile::TempDir;
 
-    /// File's §17.8 key-type table maps the key types one-to-one and refuses
-    /// every byte it does not assign, including the retired `0x02`.
+    /// Verifies `signature` over `message` under `context` against a
+    /// composite public key (§9.5).
+    fn verify_composite(
+        public_key: &PublicKey,
+        message: &[u8],
+        context: SignatureContext,
+        signature: &ScpSignature,
+    ) -> Result<(), scp_crypto::composite::CompositeError> {
+        let key = scp_crypto::composite::CompositePublicKey::from_bytes(public_key.as_bytes())?;
+        scp_crypto::composite::verify(&key, message, context, signature.signature())
+    }
+
+    /// File's §17.8 key-type table maps every key type a key file holds
+    /// one-to-one onto a byte, refuses every byte it does not assign (the
+    /// retired `0x02` to `0x05` and the never-held `0x08` among them), and
+    /// gives the composite key-event type no byte at all.
     #[test]
     fn stored_key_type_bytes_are_a_bijection() {
-        crate::traits::assert_key_type_bijection(
-            "file",
-            |t| StoredKeyType::from_key_type(t).to_byte(),
-            |b| {
-                StoredKeyType::from_byte(b)
-                    .ok()
-                    .map(StoredKeyType::to_key_type)
-            },
+        let held = [
+            KeyType::Ed25519,
+            KeyType::CompositeSigning,
+            KeyType::HpkeMlKem1024P384,
+        ];
+        let mut codes = Vec::new();
+        for t in held {
+            let stored = StoredKeyType::from_key_type(t).unwrap();
+            assert_eq!(stored.to_key_type(), t);
+            assert_eq!(StoredKeyType::from_byte(stored.to_byte()).unwrap(), stored);
+            codes.push(stored.to_byte());
+        }
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), held.len(), "codes collide {codes:?}");
+        for byte in 0..=u8::MAX {
+            if !codes.contains(&byte) {
+                assert!(
+                    StoredKeyType::from_byte(byte).is_err(),
+                    "byte {byte:#04x} decodes"
+                );
+            }
+        }
+        for retired in [0x02u8, 0x03, 0x04, 0x05, 0x08] {
+            assert!(
+                StoredKeyType::from_byte(retired).is_err(),
+                "§17.8 refuses byte {retired:#04x}"
+            );
+        }
+        assert_eq!(
+            StoredKeyType::from_key_type(KeyType::CompositeSigning)
+                .unwrap()
+                .to_byte(),
+            0x07
         );
+        assert!(matches!(
+            StoredKeyType::from_key_type(KeyType::CompositeKeyEvent),
+            Err(PlatformError::Unsupported(_))
+        ));
     }
 
     /// Helper: create a `FileKeyCustody` in a temporary directory.
@@ -2626,21 +2645,71 @@ mod tests {
         );
     }
 
+    /// A composite signing key is stored as type byte `0x07` (§17.8), signs
+    /// a 4,732-byte field that verifies over the message under the context
+    /// given and under no other, and still signs after a reopen. Each sign
+    /// method refuses the other's key type.
     #[tokio::test]
-    async fn generate_hpke_p256_and_dh_agree() {
+    async fn composite_key_is_stored_as_0x07_and_signs() {
         let dir = TempDir::new().unwrap();
-        let custody = make_custody(&dir, "pw");
+        let path = dir.path().join("keys.scp");
+        let custody = FileKeyCustody::open(&path, "pw", tokio::runtime::Handle::current())
+            .await
+            .unwrap();
 
-        let alice = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
-        let bob = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
+        let handle = custody
+            .generate_keypair(KeyType::CompositeSigning)
+            .await
+            .unwrap();
+        let data = b"hello world";
+        let sig = custody
+            .sign_composite(&handle, data, SignatureContext::Active)
+            .await
+            .unwrap();
+        assert_eq!(
+            sig.as_bytes().len(),
+            scp_crypto::signature_field::SCP_SIGNATURE_BYTES
+        );
+        let pubkey = custody.public_key(&handle).await.unwrap();
+        assert_eq!(
+            pubkey.as_bytes().len(),
+            scp_crypto::composite::PUBLIC_KEY_LEN
+        );
+        verify_composite(&pubkey, data, SignatureContext::Active, &sig).unwrap();
+        assert!(verify_composite(&pubkey, data, SignatureContext::Host, &sig).is_err());
+        assert!(verify_composite(&pubkey, b"other", SignatureContext::Active, &sig).is_err());
+        drop(custody);
 
-        let alice_pub = custody.public_key(&alice).await.unwrap();
-        let bob_pub = custody.public_key(&bob).await.unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes[HEADER_SIZE], 0x07, "§17.8 type byte");
 
-        let secret_ab = custody.dh_agree(&alice, bob_pub.as_bytes()).await.unwrap();
-        let secret_ba = custody.dh_agree(&bob, alice_pub.as_bytes()).await.unwrap();
+        let reopened = FileKeyCustody::open(&path, "pw", tokio::runtime::Handle::current())
+            .await
+            .unwrap();
+        assert_eq!(reopened.public_key(&handle).await.unwrap(), pubkey);
+        let again = reopened
+            .sign_composite(&handle, data, SignatureContext::Participation)
+            .await
+            .unwrap();
+        verify_composite(&pubkey, data, SignatureContext::Participation, &again).unwrap();
 
-        assert_eq!(secret_ab.as_bytes(), secret_ba.as_bytes());
+        let ed = reopened.generate_keypair(KeyType::Ed25519).await.unwrap();
+        assert!(matches!(
+            reopened
+                .sign_composite(&ed, data, SignatureContext::Active)
+                .await,
+            Err(PlatformError::WrongKeyType {
+                expected: KeyType::CompositeSigning,
+                actual: KeyType::Ed25519,
+            })
+        ));
+        assert!(matches!(
+            reopened.sign(&handle, data).await,
+            Err(PlatformError::WrongKeyType {
+                expected: KeyType::Ed25519,
+                actual: KeyType::CompositeSigning,
+            })
+        ));
     }
 
     /// An MLKEM1024-P384 key is written as type byte `0x06` (§17.8), read back
@@ -2686,20 +2755,20 @@ mod tests {
             ))
         ));
         let signing = reopened
-            .generate_keypair(KeyType::P256Signing)
+            .generate_keypair(KeyType::CompositeSigning)
             .await
             .unwrap();
         assert!(matches!(
             reopened.decapsulate(&signing, enc.as_bytes()).await,
             Err(PlatformError::WrongKeyType {
                 expected: KeyType::HpkeMlKem1024P384,
-                actual: KeyType::P256Signing,
+                actual: KeyType::CompositeSigning,
             })
         ));
         assert!(matches!(
-            reopened.dh_agree(&handle, &[4u8; 65]).await,
+            reopened.sign(&handle, b"m").await,
             Err(PlatformError::WrongKeyType {
-                expected: KeyType::HpkeP256,
+                expected: KeyType::Ed25519,
                 actual: KeyType::HpkeMlKem1024P384,
             })
         ));
@@ -3386,37 +3455,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_with_hpke_p256_key_fails() {
-        let dir = TempDir::new().unwrap();
-        let custody = make_custody(&dir, "pw");
-        let handle = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
-
-        let result = custody.sign(&handle, b"data").await;
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            PlatformError::WrongKeyType { expected, actual } => {
-                assert_eq!(expected, KeyType::P256Signing);
-                assert_eq!(actual, KeyType::HpkeP256);
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn dh_agree_with_ed25519_key_fails() {
+    async fn decapsulate_with_ed25519_key_fails() {
         let dir = TempDir::new().unwrap();
         let custody = make_custody(&dir, "pw");
         let handle = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
+        let recipient = MlKem1024P384PrivateKey::generate().unwrap().public_key();
+        let (enc, _) = scp_crypto::mlkem1024p384::encapsulate(&recipient).unwrap();
 
-        let result = custody.dh_agree(&handle, &[0u8; 32]).await;
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            PlatformError::WrongKeyType { expected, actual } => {
-                assert_eq!(expected, KeyType::HpkeP256);
-                assert_eq!(actual, KeyType::Ed25519);
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        let result = custody.decapsulate(&handle, enc.as_bytes()).await;
+        assert!(
+            matches!(
+                result,
+                Err(PlatformError::WrongKeyType {
+                    expected: KeyType::HpkeMlKem1024P384,
+                    actual: KeyType::Ed25519,
+                })
+            ),
+            "the decapsulation must refuse an Ed25519 handle"
+        );
     }
 
     #[tokio::test]
@@ -3600,7 +3656,10 @@ mod tests {
             .unwrap();
 
         let h1 = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
-        let h2 = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
+        let h2 = custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .unwrap();
         let h3 = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
 
         let pk1 = custody.public_key(&h1).await.unwrap();
@@ -4408,14 +4467,14 @@ mod tests {
     /// A handle whose entry a second custody object destroyed reports an error
     /// instead of signing with whichever key moved into that entry's position.
     ///
-    /// Object `a` records (Ed25519, entry 0) and (P-256 HPKE, entry 1). Object
-    /// `b` destroys entry 0, which moves the P-256 scalar to position 0 and
+    /// Object `a` records (Ed25519, entry 0) and (MLKEM1024-P384, entry 1).
+    /// Object `b` destroys entry 0, which moves the KEM seed to position 0 and
     /// re-seals a valid file HMAC under the same passphrase. Object `a`'s
     /// handle names the identifier of the entry `b` removed, so both calls
     /// below report that the file holds no such entry. A handle bound to a
-    /// position instead reads the P-256 scalar sitting at position 0, and
+    /// position instead reads the KEM seed sitting at position 0, and
     /// `SigningKey::from_bytes` accepts any 32 bytes, so it returns an Ed25519
-    /// signature computed from a P-256 scalar.
+    /// signature computed from a KEM seed.
     #[tokio::test]
     async fn a_handle_over_a_destroyed_entry_fails_instead_of_signing() {
         let dir = TempDir::new().unwrap();
@@ -4425,7 +4484,9 @@ mod tests {
             .await
             .unwrap();
         let ed = a.generate_keypair(KeyType::Ed25519).await.unwrap();
-        a.generate_keypair(KeyType::HpkeP256).await.unwrap();
+        a.generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .unwrap();
 
         // `b` loads the same two entries, and derives the same handle ids from
         // their identifiers, so `ed` names entry 0 in `b` too.
@@ -4474,7 +4535,7 @@ mod tests {
         let ed = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
 
         let mut data = custody.file.read_file().unwrap();
-        data[HEADER_SIZE] = KEY_TYPE_P256_HPKE;
+        data[HEADER_SIZE] = KEY_TYPE_HPKE_MLKEM1024_P384;
         seal_file_mac(&custody.file.mac_key, &mut data).unwrap();
         atomic_write(&path, &data).unwrap();
 
@@ -4488,24 +4549,24 @@ mod tests {
             .expect_err("an entry whose type byte changed must not sign");
         match error {
             PlatformError::CustodyError(msg) => assert!(
-                msg.contains("HpkeP256") && msg.contains("Ed25519"),
+                msg.contains("HpkeMlKem1024P384") && msg.contains("Ed25519"),
                 "the error must name both the stored type and the expected type: {msg}"
             ),
             other => panic!("expected CustodyError, got {other:?}"),
         }
     }
 
-    /// A writer who flips an Ed25519 entry's `key_type` byte to P-256 HPKE and
-    /// re-seals the file HMAC cannot use that seed as a P-256 scalar through a
+    /// A writer who flips an Ed25519 entry's `key_type` byte to MLKEM1024-P384
+    /// and re-seals the file HMAC cannot use that seed as a KEM seed through a
     /// custody object that reopens the file.
     ///
     /// A reopened custody builds its handle map from the stored type byte, so
-    /// the handle's expected type and the stored type both read P-256 HPKE and the
-    /// comparison in `decrypt_entry` passes. The associated data `encrypt_key`
-    /// bound is the only check left: the entry was sealed under the Ed25519
-    /// type, so the AEAD rejects it. Passing a type-independent value to
-    /// `entry_aad` at both call sites makes `dh_agree` and `public_key` here
-    /// succeed with the Ed25519 seed used as a P-256 scalar.
+    /// the handle's expected type and the stored type both read MLKEM1024-P384
+    /// and the comparison in `decrypt_entry` passes. The associated data
+    /// `encrypt_key` bound is the only check left: the entry was sealed under
+    /// the Ed25519 type, so the AEAD rejects it. Passing a type-independent
+    /// value to `entry_aad` at both call sites makes `decapsulate` and
+    /// `public_key` here succeed with the Ed25519 seed used as a KEM seed.
     #[tokio::test]
     async fn a_flipped_key_type_byte_fails_the_aead_check_after_a_reopen() {
         let dir = TempDir::new().unwrap();
@@ -4517,7 +4578,7 @@ mod tests {
         let handle = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
 
         let mut data = custody.file.read_file().unwrap();
-        data[HEADER_SIZE] = KEY_TYPE_P256_HPKE;
+        data[HEADER_SIZE] = KEY_TYPE_HPKE_MLKEM1024_P384;
         seal_file_mac(&custody.file.mac_key, &mut data).unwrap();
         atomic_write(&path, &data).unwrap();
         drop(custody);
@@ -4526,21 +4587,19 @@ mod tests {
             .await
             .expect("a re-sealed file passes its HMAC check, so the reopen succeeds");
 
-        // A valid P-256 peer point, so an unmutated build could not fail on
-        // the peer instead of on the AEAD.
-        let peer = P256SecretKey::from_scalar_bytes(&[6u8; 32])
-            .unwrap()
-            .public_key()
-            .to_uncompressed();
-        let dh_error = reopened
-            .dh_agree(&handle, &peer)
-            .await
-            .expect_err("an Ed25519 seed relabelled P-256 HPKE must not reach a DH agreement");
+        // A valid enc, so an unmutated build could not fail on the enc
+        // instead of on the AEAD.
+        let recipient = MlKem1024P384PrivateKey::generate().unwrap().public_key();
+        let (enc, _) = scp_crypto::mlkem1024p384::encapsulate(&recipient).unwrap();
+        // `KemSharedSecret` prints nothing, so the success arm names no bytes.
+        let Err(decapsulate_error) = reopened.decapsulate(&handle, enc.as_bytes()).await else {
+            panic!("an Ed25519 seed relabelled MLKEM1024-P384 must not decapsulate");
+        };
         let public_key_error = reopened
             .public_key(&handle)
             .await
-            .expect_err("an Ed25519 seed relabelled P-256 HPKE must not yield a P-256 public key");
-        for error in [dh_error, public_key_error] {
+            .expect_err("an Ed25519 seed relabelled MLKEM1024-P384 must not yield a KEM key");
+        for error in [decapsulate_error, public_key_error] {
             match error {
                 PlatformError::CustodyError(msg) => assert!(
                     msg.contains("decryption failed"),
@@ -4551,41 +4610,99 @@ mod tests {
         }
     }
 
-    /// A key-event entry whose stored type byte is rewritten to P-256 signing
-    /// (`0x05` → `0x03`), with the file HMAC re-sealed, fails its AEAD check
-    /// after a reopen, so the key never becomes a raw signer (§17.8; SCP-345).
-    /// An `entry_aad` that omits the type byte lets `sign` here return a
-    /// signature under the key-event key.
+    /// `FileKeyCustody` holds no key-event key (§17.8, "No root member in a
+    /// key file"): `generate_key_event_keypair`, `sign_change` and
+    /// `sign_probe` each return the typed refusal, the mint writes no entry,
+    /// and an entry whose type byte is rewritten to the retired `0x05` or
+    /// the never-held `0x08`, with the file HMAC re-sealed, fails the reopen.
     #[tokio::test]
-    async fn key_event_type_byte_flip_fails_decryption() {
+    async fn key_events_are_refused() {
+        use scp_kel::KeyEventSigner as _;
+
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("keys.scp");
-
         let custody = FileKeyCustody::open(&path, "pw", tokio::runtime::Handle::current())
             .await
             .unwrap();
-        let handle = custody.generate_key_event_keypair().await.unwrap();
-
+        assert!(matches!(
+            custody.generate_key_event_keypair().await,
+            Err(PlatformError::Unsupported(KEY_EVENT_REFUSAL))
+        ));
+        assert!(matches!(
+            custody.generate_keypair(KeyType::CompositeKeyEvent).await,
+            Err(PlatformError::WrongKeyType {
+                actual: KeyType::CompositeKeyEvent,
+                ..
+            })
+        ));
+        let handle = custody
+            .generate_keypair(KeyType::CompositeSigning)
+            .await
+            .unwrap();
         let mut data = custody.file.read_file().unwrap();
-        assert_eq!(data[HEADER_SIZE], KEY_TYPE_P256_KEY_EVENT);
-        data[HEADER_SIZE] = KEY_TYPE_P256_SIGNING;
-        seal_file_mac(&custody.file.mac_key, &mut data).unwrap();
-        atomic_write(&path, &data).unwrap();
+        assert_eq!(
+            data.len(),
+            HEADER_SIZE + ENTRY_SIZE,
+            "the refused mints wrote no entry"
+        );
+
+        let change = scp_testing::conformance::key_custody::inception_change().unwrap();
+        assert!(matches!(
+            custody
+                .sign_change(&handle, &change, scp_crypto::SignatureContext::Root)
+                .await,
+            Err(scp_kel::KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
+        ));
+        let probe = scp_kel::CustodyProbe::fresh().unwrap();
+        assert!(matches!(
+            custody.sign_probe(&handle, &probe).await,
+            Err(scp_kel::KeyEventSignError::Unsupported(KEY_EVENT_REFUSAL))
+        ));
+        let mac_key = custody.file.mac_key.clone();
         drop(custody);
 
-        let reopened = FileKeyCustody::open(&path, "pw", tokio::runtime::Handle::current())
+        for retired in [0x05, 0x08] {
+            data[HEADER_SIZE] = retired;
+            let mut mutated = data.clone();
+            seal_file_mac(&mac_key, &mut mutated).unwrap();
+            let other = dir.path().join(format!("keys-{retired}.scp"));
+            atomic_write(&other, &mutated).unwrap();
+            match FileKeyCustody::open(&other, "pw", tokio::runtime::Handle::current()).await {
+                Err(PlatformError::CustodyError(msg)) => {
+                    assert!(msg.contains("unknown key type byte"), "{msg}");
+                }
+                other => panic!("byte {retired:#04x}: expected CustodyError, got {other:?}"),
+            }
+        }
+    }
+
+    /// §17.8 retires type byte `0x04`, the HPKE P-256 type: a file whose
+    /// entry carries it, with the file HMAC re-sealed so only the type-byte
+    /// check is left, fails the reopen with the unknown-type error and never
+    /// loads the entry as another type.
+    #[tokio::test]
+    async fn an_entry_of_the_retired_hpke_p256_byte_0x04_fails_the_reopen() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("keys.scp");
+        let custody = FileKeyCustody::open(&path, "pw", tokio::runtime::Handle::current())
             .await
-            .expect("a re-sealed file passes its HMAC check, so the reopen succeeds");
-        let error = reopened
-            .sign(&handle, &[0u8; 32])
+            .unwrap();
+        custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
             .await
-            .expect_err("a key-event key relabelled P-256 signing must not sign");
-        match error {
-            PlatformError::CustodyError(msg) => assert!(
-                msg.contains("decryption failed"),
-                "the AEAD must reject the relabelled entry: {msg}"
-            ),
-            other => panic!("expected the AEAD's CustodyError, got {other:?}"),
+            .unwrap();
+        let mut data = custody.file.read_file().unwrap();
+        let mac_key = custody.file.mac_key.clone();
+        drop(custody);
+
+        data[HEADER_SIZE] = 0x04;
+        seal_file_mac(&mac_key, &mut data).unwrap();
+        atomic_write(&path, &data).unwrap();
+        match FileKeyCustody::open(&path, "pw", tokio::runtime::Handle::current()).await {
+            Err(PlatformError::CustodyError(msg)) => {
+                assert!(msg.contains("unknown key type byte: 0x04"), "{msg}");
+            }
+            other => panic!("expected CustodyError, got {other:?}"),
         }
     }
 
@@ -4712,7 +4829,10 @@ mod tests {
         let first = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
         let victim = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
         let third = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
-        let fourth = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
+        let fourth = custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .unwrap();
 
         let first_public = custody.public_key(&first).await.unwrap();
         let third_public = custody.public_key(&third).await.unwrap();
@@ -4734,16 +4854,21 @@ mod tests {
         assert_eq!(
             custody.public_key(&fourth).await.unwrap().as_bytes(),
             fourth_public.as_bytes(),
-            "a moved P-256 HPKE entry must still decrypt to the same key"
+            "a moved MLKEM1024-P384 entry must still decrypt to the same key"
         );
         custody
             .sign(&third, b"payload")
             .await
             .expect("a moved Ed25519 entry must still sign");
-        custody
-            .dh_agree(&fourth, fourth_public.as_bytes())
+        let fourth_recipient =
+            scp_crypto::mlkem1024p384::MlKem1024P384PublicKey::from_bytes(fourth_public.as_bytes())
+                .unwrap();
+        let (enc, sent) = scp_crypto::mlkem1024p384::encapsulate(&fourth_recipient).unwrap();
+        let opened = custody
+            .decapsulate(&fourth, enc.as_bytes())
             .await
-            .expect("a moved P-256 HPKE entry must still agree");
+            .expect("a moved MLKEM1024-P384 entry must still decapsulate");
+        assert_eq!(opened.as_bytes(), sent.as_bytes());
 
         // Every surviving entry carries the bytes it carried before, at
         // whatever position it now sits.
@@ -4946,9 +5071,8 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for key_type in [
             StoredKeyType::Ed25519,
-            StoredKeyType::P256Signing,
-            StoredKeyType::HpkeP256,
-            StoredKeyType::P256KeyEvent,
+            StoredKeyType::CompositeSigning,
+            StoredKeyType::HpkeMlKem1024P384,
         ] {
             for role in [KeyRole::Operational, KeyRole::Identity] {
                 for index in 0..64u8 {
@@ -4960,7 +5084,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 4 * 2 * 64);
+        assert_eq!(seen.len(), 3 * 2 * 64);
     }
 
     /// `generate_unique_entry_id` never returns an identifier the file already
@@ -5207,6 +5331,18 @@ mod tests {
             );
             assert_on_pool!("public_key", custody.public_key(&generated));
             assert_on_pool!("sign", custody.sign(&generated, b"message"));
+            let composite = assert_on_pool!(
+                "generate_keypair",
+                custody.generate_keypair(KeyType::CompositeSigning)
+            );
+            assert_on_pool!(
+                "sign_composite",
+                custody.sign_composite(
+                    &composite,
+                    b"message",
+                    scp_crypto::SignatureContext::Active
+                )
+            );
             assert_on_pool!(
                 "derive_pseudonym",
                 custody.derive_pseudonym(&identity, b"ctx")
@@ -5787,85 +5923,84 @@ mod tests {
         assert!(!copy.exists(), "the open must remove the stale copy");
     }
 
-    /// The P-256 group order `n`, big-endian: the smallest invalid scalar.
-    const P256_ORDER: [u8; 32] = [
-        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-        0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63,
-        0x25, 0x51,
-    ];
-
+    /// A composite signing key and an MLKEM1024-P384 key round-trip through a
+    /// reopen under type bytes `0x07` and `0x06` (§17.8), and each refuses
+    /// the other's operation with the wrong-key-type error.
     #[tokio::test]
-    async fn p256_keys_round_trip_with_type_bytes_3_and_4() {
+    async fn composite_and_mlkem_keys_round_trip_with_type_bytes_7_and_6() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("keys.scp");
         let custody = FileKeyCustody::open(&path, "pass", tokio::runtime::Handle::current())
             .await
             .unwrap();
         let sign_handle = custody
-            .generate_keypair(KeyType::P256Signing)
+            .generate_keypair(KeyType::CompositeSigning)
             .await
             .unwrap();
-        let hpke_handle = custody.generate_keypair(KeyType::HpkeP256).await.unwrap();
+        let kem_handle = custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .unwrap();
         let sign_pub = custody.public_key(&sign_handle).await.unwrap();
-        let hpke_pub = custody.public_key(&hpke_handle).await.unwrap();
-        assert_eq!(sign_pub.as_bytes().len(), 33);
-        assert_eq!(hpke_pub.as_bytes().len(), 65);
+        let kem_pub = custody.public_key(&kem_handle).await.unwrap();
+        assert_eq!(
+            sign_pub.as_bytes().len(),
+            scp_crypto::composite::PUBLIC_KEY_LEN
+        );
+        assert_eq!(
+            kem_pub.as_bytes().len(),
+            scp_crypto::mlkem1024p384::PUBLIC_KEY_LEN
+        );
         drop(custody);
 
         let data = std::fs::read(&path).unwrap();
-        assert_eq!(data[HEADER_SIZE], KEY_TYPE_P256_SIGNING);
-        assert_eq!(data[HEADER_SIZE + ENTRY_SIZE], KEY_TYPE_P256_HPKE);
-        assert_eq!((KEY_TYPE_P256_SIGNING, KEY_TYPE_P256_HPKE), (0x03, 0x04));
+        assert_eq!(data[HEADER_SIZE], KEY_TYPE_COMPOSITE_SIGNING);
+        assert_eq!(data[HEADER_SIZE + ENTRY_SIZE], KEY_TYPE_HPKE_MLKEM1024_P384);
+        assert_eq!(
+            (KEY_TYPE_COMPOSITE_SIGNING, KEY_TYPE_HPKE_MLKEM1024_P384),
+            (0x07, 0x06)
+        );
 
         let custody = FileKeyCustody::open(&path, "pass", tokio::runtime::Handle::current())
             .await
             .unwrap();
         assert_eq!(custody.public_key(&sign_handle).await.unwrap(), sign_pub);
-        assert_eq!(custody.public_key(&hpke_handle).await.unwrap(), hpke_pub);
+        assert_eq!(custody.public_key(&kem_handle).await.unwrap(), kem_pub);
 
-        // 64 distinct digests: RFC 6979 gives a high raw s for about half of
-        // them, so every one verifying strictly shows low-s normalisation.
-        let pk = scp_crypto::p256::P256PublicKey::from_sec1(sign_pub.as_bytes()).unwrap();
-        for i in 0..64u8 {
-            let digest = [i; 32];
-            let sig = custody.sign(&sign_handle, &digest).await.unwrap();
-            scp_crypto::p256::verify_prehash_strict(&pk, &digest, sig.as_bytes()).unwrap();
+        for i in 0..4u8 {
+            let message = [i; 40];
+            let sig = custody
+                .sign_composite(&sign_handle, &message, SignatureContext::Active)
+                .await
+                .unwrap();
+            verify_composite(&sign_pub, &message, SignatureContext::Active, &sig).unwrap();
         }
-        let digest = [0x22u8; 32];
 
-        let peer = P256SecretKey::from_scalar_bytes(&[6u8; 32]).unwrap();
-        let own = scp_crypto::p256::P256PublicKey::from_sec1(hpke_pub.as_bytes()).unwrap();
-        // An HPKE P-256 peer is exactly the 65-byte uncompressed point.
-        assert!(matches!(
-            custody
-                .dh_agree(&hpke_handle, &peer.public_key().to_compressed())
-                .await,
-            Err(PlatformError::CustodyError(_))
-        ));
-        let shared = custody
-            .dh_agree(&hpke_handle, &peer.public_key().to_uncompressed())
+        let recipient =
+            scp_crypto::mlkem1024p384::MlKem1024P384PublicKey::from_bytes(kem_pub.as_bytes())
+                .unwrap();
+        let (enc, sent) = scp_crypto::mlkem1024p384::encapsulate(&recipient).unwrap();
+        let opened = custody
+            .decapsulate(&kem_handle, enc.as_bytes())
             .await
             .unwrap();
-        assert_eq!(
-            shared.as_bytes(),
-            &*scp_crypto::p256::ecdh_p256(&peer, &own)
-        );
+        assert_eq!(opened.as_bytes(), sent.as_bytes());
 
         // Wrong-type use reports the handle's real type.
         assert!(matches!(
-            custody
-                .dh_agree(&sign_handle, &peer.public_key().to_uncompressed())
-                .await,
+            custody.decapsulate(&sign_handle, enc.as_bytes()).await,
             Err(PlatformError::WrongKeyType {
-                expected: KeyType::HpkeP256,
-                actual: KeyType::P256Signing
+                expected: KeyType::HpkeMlKem1024P384,
+                actual: KeyType::CompositeSigning
             })
         ));
         assert!(matches!(
-            custody.sign(&hpke_handle, &digest).await,
+            custody
+                .sign_composite(&kem_handle, &[0x22u8; 32], SignatureContext::Active)
+                .await,
             Err(PlatformError::WrongKeyType {
-                expected: KeyType::P256Signing,
-                actual: KeyType::HpkeP256
+                expected: KeyType::CompositeSigning,
+                actual: KeyType::HpkeMlKem1024P384
             })
         ));
     }
@@ -6074,41 +6209,39 @@ mod tests {
         assert_open_fails(&path);
     }
 
+    /// A stored key that decodes to no key fails every operation with
+    /// `StorageError`: the all-zero composite seed (`scp_crypto::seed`).
     #[tokio::test]
-    async fn stored_p256_scalar_zero_or_out_of_range_is_rejected() {
-        for stored_type in [StoredKeyType::P256Signing, StoredKeyType::HpkeP256] {
-            for scalar in [[0u8; 32], P256_ORDER, [0xFFu8; 32]] {
-                let dir = TempDir::new().unwrap();
-                let path = dir.path().join("keys.scp");
-                let custody =
-                    FileKeyCustody::open(&path, "pass", tokio::runtime::Handle::current())
-                        .await
-                        .unwrap();
-                let id = custody
-                    .file
-                    .append_entry(stored_type, KeyRole::Operational, &scalar)
-                    .unwrap()
-                    .0;
-                drop(custody);
+    async fn stored_invalid_seed_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("keys.scp");
+        let custody = FileKeyCustody::open(&path, "pass", tokio::runtime::Handle::current())
+            .await
+            .unwrap();
+        let id = custody
+            .file
+            .append_entry(
+                StoredKeyType::CompositeSigning,
+                KeyRole::Operational,
+                &[0u8; 32],
+            )
+            .unwrap()
+            .0;
+        drop(custody);
 
-                let custody =
-                    FileKeyCustody::open(&path, "pass", tokio::runtime::Handle::current())
-                        .await
-                        .unwrap();
-                let handle = KeyHandle::new(handle_id_for(&id));
-                assert!(matches!(
-                    custody.public_key(&handle).await,
-                    Err(PlatformError::StorageError(_))
-                ));
-                assert!(matches!(
-                    custody.sign(&handle, &[0u8; 32]).await,
-                    Err(PlatformError::StorageError(_))
-                ));
-                assert!(matches!(
-                    custody.dh_agree(&handle, &[4u8; 65]).await,
-                    Err(PlatformError::StorageError(_))
-                ));
-            }
-        }
+        let custody = FileKeyCustody::open(&path, "pass", tokio::runtime::Handle::current())
+            .await
+            .unwrap();
+        let handle = KeyHandle::new(handle_id_for(&id));
+        assert!(matches!(
+            custody.public_key(&handle).await,
+            Err(PlatformError::StorageError(_))
+        ));
+        assert!(matches!(
+            custody
+                .sign_composite(&handle, &[0u8; 32], SignatureContext::Active)
+                .await,
+            Err(PlatformError::StorageError(_))
+        ));
     }
 }

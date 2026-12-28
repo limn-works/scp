@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use scp_core::crypto::ucan::capability::{
     CapabilityUri, check_capability_match, verify_ceiling_compliance,
 };
-use scp_core::crypto::ucan::revoke::compute_revocation_cid;
+use scp_core::crypto::ucan::revoke::ucan_identifier;
 use scp_core::crypto::ucan::validate::{
     InMemoryDidResolver, InMemoryProofResolver, InMemoryRevocationChecker, NonceTracker,
     TokenNbCaveatResolver, ValidationContext,
@@ -645,7 +645,8 @@ async fn revocation_cid_deterministic() {
         nb: None,
     };
 
-    // compute_revocation_cid takes a raw JWT string (header.payload.signature).
+    // ucan_identifier takes a raw JWT string (header.payload.signature) and
+    // hashes its JWS signing input, `header.payload` (PQ-014 criterion 3).
     // Build fake JWT strings from the payload JSON for determinism testing.
     let payload_json = serde_json::to_string(&payload).unwrap();
     let token1 = format!(
@@ -653,13 +654,17 @@ async fn revocation_cid_deterministic() {
         URL_SAFE_NO_PAD.encode(payload_json.as_bytes())
     );
 
-    let cid1 = compute_revocation_cid(&token1);
-    let cid2 = compute_revocation_cid(&token1);
+    let cid1 = ucan_identifier(&token1);
+    let cid2 = ucan_identifier(&token1);
 
-    // Same token produces the same CID.
+    // Same token produces the same identifier.
     assert_eq!(cid1, cid2);
-    // CID is a hex-encoded SHA-256 hash (64 chars).
+    // The identifier is a hex-encoded SHA-256 hash (64 chars).
     assert_eq!(cid1.len(), 64);
+    // The signature segment lies outside the signing input: another
+    // signature over the same header and payload names the same token.
+    let resigned = format!("{}.othersig", &token1[..token1.len() - ".fakesig".len()]);
+    assert_eq!(ucan_identifier(&resigned), cid1);
 
     // Different payload produces a different CID.
     let different_payload = UcanPayload {
@@ -678,6 +683,6 @@ async fn revocation_cid_deterministic() {
         "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.{}.fakesig",
         URL_SAFE_NO_PAD.encode(diff_json.as_bytes())
     );
-    let cid3 = compute_revocation_cid(&token2);
+    let cid3 = ucan_identifier(&token2);
     assert_ne!(cid1, cid3);
 }

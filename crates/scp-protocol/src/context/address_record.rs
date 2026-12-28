@@ -4,14 +4,21 @@
 //! Source: `05-contexts.md` §5.16.5 "Address record":
 //!
 //! ```text
-//! address_digest = SHA-256("SCP-CONTEXT-ADDRESS-V3:" ‖ genesis_hash ‖ BE64(sequence)
-//!                          ‖ BE32(m) ‖ m × assignment_digest ‖ BE32(len(route_field)) ‖ route_field)
-//! address_record = genesis_hash ‖ BE64(sequence) ‖ BE32(m) ‖ m × assignment
+//! address_digest = SHA-256("SCP-CONTEXT-ADDRESS-V5:" ‖ genesis_hash ‖ BE64(sequence) ‖ BE16(suite)
+//!                          ‖ BE32(m) ‖ m × assignment_digest ‖ host_wrap_key (1,665)
+//!                          ‖ BE32(len(route_field)) ‖ route_field)
+//! address_record = genesis_hash ‖ BE64(sequence) ‖ BE16(suite) ‖ BE32(m) ‖ m × assignment ‖ host_wrap_key
 //!                  ‖ BE32(len(route_field)) ‖ route_field ‖ BE32(k) ‖ k × record_sig
 //! ```
 //!
 //! `route_field` is a [`NodeAddress`] in its `09-security-model.md` §9.5.2
-//! encoding. An address record sits at no position, so each host key its
+//! encoding. `host_wrap_key` is the leaf operator's MLKEM1024-P384 host
+//! wrapping key, which a reader uses only after its `wrapping_key_id`
+//! equals the one the leaf operator's carried assignment names, and which
+//! only [`AcceptedAddressRecord::host_wrap_key`] hands out. `suite` is the
+//! MLS ciphersuite of the context's group (`09-security-model.md` §9.5, "The
+//! suite table"); this module carries and signs it, and the suite table's
+//! reading rules are PQ-016's. An address record sits at no position, so each host key its
 //! carried assignments name signs it, and a reader checks each carried
 //! assignment as its operator's current assignment (§5.16.5 "Record
 //! signature", "Acceptance").
@@ -24,6 +31,7 @@
 
 use std::time::SystemTime;
 
+use scp_crypto::mlkem1024p384::{MlKem1024P384PublicKey, PUBLIC_KEY_LEN as HOST_WRAP_KEY_LEN};
 use scp_did::{Identifier, NodeUrl};
 use sha2::{Digest, Sha256};
 
@@ -45,10 +53,11 @@ use super::node_address::{NodeAddress, NodeAddressError};
 use super::submission::HeldGenesis;
 use crate::bytes::Reader;
 use crate::crypto::anchored_key::{FreshState, current_host};
+use crate::crypto::hpke::mlkem1024p384::wrapping_key_id;
 use crate::node::service::VerifiedServiceRecord;
 
 /// The domain separator of `address_digest`.
-pub const ADDRESS_TAG: &[u8; 23] = b"SCP-CONTEXT-ADDRESS-V3:";
+pub const ADDRESS_TAG: &[u8; 23] = b"SCP-CONTEXT-ADDRESS-V5:";
 
 /// The field of an address record that ended early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,10 +66,14 @@ pub enum AddressField {
     GenesisHash,
     /// `BE64(sequence)`.
     Sequence,
+    /// `BE16(suite)`.
+    Suite,
     /// `BE32(m)`.
     AssignmentCount,
     /// An `assignment`.
     Assignment,
+    /// `host_wrap_key`.
+    HostWrapKey,
     /// `BE32(len(route_field))`.
     RouteLength,
     /// `route_field`, whose length runs past the bytes.
@@ -111,9 +124,21 @@ pub enum AddressRecordError {
     /// Two record signatures name one operator.
     #[error("two record signatures name one operator")]
     DuplicateOperator,
-    /// A record signature's `host_key` is no P-256 point.
+    /// A record signature's signature field does not decode.
     #[error("record signature: {0}")]
     RecordSig(RecordSigError),
+    /// `host_wrap_key` is no valid MLKEM1024-P384 public key
+    /// (`09-security-model.md` §9.5 "Key validation").
+    #[error("host_wrap_key is not a valid MLKEM1024-P384 public key")]
+    HostWrapKeyInvalid,
+    /// No carried assignment names `host_wrap_key`'s `wrapping_key_id`, so
+    /// the record a running context builds could not pass a reader.
+    #[error("no carried assignment names the host wrapping key")]
+    HostWrapKeyNotAssigned,
+    /// `host_wrap_key`'s `wrapping_key_id` is not the one the leaf
+    /// operator's carried assignment names (§5.16.5 "Address record").
+    #[error("host_wrap_key is not the leaf operator's assigned host wrapping key")]
+    HostWrapKeyMismatch,
     /// A record signature covers another record.
     #[error("the record signature covers another record")]
     SignatureForOtherRecord,
@@ -153,9 +178,15 @@ pub struct AddressRecordConfig {
     pub genesis_hash: [u8; 32],
     /// The record's sequence.
     pub sequence: u64,
+    /// The MLS ciphersuite of the context's group (`09-security-model.md`
+    /// §9.5, "The suite table").
+    pub suite: u16,
     /// Each operator's current host assignment, one per operator of the
     /// operator set in force.
     pub assignments: Vec<HostAssignment>,
+    /// The leaf operator's host wrapping key, whose `wrapping_key_id` its
+    /// assignment names.
+    pub host_wrap_key: MlKem1024P384PublicKey,
     /// Where members reach the running context.
     pub route: NodeAddress,
 }
@@ -166,7 +197,9 @@ pub struct AddressRecordConfig {
 struct Fields {
     genesis_hash: [u8; 32],
     sequence: u64,
+    suite: u16,
     assignments: AssignmentList,
+    host_wrap_key: MlKem1024P384PublicKey,
     route: NodeAddress,
     route_field: Vec<u8>,
     digest: [u8; 32],
@@ -181,7 +214,9 @@ impl Fields {
     fn new(
         genesis_hash: [u8; 32],
         sequence: u64,
+        suite: u16,
         assignments: AssignmentList,
+        host_wrap_key: MlKem1024P384PublicKey,
         route: NodeAddress,
         route_field: Vec<u8>,
     ) -> Self {
@@ -189,16 +224,20 @@ impl Fields {
         hasher.update(ADDRESS_TAG);
         hasher.update(genesis_hash);
         hasher.update(sequence.to_be_bytes());
+        hasher.update(suite.to_be_bytes());
         hasher.update(count(assignments.as_slice().len()));
         for assignment in assignments.as_slice() {
             hasher.update(assignment.assignment_digest(&genesis_hash));
         }
+        hasher.update(host_wrap_key.as_bytes());
         hasher.update(count(route_field.len()));
         hasher.update(&route_field);
         Self {
             genesis_hash,
             sequence,
+            suite,
             assignments,
+            host_wrap_key,
             route,
             route_field,
             digest: hasher.finalize().into(),
@@ -208,7 +247,9 @@ impl Fields {
     fn encode(&self, sigs: impl ExactSizeIterator<Item = [u8; RECORD_SIG_LEN]>) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             32 + 8
+                + 2
                 + self.assignments.encoded_len()
+                + HOST_WRAP_KEY_LEN
                 + 4
                 + self.route_field.len()
                 + 4
@@ -216,7 +257,9 @@ impl Fields {
         );
         out.extend_from_slice(&self.genesis_hash);
         out.extend_from_slice(&self.sequence.to_be_bytes());
+        out.extend_from_slice(&self.suite.to_be_bytes());
         self.assignments.write(&mut out);
+        out.extend_from_slice(self.host_wrap_key.as_bytes());
         out.extend_from_slice(&count(self.route_field.len()));
         out.extend_from_slice(&self.route_field);
         write_record_sigs(&mut out, sigs);
@@ -246,19 +289,32 @@ impl AddressRecord {
     /// [`AddressRecordError::TooManyAssignments`] for more than
     /// [`MAX_OPERATORS`](super::genesis::MAX_OPERATORS) assignments,
     /// [`AddressRecordError::DuplicateAssignmentOperator`] for two
-    /// assignments of one operator, and [`AddressRecordError::Route`] for a
-    /// route whose URL exceeds a `BE32` length.
+    /// assignments of one operator,
+    /// [`AddressRecordError::HostWrapKeyNotAssigned`] when no assignment
+    /// names `host_wrap_key`'s `wrapping_key_id`, and
+    /// [`AddressRecordError::Route`] for a route whose URL exceeds a `BE32`
+    /// length.
     pub fn new(mut config: AddressRecordConfig) -> Result<Self, AddressRecordError> {
         config
             .assignments
             .sort_by(|a, b| a.operator.as_bytes().cmp(b.operator.as_bytes()));
         let assignments = AssignmentList::new(config.assignments).map_err(assignment_error)?;
+        let wrap_id = *wrapping_key_id(&config.host_wrap_key).as_bytes();
+        if !assignments
+            .as_slice()
+            .iter()
+            .any(|assignment| assignment.host_wrap_key_id == wrap_id)
+        {
+            return Err(AddressRecordError::HostWrapKeyNotAssigned);
+        }
         let route_field = config.route.to_bytes().map_err(AddressRecordError::Route)?;
         Ok(Self {
             fields: Fields::new(
                 config.genesis_hash,
                 config.sequence,
+                config.suite,
                 assignments,
+                config.host_wrap_key,
                 config.route,
                 route_field,
             ),
@@ -396,6 +452,7 @@ impl ReceivedAddressRecord {
     /// [`AddressRecordError::AssignmentOrder`] and
     /// [`AddressRecordError::DuplicateAssignmentOperator`] for assignments
     /// not in strictly ascending byte order of `operator`;
+    /// [`AddressRecordError::HostWrapKeyInvalid`];
     /// [`AddressRecordError::Route`];
     /// [`AddressRecordError::TooManySignatures`],
     /// [`AddressRecordError::RecordSig`],
@@ -410,7 +467,17 @@ impl ReceivedAddressRecord {
         let sequence = reader
             .be64()
             .ok_or(AddressRecordError::Truncated(AddressField::Sequence))?;
+        let suite = reader
+            .array::<2>()
+            .map(u16::from_be_bytes)
+            .ok_or(AddressRecordError::Truncated(AddressField::Suite))?;
         let assignments = AssignmentList::read(&mut reader).map_err(assignment_error)?;
+        let host_wrap_key = MlKem1024P384PublicKey::from_bytes(
+            reader
+                .take(HOST_WRAP_KEY_LEN)
+                .ok_or(AddressRecordError::Truncated(AddressField::HostWrapKey))?,
+        )
+        .map_err(|_| AddressRecordError::HostWrapKeyInvalid)?;
         let len = reader
             .be32()
             .ok_or(AddressRecordError::Truncated(AddressField::RouteLength))?;
@@ -427,7 +494,15 @@ impl ReceivedAddressRecord {
             return Err(AddressRecordError::TrailingBytes(reader.remaining()));
         }
         Ok(Self {
-            fields: Fields::new(genesis_hash, sequence, assignments, route, route_field),
+            fields: Fields::new(
+                genesis_hash,
+                sequence,
+                suite,
+                assignments,
+                host_wrap_key,
+                route,
+                route_field,
+            ),
             record_sigs,
         })
     }
@@ -442,6 +517,12 @@ impl ReceivedAddressRecord {
     #[must_use]
     pub const fn sequence(&self) -> u64 {
         self.fields.sequence
+    }
+
+    /// The MLS ciphersuite the record names.
+    #[must_use]
+    pub const fn suite(&self) -> u16 {
+        self.fields.suite
     }
 
     /// The carried host assignments, in the record's order.
@@ -502,7 +583,7 @@ impl SignedRecord for ReceivedAddressRecord {
 pub struct AcceptedAddressRecord {
     record: ReceivedAddressRecord,
     assignments: Vec<VerifiedAssignment>,
-    signers: Vec<(Identifier, [u8; 33])>,
+    signers: Vec<(Identifier, [u8; 32])>,
 }
 
 impl AcceptedAddressRecord {
@@ -519,11 +600,19 @@ impl AcceptedAddressRecord {
         &self.assignments
     }
 
-    /// The (`operator`, `host_key`) signers of the counted record
+    /// The (`operator`, `host_key_id`) signers of the counted record
     /// signatures, in ascending byte order of operators.
     #[must_use]
-    pub fn signers(&self) -> &[(Identifier, [u8; 33])] {
+    pub fn signers(&self) -> &[(Identifier, [u8; 32])] {
         &self.signers
+    }
+
+    /// The leaf operator's host wrapping key, whose `wrapping_key_id`
+    /// [`accept_address_record`] compared with the leaf operator's carried
+    /// assignment before it accepted the record.
+    #[must_use]
+    pub const fn host_wrap_key(&self) -> &MlKem1024P384PublicKey {
+        &self.record.fields.host_wrap_key
     }
 
     /// Whether this record, at `standing`'s sequence, takes the branch from
@@ -575,7 +664,7 @@ fn pool_for(
         .chain(held)
         .chain(accepted.iter().flat_map(AcceptedAddressRecord::assignments))
         .filter(|verified| verified.assignment().operator == *operator)
-        .copied()
+        .cloned()
         .collect()
 }
 
@@ -620,7 +709,8 @@ fn same_assignments(a: &[HostAssignment], b: &[HostAssignment], genesis_hash: &[
 /// A reader's acceptance of an address record (§5.16.5 "Address record").
 ///
 /// A reader accepts `record` when its assignments name exactly the operators of `input.operator_set`, one
-/// each; every assignment verifies and is its operator's current
+/// each; `host_wrap_key`'s `wrapping_key_id` is the one the leaf operator's
+/// carried assignment names; every assignment verifies and is its operator's current
 /// assignment over the reader's verified chain, the records it accepted
 /// and this record; every listed host key is `Current` in a host role at
 /// the reader's latest adopted state for its operator; its `record_sig`
@@ -638,7 +728,8 @@ fn same_assignments(a: &[HostAssignment], b: &[HostAssignment], genesis_hash: &[
 /// # Errors
 ///
 /// In this order: [`AddressRecordError::ContextMismatch`];
-/// [`AddressRecordError::OperatorSetMismatch`]; per assignment,
+/// [`AddressRecordError::OperatorSetMismatch`];
+/// [`AddressRecordError::HostWrapKeyMismatch`]; per assignment,
 /// [`AddressRecordError::NoStateForOperator`],
 /// [`AddressRecordError::Assignment`], [`AddressRecordError::NotCurrent`]
 /// and [`AddressRecordError::HostKeyNotCurrent`];
@@ -653,6 +744,17 @@ pub fn accept_address_record(
     }
     if !names_operator_set(record.assignments(), input.operator_set) {
         return Err(AddressRecordError::OperatorSetMismatch);
+    }
+    // The host wrapping key is compared with the leaf operator's assignment
+    // before anything uses it (§5.16.5 "Address record").
+    let leaf_assignment = record
+        .assignments()
+        .iter()
+        .find(|assignment| assignment.operator == input.operator_set.leaf_operator())
+        .ok_or(AddressRecordError::OperatorSetMismatch)?;
+    if *wrapping_key_id(&record.fields.host_wrap_key).as_bytes() != leaf_assignment.host_wrap_key_id
+    {
+        return Err(AddressRecordError::HostWrapKeyMismatch);
     }
     let mut verified = Vec::new();
     let mut currents = Vec::new();
@@ -674,7 +776,7 @@ pub fn accept_address_record(
         );
         let current = current_over(input.genesis, assignment, &pool, state)
             .ok_or(AddressRecordError::NotCurrent)?;
-        current_host(&fresh, &assignment.operator, &assignment.host_key)
+        current_host(&fresh, &assignment.operator, &assignment.host_key_id)
             .map_err(|_| AddressRecordError::HostKeyNotCurrent)?;
         verified.push(accepted);
         currents.push(current);
@@ -756,7 +858,7 @@ fn is_current(
             let pool = pool_for(&assignment.operator, input.held, accepted, None);
             current_over(input.genesis, assignment, &pool, state).is_some()
                 && FreshState::check(state, input.now).is_ok_and(|fresh| {
-                    current_host(&fresh, &assignment.operator, &assignment.host_key).is_ok()
+                    current_host(&fresh, &assignment.operator, &assignment.host_key_id).is_ok()
                 })
         })
 }

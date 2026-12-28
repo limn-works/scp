@@ -35,7 +35,7 @@ try:
 except Exception as _exc:
     pytest.skip(skip_reason_if_extension_absent(_exc), allow_module_level=True)
 
-from scp_sdk import SCP, Context
+from scp_sdk import SCP, Context, mlkem1024p384_public_key
 from scp_sdk.errors import (
     ContextError,
     OutletError,
@@ -50,6 +50,8 @@ from tests.harness_custody import (
     create_in_memory_identity,
     create_in_memory_native_identity,
 )
+from tests.test_mlkem1024p384_host_helpers import ENC as VECTOR_154_ENC
+from tests.test_mlkem1024p384_host_helpers import SK_RM as VECTOR_154_SEED
 
 #: The repository root, three levels above this file.
 _REPO = Path(__file__).resolve().parents[3]
@@ -1825,19 +1827,18 @@ class TestBroadcastKeyDistribution:
     ``broadcast_open_key`` input validation, the requester wrapping-key
     validation, and a full grant-then-open round trip.
 
-    The round trip needs a DHKEM(P-256) keypair without a test crypto
-    dependency, so it uses the P-256 base point ``G``: its secret scalar is 1.
+    The round trip needs an MLKEM1024-P384 wrapping key without a test crypto
+    dependency, so it uses §25 Vector 154's 32-byte seed, whose 1,665-byte
+    public key the SDK helper derives.
     """
 
-    #: The uncompressed P-256 base point G (SEC 2 §2.4.2), a valid point whose
-    #: secret scalar is 1.
-    P256_G = bytes.fromhex(
-        "04"
-        "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
-        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
-    )
-    #: The scalar 1, big-endian, the secret for :attr:`P256_G`.
-    P256_G_SECRET = (1).to_bytes(32, "big")
+    #: The 32-byte MLKEM1024-P384 wrapping seed (§25 Vector 154 ``skRm``).
+    WRAPPING_SEED = VECTOR_154_SEED
+
+    @classmethod
+    def _wrapping_pubkey(cls) -> bytes:
+        """The 1,665-byte MLKEM1024-P384 public key of :attr:`WRAPPING_SEED`."""
+        return mlkem1024p384_public_key(cls.WRAPPING_SEED)
 
     @staticmethod
     def _broadcast_handle(scp: SCP, author_did: str) -> Context:
@@ -1869,22 +1870,23 @@ class TestBroadcastKeyDistribution:
             handle,
             author.did,
             stranger.did,
-            self.P256_G,
+            self._wrapping_pubkey(),
         )
         assert decision is None
 
     @pytest.mark.parametrize(
         "wrapping_pubkey",
-        [bytes(32), bytes(64), b"\x04" + bytes(64)],
-        ids=["32-bytes", "64-bytes", "off-curve"],
+        [bytes(32), b"\x04" + bytes(64), bytes(1664), b"\xff" * 1665],
+        ids=["32-bytes", "65-bytes", "1664-bytes", "invalid-key"],
     )
     async def test_key_request_rejects_malformed_wrapping_key(
         self, scp: SCP, wrapping_pubkey: bytes
     ):
-        """§9.5: the requester's wrapping key is a 65-byte uncompressed P-256
-        point. A 32-byte key (the retired X25519 width), a 64-byte key (the
-        point without its tag) and a 65-byte value off the curve are each a
-        ``ValidationError`` with ``SCP-VALID-7007`` before any decision."""
+        """§9.5: the requester's wrapping key is a 1,665-byte MLKEM1024-P384
+        public key. A 32-byte key (the retired X25519 width), a 65-byte key
+        (the retired P-256 point width), a key one byte short and a 1,665-byte
+        value that fails §9.5 key validation are each a ``ValidationError``
+        with ``SCP-VALID-7007`` before any decision."""
         author = await create_in_memory_identity(scp)
         subscriber = await create_in_memory_identity(scp)
         handle = self._broadcast_handle(scp, author.did)
@@ -1892,7 +1894,7 @@ class TestBroadcastKeyDistribution:
 
         with pytest.raises(
             _scp_core.ValidationError,
-            match=r"^\[SCP-VALID-7007\] .*must be a 65-byte uncompressed P-256 point",
+            match=r"^\[SCP-VALID-7007\] .*must be a 1665-byte MLKEM1024-P384 public key",
         ):
             await scp.broadcast_handle_key_request(
                 handle, author.did, subscriber.did, wrapping_pubkey
@@ -1905,13 +1907,14 @@ class TestBroadcastKeyDistribution:
             await scp.broadcast_open_key("not valid json", bytes(32))
 
     async def test_open_key_rejects_wrong_length_secret(self, scp: SCP):
-        """``broadcast_open_key`` must reject a wrapping secret that is not
+        """``broadcast_open_key`` must reject a wrapping seed that is not
         exactly 32 bytes. The JSON is syntactically valid (and structurally a
-        plausible SealedBroadcastKey) so the length gate is the failing check,
-        not deserialization."""
+        plausible SealedBroadcastKey, with §25 Vector 154's valid 1,665-byte
+        ``enc``) so the length gate is the failing check, not
+        deserialization."""
         sealed_json = json.dumps(
             {
-                "enc": list(self.P256_G),
+                "enc": list(VECTOR_154_ENC),
                 "ct": [0] * 48,
                 "epoch": 0,
                 "author_did": "did:dht:z6MkBroadcastAuthorForLenCheck",
@@ -1925,7 +1928,7 @@ class TestBroadcastKeyDistribution:
 
     async def test_key_request_grants_registered_subscriber_shape(self, scp: SCP):
         """A registered subscriber receives a sealed broadcast key: the seal to
-        the requester's P-256 wrapping key succeeds, the wrapper returns the
+        the requester's MLKEM1024-P384 wrapping key succeeds, the wrapper returns the
         SealedBroadcastKey JSON, and the matching secret opens it."""
         author = await create_in_memory_identity(scp)
         subscriber = await create_in_memory_identity(scp)
@@ -1938,7 +1941,7 @@ class TestBroadcastKeyDistribution:
             handle,
             author.did,
             subscriber.did,
-            self.P256_G,
+            self._wrapping_pubkey(),
         )
         assert isinstance(sealed_json, str)
         assert len(sealed_json) > 0
@@ -1953,11 +1956,12 @@ class TestBroadcastKeyDistribution:
         assert sealed["author_did"] == author.did
         assert sealed["context_id"] == handle.context_id
         assert isinstance(sealed["epoch"], int)
-        # The encapsulated key is a 65-byte uncompressed P-256 point (§9.5).
-        assert len(sealed["enc"]) == 65
-        assert sealed["enc"][0] == 0x04
+        # The encapsulated key is the 1,665-byte MLKEM1024-P384 encapsulation
+        # (§9.5), whose P-384 part, its last 97 bytes, is an uncompressed point.
+        assert len(sealed["enc"]) == 1665
+        assert sealed["enc"][1665 - 97] == 0x04
 
         # The secret matching the requester's wrapping key opens the grant.
-        key = await scp.broadcast_open_key(sealed_json, self.P256_G_SECRET)
+        key = await scp.broadcast_open_key(sealed_json, self.WRAPPING_SEED)
         assert isinstance(key, bytes)
         assert len(key) == 32

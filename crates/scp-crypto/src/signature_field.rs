@@ -8,10 +8,19 @@
 //! the signature it holds. Every field a spec types as `ScpSignature`, or
 //! writes as `signature (4,732)`, holds this form.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
 use crate::composite::{CompositeSignature, MAX_SIGNATURE_LEN};
 
 /// Length of the signature field (§9.5, §9.18).
 pub const SCP_SIGNATURE_BYTES: usize = 4732;
+
+/// Length of the field's JSON form, its unpadded base64url text (§9.5: "In
+/// JSON the field is its unpadded base64url text, 6,310 characters").
+pub const SCP_SIGNATURE_TEXT_LEN: usize = 6310;
+
+const _: () = assert!(SCP_SIGNATURE_TEXT_LEN == (SCP_SIGNATURE_BYTES * 4).div_ceil(3));
 
 /// Length of the field's length prefix.
 const LEN_PREFIX: usize = 2;
@@ -31,6 +40,13 @@ pub enum SignatureFieldError {
     /// A byte of the zero fill was not zero.
     #[error("signature field fill holds a nonzero byte at offset {0}")]
     NonzeroFill(usize),
+    /// The JSON text was not 6,310 characters.
+    #[error("signature field text must be {SCP_SIGNATURE_TEXT_LEN} characters, got {0}")]
+    TextLength(usize),
+    /// The JSON text was not canonical unpadded base64url: a character
+    /// outside the alphabet, padding, or nonzero trailing bits.
+    #[error("signature field text is not canonical unpadded base64url")]
+    TextEncoding,
 }
 
 /// A signature field: 4,732 bytes holding one composite signature, its
@@ -91,6 +107,37 @@ impl ScpSignature {
         Ok(Self(Box::new(*field)))
     }
 
+    /// The field's JSON form: its unpadded base64url text, 6,310 characters
+    /// (§9.5).
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.0.as_slice())
+    }
+
+    /// Decodes the field's JSON form, the one text encoding: exactly 6,310
+    /// characters of unpadded base64url whose decoded bytes re-encode to the
+    /// same text, then [`decode`](Self::decode)'s checks. Standard base64,
+    /// padding and nonzero trailing bits are refused, so the field has no
+    /// second text form.
+    ///
+    /// # Errors
+    ///
+    /// [`SignatureFieldError::TextLength`],
+    /// [`SignatureFieldError::TextEncoding`], or an error of
+    /// [`decode`](Self::decode).
+    pub fn from_text(text: &str) -> Result<Self, SignatureFieldError> {
+        if text.len() != SCP_SIGNATURE_TEXT_LEN {
+            return Err(SignatureFieldError::TextLength(text.len()));
+        }
+        let bytes = URL_SAFE_NO_PAD
+            .decode(text)
+            .map_err(|_| SignatureFieldError::TextEncoding)?;
+        if URL_SAFE_NO_PAD.encode(&bytes) != text {
+            return Err(SignatureFieldError::TextEncoding);
+        }
+        Self::decode(&bytes)
+    }
+
     /// The 4,732-byte field.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; SCP_SIGNATURE_BYTES] {
@@ -113,6 +160,41 @@ mod tests {
     use crate::composite::{CompositeSigningKey, verify};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// The JSON form is 6,310 characters of unpadded base64url and decodes
+    /// to the field; padding, the standard alphabet, a changed length and
+    /// nonzero trailing bits are refused.
+    #[test]
+    fn text_form_round_trips_and_is_strict() -> TestResult {
+        let key = CompositeSigningKey::generate()?;
+        let field = ScpSignature::from_composite(&key.sign(b"message", SignatureContext::Active)?)?;
+        let text = field.to_text();
+        assert_eq!(text.len(), SCP_SIGNATURE_TEXT_LEN);
+        assert_eq!(ScpSignature::from_text(&text)?, field);
+        assert_eq!(
+            ScpSignature::from_text(&format!("{text}=")),
+            Err(SignatureFieldError::TextLength(SCP_SIGNATURE_TEXT_LEN + 1))
+        );
+        assert_eq!(
+            ScpSignature::from_text(&text[1..]),
+            Err(SignatureFieldError::TextLength(SCP_SIGNATURE_TEXT_LEN - 1))
+        );
+        // 4,732 bytes leave 4 trailing bits in the last character; `B`
+        // (value 1) sets one of them, which the canonical form forbids.
+        let mut trailing = text.clone();
+        trailing.replace_range(SCP_SIGNATURE_TEXT_LEN - 1.., "B");
+        assert_eq!(
+            ScpSignature::from_text(&trailing),
+            Err(SignatureFieldError::TextEncoding)
+        );
+        let mut standard = text;
+        standard.replace_range(0..1, "+");
+        assert_eq!(
+            ScpSignature::from_text(&standard),
+            Err(SignatureFieldError::TextEncoding)
+        );
+        Ok(())
+    }
 
     /// A field filled from a signer's output is 4,732 bytes, leads with the
     /// signature's length, holds the signature, and zero-fills the rest; it

@@ -45,7 +45,7 @@ use crate::lifetime::{
     validate_key_package_lifetime_for_add, validate_received_key_package_lifetime_range,
 };
 use crate::wrapping_extension::extract_wrapping_key;
-use scp_protocol::crypto::hpke::p256::P256Point;
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 
 /// The most leaves one DID may hold in a group: one per device
 /// (spec 10 §10.8.1(7)).
@@ -57,8 +57,8 @@ pub const MAX_LEAVES_PER_DID: usize = 10;
 pub struct AdmittedLeaf {
     /// The SCP DID from the leaf credential.
     pub did: String,
-    /// The leaf's 65-byte uncompressed P-256 wrapping public key.
-    pub wrapping_key: P256Point,
+    /// The leaf's 1,665-byte MLKEM1024-P384 wrapping public key (§9.16.1).
+    pub wrapping_key: MlKem1024P384PublicKey,
 }
 
 /// Why a leaf that openmls accepted was refused by SCP admission.
@@ -106,7 +106,7 @@ pub(crate) enum LifetimeCheck<'a> {
 pub(crate) struct TreeLeaf {
     index: u32,
     did: String,
-    wrapping_key: Option<P256Point>,
+    wrapping_key: Option<MlKem1024P384PublicKey>,
 }
 
 /// What a staged Commit changes about members' identities, once every added
@@ -117,7 +117,7 @@ pub(crate) struct CommitAdmission {
     pub(crate) added: Vec<AdmittedLeaf>,
     /// `(did, key)` for each replaced leaf whose `0xFF01` differs from the
     /// leaf it replaces, in the order the Commit applies them.
-    pub(crate) wrapping_key_updates: Vec<(String, P256Point)>,
+    pub(crate) wrapping_key_updates: Vec<(String, MlKem1024P384PublicKey)>,
     /// The tree's leaves after the Commit, from which every holder of a
     /// wrapping-key directory rebuilds it without a fallible step after the
     /// merge.
@@ -141,7 +141,7 @@ pub(crate) struct CommitAdmission {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemberLeaves {
     leaves: Vec<AdmittedLeaf>,
-    rotated: Vec<(String, P256Point)>,
+    rotated: Vec<(String, MlKem1024P384PublicKey)>,
 }
 
 impl MemberLeaves {
@@ -180,19 +180,19 @@ impl MemberLeaves {
     #[must_use]
     pub fn wrapping_key_directory(
         &self,
-        previous: &std::collections::HashMap<String, P256Point>,
-    ) -> std::collections::HashMap<String, P256Point> {
-        let mut directory: std::collections::HashMap<String, P256Point> =
+        previous: &std::collections::HashMap<String, MlKem1024P384PublicKey>,
+    ) -> std::collections::HashMap<String, MlKem1024P384PublicKey> {
+        let mut directory: std::collections::HashMap<String, MlKem1024P384PublicKey> =
             std::collections::HashMap::new();
         for leaf in &self.leaves {
-            let Some(&recorded) = directory.get(&leaf.did) else {
-                directory.insert(leaf.did.clone(), leaf.wrapping_key);
+            let Some(recorded) = directory.get(&leaf.did) else {
+                directory.insert(leaf.did.clone(), leaf.wrapping_key.clone());
                 continue;
             };
-            if recorded == leaf.wrapping_key {
+            if *recorded == leaf.wrapping_key {
                 continue;
             }
-            let published = |key: &P256Point| {
+            let published = |key: &MlKem1024P384PublicKey| {
                 self.leaves
                     .iter()
                     .any(|l| l.did == leaf.did && l.wrapping_key == *key)
@@ -202,8 +202,8 @@ impl MemberLeaves {
                 .iter()
                 .rev()
                 .find(|(did, key)| *did == leaf.did && published(key))
-                .map(|(_, key)| *key);
-            let kept = previous.get(&leaf.did).copied().filter(|k| published(k));
+                .map(|(_, key)| key.clone());
+            let kept = previous.get(&leaf.did).filter(|&k| published(k)).cloned();
             if let Some(key) = rotated.or(kept) {
                 directory.insert(leaf.did.clone(), key);
             }
@@ -219,9 +219,9 @@ impl MemberLeaves {
     #[must_use]
     pub fn follow_directory(
         &self,
-        previous: &std::collections::HashMap<String, P256Point>,
+        previous: &std::collections::HashMap<String, MlKem1024P384PublicKey>,
         added: &[&str],
-    ) -> std::collections::HashMap<String, P256Point> {
+    ) -> std::collections::HashMap<String, MlKem1024P384PublicKey> {
         let mut directory = self.wrapping_key_directory(previous);
         directory.retain(|did, _| previous.contains_key(did) || added.contains(&did.as_str()));
         directory
@@ -236,7 +236,7 @@ impl MemberLeaves {
     /// `(did, key)` for each replaced leaf whose `0xFF01` changed in the
     /// Commit that produced these leaves, in the order it applied them.
     #[must_use]
-    pub fn rotated(&self) -> &[(String, P256Point)] {
+    pub fn rotated(&self) -> &[(String, MlKem1024P384PublicKey)] {
         &self.rotated
     }
 }
@@ -251,7 +251,7 @@ fn leaf_did(leaf: &LeafNode) -> Result<String, MlsError> {
 
 /// The leaf's `0xFF01` key. A member no peer can HPKE-seal a sender key to
 /// must not be admitted (spec 09 §9.16.1).
-fn required_wrapping_key(leaf: &LeafNode, did: &str) -> Result<P256Point, MlsError> {
+fn required_wrapping_key(leaf: &LeafNode, did: &str) -> Result<MlKem1024P384PublicKey, MlsError> {
     extract_wrapping_key(leaf.extensions())?.ok_or_else(|| MlsError::LeafAdmissionRejected {
         did: did.to_owned(),
         reason: LeafAdmissionRejection::MissingWrappingKey,
@@ -325,7 +325,7 @@ fn admit_replacing_leaf(
     leaf: &LeafNode,
     replaced_index: LeafNodeIndex,
     tree: &[TreeLeaf],
-) -> Result<(AdmittedLeaf, Option<(String, P256Point)>), MlsError> {
+) -> Result<(AdmittedLeaf, Option<(String, MlKem1024P384PublicKey)>), MlsError> {
     let replaced = tree
         .iter()
         .find(|l| l.index == replaced_index.u32())
@@ -338,7 +338,8 @@ fn admit_replacing_leaf(
             reason: LeafAdmissionRejection::IdentityChanged,
         });
     }
-    let change = (replaced.wrapping_key != Some(wrapping_key)).then(|| (did.clone(), wrapping_key));
+    let change = (replaced.wrapping_key.as_ref() != Some(&wrapping_key))
+        .then(|| (did.clone(), wrapping_key.clone()));
     Ok((AdmittedLeaf { did, wrapping_key }, change))
 }
 
@@ -435,21 +436,21 @@ pub(crate) fn admit_staged_commit(
         )?);
     }
 
-    let post_commit: Vec<(&str, Option<P256Point>)> = after
+    let post_commit: Vec<(&str, Option<&MlKem1024P384PublicKey>)> = after
         .iter()
-        .map(|l| (l.did.as_str(), l.wrapping_key))
+        .map(|l| (l.did.as_str(), l.wrapping_key.as_ref()))
         .chain(
             admission
                 .added
                 .iter()
-                .map(|l| (l.did.as_str(), Some(l.wrapping_key))),
+                .map(|l| (l.did.as_str(), Some(&l.wrapping_key))),
         )
         .collect();
     for added in &admission.added {
         let mut held = 0usize;
         for (_, key) in post_commit.iter().filter(|(did, _)| *did == added.did) {
             held += 1;
-            if *key != Some(added.wrapping_key) {
+            if *key != Some(&added.wrapping_key) {
                 return Err(MlsError::LeafAdmissionRejected {
                     did: added.did.clone(),
                     reason: LeafAdmissionRejection::WrappingKeyMismatch,
@@ -550,9 +551,11 @@ pub(crate) fn check_changed_group_context(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use crate::test_wrapping::{
+        wrapping_key as valid_uncompressed_point, wrapping_key_for as uncompressed_point_for,
+    };
     use openmls::prelude::tls_codec::Serialize as _;
     use scp_clock::SystemClock;
-    use scp_crypto::p256::testing::{uncompressed_point_for, valid_uncompressed_point};
 
     use super::*;
     use crate::encrypt::{
@@ -581,7 +584,7 @@ mod tests {
     }
 
     /// A `KeyPackage` for `name` publishing `key`.
-    fn kp(name: &str, key: &[u8; 65]) -> KeyPackage {
+    fn kp(name: &str, key: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey) -> KeyPackage {
         generate_key_package(&cred(name), key, &SystemClock)
             .unwrap()
             .0
@@ -663,7 +666,9 @@ mod tests {
         bundle.commit().tls_serialize_detached().unwrap()
     }
 
-    fn with_wrapping_key(key: &[u8; 65]) -> LeafNodeParameters {
+    fn with_wrapping_key(
+        key: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
+    ) -> LeafNodeParameters {
         LeafNodeParameters::builder()
             .with_extensions(
                 Extensions::single(crate::wrapping_extension::make_wrapping_key_extension(key))
@@ -779,10 +784,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(add.admitted_did, did("bob"));
-        assert_eq!(
-            add.admitted_wrapping_key,
-            scp_protocol::crypto::hpke::p256::P256Point::try_from(bob_key).unwrap()
-        );
+        assert_eq!(add.admitted_wrapping_key, bob_key);
 
         let bytes = add.commit.tls_serialize_detached().unwrap();
         match decrypt_with_membership_changes(&mut f.dave, &bytes).unwrap() {
@@ -792,10 +794,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(added_dids, vec![did("bob")]);
-                assert_eq!(
-                    added_wrapping_keys,
-                    vec![scp_protocol::crypto::hpke::p256::P256Point::try_from(bob_key).unwrap()]
-                );
+                assert_eq!(added_wrapping_keys, vec![bob_key]);
             }
             other => panic!("expected a Commit, got {other:?}"),
         }
@@ -861,10 +860,7 @@ mod tests {
     fn update_with_a_new_key_surfaces_the_change() {
         let mut f = fixture();
         let new_key = valid_uncompressed_point(0x42);
-        let rotated = vec![(
-            did("bob"),
-            scp_protocol::crypto::hpke::p256::P256Point::try_from(new_key).unwrap(),
-        )];
+        let rotated = vec![(did("bob"), new_key.clone())];
         let commit = self_update(&mut f.bob, with_wrapping_key(&new_key));
 
         match decrypt_with_sender_did(&mut f.dave, &commit).unwrap() {
@@ -992,7 +988,6 @@ mod tests {
             &SystemClock,
         )
         .expect("the post-commit tree holds one Bob leaf, under the new key");
-        let new_key = scp_protocol::crypto::hpke::p256::P256Point::try_from(new_key).unwrap();
         let empty = std::collections::HashMap::new();
         assert_eq!(
             add.members.wrapping_key_directory(&empty).get(&did("bob")),
@@ -1168,10 +1163,7 @@ mod tests {
     /// it, and otherwise maps to its lowest-index leaf's key.
     #[test]
     fn directory_resolves_a_mid_rotation_did() {
-        let k = |b| {
-            scp_protocol::crypto::hpke::p256::P256Point::try_from(valid_uncompressed_point(b))
-                .unwrap()
-        };
+        let k = |b| valid_uncompressed_point(b);
         let leaf = |key| AdmittedLeaf {
             did: did("bob"),
             wrapping_key: key,

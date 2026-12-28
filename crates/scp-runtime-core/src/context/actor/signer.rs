@@ -17,7 +17,6 @@ use scp_crypto::{CustodyFailure, CustodyFailureKind, DynScpSigner, SigAlg, SignE
 use scp_platform::signer::CustodySigner;
 use scp_platform::traits::KeyCustody;
 use scp_protocol::context::ContextError;
-use scp_protocol::crypto::canonical::PreimageDigest;
 
 /// The signing budget of ADR-049 Decision 7a: the longest a handler waits on
 /// custody for one signature before the turn fails with
@@ -109,8 +108,9 @@ impl CommandSigner {
     /// ask custody for a signature that the artifact's format cannot carry.
     /// The artifacts signed here (a vote, a checkpoint, a broadcast or inner
     /// envelope, a saga receipt, a divergence marker, a challenge record)
-    /// fix Ed25519; an in-group artifact under the tree-key arm is signed
-    /// with P-256 through [`CommandSigner::sign_bounded_p256`].
+    /// fix Ed25519; a composite artifact is signed through
+    /// [`CompositeCommandSigner`](super::composite_signer::CompositeCommandSigner),
+    /// a separate type (`09-security-model.md` §9.5).
     ///
     /// # Errors
     ///
@@ -124,46 +124,6 @@ impl CommandSigner {
     pub async fn sign_bounded_ed25519(&self, digest: &[u8; 32]) -> Result<[u8; 64], ContextError> {
         self.require_ed25519()?;
         sign_bounded(self, digest).await
-    }
-
-    /// Signs the §9.5.1 canonical `digest` of a P-256 artifact as a
-    /// prehash, waiting at most [`SIGN_TIMEOUT`], the budget
-    /// [`Self::sign_bounded_ed25519`] has (`09-security-model.md` §9.5).
-    ///
-    /// `digest` is a [`PreimageDigest`], which only scp-protocol's §9.5.2
-    /// preimage builders construct, so no caller hands custody 32 bytes of
-    /// its own choosing. The signer hashes nothing: the digest's bytes are
-    /// the value ECDSA signs, so the signature verifies under
-    /// `scp_crypto::p256::verify_prehash_strict` over them.
-    ///
-    /// # Errors
-    ///
-    /// - [`ContextError::CryptoFailed`] naming the algorithm when the signer
-    ///   is not ECDSA P-256; custody is not called.
-    /// - [`ContextError::Custody`] with the custody's own kind when custody
-    ///   refuses the sign.
-    /// - [`ContextError::Custody`] with kind [`CustodyFailureKind::TimedOut`]
-    ///   when custody does not answer within [`SIGN_TIMEOUT`]
-    ///   (`SCP-CRYPTO-4062`).
-    /// - [`ContextError::CryptoFailed`] for any other signer failure.
-    pub async fn sign_bounded_p256(
-        &self,
-        digest: &PreimageDigest,
-    ) -> Result<[u8; 64], ContextError> {
-        self.require_p256()?;
-        sign_bounded(self, digest.as_bytes()).await
-    }
-
-    /// Fails unless this signer makes ECDSA P-256 signatures.
-    fn require_p256(&self) -> Result<(), ContextError> {
-        if self.0.algorithm() == SigAlg::EcdsaP256Sha256 {
-            Ok(())
-        } else {
-            Err(ContextError::CryptoFailed(format!(
-                "signer algorithm is {:?}, not ECDSA P-256",
-                self.0.algorithm()
-            )))
-        }
     }
 
     /// Fails unless this signer makes Ed25519 signatures.
@@ -220,9 +180,8 @@ impl fmt::Debug for CommandSigner {
 }
 
 /// Signs `digest` through `signer`, waiting at most [`SIGN_TIMEOUT`]. Private:
-/// every caller goes through [`CommandSigner::sign_bounded_ed25519`] or
-/// [`CommandSigner::sign_bounded_p256`], each of which checks the key type
-/// first.
+/// every caller goes through [`CommandSigner::sign_bounded_ed25519`], which
+/// checks the key type first.
 ///
 /// # Errors
 ///
@@ -269,22 +228,6 @@ mod tests {
     use std::future::Future;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-    /// The digest of an epoch advance to `epoch`, a §9.5.2 preimage, the
-    /// only kind of value `sign_bounded_p256` takes.
-    fn advance_digest(
-        epoch: u64,
-    ) -> Result<PreimageDigest, scp_protocol::crypto::sender_keys::SenderKeyError> {
-        use scp_protocol::crypto::sender_keys::in_group::{
-            EpochAdvancePreimage, epoch_advance_digest,
-        };
-        epoch_advance_digest(&EpochAdvancePreimage {
-            context_id: "ctx:signer",
-            sender_did: "scp:signer",
-            epoch,
-            signer_key_ref: scp_did::SigningKeyId::Active,
-        })
-    }
 
     /// A signer whose sign never completes, of algorithm `.0`.
     struct NeverReadySigner(SigAlg);
@@ -492,71 +435,6 @@ mod tests {
             matches!(
                 &result,
                 Err(CustodyFailure { kind: CustodyFailureKind::Failed, detail }) if detail.contains("31 bytes")
-            ),
-            "{result:?}"
-        );
-    }
-
-    /// A P-256 custody key signs the digest as a prehash: the signature
-    /// verifies under the custody's public key over the digest itself, and
-    /// not over a second digest.
-    #[tokio::test]
-    async fn sign_bounded_p256_verifies_under_custody_key() -> TestResult {
-        use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
-        use scp_platform::testing::InMemoryKeyCustody;
-        use scp_platform::traits::KeyType;
-
-        let custody = Arc::new(InMemoryKeyCustody::new());
-        let handle = custody.generate_keypair(KeyType::P256Signing).await?;
-        let public_key = custody.public_key(&handle).await?;
-        let signer = CommandSigner::from_custody(
-            CustodySigner::new(Arc::clone(&custody), handle, SigAlg::EcdsaP256Sha256).await?,
-        );
-        let digest = advance_digest(1)?;
-        let signature = signer.sign_bounded_p256(&digest).await?;
-        let point = P256PublicKey::from_sec1(public_key.as_bytes())?;
-        verify_prehash_strict(&point, digest.as_bytes(), &signature)?;
-        assert!(verify_prehash_strict(&point, advance_digest(2)?.as_bytes(), &signature).is_err());
-        Ok(())
-    }
-
-    /// A P-256 sign past the budget is a custody failure of kind `TimedOut`
-    /// (`SCP-CRYPTO-4062`) at [`SIGN_TIMEOUT`], the Ed25519 budget.
-    #[tokio::test(start_paused = true)]
-    async fn sign_bounded_p256_times_out() {
-        let signer = CommandSigner::new(Arc::new(NeverReadySigner(SigAlg::EcdsaP256Sha256)));
-        let digest = advance_digest(1).map_err(|e| e.to_string());
-        let started = tokio::time::Instant::now();
-        let result = match digest {
-            Ok(digest) => signer.sign_bounded_p256(&digest).await,
-            Err(e) => Err(ContextError::CryptoFailed(e)),
-        };
-        assert!(started.elapsed() >= SIGN_TIMEOUT);
-        assert!(started.elapsed() < SIGN_TIMEOUT + Duration::from_secs(1));
-        assert!(
-            matches!(
-                &result,
-                Err(ContextError::Custody(CustodyFailure { kind: CustodyFailureKind::TimedOut, detail }))
-                    if detail == "custody did not answer sign within 30s"
-            ),
-            "{result:?}"
-        );
-    }
-
-    /// An Ed25519 signer is refused before custody is asked: the signer
-    /// below never answers, so a call that reached it would time out.
-    #[tokio::test(start_paused = true)]
-    async fn sign_bounded_p256_refuses_ed25519_signer() {
-        let signer = CommandSigner::new(Arc::new(NeverReadySigner(SigAlg::Ed25519)));
-        let result = match advance_digest(1) {
-            Ok(digest) => signer.sign_bounded_p256(&digest).await,
-            Err(e) => Err(ContextError::CryptoFailed(e.to_string())),
-        };
-        assert!(
-            matches!(
-                &result,
-                Err(ContextError::CryptoFailed(detail))
-                    if detail == "signer algorithm is Ed25519, not ECDSA P-256"
             ),
             "{result:?}"
         );

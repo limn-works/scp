@@ -146,11 +146,11 @@ mod tests {
     #[test]
     fn node_list_frame_field_is_a_genesis_hash() -> TestResult {
         let genesis_hash: [u8; 32] =
-            hex::decode("e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e12")?
+            hex::decode("b846d8f0ac7611fa67bd69717e95e5e944e9096d11f18a693001ea6f1d198ce9")?
                 .try_into()
                 .map_err(|_| "not 32 bytes")?;
         let routing: [u8; 32] =
-            hex::decode("20a606af25fb92cdd431ec5576c85215f9399a6f763b6fec8bff328fc7bcaad8")?
+            hex::decode("dd1c78c5234119fb35e1415b0afee5d56bea7631a2b87246b2f3827b9d9f0c1b")?
                 .try_into()
                 .map_err(|_| "not 32 bytes")?;
         assert_eq!(

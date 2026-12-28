@@ -4,6 +4,6 @@
 //! `custody_migration`, scpid sign/verify) stay in scp-runtime.
 
 pub mod attestation;
-pub mod attestation_p256;
+pub mod attestation_composite;
 pub mod block_list;
 pub mod scpid;

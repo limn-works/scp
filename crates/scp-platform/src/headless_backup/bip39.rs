@@ -1,4 +1,4 @@
-//! BIP39 English mnemonics: the 24-word paper backup of a next-set scalar
+//! BIP39 English mnemonics: the 24-word paper backup of a next-set seed
 //! and the 12-word generated passphrase of an encrypted offline backup
 //! (`09-security-model.md` §9.7.4.1 item 4).
 //!

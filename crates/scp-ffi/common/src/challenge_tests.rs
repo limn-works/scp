@@ -15,7 +15,6 @@ use scp_core::context::{Capability, ContextParams, LocalTransportProvider};
 use scp_core::crypto::mls::provider::NodeMlsFactory;
 use scp_core::crypto::mls::storage_adapter::{OpenMlsStorageAdapter, SpawnBlockingStorageAdapter};
 use scp_core::economy::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
-use scp_crypto::{DynScpSigner, SigAlg, SignFuture};
 use scp_platform::in_memory::InMemoryStorage;
 use scp_protocol::context::outlets::{OutletRegistrationTerms, OutletSchema, OutletTestVector};
 use scp_protocol::trust::{
@@ -73,24 +72,6 @@ impl ActiveKeyResolver for SeedResolver {
                 did: did_str.to_owned(),
                 reason: "not in the test resolver".to_owned(),
             })
-    }
-}
-
-/// Reports P-256 and counts every sign it is asked for.
-struct P256Counting(Arc<AtomicUsize>);
-
-impl DynScpSigner for P256Counting {
-    fn algorithm(&self) -> SigAlg {
-        SigAlg::EcdsaP256Sha256
-    }
-
-    fn public_key(&self) -> Vec<u8> {
-        vec![0x04; 65]
-    }
-
-    fn sign_boxed<'a>(&'a self, _digest: &'a [u8; 32]) -> SignFuture<'a> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok([0; 64]) })
     }
 }
 
@@ -515,60 +496,6 @@ fn is_unavailable(error: &ChallengeOpError) -> bool {
 // ---------------------------------------------------------------------------
 // Create and respond
 // ---------------------------------------------------------------------------
-
-/// A P-256 signer is refused before any custody call, by every operation.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn p256_signer_refused_before_custody() {
-    let h = Harness::new(evaluator_params()).await;
-    let invoker = h.invoker(None, None);
-    let signs = Arc::new(AtomicUsize::new(0));
-    let p256 = CommandSigner::new(Arc::new(P256Counting(Arc::clone(&signs))));
-
-    let err = create_challenge(
-        &h.sup,
-        &p256,
-        Harness::args(1, 0, None),
-        &invoker.shared(),
-        &ProtocolOnlyDefinitions,
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, ChallengeOpError::Context(_)), "{err:?}");
-
-    let request = h.create(0, &invoker).await;
-    let request_json = serde_json::to_string(&request).unwrap();
-    let err = respond_to_challenge(
-        &p256,
-        Arc::clone(&h.resolver),
-        did(2).0,
-        &request_json,
-        "[]",
-        1,
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, ChallengeOpError::Context(_)), "{err:?}");
-
-    let response = h.respond(&request, 1).await;
-    let resolutions = h.resolver.calls();
-    let err = grade_response(
-        &Grader {
-            sup: &h.sup,
-            signer: &p256,
-            resolver: Arc::clone(&h.resolver),
-            invoker: &invoker.shared(),
-        },
-        &h.repo,
-        &did(1),
-        &request_json,
-        &serde_json::to_string(&response).unwrap(),
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, ChallengeOpError::Context(_)), "{err:?}");
-    assert_eq!(signs.load(Ordering::SeqCst), 0);
-    assert_eq!(h.resolver.calls(), resolutions);
-}
 
 /// Each malformed argument is named, with its own code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

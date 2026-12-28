@@ -3,8 +3,8 @@
 // These tests exercise the Ed25519 software path (Bouncy Castle), with
 // JcaFakeKeystoreKeys standing in for Android Keystore, which JVM unit tests cannot reach.
 // AndroidKeyCustodyPseudonymLifecycleTest runs the Keystore Ed25519 path and
-// AndroidKeyCustodyP256Test the P-256 keys; the emulator lane runs the real Keystore. dhAgree
-// refuses a Keystore Ed25519 handle with SCP-CRYPTO-4060, because an Ed25519 key never agrees.
+// AndroidKeyCustodyCompositeTest the composite signing keys; the emulator lane runs the real
+// Keystore. signComposite refuses an Ed25519 handle, software or Keystore, with SCP-CRYPTO-4060.
 //
 // Uses InMemorySharedPreferences to inject a test double for EncryptedSharedPreferences,
 // allowing verification of Ed25519 key persistence without the Android framework.
@@ -102,7 +102,7 @@ internal class InMemorySharedPreferences : SharedPreferences {
  *
  * Android Keystore is not available in JVM unit tests. These tests verify:
  * - Software Ed25519 key generation, signing, and public key extraction
- * - dhAgree's `SCP-CRYPTO-4060` refusal of a software or [CustodyType.HARDWARE] Ed25519 key
+ * - signComposite's `SCP-CRYPTO-4060` refusal of a software or [CustodyType.HARDWARE] Ed25519 key
  * - Pseudonym derivation determinism
  * - Key destruction, and the error codes a destroyed handle yields
  * - Error handling (key not found, wrong key type)
@@ -322,15 +322,14 @@ class AndroidKeyCustodyTest {
         }
 
         @Test
-        fun `destroyKey makes subsequent dhAgree fail with SCP-CRYPTO-4006 whatever the peer`() {
-            val handle = custody.generateKeypair(KeyType.HPKE_P256)
+        fun `destroyKey makes subsequent signComposite fail with SCP-CRYPTO-4006 whatever the context`() {
+            val handle = custody.generateKeypair(KeyType.COMPOSITE_SIGNING)
             custody.destroyKey(handle)
 
-            // dhAgree looks up the key before it checks the peer key, whose format the key's
-            // type sets.
-            for (peer in listOf(ByteArray(32), ByteArray(31), ByteArray(65))) {
-                val destroyed = assertThrows<ScpException> { custody.dhAgree(handle, peer) }
-                assertEquals("SCP-CRYPTO-4006", destroyed.code, "peer of ${peer.size} bytes")
+            // signComposite looks up the key before the bridge helper reads the context.
+            for (context in listOf("SCP-ACTIVE-SIGNATURE-V1", "", "SCP-NOT-A-CONTEXT")) {
+                val destroyed = assertThrows<ScpException> { custody.signComposite(handle, byteArrayOf(1), context) }
+                assertEquals("SCP-CRYPTO-4006", destroyed.code, "context '$context'")
             }
         }
 
@@ -356,42 +355,45 @@ class AndroidKeyCustodyTest {
     }
 
     // -------------------------------------------------------------------
-    // DH agreement refusals (AndroidKeyCustodyP256Test runs HPKE P-256 agreement)
+    // Composite signing refusals (AndroidKeyCustodyCompositeTest runs composite signing)
     // -------------------------------------------------------------------
 
     @Nested
-    inner class DhAgree {
+    inner class SignCompositeRefusals {
 
         @Test
-        fun `dhAgree throws SCP-CRYPTO-4006 for missing key`() {
+        fun `signComposite throws SCP-CRYPTO-4006 for missing key`() {
             val fakeHandle = KeyHandle(id = "nonexistent-key", custodyType = CustodyType.SOFTWARE)
             val exception = assertThrows<ScpException> {
-                custody.dhAgree(fakeHandle, ByteArray(32))
+                custody.signComposite(fakeHandle, byteArrayOf(1), "SCP-ACTIVE-SIGNATURE-V1")
             }
             assertEquals("SCP-CRYPTO-4006", exception.code)
         }
 
         @Test
-        fun `dhAgree on a hardware handle is SCP-CRYPTO-4006 without its alias and 4060 for an Ed25519 identity`() {
-            // A Keystore key without a P-256 record is Ed25519, which never agrees.
+        fun `signComposite on a hardware handle is 4006 without its alias and 4060 for an Ed25519 identity`() {
+            // A Keystore key is Ed25519, which never signs a composite field.
             val keys = JcaFakeKeystoreKeys()
             val keystoreCustody = AndroidKeyCustody.create(InMemorySharedPreferences(), keys, keystoreEd25519 = true)
             val identity = keystoreCustody.generateKeypair(KeyType.ED25519)
             val missing = KeyHandle(id = "404", custodyType = CustodyType.HARDWARE)
-            for (peer in listOf(ByteArray(32), ByteArray(31))) {
-                val refused = assertThrows<ScpException> { keystoreCustody.dhAgree(identity, peer) }
+            for (context in listOf("SCP-ACTIVE-SIGNATURE-V1", "")) {
+                val refused = assertThrows<ScpException> {
+                    keystoreCustody.signComposite(identity, byteArrayOf(1), context)
+                }
                 assertEquals("SCP-CRYPTO-4060", refused.code)
-                val absent = assertThrows<ScpException> { keystoreCustody.dhAgree(missing, peer) }
+                val absent = assertThrows<ScpException> {
+                    keystoreCustody.signComposite(missing, byteArrayOf(1), context)
+                }
                 assertEquals("SCP-CRYPTO-4006", absent.code)
             }
         }
 
         @Test
-        fun `dhAgree throws SCP-CRYPTO-4060 for a software Ed25519 key`() {
+        fun `signComposite throws SCP-CRYPTO-4060 for a software Ed25519 key`() {
             val handle = custody.generateKeypair(KeyType.ED25519)
-            val peer = custody.publicKey(custody.generateKeypair(KeyType.HPKE_P256))
             val exception = assertThrows<ScpException> {
-                custody.dhAgree(handle, peer)
+                custody.signComposite(handle, byteArrayOf(1), "SCP-ACTIVE-SIGNATURE-V1")
             }
             assertEquals("SCP-CRYPTO-4060", exception.code)
         }
@@ -446,8 +448,8 @@ class AndroidKeyCustodyTest {
         }
 
         @Test
-        fun `derivePseudonym throws SCP-CRYPTO-4060 for an HPKE P-256 key`() {
-            val hpkeHandle = custody.generateKeypair(KeyType.HPKE_P256)
+        fun `derivePseudonym throws SCP-CRYPTO-4060 for a composite signing key`() {
+            val hpkeHandle = custody.generateKeypair(KeyType.COMPOSITE_SIGNING)
             val exception = assertThrows<ScpException> {
                 custody.derivePseudonym(hpkeHandle, "ctx".toByteArray())
             }

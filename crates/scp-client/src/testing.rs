@@ -10,7 +10,7 @@
 //! virtual time that moves only when a test advances it: a sleep completes
 //! once that time reaches its end.
 //!
-//! [`KeyMemberSigner`] signs under one in-process P-256 key and refuses
+//! [`KeyMemberSigner`] signs under one in-process composite key and refuses
 //! every other key. [`FixedAnchor`] names one signing anchor or one
 //! failure. [`ResolvedStates`] returns the key state a test placed under an
 //! identifier. [`CountingLink`] carries no byte and counts its calls.
@@ -23,10 +23,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{CompositePublicKey, CompositeSigningKey};
+use scp_crypto::signature_field::ScpSignature;
 use scp_crypto::signer::SignError;
 use scp_did::{Identifier, NodeUrl};
 use scp_kel::ResolvedState;
+use scp_protocol::crypto::canonical::SignedPreimage;
 
 use crate::node_list::{
     NodeListReadError, NodeListTimer, NodeSocketId, NodeSocketPort, TimerFuture,
@@ -177,18 +180,17 @@ impl NodeListTimer for ManualTimer {
     }
 }
 
-/// A member signer over one in-process P-256 key. It signs only under
-/// that key's public half and answers every other key with
-/// [`SignError::KeyUnavailable`].
+/// A member signer over one in-process composite key. It signs only under
+/// that key's public half, in the `#active` signature context, and answers
+/// every other key with [`SignError::KeyUnavailable`].
 pub struct KeyMemberSigner {
-    key: P256SecretKey,
-    public: [u8; 33],
+    key: CompositeSigningKey,
 }
 
 impl std::fmt::Debug for KeyMemberSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeyMemberSigner")
-            .field("public", &self.public)
+            .field("public", self.key.public_key_ref())
             .finish_non_exhaustive()
     }
 }
@@ -196,25 +198,28 @@ impl std::fmt::Debug for KeyMemberSigner {
 impl KeyMemberSigner {
     /// A signer over `key`.
     #[must_use]
-    pub fn new(key: P256SecretKey) -> Self {
-        let public = key.public_key().to_compressed();
-        Self { key, public }
+    pub const fn new(key: CompositeSigningKey) -> Self {
+        Self { key }
     }
 }
 
 impl MemberSigner for KeyMemberSigner {
     fn sign<'a>(
         &'a self,
-        key: &'a [u8; 33],
-        digest: &'a [u8; 32],
-    ) -> PortFuture<'a, Result<[u8; 64], SignError>> {
+        key: &'a CompositePublicKey,
+        preimage: &'a SignedPreimage,
+    ) -> PortFuture<'a, Result<ScpSignature, SignError>> {
         Box::pin(async move {
-            if *key != self.public {
+            if key != self.key.public_key_ref() {
                 return Err(SignError::KeyUnavailable(
                     "this test signer holds another key".to_owned(),
                 ));
             }
-            sign_prehash_rfc6979(&self.key, digest).map_err(|e| SignError::Backend(e.to_string()))
+            let signature = self
+                .key
+                .sign(preimage.as_bytes(), SignatureContext::Active)
+                .map_err(|e| SignError::Backend(e.to_string()))?;
+            ScpSignature::from_composite(&signature).map_err(|e| SignError::Backend(e.to_string()))
         })
     }
 }

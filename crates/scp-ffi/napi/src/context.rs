@@ -864,7 +864,7 @@ pub struct NapiKeyPackageReservation {
 /// named-field object per the agent-first API tenet, mirroring the `PyO3`
 /// reference bridge's `PySealedInvitation` and the runtime wire type
 /// [`SealedInvitation`](scp_core::context::invitation_helpers::SealedInvitation):
-/// `enc` is the RFC 9180 DHKEM(P-256) encapsulated key (65 bytes) and `ciphertext` is
+/// `enc` is the 1,665-byte MLKEM1024-P384 encapsulated key (09 §9.5) and `ciphertext` is
 /// the HPKE ciphertext (`ct = ciphertext || tag`) of the serialized, signed
 /// `ActorInvitationBundle`. Both are opaque bytes — the joiner does not interpret
 /// them; the runtime opens the bundle and authenticates it. `context_id` /
@@ -876,8 +876,8 @@ pub struct NapiSealedInvitation {
     pub context_id: String,
     /// Binding hint: the creator DID the bundle was sealed by.
     pub creator_did: String,
-    /// RFC 9180 DHKEM(P-256) encapsulated key (`enc`): a 65-byte
-    /// uncompressed point. The join validates it before any custody call
+    /// HPKE encapsulated key (`enc`): the 1,665-byte MLKEM1024-P384
+    /// encapsulation (09 §9.5). The join validates it before any custody call
     /// (spec 09 §9.16.2, fail-closed).
     pub enc: Vec<u8>,
     /// RFC 9180 HPKE ciphertext (`ct = ciphertext || tag`).
@@ -920,7 +920,7 @@ impl NapiInviteMemberOutcome {
                 bundle: NapiSealedInvitation {
                     context_id: bundle.context_id,
                     creator_did: bundle.creator_did.to_string(),
-                    enc: bundle.enc,
+                    enc: bundle.enc.as_bytes().to_vec(),
                     ciphertext: bundle.ciphertext,
                 },
                 delivered,
@@ -1124,6 +1124,17 @@ pub(crate) async fn context_join_from_welcome_on(
     validate_did(&sealed.creator_did).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
     scp_ffi_common::validate::validate_context_id(&sealed.context_id)
         .map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
+    // Spec 09 §9.16.2 Open step 1: the host's `enc` bytes become the 1,665-byte
+    // MLKEM1024-P384 `enc` here, before any custody call or registry change;
+    // another form is `SCP-VALID-7005`.
+    let sealed_bundle_enc = scp_crypto::mlkem1024p384::MlKem1024P384Enc::from_bytes(&sealed.enc)
+        .map_err(|e| {
+            NapiError::from(typed_supervisor_failure(
+                "context_join_from_welcome",
+                codes::CTX_2013,
+                &scp_core::context::ContextError::InvitationEncMalformed(e.to_string()),
+            ))
+        })?;
 
     // NOTE: the joiner no longer supplies `params`/`welcome_bytes`. The
     // authoritative params + Welcome now travel INSIDE the signed, sealed
@@ -1199,7 +1210,7 @@ pub(crate) async fn context_join_from_welcome_on(
     let req = scp_core::context::supervisor::WelcomeJoinRequest {
         creator_did: DID(sealed.creator_did.clone()),
         context_id: sealed.context_id.clone(),
-        sealed_bundle_enc: sealed.enc.clone(),
+        sealed_bundle_enc,
         sealed_bundle_ct: sealed.ciphertext.clone(),
         reservation_id: reservation,
         local_pseudonym: Some(local_pseudonym),
@@ -3175,8 +3186,8 @@ pub(crate) async fn broadcast_unblock_subscriber_on(
 /// Per-bridge-instance implementation of [`Scp::broadcast_handle_key_request`](crate::scp::Scp::broadcast_handle_key_request).
 ///
 /// Validates the author DID is locally controlled, then HPKE-seals the author's
-/// current broadcast key to the requester's `wrapping_pubkey`, a 65-byte
-/// uncompressed DHKEM(P-256) point (§5.14.2, §9.5). Returns `Some(json)` (a serialized `SealedBroadcastKey`) on
+/// current broadcast key to the requester's `wrapping_pubkey`, a 1,665-byte
+/// MLKEM1024-P384 public key (§5.14.2, 09 §9.5). Returns `Some(json)` (a serialized `SealedBroadcastKey`) on
 /// grant, or `None` on deny (§5.14.8 — no key material to a denied requester).
 /// The raw broadcast key never crosses the FFI boundary.
 /// Routed through the ADR-049 broadcast dispatch surface.
@@ -3240,7 +3251,7 @@ pub(crate) async fn broadcast_handle_key_request_on(
 }
 
 /// Opens an HPKE-sealed broadcast key (§5.14.2) using a software-held 32-byte
-/// DHKEM(P-256) wrapping scalar, returning the raw 32-byte AES-256 broadcast key.
+/// MLKEM1024-P384 wrapping seed, returning the raw 32-byte AES-256 broadcast key.
 ///
 /// Pure crypto — no bridge-instance state, so it is a module-level free
 /// `#[napi]` fn (ADR-048 §1) with no per-instance `_on` variant. `sealed_json`
@@ -5459,12 +5470,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn context_join_from_welcome_rejects_non_locally_custodied_joiner() {
         let bi = Arc::new(crate::runtime::NapiBridgeInstance::new_napi());
-        // A valid 65-byte P-256 `enc`, so the failure isolates the custody
+        // A valid 1,665-byte MLKEM1024-P384 `enc` (Vector 154), so the failure isolates the custody
         // gate rather than the runtime's enc validation.
         let sealed = super::NapiSealedInvitation {
             context_id: "0".repeat(64),
             creator_did: "did:dht:z6MkSomeNapiCreator".to_owned(),
-            enc: scp_crypto::p256::testing::valid_uncompressed_point(1).to_vec(),
+            enc: scp_crypto::mlkem1024p384::testing::hex_bytes(
+                scp_crypto::mlkem1024p384::testing::ENC,
+            )
+            .expect("the Vector 154 enc is valid hex"),
             ciphertext: b"not-a-real-bundle".to_vec(),
         };
         let Err(err) = super::context_join_from_welcome_on(
@@ -5485,16 +5499,13 @@ mod tests {
         );
     }
 
-    /// Spec 09 §9.16.2 Open step 1: the join validates the HPKE `enc` as a
-    /// 65-byte uncompressed P-256 point before any custody call or the
-    /// irreversible `KeyPackage` consume. The bridge passes `enc` through
-    /// unchanged; the runtime's rejection reaches the caller and the failed
-    /// join leaves no FFI state.
+    /// Spec 09 §9.16.2 Open step 1: the bridge converts the host's HPKE `enc`
+    /// bytes to a 1,665-byte MLKEM1024-P384 encapsulation before any custody
+    /// call or the irreversible `KeyPackage` consume. Another form is
+    /// `SCP-VALID-7005` and the failed join leaves no FFI state.
     ///
     /// Each §9.5 must-fail form is driven through the real entry point with a
-    /// locally-custodied joiner, so the custody gate passes. Were the runtime
-    /// check removed, every row would instead fail at the bogus reservation
-    /// with a different message, not "invitation enc".
+    /// locally-custodied joiner.
     #[cfg(feature = "testing")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn context_join_from_welcome_rejects_a_malformed_enc() {
@@ -5502,7 +5513,21 @@ mod tests {
         let joiner_did = register_in_memory_joiner(&bi).await;
         let ctx_id = "c".repeat(64);
 
-        for (name, enc) in scp_crypto::p256::testing::invalid_point_encodings(2) {
+        for (name, enc) in {
+            let valid = scp_crypto::mlkem1024p384::testing::hex_bytes(
+                scp_crypto::mlkem1024p384::testing::ENC,
+            )
+            .expect("the Vector 154 enc is valid hex");
+            let mut bad_tag = valid.clone();
+            bad_tag[scp_crypto::mlkem1024p384::MLKEM1024_CIPHERTEXT_LEN] = 0x02;
+            vec![
+                ("empty", Vec::new()),
+                ("65 bytes", vec![0x04; 65]),
+                ("one byte short", valid[..valid.len() - 1].to_vec()),
+                ("one byte long", [valid.as_slice(), &[0]].concat()),
+                ("a P-384 part that is not uncompressed", bad_tag),
+            ]
+        } {
             let sealed = super::NapiSealedInvitation {
                 context_id: ctx_id.clone(),
                 creator_did: "did:dht:z6MkNapiEncLenCreator".to_owned(),
@@ -5522,7 +5547,7 @@ mod tests {
             let msg = err.to_string();
             assert!(
                 msg.contains(codes::VALID_7005),
-                "{name}: expected the runtime's enc rejection as SCP-VALID-7005, got: {msg}"
+                "{name}: expected the bridge's enc refusal as SCP-VALID-7005, got: {msg}"
             );
             assert!(
                 crate::runtime::with_context(&bi, &ctx_id, |_| Ok(())).is_err(),
@@ -5557,13 +5582,16 @@ mod tests {
         let _closed_handle = active_handle_for(&bi, &ctx_id, "did:dht:z6MkNapiRollbackCreator");
         crate::runtime::release_context(&bi, &ctx_id);
 
-        // A valid 65-byte P-256 `enc`, so the failure is the runtime join
+        // A valid 1,665-byte MLKEM1024-P384 `enc` (Vector 154), so the failure is the runtime join
         // itself (bogus reservation + ciphertext) — exactly the register ->
         // spawn seam the rollback guards.
         let sealed = super::NapiSealedInvitation {
             context_id: ctx_id.clone(),
             creator_did: "did:dht:z6MkNapiRollbackCreator".to_owned(),
-            enc: scp_crypto::p256::testing::valid_uncompressed_point(3).to_vec(),
+            enc: scp_crypto::mlkem1024p384::testing::hex_bytes(
+                scp_crypto::mlkem1024p384::testing::ENC,
+            )
+            .expect("the Vector 154 enc is valid hex"),
             ciphertext: b"bogus-bundle-ciphertext".to_vec(),
         };
         let Err(err) = super::context_join_from_welcome_on(
@@ -5873,7 +5901,10 @@ mod tests {
         let sealed = super::NapiSealedInvitation {
             context_id: ctx_id.clone(),
             creator_did: "did:dht:z6MkNapiDestroyedWrappingCreator".to_owned(),
-            enc: scp_crypto::p256::testing::valid_uncompressed_point(5).to_vec(),
+            enc: scp_crypto::mlkem1024p384::testing::hex_bytes(
+                scp_crypto::mlkem1024p384::testing::ENC,
+            )
+            .expect("the Vector 154 enc is valid hex"),
             ciphertext: b"bogus-bundle-ciphertext".to_vec(),
         };
         let Err(err) =
@@ -5918,15 +5949,15 @@ mod tests {
             .expect("the self-join mint succeeds");
         let sup = Arc::clone(crate::runtime::supervisor(&bi).unwrap());
         let owner = DID(did);
-        let wrap = sup
-            .verify_key_package_attestation(&owner, &kp)
+        let wrap = Box::pin(sup.verify_key_package_attestation(&owner, &kp))
             .await
             .expect("the attestation verifies against the identity's #active key");
         assert_eq!(
-            *wrap.as_bytes(),
+            wrap.as_bytes(),
             sup.wrapping_public_key(&owner)
                 .await
-                .expect("the identity has a custody wrapping key"),
+                .expect("the identity has a custody wrapping key")
+                .as_bytes(),
             "0xFF01 is the identity's custody wrapping key"
         );
     }
@@ -6025,13 +6056,16 @@ mod tests {
         // Pre-occupy the FFI-state slot for this context id.
         crate::runtime::register_test_context(&bi, &ctx_id);
 
-        // A valid 65-byte P-256 `enc`, so the only defect is the occupied
+        // A valid 1,665-byte MLKEM1024-P384 `enc` (Vector 154), so the only defect is the occupied
         // slot, checked by the `register_ffi_state` precheck BEFORE the
         // KeyPackage consume.
         let sealed = super::NapiSealedInvitation {
             context_id: ctx_id.clone(),
             creator_did: "did:dht:z6MkNapiOccupiedCreator".to_owned(),
-            enc: scp_crypto::p256::testing::valid_uncompressed_point(4).to_vec(),
+            enc: scp_crypto::mlkem1024p384::testing::hex_bytes(
+                scp_crypto::mlkem1024p384::testing::ENC,
+            )
+            .expect("the Vector 154 enc is valid hex"),
             ciphertext: b"bogus-bundle-ciphertext".to_vec(),
         };
         let Err(err) = super::context_join_from_welcome_on(
@@ -10795,9 +10829,7 @@ mod tests {
         // step 10 checks revocation, so a presentation here would make B refuse
         // it as a replay and hide whether the revocation survived.
         let mut revocations = scp_core::crypto::ucan::revoke::RevocationList::new(ctx_id.clone());
-        revocations.revoke(scp_core::crypto::ucan::revoke::compute_revocation_cid(
-            &revoked,
-        ));
+        revocations.revoke(scp_core::crypto::ucan::revoke::ucan_identifier(&revoked));
         let crate::runtime::ProtocolRepoVariant::Sqlite(repo) =
             crate::runtime::protocol_repository(&bi)
         else {

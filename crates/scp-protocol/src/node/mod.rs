@@ -52,7 +52,7 @@ pub use accept::{
     NodeListState, OperatorFloor, OperatorUnresolved, PAGE_DEADLINE, PageBlob, PageQuery, PageRead,
     PageRequest, PageWalk, PendingOperator, PersistedListError, ReadFailure, Refresh,
     RefreshOutcome, RefreshRun, ShortRead, SignerCheck, SourceWalk, StepTwo, WALK_DEADLINE,
-    accept_adopted, check_own_signatures,
+    accept_adopted, check_own_signatures, verify_own_signatures,
 };
 pub use frame::{
     FramePrefixError, MAX_RECORD_FRAME_VALUE_LEN, RECORD_FRAME_PREFIX_LEN, join_frame, split_frame,

@@ -39,6 +39,7 @@ use super::backend::{
 };
 use super::storage_adapter::OpenMlsStorageAdapter;
 use scp_clock::Clock;
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_did::DID;
 use scp_mls::attested_key_package::{KeyPackageDraft, prepare_key_package};
 use scp_mls::credential::ScpCredential;
@@ -407,7 +408,7 @@ impl MlsBackend for ProductionMlsBackend {
     async fn create_group(
         &self,
         credential: &ScpCredential,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &MlKem1024P384PublicKey,
     ) -> Result<ScpMlsGroup, MlsError> {
         // Delegate to the free function; byte-identical to
         // `NodeMlsFactory::create_mls_group` (which also calls the same
@@ -473,7 +474,7 @@ impl MlsBackend for ProductionMlsBackend {
     async fn advance_epoch(
         &self,
         group: &mut ScpMlsGroup,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &MlKem1024P384PublicKey,
         block: &GovernanceLeafBlockInput<'_>,
     ) -> Result<Vec<u8>, MlsError> {
         Ok(scp_mls::ratchet::propose_update_with_wrapping_key(
@@ -552,7 +553,7 @@ impl MlsBackend for ProductionMlsBackend {
     async fn prepare_key_package(
         &self,
         owning_did: &DID,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &MlKem1024P384PublicKey,
     ) -> Result<KeyPackageDraft, MlsError> {
         // The draft's leaf declares `0xFF01`, `0xFF02` and `0xFF03`, so the
         // KeyPackage can be added to an SCP context group, whose
@@ -590,7 +591,7 @@ impl MlsBackend for ProductionMlsBackend {
     async fn reserved_wrapping_key(
         &self,
         signer_state: &SignerState,
-    ) -> Result<Option<scp_protocol::crypto::hpke::p256::P256Point>, MlsError> {
+    ) -> Result<Option<MlKem1024P384PublicKey>, MlsError> {
         let wrapper = parse_signer_state(signer_state)?;
         let own_key_package_bytes = wrapper.key_package_public_bytes.clone();
         let (_signer, provider) = signer_and_provider_from_wrapper(wrapper)?;
@@ -806,6 +807,24 @@ mod tests {
     use scp_mls::credential::ScpCredential;
     use scp_platform::in_memory::InMemoryStorage;
 
+    /// The MLKEM1024-P384 `0xFF01` wrapping key derived from `ikm`
+    /// (`09-security-model.md` §9.5).
+    fn wrap_key_from(ikm: &[u8]) -> MlKem1024P384PublicKey {
+        scp_crypto::mlkem1024p384::derive_key_pair(&Sha256::digest(ikm))
+            .unwrap()
+            .public_key()
+    }
+
+    /// The wrapping key a test names by `label`.
+    fn wrap_key_for(label: &str) -> MlKem1024P384PublicKey {
+        wrap_key_from(label.as_bytes())
+    }
+
+    /// The wrapping key a test names by `byte`.
+    fn wrap_key_of(byte: u8) -> MlKem1024P384PublicKey {
+        wrap_key_from(&[byte])
+    }
+
     /// The empty governance leaf block every test Commit here carries.
     const EMPTY_BLOCK: scp_mls::GovernanceLeafBlockInput<'static> =
         scp_mls::GovernanceLeafBlockInput::empty("test-context");
@@ -984,7 +1003,7 @@ mod tests {
         let generated = backend
             .mint_attested_for_test(
                 &test_credential("signer-wrapper"),
-                &scp_crypto::p256::testing::uncompressed_point_for("signer-wrapper"),
+                &wrap_key_for("signer-wrapper"),
             )
             .await
             .unwrap();
@@ -1035,19 +1054,13 @@ mod tests {
         // distinct (cryptographically single-use) Welcomes for one init key.
         let kp_cred = test_credential("bob-race");
         let kp_gen = backend
-            .mint_attested_for_test(
-                &kp_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&kp_cred.did),
-            )
+            .mint_attested_for_test(&kp_cred, &wrap_key_for(&kp_cred.did))
             .await
             .unwrap();
 
         let inviter_a = test_credential("alice-race-a");
         let mut grp_a = backend
-            .create_group(
-                &inviter_a,
-                &scp_crypto::p256::testing::uncompressed_point_for(&inviter_a.did),
-            )
+            .create_group(&inviter_a, &wrap_key_for(&inviter_a.did))
             .await
             .unwrap();
         let added_a = backend
@@ -1057,10 +1070,7 @@ mod tests {
 
         let inviter_b = test_credential("alice-race-b");
         let mut grp_b = backend
-            .create_group(
-                &inviter_b,
-                &scp_crypto::p256::testing::uncompressed_point_for(&inviter_b.did),
-            )
+            .create_group(&inviter_b, &wrap_key_for(&inviter_b.did))
             .await
             .unwrap();
         let added_b = backend
@@ -1127,7 +1137,7 @@ mod tests {
         let bob_gen = joiner
             .mint_attested_for_test(
                 &test_credential("bob-expired-leaf"),
-                &scp_crypto::p256::testing::uncompressed_point_for("bob-expired-leaf"),
+                &wrap_key_for("bob-expired-leaf"),
             )
             .await
             .unwrap();
@@ -1185,7 +1195,7 @@ mod tests {
         let bob_gen = joiner
             .mint_attested_for_test(
                 &test_credential("bob-own-expired"),
-                &scp_crypto::p256::testing::uncompressed_point_for("bob-own-expired"),
+                &wrap_key_for("bob-own-expired"),
             )
             .await
             .unwrap();
@@ -1193,7 +1203,7 @@ mod tests {
         let mut alice = adder
             .create_group(
                 &test_credential("alice-own-expired"),
-                &scp_crypto::p256::testing::uncompressed_point_for("alice-own-expired"),
+                &wrap_key_for("alice-own-expired"),
             )
             .await
             .unwrap();
@@ -1264,7 +1274,7 @@ mod tests {
         let mut alice = adder
             .create_group(
                 &test_credential("alice-recv-expired"),
-                &scp_crypto::p256::testing::uncompressed_point_for("alice-recv-expired"),
+                &wrap_key_for("alice-recv-expired"),
             )
             .await
             .unwrap();
@@ -1278,7 +1288,7 @@ mod tests {
         let bob_gen = bob_backend
             .mint_attested_for_test(
                 &test_credential("bob-recv-expired"),
-                &scp_crypto::p256::testing::uncompressed_point_for("bob-recv-expired"),
+                &wrap_key_for("bob-recv-expired"),
             )
             .await
             .unwrap();
@@ -1301,7 +1311,7 @@ mod tests {
         let carol_gen = ProductionMlsBackend::new(Arc::new(TestClock::new(real_now)))
             .mint_attested_for_test(
                 &test_credential("carol-recv-expired"),
-                &scp_crypto::p256::testing::uncompressed_point_for("carol-recv-expired"),
+                &wrap_key_for("carol-recv-expired"),
             )
             .await
             .unwrap();
@@ -1354,10 +1364,7 @@ mod tests {
         let joiner = ProductionMlsBackend::new(Arc::new(scp_clock::TestClock::new(mint_now)));
         joiner.set_consumed_init_key_store(Arc::clone(&store));
         let bob_gen = joiner
-            .mint_attested_for_test(
-                &test_credential(name),
-                &scp_crypto::p256::testing::uncompressed_point_for(name),
-            )
+            .mint_attested_for_test(&test_credential(name), &wrap_key_for(name))
             .await
             .unwrap();
         (joiner, store, bob_gen)
@@ -1470,7 +1477,7 @@ mod tests {
         let bob_gen = joiner
             .mint_attested_for_test(
                 &test_credential("bob-replay-injected"),
-                &scp_crypto::p256::testing::uncompressed_point_for("bob-replay-injected"),
+                &wrap_key_for("bob-replay-injected"),
             )
             .await
             .unwrap();
@@ -1478,7 +1485,7 @@ mod tests {
         let mut alice = adder
             .create_group(
                 &test_credential("alice-replay-injected"),
-                &scp_crypto::p256::testing::uncompressed_point_for("alice-replay-injected"),
+                &wrap_key_for("alice-replay-injected"),
             )
             .await
             .unwrap();
@@ -1563,7 +1570,7 @@ mod tests {
         let bob_gen = joiner
             .mint_attested_for_test(
                 &test_credential("bob-mismatch-own"),
-                &scp_crypto::p256::testing::uncompressed_point_for("bob-mismatch-own"),
+                &wrap_key_for("bob-mismatch-own"),
             )
             .await
             .unwrap();
@@ -1573,7 +1580,7 @@ mod tests {
         )))
         .mint_attested_for_test(
             &test_credential("bob-mismatch-expired"),
-            &scp_crypto::p256::testing::uncompressed_point_for("bob-mismatch-expired"),
+            &wrap_key_for("bob-mismatch-expired"),
         )
         .await
         .unwrap();
@@ -1581,7 +1588,7 @@ mod tests {
         let mut alice = adder
             .create_group(
                 &test_credential("alice-mismatch"),
-                &scp_crypto::p256::testing::uncompressed_point_for("alice-mismatch"),
+                &wrap_key_for("alice-mismatch"),
             )
             .await
             .unwrap();
@@ -1633,14 +1640,14 @@ mod tests {
         let bob_gen = joiner
             .mint_attested_for_test(
                 &test_credential("bob-injected-own"),
-                &scp_crypto::p256::testing::uncompressed_point_for("bob-injected-own"),
+                &wrap_key_for("bob-injected-own"),
             )
             .await
             .unwrap();
         let other = joiner
             .mint_attested_for_test(
                 &test_credential("bob-injected-other"),
-                &scp_crypto::p256::testing::uncompressed_point_for("bob-injected-other"),
+                &wrap_key_for("bob-injected-other"),
             )
             .await
             .unwrap();
@@ -1648,7 +1655,7 @@ mod tests {
         let mut alice = adder
             .create_group(
                 &test_credential("alice-injected-own"),
-                &scp_crypto::p256::testing::uncompressed_point_for("alice-injected-own"),
+                &wrap_key_for("alice-injected-own"),
             )
             .await
             .unwrap();
@@ -1701,7 +1708,7 @@ mod tests {
         let bob_gen = joiner
             .mint_attested_for_test(
                 &test_credential("bob-over-range-leaf"),
-                &scp_crypto::p256::testing::uncompressed_point_for("bob-over-range-leaf"),
+                &wrap_key_for("bob-over-range-leaf"),
             )
             .await
             .unwrap();
@@ -1744,7 +1751,7 @@ mod tests {
         let mut clean = adder
             .create_group(
                 &test_credential("alice-clean"),
-                &scp_crypto::p256::testing::uncompressed_point_for("alice-clean"),
+                &wrap_key_for("alice-clean"),
             )
             .await
             .unwrap();
@@ -1772,18 +1779,11 @@ mod tests {
         let cred = test_credential("alice-create");
 
         let via_backend = backend
-            .create_group(
-                &cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            )
+            .create_group(&cred, &wrap_key_for(&cred.did))
             .await
             .unwrap();
-        let via_primitive = group::create_group(
-            &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            &SystemClock,
-        )
-        .unwrap();
+        let via_primitive =
+            group::create_group(&cred, &wrap_key_for(&cred.did), &SystemClock).unwrap();
 
         // Both groups are single-member at epoch 0 with the SCP ciphersuite.
         assert_groups_equivalent(&via_backend, &via_primitive).expect("groups diverge");
@@ -1796,7 +1796,7 @@ mod tests {
     async fn create_group_with_wrapping_key_propagates_extension() {
         let backend = ProductionMlsBackend::new(Arc::new(SystemClock));
         let cred = test_credential("alice-wrap");
-        let wrap_pub = scp_crypto::p256::testing::valid_uncompressed_point(0x11);
+        let wrap_pub = wrap_key_of(0x11);
 
         let grp = backend.create_group(&cred, &wrap_pub).await.unwrap();
 
@@ -1806,7 +1806,7 @@ mod tests {
         let own_wrap = scp_mls::wrapping_extension::extract_own_wrapping_key(&grp)
             .expect("extension present")
             .expect("wrapping key bytes");
-        assert_eq!(own_wrap.as_bytes(), &wrap_pub);
+        assert_eq!(own_wrap.as_bytes(), wrap_pub.as_bytes());
     }
 
     #[tokio::test]
@@ -1815,20 +1815,14 @@ mod tests {
 
         let alice_cred = test_credential("alice-add");
         let mut alice_grp = backend
-            .create_group(
-                &alice_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
-            )
+            .create_group(&alice_cred, &wrap_key_for(&alice_cred.did))
             .await
             .unwrap();
 
         // Bob generates a KP via the backend.
         let bob_cred = test_credential("bob-add");
         let bob_gen = backend
-            .mint_attested_for_test(
-                &bob_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
-            )
+            .mint_attested_for_test(&bob_cred, &wrap_key_for(&bob_cred.did))
             .await
             .unwrap();
 
@@ -1866,17 +1860,11 @@ mod tests {
         let alice_cred = test_credential("alice-enc");
         let bob_cred = test_credential("bob-enc");
         let mut alice_grp = backend
-            .create_group(
-                &alice_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
-            )
+            .create_group(&alice_cred, &wrap_key_for(&alice_cred.did))
             .await
             .unwrap();
         let bob_gen = backend
-            .mint_attested_for_test(
-                &bob_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
-            )
+            .mint_attested_for_test(&bob_cred, &wrap_key_for(&bob_cred.did))
             .await
             .unwrap();
         let added = backend
@@ -1915,17 +1903,11 @@ mod tests {
         let alice_cred = test_credential("alice-rem");
         let bob_cred = test_credential("bob-rem");
         let mut alice_grp = backend
-            .create_group(
-                &alice_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
-            )
+            .create_group(&alice_cred, &wrap_key_for(&alice_cred.did))
             .await
             .unwrap();
         let bob_gen = backend
-            .mint_attested_for_test(
-                &bob_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
-            )
+            .mint_attested_for_test(&bob_cred, &wrap_key_for(&bob_cred.did))
             .await
             .unwrap();
         let _added = backend
@@ -1954,13 +1936,10 @@ mod tests {
 
         let alice_cred = test_credential("alice-adv");
         let mut alice_grp = backend
-            .create_group(
-                &alice_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
-            )
+            .create_group(&alice_cred, &wrap_key_for(&alice_cred.did))
             .await
             .unwrap();
-        let wrap_pub = scp_crypto::p256::testing::valid_uncompressed_point(0x22);
+        let wrap_pub = wrap_key_of(0x22);
 
         let commit_bytes = backend
             .advance_epoch(&mut alice_grp, &wrap_pub, &EMPTY_BLOCK)
@@ -1978,10 +1957,7 @@ mod tests {
         let backend = ProductionMlsBackend::new(Arc::new(SystemClock));
         let bob_cred = test_credential("bob-val");
         let bob_gen = backend
-            .mint_attested_for_test(
-                &bob_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
-            )
+            .mint_attested_for_test(&bob_cred, &wrap_key_for(&bob_cred.did))
             .await
             .unwrap();
 
@@ -2025,10 +2001,7 @@ mod tests {
         let backend = ProductionMlsBackend::new(Arc::new(SystemClock));
         let cred = test_credential("carol-stateless");
         let generated = backend
-            .mint_attested_for_test(
-                &cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            )
+            .mint_attested_for_test(&cred, &wrap_key_for(&cred.did))
             .await
             .unwrap();
 
@@ -2061,10 +2034,7 @@ mod tests {
         let backend = ProductionMlsBackend::new(Arc::new(SystemClock));
         let cred = test_credential("dave-suite");
         let generated = backend
-            .mint_attested_for_test(
-                &cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
-            )
+            .mint_attested_for_test(&cred, &wrap_key_for(&cred.did))
             .await
             .unwrap();
         let mut foreign = generated.key_package_bytes.clone();
@@ -2104,7 +2074,7 @@ mod tests {
         let generated = backend
             .mint_attested_for_test(
                 &test_credential("dave-boundary"),
-                &scp_crypto::p256::testing::uncompressed_point_for("dave-boundary"),
+                &wrap_key_for("dave-boundary"),
             )
             .await
             .unwrap();
@@ -2137,7 +2107,7 @@ mod tests {
         // subsequent `advance_epoch` call MUST agree on the wrapping
         // extension being present. We pass the same `wrap_pub` to
         // `create_group`, `prepare_key_package` + `finish_key_package`, and `advance_epoch`.
-        let wrap_pub = scp_crypto::p256::testing::valid_uncompressed_point(0x42);
+        let wrap_pub = wrap_key_of(0x42);
 
         let alice_cred = test_credential("alice-pc");
         let bob_cred = test_credential("bob-pc");
@@ -2187,17 +2157,11 @@ mod tests {
         let alice_cred = test_credential("alice-wire");
         let bob_cred = test_credential("bob-wire");
         let mut alice_grp = backend
-            .create_group(
-                &alice_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
-            )
+            .create_group(&alice_cred, &wrap_key_for(&alice_cred.did))
             .await
             .unwrap();
         let bob_gen = backend
-            .mint_attested_for_test(
-                &bob_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
-            )
+            .mint_attested_for_test(&bob_cred, &wrap_key_for(&bob_cred.did))
             .await
             .unwrap();
         let added = backend
@@ -2277,7 +2241,7 @@ mod tests {
 
         // Creator side: a context group carrying the 0xFF02 extension.
         let alice_cred = test_credential("alice-ctx");
-        let alice_wrap = scp_crypto::p256::testing::valid_uncompressed_point(0xA1);
+        let alice_wrap = wrap_key_of(0xA1);
         let ctx_ext = sample_context_extension("ctx:prod-join");
         let mut alice_group = group::create_group_with_context(
             &alice_cred,
@@ -2290,7 +2254,7 @@ mod tests {
         // Joiner side: KP via the PRODUCTION prepare/finish path WITH a
         // wrapping key — now declares 0xFF01 + 0xFF02.
         let bob_cred = test_credential("bob-ctx");
-        let bob_wrap = scp_crypto::p256::testing::valid_uncompressed_point(0xB2);
+        let bob_wrap = wrap_key_of(0xB2);
         let bob_gen = backend
             .mint_attested_for_test(&bob_cred, &bob_wrap)
             .await

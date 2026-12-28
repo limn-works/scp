@@ -7,7 +7,10 @@ use scp_event_log::EventType;
 use scp_event_log::payload::KeyPositionFieldsError;
 use scp_kel::{CheckStep, ResolveError};
 
-use super::CommitClassError;
+use super::{
+    CommitClassError, MAX_KEY_ADVANCE_BYTES_PER_COMMIT, MAX_KEY_ADVANCES_PER_COMMIT,
+    MAX_PENDING_POSITIONS,
+};
 use crate::node::key_events::KeyEventFrameError;
 
 /// Why bytes are not a `KeyHistoryAdvance` body: the errors of
@@ -16,7 +19,10 @@ use crate::node::key_events::KeyEventFrameError;
 pub enum AdvanceDecodeError {
     /// The body alone is longer than `MAX_KEY_ADVANCE_BYTES_PER_COMMIT`
     /// (§9.7.1, "Where advances ride").
-    #[error("a KeyHistoryAdvance body of {len} bytes, more than 131,072")]
+    #[error(
+        "a KeyHistoryAdvance body of {len} bytes, more than {}",
+        MAX_KEY_ADVANCE_BYTES_PER_COMMIT
+    )]
     TooLarge {
         /// The body's length.
         len: usize,
@@ -45,7 +51,10 @@ pub enum AdvanceDecodeError {
 /// The body [`super::KeyHistoryAdvance::encode`] would build is longer than
 /// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT`, which no Commit carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("a KeyHistoryAdvance body of {len} bytes, more than 131,072")]
+#[error(
+    "a KeyHistoryAdvance body of {len} bytes, more than {}",
+    MAX_KEY_ADVANCE_BYTES_PER_COMMIT
+)]
 pub struct AdvanceTooLarge {
     /// The body's length, saturated at `usize::MAX`.
     pub len: usize,
@@ -110,7 +119,10 @@ pub enum KeyAdvanceError {
     },
     /// The Commit carries more than `MAX_KEY_ADVANCES_PER_COMMIT` advances
     /// (§9.7.1, "Where advances ride").
-    #[error("the Commit carries {count} KeyHistoryAdvance proposals, more than 13")]
+    #[error(
+        "the Commit carries {count} KeyHistoryAdvance proposals, more than {}",
+        MAX_KEY_ADVANCES_PER_COMMIT
+    )]
     TooManyAdvances {
         /// The number of advances.
         count: usize,
@@ -118,7 +130,10 @@ pub enum KeyAdvanceError {
     /// The advances' bodies total more than
     /// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` bytes (§9.7.1, "Where advances
     /// ride").
-    #[error("KeyHistoryAdvance bodies total {total} bytes, more than 131,072")]
+    #[error(
+        "KeyHistoryAdvance bodies total {total} bytes, more than {}",
+        MAX_KEY_ADVANCE_BYTES_PER_COMMIT
+    )]
     AdvanceBytes {
         /// The total, saturated at `usize::MAX`.
         total: usize,
@@ -213,7 +228,10 @@ pub enum KeyAdvanceError {
     },
     /// After the Commit's last advance, more than `MAX_PENDING_POSITIONS`
     /// positions are pending with one `staged_by` (§9.7.1, "Pending cap").
-    #[error("{count} positions are pending with staged_by {staged_by}, more than 13")]
+    #[error(
+        "{count} positions are pending with staged_by {staged_by}, more than {}",
+        MAX_PENDING_POSITIONS
+    )]
     PendingCap {
         /// The staging identity.
         staged_by: Identifier,

@@ -89,7 +89,7 @@ impl PerContextState {
         };
         // The creator is the sole initial member; record it in the wrapping-key
         // directory (the authoritative member set) with its own wrapping key.
-        let creator_wrapping_key = state.crypto.wrapping_public;
+        let creator_wrapping_key = state.crypto.wrapping_public();
         state
             .crypto
             .member_wrapping_keys
@@ -174,7 +174,7 @@ impl PerContextState {
     pub fn admit_member_record(
         &mut self,
         member_did: &str,
-        wrapping_key: scp_protocol::crypto::hpke::p256::P256Point,
+        wrapping_key: scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     ) -> Result<(), ClientError> {
         self.crypto
             .admit_member_wrapping_key(member_did, wrapping_key)?;
@@ -340,6 +340,56 @@ impl PerContextState {
             signature: vec![],
         };
         append_unsigned_event(&mut self.event_log, &event)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use scp_clock::SystemClock;
+    use scp_crypto::mlkem1024p384 as kem;
+    use scp_did::SigningKeyId;
+    use scp_mls::ScpCredential;
+    use scp_mls::group::create_group;
+    use scp_protocol::crypto::sender_keys::{
+        generate_sender_key, generate_wrapping_keypair, hpke_open_sender_key, hpke_seal_sender_key,
+    };
+
+    use super::PerContextState;
+    use crate::crypto_state::ContextCryptoState;
+
+    const CTX: &str = "ctx-context-unit";
+    const CREATOR: &str = "did:key:z6MkContextUnitCreatorFixtureAAAAAAAAAAAAAA";
+    const PEER: &str = "did:key:z6MkContextUnitPeerFixtureBBBBBBBBBBBBBBBB";
+
+    /// PQ-007 criterion 4 (§9.5 "HPKE", §9.16.1): the directory entries this
+    /// file records, the creator's own in `new` and a peer's in
+    /// `admit_member_record`, are generated MLKEM1024-P384 keys, and a sender
+    /// key sealed to each entry opens under the matching private key.
+    #[test]
+    fn client_context_hpke_round_trips_mlkem1024p384() -> Result<(), Box<dyn std::error::Error>> {
+        let credential = ScpCredential::new(CREATOR.to_owned(), None, SigningKeyId::Active)?;
+        let (creator_public, creator_key) = generate_wrapping_keypair()?;
+        let group = create_group(&credential, &creator_public, &SystemClock)?;
+        let crypto = ContextCryptoState::from_group_with_wrapping(CTX, group, creator_key);
+        let mut state = PerContextState::new(CTX, CREATOR, crypto);
+
+        let (peer_public, peer_key) = generate_wrapping_keypair()?;
+        state.admit_member_record(PEER, peer_public)?;
+
+        for (did, private) in [(CREATOR, &state.crypto.wrapping_key), (PEER, &peer_key)] {
+            let recorded = state
+                .crypto
+                .member_wrapping_keys
+                .get(did)
+                .ok_or("no directory entry")?;
+            assert_eq!(*recorded, private.public_key());
+            let sender_key = generate_sender_key();
+            let (sealed, enc) = hpke_seal_sender_key(sender_key.as_bytes(), recorded, CTX, did, 1)?;
+            let opened =
+                hpke_open_sender_key(&sealed, &kem::decapsulate(private, &enc), CTX, did, 1)?;
+            assert_eq!(opened.as_bytes(), sender_key.as_bytes());
+        }
         Ok(())
     }
 }

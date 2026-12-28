@@ -1,7 +1,7 @@
 /**
  * Spec 09 §9.16.1 with a JavaScript callback custody: Alice's identity
  * wrapping key lives in a host keychain, so the actor turn that opens Bob's
- * sender-key `KeyResponse` awaits the host's `dhAgree` through the custody's
+ * sender-key `KeyResponse` awaits the host's `decapsulate` through the custody's
  * ThreadsafeFunction. While that callback runs on the JS thread, it asks the
  * same actor for its member count with `contextMemberCount`. The query is
  * queued behind the turn that is waiting on the callback, so it can settle
@@ -35,7 +35,7 @@ import {
   type KeyCustodyProvider,
   p256SoftwarePseudonymPoint,
 } from "../src/scp";
-import { HpkeP256Keys } from "./hpke-p256-keys";
+import { MlKemKeys } from "./host-seed-keys";
 import { napiSuite } from "./napi-guard";
 
 const suite = await napiSuite(() => {
@@ -54,26 +54,27 @@ const suite = await napiSuite(() => {
 const ED25519_PKCS8 = Buffer.from("302e020100300506032b657004220420", "hex");
 
 /**
- * Ed25519 identity seeds and real HPKE P-256 keys. Only an `hpke-p256` key
- * agrees: the join opens the sealed invitation through the wrapping key
- * (spec 09 §9.16.2), so an agreement on an Ed25519 key fails the test.
- * `onWrappingAgree`, when set, runs once inside the next `hpke-p256`
- * agreement, before the host answers.
+ * Ed25519 identity seeds and MLKEM1024-P384 wrapping keys held as seeds the
+ * SDK helpers run (spec §17.8). Only an `hpke-mlkem1024-p384` key
+ * decapsulates: the join opens the sealed invitation through the wrapping
+ * key (spec 09 §9.16.2), so a decapsulation under an Ed25519 key fails the
+ * test. `onWrappingDecapsulate`, when set, runs once inside the next
+ * `hpke-mlkem1024-p384` decapsulation, before the host answers.
  */
-class WrappingAgreeKeychain implements KeyCustodyProvider {
+class WrappingDecapsulateKeychain implements KeyCustodyProvider {
   #seeds = new Map<string, Uint8Array>();
-  #hpke = new HpkeP256Keys();
+  #kem = new MlKemKeys();
   #roles = new Map<string, CustodyKeyRole>();
   #next = 1;
-  onWrappingAgree: (() => void) | undefined;
+  onWrappingDecapsulate: (() => void) | undefined;
 
   generateKeypair(keyType: CustodyKeyType, role: CustodyKeyRole): string {
-    if (keyType !== "ed25519" && keyType !== "hpke-p256") {
-      throw new Error(`this keychain holds ed25519 and hpke-p256 keys, not ${keyType}`);
+    if (keyType !== "ed25519" && keyType !== "hpke-mlkem1024-p384") {
+      throw new Error(`this keychain holds ed25519 and hpke-mlkem1024-p384 keys, not ${keyType}`);
     }
     const kid = String(this.#next++);
     this.#roles.set(kid, role);
-    if (keyType === "hpke-p256") this.#hpke.generate(kid);
+    if (keyType === "hpke-mlkem1024-p384") this.#kem.generate(kid);
     else this.#seeds.set(kid, new Uint8Array(crypto.randomBytes(32)));
     return kid;
   }
@@ -99,11 +100,15 @@ class WrappingAgreeKeychain implements KeyCustodyProvider {
     return new Uint8Array(crypto.sign(null, Buffer.from(message), this.#edKey(keyId)));
   }
 
+  signComposite(keyId: string): Uint8Array {
+    throw new Error(`signComposite on a key this host never mints: ${keyId}`);
+  }
+
   getPublicKey(keyId: string): CustodyPublicKey {
-    if (this.#hpke.has(keyId)) {
+    if (this.#kem.has(keyId)) {
       return {
-        keyType: "hpke-p256",
-        publicKey: this.#hpke.publicKey(keyId),
+        keyType: "hpke-mlkem1024-p384",
+        publicKey: this.#kem.publicKey(keyId),
         role: this.#role(keyId),
       };
     }
@@ -119,22 +124,18 @@ class WrappingAgreeKeychain implements KeyCustodyProvider {
 
   destroyKey(keyId: string): void {
     this.#seeds.delete(keyId);
-    this.#hpke.delete(keyId);
+    this.#kem.delete(keyId);
     this.#roles.delete(keyId);
   }
 
-  dhAgree(keyId: string, peerPublic: Uint8Array): Uint8Array {
-    if (this.#hpke.has(keyId)) {
-      const hook = this.onWrappingAgree;
-      this.onWrappingAgree = undefined;
+  decapsulate(keyId: string, enc: Uint8Array): Uint8Array {
+    if (this.#kem.has(keyId)) {
+      const hook = this.onWrappingDecapsulate;
+      this.onWrappingDecapsulate = undefined;
       hook?.();
-      return this.#hpke.agree(keyId, peerPublic);
+      return this.#kem.decapsulate(keyId, enc);
     }
-    throw new Error(`dhAgree on a non-wrapping key: ${keyId}`);
-  }
-
-  decapsulate(keyId: string): Uint8Array {
-    throw new Error(`decapsulate on a key this host never mints: ${keyId}`);
+    throw new Error(`decapsulate on a non-wrapping key: ${keyId}`);
   }
 
   derivePseudonym(keyId: string, contextId: Uint8Array): Uint8Array {
@@ -177,7 +178,7 @@ const CEILING = [
 
 suite.describe("callback custody under a concurrent actor wait", (addon) => {
   describe("callback custody under a concurrent actor wait", () => {
-    test("a KeyResponse turn awaiting the host's dhAgree completes while JS awaits contextMemberCount on the same actor", async () => {
+    test("a KeyResponse turn awaiting the host's decapsulate completes while JS awaits contextMemberCount on the same actor", async () => {
       // Callback custody refuses storage that does not persist (spec §17.3).
       const aliceDir = await mkdtemp(join(tmpdir(), "scp-actor-wait-"));
       const alice = new addon.SCP(
@@ -185,7 +186,7 @@ suite.describe("callback custody under a concurrent actor wait", (addon) => {
       );
       const bob = new addon.SCP(JSON.stringify({ type: "in_memory" }));
       try {
-        const host = new WrappingAgreeKeychain();
+        const host = new WrappingDecapsulateKeychain();
         const aliceId = await alice.identityCreateWithCustody(toNativeCustodyProvider(host));
         const bobId = await bob.identityCreate("in_memory");
         const sent = bob.testingCaptureContextSends(bobId.did);
@@ -222,9 +223,9 @@ suite.describe("callback custody under a concurrent actor wait", (addon) => {
         expect(published.length).toBe(3);
         await addon.testingAdmitJoinedMember(alice, bob, aliceCtx.contextId, aliceId.did);
 
-        // Inside the KeyResponse turn's dhAgree, ask the same actor for its count.
+        // Inside the KeyResponse turn's decapsulate, ask the same actor for its count.
         let count: Promise<number> | undefined;
-        host.onWrappingAgree = () => {
+        host.onWrappingDecapsulate = () => {
           count = alice.contextMemberCount(aliceCtx);
         };
         const results = await within<DeliveryResult[]>(

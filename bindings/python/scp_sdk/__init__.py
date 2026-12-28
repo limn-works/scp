@@ -214,10 +214,12 @@ from scp_sdk.scp import (
     SqlitePassphraseStorage,
     SqliteStorage,
     StorageConfig,
+    composite_public_key,
     mlkem1024p384_decapsulate,
     mlkem1024p384_public_key,
     p256_pseudonym_point,
     p256_software_pseudonym_point,
+    sign_with_composite_seed,
 )
 from scp_sdk.server import (
     BlobBackend,
@@ -571,6 +573,7 @@ __all__ = [
     "check_media_capability",
     "check_policy_lock",
     "classify_offline",
+    "composite_public_key",
     "create_query",
     "discover",
     "discover_contexts",
@@ -599,6 +602,7 @@ __all__ = [
     "policy_requires_payment",
     "retry_after",
     "run_sync",
+    "sign_with_composite_seed",
     "trust_verify_attestation",
     "validate_admission",
     "validate_broadcast_key_hex",

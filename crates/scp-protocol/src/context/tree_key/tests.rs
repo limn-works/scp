@@ -4,59 +4,41 @@ mod structural;
 
 use std::collections::BTreeMap;
 
-use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
+use scp_crypto::composite::CompositeSigningKey;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::{Identifier, SigningKeyId};
+use zeroize::Zeroizing;
 
 use super::*;
 use crate::context::key_positions::StaleCause;
+use crate::crypto::forgeries::{Forgery, sign_active};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// `scalar_1` of spec 25 §25.2 (`scripts/gen-test-vectors-p256.py`).
-const SCALAR_1: [u8; 32] =
-    hex32("6f0712104c3f61ba04526a822836d3f4a13be12e09a8c3c7586b2da0c795998b");
-/// `scalar_2` of spec 25 §25.2.
-const SCALAR_2: [u8; 32] =
-    hex32("0fed5549df222a5cf0b537e423fbd60875c6fb2b334b381a0c0a6c89eae9ac6a");
-
-const fn hex32(text: &str) -> [u8; 32] {
-    const fn nibble(c: u8) -> u8 {
-        match c {
-            b'0'..=b'9' => c - b'0',
-            _ => c - b'a' + 10,
-        }
-    }
-    let bytes = text.as_bytes();
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < 32 {
-        out[i] = (nibble(bytes[2 * i]) << 4) | nibble(bytes[2 * i + 1]);
-        i += 1;
-    }
-    out
-}
-
-/// One identity's key: its identifier and its `#active` P-256 key.
+/// One identity's key: its identifier and its `#active` composite key.
 pub(super) struct Signer {
     pub(super) identifier: Identifier,
-    pub(super) key: P256SecretKey,
+    pub(super) key: CompositeSigningKey,
 }
 
 impl Signer {
-    /// X, under `scalar_1`.
-    pub(super) fn x() -> TestResult<Self> {
+    /// The signer of `identifier`, under the key of the seed `[seed; 32]`.
+    fn seeded(identifier: [u8; 32], seed: u8) -> TestResult<Self> {
         Ok(Self {
-            identifier: Identifier::from_bytes([0x11; 32]),
-            key: P256SecretKey::from_scalar_bytes(&SCALAR_1)?,
+            identifier: Identifier::from_bytes(identifier),
+            key: scp_crypto::seed::CompositeSeed::from_bytes(&Zeroizing::new([seed; 32]))?
+                .signing_key()?,
         })
     }
 
-    /// Y, under `scalar_2`.
+    /// X.
+    pub(super) fn x() -> TestResult<Self> {
+        Self::seeded([0x11; 32], 0x01)
+    }
+
+    /// Y.
     pub(super) fn y() -> TestResult<Self> {
-        Ok(Self {
-            identifier: Identifier::from_bytes([0x22; 32]),
-            key: P256SecretKey::from_scalar_bytes(&SCALAR_2)?,
-        })
+        Self::seeded([0x22; 32], 0x02)
     }
 
     /// The identifier's canonical text form, the payload's signer field.
@@ -68,17 +50,22 @@ impl Signer {
     pub(super) fn entry(&self, status: LeafStatus) -> LeafMapEntry {
         LeafMapEntry {
             identifier: self.identifier,
-            active_key: self.key.public_key().to_compressed(),
+            active_key: self.key.public_key(),
             signature_key: Box::new([0x5A; LEAF_SIGNATURE_KEY_LEN]),
             status,
             closed: false,
         }
     }
 
-    /// The low-`s` signature over `digest`.
-    pub(super) fn sign(&self, digest: &[u8; 32]) -> TestResult<[u8; 64]> {
-        Ok(sign_prehash_rfc6979(&self.key, digest)?)
+    /// The `#active` signature over the whole `preimage`.
+    pub(super) fn sign(&self, preimage: &SignedPreimage) -> TestResult<ScpSignature> {
+        sign_active(&self.key, preimage.as_bytes())
     }
+}
+
+/// A preimage under a test separator.
+fn preimage(tail: u8) -> SignedPreimage {
+    SignedPreimage::from_preimage_bytes([b"SCP-TREE-KEY-TEST-V1:".as_slice(), &[tail; 32]].concat())
 }
 
 /// The maps of one epoch `epoch` holding `entry` at leaf 3.
@@ -92,17 +79,17 @@ const AT: HeldRef = HeldRef {
     epoch: 7,
     leaf_index: 3,
 };
-const DIGEST: [u8; 32] = [0x5C; 32];
-
-/// Verifies `x`'s signature over [`DIGEST`] at [`AT`], signer `x`, `#active`.
+/// Verifies `x`'s signature over [`preimage`] at [`AT`], signer `x`,
+/// `#active`.
 fn verify_x(maps: &LeafMaps, x: &Signer) -> TestResult<Result<(), TreeKeyError>> {
+    let preimage = preimage(0x5C);
     Ok(verify_in_group(
         maps,
         AT,
         &x.name(),
         SigningKeyId::Active,
-        &DIGEST,
-        &x.sign(&DIGEST)?,
+        &preimage,
+        &x.sign(&preimage)?,
     ))
 }
 
@@ -135,8 +122,8 @@ fn tree_key_rejects_missing_entry() -> TestResult {
                 at,
                 &x.name(),
                 SigningKeyId::Active,
-                &DIGEST,
-                &x.sign(&DIGEST)?
+                &preimage(0x5C),
+                &x.sign(&preimage(0x5C))?
             ),
             Err(TreeKeyError::NoEntry {
                 epoch: at.epoch,
@@ -170,14 +157,14 @@ fn tree_key_rejects_contested_after_recording_commit() -> TestResult {
         epoch: 6,
         leaf_index: 3,
     };
-    let signature = x.sign(&DIGEST)?;
+    let signature = x.sign(&preimage(0x5C))?;
     let verify = |maps: &LeafMaps, at| {
         verify_in_group(
             maps,
             at,
             &x.name(),
             SigningKeyId::Active,
-            &DIGEST,
+            &preimage(0x5C),
             &signature,
         )
     };
@@ -211,7 +198,7 @@ fn tree_key_rejects_signer_mismatch() -> TestResult {
     let x = Signer::x()?;
     let y = Signer::y()?;
     let maps = one(7, x.entry(LeafStatus::Current))?;
-    let signature = x.sign(&DIGEST)?;
+    let signature = x.sign(&preimage(0x5C))?;
     for signer in [y.name(), x.name().to_uppercase()] {
         assert_eq!(
             verify_in_group(
@@ -219,7 +206,7 @@ fn tree_key_rejects_signer_mismatch() -> TestResult {
                 AT,
                 &signer,
                 SigningKeyId::Active,
-                &DIGEST,
+                &preimage(0x5C),
                 &signature
             ),
             Err(TreeKeyError::SignerMismatch),
@@ -229,33 +216,69 @@ fn tree_key_rejects_signer_mismatch() -> TestResult {
     Ok(())
 }
 
-/// A signature by another key, a signature over another digest, and an
-/// entry whose `active_key` is not a point.
+/// A signature by another key and a signature over another preimage.
 #[test]
 fn tree_key_rejects_bad_signature_and_bad_key() -> TestResult {
     let x = Signer::x()?;
     let y = Signer::y()?;
     let maps = one(7, x.entry(LeafStatus::Current))?;
-    for signature in [y.sign(&DIGEST)?, x.sign(&[0x5D; 32])?] {
+    for signature in [y.sign(&preimage(0x5C))?, x.sign(&preimage(0x5D))?] {
         assert_eq!(
             verify_in_group(
                 &maps,
                 AT,
                 &x.name(),
                 SigningKeyId::Active,
-                &DIGEST,
+                &preimage(0x5C),
                 &signature
             ),
             Err(TreeKeyError::SignatureInvalid)
         );
     }
-    let mut entry = x.entry(LeafStatus::Current);
-    entry.active_key[0] = 0x05;
+    Ok(())
+}
+
+/// PQ-014 criterion 1: the tree-key arm refuses `forgery` of X's signature
+/// over the preimage.
+fn tree_key_rejects(forgery: Forgery) -> TestResult {
+    let x = Signer::x()?;
+    let maps = one(7, x.entry(LeafStatus::Current))?;
+    let preimage = preimage(0x5C);
     assert_eq!(
-        verify_x(&one(7, entry)?, &x)?,
-        Err(TreeKeyError::ActiveKeyInvalid)
+        verify_in_group(
+            &maps,
+            AT,
+            &x.name(),
+            SigningKeyId::Active,
+            &preimage,
+            &forgery.sign(
+                &x.key,
+                preimage.as_bytes(),
+                scp_crypto::SignatureContext::Active
+            )?
+        ),
+        Err(TreeKeyError::SignatureInvalid),
+        "{forgery:?}"
     );
     Ok(())
+}
+
+/// A signature over the preimage's SHA-256 is refused.
+#[test]
+fn tree_key_rejects_signature_over_digest() -> TestResult {
+    tree_key_rejects(Forgery::OverDigest)
+}
+
+/// A signature under another context string is refused.
+#[test]
+fn tree_key_rejects_signature_under_other_context_string() -> TestResult {
+    tree_key_rejects(Forgery::OtherContext)
+}
+
+/// A signature whose P-384 part alone verifies is refused.
+#[test]
+fn tree_key_rejects_signature_p384_part_only() -> TestResult {
+    tree_key_rejects(Forgery::P384Only)
 }
 
 #[test]
@@ -274,7 +297,7 @@ fn leaf_status_follows_standing() {
 #[test]
 fn entry_from_attested_copies_the_attested_key() -> TestResult {
     let x = Signer::x()?;
-    let active_key = x.key.public_key().to_compressed();
+    let active_key = x.key.public_key();
     let key = |active_key_algorithm| AttestedKey {
         identifier: &x.identifier,
         active_key: &active_key,
@@ -289,12 +312,12 @@ fn entry_from_attested_copies_the_attested_key() -> TestResult {
     Ok(())
 }
 
-/// A key under any algorithm but ECDSA P-256 with SHA-256 gets no entry,
+/// A key under any algorithm but the composite's gets no entry,
 /// whatever standing the caller's function gives it.
 #[test]
 fn entry_from_attested_refuses_another_algorithm() -> TestResult {
     let x = Signer::x()?;
-    let active_key = x.key.public_key().to_compressed();
+    let active_key = x.key.public_key();
     for algorithm in [0x00, 0x02, 0xFF] {
         let key = AttestedKey {
             identifier: &x.identifier,
@@ -420,7 +443,7 @@ fn leaf_map_bytes_follow_the_layout() -> TestResult {
     let map = LeafMap::new(BTreeMap::from([(0x0102_0304, entry)]));
     let mut expected = vec![0, 0, 0, 1, 1, 2, 3, 4];
     expected.extend_from_slice(&[0x11; 32]);
-    expected.extend_from_slice(&x.key.public_key().to_compressed());
+    expected.extend_from_slice(x.key.public_key().as_bytes());
     expected.extend_from_slice(&[0x5A; LEAF_SIGNATURE_KEY_LEN]);
     expected.extend_from_slice(&[2, 1]);
     assert_eq!(map.to_bytes(), expected);
@@ -444,7 +467,11 @@ fn leaf_map_from_bytes_rejects_each_defect() -> TestResult {
     let second = 4 + ENTRY_LEN;
     let mut trailing = good.clone();
     trailing.push(0);
-    let cases: [(Vec<u8>, LeafMapDecodeError); 6] = [
+    // The first entry's active_key with its P-384 point's `0x04` prefix
+    // changed fails §9.5 key validation.
+    let p384_prefix = 4 + 4 + 32 + scp_crypto::composite::MLDSA87_PUBLIC_KEY_LEN;
+    let cases: [(Vec<u8>, LeafMapDecodeError); 7] = [
+        (at(p384_prefix, 0x05), LeafMapDecodeError::Key),
         (
             good[..good.len() - 1].to_vec(),
             LeafMapDecodeError::Truncated,

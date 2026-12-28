@@ -4,18 +4,20 @@
 //! A destroyed signing key reaches a `sign` call through plain
 //! [`InMemoryKeyCustody`]. A wrapping key is loaded at an entry point, which
 //! reads its public key from custody, so a key destroyed before an actor turn
-//! agrees with it fails the load instead; [`KeyLoss::OnDhAgree`] fails the
-//! agree itself, with the key still loaded. Four further calls cannot be
-//! reached by destroying a key from outside, because the protocol obtains or
-//! uses the key inside one function: `generate_keypair` itself, `public_key`
-//! on the key `generate_keypair` just returned, and any call on the wrapping
-//! key after `dh_agree` used it (an invitation open among them). [`KeyLoss`]
-//! names each of those steps.
+//! decapsulates with it fails the load instead; [`KeyLoss::OnDecapsulate`]
+//! fails the decapsulation itself, with the key still loaded. Further calls
+//! cannot be reached by destroying a key from outside, because the protocol
+//! obtains or uses the key inside one function: `generate_keypair` itself,
+//! `public_key` on the key `generate_keypair` just returned, and any call on
+//! the wrapping key after `decapsulate` used it (an invitation open among
+//! them). [`KeyLoss`] names each of those steps.
 
+use scp_crypto::SignatureContext;
 use scp_crypto::mlkem1024p384::KemSharedSecret;
+use scp_crypto::signature_field::ScpSignature;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{
-    CustodyType, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey, SharedSecret, Signature,
+    CustodyType, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey, Signature,
 };
 use scp_platform::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, PlatformError,
@@ -32,12 +34,13 @@ pub enum KeyLoss {
     /// they created before returning its handle, so the next call on that
     /// handle is key-not-found.
     AfterGenerate,
-    /// `dh_agree` reports [`PlatformError::KeyNotFound`] without agreeing.
-    OnDhAgree,
-    /// `dh_agree` destroys its key after agreeing, so every later call on
-    /// that handle (the next `dh_agree`, a reload's `public_key`) is
-    /// key-not-found.
-    AfterDhAgree,
+    /// `decapsulate` reports [`PlatformError::KeyNotFound`] without
+    /// decapsulating.
+    OnDecapsulate,
+    /// `decapsulate` destroys its key after decapsulating, so every later
+    /// call on that handle (the next `decapsulate`, a reload's `public_key`)
+    /// is key-not-found.
+    AfterDecapsulate,
 }
 
 /// [`InMemoryKeyCustody`] that loses a key at the step [`KeyLoss`] names and
@@ -81,8 +84,9 @@ impl KeyEventSigner for KeyLossCustody {
         &self,
         member: &KeyHandle,
         change: &SigningChange,
+        context: SignatureContext,
     ) -> Result<IndexedSignature, KeyEventSignError> {
-        self.inner.sign_change(member, change).await
+        self.inner.sign_change(member, change, context).await
     }
 
     async fn sign_probe(
@@ -119,6 +123,15 @@ impl KeyCustody for KeyLossCustody {
         self.inner.sign(key, data).await
     }
 
+    async fn sign_composite(
+        &self,
+        key: &KeyHandle,
+        preimage: &[u8],
+        context: SignatureContext,
+    ) -> Result<ScpSignature, PlatformError> {
+        self.inner.sign_composite(key, preimage, context).await
+    }
+
     async fn public_key(&self, key: &KeyHandle) -> Result<PublicKey, PlatformError> {
         self.inner.public_key(key).await
     }
@@ -127,33 +140,17 @@ impl KeyCustody for KeyLossCustody {
         self.inner.destroy_key(key).await
     }
 
-    async fn dh_agree(
-        &self,
-        key: &KeyHandle,
-        peer_public: &[u8],
-    ) -> Result<SharedSecret, PlatformError> {
-        if matches!(self.loss, KeyLoss::OnDhAgree) {
-            return Err(PlatformError::KeyNotFound);
-        }
-        let shared = self.inner.dh_agree(key, peer_public).await?;
-        if matches!(self.loss, KeyLoss::AfterDhAgree) {
-            self.inner.destroy_key(key).await?;
-        }
-        Ok(shared)
-    }
-
-    /// Loses the key at the same steps as `dh_agree`, the operation it
-    /// replaces once PQ-007 moves the seals.
+    /// Loses the key at the step [`KeyLoss`] names.
     async fn decapsulate(
         &self,
         key: &KeyHandle,
         enc: &[u8],
     ) -> Result<KemSharedSecret, PlatformError> {
-        if matches!(self.loss, KeyLoss::OnDhAgree) {
+        if matches!(self.loss, KeyLoss::OnDecapsulate) {
             return Err(PlatformError::KeyNotFound);
         }
         let shared = self.inner.decapsulate(key, enc).await?;
-        if matches!(self.loss, KeyLoss::AfterDhAgree) {
+        if matches!(self.loss, KeyLoss::AfterDecapsulate) {
             self.inner.destroy_key(key).await?;
         }
         Ok(shared)

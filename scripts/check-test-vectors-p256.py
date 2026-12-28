@@ -74,6 +74,15 @@ enforces two inclusions:
    citation of "Vector N" then names two sets of bytes and checks 1 to 3,
    which compare values, not numbers, pass both.
 
+9. The composite signature fixture (§25.1) is the file the generator
+   writes: this check hashes `tests/conformance/vectors/composite_signatures.json`
+   and compares the digest with the `composite_signatures.sha256` the
+   generator emits, and parses the file to require exactly
+   `composite_signatures.count` entries, each a 4,732-byte signature field
+   whose `BE16` length is at most 4,730 and whose fill is zero. The Rust tests
+   verify the printed signatures from this file, so a stale file would let a
+   test verify a signature the generator no longer prints.
+
 The check fails when either inclusion finds no candidate at all, so an empty
 generator run or a renamed test file cannot pass it.
 
@@ -151,10 +160,6 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
             }
         ),
     ),
-    "crates/scp-platform/src/headless_backup/tests.rs": (
-        "the P-256 group order n and n + 1 (SEC 2 §2.4.2)",
-        frozenset({"4e60073d087b39e2", "f227f5f941090edc"}),
-    ),
     "crates/scp-protocol/src/context/group_context_extension.rs": (
         "the root 0xFF02 canonical-bytes test value, whose form differs from spec 25 Vector 111",
         frozenset({"e6ff617068293ec4"}),
@@ -189,6 +194,7 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
                 "e64ce9e6ab8192d4",
                 "e845966ffc323b76",
                 "f227f5f941090edc",
+                "1123c65b53c7b853",
                 "fc603157674ea711",
                 "ff8a23c4144f6b47",
             }
@@ -205,69 +211,17 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
             }
         ),
     ),
-    "crates/scp-ffi/src/custody.rs": (
-        "the compressed point 2G",
-        frozenset({"1535d448d15d9886"}),
-    ),
     "crates/scp-ffi/uniffi/src/bridge.rs": (
         "a 16-byte saga nonce fixture",
         frozenset({"5947d7c33d783f94"}),
     ),
-    "crates/scp-kel/tests/kel/signature.rs": (
-        "the P-256 group order n",
-        frozenset({"f227f5f941090edc"}),
-    ),
     "crates/scp-protocol/src/context/governance/tests/state.rs": (
         "economic_policy_hash and governance_state_hash of hand-written 05-contexts.md §5.12.3.5 and §5.13.3 forms, hashed by python3.12 hashlib",
-        frozenset({"1802d0986b20229d", "76d27f5f7bf31140", "f60ba77bfcbb25c2"}),
+        frozenset({"1802d0986b20229d", "76d27f5f7bf31140", "b082484eff8d331a"}),
     ),
     "crates/scp-protocol/src/context/pseudonym.rs": (
         "Vector 58's pseudonym preimages, which spec 25 states no script generates",
         frozenset({"4d61919cc6c61257", "66d11a29cd90b328"}),
-    ),
-    "crates/scp-protocol/src/crypto/hpke/p256.rs": (
-        "RFC 9180 A.3, A.3.3 Auth mode included, the two DH outputs of A.3.3's "
-        "private keys, and the P-256 group order n",
-        frozenset(
-            {
-                "005687cf7ddf2e53",
-                "136b48fec97b739f",
-                "267f03bd2cd26d0a",
-                "3379d88ac931629e",
-                "342485f35b0e7a26",
-                "3d06a69c9af73b8e",
-                "3d5308edf01c7362",
-                "46607c1580e9bbcf",
-                "468c0d83dfa390d5",
-                "4d10c2e96b142f9f",
-                "5017d8df235de095",
-                "50d32e6fd783cceb",
-                "590bdbf12243f74f",
-                "5ec1ae6a0d85a9e1",
-                "5efb629c4118d1ef",
-                "5fcca0a2b6895dde",
-                "63e913c7009f85a1",
-                "6919271fd8b8d77e",
-                "7881be852e26013a",
-                "86df2919627c8e49",
-                "a31e1fef89895909",
-                "adb64bb244e1a516",
-                "b153817a3d13bb24",
-                "b1bcd8b43172a2df",
-                "b28eff17b08a157c",
-                "b6743ce8bc7ba88a",
-                "bb195b09e917505d",
-                "c098f950edc195ca",
-                "c9ac36e89b302247",
-                "cb4775b45f1e1436",
-                "d756c38bdf721bc3",
-                "e2142ec91e0892ec",
-                "e66b69c9fd7534b0",
-                "e7cb9fbcdb2d72d7",
-                "f227f5f941090edc",
-                "f718628250142452",
-            }
-        ),
     ),
     "crates/scp-protocol/src/trust/capability_definition.rs": (
         "the protocol-row digests of the 07-trust-validation-and-capabilities.md table",
@@ -276,10 +230,6 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
     "crates/scp-runtime-messaging/src/pseudonym_rotation_runtime_tests.rs": (
         "Vector 58's pseudonym preimages, which spec 25 states no script generates",
         frozenset({"4d61919cc6c61257", "66d11a29cd90b328"}),
-    ),
-    "crates/scp-runtime-types/src/crypto/access_keys/wire.rs": (
-        "the access-key request JSON golden",
-        frozenset({"36a9c4c54034fcef"}),
     ),
 }
 
@@ -574,7 +524,7 @@ REQUIRED_LABELS = tuple(
         "vector_151",
         "vector_152",
     )
-    for field in ("canonical_hash", "signature")
+    for field in ("canonical_hash", "signature_field_sha256")
 )
 
 
@@ -586,6 +536,42 @@ def required_label_problems(generated: str) -> list[str]:
         for label in REQUIRED_LABELS
         if label not in emitted
     ]
+
+
+SIGNATURE_FIXTURE = ROOT / "tests" / "conformance" / "vectors" / "composite_signatures.json"
+
+
+def signature_fixture_problems(generated: str, raw: bytes | None) -> list[str]:
+    """Check 9: `raw`, the fixture file's bytes (None when it is missing),
+    against the digest and count the generator emits."""
+    import json
+
+    emitted = dict(line.split(" = ", 1) for line in generated.splitlines() if " = " in line)
+    want = emitted.get("composite_signatures.sha256")
+    count = emitted.get("composite_signatures.count")
+    if want is None or count is None:
+        return ["the generator emits no composite_signatures.sha256 or .count"]
+    if raw is None:
+        return [f"{SIGNATURE_FIXTURE.relative_to(ROOT)} is missing; run the generator with --write-fixtures"]
+    found = []
+    if "0x" + hashlib.sha256(raw).hexdigest() != want:
+        found.append(
+            f"{SIGNATURE_FIXTURE.relative_to(ROOT)} is not the file the generator writes; "
+            "run `python3.12 scripts/gen-test-vectors-p256.py --write-fixtures`"
+        )
+    fields = json.loads(raw)["signatures"]
+    if len(fields) != int(count):
+        found.append(f"composite signature fixture holds {len(fields)} entries, not {count}")
+    for label, text in fields.items():
+        field = bytes.fromhex(text)
+        length = int.from_bytes(field[:2], "big")
+        if len(field) != 4732 or length > 4730 or any(field[2 + length :]):
+            found.append(f"composite signature fixture entry {label} is not a signature field")
+    return found
+
+
+def read_signature_fixture() -> bytes | None:
+    return SIGNATURE_FIXTURE.read_bytes() if SIGNATURE_FIXTURE.is_file() else None
 
 
 # Every `name = 0x...` line the generator emits.
@@ -657,7 +643,9 @@ def plant_node_binding(generated: str) -> str:
 
 
 def load_rust_tests() -> dict[str, str]:
-    """Returns every tracked Rust file by repository path."""
+    """Returns every tracked Rust file by repository path. A tracked file the
+    working tree has deleted is not read: the commit that stages the deletion
+    leaves it untracked."""
     listed = subprocess.run(
         ["git", "ls-files", "-z", "--", "*.rs"],
         cwd=ROOT,
@@ -667,7 +655,7 @@ def load_rust_tests() -> dict[str, str]:
     return {
         path: (ROOT / path).read_text(encoding="utf-8", errors="replace")
         for path in listed.split("\0")
-        if path
+        if path and (ROOT / path).is_file()
     }
 
 
@@ -736,6 +724,7 @@ def self_test(generated: str) -> int:
         or required_label_problems(generated)
         or absent_form_problems(generated)
         or vector_number_problems(spec)
+        or signature_fixture_problems(generated, read_signature_fixture())
     ):
         print("self-test: the unmodified tree must pass first", file=sys.stderr)
         return 1
@@ -749,11 +738,12 @@ def self_test(generated: str) -> int:
     # A file no list names: it cites spec 25 and asserts a drifted value.
     new_path = "crates/scp-new/tests/new_vectors.rs"
     new_file = f'// spec 25 Vector 1\nconst V: &str = "{planted_literal}";\n'
-    # The last `concat!` piece of Vector 20's preimage is shorter than 32
+    # The last `concat!` piece of Vector 153's `M'` is shorter than 32
     # characters, so only the joined literal can catch a change to it.
-    kc_path = "crates/scp-protocol/src/crypto/key_continuity.rs"
+    kc_path = "crates/scp-crypto/src/composite.rs"
     kc_source = rust_tests[kc_path]
-    assert kc_source.count('"800512",') == 1, "Vector 20's last concat! piece moved"
+    kc_piece = '"d481c7e586c39ac1ed",'
+    assert kc_source.count(kc_piece) == 1, "Vector 153's last concat! piece moved"
     uncited = f'const V: &str = "{literal}";\n'
     # An unclosed `concat!(` over many empty pieces: a regex whose pieces can
     # share whitespace two ways backtracks exponentially on it.
@@ -807,11 +797,14 @@ def self_test(generated: str) -> int:
             problems(generated, spec, {**rust_tests, new_path: new_file}),
             f"{new_path}:2 ",
         ),
-        "a changed digit in the last concat! piece of Vector 20's preimage": (
+        "a changed digit in the last concat! piece of Vector 153's M'": (
             problems(
                 generated,
                 spec,
-                {**rust_tests, kc_path: kc_source.replace('"800512",', '"800513",')},
+                {
+                    **rust_tests,
+                    kc_path: kc_source.replace(kc_piece, '"d481c7e586c39ac1ee",'),
+                },
             ),
             f"{kc_path}:",
         ),
@@ -921,6 +914,16 @@ def self_test(generated: str) -> int:
             "vector_152",
         ),
     }
+    # One hex digit inside the first signature, past its two-byte length, so
+    # the planted file keeps the fixture's shape and only its digest differs.
+    fixture = (read_signature_fixture() or b"").decode()
+    first_value = fixture.index('": "', fixture.index('"signatures"')) + len('": "')
+    planted_fixture = flip_hex_digit(fixture, first_value + 8).encode()
+    assert planted_fixture != fixture.encode(), "the planted fixture is the fixture"
+    cases["a composite signature fixture with one changed byte"] = (
+        signature_fixture_problems(generated, planted_fixture),
+        "composite_signatures.json",
+    )
     missed = [
         name
         for name, (found, marker) in cases.items()
@@ -948,6 +951,7 @@ def main(argv: list[str]) -> int:
     found += required_label_problems(generated)
     found += absent_form_problems(generated)
     found += vector_number_problems(SPEC.read_text(encoding="utf-8"))
+    found += signature_fixture_problems(generated, read_signature_fixture())
     for line in found:
         print(line, file=sys.stderr)
     if found:

@@ -848,7 +848,9 @@ fn bob_key_request(nonce: [u8; 16]) -> Vec<u8> {
         RequestHashInput, compute_request_hash,
     };
     use scp_protocol::crypto::sender_keys::{SenderKeyDistributionMessage, SenderKeyRequest};
-    let (wrapping_pubkey, _secret) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
+    let (wrapping_pubkey, _private) =
+        scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+            .expect("generate a wrapping key");
     let hash = compute_request_hash(
         BOB,
         ALICE,

@@ -285,7 +285,7 @@ fn signature_that_fails_to_verify_not_counted() -> TestResult {
     let receipt = c.receipt()?;
     let in_force = c.in_force(10)?;
     let mut sigs = c.sigs(&receipt)?;
-    sigs[1].signature[10] ^= 0x01;
+    sigs[1].signature = crate::context::test_fixtures::flipped(&sigs[1].signature, 10)?;
     assert_eq!(
         accept(
             &c,
@@ -309,7 +309,7 @@ fn signature_under_host_key_its_assignment_does_not_name_not_counted() -> TestRe
     let states = c.states()?;
     let receipt = c.receipt()?;
     let other =
-        RecordSig::sign_for_testing(&receipt, c.ops[0].operator(), &key(0x1e), c.ops[0].id.head)?;
+        RecordSig::sign_for_testing(&receipt, c.ops[0].operator(), &key(0x1e)?, c.ops[0].id.head)?;
     let mut sigs = c.sigs(&receipt)?;
     sigs[0] = ReceivedRecordSig::decode(&other.encode())?;
     assert_eq!(
@@ -515,7 +515,7 @@ fn signature_passed_twice_counted_once() -> TestResult {
         accept(
             &c,
             &receipt,
-            &[sig, sig],
+            &[sig.clone(), sig],
             SignerAssignments::InForce(&in_force),
             &c.states()?
         ),
@@ -535,7 +535,7 @@ fn duplicate_inputs_refused() -> TestResult {
     );
     let receipt = c.receipt()?;
     let mut in_force = c.in_force(10)?;
-    in_force[1] = in_force[0];
+    in_force[1] = in_force[0].clone();
     assert_eq!(
         accept(
             &c,
@@ -677,7 +677,7 @@ fn anchored_signature_passed_twice_counts_once() -> TestResult {
         anchored(
             &c,
             &receipt,
-            &[sigs[0], sigs[0]],
+            &[sigs[0].clone(), sigs[0].clone()],
             &in_force,
             &c.states()?,
             NO_RECORDS
@@ -762,7 +762,7 @@ fn anchored_active_key_as_host_key_not_counted() -> TestResult {
     let receipt = c.receipt()?;
     let mut in_force = c.in_force(10)?;
     let mut assignment = c.ops[0].assignment(&c.genesis_hash, 1)?;
-    assignment.host_key = crate::test_kel::host_point(c.ops[0].active);
+    assignment.host_key_id = crate::test_kel::key_id(c.ops[0].active)?;
     in_force[0] = AssignmentInForce::for_testing(
         crate::context::host_assignment::AnchoredAssignment::unverified_for_testing(
             assignment,
@@ -775,7 +775,7 @@ fn anchored_active_key_as_host_key_not_counted() -> TestResult {
         &RecordSig::sign_for_testing(
             &receipt,
             c.ops[0].operator(),
-            &key(c.ops[0].active),
+            &key(c.ops[0].active)?,
             c.ops[0].id.head,
         )?
         .encode(),
@@ -804,7 +804,7 @@ fn anchored_host_key_not_named_by_in_force_assignment_not_counted() -> TestResul
     let receipt = c.receipt()?;
     let mut sigs = c.sigs(&receipt)?;
     sigs[0] = ReceivedRecordSig::decode(
-        &RecordSig::sign_for_testing(&receipt, c.ops[0].operator(), &key(0x1e), c.ops[0].id.head)?
+        &RecordSig::sign_for_testing(&receipt, c.ops[0].operator(), &key(0x1e)?, c.ops[0].id.head)?
             .encode(),
     )?;
     assert_eq!(

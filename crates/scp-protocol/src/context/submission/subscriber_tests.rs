@@ -2,14 +2,15 @@
 //! checks (`05-contexts.md` §5.16.5 "Submission").
 
 use proptest::prelude::*;
-use scp_crypto::p256::{P256Error, SIGNATURE_LEN, sign_prehash_rfc6979};
+use scp_crypto::SignatureContext;
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
 use scp_did::{Identifier, KeyCondition};
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
 
 use super::*;
-use crate::context::test_fixtures::high_s;
 use crate::crypto::anchored_key::AnchoredKeyError;
+use crate::crypto::forgeries::{Forgery, sign_active};
 use crate::test_kel::{TestResult, incept, key};
 use scp_kel::ResolvedState;
 
@@ -30,11 +31,20 @@ fn ad(side: &[u8], sender_seq: u64) -> Result<SubmitAd> {
     }))
 }
 
+/// A signature field holding the one byte `byte`, for an envelope whose
+/// signature no test verifies.
+fn field_of(byte: u8) -> Result<ScpSignature> {
+    let mut field = [0u8; SCP_SIGNATURE_BYTES];
+    field[1] = 1;
+    field[2] = byte;
+    Ok(ScpSignature::decode(&field).map_err(SubscriberSignatureError::from)?)
+}
+
 fn envelope(side: &[u8]) -> Result<SubscriberEnvelope> {
     Ok(SubscriberEnvelope {
         ad: ad(side, 5)?,
         key_state_head: [0x77; 32],
-        signature: [0x88; 64],
+        signature: field_of(0x88)?,
         payload: b"payload".to_vec(),
     })
 }
@@ -44,7 +54,7 @@ fn envelope(side: &[u8]) -> Result<SubscriberEnvelope> {
 fn envelope_wire(envelope: &SubscriberEnvelope) -> Vec<u8> {
     let mut out = envelope.ad.encode().to_vec();
     out.extend_from_slice(&envelope.key_state_head);
-    out.extend_from_slice(&envelope.signature);
+    out.extend_from_slice(envelope.signature.as_bytes());
     out.extend(super::tests::prefixed(&envelope.payload));
     out
 }
@@ -81,7 +91,10 @@ fn sign(
 ) -> TestResult<SubscriberEnvelope> {
     let mut envelope = envelope(side)?;
     envelope.key_state_head = head;
-    envelope.signature = sign_prehash_rfc6979(&key(0x02), &envelope.digest(genesis_hash, sender))?;
+    envelope.signature = sign_active(
+        &key(0x02)?,
+        envelope.preimage(genesis_hash, sender).as_bytes(),
+    )?;
     Ok(envelope)
 }
 
@@ -151,7 +164,7 @@ fn subscriber_seen(
 fn subscriber_envelope_decodes_its_fields_and_encodes_back() -> Result {
     let expected = envelope(b"side")?;
     let bytes = envelope_wire(&expected);
-    assert_eq!(bytes.len(), 99 + 32 + 64 + 4 + 7);
+    assert_eq!(bytes.len(), 99 + 32 + SCP_SIGNATURE_BYTES + 4 + 7);
     assert_eq!(SubscriberEnvelope::decode(&bytes)?, expected);
     assert_eq!(expected.encode()?, bytes);
     Ok(())
@@ -160,12 +173,13 @@ fn subscriber_envelope_decodes_its_fields_and_encodes_back() -> Result {
 #[test]
 fn subscriber_envelope_truncated_in_each_field_names_it() -> Result {
     let bytes = envelope_wire(&envelope(b"side")?);
+    let signature_end = 131 + SCP_SIGNATURE_BYTES;
     let fields = [
         (99, SubmissionField::Ad),
         (131, SubmissionField::KeyStateHead),
-        (195, SubmissionField::Signature),
-        (199, SubmissionField::PayloadLength),
-        (206, SubmissionField::Payload),
+        (signature_end, SubmissionField::Signature),
+        (signature_end + 4, SubmissionField::PayloadLength),
+        (signature_end + 4 + 7, SubmissionField::Payload),
     ];
     let mut start = 0;
     for (end, field) in fields {
@@ -212,8 +226,10 @@ fn subscriber_digest_covers_each_field_in_order() -> Result {
     preimage.extend_from_slice(&[0x77; 32]);
     preimage.extend_from_slice(&envelope.ad.encode());
     preimage.extend_from_slice(&Sha256::digest(b"payload"));
-    let expected: [u8; 32] = Sha256::digest(&preimage).into();
-    assert_eq!(envelope.digest(&GENESIS, &sender), expected);
+    assert_eq!(
+        envelope.preimage(&GENESIS, &sender).as_bytes(),
+        preimage.as_slice()
+    );
     Ok(())
 }
 
@@ -355,7 +371,7 @@ fn subscriber_submission_for_another_context_refused() -> TestResult {
     assert_eq!(
         subscriber(submission, &signed.key_state),
         Err(SubmissionError::SubscriberSignature(
-            SubscriberSignatureError::Signature(P256Error::VerificationFailed)
+            SubscriberSignatureError::Signature
         ))
     );
     Ok(())
@@ -373,7 +389,7 @@ fn subscriber_signature_is_log_anchored() -> TestResult {
         subscriber(submission, key_state)
     };
     let failed = Err(SubmissionError::SubscriberSignature(
-        SubscriberSignatureError::Signature(P256Error::VerificationFailed),
+        SubscriberSignatureError::Signature,
     ));
     let mut at_new_head = signed.envelope.clone();
     at_new_head.key_state_head = signed.new_head;
@@ -437,7 +453,7 @@ fn first_seen_record_does_not_skip_the_signature() -> TestResult {
     assert_eq!(
         subscriber_seen(submission, &signed.key_state, FirstSeen::Recorded),
         Err(SubmissionError::SubscriberSignature(
-            SubscriberSignatureError::Signature(P256Error::VerificationFailed)
+            SubscriberSignatureError::Signature
         ))
     );
     Ok(())
@@ -462,22 +478,61 @@ fn superseded_key_needs_no_first_seen_record() -> TestResult {
     Ok(())
 }
 
-/// The high-S twin of a valid signature (`n − s`) is refused: the check is
-/// strict (`09-security-model.md` §9.5.1).
+/// PQ-014 criterion 1: the subscriber's signature over `subscriber_digest`,
+/// the preimage's SHA-256, is refused (`09-security-model.md` §9.5).
 #[test]
-fn subscriber_signature_high_s_twin_refused() -> TestResult {
+fn subscriber_signature_over_the_digest_refused() -> TestResult {
+    forgery_refused(Forgery::OverDigest)
+}
+
+/// The subscriber's signature under `SCP-HOST-SIGNATURE-V1` is refused.
+#[test]
+fn subscriber_signature_under_another_context_refused() -> TestResult {
+    forgery_refused(Forgery::OtherContext)
+}
+
+/// A signature whose P-384 part alone verifies is refused.
+#[test]
+fn subscriber_signature_p384_part_alone_refused() -> TestResult {
+    forgery_refused(Forgery::P384Only)
+}
+
+/// The envelope [`signed`] verifies, and its `forgery` by the same key over
+/// the same preimage is refused by the receiver's check.
+fn forgery_refused(forgery: Forgery) -> TestResult {
     let signed = signed(b"side")?;
-    let mut twin = signed.envelope.clone();
-    twin.signature = high_s(&signed.envelope.signature);
-    assert_ne!(twin.signature, signed.envelope.signature);
+    subscriber(signed.submission.clone(), &signed.key_state)?;
+    let identity = incept(0x01, 0x02, 0x03)?;
+    let mut forged = signed.envelope.clone();
+    forged.signature = forgery.sign(
+        &key(0x02)?,
+        forged.preimage(&GENESIS, &identity.identifier).as_bytes(),
+        SignatureContext::Active,
+    )?;
     let mut submission = signed.submission;
-    submission.mls = envelope_wire(&twin);
+    submission.mls = envelope_wire(&forged);
     assert_eq!(
         subscriber(submission, &signed.key_state),
         Err(SubmissionError::SubscriberSignature(
-            SubscriberSignatureError::Signature(P256Error::HighS)
+            SubscriberSignatureError::Signature
         ))
     );
+    Ok(())
+}
+
+/// A signature field with a nonzero fill byte is refused when the envelope
+/// is read (§9.5, "The signature field").
+#[test]
+fn subscriber_envelope_with_nonzero_fill_refused() -> TestResult {
+    let mut bytes = envelope_wire(&envelope(b"side")?);
+    let last_fill = SUBMIT_AD_LEN + 32 + SCP_SIGNATURE_BYTES - 1;
+    bytes[last_fill] = 1;
+    assert!(matches!(
+        SubscriberEnvelope::decode(&bytes),
+        Err(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::Field(_)
+        ))
+    ));
     Ok(())
 }
 
@@ -547,13 +602,16 @@ proptest! {
     fn subscriber_envelope_round_trips(
         ad in submit_ad(),
         key_state_head in any::<[u8; 32]>(),
-        signature in proptest::collection::vec(any::<u8>(), 64),
+        signature in any::<u8>(),
         payload in proptest::collection::vec(any::<u8>(), 0..256),
     ) {
+        let signature = field_of(signature);
+        prop_assert!(signature.is_ok());
+        let Ok(signature) = signature else { return Ok(()) };
         let envelope = SubscriberEnvelope {
             ad,
             key_state_head,
-            signature: signature.try_into().unwrap_or([0; 64]),
+            signature,
             payload,
         };
         let bytes = envelope.encode();
@@ -610,8 +668,12 @@ fn unsigned(
 #[test]
 fn subscriber_submission_signed_passes_check() -> TestResult {
     let (unsigned, identity, state) = unsigned(b"side")?;
-    let signature = sign_prehash_rfc6979(&key(0x02), &unsigned.digest())?;
-    let submission = unsigned.signed(signature)?;
+    assert_eq!(
+        unsigned.digest(),
+        Sha256::digest(unsigned.preimage().as_bytes()).as_slice()
+    );
+    let signature = sign_active(&key(0x02)?, unsigned.preimage().as_bytes())?;
+    let submission = unsigned.signed(signature.clone())?;
     let envelope = SubscriberEnvelope {
         ad: ad(b"side", 5)?,
         key_state_head: identity.head,
@@ -640,31 +702,31 @@ fn subscriber_submission_signed_passes_check() -> TestResult {
 }
 
 /// A signature by a key other than the subscriber's `#active` key, the
-/// subscriber's own signature over another context's digest, and the
-/// high-S twin of a valid signature build no submission.
+/// subscriber's own signature over another context's preimage, and each
+/// forgery of a valid signature build no submission.
 ///
-/// Mutants (each run, then restored): the signature check in `signed`
-/// deleted; `verify_prehash_lenient` in place of `verify_prehash_strict`.
+/// Mutant (run, then restored): the signature check in `signed` deleted.
 #[test]
 fn subscriber_submission_signed_refuses_other_key() -> TestResult {
     let refused = Err(SubmissionError::SubscriberSignature(
-        SubscriberSignatureError::Signature(P256Error::VerificationFailed),
+        SubscriberSignatureError::Signature,
     ));
     let (unsigned_root, identity, _) = unsigned(b"side")?;
-    let by_root = sign_prehash_rfc6979(&key(0x01), &unsigned_root.digest())?;
+    let by_root = sign_active(&key(0x01)?, unsigned_root.preimage().as_bytes())?;
     assert_eq!(unsigned_root.signed(by_root), refused);
     let (unsigned_other, _, _) = unsigned(b"side")?;
-    let other_context = envelope(b"side")?.digest(&[0x6f; 32], &identity.identifier);
-    let wrong_digest = sign_prehash_rfc6979(&key(0x02), &other_context)?;
-    assert_eq!(unsigned_other.signed(wrong_digest), refused);
-    let (unsigned_high, _, _) = unsigned(b"side")?;
-    let low = sign_prehash_rfc6979(&key(0x02), &unsigned_high.digest())?;
-    assert!(matches!(
-        unsigned_high.signed(high_s(&low)),
-        Err(SubmissionError::SubscriberSignature(
-            SubscriberSignatureError::Signature(_)
-        ))
-    ));
+    let other_context = envelope(b"side")?.preimage(&[0x6f; 32], &identity.identifier);
+    let wrong_preimage = sign_active(&key(0x02)?, other_context.as_bytes())?;
+    assert_eq!(unsigned_other.signed(wrong_preimage), refused);
+    for forgery in Forgery::ALL {
+        let (unsigned_forged, _, _) = unsigned(b"side")?;
+        let forged = forgery.sign(
+            &key(0x02)?,
+            unsigned_forged.preimage().as_bytes(),
+            SignatureContext::Active,
+        )?;
+        assert_eq!(unsigned_forged.signed(forged), refused);
+    }
     Ok(())
 }
 
@@ -677,15 +739,15 @@ fn subscriber_submission_signed_refuses_dropped_active_key() -> TestResult {
     let identity = incept(0x01, 0x02, 0x03)?.rotate_dropping(0x04, KeyCondition::Compromised)?;
     let state = identity.resolved()?;
     let unsigned = unsigned_from(&state, b"side".to_vec(), b"payload")?;
-    let by_dropped = sign_prehash_rfc6979(&key(0x02), &unsigned.digest())?;
+    let by_dropped = sign_active(&key(0x02)?, unsigned.preimage().as_bytes())?;
     assert_eq!(
         unsigned.signed(by_dropped),
         Err(SubmissionError::SubscriberSignature(
-            SubscriberSignatureError::Signature(P256Error::VerificationFailed)
+            SubscriberSignatureError::Signature
         ))
     );
     let unsigned = unsigned_from(&state, b"side".to_vec(), b"payload")?;
-    let by_current = sign_prehash_rfc6979(&key(0x04), &unsigned.digest())?;
+    let by_current = sign_active(&key(0x04)?, unsigned.preimage().as_bytes())?;
     let submission = unsigned.signed(by_current)?;
     let envelope = SubscriberEnvelope::decode(&submission.mls)?;
     assert_eq!(envelope.key_state_head(), &identity.head);
@@ -702,10 +764,10 @@ fn subscriber_submission_signed_refuses_dropped_active_key() -> TestResult {
 #[test]
 fn subscriber_submission_signed_refuses_over_max_item_bytes() -> TestResult {
     let state = incept(0x01, 0x02, 0x03)?.resolved()?;
-    let mls_len = SUBMIT_AD_LEN + 32 + SIGNATURE_LEN + 4 + b"payload".len();
+    let mls_len = SUBMIT_AD_LEN + 32 + SCP_SIGNATURE_BYTES + 4 + b"payload".len();
     let side_len = MAX_ITEM_BYTES + 1 - SUBMISSION_FIXED_LEN - mls_len;
     let unsigned = unsigned_from(&state, vec![0u8; side_len], b"payload")?;
-    let signature = sign_prehash_rfc6979(&key(0x02), &unsigned.digest())?;
+    let signature = sign_active(&key(0x02)?, unsigned.preimage().as_bytes())?;
     assert_eq!(
         unsigned.signed(signature),
         Err(SubmissionError::TooLong(MAX_ITEM_BYTES + 1))

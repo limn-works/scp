@@ -1,6 +1,6 @@
 //! Tests of the leaf map store (SCP-407 criterion 3). Each test drives a
 //! real attested group, founded under a context leaf with members minted
-//! under P-256 attestations, over its in-memory storage and through the
+//! under composite attestations, over its in-memory storage and through the
 //! store's functions, with failures injected through the transaction's
 //! hooks.
 //!
@@ -19,8 +19,9 @@ use std::collections::BTreeMap;
 
 use openmls::prelude::*;
 use scp_clock::SystemClock;
-use scp_crypto::SignError;
-use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
+use scp_crypto::composite::{CompositePublicKey, CompositeSigningKey};
+use scp_crypto::signature_field::ScpSignature;
+use scp_crypto::{SignError, SignatureContext};
 use scp_did::{DID, Identifier, SigningKeyId};
 use scp_protocol::context::key_positions::{KeyPositions, LeafRole};
 use scp_protocol::context::params::{CeilingPolicy, ContextMode};
@@ -29,6 +30,8 @@ use scp_protocol::context::tree_key::{
     HeldRef, LeafMapEntry, LeafStatus, TreeKeyError, verify_in_group,
 };
 use scp_protocol::context::{ActorContextExtension, GovernanceModelConfig, ScpContextGenesis};
+use scp_protocol::crypto::canonical::SignedPreimage;
+use scp_protocol::crypto::sender_keys::in_group::{EpochAdvancePreimage, epoch_advance_digest};
 use scp_protocol::test_kel::{Identity, incept, key};
 use tls_codec::Serialize as _;
 
@@ -41,43 +44,59 @@ use crate::context_extension::make_context_params_extension;
 use crate::encrypt::{encrypt, serialize_ciphertext};
 use crate::governance_leaf_block::GovernanceLeafBlockInput;
 use crate::group::join_group_from_bytes;
+use crate::test_signing;
 use positions::merged;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const BLOCK: GovernanceLeafBlockInput<'static> = GovernanceLeafBlockInput::empty("ctx:leaf-map");
-/// The digest a member signs and sends.
-const DIGEST: [u8; 32] = [0x5C; 32];
+/// The §9.5.1 preimage a member signs whole under its `#active` key and
+/// sends: an epoch advance, whose builder is public.
+fn preimage() -> TestResult<SignedPreimage> {
+    Ok(epoch_advance_digest(&EpochAdvancePreimage {
+        context_id: "ctx:leaf-map",
+        sender_did: "scp:sender",
+        epoch: 1,
+        signer_key_ref: SigningKeyId::Active,
+    })?)
+}
 
-/// An identity's `#active` P-256 key, the port its leaf attestation is
+/// An identity's composite `#active` key, the port its leaf attestation is
 /// signed through.
 /// A clone holds the same key, so a second device of one identity signs
 /// under it.
 #[derive(Clone)]
 struct Port {
-    key: std::sync::Arc<P256SecretKey>,
+    key: std::sync::Arc<CompositeSigningKey>,
 }
 
 impl Port {
     /// A port under a random key, for the context leaf's operator, whom no
     /// key position names.
-    fn new() -> Self {
-        Self {
-            key: std::sync::Arc::new(P256SecretKey::from_seed(
-                SeedLabel::TestVectorKey,
-                &rand::random(),
-            )),
-        }
+    fn new() -> TestResult<Self> {
+        Ok(Self {
+            key: std::sync::Arc::new(test_signing::composite_key()?),
+        })
+    }
+
+    /// The port's signature over [`preimage`] under `#active`.
+    fn sign_preimage(&self) -> TestResult<ScpSignature> {
+        test_signing::sign(&self.key, preimage()?.as_bytes(), SignatureContext::Active)
     }
 }
 
 impl AttestationSigner for Port {
-    fn attesting_key(&self) -> Option<[u8; 33]> {
-        Some(self.key.public_key().to_compressed())
+    fn attesting_key(&self) -> &CompositePublicKey {
+        self.key.public_key_ref()
     }
 
-    async fn sign(&self, digest: &[u8; 32]) -> Result<[u8; 64], SignError> {
-        sign_prehash_rfc6979(&self.key, digest).map_err(|e| SignError::Backend(e.to_string()))
+    async fn sign(
+        &self,
+        preimage: &[u8],
+        context: SignatureContext,
+    ) -> Result<ScpSignature, SignError> {
+        test_signing::sign(&self.key, preimage, context)
+            .map_err(|e| SignError::Backend(e.to_string()))
     }
 }
 
@@ -88,7 +107,7 @@ fn identity(n: u8) -> TestResult<(Identity, Port)> {
     Ok((
         incept(0x10 + n, active, 0x50 + n)?,
         Port {
-            key: std::sync::Arc::new(key(active)),
+            key: std::sync::Arc::new(key(active)?),
         },
     ))
 }
@@ -118,20 +137,20 @@ impl Member {
         Ok(self.group.own_leaf_index()?.u32())
     }
 
-    /// The member's signature over [`DIGEST`], sent in its current epoch.
+    /// The member's signature field over [`preimage`], sent in its current
+    /// epoch.
     fn sends(&mut self) -> TestResult<Vec<u8>> {
-        let signature = sign_prehash_rfc6979(&self.port.key, &DIGEST)?;
+        let signature = self.port.sign_preimage()?;
         Ok(serialize_ciphertext(&encrypt(
             &mut self.group,
-            &signature,
+            signature.as_bytes(),
         )?)?)
     }
 }
 
-fn wrapping_key() -> [u8; 65] {
-    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &rand::random())
-        .public_key()
-        .to_uncompressed()
+/// A fresh MLKEM1024-P384 wrapping key.
+fn wrapping_key() -> scp_crypto::mlkem1024p384::MlKem1024P384PublicKey {
+    crate::test_wrapping::fresh_wrapping_key()
 }
 
 fn context_extension() -> TestResult<ActorContextExtension> {
@@ -167,7 +186,7 @@ struct Pair {
 
 impl Pair {
     async fn new() -> TestResult<Self> {
-        let host_port = Port::new();
+        let host_port = Port::new()?;
         let host_identifier = Identifier::from_bytes(rand::random());
         let ext = context_extension()?;
         let group = Box::pin(found_attested_group(ContextLeafFounding {
@@ -356,7 +375,7 @@ fn staged(group: &mut ScpMlsGroup, bytes: &[u8]) -> TestResult<StagedCommit> {
 
 /// Decrypts a member's message on `group` and keeps only its `HeldRef` and
 /// the signature it carries.
-fn hold(group: &mut ScpMlsGroup, bytes: &[u8]) -> TestResult<(HeldRef, [u8; 64])> {
+fn hold(group: &mut ScpMlsGroup, bytes: &[u8]) -> TestResult<(HeldRef, ScpSignature)> {
     let processed = process(group, bytes)?;
     let Sender::Member(leaf) = processed.sender() else {
         return Err("not a member".into());
@@ -367,7 +386,7 @@ fn hold(group: &mut ScpMlsGroup, bytes: &[u8]) -> TestResult<(HeldRef, [u8; 64])
     };
     match processed.into_content() {
         ProcessedMessageContent::ApplicationMessage(message) => {
-            Ok((at, message.into_bytes().as_slice().try_into()?))
+            Ok((at, ScpSignature::decode(message.into_bytes().as_slice())?))
         }
         _ => Err("not an application message".into()),
     }
@@ -378,14 +397,14 @@ fn verify(
     group: &ScpMlsGroup,
     signer: &Identifier,
     at: HeldRef,
-    signature: &[u8; 64],
+    signature: &ScpSignature,
 ) -> TestResult<Result<(), TreeKeyError>> {
     Ok(verify_in_group(
         &read_leaf_maps(group)?,
         at,
         &signer.to_string(),
         SigningKeyId::Active,
-        &DIGEST,
+        &preimage()?,
         signature,
     ))
 }
@@ -420,7 +439,7 @@ fn attested_map(
     let mut entries = BTreeMap::new();
     for member in inner.members() {
         let leaf = inner.public_group().leaf(member.index).ok_or("no leaf")?;
-        let attestation = LeafAttestation::extract(leaf.extensions())?.ok_or("no 0xFF03")?;
+        let attestation = LeafAttestation::extract(leaf)?.ok_or("no 0xFF03")?;
         if attestation.role == LeafRole::Host {
             continue;
         }
@@ -429,7 +448,7 @@ fn attested_map(
             member.index.u32(),
             LeafMapEntry {
                 identifier: *key.identifier,
-                active_key: *key.active_key,
+                active_key: key.active_key.clone(),
                 signature_key: Box::new(leaf.signature_key().as_slice().try_into()?),
                 status: status(key.identifier),
                 closed: false,
@@ -591,7 +610,7 @@ async fn a_reused_index_holds_the_new_leaf() -> TestResult {
         epoch: 2,
         leaf_index: bob_leaf,
     };
-    let bob_signature = sign_prehash_rfc6979(&pair.bob.port.key, &DIGEST)?;
+    let bob_signature = pair.bob.port.sign_preimage()?;
     assert_eq!(
         verify(&pair.host.group, &pair.bob.identifier, at, &bob_signature)?,
         Err(TreeKeyError::SignerMismatch)

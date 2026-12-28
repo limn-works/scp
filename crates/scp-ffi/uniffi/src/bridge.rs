@@ -63,7 +63,9 @@ use scp_identity::DidCache;
 use scp_identity::dht::IdentityError;
 use scp_identity::resolver::{DualLayerResolver, NoOpRelayQuerier};
 
+use scp_crypto::SignatureContext;
 use scp_crypto::mlkem1024p384::KemSharedSecret;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::DidDocument as CoreDidDocument;
 use scp_identity::{DidDht, DidMethod, dht::ScpIdentity};
 use scp_platform::error::PlatformError;
@@ -71,7 +73,7 @@ use scp_platform::file::FileKeyCustody;
 #[cfg(feature = "testing")]
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{
-    CustodyType, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey, SharedSecret, Signature,
+    CustodyType, KeyCustody, KeyHandle, KeyType, Pseudonym, PublicKey, Signature,
 };
 use scp_platform::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, ProbeSignature,
@@ -133,8 +135,9 @@ impl KeyEventSigner for OpaqueInMemoryKeyCustody {
         &self,
         member: &KeyHandle,
         change: &SigningChange,
+        context: SignatureContext,
     ) -> Result<IndexedSignature, KeyEventSignError> {
-        self.0.sign_change(member, change).await
+        self.0.sign_change(member, change, context).await
     }
 
     async fn sign_probe(
@@ -164,20 +167,21 @@ impl KeyCustody for OpaqueInMemoryKeyCustody {
         self.0.sign(key, data).await
     }
 
+    async fn sign_composite(
+        &self,
+        key: &KeyHandle,
+        message: &[u8],
+        context: SignatureContext,
+    ) -> Result<ScpSignature, PlatformError> {
+        self.0.sign_composite(key, message, context).await
+    }
+
     async fn public_key(&self, key: &KeyHandle) -> Result<PublicKey, PlatformError> {
         self.0.public_key(key).await
     }
 
     async fn destroy_key(&self, key: &KeyHandle) -> Result<(), PlatformError> {
         self.0.destroy_key(key).await
-    }
-
-    async fn dh_agree(
-        &self,
-        key: &KeyHandle,
-        peer_public: &[u8],
-    ) -> Result<SharedSecret, PlatformError> {
-        self.0.dh_agree(key, peer_public).await
     }
 
     async fn decapsulate(
@@ -712,7 +716,7 @@ async fn host_generate(
     key_type: KeyType,
     role: scp_platform::KeyRole,
 ) -> Result<String, PlatformError> {
-    p.generate_keypair(key_type.into(), role.into())
+    p.generate_keypair(key_type.try_into()?, role.into())
         .await
         .map_err(host_err("generate_keypair"))
 }
@@ -741,39 +745,121 @@ async fn host_public_key(
     })
 }
 
+/// The 2,689-byte public key of the composite signing key whose 32-byte seed
+/// is `seed`.
+///
+/// A host that stores the seed answers `get_public_key` with it
+/// (`17-persistence-and-storage.md` §17.8). Wraps
+/// `scp_ffi_common::callback_custody::composite_public_key_for_host`, as the
+/// `PyO3` and napi-rs exports of the same name do.
+///
+/// # Errors
+///
+/// A custody error when `seed` is not 32 bytes or is all zero.
+#[uniffi::export]
+pub fn composite_public_key(seed: Vec<u8>) -> Result<Vec<u8>, ScpError> {
+    let seed = zeroize::Zeroizing::new(seed);
+    scp_ffi_common::callback_custody::composite_public_key_for_host(&seed).map_err(ScpError::from)
+}
+
+/// The 4,732-byte signature field of the composite key whose seed is `seed`
+/// over the whole `message` under the §9.5 context string `context`.
+///
+/// A host with no composite signer answers `sign_composite` with it
+/// (`09-security-model.md` §9.5.1).
+///
+/// # Errors
+///
+/// A custody error for a malformed seed, a context string §9.5 does not
+/// register, or the recovery context.
+#[uniffi::export]
+pub fn sign_with_composite_seed(
+    seed: Vec<u8>,
+    message: Vec<u8>,
+    context: String,
+) -> Result<Vec<u8>, ScpError> {
+    let seed = zeroize::Zeroizing::new(seed);
+    scp_ffi_common::callback_custody::composite_sign_for_host(&seed, &message, &context)
+        .map_err(ScpError::from)
+}
+
+/// A key-event seed held in Rust memory, which an SDK test harness signs key
+/// events with. A test facility: absent from a production build, where a
+/// host-callback custody holds no key-event key (§17.8).
+#[cfg(feature = "testing")]
+#[derive(Debug, uniffi::Object)]
+pub struct TestingKeyEventSeed {
+    seed: scp_ffi_common::callback_custody::TestingKeyEventSeed,
+}
+
+#[cfg(feature = "testing")]
+#[uniffi::export]
+impl TestingKeyEventSeed {
+    /// The public key: 2,689 bytes (composite) or 48 (recovery).
+    #[must_use]
+    pub fn public_key(&self) -> Vec<u8> {
+        self.seed.public_key().to_vec()
+    }
+
+    /// `"composite"` or `"recovery"`.
+    #[must_use]
+    pub fn kind(&self) -> String {
+        self.seed.kind().as_str().to_owned()
+    }
+}
+
+/// A fresh key-event seed of `kind` (`"composite"` or `"recovery"`), held in
+/// Rust memory.
+///
+/// # Errors
+///
+/// A custody error for an unknown kind or a failed random source.
+#[cfg(feature = "testing")]
+#[uniffi::export]
+pub fn testing_key_event_seed_generate(kind: String) -> Result<Arc<TestingKeyEventSeed>, ScpError> {
+    Ok(Arc::new(TestingKeyEventSeed {
+        seed: scp_ffi_common::callback_custody::TestingKeyEventSeed::generate(&kind)
+            .map_err(ScpError::from)?,
+    }))
+}
+
+/// The signature of `seed` over the whole §9.5.1 `preimage` under the §9.5
+/// context string `context`.
+///
+/// # Errors
+///
+/// A custody error for an unregistered context or one the seed's kind does
+/// not sign under.
+#[cfg(feature = "testing")]
+#[uniffi::export]
+pub fn testing_sign_key_event(
+    seed: Arc<TestingKeyEventSeed>,
+    preimage: Vec<u8>,
+    context: String,
+) -> Result<Vec<u8>, ScpError> {
+    seed.seed.sign(&preimage, &context).map_err(ScpError::from)
+}
+
 impl KeyEventSigner for CallbackKeyCustody {
     type Member = KeyHandle;
 
     async fn sign_change(
         &self,
-        member: &KeyHandle,
+        _member: &KeyHandle,
         change: &SigningChange,
+        _context: SignatureContext,
     ) -> Result<IndexedSignature, KeyEventSignError> {
-        let p = &*self.provider;
-        scp_ffi_common::callback_custody::sign_change(
-            &self.registry,
-            member,
-            change,
-            |key_id, data| async move { p.sign(key_id, data).await.map_err(host_err("sign")) },
-            |key_id| host_public_key(p, key_id),
-        )
-        .await
+        // Stub — see PQ-012: a host-callback custody signs no key event.
+        scp_ffi_common::callback_custody::sign_change(change)
     }
 
     async fn sign_probe(
         &self,
-        member: &KeyHandle,
+        _member: &KeyHandle,
         probe: &CustodyProbe,
     ) -> Result<ProbeSignature, KeyEventSignError> {
-        let p = &*self.provider;
-        scp_ffi_common::callback_custody::sign_probe(
-            &self.registry,
-            member,
-            probe,
-            |key_id, data| async move { p.sign(key_id, data).await.map_err(host_err("sign")) },
-            |key_id| host_public_key(p, key_id),
-        )
-        .await
+        // Stub — see PQ-012: a host-callback custody signs no key event.
+        scp_ffi_common::callback_custody::sign_probe(probe)
     }
 }
 
@@ -796,14 +882,8 @@ impl KeyCustody for CallbackKeyCustody {
     }
 
     async fn generate_key_event_keypair(&self) -> Result<KeyHandle, PlatformError> {
-        let p = &*self.provider;
-        scp_ffi_common::callback_custody::generate_key_event(
-            &self.registry,
-            |key_type, role| host_generate(p, key_type, role),
-            |key_id| host_public_key(p, key_id),
-            |key_id| host_destroy(p, key_id),
-        )
-        .await
+        // Stub — see PQ-012: a host-callback custody mints no key-event key.
+        scp_ffi_common::callback_custody::generate_key_event()
     }
 
     async fn generate_identity_keypair(&self) -> Result<KeyHandle, PlatformError> {
@@ -829,6 +909,28 @@ impl KeyCustody for CallbackKeyCustody {
         .await
     }
 
+    async fn sign_composite(
+        &self,
+        key: &KeyHandle,
+        message: &[u8],
+        context: SignatureContext,
+    ) -> Result<ScpSignature, PlatformError> {
+        let p = &*self.provider;
+        scp_ffi_common::callback_custody::sign_composite(
+            &self.registry,
+            key,
+            message,
+            context,
+            |key_id, data, context| async move {
+                p.sign_composite(key_id, data, context)
+                    .await
+                    .map_err(host_err("sign_composite"))
+            },
+            |key_id| host_public_key(p, key_id),
+        )
+        .await
+    }
+
     async fn public_key(&self, key: &KeyHandle) -> Result<PublicKey, PlatformError> {
         let p = &*self.provider;
         scp_ffi_common::callback_custody::public_key(&self.registry, key, |key_id| {
@@ -842,22 +944,6 @@ impl KeyCustody for CallbackKeyCustody {
         scp_ffi_common::callback_custody::destroy_key(&self.registry, key, |key_id| async move {
             p.destroy_key(key_id).await.map_err(host_err("destroy_key"))
         })
-        .await
-    }
-
-    async fn dh_agree(
-        &self,
-        key: &KeyHandle,
-        peer_public: &[u8],
-    ) -> Result<SharedSecret, PlatformError> {
-        let p = &*self.provider;
-        scp_ffi_common::callback_custody::dh_agree(
-            &self.registry,
-            key,
-            peer_public,
-            |key_id, peer| async move { p.dh_agree(key_id, peer).await.map_err(host_err("dh_agree")) },
-            |key_id| host_public_key(p, key_id),
-        )
         .await
     }
 
@@ -1087,12 +1173,13 @@ impl KeyEventSigner for UniffiKeyCustody {
         &self,
         member: &KeyHandle,
         change: &SigningChange,
+        context: SignatureContext,
     ) -> Result<IndexedSignature, KeyEventSignError> {
         match self {
             #[cfg(feature = "testing")]
-            Self::InMemory(kc) => kc.0.sign_change(member, change).await,
-            Self::Callback(kc) => kc.sign_change(member, change).await,
-            Self::File(kc) => kc.sign_change(member, change).await,
+            Self::InMemory(kc) => kc.0.sign_change(member, change, context).await,
+            Self::Callback(kc) => kc.sign_change(member, change, context).await,
+            Self::File(kc) => kc.sign_change(member, change, context).await,
         }
     }
 
@@ -1147,6 +1234,20 @@ impl KeyCustody for UniffiKeyCustody {
         }
     }
 
+    async fn sign_composite(
+        &self,
+        key: &KeyHandle,
+        message: &[u8],
+        context: SignatureContext,
+    ) -> Result<ScpSignature, PlatformError> {
+        match self {
+            #[cfg(feature = "testing")]
+            Self::InMemory(kc) => kc.0.sign_composite(key, message, context).await,
+            Self::Callback(kc) => kc.sign_composite(key, message, context).await,
+            Self::File(kc) => kc.sign_composite(key, message, context).await,
+        }
+    }
+
     async fn public_key(&self, key: &KeyHandle) -> Result<PublicKey, PlatformError> {
         match self {
             #[cfg(feature = "testing")]
@@ -1162,19 +1263,6 @@ impl KeyCustody for UniffiKeyCustody {
             Self::InMemory(kc) => kc.0.destroy_key(key).await,
             Self::Callback(kc) => kc.destroy_key(key).await,
             Self::File(kc) => kc.destroy_key(key).await,
-        }
-    }
-
-    async fn dh_agree(
-        &self,
-        key: &KeyHandle,
-        peer_public: &[u8],
-    ) -> Result<SharedSecret, PlatformError> {
-        match self {
-            #[cfg(feature = "testing")]
-            Self::InMemory(kc) => kc.0.dh_agree(key, peer_public).await,
-            Self::Callback(kc) => kc.dh_agree(key, peer_public).await,
-            Self::File(kc) => kc.dh_agree(key, peer_public).await,
         }
     }
 
@@ -1880,7 +1968,6 @@ impl From<scp_core::crypto::mls::error::MlsError> for ScpError {
         use scp_core::crypto::mls::error::MlsError as E;
         let code = match &e {
             E::LeafAttestationDecode(_) => codes::CRYPTO_4068,
-            E::AttestationSignerNotP256 => codes::CRYPTO_4069,
             // A custody refusal keeps the custody failure's own code.
             E::AttestationSign(scp_crypto::SignError::Custody(failure)) => {
                 return Self::custody_failure(format!("attested leaf mint failed: {e}"), failure);
@@ -2166,7 +2253,7 @@ impl InviteMemberOutcome {
                 bundle: SealedInvitation {
                     context_id: bundle.context_id,
                     creator_did: bundle.creator_did.to_string(),
-                    enc: bundle.enc,
+                    enc: bundle.enc.as_bytes().to_vec(),
                     ciphertext: bundle.ciphertext,
                 },
                 delivered,
@@ -3396,7 +3483,7 @@ pub struct ReservedKeyPackage {
 /// footgun. Peer of [`ReservedKeyPackage`] on the join handshake. Mirrors the
 /// runtime wire type
 /// [`SealedInvitation`](scp_core::context::invitation_helpers::SealedInvitation):
-/// `enc` is the RFC 9180 DHKEM(P-256) encapsulated key (65 bytes) and `ciphertext` is
+/// `enc` is the 1,665-byte MLKEM1024-P384 encapsulated key (09 §9.5) and `ciphertext` is
 /// the HPKE ciphertext (`ct = ciphertext || tag`) of the serialized, signed
 /// `ActorInvitationBundle`. Both are opaque bytes — the joiner does not interpret
 /// them; the runtime opens the bundle and authenticates it.
@@ -3406,8 +3493,8 @@ pub struct SealedInvitation {
     pub context_id: String,
     /// Binding hint: the creator DID the bundle was sealed by.
     pub creator_did: String,
-    /// RFC 9180 DHKEM(P-256) encapsulated key (`enc`): a 65-byte
-    /// uncompressed point. The join validates it before any custody call
+    /// HPKE encapsulated key (`enc`): the 1,665-byte MLKEM1024-P384
+    /// encapsulation (09 §9.5). The join validates it before any custody call
     /// (spec 09 §9.16.2, fail-closed).
     pub enc: Vec<u8>,
     /// RFC 9180 HPKE ciphertext (`ct = ciphertext || tag`).
@@ -8099,7 +8186,7 @@ fn open_custody_for_create(
 // ---------------------------------------------------------------------------
 
 /// Opens an HPKE-sealed broadcast key (§5.14.2) using a software-held 32-byte
-/// DHKEM(P-256) wrapping scalar, returning the raw 32-byte AES-256 broadcast key.
+/// MLKEM1024-P384 wrapping seed, returning the raw 32-byte AES-256 broadcast key.
 ///
 /// Pure crypto — no `SCP` instance state. `sealed_json` is the JSON returned by
 /// [`Scp::broadcast_handle_key_request`] on grant; `wrapping_secret` is the
@@ -11453,7 +11540,7 @@ impl Scp {
     /// a custody error (`SCP-CRYPTO-4006`) if the joiner's custody cannot
     /// use its wrapping key, or `ScpError::Context` if the reservation id is
     /// malformed, the context id already collides on this instance, or the
-    /// spawn fails (an `enc` that is not a 65-byte P-256 point, bad/forged/
+    /// spawn fails (an `enc` that is not a 1,665-byte MLKEM1024-P384 encapsulation, bad/forged/
     /// duplicate bundle, non-encrypted context, single-use replay,
     /// first-writer-wins collision, or fail-closed persist failure).
     pub async fn context_join_from_welcome(
@@ -11489,6 +11576,15 @@ impl Scp {
                 validate_did(&identity.did)?;
                 validate_did(&creator_did)?;
                 validate_context_id(&context_id)?;
+                // Spec 09 §9.16.2 Open step 1: the host's `enc` bytes become the
+                // 1,665-byte MLKEM1024-P384 `enc` here, before any custody call or
+                // registry change; another form is `SCP-VALID-7005`.
+                let enc =
+                    scp_crypto::mlkem1024p384::MlKem1024P384Enc::from_bytes(&enc).map_err(|e| {
+                        ScpError::from(scp_core::context::ContextError::InvitationEncMalformed(
+                            e.to_string(),
+                        ))
+                    })?;
 
                 // NOTE: the old up-front broadcast-mode check is gone — there are no
                 // caller `params` to inspect. A broadcast bundle (which carries no
@@ -13722,8 +13818,8 @@ impl Scp {
     ///
     /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
     /// `instance_id` does not match this `SCP`'s. `wrapping_pubkey` is the
-    /// requester's 65-byte uncompressed DHKEM(P-256) public key (§5.14.2, §9.5);
-    /// any other length or an invalid point returns `ScpError::Validation`.
+    /// requester's 1,665-byte MLKEM1024-P384 public key (§5.14.2, 09 §9.5); a
+    /// key that fails §9.5 key validation returns `ScpError::Validation`.
     pub async fn broadcast_handle_key_request(
         &self,
         handle: Arc<ContextHandle>,
@@ -15992,7 +16088,8 @@ impl Scp {
                 if let Some(ref tokens) = proof_tokens {
                     for encoded in tokens {
                         let proof_token = parse_ucan(encoded).map_err(ScpError::from)?;
-                        let cid = scp_core::crypto::ucan::mint::compute_cid(&proof_token);
+                        let cid =
+                            scp_core::crypto::ucan::revoke::ucan_identifier(&proof_token.encoded);
                         proofs.insert(cid, proof_token);
                     }
                 }
@@ -16140,7 +16237,8 @@ impl Scp {
                 if let Some(ref tokens) = proof_tokens {
                     for encoded in tokens {
                         let proof_token = parse_ucan(encoded).map_err(ScpError::from)?;
-                        let cid = scp_core::crypto::ucan::mint::compute_cid(&proof_token);
+                        let cid =
+                            scp_core::crypto::ucan::revoke::ucan_identifier(&proof_token.encoded);
                         proofs.insert(cid, proof_token);
                     }
                 }
@@ -19981,6 +20079,15 @@ mod tests {
             Err(Self::refuse("sign"))
         }
 
+        async fn sign_composite(
+            &self,
+            _key_id: String,
+            _message: Vec<u8>,
+            _context: String,
+        ) -> Result<Vec<u8>, ScpError> {
+            Err(Self::refuse("sign_composite"))
+        }
+
         async fn get_public_key(
             &self,
             _key_id: String,
@@ -19998,14 +20105,6 @@ mod tests {
             _role: crate::CustodyKeyRole,
         ) -> Result<String, ScpError> {
             Err(Self::refuse("generate_keypair"))
-        }
-
-        async fn dh_agree(
-            &self,
-            _key_id: String,
-            _peer_public: Vec<u8>,
-        ) -> Result<Vec<u8>, ScpError> {
-            Err(Self::refuse("dh_agree"))
         }
 
         async fn decapsulate(&self, _key_id: String, _enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
@@ -20610,7 +20709,7 @@ mod tests {
                 .await
                 .expect("the self-join mint succeeds");
             (
-                sup.verify_key_package_attestation(&owner, &kp).await,
+                Box::pin(sup.verify_key_package_attestation(&owner, &kp)).await,
                 sup.wrapping_public_key(&owner).await,
             )
         });
@@ -20618,7 +20717,9 @@ mod tests {
             *verified
                 .expect("the attestation verifies against the identity's #active key")
                 .as_bytes(),
-            custody_wrap.expect("the identity has a custody wrapping key"),
+            *custody_wrap
+                .expect("the identity has a custody wrapping key")
+                .as_bytes(),
             "0xFF01 is the identity's custody wrapping key"
         );
     }
@@ -21116,12 +21217,13 @@ mod tests {
             .expect("identity_load failed");
         let context_id = scp_ffi_common::generate_context_id();
 
-        // A valid 65-byte P-256 `enc`, so the failure isolates the custody
+        // A valid 1,665-byte MLKEM1024-P384 `enc` (Vector 154), so the failure isolates the custody
         // gate rather than the runtime's enc validation.
         let sealed = sealed_test(
             &context_id,
             &creator_did,
-            scp_crypto::p256::testing::valid_uncompressed_point(1).to_vec(),
+            scp_crypto::mlkem1024p384::testing::hex_bytes(scp_crypto::mlkem1024p384::testing::ENC)
+                .expect("the Vector 154 enc is valid hex"),
             b"bogus-bundle".to_vec(),
         );
         let result = rt.block_on(scp.context_join_from_welcome(
@@ -21148,16 +21250,13 @@ mod tests {
         );
     }
 
-    /// Spec 09 §9.16.2 Open step 1: the join validates the HPKE `enc` as a
-    /// 65-byte uncompressed P-256 point before any custody call or the
-    /// irreversible `KeyPackage` consume. The bridge passes `enc` through
-    /// unchanged; the runtime's rejection reaches the caller and the failed
-    /// join leaves no bridge state.
+    /// Spec 09 §9.16.2 Open step 1: the bridge converts the host's HPKE `enc`
+    /// bytes to a 1,665-byte MLKEM1024-P384 encapsulation before any custody
+    /// call or the irreversible `KeyPackage` consume. Another form is
+    /// `SCP-VALID-7005` and the failed join leaves no bridge state.
     ///
     /// Each §9.5 must-fail form is driven through the real entry point with a
-    /// locally-custodied joiner, so the custody gate passes. Were the runtime
-    /// check removed, every row would instead fail at the bogus reservation
-    /// with a different message, not "invitation enc".
+    /// locally-custodied joiner.
     #[test]
     #[cfg(feature = "testing")]
     fn context_join_from_welcome_rejects_a_malformed_enc() {
@@ -21169,7 +21268,21 @@ mod tests {
         let creator_did = custodied.did();
         let context_id = scp_ffi_common::generate_context_id();
 
-        for (name, enc) in scp_crypto::p256::testing::invalid_point_encodings(2) {
+        for (name, enc) in {
+            let valid = scp_crypto::mlkem1024p384::testing::hex_bytes(
+                scp_crypto::mlkem1024p384::testing::ENC,
+            )
+            .expect("the Vector 154 enc is valid hex");
+            let mut bad_tag = valid.clone();
+            bad_tag[scp_crypto::mlkem1024p384::MLKEM1024_CIPHERTEXT_LEN] = 0x02;
+            vec![
+                ("empty", Vec::new()),
+                ("65 bytes", vec![0x04; 65]),
+                ("one byte short", valid[..valid.len() - 1].to_vec()),
+                ("one byte long", [valid.as_slice(), &[0]].concat()),
+                ("a P-384 part that is not uncompressed", bad_tag),
+            ]
+        } {
             let sealed = sealed_test(&context_id, &creator_did, enc, b"bogus-ciphertext".to_vec());
             let result = rt.block_on(scp.context_join_from_welcome(
                 Arc::clone(&custodied),
@@ -21181,7 +21294,7 @@ mod tests {
                     &result,
                     Err(ScpError::Validation { code, .. }) if code == codes::VALID_7005
                 ),
-                "{name}: expected the runtime's enc rejection as SCP-VALID-7005, got: {result:?}"
+                "{name}: expected the bridge's enc refusal as SCP-VALID-7005, got: {result:?}"
             );
             assert!(
                 !context_handle_registry(&scp.inner).contains_key(&context_id),
@@ -21232,7 +21345,8 @@ mod tests {
         let sealed = sealed_test(
             &context_id,
             &identity.did(),
-            scp_crypto::p256::testing::valid_uncompressed_point(5).to_vec(),
+            scp_crypto::mlkem1024p384::testing::hex_bytes(scp_crypto::mlkem1024p384::testing::ENC)
+                .expect("the Vector 154 enc is valid hex"),
             b"bogus-bundle-ciphertext".to_vec(),
         );
         let result = rt.block_on(scp.context_join_from_welcome(identity, sealed, reservation));
@@ -21266,13 +21380,14 @@ mod tests {
         // survive the failed join: only a committed spawn readmits the id.
         scp.inner.release_ucan_state(&context_id);
 
-        // A custodied joiner and a valid 65-byte P-256 `enc` clear the
+        // A custodied joiner and a valid 1,665-byte MLKEM1024-P384 `enc` (Vector 154) clear the
         // pseudonym gate and the runtime's enc validation, so the join fails
         // on the bogus reservation.
         let sealed = sealed_test(
             &context_id,
             &creator_did,
-            scp_crypto::p256::testing::valid_uncompressed_point(3).to_vec(),
+            scp_crypto::mlkem1024p384::testing::hex_bytes(scp_crypto::mlkem1024p384::testing::ENC)
+                .expect("the Vector 154 enc is valid hex"),
             b"bogus-bundle-ciphertext".to_vec(),
         );
         let result = rt.block_on(scp.context_join_from_welcome(
@@ -22912,7 +23027,7 @@ mod tests {
             events_before,
             "a refused revocation must append no event-log leaf"
         );
-        let token_cid = scp_core::crypto::ucan::revoke::compute_revocation_cid(&token);
+        let token_cid = scp_core::crypto::ucan::revoke::ucan_identifier(&token);
         assert_eq!(
             scp.inner.with_ucan_state(&context_id, |state| state
                 .revocation_list
@@ -23342,9 +23457,7 @@ mod tests {
         // it as a replay and hide whether the revocation survived.
         let mut revocations =
             scp_core::crypto::ucan::revoke::RevocationList::new(context_id.clone());
-        revocations.revoke(scp_core::crypto::ucan::revoke::compute_revocation_cid(
-            &revoked,
-        ));
+        revocations.revoke(scp_core::crypto::ucan::revoke::ucan_identifier(&revoked));
         let scp_ffi_common::bridge_runtime::ProtocolRepoVariant::Sqlite(repo) =
             &scp.inner.protocol_repository
         else {
@@ -23889,13 +24002,13 @@ mod tests {
 
     /// Bob invites Alice from a second instance and Alice joins (spec 05
     /// §5.12.3.1, spec 09 §9.16.2). Bob's invite verifies Alice's `KeyPackage`
-    /// attestation and seals to her 0xFF01 DHKEM(P-256) key, so `enc` is a
-    /// 65-byte uncompressed point; Alice's join opens it through `dh_agree` on
-    /// her custody wrapping handle and registers the context. The instances
+    /// attestation and seals to her 0xFF01 MLKEM1024-P384 key, so `enc` is the
+    /// 1,665-byte encapsulation (spec 09 §9.5); Alice's join opens it through
+    /// `decapsulate` on her custody wrapping handle and registers the context. The instances
     /// share one DHT, so each resolves the other's DID.
     #[test]
     #[cfg(feature = "testing")]
-    fn invite_then_join_across_two_instances_opens_the_p256_sealed_invitation() {
+    fn invite_then_join_across_two_instances_opens_the_mlkem1024p384_sealed_invitation() {
         let rt = runtime();
         let bob = scp_test();
         let bob_identity = rt
@@ -23935,10 +24048,14 @@ mod tests {
         assert_eq!(bundle.creator_did, bob_identity.did());
         assert_eq!(
             bundle.enc.len(),
-            65,
-            "a DHKEM(P-256) enc is a 65-byte uncompressed point"
+            scp_crypto::mlkem1024p384::ENC_LEN,
+            "an MLKEM1024-P384 enc is 1,665 bytes"
         );
-        assert_eq!(bundle.enc[0], 0x04, "uncompressed SEC1 tag");
+        assert_eq!(
+            bundle.enc[scp_crypto::mlkem1024p384::MLKEM1024_CIPHERTEXT_LEN],
+            0x04,
+            "the enc's P-384 part is an uncompressed SEC1 point"
+        );
 
         let handle = rt
             .block_on(alice.context_join_from_welcome(
@@ -24039,12 +24156,13 @@ mod tests {
         );
 
         // Joining-from-Welcome the SAME id must fail at the atomic occupy,
-        // which runs BEFORE the KeyPackage consume. A valid 65-byte P-256
-        // `enc`, so the only defect is the occupied id.
+        // which runs BEFORE the KeyPackage consume. A valid 1,665-byte MLKEM1024-P384
+        // `enc` (Vector 154), so the only defect is the occupied id.
         let sealed = sealed_test(
             &context_id,
             &creator_did,
-            scp_crypto::p256::testing::valid_uncompressed_point(4).to_vec(),
+            scp_crypto::mlkem1024p384::testing::hex_bytes(scp_crypto::mlkem1024p384::testing::ENC)
+                .expect("the Vector 154 enc is valid hex"),
             b"bogus-bundle-ciphertext".to_vec(),
         );
         let result = rt.block_on(scp.context_join_from_welcome(
@@ -24113,12 +24231,13 @@ mod tests {
         // LOSER: joining-from-Welcome the SAME id fails at the atomic occupy
         // BEFORE the bogus bundle is consumed (a consume/spawn error would carry
         // a different code — CTX_2014 "already registered" proves the occupy
-        // short-circuited first). A valid 65-byte P-256 `enc`, so the only
+        // short-circuited first). A valid 1,665-byte MLKEM1024-P384 `enc` (Vector 154), so the only
         // defect is the occupied id.
         let sealed = sealed_test(
             &context_id,
             &creator_did,
-            scp_crypto::p256::testing::valid_uncompressed_point(4).to_vec(),
+            scp_crypto::mlkem1024p384::testing::hex_bytes(scp_crypto::mlkem1024p384::testing::ENC)
+                .expect("the Vector 154 enc is valid hex"),
             b"bogus-bundle-ciphertext".to_vec(),
         );
         let result = rt.block_on(scp.context_join_from_welcome(
@@ -25754,120 +25873,116 @@ mod tests {
         );
     }
 
-    // ----- P-256 through the callback-custody adapter -----
+    // ----- Composite signing and HPKE through the callback-custody adapter -----
 
     use crate::fake_host_provider::FakeHostProvider;
 
-    /// P-256 sign and HPKE `dh_agree` through `CallbackKeyCustody`. The
-    /// host signs with a high `s` in DER; the adapter must return the raw
-    /// low-`s` signature that strictly verifies. The host must receive the
-    /// peer as the 65-byte uncompressed point, and a compressed peer never
-    /// reaches it.
+    /// Composite sign and MLKEM1024-P384 `decapsulate` through
+    /// `CallbackKeyCustody`. The host's `sign` receives the whole message and
+    /// the §9.5 context string and answers with the 4,732-byte field, which
+    /// verifies under that context and the key `get_public_key` reports; the
+    /// recovery context never reaches the host. The host receives exactly the
+    /// 1,665-byte `enc`, and a malformed `enc` never reaches it.
     #[tokio::test]
-    async fn callback_custody_p256_sign_and_dh_agree_round_trip() {
-        use scp_crypto::p256::{
-            P256PublicKey, P256SecretKey, ecdh_p256, normalize_low_s, verify_prehash_strict,
-        };
+    async fn callback_custody_composite_sign_and_decapsulate_round_trip() {
         use scp_platform::KeyCustody;
         use scp_platform::traits::KeyType;
 
         let host = Arc::new(scp_ffi_common::callback_custody::fake_host::FakeHost::default());
-        let custody = CallbackKeyCustody::new_for_test(Box::new(FakeHostProvider::over(&host)));
+        let provider = FakeHostProvider::over(&host);
+        let signed = Arc::clone(&provider.signed);
+        let custody = CallbackKeyCustody::new_for_test(Box::new(provider));
 
-        let signer = custody
-            .generate_keypair(KeyType::P256Signing)
+        let composite_key = custody
+            .generate_keypair(KeyType::CompositeSigning)
             .await
-            .expect("p256 generation");
-        let public = P256PublicKey::from_sec1(
+            .expect("composite generation");
+        let public = scp_crypto::composite::CompositePublicKey::from_bytes(
             custody
-                .public_key(&signer)
+                .public_key(&composite_key)
                 .await
-                .expect("p256 public key")
+                .expect("composite public key")
                 .as_bytes(),
         )
-        .expect("a valid point");
-        for i in 0u8..16 {
-            let digest = [i; 32];
-            let sig: [u8; 64] = custody
-                .sign(&signer, &digest)
-                .await
-                .expect("p256 sign")
-                .as_bytes()
-                .try_into()
-                .expect("raw r || s");
-            assert_eq!(normalize_low_s(&sig).expect("valid"), sig, "low s");
-            verify_prehash_strict(&public, &digest, &sig).expect("strict verify");
-        }
-        let signs = host.calls("sign");
-        assert!(matches!(
-            custody.sign(&signer, b"not a digest").await,
-            Err(scp_platform::error::PlatformError::CustodyError(_))
-        ));
-        assert_eq!(
-            host.calls("sign"),
-            signs,
-            "a non-digest never reaches the host"
-        );
-
-        let hpke = custody
-            .generate_keypair(KeyType::HpkeP256)
+        .expect("a composite key");
+        let message = b"a whole preimage, never a digest".to_vec();
+        let sig = custody
+            .sign_composite(&composite_key, &message, SignatureContext::Leaf)
             .await
-            .expect("hpke-p256 generation");
-        let hpke_public = P256PublicKey::from_sec1(
-            custody
-                .public_key(&hpke)
-                .await
-                .expect("hpke public key")
-                .as_bytes(),
-        )
-        .expect("a valid point");
-        let peer = P256SecretKey::from_scalar_bytes(&[0x33; 32]).expect("scalar");
-        let peer_point = peer.public_key().to_uncompressed();
-        let shared = custody
-            .dh_agree(&hpke, &peer_point)
-            .await
-            .expect("hpke dh_agree");
-        assert_eq!(shared.as_bytes(), ecdh_p256(&peer, &hpke_public).as_slice());
-        assert_eq!(
-            host.last_peer.lock().expect("lock").as_deref(),
-            Some(peer_point.as_slice())
+            .expect("composite sign");
+        scp_crypto::composite::verify(&public, &message, SignatureContext::Leaf, sig.signature())
+            .expect("verifies under the context given");
+        assert!(
+            scp_crypto::composite::verify(
+                &public,
+                &message,
+                SignatureContext::Root,
+                sig.signature()
+            )
+            .is_err()
         );
-
-        *host.last_peer.lock().expect("lock") = None;
+        assert_eq!(
+            *signed.lock().expect("lock"),
+            vec![(
+                message,
+                scp_ffi_common::callback_custody::signature_context_name(SignatureContext::Leaf)
+            )]
+        );
+        let signs = host.calls("sign_composite");
         assert!(matches!(
             custody
-                .dh_agree(&hpke, &peer.public_key().to_compressed())
+                .sign_composite(&composite_key, b"m", SignatureContext::Recovery)
                 .await,
             Err(scp_platform::error::PlatformError::CustodyError(_))
         ));
-        assert!(
-            host.last_peer.lock().expect("lock").is_none(),
-            "a compressed peer must be rejected before the host call"
+        assert_eq!(
+            host.calls("sign_composite"),
+            signs,
+            "the recovery context never reaches the host"
         );
 
-        // An uncompressed point whose last coordinate byte is flipped is off
-        // the curve, and is rejected before the host call.
-        let mut off_curve = peer_point;
-        off_curve[64] ^= 1;
+        let kem = custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .expect("MLKEM1024-P384 generation");
+        let kem_public = scp_crypto::mlkem1024p384::MlKem1024P384PublicKey::from_bytes(
+            custody
+                .public_key(&kem)
+                .await
+                .expect("MLKEM1024-P384 public key")
+                .as_bytes(),
+        )
+        .expect("a valid KEM key");
+        let (enc, sent) =
+            scp_crypto::mlkem1024p384::encapsulate(&kem_public).expect("encapsulation");
+        let Ok(opened) = custody.decapsulate(&kem, enc.as_bytes()).await else {
+            panic!("the host decapsulates its own key's enc");
+        };
+        assert_eq!(opened.as_bytes(), sent.as_bytes());
+        assert_eq!(
+            host.last_enc.lock().expect("lock").as_deref(),
+            Some(enc.as_bytes().as_slice())
+        );
+
+        *host.last_enc.lock().expect("lock") = None;
         assert!(matches!(
-            custody.dh_agree(&hpke, &off_curve).await,
-            Err(scp_platform::error::PlatformError::CustodyError(_))
+            custody.decapsulate(&kem, &enc.as_bytes()[1..]).await,
+            Err(scp_platform::error::PlatformError::InvalidEnc(_))
         ));
         assert!(
-            host.last_peer.lock().expect("lock").is_none(),
-            "an off-curve peer must be rejected before the host call"
+            host.last_enc.lock().expect("lock").is_none(),
+            "a short enc must be rejected before the host call"
         );
     }
 
     /// A fresh adapter over the records of an earlier session's adapter
-    /// verifies `sign(N)` of that session's key strictly: it binds N through
-    /// the host's structured `get_public_key`, checked against N's record,
-    /// and returns the host's high-s DER signature as raw low-s that
-    /// verifies against that point. An id with no record fails with
-    /// `KeyNotFound` before any host call.
+    /// verifies `sign(N)` of that session's composite key: it binds N
+    /// through the host's structured `get_public_key`, checked against N's
+    /// record, and returns the host's field only once it verifies under that
+    /// key. An id with no record fails with `KeyNotFound` before any host
+    /// call.
     #[tokio::test]
     async fn callback_custody_recorded_handle_resolves_and_verifies() {
-        use scp_crypto::p256::{P256PublicKey, normalize_low_s, verify_prehash_strict};
         use scp_ffi_common::callback_custody::CallbackKeyRegistry;
         use scp_platform::KeyCustody;
 
@@ -25890,45 +26005,106 @@ mod tests {
         };
         let earlier = CallbackKeyCustody::new(Box::new(FakeHostProvider::over(&host)), recorded());
         let handle = earlier
-            .generate_keypair(KeyType::P256Signing)
+            .generate_keypair(KeyType::CompositeSigning)
             .await
             .expect("earlier session's key");
         drop(earlier);
-        let point = P256PublicKey::from_sec1(
+        let public = scp_crypto::composite::CompositePublicKey::from_bytes(
             &host
                 .get_public_key(&handle.id().to_string())
-                .expect("host point")
+                .expect("host key")
                 .public_key,
         )
-        .expect("a valid point");
+        .expect("a composite key");
         let custody = CallbackKeyCustody::new(Box::new(FakeHostProvider::over(&host)), recorded());
 
-        let digest = [7u8; 32];
-        let sig: [u8; 64] = custody
-            .sign(&handle, &digest)
+        let sig = custody
+            .sign_composite(&handle, b"message", SignatureContext::Active)
             .await
-            .expect("a resolved P-256 key signs")
-            .as_bytes()
-            .try_into()
-            .expect("raw r || s");
-        assert_eq!(normalize_low_s(&sig).expect("valid"), sig, "low s");
-        verify_prehash_strict(&point, &digest, &sig).expect("strict verify");
-        assert!(matches!(
-            custody.sign(&handle, b"not a digest").await,
-            Err(scp_platform::error::PlatformError::CustodyError(_))
-        ));
-        assert_eq!(host.calls("sign"), 1);
+            .expect("a resolved composite key signs");
+        scp_crypto::composite::verify(
+            &public,
+            b"message",
+            SignatureContext::Active,
+            sig.signature(),
+        )
+        .expect("verifies");
+        assert_eq!(host.calls("sign_composite"), 1);
 
         let lookups = host.calls("get_public_key");
         assert!(matches!(
-            custody.sign(&KeyHandle::new(4242), &digest).await,
+            custody
+                .sign_composite(&KeyHandle::new(4242), b"message", SignatureContext::Active)
+                .await,
             Err(scp_platform::error::PlatformError::KeyNotFound)
         ));
         assert_eq!(
-            (host.calls("sign"), host.calls("get_public_key")),
+            (host.calls("sign_composite"), host.calls("get_public_key")),
             (1, lookups),
             "no host call for an id with no record"
         );
+    }
+
+    /// `composite_public_key` and `sign_with_composite_seed`, the exports a
+    /// host with no composite signer calls, derive the key §9.5 names for
+    /// the seed and sign under the context string given; a short seed, the
+    /// all-zero seed and an unregistered context are refused.
+    #[test]
+    fn composite_host_exports_sign_with_the_seed_given() {
+        let seed = vec![0x31u8; 32];
+        let public = scp_crypto::composite::CompositePublicKey::from_bytes(
+            &composite_public_key(seed.clone()).expect("public key"),
+        )
+        .expect("composite key");
+        let field = sign_with_composite_seed(
+            seed.clone(),
+            b"msg".to_vec(),
+            "SCP-HOST-SIGNATURE-V1".to_owned(),
+        )
+        .expect("sign");
+        let field = ScpSignature::decode(&field).expect("signature field");
+        scp_crypto::composite::verify(&public, b"msg", SignatureContext::Host, field.signature())
+            .expect("verifies");
+        assert!(composite_public_key(vec![0x31; 31]).is_err());
+        assert!(composite_public_key(vec![0; 32]).is_err());
+        assert!(sign_with_composite_seed(seed, b"msg".to_vec(), "SCP-NOPE".to_owned()).is_err());
+    }
+
+    /// The testing key-event exports hold the seed in Rust and sign the
+    /// whole preimage under the context string given; an unknown kind and a
+    /// context the seed's kind does not sign under are refused.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn testing_key_event_exports_sign_with_a_rust_held_seed() {
+        let seed = testing_key_event_seed_generate("composite".to_owned()).expect("seed");
+        assert_eq!(seed.kind(), "composite");
+        let public = scp_crypto::composite::CompositePublicKey::from_bytes(&seed.public_key())
+            .expect("composite key");
+        let field = testing_sign_key_event(
+            Arc::clone(&seed),
+            b"preimage".to_vec(),
+            "SCP-ROOT-SIGNATURE-V1".to_owned(),
+        )
+        .expect("sign");
+        let field = ScpSignature::decode(&field).expect("signature field");
+        scp_crypto::composite::verify(
+            &public,
+            b"preimage",
+            SignatureContext::Root,
+            field.signature(),
+        )
+        .expect("verifies");
+        assert!(
+            testing_sign_key_event(
+                seed,
+                b"preimage".to_vec(),
+                "SCP-RECOVERY-SIGNATURE-V1".to_owned()
+            )
+            .is_err()
+        );
+        let recovery = testing_key_event_seed_generate("recovery".to_owned()).expect("seed");
+        assert_eq!(recovery.public_key().len(), 48);
+        assert!(testing_key_event_seed_generate("p256".to_owned()).is_err());
     }
 
     /// A host not-found (`SCP-CRYPTO-4006`) reaches the caller of `sign`
@@ -25942,18 +26118,20 @@ mod tests {
         let host = Arc::new(scp_ffi_common::callback_custody::fake_host::FakeHost::default());
         let custody = CallbackKeyCustody::new_for_test(Box::new(FakeHostProvider::over(&host)));
         let key = custody
-            .generate_keypair(KeyType::Ed25519)
+            .generate_keypair(KeyType::CompositeSigning)
             .await
-            .expect("ed25519 generation");
+            .expect("composite generation");
         // The host drops the key behind the adapter's back: the adapter's
         // entry is live, so the not-found comes from the host `sign` call.
         host.destroy_key(&key.id().to_string())
             .expect("host destroy");
         assert!(matches!(
-            custody.sign(&key, b"m").await,
+            custody
+                .sign_composite(&key, b"m", SignatureContext::Active)
+                .await,
             Err(PlatformError::KeyNotFound)
         ));
-        assert_eq!(host.calls("sign"), 1);
+        assert_eq!(host.calls("sign_composite"), 1);
 
         let transport = CallbackKeyCustody::new_for_test(Box::new(FakeHostProvider {
             host: Arc::clone(&host),
@@ -25965,14 +26143,16 @@ mod tests {
             signed: Arc::default(),
         }));
         let key = transport
-            .generate_keypair(KeyType::Ed25519)
+            .generate_keypair(KeyType::CompositeSigning)
             .await
-            .expect("ed25519 generation");
+            .expect("composite generation");
         assert!(matches!(
-            transport.sign(&key, b"m").await,
+            transport
+                .sign_composite(&key, b"m", SignatureContext::Active)
+                .await,
             Err(PlatformError::CustodyError(_))
         ));
-        assert_eq!(host.calls("sign"), 2);
+        assert_eq!(host.calls("sign_composite"), 2);
     }
 
     /// `generate_keypair` asks the host for an operational key and
@@ -26010,124 +26190,79 @@ mod tests {
             .expect("an identity derives");
     }
 
-    /// A key-event key minted through `custody`, with its 33-byte public key.
-    async fn key_event_key(custody: &CallbackKeyCustody) -> (KeyHandle, [u8; 33]) {
-        let key = custody
-            .generate_key_event_keypair()
-            .await
-            .expect("key-event mint");
-        let public = custody
-            .public_key(&key)
-            .await
-            .expect("public key")
-            .as_bytes()
-            .try_into()
-            .expect("a key-event key is a 33-byte point");
-        (key, public)
-    }
-
-    /// AC7 (SCP-345): the custody record, not the host's word, types a key.
-    /// An adapter rebuilt over the same records refuses `sign` of a
-    /// key-event key the host now reports as `P256`, without a host call. A
-    /// registry that trusted the host's answer would sign.
+    /// A host-callback custody mints no key-event key and signs no change
+    /// or probe: each is `Unsupported` with no host call
+    /// (`17-persistence-and-storage.md` §17.8). A key-event record an
+    /// earlier store holds refuses `sign` with no host call, even while the
+    /// host reports that key as a composite signing key: the custody record,
+    /// not the host's word, types a key.
     #[tokio::test]
-    async fn rebuilt_adapter_refuses_sign_of_key_event_key_host_reports_p256() {
+    async fn key_events_are_refused_without_host_call() {
         use scp_ffi_common::callback_custody::CallbackKeyRegistry;
+        use scp_platform::KeyCustody;
+        use scp_platform::error::PlatformError;
 
         let host = Arc::new(scp_ffi_common::callback_custody::fake_host::FakeHost::default());
-        let storage = Arc::new(scp_platform::in_memory::InMemoryStorage::new());
-        let table = scp_ffi_common::callback_custody::CustodyRecords::open_alone(
-            Arc::clone(&storage),
-            [0x3a; 16],
-        )
-        .0;
-        let recorded = || {
-            CallbackKeyRegistry::recorded(
-                scp_ffi_common::callback_custody::CustodyRecords::reopen(
-                    &table,
-                    Arc::clone(&storage),
-                    [0x3a; 16],
-                )
-                .expect("no other adapter holds the namespace"),
-            )
-        };
-        let minted = CallbackKeyCustody::new(Box::new(FakeHostProvider::over(&host)), recorded());
-        let (key, _) = key_event_key(&minted).await;
-        assert!(
-            scp_ffi_common::callback_custody::CustodyRecords::reopen(
-                &table,
-                Arc::clone(&storage),
-                [0x3a; 16]
-            )
-            .is_err(),
-            "a second adapter for a live namespace is refused"
-        );
-        drop(minted);
+        let custody = CallbackKeyCustody::new_for_test(Box::new(FakeHostProvider::over(&host)));
+        assert!(matches!(
+            custody.generate_key_event_keypair().await,
+            Err(PlatformError::Unsupported(_))
+        ));
+        let change =
+            scp_testing::conformance::key_custody::inception_change().expect("signing change");
+        assert!(matches!(
+            custody
+                .sign_change(&KeyHandle::new(1), &change, SignatureContext::Root)
+                .await,
+            Err(KeyEventSignError::Unsupported(_))
+        ));
+        let probe = CustodyProbe::fresh().expect("probe nonce");
+        assert!(matches!(
+            custody.sign_probe(&KeyHandle::new(1), &probe).await,
+            Err(KeyEventSignError::Unsupported(_))
+        ));
+        assert_eq!(host.calls("generate_keypair"), 0);
+        assert_eq!(host.calls("sign") + host.calls("sign_composite"), 0);
+        // The bridge never names a key-event type to the host.
+        assert!(matches!(
+            crate::CustodyKeyType::try_from(KeyType::CompositeKeyEvent),
+            Err(PlatformError::Unsupported(_))
+        ));
 
-        host.report_as(&key.id().to_string(), KeyType::P256Signing)
-            .expect("report");
-        let rebuilt = CallbackKeyCustody::new(Box::new(FakeHostProvider::over(&host)), recorded());
-        let signs = host.calls("sign");
-        let refused = rebuilt.sign(&key, &[0x5a; 32]).await;
+        let key_id = host
+            .generate_keypair(
+                KeyType::CompositeSigning,
+                scp_platform::KeyRole::Operational,
+            )
+            .expect("host mint");
+        let key = KeyHandle::new(key_id.parse().expect("numeric key id"));
+        let rebuilt = CallbackKeyCustody::new(
+            Box::new(FakeHostProvider::over(&host)),
+            CallbackKeyRegistry::recorded_in_memory_holding(&[(
+                key,
+                KeyType::CompositeKeyEvent,
+                scp_platform::KeyRole::Operational,
+            )])
+            .await
+            .expect("record"),
+        );
+        let refused = rebuilt
+            .sign_composite(&key, &[0x5a; 32], SignatureContext::Root)
+            .await;
         assert!(
             matches!(
                 refused,
                 Err(PlatformError::WrongKeyType {
-                    expected: KeyType::P256Signing,
-                    actual: KeyType::P256KeyEvent,
+                    expected: KeyType::CompositeSigning,
+                    actual: KeyType::CompositeKeyEvent,
                 })
             ),
             "{refused:?}"
         );
-        assert_eq!(host.calls("sign"), signs, "the refusal makes no host call");
-    }
-
-    /// AC8 (SCP-345): `sign_change` hands the host the change's 32-byte
-    /// digest `D`, never the preimage, and the raw low-`s` signature it
-    /// returns verifies strictly over `D` under the key.
-    #[tokio::test]
-    async fn sign_change_hands_host_the_change_digest() {
-        let host = Arc::new(scp_ffi_common::callback_custody::fake_host::FakeHost::default());
-        let provider = FakeHostProvider::over(&host);
-        let signed = Arc::clone(&provider.signed);
-        let custody = CallbackKeyCustody::new_for_test(Box::new(provider));
-        let (key, public) = key_event_key(&custody).await;
-        let change = scp_testing::conformance::key_custody::v41_signing_change();
-        let IndexedSignature::Raw { signature } = custody
-            .sign_change(&key, &change)
-            .await
-            .expect("sign_change")
-        else {
-            panic!("a callback custody signs the raw form");
-        };
         assert_eq!(
-            *signed.lock().expect("lock"),
-            vec![change.digest().to_vec()]
-        );
-        let point = scp_crypto::p256::P256PublicKey::from_sec1(&public).expect("point");
-        scp_crypto::p256::verify_prehash_strict(&point, &change.digest(), &signature)
-            .expect("verifies over D");
-    }
-
-    /// AC8 (SCP-345): `sign_probe` hands the host the probe's raw digest,
-    /// never its nonce, and the signature verifies over the probe.
-    #[tokio::test]
-    async fn sign_probe_hands_host_the_probe_digest() {
-        let host = Arc::new(scp_ffi_common::callback_custody::fake_host::FakeHost::default());
-        let provider = FakeHostProvider::over(&host);
-        let signed = Arc::clone(&provider.signed);
-        let custody = CallbackKeyCustody::new_for_test(Box::new(provider));
-        let (key, public) = key_event_key(&custody).await;
-        let probe = CustodyProbe::fresh().expect("probe nonce");
-        custody
-            .sign_probe(&key, &probe)
-            .await
-            .expect("sign_probe")
-            .verify(&probe, &public)
-            .expect("verifies over the probe");
-        assert_eq!(
-            *signed.lock().expect("lock"),
-            vec![probe.raw_digest().to_vec()]
+            host.calls("sign") + host.calls("sign_composite"),
+            0,
+            "the refusal makes no host call"
         );
     }
 
@@ -26353,9 +26488,10 @@ mod tests {
 
     /// Spec §17.3 (SCP-345 decision D1): an identity created with a host
     /// custody provider on SQLite storage loads on a new instance over the
-    /// same directory with that provider, and a key-event key the earlier
-    /// instance minted signs a change through the loaded handle, which a
-    /// fresh namespace could not resolve. A plain `identity_load` is
+    /// same directory with that provider, and a composite signing key the
+    /// earlier instance minted signs through the loaded handle, which a fresh
+    /// namespace could not resolve; the loaded handle still signs no key
+    /// event (§17.8). A plain `identity_load` is
     /// refused with `SCP-IDENT-1003`, and a second load while the first
     /// handle's adapter is live with `SCP-IDENT-1008`.
     #[cfg(feature = "testing")]
@@ -26367,7 +26503,18 @@ mod tests {
             .identity_create_with_custody(Box::new(FakeHostProvider::over(&host)))
             .await
             .expect("identity_create_with_custody");
-        let (key, public) = key_event_key(callback_of(&created)).await;
+        let key = callback_of(&created)
+            .generate_keypair(KeyType::CompositeSigning)
+            .await
+            .expect("the earlier instance's composite key");
+        let public = scp_crypto::composite::CompositePublicKey::from_bytes(
+            callback_of(&created)
+                .public_key(&key)
+                .await
+                .expect("public key")
+                .as_bytes(),
+        )
+        .expect("a composite key");
         let did = created.did.clone();
         drop(created);
         let second = scp_persistent_over(first.closed());
@@ -26386,17 +26533,25 @@ mod tests {
             .await
             .expect("identity_load_with_custody");
         assert_eq!(loaded.custody_type(), "os_keystore");
-        let change = scp_testing::conformance::key_custody::v41_signing_change();
-        let IndexedSignature::Raw { signature } = callback_of(&loaded)
-            .sign_change(&key, &change)
+        let sig = callback_of(&loaded)
+            .sign_composite(&key, b"after reload", SignatureContext::Active)
             .await
-            .expect("the earlier instance's key-event key signs")
-        else {
-            panic!("a callback custody signs the raw form");
-        };
-        let point = scp_crypto::p256::P256PublicKey::from_sec1(&public).expect("point");
-        scp_crypto::p256::verify_prehash_strict(&point, &change.digest(), &signature)
-            .expect("verifies over D");
+            .expect("the earlier instance's composite key signs");
+        scp_crypto::composite::verify(
+            &public,
+            b"after reload",
+            SignatureContext::Active,
+            sig.signature(),
+        )
+        .expect("verifies under the key the earlier instance minted");
+        let change =
+            scp_testing::conformance::key_custody::inception_change().expect("signing change");
+        assert!(matches!(
+            callback_of(&loaded)
+                .sign_change(&key, &change, SignatureContext::Root)
+                .await,
+            Err(KeyEventSignError::Unsupported(_))
+        ));
 
         // The instance's resolver reaches the loaded identity's document, as
         // after a create: a single-admin proposal verifies the vote its
@@ -26535,6 +26690,18 @@ mod tests {
             Ok(self.signing_key.sign(&message).to_bytes().to_vec())
         }
 
+        async fn sign_composite(
+            &self,
+            _key_id: String,
+            _message: Vec<u8>,
+            _context: String,
+        ) -> Result<Vec<u8>, ScpError> {
+            Err(ScpError::Context {
+                msg: "sign_composite not supported by SignOnlyCustody".to_owned(),
+                code: codes::CTX_2050.to_owned(),
+            })
+        }
+
         async fn get_public_key(
             &self,
             _key_id: String,
@@ -26557,17 +26724,6 @@ mod tests {
         ) -> Result<String, ScpError> {
             // Single fixed key; handle id `1` is what the test wires.
             Ok("1".to_owned())
-        }
-
-        async fn dh_agree(
-            &self,
-            _key_id: String,
-            _peer_public: Vec<u8>,
-        ) -> Result<Vec<u8>, ScpError> {
-            Err(ScpError::Context {
-                msg: "dh_agree not supported by SignOnlyCustody".to_owned(),
-                code: codes::CTX_2050.to_owned(),
-            })
         }
 
         async fn decapsulate(&self, _key_id: String, _enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
@@ -32127,8 +32283,8 @@ mod tests {
             scp_platform::PlatformError::KeyNotFound,
             scp_platform::PlatformError::PseudonymRejected("x".to_owned()),
             scp_platform::PlatformError::WrongKeyType {
-                expected: scp_platform::traits::KeyType::P256Signing,
-                actual: scp_platform::traits::KeyType::HpkeP256,
+                expected: scp_platform::traits::KeyType::CompositeSigning,
+                actual: scp_platform::traits::KeyType::HpkeMlKem1024P384,
             },
             scp_platform::PlatformError::NotIdentityKey,
             scp_platform::PlatformError::StorageError("io".to_owned()),
@@ -32637,19 +32793,28 @@ mod tests {
     // rust-build-uniffi-production builds.
     // -----------------------------------------------------------------------
 
-    /// A full `KeyCustodyProvider` backed by real Ed25519 keys with a
-    /// multi-key store, modelling a platform custody (e.g. Secure Enclave). It
+    /// A full `KeyCustodyProvider` backed by real composite and Ed25519 keys
+    /// with a multi-key store, modelling a platform custody (e.g. Secure
+    /// Enclave). A composite key is a stored seed signed through
+    /// `sign_with_composite_seed`, as a host with no composite signer does
+    /// (`17-persistence-and-storage.md` §17.8). An MLKEM1024-P384 key is a
+    /// stored seed that `get_public_key` and `decapsulate` read through the
+    /// `mlkem1024p384_public_key` and `mlkem1024p384_decapsulate` exports, as
+    /// a host with no KEM of its own does. It
     /// supports every required protocol method so `identity_create_with_custody`
     /// (which runs `DidDht::create`) and `scpid_sign` (which signs + exposes the
     /// public key) both work. Signatures are real, so a signed SCPID response
-    /// verifies against the exposed public key. An `HpkeP256` key is a real
-    /// P-256 key that `dh_agree` agrees with by ECDH; an Ed25519 key refuses
-    /// to agree. Pseudonyms follow the §9.10.4
+    /// verifies against the exposed public key. Pseudonyms follow the §9.10.4
     /// P-256 recipe over the identity seed and are stored nowhere; `fault`
     /// makes the host misbehave in one specific way so a test can reach each
     /// bridge rejection.
     struct ProdLikeCustody {
         keys: Arc<std::sync::Mutex<std::collections::HashMap<String, ed25519_dalek::SigningKey>>>,
+        /// The composite signing keys' seeds, by key id.
+        composite:
+            std::sync::Mutex<std::collections::HashMap<String, zeroize::Zeroizing<[u8; 32]>>>,
+        /// The MLKEM1024-P384 keys' seeds, by key id.
+        kem: std::sync::Mutex<std::collections::HashMap<String, zeroize::Zeroizing<[u8; 32]>>>,
         next: std::sync::atomic::AtomicU64,
         fault: HostFault,
         /// Every (identity key id, context, epoch) a derivation call received;
@@ -32660,9 +32825,6 @@ mod tests {
         destroy_probe: Option<DestroyProbe>,
         /// The role each key id was minted in, as `get_public_key` reports it.
         roles: std::sync::Mutex<std::collections::HashMap<String, crate::CustodyKeyRole>>,
-        /// The `HpkeP256` keys, by key id.
-        hpke_keys:
-            std::sync::Mutex<std::collections::HashMap<String, scp_crypto::p256::P256SecretKey>>,
     }
 
     /// One derivation call a host received: identity key id, context, epoch.
@@ -32705,12 +32867,13 @@ mod tests {
         fn with_fault(fault: HostFault) -> Self {
             Self {
                 keys: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                composite: std::sync::Mutex::new(std::collections::HashMap::new()),
+                kem: std::sync::Mutex::new(std::collections::HashMap::new()),
                 next: std::sync::atomic::AtomicU64::new(1),
                 fault,
                 received: Arc::new(std::sync::Mutex::new(Vec::new())),
                 destroy_probe: None,
                 roles: std::sync::Mutex::new(std::collections::HashMap::new()),
-                hpke_keys: std::sync::Mutex::new(std::collections::HashMap::new()),
             }
         }
 
@@ -32723,6 +32886,44 @@ mod tests {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                     .to_string()
             }
+        }
+
+        /// The seed of composite key `key_id`, or `None` when the host holds
+        /// no composite key under that id.
+        fn composite_seed(&self, key_id: &str) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+            self.composite
+                .lock()
+                .expect("composite mutex")
+                .get(key_id)
+                .cloned()
+        }
+
+        /// The seed of MLKEM1024-P384 key `key_id`, or `None` when the host
+        /// holds no KEM key under that id.
+        fn kem_seed(&self, key_id: &str) -> Option<zeroize::Zeroizing<[u8; 32]>> {
+            self.kem.lock().expect("kem mutex").get(key_id).cloned()
+        }
+
+        /// The role `key_id` was minted in.
+        fn role_of(&self, key_id: &str) -> Result<crate::CustodyKeyRole, ScpError> {
+            self.roles
+                .lock()
+                .expect("role mutex")
+                .get(key_id)
+                .copied()
+                .ok_or_else(|| ScpError::Crypto {
+                    msg: format!("host holds key {key_id} without a recorded role"),
+                    code: codes::CRYPTO_4001.to_owned(),
+                })
+        }
+
+        /// Fails with the contract's key-not-found signal unless the host
+        /// holds a composite, MLKEM1024-P384 or Ed25519 key under `key_id`.
+        fn held(&self, key_id: &str) -> Result<(), ScpError> {
+            if self.composite_seed(key_id).is_some() || self.kem_seed(key_id).is_some() {
+                return Ok(());
+            }
+            self.key_for(key_id).map(drop)
         }
 
         fn key_for(&self, key_id: &str) -> Result<ed25519_dalek::SigningKey, ScpError> {
@@ -32784,38 +32985,50 @@ mod tests {
             Ok(sk.sign(&message).to_bytes().to_vec())
         }
 
+        async fn sign_composite(
+            &self,
+            key_id: String,
+            message: Vec<u8>,
+            context: String,
+        ) -> Result<Vec<u8>, ScpError> {
+            if self.fault == HostFault::SignFails4001 {
+                return Err(ScpError::Crypto {
+                    msg: "hsm offline".to_owned(),
+                    code: codes::CRYPTO_4001.to_owned(),
+                });
+            }
+            let seed = self
+                .composite_seed(&key_id)
+                .ok_or_else(|| ScpError::Crypto {
+                    msg: format!("key {key_id} is no composite key"),
+                    code: codes::CRYPTO_4001.to_owned(),
+                })?;
+            super::sign_with_composite_seed(seed.to_vec(), message, context)
+        }
+
         async fn get_public_key(
             &self,
             key_id: String,
         ) -> Result<crate::CustodyPublicKey, ScpError> {
-            if let Some(sk) = self.hpke_keys.lock().expect("hpke mutex").get(&key_id) {
+            if let Some(seed) = self.kem_seed(&key_id) {
                 return Ok(crate::CustodyPublicKey {
-                    key_type: crate::CustodyKeyType::HpkeP256,
-                    public_key: sk.public_key().to_uncompressed().to_vec(),
-                    role: self
-                        .roles
-                        .lock()
-                        .expect("role mutex")
-                        .get(&key_id)
-                        .copied()
-                        .expect("every hpke key has a recorded role"),
+                    key_type: crate::CustodyKeyType::HpkeMlKem1024P384,
+                    public_key: crate::mlkem1024p384_host::mlkem1024p384_public_key(seed.to_vec())?,
+                    role: self.role_of(&key_id)?,
+                });
+            }
+            if let Some(seed) = self.composite_seed(&key_id) {
+                return Ok(crate::CustodyPublicKey {
+                    key_type: crate::CustodyKeyType::CompositeSigning,
+                    public_key: super::composite_public_key(seed.to_vec())?,
+                    role: self.role_of(&key_id)?,
                 });
             }
             let sk = self.key_for(&key_id)?;
-            let role = self
-                .roles
-                .lock()
-                .expect("role mutex")
-                .get(&key_id)
-                .copied()
-                .ok_or_else(|| ScpError::Crypto {
-                    msg: format!("host holds key {key_id} without a recorded role"),
-                    code: codes::CRYPTO_4001.to_owned(),
-                })?;
             Ok(crate::CustodyPublicKey {
                 key_type: crate::CustodyKeyType::Ed25519,
                 public_key: sk.verifying_key().to_bytes().to_vec(),
-                role,
+                role: self.role_of(&key_id)?,
             })
         }
 
@@ -32824,8 +33037,12 @@ mod tests {
                 probe(&key_id);
             }
             self.keys.lock().expect("keystore mutex").remove(&key_id);
+            self.composite
+                .lock()
+                .expect("composite mutex")
+                .remove(&key_id);
+            self.kem.lock().expect("kem mutex").remove(&key_id);
             self.roles.lock().expect("role mutex").remove(&key_id);
-            self.hpke_keys.lock().expect("hpke mutex").remove(&key_id);
             Ok(())
         }
 
@@ -32839,26 +33056,27 @@ mod tests {
             // distinct (a fresh `#0`, `#active`, … per identity).
             let mut seed = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut seed);
-            if matches!(key_type, crate::CustodyKeyType::HpkeP256) {
-                let sk = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&seed)
-                    .expect("a uniform 32-byte draw is a valid P-256 scalar");
-                let id = self.next_key_id();
-                self.hpke_keys
-                    .lock()
-                    .expect("hpke mutex")
-                    .insert(id.clone(), sk);
-                self.roles
-                    .lock()
-                    .expect("role mutex")
-                    .insert(id.clone(), role);
-                return Ok(id);
-            }
-            let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
             let id = self.next_key_id();
-            self.keys
-                .lock()
-                .expect("keystore mutex")
-                .insert(id.clone(), sk);
+            match key_type {
+                crate::CustodyKeyType::CompositeSigning => {
+                    self.composite
+                        .lock()
+                        .expect("composite mutex")
+                        .insert(id.clone(), zeroize::Zeroizing::new(seed));
+                }
+                crate::CustodyKeyType::HpkeMlKem1024P384 => {
+                    self.kem
+                        .lock()
+                        .expect("kem mutex")
+                        .insert(id.clone(), zeroize::Zeroizing::new(seed));
+                }
+                crate::CustodyKeyType::Ed25519 => {
+                    self.keys
+                        .lock()
+                        .expect("keystore mutex")
+                        .insert(id.clone(), ed25519_dalek::SigningKey::from_bytes(&seed));
+                }
+            }
             self.roles
                 .lock()
                 .expect("role mutex")
@@ -32866,37 +33084,16 @@ mod tests {
             Ok(id)
         }
 
-        async fn dh_agree(
-            &self,
-            key_id: String,
-            peer_public: Vec<u8>,
-        ) -> Result<Vec<u8>, ScpError> {
-            let hpke = self.hpke_keys.lock().expect("hpke mutex");
-            let Some(sk) = hpke.get(&key_id) else {
-                // An Ed25519 key refuses to agree; an unknown id is not found.
-                self.key_for(&key_id)?;
+        async fn decapsulate(&self, key_id: String, enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
+            let Some(seed) = self.kem_seed(&key_id) else {
+                // A signing key refuses to decapsulate; an unknown id is not found.
+                self.held(&key_id)?;
                 return Err(ScpError::Crypto {
-                    msg: format!("key {key_id} is not an HPKE key"),
+                    msg: format!("key {key_id} is not an MLKEM1024-P384 key"),
                     code: codes::CRYPTO_4001.to_owned(),
                 });
             };
-            let peer =
-                scp_crypto::p256::P256PublicKey::from_uncompressed(&peer_public).map_err(|e| {
-                    ScpError::Crypto {
-                        msg: e.to_string(),
-                        code: codes::CRYPTO_4001.to_owned(),
-                    }
-                })?;
-            Ok(scp_crypto::p256::ecdh_p256(sk, &peer).to_vec())
-        }
-
-        async fn decapsulate(&self, key_id: String, _enc: Vec<u8>) -> Result<Vec<u8>, ScpError> {
-            // This host mints no MLKEM1024-P384 key; an unknown id is not found.
-            self.key_for(&key_id)?;
-            Err(ScpError::Crypto {
-                msg: format!("key {key_id} is not an MLKEM1024-P384 key"),
-                code: codes::CRYPTO_4001.to_owned(),
-            })
+            crate::mlkem1024p384_host::mlkem1024p384_decapsulate(seed.to_vec(), enc)
         }
 
         async fn derive_pseudonym(
@@ -37706,10 +37903,9 @@ mod tests {
         );
     }
 
-    /// The attested-mint errors (spec 09 §9.7.1): a signer without a P-256
-    /// key reports `SCP-CRYPTO-4069`, a custody refusal to sign reports the
-    /// custody failure's own code and class, and any other sign failure
-    /// reports `SCP-CRYPTO-4070`.
+    /// The attested-mint errors (spec 09 §9.7.1): a custody refusal to sign
+    /// reports the custody failure's own code and class, and any other sign
+    /// failure reports `SCP-CRYPTO-4070`.
     #[test]
     fn attested_mint_errors_map_to_their_codes() {
         use scp_core::crypto::mls::error::MlsError;
@@ -37722,10 +37918,6 @@ mod tests {
             ScpError::Crypto { code, .. } => code,
             other => panic!("expected ScpError::Crypto, got {other:?}"),
         };
-        assert_eq!(
-            crypto_code(MlsError::AttestationSignerNotP256.into()),
-            "SCP-CRYPTO-4069"
-        );
         assert_eq!(
             crypto_code(MlsError::AttestationSign(SignError::Backend("enclave".to_owned())).into()),
             "SCP-CRYPTO-4070"
@@ -37783,12 +37975,10 @@ mod tests {
             },
             TreeKeyError::SignerMismatch,
             TreeKeyError::NotActive,
-            TreeKeyError::ActiveKeyInvalid,
             TreeKeyError::SignatureInvalid,
             TreeKeyError::LeafKeyHashMismatch,
             TreeKeyError::LeafKeyInvalid,
             TreeKeyError::LeafSignatureInvalid,
-            TreeKeyError::ActiveSignaturePending,
             TreeKeyError::EpochMismatch {
                 envelope_epoch: 2,
                 epoch: 1,
@@ -37808,12 +37998,10 @@ mod tests {
                 | TreeKeyError::Contested { .. }
                 | TreeKeyError::SignerMismatch
                 | TreeKeyError::NotActive
-                | TreeKeyError::ActiveKeyInvalid
                 | TreeKeyError::SignatureInvalid
                 | TreeKeyError::LeafKeyHashMismatch
                 | TreeKeyError::LeafKeyInvalid
                 | TreeKeyError::LeafSignatureInvalid
-                | TreeKeyError::ActiveSignaturePending
                 | TreeKeyError::EpochMismatch { .. }
                 | TreeKeyError::PreimageUnencodable
                 | TreeKeyError::ContextMismatch
@@ -37855,31 +38043,34 @@ mod tests {
         use scp_core::context::ContextError;
         use scp_core::crypto::anchored_key::AnchoredKeyError;
         use scp_core::crypto::class_arm::ClassArmError;
-        use scp_core::trust::participation_p256::{
-            ParticipationProfileP256, sign_participation_p256, verify_participation_p256,
+        use scp_core::trust::participation_composite::{
+            ParticipationProfileFields, sign_participation_profile, verify_participation_profile,
         };
+        use scp_core::trust::participation_seed::ParticipationSeed;
         let code_of = |error: ClassArmError| match ScpError::from(ContextError::from(error)) {
             ScpError::Crypto { code, .. } => code,
             other => panic!("expected ScpError::Crypto, got {other:?}"),
         };
-        let mut profile = ParticipationProfileP256 {
-            subject_did: scp_did::DID::from("scp:subject"),
-            signer_public_key: [0; 33],
-            participation_duration_secs: 1,
-            governance_actions_against: 0,
-            governance_actions_by: 0,
-            outlet_invocation_count: 0,
-            context_creation_count: 0,
-            role_progression_count: 0,
-            attestation_count: 0,
-            updated_at: 1_700_000_000,
-            event_log_root: [0; 32],
-            signature: [0; 64],
-        };
-        sign_participation_p256(&mut profile, &[7; 32], "ctx:a").unwrap();
-        let key = profile.signer_public_key;
-        profile.participation_duration_secs += 1;
-        let rejected = verify_participation_p256(&profile, &key).unwrap_err();
+        let seed = ParticipationSeed::generate("ctx:a").unwrap();
+        let mut profile = sign_participation_profile(
+            ParticipationProfileFields {
+                subject_did: scp_did::DID::from("scp:subject"),
+                participation_duration_secs: 1,
+                governance_actions_against: 0,
+                governance_actions_by: 0,
+                outlet_invocation_count: 0,
+                context_creation_count: 0,
+                role_progression_count: 0,
+                attestation_count: 0,
+                updated_at: 1_700_000_000,
+                event_log_root: [0; 32],
+            },
+            &seed,
+        )
+        .unwrap();
+        let key = profile.signer_public_key.clone();
+        profile.fields.participation_duration_secs += 1;
+        let rejected = verify_participation_profile(&profile, &key).unwrap_err();
         assert_eq!(rejected, ClassArmError::SignatureInvalid);
         assert_eq!(code_of(rejected), "SCP-CRYPTO-4074");
 
@@ -37925,7 +38116,7 @@ mod tests {
                 error:
                     scp_core::crypto::mls::leaf_attestation::LeafAttestationDecodeError::RoleUnknown,
             },
-            LeafMapError::LeafKeyNotP256 { leaf_index: 0 },
+            LeafMapError::LeafKeyNotComposite { leaf_index: 0 },
             LeafMapError::Storage("storage lock poisoned".to_owned()),
             LeafMapError::Group(Box::new(MlsError::GroupDestroyed)),
             LeafMapError::NoContextParams,
@@ -37940,7 +38131,7 @@ mod tests {
                 | LeafMapError::EpochAlreadyMapped(_)
                 | LeafMapError::LeafNotAttested { .. }
                 | LeafMapError::LeafAttestation { .. }
-                | LeafMapError::LeafKeyNotP256 { .. }
+                | LeafMapError::LeafKeyNotComposite { .. }
                 | LeafMapError::Storage(_)
                 | LeafMapError::Group(_)
                 | LeafMapError::NoContextParams

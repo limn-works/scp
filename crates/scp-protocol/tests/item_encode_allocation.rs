@@ -11,11 +11,11 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use scp_crypto::p256::{P256SecretKey, SIGNATURE_LEN};
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
 use scp_did::Identifier;
 use scp_protocol::context::genesis::OperatorSet;
 use scp_protocol::context::governance::state::GovernanceStateValue;
-use scp_protocol::context::host_assignment::{CompressedPoint, HostAssignment};
+use scp_protocol::context::host_assignment::HostAssignment;
 use scp_protocol::context::{
     AssignmentList, BaselineBody, BaselineBodyConfig, BaselineError, BaselineFields, CommitClass,
     ContextCommitItem, ContextRecord, ContextRecordError, MAX_ITEM_BYTES, PhaseBody, PhasePayload,
@@ -162,10 +162,10 @@ fn baseline_body_new_refuses_before_allocating() -> Result<(), Box<dyn std::erro
         host_assignments: AssignmentList::new(vec![HostAssignment {
             operator,
             assign_seq: 0,
-            host_key: CompressedPoint::from(&P256SecretKey::from_scalar_bytes(&[2; 32])?.public_key()),
-            host_wrap_key: CompressedPoint::from(&P256SecretKey::from_scalar_bytes(&[3; 32])?.public_key()),
+            host_key_id: [2; 32],
+            host_wrap_key_id: [3; 32],
             key_state_head: [0x10; 32],
-            signature: [0x11; SIGNATURE_LEN],
+            signature: ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?,
         }])?,
         operator_set: OperatorSet::new(1, &[operator], operator)?,
     };

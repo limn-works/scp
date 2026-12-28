@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::SignatureContext;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::{Identifier, NodeUrl};
 use scp_identity::backend::IdentityBackend;
 use scp_identity::network::NodeNetwork;
@@ -24,7 +25,7 @@ use scp_protocol::node::{
     NodeListConfig, NodeListPointer, NodeListPointerConfig, NodeListRecord, NodeListRejection,
     ReadFailure, RefreshOutcome, encode_key_event_frame,
 };
-use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key};
+use scp_protocol::test_kel::{Identity, TestResult, incept, key, key_id, wrap_key_id};
 use scp_relay_client::BlobLifetime;
 use scp_testing::nodes::{AdversarialNode, AdversarialNodeConfig, NodePolicy, Silenced};
 use zeroize::Zeroizing;
@@ -48,6 +49,14 @@ const NEW_HOST: (u8, u8) = (0x15, 0x16);
 
 /// The operator's `#active` key seed.
 const ACTIVE: u8 = 0x11;
+
+/// The composite signature of `seed`'s key over the whole `message` under
+/// `context` (`09-security-model.md` §9.5), in its 4,732-byte field.
+fn sign(seed: u8, message: &[u8], context: SignatureContext) -> TestResult<ScpSignature> {
+    Ok(ScpSignature::from_composite(
+        &key(seed)?.sign(message, context)?,
+    )?)
+}
 
 fn operator() -> TestResult<Identity> {
     incept(0x10, ACTIVE, 0x12)?.install_hosts(&[HOST])
@@ -89,14 +98,15 @@ impl Ctx {
         let mut assignment = HostAssignment {
             operator: log.identifier,
             assign_seq: 0,
-            host_key: host_point(HOST.0),
-            host_wrap_key: host_point(HOST.1),
+            host_key_id: key_id(HOST.0)?,
+            host_wrap_key_id: wrap_key_id(HOST.1)?,
             key_state_head: log.head,
-            signature: [0; 64],
+            signature: sign(ACTIVE, b"unsigned", SignatureContext::Active)?,
         };
-        assignment.signature = sign_prehash_rfc6979(
-            &key(ACTIVE),
-            &assignment.assignment_digest(&self.genesis_hash()),
+        assignment.signature = sign(
+            ACTIVE,
+            &assignment.signed_preimage(&self.genesis_hash()),
+            SignatureContext::Active,
         )?;
         let mut urls = urls.to_vec();
         urls.sort_by(|a, b| a.as_str().cmp(b.as_str()));
@@ -104,7 +114,7 @@ impl Ctx {
             operator_set: self.set,
             rest_digest: self.rest,
             sequence,
-            assignments: vec![assignment],
+            assignments: vec![assignment.clone()],
             urls,
         })?;
         let held = HeldGenesis::for_testing(self.genesis_hash());
@@ -123,7 +133,7 @@ impl Ctx {
             operator_state: &state,
             now: SystemTime::now(),
         })?;
-        let signature = sign_prehash_rfc6979(&key(HOST.0), &request.digest())?;
+        let signature = sign(HOST.0, &request.signed_preimage(), SignatureContext::Host)?;
         record.push_signature(request.signed(signature)?)?;
         Ok(record.encode_frame())
     }

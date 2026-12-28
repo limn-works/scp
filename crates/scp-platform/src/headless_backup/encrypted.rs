@@ -1,4 +1,4 @@
-//! The encrypted offline backup of a next-set scalar (`09-security-model.md`
+//! The encrypted offline backup of a next-set seed (`09-security-model.md`
 //! §9.7.4.1 item 4, "The encrypted offline backup").
 //!
 //! A backup is `ENCRYPTED_BACKUP_BYTES`, 77 bytes: version 0x01, a 16-byte
@@ -224,17 +224,17 @@ mod tests {
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
     const SCALAR: &str = "55118deda48fbb900efe9692e644dc5971211c8d3dfcc50f117d842c6056be4f";
-    const COMMITMENT: &str = "421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb";
+    const COMMITMENT: &str = "3a3831a8c7f1b8438da26d88b4d9f799963cf9f9b26c36e72c60389e56755463";
     const SALT: &str = "609e8876ba510e8285941f8b2e3647d8";
     const NONCE: &str = "7848cb9d4baa274d99f6b234";
     const AAD: &str = concat!(
         "5343502d4e4558542d5345542d4241434b55502d56313a01",
-        "421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb",
+        "3a3831a8c7f1b8438da26d88b4d9f799963cf9f9b26c36e72c60389e56755463",
     );
     const BACKUP: &str = concat!(
         "01609e8876ba510e8285941f8b2e3647d87848cb9d4baa274d99f6b234",
         "efb8762c2acde5730f2a2768c7683235eb2fea4c621a304b72a5a0057c24b0d4",
-        "6d1750c58f0e804aa8aadb893985c203",
+        "98055f85d88b00eaf11d0307e5585333",
     );
     /// "café" precomposed (U+00E9) and decomposed (U+0065 U+0301).
     const NFC: &str = "caf\u{e9}";

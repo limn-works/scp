@@ -14,9 +14,7 @@ export interface NativeCustodyPublicKey {
 
 const KEY_TYPES: readonly unknown[] = [
   "ed25519",
-  "p256",
-  "hpke-p256",
-  "p256-key-event",
+  "composite-signing",
   "hpke-mlkem1024-p384",
 ] satisfies CustodyKeyType[];
 const KEY_ROLES: readonly unknown[] = ["identity", "operational"] satisfies CustodyKeyRole[];
@@ -141,7 +139,7 @@ function asPublicKey(method: string): (raw: unknown) => NativeCustodyPublicKey {
 }
 
 /**
- * `asBytes` for key material (`dhAgree`, `decapsulate`). napi-rs
+ * `asBytes` for key material (`decapsulate`). napi-rs
  * reads a Rust `Vec<u8>` only from a JS `Array<number>`, so the adapter must
  * hand the bridge a copy of the host's secret. napi-rs copies that array into
  * Rust synchronously, as soon as the callback returns; the microtask below
@@ -173,9 +171,9 @@ export function toNativeCustodyProvider(provider: KeyCustodyProvider) {
   // wrongly typed return each reach Rust as a structured failure. napi-rs delivers a multi-element Rust tuple
   // (`(String, Vec<u8>)`) to the JS callback as a SINGLE `[keyId, bytes]`
   // array argument, not as two positional args, so the tuple callbacks
-  // (`generateKeypair`, `sign`, `dhAgree`, `decapsulate`, `derivePseudonym`,
-  // `deriveRotatablePseudonym`) accept
-  // one array and destructure it.
+  // (`generateKeypair`, `sign`, `signComposite`, `decapsulate`,
+  // `derivePseudonym`, `deriveRotatablePseudonym`) accept one array and
+  // destructure it.
   return {
     generateKeypair: ([keyType, role]: [
       CustodyKeyType,
@@ -188,6 +186,14 @@ export function toNativeCustodyProvider(provider: KeyCustodyProvider) {
       ),
     sign: ([keyId, message]: [string, number[]]): NativeHostResult<number[]> =>
       hostCall("sign", () => provider.sign(keyId, Uint8Array.from(message)), asBytes("sign")),
+    signComposite: ([keyId, message, context]: [string, number[], string]): NativeHostResult<
+      number[]
+    > =>
+      hostCall(
+        "signComposite",
+        () => provider.signComposite(keyId, Uint8Array.from(message), context),
+        asBytes("signComposite"),
+      ),
     getPublicKey: (keyId: string): NativeHostResult<NativeCustodyPublicKey> =>
       hostCall("getPublicKey", () => provider.getPublicKey(keyId), asPublicKey("getPublicKey")),
     // `destroyKey` returns nothing the bridge reads, so any non-thenable
@@ -197,12 +203,6 @@ export function toNativeCustodyProvider(provider: KeyCustodyProvider) {
         "destroyKey",
         () => provider.destroyKey(keyId),
         () => undefined,
-      ),
-    dhAgree: ([keyId, peerPublic]: [string, number[]]): NativeHostResult<number[]> =>
-      hostCall(
-        "dhAgree",
-        () => provider.dhAgree(keyId, Uint8Array.from(peerPublic)),
-        asSecretBytes("dhAgree"),
       ),
     decapsulate: ([keyId, enc]: [string, number[]]): NativeHostResult<number[]> =>
       hostCall(

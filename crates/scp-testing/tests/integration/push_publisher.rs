@@ -111,7 +111,7 @@ async fn bound_publisher(relays: &[&Relay]) -> Result<Arc<TransportPushPublisher
 
 async fn signing_key() -> Result<PushSigningKey<InMemoryKeyCustody>, Box<dyn Error>> {
     let custody = Arc::new(InMemoryKeyCustody::new());
-    let handle = custody.generate_keypair(KeyType::P256Signing).await?;
+    let handle = custody.generate_keypair(KeyType::CompositeSigning).await?;
     Ok(PushSigningKey::for_testing(DID(REGISTRANT.to_owned()), custody, handle).await?)
 }
 
@@ -194,14 +194,14 @@ impl PushRelayPublisher for Tap {
 /// PUSH-036 criterion 2: against relays wired with the signature-checking
 /// test verifier of PUSH-005, `register` stores one registration per
 /// relay for the device's token, holding that relay's own routing IDs.
-/// The test signs with a P-256 key it registers in the verifier; the
+/// The test signs with a composite key it registers in the verifier; the
 /// device's `#active` key waits on PUSH-036's production constructor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn register_stores_one_registration_per_relay() -> TestResult {
     let key = signing_key().await?;
     let verifier: Arc<dyn PushSignatureVerifier> = Arc::new(TestPushVerifier::new([(
         DID(REGISTRANT.to_owned()),
-        *key.public_key(),
+        key.public_key().clone(),
     )]));
     let relay_a = start_relay(RELAY_A, Arc::clone(&verifier)).await?;
     let relay_b = start_relay(RELAY_B, verifier).await?;
@@ -247,7 +247,7 @@ async fn each_relay_message_signed_over_its_own_url() -> TestResult {
     let key = signing_key().await?;
     let verifier: Arc<dyn PushSignatureVerifier> = Arc::new(TestPushVerifier::new([(
         DID(REGISTRANT.to_owned()),
-        *key.public_key(),
+        key.public_key().clone(),
     )]));
     let relay_a = start_relay(RELAY_A, Arc::clone(&verifier)).await?;
     let relay_b = start_relay(RELAY_B, verifier).await?;
@@ -314,7 +314,7 @@ async fn register_then_deregister_leaves_no_registration() -> TestResult {
     let key = signing_key().await?;
     let verifier: Arc<dyn PushSignatureVerifier> = Arc::new(TestPushVerifier::new([(
         DID(REGISTRANT.to_owned()),
-        *key.public_key(),
+        key.public_key().clone(),
     )]));
     let relay_a = start_relay(RELAY_A, verifier).await?;
     let publisher = bound_publisher(&[&relay_a]).await?;

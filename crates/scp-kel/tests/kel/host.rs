@@ -1,89 +1,364 @@
 //! The host role (`09-security-model.md` §9.7.4.2, "Key role", the
-//! key-state snapshot's order and **Installation**; `05-contexts.md`
-//! §5.16.5, "Host key"): the 78-byte `Host` entry the codec writes and
-//! reads, and R3's rules over `Host` entries and the one space of points
-//! keys and host wrapping keys share on a chain.
+//! key-state snapshot's order, field 13 and **Installation**;
+//! `05-contexts.md` §5.16.5, "Host key"): the 76-byte `Host` entry the codec
+//! writes and reads, and R3's rules over `Host` entries, their composite host
+//! keys and their `host_wrap_key_id`s.
 //!
-//! Every expected byte here is Vector 114's, which spec 25 prints, and every
-//! key a chain lists is a point `SHA-256(label)` seeds; none is a value
-//! scp-kel produced.
+//! Every host key is a composite key whose seed is `SHA-256(label)`, carried
+//! by the installing event's field 13, and every `host_wrap_key_id` is
+//! `SHA-256(label)`, standing for a host wrapping key's `wrapping_key_id`
+//! (§9.5). Every expected value is computed here; none is a value scp-kel
+//! produced.
 
-use scp_did::{EntryRole, KeyCondition, KeyEntry, KeyRole};
+use scp_did::{
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, KeyAlgorithm, KeyCondition, KeyEntry,
+    KeyRole,
+};
 use scp_kel::{
-    BodyError, BodyField, ContentDefect, DecodeError, EventPreimage, KeyStateSnapshot,
-    StandingRootSigning, decode_preimage, encode_preimage, prerotation_commitment, replay,
+    BodyError, BodyField, CheckStep, ContentDefect, Continuation, DecodeError, Discarded,
+    EntryValidation, EntryVerdict, EventDefect, EventPreimage, InceptionFields, KeyStateSnapshot,
+    SnapshotEntry, ValidatedChain, decode_preimage, encode_preimage, replay, validate_entry,
 };
 
-use crate::chain_rows::{Expect, Row, check};
 use crate::chain_support::{
-    Base, ENTRY_LEN, ENTRY_ROLE, HOST_ENTRY_LEN, NOT_A_POINT, Recovery, Ring, Wire, current, fixes,
-    group, host, inception, inception_base, key_state_on, point, rotated, sign_on, snapshot, v41,
-    v41_changed, v41_next, v41_v53,
+    Base, ENTRY_LEN, ENTRY_ROLE, Error, Fixture, HOST_ENTRY_LEN, Ring, be32, current, digest_of,
+    f1, fixes, host, inception_base, key_state_on, rollover_on, root_group, root_member, rotated,
+    sha256, sign_on, signed_of, snapshot,
 };
-use crate::chain_valid::chain_of;
-use crate::fixtures::{
-    TestResult, V41_ACTIVE, V41_ROOT, V114_HOST_ADMIN, V114_HOST_MEMBER, V114_HOST_WRAP_ADMIN,
-    V114_HOST_WRAP_MEMBER, V114_PREIMAGE, array, bytes, fields, v114_key_state,
-};
-
-type Error = Box<dyn std::error::Error>;
+use crate::fixtures::TestResult;
 
 /// Where field 10 starts in a `KeyState`'s field bytes naming one root
 /// index: fields 1 to 5 (74 bytes), field 6 (`BE32(1) ‖ 0x00`), field 7
 /// (`BE32(1) ‖ 0x01`), and the four-byte sentinels of fields 8 and 9.
 const KEY_STATE_SNAPSHOT_AT: usize = 74 + 5 + 5 + 4 + 4;
 
-/// §9.7.4.2: "45 bytes for every role but `Host` and 78 bytes for a `Host`
-/// entry", the `Host` entry "then carries its `host_wrap_key`". Vector 114's
-/// printed field bytes hold each host entry's role byte `0x03` at entry
-/// offset 33 and its wrapping key at offsets 45 to 78, the service-key role
-/// follows the second host entry, and the codec reads and writes those
-/// bytes as the two `Host` entries.
+/// §9.7.4.2 "Key role": `Host` is `0x03` and `Active` `0x02`.
+const HOST_BYTE: u8 = 0x03;
+const ACTIVE_BYTE: u8 = 0x02;
+
+/// `SCP-PREROTATION-COMMITMENT-V1:`, the commitment construction's
+/// separator (§9.7.4.2 definitions).
+const COMMITMENT_SEPARATOR: &[u8] = b"SCP-PREROTATION-COMMITMENT-V1:";
+
+/// A host key's `key_id` and its host wrapping key's `wrapping_key_id`.
+#[derive(Clone, Copy)]
+struct Pair {
+    key: [u8; 32],
+    wrap: [u8; 32],
+}
+
+impl Pair {
+    const fn entry(self, condition: KeyCondition) -> SnapshotEntry {
+        host(self.key, self.wrap, condition)
+    }
+}
+
+/// F1 with three host pairs and a second `#active` key in its ring.
+struct Chain {
+    ring: Ring,
+    base: Base,
+    next: Vec<[u8; 32]>,
+    root: SnapshotEntry,
+    active: SnapshotEntry,
+    /// A second `#active` key no event lists yet.
+    a2: [u8; 32],
+    h1: Pair,
+    h2: Pair,
+    h3: Pair,
+}
+
+fn setup() -> Result<Chain, Error> {
+    let Fixture {
+        mut ring,
+        base,
+        roots,
+        active,
+        next,
+    } = f1()?;
+    let [root] = roots.as_slice() else {
+        return Err("F1 lists one root member".into());
+    };
+    let root = root_member(*root);
+    let mut pair = |n: u8| -> Result<Pair, Error> {
+        Ok(Pair {
+            key: ring.composite(&format!("host-{n}"))?,
+            wrap: sha256(&[format!("host-wrap-{n}").as_bytes()]),
+        })
+    };
+    let (h1, h2, h3) = (pair(1)?, pair(2)?, pair(3)?);
+    let a2 = ring.composite("host-active-2")?;
+    Ok(Chain {
+        ring,
+        base,
+        next,
+        root,
+        active: current(active, EntryRole::Active),
+        a2,
+        h1,
+        h2,
+        h3,
+    })
+}
+
+impl Chain {
+    /// A `KeyState` after `base`'s head listing `keys` at root threshold 1,
+    /// field 13 carrying the composite keys it installs.
+    fn event(&self, base: &Base, keys: Vec<SnapshotEntry>) -> Result<EventPreimage, Error> {
+        key_state_on(&self.ring, base, snapshot(keys, 1))
+    }
+
+    /// `base` extended by a `KeyState` listing `keys`.
+    fn extended(&self, base: &Base, keys: Vec<SnapshotEntry>) -> Result<Base, Error> {
+        base.extend(&self.ring, &self.event(base, keys)?)
+    }
+
+    /// A `KeyState` unit on `base`, signed by its root, whose snapshot is an
+    /// empty one with `edit` applied; field 13 follows the edited snapshot.
+    fn unit(
+        &self,
+        base: &Base,
+        edit: impl FnOnce(&mut KeyStateSnapshot),
+    ) -> Result<Vec<u8>, Error> {
+        let mut after = snapshot(Vec::new(), 1);
+        edit(&mut after);
+        sign_on(&self.ring, base, &key_state_on(&self.ring, base, after)?)
+    }
+
+    /// Runs a row on `base` whose `KeyState` lists `keys`, expecting
+    /// `defect`.
+    fn rejects(
+        &self,
+        name: &'static str,
+        base: &Base,
+        keys: Vec<SnapshotEntry>,
+        defect: ContentDefect,
+    ) -> TestResult {
+        let unit = self.unit(base, |after| after.keys = keys)?;
+        rejects_unit(name, base, &unit, defect)
+    }
+
+    /// The `KeyState` on F1 installing H1 and H2 `Current`.
+    fn two_hosts_event(&self) -> Result<EventPreimage, Error> {
+        self.event(
+            &self.base,
+            vec![
+                self.root,
+                self.active,
+                self.h1.entry(KeyCondition::Current),
+                self.h2.entry(KeyCondition::Current),
+            ],
+        )
+    }
+
+    /// F1 extended by [`two_hosts_event`](Self::two_hosts_event).
+    fn two_hosts(&self) -> Result<Base, Error> {
+        self.base.extend(&self.ring, &self.two_hosts_event()?)
+    }
+
+    /// `two_hosts` extended by an event that keeps root, `#active` and H2
+    /// and drops H1 as `dropped`.
+    fn h1_dropped(&self, dropped: KeyCondition) -> Result<Base, Error> {
+        let from = u64::from(dropped == KeyCondition::Compromised);
+        self.extended(
+            &self.two_hosts()?,
+            vec![
+                self.root,
+                self.active,
+                self.h2.entry(KeyCondition::Current),
+                SnapshotEntry {
+                    compromised_from: from,
+                    ..self.h1.entry(dropped)
+                },
+            ],
+        )
+    }
+
+    /// F1 extended by a `KeyState` that installs `#active` A2 and drops F1's
+    /// `#active` as `dropped`.
+    fn active_rotated(&self, dropped: KeyCondition) -> Result<Base, Error> {
+        let from = u64::from(dropped == KeyCondition::Compromised);
+        self.extended(
+            &self.base,
+            vec![
+                self.root,
+                current(self.a2, EntryRole::Active),
+                SnapshotEntry {
+                    condition: dropped,
+                    compromised_from: from,
+                    ..self.active
+                },
+            ],
+        )
+    }
+
+    /// The keys every lifecycle row keeps: root, `#active` and H2.
+    fn kept(&self) -> Vec<SnapshotEntry> {
+        vec![self.root, self.active, self.h2.entry(KeyCondition::Current)]
+    }
+
+    /// Root and H2 kept, A2 installed, and the old `#active` dropped
+    /// `Superseded`: an event where the one key installed is `#active`.
+    fn active_replaced(&self) -> Vec<SnapshotEntry> {
+        vec![
+            self.root,
+            self.h2.entry(KeyCondition::Current),
+            current(self.a2, EntryRole::Active),
+            SnapshotEntry {
+                condition: KeyCondition::Superseded,
+                ..self.active
+            },
+        ]
+    }
+
+    /// `two_hosts` extended by an event listing `keys`, which replay lists
+    /// at its head with each signing key's composite key.
+    fn lifecycle(&self, keys: &[SnapshotEntry]) -> TestResult {
+        let next = self.extended(&self.two_hosts()?, keys.to_vec())?;
+        assert_eq!(replayed_keys(&next)?, keyed(&self.ring, keys)?);
+        Ok(())
+    }
+}
+
+/// The one chain and the discards of a `Valid` verdict holding exactly one
+/// path.
+fn valid(base: &Base, units: &[&[u8]]) -> Result<(ValidatedChain, Vec<Discarded>), Error> {
+    let EntryValidation { verdict, discarded } = validate_entry(&base.identifier, units);
+    let EntryVerdict::Valid { chains } = &verdict else {
+        return Err(format!("{}: expected Valid, got {verdict:?}", base.name).into());
+    };
+    chains
+        .single()
+        .map(|chain| (chain.clone(), discarded))
+        .ok_or_else(|| format!("{}: expected one chain", base.name).into())
+}
+
+/// The base chain, validated with no discard.
+fn chain_of(base: &Base) -> Result<ValidatedChain, Error> {
+    let (chain, discarded) = valid(base, &base.refs())?;
+    if !discarded.is_empty() {
+        return Err(format!("{}: discards {discarded:?}", base.name).into());
+    }
+    Ok(chain)
+}
+
+/// The key list replay derives at `base`'s head.
+fn replayed_keys(base: &Base) -> Result<Vec<KeyEntry>, Error> {
+    Ok(replay(&chain_of(base)?).key_state().keys.clone())
+}
+
+/// The key list R8 derives from `entries`: each signing entry with the
+/// composite key `ring` holds for its `key_id`, which is the key the
+/// installing event's field 13 carried, and a `Device` entry with none.
+fn keyed(ring: &Ring, entries: &[SnapshotEntry]) -> Result<Vec<KeyEntry>, Error> {
+    entries
+        .iter()
+        .map(|entry| {
+            Ok(KeyEntry {
+                key_id: entry.key_id,
+                public_key: match entry.role {
+                    EntryRole::Device => None,
+                    EntryRole::RootMember | EntryRole::Active | EntryRole::Host { .. } => {
+                        Some(ring.get(&entry.key_id)?.public.clone())
+                    }
+                },
+                role: entry.role,
+                condition: entry.condition,
+                compromised_from: entry.compromised_from,
+                custody_type: entry.custody_type,
+                key_algorithm: entry.key_algorithm,
+            })
+        })
+        .collect()
+}
+
+/// `validate_entry` over `base` and `unit` keeps `base`'s chain and
+/// discards `unit` at the next position, at step 8, with `defect`; `extend`
+/// returns the same defect.
+fn rejects_unit(name: &str, base: &Base, unit: &[u8], defect: ContentDefect) -> TestResult {
+    let (chain, discarded) = valid(base, &base.with(unit))?;
+    let own = chain_of(base)?;
+    assert_eq!(chain, own, "{name}");
+    let [discard] = discarded.as_slice() else {
+        return Err(format!("{name}: discards {discarded:?}").into());
+    };
+    let position = base.len();
+    assert_eq!(discard.served_index(), usize::try_from(position)?, "{name}");
+    assert_eq!(discard.read_for(), Some(position), "{name}");
+    assert_eq!(discard.stage(), CheckStep::Content, "{name}: {discard:?}");
+    let expected = EventDefect::Content {
+        digest: digest_of(signed_of(unit)?),
+        defect,
+    };
+    assert_eq!(discard.defect(), &expected, "{name}");
+    match own.clone().extend(unit) {
+        Ok(_) => Err(format!("{name}: extend accepted the unit").into()),
+        Err((back, extended)) => {
+            assert_eq!(back, own, "{name}");
+            assert_eq!(extended.defect(), &expected, "{name}");
+            Ok(())
+        }
+    }
+}
+
+/// §9.7.4.2: "44 bytes for every role but `Host` and 76 bytes for a `Host`
+/// entry", the `Host` entry "then carries its `host_wrap_key_id`". A
+/// `KeyState` listing two `Host` entries after F1's root and `#active`
+/// encodes each host entry's role byte `0x03` at entry offset 32 and its
+/// `host_wrap_key_id` at offsets 44 to 76, the service-key role follows the
+/// second host entry, field 13 carries the two host keys in snapshot order,
+/// and the codec reads those bytes back as the two `Host` entries.
 #[test]
-fn a_host_entry_encodes_as_78_bytes_with_its_wrap_key_after_the_algorithm() -> TestResult {
-    let printed = fields(V114_PREIMAGE)?;
+fn a_host_entry_encodes_as_76_bytes_with_its_wrap_key_id_after_the_algorithm() -> TestResult {
+    let c = setup()?;
+    let preimage = c.two_hosts_event()?;
+    let encoded = encode_preimage(&preimage)?;
+    let fields = encoded.fields();
+    assert_eq!(
+        fields.get(KEY_STATE_SNAPSHOT_AT..KEY_STATE_SNAPSHOT_AT + 8),
+        Some([be32(1), be32(4)].concat().as_slice())
+    );
     let admin = KEY_STATE_SNAPSHOT_AT + 8 + ENTRY_LEN + ENTRY_LEN;
     let member = admin + HOST_ENTRY_LEN;
-    for (at, key, wrap) in [
-        (admin, V114_HOST_ADMIN, V114_HOST_WRAP_ADMIN),
-        (member, V114_HOST_MEMBER, V114_HOST_WRAP_MEMBER),
-    ] {
-        assert_eq!(printed.get(at..at + 33), Some(bytes(key)?.as_slice()));
-        assert_eq!(printed.get(at + ENTRY_ROLE), Some(&KeyRole::Host.to_byte()));
+    for (at, pair) in [(admin, c.h1), (member, c.h2)] {
+        assert_eq!(fields.get(at..at + 32), Some(pair.key.as_slice()));
+        assert_eq!(fields.get(at + ENTRY_ROLE), Some(&HOST_BYTE));
         assert_eq!(
-            printed.get(at + ENTRY_LEN..at + HOST_ENTRY_LEN),
-            Some(bytes(wrap)?.as_slice())
+            fields.get(at + ENTRY_LEN..at + HOST_ENTRY_LEN),
+            Some(pair.wrap.as_slice())
         );
     }
-    assert_eq!(
-        printed.get(member + HOST_ENTRY_LEN),
-        Some(&KeyRole::Active.to_byte())
-    );
+    let service = member + HOST_ENTRY_LEN;
+    assert_eq!(fields.get(service), Some(&ACTIVE_BYTE));
+    // The delegator, then the sentinels of fields 11 and 12, then field 13.
+    let installed = service + 1 + 32 + 4 + 4;
+    let mut expected = be32(2).to_vec();
+    for pair in [c.h1, c.h2] {
+        expected.extend_from_slice(c.ring.get(&pair.key)?.public.as_bytes());
+    }
+    assert_eq!(fields.get(installed..), Some(expected.as_slice()));
 
-    let preimage = v114_key_state()?;
-    assert_eq!(encode_preimage(&preimage)?.fields(), printed.as_slice());
-    let decoded = decode_preimage(&printed)?;
+    let decoded = decode_preimage(fields)?;
     let hosts: Vec<_> = decoded
         .preimage()
         .key_state
         .iter()
         .flat_map(|snapshot| &snapshot.keys)
-        .filter(|entry| entry.role.kind() == KeyRole::Host)
-        .map(|entry| (entry.key, entry.role))
+        .filter(|entry| entry.role.wrap_key_id().is_some())
+        .map(|entry| (entry.key_id, entry.role))
         .collect();
     assert_eq!(
         hosts,
         vec![
             (
-                array(V114_HOST_ADMIN)?,
+                c.h1.key,
                 EntryRole::Host {
-                    wrap_key: array(V114_HOST_WRAP_ADMIN)?
+                    wrap_key_id: c.h1.wrap
                 }
             ),
             (
-                array(V114_HOST_MEMBER)?,
+                c.h2.key,
                 EntryRole::Host {
-                    wrap_key: array(V114_HOST_WRAP_MEMBER)?
+                    wrap_key_id: c.h2.wrap
                 }
             ),
         ]
@@ -92,18 +367,19 @@ fn a_host_entry_encodes_as_78_bytes_with_its_wrap_key_after_the_algorithm() -> T
     Ok(())
 }
 
-/// Field bytes that end inside the `Host` entry's wrap key: the key-list
-/// count passes, because three entries of the 45-byte minimum still fit, and
-/// the entry's 33-byte read runs out.
+/// Field bytes that end inside the `Host` entry's `host_wrap_key_id`: the
+/// key-list count passes, because three entries of the 44-byte minimum still
+/// fit, and the entry's 32-byte read runs out.
 #[test]
 fn a_host_entry_cut_inside_its_wrap_key_is_truncated() -> TestResult {
-    let mut preimage = v114_key_state()?;
+    let c = setup()?;
+    let mut preimage = c.two_hosts_event()?;
     if let Some(snapshot) = preimage.key_state.as_mut() {
         snapshot.keys.truncate(3);
     }
     let encoded = encode_preimage(&preimage)?;
-    // Fields 1 to 9, the threshold and count, two 45-byte entries, the host
-    // entry's first 45 bytes, then 10 of its 33 wrap-key bytes.
+    // Fields 1 to 9, the threshold and count, two 44-byte entries, the host
+    // entry's first 44 bytes, then 10 of its 32 `host_wrap_key_id` bytes.
     let cut = KEY_STATE_SNAPSHOT_AT + 8 + 3 * ENTRY_LEN + 10;
     let bytes = encoded.fields().get(..cut).ok_or("short")?;
     assert_eq!(
@@ -116,268 +392,87 @@ fn a_host_entry_cut_inside_its_wrap_key_is_truncated() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
-// R3 over `Host` entries (§9.7.4.2 R3 indicators), on chains that extend
-// Vector 41 with `KeyState` events its root signs.
+// R3 over `Host` entries (§9.7.4.2 R3 indicators), on chains that extend F1
+// with `KeyState` events its root signs.
 // ---------------------------------------------------------------------------
-
-/// A host key and its wrapping key, each the point `SHA-256(label)` seeds.
-fn host_pair(n: u8) -> ([u8; 33], [u8; 33]) {
-    (
-        point(&format!("scp-382-host-{n}")),
-        point(&format!("scp-382-host-wrap-{n}")),
-    )
-}
-
-/// Vector 41's root member and `#active` entries.
-fn v41_entries() -> Result<(KeyEntry, KeyEntry), Error> {
-    Ok((
-        current(array(V41_ROOT)?, EntryRole::RootMember),
-        current(array(V41_ACTIVE)?, EntryRole::Active),
-    ))
-}
-
-/// A `KeyState` on `base`, signed by its root, carrying Vector 50's
-/// snapshot with `edit` applied.
-fn key_state_unit(
-    ring: &Ring,
-    base: &Base,
-    edit: impl FnOnce(&mut KeyStateSnapshot),
-) -> Result<(EventPreimage, Vec<u8>), Error> {
-    let mut snapshot = v41_changed()?;
-    edit(&mut snapshot);
-    let preimage = key_state_on(base, snapshot);
-    let unit = sign_on(ring, base, &preimage)?;
-    Ok((preimage, unit))
-}
-
-/// `base` extended by a `KeyState` listing `keys`.
-fn extended(ring: &Ring, base: &Base, keys: Vec<KeyEntry>) -> Result<Base, Error> {
-    let (preimage, unit) = key_state_unit(ring, base, |s| s.keys = keys)?;
-    Ok(base.then(&Wire::of(&preimage).fields(), unit, base.root.clone()))
-}
-
-/// `base` extended by `preimage`, signed by the keys it names.
-fn appended(ring: &Ring, base: &Base, preimage: &EventPreimage) -> Result<Base, Error> {
-    let unit = sign_on(ring, base, preimage)?;
-    Ok(base.then(&Wire::of(preimage).fields(), unit, base.root.clone()))
-}
-
-/// Runs a row on `base` whose next unit is `unit`, expecting `defect`.
-fn rejects_unit(
-    name: &'static str,
-    base: &Base,
-    unit: Vec<u8>,
-    defect: ContentDefect,
-) -> TestResult {
-    check(&Row {
-        name,
-        base: base.clone(),
-        unit,
-        expect: Expect::Content(defect),
-    })
-}
-
-/// Runs a row on `base` whose `KeyState` lists `keys`, expecting `defect`.
-fn rejects(
-    ring: &Ring,
-    name: &'static str,
-    base: &Base,
-    keys: Vec<KeyEntry>,
-    defect: ContentDefect,
-) -> TestResult {
-    let (_, unit) = key_state_unit(ring, base, |s| s.keys = keys)?;
-    rejects_unit(name, base, unit, defect)
-}
-
-/// The key list replay derives at `base`'s head.
-fn replayed_keys(base: &Base) -> Result<Vec<KeyEntry>, Error> {
-    Ok(replay(&chain_of(base)?).key_state().keys.clone())
-}
-
-/// Vector 41 extended by a `KeyState` installing H1 and H2 `Current`.
-fn two_hosts(ring: &Ring) -> Result<Base, Error> {
-    let (root, active) = v41_entries()?;
-    let (h1, w1) = host_pair(1);
-    let (h2, w2) = host_pair(2);
-    extended(
-        ring,
-        &v41()?,
-        vec![
-            root,
-            active,
-            host(h1, w1, KeyCondition::Current),
-            host(h2, w2, KeyCondition::Current),
-        ],
-    )
-}
-
-/// `two_hosts` extended by an event that keeps root, `#active` and H2 and
-/// drops H1 as `dropped`.
-fn h1_dropped(ring: &Ring, dropped: KeyCondition) -> Result<Base, Error> {
-    let (root, active) = v41_entries()?;
-    let (h1, w1) = host_pair(1);
-    let (h2, w2) = host_pair(2);
-    let from = u64::from(dropped == KeyCondition::Compromised);
-    extended(
-        ring,
-        &two_hosts(ring)?,
-        vec![
-            root,
-            active,
-            host(h2, w2, KeyCondition::Current),
-            KeyEntry {
-                compromised_from: from,
-                ..host(h1, w1, dropped)
-            },
-        ],
-    )
-}
-
-/// Vector 41 extended by a `KeyState` that installs `#active` A2 and drops
-/// Vector 41's `#active` as `dropped`.
-fn active_rotated(ring: &Ring, dropped: KeyCondition) -> Result<Base, Error> {
-    let (root, active) = v41_entries()?;
-    let from = u64::from(dropped == KeyCondition::Compromised);
-    extended(
-        ring,
-        &v41()?,
-        vec![
-            root,
-            current(point("pr3-active-2"), EntryRole::Active),
-            KeyEntry {
-                condition: dropped,
-                compromised_from: from,
-                ..active
-            },
-        ],
-    )
-}
-
-/// A chain that installs H1 and H2, then rotates H1 to H3: a base whose
-/// points `prefix` truncates past each host event.
-pub fn hosts_rotated(ring: &Ring) -> Result<Base, Error> {
-    let (root, active) = v41_entries()?;
-    let (h1, w1) = host_pair(1);
-    let (h2, w2) = host_pair(2);
-    let (h3, w3) = host_pair(3);
-    let mut base = extended(
-        ring,
-        &two_hosts(ring)?,
-        vec![
-            root,
-            active,
-            host(h2, w2, KeyCondition::Current),
-            host(h3, w3, KeyCondition::Current),
-            host(h1, w1, KeyCondition::Superseded),
-        ],
-    )?;
-    base.name = "V41,two hosts,H1 to H3";
-    Ok(base)
-}
 
 /// SCP-382 criterion 2: "Several host keys may be `Current` per identity."
 /// One event installs two host keys `Current` and a later one a third, and
-/// replay lists all three `Current` beside the one `#active` key.
+/// replay lists all three `Current`, each with the composite key field 13
+/// installed, beside the one `#active` key.
 #[test]
 fn several_host_keys_are_current_at_once() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, w1) = host_pair(1);
-    let (h2, w2) = host_pair(2);
-    let (h3, w3) = host_pair(3);
-    let two = two_hosts(&ring)?;
+    let c = setup()?;
+    let two = c.two_hosts()?;
     let first = vec![
-        root,
-        active,
-        host(h1, w1, KeyCondition::Current),
-        host(h2, w2, KeyCondition::Current),
+        c.root,
+        c.active,
+        c.h1.entry(KeyCondition::Current),
+        c.h2.entry(KeyCondition::Current),
     ];
-    assert_eq!(replayed_keys(&two)?, first);
+    assert_eq!(replayed_keys(&two)?, keyed(&c.ring, &first)?);
     let mut keys = first;
-    keys.push(host(h3, w3, KeyCondition::Current));
-    let three = extended(&ring, &two, keys.clone())?;
-    assert_eq!(replayed_keys(&three)?, keys);
+    keys.push(c.h3.entry(KeyCondition::Current));
+    let three = c.extended(&two, keys.clone())?;
+    assert_eq!(replayed_keys(&three)?, keyed(&c.ring, &keys)?);
     Ok(())
 }
 
-/// §9.5 point validation reaches the wrapping key a `Host` entry lists.
+/// §9.7.4.2 **Installation**: "A signing key and a wrapping key are keys of
+/// different algorithms, so no rule compares one with the other." A
+/// `host_wrap_key_id` equal to the `#active` key's `key_id` breaks no rule.
 #[test]
-fn a_host_wrap_key_that_is_no_point_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, _) = host_pair(1);
-    rejects(
-        &ring,
-        "host-wrap-key-not-a-point",
-        &v41()?,
-        vec![root, active, host(h1, NOT_A_POINT, KeyCondition::Current)],
-        ContentDefect::InvalidPoint { key: NOT_A_POINT },
-    )
+fn a_host_wrap_key_id_equal_to_a_signing_key_id_is_accepted() -> TestResult {
+    let c = setup()?;
+    let keys = vec![
+        c.root,
+        c.active,
+        host(c.h1.key, c.active.key_id, KeyCondition::Current),
+    ];
+    let next = c.extended(&c.base, keys.clone())?;
+    assert_eq!(replayed_keys(&next)?, keyed(&c.ring, &keys)?);
+    Ok(())
 }
 
-/// R3: "a `Host` entry whose `host_wrap_key` equals any `key` ... in the
-/// snapshot".
+/// R3: "a `Host` entry whose `host_wrap_key_id` equals any other entry's
+/// `host_wrap_key_id` in the snapshot".
 #[test]
-fn a_host_wrap_key_equal_to_a_listed_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, _) = host_pair(1);
-    rejects(
-        &ring,
-        "host-wrap-key-is-the-active-key",
-        &v41()?,
-        vec![root, active, host(h1, active.key, KeyCondition::Current)],
+fn two_host_entries_with_one_wrap_key_are_rejected() -> TestResult {
+    let c = setup()?;
+    c.rejects(
+        "two-hosts-share-a-wrap-key",
+        &c.base,
+        vec![
+            c.root,
+            c.active,
+            c.h1.entry(KeyCondition::Current),
+            host(c.h2.key, c.h1.wrap, KeyCondition::Current),
+        ],
         ContentDefect::HostWrapKeyNotDistinct {
-            wrap_key: active.key,
+            wrap_key_id: c.h1.wrap,
         },
     )
 }
 
-/// R3: "... or any other entry's `host_wrap_key` in the snapshot".
+/// R3's snapshot-distinctness rule reads a dropped entry's
+/// `host_wrap_key_id`: one event drops H1 and installs H3 under W1, so W1 is
+/// listed twice in one snapshot.
 #[test]
-fn two_host_entries_with_one_wrap_key_are_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, w1) = host_pair(1);
-    let (h2, _) = host_pair(2);
-    rejects(
-        &ring,
-        "two-hosts-share-a-wrap-key",
-        &v41()?,
+fn a_new_host_key_under_the_wrap_key_of_a_host_dropped_beside_it_is_rejected() -> TestResult {
+    let c = setup()?;
+    c.rejects(
+        "new-host-under-dropped-hosts-wrap-key",
+        &c.two_hosts()?,
         vec![
-            root,
-            active,
-            host(h1, w1, KeyCondition::Current),
-            host(h2, w1, KeyCondition::Current),
+            c.root,
+            c.active,
+            c.h2.entry(KeyCondition::Current),
+            host(c.h3.key, c.h1.wrap, KeyCondition::Current),
+            c.h1.entry(KeyCondition::Superseded),
         ],
-        ContentDefect::HostWrapKeyNotDistinct { wrap_key: w1 },
-    )
-}
-
-/// R3's snapshot-distinctness rule reads a dropped entry's wrapping key: one
-/// event retires H1 and installs as `#active` the point H1's wrapping key
-/// is, so W1 is a key and a `host_wrap_key` in one snapshot.
-#[test]
-fn a_new_active_key_equal_to_the_wrap_key_of_a_host_dropped_beside_it_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, w1) = host_pair(1);
-    let (h2, w2) = host_pair(2);
-    rejects(
-        &ring,
-        "new-active-is-dropped-hosts-wrap-key",
-        &two_hosts(&ring)?,
-        vec![
-            root,
-            host(h2, w2, KeyCondition::Current),
-            current(w1, EntryRole::Active),
-            KeyEntry {
-                condition: KeyCondition::Superseded,
-                ..active
-            },
-            host(h1, w1, KeyCondition::Retired),
-        ],
-        ContentDefect::HostWrapKeyNotDistinct { wrap_key: w1 },
+        ContentDefect::HostWrapKeyNotDistinct {
+            wrap_key_id: c.h1.wrap,
+        },
     )
 }
 
@@ -386,44 +481,37 @@ fn a_new_active_key_equal_to_the_wrap_key_of_a_host_dropped_beside_it_is_rejecte
 /// defect even where a host key is `Current`.
 #[test]
 fn a_host_service_key_role_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, w1) = host_pair(1);
-    let (_, unit) = key_state_unit(&ring, &v41()?, |s| {
-        s.keys = vec![root, active, host(h1, w1, KeyCondition::Current)];
-        s.service_key_role = KeyRole::Host;
+    let c = setup()?;
+    let unit = c.unit(&c.base, |after| {
+        after.keys = vec![c.root, c.active, c.h1.entry(KeyCondition::Current)];
+        after.service_key_role = KeyRole::Host;
     })?;
     rejects_unit(
         "service-key-role-host",
-        &v41()?,
-        unit,
+        &c.base,
+        &unit,
         ContentDefect::ServiceRoleNotActive {
             role: KeyRole::Host,
         },
     )
 }
 
-/// R3: "a `Host` entry whose `host_wrap_key` differs from the one listed
+/// R3: "a `Host` entry whose `host_wrap_key_id` differs from the one listed
 /// when its key was installed". H1 stays `Current` under a new wrapping
 /// key, which takes a new host key instead.
 #[test]
 fn a_kept_host_key_with_a_new_wrap_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, _) = host_pair(1);
-    let (h2, w2) = host_pair(2);
-    let (_, w3) = host_pair(3);
-    rejects(
-        &ring,
+    let c = setup()?;
+    c.rejects(
         "kept-host-new-wrap-key",
-        &two_hosts(&ring)?,
+        &c.two_hosts()?,
         vec![
-            root,
-            active,
-            host(h1, w3, KeyCondition::Current),
-            host(h2, w2, KeyCondition::Current),
+            c.root,
+            c.active,
+            host(c.h1.key, c.h3.wrap, KeyCondition::Current),
+            c.h2.entry(KeyCondition::Current),
         ],
-        ContentDefect::HostWrapKeyChanged { key: h1 },
+        ContentDefect::HostWrapKeyChanged { key_id: c.h1.key },
     )
 }
 
@@ -431,63 +519,70 @@ fn a_kept_host_key_with_a_new_wrap_key_is_rejected() -> TestResult {
 /// other than W1, which no event installed.
 #[test]
 fn a_dropped_host_key_with_a_new_wrap_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, _) = host_pair(1);
-    let (h2, w2) = host_pair(2);
-    let (_, w3) = host_pair(3);
-    rejects(
-        &ring,
+    let c = setup()?;
+    c.rejects(
         "dropped-host-new-wrap-key",
-        &two_hosts(&ring)?,
+        &c.two_hosts()?,
         vec![
-            root,
-            active,
-            host(h2, w2, KeyCondition::Current),
-            host(h1, w3, KeyCondition::Retired),
+            c.root,
+            c.active,
+            c.h2.entry(KeyCondition::Current),
+            host(c.h1.key, c.h3.wrap, KeyCondition::Retired),
         ],
-        ContentDefect::HostWrapKeyChanged { key: h1 },
+        ContentDefect::HostWrapKeyChanged { key_id: c.h1.key },
     )
 }
 
 /// A host key kept `Current` under its installed wrapping key across an
 /// event that changes nothing about it is kept, not installed, so no
-/// installation rule fires: the event only rotates `#active`.
+/// installation rule fires and field 13 carries only the new `#active`
+/// key; replay still lists each host key with the composite key the earlier
+/// event installed.
 #[test]
 fn a_host_key_kept_with_its_wrap_key_across_an_unrelated_event_is_accepted() -> TestResult {
-    let ring = Ring::new()?;
-    let two = two_hosts(&ring)?;
-    let keys = replayed_keys(&two)?;
-    let after = rotated(&snapshot(keys.clone(), 1), "host-kept-active");
-    let (preimage, unit) = key_state_unit(&ring, &two, |s| s.keys = after.keys.clone())?;
-    let next = two.then(&Wire::of(&preimage).fields(), unit, two.root.clone());
-    let replayed = replay(&chain_of(&next)?);
-    assert_eq!(replayed.key_state().keys, after.keys);
-    let hosts = |keys: &[KeyEntry]| -> Vec<KeyEntry> {
+    let c = setup()?;
+    let two = c.two_hosts()?;
+    let after = rotated(&two.snapshot, c.a2);
+    let event = key_state_on(&c.ring, &two, after.clone())?;
+    assert_eq!(event.installed_keys.len(), 1);
+    let next = two.extend(&c.ring, &event)?;
+    assert_eq!(replayed_keys(&next)?, keyed(&c.ring, &after.keys)?);
+    let hosts = |keys: &[SnapshotEntry]| -> Vec<SnapshotEntry> {
         keys.iter()
-            .filter(|entry| entry.role.kind() == KeyRole::Host)
+            .filter(|entry| entry.role.wrap_key_id().is_some())
             .copied()
             .collect()
     };
-    assert_eq!(hosts(&after.keys), hosts(&keys));
-    assert_eq!(hosts(&keys).len(), 2);
+    assert_eq!(hosts(&after.keys), hosts(&two.snapshot.keys));
+    assert_eq!(hosts(&after.keys).len(), 2);
     Ok(())
 }
 
-/// A `KeyState` after a `CommitmentRollover` that lists every key Vector 41
-/// listed, beside one new host key, is accepted: the rollover carries the
-/// key state as a sentinel, so "the key state at its predecessor (R8)" is
-/// Vector 41's, both of its keys are kept, and keeping installs nothing
-/// (§9.7.4.2 **Installation**); only the host key is installed.
+/// A `KeyState` after a `CommitmentRollover` that lists every key F1 listed,
+/// beside one new host key, is accepted: the rollover carries the key state
+/// as a sentinel, so "the key state at its predecessor (R8)" is F1's, both
+/// of its keys are kept, and keeping installs nothing (§9.7.4.2
+/// **Installation**); only the host key is installed, the one key field 13
+/// carries.
 #[test]
 fn a_key_state_keeping_every_key_after_a_rollover_is_accepted() -> TestResult {
-    let ring = Ring::new()?;
-    let rolled = v41_v53()?;
-    let (root, active) = v41_entries()?;
-    let (h1, w1) = host_pair(1);
-    let keys = vec![root, active, host(h1, w1, KeyCondition::Current)];
-    let next = extended(&ring, &rolled, keys.clone())?;
-    assert_eq!(replayed_keys(&next)?, keys);
+    let c = setup()?;
+    let [next_0, next_1] = c.next.as_slice() else {
+        return Err("F1 commits to two next keys".into());
+    };
+    let rollover = rollover_on(
+        &c.ring,
+        &c.base,
+        &[0],
+        &[*next_0],
+        fixes(&c.ring, &[*next_1], 1)?,
+    )?;
+    let rolled = c.base.extend(&c.ring, &rollover)?;
+    let keys = vec![c.root, c.active, c.h1.entry(KeyCondition::Current)];
+    let event = c.event(&rolled, keys.clone())?;
+    assert_eq!(event.installed_keys.len(), 1);
+    let next = rolled.extend(&c.ring, &event)?;
+    assert_eq!(replayed_keys(&next)?, keyed(&c.ring, &keys)?);
     assert_eq!(chain_of(&next)?.head_sequence(), 2);
     Ok(())
 }
@@ -498,56 +593,23 @@ fn a_key_state_keeping_every_key_after_a_rollover_is_accepted() -> TestResult {
 // `two_hosts`. H2 stays `Current` in every row.
 // ---------------------------------------------------------------------------
 
-/// `two_hosts` extended by an event listing `keys`, and the key list replay
-/// derives there.
-fn lifecycle(keys: Vec<KeyEntry>) -> Result<Vec<KeyEntry>, Error> {
-    let ring = Ring::new()?;
-    replayed_keys(&extended(&ring, &two_hosts(&ring)?, keys)?)
-}
-
-/// The keys every lifecycle row keeps: root, `#active` and H2.
-fn kept() -> Result<Vec<KeyEntry>, Error> {
-    let (root, active) = v41_entries()?;
-    let (h2, w2) = host_pair(2);
-    Ok(vec![root, active, host(h2, w2, KeyCondition::Current)])
-}
-
-/// Root and H2 kept, a new `#active` A2 installed, and the old `#active`
-/// dropped `Superseded`: an event where the one key installed is `#active`.
-fn active_replaced() -> Result<Vec<KeyEntry>, Error> {
-    let (root, active) = v41_entries()?;
-    let (h2, w2) = host_pair(2);
-    Ok(vec![
-        root,
-        host(h2, w2, KeyCondition::Current),
-        current(point("pr3-active-2"), EntryRole::Active),
-        KeyEntry {
-            condition: KeyCondition::Superseded,
-            ..active
-        },
-    ])
-}
-
 /// Rotation: H3 is installed in the `Host` role and H1 drops `Superseded`.
 #[test]
 fn a_host_key_rotates_to_a_new_host_key() -> TestResult {
-    let (h1, w1) = host_pair(1);
-    let (h3, w3) = host_pair(3);
-    let mut keys = kept()?;
-    keys.push(host(h3, w3, KeyCondition::Current));
-    keys.push(host(h1, w1, KeyCondition::Superseded));
-    assert_eq!(lifecycle(keys.clone())?, keys);
-    Ok(())
+    let c = setup()?;
+    let mut keys = c.kept();
+    keys.push(c.h3.entry(KeyCondition::Current));
+    keys.push(c.h1.entry(KeyCondition::Superseded));
+    c.lifecycle(&keys)
 }
 
 /// Retirement: H1 drops `Retired` and no `Host` key is installed.
 #[test]
 fn a_host_key_retires_with_no_successor() -> TestResult {
-    let (h1, w1) = host_pair(1);
-    let mut keys = kept()?;
-    keys.push(host(h1, w1, KeyCondition::Retired));
-    assert_eq!(lifecycle(keys.clone())?, keys);
-    Ok(())
+    let c = setup()?;
+    let mut keys = c.kept();
+    keys.push(c.h1.entry(KeyCondition::Retired));
+    c.lifecycle(&keys)
 }
 
 /// Retirement beside an installation in another role: H1 drops `Retired`
@@ -555,41 +617,37 @@ fn a_host_key_retires_with_no_successor() -> TestResult {
 /// the `Host` role.
 #[test]
 fn a_host_key_retires_beside_a_new_active_key() -> TestResult {
-    let (h1, w1) = host_pair(1);
-    let mut keys = active_replaced()?;
-    keys.push(host(h1, w1, KeyCondition::Retired));
-    assert_eq!(lifecycle(keys.clone())?, keys);
-    Ok(())
+    let c = setup()?;
+    let mut keys = c.active_replaced();
+    keys.push(c.h1.entry(KeyCondition::Retired));
+    c.lifecycle(&keys)
 }
 
 /// Compromise: H1 drops `Compromised` from position 1, the event that
 /// installed it.
 #[test]
 fn a_host_key_is_marked_compromised() -> TestResult {
-    let (h1, w1) = host_pair(1);
-    let mut keys = kept()?;
-    keys.push(KeyEntry {
+    let c = setup()?;
+    let mut keys = c.kept();
+    keys.push(SnapshotEntry {
         compromised_from: 1,
-        ..host(h1, w1, KeyCondition::Compromised)
+        ..c.h1.entry(KeyCondition::Compromised)
     });
-    assert_eq!(lifecycle(keys.clone())?, keys);
-    Ok(())
+    c.lifecycle(&keys)
 }
 
 /// R3: "a dropped entry `Superseded` where no key the event installs takes
 /// the dropped key's role".
 #[test]
 fn a_superseded_host_key_without_a_new_host_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (h1, w1) = host_pair(1);
-    let mut keys = kept()?;
-    keys.push(host(h1, w1, KeyCondition::Superseded));
-    rejects(
-        &ring,
+    let c = setup()?;
+    let mut keys = c.kept();
+    keys.push(c.h1.entry(KeyCondition::Superseded));
+    c.rejects(
         "host-superseded-without-successor",
-        &two_hosts(&ring)?,
+        &c.two_hosts()?,
         keys,
-        ContentDefect::SupersededWithoutSuccessor { key: h1 },
+        ContentDefect::SupersededWithoutSuccessor { key_id: c.h1.key },
     )
 }
 
@@ -598,34 +656,29 @@ fn a_superseded_host_key_without_a_new_host_key_is_rejected() -> TestResult {
 /// dropped `Superseded` has no successor.
 #[test]
 fn a_superseded_host_key_beside_only_a_new_active_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (h1, w1) = host_pair(1);
-    let mut keys = active_replaced()?;
-    keys.push(host(h1, w1, KeyCondition::Superseded));
-    rejects(
-        &ring,
+    let c = setup()?;
+    let mut keys = c.active_replaced();
+    keys.push(c.h1.entry(KeyCondition::Superseded));
+    c.rejects(
         "host-superseded-beside-new-active",
-        &two_hosts(&ring)?,
+        &c.two_hosts()?,
         keys,
-        ContentDefect::SupersededWithoutSuccessor { key: h1 },
+        ContentDefect::SupersededWithoutSuccessor { key_id: c.h1.key },
     )
 }
 
 /// R3: "... or `Retired` where one does".
 #[test]
 fn a_retired_host_key_beside_a_new_host_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (h1, w1) = host_pair(1);
-    let (h3, w3) = host_pair(3);
-    let mut keys = kept()?;
-    keys.push(host(h3, w3, KeyCondition::Current));
-    keys.push(host(h1, w1, KeyCondition::Retired));
-    rejects(
-        &ring,
+    let c = setup()?;
+    let mut keys = c.kept();
+    keys.push(c.h3.entry(KeyCondition::Current));
+    keys.push(c.h1.entry(KeyCondition::Retired));
+    c.rejects(
         "host-retired-with-successor",
-        &two_hosts(&ring)?,
+        &c.two_hosts()?,
         keys,
-        ContentDefect::RetiredWithSuccessor { key: h1 },
+        ContentDefect::RetiredWithSuccessor { key_id: c.h1.key },
     )
 }
 
@@ -633,20 +686,18 @@ fn a_retired_host_key_beside_a_new_host_key_is_rejected() -> TestResult {
 /// is dropped as an `Active` entry; the drop alone breaks no other rule.
 #[test]
 fn a_host_key_listed_in_the_active_role_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (h1, _) = host_pair(1);
-    let mut keys = kept()?;
-    keys.push(KeyEntry {
+    let c = setup()?;
+    let mut keys = c.kept();
+    keys.push(SnapshotEntry {
         condition: KeyCondition::Retired,
-        ..current(h1, EntryRole::Active)
+        ..current(c.h1.key, EntryRole::Active)
     });
-    rejects(
-        &ring,
+    c.rejects(
         "host-listed-as-active",
-        &two_hosts(&ring)?,
+        &c.two_hosts()?,
         keys,
         ContentDefect::RoleChanged {
-            key: h1,
+            key_id: c.h1.key,
             installed: KeyRole::Host,
             listed: KeyRole::Active,
         },
@@ -664,16 +715,16 @@ fn a_host_key_listed_in_the_active_role_is_rejected() -> TestResult {
 /// in".
 #[test]
 fn the_active_key_listed_as_a_host_key_later_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (_, w1) = host_pair(1);
-    rejects(
-        &ring,
+    let c = setup()?;
+    c.rejects(
         "active-relisted-as-host",
-        &v41()?,
-        vec![root, host(active.key, w1, KeyCondition::Current)],
+        &c.base,
+        vec![
+            c.root,
+            host(c.active.key_id, c.h1.wrap, KeyCondition::Current),
+        ],
         ContentDefect::RoleChanged {
-            key: active.key,
+            key_id: c.active.key_id,
             installed: KeyRole::Active,
             listed: KeyRole::Host,
         },
@@ -685,20 +736,17 @@ fn the_active_key_listed_as_a_host_key_later_is_rejected() -> TestResult {
 /// the role rule alone discards the event.
 #[test]
 fn a_superseded_active_key_listed_later_as_a_host_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (_, w1) = host_pair(1);
-    rejects(
-        &ring,
+    let c = setup()?;
+    c.rejects(
         "superseded-active-relisted-as-host",
-        &active_rotated(&ring, KeyCondition::Superseded)?,
+        &c.active_rotated(KeyCondition::Superseded)?,
         vec![
-            root,
-            current(point("pr3-active-2"), EntryRole::Active),
-            host(active.key, w1, KeyCondition::Current),
+            c.root,
+            current(c.a2, EntryRole::Active),
+            host(c.active.key_id, c.h1.wrap, KeyCondition::Current),
         ],
         ContentDefect::RoleChanged {
-            key: active.key,
+            key_id: c.active.key_id,
             installed: KeyRole::Active,
             listed: KeyRole::Host,
         },
@@ -709,15 +757,18 @@ fn a_superseded_active_key_listed_later_as_a_host_key_is_rejected() -> TestResul
 /// "a state-carrying event listing one public key more than once".
 #[test]
 fn the_active_key_listed_in_both_roles_at_once_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (_, w1) = host_pair(1);
-    rejects(
-        &ring,
+    let c = setup()?;
+    c.rejects(
         "active-and-host-in-one-snapshot",
-        &v41()?,
-        vec![root, active, host(active.key, w1, KeyCondition::Current)],
-        ContentDefect::KeyListedTwice { key: active.key },
+        &c.base,
+        vec![
+            c.root,
+            c.active,
+            host(c.active.key_id, c.h1.wrap, KeyCondition::Current),
+        ],
+        ContentDefect::KeyListedTwice {
+            key_id: c.active.key_id,
+        },
     )
 }
 
@@ -732,319 +783,139 @@ fn the_active_key_listed_in_both_roles_at_once_is_rejected() -> TestResult {
 /// discarded at that event.
 #[test]
 fn a_dropped_host_key_listed_current_again_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, w1) = host_pair(1);
-    let (h2, w2) = host_pair(2);
+    let c = setup()?;
     for (name, dropped) in [
         ("retired-host-listed-again", KeyCondition::Retired),
         ("compromised-host-listed-again", KeyCondition::Compromised),
     ] {
-        rejects(
-            &ring,
+        c.rejects(
             name,
-            &h1_dropped(&ring, dropped)?,
+            &c.h1_dropped(dropped)?,
             vec![
-                root,
-                active,
-                host(h2, w2, KeyCondition::Current),
-                host(h1, w1, KeyCondition::Current),
+                c.root,
+                c.active,
+                c.h2.entry(KeyCondition::Current),
+                c.h1.entry(KeyCondition::Current),
             ],
-            ContentDefect::KeyInstalledTwice { key: h1 },
+            ContentDefect::KeyInstalledTwice { key_id: c.h1.key },
         )?;
     }
     Ok(())
 }
 
-/// The same rule for `#active`: Vector 41's `#active` key, dropped
-/// `Compromised` when A2 was installed, listed `Current` again in place of
-/// A2. A false alarm is answered by a new key, never by the old one.
+/// The same rule for `#active`: F1's `#active` key, dropped `Compromised`
+/// when A2 was installed, listed `Current` again in place of A2. A false
+/// alarm is answered by a new key, never by the old one.
 #[test]
 fn a_compromised_active_key_listed_current_again_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    rejects(
-        &ring,
+    let c = setup()?;
+    c.rejects(
         "compromised-active-listed-again",
-        &active_rotated(&ring, KeyCondition::Compromised)?,
+        &c.active_rotated(KeyCondition::Compromised)?,
         vec![
-            root,
-            active,
-            KeyEntry {
+            c.root,
+            c.active,
+            SnapshotEntry {
                 condition: KeyCondition::Superseded,
-                ..current(point("pr3-active-2"), EntryRole::Active)
+                ..current(c.a2, EntryRole::Active)
             },
         ],
-        ContentDefect::KeyInstalledTwice { key: active.key },
+        ContentDefect::KeyInstalledTwice {
+            key_id: c.active.key_id,
+        },
     )
 }
 
 // ---------------------------------------------------------------------------
-// Keys and host wrapping keys are one space of points on a chain (§9.7.4.2
-// **Installation**, the R3 indicator "an entry, in any role, that the event
-// installs, whose key, or whose `host_wrap_key` where it is a `Host` entry,
-// equals a key in any role or a `host_wrap_key` that an earlier event on the
-// chain listed, or a next-set key that an earlier event or this event
-// revealed", and **Commitment freshness**).
+// A host wrapping key enters a chain once (§9.7.4.2 **Installation**: "The
+// `host_wrap_key_id` of a `Host` entry an event installs equals no
+// `host_wrap_key_id` an earlier event listed"), and installed host keys and
+// fixed commitments are disjoint (**Commitment freshness**).
 // ---------------------------------------------------------------------------
 
 /// H1 is retired with W1, and a later event installs H3 under W1, which
 /// re-arms a wrapping key H1's custody held.
 #[test]
 fn a_wrap_key_an_earlier_event_listed_is_rejected_on_a_new_host_key() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (_, w1) = host_pair(1);
-    let (h2, w2) = host_pair(2);
-    let (h3, _) = host_pair(3);
-    rejects(
-        &ring,
+    let c = setup()?;
+    c.rejects(
         "new-host-reuses-retired-wrap-key",
-        &h1_dropped(&ring, KeyCondition::Retired)?,
+        &c.h1_dropped(KeyCondition::Retired)?,
         vec![
-            root,
-            active,
-            host(h2, w2, KeyCondition::Current),
-            host(h3, w1, KeyCondition::Current),
+            c.root,
+            c.active,
+            c.h2.entry(KeyCondition::Current),
+            host(c.h3.key, c.h1.wrap, KeyCondition::Current),
         ],
-        ContentDefect::PointReused { point: w1 },
+        ContentDefect::WrapKeyReused {
+            wrap_key_id: c.h1.wrap,
+        },
     )
 }
 
-/// A dropped host key comes back as a new host's wrapping key, once after
-/// it was retired and once after it was marked `Compromised`: a thief of
-/// H1's scalar would open every storage key wrapped to H3.
-#[test]
-fn a_dropped_host_key_as_a_later_wrap_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, _) = host_pair(1);
-    let (h2, w2) = host_pair(2);
-    let (h3, _) = host_pair(3);
-    for (name, dropped) in [
-        ("retired-host-key-as-wrap-key", KeyCondition::Retired),
-        (
-            "compromised-host-key-as-wrap-key",
-            KeyCondition::Compromised,
-        ),
-    ] {
-        rejects(
-            &ring,
-            name,
-            &h1_dropped(&ring, dropped)?,
-            vec![
-                root,
-                active,
-                host(h2, w2, KeyCondition::Current),
-                host(h3, h1, KeyCondition::Current),
-            ],
-            ContentDefect::PointReused { point: h1 },
-        )?;
-    }
-    Ok(())
+/// `SHA-256("SCP-PREROTATION-COMMITMENT-V1:" ‖ key)` over the composite key
+/// `key_id` names in `ring`: the commitment construction over the bytes
+/// field 13 carries for it.
+fn commitment_to(ring: &Ring, key_id: &[u8; 32]) -> Result<[u8; 32], Error> {
+    Ok(sha256(&[
+        COMMITMENT_SEPARATOR,
+        ring.get(key_id)?.public.as_bytes(),
+    ]))
 }
 
-/// A compromised host's wrapping key comes back as a new host key: the
-/// thief's W1 scalar would sign records in the operator's host role.
+/// A host key whose commitment the inception fixed beside F1's next set:
+/// "no key installed on a chain, in any role, has a commitment equal to a
+/// commitment fixed on that chain at or before the installing event", so
+/// a key committed as a pre-rotation key never sits in a host's custody.
 #[test]
-fn a_compromised_hosts_wrap_key_as_a_later_host_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (_, w1) = host_pair(1);
-    let (h2, w2) = host_pair(2);
-    let (_, w3) = host_pair(3);
-    rejects(
-        &ring,
-        "compromised-hosts-wrap-key-as-host-key",
-        &h1_dropped(&ring, KeyCondition::Compromised)?,
-        vec![
-            root,
-            active,
-            host(h2, w2, KeyCondition::Current),
-            host(w1, w3, KeyCondition::Current),
-        ],
-        ContentDefect::PointReused { point: w1 },
-    )
-}
-
-/// A host's wrapping key comes back as a later `#active` key, once after
-/// the host was retired and once after it was marked `Compromised`.
-#[test]
-fn a_dropped_hosts_wrap_key_as_a_later_active_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (_, w1) = host_pair(1);
-    let (h2, w2) = host_pair(2);
-    for (name, dropped) in [
-        ("retired-hosts-wrap-key-as-active", KeyCondition::Retired),
-        (
-            "compromised-hosts-wrap-key-as-active",
-            KeyCondition::Compromised,
-        ),
-    ] {
-        rejects(
-            &ring,
-            name,
-            &h1_dropped(&ring, dropped)?,
-            vec![
-                root,
-                host(h2, w2, KeyCondition::Current),
-                current(w1, EntryRole::Active),
-                KeyEntry {
-                    condition: KeyCondition::Superseded,
-                    ..active
-                },
-            ],
-            ContentDefect::PointReused { point: w1 },
-        )?;
-    }
-    Ok(())
-}
-
-/// An earlier `#active` key comes back as a new host's wrapping key, once
-/// after it was superseded and once after it was marked `Compromised`.
-#[test]
-fn a_dropped_active_key_as_a_later_wrap_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, _) = host_pair(1);
-    for (name, dropped) in [
-        ("superseded-active-as-wrap-key", KeyCondition::Superseded),
-        ("compromised-active-as-wrap-key", KeyCondition::Compromised),
-    ] {
-        rejects(
-            &ring,
-            name,
-            &active_rotated(&ring, dropped)?,
-            vec![
-                root,
-                current(point("pr3-active-2"), EntryRole::Active),
-                host(h1, active.key, KeyCondition::Current),
-            ],
-            ContentDefect::PointReused { point: active.key },
-        )?;
-    }
-    Ok(())
-}
-
-/// A wrapping key equal to Vector 41's unrevealed next-set member: its
-/// commitment is fixed on the chain, so the root's pre-rotation key would
-/// sit in a host's custody.
-#[test]
-fn an_unrevealed_next_set_member_as_a_wrap_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, _) = host_pair(1);
-    let next = v41_next()?;
-    rejects(
-        &ring,
-        "unrevealed-next-set-member-as-wrap-key",
-        &v41()?,
-        vec![root, active, host(h1, next, KeyCondition::Current)],
-        ContentDefect::ListedPointCommitted { point: next },
-    )
-}
-
-/// A wrapping key equal to the next-set key Vector 53 revealed.
-#[test]
-fn a_revealed_next_set_key_as_a_later_wrap_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (root, active) = v41_entries()?;
-    let (h1, _) = host_pair(1);
-    let revealed = v41_next()?;
-    rejects(
-        &ring,
-        "revealed-next-set-key-as-wrap-key",
-        &v41_v53()?,
-        vec![root, active, host(h1, revealed, KeyCondition::Current)],
-        ContentDefect::PointReused { point: revealed },
+fn a_host_key_whose_commitment_is_fixed_is_rejected() -> TestResult {
+    let c = setup()?;
+    let Continuation::FixesCommitment(mut fixed) = fixes(&c.ring, &c.next, 1)? else {
+        return Err("fixes returns a commitment list".into());
+    };
+    fixed.commitments.push(CommitmentEntry {
+        commitment: commitment_to(&c.ring, &c.h1.key)?,
+        custody_type: CustodyType::Passkey,
+        key_algorithm: KeyAlgorithm::SlhDsaSha2_192s,
+    });
+    let key_state = snapshot(vec![c.root, c.active], 1);
+    let preimage = EventPreimage::inception(InceptionFields {
+        root_group: root_group(&[0]),
+        installed_keys: c.ring.installed_by(None, &key_state)?,
+        key_state,
+        continuation: Continuation::FixesCommitment(fixed),
+    });
+    let base = inception_base("host-committed", &c.ring, &preimage)?;
+    c.rejects(
+        "host-key-committed-at-inception",
+        &base,
+        vec![c.root, c.active, c.h1.entry(KeyCondition::Current)],
+        ContentDefect::InstalledKeyCommitted { key_id: c.h1.key },
     )
 }
 
 /// The reverse direction of commitment freshness: a `CommitmentRollover`
-/// after H1 was installed fixes a commitment whose preimage is W1.
+/// after H1 was installed fixes a commitment over H1's composite key.
 #[test]
-fn a_commitment_to_an_earlier_wrap_key_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let (_, w1) = host_pair(1);
-    let base = two_hosts(&ring)?;
-    let rollover = EventPreimage::commitment_rollover(scp_kel::CommitmentRolloverFields {
-        identifier: base.identifier,
-        sequence: base.len(),
-        predecessor_digest: base.head,
-        reveal_group: group(&[0]),
-        standing_root_group: group(&[0]),
-        revealed_keys: vec![v41_next()?],
-        continuation: fixes(&[w1], 1),
+fn a_commitment_to_an_earlier_host_key_is_rejected() -> TestResult {
+    let c = setup()?;
+    let base = c.two_hosts()?;
+    let next_0 = *c.next.first().ok_or("F1 commits to a next key")?;
+    let commitment = commitment_to(&c.ring, &c.h1.key)?;
+    let continuation = Continuation::FixesCommitment(FixedCommitment {
+        commitments: vec![CommitmentEntry {
+            commitment,
+            custody_type: CustodyType::Passkey,
+            key_algorithm: KeyAlgorithm::SlhDsaSha2_192s,
+        }],
+        next_threshold: 1,
     });
+    let rollover = rollover_on(&c.ring, &base, &[0], &[next_0], continuation)?;
     rejects_unit(
-        "commitment-to-earlier-wrap-key",
+        "commitment-to-earlier-host-key",
         &base,
-        sign_on(&ring, &base, &rollover)?,
-        ContentDefect::CommitmentToListedPoint {
-            commitment: prerotation_commitment(&w1),
-        },
-    )
-}
-
-/// A `RootRecovery` on `two_hosts` that reveals Vector 41's next-set member
-/// and installs host entry `installed` beside K′ and a new `#active`, every
-/// earlier key dropped `Superseded`.
-fn recovery_installing(ring: &Ring, installed: KeyEntry) -> Result<(Base, Vec<u8>), Error> {
-    let (root, active) = v41_entries()?;
-    let (h1, w1) = host_pair(1);
-    let (h2, w2) = host_pair(2);
-    let base = two_hosts(ring)?;
-    let previous = snapshot(
-        vec![
-            root,
-            active,
-            host(h1, w1, KeyCondition::Current),
-            host(h2, w2, KeyCondition::Current),
-        ],
-        1,
-    );
-    let mut recovery = Recovery {
-        base: &base,
-        previous: &previous,
-        signing: StandingRootSigning::CoSigns {
-            standing_root_group: group(&[0]),
-        },
-        reveal: &[0],
-        revealed: vec![v41_next()?],
-        k_prime: &[point("scp-25-recovery-cosigns-root")],
-        k_threshold: 1,
-        active: point("scp-25-recovery-cosigns-active"),
-        continuation: fixes(&[point("scp-25-recovery-cosigns-next")], 1),
-    }
-    .preimage()?;
-    if let Some(snapshot) = recovery.key_state.as_mut() {
-        snapshot.keys.insert(2, installed);
-    }
-    let unit = sign_on(ring, &base, &recovery)?;
-    Ok((base, unit))
-}
-
-/// A `RootRecovery` whose new `Host` entry is the key the same event
-/// reveals, and one whose new `Host` entry's wrapping key is.
-#[test]
-fn a_recovery_installing_a_host_entry_over_the_key_it_reveals_is_rejected() -> TestResult {
-    let ring = Ring::new()?;
-    let revealed = v41_next()?;
-    let (h3, w3) = host_pair(3);
-    let (base, unit) = recovery_installing(&ring, host(revealed, w3, KeyCondition::Current))?;
-    rejects_unit(
-        "recovery-host-key-is-revealed-key",
-        &base,
-        unit,
-        ContentDefect::InstalledKeyRevealed { key: revealed },
-    )?;
-    let (base, unit) = recovery_installing(&ring, host(h3, revealed, KeyCondition::Current))?;
-    rejects_unit(
-        "recovery-host-wrap-key-is-revealed-key",
-        &base,
-        unit,
-        ContentDefect::PointReused { point: revealed },
+        &sign_on(&c.ring, &base, &rollover)?,
+        ContentDefect::CommitmentToInstalledKey { commitment },
     )
 }
 
@@ -1052,68 +923,54 @@ fn a_recovery_installing_a_host_entry_over_the_key_it_reveals_is_rejected() -> T
 // An inception that lists a `Host` entry installs it like every key it lists.
 // ---------------------------------------------------------------------------
 
-/// F1's inception with H1 under W1 listed `Current`, committing to
-/// `next`.
-fn inception_with_host(next: [u8; 33]) -> EventPreimage {
-    let (h1, w1) = host_pair(1);
-    let mut preimage = inception(
-        &[point("pr3-f1-root")],
-        1,
-        &[0],
-        point("pr3-f1-active"),
-        fixes(&[next], 1),
-    );
-    if let Some(snapshot) = preimage.key_state.as_mut() {
-        snapshot.keys.push(host(h1, w1, KeyCondition::Current));
-    }
-    preimage
-}
-
 /// The inception's `Host` entry, kept with its wrapping key by the next
 /// event, is accepted, and a later host key under that wrapping key is
 /// rejected, because the inception listed W1.
 #[test]
 fn a_host_entry_an_inception_lists_is_installed() -> TestResult {
-    let ring = Ring::new()?;
-    let (h1, w1) = host_pair(1);
-    let (h2, _) = host_pair(2);
-    let incepted = inception_base("FH", &ring, &inception_with_host(point("pr3-next-0")))?;
-    let root = current(point("pr3-f1-root"), EntryRole::RootMember);
-    let active = current(point("pr3-f1-active"), EntryRole::Active);
-    let keys = vec![root, active, host(h1, w1, KeyCondition::Current)];
-    let changed = rotated(&snapshot(keys, 1), "fh-kept-active");
-    let kept = appended(&ring, &incepted, &key_state_on(&incepted, changed.clone()))?;
-    assert_eq!(replayed_keys(&kept)?, changed.keys);
+    let c = setup()?;
+    let key_state = snapshot(vec![c.root, c.active, c.h1.entry(KeyCondition::Current)], 1);
+    let installed_keys = c.ring.installed_by(None, &key_state)?;
+    assert_eq!(installed_keys.len(), 3);
+    let preimage = EventPreimage::inception(InceptionFields {
+        root_group: root_group(&[0]),
+        installed_keys,
+        key_state,
+        continuation: fixes(&c.ring, &c.next, 1)?,
+    });
+    let incepted = inception_base("FH", &c.ring, &preimage)?;
+    let changed = rotated(&incepted.snapshot, c.a2);
+    let kept = incepted.extend(&c.ring, &key_state_on(&c.ring, &incepted, changed.clone())?)?;
+    assert_eq!(replayed_keys(&kept)?, keyed(&c.ring, &changed.keys)?);
 
-    let reused = snapshot(
-        vec![
-            root,
-            active,
-            host(h1, w1, KeyCondition::Current),
-            host(h2, w1, KeyCondition::Current),
-        ],
-        1,
-    );
-    rejects_unit(
+    c.rejects(
         "later-host-under-inception-wrap-key",
         &incepted,
-        sign_on(&ring, &incepted, &key_state_on(&incepted, reused))?,
-        ContentDefect::HostWrapKeyNotDistinct { wrap_key: w1 },
+        vec![
+            c.root,
+            c.active,
+            c.h1.entry(KeyCondition::Current),
+            host(c.h2.key, c.h1.wrap, KeyCondition::Current),
+        ],
+        ContentDefect::HostWrapKeyNotDistinct {
+            wrap_key_id: c.h1.wrap,
+        },
     )?;
 
-    let after_retire = snapshot(vec![root, active, host(h1, w1, KeyCondition::Retired)], 1);
-    let retired = appended(&ring, &incepted, &key_state_on(&incepted, after_retire))?;
-    rejects_unit(
+    let retired = c.extended(
+        &incepted,
+        vec![c.root, c.active, c.h1.entry(KeyCondition::Retired)],
+    )?;
+    c.rejects(
         "new-host-under-inception-wrap-key",
         &retired,
-        sign_on(
-            &ring,
-            &retired,
-            &key_state_on(
-                &retired,
-                snapshot(vec![root, active, host(h2, w1, KeyCondition::Current)], 1),
-            ),
-        )?,
-        ContentDefect::PointReused { point: w1 },
+        vec![
+            c.root,
+            c.active,
+            host(c.h2.key, c.h1.wrap, KeyCondition::Current),
+        ],
+        ContentDefect::WrapKeyReused {
+            wrap_key_id: c.h1.wrap,
+        },
     )
 }

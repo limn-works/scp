@@ -2,38 +2,54 @@
 //! that recomputes to the served identifier and fails R2 or an R3 indicator
 //! makes the identifier `InceptionInvalid`, and `validate_inception` refuses
 //! the same candidate with the same defect. A unit that fails before it
-//! binds is discarded and leaves position zero open.
+//! binds, or at the walk or a signature check, is discarded and leaves
+//! position zero open.
+//!
+//! Every row edits F1's inception, the 1-of-1 root committing to two next
+//! keys that `f1` builds.
 
-use scp_did::{CustodyType, EntryRole, Identifier, KeyCondition, KeyRole};
+use scp_crypto::SignatureContext;
+use scp_crypto::key_id::{SigningAlgorithm, VerifiedSigningKeyError};
+use scp_did::{
+    CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
+    KeyCondition, KeyRole,
+};
 use scp_kel::{
-    BodyError, BodyList, CheckStep, ContentDefect, Continuation, DidDiscriminatorField,
-    DistinctList, EntryValidation, EntryVerdict, EventPreimage, FailureClass, HeaderDiscriminator,
-    HeaderError, InceptionDefect, InceptionHeaderDefect, InceptionRefusal, InstalledRootSet,
-    SignerGroupRole, StandingRootDeclaration, ThresholdField, decode_preimage, validate_entry,
-    validate_inception,
+    AlgorithmListLength, AlgorithmNotAdmitted, AlgorithmRole, BodyError, BodyList, CheckStep,
+    ContentDefect, Continuation, DidDiscriminatorField, Discarded, DistinctList, EntryValidation,
+    EntryVerdict, EventPreimage, FailureClass, HeaderDiscriminator, HeaderError, InceptionDefect,
+    InceptionFields, InceptionHeaderDefect, InceptionRefusal, InstalledKey, InstalledRootSet,
+    KeyStateSnapshot, SignerGroup, SignerGroupRole, StandingRootDeclaration, ThresholdField,
+    decode_preimage, validate_entry, validate_inception,
 };
 
 use super::chain_support::{
-    ENTRY_ALGORITHM, ENTRY_CONDITION, ENTRY_CUSTODY, ENTRY_ROLE, Error, KIND_AT, NOT_A_POINT, Ring,
-    SEPARATOR, STANDING_ROOT_AT, SentinelCase, UNKNOWN_BYTE, Wire, current, entry, entry_at,
-    f3_inception, fixes, flip, group, host, identifier_of, inception, point, root_member,
-    service_role_at, sign_inception, sign_inception_wire, signature_field_at, signed_of, v41,
-    v41_digest, v41_next, vector,
+    ENTRY_ALGORITHM, ENTRY_CONDITION, ENTRY_CUSTODY, ENTRY_ROLE, Error, Fixture, KIND_AT, Ring,
+    SEPARATOR, STANDING_ROOT_AT, SentinelCase, UNKNOWN_BYTE, Wire, current, device, entry,
+    entry_at, f1, fixes, flip, host, identifier_of, inception, key_state_on, root_group,
+    root_member, rotated, service_role_at, sha256, sign_inception, sign_inception_wire, sign_on,
+    signature_field_at, signed, signed_of, snapshot, unit_of,
 };
 use super::chain_valid::valid;
-use super::fixtures::{
-    TestResult, V41_ACTIVE, V41_IDENTIFIER, V41_PREIMAGE, V41_ROOT, V50_PREIMAGE, V50_SIGNATURE,
-    array, event_unit, identifier,
-};
+use super::fixtures::TestResult;
+
+/// `MAX_EVENT_BYTES` (§9.18.17).
+const MAX_EVENT_BYTES: usize = 245_760;
+/// The length of one `MlDsa87EcdsaP384Sha512` indexed signature (§9.7.4.2,
+/// the indexed signature).
+const COMPOSITE_SIGNATURE_LEN: usize = 4_732;
+/// The commitment construction's separator (§9.7.4.2 definitions).
+const PREROTATION_SEPARATOR: &[u8] = b"SCP-PREROTATION-COMMITMENT-V1:";
 
 /// One family of rows.
-type Builder = fn(&Ring) -> Result<Vec<Row>, Error>;
+type Builder = fn(&mut Fixture) -> Result<Vec<Row>, Error>;
 
 /// What an `InceptionInvalid` row carries.
 enum Expect {
     ZeroCheck(InceptionHeaderDefect),
-    Header(fn(&HeaderError) -> bool),
-    Body(fn(&BodyError) -> bool),
+    Header(HeaderError),
+    /// A body byte no `scp_did` enumeration registers, in this field.
+    UnknownDid(DidDiscriminatorField),
     Content(ContentDefect),
 }
 
@@ -41,10 +57,14 @@ impl Expect {
     fn matches(&self, defect: &InceptionDefect) -> bool {
         match (self, defect) {
             (Self::ZeroCheck(expected), InceptionDefect::ZeroCheck(found)) => expected == found,
-            (Self::Header(check), InceptionDefect::Header(found)) => check(found),
-            (Self::Body(check), InceptionDefect::Content(ContentDefect::Body(found))) => {
-                check(found)
-            }
+            (Self::Header(expected), InceptionDefect::Header(found)) => expected == found,
+            (
+                Self::UnknownDid(expected),
+                InceptionDefect::Content(ContentDefect::Body(BodyError::UnknownDidDiscriminator {
+                    field,
+                    ..
+                })),
+            ) => expected == field,
             (Self::Content(expected), InceptionDefect::Content(found)) => expected == found,
             _ => false,
         }
@@ -53,7 +73,7 @@ impl Expect {
     const fn stage(&self) -> CheckStep {
         match self {
             Self::ZeroCheck(_) | Self::Header(_) => CheckStep::Header,
-            Self::Body(_) | Self::Content(_) => CheckStep::Content,
+            Self::UnknownDid(_) | Self::Content(_) => CheckStep::Content,
         }
     }
 }
@@ -62,6 +82,10 @@ struct Row {
     name: &'static str,
     unit: Vec<u8>,
     expect: Expect,
+}
+
+const fn row(name: &'static str, unit: Vec<u8>, expect: Expect) -> Row {
+    Row { name, unit, expect }
 }
 
 /// Serves the row's unit under the identifier its signed preimage
@@ -86,38 +110,104 @@ fn check(row: &Row) -> TestResult {
     Ok(())
 }
 
-fn v41_with(edit: impl FnOnce(&mut EventPreimage)) -> Result<EventPreimage, Error> {
-    let mut preimage = vector(V41_PREIMAGE)?;
+fn root(f: &Fixture) -> Result<[u8; 32], Error> {
+    Ok(*f.roots.first().ok_or("F1 lists one root member")?)
+}
+
+/// F1's first next-set member, the one key a reveal names.
+fn first_next(f: &Fixture) -> Result<&[[u8; 32]], Error> {
+    Ok(f.next.get(..1).ok_or("F1 commits to two next keys")?)
+}
+
+/// F1's inception preimage: the preimage `f1` signs.
+fn base(f: &Fixture) -> Result<EventPreimage, Error> {
+    inception(
+        &f.ring,
+        &f.roots,
+        1,
+        &[0],
+        f.active,
+        fixes(&f.ring, &f.next, 1)?,
+    )
+}
+
+/// F1's inception edited by `edit`, signed by the root its field 9
+/// installs.
+fn edited(f: &Fixture, edit: impl FnOnce(&mut EventPreimage)) -> Result<Vec<u8>, Error> {
+    let mut preimage = base(f)?;
     edit(&mut preimage);
-    Ok(preimage)
+    sign_inception(&f.ring, &preimage)
 }
 
-/// Vector 41 edited by `edit`, signed by the root its field 9 installs.
-fn signed_v41(ring: &Ring, edit: impl FnOnce(&mut EventPreimage)) -> Result<Vec<u8>, Error> {
-    sign_inception(ring, &v41_with(edit)?)
-}
-
-/// Vector 41 with its wire bytes patched after encoding.
-fn patched_v41(
-    ring: &Ring,
+/// F1's inception with its wire bytes patched after encoding.
+fn patched(
+    f: &Fixture,
     patch: impl FnOnce(&mut Wire) -> Result<(), Error>,
 ) -> Result<Vec<u8>, Error> {
-    let preimage = vector(V41_PREIMAGE)?;
+    let preimage = base(f)?;
     let mut wire = Wire::of(&preimage);
     patch(&mut wire)?;
-    sign_inception_wire(ring, &preimage, &wire)
+    sign_inception_wire(&f.ring, &preimage, &wire)
 }
 
-/// Vector 41 whose snapshot `edit` changes, with field 9 kept equal to the
-/// snapshot's root.
-fn v41_snapshot_edit(
+/// An inception over `key_state`, naming `signers`: field 9 is the
+/// snapshot's root and field 13 the composite keys of every signing entry
+/// the snapshot lists `Current` (§9.7.4.2 **Installation**).
+fn over(
     ring: &Ring,
-    edit: impl FnOnce(&mut scp_kel::KeyStateSnapshot),
-) -> Result<Vec<u8>, Error> {
-    signed_v41(ring, |p| {
-        if let Some(snapshot) = p.key_state.as_mut() {
-            edit(snapshot);
-        }
+    key_state: KeyStateSnapshot,
+    signers: &[u8],
+    continuation: Continuation,
+) -> Result<EventPreimage, Error> {
+    Ok(EventPreimage::inception(InceptionFields {
+        root_group: root_group(signers),
+        installed_keys: ring.installed_by(None, &key_state)?,
+        key_state,
+        continuation,
+    }))
+}
+
+/// F1's inception whose snapshot `edit` changes, with fields 9 and 13
+/// rebuilt from the edited snapshot.
+fn snapshot_edit(f: &Fixture, edit: impl FnOnce(&mut KeyStateSnapshot)) -> Result<Vec<u8>, Error> {
+    let mut snapshot = f.base.snapshot.clone();
+    edit(&mut snapshot);
+    sign_inception(
+        &f.ring,
+        &over(&f.ring, snapshot, &[0], fixes(&f.ring, &f.next, 1)?)?,
+    )
+}
+
+/// The commitment construction over the composite key of `key_id`, the
+/// commitment R3's freshness rule computes for an installed key
+/// (§9.7.4.2 **Commitment freshness**).
+fn commitment_to(ring: &Ring, key_id: &[u8; 32]) -> Result<[u8; 32], Error> {
+    Ok(sha256(&[
+        PREROTATION_SEPARATOR,
+        ring.get(key_id)?.composite_key()?.as_bytes(),
+    ]))
+}
+
+/// The commitments F1's inception fixes, one per next-set member.
+fn f1_commitments(f: &Fixture) -> Result<Vec<[u8; 32]>, Error> {
+    f.next
+        .iter()
+        .map(|key_id| f.ring.get(key_id)?.commitment())
+        .collect()
+}
+
+/// A commitment list over `commitments`, each a `Passkey` SLH-DSA entry.
+fn committing(commitments: &[[u8; 32]], next_threshold: u32) -> Continuation {
+    Continuation::FixesCommitment(FixedCommitment {
+        commitments: commitments
+            .iter()
+            .map(|commitment| CommitmentEntry {
+                commitment: *commitment,
+                custody_type: CustodyType::Passkey,
+                key_algorithm: KeyAlgorithm::SlhDsaSha2_192s,
+            })
+            .collect(),
+        next_threshold,
     })
 }
 
@@ -133,57 +223,69 @@ fn list(count: u32, width: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-const fn row(name: &'static str, unit: Vec<u8>, expect: Expect) -> Row {
-    Row { name, unit, expect }
+/// A `KeyState` at position 1 on F1, signed by F1's root.
+fn later_event(f: &mut Fixture) -> Result<Vec<u8>, Error> {
+    let active = f.ring.composite("pr3-later-active")?;
+    let preimage = key_state_on(&f.ring, &f.base, rotated(&f.base.snapshot, active))?;
+    sign_on(&f.ring, &f.base, &preimage)
 }
 
 /// Rows on the root group's indices and on distinctness in fields 9 and 12.
-fn signer_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
-    let reference = array(V41_ROOT)?;
-    let mut one_named = f3_inception();
-    one_named.signer_groups = vec![group(&[0])];
-    let Some(Continuation::FixesCommitment(commitment)) = vector(V41_PREIMAGE)?.continuation else {
-        return Err("Vector 41 fixes a commitment".into());
+fn signer_rows(f: &mut Fixture) -> Result<Vec<Row>, Error> {
+    let root = root(f)?;
+    let b = f.ring.composite("pr3-root-b")?;
+    let c = f.ring.composite("pr3-root-c")?;
+    let two_of_three = inception(
+        &f.ring,
+        &[root, b, c],
+        2,
+        &[0],
+        f.active,
+        fixes(&f.ring, &f.next, 2)?,
+    )?;
+    let Continuation::FixesCommitment(commitment) = fixes(&f.ring, &f.next, 1)? else {
+        return Err("F1 fixes a commitment".into());
     };
     let first = *commitment.commitments.first().ok_or("no commitment")?;
-    let with_second = |second| {
+    let with_extra = |extra: CommitmentEntry| {
         let mut doubled = commitment.clone();
-        doubled.commitments.push(second);
-        signed_v41(ring, |p| {
+        doubled.commitments.push(extra);
+        edited(f, |p| {
             p.continuation = Some(Continuation::FixesCommitment(doubled));
         })
     };
+    let root_role = SignerGroupRole::Root;
     Ok(vec![
         row(
             "A1",
-            sign_inception(ring, &one_named)?,
+            sign_inception(&f.ring, &two_of_three)?,
             Expect::Content(ContentDefect::IndexCountBelowThreshold {
-                role: SignerGroupRole::Root,
+                role: root_role,
                 named: 1,
                 threshold: 2,
             }),
         ),
         row(
             "A2",
-            signed_v41(ring, |p| p.signer_groups = vec![group(&[0, 0])])?,
+            edited(f, |p| p.signer_groups = vec![root_group(&[0, 0])])?,
             Expect::Content(ContentDefect::RepeatedIndex {
-                role: SignerGroupRole::Root,
+                role: root_role,
                 index: 0,
             }),
         ),
         row(
             "A3",
-            signed_v41(ring, |p| p.signer_groups = vec![group(&[0, 5])])?,
+            edited(f, |p| p.signer_groups = vec![root_group(&[0, 5])])?,
             Expect::Content(ContentDefect::IndexOutOfRange {
-                role: SignerGroupRole::Root,
+                role: root_role,
                 index: 5,
             }),
         ),
         row(
             "A4a",
-            signed_v41(ring, |p| {
+            edited(f, |p| {
                 p.installed_root_set = Some(InstalledRootSet {
-                    members: vec![reference, reference],
+                    members: vec![root, root],
                     threshold: 1,
                 });
             })?,
@@ -193,7 +295,7 @@ fn signer_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         ),
         row(
             "A4b",
-            with_second(scp_did::CommitmentEntry {
+            with_extra(CommitmentEntry {
                 custody_type: CustodyType::Hsm,
                 ..first
             })?,
@@ -203,7 +305,7 @@ fn signer_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         ),
         row(
             "A4c",
-            with_second(first)?,
+            with_extra(first)?,
             Expect::Content(ContentDefect::NotDistinct {
                 list: DistinctList::Commitments,
             }),
@@ -211,17 +313,27 @@ fn signer_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
     ])
 }
 
-/// Rows on the thresholds and the continuation, fields 9 and 12.
-fn threshold_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
-    let reference = array(V41_ROOT)?;
-    let next = v41_next()?;
-    let k_two = point("pr3-kprime-2");
+/// Rows on the thresholds and the continuation, fields 9 and 12, and on
+/// commitment freshness at position zero.
+fn threshold_rows(f: &mut Fixture) -> Result<Vec<Row>, Error> {
+    let root = root(f)?;
+    let b = f.ring.composite("pr3-root-b")?;
+    let two_of_two = inception(
+        &f.ring,
+        &[root, b],
+        2,
+        &[0, 1],
+        f.active,
+        fixes(&f.ring, first_next(f)?, 1)?,
+    )?;
+    let active_commitment = committing(&[commitment_to(&f.ring, &f.active)?], 1);
+    let one_next = fixes(&f.ring, first_next(f)?, 2)?;
     Ok(vec![
         row(
             "A9a",
-            signed_v41(ring, |p| {
+            edited(f, |p| {
                 p.installed_root_set = Some(InstalledRootSet {
-                    members: vec![reference],
+                    members: vec![root],
                     threshold: 2,
                 });
             })?,
@@ -233,7 +345,7 @@ fn threshold_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         ),
         row(
             "A9b",
-            signed_v41(ring, |p| p.continuation = Some(fixes(&[next], 2)))?,
+            edited(f, |p| p.continuation = Some(one_next))?,
             Expect::Content(ContentDefect::ThresholdOutOfRange {
                 field: ThresholdField::Next,
                 threshold: 2,
@@ -242,66 +354,61 @@ fn threshold_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         ),
         row(
             "A20",
-            sign_inception(
-                ring,
-                &inception(
-                    &[reference, k_two],
-                    2,
-                    &[0, 1],
-                    array(V41_ACTIVE)?,
-                    fixes(&[next], 1),
-                ),
-            )?,
+            sign_inception(&f.ring, &two_of_two)?,
             Expect::Content(ContentDefect::NextThresholdBelowRoot {
                 next_threshold: 1,
                 root_threshold: 2,
             }),
         ),
+        // The inception commits to its own `#active` key's composite key.
         row(
             "A28a",
-            signed_v41(ring, |p| {
-                p.continuation = array(V41_ACTIVE).ok().map(|active| fixes(&[active], 1));
-            })?,
-            Expect::Content(ContentDefect::ListedPointCommitted {
-                point: array(V41_ACTIVE)?,
-            }),
+            edited(f, |p| p.continuation = Some(active_commitment))?,
+            Expect::Content(ContentDefect::InstalledKeyCommitted { key_id: f.active }),
         ),
         row(
             "A31-abandons",
-            signed_v41(ring, |p| p.continuation = Some(Continuation::Abandons))?,
+            edited(f, |p| p.continuation = Some(Continuation::Abandons))?,
             Expect::Content(ContentDefect::InceptionFixesNoCommitment),
         ),
         row(
             "A31-none",
-            signed_v41(ring, |p| p.continuation = None)?,
+            edited(f, |p| p.continuation = None)?,
             Expect::Content(ContentDefect::InceptionFixesNoCommitment),
         ),
     ])
 }
 
+/// A mismatch row: its name, the root group's indices, and the members and
+/// threshold field 9 carries.
+type MismatchCase = (&'static str, &'static [u8], Vec<[u8; 32]>, u32);
+
 /// Criterion 7 at position zero: field 9 differs from the snapshot's root
-/// in members, in member order, and in threshold.
-fn mismatch_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
-    let reference = array(V41_ROOT)?;
-    let k_two = point("pr3-kprime-2");
-    let two_roots = inception(
-        &[reference, k_two],
-        1,
-        &[0, 1],
-        array(V41_ACTIVE)?,
-        fixes(&[v41_next()?], 1),
-    );
+/// in members, in member order, and in threshold. Every member field 9
+/// names is a key the snapshot installs, so the root group's index check
+/// passes and the comparison with the snapshot is the first to fail.
+fn mismatch_rows(f: &mut Fixture) -> Result<Vec<Row>, Error> {
+    let root = root(f)?;
+    let b = f.ring.composite("pr3-root-b")?;
     let mut rows = Vec::new();
-    let cases = [
-        ("A38-members", vector(V41_PREIMAGE)?, vec![k_two], 1),
-        ("A38-order", two_roots.clone(), vec![k_two, reference], 1),
-        ("A38-threshold", two_roots, vec![reference, k_two], 2),
+    let cases: [MismatchCase; 3] = [
+        ("A38-members", &[0], vec![b], 1),
+        ("A38-order", &[0, 1], vec![b, root], 1),
+        ("A38-threshold", &[0, 1], vec![root, b], 2),
     ];
-    for (name, mut preimage, members, threshold) in cases {
+    for (name, signers, members, threshold) in cases {
+        let mut preimage = inception(
+            &f.ring,
+            &[root, b],
+            1,
+            signers,
+            f.active,
+            fixes(&f.ring, &f.next, 1)?,
+        )?;
         preimage.installed_root_set = Some(InstalledRootSet { members, threshold });
         rows.push(row(
             name,
-            sign_inception(ring, &preimage)?,
+            sign_inception(&f.ring, &preimage)?,
             Expect::Content(ContentDefect::InstalledRootMismatch),
         ));
     }
@@ -309,100 +416,170 @@ fn mismatch_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
 }
 
 /// Rows on the snapshot's size and service role, field 10.
-fn snapshot_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
-    let reference = array(V41_ROOT)?;
-    let active = array(V41_ACTIVE)?;
-    let content = Expect::Content;
+fn snapshot_rows(f: &mut Fixture) -> Result<Vec<Row>, Error> {
+    let root = root(f)?;
+    let active = f.active;
+    let mut roots = vec![root];
+    for n in 0..9 {
+        roots.push(f.ring.composite(&format!("pr3-root-{n:02}"))?);
+    }
+    let mut keys: Vec<_> = roots.iter().map(|key_id| root_member(*key_id)).collect();
+    keys.push(current(active, EntryRole::Active));
+    let mut too_large = over(
+        &f.ring,
+        snapshot(keys, 1),
+        &[0],
+        fixes(&f.ring, &f.next, 1)?,
+    )?;
+    too_large.installed_root_set = Some(InstalledRootSet {
+        members: vec![root],
+        threshold: 1,
+    });
     Ok(vec![
         row(
             "A7",
-            {
-                let mut roots = vec![reference];
-                roots.extend((0..16).map(|n| point(&format!("pr3-root-{n:02}"))));
-                let mut preimage = inception(&roots, 1, &[0], active, fixes(&[v41_next()?], 1));
-                preimage.installed_root_set = Some(InstalledRootSet {
-                    members: vec![reference],
-                    threshold: 1,
-                });
-                sign_inception(ring, &preimage)?
-            },
-            content(ContentDefect::RootSetTooLarge { size: 17 }),
+            sign_inception(&f.ring, &too_large)?,
+            Expect::Content(ContentDefect::RootSetTooLarge { size: 10 }),
         ),
         row(
             "A15",
-            v41_snapshot_edit(ring, |s| s.keys.push(current(active, EntryRole::Active)))?,
-            content(ContentDefect::KeyListedTwice { key: active }),
+            snapshot_edit(f, |s| {
+                s.keys.push(current(active, EntryRole::Active));
+            })?,
+            Expect::Content(ContentDefect::KeyListedTwice { key_id: active }),
         ),
         row(
             "A21",
-            v41_snapshot_edit(ring, |s| s.keys = vec![root_member(reference)])?,
-            content(ContentDefect::ServiceRoleUnresolved),
+            snapshot_edit(f, |s| s.keys = vec![root_member(root)])?,
+            Expect::Content(ContentDefect::ServiceRoleUnresolved),
         ),
     ])
 }
 
-/// Rows on the snapshot's key list and roles, field 10.
-fn snapshot_key_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
-    let reference = array(V41_ROOT)?;
-    let new_active = point("pr3-active-2");
-    let next = v41_next()?;
-    let content = Expect::Content;
+/// Rows on the snapshot's key list and roles, field 10, and on field 13.
+fn snapshot_key_rows(f: &mut Fixture) -> Result<Vec<Row>, Error> {
+    let root = root(f)?;
+    let new_active = f.ring.composite("pr3-active-2")?;
+    let host_key = f.ring.composite("pr3-host")?;
+    let mut host_committed = f1_commitments(f)?;
+    host_committed.push(commitment_to(&f.ring, &host_key)?);
+    let mut host_snapshot = f.base.snapshot.clone();
+    host_snapshot.keys.push(host(
+        host_key,
+        sha256(&[b"pr3-host-wrap"]),
+        KeyCondition::Current,
+    ));
+    let host_unit = sign_inception(
+        &f.ring,
+        &over(&f.ring, host_snapshot, &[0], committing(&host_committed, 1))?,
+    )?;
+    let mut wrong_key = base(f)?;
+    wrong_key.installed_keys = f
+        .ring
+        .installs(&[root, new_active])?
+        .iter()
+        .map(InstalledKey::from)
+        .collect();
+    let mut short_keys = base(f)?;
+    short_keys.installed_keys.truncate(1);
     Ok(vec![
         row(
             "A26",
-            v41_snapshot_edit(ring, |s| {
+            snapshot_edit(f, |s| {
                 s.keys.push(current(new_active, EntryRole::Active));
             })?,
-            content(ContentDefect::TwoCurrentActive),
+            Expect::Content(ContentDefect::TwoCurrentActive),
         ),
-        // Commitment freshness reads a `Host` entry's wrapping key: Vector
-        // 41 commits to the next-set member its host entry wraps under.
+        // A host key the inception installs has a commitment the same
+        // inception fixes (§9.7.4.2 **Commitment freshness**, "in any role").
         row(
-            "inception-host-wrap-key-is-own-next-set-member",
-            v41_snapshot_edit(ring, |s| {
-                s.keys
-                    .push(host(point("scp-382-host-1"), next, KeyCondition::Current));
-            })?,
-            content(ContentDefect::ListedPointCommitted { point: next }),
+            "inception-host-key-is-own-next-set-member",
+            host_unit,
+            Expect::Content(ContentDefect::InstalledKeyCommitted { key_id: host_key }),
         ),
         row(
             "A29",
-            v41_snapshot_edit(ring, |s| s.delegator = Identifier::from_bytes([0x11; 32]))?,
-            content(ContentDefect::NonzeroDelegator),
+            snapshot_edit(f, |s| s.delegator = Identifier::from_bytes([0x11; 32]))?,
+            Expect::Content(ContentDefect::NonzeroDelegator),
         ),
         row(
             "A39",
-            v41_snapshot_edit(ring, |s| {
-                s.keys = vec![
-                    root_member(reference),
-                    current(NOT_A_POINT, EntryRole::Active),
-                ];
-            })?,
-            content(ContentDefect::InvalidPoint { key: NOT_A_POINT }),
+            sign_inception(&f.ring, &wrong_key)?,
+            Expect::Content(ContentDefect::InvalidInstalledKey {
+                key_id: f.active,
+                error: VerifiedSigningKeyError::KeyIdMismatch,
+            }),
+        ),
+        row(
+            "A39-count",
+            sign_inception(&f.ring, &short_keys)?,
+            Expect::Content(ContentDefect::InstalledKeyCount {
+                entries: 2,
+                keys: 1,
+            }),
         ),
         row(
             "A46",
-            v41_snapshot_edit(ring, |s| {
+            snapshot_edit(f, |s| {
                 s.keys.push(entry(
                     new_active,
                     EntryRole::Active,
                     KeyCondition::Superseded,
                 ));
             })?,
-            content(ContentDefect::KeyNotCurrentNorDropped { key: new_active }),
+            Expect::Content(ContentDefect::KeyNotCurrentNorDropped { key_id: new_active }),
         ),
         row(
             "A47",
-            v41_snapshot_edit(ring, |s| s.service_key_role = KeyRole::RootMember)?,
-            content(ContentDefect::ServiceRoleNotActive {
+            snapshot_edit(f, |s| s.service_key_role = KeyRole::RootMember)?,
+            Expect::Content(ContentDefect::ServiceRoleNotActive {
                 role: KeyRole::RootMember,
             }),
         ),
     ])
 }
 
+/// Rows whose key or commitment entry carries an algorithm outside its
+/// role (§9.7.4.2 "Key algorithm").
+fn algorithm_rows(f: &mut Fixture) -> Result<Vec<Row>, Error> {
+    let active = f.active;
+    let Continuation::FixesCommitment(mut commitment) = fixes(&f.ring, &f.next, 1)? else {
+        return Err("F1 fixes a commitment".into());
+    };
+    for listed in &mut commitment.commitments {
+        listed.key_algorithm = KeyAlgorithm::MlDsa87EcdsaP384Sha512;
+    }
+    Ok(vec![
+        row(
+            "active-key-algorithm-outside-role",
+            snapshot_edit(f, |s| {
+                for listed in &mut s.keys {
+                    if listed.key_id == active {
+                        listed.key_algorithm = KeyAlgorithm::SlhDsaSha2_192s;
+                    }
+                }
+            })?,
+            Expect::Content(ContentDefect::AlgorithmOutsideRole {
+                role: AlgorithmRole::Key(KeyRole::Active),
+                algorithm: KeyAlgorithm::SlhDsaSha2_192s,
+            }),
+        ),
+        row(
+            "next-set-algorithm-outside-role",
+            edited(f, |p| {
+                p.continuation = Some(Continuation::FixesCommitment(commitment));
+            })?,
+            Expect::Content(ContentDefect::AlgorithmOutsideRole {
+                role: AlgorithmRole::NextSet,
+                algorithm: KeyAlgorithm::MlDsa87EcdsaP384Sha512,
+            }),
+        ),
+    ])
+}
+
 /// Rows whose key-entry or service-role discriminator no decoder accepts.
-fn decode_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
+/// Entry 1 is F1's `#active` entry, after the 44-byte root entry.
+fn decode_rows(f: &mut Fixture) -> Result<Vec<Row>, Error> {
     let mut rows = Vec::new();
     let body: [(&'static str, usize, DidDiscriminatorField); 4] = [
         ("A17", ENTRY_ALGORITHM, DidDiscriminatorField::KeyAlgorithm),
@@ -411,229 +588,189 @@ fn decode_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
         ("A19d", ENTRY_CONDITION, DidDiscriminatorField::Condition),
     ];
     for (name, at, field) in body {
-        let unit = patched_v41(ring, |wire| {
+        let unit = patched(f, |wire| {
             Wire::set(&mut wire.snapshot, entry_at(1, at), UNKNOWN_BYTE)
         })?;
-        let expect = match field {
-            DidDiscriminatorField::KeyAlgorithm => Expect::Body(|e| {
-                matches!(
-                    e,
-                    BodyError::UnknownDidDiscriminator {
-                        field: DidDiscriminatorField::KeyAlgorithm,
-                        ..
-                    }
-                )
-            }),
-            DidDiscriminatorField::CustodyType => Expect::Body(|e| {
-                matches!(
-                    e,
-                    BodyError::UnknownDidDiscriminator {
-                        field: DidDiscriminatorField::CustodyType,
-                        ..
-                    }
-                )
-            }),
-            DidDiscriminatorField::Role => Expect::Body(|e| {
-                matches!(
-                    e,
-                    BodyError::UnknownDidDiscriminator {
-                        field: DidDiscriminatorField::Role,
-                        ..
-                    }
-                )
-            }),
-            _ => Expect::Body(|e| {
-                matches!(
-                    e,
-                    BodyError::UnknownDidDiscriminator {
-                        field: DidDiscriminatorField::Condition,
-                        ..
-                    }
-                )
-            }),
-        };
-        rows.push(row(name, unit, expect));
+        rows.push(row(name, unit, Expect::UnknownDid(field)));
     }
-    let service = service_role_at(
-        vector(V41_PREIMAGE)?
-            .key_state
-            .as_ref()
-            .ok_or("no snapshot")?,
-    );
+    let service = service_role_at(&f.base.snapshot);
     rows.push(row(
         "A19e",
-        patched_v41(ring, |wire| {
+        patched(f, |wire| {
             Wire::set(&mut wire.snapshot, service, UNKNOWN_BYTE)
         })?,
-        Expect::Body(|e| {
-            matches!(
-                e,
-                BodyError::UnknownDidDiscriminator {
-                    field: DidDiscriminatorField::ServiceKeyRole,
-                    ..
-                }
-            )
-        }),
+        Expect::UnknownDid(DidDiscriminatorField::ServiceKeyRole),
     ));
     Ok(rows)
 }
 
-/// Rows whose continuation discriminator or list count no decoder accepts.
-fn count_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
-    let mut rows = Vec::new();
-    rows.push(row(
-        "A19f",
-        patched_v41(ring, |wire| Wire::set(&mut wire.continuation, 0, 0x02))?,
-        Expect::Body(|e| matches!(e, BodyError::UnknownContinuation { value: 0x02 })),
-    ));
-    rows.push(row(
-        "A5",
-        patched_v41(ring, |wire| {
-            let mut installed = list(17, 33)?;
-            installed.extend_from_slice(&1_u32.to_be_bytes());
-            wire.installed = installed;
-            Ok(())
-        })?,
-        Expect::Body(|e| {
-            matches!(
-                e,
-                BodyError::CountOverMax {
-                    list: BodyList::InstalledRootSet,
-                    count: 17,
-                    max: 16
-                }
-            )
-        }),
-    ));
-    rows.push(row(
-        "A6a",
-        patched_v41(ring, |wire| {
-            let mut continuation = vec![0x01];
-            continuation.extend(list(17, 34)?);
-            continuation.extend_from_slice(&1_u32.to_be_bytes());
-            wire.continuation = continuation;
-            Ok(())
-        })?,
-        Expect::Body(|e| {
-            matches!(
-                e,
-                BodyError::CountOverMax {
-                    list: BodyList::Commitments,
-                    count: 17,
-                    max: 16
-                }
-            )
-        }),
-    ));
-    Ok(rows)
+/// Rows whose continuation discriminator or list count no decoder accepts:
+/// field 9 over `MAX_ROOT_SET_SIZE` (9) and field 12 over
+/// `MAX_NEXT_SET_SIZE` (5).
+fn count_rows(f: &mut Fixture) -> Result<Vec<Row>, Error> {
+    Ok(vec![
+        row(
+            "A19f",
+            patched(f, |wire| Wire::set(&mut wire.continuation, 0, 0x02))?,
+            Expect::Content(ContentDefect::Body(BodyError::UnknownContinuation {
+                value: 0x02,
+            })),
+        ),
+        row(
+            "A5",
+            patched(f, |wire| {
+                let mut installed = list(10, 32)?;
+                installed.extend_from_slice(&1_u32.to_be_bytes());
+                wire.installed = installed;
+                Ok(())
+            })?,
+            Expect::Content(ContentDefect::Body(BodyError::CountOverMax {
+                list: BodyList::InstalledRootSet,
+                count: 10,
+                max: 9,
+            })),
+        ),
+        row(
+            "A6a",
+            patched(f, |wire| {
+                let mut continuation = vec![0x01];
+                continuation.extend(list(6, 34)?);
+                continuation.extend_from_slice(&1_u32.to_be_bytes());
+                wire.continuation = continuation;
+                Ok(())
+            })?,
+            Expect::Content(ContentDefect::Body(BodyError::CountOverMax {
+                list: BodyList::Commitments,
+                count: 6,
+                max: 5,
+            })),
+        ),
+    ])
 }
 
-/// Rows the header or the zero check refuses.
-fn header_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
+/// Rows whose field 7 fails step 4's algorithm-list checks, which step 3's
+/// second half applies at position zero.
+fn algorithm_list_rows(f: &mut Fixture) -> Result<Vec<Row>, Error> {
+    let root_role = SignerGroupRole::Root;
     Ok(vec![
         row(
             "A18a-short",
-            patched_v41(ring, |wire| {
-                wire.forms = 0_u32.to_be_bytes().to_vec();
+            patched(f, |wire| {
+                wire.algorithms = 0_u32.to_be_bytes().to_vec();
                 Ok(())
             })?,
-            Expect::Header(
-                |e| matches!(e, HeaderError::FormListLength(l) if l.indices == 1 && l.forms == 0),
-            ),
+            Expect::Header(HeaderError::AlgorithmListLength(AlgorithmListLength {
+                role: root_role,
+                indices: 1,
+                algorithms: 0,
+            })),
         ),
         row(
             "A18a-long",
-            patched_v41(ring, |wire| {
-                wire.forms = vec![0, 0, 0, 2, 1, 1];
+            patched(f, |wire| {
+                wire.algorithms = vec![0, 0, 0, 2, 0x01, 0x01];
                 Ok(())
             })?,
-            Expect::Header(
-                |e| matches!(e, HeaderError::FormListLength(l) if l.indices == 1 && l.forms == 2),
-            ),
+            Expect::Header(HeaderError::AlgorithmListLength(AlgorithmListLength {
+                role: root_role,
+                indices: 1,
+                algorithms: 2,
+            })),
         ),
         row(
             "A18b",
-            patched_v41(ring, |wire| Wire::set(&mut wire.forms, 4, 0x03))?,
-            Expect::Header(|e| {
-                matches!(
-                    e,
-                    HeaderError::UnknownDiscriminator {
-                        field: HeaderDiscriminator::SignatureForm,
-                        value: 0x03
-                    }
-                )
+            patched(f, |wire| Wire::set(&mut wire.algorithms, 4, UNKNOWN_BYTE))?,
+            Expect::Header(HeaderError::UnknownDiscriminator {
+                field: HeaderDiscriminator::SignatureAlgorithm,
+                value: UNKNOWN_BYTE,
             }),
         ),
         row(
-            "A19a",
-            patched_v41(ring, |wire| {
-                Wire::set(&mut wire.head, STANDING_ROOT_AT, 0x03)
+            "A18c",
+            edited(f, |p| {
+                p.signer_groups = vec![SignerGroup {
+                    indices: vec![0],
+                    algorithms: vec![SigningAlgorithm::SlhDsaSha2_192s],
+                }];
             })?,
-            Expect::Header(|e| {
-                matches!(
-                    e,
-                    HeaderError::UnknownDiscriminator {
-                        field: HeaderDiscriminator::StandingRoot,
-                        value: 0x03
-                    }
-                )
+            Expect::Header(HeaderError::AlgorithmNotAdmitted(AlgorithmNotAdmitted {
+                role: root_role,
+                position: 0,
+                algorithm: SigningAlgorithm::SlhDsaSha2_192s,
+            })),
+        ),
+    ])
+}
+
+/// Rows the header or the zero check refuses.
+fn header_rows(f: &mut Fixture) -> Result<Vec<Row>, Error> {
+    let later = later_event(f)?;
+    let too_long = edited(f, |p| {
+        p.seals = (0..8_000_u32)
+            .map(|n| sha256(&[b"pr3-seal", &n.to_be_bytes()]))
+            .collect();
+    })?;
+    let encoded_len = u64::try_from(signed_of(&too_long)?.len() + COMPOSITE_SIGNATURE_LEN)?;
+    Ok(vec![
+        row(
+            "A19a",
+            patched(f, |wire| Wire::set(&mut wire.head, STANDING_ROOT_AT, 0x03))?,
+            Expect::Header(HeaderError::UnknownDiscriminator {
+                field: HeaderDiscriminator::StandingRoot,
+                value: 0x03,
             }),
         ),
         row(
             "A19",
-            patched_v41(ring, |wire| Wire::set(&mut wire.head, KIND_AT, 0x05))?,
+            patched(f, |wire| Wire::set(&mut wire.head, KIND_AT, 0x05))?,
             Expect::ZeroCheck(InceptionHeaderDefect::NotInception { value: 0x05 }),
         ),
         row(
             "A41a",
-            signed_v41(ring, |p| p.identifier = Identifier::from_bytes([0x01; 32]))?,
+            edited(f, |p| p.identifier = Identifier::from_bytes([0x01; 32]))?,
             Expect::ZeroCheck(InceptionHeaderDefect::NonzeroIdentifier),
         ),
         row(
             "A41b",
-            signed_v41(ring, |p| p.sequence = 1)?,
+            edited(f, |p| p.sequence = 1)?,
             Expect::ZeroCheck(InceptionHeaderDefect::NonzeroSequence),
         ),
         row(
             "A41c",
-            signed_v41(ring, |p| p.predecessor_digest = [0x01; 32])?,
+            edited(f, |p| p.predecessor_digest = [0x01; 32])?,
             Expect::ZeroCheck(InceptionHeaderDefect::NonzeroPredecessor),
         ),
         row(
             "A41d",
-            event_unit(V50_PREIMAGE, V50_SIGNATURE)?,
+            later,
             Expect::ZeroCheck(InceptionHeaderDefect::NotInception { value: 0x02 }),
         ),
         row(
             "A8",
-            signed_v41(ring, |p| {
-                p.seals = (0..2048_u32)
-                    .map(|n| {
-                        let mut seal = [0x33; 32];
-                        seal[..4].copy_from_slice(&n.to_be_bytes());
-                        seal
-                    })
-                    .collect();
-            })?,
-            Expect::Header(|e| matches!(e, HeaderError::EventTooLong { .. })),
+            too_long,
+            Expect::Header(HeaderError::EventTooLong { encoded_len }),
         ),
     ])
 }
 
 /// Rows holding a field an inception carries as its sentinel.
-fn sentinel_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
-    let mut rows = Vec::new();
-    let sentinels: [SentinelCase; 3] = [
+fn sentinel_rows(f: &mut Fixture) -> Result<Vec<Row>, Error> {
+    let revealed = f.ring.reveals(first_next(f)?)?;
+    let mut rows = vec![row(
+        "A48-Inception-8",
+        edited(f, |p| p.revealed_keys = revealed)?,
+        Expect::Content(ContentDefect::SentinelHeld { field: 8 }),
+    )];
+    let sentinels: [SentinelCase; 2] = [
         ("A48-Inception-5", 5, |p| {
             p.standing_root = Some(StandingRootDeclaration::CoSigns);
         }),
-        ("A48-Inception-8", 8, |p| p.revealed_keys = vec![[0x02; 33]]),
         ("A48-Inception-11", 11, |p| p.seals = vec![[0x22; 32]]),
     ];
     for (name, field, edit) in sentinels {
         rows.push(row(
             name,
-            signed_v41(ring, edit)?,
+            edited(f, edit)?,
             Expect::Content(ContentDefect::SentinelHeld { field }),
         ));
     }
@@ -642,20 +779,22 @@ fn sentinel_rows(ring: &Ring) -> Result<Vec<Row>, Error> {
 
 #[test]
 fn every_inception_defect_makes_the_identifier_invalid() -> TestResult {
-    let ring = Ring::new()?;
-    let builders: [Builder; 9] = [
+    let mut f = f1()?;
+    let builders: [Builder; 11] = [
         signer_rows,
         sentinel_rows,
         threshold_rows,
         mismatch_rows,
         snapshot_rows,
         snapshot_key_rows,
+        algorithm_rows,
         decode_rows,
         count_rows,
+        algorithm_list_rows,
         header_rows,
     ];
     for build in builders {
-        for row in build(&ring)? {
+        for row in build(&mut f)? {
             check(&row)?;
         }
     }
@@ -666,7 +805,8 @@ fn every_inception_defect_makes_the_identifier_invalid() -> TestResult {
 /// identifier through `inception_identifier`, and R3 reads its field 1.
 #[test]
 fn a_later_event_derives_no_inception_identifier() -> TestResult {
-    let unit = event_unit(V50_PREIMAGE, V50_SIGNATURE)?;
+    let mut f = f1()?;
+    let unit = later_event(&mut f)?;
     let fields = signed_of(&unit)?
         .strip_prefix(SEPARATOR)
         .ok_or("no separator")?;
@@ -675,11 +815,10 @@ fn a_later_event_derives_no_inception_identifier() -> TestResult {
     Ok(())
 }
 
-/// Every unit served for position zero is discarded: the verdict is
-/// `NoInception` with each discard.
-fn no_inception(units: &[&[u8]]) -> Result<Vec<scp_kel::Discarded>, Error> {
-    let EntryValidation { verdict, discarded } =
-        validate_entry(&identifier(V41_IDENTIFIER)?, units);
+/// Every unit served for position zero of F1's identifier is discarded:
+/// the verdict is `NoInception` with each discard.
+fn no_inception(f: &Fixture, units: &[&[u8]]) -> Result<Vec<Discarded>, Error> {
+    let EntryValidation { verdict, discarded } = validate_entry(&f.base.identifier, units);
     if verdict == EntryVerdict::NoInception {
         Ok(discarded)
     } else {
@@ -687,8 +826,8 @@ fn no_inception(units: &[&[u8]]) -> Result<Vec<scp_kel::Discarded>, Error> {
     }
 }
 
-fn v41_unit() -> Result<Vec<u8>, Error> {
-    Ok(v41()?.units.first().ok_or("no V41 unit")?.clone())
+fn inception_unit(f: &Fixture) -> Result<Vec<u8>, Error> {
+    Ok(f.base.units.first().ok_or("no F1 unit")?.clone())
 }
 
 /// What one discard of the first served unit carries.
@@ -701,7 +840,7 @@ struct Single {
 }
 
 /// One discard, of the first served unit.
-fn assert_single(discarded: &[scp_kel::Discarded], expected: &Single) -> TestResult {
+fn assert_single(discarded: &[Discarded], expected: &Single) -> TestResult {
     let [discard] = discarded else {
         return Err(format!("discards {discarded:?}").into());
     };
@@ -716,11 +855,12 @@ fn assert_single(discarded: &[scp_kel::Discarded], expected: &Single) -> TestRes
 /// C1: a flipped preimage byte recomputes to another identifier.
 #[test]
 fn an_inception_that_recomputes_elsewhere_is_discarded() -> TestResult {
-    let unit = v41_unit()?;
+    let f = f1()?;
+    let unit = inception_unit(&f)?;
     let last = signature_field_at(&unit)? - 1;
     let flipped = flip(&unit, last)?;
     assert_single(
-        &no_inception(&[&flipped])?,
+        &no_inception(&f, &[&flipped])?,
         &Single {
             stage: CheckStep::InceptionBinding,
             class: FailureClass::ProvesNothing,
@@ -730,19 +870,47 @@ fn an_inception_that_recomputes_elsewhere_is_discarded() -> TestResult {
     )
 }
 
-/// C3 at position zero: a flipped signature byte fails 7b, with Vector
-/// 41's digest.
+/// C3 at position zero: a flipped signature byte fails 7b, with the
+/// inception's digest.
 #[test]
 fn an_inception_whose_signature_fails_is_discarded_with_its_digest() -> TestResult {
-    let unit = v41_unit()?;
+    let f = f1()?;
+    let unit = inception_unit(&f)?;
     let flipped = flip(&unit, signature_field_at(&unit)? + 10)?;
     assert_single(
-        &no_inception(&[&flipped])?,
+        &no_inception(&f, &[&flipped])?,
         &Single {
             stage: CheckStep::VerifiedCount,
             class: FailureClass::CopyDamage,
             read_for: Some(0),
-            digest: Some(v41_digest()?),
+            digest: Some(f.base.head),
+        },
+    )
+}
+
+/// A root signature made under the `#active` key's context, not the root
+/// context its key-event context names (§9.7.4.2, the indexed signature),
+/// verifies against no key of the root set. Sub-check 7b reads the
+/// signature field, so the inception is discarded as copy damage and the
+/// identifier is not invalid.
+#[test]
+fn an_inception_signed_under_the_active_context_is_discarded() -> TestResult {
+    let f = f1()?;
+    let fields = Wire::of(&base(&f)?).fields();
+    let signed = signed(&fields);
+    let signature = f
+        .ring
+        .get(&root(&f)?)?
+        .sign_under(&signed, SignatureContext::Active)?;
+    let unit = unit_of(&signed, signature.as_bytes())?;
+    assert_eq!(identifier_of(&signed), f.base.identifier);
+    assert_single(
+        &no_inception(&f, &[&unit])?,
+        &Single {
+            stage: CheckStep::VerifiedCount,
+            class: FailureClass::CopyDamage,
+            read_for: Some(0),
+            digest: Some(f.base.head),
         },
     )
 }
@@ -752,9 +920,10 @@ fn an_inception_whose_signature_fails_is_discarded_with_its_digest() -> TestResu
 /// walk.
 #[test]
 fn bytes_no_unit_frames_are_discarded() -> TestResult {
-    let unit = v41_unit()?;
-    let (chain, discarded) = valid(&identifier(V41_IDENTIFIER)?, &[&unit, &[0x00]])?;
-    assert_eq!(chain.head_digest(), v41_digest()?);
+    let f = f1()?;
+    let unit = inception_unit(&f)?;
+    let (chain, discarded) = valid(&f.base.identifier, &[&unit, &[0x00]])?;
+    assert_eq!(chain.head_digest(), f.base.head);
     let [discard] = discarded.as_slice() else {
         return Err(format!("discards {discarded:?}").into());
     };
@@ -772,7 +941,7 @@ fn bytes_no_unit_frames_are_discarded() -> TestResult {
     let mut appended = unit;
     appended.push(0x00);
     assert_single(
-        &no_inception(&[&appended])?,
+        &no_inception(&f, &[&appended])?,
         &Single {
             stage: CheckStep::Walk,
             class: FailureClass::CopyDamage,
@@ -785,10 +954,11 @@ fn bytes_no_unit_frames_are_discarded() -> TestResult {
 /// C10: a flipped separator byte; C12: a length prefix past the unit.
 #[test]
 fn unframed_and_unseparated_inceptions_are_discarded() -> TestResult {
-    let unit = v41_unit()?;
+    let f = f1()?;
+    let unit = inception_unit(&f)?;
     let unseparated = flip(&unit, 4)?;
     assert_single(
-        &no_inception(&[&unseparated])?,
+        &no_inception(&f, &[&unseparated])?,
         &Single {
             stage: CheckStep::Separator,
             class: FailureClass::Illegal,
@@ -803,11 +973,14 @@ fn unframed_and_unseparated_inceptions_are_discarded() -> TestResult {
         other => return Err(format!("C10: {other:?}").into()),
     }
 
+    // A length prefix that claims every byte of the unit, so the preimage
+    // it frames runs past the unit's end whatever the signature bytes hold.
     let mut unframed = unit;
+    let past_end = u32::try_from(unframed.len())?;
     let prefix = unframed.first_chunk_mut::<4>().ok_or("no prefix")?;
-    *prefix = (u32::from_be_bytes(*prefix) + 1000).to_be_bytes();
+    *prefix = past_end.to_be_bytes();
     assert_single(
-        &no_inception(&[&unframed])?,
+        &no_inception(&f, &[&unframed])?,
         &Single {
             stage: CheckStep::Unit,
             class: FailureClass::ProvesNothing,
@@ -817,75 +990,99 @@ fn unframed_and_unseparated_inceptions_are_discarded() -> TestResult {
     )
 }
 
-/// R2 accepts Vector 41 unsigned, and the signature field of 64 zero bytes
-/// is no part of the candidate.
+/// R2 accepts F1's inception unsigned: the candidate is the signed
+/// preimage alone, and no signature is part of it.
 #[test]
-fn vector_41_passes_validate_inception() -> TestResult {
-    let unit = v41_unit()?;
+fn an_inception_passes_validate_inception() -> TestResult {
+    let f = f1()?;
+    let unit = inception_unit(&f)?;
     let change = validate_inception(signed_of(&unit)?).map_err(|refusal| format!("{refusal:?}"))?;
     assert_eq!(change.preimage(), signed_of(&unit)?);
+    assert_eq!(change.digest(), f.base.head);
     Ok(())
 }
 
-/// Vector 41 with `extra` more commitments and `seals` key-event seals, as
-/// an unsigned-check unit signed by its root.
-fn v41_padded(ring: &Ring, extra: usize, seals: usize) -> Result<Vec<u8>, Error> {
-    signed_v41(ring, |p| {
-        if let Some(Continuation::FixesCommitment(commitment)) = p.continuation.as_mut() {
-            for n in 0..extra {
-                let mut entry = scp_did::CommitmentEntry {
-                    commitment: [0x40; 32],
-                    custody_type: CustodyType::Passkey,
-                    key_algorithm: scp_did::KeyAlgorithm::EcdsaP256Sha256,
-                };
-                entry.commitment[..8].copy_from_slice(&(n as u64).to_be_bytes());
-                commitment.commitments.push(entry);
-            }
-        }
-        p.seals = (0..seals)
-            .map(|n| {
-                let mut seal = [0x33; 32];
-                seal[..8].copy_from_slice(&(n as u64).to_be_bytes());
-                seal
-            })
-            .collect();
-    })
+/// F1's inception padded: a `Host` entry where `host_key` names one,
+/// `extra` more commitments, `devices` `Device` entries, and `seals`
+/// key-event seals.
+fn padded(
+    f: &Fixture,
+    host_key: Option<[u8; 32]>,
+    extra: usize,
+    devices: usize,
+    seals: usize,
+) -> Result<EventPreimage, Error> {
+    let mut snapshot = f.base.snapshot.clone();
+    if let Some(key_id) = host_key {
+        snapshot.keys.push(host(
+            key_id,
+            sha256(&[b"pad-host-wrap"]),
+            KeyCondition::Current,
+        ));
+    }
+    for n in 0..devices {
+        snapshot.keys.push(device(
+            sha256(&[b"pad-device", &n.to_be_bytes()]),
+            KeyCondition::Current,
+        ));
+    }
+    let mut commitments = f1_commitments(f)?;
+    commitments.extend((0..extra).map(|n| sha256(&[b"pad-commitment", &n.to_be_bytes()])));
+    let mut preimage = over(&f.ring, snapshot, &[0], committing(&commitments, 1))?;
+    preimage.seals = (0..seals)
+        .map(|n| sha256(&[b"pad-seal", &n.to_be_bytes()]))
+        .collect();
+    Ok(preimage)
 }
 
-/// Criterion 8 at position zero: an inception whose encoded length, its
-/// signed preimage plus the one raw root signature, is exactly
-/// `MAX_EVENT_BYTES` passes step 4's length check, and one seal more fails
-/// it with the encoded length. An inception carries field 11 as its
-/// sentinel, so seals are the one list that fills it to the bound, and the
-/// unit at the bound fails step 3's second half at that sentinel instead.
+/// The encoded length of an inception whose root group names one index:
+/// its signed preimage, separator included, plus one composite signature
+/// (§9.18.17 `MAX_EVENT_BYTES`).
+fn encoded_len(preimage: &EventPreimage) -> usize {
+    SEPARATOR.len() + Wire::of(preimage).fields().len() + COMPOSITE_SIGNATURE_LEN
+}
+
+/// Criterion 8 at position zero: an inception whose encoded length is
+/// exactly `MAX_EVENT_BYTES` passes step 4's length check, and one seal
+/// more fails it with the encoded length. Seals are 32 bytes. A host entry
+/// with its field 13 key adds 2,765 bytes, a commitment 34 and a `Device`
+/// entry 44, so one choice of the three leaves a whole number of seals to
+/// the bound. An inception carries field 11 as its sentinel, so the unit
+/// at the bound fails step 3's second half at that sentinel instead.
 #[test]
 fn an_inception_at_max_event_bytes_passes_the_length_check() -> TestResult {
-    let ring = Ring::new()?;
-    // Commitments are 34 bytes and seals 32, so some count of extra
-    // commitments leaves room for a whole number of seals.
+    let mut f = f1()?;
+    let pad_host = f.ring.composite("pad-host")?;
     let mut found = None;
-    for extra in 0..15 {
-        let empty = v41_padded(&ring, extra, 0)?;
-        let encoded = signed_of(&empty)?.len() + 64;
-        let room = 65_536 - encoded;
-        if room.is_multiple_of(32) {
-            found = Some((extra, room / 32));
-            break;
+    'search: for host_key in [None, Some(pad_host)] {
+        for extra in 0..2 {
+            for devices in 0..8 {
+                let len = encoded_len(&padded(&f, host_key, extra, devices, 0)?);
+                if let Some(room) = MAX_EVENT_BYTES.checked_sub(len)
+                    && room.is_multiple_of(32)
+                {
+                    found = Some((host_key, extra, devices, room / 32));
+                    break 'search;
+                }
+            }
         }
     }
-    let (extra, seals) = found.ok_or("no commitment count aligns the seals")?;
-    let at_bound = v41_padded(&ring, extra, seals)?;
-    assert_eq!(signed_of(&at_bound)?.len() + 64, 65_536);
-    let over = v41_padded(&ring, extra, seals + 1)?;
+    let (host_key, extra, devices, seals) = found.ok_or("no padding aligns the seals")?;
+    let at_bound = sign_inception(&f.ring, &padded(&f, host_key, extra, devices, seals)?)?;
+    assert_eq!(
+        signed_of(&at_bound)?.len() + COMPOSITE_SIGNATURE_LEN,
+        MAX_EVENT_BYTES
+    );
+    let over_bound = sign_inception(&f.ring, &padded(&f, host_key, extra, devices, seals + 1)?)?;
     for (unit, expected) in [
         (
             at_bound,
             InceptionDefect::Content(ContentDefect::SentinelHeld { field: 11 }),
         ),
         (
-            over,
+            over_bound,
             InceptionDefect::Header(HeaderError::EventTooLong {
-                encoded_len: 65_568,
+                encoded_len: u64::try_from(MAX_EVENT_BYTES + 32)?,
             }),
         ),
     ] {

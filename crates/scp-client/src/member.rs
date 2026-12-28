@@ -18,7 +18,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use scp_clock::Clock;
-use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite;
+use scp_crypto::key_id::SigningPublicKey;
+use scp_crypto::signature_field::ScpSignature;
 use scp_crypto::signer::SignError;
 use scp_did::{EntryRole, Identifier, KeyCondition};
 use scp_kel::ResolvedState;
@@ -28,6 +31,7 @@ use scp_protocol::context::genesis::{OperatorSet, VerifiedGenesis};
 use scp_protocol::context::host_assignment::AssignmentList;
 use scp_protocol::context::join_key::JoinKey;
 use scp_protocol::context::submission::ItemBuf;
+use scp_protocol::crypto::canonical::SignedPreimage;
 
 use crate::crypto_state::ContextCryptoState;
 use crate::error::ClientError;
@@ -176,17 +180,18 @@ impl Kept {
     }
 }
 
-/// A signature of the member under the key its anchor names, with that
-/// anchor (`09-security-model.md` §9.7.4.2 R10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A composite signature of the member under the key its anchor names,
+/// with that anchor (`09-security-model.md` §9.7.4.2 R10, §9.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnchoredSignature {
     /// The identifier, `key_state_head` and key the signature is under.
     pub anchor: SigningAnchor,
-    /// The digest the caller built from `anchor`, which the signature
-    /// covers.
-    pub digest: [u8; 32],
-    /// The signature over `digest`.
-    pub signature: [u8; 64],
+    /// The §9.5.1 preimage the caller built from `anchor`, which the
+    /// signature covers whole.
+    pub preimage: SignedPreimage,
+    /// The composite signature over `preimage` under the `#active`
+    /// signature context (§9.5).
+    pub signature: ScpSignature,
 }
 
 /// Why a member-client operation failed.
@@ -203,14 +208,11 @@ pub enum MemberError {
     /// event at that head (`09-security-model.md` §9.7.4.2 R10).
     #[error("the signing anchor's key is not Current #active at its head")]
     AnchorNotCurrent,
-    /// The signing anchor's key is no P-256 point.
-    #[error("the signing anchor's key is no P-256 point")]
-    AnchorKey,
     /// The member signer refused to sign.
     #[error("member signer: {0}")]
     Sign(#[from] SignError),
     /// The member signer returned a signature that does not verify under
-    /// the anchor's key over the digest.
+    /// the anchor's key over the preimage.
     #[error("the member signer's signature does not verify under the anchor's key")]
     SignatureMismatch,
     /// The resolved-state source returned no key state.
@@ -271,21 +273,22 @@ impl MemberClient {
     }
 
     /// Signs a log-anchored artifact of the member (`09-security-model.md`
-    /// §9.7.4.2 R10). It reads the member's signing anchor once, and
-    /// `digest_of` builds the artifact's digest from that anchor, so the
+    /// §9.7.4.2 R10) with the composite signature of §9.5. It reads the
+    /// member's signing anchor once, and `preimage_of` builds the
+    /// artifact's §9.5.1 preimage from that anchor, so the
     /// `key_state_head` the artifact names and the key it is signed under
     /// come from one read. The anchor must name the member's identifier and
     /// a key the member's resolved key state lists `Current` in the
-    /// `#active` role at that `key_state_head`, and the signature is checked
-    /// under that key before it is returned, so no signature under another
-    /// key leaves the member client.
+    /// `#active` role at that `key_state_head`. The signature is checked
+    /// under the key that key state lists, in the `#active` signature
+    /// context, before it is returned, so no signature under another key
+    /// leaves the member client.
     ///
     /// # Errors
     ///
     /// [`MemberError::Anchor`] when the source names no anchor,
     /// [`MemberError::AnchorOtherIdentifier`] for an anchor of another
-    /// identifier, [`MemberError::AnchorKey`] for an anchor key that is no
-    /// P-256 point, [`MemberError::Resolve`] or
+    /// identifier, [`MemberError::Resolve`] or
     /// [`MemberError::OtherIdentifier`] when the member's key state cannot
     /// be read, [`MemberError::AnchorNotCurrent`] for a key its key state
     /// does not list `Current` in the `#active` role at the anchor's head,
@@ -294,14 +297,12 @@ impl MemberClient {
     /// verify under the anchor's key.
     pub async fn sign_anchored(
         &self,
-        digest_of: impl FnOnce(&SigningAnchor) -> [u8; 32],
+        preimage_of: impl FnOnce(&SigningAnchor) -> SignedPreimage,
     ) -> Result<AnchoredSignature, MemberError> {
         let anchor = self.anchor.signing_anchor().await?;
         if anchor.identifier != self.identifier {
             return Err(MemberError::AnchorOtherIdentifier);
         }
-        let key =
-            P256PublicKey::from_sec1(&anchor.signing_key).map_err(|_| MemberError::AnchorKey)?;
         let own = self.resolved_state.resolved_state(&self.identifier).await?;
         if own.identifier() != &self.identifier {
             return Err(MemberError::OtherIdentifier);
@@ -309,22 +310,35 @@ impl MemberClient {
         let at_head = own
             .key_state_at(&anchor.key_state_head)
             .map_err(|_| MemberError::AnchorNotCurrent)?;
-        if !at_head.keys.iter().any(|entry| {
-            entry.key == anchor.signing_key
-                && entry.role == EntryRole::Active
-                && entry.condition == KeyCondition::Current
-        }) {
-            return Err(MemberError::AnchorNotCurrent);
-        }
-        let digest = digest_of(&anchor);
-        // Stub — see PQ-014: main's P-256 form, which PQ-014 moves to the
-        // composite signature of `09-security-model.md` §9.5.
-        let signature = self.signer.sign(&anchor.signing_key, &digest).await?;
-        verify_prehash_strict(&key, &digest, &signature)
-            .map_err(|_| MemberError::SignatureMismatch)?;
+        // The key comes from the member's key state at the anchor's head,
+        // never from the anchor: the anchor only selects it.
+        let key = at_head
+            .keys
+            .iter()
+            .filter(|entry| {
+                entry.role == EntryRole::Active && entry.condition == KeyCondition::Current
+            })
+            .find_map(|entry| match &entry.public_key {
+                Some(SigningPublicKey::MlDsa87EcdsaP384Sha512(listed))
+                    if *listed == anchor.signing_key =>
+                {
+                    Some(listed)
+                }
+                _ => None,
+            })
+            .ok_or(MemberError::AnchorNotCurrent)?;
+        let preimage = preimage_of(&anchor);
+        let signature = self.signer.sign(key, &preimage).await?;
+        composite::verify(
+            key,
+            preimage.as_bytes(),
+            SignatureContext::Active,
+            signature.signature(),
+        )
+        .map_err(|_| MemberError::SignatureMismatch)?;
         Ok(AnchoredSignature {
             anchor,
-            digest,
+            preimage,
             signature,
         })
     }

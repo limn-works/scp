@@ -1,16 +1,12 @@
 //! Host assignment tests (`05-contexts.md` §5.16.5 "Host assignment").
 
 use crate::crypto::anchored_key::FreshState;
-use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::KeyCondition;
 use std::time::SystemTime;
 
 use super::*;
-use crate::context::test_fixtures::{
-    VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_ADMIN_DIGEST, VECTOR_111_MEMBER_ASSIGNMENT,
-    VECTOR_111_MEMBER_DIGEST, high_s, vector_101_genesis_hash,
-};
-use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
+use crate::context::test_fixtures::{sign_active, unchecked_signature, vector_101_genesis_hash};
+use crate::test_kel::{Identity, TestResult, incept, key_id, wrap_key_id};
 use scp_kel::ResolvedState;
 
 /// The `genesis_hash` of the context the assignments below are for.
@@ -36,7 +32,7 @@ fn operator() -> TestResult<Identity> {
 }
 
 /// An assignment for `id`'s operator naming the pair `host` at `head`,
-/// signed by `key(signer)`.
+/// signed by `key(signer)` over its preimage in the context `GENESIS`.
 fn signed(
     id: &Identity,
     signer: u8,
@@ -47,13 +43,12 @@ fn signed(
     let mut assignment = HostAssignment {
         operator: id.identifier,
         assign_seq,
-        host_key: host_point(host.0),
-        host_wrap_key: host_point(host.1),
+        host_key_id: key_id(host.0)?,
+        host_wrap_key_id: wrap_key_id(host.1)?,
         key_state_head: head,
-        signature: [0; 64],
+        signature: unchecked_signature()?,
     };
-    assignment.signature =
-        sign_prehash_rfc6979(&key(signer), &assignment.assignment_digest(&GENESIS))?;
+    assignment.signature = sign_active(signer, &assignment.signed_preimage(&GENESIS))?;
     Ok(assignment)
 }
 
@@ -62,107 +57,71 @@ fn at_head(id: &Identity, assign_seq: u64, host: (u8, u8)) -> TestResult<HostAss
     signed(id, ACTIVE, id.head, assign_seq, host)
 }
 
-/// Decodes a printed assignment, checks it re-encodes to its bytes, and
-/// checks its digest in Vector 101's context.
-fn matches_vector(assignment_hex: &str, digest_hex: &str) -> TestResult {
-    let bytes = hex::decode(assignment_hex)?;
-    assert_eq!(bytes.len(), HOST_ASSIGNMENT_LEN);
-    let assignment = HostAssignment::decode(&bytes)?;
-    assert_eq!(assignment.assign_seq, 0);
-    assert_eq!(assignment.encode().as_slice(), bytes.as_slice());
-    assert_eq!(
-        hex::encode(assignment.assignment_digest(&vector_101_genesis_hash()?)),
-        digest_hex
-    );
-    Ok(())
-}
-
-/// Spec 25 Vector 111, the member operator's assignment.
+/// PQ-015: an assignment encodes in 4,868 bytes, `operator ‖
+/// BE64(assign_seq) ‖ host_key_id ‖ host_wrap_key_id ‖ key_state_head ‖
+/// signature (4,732)`, decodes to itself, and the decoder refuses every
+/// other length before it reads a field.
 ///
-/// Mutants (each run, then restored): `host_wrap_key` and `host_key`
-/// swapped in the digest; `assign_seq` little-endian in the digest.
+/// Mutant (run, then restored): the length check deleted, so a short
+/// input fails inside the signature field instead.
 #[test]
-fn assignment_matches_vector_111_member() -> TestResult {
-    matches_vector(VECTOR_111_MEMBER_ASSIGNMENT, VECTOR_111_MEMBER_DIGEST)
-}
-
-/// Spec 25 Vector 111, the admin operator's assignment.
-#[test]
-fn assignment_matches_vector_111_admin() -> TestResult {
-    matches_vector(VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_ADMIN_DIGEST)
-}
-
-/// Every length but 202 is refused, and each key field that is no P-256
-/// point is named.
-#[test]
-fn assignment_decode_rejects_each_length_and_non_point() -> TestResult {
-    let bytes = hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?;
-    for len in [0, 1, HOST_ASSIGNMENT_LEN - 1] {
+fn assignment_encodes_in_4868_bytes_and_refuses_other_lengths() -> TestResult {
+    let assignment = at_head(&operator()?, 0, HOST_A)?;
+    let bytes = assignment.encode();
+    assert_eq!(HOST_ASSIGNMENT_LEN, 4868);
+    assert_eq!(bytes.len(), HOST_ASSIGNMENT_LEN);
+    assert_eq!(&bytes[40..72], &key_id(HOST_A.0)?);
+    assert_eq!(&bytes[72..104], &wrap_key_id(HOST_A.1)?);
+    assert_eq!(&bytes[136..], assignment.signature.as_bytes().as_slice());
+    assert_eq!(HostAssignment::decode(&bytes)?, assignment);
+    for len in [0, 1, 202, HOST_ASSIGNMENT_LEN - 1] {
         assert_eq!(
             HostAssignment::decode(&bytes[..len]),
             Err(HostAssignmentError::Length(len))
         );
     }
-    let mut long = bytes.clone();
+    let mut long = bytes;
     long.push(0);
     assert_eq!(
         HostAssignment::decode(&long),
         Err(HostAssignmentError::Length(HOST_ASSIGNMENT_LEN + 1))
     );
-    for (offset, field) in [
-        (40, AssignmentKeyField::HostKey),
-        (73, AssignmentKeyField::HostWrapKey),
-    ] {
-        let mut no_point = bytes.clone();
-        no_point[offset] = 0x05;
-        assert_eq!(
-            HostAssignment::decode(&no_point),
-            Err(HostAssignmentError::NotAPoint(field))
-        );
-    }
     Ok(())
 }
 
-/// `CompressedPoint::new` refuses 33 zero bytes (SEC1 tag 0x00 at length
-/// 33 is no encoding) and an even-tagged x of 1, for which x^3 - 3x + b is
-/// no square mod p, so no point has it; it accepts the even-tagged x of 5,
-/// which is on the curve, and the conversion from a key gives that key's
-/// SEC1 bytes.
-///
-/// Mutant (run, then restored): `new` skips the `from_sec1` check.
+/// A signature field whose `len` exceeds 4,730 is refused as a field, not
+/// read as a signature (`09-security-model.md` §9.5 "The signature
+/// field").
 #[test]
-fn compressed_point_refuses_bytes_off_the_curve() -> TestResult {
-    let x = |x: u8| {
-        let mut bytes = [0u8; 33];
-        bytes[0] = 0x02;
-        bytes[32] = x;
-        bytes
-    };
-    assert_eq!(CompressedPoint::new([0; 33]), Err(NotACompressedPoint));
-    assert_eq!(CompressedPoint::new(x(1)), Err(NotACompressedPoint));
-    assert_eq!(CompressedPoint::new(x(5))?.as_bytes(), &x(5));
-    assert_eq!(CompressedPoint::new(point(7))?, host_point(7));
-    assert_eq!(host_point(7).as_bytes(), &point(7));
+fn assignment_decode_refuses_a_malformed_signature_field() -> TestResult {
+    let mut bytes = at_head(&operator()?, 0, HOST_A)?.encode();
+    bytes[136..138].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert!(matches!(
+        HostAssignment::decode(&bytes),
+        Err(HostAssignmentError::SignatureField(_))
+    ));
     Ok(())
 }
 
-/// `assignment_digest` writes `assign_seq` big-endian between `operator`
-/// and `host_key`: the preimage here is spelled out byte by byte.
+/// The signed preimage is `"SCP-CONTEXT-HOST-ASSIGN-V1:" ‖ genesis_hash ‖
+/// operator ‖ BE64(assign_seq) ‖ host_key_id ‖ host_wrap_key_id ‖
+/// key_state_head`, spelled out byte by byte, and `assignment_digest` is
+/// its SHA-256.
 ///
-/// Mutant (run, then restored): `assign_seq` little-endian in the digest,
-/// which Vector 111's `assign_seq` of 0 cannot show.
+/// Mutant (run, then restored): `assign_seq` little-endian in the preimage.
 #[test]
-fn assignment_digest_writes_assign_seq_big_endian() -> TestResult {
-    let mut assignment = HostAssignment::decode(&hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?)?;
+fn assignment_preimage_writes_assign_seq_big_endian() -> TestResult {
+    let mut assignment = at_head(&operator()?, 0, HOST_A)?;
     assignment.assign_seq = 0x0102_0304_0506_0708;
     let genesis_hash = vector_101_genesis_hash()?;
     let mut preimage = b"SCP-CONTEXT-HOST-ASSIGN-V1:".to_vec();
     preimage.extend_from_slice(&genesis_hash);
     preimage.extend_from_slice(assignment.operator.as_bytes());
     preimage.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-    preimage.extend_from_slice(assignment.host_key.as_bytes());
-    preimage.extend_from_slice(assignment.host_wrap_key.as_bytes());
+    preimage.extend_from_slice(&assignment.host_key_id);
+    preimage.extend_from_slice(&assignment.host_wrap_key_id);
     preimage.extend_from_slice(&assignment.key_state_head);
+    assert_eq!(assignment.signed_preimage(&genesis_hash), preimage);
     let expected: [u8; 32] = Sha256::digest(&preimage).into();
     assert_eq!(assignment.assignment_digest(&genesis_hash), expected);
     let encoded = assignment.encode();
@@ -185,8 +144,8 @@ fn assignment_rejected_after_active_rotation() -> TestResult {
         &FreshState::check(&id.resolved()?, SystemTime::now())?,
     )?;
     assert_eq!(accepted.order(), (1, 3));
-    assert_eq!(accepted.host_key(), &point(HOST_A.0));
-    assert_eq!(accepted.host_wrap_key(), &point(HOST_A.1));
+    assert_eq!(accepted.host_key_id(), &key_id(HOST_A.0)?);
+    assert_eq!(accepted.host_wrap_key_id(), &wrap_key_id(HOST_A.1)?);
     let rotated = id.rotate(ROTATED)?;
     assert_eq!(
         assignment.accept_current(
@@ -231,22 +190,23 @@ fn assignment_rejected_with_head_off_chain() -> TestResult {
     Ok(())
 }
 
-/// The `n − s` twin of a valid signature is refused under §9.5's low-S rule.
+/// A signature over another context's preimage is refused as a failed
+/// composite signature: the verifier reads the whole preimage, so the
+/// `genesis_hash` it binds is checked.
 ///
-/// Mutant (run, then restored): `verify_prehash_lenient` in place of the
-/// strict check.
+/// Mutant (run, then restored): `check_signature` returns `Ok` unread.
 #[test]
-fn assignment_rejected_high_s() -> TestResult {
+fn assignment_rejected_with_signature_over_other_preimage() -> TestResult {
     let id = operator()?;
     let mut assignment = at_head(&id, 0, HOST_A)?;
-    assignment.signature = high_s(&assignment.signature);
-    assert_eq!(
+    assignment.signature = sign_active(ACTIVE, &assignment.signed_preimage(&[0x6b; 32]))?;
+    assert!(matches!(
         assignment.accept_current(
             ReaderGenesis::Held(&genesis()),
             &FreshState::check(&id.resolved()?, SystemTime::now())?
         ),
-        Err(HostAssignmentError::Signature(P256Error::HighS))
-    );
+        Err(HostAssignmentError::Signature(_))
+    ));
     Ok(())
 }
 
@@ -348,7 +308,7 @@ fn permutations(items: &[VerifiedAssignment]) -> Vec<Vec<VerifiedAssignment>> {
         let mut rest = items.to_vec();
         rest.remove(i);
         for mut tail in permutations(&rest) {
-            tail.insert(0, *first);
+            tail.insert(0, first.clone());
             out.push(tail);
         }
     }
@@ -432,9 +392,12 @@ fn later_key_state_outranks_higher_assign_seq() -> TestResult {
     let held = [accept(&early, &second)?, accept(&late, &second)?];
     assert_eq!(held[0].order(), (1, 9));
     assert_eq!(held[1].order(), (2, 0));
-    assert_eq!(current(&held, &second)??.host_key(), &point(HOST_B.0));
-    let reversed = [held[1], held[0]];
-    assert_eq!(current(&reversed, &second)??.host_key(), &point(HOST_B.0));
+    assert_eq!(current(&held, &second)??.host_key_id(), &key_id(HOST_B.0)?);
+    let reversed = [held[1].clone(), held[0].clone()];
+    assert_eq!(
+        current(&reversed, &second)??.host_key_id(),
+        &key_id(HOST_B.0)?
+    );
     Ok(())
 }
 
@@ -447,8 +410,8 @@ fn equal_key_state_orders_by_assign_seq() -> TestResult {
         accept(&at_head(&id, 0, HOST_A)?, &id)?,
     ];
     let chosen = current(&held, &id)??;
-    assert_eq!(chosen.host_key(), &point(HOST_B.0));
-    assert_eq!(chosen.host_wrap_key(), &point(HOST_B.1));
+    assert_eq!(chosen.host_key_id(), &key_id(HOST_B.0)?);
+    assert_eq!(chosen.host_wrap_key_id(), &wrap_key_id(HOST_B.1)?);
     assert_eq!(chosen.operator(), &id.identifier);
     assert_eq!(chosen.assignment().assign_seq, 1);
     Ok(())
@@ -464,32 +427,32 @@ fn equal_order_different_host_key_is_equivocation() -> TestResult {
     let a = accept(&at_head(&id, 1, HOST_A)?, &id)?;
     let b = accept(&at_head(&id, 1, HOST_B)?, &id)?;
     assert_eq!(
-        current(&[a, b], &id)?,
+        current(&[a.clone(), b.clone()], &id)?,
         Err(NoCurrentAssignment::Equivocation(Box::new((a, b))))
     );
     Ok(())
 }
 
 /// Two assignments of one order are rivals when their `assignment_digest`
-/// values differ, whichever field differs: here only `host_wrap_key`. A
+/// values differ, whichever field differs: here only `host_wrap_key_id`. A
 /// log lists one wrap key per host key at one head, so no second such
 /// assignment passes `accept_current`; the pair is built as verified here
 /// to reach the rule in `current_assignment`.
 ///
-/// Mutant (run, then restored): a rival only on a `host_key` difference.
+/// Mutant (run, then restored): a rival only on a `host_key_id` difference.
 #[test]
 fn assignments_differing_only_in_host_wrap_key_are_rivals() -> TestResult {
     let id = operator()?;
     let a = accept(&at_head(&id, 1, HOST_A)?, &id)?;
     let b = VerifiedAssignment {
         assignment: HostAssignment {
-            host_wrap_key: host_point(HOST_B.1),
-            ..a.assignment
+            host_wrap_key_id: wrap_key_id(HOST_B.1)?,
+            ..a.assignment.clone()
         },
         ..a
     };
     assert_eq!(
-        current(&[a, b], &id)?,
+        current(&[a.clone(), b.clone()], &id)?,
         Err(NoCurrentAssignment::Equivocation(Box::new((a, b))))
     );
     Ok(())
@@ -504,19 +467,17 @@ fn assignments_differing_only_in_host_wrap_key_are_rivals() -> TestResult {
 fn assignment_signed_again_is_the_same_assignment() -> TestResult {
     let id = operator()?;
     let first = at_head(&id, 1, HOST_A)?;
+    // Composite signing is randomized (§9.5), so a second signature over
+    // the same preimage differs from the first.
     let again = HostAssignment {
-        signature: scp_crypto::p256::testing::sign_prehash_hedged(
-            &key(ACTIVE),
-            &first.assignment_digest(&GENESIS),
-            [0x5a; 32],
-        )?,
+        signature: sign_active(ACTIVE, &first.signed_preimage(&GENESIS))?,
         ..first
     };
     assert_ne!(first.signature, again.signature);
     assert!(first.is_same_assignment(&again, &GENESIS));
     let a = accept(&first, &id)?;
     let b = accept(&again, &id)?;
-    for held in [[a, b], [b, a]] {
+    for held in [[a.clone(), b.clone()], [b, a]] {
         let chosen = current_assignment(ReaderGenesis::Held(&genesis()), &held, &id.resolved()?)?;
         assert!(chosen.assignment().is_same_assignment(&first, &GENESIS));
     }
@@ -534,7 +495,11 @@ fn equivocation_leaves_no_current_assignment_despite_lower_valid() -> TestResult
     let lower = accept(&at_head(&id, 0, HOST_A)?, &id)?;
     let a = accept(&at_head(&id, 1, HOST_A)?, &id)?;
     let b = accept(&at_head(&id, 1, HOST_B)?, &id)?;
-    for held in [[lower, a, b], [a, b, lower], [a, lower, b]] {
+    for held in [
+        [lower.clone(), a.clone(), b.clone()],
+        [a.clone(), b.clone(), lower.clone()],
+        [a, lower, b],
+    ] {
         assert!(matches!(
             current(&held, &id)?,
             Err(NoCurrentAssignment::Equivocation(_))
@@ -554,7 +519,7 @@ fn higher_order_assignment_after_equivocation_is_current() -> TestResult {
     let a = accept(&at_head(&id, 1, HOST_A)?, &id)?;
     let b = accept(&at_head(&id, 1, HOST_B)?, &id)?;
     let higher = accept(&at_head(&id, 2, HOST_A)?, &id)?;
-    let chosen = current(&[a, higher, b], &id)??;
+    let chosen = current(&[a, higher.clone(), b], &id)??;
     assert_eq!(chosen.assignment(), higher.assignment());
     Ok(())
 }
@@ -636,8 +601,8 @@ fn pre_recovery_max_seq_loses_to_post_recovery() -> TestResult {
     let recovered = id.recover(0x51, None, 0x52)?;
     let after = accept(&at_head(&recovered, 0, HOST_B)?, &recovered)?;
     assert_eq!(
-        current(&[before, after], &recovered)??.host_key(),
-        &point(HOST_B.0)
+        current(&[before.clone(), after], &recovered)??.host_key_id(),
+        &key_id(HOST_B.0)?
     );
     assert_eq!(
         current(&[before], &recovered)?,
@@ -678,20 +643,18 @@ fn honest_pre_rotation_host_change_record_accepted_from_backlog() -> TestResult 
     let state = rotated.resolved()?;
     let anchored = assignment.verify_anchored(&genesis(), &state, SystemTime::now())?;
     assert_eq!(anchored.assignment(), &assignment);
-    assert_eq!(anchored.host_key(), &point(HOST_A.0));
-    assert_eq!(anchored.host_wrap_key(), &point(HOST_A.1));
+    assert_eq!(anchored.host_key_id(), &key_id(HOST_A.0)?);
+    assert_eq!(anchored.host_wrap_key_id(), &wrap_key_id(HOST_A.1)?);
     assert_eq!(
         void_cause(&assignment, &state)?,
         Some(VoidCause::ActiveKeyDropped { at: 2 })
     );
     let mut forged = assignment;
     forged.assign_seq = 1;
-    assert_eq!(
+    assert!(matches!(
         forged.verify_anchored(&genesis(), &state, SystemTime::now()),
-        Err(HostAssignmentError::Signature(
-            P256Error::VerificationFailed
-        ))
-    );
+        Err(HostAssignmentError::Signature(_))
+    ));
     Ok(())
 }
 
@@ -705,10 +668,13 @@ fn same_assignment_refused_as_current_after_rotation() -> TestResult {
     let id = operator()?;
     let assignment = at_head(&id, 0, HOST_A)?;
     let held = accept(&assignment, &id)?;
-    assert_eq!(current(&[held], &id)??.assignment(), &assignment);
+    assert_eq!(
+        current(std::slice::from_ref(&held), &id)??.assignment(),
+        &assignment
+    );
     let rotated = id.rotate(ROTATED)?;
     assert_eq!(
-        current(&[held], &rotated)?,
+        current(std::slice::from_ref(&held), &rotated)?,
         Err(NoCurrentAssignment::NoneValid)
     );
     let resigned = signed(
@@ -718,7 +684,7 @@ fn same_assignment_refused_as_current_after_rotation() -> TestResult {
         0,
         HOST_A,
     )?;
-    assert_eq!(resigned, assignment);
+    assert!(resigned.is_same_assignment(&assignment, &GENESIS));
     assert_eq!(
         void_cause(&assignment, &rotated.resolved()?)?,
         Some(VoidCause::ActiveKeyDropped { at: 2 })
@@ -748,14 +714,13 @@ fn current_assignment_refuses_mixed_contexts() -> TestResult {
     assert_eq!(here.genesis_hash(), &GENESIS);
     let other_genesis = [0x6b; 32];
     let mut elsewhere = at_head(&id, 1, HOST_A)?;
-    elsewhere.signature =
-        sign_prehash_rfc6979(&key(ACTIVE), &elsewhere.assignment_digest(&other_genesis))?;
+    elsewhere.signature = sign_active(ACTIVE, &elsewhere.signed_preimage(&other_genesis))?;
     let there = elsewhere.accept_current(
         ReaderGenesis::Held(&HeldGenesis::for_testing(other_genesis)),
         &FreshState::check(&id.resolved()?, SystemTime::now())?,
     )?;
     assert_eq!(
-        current(&[here, there], &id)?,
+        current(&[here.clone(), there], &id)?,
         Err(NoCurrentAssignment::ContextMismatch)
     );
     assert_eq!(current(&[here], &id)??.genesis_hash(), &GENESIS);
@@ -770,8 +735,7 @@ fn accepted_elsewhere(
     other_genesis: [u8; 32],
 ) -> TestResult<VerifiedAssignment> {
     let mut elsewhere = at_head(id, assign_seq, HOST_A)?;
-    elsewhere.signature =
-        sign_prehash_rfc6979(&key(ACTIVE), &elsewhere.assignment_digest(&other_genesis))?;
+    elsewhere.signature = sign_active(ACTIVE, &elsewhere.signed_preimage(&other_genesis))?;
     Ok(elsewhere.accept_current(
         ReaderGenesis::Held(&HeldGenesis::for_testing(other_genesis)),
         &FreshState::check(&id.resolved()?, SystemTime::now())?,
@@ -923,7 +887,21 @@ fn assignments(
     let values = result?;
     assert!(values.iter().all(|value| value.position() == position));
     assert!(values.iter().all(|value| *value.genesis_hash() == GENESIS));
-    Ok(values.iter().map(|value| *value.assignment()).collect())
+    Ok(values
+        .iter()
+        .map(|value| value.assignment().clone())
+        .collect())
+}
+
+/// Whether `got` and `want` name the same assignments in order, each pair
+/// equal in every signed field: composite signing is randomized (§9.5), so
+/// an assignment built twice carries two signatures.
+fn same_assignments(got: &[HostAssignment], want: &[HostAssignment]) -> bool {
+    got.len() == want.len()
+        && got
+            .iter()
+            .zip(want)
+            .all(|(got, want)| got.is_same_assignment(want, &GENESIS))
 }
 
 #[test]
@@ -957,9 +935,12 @@ fn host_change_position_carried_for_changer_prior_for_others() -> TestResult {
     let operators = in_force_operators()?;
     let start = start_record(&operators)?;
     let changed = assignment_of(&operators[0], 1, 1)?;
-    let change = ContextRecord::HostChange(changed);
+    let change = ContextRecord::HostChange(changed.clone());
     let got = assignments(in_force(&operators, &[(1, &start), (3, &change)], 3), 3)?;
-    assert_eq!(got, [changed, assignment_of(&operators[1], 0, 0)?]);
+    let ContextRecord::Start(list) = &start else {
+        return Err("not a start record".into());
+    };
+    assert_eq!(got, [changed, list.as_slice()[1].clone()]);
     Ok(())
 }
 
@@ -968,9 +949,12 @@ fn after_host_change_carried_for_changer() -> TestResult {
     let operators = in_force_operators()?;
     let start = start_record(&operators)?;
     let changed = assignment_of(&operators[0], 1, 1)?;
-    let change = ContextRecord::HostChange(changed);
+    let change = ContextRecord::HostChange(changed.clone());
     let got = assignments(in_force(&operators, &[(1, &start), (3, &change)], 5), 5)?;
-    assert_eq!(got, [changed, assignment_of(&operators[1], 0, 0)?]);
+    let ContextRecord::Start(list) = &start else {
+        return Err("not a start record".into());
+    };
+    assert_eq!(got, [changed, list.as_slice()[1].clone()]);
     Ok(())
 }
 
@@ -985,13 +969,10 @@ fn move_position_uses_prior_assignments() -> TestResult {
         assignment_of(&operators[1], 1, 1)?,
     ])?);
     let got = assignments(in_force(&operators, &[(1, &start), (4, &moved)], 4), 4)?;
-    assert_eq!(
-        got,
-        [
-            assignment_of(&operators[0], 0, 0)?,
-            assignment_of(&operators[1], 0, 0)?
-        ]
-    );
+    let ContextRecord::Start(list) = &start else {
+        return Err("not a start record".into());
+    };
+    assert_eq!(got, list.as_slice());
     Ok(())
 }
 
@@ -1033,10 +1014,13 @@ fn address_record_higher_assignment_not_returned() -> TestResult {
         ],
         state,
     )?;
-    assert_eq!(*current.assignment(), from_address_record);
+    assert_eq!(current.assignment(), &from_address_record);
     let got = assignments(in_force(&operators, &[(1, &start)], 6), 6)?;
-    assert_eq!(got[0], assignment_of(&operators[0], 0, 0)?);
-    assert_ne!(got[0], from_address_record);
+    assert!(same_assignments(
+        &got[..1],
+        &[assignment_of(&operators[0], 0, 0)?]
+    ));
+    assert!(!got[0].is_same_assignment(&from_address_record, &GENESIS));
     Ok(())
 }
 
@@ -1143,10 +1127,7 @@ fn move_not_ordered_above_refused() -> TestResult {
 fn assignment_of_other_context_refused() -> TestResult {
     let operators = in_force_operators()?;
     let mut foreign = assignment_of(&operators[0], 0, 0)?;
-    foreign.signature = sign_prehash_rfc6979(
-        &key(operators[0].active),
-        &foreign.assignment_digest(&[0x6b; 32]),
-    )?;
+    foreign.signature = sign_active(operators[0].active, &foreign.signed_preimage(&[0x6b; 32]))?;
     let start = ContextRecord::Start(AssignmentList::new(vec![
         foreign,
         assignment_of(&operators[1], 0, 0)?,
@@ -1289,7 +1270,7 @@ fn operator_set_hash_uses_assignments_in_force_not_latest() -> TestResult {
     let pre = RunningFields {
         genesis_hash: GENESIS,
         context_leaf_index: 0,
-        context_leaf_key: CompressedPoint::new(*at_3[0].host_key())?,
+        context_leaf_key: *at_3[0].host_key_id(),
         join_key_hash: [0x4a; 32],
         operator_set_hash: [0; 32],
         governance_epoch: 0,

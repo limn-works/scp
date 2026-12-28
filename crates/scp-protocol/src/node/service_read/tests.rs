@@ -11,9 +11,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::signature_field::SCP_SIGNATURE_BYTES;
 use scp_kel::{MaybeSend, ResolutionInput, ResolutionVerdict, SourceRead, classify};
 use sha2::{Digest, Sha256};
+
+use crate::crypto::forgeries::sign_active;
 
 use super::*;
 use crate::bytes::put_var;
@@ -21,7 +23,7 @@ use crate::node::accept::{NodeListSource, PageBlob, PageQuery};
 use crate::node::frame::join_frame;
 use crate::node::resolve::ResolutionQuery;
 use crate::node::service::{SCP_NODE_TYPE, SERVICE_RECORD_FRAME_VERSION};
-use crate::test_kel::{Identity, TestResult, incept, key, point};
+use crate::test_kel::{Identity, TestResult, incept, key, key_id};
 
 /// The seeds of [`identity`]: its root member, its `#active` key (the
 /// designated service-record key) and its committed next key.
@@ -81,18 +83,20 @@ fn frame_of(
             put_var(&mut fields, text.as_bytes()).ok_or("an entry string fits")?;
         }
     }
-    let digest: [u8; 32] = Sha256::new()
-        .chain_update(b"SCP-SERVICE-RECORD-V1:")
-        .chain_update(&fields)
-        .finalize()
-        .into();
+    let signature = sign_active(&key(signer)?, &service_preimage(&fields))?;
     let mut value = fields;
-    value.extend_from_slice(&sign_prehash_rfc6979(&key(signer), &digest)?);
+    value.extend_from_slice(signature.as_bytes());
     Ok(join_frame(
         SERVICE_RECORD_FRAME_VERSION,
         identifier.as_bytes(),
         &value,
     ))
+}
+
+/// The §3.10.13 preimage of `fields`: `"SCP-SERVICE-RECORD-V1:" ‖ fields`,
+/// which the signer signs whole (§9.5).
+fn service_preimage(fields: &[u8]) -> Vec<u8> {
+    [b"SCP-SERVICE-RECORD-V1:".as_slice(), fields].concat()
 }
 
 /// [`identity`]'s record at `sequence`, one entry, signed by `#active`.
@@ -249,7 +253,7 @@ fn mark_at(frame: &[u8], log: &Identity, key_seed: u8) -> TestResult<ServiceReco
     let sequence = u64::try_from(log.units().len())? - 1;
     Ok(ServiceRecordMark::restore(
         frame,
-        point(key_seed),
+        key_id(key_seed)?,
         earlier(),
         log.head,
         sequence,
@@ -493,8 +497,12 @@ fn served_record_below_equal_and_above_the_mark() -> TestResult {
     assert_eq!(adopted_sequence(&verdict)?, 6);
     let mark = mark.ok_or("an adopted record is the mark")?;
     assert_eq!(
-        (mark.sequence(), mark.accepted_at(), mark.designated_key()),
-        (6, now(), &point(ACTIVE))
+        (
+            mark.sequence(),
+            mark.accepted_at(),
+            mark.designated_key_id()
+        ),
+        (6, now(), &key_id(ACTIVE)?)
     );
     assert_eq!(
         (*mark.anchor_head(), mark.anchor_sequence()),
@@ -503,23 +511,15 @@ fn served_record_below_equal_and_above_the_mark() -> TestResult {
     Ok(())
 }
 
-/// `frame`'s signed fields under a second valid signature by `#active`, its
-/// nonce hedged, as a randomized or hardware signer produces.
+/// `frame`'s signed fields under a second valid signature by `#active`:
+/// composite signing is hedged (§9.5), so the signature bytes differ.
 fn resigned(frame: &[u8]) -> TestResult<Vec<u8>> {
     let fields = frame
-        .get(33..frame.len() - 64)
+        .get(33..frame.len() - SCP_SIGNATURE_BYTES)
         .ok_or("a frame carries fields and a signature")?;
-    let digest: [u8; 32] = Sha256::new()
-        .chain_update(b"SCP-SERVICE-RECORD-V1:")
-        .chain_update(fields)
-        .finalize()
-        .into();
+    let signature = sign_active(&key(ACTIVE)?, &service_preimage(fields))?;
     let mut value = fields.to_vec();
-    value.extend_from_slice(&scp_crypto::p256::testing::sign_prehash_hedged(
-        &key(ACTIVE),
-        &digest,
-        [0x07; 32],
-    )?);
+    value.extend_from_slice(signature.as_bytes());
     Ok(join_frame(
         SERVICE_RECORD_FRAME_VERSION,
         identity()?.identifier.as_bytes(),
@@ -698,7 +698,10 @@ fn mark_resets_when_the_designated_key_changes() -> TestResult {
     let (verdict, mark) = settle(&read, &net, basis, Some(&held));
     assert_eq!(adopted_sequence(&verdict)?, 1);
     let mark = mark.ok_or("the new key's record is the mark")?;
-    assert_eq!((mark.sequence(), mark.designated_key()), (1, &point(0x13)));
+    assert_eq!(
+        (mark.sequence(), mark.designated_key_id()),
+        (1, &key_id(0x13)?)
+    );
 
     let mut net = Net::default();
     net.serve_all(&three, &[record(10, "r")?])?;

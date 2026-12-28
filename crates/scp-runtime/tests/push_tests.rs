@@ -6,7 +6,8 @@
 
 use futures::future::BoxFuture;
 use scp_clock::{Clock, MonotonicClock};
-use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::CompositePublicKey;
 use scp_did::DID;
 use scp_platform::traits::Storage;
 use scp_platform::{KeyCustody, PushToken};
@@ -142,7 +143,7 @@ fn accept_all() -> Answer {
 
 async fn signing_key() -> Result<PushSigningKey<InMemoryKeyCustody>, Box<dyn Error + Send + Sync>> {
     let custody = Arc::new(InMemoryKeyCustody::new());
-    let handle = custody.generate_keypair(KeyType::P256Signing).await?;
+    let handle = custody.generate_keypair(KeyType::CompositeSigning).await?;
     Ok(PushSigningKey::for_testing(DID(REGISTRANT.to_owned()), custody, handle).await?)
 }
 
@@ -352,13 +353,17 @@ fn relay_urls(published: &[Published]) -> BTreeSet<String> {
 /// Decodes a registration and checks its signature over `relay_url`.
 fn verified_registration(
     published: &Published,
-    public_key: &P256PublicKey,
+    public_key: &CompositePublicKey,
 ) -> Result<PushRegistration, Box<dyn Error + Send + Sync>> {
     let registration = PushRegistration::from_msgpack(&published.blob)?;
     let relay = PushRelay::direct(&published.relay_url)?;
     let preimage = push_registration_signing_bytes(&registration, &relay)?;
-    let digest: [u8; 32] = Sha256::digest(&preimage).into();
-    verify_prehash_strict(public_key, &digest, &registration.signature)?;
+    scp_crypto::composite::verify(
+        public_key,
+        &preimage,
+        SignatureContext::Active,
+        registration.signature.signature(),
+    )?;
     if published.routing_id != relay.push_routing_id() {
         return Err("registration published away from the relay's push routing ID".into());
     }
@@ -368,13 +373,17 @@ fn verified_registration(
 /// Decodes a deregistration and checks its signature over `relay_url`.
 fn verified_deregistration(
     published: &Published,
-    public_key: &P256PublicKey,
+    public_key: &CompositePublicKey,
 ) -> Result<PushDeregistration, Box<dyn Error + Send + Sync>> {
     let deregistration = PushDeregistration::from_msgpack(&published.blob)?;
     let relay = PushRelay::direct(&published.relay_url)?;
     let preimage = push_deregistration_signing_bytes(&deregistration, &relay)?;
-    let digest: [u8; 32] = Sha256::digest(&preimage).into();
-    verify_prehash_strict(public_key, &digest, &deregistration.signature)?;
+    scp_crypto::composite::verify(
+        public_key,
+        &preimage,
+        SignatureContext::Active,
+        deregistration.signature.signature(),
+    )?;
     if published.routing_id != relay.push_routing_id() {
         return Err("deregistration published away from the relay's push routing ID".into());
     }
@@ -431,7 +440,7 @@ async fn join_triggers_exactly_one_reregistration_on_affected_relay() -> TestRes
     create_context(&sup, CTX_B, PSEUDONYM_B, &[RELAY_B]).await?;
     let (sink, mut rx) = publisher(tokio_clock(), accept_all());
     let registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
 
@@ -494,7 +503,7 @@ async fn context_created_after_start_registers_once() -> TestResult {
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
     let (sink, mut rx) = publisher(tokio_clock(), accept_all());
     let registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
     expect_publishes(&mut rx, 1).await?;
@@ -518,7 +527,7 @@ async fn discard_joined_context_after_start_deregisters() -> TestResult {
     create_context(&sup, CTX_B, PSEUDONYM_B, &[RELAY_B]).await?;
     let (sink, mut rx) = publisher(tokio_clock(), accept_all());
     let registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
     expect_publishes(&mut rx, 2).await?;
@@ -545,7 +554,7 @@ async fn preimage_contains_no_context_id() -> TestResult {
     create_context(&sup, CTX_A, PSEUDONYM_A, &[RELAY_A]).await?;
     let (sink, mut rx) = publisher(tokio_clock(), accept_all());
     let mut registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
 
     let results = registrar.reconcile_for_test(&sup, StaleBound::Keep).await?;
     assert!(
@@ -586,7 +595,7 @@ async fn preimage_contains_no_context_id() -> TestResult {
 async fn non_tier3_preimage_ends_with_absent_bridge_target() -> TestResult {
     let (sink, mut rx) = publisher(tokio_clock(), accept_all());
     let mut registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let absent: [u8; 32] = Sha256::digest([0x00u8]).into();
     let relay = PushRelay::direct(RELAY_A)?;
 
@@ -655,7 +664,7 @@ async fn tier3_relay_is_refused_without_publish() -> TestResult {
 async fn deregister_mirrors_register() -> TestResult {
     let (sink, mut rx) = publisher(tokio_clock(), accept_all());
     let mut registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     registrar
         .register(&[target(RELAY_A, &[[1; 32]])?, target(RELAY_B, &[[2; 32]])?])
         .await?;
@@ -695,7 +704,7 @@ async fn leaving_last_context_on_relay_deregisters() -> TestResult {
     create_context(&sup, CTX_B, PSEUDONYM_B, &[RELAY_B]).await?;
     let (sink, mut rx) = publisher(tokio_clock(), accept_all());
     let registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
     expect_publishes(&mut rx, 2).await?;
@@ -717,7 +726,7 @@ async fn token_refresh_deregisters_old_then_registers_new() -> TestResult {
     let sup = supervisor();
     let (sink, mut rx) = publisher(tokio_clock(), accept_all());
     let mut registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     registrar
         .register(&[target(RELAY_A, &[[1; 32]])?, target(RELAY_B, &[[2; 32]])?])
         .await?;
@@ -1043,19 +1052,20 @@ async fn refresh_token_routes_failure_publishes_nothing() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
-// Criterion 10: P-256 only
+// Criterion 10: the composite `#active` key only
 // ---------------------------------------------------------------------------
 
-/// An Ed25519 handle and a P-256 key-agreement handle are both refused.
-async fn non_p256_handle_refused() -> TestResult {
+/// An Ed25519 handle and an MLKEM1024-P384 key-agreement handle are both
+/// refused.
+async fn non_composite_handle_refused() -> TestResult {
     let custody = Arc::new(InMemoryKeyCustody::new());
-    for key_type in [KeyType::Ed25519, KeyType::HpkeP256] {
+    for key_type in [KeyType::Ed25519, KeyType::HpkeMlKem1024P384] {
         let handle = custody.generate_keypair(key_type).await?;
         let refused =
             PushSigningKey::for_testing(DID(REGISTRANT.to_owned()), Arc::clone(&custody), handle)
                 .await;
         assert!(
-            matches!(refused, Err(PushError::SigningKeyNotP256)),
+            matches!(refused, Err(PushError::SigningKeyNotComposite)),
             "{key_type:?} must be refused"
         );
     }
@@ -1189,7 +1199,7 @@ async fn refresh_retries_a_retryable_registration_failure() -> TestResult {
     });
     let (sink, mut rx) = publisher(tokio_clock(), answer);
     let registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
     expect_publishes(&mut rx, 1).await?;
@@ -1286,7 +1296,7 @@ async fn stale_registration_is_retried_with_a_newer_timestamp() -> TestResult {
     });
     let (sink, mut rx) = publisher(tokio_clock(), answer);
     let registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
 
@@ -1502,7 +1512,7 @@ async fn register_past_floor(ahead_secs: u64) -> Result<u64, Box<dyn Error + Sen
     });
     let (sink, mut rx) = publisher(dyn_clock, answer);
     let mut registrar = clocked(sink, &clock).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
 
     let mut retries = 0;
     let accepted = loop {
@@ -1787,7 +1797,7 @@ async fn register_command_restarts_an_open_stale_run() -> TestResult {
 async fn deregistration_skew_refusal_survives_refresh_until_deregister_all() -> TestResult {
     let answer: Answer = Box::new(|_, attempt| if attempt == 0 { Ok(()) } else { stale_answer() });
     let (sup, clock, mut registrar, mut rx) = clocked_registrar(answer).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let first = registrar.reconcile_for_test(&sup, StaleBound::Keep).await?;
     assert!(
         first.registered.get(RELAY_A).is_some_and(Result::is_ok),
@@ -1916,7 +1926,7 @@ async fn wall_clock_step_does_not_count_toward_a_stale_run() -> TestResult {
 async fn refresh_prunes_a_refusal_the_routes_cleared() -> TestResult {
     let answer: Answer = Box::new(|_, attempt| if attempt == 0 { Ok(()) } else { stale_answer() });
     let (sup, clock, mut registrar, mut rx) = clocked_registrar(answer).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let first = registrar.reconcile_for_test(&sup, StaleBound::Keep).await?;
     assert!(
         first.registered.get(RELAY_A).is_some_and(Result::is_ok),
@@ -1972,7 +1982,7 @@ async fn lost_ok_then_leaving_last_context_still_deregisters() -> TestResult {
     });
     let (sink, mut rx) = publisher(tokio_clock(), answer);
     let mut registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let first = registrar.reconcile_for_test(&sup, StaleBound::Keep).await?;
     assert!(
         matches!(
@@ -2024,7 +2034,7 @@ async fn lost_deregistration_ok_then_register_reregisters() -> TestResult {
     });
     let (sink, mut rx) = publisher(tokio_clock(), answer);
     let mut registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let first = registrar.reconcile_for_test(&sup, StaleBound::Keep).await?;
     assert!(
         first.registered.get(RELAY_A).is_some_and(Result::is_ok),
@@ -2080,7 +2090,7 @@ async fn lost_deregistration_ok_then_same_set_returns_reregisters() -> TestResul
     });
     let (sink, mut rx) = publisher(tokio_clock(), answer);
     let mut registrar = registrar(sink, tokio_clock()).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let first = registrar.reconcile_for_test(&sup, StaleBound::Keep).await?;
     assert!(
         first.registered.get(RELAY_A).is_some_and(Result::is_ok),
@@ -2132,7 +2142,7 @@ async fn restarted_registrar_deregisters_a_recorded_relay() -> TestResult {
     let sup = supervisor();
     create_context(&sup, CTX_B, PSEUDONYM_B, &[RELAY_B]).await?;
     let mut second = registrar_on(sink, tokio_clock(), tokio_clock(), Arc::clone(&storage)).await?;
-    let public_key = *second.signing_key_for_test().public_key();
+    let public_key = second.signing_key_for_test().public_key().clone();
     let outcome = second.reconcile_for_test(&sup, StaleBound::Keep).await?;
     assert!(
         outcome.deregistered.get(RELAY_A).is_some_and(Result::is_ok),
@@ -2189,7 +2199,7 @@ async fn deregister_all_stops_registering_until_register() -> TestResult {
     let storage = ledger();
     let (sink, mut rx) = publisher(tokio_clock(), accept_all());
     let registrar = registrar_on(sink, tokio_clock(), tokio_clock(), Arc::clone(&storage)).await?;
-    let public_key = *registrar.signing_key_for_test().public_key();
+    let public_key = registrar.signing_key_for_test().public_key().clone();
     let shutdown = CancellationToken::new();
     let task = registrar.spawn_trigger(Arc::clone(&sup), shutdown.clone());
     expect_publishes(&mut rx, 2).await?;
@@ -2366,7 +2376,7 @@ registrar_tests! {
     clock_step_back_within_skew_window_is_refused,
     routes_failure_publishes_nothing,
     refresh_token_routes_failure_publishes_nothing,
-    non_p256_handle_refused,
+    non_composite_handle_refused,
     trigger_retries_retryable_failure_with_backoff,
     trigger_does_not_retry_4xxx_and_stops_on_shutdown,
     trigger_task_runs_token_refresh,

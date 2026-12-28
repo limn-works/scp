@@ -17,13 +17,13 @@
 
 use std::cell::RefCell;
 
+use crate::test_wrapping::wrapping_key_for as uncompressed_point_for;
 use openmls::prelude::{
     Capabilities, Extension, Extensions, GroupContext, KeyPackage, LeafNodeParameters,
     MlsMessageOut, UnknownExtension,
 };
 use openmls_traits::OpenMlsProvider;
 use scp_clock::SystemClock;
-use scp_crypto::p256::testing::uncompressed_point_for;
 use scp_did::Identifier;
 use scp_event_log::leaf::{Actor, ContextLeafInputs, Event, ReceivedLeaf};
 use scp_event_log::payload::{
@@ -35,9 +35,9 @@ use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::state::{GenesisGovernance, GovernanceState};
 use scp_protocol::context::governance::wire::GovernanceBody;
 use scp_protocol::context::key_positions::{
-    CommitContents, EpochTree, EpochTreeFields, EpochTreeLeaf, KeyHistoryAdvance,
-    KeyPositionCommit, KeyPositionMerge, KeyPositions, LeafChanges,
-    MAX_KEY_ADVANCE_BYTES_PER_COMMIT, MAX_KEY_ADVANCES_PER_COMMIT,
+    ADVANCE_LENGTH_PREFIX_BYTES, CommitContents, EpochTree, EpochTreeFields, EpochTreeLeaf,
+    KeyHistoryAdvance, KeyPositionCommit, KeyPositionMerge, KeyPositions, LeafChanges,
+    MAX_KEY_ADVANCE_BYTES_PER_COMMIT, MAX_KEY_ADVANCES_PER_COMMIT, MAX_KEY_EVENT_FRAME_BYTES,
 };
 use scp_protocol::context::leaf_owner::{LeafOwner, classify_leaf};
 use scp_protocol::context::outlets::OutletRegistrationPolicy;
@@ -55,7 +55,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     KEY_POSITION_SIDE, KeyPositionCommitInput, KeyPositionCommitResult, KeyPositionPrefix,
-    commit_key_positions,
+    commit_key_positions, first_prefix_len,
 };
 use crate::credential::ScpCredential;
 use crate::error::MlsError;
@@ -80,7 +80,7 @@ fn cred(name: &str) -> TestResult<ScpCredential> {
     )?)
 }
 
-fn wrapping_key(name: &str) -> TestResult<[u8; 65]> {
+fn wrapping_key(name: &str) -> TestResult<scp_crypto::mlkem1024p384::MlKem1024P384PublicKey> {
     Ok(uncompressed_point_for(&cred(name)?.did))
 }
 
@@ -325,16 +325,32 @@ fn bodies(frames: &[KeyEventFrame<'_>]) -> TestResult<Vec<Vec<u8>>> {
         .collect::<Result<_, _>>()?)
 }
 
-/// Thirteen frames whose advance bodies total exactly
-/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` bytes: twelve of an inception, four
-/// hosts and thirteen rotations (sixteen events), and one of an inception,
-/// nine hosts and eleven rotations.
-fn thirteen_frames_at_the_byte_cap() -> TestResult<Vec<Vec<u8>>> {
-    let mut frames = (0..12)
-        .map(|tag| frame_bytes(&identity(tag, 4, 13)?))
-        .collect::<TestResult<Vec<_>>>()?;
-    frames.push(frame_bytes(&identity(12, 9, 11)?)?);
-    Ok(frames)
+/// `n` large frames, each of an inception, a `KeyState` installing one host
+/// and eight rotations: ten events of at least one composite key and one
+/// 4,732-byte signature field each, so ten such frames total more than
+/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` body bytes while each stays within
+/// `MAX_KEY_EVENT_FRAME_BYTES`. Tests measure the bodies; none relies on a
+/// fixed frame size.
+fn large_frames(n: u8, first_tag: u8) -> TestResult<Vec<Vec<u8>>> {
+    (0..n)
+        .map(|i| frame_bytes(&identity(first_tag + i, 1, 8)?))
+        .collect()
+}
+
+/// The prefix of `frames` the packer carries, recomputed from the two
+/// limits: at most `MAX_KEY_ADVANCES_PER_COMMIT` advances whose bodies total
+/// at most `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` bytes.
+fn expected_prefix(frames: &[KeyEventFrame<'_>]) -> TestResult<usize> {
+    let mut total = 0usize;
+    let mut n = 0usize;
+    for body in bodies(frames)?.iter().take(MAX_KEY_ADVANCES_PER_COMMIT) {
+        total += body.len();
+        if total > MAX_KEY_ADVANCE_BYTES_PER_COMMIT {
+            break;
+        }
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// `n` small frames, one of an inception and one host each.
@@ -669,12 +685,13 @@ fn path_ciphertexts(group: &ScpMlsGroup) -> TestResult<usize> {
     Ok(tree.leaves().count() - 1)
 }
 
-/// SCP-401 "Worst case": under suite 0xF014, the submission carrying
-/// thirteen advances totalling `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` body bytes
-/// and thirteen eight-head 1,117-byte `KeyPositionRecorded` leaves, from a
+/// SCP-401 "Worst case": under suite 0xF014, the submission carrying the
+/// longest prefix of large advances the byte cap admits, with as many
+/// eight-head 1,085-byte `KeyPositionRecorded` leaves, from a
 /// 96-leaf tree whose `UpdatePath` carries the most ciphertexts RFC 9420
 /// §4.1.2 allows, is at most `MAX_ITEM_BYTES` (`05-contexts.md` §5.16.5
-/// "Submission"). The test prints its size.
+/// "Submission"), and stays so when the advance bodies grow to the whole
+/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT`. The test prints its size.
 ///
 /// What else a real Commit carries, each at its widest: the committer's
 /// replacement leaf carries the `0xFF03` attestation besides `0xFF01`; and
@@ -704,10 +721,12 @@ fn worst_case_key_position_submission_is_within_max_item_bytes() -> TestResult {
     )?;
     assert_eq!(child.parent_context_ids.len(), 2);
     let mut group = group_on(96, &child)?;
-    let frames = thirteen_frames_at_the_byte_cap()?;
+    let frames = large_frames(10, 0)?;
     let frames = decoded(&frames)?;
-    let total: usize = bodies(&frames)?.iter().map(Vec::len).sum();
-    assert_eq!(total, MAX_KEY_ADVANCE_BYTES_PER_COMMIT);
+    let carried = expected_prefix(&frames)?;
+    assert!(carried < frames.len(), "the byte cap binds");
+    let total: usize = bodies(&frames[..carried])?.iter().map(Vec::len).sum();
+    assert!(total <= MAX_KEY_ADVANCE_BYTES_PER_COMMIT);
     assert_eq!(path_ciphertexts(&group.committer)?, 95);
     let positions = KeyPositions::default();
     let attestation = attestation_extension()?;
@@ -727,7 +746,7 @@ fn worst_case_key_position_submission_is_within_max_item_bytes() -> TestResult {
         },
         BlockLeaves::Largest,
     )?;
-    assert_eq!(committed.result.carried, MAX_KEY_ADVANCES_PER_COMMIT);
+    assert_eq!(committed.result.carried, carried);
     assert_eq!(
         committed.result.submission_len,
         // §5.16.5's fixed fields: version, kind, class, genesis_hash,
@@ -737,6 +756,14 @@ fn worst_case_key_position_submission_is_within_max_item_bytes() -> TestResult {
             + committed.result.commit_bytes.len()
     );
     assert!(committed.result.submission_len <= MAX_ITEM_BYTES);
+    // Advance bodies filling the rest of the byte cap add at most their own
+    // bytes and one TLS length prefix of at most four bytes each.
+    assert!(
+        committed.result.submission_len
+            + (MAX_KEY_ADVANCE_BYTES_PER_COMMIT - total)
+            + 4 * MAX_KEY_ADVANCES_PER_COMMIT
+            <= MAX_ITEM_BYTES
+    );
     println!(
         "worst-case key-position submission: {} bytes (Commit {} bytes)",
         committed.result.submission_len,
@@ -763,28 +790,13 @@ fn attestation_extension() -> TestResult<Extension> {
         .public(),
         leaf_encryption_key: hpke(0x32)?,
         init_key: hpke(0x33)?,
-        wrapping_key: wrapping_key("alice")?,
+        wrapping_key: *wrapping_key("alice")?.as_bytes(),
         signing_key_id: scp_did::SigningKeyId::Active,
         issued_at: 1_700_000_000,
         expires_at: 1_700_086_400,
         signature: [0x5a; 64],
     };
     Ok(attestation.make_attestation_extension())
-}
-
-/// A first advance whose body is `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` + 1
-/// bytes.
-fn oversized_frame() -> TestResult<Vec<u8>> {
-    let mut identity = incept(1, 2, 3)?;
-    let mut installed = 0u8;
-    for total in [151_u8, 161, 162, 163, 164, 165, 166, 167] {
-        let hosts: Vec<(u8, u8)> = (installed..total)
-            .map(|h| (h, h.wrapping_add(128)))
-            .collect();
-        identity = identity.install_hosts(&hosts)?;
-        installed = total;
-    }
-    frame_bytes(&identity.rotate(10)?.rotate(11)?)
 }
 
 /// The group is in `epoch` with no pending Commit: a refusal left nothing
@@ -827,25 +839,20 @@ fn refusal(
     }
 }
 
-/// The refusals: no advance, an advance body one byte over
-/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT`, a repeated advance and a replacement
-/// leaf without SCP's capabilities are each refused before anything merges.
+/// The refusals: no advance, a repeated advance and a replacement leaf
+/// without SCP's capabilities are each refused before anything merges. No
+/// advance body passes `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` alone, because a
+/// frame is at most `MAX_KEY_EVENT_FRAME_BYTES`
+/// ([`a_frame_one_byte_past_the_frame_bound_is_refused`]).
 #[test]
 fn the_committer_refuses_what_it_cannot_commit() -> TestResult {
-    let frames = thirteen_frames_at_the_byte_cap()?;
+    let frames = small_frames(2, 60)?;
     let frames = decoded(&frames)?;
     let mut group = group_of(3)?;
 
     assert!(matches!(
         refusal(&mut group, &[], None)?,
         MlsError::NoKeyAdvance
-    ));
-
-    let oversized = oversized_frame()?;
-    let oversized = decode_key_event_frame(&oversized)?;
-    assert!(matches!(
-        refusal(&mut group, &[oversized], None)?,
-        MlsError::KeyAdvanceBody(too_large) if too_large.len == MAX_KEY_ADVANCE_BYTES_PER_COMMIT + 1
     ));
 
     let repeated = [frames[0].clone(), frames[1].clone(), frames[0].clone()];
@@ -1204,32 +1211,86 @@ fn a_group_with_a_pending_commit_refuses_and_keeps_it() -> TestResult {
     Ok(())
 }
 
+/// The byte bound of one advance body: a full key-event frame and its
+/// length prefix (§9.7.1, "Where advances ride").
+const FULL_BODY: usize = MAX_KEY_EVENT_FRAME_BYTES + ADVANCE_LENGTH_PREFIX_BYTES;
+
+/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` is two full advance bodies, 524,296
+/// bytes, and the packer carries two full bodies: the bound is inclusive
+/// (§9.18.17). A third full body waits.
+#[test]
+fn two_full_advance_bodies_fill_the_byte_cap() {
+    assert_eq!(MAX_KEY_ADVANCE_BYTES_PER_COMMIT, 2 * FULL_BODY);
+    assert_eq!(MAX_KEY_ADVANCE_BYTES_PER_COMMIT, 524_296);
+    let full = |byte: u8| vec![byte; FULL_BODY];
+    assert_eq!(first_prefix_len(&[full(1), full(2)]), 2);
+    assert_eq!(first_prefix_len(&[full(1), full(2), full(3)]), 2);
+}
+
+/// A body that takes the total one byte past
+/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` is not carried: after a full body,
+/// one of `FULL_BODY` + 1 bytes waits, and so does every body after it.
+///
+/// Mutants: a packer that compares with `<` carries one of two full bodies
+/// in [`two_full_advance_bodies_fill_the_byte_cap`]; one that packs past the
+/// cap carries the longer body here.
+#[test]
+fn a_body_one_byte_past_the_byte_cap_waits() {
+    let full = vec![1u8; FULL_BODY];
+    let longer = vec![2u8; FULL_BODY + 1];
+    assert_eq!(first_prefix_len(&[full.clone(), longer.clone()]), 1);
+    assert_eq!(first_prefix_len(&[full, longer, vec![3u8; 8]]), 1);
+}
+
+/// A frame of exactly `MAX_KEY_EVENT_FRAME_BYTES` encodes, and one byte
+/// more is refused (§9.10.12), so no advance body is longer than
+/// `FULL_BODY`. The frame's own overhead is measured, not assumed.
+#[test]
+fn a_frame_one_byte_past_the_frame_bound_is_refused() -> TestResult {
+    let id = Identifier::from_bytes([0x46; 32]);
+    let one: &[u8] = &[0];
+    let overhead = encode_key_event_frame(&id, 0, &[one])?.len() - 1;
+    let fill = MAX_KEY_EVENT_FRAME_BYTES - overhead;
+    let at_bound = vec![0u8; fill];
+    let past = vec![0u8; fill + 1];
+    assert_eq!(
+        encode_key_event_frame(&id, 0, &[at_bound.as_slice()])?.len(),
+        MAX_KEY_EVENT_FRAME_BYTES
+    );
+    assert!(encode_key_event_frame(&id, 0, &[past.as_slice()]).is_err());
+    Ok(())
+}
+
 /// SCP-401 "Packer": a Commit carries the longest prefix within
 /// `MAX_KEY_ADVANCES_PER_COMMIT` advances and
 /// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` body bytes, and the next Commit carries
 /// the rest (`09-security-model.md` §9.7.1 "Packing (sender rule)").
-/// Fourteen small advances carry thirteen; ten advances of 13,160 bytes,
-/// 131,600 in all, carry nine and then one. The fourteenth small advance
-/// waits past a second Commit of the same stager too: thirteen positions it
-/// staged are pending, the per-stager cap.
+/// Fourteen small advances carry thirteen. Of large advances, measured, the
+/// first Commit carries the prefix whose bodies fit the byte cap and the
+/// second the one advance past it.
 ///
 /// Mutants: a packer that takes a fourteenth advance carries fourteen; a
-/// packer that packs past `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` carries ten.
+/// packer that packs past `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` carries one
+/// more large advance.
 #[test]
 fn advances_past_either_limit_wait_for_the_next_commit() -> TestResult {
     let small = small_frames(14, 70)?;
     let small = decoded(&small)?;
+    let small_total: usize = bodies(&small[..MAX_KEY_ADVANCES_PER_COMMIT])?
+        .iter()
+        .map(Vec::len)
+        .sum();
+    assert!(
+        small_total <= MAX_KEY_ADVANCE_BYTES_PER_COMMIT,
+        "the count binds"
+    );
     first_commit_carries(&small, MAX_KEY_ADVANCES_PER_COMMIT)?;
 
-    let large = (0..10)
-        .map(|tag| frame_bytes(&identity(100 + tag, 9, 11)?))
-        .collect::<TestResult<Vec<_>>>()?;
+    let large = large_frames(10, 100)?;
     let large = decoded(&large)?;
-    let lengths: Vec<usize> = bodies(&large)?.iter().map(Vec::len).collect();
-    assert_eq!(lengths, vec![13_160; 10]);
-    const { assert!(9 * 13_160 <= MAX_KEY_ADVANCE_BYTES_PER_COMMIT) };
-    const { assert!(10 * 13_160 > MAX_KEY_ADVANCE_BYTES_PER_COMMIT) };
-    carries_then_the_rest(&large, 9)
+    let fits = expected_prefix(&large)?;
+    assert!(fits >= 1 && fits < large.len(), "the byte cap binds");
+    carries_then_the_rest(&large[..=fits], fits)
 }
 
 /// In a fresh three-leaf group, the first Commit of `frames` carries

@@ -595,7 +595,23 @@ impl IdentityLinkAttestation {
     /// sub-struct (`claim`, `evidence`, `revocation_status`) cannot be serialized
     /// to `MessagePack`.
     pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, AttestationSignatureError> {
-        use crate::crypto::canonical::{CanonicalField, canonical_hash};
+        Ok(self.signing_preimage()?.digest().to_vec())
+    }
+
+    /// The `"SCP-IDENTITY-LINK-ATTESTATION-V1:"` preimage over all fields
+    /// but `signature` (`03-identity.md` §3.5.2, §9.5.1): the bytes the
+    /// issuer's `#active` key signs whole under the composite (§9.5).
+    /// [`Self::canonical_signing_bytes`] is its SHA-256.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AttestationSignatureError::SerializationFailed`] if any
+    /// sub-struct (`claim`, `evidence`, `revocation_status`) cannot be
+    /// serialized to `MessagePack`.
+    pub fn signing_preimage(
+        &self,
+    ) -> Result<crate::crypto::canonical::SignedPreimage, AttestationSignatureError> {
+        use crate::crypto::canonical::{CanonicalField, SignedPreimage};
 
         let claim_bytes = rmp_serde::to_vec_named(&self.claim).map_err(|e| {
             AttestationSignatureError::SerializationFailed(format!(
@@ -614,7 +630,7 @@ impl IdentityLinkAttestation {
                 ))
             })?;
 
-        Ok(canonical_hash(
+        SignedPreimage::canonical(
             "SCP-IDENTITY-LINK-ATTESTATION-V1:",
             &[
                 CanonicalField::VarBytes(self.id.as_bytes()),
@@ -629,9 +645,10 @@ impl IdentityLinkAttestation {
             ],
         )
         .map_err(|e| {
-            AttestationSignatureError::SerializationFailed(format!("canonical hash failed: {e}"))
-        })?
-        .to_vec())
+            AttestationSignatureError::SerializationFailed(format!(
+                "canonical preimage failed: {e}"
+            ))
+        })
     }
 
     /// Validates the structural integrity of this attestation (does NOT

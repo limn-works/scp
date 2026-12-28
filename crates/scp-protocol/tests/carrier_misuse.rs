@@ -12,7 +12,7 @@
 //! nextest` runs no doctest, so this file holds the positive control of
 //! each: the form beside the forbidden one compiles and runs.
 
-use scp_crypto::p256::P256SecretKey;
+use scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey;
 use scp_did::Identifier;
 use scp_protocol::context::evidence::{DropEvidence, Evidence, EvidenceError, ObservationEvidence};
 use scp_protocol::context::join_key::{
@@ -20,7 +20,7 @@ use scp_protocol::context::join_key::{
     seal_join_key_grant,
 };
 use scp_protocol::context::record_carrier::{ConsentCheck, HeadRefusal};
-use scp_protocol::crypto::hpke::p256::P256Point;
+use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -44,8 +44,8 @@ fn restore_refuses_bytes_of_another_key() -> TestResult {
 /// `Identifier`, the form the E0308 doctest forbids swapping.
 #[test]
 fn grant_opens_only_for_its_joiner_and_its_key() -> TestResult {
-    let secret = [0x07; 32];
-    let recipient = P256Point::from(&P256SecretKey::from_scalar_bytes(&secret)?.public_key());
+    let secret = MlKem1024P384PrivateKey::from_seed(&Zeroizing::new([0x07; 32]))?;
+    let recipient = secret.public_key();
     let key = JoinKey::generate()?;
     let info = JoinKeyGrantInfo {
         genesis_hash: [0x11; 32],
@@ -301,7 +301,7 @@ mod with_doubles {
         }
         first.extend_from_slice(&u32::try_from(head.len())?.to_be_bytes());
         first.extend_from_slice(&head);
-        first.extend_from_slice(&261_121u64.to_be_bytes());
+        first.extend_from_slice(&(u64::try_from(MAX_RECORD_CHUNK_BYTES)? + 1).to_be_bytes());
         first.extend_from_slice(&2u32.to_be_bytes());
         first.extend_from_slice(&[0x68; 64]);
         let ReadPost::First(blob) = (InvitationBundleRead {

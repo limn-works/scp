@@ -36,23 +36,10 @@
 //! - I1: `check_replay` and `record` must never panic.
 //! - I4: Accepted nonce → subsequent `check_replay` MUST return `Err`.
 
-use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use scp_clock::Clock as _;
+use scp_fuzz::NonceOp;
 use scp_protocol::crypto::ucan::validate::{InMemoryNonceTracker, NonceTracker};
-
-/// One nonce operation in the fuzz sequence.
-#[derive(Debug, Arbitrary)]
-struct NonceOp {
-    /// Signed offset (milliseconds) added to wall-time before formatting.
-    /// Positive → future; negative → past. Range mapped to ±600_000 ms (10 min).
-    ts_offset_ms: i32,
-    /// 16 raw bytes used as the hex suffix (lowercase hex, 32 chars).
-    hex_bytes: [u8; 16],
-    /// If `Some(idx)`, replay the accepted nonce at position `idx % accepted.len()`.
-    /// Ignored if `accepted` is empty.
-    reuse_index: Option<u8>,
-}
 
 fuzz_target!(|ops: [NonceOp; 8]| {
     let mut tracker = InMemoryNonceTracker::new();

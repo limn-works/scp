@@ -156,7 +156,7 @@ async fn end_to_end_network_demo() {
         ScpCredential::new(alice_did_str.to_owned(), None, SigningKeyId::Active).unwrap();
     let mut alice_group = create_group(
         &alice_cred,
-        &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+        &scp_testing::helpers::wrapping_key_for(&alice_cred.did),
         &scp_clock::SystemClock,
     )
     .unwrap();
@@ -174,7 +174,7 @@ async fn end_to_end_network_demo() {
     let bob_cred = ScpCredential::new(bob_did_str.to_owned(), None, SigningKeyId::Active).unwrap();
     let (bob_kp_bundle, bob_signer, bob_provider) = generate_key_package(
         &bob_cred,
-        &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+        &scp_testing::helpers::wrapping_key_for(&bob_cred.did),
         &scp_clock::SystemClock,
     )
     .unwrap();

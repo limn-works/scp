@@ -825,11 +825,11 @@ fn context_commit_item_over_max_item_bytes_rejected() {
 /// byte 0.
 #[test]
 fn submission_over_max_item_bytes_rejected() {
-    let zeros = vec![0u8; 1_060_925_244];
+    let zeros = vec![0u8; 1_048_291_672];
     for (len, expected) in [
-        (1_060_925_242, SubmissionError::UnsupportedVersion(0)),
-        (1_060_925_243, SubmissionError::UnsupportedVersion(0)),
-        (1_060_925_244, SubmissionError::TooLong(1_060_925_244)),
+        (1_048_291_670, SubmissionError::UnsupportedVersion(0)),
+        (1_048_291_671, SubmissionError::UnsupportedVersion(0)),
+        (1_048_291_672, SubmissionError::TooLong(1_048_291_672)),
     ] {
         assert_eq!(decode_submission(&zeros[..len]), Err(expected));
     }

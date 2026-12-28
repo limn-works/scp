@@ -18,7 +18,8 @@ use super::IdentityConfig;
 pub struct ScpIdentity {
     /// The root member `#0`, a key-event key.
     pub identity_key: KeyHandle,
-    /// The `#active` key, a P-256 signing key.
+    /// The `#active` key, a composite signing key (`09-security-model.md`
+    /// §9.5, `KeyType::CompositeSigning`).
     pub active_signing_key: KeyHandle,
     /// The commitment list and next threshold the identity's latest event
     /// fixed.

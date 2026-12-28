@@ -117,7 +117,7 @@ fn key_package(label: Option<&'static [u8]>) -> TestResult<KeyPackageIn> {
         credential: BasicCredential::new(cred.to_bytes()?).into(),
         signature_key: signer.to_public_vec().into(),
     };
-    let wrapping = scp_crypto::p256::testing::uncompressed_point_for(&cred.did);
+    let wrapping = crate::test_wrapping::wrapping_key_for(&cred.did);
     let bundle = KeyPackage::builder()
         .leaf_node_capabilities(crate::capabilities::scp_leaf_capabilities())
         .leaf_node_extensions(Extensions::single(
@@ -141,7 +141,7 @@ fn alice() -> TestResult<ScpMlsGroup> {
     let cred = credential("alice")?;
     Ok(create_group(
         &cred,
-        &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+        &crate::test_wrapping::wrapping_key_for(&cred.did),
         &SystemClock,
     )?)
 }
@@ -176,7 +176,7 @@ fn bob_accepts_commit(label: Option<&'static [u8]>) -> TestResult<bool> {
     let bob_cred = credential("bob")?;
     let (bundle, signer, provider) = generate_key_package(
         &bob_cred,
-        &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+        &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
         &SystemClock,
     )?;
     let add = add_member(

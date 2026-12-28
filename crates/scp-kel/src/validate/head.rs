@@ -10,7 +10,6 @@ use super::change::ValidatedChange;
 use super::defect::{CheckStep, Discarded};
 use super::{InceptionRefusal, validate_inception};
 use crate::constants::HELD_HEAD_MARKER_BYTES;
-use crate::signature::KEY_EVENT_CHALLENGE_LEN;
 
 /// The bytes of an encoded [`HeldHeadMarker`].
 const MARKER_LEN: usize = HELD_HEAD_MARKER_BYTES as usize;
@@ -344,18 +343,11 @@ impl SigningChange {
         &self.change
     }
 
-    /// The event digest `D` a raw-arm signer signs:
-    /// [`ValidatedChange::digest`].
+    /// The message every signer group's signer signs: the change's whole
+    /// signed preimage, separator included (§9.7.4.2, the indexed
+    /// signature). A signer signs these bytes and never a digest of them.
     #[must_use]
-    pub const fn digest(&self) -> [u8; 32] {
-        self.change.digest()
-    }
-
-    /// The `WebAuthn` challenge an assertion-arm signer passes to its
-    /// authenticator, `"SCP-KEY-EVENT-V1:" ‖ D`:
-    /// [`ValidatedChange::key_event_challenge`].
-    #[must_use]
-    pub const fn key_event_challenge(&self) -> [u8; KEY_EVENT_CHALLENGE_LEN] {
-        self.change.key_event_challenge()
+    pub fn signed_preimage(&self) -> &[u8] {
+        self.change.preimage()
     }
 }

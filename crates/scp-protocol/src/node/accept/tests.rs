@@ -8,21 +8,25 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
-use scp_crypto::p256::sign_prehash_rfc6979;
+use scp_crypto::SignatureContext;
 use scp_did::{Identifier, KeyCondition, NodeUrl};
 use scp_kel::{ResolvedState, RoutingKind, SourceExhaustion, node_list_routing_id, routing_id};
 
 use super::*;
 use crate::context::chain::{
-    RecordSigRequest, RecordSigRequestConfig, SigningAssignment, signer_digest,
+    RecordSigRequest, RecordSigRequestConfig, SigningAssignment, signer_preimage,
 };
-use crate::context::genesis::{OperatorSet, ReaderGenesis, genesis_hash_from_commitment};
+use crate::context::genesis::{
+    MAX_OPERATORS, OperatorSet, ReaderGenesis, genesis_hash_from_commitment,
+};
 use crate::context::host_assignment::current_assignment;
 use crate::context::submission::HeldGenesis;
+use crate::crypto::forgeries::{self, Forgery, sign_active};
 use crate::node::key_events::encode_key_event_frame;
 use crate::node::list::{MAX_NODE_LIST_RECORDS_PER_SOURCE, NodeListConfig, NodeListRecord};
 use crate::node::pointer::NodeListPointerConfig;
-use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
+use crate::test_kel::{Identity, TestResult, incept, key, key_id, wrap_key_id};
+use scp_crypto::signature_field::ScpSignature;
 use scp_kel::MaybeSend;
 
 /// One operator: its log, the seeds of its `#active` key and its host
@@ -90,18 +94,17 @@ impl Ctx {
         assign_seq: u64,
         signing: u8,
     ) -> TestResult<HostAssignment> {
+        let signer = key(signing)?;
         let mut assignment = HostAssignment {
             operator: op.id(),
             assign_seq,
-            host_key: host_point(host.0),
-            host_wrap_key: host_point(host.1),
+            host_key_id: key_id(host.0)?,
+            host_wrap_key_id: wrap_key_id(host.1)?,
             key_state_head: op.log.head,
-            signature: [0; 64],
+            signature: sign_active(&signer, b"unsigned")?,
         };
-        assignment.signature = sign_prehash_rfc6979(
-            &key(signing),
-            &assignment.assignment_digest(&self.genesis_hash()),
-        )?;
+        assignment.signature =
+            sign_active(&signer, &assignment.signed_preimage(&self.genesis_hash()))?;
         Ok(assignment)
     }
 
@@ -149,7 +152,11 @@ impl Ctx {
                 operator_state: &state,
                 now: SystemTime::now(),
             })?;
-            let signature = sign_prehash_rfc6979(&key(signer.host.0), &request.digest())?;
+            let signature = forgeries::sign(
+                &key(signer.host.0)?,
+                &request.signed_preimage(),
+                SignatureContext::Host,
+            )?;
             sigs.push(request.signed(signature)?);
         }
         for sig in sigs {
@@ -414,21 +421,14 @@ fn accept_signers_reads_the_signed_assignments_first() -> TestResult {
     })?;
     // The frame with its `BE32(0)` signature count replaced by the one raw
     // `record_sig` the impostor writes.
-    let head = impostor.log.head;
-    let digest = signer_digest(
+    let preimage = signer_preimage(
         &unsigned.node_list_digest(),
         &impostor.id(),
-        &point(forged_host.0),
-        &head,
+        &key_id(forged_host.0)?,
+        &impostor.log.head,
     );
-    let mut frame = unsigned.encode_frame();
-    frame.truncate(frame.len() - 4);
-    frame.extend_from_slice(&1u32.to_be_bytes());
-    frame.extend_from_slice(impostor.id().as_bytes());
-    frame.extend_from_slice(&point(forged_host.0));
-    frame.extend_from_slice(&head);
-    frame.extend_from_slice(&sign_prehash_rfc6979(&key(forged_host.0), &digest)?);
-    let record = ReceivedNodeListRecord::decode_frame(&frame)?;
+    let signature = forgeries::sign(&key(forged_host.0)?, &preimage, SignatureContext::Host)?;
+    let record = with_one_sig(&unsigned, &impostor, &signature)?;
     check_own_signatures(&record)?;
     let mut port = Counting::of(&[&low, &high])?;
     assert!(matches!(
@@ -508,6 +508,120 @@ fn check_own_signatures_refuses_an_unsigned_record() -> TestResult {
     let signed = ctx.signed_by_all(1, "wss://n.example.com/scp/v1", &[&a])?;
     assert_eq!(check_own_signatures(&signed), Ok(()));
     Ok(())
+}
+
+/// `unsigned`'s frame with its `BE32(0)` signature count replaced by one raw
+/// `record_sig` by `signer`'s host key, as an attacker can write it.
+fn with_one_sig(
+    unsigned: &NodeListRecord,
+    signer: &Op,
+    signature: &ScpSignature,
+) -> TestResult<ReceivedNodeListRecord> {
+    let mut frame = unsigned.encode_frame();
+    frame.truncate(frame.len() - 4);
+    frame.extend_from_slice(&1u32.to_be_bytes());
+    frame.extend_from_slice(signer.id().as_bytes());
+    frame.extend_from_slice(&key_id(signer.host.0)?);
+    frame.extend_from_slice(&signer.log.head);
+    frame.extend_from_slice(signature.as_bytes());
+    Ok(ReceivedNodeListRecord::decode_frame(&frame)?)
+}
+
+/// The chains a node retains for `ops`, read at `read_at`, by operator. A
+/// check at a `now` before `read_at` reads every chain as not fresh
+/// (§9.7.1), so a test reads at the `now` it checks at.
+fn retained_by(
+    ops: &[&Op],
+    read_at: SystemTime,
+) -> TestResult<BTreeMap<Identifier, Vec<ReadChain>>> {
+    let mut chains = BTreeMap::new();
+    for op in ops {
+        chains.insert(op.id(), vec![ReadChain::new(op.log.retained()?, read_at)]);
+    }
+    Ok(chains)
+}
+
+/// "What a node keeps": each record signature verifies under the host key
+/// its `host_key_id` names, read from the chain the node retains for its
+/// operator; with no chain of that operator, or one that lists no such key,
+/// the frame is refused.
+#[test]
+fn verify_own_signatures_reads_the_key_from_the_retained_chain() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let record = ctx.signed_by_all(1, "wss://n.example.com/scp/v1", &[&a])?;
+    let now = SystemTime::now();
+    assert_eq!(
+        verify_own_signatures(&record, &retained_by(&[&a], now)?, now),
+        Ok(())
+    );
+    assert_eq!(
+        verify_own_signatures(&record, &retained_by(&[], now)?, now),
+        Err(NodeListRejection::HostKeyUnlisted { operator: a.id() })
+    );
+    // A chain on which the host key was never installed lists no key.
+    let bare = Op {
+        log: incept(0x10, 0x11, 0x12)?,
+        ..a
+    };
+    assert_eq!(
+        verify_own_signatures(&record, &retained_by(&[&bare], now)?, now),
+        Err(NodeListRejection::HostKeyUnlisted { operator: a.id() })
+    );
+    Ok(())
+}
+
+/// The node's check refuses `forgery` of the host key's record signature.
+fn refuses_record_sig_forgery(forgery: Forgery) -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let unsigned = NodeListRecord::new(NodeListConfig {
+        operator_set: ctx.set,
+        rest_digest: ctx.rest,
+        sequence: 1,
+        assignments: vec![ctx.assignment(&a)?],
+        urls: Vec::new(),
+    })?;
+    let preimage = signer_preimage(
+        &unsigned.node_list_digest(),
+        &a.id(),
+        &key_id(a.host.0)?,
+        &a.log.head,
+    );
+    let genuine = forgeries::sign(&key(a.host.0)?, &preimage, SignatureContext::Host)?;
+    let now = SystemTime::now();
+    let chains = retained_by(&[&a], now)?;
+    assert_eq!(
+        verify_own_signatures(&with_one_sig(&unsigned, &a, &genuine)?, &chains, now),
+        Ok(())
+    );
+    let forged = forgery.sign(&key(a.host.0)?, &preimage, SignatureContext::Host)?;
+    assert!(matches!(
+        verify_own_signatures(&with_one_sig(&unsigned, &a, &forged)?, &chains, now),
+        Err(NodeListRejection::Signature(RecordSigError::Signature(_)))
+    ));
+    Ok(())
+}
+
+/// PQ-014 criterion 1: a node-list record signature over the SHA-256 of
+/// its preimage is refused.
+#[test]
+fn a_node_list_signature_over_the_digest_is_refused() -> TestResult {
+    refuses_record_sig_forgery(Forgery::OverDigest)
+}
+
+/// PQ-014 criterion 1: a node-list record signature under another context
+/// string is refused.
+#[test]
+fn a_node_list_signature_under_another_context_is_refused() -> TestResult {
+    refuses_record_sig_forgery(Forgery::OtherContext)
+}
+
+/// PQ-014 criterion 1: a node-list record signature whose P-384 part alone
+/// verifies is refused.
+#[test]
+fn a_node_list_signature_whose_p384_part_alone_verifies_is_refused() -> TestResult {
+    refuses_record_sig_forgery(Forgery::P384Only)
 }
 
 // --- the page walk --------------------------------------------------------
@@ -775,7 +889,15 @@ fn refresh_adopts_a_passing_record() -> TestResult {
     assert_eq!(adopted.urls(), &[NodeUrl::new(OTHER_NODE)?]);
     let floor = state.operators().get(&a.id()).ok_or("no floor")?;
     assert_eq!(floor.head, a.log.head);
-    assert_eq!(floor.assignment, Some(ctx.assignment(&a)?));
+    // The record's own carried assignment: signing is hedged, so a second
+    // `ctx.assignment` would carry other signature bytes.
+    assert_eq!(
+        floor.assignment.as_ref(),
+        record
+            .assignments()
+            .iter()
+            .find(|carried| carried.operator == a.id())
+    );
     Ok(())
 }
 
@@ -1117,9 +1239,10 @@ fn node_list_state_refuses_each_malformed_field() -> TestResult {
     assert_eq!(decode(&[2]), Err(PersistedListError::Version(2)));
     assert_eq!(decode(&[1, 2]), Err(PersistedListError::Presence(2)));
     assert_eq!(decode(&[1, 0, 0, 0]), Err(PersistedListError::Truncated));
+    let over = u8::try_from(MAX_OPERATORS + 1)?;
     assert_eq!(
-        decode(&[1, 0, 0, 0, 0, 17]),
-        Err(PersistedListError::TooManyOperators(17))
+        decode(&[1, 0, 0, 0, 0, over]),
+        Err(PersistedListError::TooManyOperators(u32::from(over)))
     );
     let floor = |id: u8| {
         let mut out = vec![id; 32];
@@ -1352,9 +1475,11 @@ fn refresh_follows_a_recovery_ranked_above_the_persisted_head() -> TestResult {
 
 // --- fix round: undecided records, bounds, one pool, dead sources ---------
 
-/// Sixteen operators, each with its own seeds.
-fn sixteen() -> TestResult<Vec<Op>> {
-    (0u8..16).map(|at| op(0x10 + at * 8)).collect()
+/// `MAX_OPERATORS` operators, each with its own seeds.
+fn max_operators() -> TestResult<Vec<Op>> {
+    (0..MAX_OPERATORS)
+        .map(|at| op(0x10 + u8::try_from(at)? * 8))
+        .collect()
 }
 
 /// Step 3: a refresh in which every source fails resolves no operator, so
@@ -1485,11 +1610,11 @@ fn a_withheld_operator_does_not_keep_a_record_a_resolved_one_refuses() -> TestRe
     Ok(())
 }
 
-/// `MAX_NODE_LIST_RECORDS_PER_SOURCE` is the §9.18.17 figure: 16 operators,
+/// `MAX_NODE_LIST_RECORDS_PER_SOURCE` is the §9.18.17 figure: 8 operators,
 /// 9 chains each, 4 branches each.
 #[test]
-fn max_node_list_records_per_source_is_576() {
-    assert_eq!(MAX_NODE_LIST_RECORDS_PER_SOURCE, 576);
+fn max_node_list_records_per_source_is_288() {
+    assert_eq!(MAX_NODE_LIST_RECORDS_PER_SOURCE, 288);
 }
 
 /// Unsigned records at sequences `1..=count` that copy `ctx`'s commitment:
@@ -1502,7 +1627,7 @@ fn copied_records(ctx: &Ctx, a: &Op, url: &NodeUrl, count: u64) -> TestResult<Ve
                 operator_set: ctx.set,
                 rest_digest: ctx.rest,
                 sequence,
-                assignments: vec![assignment],
+                assignments: vec![assignment.clone()],
                 urls: vec![url.clone()],
             })?
             .encode_frame())
@@ -1802,15 +1927,16 @@ fn refresh_reports_no_exhausted_source_short() -> TestResult {
 }
 
 /// A source whose list walk failed before answering any page is not asked
-/// again in that refresh: with sixteen operators it costs one query, and
-/// each routing id it was not asked is reported short. A source that
-/// answered is still asked for every operator.
+/// again in that refresh: with `MAX_OPERATORS` operators it costs one
+/// query, and each routing id it was not asked (the list's and each
+/// operator's) is reported short. A source that answered is still asked for
+/// every operator.
 ///
 /// Mutant (run, then restored): no source marked dead, so the dead source
-/// costs seventeen queries.
+/// costs `MAX_OPERATORS` + 1 queries.
 #[test]
 fn refresh_asks_a_dead_source_once() -> TestResult {
-    let ops = sixteen()?;
+    let ops = max_operators()?;
     let refs: Vec<&Op> = ops.iter().collect();
     let ctx = Ctx::new(1, &refs)?;
     let first = &ops[0];
@@ -1834,12 +1960,12 @@ fn refresh_asks_a_dead_source_once() -> TestResult {
         .iter()
         .filter(|read| read.url.as_str() == NODE)
         .count();
-    assert_eq!(short, 17);
+    assert_eq!(short, MAX_OPERATORS + 1);
     assert_eq!(report.outcome, RefreshOutcome::Unchanged);
 
     let answered = Served::default();
     let report = refresh(&answered, &pointer, &mut state, SystemTime::now());
-    assert_eq!(answered.queries.load(Ordering::SeqCst), 17);
+    assert_eq!(answered.queries.load(Ordering::SeqCst), MAX_OPERATORS + 1);
     assert_eq!(report.unexhausted.len(), 0);
     Ok(())
 }

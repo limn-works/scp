@@ -6,22 +6,25 @@
 //! (`07-trust-validation-and-capabilities.md` §7.4.2;
 //! `09-security-model.md` §9.9.3, "Re-founding" step 1).
 //!
-//! I1: no input panics the decoder. An attestation that decodes is 232
-//! bytes and re-encodes to exactly its input; every other length is
-//! refused.
+//! I1: no input panics the decoder. An attestation that decodes is 4,900
+//! bytes and re-encodes to exactly its input; every other length, and a
+//! malformed signature field, is refused.
 //!
 //! I2: no decoded attestation panics the verifier under a fixed key state
 //! of a test identity, and an input whose issuer is not that identity never
 //! verifies.
 //!
 //! I3: the decoded attestation's subject, claim and `issued_at`, issued
-//! again by that identity at its head and signed by its `#active` key,
-//! verifies and earns its `misconduct_digest` as its mark; with one
-//! signature byte changed it is refused. After the identity's log marks
+//! again by that identity at its head and signed whole by its composite
+//! `#active` key under the `Active` context, verifies and earns its
+//! `misconduct_digest` as its mark; with one signature byte changed it is
+//! refused. After the identity's log marks
 //! that key `Compromised`, it is refused with no first-seen record and
 //! admitted, earning no new mark, under the mark it earned.
 
 use libfuzzer_sys::fuzz_target;
+use scp_crypto::SignatureContext;
+use scp_crypto::signature_field::ScpSignature;
 use scp_did::{Identifier, KeyCondition};
 use scp_kel::ResolvedState;
 use scp_protocol::context::first_seen::FirstSeenSet;
@@ -77,6 +80,10 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(got, data.len());
             return;
         }
+        Err(MisconductDecodeError::SignatureField) => {
+            assert_eq!(data.len(), MISCONDUCT_ATTESTATION_LEN);
+            return;
+        }
     };
     assert_eq!(attestation.encode(), data);
     ISSUER.with(|issuer| {
@@ -96,15 +103,21 @@ fuzz_target!(|data: &[u8]| {
             ..*attestation.fields()
         };
         let digest = fields.misconduct_digest();
-        let signature = scp_crypto::p256::sign_prehash_rfc6979(&key(ACTIVE), &digest).unwrap();
-        let signed = ContextMisconductAttestation::from_parts(fields, signature);
+        let composite = key(ACTIVE)
+            .unwrap()
+            .sign(&fields.preimage(), SignatureContext::Active)
+            .unwrap();
+        let signature = ScpSignature::from_composite(&composite).unwrap();
+        let signed = ContextMisconductAttestation::from_parts(fields, signature.clone());
         let verified = signed
             .verify(&issuer.clean, issuer.now, &FirstSeenSet::new())
             .unwrap();
         let mark = verified.first_seen_mark().unwrap();
         assert_eq!(mark.as_bytes(), &digest);
-        let mut altered = signature;
-        altered[usize::from(data[0] % 64)] ^= 0x01;
+        let mut altered = signature.as_bytes().to_vec();
+        let flip = 2 + usize::from(data[0]) % signature.signature().len();
+        altered[flip] ^= 0x01;
+        let altered = ScpSignature::decode(&altered).unwrap();
         assert!(
             ContextMisconductAttestation::from_parts(fields, altered)
                 .verify(&issuer.clean, issuer.now, &FirstSeenSet::new())

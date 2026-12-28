@@ -422,13 +422,13 @@ pub(super) fn select_service_records(
     records: &[([u8; 32], ServiceRecordFrame)],
     chains: &[RetainedChain],
 ) -> BTreeSet<[u8; 32]> {
-    let mut best: BTreeMap<[u8; 33], (u64, [u8; 32])> = BTreeMap::new();
+    let mut best: BTreeMap<[u8; 32], (u64, [u8; 32])> = BTreeMap::new();
     for (blob_id, record) in records {
         for chain in chains {
             let Ok(admitted) = record.admit(chain) else {
                 continue;
             };
-            let key = *admitted.designated_key();
+            let key = *admitted.designated_key_id();
             let wins = best
                 .get(&key)
                 .is_none_or(|(sequence, _)| admitted.sequence() > *sequence);
@@ -462,8 +462,8 @@ pub(super) fn decode_service_records(
 // Per-operator branch bound (`scp:nls:`, and `scp:cad:` when it lands)
 // ---------------------------------------------------------------------------
 
-/// A branch's key: the signing operator and its host key.
-pub(super) type BranchKey = (Identifier, [u8; 33]);
+/// A branch's key: the signing operator and its host key's `key_id`.
+pub(super) type BranchKey = (Identifier, [u8; 32]);
 
 /// A record carries at most [`MAX_OPERATORS`] `record_sig`s, one bit of a
 /// stored branch mark each.
@@ -486,8 +486,8 @@ pub(super) fn unbranched(blob_ids: BTreeSet<[u8; 32]>) -> Kept {
 pub(super) struct BranchRecord {
     /// The operator whose host key signed.
     pub(super) operator: Identifier,
-    /// The signing host key: the branch's key.
-    pub(super) host_key: [u8; 33],
+    /// The signing host key's `key_id` (§9.5): the branch's key.
+    pub(super) host_key_id: [u8; 32],
     /// The record's own sequence.
     pub(super) sequence: u64,
     /// The record's admission counter (§9.10.12 "Held earliest is
@@ -508,7 +508,7 @@ pub(super) struct BranchRecord {
 
 impl BranchRecord {
     const fn key(&self) -> BranchKey {
-        (self.operator, self.host_key)
+        (self.operator, self.host_key_id)
     }
 }
 
@@ -525,27 +525,28 @@ fn displaces(candidate: &BranchRecord, best: &BranchRecord) -> bool {
             && candidate.signers.is_superset(&best.signers))
 }
 
-/// Whether `chain`'s head lists `host_key` `Current` in a host role.
-fn host_current_at_head(chain: &RetainedChain, host_key: &[u8; 33]) -> bool {
+/// Whether `chain`'s head lists the key of `host_key_id` `Current` in a host
+/// role.
+fn host_current_at_head(chain: &RetainedChain, host_key_id: &[u8; 32]) -> bool {
     chain.key_state().keys.iter().any(|entry| {
-        entry.key == *host_key
+        entry.key_id == *host_key_id
             && entry.condition == KeyCondition::Current
             && matches!(entry.role, EntryRole::Host { .. })
     })
 }
 
-/// The indices of `operator`'s retained chains at whose head `host_key` is
+/// The indices of `operator`'s retained chains at whose head `host_key_id`'s key is
 /// `Current` in a host role: the chains a branch under that key counts
 /// against.
 pub(super) fn listing_chains(
     chains: &BTreeMap<Identifier, Vec<RetainedChain>>,
     operator: &Identifier,
-    host_key: &[u8; 33],
+    host_key_id: &[u8; 32],
 ) -> Vec<usize> {
     chains.get(operator).map_or_else(Vec::new, |held| {
         held.iter()
             .enumerate()
-            .filter(|(_, chain)| host_current_at_head(chain, host_key))
+            .filter(|(_, chain)| host_current_at_head(chain, host_key_id))
             .map(|(at, _)| at)
             .collect()
     })
@@ -597,7 +598,7 @@ pub(super) fn select_branches(
         .map(|branch| (false, branch))
         .chain(new_branches.into_iter().map(|branch| (true, branch)))
     {
-        let listing = listing_chains(chains, &record.operator, &record.host_key);
+        let listing = listing_chains(chains, &record.operator, &record.host_key_id);
         let room = listing.iter().any(|at| {
             counts.get(&(record.operator, *at)).copied().unwrap_or(0)
                 < MAX_ADDRESS_BRANCHES_PER_OPERATOR
@@ -630,12 +631,12 @@ pub(super) fn node_list_branches(
         .zip(record.record_sigs())
         .filter(|(_, sig)| {
             record.assignments().iter().any(|assignment| {
-                assignment.operator == sig.operator && assignment.host_key == sig.host_key
+                assignment.operator == sig.operator && assignment.host_key_id == sig.host_key_id
             })
         })
         .map(move |(index, sig)| BranchRecord {
             operator: sig.operator,
-            host_key: sig.host_key,
+            host_key_id: sig.host_key_id,
             sequence: record.sequence(),
             admission,
             blob_id,
@@ -644,7 +645,7 @@ pub(super) fn node_list_branches(
             signers: record
                 .record_sigs()
                 .iter()
-                .map(|sig| (sig.operator, sig.host_key))
+                .map(|sig| (sig.operator, sig.host_key_id))
                 .collect(),
         })
 }

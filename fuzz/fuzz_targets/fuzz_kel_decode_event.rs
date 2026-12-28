@@ -51,7 +51,7 @@ fuzz_target!(|data: &[u8]| {
         unit_bytes.extend_from_slice(&raw);
         for group in groups {
             for signature in group.signatures() {
-                unit_bytes.extend_from_slice(&signature.signature().to_bytes());
+                unit_bytes.extend_from_slice(signature.signature().as_bytes());
             }
         }
         assert_eq!(unit_bytes, data[offset..offset + consumed]);

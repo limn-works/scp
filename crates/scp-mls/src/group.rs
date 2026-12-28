@@ -519,7 +519,7 @@ impl ScpMlsGroup {
 /// # Arguments
 ///
 /// * `credential` - The creator's SCP credential (DID + optional UCAN).
-/// * `wrapping_pubkey` - The creator's 65-byte P-256 wrapping public key.
+/// * `wrapping_pubkey` - The creator's 1,665-byte MLKEM1024-P384 wrapping public key.
 /// * `clock` - The injected hardened [`Clock`] used to stamp the creator's own
 ///   `LeafNode` `Lifetime`, so the group leaf's freshness bounds come from the
 ///   SCP-layer clock rather than openmls's internal (wasm: unhardened) one
@@ -539,7 +539,7 @@ impl ScpMlsGroup {
 /// See ADR-001 acceptance criterion 1, spec §9.16.1.
 pub fn create_group(
     credential: &ScpCredential,
-    wrapping_pubkey: &[u8; 65],
+    wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     clock: &dyn Clock,
 ) -> Result<ScpMlsGroup, MlsError> {
     let ext = crate::wrapping_extension::make_wrapping_key_extension(wrapping_pubkey);
@@ -553,7 +553,7 @@ pub fn create_group(
 ///
 /// The group carries **both** SCP extensions:
 /// - the `scp_wrapping_key` `LeafNode` extension (`0xFF01`) with the creator's
-///   65-byte P-256 wrapping public key, for sender key distribution (§9.16.1);
+///   1,665-byte MLKEM1024-P384 wrapping public key, for sender key distribution (§9.16.1);
 /// - the `scp_context_params` `group_context` extension (`0xFF02`) binding
 ///   `context_extension` into the group identity so the parameters are folded
 ///   into the MLS key schedule and read back identically by every member
@@ -568,7 +568,7 @@ pub fn create_group(
 /// # Arguments
 ///
 /// * `credential` - The creator's SCP credential (DID + optional UCAN).
-/// * `wrapping_pubkey` - The creator's 65-byte P-256 wrapping public key.
+/// * `wrapping_pubkey` - The creator's 1,665-byte MLKEM1024-P384 wrapping public key.
 /// * `context_extension` - The context parameters to commit into `group_context`.
 /// * `clock` - The injected hardened [`Clock`] used to stamp the creator's own
 ///   `LeafNode` `Lifetime` (ADR-057 §Prereq-1).
@@ -583,7 +583,7 @@ pub fn create_group(
 /// See ADR-001 acceptance criterion 1, spec §5.13.3, §9.16.1.
 pub fn create_group_with_context(
     credential: &ScpCredential,
-    wrapping_pubkey: &[u8; 65],
+    wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     context_extension: &ActorContextExtension,
     clock: &dyn Clock,
 ) -> Result<ScpMlsGroup, MlsError> {
@@ -616,7 +616,7 @@ pub fn create_group_with_context(
 #[cfg(any(test, feature = "testing"))]
 pub fn create_group_with_raw_context_params(
     credential: &ScpCredential,
-    wrapping_pubkey: &[u8; 65],
+    wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     raw_context_params: Vec<u8>,
     clock: &dyn Clock,
 ) -> Result<ScpMlsGroup, MlsError> {
@@ -789,7 +789,7 @@ pub struct AddMemberResult {
     /// The DID the added leaf's credential names.
     pub admitted_did: String,
     /// The `0xFF01` wrapping public key the added leaf publishes.
-    pub admitted_wrapping_key: scp_protocol::crypto::hpke::p256::P256Point,
+    pub admitted_wrapping_key: scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     /// The tree's leaves after the add, computed before the merge; the caller
     /// rebuilds its wrapping-key directory from them without a fallible step.
     pub members: crate::admission::MemberLeaves,
@@ -1425,7 +1425,7 @@ pub fn destroy_group(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
 /// # Arguments
 ///
 /// * `credential` - The participant's SCP credential (DID + optional UCAN).
-/// * `wrapping_pubkey` - The participant's 65-byte P-256 wrapping public key.
+/// * `wrapping_pubkey` - The participant's 1,665-byte MLKEM1024-P384 wrapping public key.
 /// * `clock` - The injected hardened [`Clock`] used to stamp the key package's
 ///   `Lifetime` (ADR-057 §Prereq-1), so the published freshness bounds come
 ///   from the SCP-layer clock rather than openmls's internal one.
@@ -1446,7 +1446,7 @@ pub fn destroy_group(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
 /// generation fails.
 pub fn generate_key_package(
     credential: &ScpCredential,
-    wrapping_pubkey: &[u8; 65],
+    wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     clock: &dyn Clock,
 ) -> Result<(KeyPackageBundle, LeafSigner, InMemoryMlsProvider), MlsError> {
     generate_key_package_inner(
@@ -1471,7 +1471,9 @@ pub fn generate_key_package_without_wrapping_key(
     generate_key_package_inner(credential, None, clock)
 }
 
-fn wrapping_leaf_extensions(wrapping_pubkey: &[u8; 65]) -> Result<Extensions<LeafNode>, MlsError> {
+fn wrapping_leaf_extensions(
+    wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
+) -> Result<Extensions<LeafNode>, MlsError> {
     let ext = crate::wrapping_extension::make_wrapping_key_extension(wrapping_pubkey);
     Extensions::<LeafNode>::single(ext)
         .map_err(|e| MlsError::KeyPackageGenerationFailed(format!("wrapping key extension: {e}")))
@@ -1502,7 +1504,7 @@ fn wrapping_leaf_extensions(wrapping_pubkey: &[u8; 65]) -> Result<Extensions<Lea
 /// # Arguments
 ///
 /// * `credential` - The participant's SCP credential (DID + optional UCAN).
-/// * `wrapping_pubkey` - The participant's 65-byte P-256 wrapping public key.
+/// * `wrapping_pubkey` - The participant's 1,665-byte MLKEM1024-P384 wrapping public key.
 /// * `clock` - The injected hardened [`Clock`] used to stamp the `KeyPackage`
 ///   `Lifetime` (ADR-057 §Prereq-1).
 ///
@@ -1515,7 +1517,7 @@ fn wrapping_leaf_extensions(wrapping_pubkey: &[u8; 65]) -> Result<Extensions<Lea
 /// See spec §5.13.3, §9.16.1.
 pub fn generate_key_package_with_context_params(
     credential: &ScpCredential,
-    wrapping_pubkey: &[u8; 65],
+    wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     clock: &dyn Clock,
 ) -> Result<(KeyPackageBundle, LeafSigner, InMemoryMlsProvider), MlsError> {
     // The leaf declares `scp_leaf_capabilities`, whose 0xFF02 entry satisfies
@@ -1836,6 +1838,14 @@ fn fixture_credential(name: &str, suffix: &str) -> Result<ScpCredential, MlsErro
     )
 }
 
+/// A fresh MLKEM1024-P384 wrapping key for a test fixture's leaf.
+#[cfg(any(test, feature = "testing"))]
+fn fixture_wrapping_key() -> Result<scp_crypto::mlkem1024p384::MlKem1024P384PublicKey, MlsError> {
+    scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+        .map(|(public, _private)| public)
+        .map_err(|e| MlsError::KeyPackageGenerationFailed(format!("wrapping key: {e}")))
+}
+
 /// Test fixture: Alice's group holding Carol, whose leaf is `KeyPackage`-sourced
 /// and already expired under the real clock. Returns Alice's group and the
 /// `not_after` of Carol's leaf.
@@ -1870,16 +1880,12 @@ pub fn group_holding_carol_leaf_expired() -> Result<(ScpMlsGroup, u64), MlsError
     let carol_not_after = key_package_lifetime(&carol_clock).not_after();
     let mut carol = create_group(
         &fixture_credential("Carol", suffix)?,
-        scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-            .0
-            .as_bytes(),
+        &fixture_wrapping_key()?,
         &carol_clock,
     )?;
     let (alice_bundle, alice_signer, alice_provider) = generate_key_package(
         &fixture_credential("Alice", suffix)?,
-        scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-            .0
-            .as_bytes(),
+        &fixture_wrapping_key()?,
         &SystemClock,
     )?;
     let welcome = {
@@ -1936,20 +1942,14 @@ pub fn group_holding_carol_leaf_over_max_range() -> Result<(ScpMlsGroup, u64), M
     let over_long_not_after = real_now + KEY_PACKAGE_LIFETIME_MAX_RANGE_SECS + 3600;
     let carol_bundle = KeyPackage::builder()
         .leaf_node_capabilities(crate::capabilities::scp_leaf_capabilities())
-        .leaf_node_extensions(wrapping_leaf_extensions(
-            scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-                .0
-                .as_bytes(),
-        )?)
+        .leaf_node_extensions(wrapping_leaf_extensions(&fixture_wrapping_key()?)?)
         .key_package_lifetime(Lifetime::init(real_now - 3600, over_long_not_after))
         .build(SCP_CIPHERSUITE, &carol_provider, &carol_signer, carol_cwk)
         .map_err(|e| MlsError::KeyPackageGenerationFailed(e.to_string()))?;
 
     let mut alice = create_group(
         &fixture_credential("Alice", suffix)?,
-        scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
-            .0
-            .as_bytes(),
+        &fixture_wrapping_key()?,
         &scp_clock::TestClock::new(real_now),
     )?;
     {
@@ -2026,7 +2026,7 @@ mod tests {
         let cred = test_credential("alice");
         let group = create_group(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2064,7 +2064,7 @@ mod tests {
         let cred = test_credential("alice");
         let group = create_group(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2090,7 +2090,7 @@ mod tests {
         let context_id = b"ctx-derive-pseudonym-distinct";
         let a = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &SystemClock,
         )
         .unwrap()
@@ -2098,7 +2098,7 @@ mod tests {
         .unwrap();
         let b = create_group(
             &test_credential("bob"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("bob").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("bob").did),
             &SystemClock,
         )
         .unwrap()
@@ -2114,7 +2114,7 @@ mod tests {
     fn derive_pseudonym_on_destroyed_group_fails_closed() {
         let mut group = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &SystemClock,
         )
         .unwrap();
@@ -2135,13 +2135,13 @@ mod tests {
             let alice_cred = test_credential("alice");
             let mut alice = create_group(
                 &alice_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+                &crate::test_wrapping::wrapping_key_for(&alice_cred.did),
                 &SystemClock,
             )?;
             let bob_cred = test_credential("bob");
             let (bundle, signer, provider) = generate_key_package(
                 &bob_cred,
-                &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+                &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
                 &SystemClock,
             )?;
             let add = add_member(
@@ -2177,13 +2177,13 @@ mod tests {
         let alice_cred = test_credential("alice");
         let mut alice = create_group(
             &alice_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&alice_cred.did),
             &SystemClock,
         )?;
         let bob_cred = test_credential("bob");
         let (bundle, _signer, _provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
             &SystemClock,
         )?;
         let mut foreign = bundle.key_package().tls_serialize_detached()?;
@@ -2220,7 +2220,7 @@ mod tests {
     -> Result<(MlsGroup, InMemoryMlsProvider, LeafSigner), Box<dyn std::error::Error>> {
         let mut created = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &SystemClock,
         )?;
         let signer = created.signer.take().ok_or("created group has no signer")?;
@@ -2297,7 +2297,7 @@ mod tests {
     {
         let (bundle, signer, provider) = generate_key_package(
             &test_credential("bob"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("bob").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("bob").did),
             &SystemClock,
         )?;
         let welcome = hostile_welcome(bundle.key_package(), &provider)?;
@@ -2317,7 +2317,7 @@ mod tests {
     fn create_group_signs_with_composite_leaf_key() -> Result<(), Box<dyn std::error::Error>> {
         let group = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &SystemClock,
         )?;
         let signer = group.signer_key_pair()?;
@@ -2338,7 +2338,7 @@ mod tests {
         let cred = test_credential("alice");
         let group = create_group(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2356,7 +2356,7 @@ mod tests {
         let cred = test_credential("alice");
         let group = create_group(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2375,7 +2375,7 @@ mod tests {
         let cred = test_credential("alice");
         let group = create_group(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2396,7 +2396,7 @@ mod tests {
         let alice_cred = test_credential("alice");
         let mut alice_group = create_group(
             &alice_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&alice_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2404,7 +2404,7 @@ mod tests {
         let bob_cred = test_credential("bob");
         let (bob_kp_bundle, _bob_signer, _bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2437,7 +2437,7 @@ mod tests {
         let alice_cred = test_credential("alice");
         let mut alice_group = create_group(
             &alice_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&alice_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2445,7 +2445,7 @@ mod tests {
         let bob_cred = test_credential("bob");
         let (bob_kp_bundle, bob_signer, bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2474,7 +2474,7 @@ mod tests {
         let alice_cred = test_credential("alice");
         let mut alice_group = create_group(
             &alice_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&alice_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2483,7 +2483,7 @@ mod tests {
         let bob_cred = test_credential("bob");
         let (bob_kp_bundle, _bob_signer, _bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2531,7 +2531,7 @@ mod tests {
         let cred = test_credential("alice");
         let mut group = create_group(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2555,7 +2555,7 @@ mod tests {
         let cred = test_credential("alice");
         let mut group = create_group(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2595,7 +2595,7 @@ mod tests {
         let cred = test_credential("alice");
         let group = create_group(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2606,7 +2606,7 @@ mod tests {
 
         let (_bundle, _signer, provider) = generate_key_package(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2622,14 +2622,14 @@ mod tests {
         // join_group: the joiner's provider after processing the Welcome.
         let mut alice = create_group(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
         let bob_cred = test_credential("bob");
         let (bob_kp, bob_signer, bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2704,7 +2704,7 @@ mod tests {
         let cred = test_credential("alice");
         let mut group = create_group(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2713,7 +2713,7 @@ mod tests {
         let bob_cred = test_credential("bob");
         let (bob_kp_bundle, _signer, _provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2729,7 +2729,7 @@ mod tests {
         let cred = test_credential("bob");
         let (kp_bundle, _signer, _provider) = generate_key_package(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2756,7 +2756,7 @@ mod tests {
         .unwrap();
         let (kp_bundle, _signer, _provider) = generate_key_package(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -2786,7 +2786,7 @@ mod tests {
         let cred = test_credential("alice");
         let (bundle, _s, _p) = generate_key_package(
             &cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            &crate::test_wrapping::wrapping_key_for(&cred.did),
             &clock,
         )
         .unwrap();
@@ -2816,7 +2816,7 @@ mod tests {
         let clock = scp_clock::TestClock::new(injected);
         let (bundle, _s, _p) = generate_key_package(
             &test_credential("bob"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("bob").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("bob").did),
             &clock,
         )
         .unwrap();
@@ -2843,7 +2843,7 @@ mod tests {
         let clock = scp_clock::TestClock::new(now);
         let group = create_group(
             &test_credential("carol"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("carol").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("carol").did),
             &clock,
         )
         .unwrap();
@@ -2861,7 +2861,7 @@ mod tests {
         let real_now = SystemClock.now_secs();
         let mut alice = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &SystemClock,
         )
         .unwrap();
@@ -2869,7 +2869,7 @@ mod tests {
 
         let (bob_bundle, _s, _p) = generate_key_package(
             &test_credential("bob"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("bob").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("bob").did),
             &SystemClock,
         )
         .unwrap();
@@ -2894,7 +2894,7 @@ mod tests {
         // With the clock at real-now, an equivalent fresh KP is accepted.
         let (carol_bundle, _cs, _cp) = generate_key_package(
             &test_credential("carol"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("carol").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("carol").did),
             &SystemClock,
         )
         .unwrap();
@@ -2916,7 +2916,7 @@ mod tests {
         use crate::lifetime::KEY_PACKAGE_MIN_REMAINING_LIFETIME_SECS;
         let (bundle, _s, _p) = generate_key_package(
             &test_credential("bob"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("bob").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("bob").did),
             &SystemClock,
         )
         .unwrap();
@@ -2936,7 +2936,7 @@ mod tests {
         let (bob_kp, at_min, past_min) = bob_key_package_and_min_boundary_clocks();
         let mut alice = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &SystemClock,
         )
         .unwrap();
@@ -2977,7 +2977,7 @@ mod tests {
         let real_now = SystemClock.now_secs();
         let (bundle, _s, _p) = generate_key_package(
             &test_credential("carol"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("carol").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("carol").did),
             &SystemClock,
         )
         .unwrap();
@@ -3033,7 +3033,7 @@ mod tests {
 
         let mut alice = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &SystemClock,
         )
         .unwrap();
@@ -3078,7 +3078,7 @@ mod tests {
     ) -> Result<(MlsMessageOut, LeafSigner, InMemoryMlsProvider), Box<dyn std::error::Error>> {
         let (bundle, signer, provider) = generate_key_package(
             &test_credential(joiner),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential(joiner).did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential(joiner).did),
             &SystemClock,
         )?;
         let creator_signer = creator.signer.as_ref().ok_or("creator signer")?;
@@ -3100,7 +3100,7 @@ mod tests {
         let (mut alice, carol_not_after) = group_holding_carol_leaf_expired()?;
         let (bob_bundle, bob_signer, bob_provider) = generate_key_package(
             &test_credential("bob"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("bob").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("bob").did),
             &SystemClock,
         )?;
         let add = add_member(
@@ -3137,7 +3137,7 @@ mod tests {
             scp_clock::TestClock::new(SystemClock.now_secs() - KEY_PACKAGE_LIFETIME_SECS - 10);
         let mut alice = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &old_clock,
         )?;
         let (welcome, bob_signer, bob_provider) = welcome_without_update(&mut alice, "bob")?;
@@ -3162,7 +3162,7 @@ mod tests {
         let future_clock = scp_clock::TestClock::new(SystemClock.now_secs() + one_day);
         let mut alice = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &future_clock,
         )?;
         let (welcome, bob_signer, bob_provider) = welcome_without_update(&mut alice, "bob")?;
@@ -3183,7 +3183,7 @@ mod tests {
     fn join_accepts_welcome_whose_tree_leaves_are_current() -> TestResult {
         let mut alice = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &SystemClock,
         )?;
         let (welcome, bob_signer, bob_provider) = welcome_without_update(&mut alice, "bob")?;
@@ -3197,7 +3197,7 @@ mod tests {
         let (mut alice, over_long_not_after) = group_holding_carol_leaf_over_max_range()?;
         let (bob_bundle, bob_signer, bob_provider) = generate_key_package(
             &test_credential("bob"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("bob").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("bob").did),
             &SystemClock,
         )?;
         let add = add_member(
@@ -3300,12 +3300,12 @@ mod tests {
     fn bob_joined() -> Result<(ScpMlsGroup, ScpMlsGroup), Box<dyn std::error::Error>> {
         let mut alice = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &SystemClock,
         )?;
         let (bob_bundle, bob_signer, bob_provider) = generate_key_package(
             &test_credential("bob"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("bob").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("bob").did),
             &SystemClock,
         )?;
         let add = add_member(
@@ -3330,12 +3330,12 @@ mod tests {
     fn welcome_for_bob() -> Result<BobWelcome, Box<dyn std::error::Error>> {
         let mut alice = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &SystemClock,
         )?;
         let (bob_bundle, bob_signer, bob_provider) = generate_key_package(
             &test_credential("bob"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("bob").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("bob").did),
             &SystemClock,
         )?;
         let add = add_member(
@@ -3409,13 +3409,13 @@ mod tests {
         let bob_bundle = KeyPackage::builder()
             .leaf_node_capabilities(crate::capabilities::scp_leaf_capabilities())
             .leaf_node_extensions(wrapping_leaf_extensions(
-                &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("bob").did),
+                &crate::test_wrapping::wrapping_key_for(&test_credential("bob").did),
             )?)
             .key_package_lifetime(Lifetime::init(real_now - 3600, over_long_not_after))
             .build(SCP_CIPHERSUITE, &bob_provider, &bob_signer, bob_cwk)?;
         let mut alice = create_group(
             &test_credential("alice"),
-            &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("alice").did),
+            &crate::test_wrapping::wrapping_key_for(&test_credential("alice").did),
             &SystemClock,
         )?;
         let alice_signer = alice.signer.as_ref().ok_or("alice signer")?;

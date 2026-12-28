@@ -9,11 +9,15 @@
 
 use std::sync::Arc;
 
-use scp_did::{EntryRole, Identifier};
+use scp_crypto::slh_dsa::SlhDsaPublicKey;
+use scp_did::Identifier;
 
 use super::chain::{ChainEvent, ValidatedChain};
 use super::change::{ChangeEffect, SignerGroupSpec};
-use super::content::{Applied, Position, chain_event, check_content, reveal_key_set, root_key_set};
+use super::content::{
+    Applied, InstalledEntry, Position, chain_event, check_content, reveal_key_set,
+    standing_root_key_set,
+};
 use super::defect::{ContentDefect, EventDefect, InceptionDefect};
 use super::verdicts::{GroupVerdicts, KeySet, Unverified, Verify};
 use crate::event_codec::decode_candidate;
@@ -36,9 +40,9 @@ pub(super) enum Signing {
 /// A unit that passed every step it runs, with what it adds to the chain.
 pub(super) struct Accepted {
     pub(super) event: ChainEvent,
-    pub(super) installed: Vec<([u8; 33], EntryRole)>,
+    pub(super) installed: Vec<InstalledEntry>,
     pub(super) fixed: Vec<[u8; 32]>,
-    pub(super) revealed: Vec<[u8; 33]>,
+    pub(super) revealed: Vec<SlhDsaPublicKey>,
     /// The signed preimage, separator included, as received.
     pub(super) preimage: Vec<u8>,
     pub(super) signers: Vec<SignerGroupSpec>,
@@ -48,7 +52,7 @@ pub(super) struct Accepted {
 impl Accepted {
     fn new(
         applied: Applied,
-        raw: &RawSignedPreimage,
+        signed: Vec<u8>,
         digest: [u8; 32],
         preimage: &EventPreimage,
         unit: &[u8],
@@ -58,7 +62,7 @@ impl Accepted {
             installed: applied.installed,
             fixed: applied.fixed,
             revealed: applied.revealed,
-            preimage: raw.signed_preimage(),
+            preimage: signed,
             signers: applied.signers,
             effect: applied.effect,
         }
@@ -131,17 +135,21 @@ pub(super) fn check_inception(
     // Steps 7 and 9 verify the root group against the set the inception's
     // own field 9 installs. Step 3's second half already ran.
     let key_sets: Vec<Option<KeySet>> = applied.key_sets.iter().cloned().map(Some).collect();
+    let signed = read.raw().signed_preimage();
     let (applied, preimage) = signatures(
         &read,
         bytes.len(),
         signing,
         key_sets,
-        digest,
+        Message {
+            digest,
+            signed: &signed,
+        },
         verifier,
         |_| Ok((applied, preimage)),
     )
     .map_err(InceptionFailure::Discard)?;
-    Ok(Accepted::new(applied, read.raw(), digest, preimage, bytes))
+    Ok(Accepted::new(applied, signed, digest, preimage, bytes))
 }
 
 /// Runs the check order at the position after `chain`'s head: steps 1, 2
@@ -164,13 +172,17 @@ pub(super) fn check_successor(
     }
     let digest = read.raw().event_digest();
     let key_sets = anchoring_key_sets(chain, &read);
+    let signed = read.raw().signed_preimage();
 
     let (applied, preimage) = signatures(
         &read,
         bytes.len(),
         signing,
         key_sets,
-        digest,
+        Message {
+            digest,
+            signed: &signed,
+        },
         verifier,
         |read| {
             // Step 8, between 7b and step 9.
@@ -183,7 +195,7 @@ pub(super) fn check_successor(
             Ok((applied, preimage))
         },
     )?;
-    Ok(Accepted::new(applied, read.raw(), digest, preimage, bytes))
+    Ok(Accepted::new(applied, signed, digest, preimage, bytes))
 }
 
 /// The key set each group counts toward sub-check 7a and 7b against, past
@@ -196,7 +208,9 @@ fn anchoring_key_sets(chain: &ValidatedChain, read: &ReadUnit) -> Vec<Option<Key
         .groups()
         .iter()
         .map(|group| match group.role() {
-            SignerGroupRole::Root | SignerGroupRole::StandingRoot => Some(root_key_set(&head.root)),
+            SignerGroupRole::Root | SignerGroupRole::StandingRoot => {
+                Some(standing_root_key_set(chain))
+            }
             SignerGroupRole::Reveal => {
                 // 7a decodes field 8 alone; one that does not decode yields
                 // no matching reveal.
@@ -208,6 +222,15 @@ fn anchoring_key_sets(chain: &ValidatedChain, read: &ReadUnit) -> Vec<Option<Key
         .collect()
 }
 
+/// The event's digest, which every defect names, and its whole signed
+/// preimage, separator included, which every indexed signature signs
+/// (§9.7.4.2, the indexed signature).
+#[derive(Clone, Copy)]
+struct Message<'m> {
+    digest: [u8; 32],
+    signed: &'m [u8],
+}
+
 /// Steps 5, 7a, 7b, `content` (step 8 past the inception; at it, the
 /// content step 3 already applied) and step 9, in that order. Step 9 reads
 /// the content's key set for a group 7a gave none.
@@ -216,7 +239,7 @@ fn signatures<'u>(
     unit_len: usize,
     signing: Signing,
     key_sets: Vec<Option<KeySet>>,
-    digest: [u8; 32],
+    message: Message<'_>,
     verifier: &mut impl Verify,
     content: impl FnOnce(&'u ReadUnit) -> Result<(Applied, &'u EventPreimage), EventDefect>,
 ) -> Result<(Applied, &'u EventPreimage), EventDefect> {
@@ -226,15 +249,19 @@ fn signatures<'u>(
     }
     let anchored = named_count(header, &key_sets);
     if !anchored.iter().any(|anchored| *anchored) {
-        return Err(EventDefect::NamedCountShort { digest });
+        return Err(EventDefect::NamedCountShort {
+            digest: message.digest,
+        });
     }
     let mut verdicts = match signing {
-        Signing::Signed => Some(verified_count(read, key_sets, &anchored, digest, verifier)?),
+        Signing::Signed => Some(verified_count(
+            read, key_sets, &anchored, message, verifier,
+        )?),
         Signing::Unsigned => None,
     };
     let (applied, preimage) = content(read)?;
     if let Some(verdicts) = verdicts.as_mut() {
-        remaining(read, verdicts, &applied.key_sets, digest, verifier)?;
+        remaining(read, verdicts, &applied.key_sets, message, verifier)?;
     }
     Ok((applied, preimage))
 }
@@ -274,7 +301,7 @@ fn group_verdicts<'u>(walked: &SignerGroupSignatures<'u>, keys: KeySet) -> Group
             .signers()
             .iter()
             .zip(walked.signatures())
-            .map(|(signer, named)| (signer.index(), signer.form(), named.signature())),
+            .map(|(signer, named)| (signer.index(), signer.algorithm(), named.signature())),
     )
 }
 
@@ -285,7 +312,7 @@ fn verified_count<'u>(
     read: &'u ReadUnit,
     key_sets: Vec<Option<KeySet>>,
     anchored: &[bool],
-    digest: [u8; 32],
+    message: Message<'_>,
     verifier: &mut impl Verify,
 ) -> Result<Vec<Option<GroupVerdicts<'u>>>, EventDefect> {
     let walked = read
@@ -298,12 +325,14 @@ fn verified_count<'u>(
     for (group, anchored) in verdicts.iter_mut().zip(anchored) {
         if let Some(group) = group
             && *anchored
-            && group.verified(verifier, &digest)
+            && group.verified(verifier, message.signed)
         {
             return Ok(verdicts);
         }
     }
-    Err(EventDefect::VerifiedCountShort { digest })
+    Err(EventDefect::VerifiedCountShort {
+        digest: message.digest,
+    })
 }
 
 /// Step 9: every named index of every group verifies, reusing each verdict
@@ -313,9 +342,10 @@ fn remaining<'u>(
     read: &'u ReadUnit,
     verdicts: &mut [Option<GroupVerdicts<'u>>],
     key_sets: &[KeySet],
-    digest: [u8; 32],
+    message: Message<'_>,
     verifier: &mut impl Verify,
 ) -> Result<(), EventDefect> {
+    let digest = message.digest;
     let walked = read
         .walked_groups()
         .map_err(|error| EventDefect::Walk(error.clone()))?;
@@ -323,7 +353,7 @@ fn remaining<'u>(
         let role = walked.role();
         let group = slot.get_or_insert_with(|| group_verdicts(&walked, keys.clone()));
         group
-            .all_verify(verifier, &digest)
+            .all_verify(verifier, message.signed)
             .map_err(|unverified| match unverified {
                 Unverified::Failed { index, error } => EventDefect::Signature {
                     digest,
@@ -344,18 +374,23 @@ fn remaining<'u>(
 
 #[cfg(test)]
 mod tests {
-    use scp_crypto::p256::{P256SecretKey, SeedLabel};
+    use scp_crypto::SignatureContext;
+    use scp_crypto::composite::CompositeSigningKey;
+    use scp_crypto::key_id::{SigningAlgorithm, SigningPublicKey};
+    use scp_crypto::seed::CompositeSeed;
+    use scp_crypto::signature_field::ScpSignature;
     use scp_did::{
-        CommitmentEntry, CustodyType, FixedCommitment, KeyAlgorithm, KeyCondition, KeyEntry,
+        CommitmentEntry, CustodyType, EntryRole, FixedCommitment, KeyAlgorithm, KeyCondition,
         KeyRole,
     };
+    use zeroize::Zeroizing;
 
     use super::*;
     use crate::constants::KEL_EVENT_SEPARATOR;
     use crate::preimage::identifier_of;
     use crate::{
         Continuation, InceptionFields, IndexedSignature, IndexedSignatureError, KeyStateFields,
-        KeyStateSnapshot, SignatureForm, SignerGroup, encode_preimage, prerotation_commitment,
+        KeyStateSnapshot, SignerGroup, SnapshotEntry, encode_preimage,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -366,9 +401,9 @@ mod tests {
     impl Verify for Counting {
         fn verify(
             &mut self,
-            _: &[u8; 33],
-            _: &[u8; 32],
-            _: SignatureForm,
+            _: &SigningPublicKey,
+            _: &[u8],
+            _: SigningAlgorithm,
             _: &IndexedSignature,
         ) -> Result<(), IndexedSignatureError> {
             self.0 = self.0.saturating_add(1);
@@ -376,36 +411,28 @@ mod tests {
         }
     }
 
-    fn point(seed: u8) -> [u8; 33] {
-        P256SecretKey::from_seed(SeedLabel::TestVectorKey, &[seed; 32])
-            .public_key()
-            .to_compressed()
+    /// The composite key whose 32-byte seed is `seed` repeated (§9.5 "Keys
+    /// from seeds").
+    fn key(seed: u8) -> Result<CompositeSigningKey, Box<dyn std::error::Error>> {
+        Ok(CompositeSeed::from_bytes(&Zeroizing::new([seed; 32]))?.signing_key()?)
     }
 
-    const fn current(key: [u8; 33], role: EntryRole) -> KeyEntry {
-        KeyEntry {
-            key,
+    fn key_id(key: &CompositeSigningKey) -> [u8; 32] {
+        *key.public_key().key_id().as_bytes()
+    }
+
+    const fn entry(key_id: [u8; 32], role: EntryRole, condition: KeyCondition) -> SnapshotEntry {
+        SnapshotEntry {
+            key_id,
             role,
-            condition: KeyCondition::Current,
+            condition,
             compromised_from: 0,
             custody_type: CustodyType::Passkey,
-            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+            key_algorithm: KeyAlgorithm::MlDsa87EcdsaP384Sha512,
         }
     }
 
-    /// Root `point(1)` and `#active` `point(active)`; a rotation from
-    /// `point(2)` lists that key `Superseded` after the new one.
-    fn snapshot(active: u8) -> KeyStateSnapshot {
-        let mut keys = vec![
-            current(point(1), EntryRole::RootMember),
-            current(point(active), EntryRole::Active),
-        ];
-        if active != 2 {
-            keys.push(KeyEntry {
-                condition: KeyCondition::Superseded,
-                ..current(point(2), EntryRole::Active)
-            });
-        }
+    fn snapshot(keys: Vec<SnapshotEntry>) -> KeyStateSnapshot {
         KeyStateSnapshot {
             root_threshold: 1,
             keys,
@@ -417,17 +444,22 @@ mod tests {
     fn root_group() -> SignerGroup {
         SignerGroup {
             indices: vec![0],
-            forms: vec![SignatureForm::Raw],
+            algorithms: vec![SigningAlgorithm::MlDsa87EcdsaP384Sha512],
         }
     }
 
-    /// `BE32(len) ‖ separator ‖ fields ‖ one zeroed raw signature`, which
-    /// [`Counting`] accepts.
-    fn unit(fields: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let signed = [KEL_EVENT_SEPARATOR, fields].concat();
-        let mut unit = u32::try_from(signed.len())?.to_be_bytes().to_vec();
-        unit.extend_from_slice(&signed);
-        unit.extend_from_slice(&[0; 64]);
+    /// `BE32(len) ‖ separator ‖ fields ‖ one composite signature` by
+    /// `root` over the signed preimage under `Root`.
+    fn unit(
+        fields: &[u8],
+        root: &CompositeSigningKey,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let message = [KEL_EVENT_SEPARATOR, fields].concat();
+        let signature =
+            ScpSignature::from_composite(&root.sign(&message, SignatureContext::Root)?)?;
+        let mut unit = u32::try_from(message.len())?.to_be_bytes().to_vec();
+        unit.extend_from_slice(&message);
+        unit.extend_from_slice(signature.as_bytes());
         Ok(unit)
     }
 
@@ -437,22 +469,27 @@ mod tests {
     /// must reuse the verdict 7b reached rather than verify again.
     #[test]
     fn step_9_reuses_every_verdict_7b_reached() -> TestResult {
+        let (root, active, rotated) = (key(1)?, key(2)?, key(4)?);
         let inception = encode_preimage(&EventPreimage::inception(InceptionFields {
             root_group: root_group(),
-            key_state: snapshot(2),
+            key_state: snapshot(vec![
+                entry(key_id(&root), EntryRole::RootMember, KeyCondition::Current),
+                entry(key_id(&active), EntryRole::Active, KeyCondition::Current),
+            ]),
             continuation: Continuation::FixesCommitment(FixedCommitment {
                 commitments: vec![CommitmentEntry {
-                    commitment: prerotation_commitment(&point(3)),
+                    commitment: [3; 32],
                     custody_type: CustodyType::Passkey,
-                    key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+                    key_algorithm: KeyAlgorithm::SlhDsaSha2_192s,
                 }],
                 next_threshold: 1,
             }),
+            installed_keys: vec![root.public_key(), active.public_key()],
         }))?;
         let identifier = identifier_of(inception.fields());
         let mut counting = Counting(0);
         let accepted = check_inception(
-            &unit(inception.fields())?,
+            &unit(inception.fields(), &root)?,
             Some(identifier),
             Signing::Signed,
             &mut counting,
@@ -466,13 +503,18 @@ mod tests {
             sequence: 1,
             predecessor_digest: chain.head_digest(),
             root_group: root_group(),
-            key_state: snapshot(4),
+            key_state: snapshot(vec![
+                entry(key_id(&root), EntryRole::RootMember, KeyCondition::Current),
+                entry(key_id(&rotated), EntryRole::Active, KeyCondition::Current),
+                entry(key_id(&active), EntryRole::Active, KeyCondition::Superseded),
+            ]),
             seals: Vec::new(),
+            installed_keys: vec![rotated.public_key()],
         }))?;
         let mut counting = Counting(0);
         check_successor(
             &chain,
-            &unit(key_state.fields())?,
+            &unit(key_state.fields(), &root)?,
             Signing::Signed,
             &mut counting,
         )

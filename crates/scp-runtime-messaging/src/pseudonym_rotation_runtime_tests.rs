@@ -609,10 +609,10 @@ async fn a_rotation_after_start_reregisters_once_with_the_new_routing_id() {
     let custody = Arc::new(scp_platform::testing::InMemoryKeyCustody::new());
     let handle = scp_platform::KeyCustody::generate_keypair(
         custody.as_ref(),
-        scp_platform::KeyType::P256Signing,
+        scp_platform::KeyType::CompositeSigning,
     )
     .await
-    .expect("P-256 key");
+    .expect("composite key");
     let signing_key = scp_runtime_core::push::PushSigningKey::for_testing(local(), custody, handle)
         .await
         .expect("signing key");

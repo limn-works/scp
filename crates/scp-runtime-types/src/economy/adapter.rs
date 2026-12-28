@@ -323,7 +323,9 @@ pub struct PaymentReceipt {
     /// this is preventive — but the moment a consumer begins reading it, it
     /// must treat the deserialized value as untrusted.
     pub anchored: bool,
-    /// Ed25519 signature by the payer over the receipt data.
+    /// The payer's composite `#active` signature field (4,732 bytes) over
+    /// the receipt's `"SCP-RECEIPT-V1:"` preimage (§19.15.5;
+    /// `09-security-model.md` §9.5).
     pub signature: Vec<u8>,
 }
 

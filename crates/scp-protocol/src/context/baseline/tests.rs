@@ -1,19 +1,21 @@
 //! Tests of the baseline body, `baseline_digest` and the signed baseline
 //! (`05-contexts.md` §5.16.6 "Join bundle").
 
-use scp_crypto::p256::{P256SecretKey, SIGNATURE_LEN};
+use scp_crypto::composite::CompositeSigningKey;
 use scp_did::Identifier;
 
 use super::*;
 use crate::context::chain::RECORD_SIG_LEN;
 use crate::context::context_record::{ContextRecord, ContextRecordError};
 use crate::context::governance::state::{GenesisGovernance, GovernanceState};
-use crate::context::host_assignment::{CompressedPoint, HostAssignment};
+use crate::context::host_assignment::HostAssignment;
 use crate::context::params::ContextParams;
 use crate::context::submission::{ItemBytes, MAX_ITEM_BYTES};
-use crate::context::test_fixtures::{spec_block, vector_101_genesis_hash, vector_111_signers};
+use crate::context::test_fixtures::{
+    assigned_signers, spec_block, unchecked_signature, vector_101_genesis_hash,
+};
 use crate::node::governed_list::NodeList;
-use crate::test_kel::{TestResult, host_point};
+use crate::test_kel::TestResult;
 
 /// The nine body fields, in order.
 const FIELDS: [BaselineField; 9] = [
@@ -38,10 +40,11 @@ fn governance_state() -> TestResult<GovernanceStateValue> {
     )?)
 }
 
-/// Vector 111's two assignments, their host keys, and the operator set of
-/// their two operators, threshold 2, the admin the leaf operator.
-fn operators() -> TestResult<([(HostAssignment, P256SecretKey); 2], OperatorSet)> {
-    let signers = vector_111_signers()?;
+/// Two operators' assignments in Vector 101's context, their host keys,
+/// and the operator set of the two, threshold 2, the second the leaf
+/// operator.
+fn operators() -> TestResult<([(HostAssignment, CompositeSigningKey); 2], OperatorSet)> {
+    let signers = assigned_signers(&vector_101_genesis_hash()?)?;
     let set = OperatorSet::new(
         2,
         &[signers[0].0.operator, signers[1].0.operator],
@@ -51,8 +54,20 @@ fn operators() -> TestResult<([(HostAssignment, P256SecretKey); 2], OperatorSet)
 }
 
 /// Fields whose six byte fields are distinct short strings.
+///
+/// Composite signing is randomized, so two calls would carry two different
+/// assignment signatures and two different bodies. The body codec and the
+/// frame writer read an assignment's operator and host key, never its
+/// signature, so each assignment here carries the fixed
+/// [`unchecked_signature`] and every call returns the same fields.
 fn fields() -> TestResult<BaselineFields> {
     let (signers, operator_set) = operators()?;
+    let fixed = |assignment: &HostAssignment| -> TestResult<HostAssignment> {
+        Ok(HostAssignment {
+            signature: unchecked_signature()?,
+            ..assignment.clone()
+        })
+    };
     Ok(BaselineFields {
         genesis_record: b"genesis record".to_vec(),
         governance_state: governance_state()?,
@@ -61,7 +76,7 @@ fn fields() -> TestResult<BaselineFields> {
         economic_policy: b"null".to_vec(),
         key_positions: b"{\"positions\":[]}".to_vec(),
         open_proposals: b"[]".to_vec(),
-        host_assignments: AssignmentList::new(vec![signers[0].0, signers[1].0])?,
+        host_assignments: AssignmentList::new(vec![fixed(&signers[0].0)?, fixed(&signers[1].0)?])?,
         operator_set,
     })
 }
@@ -123,7 +138,7 @@ fn decode_both(bytes: &[u8]) -> Result<BaselineBody, BaselineError> {
     body
 }
 
-/// `fields()`'s body signed by both of Vector 111's operators.
+/// `fields()`'s body signed by both operators.
 fn signed_frame() -> TestResult<BaselineFrame> {
     let (signers, _) = operators()?;
     let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, body()?);
@@ -139,22 +154,24 @@ fn signed_frame() -> TestResult<BaselineFrame> {
     Ok(frame)
 }
 
-/// Fields of 16 operators, the 32 bytes 1 to 16 each, whose assignments all
-/// name Vector 111's admin host key, so [`sig_by`] signs as a carried
+/// Fields of 8 operators, the 32 bytes 1 to 8 each, whose assignments all
+/// name the second operator's host key, so [`sig_by`] signs as a carried
 /// signer of each.
 fn wide_fields() -> TestResult<BaselineFields> {
     let (signers, _) = operators()?;
-    let host_key = CompressedPoint::from(&signers[1].1.public_key());
-    let assignments: Vec<HostAssignment> = (1..=16u8)
-        .map(|operator| HostAssignment {
-            operator: Identifier::from_bytes([operator; 32]),
-            assign_seq: 0,
-            host_key,
-            host_wrap_key: host_point(2),
-            key_state_head: [0x5e; 32],
-            signature: [0x11; SIGNATURE_LEN],
+    let host_key_id = *signers[1].1.public_key().key_id().as_bytes();
+    let assignments: Vec<HostAssignment> = (1..=8u8)
+        .map(|operator| {
+            Ok(HostAssignment {
+                operator: Identifier::from_bytes([operator; 32]),
+                assign_seq: 0,
+                host_key_id,
+                host_wrap_key_id: [0x02; 32],
+                key_state_head: [0x5e; 32],
+                signature: unchecked_signature()?,
+            })
         })
-        .collect();
+        .collect::<TestResult<_>>()?;
     let ids: Vec<Identifier> = assignments.iter().map(|a| a.operator).collect();
     let mut wide = fields()?;
     wide.host_assignments = AssignmentList::new(assignments)?;
@@ -168,15 +185,15 @@ fn wide_body() -> TestResult<BaselineBody> {
 }
 
 /// A record signature over `frame` by the operator of 32 bytes `operator`,
-/// under Vector 111's admin host key.
+/// under the second operator's host key.
 fn sig_by(frame: &BaselineFrame, operator: u8) -> TestResult<RecordSig> {
     let (signers, _) = operators()?;
-    Ok(RecordSig::sign_for_testing(
+    RecordSig::sign_for_testing(
         frame,
         Identifier::from_bytes([operator; 32]),
         &signers[1].1,
         [0x5e; 32],
-    )?)
+    )
 }
 
 /// The body is `BE64(p_add) ‖ entry_digest ‖ BE32(9) ‖ 9 × (BE32(len(f)) ‖
@@ -355,10 +372,10 @@ fn baseline_signature_for_other_record_rejected() -> TestResult {
         })?,
     );
     assert_eq!(
-        frame.push_signature(sig_by(&other, 0x10)?),
+        frame.push_signature(sig_by(&other, 0x08)?),
         Err(BaselineError::SignatureForOtherRecord)
     );
-    frame.push_signature(sig_by(&frame, 0x10)?)?;
+    frame.push_signature(sig_by(&frame, 0x08)?)?;
     Ok(())
 }
 
@@ -367,10 +384,10 @@ fn baseline_signature_for_other_record_rejected() -> TestResult {
 #[test]
 fn baseline_signature_order_rejected() -> TestResult {
     let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, wide_body()?);
-    let (high, low) = (sig_by(&frame, 0x10)?, sig_by(&frame, 0x0c)?);
-    frame.push_signature(high)?;
-    frame.push_signature(low)?;
-    assert_eq!(frame.signatures(), [low, high]);
+    let (high, low) = (sig_by(&frame, 0x08)?, sig_by(&frame, 0x06)?);
+    frame.push_signature(high.clone())?;
+    frame.push_signature(low.clone())?;
+    assert_eq!(frame.signatures(), [low.clone(), high.clone()]);
     let mut bytes = wide_body()?.encode();
     bytes.extend_from_slice(&2u32.to_be_bytes());
     bytes.extend_from_slice(&high.encode());
@@ -386,10 +403,10 @@ fn baseline_signature_order_rejected() -> TestResult {
 #[test]
 fn baseline_operator_twice_rejected() -> TestResult {
     let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, wide_body()?);
-    let sig = sig_by(&frame, 0x10)?;
-    frame.push_signature(sig)?;
+    let sig = sig_by(&frame, 0x08)?;
+    frame.push_signature(sig.clone())?;
     assert_eq!(
-        frame.push_signature(sig),
+        frame.push_signature(sig.clone()),
         Err(BaselineError::DuplicateOperator)
     );
     let mut bytes = wide_body()?.encode();
@@ -448,36 +465,36 @@ fn baseline_signature_by_uncarried_signer_rejected() -> TestResult {
     Ok(())
 }
 
-/// Table 3.1, `k` against `MAX_OPERATORS`: 15 and 16 signatures accepted by
-/// the writer and the reader over a body of 16 operators; a 17th refused by
-/// the writer, which names no 17th operator, as `SignerNotCarried`, and by
-/// the reader given only the count as `TooManySignatures(17)`.
+/// Table 3.1, `k` against `MAX_OPERATORS`: 7 and 8 signatures accepted by
+/// the writer and the reader over a body of 8 operators; a 9th refused by
+/// the writer, which names no 9th operator, as `SignerNotCarried`, and by
+/// the reader given only the count as `TooManySignatures(9)`.
 ///
 /// Mutant (run, then restored): the reader's count check refuses only past
-/// 17 signatures.
+/// 9 signatures.
 #[test]
 fn baseline_signature_count_at_max_operators() -> TestResult {
     let genesis_hash = vector_101_genesis_hash()?;
     let mut frame = BaselineFrame::new(genesis_hash, wide_body()?);
-    for operator in 1..=16 {
+    for operator in 1..=8 {
         frame.push_signature(sig_by(&frame, operator)?)?;
-        if operator >= 15 {
+        if operator >= 7 {
             let bytes = frame.encode();
             let read = ReceivedBaselineFrame::decode(genesis_hash, &bytes)?;
             assert_eq!(read.signatures().len(), usize::from(operator));
             assert_eq!(read.encode(), bytes);
         }
     }
-    // The body names 16 operators, so a 17th signer is no carried signer.
+    // The body names 8 operators, so a 9th signer is no carried signer.
     assert_eq!(
-        frame.push_signature(sig_by(&frame, 17)?),
+        frame.push_signature(sig_by(&frame, 9)?),
         Err(BaselineError::SignerNotCarried)
     );
     let mut bytes = wide_body()?.encode();
-    bytes.extend_from_slice(&17u32.to_be_bytes());
+    bytes.extend_from_slice(&9u32.to_be_bytes());
     assert_eq!(
         ReceivedBaselineFrame::decode(genesis_hash, &bytes),
-        Err(BaselineError::TooManySignatures(17))
+        Err(BaselineError::TooManySignatures(9))
     );
     Ok(())
 }
@@ -491,14 +508,14 @@ fn baseline_signature_count_at_max_operators() -> TestResult {
 #[test]
 fn baseline_assignments_not_operator_set_rejected() -> TestResult {
     let (signers, _) = operators()?;
-    let (member, admin) = (signers[0].0, signers[1].0);
-    let mut extra = admin;
+    let (member, admin) = (signers[0].0.clone(), signers[1].0.clone());
+    let mut extra = admin.clone();
     extra.operator = Identifier::from_bytes([0xff; 32]);
-    let mut foreign = member;
+    let mut foreign = member.clone();
     foreign.operator = Identifier::from_bytes([0x01; 32]);
     for (name, assignments) in [
-        ("missing", vec![member]),
-        ("extra", vec![member, admin, extra]),
+        ("missing", vec![member.clone()]),
+        ("extra", vec![member, admin.clone(), extra]),
         ("foreign", vec![foreign, admin]),
     ] {
         let list = AssignmentList::new(assignments)?;
@@ -518,14 +535,14 @@ fn baseline_assignments_not_operator_set_rejected() -> TestResult {
     Ok(())
 }
 
-/// Table 3.1, `host_assignments` count: refused at 0 and at 17 with only
-/// the count present; 15 and 16 accepted, each under an operator set of as
+/// Table 3.1, `host_assignments` count: refused at 0 and at 9 with only
+/// the count present; 7 and 8 accepted, each under an operator set of as
 /// many operators.
 #[test]
 fn baseline_host_assignment_count_bounds() -> TestResult {
     for (count, expected) in [
         (0u32, AssignmentListError::Empty),
-        (17, AssignmentListError::TooMany(17)),
+        (9, AssignmentListError::TooMany(9)),
     ] {
         assert_eq!(
             decode_both(&body_with(7, &count.to_be_bytes())?),
@@ -533,17 +550,19 @@ fn baseline_host_assignment_count_bounds() -> TestResult {
             "m = {count}"
         );
     }
-    for count in [15u8, 16] {
+    for count in [7u8, 8] {
         let assignments: Vec<HostAssignment> = (1..=count)
-            .map(|operator| HostAssignment {
-                operator: Identifier::from_bytes([operator; 32]),
-                assign_seq: 0,
-                host_key: host_point(1),
-                host_wrap_key: host_point(2),
-                key_state_head: [operator; 32],
-                signature: [0x11; SIGNATURE_LEN],
+            .map(|operator| {
+                Ok(HostAssignment {
+                    operator: Identifier::from_bytes([operator; 32]),
+                    assign_seq: 0,
+                    host_key_id: [0x01; 32],
+                    host_wrap_key_id: [0x02; 32],
+                    key_state_head: [operator; 32],
+                    signature: unchecked_signature()?,
+                })
             })
-            .collect();
+            .collect::<TestResult<_>>()?;
         let ids: Vec<Identifier> = assignments.iter().map(|a| a.operator).collect();
         let mut wide = fields()?;
         wide.host_assignments = AssignmentList::new(assignments)?;

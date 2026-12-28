@@ -3,12 +3,19 @@
 //! Generates the V3 fixture at
 //! `tests/conformance/vectors/outlet_registration_v3.json`: 18 known-input /
 //! known-output cases for the `SCP-OUTLET-REGISTRATION-V3:` preimage of spec
-//! 05 §5.4.1, each signed under the §25.2 reference P-256 key by Vector 111's
-//! admin operator at its genesis head for one context after genesis (the
-//! file's `context_term`), with its digest under another context's term
-//! (`other_context_term`), the registration header each
-//! vector's terms give, and a rejection corpus of each case's V1 and V2
-//! preimages.
+//! 05 §5.4.1, each signed with the composite of `09-security-model.md` §9.5
+//! over the whole preimage, under `SCP-ACTIVE-SIGNATURE-V1`, by the composite
+//! key of the §25.2 reference seed, as Vector 111's admin operator at its
+//! genesis head for one context after genesis (the file's `context_term`),
+//! with its digest under another context's term (`other_context_term`), the
+//! registration header each vector's terms and signature give, and a
+//! rejection corpus of each case's V1 and V2 preimages.
+//!
+//! The composite's ML-DSA-87 part is randomized (§9.5), so each generation
+//! writes another `expected_signature`, and `expected_header`, whose last
+//! element is the signature field's SHA-256, changes with it. Every other
+//! value is a known answer: [`signature_free`] is the part of the file a
+//! regeneration reproduces byte for byte.
 //!
 //! The generator computes every byte without the Rust core's outlet hashing:
 //! each hashed term is an `rmpv` value tree built here from §5.4.1's "The
@@ -60,7 +67,10 @@ use rmpv::Value as Mp;
 use scp_core::context::outlets::{
     ContextReadAreas, OutletCost, OutletRegistrationTerms, OutletSchema, OutletTestVector,
 };
-use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{CompositePublicKey, CompositeSigningKey, verify};
+use scp_crypto::seed::CompositeSeed;
+use scp_crypto::signature_field::ScpSignature;
 use scp_protocol::context::outlets::OutletKind;
 use scp_protocol::context::outlets::message_catalog::MessageTemplate;
 use scp_protocol::economy::types::{Amount, CurrencyCode};
@@ -68,8 +78,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// The §25.2 reference seed, from which `SeedLabel::TestVectorKey` derives
-/// the reference P-256 key.
+/// The §25.2 reference seed, whose composite key (§9.5 "Keys from seeds")
+/// signs every vector.
 pub const REF_SEED: [u8; 32] = [
     0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
     0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
@@ -167,10 +177,30 @@ pub fn vectors_path() -> PathBuf {
     workspace_root().join("tests/conformance/vectors/outlet_registration_v3.json")
 }
 
-/// The §25.2 reference P-256 key.
+/// The composite key of the §25.2 reference seed (§9.5 "Keys from seeds").
 #[must_use]
-pub fn reference_signing_key() -> P256SecretKey {
-    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &REF_SEED)
+pub fn reference_signing_key() -> CompositeSigningKey {
+    CompositeSeed::from_bytes(&zeroize::Zeroizing::new(REF_SEED))
+        .expect("the §25.2 reference seed is not all zero")
+        .signing_key()
+        .expect("the §25.2 reference seed derives a composite key")
+}
+
+/// Whether `signature` verifies over `preimage` under `key` in the `#active`
+/// role (§9.5), the check a member runs on a registration body (§5.4.1).
+#[must_use]
+pub fn verifies_as_operator(
+    key: &CompositePublicKey,
+    preimage: &[u8],
+    signature: &ScpSignature,
+) -> bool {
+    verify(
+        key,
+        preimage,
+        SignatureContext::Active,
+        signature.signature(),
+    )
+    .is_ok()
 }
 
 /// Vector 111's admin operator's genesis key-state head.
@@ -805,12 +835,13 @@ pub fn compute_v2_preimage(reg: &OutletRegistrationTerms) -> Vec<u8> {
 }
 
 /// The registration header's bytes (§5.4.1 "Header and V3"): the 15-element
-/// array, `cost` as the bytes `cost_hash` hashes.
+/// array, `cost` as the bytes `cost_hash` hashes, and last the SHA-256 of
+/// the body's 4,732-byte signature field.
 #[must_use]
 pub fn compute_header(
     reg: &OutletRegistrationTerms,
     key_state_head: &[u8; 32],
-    signature: &[u8; 64],
+    signature: &ScpSignature,
 ) -> Vec<u8> {
     mp_bytes(&Mp::Array(vec![
         Mp::from(reg.outlet_id.as_str()),
@@ -837,7 +868,7 @@ pub fn compute_header(
         Mp::Binary(sha(&catalog_mp(reg)).to_vec()),
         Mp::from(reg.registered_at),
         Mp::Binary(key_state_head.to_vec()),
-        Mp::Binary(signature.to_vec()),
+        Mp::Binary(sha(signature.as_bytes()).to_vec()),
     ]))
 }
 
@@ -908,7 +939,7 @@ pub fn compute_v1_rejected_preimage(reg: &OutletRegistrationTerms) -> Vec<u8> {
 pub fn build_vector_file() -> OutletRegistrationVectorFile {
     let signing_key = reference_signing_key();
     let public_key = signing_key.public_key();
-    let public_key_hex = hex::encode(public_key.to_compressed());
+    let public_key_hex = hex::encode(public_key.as_bytes());
     let head = reference_key_state_head();
     let term = context_term();
     let other_term = other_context_term();
@@ -919,13 +950,21 @@ pub fn build_vector_file() -> OutletRegistrationVectorFile {
     for (name, notes, reg) in reference_registrations() {
         let preimage = compute_v3_preimage(&reg, &term, &head);
         let digest = sha(&preimage);
-        let signature = sign_prehash_rfc6979(&signing_key, &digest)
-            .unwrap_or_else(|e| panic!("vector '{name}' must sign: {e:?}"));
-        verify_prehash_strict(&public_key, &digest, &signature)
-            .unwrap_or_else(|e| panic!("vector '{name}' must verify: {e:?}"));
-        let other_digest = sha(&compute_v3_preimage(&reg, &other_term, &head));
+        let signature = signing_key
+            .sign(&preimage, SignatureContext::Active)
+            .map_err(|e| e.to_string())
+            .and_then(|signature| {
+                ScpSignature::from_composite(&signature).map_err(|e| e.to_string())
+            })
+            .unwrap_or_else(|e| panic!("vector '{name}' must sign: {e}"));
         assert!(
-            verify_prehash_strict(&public_key, &other_digest, &signature).is_err(),
+            verifies_as_operator(&public_key, &preimage, &signature),
+            "vector '{name}' must verify"
+        );
+        let other_preimage = compute_v3_preimage(&reg, &other_term, &head);
+        let other_digest = sha(&other_preimage);
+        assert!(
+            !verifies_as_operator(&public_key, &other_preimage, &signature),
             "vector '{name}' verifies under another context's term"
         );
 
@@ -950,7 +989,7 @@ pub fn build_vector_file() -> OutletRegistrationVectorFile {
             key_state_head: REF_KEY_STATE_HEAD.to_owned(),
             expected_preimage: hex::encode(&preimage),
             expected_canonical_hash: hex::encode(digest),
-            expected_signature: hex::encode(signature),
+            expected_signature: hex::encode(signature.as_bytes()),
             expected_header: hex::encode(compute_header(&reg, &head, &signature)),
             operator_did: REF_OPERATOR_DID.to_owned(),
             operator_public_key: public_key_hex.clone(),
@@ -973,6 +1012,21 @@ pub fn build_vector_file() -> OutletRegistrationVectorFile {
         vectors: entries,
         rejection_corpus: corpus,
     }
+}
+
+/// `file` with each vector's `expected_signature` and `expected_header`
+/// emptied.
+///
+/// What is left is what a regeneration reproduces byte for byte, since only
+/// those two fields carry the randomized signature (see the module
+/// documentation).
+#[must_use]
+pub fn signature_free(mut file: OutletRegistrationVectorFile) -> OutletRegistrationVectorFile {
+    for vector in &mut file.vectors {
+        vector.expected_signature.clear();
+        vector.expected_header.clear();
+    }
+    file
 }
 
 /// Serialize an `OutletRegistrationTerms` into a JSON object that captures every

@@ -455,19 +455,20 @@ mod tests {
         Ok(())
     }
 
-    /// `n_next` 32 is the largest count: sixteen members with their probe
-    /// handles round-trip.
+    /// `n_next` `2 × MAX_NEXT_SET_SIZE` is the largest count: a full next
+    /// set's members with their probe handles round-trip.
     #[test]
-    fn sixteen_members_with_probes_round_trip() -> TestResult {
+    fn a_full_next_set_with_probes_round_trips() -> TestResult {
+        let members = u8::try_from(MAX_NEXT_SET_SIZE)?;
         let record = CreationRecord {
             identifier: None,
-            next: (0..16u8)
+            next: (0..members)
                 .map(|index| member(index, u64::from(index), Some(100 + u64::from(index))))
                 .collect(),
             keys: vec![],
         };
         let bytes = record.encode()?;
-        assert_eq!(bytes[2], 32);
+        assert_eq!(usize::from(bytes[2]), MAX_NEXT);
         assert_eq!(CreationRecord::decode(&bytes)?, record);
         Ok(())
     }
@@ -499,17 +500,18 @@ mod tests {
     /// A member at or above `MAX_NEXT_SET_SIZE` names no slot (§17.3).
     #[test]
     fn decoder_refuses_a_member_out_of_range() {
+        let bound = u8::try_from(MAX_NEXT_SET_SIZE).unwrap_or(u8::MAX);
         assert_eq!(
-            CreationRecord::decode(&value(&[entry(16, 1)])),
+            CreationRecord::decode(&value(&[entry(bound, 1)])),
             Err(RecordDefect::MemberOutOfRange)
         );
         assert_eq!(
-            CreationRecord::decode(&value(&[entry(15, 1)])).map(|record| record.next),
-            Ok(vec![member(15, 1, None)])
+            CreationRecord::decode(&value(&[entry(bound - 1, 1)])).map(|record| record.next),
+            Ok(vec![member(bound - 1, 1, None)])
         );
         let record = CreationRecord {
             identifier: None,
-            next: vec![member(16, 1, None)],
+            next: vec![member(bound, 1, None)],
             keys: vec![],
         };
         assert_eq!(record.encode(), Err(RecordDefect::MemberOutOfRange));

@@ -78,64 +78,34 @@ fn build_inner(sender_did: &str, sequence: u64) -> InnerEnvelope {
 }
 
 /// §9.5, §9.16.1: a `KeyPackage` whose `scp_wrapping_key` (`0xFF01`)
-/// extension is present but is not a valid uncompressed P-256 point is
-/// refused with `CryptoFailed` before the MLS add: the member is not
-/// admitted and no wrapping key is recorded. Positive control: the same
-/// invitee with a valid point is added and its key is recorded.
+/// extension carries a valid 1,665-byte MLKEM1024-P384 key admits its
+/// invitee, and the adder records that key for the invitee. A malformed
+/// `0xFF01` payload cannot come out of the typed `KeyPackage` builder; scp-mls
+/// `wrapping_key_extension_refuses_other_lengths` refuses it at decode.
 #[test]
-fn add_member_rejects_key_package_with_off_curve_wrapping_key() {
-    use openmls::prelude::tls_codec::Serialize as _;
+fn add_member_records_the_key_packages_wrapping_key() {
     const CAROL: &str = "did:dht:z6MkCarolCarolCarolCarolCarolCarolCarolCa";
     let (_alice_p, mut alice_a, _bob_p, _bob_a, _ctx) = setup();
-    let carol_cred =
-        scp_mls::ScpCredential::new(CAROL.to_owned(), None, SigningKeyId::Active).unwrap();
-    let kp_bytes = |wrapping: &[u8; 65]| {
-        let (bundle, _signer, _provider) =
-            scp_mls::group::generate_key_package_with_context_params(
-                &carol_cred,
-                wrapping,
-                &SystemClock,
-            )
-            .unwrap();
-        bundle.key_package().tls_serialize_detached().unwrap()
-    };
-    let epoch_of = |state: &PerContextState| match &state.mode {
-        ContextModeState::Encrypted(c) => c.mls_group.as_ref().unwrap().epoch().unwrap(),
-        ContextModeState::Broadcast(_) => panic!("expected encrypted mode"),
-    };
-    let recorded = |state: &PerContextState| match &state.mode {
-        ContextModeState::Encrypted(c) => c.member_wrapping_keys.get(CAROL).copied(),
-        ContextModeState::Broadcast(_) => panic!("expected encrypted mode"),
-    };
-    let epoch_before = epoch_of(&alice_a);
+    let epoch_before = actor_mls_epoch(&alice_a);
+    assert_eq!(cached_key(&alice_a, CAROL), None);
 
-    let mut off_curve = [0u8; 65];
-    off_curve[0] = 0x04;
-    let err = alice_a
-        .add_member_for_test(CAROL, Some(&kp_bytes(&off_curve)), &SystemClock)
-        .expect_err("an off-curve 0xFF01 point is refused");
-    match err {
-        ContextError::CryptoFailed(msg) => {
-            assert!(
-                msg.starts_with("extension error: scp_wrapping_key extension: "),
-                "got: {msg}"
-            );
-        }
-        other => panic!("expected CryptoFailed, got {other:?}"),
-    }
-    assert_eq!(epoch_of(&alice_a), epoch_before, "no MLS add ran");
-    assert_eq!(recorded(&alice_a), None, "no wrapping key is recorded");
-
-    let (valid, _secret) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
+    let (valid, _secret) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair().unwrap();
     alice_a
-        .add_member_for_test(CAROL, Some(&kp_bytes(valid.as_bytes())), &SystemClock)
-        .expect("a valid 0xFF01 point is admitted");
-    assert_eq!(epoch_of(&alice_a), epoch_before + 1, "the MLS add ran");
-    assert_eq!(recorded(&alice_a), Some(valid));
+        .add_member_for_test(CAROL, Some(&key_package_bytes(CAROL, &valid)), &SystemClock)
+        .expect("a valid 0xFF01 key is admitted");
+    assert_eq!(
+        actor_mls_epoch(&alice_a),
+        epoch_before + 1,
+        "the MLS add ran"
+    );
+    assert_eq!(cached_key(&alice_a, CAROL), Some(valid));
 }
 
 /// Serialized `KeyPackage` for `did` publishing `wrapping` in `0xFF01`.
-fn key_package_bytes(did: &str, wrapping: &[u8; 65]) -> Vec<u8> {
+fn key_package_bytes(
+    did: &str,
+    wrapping: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
+) -> Vec<u8> {
     use openmls::prelude::tls_codec::Serialize as _;
     let cred = scp_mls::ScpCredential::new(did.to_owned(), None, SigningKeyId::Active).unwrap();
     let (bundle, _signer, _provider) =
@@ -147,9 +117,9 @@ fn key_package_bytes(did: &str, wrapping: &[u8; 65]) -> Vec<u8> {
 fn cached_key(
     state: &PerContextState,
     did: &str,
-) -> Option<scp_protocol::crypto::hpke::p256::P256Point> {
+) -> Option<scp_crypto::mlkem1024p384::MlKem1024P384PublicKey> {
     match &state.mode {
-        ContextModeState::Encrypted(c) => c.member_wrapping_keys.get(did).copied(),
+        ContextModeState::Encrypted(c) => c.member_wrapping_keys.get(did).cloned(),
         ContextModeState::Broadcast(_) => panic!("expected encrypted mode"),
     }
 }
@@ -161,17 +131,14 @@ fn cached_key(
 #[test]
 fn add_of_existing_member_with_a_different_wrapping_key_is_refused() {
     let (_alice_p, mut alice_a, bob_p, _bob_a, _ctx) = setup();
-    let bob_key = scp_protocol::crypto::hpke::p256::P256Point::try_from(*bob_p.public()).unwrap();
-    assert_eq!(cached_key(&alice_a, BOB), Some(bob_key));
+    let bob_key = bob_p.public().clone();
+    assert_eq!(cached_key(&alice_a, BOB), Some(bob_key.clone()));
     let epoch_before = actor_mls_epoch(&alice_a);
 
-    let (other_key, _secret) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
+    let (other_key, _secret) =
+        scp_protocol::crypto::sender_keys::generate_wrapping_keypair().unwrap();
     let err = alice_a
-        .add_member_for_test(
-            BOB,
-            Some(&key_package_bytes(BOB, other_key.as_bytes())),
-            &SystemClock,
-        )
+        .add_member_for_test(BOB, Some(&key_package_bytes(BOB, &other_key)), &SystemClock)
         .expect_err("a different key for a recorded DID is refused");
     let expected = scp_mls::MlsError::LeafAdmissionRejected {
         did: BOB.to_owned(),
@@ -185,16 +152,12 @@ fn add_of_existing_member_with_a_different_wrapping_key_is_refused() {
     assert_eq!(actor_mls_epoch(&alice_a), epoch_before, "no MLS add ran");
     assert_eq!(
         cached_key(&alice_a, BOB),
-        Some(bob_key),
+        Some(bob_key.clone()),
         "the recorded key stays"
     );
 
     alice_a
-        .add_member_for_test(
-            BOB,
-            Some(&key_package_bytes(BOB, bob_key.as_bytes())),
-            &SystemClock,
-        )
+        .add_member_for_test(BOB, Some(&key_package_bytes(BOB, &bob_key)), &SystemClock)
         .expect("a second device with the same key is admitted");
     assert_eq!(actor_mls_epoch(&alice_a), epoch_before + 1);
     assert_eq!(cached_key(&alice_a, BOB), Some(bob_key));
@@ -209,12 +172,13 @@ fn add_whose_key_package_names_another_did_is_refused() {
     const DAVE: &str = "did:dht:z6MkDaveDaveDaveDaveDaveDaveDaveDaveDaveD";
     let (_alice_p, mut alice_a, _bob_p, _bob_a, _ctx) = setup();
     let epoch_before = actor_mls_epoch(&alice_a);
-    let (carol_key, _secret) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
+    let (carol_key, _secret) =
+        scp_protocol::crypto::sender_keys::generate_wrapping_keypair().unwrap();
 
     let err = alice_a
         .add_member_for_test(
             DAVE,
-            Some(&key_package_bytes(CAROL, carol_key.as_bytes())),
+            Some(&key_package_bytes(CAROL, &carol_key)),
             &SystemClock,
         )
         .expect_err("a KeyPackage for Carol cannot admit Dave");
@@ -240,14 +204,12 @@ fn open_of_an_update_commit_applies_the_new_wrapping_key() {
         .encrypted_crypto_mut_for_test()
         .unwrap()
         .member_wrapping_keys
-        .insert(
-            ALICE.to_owned(),
-            scp_protocol::crypto::hpke::p256::P256Point::try_from(*alice_p.public()).unwrap(),
-        );
-    let (new_key, _secret) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
+        .insert(ALICE.to_owned(), alice_p.public().clone());
+    let (new_key, _secret) =
+        scp_protocol::crypto::sender_keys::generate_wrapping_keypair().unwrap();
 
     let commit = alice_a
-        .advance_epoch(*new_key.as_bytes(), &SystemClock)
+        .advance_epoch(&new_key, &SystemClock)
         .unwrap()
         .commit_bytes;
     match bob_a.open(CTX_STR, &commit).unwrap() {
@@ -272,15 +234,11 @@ fn open_commit(state: &mut PerContextState, commit: &[u8]) {
 fn peer_removed_member_re_added_with_a_new_key_succeeds() {
     const CAROL: &str = "did:dht:z6MkCarolCarolCarolCarolCarolCarolCarolCa";
     let (_alice_p, mut alice_a, _bob_p, mut bob_a, _) = setup();
-    let (k1, _s1) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
-    let (k2, _s2) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
+    let (k1, _s1) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair().unwrap();
+    let (k2, _s2) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair().unwrap();
 
     let add = alice_a
-        .add_member_for_test(
-            CAROL,
-            Some(&key_package_bytes(CAROL, k1.as_bytes())),
-            &SystemClock,
-        )
+        .add_member_for_test(CAROL, Some(&key_package_bytes(CAROL, &k1)), &SystemClock)
         .unwrap();
     open_commit(&mut bob_a, &add.commit_bytes);
     assert_eq!(cached_key(&alice_a, CAROL), Some(k1));
@@ -291,11 +249,7 @@ fn peer_removed_member_re_added_with_a_new_key_succeeds() {
     assert_eq!(actor_mls_epoch(&alice_a), actor_mls_epoch(&bob_a));
 
     let re_add = alice_a
-        .add_member_for_test(
-            CAROL,
-            Some(&key_package_bytes(CAROL, k2.as_bytes())),
-            &SystemClock,
-        )
+        .add_member_for_test(CAROL, Some(&key_package_bytes(CAROL, &k2)), &SystemClock)
         .expect("Carol holds no leaf, so her new key contradicts nothing");
     assert_eq!(cached_key(&alice_a, CAROL), Some(k2));
     open_commit(&mut bob_a, &re_add.commit_bytes);
@@ -756,12 +710,12 @@ async fn golden_rotate_sender_key_parity() {
 #[test]
 fn golden_advance_epoch_parity() {
     let (alice_p, mut alice_a, _bob_p, mut bob_from_actor, _ctx) = setup();
-    let wpub = *alice_p.public();
+    let wpub = alice_p.public().clone();
 
     // `advance_epoch` self-merges the committer's Update+Commit, advancing
     // the local MLS epoch by one.
     let epoch_before = actor_mls_epoch(&alice_a);
-    let out_a = alice_a.advance_epoch(wpub, &SystemClock).unwrap();
+    let out_a = alice_a.advance_epoch(&wpub, &SystemClock).unwrap();
     assert!(
         !out_a.commit_bytes.is_empty(),
         "actor advance_epoch produces a non-empty commit"
@@ -865,7 +819,7 @@ fn crypto_snapshot_reads_both_byte_forms() {
         sender_key_epochs: Vec<(String, u64)>,
         sender_key_epoch: u64,
         send_sequence: u64,
-        member_wrapping_keys: Vec<(String, scp_protocol::crypto::hpke::p256::P256Point)>,
+        member_wrapping_keys: Vec<scp_runtime_core::crypto::mls::provider::MemberWrappingKey>,
         signer_bytes: Vec<u8>,
         pending_signer_bytes: Vec<Vec<u8>>,
         group_id: Vec<u8>,
@@ -1010,15 +964,14 @@ async fn golden_handle_sender_key_request_actor_round_trip() {
     let bob_verifying_key = bob_request_signing_key.verifying_key();
 
     // Build a signed SenderKeyRequest for Alice's key, sealing to a fresh
-    // ephemeral DHKEM(P-256) wrapping key held in custody.
+    // ephemeral MLKEM1024-P384 wrapping key held in custody.
     let nonce = [2u8; 16];
     let ephemeral = scp_runtime_core::crypto::wrapping::test_wrapping_key(&Arc::new(
         scp_platform::testing::InMemoryKeyCustody::new(),
     ))
     .await
     .unwrap();
-    let wrapping_pub =
-        scp_protocol::crypto::hpke::p256::P256Point::try_from(*ephemeral.public()).unwrap();
+    let wrapping_pub = ephemeral.public().clone();
     let timestamp = SystemClock.now_secs();
     let hash = scp_protocol::crypto::sender_keys::key_protocol_verify::compute_request_hash(
         BOB,
@@ -1071,20 +1024,13 @@ async fn golden_handle_sender_key_request_actor_round_trip() {
         scp_protocol::crypto::sender_keys::SenderKeyDistributionMessage::KeyResponse(r) => r,
         other => panic!("expected a KeyResponse envelope, got {other:?}"),
     };
-    let dh = ephemeral
-        .agree(&scp_protocol::crypto::hpke::p256::ValidatedEnc::from(
-            resp.ephemeral_pubkey,
-        ))
-        .await
-        .unwrap();
-    let key_actor =
-        scp_runtime_types::crypto::sender_keys::key_protocol::open_sender_key_response_with_dh(
-            &dh,
-            ephemeral.public(),
-            &ctx_hex,
-            &resp,
-        )
-        .unwrap();
+    let shared = ephemeral.decapsulate(&resp.ephemeral_pubkey).await.unwrap();
+    let key_actor = scp_runtime_types::crypto::sender_keys::key_protocol::open_sender_key_response_with_shared_secret(
+        &shared,
+        &ctx_hex,
+        &resp,
+    )
+    .unwrap();
 
     // Ground truth: the recovered key is Alice's ACTUAL local sender key, and
     // the metadata echoes the request.

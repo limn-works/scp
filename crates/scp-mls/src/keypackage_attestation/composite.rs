@@ -14,10 +14,14 @@
 //! (§9.5 "a signature over a §9.5.1 structure signs the whole preimage";
 //! ADR-073 decision 12), so this module computes no digest of it.
 //!
-//! This module is the codec and the verifier. The runtime still mints the
-//! P-256 form of [`crate::leaf_attestation`] under a P-256 `#active` key.
-// Stub — see PQ-014: the runtime mints this body under the composite
-// `#active` key.
+//! This module is the codec and the verifier. The mints of
+//! [`crate::attested_mint`] carry this body, through
+//! [`crate::leaf_attestation::LeafAttestation`], which reads fields 1 to 5
+//! from its leaf. Those mints and the check-set of [`crate::leaf_checks`]
+//! have no production caller: the runtime's `KeyPackage` mint and verifier
+//! keep the eight-field form of the parent module until SCP-406 swaps them.
+
+// Stub — see SCP-406
 
 use scp_crypto::SignatureContext;
 use scp_crypto::composite::{self, CompositePublicKey, PUBLIC_KEY_LEN};
@@ -237,12 +241,74 @@ fn push_var(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+/// The signed fields of a body, borrowed: preimage fields 4 and 6 to 10.
+///
+/// [`CompositeAttestation::signing_preimage`] and the mints' unsigned form
+/// both encode through [`signing_preimage_of`], so the two cannot differ.
+#[derive(Debug, Clone, Copy)]
+pub struct SignedFields<'a> {
+    /// Field 6.
+    pub role: LeafRole,
+    /// Field 7.
+    pub active_key: &'a CompositePublicKey,
+    /// Field 9.
+    pub issued_at: u64,
+    /// Field 10.
+    pub expires_at: u64,
+    /// What field 4 holds.
+    pub init_key_binding: InitKeyBinding,
+}
+
+/// Preimage field 4: `init_key_hash` on a `key_package` leaf, and
+/// `SHA-256(leaf_encryption_key)` on an `update` or `commit` leaf (§9.5.2).
+fn field_4(binding: InitKeyBinding, leaf: &AttestedLeaf<'_>) -> [u8; INIT_KEY_HASH_LEN] {
+    match binding {
+        InitKeyBinding::KeyPackage { init_key_hash } => init_key_hash,
+        InitKeyBinding::LeafOnly => Sha256::digest(leaf.leaf_encryption_key).into(),
+    }
+}
+
+/// The §9.5.1 signing preimage of §9.5.2: the separator and the ten fields,
+/// fields 1 to 5 from `leaf`, the rest from `fields`.
+#[must_use]
+pub fn signing_preimage_of(leaf: &AttestedLeaf<'_>, fields: SignedFields<'_>) -> Vec<u8> {
+    let role = role_text(fields.role);
+    let mut out = Vec::with_capacity(
+        SCP_KEYPACKAGE_ATTESTATION_DOMAIN.len()
+            + 4
+            + leaf.did.len()
+            + 2 * PUBLIC_KEY_LEN
+            + 2 * HPKE_PUBLIC_KEY_LEN
+            + INIT_KEY_HASH_LEN
+            + 4
+            + role.len()
+            + 1
+            + 16,
+    );
+    out.extend_from_slice(SCP_KEYPACKAGE_ATTESTATION_DOMAIN);
+    push_var(&mut out, leaf.did.as_bytes());
+    out.extend_from_slice(leaf.leaf_signature_key);
+    out.extend_from_slice(leaf.leaf_encryption_key);
+    out.extend_from_slice(&field_4(fields.init_key_binding, leaf));
+    out.extend_from_slice(leaf.wrapping_key);
+    push_var(&mut out, role);
+    out.extend_from_slice(fields.active_key.as_bytes());
+    out.push(ACTIVE_KEY_ALGORITHM);
+    out.extend_from_slice(&fields.issued_at.to_be_bytes());
+    out.extend_from_slice(&fields.expires_at.to_be_bytes());
+    out
+}
+
 impl CompositeAttestation {
-    /// Preimage field 4 for `leaf`.
-    fn field_4(&self, leaf: &AttestedLeaf<'_>) -> [u8; INIT_KEY_HASH_LEN] {
-        match self.init_key_binding {
-            InitKeyBinding::KeyPackage { init_key_hash } => init_key_hash,
-            InitKeyBinding::LeafOnly => Sha256::digest(leaf.leaf_encryption_key).into(),
+    /// The signed fields of this body.
+    #[must_use]
+    pub const fn signed_fields(&self) -> SignedFields<'_> {
+        SignedFields {
+            role: self.role,
+            active_key: &self.active_key,
+            issued_at: self.issued_at,
+            expires_at: self.expires_at,
+            init_key_binding: self.init_key_binding,
         }
     }
 
@@ -250,31 +316,7 @@ impl CompositeAttestation {
     /// 1 to 5 from `leaf`.
     #[must_use]
     pub fn signing_preimage(&self, leaf: &AttestedLeaf<'_>) -> Vec<u8> {
-        let role = role_text(self.role);
-        let mut out = Vec::with_capacity(
-            SCP_KEYPACKAGE_ATTESTATION_DOMAIN.len()
-                + 4
-                + leaf.did.len()
-                + 2 * PUBLIC_KEY_LEN
-                + 2 * HPKE_PUBLIC_KEY_LEN
-                + INIT_KEY_HASH_LEN
-                + 4
-                + role.len()
-                + 1
-                + 16,
-        );
-        out.extend_from_slice(SCP_KEYPACKAGE_ATTESTATION_DOMAIN);
-        push_var(&mut out, leaf.did.as_bytes());
-        out.extend_from_slice(leaf.leaf_signature_key);
-        out.extend_from_slice(leaf.leaf_encryption_key);
-        out.extend_from_slice(&self.field_4(leaf));
-        out.extend_from_slice(leaf.wrapping_key);
-        push_var(&mut out, role);
-        out.extend_from_slice(self.active_key.as_bytes());
-        out.push(ACTIVE_KEY_ALGORITHM);
-        out.extend_from_slice(&self.issued_at.to_be_bytes());
-        out.extend_from_slice(&self.expires_at.to_be_bytes());
-        out
+        signing_preimage_of(leaf, self.signed_fields())
     }
 
     /// The `0xFF03` body (§9.5.2): 7,482 bytes for a `#active`

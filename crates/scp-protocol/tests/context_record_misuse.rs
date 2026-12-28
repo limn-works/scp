@@ -13,11 +13,11 @@
 //! of each sits beside it in its doctest, and this file exercises the same
 //! items through their public paths.
 
-use scp_crypto::p256::{P256SecretKey, SIGNATURE_LEN};
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
 use scp_did::Identifier;
 use scp_protocol::context::genesis::OperatorSet;
 use scp_protocol::context::governance::state::GovernanceStateValue;
-use scp_protocol::context::host_assignment::{CompressedPoint, HostAssignment};
+use scp_protocol::context::host_assignment::HostAssignment;
 use scp_protocol::context::submission::ItemBytes;
 use scp_protocol::context::{
     AssignmentList, AssignmentListError, BaselineBody, BaselineBodyConfig, BaselineFields,
@@ -29,23 +29,17 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 /// A §5.13.3 governance state value with no member, no role and no outlet.
 const GOVERNANCE_STATE: &[u8] = br#"{"members":[],"memory_scope":"Full","node_list":null,"outlet_policy":{"rules":[]},"outlets":[],"pseudonym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_revocations":[],"voters":[]}"#;
 
-/// The compressed public key of the P-256 scalar of 32 bytes `scalar`.
-fn point(scalar: u8) -> Result<CompressedPoint, Box<dyn std::error::Error>> {
-    Ok(CompressedPoint::from(
-        &P256SecretKey::from_scalar_bytes(&[scalar; 32])?.public_key(),
-    ))
-}
-
-/// An assignment of the operator of 32 bytes `operator` with keys that
-/// decode; the list checks order, not the signature, so it is fixed bytes.
+/// An assignment of the operator of 32 bytes `operator`; the list checks
+/// order, not the keys or the signature, so its key ids are fixed bytes and
+/// its signature field is empty.
 fn assignment(operator: u8) -> Result<HostAssignment, Box<dyn std::error::Error>> {
     Ok(HostAssignment {
         operator: Identifier::from_bytes([operator; 32]),
         assign_seq: 0,
-        host_key: point(1)?,
-        host_wrap_key: point(2)?,
+        host_key_id: [1; 32],
+        host_wrap_key_id: [2; 32],
         key_state_head: [operator; 32],
-        signature: [0x11; SIGNATURE_LEN],
+        signature: ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?,
     })
 }
 
@@ -107,14 +101,14 @@ fn baseline_body_builds_through_its_config() -> TestResult {
 #[cfg(feature = "testing")]
 mod with_test_kel {
     use super::*;
-    use scp_crypto::p256::sign_prehash_rfc6979;
+    use scp_crypto::SignatureContext;
     use scp_protocol::context::chain::{
         ChainEntry, ChainEntryFields, RecordSigRequest, RecordSigRequestConfig, SigningAssignment,
     };
     use scp_protocol::context::host_assignment::AssignmentInForce;
     use scp_protocol::context::submission::HeldGenesis;
     use scp_protocol::context::{BaselineError, BaselineFrame, SignedRecord};
-    use scp_protocol::test_kel::{Identity, incept, key};
+    use scp_protocol::test_kel::{Identity, incept, key, key_id, wrap_key_id};
     use std::time::SystemTime;
 
     const GENESIS_HASH: [u8; 32] = [0x41; 32];
@@ -135,13 +129,15 @@ mod with_test_kel {
         let mut assignment = HostAssignment {
             operator: operator.identifier,
             assign_seq: 0,
-            host_key: scp_protocol::test_kel::host_point(SEED + 3),
-            host_wrap_key: scp_protocol::test_kel::host_point(SEED + 4),
+            host_key_id: key_id(SEED + 3)?,
+            host_wrap_key_id: wrap_key_id(SEED + 4)?,
             key_state_head: operator.head,
-            signature: [0; SIGNATURE_LEN],
+            signature: ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?,
         };
-        assignment.signature =
-            sign_prehash_rfc6979(&key(SEED + 1), &assignment.assignment_digest(&GENESIS_HASH))?;
+        assignment.signature = ScpSignature::from_composite(&key(SEED + 1)?.sign(
+            &assignment.signed_preimage(&GENESIS_HASH),
+            SignatureContext::Active,
+        )?)?;
         Ok(assignment)
     }
 
@@ -165,7 +161,9 @@ mod with_test_kel {
             operator_state: &state,
             now: SystemTime::now(),
         })?;
-        let signature = sign_prehash_rfc6979(&key(SEED + 3), &request.digest())?;
+        let signature = ScpSignature::from_composite(
+            &key(SEED + 3)?.sign(&request.signed_preimage(), SignatureContext::Host)?,
+        )?;
         Ok(request.signed(signature)?)
     }
 
@@ -195,7 +193,7 @@ mod with_test_kel {
             Err(BaselineError::SignatureForOtherRecord)
         );
         let sig = sign(&operator, &frame, P_ADD)?;
-        frame.push_signature(sig)?;
+        frame.push_signature(sig.clone())?;
         assert_eq!(frame.signatures(), [sig]);
         Ok(())
     }

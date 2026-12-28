@@ -73,7 +73,7 @@ pub struct KeyPackageBuffer {
     credential: ScpCredential,
     /// The identity's `0xFF01` wrapping public key, published in every
     /// generated leaf (spec 09 §9.16.1).
-    wrapping_pubkey: [u8; 65],
+    wrapping_pubkey: scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     /// The injected hardened [`Clock`] used to stamp each generated key
     /// package's `Lifetime` (ADR-057 §Prereq-1). Shared (`Arc`) because the
     /// buffer outlives individual generations and the same clock instance is
@@ -94,7 +94,7 @@ impl KeyPackageBuffer {
     /// # Arguments
     ///
     /// * `credential` - The identity credential to generate key packages for.
-    /// * `wrapping_pubkey` - The identity's 65-byte P-256 wrapping public key.
+    /// * `wrapping_pubkey` - The identity's 1,665-byte MLKEM1024-P384 wrapping public key.
     /// * `clock` - The injected hardened [`Clock`] used to stamp each key
     ///   package's `Lifetime` (ADR-057 §Prereq-1).
     /// * `min_buffer` - The target buffer size (replenish up to this count).
@@ -106,7 +106,7 @@ impl KeyPackageBuffer {
     /// Returns [`MlsError`] if initial key package generation fails.
     pub fn new(
         credential: ScpCredential,
-        wrapping_pubkey: [u8; 65],
+        wrapping_pubkey: scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
         clock: Arc<dyn Clock>,
         min_buffer: usize,
         replenish_threshold: usize,
@@ -128,7 +128,7 @@ impl KeyPackageBuffer {
     /// # Arguments
     ///
     /// * `credential` - The identity credential to generate key packages for.
-    /// * `wrapping_pubkey` - The identity's 65-byte P-256 wrapping public key.
+    /// * `wrapping_pubkey` - The identity's 1,665-byte MLKEM1024-P384 wrapping public key.
     /// * `clock` - The injected hardened [`Clock`] used to stamp each key
     ///   package's `Lifetime` (ADR-057 §Prereq-1).
     ///
@@ -137,7 +137,7 @@ impl KeyPackageBuffer {
     /// Returns [`MlsError`] if initial key package generation fails.
     pub fn with_defaults(
         credential: ScpCredential,
-        wrapping_pubkey: [u8; 65],
+        wrapping_pubkey: scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, MlsError> {
         Self::new(
@@ -241,7 +241,7 @@ mod tests {
         let cred = test_credential("alice");
         let buffer = KeyPackageBuffer::new(
             cred,
-            scp_crypto::p256::testing::valid_uncompressed_point(1),
+            crate::test_wrapping::wrapping_key(1),
             Arc::new(SystemClock),
             10,
             5,
@@ -257,7 +257,7 @@ mod tests {
         let cred = test_credential("alice");
         let buffer = KeyPackageBuffer::with_defaults(
             cred,
-            scp_crypto::p256::testing::valid_uncompressed_point(1),
+            crate::test_wrapping::wrapping_key(1),
             Arc::new(SystemClock),
         )
         .unwrap();
@@ -270,7 +270,7 @@ mod tests {
         let cred = test_credential("alice");
         let mut buffer = KeyPackageBuffer::new(
             cred,
-            scp_crypto::p256::testing::valid_uncompressed_point(1),
+            crate::test_wrapping::wrapping_key(1),
             Arc::new(SystemClock),
             10,
             5,
@@ -291,7 +291,7 @@ mod tests {
         let cred = test_credential("alice");
         let mut buffer = KeyPackageBuffer::new(
             cred,
-            scp_crypto::p256::testing::valid_uncompressed_point(1),
+            crate::test_wrapping::wrapping_key(1),
             Arc::new(SystemClock),
             10,
             5,
@@ -318,7 +318,7 @@ mod tests {
         let cred = test_credential("alice");
         let mut buffer = KeyPackageBuffer::new(
             cred,
-            scp_crypto::p256::testing::valid_uncompressed_point(1),
+            crate::test_wrapping::wrapping_key(1),
             Arc::new(SystemClock),
             10,
             5,
@@ -343,7 +343,7 @@ mod tests {
         let cred = test_credential("alice");
         let mut buffer = KeyPackageBuffer::new(
             cred,
-            scp_crypto::p256::testing::valid_uncompressed_point(1),
+            crate::test_wrapping::wrapping_key(1),
             Arc::new(SystemClock),
             5,
             2,
@@ -376,7 +376,7 @@ mod tests {
         let cred = test_credential("bob");
         let mut buffer = KeyPackageBuffer::new(
             cred,
-            scp_crypto::p256::testing::valid_uncompressed_point(1),
+            crate::test_wrapping::wrapping_key(1),
             Arc::new(SystemClock),
             10,
             5,
@@ -389,7 +389,7 @@ mod tests {
         let alice_cred = test_credential("alice");
         let mut alice_group = crate::group::create_group(
             &alice_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&alice_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -416,7 +416,7 @@ mod tests {
         let cred = test_credential("alice");
         let mut buffer = KeyPackageBuffer {
             credential: cred,
-            wrapping_pubkey: scp_crypto::p256::testing::valid_uncompressed_point(1),
+            wrapping_pubkey: crate::test_wrapping::wrapping_key(1),
             clock: Arc::new(SystemClock),
             min_buffer: 10,
             replenish_threshold: 5,
@@ -434,7 +434,7 @@ mod tests {
         let cred = test_credential("alice");
         let mut buffer = KeyPackageBuffer::new(
             cred,
-            scp_crypto::p256::testing::valid_uncompressed_point(1),
+            crate::test_wrapping::wrapping_key(1),
             Arc::new(SystemClock),
             2,
             1,

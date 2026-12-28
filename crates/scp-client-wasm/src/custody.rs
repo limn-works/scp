@@ -22,14 +22,14 @@
 //!
 //! Consequently this module:
 //! - restores the full `JsKeyCustody` extern surface (sign / getPublicKey /
-//!   generateKeypair / destroyKey / dhAgree / decapsulate) so the `WebCrypto` custody seam is
+//!   generateKeypair / destroyKey / decapsulate) so the `WebCrypto` custody seam is
 //!   present and a later slice can route the MLS key through it **without a
 //!   signature change**; and
 //! - wires a `JsSigner` that reads the on-device DID identity (DID string +
 //!   key id) from the injected custody object to satisfy today's `Signer`
 //!   contract.
 //!
-//! The `sign` / `dhAgree` / key-generation externs are therefore declared (the
+//! The `sign` / `decapsulate` / key-generation externs are therefore declared (the
 //! seam) but have no driver call site in this slice — exactly the honest
 //! "extern present, not yet the signing path" state the deleted bridge
 //! documented for its own injection-point methods. They are not dead-code
@@ -62,14 +62,12 @@ mod wasm_impl {
         /// Signs `data` with the key identified by `key_id`, returning the
         /// signature bytes. The private key never leaves JS/WebCrypto.
         ///
-        /// For a `"p256"` key, `data` is the 32-byte digest and the result is
-        /// either the 64-byte raw `r ‖ s` or DER. No Rust caller exists yet,
-        /// and this seam's shape is not the native host contract:
+        /// No Rust caller exists yet, and this seam's shape is not the native
+        /// host contract:
         /// [`JsKeyCustody::get_public_key`] returns bare bytes with no type or
         /// role, and [`JsKeyCustody::generate_keypair`] takes no role. A
-        /// result from this binding is unchecked: nothing converts DER,
-        /// normalises to low-`s`, verifies the signature or rejects a
-        /// malformed return. The slice that wires a caller changes this seam
+        /// result from this binding is unchecked: nothing verifies the
+        /// signature or rejects a malformed return. The slice that wires a caller changes this seam
         /// to the native contract and routes every call through the shared
         /// `scp_ffi_common::callback_custody` flows, which make those checks.
         ///
@@ -94,9 +92,9 @@ mod wasm_impl {
         fn sign(this: &JsKeyCustody, key_id: &str, data: Vec<u8>) -> Result<Vec<u8>, JsValue>;
 
         /// Resolves to the raw public key bytes for `key_id`: 32 bytes for
-        /// `"ed25519"`, the 33-byte compressed SEC1 point for `"p256"`, the
-        /// 65-byte uncompressed SEC1 point for `"hpke-p256"`, the 1,665-byte
-        /// KEM encoding for `"hpke-mlkem1024-p384"`. Rejects if absent. A
+        /// `"ed25519"`, the 2,689-byte composite encoding for
+        /// `"composite-signing"`, the 1,665-byte KEM encoding for
+        /// `"hpke-mlkem1024-p384"` (`09-security-model.md` §9.5). Rejects if absent. A
         /// `Promise`, because the browser custody reads its key store in
         /// IndexedDB (spec §17.8).
         ///
@@ -104,15 +102,15 @@ mod wasm_impl {
         #[wasm_bindgen(method, catch, js_name = "getPublicKey")]
         fn get_public_key(this: &JsKeyCustody, key_id: &str) -> Result<js_sys::Promise, JsValue>;
 
-        /// Generates a keypair of type `key_type` (`"ed25519"`, `"p256"`,
-        /// `"hpke-p256"` or `"hpke-mlkem1024-p384"`) and resolves to its opaque
+        /// Generates a keypair of type `key_type` (`"ed25519"`,
+        /// `"composite-signing"` or `"hpke-mlkem1024-p384"`) and resolves to its opaque
         /// `key_id`. A `Promise`, because the browser custody seals an
         /// `"hpke-mlkem1024-p384"` seed under WebCrypto and stores it in
         /// IndexedDB (spec §17.8).
         ///
-        /// This seam does not check the key type. For `"p256-key-event"`,
-        /// the TypeScript `WebCryptoCustody` refuses it; SCP-392 criterion 1 and SCP-312
-        /// own the key-event signer.
+        /// This seam does not check the key type. For a key-event type,
+        /// the TypeScript `WebCryptoCustody` refuses it (`17-persistence-and-storage.md`
+        /// §17.8).
         ///
         /// SEAM: see [`JsKeyCustody::sign`].
         #[wasm_bindgen(method, catch, js_name = "generateKeypair")]
@@ -135,8 +133,9 @@ mod wasm_impl {
         /// `enc` is passed by value for the reason [`JsKeyCustody::sign`]
         /// gives.
         ///
-        /// SEAM: no Rust caller until the browser's HPKE seals move to
-        /// MLKEM1024-P384; that caller routes the result through the shared
+        /// SEAM: no Rust caller yet; the browser client holds its wrapping
+        /// keys in `scp-client`'s snapshot (ADR-057), and the slice that
+        /// moves them into this custody routes the result through the shared
         /// length check the native bridges run.
         #[wasm_bindgen(method, catch, js_name = "decapsulate")]
         fn decapsulate(
@@ -144,27 +143,6 @@ mod wasm_impl {
             key_id: &str,
             enc: Vec<u8>,
         ) -> Result<js_sys::Promise, JsValue>;
-
-        /// Performs DH agreement against `peer_public`, returning the 32-byte
-        /// shared secret: P-256 ECDH for an `"hpke-p256"` key (65-byte
-        /// uncompressed SEC1 peer). No
-        /// Rust caller exists yet, and nothing here validates the peer point
-        /// or the 32-byte result; the wiring described at
-        /// [`JsKeyCustody::sign`] routes it through
-        /// `scp_ffi_common::callback_custody::dh_agree`, which does.
-        ///
-        /// `peer_public` is passed **by value** (an owned `Vec<u8>`) for the same
-        /// owned-copy-detached-from-wasm-memory reason as [`JsKeyCustody::sign`] —
-        /// a retaining async-`WebCrypto` (`SubtleCrypto.deriveBits`) facade is sound
-        /// with `Vec<u8>` where a `&[u8]` view would alias reused wasm memory.
-        ///
-        /// SEAM: see [`JsKeyCustody::sign`].
-        #[wasm_bindgen(method, catch, js_name = "dhAgree")]
-        fn dh_agree(
-            this: &JsKeyCustody,
-            key_id: &str,
-            peer_public: Vec<u8>,
-        ) -> Result<Vec<u8>, JsValue>;
     }
 
     /// Adapts an injected [`JsKeyCustody`] to the driver's [`Signer`] trait.

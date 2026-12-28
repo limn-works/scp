@@ -15,7 +15,7 @@
 
 use openmls::prelude::{ContentType, KeyPackageIn, MlsMessageBodyIn};
 use scp_clock::SystemClock;
-use scp_crypto::p256::testing::uncompressed_point_for;
+use scp_crypto::mlkem1024p384::{MlKem1024P384PrivateKey, MlKem1024P384PublicKey};
 use scp_crypto::signature_field::ScpSignature;
 use scp_did::{Identifier, SigningKeyId};
 use scp_mls::encrypt::{encrypt, serialize_ciphertext};
@@ -32,11 +32,19 @@ use scp_protocol::context::{
     CommitSide, ContextLeafCommitAad, GOVERNANCE_LEAF_BLOCK_LEN, MlsContentType, MlsFraming,
     MlsMessageHeader,
 };
+use sha2::{Digest as _, Sha256};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const A: &str = "did:dht:zSubmissionHeaderAliceAAAAAAAAAAAAAAAAAA";
 const B: &str = "did:dht:zSubmissionHeaderBobBBBBBBBBBBBBBBBBBBBB";
+
+/// The MLKEM1024-P384 wrapping key whose seed is `SHA-256(did)`
+/// (`09-security-model.md` §9.5): never the all-zero seed.
+fn wrapping_key(did: &str) -> TestResult<MlKem1024P384PublicKey> {
+    let seed = zeroize::Zeroizing::new(<[u8; 32]>::from(Sha256::digest(did.as_bytes())));
+    Ok(MlKem1024P384PrivateKey::from_seed(&seed)?.public_key())
+}
 
 fn credential(did: &str) -> TestResult<ScpCredential> {
     Ok(ScpCredential::new(
@@ -76,9 +84,8 @@ const fn content_type(read: MlsContentType) -> ContentType {
 /// the message's epoch is the Commit's epoch plus one.
 #[test]
 fn mls_header_reads_openmls_bytes() -> TestResult {
-    let mut a = create_group(&credential(A)?, &uncompressed_point_for(A), &SystemClock)?;
-    let (bundle, _, _) =
-        generate_key_package(&credential(B)?, &uncompressed_point_for(B), &SystemClock)?;
+    let mut a = create_group(&credential(A)?, &wrapping_key(A)?, &SystemClock)?;
+    let (bundle, _, _) = generate_key_package(&credential(B)?, &wrapping_key(B)?, &SystemClock)?;
     let key_package: KeyPackageIn = bundle.key_package().clone().into();
     let added = add_member(
         &mut a,
@@ -120,7 +127,7 @@ fn mls_header_reads_openmls_bytes() -> TestResult {
 /// `side` round trip and open to the records sealed.
 #[test]
 fn side_hands_signatures_to_the_governance_decoder() -> TestResult {
-    let group = create_group(&credential(A)?, &uncompressed_point_for(A), &SystemClock)?;
+    let group = create_group(&credential(A)?, &wrapping_key(A)?, &SystemClock)?;
     let mut field = vec![0u8; 4_732];
     field[..4].copy_from_slice(&[0, 2, 0x41, 0x41]);
     let signatures = CommitSignatures {

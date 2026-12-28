@@ -11,15 +11,19 @@ use crate::ScpError;
 ///
 /// A round trip runs through `CallbackKeyCustody` and the shared flows. A
 /// host not-found answers with the typed `SCP-CRYPTO-4006`; `sign_error`,
-/// when set, replaces every `sign` answer; `custody_type` is the string
-/// the provider reports for every key; `signed` records the bytes each
-/// `sign` call hands the host.
+/// when set, replaces every `sign` and `sign_composite` answer;
+/// `custody_type` is the string the provider reports for every key; `signed`
+/// records the message and the §9.5 context string each `sign_composite`
+/// call hands the host.
 pub struct FakeHostProvider {
     pub host: Arc<scp_ffi_common::callback_custody::fake_host::FakeHost>,
     pub sign_error: Option<ScpError>,
     pub custody_type: &'static str,
-    pub signed: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    pub signed: SignedLog,
 }
+
+/// The `(message, context)` pairs each `sign_composite` call handed the host.
+pub type SignedLog = Arc<std::sync::Mutex<Vec<(Vec<u8>, String)>>>;
 
 impl FakeHostProvider {
     pub fn over(host: &Arc<scp_ffi_common::callback_custody::fake_host::FakeHost>) -> Self {
@@ -48,16 +52,31 @@ fn fake_host_err(e: &scp_platform::error::PlatformError) -> ScpError {
 #[async_trait::async_trait]
 impl crate::KeyCustodyProvider for FakeHostProvider {
     async fn sign(&self, key_id: String, message: Vec<u8>) -> Result<Vec<u8>, ScpError> {
+        let answer = self
+            .host
+            .sign(&key_id, &message)
+            .map_err(|e| fake_host_err(&e))?;
+        self.sign_error
+            .as_ref()
+            .map_or(Ok(answer), |e| Err(e.clone()))
+    }
+
+    async fn sign_composite(
+        &self,
+        key_id: String,
+        message: Vec<u8>,
+        context: String,
+    ) -> Result<Vec<u8>, ScpError> {
         self.signed
             .lock()
             .map_err(|_| ScpError::Context {
                 msg: "fake host sign log poisoned".to_owned(),
                 code: codes::CTX_2050.to_owned(),
             })?
-            .push(message.clone());
+            .push((message.clone(), context.clone()));
         let answer = self
             .host
-            .sign(&key_id, &message)
+            .sign_composite(&key_id, &message, &context)
             .map_err(|e| fake_host_err(&e))?;
         self.sign_error
             .as_ref()
@@ -70,7 +89,7 @@ impl crate::KeyCustodyProvider for FakeHostProvider {
             .get_public_key(&key_id)
             .map_err(|e| fake_host_err(&e))?;
         Ok(crate::CustodyPublicKey {
-            key_type: answer.key_type.into(),
+            key_type: answer.key_type.try_into()?,
             public_key: answer.public_key,
             role: answer.role.into(),
         })
@@ -89,12 +108,6 @@ impl crate::KeyCustodyProvider for FakeHostProvider {
     ) -> Result<String, ScpError> {
         self.host
             .generate_keypair(key_type.into(), role.into())
-            .map_err(|e| fake_host_err(&e))
-    }
-
-    async fn dh_agree(&self, key_id: String, peer_public: Vec<u8>) -> Result<Vec<u8>, ScpError> {
-        self.host
-            .dh_agree(&key_id, &peer_public)
             .map_err(|e| fake_host_err(&e))
     }
 

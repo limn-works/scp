@@ -6,7 +6,10 @@ pub mod sender_keys;
 pub mod ucan;
 
 #[cfg(any(test, feature = "testing"))]
-pub mod dh_counting_custody;
+pub mod kem_counting_custody;
+
+#[cfg(any(test, feature = "testing"))]
+pub mod forgeries;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod key_loss_custody;

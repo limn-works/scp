@@ -36,7 +36,10 @@ const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/context/key_po
 
 /// The external items the verifier may name, each a whole-segment prefix of
 /// a path that names the item or one of its associated items.
-const ITEMS: [&str; 54] = [
+const ITEMS: [&str; 57] = [
+    // The type of the `active_key` a replaced leaf's attestation names
+    // (PQ-014): a value the Commit carries, which nothing fetches.
+    "scp_crypto::composite::CompositePublicKey",
     // The governance state that decides the committer's grant, and the
     // decoded block the class check reads.
     "crate::context::governance::state::GovernanceState",
@@ -55,6 +58,9 @@ const ITEMS: [&str; 54] = [
     "crate::node::key_events::KeyEventFrame",
     "crate::node::key_events::KeyEventFrameError",
     "crate::node::key_events::decode_key_event_frame",
+    // The §9.10.12 frame bound `MAX_KEY_EVENT_FRAME_BYTES` is built from.
+    "crate::node::frame::MAX_RECORD_FRAME_VALUE_LEN",
+    "crate::node::frame::RECORD_FRAME_PREFIX_LEN",
     "scp_did::Identifier",
     // The key state a leaf's standing reads at the head (§9.7.1, "The
     // leaf-key rule"; SCP-402).

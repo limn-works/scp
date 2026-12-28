@@ -142,8 +142,8 @@ pub enum AccessKeyError {
     #[error("serialization failed: {0}")]
     SerializationFailed(String),
 
-    /// Custody returned a wrapping (DHKEM P-256) public key that is not a
-    /// 65-byte uncompressed point.
+    /// Custody returned a wrapping public key that is not a valid 1,665-byte
+    /// MLKEM1024-P384 public key (§9.5).
     #[error("malformed wrapping public key: {0}")]
     MalformedWrappingPublicKey(String),
 

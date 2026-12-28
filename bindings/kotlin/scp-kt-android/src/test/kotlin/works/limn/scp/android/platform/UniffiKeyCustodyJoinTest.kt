@@ -1,9 +1,9 @@
 // UniffiKeyCustodyJoinTest.kt — a joiner whose custody is AndroidKeyCustody opens a sealed invitation
 //
 // Two SCP instances in one JVM: the creator invites, and the joiner, whose identity is created
-// through UniffiKeyCustody, reserves a KeyPackage whose HPKE P-256 wrapping key the adapter mints,
-// then opens the sealed bundle through the adapter's dhAgree. The instances share one DID resolver
-// through the testing export, as two processes sharing the Mainline DHT do.
+// through UniffiKeyCustody, reserves a KeyPackage whose MLKEM1024-P384 wrapping key the adapter
+// mints, then opens the sealed bundle through the adapter's decapsulate. The instances share one
+// DID resolver through the testing export, as two processes sharing the Mainline DHT do.
 //
 // Provenance: spec 05 §5.12.3.1 (sealed invitation), spec 09 §9.15, spec 17 §17.3 (callback custody
 // identity entry), ADR-027 (Android Platform Adapter).
@@ -28,6 +28,7 @@ import uniffi.scp.SqliteKeyMaterial
 import uniffi.scp.StorageConfig
 import uniffi.scp.testingShareDidResolver
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 class UniffiKeyCustodyJoinTest {
     // Callback custody refuses storage that does not persist (spec 17 §17.3), so an instance
@@ -73,20 +74,38 @@ class UniffiKeyCustodyJoinTest {
             pseudonymRotation = null,
         )
 
+    /**
+     * [UniffiKeyCustody] with every member forwarded, counting the `decapsulate` calls the bridge
+     * makes, so the test shows the seal was opened through the adapter.
+     */
+    private class DecapsulateCounter(
+        private val inner: UniffiKeyCustody,
+    ) : uniffi.scp.KeyCustodyProvider by inner {
+        val decapsulations = AtomicInteger()
+
+        override suspend fun decapsulate(keyId: String, enc: ByteArray): ByteArray {
+            decapsulations.incrementAndGet()
+            return inner.decapsulate(keyId, enc)
+        }
+    }
+
     @Test
     fun `a joiner whose custody is the adapter opens a sealed invitation`() {
         runBlocking {
-            // Keystore agreement, so the fake counts the agreement the join runs.
-            val keystore = JcaFakeKeystoreKeys()
-            val custody = AndroidKeyCustody.create(InMemorySharedPreferences(), keystore, keystoreAgreement = true)
+            val prefs = InMemorySharedPreferences()
+            val custody = AndroidKeyCustody.create(prefs, JcaFakeKeystoreKeys())
+            val provider = DecapsulateCounter(UniffiKeyCustody(custody))
             val creatorScp = Scp.withStorage(StorageConfig.InMemory)
             val joinerScp = sqliteScp()
             try {
                 val creator = creatorScp.identityCreate(custody = "in_memory", testingSeed = null)
                 testingShareDidResolver(source = creatorScp, target = joinerScp)
-                val joiner = joinerScp.identityCreateWithCustody(provider = UniffiKeyCustody(custody))
+                val joiner = joinerScp.identityCreateWithCustody(provider = provider)
                 val reservation = joinerScp.reserveKeyPackage(identity = joiner)
-                assertTrue(keystore.p256Aliases.isNotEmpty(), "the adapter mints the KeyPackage wrapping key")
+                assertTrue(
+                    prefs.all.keys.any { it.startsWith("scp.mlkem1024p384.") },
+                    "the adapter mints the KeyPackage wrapping key",
+                )
 
                 val context = creatorScp.contextCreate(identity = creator, params = params)
                 val outcome =
@@ -105,7 +124,7 @@ class UniffiKeyCustodyJoinTest {
                     )
 
                 assertEquals(context.contextId(), joined.contextId())
-                assertTrue(keystore.agreeCalls >= 1, "the join must open the seal through the adapter")
+                assertTrue(provider.decapsulations.get() >= 1, "the join must open the seal through the adapter")
             } finally {
                 creatorScp.shutdown(timeoutMillis = 1000uL)
                 joinerScp.shutdown(timeoutMillis = 1000uL)

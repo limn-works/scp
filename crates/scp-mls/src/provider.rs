@@ -1035,7 +1035,7 @@ mod tests {
         .unwrap();
         let group = crate::group::create_group(
             &credential,
-            &scp_crypto::p256::testing::uncompressed_point_for(&credential.did),
+            &crate::test_wrapping::wrapping_key_for(&credential.did),
             &scp_clock::SystemClock,
         )
         .unwrap();

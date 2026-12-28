@@ -954,7 +954,10 @@ fn service_frame(log: &Identity, active: u8, nodes: &[&str]) -> TestResult<Vec<u
             .collect(),
     };
     let encoded = encode_service_record(&record)?;
-    let signature = sign_prehash_rfc6979(&key(active), &encoded.signing_digest())?;
+    let signature = ScpSignature::from_composite(&key(active)?.sign(
+        encoded.signed_preimage().as_bytes(),
+        SignatureContext::Active,
+    )?)?;
     Ok(
         encode_service_record_frame(encoded, &signature, &log.retained()?)?
             .frame()
@@ -1111,7 +1114,7 @@ async fn age_mark<T: EncryptedStorage>(
     let held = record.mark.take().ok_or("no mark held")?;
     let mark = ServiceRecordMark::restore(
         held.mark.frame(),
-        *held.mark.designated_key(),
+        *held.mark.designated_key_id(),
         at(SystemTime::now(), age, true)?,
         *held.mark.anchor_head(),
         held.mark.anchor_sequence(),

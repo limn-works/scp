@@ -1338,11 +1338,13 @@ impl<S: Storage> ApplicationNode<S> {
             .clear_and_bump_generation();
     }
 
-    /// Adds a token CID to the projected context's revocation set.
+    /// Adds a token's UCAN identifier to the projected context's revocation
+    /// set.
     ///
-    /// Tokens matching this CID will be rejected on subsequent requests.
-    /// The CID is `SHA-256(encoded_jwt)` hex-encoded, matching the format
-    /// used by `scp_core::crypto::ucan::revoke::compute_revocation_cid`.
+    /// Tokens with this identifier are rejected on subsequent requests,
+    /// whatever their signature. The identifier is
+    /// `scp_core::crypto::ucan::revoke::ucan_identifier`, `SHA-256` over the
+    /// token's JWS signing input.
     /// `token_exp` is the UCAN's `exp` field, used for pruning stale
     /// revocations. No-op if the context is not projected.
     ///

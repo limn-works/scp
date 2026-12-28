@@ -47,7 +47,10 @@ pub use subscriber::{
 /// The longest submission or context-leaf item a running context accepts
 /// and a member keeps (`09-security-model.md` §9.18.11; `05-contexts.md`
 /// §5.16.5 "Submission").
-pub const MAX_ITEM_BYTES: usize = 1_060_925_243;
+///
+/// `MAX_EVIDENCE_CHUNKS` × `MAX_RECORD_CHUNK_BYTES` less the 155,305 bytes
+/// a drop proof carries beside its item: 1,048,291,671 bytes.
+pub const MAX_ITEM_BYTES: usize = 1_048_291_671;
 
 /// An item longer than [`MAX_ITEM_BYTES`]; it carries the item's length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -1243,3 +1246,6 @@ mod subscriber_tests;
 
 #[cfg(test)]
 mod vector_tests;
+
+#[cfg(test)]
+mod bound_tests;

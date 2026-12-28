@@ -288,9 +288,9 @@ pub(crate) async fn ucan_validate_on(
                 code: codes::PERM_3001.to_owned(),
             })?;
 
-    // build_proof_resolver keys each proof by compute_cid, the `bafyrei`-prefixed
-    // SHA-256 of the encoded JWT, because the proof chain's `prf` field stores
-    // that form.
+    // build_proof_resolver keys each proof by ucan_identifier, the SHA-256 of
+    // its JWS signing input, the one identifier a `prf` entry and a revocation
+    // both name (09 §9.5.2).
     let proofs = build_proof_resolver(proof_tokens.as_deref())?.proofs;
     let context_id = handle.context_id();
     let (revocation_list, did_resolver) = gate_inputs(bi, &context_id)?;
@@ -930,10 +930,10 @@ fn ucan_context_refusal(message: String) -> ScpNapiError {
 
 /// Builds a [`BridgeProofResolver`] from optional encoded proof token strings.
 ///
-/// Parses each proof token and indexes it by its CID (SHA-256 of the encoded
-/// JWT via `compute_cid`) so that the delegation chain verifier can resolve
-/// proof references. Uses `compute_cid` (not `compute_revocation_cid`) because
-/// the CID must match what was stored in the UCAN `prf` field during minting.
+/// Parses each proof token and indexes it by its identifier (SHA-256 of its JWS
+/// signing input, `ucan_identifier`) so that the delegation chain verifier
+/// can resolve proof references: a `prf` entry names its parent by that
+/// identifier (`09-security-model.md` §9.5.2).
 pub(crate) fn build_proof_resolver(
     proof_tokens: Option<&[String]>,
 ) -> Result<BridgeProofResolver, ScpNapiError> {
@@ -942,12 +942,7 @@ pub(crate) fn build_proof_resolver(
     if let Some(tokens) = proof_tokens {
         for encoded in tokens {
             let token = parse_ucan(encoded).map_err(ScpNapiError::from)?;
-            // compute_cid and compute_revocation_cid both hash the encoded JWT
-            // string. compute_cid prefixes the 64 hex characters with
-            // `bafyrei`, and compute_revocation_cid returns them bare. A
-            // proof-chain key is the `bafyrei` form, so this call uses
-            // compute_cid.
-            let cid = scp_core::crypto::ucan::mint::compute_cid(&token);
+            let cid = scp_core::crypto::ucan::revoke::ucan_identifier(&token.encoded);
             proofs.insert(cid, token);
         }
     }
@@ -1331,7 +1326,7 @@ mod tests {
                 events_before,
                 "a refused revocation must append no event-log leaf"
             );
-            let token_cid = scp_core::crypto::ucan::revoke::compute_revocation_cid(&token);
+            let token_cid = scp_core::crypto::ucan::revoke::ucan_identifier(&token);
             assert!(
                 !checker_reports_revoked(&bi, &context_id, &token_cid),
                 "a refused revocation must leave the revocation list without the token"

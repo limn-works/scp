@@ -34,9 +34,8 @@
 //!    leaves no state behind for the next input.
 
 use libfuzzer_sys::fuzz_target;
-use rand::rngs::OsRng;
 use scp_clock::SystemClock;
-use scp_crypto::p256::P256SecretKey;
+use scp_crypto::mlkem1024p384::MlKem1024P384PrivateKey;
 use scp_did::SigningKeyId;
 use scp_mls::credential::ScpCredential;
 use scp_mls::group::{add_member, create_group, generate_key_package, join_group};
@@ -63,9 +62,9 @@ fn credential(name: &str) -> Option<ScpCredential> {
 }
 
 fn build_state() -> Option<FuzzState> {
-    let alice_wrapping = P256SecretKey::random(&mut OsRng).public_key().to_uncompressed();
+    let alice_wrapping = MlKem1024P384PrivateKey::generate().ok()?.public_key();
     let mut alice = create_group(&credential("Alice")?, &alice_wrapping, &SystemClock).ok()?;
-    let bob_wrapping = P256SecretKey::random(&mut OsRng).public_key().to_uncompressed();
+    let bob_wrapping = MlKem1024P384PrivateKey::generate().ok()?.public_key();
     let (bob_bundle, bob_signer, bob_provider) =
         generate_key_package(&credential("Bob")?, &bob_wrapping, &SystemClock).ok()?;
     let add = add_member(

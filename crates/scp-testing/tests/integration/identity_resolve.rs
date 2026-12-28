@@ -11,18 +11,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::time::SystemTime;
 
-use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
-use scp_did::{
-    CustodyType, EntryRole, Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole, NodeUrl,
-};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{CompositePublicKey, CompositeSigningKey};
+use scp_crypto::key_id::SigningAlgorithm;
+use scp_crypto::seed::CompositeSeed;
+use scp_crypto::signature_field::ScpSignature;
+use scp_did::{CustodyType, EntryRole, Identifier, KeyAlgorithm, KeyCondition, KeyRole, NodeUrl};
 use scp_identity::backend::IdentityBackend;
 use scp_identity::network::{
     ChainRelation, EntryReach, IdentityForkObserved, NodeNetwork, OwnDiscardClass, WellKnownSource,
 };
 use scp_kel::constants::MAX_EVENTS_PER_FRAME;
 use scp_kel::{
-    CheckStep, EventPreimage, KeyStateFields, KeyStateSnapshot, ResolutionVerdict, RoutingKind,
-    SignatureForm, SignerGroup, encode_preimage, node_list_routing_id, routing_id,
+    CheckStep, EventPreimage, IndexedSignature, KeyStateFields, KeyStateSnapshot,
+    ResolutionVerdict, RoutingKind, SignerGroup, SnapshotEntry, encode_preimage,
+    node_list_routing_id, routing_id,
 };
 use scp_node::public_records::PublicRecordTerms;
 use scp_platform::encrypting_adapter::EncryptingAdapter;
@@ -37,9 +40,7 @@ use scp_protocol::node::{
     ServiceRecord, ServiceRecordRejection, ServiceRecordVerdict, encode_key_event_frame,
     encode_service_record, encode_service_record_frame,
 };
-use scp_protocol::test_kel::{
-    Identity, Inception, TestResult, host_point, incept, incept_from, key, point,
-};
+use scp_protocol::test_kel::{Identity, TestResult, incept, key, key_id, public_key, wrap_key_id};
 use scp_relay_client::BlobLifetime;
 use scp_testing::nodes::{AdversarialNode, AdversarialNodeConfig, NodePolicy, UnadmittedRecord};
 use scp_transport::native::node_client::{NodeClient, NodeClientConfig, Publish, SystemResolver};
@@ -58,6 +59,14 @@ const ACTIVE: u8 = 0x11;
 const SUBJECT: (u8, u8, u8) = (0x40, 0x41, 0x42);
 
 // --- the node list ---------------------------------------------------------
+
+/// The composite signature of `seed`'s key over the whole `message` under
+/// `context` (`09-security-model.md` §9.5), in its 4,732-byte field.
+fn sign(seed: u8, message: &[u8], context: SignatureContext) -> TestResult<ScpSignature> {
+    Ok(ScpSignature::from_composite(
+        &key(seed)?.sign(message, context)?,
+    )?)
+}
 
 fn operator() -> TestResult<Identity> {
     incept(0x10, ACTIVE, 0x12)?.install_hosts(&[HOST])
@@ -85,14 +94,15 @@ impl Ctx {
         let mut assignment = HostAssignment {
             operator: log.identifier,
             assign_seq: 0,
-            host_key: host_point(HOST.0),
-            host_wrap_key: host_point(HOST.1),
+            host_key_id: key_id(HOST.0)?,
+            host_wrap_key_id: wrap_key_id(HOST.1)?,
             key_state_head: log.head,
-            signature: [0; 64],
+            signature: sign(ACTIVE, b"unsigned", SignatureContext::Active)?,
         };
-        assignment.signature = sign_prehash_rfc6979(
-            &key(ACTIVE),
-            &assignment.assignment_digest(&self.genesis_hash()),
+        assignment.signature = sign(
+            ACTIVE,
+            &assignment.signed_preimage(&self.genesis_hash()),
+            SignatureContext::Active,
         )?;
         let mut urls = urls.to_vec();
         urls.sort_by(|a, b| a.as_str().cmp(b.as_str()));
@@ -100,7 +110,7 @@ impl Ctx {
             operator_set: self.set,
             rest_digest: self.rest,
             sequence: 1,
-            assignments: vec![assignment],
+            assignments: vec![assignment.clone()],
             urls,
         })?;
         let held = HeldGenesis::for_testing(self.genesis_hash());
@@ -119,7 +129,7 @@ impl Ctx {
             operator_state: &state,
             now: SystemTime::now(),
         })?;
-        let signature = sign_prehash_rfc6979(&key(HOST.0), &request.digest())?;
+        let signature = sign(HOST.0, &request.signed_preimage(), SignatureContext::Host)?;
         record.push_signature(request.signed(signature)?)?;
         Ok(record.encode_frame())
     }
@@ -450,7 +460,11 @@ fn service_frame(log: &Identity, active: u8, nodes: &[NodeUrl]) -> TestResult<Ve
             .collect(),
     };
     let encoded = encode_service_record(&record)?;
-    let signature = sign_prehash_rfc6979(&key(active), &encoded.signing_digest())?;
+    let signature = sign(
+        active,
+        encoded.signed_preimage().as_bytes(),
+        SignatureContext::Active,
+    )?;
     Ok(
         encode_service_record_frame(encoded, &signature, &log.retained()?)?
             .frame()
@@ -563,9 +577,9 @@ async fn resolve_walk_reads_250_blobs_once() -> TestResult {
     for step in 1..250u32 {
         let mut seed = [0x77; 32];
         seed[..4].copy_from_slice(&step.to_be_bytes());
-        let active = P256SecretKey::from_seed(SeedLabel::TestVectorKey, &seed)
-            .public_key()
-            .to_compressed();
+        let active = CompositeSeed::from_bytes(&Zeroizing::new(seed))?
+            .signing_key()?
+            .public_key();
         log = log.rotate_to(active, KeyCondition::Superseded)?;
         let at = log.units().len() - 1;
         frames.push(frame_from(&log, at)?);
@@ -720,39 +734,59 @@ async fn read_service_record_rejects_other_identity() -> TestResult {
 
 // --- criteria 15 and 18: observe --------------------------------------------
 
+/// The root signer group every event here names: index 0, composite.
 fn root_group() -> SignerGroup {
     SignerGroup {
         indices: vec![0],
-        forms: vec![SignatureForm::Raw],
+        algorithms: vec![SigningAlgorithm::MlDsa87EcdsaP384Sha512],
     }
 }
 
-const fn entry(key: [u8; 33], role: EntryRole, condition: KeyCondition) -> KeyEntry {
-    KeyEntry {
-        key,
+fn entry(key: &CompositePublicKey, role: EntryRole, condition: KeyCondition) -> SnapshotEntry {
+    SnapshotEntry {
+        key_id: *key.key_id().as_bytes(),
         role,
         condition,
         compromised_from: 0,
         custody_type: CustodyType::Software,
-        key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        key_algorithm: KeyAlgorithm::MlDsa87EcdsaP384Sha512,
     }
 }
 
-/// The unit `BE32(len) ‖ signed preimage ‖ signature` signed by `root`, and
+/// The unit `BE32(len) ‖ signed preimage ‖ signature` signed by `root`'s
+/// composite key over the whole signed preimage under `Root` (§9.7.4.2), and
 /// its digest.
-fn signed_unit(preimage: &EventPreimage, root: &P256SecretKey) -> TestResult<(Vec<u8>, [u8; 32])> {
+fn signed_unit(
+    preimage: &EventPreimage,
+    root: &CompositeSigningKey,
+) -> TestResult<(Vec<u8>, [u8; 32])> {
     let signed = encode_preimage(preimage)?.signed_preimage();
     let digest: [u8; 32] = Sha256::digest(&signed).into();
+    let signature = IndexedSignature::from(ScpSignature::from_composite(
+        &root.sign(&signed, SignatureContext::Root)?,
+    )?);
     let mut unit = u32::try_from(signed.len())?.to_be_bytes().to_vec();
     unit.extend_from_slice(&signed);
-    unit.extend_from_slice(&sign_prehash_rfc6979(root, &digest)?);
+    unit.extend_from_slice(signature.as_bytes());
     Ok((unit, digest))
 }
 
-/// A `KeyState` at sequence 1 of the subject's inception listing two
-/// `#active` keys `Current` (R3 indicator A26), signed by the root.
-fn a26(log: &Identity) -> TestResult<(Vec<u8>, [u8; 32])> {
-    let root = key(SUBJECT.0);
+/// A `KeyState` at sequence 1 of `log`'s inception, by the root of seed
+/// `root_seed`, listing `log`'s `#active` key (seed `active_seed`)
+/// `Superseded` and two `#active` keys `Current`, `first` and `second`
+/// (R3 indicator A26): its unit and digest.
+fn two_current_actives(
+    log: &Identity,
+    custody_type: CustodyType,
+    (root_seed, active_seed): (u8, u8),
+    first: &CompositePublicKey,
+    second: &CompositePublicKey,
+) -> TestResult<(Vec<u8>, [u8; 32])> {
+    let root = key(root_seed)?;
+    let declared = |key, role, condition| SnapshotEntry {
+        custody_type,
+        ..entry(key, role, condition)
+    };
     let preimage = EventPreimage::key_state(KeyStateFields {
         identifier: log.identifier,
         sequence: 1,
@@ -761,136 +795,83 @@ fn a26(log: &Identity) -> TestResult<(Vec<u8>, [u8; 32])> {
         key_state: KeyStateSnapshot {
             root_threshold: 1,
             keys: vec![
-                entry(
-                    root.public_key().to_compressed(),
+                declared(
+                    &root.public_key(),
                     EntryRole::RootMember,
                     KeyCondition::Current,
                 ),
-                entry(point(0x47), EntryRole::Active, KeyCondition::Current),
-                entry(
-                    point(SUBJECT.1),
+                declared(first, EntryRole::Active, KeyCondition::Current),
+                declared(
+                    &public_key(active_seed)?,
                     EntryRole::Active,
                     KeyCondition::Superseded,
                 ),
-                entry(point(0x48), EntryRole::Active, KeyCondition::Current),
+                declared(second, EntryRole::Active, KeyCondition::Current),
             ],
             service_key_role: KeyRole::Active,
             delegator: Identifier::ZERO,
         },
         seals: Vec::new(),
+        installed_keys: vec![first.clone(), second.clone()],
     });
     signed_unit(&preimage, &root)
 }
 
+/// A `KeyState` at sequence 1 of the subject's inception listing two
+/// `#active` keys `Current` (R3 indicator A26), signed by the root.
+fn a26(log: &Identity) -> TestResult<(Vec<u8>, [u8; 32])> {
+    two_current_actives(
+        log,
+        CustodyType::Software,
+        (SUBJECT.0, SUBJECT.1),
+        &public_key(0x47)?,
+        &public_key(0x48)?,
+    )
+}
+
 // --- criterion 16: an illegal event a node served ---------------------------
 
-/// Spec 25 §25.2's reference seed: Vector 41's root member.
-const REFERENCE_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
-/// Spec 25 §25.2's secondary seed: Vector 41's `#active` key.
-const SECONDARY_SEED: &str = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb";
-/// Spec 25 Vector 41's event digest.
-const V41_DIGEST: &str = "c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e08";
-/// Spec 25 Vector 41's identifier.
-const V41_IDENTIFIER: &str = "ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f";
-/// Spec 25 Vector 47a's commitment, which Vector 41 fixes.
-const V47A_COMMITMENT: &str = "421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb";
-/// Spec 25 Vector 50's `#active` key, which its `KeyState` installs on
-/// Vector 41.
-const V50_ACTIVE: &str = "03735562d55f046d492378b4befda62446f1ee5cc38e75e707a10965d1a4527236";
+/// The base identity's seeds: root, `#active`, next. Spec 25 Vector 41
+/// prints a P-256 inception that no composite key reproduces, so the base is
+/// built from seeds, as `scp-protocol`'s resolve tests build theirs.
+const BASE: (u8, u8, u8) = (0x50, 0x51, 0x52);
+/// The `#active` key the legal `KeyState` on the base installs.
+const LEGAL_ACTIVE: u8 = 0x53;
+/// The second `Current` `#active` key the illegal `KeyState` lists.
+const SECOND_ACTIVE: u8 = 0x54;
 
-fn hex_array<const N: usize>(text: &str) -> TestResult<[u8; N]> {
-    hex::decode(text)?
-        .try_into()
-        .map_err(|_| format!("expected {N} bytes").into())
+/// The base identity: an inception by `BASE.0`'s key.
+fn base() -> TestResult<Identity> {
+    incept(BASE.0, BASE.1, BASE.2)
 }
 
-/// The P-256 key spec 25 derives from the hex `seed`.
-fn seed_key(seed: &str) -> TestResult<P256SecretKey> {
-    Ok(P256SecretKey::from_seed(
-        SeedLabel::TestVectorKey,
-        &hex_array(seed)?,
-    ))
-}
-
-/// Vector 41, checked against the digest and identifier spec 25 prints,
-/// and its root key.
-fn v41() -> TestResult<(Identity, P256SecretKey)> {
-    let log = incept_from(Inception {
-        root: seed_key(REFERENCE_SEED)?,
-        active: seed_key(SECONDARY_SEED)?.public_key().to_compressed(),
-        host: None,
-        commitment: hex_array(V47A_COMMITMENT)?,
-        custody_type: CustodyType::Passkey,
-    })?;
-    if log.head != hex_array::<32>(V41_DIGEST)?
-        || log.identifier != Identifier::from_bytes(hex_array(V41_IDENTIFIER)?)
-    {
-        return Err("the inception is not Vector 41".into());
-    }
-    Ok((log, seed_key(REFERENCE_SEED)?))
-}
-
-/// C16-on-V41 (R3 indicator A26): a `KeyState` on Vector 41 listing
-/// Vector 50's `#active` key and a second `#active` key `Current`, signed
-/// by Vector 41's root.
-fn c16_on_v41(v41: &Identity, root: &P256SecretKey) -> TestResult<Vec<u8>> {
-    let second: [u8; 32] = Sha256::digest(b"pr3-active-2").into();
-    let passkey = |key, role, condition| KeyEntry {
-        custody_type: CustodyType::Passkey,
-        ..entry(key, role, condition)
-    };
-    let preimage = EventPreimage::key_state(KeyStateFields {
-        identifier: v41.identifier,
-        sequence: 1,
-        predecessor_digest: v41.head,
-        root_group: root_group(),
-        key_state: KeyStateSnapshot {
-            root_threshold: 1,
-            keys: vec![
-                passkey(
-                    root.public_key().to_compressed(),
-                    EntryRole::RootMember,
-                    KeyCondition::Current,
-                ),
-                passkey(
-                    hex_array(V50_ACTIVE)?,
-                    EntryRole::Active,
-                    KeyCondition::Current,
-                ),
-                passkey(
-                    seed_key(SECONDARY_SEED)?.public_key().to_compressed(),
-                    EntryRole::Active,
-                    KeyCondition::Superseded,
-                ),
-                passkey(
-                    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &second)
-                        .public_key()
-                        .to_compressed(),
-                    EntryRole::Active,
-                    KeyCondition::Current,
-                ),
-            ],
-            service_key_role: KeyRole::Active,
-            delegator: Identifier::ZERO,
-        },
-        seals: Vec::new(),
-    });
-    Ok(signed_unit(&preimage, root)?.0)
+/// C16 on the base (R3 indicator A26): a `KeyState` listing
+/// `LEGAL_ACTIVE`'s key and a second `#active` key `Current`, signed by the
+/// base's root.
+fn c16_on_base(base: &Identity) -> TestResult<Vec<u8>> {
+    Ok(two_current_actives(
+        base,
+        CustodyType::Software,
+        (BASE.0, BASE.1),
+        &public_key(LEGAL_ACTIVE)?,
+        &public_key(SECOND_ACTIVE)?,
+    )?
+    .0)
 }
 
 /// Three nodes that store frames without the §9.10.12 admission check,
-/// each serving Vector 41's frame and then one frame per unit of `at_one`
+/// each serving the base's inception frame and then one frame per unit of `at_one`
 /// at sequence 1.
-async fn unadmitted_v41(v41: &Identity, at_one: &[&[u8]]) -> TestResult<Vec<AdversarialNode>> {
-    let routing = routing_id(RoutingKind::KeyEvents, &v41.identifier);
+async fn unadmitted_base(base: &Identity, at_one: &[&[u8]]) -> TestResult<Vec<AdversarialNode>> {
+    let routing = routing_id(RoutingKind::KeyEvents, &base.identifier);
     let mut records = vec![UnadmittedRecord {
         routing_id: routing,
-        blob: frame_from(v41, 0)?,
+        blob: frame_from(base, 0)?,
     }];
     for unit in at_one {
         records.push(UnadmittedRecord {
             routing_id: routing,
-            blob: encode_key_event_frame(&v41.identifier, 1, &[*unit])?,
+            blob: encode_key_event_frame(&base.identifier, 1, &[*unit])?,
         });
     }
     let mut nodes = Vec::with_capacity(3);
@@ -906,24 +887,22 @@ async fn unadmitted_v41(v41: &Identity, at_one: &[&[u8]]) -> TestResult<Vec<Adve
 }
 
 /// Criterion 16 through `resolve`: nodes that admit nothing serve
-/// [Vector 41, C16-on-V41, the legal `KeyState` installing Vector 50's
-/// `#active` key]; the illegal event is skipped and the legal one adopted,
-/// and [Vector 41, C16-on-V41] alone adopts Vector 41. Neither is
+/// [the base, C16 on the base, the legal `KeyState` installing
+/// `LEGAL_ACTIVE`'s key]; the illegal event is skipped and the legal one
+/// adopted, and [the base, C16 on the base] alone adopts the base. Neither is
 /// `Invalid`.
 ///
 /// Mutant: read a validation with any discard as an invalid inception.
 #[tokio::test]
 async fn resolve_skips_illegal_c16_served_by_nodes() -> TestResult {
-    let (v41, root) = v41()?;
-    let c16 = c16_on_v41(&v41, &root)?;
-    let legal = v41
-        .clone()
-        .rotate_to(hex_array(V50_ACTIVE)?, KeyCondition::Superseded)?;
+    let base = base()?;
+    let c16 = c16_on_base(&base)?;
+    let legal = base.clone().rotate(LEGAL_ACTIVE)?;
     let legal_unit = legal.units().last().ok_or("no event at sequence 1")?;
-    let nodes = unadmitted_v41(&v41, &[&c16, legal_unit]).await?;
+    let nodes = unadmitted_base(&base, &[&c16, legal_unit]).await?;
     let refs: Vec<&AdversarialNode> = nodes.iter().collect();
     let legal_setup = setup(&urls(&refs), &[]).await?;
-    let outcome = legal_setup.net.resolve(&v41.identifier).await?;
+    let outcome = legal_setup.net.resolve(&base.identifier).await?;
     assert_eq!(
         outcome.verdict,
         ResolutionVerdict::Adopted {
@@ -935,14 +914,14 @@ async fn resolve_skips_illegal_c16_served_by_nodes() -> TestResult {
     assert_eq!(state.head_digest(), legal.head);
     assert_eq!(state.head_sequence(), 1);
 
-    let alone = unadmitted_v41(&v41, &[&c16]).await?;
+    let alone = unadmitted_base(&base, &[&c16]).await?;
     let refs: Vec<&AdversarialNode> = alone.iter().collect();
     let alone_setup = setup(&urls(&refs), &[]).await?;
-    let outcome = alone_setup.net.resolve(&v41.identifier).await?;
+    let outcome = alone_setup.net.resolve(&base.identifier).await?;
     assert_eq!(
         outcome.verdict,
         ResolutionVerdict::Adopted {
-            head: v41.head,
+            head: base.head,
             baseline_decreased: false
         }
     );
@@ -1022,7 +1001,7 @@ async fn observe_keeps_marker_at_discarded_own_event() -> TestResult {
     let nodes = honest_nodes(1, &log).await?;
     let refs: Vec<&AdversarialNode> = nodes.iter().collect();
     let setup = setup(&urls(&refs), &[]).await?;
-    let (marker, own_digest) = store_marked_a26(&setup, &log).await?;
+    let (marker, _, own_digest) = store_marked_a26(&setup, &log).await?;
     let pass = setup.net.observe(&log.identifier, &[]).await?;
     assert_eq!(pass.discarded_own.len(), 1);
     let loaded = setup
@@ -1061,12 +1040,13 @@ fn retained_log_key(log: &Identity) -> String {
 
 /// Stores, as `log`'s retained log, the inception and an own A26 at
 /// sequence 1 with a mode-`Any` marker at the A26, which the raised check
-/// order discards on every load, and returns the marker and the A26's
-/// digest.
+/// order discards on every load, and returns the marker, the A26's unit as
+/// stored and the A26's digest. A composite signature is randomized, so a
+/// second [`a26`] call builds another unit with the same digest.
 async fn store_marked_a26(
     setup: &Setup,
     log: &Identity,
-) -> TestResult<(scp_kel::HeldHeadMarker, [u8; 32])> {
+) -> TestResult<(scp_kel::HeldHeadMarker, Vec<u8>, [u8; 32])> {
     let (own, own_digest) = a26(log)?;
     let mut marker_bytes = log.identifier.as_bytes().to_vec();
     marker_bytes.extend_from_slice(&1u64.to_be_bytes());
@@ -1084,7 +1064,7 @@ async fn store_marked_a26(
         value.extend_from_slice(unit);
     }
     scp_platform::Storage::store(&setup.store, &retained_log_key(log), &value).await?;
-    Ok((marker, own_digest))
+    Ok((marker, own, own_digest))
 }
 
 /// The units the stored retained-log value of `log` holds, read from its
@@ -1121,14 +1101,13 @@ async fn stored_log_units(setup: &Setup, log: &Identity) -> TestResult<Vec<Vec<u
 #[tokio::test]
 async fn observe_adoption_keeps_marker_absent_from_start_chain() -> TestResult {
     let log = subject()?;
-    let (own, _) = a26(&log)?;
     let rotated = log.clone().rotate(0x4b)?;
     let serving = node(NodePolicy::Preload {
         frames: vec![frame_from(&rotated, 0)?],
     })
     .await?;
     let setup = setup(&[serving.url()], &[]).await?;
-    let (marker, own_digest) = store_marked_a26(&setup, &log).await?;
+    let (marker, own, own_digest) = store_marked_a26(&setup, &log).await?;
     let pass = setup.net.observe(&log.identifier, &[]).await?;
     let EntryReach::Answered(chains) = &pass.entries[0].reach else {
         return Err("the entry was not read to exhaustion".into());

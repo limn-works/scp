@@ -29,7 +29,7 @@ fn fixture() -> TestResult<(ScpMlsGroup, Identifier)> {
     )?;
     let group = create_group(
         &credential,
-        &scp_crypto::p256::testing::uncompressed_point_for(&identifier.to_string()),
+        &crate::test_wrapping::wrapping_key_for(&identifier.to_string()),
         &SystemClock,
     )?;
     Ok((group, identifier))

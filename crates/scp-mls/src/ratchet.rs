@@ -128,7 +128,7 @@ pub fn propose_update(
 /// See spec §9.16.1, ADR-001 acceptance criterion 7.
 pub fn propose_update_with_wrapping_key(
     group: &mut ScpMlsGroup,
-    wrapping_pubkey: &[u8; crate::wrapping_extension::P256_WRAPPING_KEY_SIZE],
+    wrapping_pubkey: &scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     block: &GovernanceLeafBlockInput<'_>,
     clock: &dyn Clock,
 ) -> Result<UpdateCommitResult, MlsError> {
@@ -211,7 +211,7 @@ mod tests {
         let alice_cred = test_credential("alice");
         let mut alice_group = create_group(
             &alice_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&alice_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&alice_cred.did),
             &SystemClock,
         )
         .unwrap();
@@ -219,7 +219,7 @@ mod tests {
         let bob_cred = test_credential("bob");
         let (bob_kp_bundle, bob_signer, bob_provider) = generate_key_package(
             &bob_cred,
-            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &crate::test_wrapping::wrapping_key_for(&bob_cred.did),
             &SystemClock,
         )
         .unwrap();

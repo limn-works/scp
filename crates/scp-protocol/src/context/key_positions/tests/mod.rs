@@ -52,7 +52,8 @@ use crate::context::outlets::OutletRegistrationPolicy;
 use crate::context::params::{ContextMode, MemoryScope};
 use crate::context::roles::{Capability, CapabilityCeiling, RoleDefinition};
 use crate::node::key_events::encode_key_event_frame;
-use crate::test_kel::{Identity, TestResult, incept, point};
+use crate::test_kel::{Identity, TestResult, incept};
+use scp_crypto::composite::CompositePublicKey;
 
 /// Every [`EventType`] variant. The macro also builds a `match` over the
 /// same names with no catch-all arm, so a variant missing from the list does
@@ -717,22 +718,33 @@ impl Receivers {
     }
 }
 
-/// The `active_key_algorithm` byte of ECDSA P-256 with SHA-256 (§9.18.17).
-const P256: u8 = 0x01;
+/// The `active_key_algorithm` byte of the composite,
+/// `KEY_ALGORITHM_MLDSA87_ECDSA_P384` (§9.5.2 field 8, §9.18.17).
+const COMPOSITE: u8 = 0x01;
 
 /// The attested key of a leaf of `identifier` under `key`, attested with
 /// algorithm `0x01`.
-const fn attested<'a>(identifier: &'a Identifier, key: &'a [u8; 33]) -> AttestedKey<'a> {
+const fn attested<'a>(identifier: &'a Identifier, key: &'a CompositePublicKey) -> AttestedKey<'a> {
     AttestedKey {
         identifier,
         active_key: key,
-        active_key_algorithm: P256,
+        active_key_algorithm: COMPOSITE,
     }
 }
 
-/// The compressed points of `seeds`, the keys a test's leaves name.
-fn points<const N: usize>(seeds: [u8; N]) -> [[u8; 33]; N] {
-    seeds.map(point)
+/// The composite public key of `seed`'s key, the key a test's leaf names.
+fn point(seed: u8) -> TestResult<CompositePublicKey> {
+    crate::test_kel::public_key(seed)
+}
+
+/// The composite public keys of `seeds`, the keys a test's leaves name.
+fn points<const N: usize>(seeds: [u8; N]) -> TestResult<[CompositePublicKey; N]> {
+    let keys = seeds.map(point);
+    let mut out = Vec::with_capacity(N);
+    for key in keys {
+        out.push(key?);
+    }
+    out.try_into().map_err(|_| "the key count is N".into())
 }
 
 /// Receivers that hold `identity`'s log as its position, staged at epoch 1

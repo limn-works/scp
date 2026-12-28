@@ -159,31 +159,52 @@ jobs:
             dict: context_evidence.dict
             max_len: 262144
             time: 900
+          # 07-trust-validation-and-capabilities.md §7.4.2: an attestation is
+          # MISCONDUCT_ATTESTATION_LEN = 168 + SCP_SIGNATURE_BYTES (4,732) =
+          # 4,900 bytes; one byte more reaches the length refusal.
           - target: fuzz_misconduct_attestation
             dict: misconduct_attestation.dict
-            max_len: 4096
+            max_len: 4901
             time: 900
           - target: fuzz_context_submission
             dict: fuzz_context_submission.dict
             max_len: 524288
             time: 900
+          # 05-contexts.md §5.16.5: the longest chain entry is its 104-byte
+          # header, BE32(n) and MAX_OPERATORS (8) record signatures of
+          # RECORD_SIG_LEN (4,828) bytes, 38,732 bytes, longer than a
+          # HOST_ASSIGNMENT_LEN (4,868) assignment; one byte more reaches the
+          # trailing-byte refusal.
           - target: fuzz_context_chain
             dict: fuzz_context_chain.dict
-            max_len: 8192
+            max_len: 38733
             time: 900
+          # 05-contexts.md §5.16.5: a receipt body is at most 8 + 32 + 4 + 8 x
+          # 4,828 = 38,668 bytes, but an address record's route URL has no
+          # length constant, so the bound is the blob that carries the
+          # record, MAX_BLOB_SIZE (262,144, 09-security-model.md §9.18.11),
+          # behind the 1-byte selector.
           - target: fuzz_context_answers
             dict: fuzz_context_answers.dict
-            max_len: 8192
+            max_len: 262145
             time: 900
+          # 09-security-model.md §9.10.12: the frame decoder refuses a value
+          # past MAX_RECORD_FRAME_VALUE_LEN = MAX_BLOB_SIZE - 33, so the longest
+          # frame it accepts is MAX_BLOB_SIZE, 262,144 bytes (its URLs have no
+          # length constant of their own).
           - target: fuzz_node_list_record
             dict: node_list_record.dict
-            max_len: 4096
+            max_len: 262144
             time: 900
-          # 05-contexts.md §5.16.6: a record of 16 operators with 64-byte roles
-          # and a predecessor is 3,401 bytes.
+          # 05-contexts.md §5.16.6: at MAX_OPERATORS (8), with 64-byte roles
+          # and a predecessor, a record is an operator set of 40 + 8 x 32 =
+          # 296 bytes, a genesis_rest of 32 + 8 x 97 + 32 + 32 + 1 + 136 + 8 +
+          # 32 = 1,049 bytes and 8 x 4,732 signature bytes, 39,201 bytes (a
+          # one-operator record with its 4,764-byte consent tail is 9,938);
+          # one byte more reaches the trailing-byte refusal.
           - target: fuzz_genesis_record
             dict: fuzz_genesis_record.dict
-            max_len: 4096
+            max_len: 39202
             time: 900
           # Tier 2 — Parsers & Content Trust Boundaries — 5 min each
           - target: fuzz_parse_ucan
@@ -212,17 +233,11 @@ jobs:
             dict: msgpack_export.dict
             max_len: 1048576
             time: 300
-          # 09-security-model.md §9.7.4.2: an assertion signature's clientDataJSON
-          # is at most 512 bytes; 600 lets the fuzzer reach the length bound.
-          - target: fuzz_kel_client_data
-            dict: client_data_json.dict
-            max_len: 600
-            time: 300
           # 09-security-model.md §9.7.4.2 and §9.18.17: one event unit is a
-          # 4-byte length prefix and at most MAX_EVENT_BYTES (65,536) more.
+          # 4-byte length prefix and at most MAX_EVENT_BYTES (245,760) more.
           - target: fuzz_kel_decode_event
             dict: kel_event.dict
-            max_len: 65540
+            max_len: 245764
             time: 300
           - target: fuzz_key_position_payload
             dict: key_position_payload.dict

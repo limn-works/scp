@@ -668,10 +668,10 @@ pub fn receive_commit(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use crate::leaf_key::LeafSigner;
+    use crate::test_wrapping::wrapping_key_for as uncompressed_point_for;
     use openmls::prelude::tls_codec::Serialize as _;
     use openmls::prelude::{KeyPackage, LeafNodeIndex, LeafNodeParameters, MlsGroupJoinConfig};
     use scp_clock::SystemClock;
-    use scp_crypto::p256::testing::uncompressed_point_for;
 
     use super::*;
     use crate::credential::ScpCredential;
@@ -693,7 +693,7 @@ mod tests {
         .unwrap()
     }
 
-    fn wrapping_key(name: &str) -> [u8; 65] {
+    fn wrapping_key(name: &str) -> scp_crypto::mlkem1024p384::MlKem1024P384PublicKey {
         uncompressed_point_for(&cred(name).did)
     }
 
@@ -1199,8 +1199,8 @@ mod tests {
     /// Commit sent in epoch 1 from leaf 0: the key is
     /// SHA-256(`SCP test vector governance leaf key`) in place of the
     /// exporter output, the nonce the first 12 bytes of SHA-256(`SCP test
-    /// vector governance leaf nonce`), and the 231-byte body is
-    /// `[nil, [], [leaf], []]` (§7.3.1.1 "Body") around the vector's 224-byte
+    /// vector governance leaf nonce`), and the 238-byte body is
+    /// `[nil, [], [leaf], []]` (§7.3.1.1 "Body") around the vector's 231-byte
     /// leaf. The group id, the additional data, and the block's SHA-256 are
     /// the vector's literals, so a change to the layout, the AAD's field
     /// order, widths, or byte order, or the AEAD turns this test red.
@@ -1211,21 +1211,21 @@ mod tests {
             .try_into()
             .unwrap();
         let group_id =
-            hex::decode("e8956c44dc29827edd260f9db2661d0b3cd5a4358dc867b7810a4b383b5a61a3")
+            hex::decode("de694bac97e7eaf5d4959e477a17149cda6b5e78e3197171a53a163d45d7bbd1")
                 .unwrap();
         let leaf = hex::decode(concat!(
-                "99ae436f6e7465787445787069726564d9446374782d326464343363646563613732373566333362363366383033303032636630623639306330616663333766",
-                "33346330383863346563363966646365643164396264ce6553ff100491c40691ce6553ff10dc002053cce00dccdb786ecca7ccc1cca9ccb8cc945fccdeccd6cc",
-                "fa2cccceccab2816cce6366acc862170030a513b00ccbbc4200000000000000000000000000000000000000000000000000000000000000000a423637478c420",
-                "0000000000000000000000000000000000000000000000000000000000000000",
+                "99ae436f6e7465787445787069726564d9446374782d623333323732663964373432666466303933323239376361613264393133323961383161393934653036",
+                "30623361646432386231663336373733343032626138ce6553ff100491c40691ce6553ff10dc0020ccb1ccd42accd0cce8ccf3ccd91116cc98ccfaccfccca0cc",
+                "fb55cccfccb0cc9240cc8151ccffcc8accedccc50fcc8eccaa37ccec2071c4200000000000000000000000000000000000000000000000000000000000000000",
+                "a423637478c4200000000000000000000000000000000000000000000000000000000000000000",
             ))
         .unwrap();
-        assert_eq!(leaf.len(), 224);
-        // fixarray(4), nil, fixarray(0), fixarray(1), bin8(224), leaf, fixarray(0).
-        let mut b = vec![0x94, 0xc0, 0x90, 0x91, 0xc4, 0xe0];
+        assert_eq!(leaf.len(), 231);
+        // fixarray(4), nil, fixarray(0), fixarray(1), bin8(231), leaf, fixarray(0).
+        let mut b = vec![0x94, 0xc0, 0x90, 0x91, 0xc4, 0xe7];
         b.extend_from_slice(&leaf);
         b.push(0x90);
-        assert_eq!(b.len(), 231);
+        assert_eq!(b.len(), 238);
         let binding = BlockBinding {
             group_id: &group_id,
             epoch: 1,
@@ -1233,7 +1233,7 @@ mod tests {
         };
         assert_eq!(
             hex::encode(additional_data(&binding).unwrap()),
-            "534350470100000020e8956c44dc29827edd260f9db2661d0b3cd5a4358dc867b7810a4b383b5a61a3000000000000000100000000"
+            "534350470100000020de694bac97e7eaf5d4959e477a17149cda6b5e78e3197171a53a163d45d7bbd1000000000000000100000000"
         );
 
         let provider = InMemoryMlsProvider::default();
@@ -1242,7 +1242,7 @@ mod tests {
         assert_eq!(block.len(), 32_805);
         assert_eq!(
             hex::encode(sha256(&block)),
-            "e000d5327fe533e7e6330469d98d3938d5edae5c6e51be517f891cda276deafe"
+            "a8d6aa2c6aa7ef1af55cac00622ecad061ba378112b5a21be52782b7adca6519"
         );
         assert_eq!(
             decode_block(provider.crypto(), &key, &binding, &block)

@@ -112,6 +112,91 @@ fn hpke_round_trips_and_refuses_another_config() -> TestResult {
     Ok(())
 }
 
+/// PQ-007 criterion 3 for the MLS structures: openmls reads an
+/// `HPKECiphertext.kem_output` (a Welcome's group secrets, an `UpdatePath`
+/// node) and an `HPKEPublicKey` (a `KeyPackage`'s `init_key`, a leaf's
+/// `encryption_key`) as variable-length bytes, and the provider refuses
+/// either at 1,664 or 1,666 bytes before any KEM operation. At 1,665 bytes
+/// each is used.
+#[test]
+fn hpke_refuses_a_kem_field_of_another_length() -> TestResult {
+    let pair = ScpMlsCrypto.derive_hpke_keypair(SCP_SUITE.hpke_config(), &[7; 48])?;
+    let sealed = ScpMlsCrypto.hpke_seal(
+        SCP_SUITE.hpke_config(),
+        &pair.public,
+        b"info",
+        b"aad",
+        b"secret",
+    )?;
+    let enc = sealed.kem_output.as_slice().to_vec();
+    assert_eq!((pair.public.len(), enc.len()), (1_665, 1_665));
+    let opened = ScpMlsCrypto.hpke_open(
+        SCP_SUITE.hpke_config(),
+        &sealed,
+        &pair.private,
+        b"info",
+        b"aad",
+    )?;
+    assert_eq!(opened, b"secret");
+    let resized = |bytes: &[u8]| [bytes[..1_664].to_vec(), [bytes, &[0]].concat()];
+    for bad_enc in resized(&enc[..]) {
+        let len = bad_enc.len();
+        let ciphertext = HpkeCiphertext {
+            kem_output: bad_enc.clone().into(),
+            ciphertext: sealed.ciphertext.clone(),
+        };
+        assert!(
+            ScpMlsCrypto
+                .hpke_open(
+                    SCP_SUITE.hpke_config(),
+                    &ciphertext,
+                    &pair.private,
+                    b"info",
+                    b"aad"
+                )
+                .is_err(),
+            "a {len}-byte kem_output opened"
+        );
+        assert!(
+            ScpMlsCrypto
+                .hpke_setup_receiver_and_export(
+                    SCP_SUITE.hpke_config(),
+                    &bad_enc,
+                    &pair.private,
+                    b"info",
+                    b"ctx",
+                    32
+                )
+                .is_err(),
+            "a {len}-byte enc exported"
+        );
+    }
+    for bad_key in resized(&pair.public[..]) {
+        let len = bad_key.len();
+        assert!(
+            matches!(
+                ScpMlsCrypto.hpke_seal(SCP_SUITE.hpke_config(), &bad_key, b"info", b"aad", b"x"),
+                Err(CryptoError::InvalidPublicKey)
+            ),
+            "a {len}-byte public key sealed"
+        );
+        assert!(
+            matches!(
+                ScpMlsCrypto.hpke_setup_sender_and_export(
+                    SCP_SUITE.hpke_config(),
+                    &bad_key,
+                    b"info",
+                    b"ctx",
+                    32
+                ),
+                Err(CryptoError::InvalidPublicKey)
+            ),
+            "a {len}-byte public key exported"
+        );
+    }
+    Ok(())
+}
+
 /// AES-256-GCM round-trips and refuses a short nonce; SHA-384 is the hash.
 #[test]
 fn aead_and_hash() -> TestResult {

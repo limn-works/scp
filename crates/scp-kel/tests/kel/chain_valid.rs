@@ -1,31 +1,29 @@
 //! `validate_entry` on chains R3 accepts (`09-security-model.md` §9.7.4.2
-//! R3): spec 25's chains, a key state signed by the root a recovery
-//! installed, every spec 25 change as R10 reports it, the unit-by-unit
-//! equivalence of `extend`, and `prefix`.
+//! R3): a chain ending in each event kind past F1's inception, a key state
+//! signed by the root a recovery installed, every change as R10 reports it,
+//! the unit-by-unit equivalence of `extend`, `prefix`, the latest
+//! `RootRecovery` a chain names, and how two chains pair by their shared
+//! prefix (R9).
 
+use scp_crypto::key_id::SigningAlgorithm;
 use scp_did::{
     CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
     KeyCondition, KeyEntry,
 };
 use scp_kel::{
-    ChangeEffect, CheckStep, Continuation, Discarded, EntryValidation, EntryVerdict, EventKind,
-    InstalledRootSet, NamedKey, SignerGroupRole, SignerGroupSpec, ValidatedChain, ValidatedChange,
-    validate_entry, validate_inception,
+    ChainPairing, ChangeEffect, CheckStep, Continuation, Discarded, EntryValidation, EntryVerdict,
+    EventKind, EventPreimage, InceptionFields, InstalledRootSet, KeyStateSnapshot, NamedKey,
+    RootRecoveryAt, SignerGroupRole, SignerGroupSpec, SnapshotEntry, StandingRootSigning,
+    UnrelatedChains, ValidatedChain, ValidatedChange, pair_chains, validate_entry,
+    validate_inception,
 };
 
 use super::chain_support::{
-    Base, Error, Ring, Wire, current, digest_of, entry, f3, f3_inception, group, key_state_on,
-    point, rotated, sha256, sign_on, signed, signed_of, slots, unit, v41, v41_v50, v41_v53,
-    v41_v54, v41_v55, v41_v68, v41_v69, v42,
+    Base, Error, Fixture, Key, Recovery, Ring, Wire, current, device, digest_of, entry, f1, f3,
+    fixes, fixture, host, inception_base, key_state_on, rollover_on, root_group, root_member,
+    rotated, sha256, sign_on, signed, signed_of, snapshot, unit,
 };
-use super::fixtures::{
-    TestResult, V41_ACTIVE, V41_DIGEST, V41_ROOT, V42_DIGEST, V47A_POINT, V50_ACTIVE, V50_DIGEST,
-    V51_DIGEST, V51_IDENTIFIER, V51_INCEPTION_DIGEST, V51_INCEPTION_PREIMAGE,
-    V51_INCEPTION_SIGNATURE, V51_KEYS, V51_NEXT_ACTIVE, V51_PREIMAGE, V51_PREROTATION,
-    V51_SIGNATURE, V53_DIGEST, V54_DIGEST, V55_DIGEST, V68_DIGEST, V69_ACTIVE, V69_DIGEST, array,
-    bytes, event_unit, identifier,
-};
-use super::host::hosts_rotated;
+use super::fixtures::TestResult;
 
 /// The one chain and the discards of a `Valid` verdict holding exactly one
 /// path, or the validation as an error.
@@ -52,42 +50,207 @@ pub fn chain_of(base: &Base) -> Result<ValidatedChain, Error> {
     Ok(chain)
 }
 
-/// [Vector 51's inception, Vector 51].
-pub fn v51_chain() -> Result<Base, Error> {
-    Ok(Base {
-        name: "V51i,V51",
-        identifier: identifier(V51_IDENTIFIER)?,
-        units: vec![
-            event_unit(V51_INCEPTION_PREIMAGE, V51_INCEPTION_SIGNATURE)?,
-            event_unit(V51_PREIMAGE, V51_SIGNATURE)?,
-        ],
-        head: digest_of(&bytes(V51_PREIMAGE)?),
-        root: Vec::new(),
+/// The `key_id` of the composite key `label` seeds, which `ring` holds.
+fn ring_key(ring: &Ring, label: &str) -> Result<[u8; 32], Error> {
+    let key_id = Key::composite(label)?.id;
+    ring.get(&key_id)?;
+    Ok(key_id)
+}
+
+fn first(keys: &[[u8; 32]]) -> Result<[u8; 32], Error> {
+    Ok(*keys.first().ok_or("an empty key list")?)
+}
+
+/// A one-entry commitment list at next threshold 1 whose commitment is
+/// `SHA-256(label)`: no reveal in these tests opens it, so no key need
+/// stand behind it.
+fn fixes_to(label: &str) -> Continuation {
+    Continuation::FixesCommitment(FixedCommitment {
+        commitments: vec![CommitmentEntry {
+            commitment: sha256(&[label.as_bytes()]),
+            custody_type: CustodyType::Passkey,
+            key_algorithm: KeyAlgorithm::SlhDsaSha2_192s,
+        }],
+        next_threshold: 1,
     })
 }
 
-/// A `KeyState` at sequence 2 after Vector 54, signed by K′.
-fn v54_then_key_state(ring: &Ring) -> Result<(Base, Vec<u8>), Error> {
-    let base = v41_v54()?;
-    let k_prime = point("scp-25-recovery-cosigns-root");
-    let active = point("scp-25-recovery-cosigns-active");
-    let snapshot = super::chain_support::snapshot(
-        vec![
-            current(k_prime, EntryRole::RootMember),
-            current(active, EntryRole::Active),
-        ],
-        1,
-    );
-    let preimage = key_state_on(&base, rotated(&snapshot, "v54-then-active"));
-    let fields = Wire::of(&preimage).fields();
-    let unit = unit(&fields, &slots(ring, &preimage, &base.root))?;
-    Ok((base, unit))
+/// A `KeyState` after `base`'s head that rotates `#active` to the key of
+/// `label`.
+fn rotation(ring: &mut Ring, base: &Base, label: &str) -> Result<EventPreimage, Error> {
+    let active = ring.composite(label)?;
+    key_state_on(ring, base, rotated(&base.snapshot, active))
 }
 
-fn assert_head(base: &Base, digest_hex: &str) -> TestResult {
+/// A `CommitmentRollover` on F1 revealing its first next key, co-signed by
+/// the standing root.
+fn rollover(f: &Fixture, continuation: Continuation) -> Result<EventPreimage, Error> {
+    rollover_on(
+        &f.ring,
+        &f.base,
+        &[0],
+        f.next.get(..1).ok_or("F1 commits to two next keys")?,
+        continuation,
+    )
+}
+
+/// The K′ member and `#active` key a recovery labelled `label` installs.
+fn recovery_keys(ring: &mut Ring, label: &str) -> Result<([u8; 32], [u8; 32]), Error> {
+    Ok((
+        ring.composite(&format!("{label}-root"))?,
+        ring.composite(&format!("{label}-active"))?,
+    ))
+}
+
+/// A `RootRecovery` on F1 revealing its first next key, installing the
+/// 1-of-1 K′ and `#active` key of `label` and fixing `fixes_to(label-next)`.
+fn recovery(
+    f: &mut Fixture,
+    signing: StandingRootSigning,
+    label: &str,
+) -> Result<EventPreimage, Error> {
+    let (k_prime, active) = recovery_keys(&mut f.ring, label)?;
+    Recovery {
+        ring: &f.ring,
+        base: &f.base,
+        signing,
+        reveal: &[0],
+        revealed: f.next.get(..1).ok_or("F1 commits to two next keys")?,
+        k_prime: &[k_prime],
+        k_threshold: 1,
+        active,
+        continuation: fixes_to(&format!("{label}-next")),
+    }
+    .preimage()
+}
+
+fn cosigns() -> StandingRootSigning {
+    StandingRootSigning::CoSigns {
+        standing_root_group: root_group(&[0]),
+    }
+}
+
+/// A `KeyState` on F1 that rotates `#active` and drops the old key
+/// `Compromised{from: 1}`.
+fn compromise(f: &mut Fixture) -> Result<EventPreimage, Error> {
+    let active = f.ring.composite("compromised-active")?;
+    let keys = vec![
+        root_member(first(&f.roots)?),
+        current(active, EntryRole::Active),
+        SnapshotEntry {
+            compromised_from: 1,
+            ..entry(f.active, EntryRole::Active, KeyCondition::Compromised)
+        },
+    ];
+    key_state_on(&f.ring, &f.base, snapshot(keys, 1))
+}
+
+/// Custody types for the wide fixture's eight root members and its
+/// `#active` key, one of each.
+const CUSTODY: [CustodyType; 9] = [
+    CustodyType::Passkey,
+    CustodyType::Fido2Token,
+    CustodyType::Hsm,
+    CustodyType::SecureEnclave,
+    CustodyType::AndroidKeystore,
+    CustodyType::EncryptedOfflineBackup,
+    CustodyType::ShamirShares,
+    CustodyType::PaperBackup,
+    CustodyType::Software,
+];
+
+/// An inception with eight root members at threshold 1, signed by index 0,
+/// and an `#active` key, each held in a different custody type.
+fn wide() -> Result<Fixture, Error> {
+    let mut ring = Ring::new();
+    let roots = (0..8)
+        .map(|n| ring.composite(&format!("wide-root-{n}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let active = ring.composite("wide-active")?;
+    let mut keys: Vec<SnapshotEntry> = roots.iter().map(|key_id| root_member(*key_id)).collect();
+    keys.push(current(active, EntryRole::Active));
+    for (listed, custody_type) in keys.iter_mut().zip(CUSTODY) {
+        listed.custody_type = custody_type;
+    }
+    let key_state = snapshot(keys, 1);
+    let preimage = EventPreimage::inception(InceptionFields {
+        root_group: root_group(&[0]),
+        installed_keys: ring.installed_by(None, &key_state)?,
+        key_state,
+        continuation: fixes_to("wide-next"),
+    });
+    let base = inception_base("wide", &ring, &preimage)?;
+    Ok(Fixture {
+        ring,
+        base,
+        roots,
+        active,
+        next: Vec::new(),
+    })
+}
+
+/// A `KeyState` on the wide fixture that rotates `#active` to a new
+/// `Software` key.
+fn wide_rotation(w: &mut Fixture) -> Result<EventPreimage, Error> {
+    let active = w.ring.composite("wide-rotated-active")?;
+    let mut after = rotated(&w.base.snapshot, active);
+    for listed in &mut after.keys {
+        if listed.key_id == active {
+            listed.custody_type = CustodyType::Software;
+        }
+    }
+    key_state_on(&w.ring, &w.base, after)
+}
+
+/// `base` extended by `preimage`, named `name`.
+fn extended(
+    ring: &Ring,
+    base: &Base,
+    name: &'static str,
+    preimage: &EventPreimage,
+) -> Result<Base, Error> {
+    let mut next = base.extend(ring, preimage)?;
+    next.name = name;
+    Ok(next)
+}
+
+/// A chain ending in each event kind past an inception: F1 then a
+/// `KeyState`, a `CommitmentRollover`, a co-signed `RootRecovery`, a
+/// `RootRecovery` whose root is lost, an abandoning rollover, and a
+/// `KeyState` that drops a key `Compromised`, and the wide fixture then a
+/// `KeyState`.
+fn chains() -> Result<Vec<Base>, Error> {
+    let mut f = f1()?;
+    let rotated_once = rotation(&mut f.ring, &f.base, "rotation-active")?;
+    let rolled = rollover(&f, fixes_to("rollover-next"))?;
+    let cosigned = recovery(&mut f, cosigns(), "recovery-cosigns")?;
+    let lost = recovery(&mut f, StandingRootSigning::Lost, "recovery-lost")?;
+    let abandoned = rollover(&f, Continuation::Abandons)?;
+    let compromised = compromise(&mut f)?;
+    let mut w = wide()?;
+    let wide_rotated = wide_rotation(&mut w)?;
+    Ok(vec![
+        f.base.clone(),
+        extended(&f.ring, &f.base, "F1,KeyState", &rotated_once)?,
+        extended(&f.ring, &f.base, "F1,CommitmentRollover", &rolled)?,
+        extended(&f.ring, &f.base, "F1,RootRecovery{CoSigns}", &cosigned)?,
+        extended(&f.ring, &f.base, "F1,RootRecovery{Lost}", &lost)?,
+        extended(&f.ring, &f.base, "F1,abandoning rollover", &abandoned)?,
+        extended(&f.ring, &f.base, "F1,Compromised", &compromised)?,
+        w.base.clone(),
+        extended(&w.ring, &w.base, "wide,KeyState", &wide_rotated)?,
+    ])
+}
+
+fn assert_head(base: &Base) -> TestResult {
     let chain = chain_of(base)?;
-    let digest: [u8; 32] = array(digest_hex)?;
-    assert_eq!(chain.head_digest(), digest, "{}", base.name);
+    let last = base.units.last().ok_or("no unit")?;
+    assert_eq!(
+        chain.head_digest(),
+        digest_of(signed_of(last)?),
+        "{}",
+        base.name
+    );
     assert_eq!(chain.head_digest(), base.head, "{}", base.name);
     assert_eq!(chain.head_sequence(), base.len() - 1, "{}", base.name);
     assert_eq!(chain.identifier(), base.identifier, "{}", base.name);
@@ -95,79 +258,82 @@ fn assert_head(base: &Base, digest_hex: &str) -> TestResult {
 }
 
 #[test]
-fn spec_25_chains_are_valid() -> TestResult {
-    assert_head(&v41()?, V41_DIGEST)?;
-    assert_head(&v42()?, V42_DIGEST)?;
-    assert_head(&v41_v50()?, V50_DIGEST)?;
-    assert_head(&v41_v53()?, V53_DIGEST)?;
-    assert_head(&v41_v54()?, V54_DIGEST)?;
-    assert_head(&v41_v55()?, V55_DIGEST)?;
-    assert_head(&v41_v68()?, V68_DIGEST)?;
-    assert_head(&v41_v69()?, V69_DIGEST)?;
-    assert_head(&v51_chain()?, V51_DIGEST)?;
+fn chains_of_every_event_kind_are_valid() -> TestResult {
+    for base in chains()? {
+        assert_head(&base)?;
+    }
     Ok(())
 }
 
 /// `09-security-model.md` §9.7.1, "The class reads that entry wherever on
-/// the chain it sits": the chain records Vector 69's `Compromised{from: 1}`
-/// entry for Vector 41's `#active` and answers it with a `KeyState`
-/// standing above Vector 69, where the head snapshot no longer names that
-/// key; a prefix before Vector 69 records none, and no other key reads as
-/// compromised.
+/// the chain it sits": the chain records the `Compromised{from: 1}` entry
+/// for F1's `#active` and answers it with a `KeyState` standing above it,
+/// where the head snapshot no longer names that key; a prefix before the
+/// dropping event records none, and no other key reads as compromised.
 #[test]
 fn a_compromised_entry_is_found_below_the_head() -> TestResult {
-    let ring = Ring::new()?;
-    let base = v41_v69()?;
-    let v41_active: [u8; 33] = array(V41_ACTIVE)?;
-    let v69_active: [u8; 33] = array(V69_ACTIVE)?;
-    let above = super::chain_support::snapshot(
+    let mut f = f1()?;
+    let dropping = compromise(&mut f)?;
+    let base = f.base.extend(&f.ring, &dropping)?;
+    let new_active = f.ring.composite("compromised-active")?;
+    let above = snapshot(
         vec![
-            current(array(V41_ROOT)?, EntryRole::RootMember),
-            current(v69_active, EntryRole::Active),
+            root_member(first(&f.roots)?),
+            current(new_active, EntryRole::Active),
         ],
         1,
     );
-    let next = sign_on(&ring, &base, &key_state_on(&base, above))?;
+    let next = sign_on(&f.ring, &base, &key_state_on(&f.ring, &base, above)?)?;
     let (chain, discarded) = valid(&base.identifier, &base.with(&next))?;
     assert!(discarded.is_empty(), "{discarded:?}");
     assert_eq!(chain.head_sequence(), 2);
-    assert_eq!(chain.compromised_from(&v41_active), Some(1));
-    assert_eq!(chain.compromised_from(&v69_active), None);
+    assert_eq!(chain.compromised_from(&f.active), Some(1));
+    assert_eq!(chain.compromised_from(&new_active), None);
     assert_eq!(
         chain
             .prefix(1)
             .ok_or("no prefix")?
-            .compromised_from(&v41_active),
+            .compromised_from(&f.active),
         Some(1)
     );
     assert_eq!(
         chain
             .prefix(0)
             .ok_or("no prefix")?
-            .compromised_from(&v41_active),
+            .compromised_from(&f.active),
         None
     );
-    assert_eq!(chain_of(&v41()?)?.compromised_from(&v41_active), None);
+    assert_eq!(chain_of(&f.base)?.compromised_from(&f.active), None);
     Ok(())
 }
 
+/// A co-signed `RootRecovery` on F1 and a `KeyState` on it that K′ signs,
+/// with that `KeyState`'s preimage.
+fn recovered_then_key_state(f: &mut Fixture, label: &str) -> Result<(Base, EventPreimage), Error> {
+    let preimage = recovery(f, cosigns(), label)?;
+    let recovered = f.base.extend(&f.ring, &preimage)?;
+    let key_state = rotation(&mut f.ring, &recovered, &format!("{label}-then-active"))?;
+    Ok((recovered, key_state))
+}
+
 /// The root a `RootRecovery` installs anchors the next event: K′ signs a
-/// key state after Vector 54, and Vector 41's root signs nothing there.
+/// key state after the recovery, and F1's root signs nothing there.
 #[test]
 fn recovery_root_anchors_the_next_event() -> TestResult {
-    let ring = Ring::new()?;
-    let (base, signed_by_k_prime) = v54_then_key_state(&ring)?;
-    let fields = signed_of(&signed_by_k_prime)?
-        .get(super::chain_support::SEPARATOR.len()..)
-        .ok_or("short")?
-        .to_vec();
+    let mut f = f1()?;
+    let (base, key_state) = recovered_then_key_state(&mut f, "anchor")?;
+    let signed_by_k_prime = sign_on(&f.ring, &base, &key_state)?;
+    let fields = Wire::of(&key_state).fields();
     let (chain, discarded) = valid(&base.identifier, &base.with(&signed_by_k_prime))?;
     assert!(discarded.is_empty(), "{discarded:?}");
     assert_eq!(chain.head_digest(), digest_of(&signed(&fields)));
     assert_eq!(chain.head_sequence(), 2);
 
-    let old_root = super::chain_support::reference()?;
-    let signed_by_old_root = unit(&fields, &[Some(&old_root)])?;
+    let old_root = f.ring.get(&first(&f.roots)?)?;
+    let signed_by_old_root = unit(
+        &fields,
+        &[(SigningAlgorithm::MlDsa87EcdsaP384Sha512, Some(old_root))],
+    )?;
     let (chain, discarded) = valid(&base.identifier, &base.with(&signed_by_old_root))?;
     assert_eq!(chain.head_digest(), base.head);
     let [discard] = discarded.as_slice() else {
@@ -179,28 +345,51 @@ fn recovery_root_anchors_the_next_event() -> TestResult {
     Ok(())
 }
 
+/// F1 then three `KeyState`s that list a host key, rotate it to a second
+/// host key with a second host wrapping key, and list a device wrapping
+/// key: host keys, host wrapping keys and a device key enter the chain at
+/// three positions, so the comparison covers what `prefix` truncates.
+fn hosts_rotated(f: &mut Fixture) -> Result<Base, Error> {
+    let first_host = f.ring.composite("hosts-first")?;
+    let second_host = f.ring.composite("hosts-second")?;
+    let first_wrap = sha256(&[b"hosts-first-wrap"]);
+    let second_wrap = sha256(&[b"hosts-second-wrap"]);
+    let operational = f.base.snapshot.keys.clone();
+    let with = |extra: &[SnapshotEntry]| KeyStateSnapshot {
+        keys: [operational.as_slice(), extra].concat(),
+        ..f.base.snapshot.clone()
+    };
+    let steps = [
+        with(&[host(first_host, first_wrap, KeyCondition::Current)]),
+        with(&[
+            host(second_host, second_wrap, KeyCondition::Current),
+            host(first_host, first_wrap, KeyCondition::Superseded),
+        ]),
+        with(&[
+            host(second_host, second_wrap, KeyCondition::Current),
+            device(sha256(&[b"hosts-device"]), KeyCondition::Current),
+        ]),
+    ];
+    let mut base = f.base.clone();
+    for step in steps {
+        base = base.extend(&f.ring, &key_state_on(&f.ring, &base, step)?)?;
+    }
+    base.name = "F1,hosts";
+    Ok(base)
+}
+
 /// `extend` unit by unit reaches the chain `validate_entry` returns, and
 /// `prefix(p)` is the whole chain the first `p + 1` units validate to, for
-/// every `p`. `hosts_rotated` lists host keys and host wrapping keys at
-/// three positions, so the comparison covers the points `prefix` truncates.
+/// every `p`.
 #[test]
 fn extend_and_prefix_agree_with_validate_entry() -> TestResult {
-    let ring = Ring::new()?;
-    let (after_v54, key_state) = v54_then_key_state(&ring)?;
-    let mut three = after_v54;
-    three.name = "V41,V54,KeyState";
-    three.units.push(key_state);
-    for base in [
-        v41_v50()?,
-        v41_v53()?,
-        v41_v54()?,
-        v41_v55()?,
-        v41_v68()?,
-        v41_v69()?,
-        v51_chain()?,
-        three,
-        hosts_rotated(&ring)?,
-    ] {
+    let mut f = f1()?;
+    let (recovered, key_state) = recovered_then_key_state(&mut f, "three")?;
+    let three = extended(&f.ring, &recovered, "F1,RootRecovery,KeyState", &key_state)?;
+    let mut bases = chains()?;
+    bases.push(three);
+    bases.push(hosts_rotated(&mut f)?);
+    for base in bases {
         let whole = chain_of(&base)?;
         let first = base.units.first().ok_or("no inception")?;
         let mut chain = chain_of(&Base {
@@ -231,395 +420,415 @@ fn extend_and_prefix_agree_with_validate_entry() -> TestResult {
     Ok(())
 }
 
-/// `SHA-256("SCP-PREROTATION-COMMITMENT-V1:" ‖ point)`, computed here.
-fn commitment_to(point: &[u8; 33]) -> [u8; 32] {
-    sha256(&[b"SCP-PREROTATION-COMMITMENT-V1:", point])
+/// A chain whose head is a `RootRecovery` names that event's sequence and
+/// digest, a `KeyState` above it leaves the latest recovery named, and the
+/// prefix at the inception names none (§9.7.1, "`recovered_at`").
+#[test]
+fn latest_root_recovery_at_names_the_recovery_event() -> TestResult {
+    let mut f = f1()?;
+    let (recovered, key_state) = recovered_then_key_state(&mut f, "latest")?;
+    let last = recovered.units.last().ok_or("no recovery unit")?;
+    let named = Some(RootRecoveryAt {
+        sequence: 1,
+        digest: sha256(&[signed_of(last)?]),
+    });
+    let chain = chain_of(&recovered)?;
+    assert_eq!(chain.latest_root_recovery_at(), named);
+    assert_eq!(
+        chain
+            .prefix(0)
+            .ok_or("no prefix")?
+            .latest_root_recovery_at(),
+        None
+    );
+    let above = recovered.extend(&f.ring, &key_state)?;
+    assert_eq!(chain_of(&above)?.latest_root_recovery_at(), named);
+    Ok(())
 }
 
-/// One `Passkey` `EcdsaP256Sha256` commitment to `point` at next threshold 1.
-fn fixes_one(point: &[u8; 33]) -> Continuation {
-    Continuation::FixesCommitment(FixedCommitment {
-        commitments: vec![CommitmentEntry {
-            commitment: commitment_to(point),
-            custody_type: CustodyType::Passkey,
-            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-        }],
-        next_threshold: 1,
+/// R9: "An event is identified by its preimage digest, and every comparison
+/// reads that digest and never the bytes". Two recoveries on F1 diverge
+/// past the inception they share, a chain pairs with its own prefix in
+/// either order, two byte-different copies of one event pair as identical,
+/// and chains of two identifiers share no prefix.
+#[test]
+fn pair_chains_reads_the_shared_prefix_by_digest() -> TestResult {
+    let mut f = f1()?;
+    let cosigned_preimage = recovery(&mut f, cosigns(), "pair-cosigns")?;
+    let lost_preimage = recovery(&mut f, StandingRootSigning::Lost, "pair-lost")?;
+    let cosigned = chain_of(&f.base.extend(&f.ring, &cosigned_preimage)?)?;
+    let lost = chain_of(&f.base.extend(&f.ring, &lost_preimage)?)?;
+    let inception = chain_of(&f.base)?;
+
+    let ChainPairing::Diverged(divergence) = pair_chains(&cosigned, &lost)? else {
+        return Err("two recoveries at position 1 diverge".into());
+    };
+    assert_eq!(divergence.shared_prefix_head, f.base.head);
+    assert_eq!(divergence.fork_position, 1);
+    assert_eq!(pair_chains(&cosigned, &cosigned)?, ChainPairing::Identical);
+    assert_eq!(
+        pair_chains(&inception, &lost)?,
+        ChainPairing::LeftPrefixOfRight
+    );
+    assert_eq!(
+        pair_chains(&lost, &inception)?,
+        ChainPairing::RightPrefixOfLeft
+    );
+
+    // The composite signature is randomized, so two signings of one
+    // preimage are two copies of one event.
+    let key_state = rotation(&mut f.ring, &f.base, "pair-copies-active")?;
+    let one = sign_on(&f.ring, &f.base, &key_state)?;
+    let two = sign_on(&f.ring, &f.base, &key_state)?;
+    assert_ne!(one, two);
+    assert_eq!(signed_of(&one)?, signed_of(&two)?);
+    let (one, _) = valid(&f.base.identifier, &f.base.with(&one))?;
+    let (two, _) = valid(&f.base.identifier, &f.base.with(&two))?;
+    assert_ne!(one, two);
+    assert_eq!(pair_chains(&one, &two)?, ChainPairing::Identical);
+
+    let other = fixture("pair-other", &["root"], 1, &[0], &["next"], 1)?;
+    let other = chain_of(&other.base)?;
+    assert_eq!(
+        pair_chains(&inception, &other),
+        Err(UnrelatedChains {
+            left: f.base.identifier,
+            right: other.identifier(),
+        })
+    );
+    Ok(())
+}
+
+/// The key entry an event's change reports for `listed`: its snapshot
+/// entry with the public key of its `key_id`, `None` on a `Device` entry.
+fn reported(ring: &Ring, listed: SnapshotEntry) -> Result<KeyEntry, Error> {
+    let public_key = if listed.is_signing() {
+        Some(ring.get(&listed.key_id)?.public.clone())
+    } else {
+        None
+    };
+    Ok(KeyEntry {
+        key_id: listed.key_id,
+        public_key,
+        role: listed.role,
+        condition: listed.condition,
+        compromised_from: listed.compromised_from,
+        custody_type: listed.custody_type,
+        key_algorithm: listed.key_algorithm,
     })
 }
 
-/// A group of `role` over `keys` at indices 0 upward, threshold 1, naming
-/// index 0.
-fn group_of(role: SignerGroupRole, keys: &[[u8; 33]]) -> Result<SignerGroupSpec, Error> {
+fn reported_all(ring: &Ring, listed: &[SnapshotEntry]) -> Result<Vec<KeyEntry>, Error> {
+    listed.iter().map(|one| reported(ring, *one)).collect()
+}
+
+/// A group of `role` over `members` at indices 0 upward, at `threshold`,
+/// naming `indices`.
+fn group_of(
+    ring: &Ring,
+    role: SignerGroupRole,
+    members: &[[u8; 32]],
+    threshold: u32,
+    indices: &[u8],
+) -> Result<SignerGroupSpec, Error> {
     Ok(SignerGroupSpec {
         role,
-        threshold: 1,
-        key_set: keys
+        threshold,
+        key_set: members
             .iter()
             .enumerate()
-            .map(|(index, key)| {
+            .map(|(index, key_id)| {
                 Ok(NamedKey {
                     index: u8::try_from(index)?,
-                    key: *key,
+                    key: ring.get(key_id)?.public.clone(),
                 })
             })
             .collect::<Result<_, Error>>()?,
-        indices: vec![0],
+        indices: indices.to_vec(),
     })
 }
 
-fn root_of(members: &[[u8; 33]]) -> InstalledRootSet {
-    InstalledRootSet {
-        members: members.to_vec(),
-        threshold: 1,
-    }
+const fn root_of(members: Vec<[u8; 32]>, threshold: u32) -> InstalledRootSet {
+    InstalledRootSet { members, threshold }
 }
 
-/// What spec 25 states about one change.
+/// What a test states about one change.
 struct Expected {
-    digest_hex: &'static str,
+    name: &'static str,
     signers: Vec<SignerGroupSpec>,
     effect: ChangeEffect,
 }
 
-fn assert_change(
-    name: &str,
-    change: &ValidatedChange,
-    signed: &[u8],
-    expected: &Expected,
-) -> TestResult {
-    let digest: [u8; 32] = array(expected.digest_hex)?;
-    assert_eq!(digest, sha256(&[signed]), "{name}");
+fn assert_change(change: &ValidatedChange, signed: &[u8], expected: &Expected) {
+    let name = expected.name;
     assert_eq!(change.preimage(), signed, "{name}");
-    assert_eq!(change.digest(), digest, "{name}");
-    let challenge = [b"SCP-KEY-EVENT-V1:".as_slice(), digest.as_slice()].concat();
-    assert_eq!(
-        change.key_event_challenge().as_slice(),
-        challenge.as_slice(),
-        "{name}"
-    );
+    assert_eq!(change.digest(), sha256(&[signed]), "{name}");
     assert_eq!(change.signers(), expected.signers.as_slice(), "{name}");
     assert_eq!(change.effect(), &expected.effect, "{name}");
+}
+
+/// R10 on a change: `validate_change` on `chain` reports the digest, every
+/// signer group's key set and the effect the test states, for the
+/// unsigned candidate `preimage`.
+fn check_change(
+    chain: &ValidatedChain,
+    preimage: &EventPreimage,
+    expected: &Expected,
+) -> TestResult {
+    let signed = signed(&Wire::of(preimage).fields());
+    let change = chain
+        .validate_change(&signed)
+        .map_err(|discard| format!("{}: {discard:?}", expected.name))?;
+    assert_change(&change, &signed, expected);
     Ok(())
 }
 
-/// The effect of a change at sequence 1 on Vector 41's identity.
-fn on_v41(
+/// What F1's change at sequence 1 does.
+struct OnF1<'r> {
+    ring: &'r Ring,
+    root: [u8; 32],
     kind: EventKind,
-    installed_keys: Vec<KeyEntry>,
-    dropped_keys: Vec<KeyEntry>,
+    installed: Vec<SnapshotEntry>,
+    dropped: Vec<SnapshotEntry>,
     continuation: Option<Continuation>,
     root_after: InstalledRootSet,
-) -> Result<ChangeEffect, Error> {
-    Ok(ChangeEffect {
-        kind,
-        sequence: 1,
-        installed_keys,
-        dropped_keys,
-        continuation,
-        root_before: Some(root_of(&[array(V41_ROOT)?])),
-        root_after,
-    })
 }
 
-/// R10 on every spec 25 change past the inception: `validate_change` on the
-/// chain before each later event reports the digest, the challenge, every
-/// signer group's key set and the effect the vectors state.
-#[test]
-fn every_spec_25_change_reports_what_the_vector_states() -> TestResult {
-    for (base, expected) in spec_25_changes()? {
-        let whole = chain_of(&base)?;
-        let before = whole.prefix(base.len() - 2).ok_or("no prefix")?;
-        let last = base.units.last().ok_or("no unit")?;
-        let signed = signed_of(last)?;
-        let change = before
-            .validate_change(signed)
-            .map_err(|discard| format!("{}: {discard:?}", base.name))?;
-        assert_change(base.name, &change, signed, &expected)?;
+impl OnF1<'_> {
+    fn effect(self) -> Result<ChangeEffect, Error> {
+        Ok(ChangeEffect {
+            kind: self.kind,
+            sequence: 1,
+            installed_keys: reported_all(self.ring, &self.installed)?,
+            dropped_keys: reported_all(self.ring, &self.dropped)?,
+            continuation: self.continuation,
+            root_before: Some(root_of(vec![self.root], 1)),
+            root_after: self.root_after,
+        })
     }
-    Ok(())
 }
 
-/// Vector 51's eight root members.
-fn v51_roots() -> Result<Vec<[u8; 33]>, Error> {
-    V51_KEYS
-        .iter()
-        .take(8)
-        .map(|key| array::<33>(key))
-        .collect()
-}
-
-/// Vector 51's inception `#active`, the ninth key of its table.
-fn v51_active() -> Result<[u8; 33], Error> {
-    array(V51_KEYS.get(8).ok_or("Vector 51 lists #active")?)
-}
-
-/// What spec 25 states about Vector 54 (`label` "cosigns") or Vector 55
-/// ("lost"), each a `RootRecovery` on Vector 41.
-fn recovery_change(label: &str) -> Result<Expected, Error> {
-    let v41_root = array::<33>(V41_ROOT)?;
-    let v41_active = array::<33>(V41_ACTIVE)?;
-    let k_prime = point(&format!("scp-25-recovery-{label}-root"));
-    let active = point(&format!("scp-25-recovery-{label}-active"));
+/// What a `RootRecovery` on F1 labelled `label` reports: the reveal group,
+/// the K′ group and, where `cosigned`, the standing-root group; K′ and its
+/// `#active` key installed, F1's root member and `#active` key dropped
+/// `Superseded`.
+fn recovered(f: &Fixture, label: &str, cosigned: bool) -> Result<Expected, Error> {
+    let ring = &f.ring;
+    let root = first(&f.roots)?;
+    let k_prime = ring_key(ring, &format!("{label}-root"))?;
+    let active = ring_key(ring, &format!("{label}-active"))?;
     let mut signers = vec![
-        group_of(SignerGroupRole::Reveal, &[array::<33>(V47A_POINT)?])?,
-        group_of(SignerGroupRole::ReplacementRoot, &[k_prime])?,
+        group_of(ring, SignerGroupRole::Reveal, &[first(&f.next)?], 1, &[0])?,
+        group_of(ring, SignerGroupRole::ReplacementRoot, &[k_prime], 1, &[0])?,
     ];
-    if label == "cosigns" {
-        signers.push(group_of(SignerGroupRole::StandingRoot, &[v41_root])?);
+    if cosigned {
+        signers.push(group_of(
+            ring,
+            SignerGroupRole::StandingRoot,
+            &[root],
+            1,
+            &[0],
+        )?);
     }
     Ok(Expected {
-        digest_hex: if label == "cosigns" {
-            V54_DIGEST
-        } else {
-            V55_DIGEST
-        },
+        name: "RootRecovery",
         signers,
-        effect: on_v41(
-            EventKind::RootRecovery,
-            vec![
-                current(k_prime, EntryRole::RootMember),
-                current(active, EntryRole::Active),
+        effect: OnF1 {
+            ring,
+            root,
+            kind: EventKind::RootRecovery,
+            installed: vec![root_member(k_prime), current(active, EntryRole::Active)],
+            dropped: vec![
+                entry(root, EntryRole::RootMember, KeyCondition::Superseded),
+                entry(f.active, EntryRole::Active, KeyCondition::Superseded),
             ],
-            vec![
-                entry(v41_root, EntryRole::RootMember, KeyCondition::Superseded),
-                entry(v41_active, EntryRole::Active, KeyCondition::Superseded),
-            ],
-            Some(fixes_one(&point(&format!("scp-25-recovery-{label}-next")))),
-            root_of(&[k_prime]),
-        )?,
+            continuation: Some(fixes_to(&format!("{label}-next"))),
+            root_after: root_of(vec![k_prime], 1),
+        }
+        .effect()?,
     })
 }
 
-/// Each spec 25 chain whose last event is a change past the inception,
-/// with what spec 25 states about that change.
-fn spec_25_changes() -> Result<Vec<(Base, Expected)>, Error> {
-    let v41_root = array::<33>(V41_ROOT)?;
-    let v41_active = array::<33>(V41_ACTIVE)?;
-    let tertiary = array::<33>(V47A_POINT)?;
-    let root = group_of(SignerGroupRole::Root, &[v41_root])?;
-    let reveal = group_of(SignerGroupRole::Reveal, &[tertiary])?;
-    let standing = group_of(SignerGroupRole::StandingRoot, &[v41_root])?;
-    let v51_roots = v51_roots()?;
-    Ok(vec![
+/// R10 on each change past F1's inception, one of each kind, each checked
+/// unsigned against F1's inception chain.
+#[test]
+fn every_change_reports_its_signers_and_effect() -> TestResult {
+    let mut f = f1()?;
+    let root = first(&f.roots)?;
+    let next = first(&f.next)?;
+    let rotated_once = rotation(&mut f.ring, &f.base, "change-rotation-active")?;
+    let rolled = rollover(&f, fixes_to("change-rollover-next"))?;
+    let cosigned = recovery(&mut f, cosigns(), "change-cosigns")?;
+    let lost = recovery(&mut f, StandingRootSigning::Lost, "change-lost")?;
+    let abandoned = rollover(&f, Continuation::Abandons)?;
+    let compromised = compromise(&mut f)?;
+    let ring = &f.ring;
+    let root_group_of = group_of(ring, SignerGroupRole::Root, &[root], 1, &[0])?;
+    let reveal = group_of(ring, SignerGroupRole::Reveal, &[next], 1, &[0])?;
+    let standing = group_of(ring, SignerGroupRole::StandingRoot, &[root], 1, &[0])?;
+    let active_superseded = entry(f.active, EntryRole::Active, KeyCondition::Superseded);
+    let on_f1 = |kind, installed, dropped, continuation, root_after| {
+        OnF1 {
+            ring,
+            root,
+            kind,
+            installed,
+            dropped,
+            continuation,
+            root_after,
+        }
+        .effect()
+    };
+    let rotated_active = ring_key(ring, "change-rotation-active")?;
+    let compromised_active = ring_key(ring, "compromised-active")?;
+    let root_kept = root_of(vec![root], 1);
+    let cases = [
         (
-            v41_v50()?,
+            &rotated_once,
             Expected {
-                digest_hex: V50_DIGEST,
-                signers: vec![root.clone()],
-                effect: on_v41(
+                name: "KeyState",
+                signers: vec![root_group_of.clone()],
+                effect: on_f1(
                     EventKind::KeyState,
-                    vec![current(array(V50_ACTIVE)?, EntryRole::Active)],
-                    vec![entry(
-                        v41_active,
-                        EntryRole::Active,
-                        KeyCondition::Superseded,
-                    )],
+                    vec![current(rotated_active, EntryRole::Active)],
+                    vec![active_superseded],
                     None,
-                    root_of(&[v41_root]),
+                    root_kept.clone(),
                 )?,
             },
         ),
         (
-            v41_v53()?,
+            &rolled,
             Expected {
-                digest_hex: V53_DIGEST,
+                name: "CommitmentRollover",
                 signers: vec![reveal.clone(), standing.clone()],
-                effect: on_v41(
+                effect: on_f1(
                     EventKind::CommitmentRollover,
                     vec![],
                     vec![],
-                    Some(fixes_one(&point("scp-25-rollover-next"))),
-                    root_of(&[v41_root]),
+                    Some(fixes_to("change-rollover-next")),
+                    root_kept.clone(),
                 )?,
             },
         ),
-        (v41_v54()?, recovery_change("cosigns")?),
-        (v41_v55()?, recovery_change("lost")?),
+        (&cosigned, recovered(&f, "change-cosigns", true)?),
+        (&lost, recovered(&f, "change-lost", false)?),
         (
-            v41_v68()?,
+            &abandoned,
             Expected {
-                digest_hex: V68_DIGEST,
+                name: "abandoning rollover",
                 signers: vec![reveal, standing],
-                effect: on_v41(
+                effect: on_f1(
                     EventKind::CommitmentRollover,
                     vec![],
                     vec![],
                     Some(Continuation::Abandons),
-                    root_of(&[v41_root]),
+                    root_kept.clone(),
                 )?,
             },
         ),
         (
-            v41_v69()?,
+            &compromised,
             Expected {
-                digest_hex: V69_DIGEST,
-                signers: vec![root],
-                effect: on_v41(
+                name: "Compromised",
+                signers: vec![root_group_of],
+                effect: on_f1(
                     EventKind::KeyState,
-                    vec![current(array(V69_ACTIVE)?, EntryRole::Active)],
-                    vec![KeyEntry {
+                    vec![current(compromised_active, EntryRole::Active)],
+                    vec![SnapshotEntry {
                         compromised_from: 1,
-                        ..entry(v41_active, EntryRole::Active, KeyCondition::Compromised)
+                        ..entry(f.active, EntryRole::Active, KeyCondition::Compromised)
                     }],
                     None,
-                    root_of(&[v41_root]),
+                    root_kept,
                 )?,
             },
         ),
-        (
-            v51_chain()?,
-            Expected {
-                digest_hex: V51_DIGEST,
-                signers: vec![group_of(SignerGroupRole::Root, &v51_roots)?],
-                effect: ChangeEffect {
-                    kind: EventKind::KeyState,
-                    sequence: 1,
-                    installed_keys: vec![KeyEntry {
-                        custody_type: CustodyType::Software,
-                        ..current(array(V51_NEXT_ACTIVE)?, EntryRole::Active)
-                    }],
-                    dropped_keys: vec![KeyEntry {
-                        custody_type: CustodyType::Software,
-                        ..entry(v51_active()?, EntryRole::Active, KeyCondition::Superseded)
-                    }],
-                    continuation: None,
-                    root_before: Some(root_of(&v51_roots)),
-                    root_after: root_of(&v51_roots),
-                },
-            },
-        ),
-    ])
-}
-
-/// `validate_inception` on the V42 and V51 inceptions reports the digest,
-/// the challenge, the root group's key set and the effect the vectors
-/// state.
-#[test]
-fn every_spec_25_inception_reports_what_the_vector_states() -> TestResult {
-    let v41_root = array::<33>(V41_ROOT)?;
-    let v41_active = array::<33>(V41_ACTIVE)?;
-    let tertiary = array::<33>(V47A_POINT)?;
-    let v51_roots = v51_roots()?;
-    let v51_custody = [
-        CustodyType::Passkey,
-        CustodyType::Fido2Token,
-        CustodyType::Hsm,
-        CustodyType::SecureEnclave,
-        CustodyType::AndroidKeystore,
-        CustodyType::EncryptedOfflineBackup,
-        CustodyType::ShamirShares,
-        CustodyType::PaperBackup,
-        CustodyType::Software,
     ];
-    let v51_installed = V51_KEYS
-        .iter()
-        .zip(v51_custody)
-        .enumerate()
-        .map(|(index, (key, custody_type))| {
-            let role = if index < 8 {
-                EntryRole::RootMember
-            } else {
-                EntryRole::Active
-            };
-            Ok(KeyEntry {
-                custody_type,
-                ..current(array(key)?, role)
-            })
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    let inceptions = [
-        (
-            "V42",
-            v42()?.units.first().ok_or("no V42")?.clone(),
-            Expected {
-                digest_hex: V42_DIGEST,
-                signers: vec![group_of(SignerGroupRole::Root, &[v41_root])?],
-                effect: ChangeEffect {
-                    kind: EventKind::Inception,
-                    sequence: 0,
-                    installed_keys: vec![
-                        current(v41_root, EntryRole::RootMember),
-                        current(v41_active, EntryRole::Active),
-                    ],
-                    dropped_keys: vec![],
-                    continuation: Some(fixes_one(&tertiary)),
-                    root_before: None,
-                    root_after: root_of(&[v41_root]),
-                },
-            },
-        ),
-        (
-            "V51i",
-            v51_chain()?
-                .units
-                .first()
-                .ok_or("no V51 inception")?
-                .clone(),
-            Expected {
-                digest_hex: V51_INCEPTION_DIGEST,
-                signers: vec![group_of(SignerGroupRole::Root, &v51_roots)?],
-                effect: ChangeEffect {
-                    kind: EventKind::Inception,
-                    sequence: 0,
-                    installed_keys: v51_installed,
-                    dropped_keys: vec![],
-                    continuation: Some(fixes_one(&array(V51_PREROTATION)?)),
-                    root_before: None,
-                    root_after: root_of(&v51_roots),
-                },
-            },
-        ),
-    ];
-    for (name, unit, expected) in inceptions {
-        let signed = signed_of(&unit)?;
-        let change =
-            validate_inception(signed).map_err(|refusal| format!("{name}: {refusal:?}"))?;
-        assert_change(name, &change, signed, &expected)?;
+    let chain = chain_of(&f.base)?;
+    for (preimage, expected) in cases {
+        check_change(&chain, preimage, &expected)?;
     }
     Ok(())
 }
 
-/// A change no spec 25 vector makes: a `KeyState` on F3's 2-of-3 root,
-/// signed by two members, that rotates `#active`. R10 reports the group's
-/// threshold and both named indices, and the key it installs and the key
-/// it drops.
+/// `validate_inception` on F1's inception and on the wide fixture's
+/// inception reports the digest, the root group's key set and the effect:
+/// every key each inception lists, installed, with its own custody type.
+#[test]
+fn every_inception_reports_its_signers_and_effect() -> TestResult {
+    let f = f1()?;
+    let w = wide()?;
+    for (name, fixture, continuation) in [
+        ("F1", &f, fixes(&f.ring, &f.next, 1)?),
+        ("wide", &w, fixes_to("wide-next")),
+    ] {
+        let unit = fixture.base.units.first().ok_or("no inception")?;
+        let signed = signed_of(unit)?;
+        let expected = Expected {
+            name,
+            signers: vec![group_of(
+                &fixture.ring,
+                SignerGroupRole::Root,
+                &fixture.roots,
+                1,
+                &[0],
+            )?],
+            effect: ChangeEffect {
+                kind: EventKind::Inception,
+                sequence: 0,
+                installed_keys: reported_all(&fixture.ring, &fixture.base.snapshot.keys)?,
+                dropped_keys: vec![],
+                continuation: Some(continuation),
+                root_before: None,
+                root_after: root_of(fixture.roots.clone(), 1),
+            },
+        };
+        let change =
+            validate_inception(signed).map_err(|refusal| format!("{name}: {refusal:?}"))?;
+        assert_change(&change, signed, &expected);
+    }
+    assert_eq!(
+        w.base
+            .snapshot
+            .keys
+            .iter()
+            .map(|listed| listed.custody_type)
+            .collect::<Vec<_>>(),
+        CUSTODY.to_vec()
+    );
+    Ok(())
+}
+
+/// A `KeyState` on F3's 2-of-3 root, signed by two members, that rotates
+/// `#active`. R10 reports the group's threshold and both named indices, and
+/// the key it installs and the key it drops.
 #[test]
 fn a_two_of_three_rotation_reports_its_signers_and_keys() -> TestResult {
-    let ring = Ring::new()?;
-    let base = f3(&ring)?;
-    let before = f3_inception().key_state.ok_or("F3 carries a snapshot")?;
-    let after = rotated(&before, "f3-two-of-three-active");
-    let mut preimage = key_state_on(&base, after);
-    preimage.signer_groups = vec![group(&[0, 1])];
-    let unit = sign_on(&ring, &base, &preimage)?;
-    let (chain, discarded) = valid(&base.identifier, &base.with(&unit))?;
+    let mut f = f3()?;
+    let mut preimage = rotation(&mut f.ring, &f.base, "f3-two-of-three-active")?;
+    preimage.signer_groups = vec![root_group(&[0, 1])];
+    let new_active = ring_key(&f.ring, "f3-two-of-three-active")?;
+    let unit = sign_on(&f.ring, &f.base, &preimage)?;
+    let (chain, discarded) = valid(&f.base.identifier, &f.base.with(&unit))?;
     assert!(discarded.is_empty(), "{discarded:?}");
     assert_eq!(chain.head_digest(), digest_of(signed_of(&unit)?));
-    let change = chain_of(&base)?
+    let change = chain_of(&f.base)?
         .validate_change(signed_of(&unit)?)
         .map_err(|discard| format!("{discard:?}"))?;
-    let members = [
-        point("pr3-f3-root-a"),
-        point("pr3-f3-root-b"),
-        point("pr3-f3-root-c"),
-    ];
-    let mut signers = group_of(SignerGroupRole::Root, &members)?;
-    signers.threshold = 2;
-    signers.indices = vec![0, 1];
+    let signers = group_of(&f.ring, SignerGroupRole::Root, &f.roots, 2, &[0, 1])?;
     assert_eq!(change.signers(), [signers].as_slice());
     let effect = change.effect();
     assert_eq!(
         effect.installed_keys,
-        vec![current(point("f3-two-of-three-active"), EntryRole::Active)]
+        vec![reported(&f.ring, current(new_active, EntryRole::Active))?]
     );
     assert_eq!(
         effect.dropped_keys,
-        vec![entry(
-            point("pr3-f3-active"),
-            EntryRole::Active,
-            KeyCondition::Superseded
-        )]
+        vec![reported(
+            &f.ring,
+            entry(f.active, EntryRole::Active, KeyCondition::Superseded)
+        )?]
     );
     Ok(())
 }

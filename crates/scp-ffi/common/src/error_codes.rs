@@ -1004,10 +1004,11 @@ pub const CRYPTO_4067: &str = "SCP-CRYPTO-4067";
 ///
 /// Maps from `MlsError::LeafAttestationDecode`.
 pub const CRYPTO_4068: &str = "SCP-CRYPTO-4068";
-/// The signer handed to an attested leaf mint does not hold a compressed
-/// P-256 key (spec 09 §9.5.2 fields 7 and 8); nothing was minted.
+/// Retired: no error maps to it, and the code is not reused.
 ///
-/// Maps from `MlsError::AttestationSignerNotP256`.
+/// The signer an attested leaf mint takes reports a composite `#active` key
+/// by type (spec 09 §9.5.2 fields 7 and 8), so no signer can hold a key of
+/// another algorithm.
 pub const CRYPTO_4069: &str = "SCP-CRYPTO-4069";
 /// The signer handed to an attested leaf mint failed to sign the leaf's
 /// attestation for a reason other than a custody failure, which keeps its
@@ -1029,8 +1030,7 @@ pub const CRYPTO_4071: &str = "SCP-CRYPTO-4071";
 /// signer the leaf does not bind (`SignerMismatch`), a governance record
 /// whose `leaf_key_hash` does not name the sender leaf's `signature_key`
 /// (`LeafKeyHashMismatch`, spec 05 §5.9.1), a key id other than
-/// `#active` (`NotActive`), an attested `active_key` that is not a P-256
-/// point (`ActiveKeyInvalid`), a signature that does not verify
+/// `#active` (`NotActive`), a signature that does not verify
 /// (`SignatureInvalid`), an inner envelope whose `epoch` field is not the
 /// epoch that decrypted it (`EpochMismatch`, spec 09 §9.8.1), a payload
 /// whose signed preimage cannot be encoded (`PreimageUnencodable`), or an

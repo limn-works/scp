@@ -86,7 +86,7 @@ mod tests {
         served: &Arc<dyn WrappingCustody>,
         owner_custody: &InMemoryKeyCustody,
     ) -> Result<bool, scp_platform::PlatformError> {
-        let handle = served.generate_hpke_p256().await?;
+        let handle = served.generate_hpke_mlkem1024p384().await?;
         Ok(owner_custody.public_key(&handle).await.is_ok())
     }
 

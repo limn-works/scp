@@ -15,8 +15,9 @@ use super::MAX_KEY_ADVANCE_BYTES_PER_COMMIT;
 use super::error::{AdvanceDecodeError, AdvanceTooLarge};
 use crate::node::key_events::{KeyEventFrame, decode_key_event_frame};
 
-/// The length prefix of the body's one field (§9.5.1).
-const PREFIX_LEN: usize = 4;
+/// The length prefix of the body's one field (§9.5.1), which
+/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` counts once per advance.
+pub const ADVANCE_LENGTH_PREFIX_BYTES: usize = 4;
 
 /// One decoded `KeyHistoryAdvance`: a frame that passed every §9.10.12
 /// decoder rule. Its events are unverified until an advance applies.
@@ -44,7 +45,7 @@ impl<'a> KeyHistoryAdvance<'a> {
         if body.len() > MAX_KEY_ADVANCE_BYTES_PER_COMMIT {
             return Err(AdvanceDecodeError::TooLarge { len: body.len() });
         }
-        let Some((prefix, frame)) = body.split_first_chunk::<PREFIX_LEN>() else {
+        let Some((prefix, frame)) = body.split_first_chunk::<ADVANCE_LENGTH_PREFIX_BYTES>() else {
             return Err(AdvanceDecodeError::BodyTruncated { len: body.len() });
         };
         let declared = u32::from_be_bytes(*prefix);
@@ -68,7 +69,7 @@ impl<'a> KeyHistoryAdvance<'a> {
     /// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT`, which no Commit carries.
     pub fn encode(frame: &KeyEventFrame<'_>) -> Result<Vec<u8>, AdvanceTooLarge> {
         let bytes = frame.bytes();
-        let len = bytes.len().saturating_add(PREFIX_LEN);
+        let len = bytes.len().saturating_add(ADVANCE_LENGTH_PREFIX_BYTES);
         let declared = u32::try_from(bytes.len())
             .ok()
             .filter(|_| len <= MAX_KEY_ADVANCE_BYTES_PER_COMMIT)

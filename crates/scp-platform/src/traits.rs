@@ -14,11 +14,12 @@
 //! - [`Storage`] — Persistent key-value byte storage
 
 use serde::{Deserialize, Serialize};
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::PlatformError;
 
 use scp_crypto::mlkem1024p384::KemSharedSecret;
+use scp_crypto::signature_field::ScpSignature;
 
 // ---------------------------------------------------------------------------
 // Supporting types
@@ -26,31 +27,40 @@ use scp_crypto::mlkem1024p384::KemSharedSecret;
 
 /// The type of cryptographic key managed by a [`KeyHandle`].
 ///
-/// See ADR-006 for usage. The P-256 types are the SCP key suite (ADR-063);
-/// Ed25519 remains until the identity key moves to P-256 (SCP-315). The set is
-/// these three types: the X25519 custody type and its `dh_agree` path were
-/// removed under SCP-307 criterion 37 (ADR-006, ADR-021 and ADR-025, each
-/// amended 2026-10-20).
+/// See ADR-006 for usage. The identity key and the production signing keys
+/// are Ed25519 until SCP-406 swaps them; the composite ML-DSA-87 and ECDSA
+/// P-384 types, each held as its 32-byte seed (ADR-073 decisions 1 and 12,
+/// `17-persistence-and-storage.md` §17.8), are
+/// [`CompositeSigning`](Self::CompositeSigning) and
+/// [`CompositeKeyEvent`](Self::CompositeKeyEvent). The X25519 custody type
+/// was removed under SCP-307 criterion 37 (ADR-006, ADR-021 and ADR-025, each
+/// amended 2026-10-20), and the HPKE P-256 type with its key agreement under
+/// PQ-007: every seal runs under [`HpkeMlKem1024P384`](Self::HpkeMlKem1024P384)
+/// (ADR-073 decision 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KeyType {
-    /// Ed25519 signing key (identity keys, active signing keys). Pseudonym keys
-    /// are P-256 (§9.10.4) and are never generated through this type.
+    /// Ed25519 signing key (identity keys, active signing keys), signed with
+    /// through [`KeyCustody::sign`]. Pseudonym keys are P-256 (§9.10.4) and are
+    /// never generated through this type.
     Ed25519,
-    /// P-256 ECDSA signing key. Signs a 32-byte digest (prehash) and returns
-    /// the 64-byte low-`s` `r ‖ s`; its public key is the 33-byte compressed
-    /// SEC1 point.
-    P256Signing,
-    /// P-256 key-agreement key (HPKE `DHKEM(P-256, HKDF-SHA256)`). Its public
-    /// key is the 65-byte uncompressed SEC1 point; it only performs ECDH.
-    HpkeP256,
-    /// P-256 key-event key: a member of an identity's signing set that signs
-    /// only a key event's digest `D` or a custody probe's raw digest, through
-    /// [`KeyEventSigner`](scp_kel::KeyEventSigner) (`09-security-model.md`
-    /// §9.7.4.2 R10). [`KeyCustody::generate_key_event_keypair`] is its one
-    /// mint, in the [`KeyRole::Operational`] role; [`KeyCustody::sign`],
-    /// [`KeyCustody::dh_agree`] and both pseudonym derivations refuse it. Its
-    /// public key is the 33-byte compressed SEC1 point (SCP-345).
-    P256KeyEvent,
+    /// Composite signing key (`id-MLDSA87-ECDSA-P384-SHA512`,
+    /// `09-security-model.md` §9.5) held as its 32-byte seed ("Keys from
+    /// seeds"). It signs a full §9.5.1 preimage under a context string and
+    /// returns the 4,732-byte signature field through
+    /// [`KeyCustody::sign_composite`]; its public key is the 2,689-byte
+    /// composite public key. [`KeyCustody::generate_keypair`] mints one.
+    CompositeSigning,
+    /// Composite key-event key: a root member or K′ member of an identity's
+    /// signing set, an ML-DSA-87 and ECDSA P-384 composite key held as its
+    /// 32-byte seed (`09-security-model.md` §9.5, "Keys from seeds"). It signs
+    /// only a key event's signed preimage or a custody probe's message,
+    /// through [`KeyEventSigner`](scp_kel::KeyEventSigner) (§9.7.4.2 R10).
+    /// [`KeyCustody::generate_key_event_keypair`] is its one mint, in the
+    /// [`KeyRole::Operational`] role; [`KeyCustody::sign`],
+    /// [`KeyCustody::sign_composite`], [`KeyCustody::decapsulate`] and both
+    /// pseudonym derivations refuse it. Its
+    /// public key is the 2,689-byte composite public key.
+    CompositeKeyEvent,
     /// MLKEM1024-P384 key-encapsulation key (HPKE KEM `0x0051`,
     /// `09-security-model.md` §9.5). Custody holds its 32-byte seed; its
     /// public key is the 1,665-byte encoding, and it only decapsulates
@@ -59,16 +69,15 @@ pub enum KeyType {
 }
 
 impl KeyType {
-    /// The type's name in a host custody contract: `"ed25519"`, `"p256"`,
-    /// `"hpke-p256"`, `"p256-key-event"` or `"hpke-mlkem1024-p384"` (ADR-021,
-    /// amended 2026-10-10; ADR-073 decision 7).
+    /// The type's name in a host custody contract: `"ed25519"`, `"composite-signing"`,
+    /// `"composite-key-event"` or `"hpke-mlkem1024-p384"`
+    /// (ADR-021, amended 2026-10-10; ADR-073 decision 7).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ed25519 => "ed25519",
-            Self::P256Signing => "p256",
-            Self::HpkeP256 => "hpke-p256",
-            Self::P256KeyEvent => "p256-key-event",
+            Self::CompositeSigning => "composite-signing",
+            Self::CompositeKeyEvent => "composite-key-event",
             Self::HpkeMlKem1024P384 => "hpke-mlkem1024-p384",
         }
     }
@@ -79,9 +88,8 @@ impl KeyType {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "ed25519" => Some(Self::Ed25519),
-            "p256" => Some(Self::P256Signing),
-            "hpke-p256" => Some(Self::HpkeP256),
-            "p256-key-event" => Some(Self::P256KeyEvent),
+            "composite-signing" => Some(Self::CompositeSigning),
+            "composite-key-event" => Some(Self::CompositeKeyEvent),
             "hpke-mlkem1024-p384" => Some(Self::HpkeMlKem1024P384),
             _ => None,
         }
@@ -89,18 +97,17 @@ impl KeyType {
 
     /// The type's one-byte code in a `SqliteKeyCustody` key row and in a
     /// custody record (spec §17.3 `custody/record/{namespace}/{key_id}`):
-    /// `0` Ed25519, `2` P-256 signing, `3` HPKE P-256, `4` P-256 key event,
-    /// `5` HPKE MLKEM1024-P384.
-    /// Code 1 named the
-    /// retired X25519 type and is never reused. `FileKeyCustody` keeps its own
-    /// §17.8 bytes.
+    /// `0` Ed25519, `5` HPKE MLKEM1024-P384, `6` composite signing, `7`
+    /// composite key event. Code 1 named the retired X25519 type, and codes
+    /// 2, 3 and 4 the retired P-256 signing, HPKE and key-event types; none is
+    /// reused, and a reader refuses each. `FileKeyCustody` keeps its own §17.8
+    /// bytes.
     #[must_use]
     pub const fn storage_code(self) -> u8 {
         match self {
             Self::Ed25519 => 0,
-            Self::P256Signing => 2,
-            Self::HpkeP256 => 3,
-            Self::P256KeyEvent => 4,
+            Self::CompositeSigning => 6,
+            Self::CompositeKeyEvent => 7,
             Self::HpkeMlKem1024P384 => 5,
         }
     }
@@ -111,9 +118,8 @@ impl KeyType {
     pub const fn from_storage_code(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::Ed25519),
-            2 => Some(Self::P256Signing),
-            3 => Some(Self::HpkeP256),
-            4 => Some(Self::P256KeyEvent),
+            6 => Some(Self::CompositeSigning),
+            7 => Some(Self::CompositeKeyEvent),
             5 => Some(Self::HpkeMlKem1024P384),
             _ => None,
         }
@@ -277,8 +283,9 @@ impl PreRotationKeyHandle {
 
 /// A public key extracted from a [`KeyHandle`].
 ///
-/// Contains the raw public key bytes — Ed25519 (32 bytes), P-256
-/// signing (33-byte compressed SEC1), or HPKE P-256 (65-byte uncompressed SEC1).
+/// Contains the raw public key bytes — Ed25519 (32 bytes), MLKEM1024-P384
+/// (1,665 bytes), or a composite
+/// signing or key-event key (2,689 bytes, §9.5).
 /// The interpretation depends on the [`KeyType`] of the originating handle.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PublicKey(Vec<u8>);
@@ -326,32 +333,6 @@ impl Signature {
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
         self.0
-    }
-}
-
-/// A 32-byte shared secret produced by [`KeyCustody::dh_agree`]: the P-256
-/// ECDH x-coordinate.
-///
-/// This type intentionally does **not** implement [`Clone`] or [`Serialize`] to
-/// prevent accidental duplication or serialization of secret material. Callers
-/// should consume the secret and then let it be dropped.
-///
-/// **Zeroization:** The inner bytes are automatically zeroed on drop via
-/// [`ZeroizeOnDrop`], ensuring key material is cleared from memory.
-#[derive(Debug, PartialEq, Eq, ZeroizeOnDrop)]
-pub struct SharedSecret([u8; 32]);
-
-impl SharedSecret {
-    /// Creates a new shared secret from a 32-byte array.
-    #[must_use]
-    pub const fn new(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    /// Returns a reference to the raw shared secret bytes.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
     }
 }
 
@@ -618,11 +599,13 @@ impl WakeSignal {
 ///
 /// ```compile_fail,E0046
 /// use core::future::{Future, ready};
+/// use scp_crypto::SignatureContext;
 /// use scp_crypto::mlkem1024p384::KemSharedSecret;
+/// use scp_crypto::signature_field::ScpSignature;
 /// use scp_platform::{
 ///     CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
 ///     KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
-///     SharedSecret, Signature, SigningChange,
+///     Signature, SigningChange,
 /// };
 ///
 /// struct Custody;
@@ -667,6 +650,15 @@ impl WakeSignal {
 ///         ready(Err(PlatformError::Unsupported("no sign")))
 ///     }
 ///
+///     fn sign_composite(
+///         &self,
+///         _key: &KeyHandle,
+///         _preimage: &[u8],
+///         _context: SignatureContext,
+///     ) -> impl Future<Output = Result<ScpSignature, PlatformError>> + Send {
+///         ready(Err(PlatformError::Unsupported("no composite sign")))
+///     }
+///
 ///     fn public_key(
 ///         &self,
 ///         _key: &KeyHandle,
@@ -676,14 +668,6 @@ impl WakeSignal {
 ///
 ///     fn destroy_key(&self, _key: &KeyHandle) -> impl Future<Output = Result<(), PlatformError>> + Send {
 ///         ready(Err(PlatformError::Unsupported("no destroy")))
-///     }
-///
-///     fn dh_agree(
-///         &self,
-///         _key: &KeyHandle,
-///         _peer_public: &[u8],
-///     ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send {
-///         ready(Err(PlatformError::Unsupported("no agreement")))
 ///     }
 ///
 ///     fn decapsulate(
@@ -721,11 +705,13 @@ impl WakeSignal {
 ///
 /// ```compile_fail,E0046
 /// use core::future::{Future, ready};
+/// use scp_crypto::SignatureContext;
 /// use scp_crypto::mlkem1024p384::KemSharedSecret;
+/// use scp_crypto::signature_field::ScpSignature;
 /// use scp_platform::{
 ///     CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
 ///     KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
-///     SharedSecret, Signature, SigningChange,
+///     Signature, SigningChange,
 /// };
 ///
 /// struct Custody;
@@ -737,6 +723,7 @@ impl WakeSignal {
 ///         &self,
 ///         _member: &KeyHandle,
 ///         _change: &SigningChange,
+///         _context: SignatureContext,
 ///     ) -> impl Future<Output = Result<IndexedSignature, KeyEventSignError>> + MaybeSend {
 ///         ready(Err(KeyEventSignError::MemberNotFound))
 ///     }
@@ -772,6 +759,15 @@ impl WakeSignal {
 ///         ready(Err(PlatformError::Unsupported("no sign")))
 ///     }
 ///
+///     fn sign_composite(
+///         &self,
+///         _key: &KeyHandle,
+///         _preimage: &[u8],
+///         _context: SignatureContext,
+///     ) -> impl Future<Output = Result<ScpSignature, PlatformError>> + Send {
+///         ready(Err(PlatformError::Unsupported("no composite sign")))
+///     }
+///
 ///     fn public_key(
 ///         &self,
 ///         _key: &KeyHandle,
@@ -781,14 +777,6 @@ impl WakeSignal {
 ///
 ///     fn destroy_key(&self, _key: &KeyHandle) -> impl Future<Output = Result<(), PlatformError>> + Send {
 ///         ready(Err(PlatformError::Unsupported("no destroy")))
-///     }
-///
-///     fn dh_agree(
-///         &self,
-///         _key: &KeyHandle,
-///         _peer_public: &[u8],
-///     ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send {
-///         ready(Err(PlatformError::Unsupported("no agreement")))
 ///     }
 ///
 ///     fn decapsulate(
@@ -826,11 +814,13 @@ impl WakeSignal {
 ///
 /// ```
 /// use core::future::{Future, ready};
+/// use scp_crypto::SignatureContext;
 /// use scp_crypto::mlkem1024p384::KemSharedSecret;
+/// use scp_crypto::signature_field::ScpSignature;
 /// use scp_platform::{
 ///     CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
 ///     KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
-///     SharedSecret, Signature, SigningChange,
+///     Signature, SigningChange,
 /// };
 ///
 /// struct Custody;
@@ -842,6 +832,7 @@ impl WakeSignal {
 ///         &self,
 ///         _member: &KeyHandle,
 ///         _change: &SigningChange,
+///         _context: SignatureContext,
 ///     ) -> impl Future<Output = Result<IndexedSignature, KeyEventSignError>> + MaybeSend {
 ///         ready(Err(KeyEventSignError::MemberNotFound))
 ///     }
@@ -883,6 +874,15 @@ impl WakeSignal {
 ///         ready(Err(PlatformError::Unsupported("no sign")))
 ///     }
 ///
+///     fn sign_composite(
+///         &self,
+///         _key: &KeyHandle,
+///         _preimage: &[u8],
+///         _context: SignatureContext,
+///     ) -> impl Future<Output = Result<ScpSignature, PlatformError>> + Send {
+///         ready(Err(PlatformError::Unsupported("no composite sign")))
+///     }
+///
 ///     fn public_key(
 ///         &self,
 ///         _key: &KeyHandle,
@@ -892,14 +892,6 @@ impl WakeSignal {
 ///
 ///     fn destroy_key(&self, _key: &KeyHandle) -> impl Future<Output = Result<(), PlatformError>> + Send {
 ///         ready(Err(PlatformError::Unsupported("no destroy")))
-///     }
-///
-///     fn dh_agree(
-///         &self,
-///         _key: &KeyHandle,
-///         _peer_public: &[u8],
-///     ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send {
-///         ready(Err(PlatformError::Unsupported("no agreement")))
 ///     }
 ///
 ///     fn decapsulate(
@@ -941,7 +933,7 @@ pub trait KeyCustody: Send + Sync + scp_kel::KeyEventSigner<Member = KeyHandle> 
     ///
     /// # Errors
     ///
-    /// [`PlatformError::WrongKeyType`] for [`KeyType::P256KeyEvent`], whose
+    /// [`PlatformError::WrongKeyType`] for [`KeyType::CompositeKeyEvent`], whose
     /// one mint is [`generate_key_event_keypair`](Self::generate_key_event_keypair)
     /// (see [`refuse_key_event_mint`]).
     fn generate_keypair(
@@ -949,21 +941,27 @@ pub trait KeyCustody: Send + Sync + scp_kel::KeyEventSigner<Member = KeyHandle> 
         key_type: KeyType,
     ) -> impl Future<Output = Result<KeyHandle, PlatformError>> + Send;
 
-    /// Generate a key-event key: a P-256 key in the [`KeyRole::Operational`]
-    /// role, recorded as [`KeyType::P256KeyEvent`] (`09-security-model.md`
-    /// §9.7.4.2 R10; SCP-345). This is the type's one mint.
+    /// Generate a key-event key: a composite key's 32-byte seed in the
+    /// [`KeyRole::Operational`] role, recorded as
+    /// [`KeyType::CompositeKeyEvent`] (`09-security-model.md` §9.5 "Keys from
+    /// seeds", §9.7.4.2 R10). This is the type's one mint.
     ///
     /// The key signs only through [`KeyEventSigner`](scp_kel::KeyEventSigner):
-    /// [`sign`](Self::sign) and [`dh_agree`](Self::dh_agree) refuse it with
+    /// [`sign`](Self::sign), [`sign_composite`](Self::sign_composite) and
+    /// [`decapsulate`](Self::decapsulate) refuse it with
     /// [`PlatformError::WrongKeyType`], and both pseudonym derivations with
-    /// [`PlatformError::NotIdentityKey`]. Its public key is the 33-byte
-    /// compressed SEC1 point.
+    /// [`PlatformError::NotIdentityKey`]. Its public key is the 2,689-byte
+    /// composite public key.
     ///
     /// # Errors
     ///
     /// Any error the substrate returns when it cannot generate or keep the
-    /// key. A custody that cannot hold a key-event key returns
-    /// [`PlatformError::Unsupported`] or the refusal its other mints give.
+    /// key. A custody that may not hold a key-event seed returns
+    /// [`PlatformError::Unsupported`]: `FileKeyCustody` always, because its
+    /// passphrase can be guessed offline (`17-persistence-and-storage.md`
+    /// §17.8, "No root member in a key file"), and its
+    /// [`KeyEventSigner`](scp_kel::KeyEventSigner) methods then return
+    /// [`KeyEventSignError::Unsupported`](scp_kel::KeyEventSignError::Unsupported).
     fn generate_key_event_keypair(
         &self,
     ) -> impl Future<Output = Result<KeyHandle, PlatformError>> + Send;
@@ -991,32 +989,55 @@ pub trait KeyCustody: Send + Sync + scp_kel::KeyEventSigner<Member = KeyHandle> 
         &self,
     ) -> impl Future<Output = Result<KeyHandle, PlatformError>> + Send;
 
-    /// Sign data with an Ed25519 key, or a 32-byte digest with a
-    /// [`KeyType::P256Signing`] key.
-    ///
-    /// For a P-256 key, `data` is the digest itself (prehash, §9.5.1) and the
-    /// result is the 64-byte low-`s` `r ‖ s`. Software backends use RFC 6979
-    /// nonces; a hardware signer may use random nonces, so callers must not
-    /// rely on P-256 signatures being deterministic.
+    /// Sign data with an Ed25519 key.
     ///
     /// # Errors
     ///
     /// Returns [`PlatformError::KeyNotFound`] if the handle is invalid.
-    /// Returns [`PlatformError::WrongKeyType`] if the handle refers to a
-    /// key-agreement key ([`KeyType::HpkeP256`]).
-    /// Returns [`PlatformError::CustodyError`] if a P-256 key is given `data`
-    /// that is not 32 bytes.
+    /// Returns [`PlatformError::WrongKeyType`] with `expected`
+    /// [`KeyType::Ed25519`] for any other key type: a composite signing key
+    /// signs through [`sign_composite`](Self::sign_composite), a key-event key
+    /// only through [`KeyEventSigner`](scp_kel::KeyEventSigner), and an HPKE
+    /// key signs nothing.
     fn sign(
         &self,
         key: &KeyHandle,
         data: &[u8],
     ) -> impl Future<Output = Result<Signature, PlatformError>> + Send;
 
+    /// Sign `preimage`, a full §9.5.1 preimage, under `context` with a
+    /// [`KeyType::CompositeSigning`] key, and return the 4,732-byte signature
+    /// field (`09-security-model.md` §9.5, ADR-073 decision 12).
+    ///
+    /// The composite signs the preimage itself, never a digest of it, and
+    /// `context` is the context string of the role the key signs in (§9.5).
+    /// A software custody expands the stored seed for this call alone and
+    /// drops the expanded key before it returns (§17.8). The ML-DSA-87 part is
+    /// randomized, so two signatures over one message differ.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError::KeyNotFound`] if the handle is invalid.
+    /// Returns [`PlatformError::WrongKeyType`] with `expected`
+    /// [`KeyType::CompositeSigning`] for any other key type: a key-event key
+    /// signs only through [`KeyEventSigner`](scp_kel::KeyEventSigner), an
+    /// Ed25519 key through [`sign`](Self::sign), and an HPKE key signs nothing.
+    /// Returns [`PlatformError::CustodyError`] for
+    /// [`SignatureContext::Recovery`](scp_crypto::SignatureContext::Recovery),
+    /// which only an SLH-DSA key takes, and when the signature fails.
+    fn sign_composite(
+        &self,
+        key: &KeyHandle,
+        preimage: &[u8],
+        context: scp_crypto::SignatureContext,
+    ) -> impl Future<Output = Result<ScpSignature, PlatformError>> + Send;
+
     /// Return the public key for a handle.
     ///
-    /// Ed25519 handles return 32 bytes, [`KeyType::P256Signing`]
-    /// handles the 33-byte compressed SEC1 point, and
-    /// [`KeyType::HpkeP256`] handles the 65-byte uncompressed SEC1 point.
+    /// Ed25519 handles return 32 bytes, [`KeyType::HpkeMlKem1024P384`]
+    /// handles the 1,665-byte KEM key, and [`KeyType::CompositeSigning`] and
+    /// [`KeyType::CompositeKeyEvent`] handles the 2,689-byte composite public
+    /// key.
     ///
     /// # Errors
     ///
@@ -1045,30 +1066,6 @@ pub trait KeyCustody: Send + Sync + scp_kel::KeyEventSigner<Member = KeyHandle> 
         &self,
         key: &KeyHandle,
     ) -> impl Future<Output = Result<(), PlatformError>> + Send;
-
-    // Stub — see PQ-007: it deletes `dh_agree` once its last P-256 seal
-    // moves to MLKEM1024-P384; behavior is unchanged until then.
-    /// Perform Diffie-Hellman key agreement with a [`KeyType::HpkeP256`]
-    /// key. `peer_public` is exactly the 65-byte uncompressed SEC1 point
-    /// (`0x04 || x || y`, RFC 9180 §7.1.1 `SerializePublicKey`), on the
-    /// curve and not the identity; a compressed point is rejected. The
-    /// result is the ECDH x-coordinate.
-    ///
-    /// Returns the 32-byte shared secret. The private key never leaves the
-    /// custody boundary — the scalar multiplication happens inside the adapter.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PlatformError::KeyNotFound`] if the handle is invalid.
-    /// Returns [`PlatformError::WrongKeyType`] if the handle refers to a
-    /// signing key ([`KeyType::Ed25519`] or [`KeyType::P256Signing`]).
-    /// Returns [`PlatformError::CustodyError`] if `peer_public` is malformed
-    /// for the handle's curve.
-    fn dh_agree(
-        &self,
-        key: &KeyHandle,
-        peer_public: &[u8],
-    ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send;
 
     /// Decapsulate `enc` under a [`KeyType::HpkeMlKem1024P384`] key: run the
     /// KEM's `Decaps` inside the custody boundary and return its 32-byte
@@ -1600,7 +1597,7 @@ pub trait PreRotationCustody: Send + Sync {
 /// holder retrying a destroy after a crash treats
 /// [`NextSetCustodyError::HandleNotFound`] as already destroyed, and a
 /// reissued id would let that retry destroy a newer next-set key. A custody
-/// that stores no scalar draws each id as 64 bits from the operating system's
+/// that stores no seed draws each id as 64 bits from the operating system's
 /// CSPRNG and draws again on 0 or on an id it holds or records, which bounds
 /// a reissue to at most 16 / 2^64 per retried destroy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1700,9 +1697,10 @@ pub enum ArtifactRefusal {
     /// The paper backup's BIP39 checksum does not match its entropy.
     #[error("the paper backup's checksum does not match")]
     Checksum,
-    /// The reconstructed scalar is 0 or not below the P-256 group order n.
-    #[error("the reconstructed scalar is not a P-256 private key")]
-    ScalarOutOfRange,
+    /// The reconstructed seed is 32 zero bytes, whose keys anyone can derive
+    /// (`09-security-model.md` §9.5, "Keys from seeds").
+    #[error("the reconstructed seed is all zero")]
+    AllZeroSeed,
 }
 
 /// The encoded width of an encrypted offline backup of a next-set key
@@ -1817,17 +1815,17 @@ impl std::fmt::Debug for BackupArtifact {
 /// Why a caller restores a next-set key.
 ///
 /// A required argument of [`NextSetCustody::restore`], so a caller always
-/// states which of the two lifetimes the restored scalar gets
+/// states which of the two lifetimes the restored seed gets
 /// (`09-security-model.md` §9.7.4.1 item 4, restore).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RestorePurpose {
-    /// The key signs a reveal-authorized event: the restored scalar lives
+    /// The key signs a reveal-authorized event: the restored seed lives
     /// until the caller destroys the handle or drops the custody.
     Rotation,
     /// The key answers item 5(d)'s reachability probe. The handle refuses
     /// `sign_change` with `KeyEventSignError::NotRestored` from the moment
     /// `restore` returns, and answers exactly one `sign_probe`; the custody
-    /// wipes the restored scalar as soon as that probe's signature returns,
+    /// wipes the restored seed as soon as that probe's signature returns,
     /// and the handle refuses both signatures after that. The handle stays
     /// named by the custody until the caller destroys it, and
     /// [`NextSetCustody::destroy`] of a probe handle whose one `sign_probe`
@@ -1894,7 +1892,7 @@ impl std::fmt::Debug for RestoreMaterial {
 /// [`NextSetCustody::seal_backup`], hands the sealed artifact to
 /// [`hand_over`](Self::hand_over), and restores what `hand_over` returns
 /// under [`RestorePurpose::Probe`], so the probe confirms the copy the host
-/// kept rather than the scalar the custody wiped. The trait lives beside
+/// kept rather than the seed the custody wiped. The trait lives beside
 /// the types it carries, so a host adapter implements it without depending
 /// on the identity crate.
 ///
@@ -1961,7 +1959,9 @@ pub enum BackupCeremonyError {
 /// A next-set member signs a key event through the
 /// [`KeyEventSigner`](scp_kel::KeyEventSigner) supertrait and nothing else. No
 /// method returns key material: [`reveal_public_key`](Self::reveal_public_key)
-/// returns the 33-byte compressed SEC1 point. Spec 16 §16.12.3a lists the
+/// returns the 48-byte SLH-DSA-SHA2-192s public key. A next-set key is a
+/// [`RecoverySeed`](scp_crypto::seed::RecoverySeed) and signs under
+/// `SignatureContext::Recovery` alone (§9.5, "Recovery signature"). Spec 16 §16.12.3a lists the
 /// behaviours every implementor passes.
 ///
 /// [`KeyEventSigner`](scp_kel::KeyEventSigner)'s methods have no default
@@ -1969,6 +1969,7 @@ pub enum BackupCeremonyError {
 ///
 /// ```compile_fail,E0046
 /// use core::future::Future;
+/// use scp_crypto::slh_dsa::SlhDsaPublicKey;
 /// use scp_platform::{
 ///     BackupArtifact, BackupRequest, CustodyProbe, KeyEventSignError, KeyEventSigner,
 ///     MaybeSend, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
@@ -1999,7 +2000,7 @@ pub enum BackupCeremonyError {
 ///     fn reveal_public_key(
 ///         &self,
 ///         _handle: &NextSetKeyHandle,
-///     ) -> impl Future<Output = Result<[u8; 33], NextSetCustodyError>> + Send {
+///     ) -> impl Future<Output = Result<SlhDsaPublicKey, NextSetCustodyError>> + Send {
 ///         async { Err(NextSetCustodyError::HandleNotFound) }
 ///     }
 ///
@@ -2047,6 +2048,8 @@ pub enum BackupCeremonyError {
 ///
 /// ```
 /// use core::future::Future;
+/// use scp_crypto::slh_dsa::SlhDsaPublicKey;
+/// use scp_crypto::SignatureContext;
 /// use scp_platform::{
 ///     BackupArtifact, BackupRequest, CustodyProbe, IndexedSignature, KeyEventSignError,
 ///     KeyEventSigner, MaybeSend, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
@@ -2062,6 +2065,7 @@ pub enum BackupCeremonyError {
 ///         &self,
 ///         _member: &NextSetKeyHandle,
 ///         _change: &SigningChange,
+///         _context: SignatureContext,
 ///     ) -> impl Future<Output = Result<IndexedSignature, KeyEventSignError>> + MaybeSend {
 ///         async { Err(KeyEventSignError::MemberNotFound) }
 ///     }
@@ -2085,7 +2089,7 @@ pub enum BackupCeremonyError {
 ///     fn reveal_public_key(
 ///         &self,
 ///         _handle: &NextSetKeyHandle,
-///     ) -> impl Future<Output = Result<[u8; 33], NextSetCustodyError>> + Send {
+///     ) -> impl Future<Output = Result<SlhDsaPublicKey, NextSetCustodyError>> + Send {
 ///         async { Err(NextSetCustodyError::HandleNotFound) }
 ///     }
 ///
@@ -2140,7 +2144,8 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
         &self,
     ) -> impl std::future::Future<Output = Result<NextSetKeyHandle, NextSetCustodyError>> + Send;
 
-    /// The key's public key, a 33-byte compressed SEC1 P-256 point.
+    /// The key's public key, the 48-byte SLH-DSA-SHA2-192s key its seed
+    /// derives (§9.5 "Keys from seeds").
     ///
     /// # Errors
     ///
@@ -2149,7 +2154,9 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     fn reveal_public_key(
         &self,
         handle: &NextSetKeyHandle,
-    ) -> impl std::future::Future<Output = Result<[u8; 33], NextSetCustodyError>> + Send;
+    ) -> impl std::future::Future<
+        Output = Result<scp_crypto::slh_dsa::SlhDsaPublicKey, NextSetCustodyError>,
+    > + Send;
 
     /// Destroys the key, so every later call with `handle` fails. The id is
     /// never issued again (see [`NextSetKeyHandle`]).
@@ -2164,7 +2171,7 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     ) -> impl std::future::Future<Output = Result<(), NextSetCustodyError>> + Send;
 
     /// Emits the copyable artifact `request` names for the key under
-    /// `handle`, wipes the key's scalar from the custody, and keeps its
+    /// `handle`, wipes the key's seed from the custody, and keeps its
     /// public key (`09-security-model.md` §9.7.4.1 item 4, the sealing
     /// window). Only a headless custody seals, and only by the method its
     /// [`custody_kind`](Self::custody_kind) declares.
@@ -2189,10 +2196,10 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     ) -> impl std::future::Future<Output = Result<BackupArtifact, NextSetCustodyError>> + Send;
 
     /// Reconstructs a key from `material` inside the custody and returns its
-    /// handle, never its scalar (`09-security-model.md` §9.7.4.1 item 4,
+    /// handle, never its seed (`09-security-model.md` §9.7.4.1 item 4,
     /// restore). `expected_commitment` is the pre-rotation commitment the
     /// caller expects the restored key to derive, and `purpose` decides how
-    /// long the restored scalar lives ([`RestorePurpose`]). Only a headless custody
+    /// long the restored seed lives ([`RestorePurpose`]). Only a headless custody
     /// restores, and only material of the method its
     /// [`custody_kind`](Self::custody_kind) declares.
     ///
@@ -2206,7 +2213,7 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     ///   not headless, whatever `material` holds, and from a headless custody
     ///   when [`RestoreMaterial::custody_kind`] differs from its own kind.
     /// - [`NextSetCustodyError::ArtifactRefused`] when `material` breaks a
-    ///   rule of its method, or reconstructs a scalar outside 1 to n − 1.
+    ///   rule of its method, or reconstructs the all-zero seed.
     /// - [`NextSetCustodyError::CommitmentMismatch`] when the reconstructed
     ///   key derives another commitment than `expected_commitment`.
     fn restore(
@@ -2468,89 +2475,94 @@ impl<T: Storage> Storage for std::sync::Arc<T> {
 // Software key helpers (software_platform only)
 // ---------------------------------------------------------------------------
 
-/// Signs a 32-byte digest with a software P-256 key: the shared
-/// [`KeyCustody::sign`] path of every software backend for
-/// [`KeyType::P256Signing`] handles.
+/// Signs `message` under `context` with the composite key `seed` derives,
+/// and returns the 4,732-byte signature field (`09-security-model.md` §9.5,
+/// "Keys from seeds"; ADR-073 decision 12).
+///
+/// This is the one composite signing path of SCP's own custodies: every
+/// software [`KeyCustody::sign_composite`] calls it, and each bridge exports it to a
+/// host custody that holds a seed and has no composite signer
+/// (`17-persistence-and-storage.md` §17.8). The expanded key lives only for
+/// this call and drops before it returns.
 ///
 /// # Errors
 ///
-/// [`PlatformError::CustodyError`] when `data` is not 32 bytes, or when
-/// signing fails.
-#[cfg(all(
-    feature = "software_platform",
-    any(feature = "file", feature = "sqlite", feature = "testing")
-))]
-pub(crate) fn sign_p256_digest(
-    key: &scp_crypto::p256::P256SecretKey,
-    data: &[u8],
-) -> Result<Signature, PlatformError> {
-    let digest: &[u8; 32] = data.try_into().map_err(|_| {
-        PlatformError::CustodyError(format!(
-            "a P-256 signing key signs a 32-byte digest, got {} bytes",
-            data.len()
-        ))
-    })?;
-    scp_crypto::p256::sign_prehash_rfc6979(key, digest)
-        .map(|sig| Signature::new(sig.to_vec()))
-        .map_err(|e| PlatformError::CustodyError(format!("P-256 signing: {e}")))
+/// [`PlatformError::CustodyError`] for
+/// [`SignatureContext::Recovery`](scp_crypto::SignatureContext::Recovery),
+/// which only an SLH-DSA key takes, and when the derivation, the signature or
+/// its field encoding fails.
+pub fn sign_with_composite_seed(
+    seed: &scp_crypto::seed::CompositeSeed,
+    message: &[u8],
+    context: scp_crypto::SignatureContext,
+) -> Result<ScpSignature, PlatformError> {
+    let failed = |what: &str, error: &dyn std::fmt::Display| {
+        PlatformError::CustodyError(format!("composite signing: {what}: {error}"))
+    };
+    let key = seed.signing_key().map_err(|e| failed("derivation", &e))?;
+    let signature = key.sign(message, context);
+    drop(key);
+    let signature = signature.map_err(|e| failed("signature", &e))?;
+    ScpSignature::from_composite(&signature).map_err(|e| failed("signature field", &e))
 }
 
-/// Signs a key-event digest (a [`SigningChange`](scp_kel::SigningChange)'s
-/// `D` or a [`CustodyProbe`](scp_kel::CustodyProbe)'s raw digest) with a
-/// software P-256 key, giving the 64-byte raw-form signature: RFC 6979
-/// deterministic ECDSA, low-`s` (`09-security-model.md` §9.7.4.2, "Signature
-/// form"). The caller wraps it as
-/// [`IndexedSignature::Raw`](scp_kel::IndexedSignature::Raw) or
-/// [`ProbeSignature::raw`](scp_kel::ProbeSignature::raw).
+/// The 2,689-byte public key of the composite key `seed` derives, as
+/// [`KeyCustody::public_key`] returns it for a [`KeyType::CompositeSigning`]
+/// or [`KeyType::CompositeKeyEvent`] handle.
 ///
 /// # Errors
 ///
-/// [`PlatformError::CustodyError`] when the signature cannot be computed.
+/// [`PlatformError::CustodyError`] when the derivation fails.
+pub fn composite_public_key(
+    seed: &scp_crypto::seed::CompositeSeed,
+) -> Result<PublicKey, PlatformError> {
+    seed.signing_key()
+        .map(|key| PublicKey::new(key.public_key().as_bytes().to_vec()))
+        .map_err(|e| PlatformError::CustodyError(format!("composite key derivation: {e}")))
+}
+
+/// Reads a stored or drawn 32-byte composite seed (§9.5 "Keys from seeds").
+///
+/// # Errors
+///
+/// [`PlatformError::CustodyError`] for the all-zero seed, which
+/// `scp_crypto::seed` refuses.
+pub fn composite_seed(
+    bytes: &Zeroizing<[u8; 32]>,
+) -> Result<scp_crypto::seed::CompositeSeed, PlatformError> {
+    scp_crypto::seed::CompositeSeed::from_bytes(bytes)
+        .map_err(|e| PlatformError::CustodyError(format!("composite seed: {e}")))
+}
+
+/// Signs `message` with the SLH-DSA-SHA2-192s key `seed` derives, under
+/// `context`: a next-set member's reveal signature (`09-security-model.md`
+/// §9.5 "Recovery signature", §9.7.4.2 R10). The expanded key lives only for
+/// this call and drops before it returns.
+///
+/// # Errors
+///
+/// [`KeyEventSignError::WrongKeyType`](scp_kel::KeyEventSignError::WrongKeyType)
+/// for every context but
+/// [`SignatureContext::Recovery`](scp_crypto::SignatureContext::Recovery), and
+/// a [`Substrate`](scp_kel::KeyEventSignError::Substrate) failure when the
+/// signature fails.
 #[cfg(feature = "software_platform")]
-pub(crate) fn sign_key_event_digest(
-    key: &scp_crypto::p256::P256SecretKey,
-    digest: &[u8; 32],
-) -> Result<[u8; 64], PlatformError> {
-    scp_crypto::p256::sign_prehash_rfc6979(key, digest)
-        .map_err(|e| PlatformError::CustodyError(format!("P-256 key-event signing: {e}")))
-}
-
-/// Parses the peer public key of a [`KeyType::HpkeP256`] key agreement.
-///
-/// The peer must be exactly the 65-byte uncompressed SEC1 point
-/// `0x04 || x || y` (RFC 9180 §7.1.1), on the curve and not the identity.
-/// Every backend and bridge uses this one check.
-///
-/// # Errors
-///
-/// [`PlatformError::CustodyError`] on any other length, a prefix other than
-/// `0x04`, an off-curve point, or the identity.
-pub fn hpke_p256_peer(
-    peer_public: &[u8],
-) -> Result<scp_crypto::p256::P256PublicKey, PlatformError> {
-    scp_crypto::p256::P256PublicKey::from_uncompressed(peer_public)
-        .map_err(|e| PlatformError::CustodyError(format!("P-256 peer public key: {e}")))
-}
-
-/// Performs ECDH between a software [`KeyType::HpkeP256`] key and a peer
-/// that passes [`hpke_p256_peer`]: the shared [`KeyCustody::dh_agree`] path
-/// of every software backend.
-///
-/// # Errors
-///
-/// [`PlatformError::CustodyError`] when `peer_public` fails
-/// [`hpke_p256_peer`].
-#[cfg(all(
-    feature = "software_platform",
-    any(feature = "file", feature = "sqlite", feature = "testing")
-))]
-pub(crate) fn p256_dh_agree(
-    key: &scp_crypto::p256::P256SecretKey,
-    peer_public: &[u8],
-) -> Result<SharedSecret, PlatformError> {
-    let peer = hpke_p256_peer(peer_public)?;
-    let shared = scp_crypto::p256::ecdh_p256(key, &peer);
-    Ok(SharedSecret::new(*shared))
+pub(crate) fn sign_recovery_key_event(
+    seed: &scp_crypto::seed::RecoverySeed,
+    message: &[u8],
+    context: scp_crypto::SignatureContext,
+) -> Result<scp_crypto::slh_dsa::SlhDsaSignature, scp_kel::KeyEventSignError> {
+    if !matches!(context, scp_crypto::SignatureContext::Recovery) {
+        return Err(scp_kel::KeyEventSignError::WrongKeyType);
+    }
+    let key = seed.signing_key();
+    let signature = key.sign(message, context).map_err(|e| {
+        scp_kel::KeyEventSignError::from(PlatformError::CustodyError(format!(
+            "recovery key-event signing: {e}"
+        )))
+    });
+    drop(key);
+    signature
 }
 
 /// Checks a wire `enc` for [`KeyCustody::decapsulate`].
@@ -2602,53 +2614,8 @@ pub fn mlkem1024p384_decapsulate(
     scp_crypto::mlkem1024p384::decapsulate(key, enc)
 }
 
-/// Rebuilds a persisted P-256 key from its 32-byte scalar, rejecting zero and
-/// values `>= n`.
-///
-/// # Errors
-///
-/// [`PlatformError::StorageError`] when the stored scalar is not a valid
-/// P-256 private key.
-#[cfg(all(
-    feature = "software_platform",
-    any(feature = "file", feature = "sqlite")
-))]
-pub(crate) fn p256_key_from_stored(
-    scalar: &[u8; 32],
-) -> Result<scp_crypto::p256::P256SecretKey, PlatformError> {
-    scp_crypto::p256::P256SecretKey::from_scalar_bytes(scalar).map_err(|e| {
-        PlatformError::StorageError(format!("stored P-256 scalar is not a valid key: {e}"))
-    })
-}
-
-/// Generates a fresh P-256 scalar from the OS RNG by rejection sampling, for
-/// the persistent software backends, the headless next-set custody and
-/// `InMemoryNextSetCustody`.
-///
-/// # Errors
-///
-/// [`PlatformError::CustodyError`] when the OS RNG fails, or when 8
-/// consecutive draws are all invalid scalars (probability below 2^-256; a
-/// broken RNG, never bad luck).
-#[cfg(feature = "software_platform")]
-pub(crate) fn generate_p256_os_rng() -> Result<scp_crypto::p256::P256SecretKey, PlatformError> {
-    use rand::RngCore as _;
-    for _ in 0..8 {
-        let mut scalar = zeroize::Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng
-            .try_fill_bytes(scalar.as_mut())
-            .map_err(|e| PlatformError::CustodyError(e.to_string()))?;
-        if let Ok(key) = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&scalar) {
-            return Ok(key);
-        }
-    }
-    Err(PlatformError::CustodyError(
-        "OS RNG produced no valid P-256 scalar in 8 draws".into(),
-    ))
-}
-
-/// Requires a pseudonym-derivation source to be an Ed25519 identity key
-/// (§9.10.4.A).
+/// Requires a pseudonym-derivation source to be an Ed25519 key in the
+/// identity role, whose seed keys the HMAC (§9.10.4.A).
 ///
 /// Every custody that records roles shares this check, the software backends
 /// and the callback adapter alike. The role is checked first, so an operational key of any type fails as
@@ -2658,12 +2625,12 @@ pub(crate) fn generate_p256_os_rng() -> Result<scp_crypto::p256::P256SecretKey, 
 ///
 /// [`PlatformError::NotIdentityKey`] for a source in the operational role.
 /// [`PlatformError::WrongKeyType`] with `expected` [`KeyType::Ed25519`] for
-/// an identity source that is not Ed25519.
+/// an identity source of any other type.
 pub const fn require_derive_source(role: KeyRole, key_type: KeyType) -> Result<(), PlatformError> {
     if !matches!(role, KeyRole::Identity) {
         return Err(PlatformError::NotIdentityKey);
     }
-    // §9.10.4.A: the identity key is Ed25519.
+    // §9.10.4.A: the ikm is the seed of the identity's Ed25519 key.
     if !matches!(key_type, KeyType::Ed25519) {
         return Err(PlatformError::WrongKeyType {
             expected: KeyType::Ed25519,
@@ -2673,7 +2640,7 @@ pub const fn require_derive_source(role: KeyRole, key_type: KeyType) -> Result<(
     Ok(())
 }
 
-/// Refuses [`KeyType::P256KeyEvent`] as an argument to
+/// Refuses [`KeyType::CompositeKeyEvent`] as an argument to
 /// [`KeyCustody::generate_keypair`].
 ///
 /// Every `generate_keypair` implementation calls this first: a key-event
@@ -2682,12 +2649,12 @@ pub const fn require_derive_source(role: KeyRole, key_type: KeyType) -> Result<(
 /// # Errors
 ///
 /// [`PlatformError::WrongKeyType`] with `expected`
-/// [`KeyType::P256Signing`] and `actual` [`KeyType::P256KeyEvent`].
+/// [`KeyType::CompositeSigning`] and `actual` [`KeyType::CompositeKeyEvent`].
 pub const fn refuse_key_event_mint(key_type: KeyType) -> Result<(), PlatformError> {
-    if matches!(key_type, KeyType::P256KeyEvent) {
+    if matches!(key_type, KeyType::CompositeKeyEvent) {
         return Err(PlatformError::WrongKeyType {
-            expected: KeyType::P256Signing,
-            actual: KeyType::P256KeyEvent,
+            expected: KeyType::CompositeSigning,
+            actual: KeyType::CompositeKeyEvent,
         });
     }
     Ok(())
@@ -2696,20 +2663,18 @@ pub const fn refuse_key_event_mint(key_type: KeyType) -> Result<(), PlatformErro
 /// Every key type, listed through an exhaustive match so a new variant
 /// fails to compile here until every key-type byte table covers it.
 #[cfg(test)]
-pub(crate) fn all_key_types() -> [KeyType; 5] {
+pub(crate) fn all_key_types() -> [KeyType; 4] {
     let all = [
         KeyType::Ed25519,
-        KeyType::P256Signing,
-        KeyType::HpkeP256,
-        KeyType::P256KeyEvent,
+        KeyType::CompositeSigning,
+        KeyType::CompositeKeyEvent,
         KeyType::HpkeMlKem1024P384,
     ];
     for t in all {
         match t {
             KeyType::Ed25519
-            | KeyType::P256Signing
-            | KeyType::HpkeP256
-            | KeyType::P256KeyEvent
+            | KeyType::CompositeSigning
+            | KeyType::CompositeKeyEvent
             | KeyType::HpkeMlKem1024P384 => {}
         }
     }
@@ -2770,9 +2735,14 @@ mod tests {
         );
         assert_eq!(
             all_key_types().map(KeyType::storage_code),
-            [0, 2, 3, 4, 5],
-            "the SQLite rows already on disk fix these codes"
+            [0, 6, 7, 5],
+            "spec §17.3 assigns these codes"
         );
+        // §17.3 retires 1 (X25519) and 2, 3 and 4 (the P-256 signing, HPKE and
+        // key-event types); a reader refuses each and never substitutes one.
+        for retired in [1, 2, 3, 4] {
+            assert_eq!(KeyType::from_storage_code(retired), None, "code {retired}");
+        }
     }
 
     /// Only the key-event type is refused as a `generate_keypair` argument.
@@ -2780,12 +2750,12 @@ mod tests {
     fn refuse_key_event_mint_refuses_only_the_key_event_type() {
         for t in all_key_types() {
             let refused = super::refuse_key_event_mint(t);
-            if t == KeyType::P256KeyEvent {
+            if t == KeyType::CompositeKeyEvent {
                 assert!(matches!(
                     refused,
                     Err(crate::error::PlatformError::WrongKeyType {
-                        expected: KeyType::P256Signing,
-                        actual: KeyType::P256KeyEvent,
+                        expected: KeyType::CompositeSigning,
+                        actual: KeyType::CompositeKeyEvent,
                     })
                 ));
             } else {
@@ -2801,9 +2771,9 @@ mod tests {
         for t in all_key_types() {
             assert_eq!(KeyType::parse(t.as_str()), Some(t));
         }
-        assert_eq!(KeyType::P256Signing.as_str(), "p256");
-        assert_eq!(KeyType::HpkeP256.as_str(), "hpke-p256");
-        assert_eq!(KeyType::P256KeyEvent.as_str(), "p256-key-event");
+        assert_eq!(KeyType::CompositeSigning.as_str(), "composite-signing");
+        assert_eq!(KeyType::HpkeMlKem1024P384.as_str(), "hpke-mlkem1024-p384");
+        assert_eq!(KeyType::CompositeKeyEvent.as_str(), "composite-key-event");
         for r in [KeyRole::Identity, KeyRole::Operational] {
             assert_eq!(KeyRole::parse(r.as_str()), Some(r));
         }
@@ -2812,11 +2782,15 @@ mod tests {
             "P256",
             "",
             "hpke_p256",
+            "hpke-p256",
             "Identity",
             "admin",
             "x25519",
-            "p256_key_event",
-            "p256-keyevent",
+            "p256",
+            "p256-key-event",
+            "composite_signing",
+            "composite_key_event",
+            "composite-keyevent",
         ] {
             assert_eq!(KeyType::parse(bad), None, "{bad}");
             assert_eq!(KeyRole::parse(bad), None, "{bad}");

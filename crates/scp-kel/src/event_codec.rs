@@ -5,29 +5,29 @@
 //! length, the signed preimage that length covers (separator included),
 //! and the signature field. No length covers the signature field: its
 //! extent is the walk of fields 6 and 7, one indexed signature per named
-//! index in the form its form list declares (§9.10.12; §9.7.4.2, "The
+//! index of the length its algorithm fixes (§9.10.12; §9.7.4.2, "The
 //! signature layout is closed").
 //!
 //! [`decode_event`] runs each byte-level stage the check order names and
 //! returns an [`EventUnit`] whose variant is the stage that stopped it:
 //! step 1 (the prefix lies within `value`), step 2 (the separator), step 4
-//! (fields 1 through 7, the form-list lengths and the encoded length), and
+//! (fields 1 through 7, the algorithm lists and the encoded length), and
 //! past step 4 both step 5 (the signature-field walk) and the decode of
-//! fields 8 through 12, which step 8 and the inception's step 3 read. The
+//! fields 8 through 13, which step 8 and the inception's step 3 read. The
 //! verifier classifies a failure by the bytes the failing check reads, which
 //! is §9.7.4.2's illegality test: the separator, the header and the body
 //! read only bytes the event's digest binds, the walk reads the signature
 //! field, and step 1 reads the frame's length prefix. No stage verifies a
 //! signature or reads another event.
 
+use scp_crypto::key_id::SigningAlgorithm;
 use scp_did::Identifier;
 
 use crate::error::{
-    BodyError, FormListLength, HeaderError, InceptionHeaderDefect, SignatureFieldError,
+    AlgorithmListLength, AlgorithmNotAdmitted, BodyError, EncodeError, HeaderError,
+    InceptionHeaderDefect, SignatureFieldError,
 };
-use crate::event::{
-    EventKind, EventPreimage, SignatureForm, SignerGroupRole, StandingRootDeclaration,
-};
+use crate::event::{EventKind, EventPreimage, SignerGroupRole, StandingRootDeclaration};
 use crate::preimage::{
     encoded_event_len, event_digest_of, field_bytes, identifier_of, read_event,
     read_inception_zero_checks, signed_len_of, signed_preimage_of, within_event_bytes,
@@ -110,12 +110,13 @@ impl RawSignedPreimage {
     }
 }
 
-/// One named signer of a signer group: an index of field 6 and the form
-/// field 7 declares for it, at the same position (§9.7.4.2 fields 6 and 7).
+/// One named signer of a signer group: an index of field 6 and the
+/// algorithm field 7 names for it, at the same position (§9.7.4.2 fields 6
+/// and 7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NamedSigner {
     index: u8,
-    form: SignatureForm,
+    algorithm: SigningAlgorithm,
 }
 
 impl NamedSigner {
@@ -125,10 +126,38 @@ impl NamedSigner {
         self.index
     }
 
-    /// The form of the indexed signature by that index.
+    /// The algorithm of the indexed signature by that index.
     #[must_use]
-    pub const fn form(&self) -> SignatureForm {
-        self.form
+    pub const fn algorithm(&self) -> SigningAlgorithm {
+        self.algorithm
+    }
+}
+
+/// Why a group's algorithm list does not pair with its index list
+/// (§9.7.4.2 step 4), in the order step 4 checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupRefusal {
+    /// The two lists differ in length.
+    Length(AlgorithmListLength),
+    /// The algorithm list names an algorithm the group does not admit.
+    NotAdmitted(AlgorithmNotAdmitted),
+}
+
+impl From<GroupRefusal> for HeaderError {
+    fn from(refusal: GroupRefusal) -> Self {
+        match refusal {
+            GroupRefusal::Length(error) => Self::AlgorithmListLength(error),
+            GroupRefusal::NotAdmitted(error) => Self::AlgorithmNotAdmitted(error),
+        }
+    }
+}
+
+impl From<GroupRefusal> for EncodeError {
+    fn from(refusal: GroupRefusal) -> Self {
+        match refusal {
+            GroupRefusal::Length(error) => Self::AlgorithmListLength(error),
+            GroupRefusal::NotAdmitted(error) => Self::AlgorithmNotAdmitted(error),
+        }
     }
 }
 
@@ -141,27 +170,39 @@ pub struct HeaderGroup {
 }
 
 impl HeaderGroup {
-    /// Pairs a group's index list with its form list: the one check that a
-    /// form list is as long as its index list (§9.7.4.2 step 4), and the
-    /// one way to build a group.
+    /// Pairs a group's index list with its algorithm list: the one check
+    /// that an algorithm list is as long as its index list and names only
+    /// the algorithm its group admits (§9.7.4.2 step 4), and the one way to
+    /// build a group.
     pub(crate) fn pair(
         role: SignerGroupRole,
         indices: &[u8],
-        forms: &[SignatureForm],
-    ) -> Result<Self, FormListLength> {
-        if indices.len() != forms.len() {
-            return Err(FormListLength {
+        algorithms: &[SigningAlgorithm],
+    ) -> Result<Self, GroupRefusal> {
+        if indices.len() != algorithms.len() {
+            return Err(GroupRefusal::Length(AlgorithmListLength {
                 role,
                 indices: indices.len(),
-                forms: forms.len(),
-            });
+                algorithms: algorithms.len(),
+            }));
+        }
+        if let Some((position, algorithm)) = algorithms
+            .iter()
+            .enumerate()
+            .find(|(_, algorithm)| **algorithm != role.admits())
+        {
+            return Err(GroupRefusal::NotAdmitted(AlgorithmNotAdmitted {
+                role,
+                position,
+                algorithm: *algorithm,
+            }));
         }
         let signers = indices
             .iter()
-            .zip(forms)
-            .map(|(index, form)| NamedSigner {
+            .zip(algorithms)
+            .map(|(index, algorithm)| NamedSigner {
                 index: *index,
-                form: *form,
+                algorithm: *algorithm,
             })
             .collect();
         Ok(Self { role, signers })
@@ -195,8 +236,8 @@ pub struct HeaderPrefix {
 ///
 /// Its one constructor runs step 4's checks after the fields decode, so
 /// every header holds signer groups that number what its kind and
-/// `standing_root` name, in that order, each with one form per index, and an
-/// encoded length within `MAX_EVENT_BYTES`.
+/// `standing_root` name, in that order, each with one admitted algorithm per
+/// index, and an encoded length within `MAX_EVENT_BYTES`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EventHeader {
     kind: EventKind,
@@ -383,7 +424,7 @@ impl HeaderFailedUnit {
 }
 
 /// A unit whose header passed step 4: the walk and the decode of fields 8
-/// through 12 each ran, and each outcome is kept apart.
+/// through 13 each ran, and each outcome is kept apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadUnit {
     raw: RawSignedPreimage,
@@ -437,14 +478,14 @@ impl ReadUnit {
             .map(|(group, signatures)| SignerGroupSignatures { group, signatures }))
     }
 
-    /// The whole preimage, fields 1 through 12, where fields 8 through 12
+    /// The whole preimage, fields 1 through 13, where fields 8 through 13
     /// decode: step 8's decode past the inception, and the inception's
     /// content read at step 3. It does not wait on the walk, because at
     /// chain position zero step 3 runs before step 5.
     ///
     /// # Errors
     ///
-    /// The [`BodyError`] where fields 8 through 12 do not decode.
+    /// The [`BodyError`] where fields 8 through 13 do not decode.
     pub const fn preimage(&self) -> Result<&EventPreimage, &BodyError> {
         self.preimage.as_ref()
     }
@@ -465,8 +506,8 @@ pub enum EventUnit {
     /// Step 2 failed: the prefixed bytes do not begin with
     /// `"SCP-KEL-EVENT-V1:"`. The frame ends.
     NoSeparator,
-    /// Step 4 failed. The frame ends, because no form list says where the
-    /// signature field ends.
+    /// Step 4 failed. The frame ends, because no algorithm list says where
+    /// the signature field ends.
     HeaderFailed(HeaderFailedUnit),
     /// Step 4 passed. Boxed, since it carries the decoded body.
     Read(Box<ReadUnit>),
@@ -488,13 +529,12 @@ impl EventUnit {
 /// runs each byte-level stage of §9.7.4.2's check order on it (see
 /// [`EventUnit`]).
 ///
-/// Fields 1 through 12 are parsed once: the body resumes the header's
+/// Fields 1 through 13 are parsed once: the body resumes the header's
 /// reader after field 7. No stage allocates from a wire count before
 /// checking it against the bytes that remain: the prefix is checked against
 /// `value`, every list count against its cap and the bytes left in the
-/// preimage, and each indexed signature's declared lengths against their
-/// §9.18.17 bounds and the bytes left in `value`, with one signature pushed
-/// at a time. The walk runs only once the encoded length is within
+/// preimage, and each indexed signature's fixed length against the bytes
+/// left in `value`, with one signature pushed at a time. The walk runs only once the encoded length is within
 /// `MAX_EVENT_BYTES`, so no unit names more signatures than one legal-size
 /// event carries.
 ///
@@ -520,7 +560,7 @@ pub fn decode_candidate(signed_preimage: &[u8]) -> EventUnit {
 }
 
 /// Steps 2 and 4, then step 5 over `field` and the decode of fields 8
-/// through 12, for the bytes a unit's length prefix covers.
+/// through 13, for the bytes a unit's length prefix covers.
 fn decode_prefixed(prefixed: &[u8], field: &[u8]) -> EventUnit {
     let Some(raw) = RawSignedPreimage::new(prefixed) else {
         return EventUnit::NoSeparator;
@@ -562,7 +602,7 @@ fn prefixed_bytes(value: &[u8], offset: usize) -> Option<(&[u8], &[u8])> {
 }
 
 /// Step 5: reads one indexed signature per named signer, in group order and
-/// in the form field 7 declares for that signer's index, and returns one
+/// of the algorithm field 7 names for that signer's index, and returns one
 /// signature list per group with the bytes of `field` left after the walk.
 fn walk_signature_field<'a>(
     header: &EventHeader,
@@ -575,7 +615,7 @@ fn walk_signature_field<'a>(
         for (position, signer) in group.signers().iter().enumerate() {
             let signature;
             (signature, rest) =
-                IndexedSignature::read_front(signer.form, rest).map_err(|error| {
+                IndexedSignature::read_front(signer.algorithm, rest).map_err(|error| {
                     SignatureFieldError {
                         role: group.role,
                         position,

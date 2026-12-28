@@ -399,7 +399,7 @@ async fn handle_handle_broadcast_key_request(
     context_id: &str,
     author_did: &scp_did::DID,
     requester_did: &scp_did::DID,
-    wrapping_pubkey: scp_protocol::crypto::hpke::p256::P256Point,
+    wrapping_pubkey: scp_crypto::mlkem1024p384::MlKem1024P384PublicKey,
     reply: HandleBroadcastKeyRequestReply,
 ) -> Outcome<()> {
     let key_req_fut = async {
@@ -2257,6 +2257,86 @@ mod tests {
         );
     }
 
+    /// PQ-007 criterion 1: a subscriber's key request served through the
+    /// handler seals the author's broadcast key to the subscriber's
+    /// MLKEM1024-P384 wrapping key (`05-contexts.md` §5.14.2,
+    /// `09-security-model.md` §9.5), and the subscriber opens it through one
+    /// `KeyCustody::decapsulate` of the grant's 1,665-byte `enc`.
+    #[tokio::test]
+    async fn broadcast_handler_hpke_round_trips_mlkem1024p384() {
+        use scp_platform::traits::{KeyCustody, KeyType};
+        use scp_protocol::context::broadcast::KeyRequestDecision;
+        use scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody;
+
+        let (deps, _appends) = build_deps().await;
+        let (mut cell, ctx_hex) =
+            build_broadcast_cell_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
+        let creator = DID(CREATOR_DID.to_owned());
+        deps.local_dids
+            .store(Arc::new(std::collections::HashSet::from([creator.clone()])));
+        let expected = cell
+            .broadcast_context
+            .as_ref()
+            .and_then(|bc| bc.get_author(CREATOR_DID))
+            .map(|author| (*author.broadcast_key().as_bytes(), author.epoch()))
+            .expect("the creator is an author");
+
+        let custody = KemCountingCustody::new();
+        let wrapping = custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .expect("wrapping key");
+        let wrapping_pubkey = scp_crypto::mlkem1024p384::MlKem1024P384PublicKey::from_bytes(
+            custody
+                .public_key(&wrapping)
+                .await
+                .expect("wrapping public key")
+                .as_bytes(),
+        )
+        .expect("a 1,665-byte wrapping key");
+
+        let (tx, rx) = oneshot::channel();
+        let _outcome = dispatch(
+            &mut cell,
+            &deps,
+            BroadcastCommand::HandleBroadcastKeyRequest {
+                context_id: ctx_hex,
+                author_did: creator.clone(),
+                requester_did: creator,
+                wrapping_pubkey,
+                reply: tx,
+            },
+        )
+        .await;
+        let KeyRequestDecision::Grant { enc, ct, epoch } =
+            rx.await.expect("reply delivered").expect("serve decision")
+        else {
+            panic!("an author is granted its own broadcast key");
+        };
+        assert_eq!(enc.as_bytes().len(), 1665);
+        assert_eq!(epoch, expected.1);
+
+        let shared = custody
+            .decapsulate(&wrapping, enc.as_bytes())
+            .await
+            .expect("custody decapsulates the grant's enc");
+        let context_id = cell
+            .broadcast_context
+            .as_ref()
+            .map(|bc| bc.context_id().to_owned())
+            .expect("broadcast context");
+        let opened = scp_protocol::crypto::sender_keys::open_broadcast_key(
+            &ct,
+            &shared,
+            &context_id,
+            CREATOR_DID,
+            epoch,
+        )
+        .expect("the sealed broadcast key opens");
+        assert_eq!(opened.as_bytes(), &expected.0);
+        assert_eq!(custody.decapsulate_calls(), 1);
+    }
+
     /// BLACK-303 (serve-path laundering): a read-banned AUTHOR (the context
     /// creator is always an author) is not on any block list (a non-subscriber
     /// ban writes none) and, after self-leaving, is no longer in
@@ -2290,7 +2370,8 @@ mod tests {
 
         // Baseline: BEFORE the ban, the creator (an author) IS granted a key —
         // proving the ban is what flips the outcome, not some other check.
-        let (pubkey, _secret) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair();
+        let (pubkey, _secret) = scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+            .expect("wrapping key pair");
         assert!(
             matches!(
                 scp_runtime_core::context::shared::broadcast::handle_broadcast_key_request(
@@ -5823,23 +5904,6 @@ mod tests {
                 before,
                 "the reserved sequence is rolled back"
             );
-        }
-
-        #[tokio::test]
-        async fn publish_rejects_non_ed25519_signer_before_reserving() {
-            let deps = publishing_deps().await;
-            let (mut cell, ctx_hex) =
-                build_broadcast_cell_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
-            let (signer, calls) = scripted(SigAlg::EcdsaP256Sha256, None);
-            let before = next_sequence(&cell, CREATOR_DID);
-
-            let err = publish(&mut cell, &deps, &ctx_hex, CREATOR_DID, &signer)
-                .await
-                .expect_err("a P-256 signer cannot sign a broadcast envelope");
-
-            assert!(matches!(err, ContextError::CryptoFailed(_)), "got {err:?}");
-            assert_eq!(calls.load(Ordering::SeqCst), 0, "custody is never asked");
-            assert_eq!(next_sequence(&cell, CREATOR_DID), before);
         }
 
         #[tokio::test]

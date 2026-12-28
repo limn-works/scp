@@ -1386,57 +1386,6 @@ mod checkpoint_signer_tests {
         }
     }
 
-    /// Reports P-256 and counts every sign it is asked for.
-    struct P256CountingSigner(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-
-    impl scp_crypto::DynScpSigner for P256CountingSigner {
-        fn algorithm(&self) -> scp_crypto::SigAlg {
-            scp_crypto::SigAlg::EcdsaP256Sha256
-        }
-
-        fn public_key(&self) -> Vec<u8> {
-            vec![0x04; 65]
-        }
-
-        fn sign_boxed<'a>(&'a self, _digest: &'a [u8; 32]) -> scp_crypto::SignFuture<'a> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async { Ok([0; 64]) })
-        }
-    }
-
-    /// A checkpoint signature is Ed25519, so a P-256 custody fails the
-    /// checkpoint with the key-type error and custody is never asked to sign.
-    #[tokio::test]
-    async fn p256_signer_fails_checkpoint_before_custody() {
-        let signs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let signer = CommandSigner::new(std::sync::Arc::new(P256CountingSigner(
-            std::sync::Arc::clone(&signs),
-        )));
-        let err = build_checkpoint(
-            "ctx-checkpoint",
-            true,
-            4,
-            &DID("did:dht:alice".to_owned()),
-            &signer,
-            1_700_000_123,
-            &FixedRootEventLog,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(
-                &err,
-                scp_protocol::context::ContextError::CryptoFailed(m) if m.contains("not Ed25519")
-            ),
-            "{err:?}"
-        );
-        assert_eq!(
-            signs.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "no custody call"
-        );
-    }
-
     /// A failed event-log read fails the checkpoint turn with the log's error,
     /// and custody is never asked to sign a fabricated empty log.
     #[tokio::test]

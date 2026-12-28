@@ -1,11 +1,11 @@
-//! The identity's DHKEM(P-256) wrapping key (spec 09 §9.16.1).
+//! The identity's MLKEM1024-P384 wrapping key (spec 09 §9.16.1, ADR-073).
 //!
 //! One identity has one wrapping key, published as the `0xFF01` leaf
 //! extension in every context the identity joins. The runtime uses it to
 //! open the HPKE-sealed sender keys addressed to the identity (§9.16.2) and,
 //! at the Welcome join, the invitation bundle spec 05 §5.12.3.1 seals to it
 //! (§9.16.2 Open). The supervisor holds it as an [`IdentityWrappingKey`]: a
-//! custody, the custody's opaque handle, and the public point.
+//! custody, the custody's opaque handle, and the 1,665-byte public key.
 //!
 //! `KeyCustody` uses return-position `impl Trait`, so it is not object safe.
 //! [`WrappingCustody`] is the object-safe slice of it the wrapping key needs.
@@ -14,22 +14,22 @@
 //! adapter. A bridge hands the supervisor a [`WrappingCustodySource`] that
 //! finds an identity's custody by DID.
 //!
-//! [`KeyAgreementCustody`] is the narrower slice a running context's storage
-//! key wrap needs: a key's public point and its DH agreement, and no way to
-//! generate or destroy a key. It is a supertrait of [`WrappingCustody`], so a
-//! `&dyn WrappingCustody` coerces to `&dyn KeyAgreementCustody`.
+//! [`DecapsulationCustody`] is the narrower slice a running context's storage
+//! key wrap needs: a key's public key and its KEM decapsulation (ADR-073
+//! decision 7), and no way to generate or destroy a key. It is a supertrait
+//! of [`WrappingCustody`], so a `&dyn WrappingCustody` coerces to
+//! `&dyn DecapsulationCustody`.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use scp_crypto::CustodyFailure;
+use scp_crypto::mlkem1024p384::{KemSharedSecret, MlKem1024P384Enc, MlKem1024P384PublicKey};
 use scp_did::DID;
 use scp_platform::PlatformError;
 use scp_platform::traits::{KeyCustody, KeyHandle, KeyType, PublicKey};
 use scp_protocol::context::ContextError;
-use scp_protocol::crypto::hpke::p256::ValidatedEnc;
-use zeroize::Zeroizing;
 
 use crate::context::actor::SIGN_TIMEOUT;
 use crate::context::actor::signer::custody_timed_out;
@@ -38,28 +38,28 @@ use crate::context::actor::signer::custody_timed_out;
 pub type WrappingCustodyFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 mod sealed {
-    /// Seals [`super::KeyAgreementCustody`] and its subtrait
+    /// Seals [`super::DecapsulationCustody`] and its subtrait
     /// [`super::WrappingCustody`]: only this module implements them.
     pub trait Sealed {}
 }
 
-/// The object-safe slice of `KeyCustody` that agrees with a key it holds:
-/// the key's public point and its P-256 ECDH.
+/// The object-safe slice of `KeyCustody` that opens to a key it holds: the
+/// key's public key and its MLKEM1024-P384 decapsulation.
 ///
 /// Sealed: [`ErasedCustody`] is the only implementation.
-pub trait KeyAgreementCustody: sealed::Sealed + Send + Sync {
+pub trait DecapsulationCustody: sealed::Sealed + Send + Sync {
     /// The public key of `handle`.
     fn public_key<'a>(
         &'a self,
         handle: &'a KeyHandle,
     ) -> WrappingCustodyFuture<'a, Result<PublicKey, PlatformError>>;
 
-    /// The P-256 ECDH x-coordinate of `handle`'s private key and `enc`.
-    fn dh_agree<'a>(
+    /// The KEM shared secret of `handle`'s private key and `enc`.
+    fn decapsulate<'a>(
         &'a self,
         handle: &'a KeyHandle,
-        enc: &'a ValidatedEnc,
-    ) -> WrappingCustodyFuture<'a, Result<Zeroizing<[u8; 32]>, PlatformError>>;
+        enc: &'a MlKem1024P384Enc,
+    ) -> WrappingCustodyFuture<'a, Result<KemSharedSecret, PlatformError>>;
 }
 
 /// The object-safe slice of `KeyCustody` the identity wrapping key uses.
@@ -68,9 +68,11 @@ pub trait KeyAgreementCustody: sealed::Sealed + Send + Sync {
 /// key the supervisor holds goes through that adapter over some `KeyCustody`.
 /// The seal says nothing about which `KeyCustody`: the adapter's field is
 /// public and accepts any implementation, test custodies included.
-pub trait WrappingCustody: KeyAgreementCustody {
-    /// Generates a [`KeyType::HpkeP256`] key in the operational role.
-    fn generate_hpke_p256(&self) -> WrappingCustodyFuture<'_, Result<KeyHandle, PlatformError>>;
+pub trait WrappingCustody: DecapsulationCustody {
+    /// Generates a [`KeyType::HpkeMlKem1024P384`] key in the operational role.
+    fn generate_hpke_mlkem1024p384(
+        &self,
+    ) -> WrappingCustodyFuture<'_, Result<KeyHandle, PlatformError>>;
 
     /// Destroys `handle`'s key.
     fn destroy_key<'a>(
@@ -84,7 +86,7 @@ pub struct ErasedCustody<C: KeyCustody + 'static>(pub Arc<C>);
 
 impl<C: KeyCustody + 'static> sealed::Sealed for ErasedCustody<C> {}
 
-impl<C: KeyCustody + 'static> KeyAgreementCustody for ErasedCustody<C> {
+impl<C: KeyCustody + 'static> DecapsulationCustody for ErasedCustody<C> {
     fn public_key<'a>(
         &'a self,
         handle: &'a KeyHandle,
@@ -92,21 +94,20 @@ impl<C: KeyCustody + 'static> KeyAgreementCustody for ErasedCustody<C> {
         Box::pin(self.0.public_key(handle))
     }
 
-    fn dh_agree<'a>(
+    fn decapsulate<'a>(
         &'a self,
         handle: &'a KeyHandle,
-        enc: &'a ValidatedEnc,
-    ) -> WrappingCustodyFuture<'a, Result<Zeroizing<[u8; 32]>, PlatformError>> {
-        Box::pin(async move {
-            let shared = self.0.dh_agree(handle, enc.as_bytes()).await?;
-            Ok(Zeroizing::new(*shared.as_bytes()))
-        })
+        enc: &'a MlKem1024P384Enc,
+    ) -> WrappingCustodyFuture<'a, Result<KemSharedSecret, PlatformError>> {
+        Box::pin(self.0.decapsulate(handle, enc.as_bytes()))
     }
 }
 
 impl<C: KeyCustody + 'static> WrappingCustody for ErasedCustody<C> {
-    fn generate_hpke_p256(&self) -> WrappingCustodyFuture<'_, Result<KeyHandle, PlatformError>> {
-        Box::pin(self.0.generate_keypair(KeyType::HpkeP256))
+    fn generate_hpke_mlkem1024p384(
+        &self,
+    ) -> WrappingCustodyFuture<'_, Result<KeyHandle, PlatformError>> {
+        Box::pin(self.0.generate_keypair(KeyType::HpkeMlKem1024P384))
     }
 
     fn destroy_key<'a>(
@@ -135,7 +136,7 @@ pub fn single_custody_source<C: KeyCustody + 'static>(custody: Arc<C>) -> Wrappi
 ///
 /// A timeout drops `call`; the host may still finish it. Only `generate`
 /// creates anything, so only the wrapping-key create sequence (generate, read
-/// the public point, store the record, and on a failed store remove the
+/// the public key, store the record, and on a failed store remove the
 /// record and destroy the key) can orphan a key: leave one in custody that no
 /// record names and no live code holds a handle to, so nothing destroys it.
 /// Each orphan is the cost of bounding a custody that does not answer or of a
@@ -148,7 +149,7 @@ pub fn single_custody_source<C: KeyCustody + 'static>(custody: Arc<C>) -> Wrappi
 ///   store's cleanup destroys the key: the task is dropped at an `.await`
 ///   and runs no cleanup.
 /// - The destroy of an unrecorded key fails or times out (after a public
-///   point that cannot be read, or after a failed store whose record was
+///   key that cannot be read, or after a failed store whose record was
 ///   removed); the destroy is best effort and only logs.
 /// - The record write reports an error, its removal reports an error too,
 ///   and no record ends up stored (the write did not commit, or the removal
@@ -171,21 +172,20 @@ pub(crate) async fn custody_bounded<T>(
     }
 }
 
-/// Reads `handle`'s public point from `custody`, under the custody budget.
+/// Reads `handle`'s public key from `custody`, under the custody budget.
 ///
 /// # Errors
 ///
 /// [`ContextError::Custody`] if custody refuses or times out, and
-/// [`ContextError::CryptoFailed`] if the key is not a valid 65-byte
-/// uncompressed P-256 point (§9.5).
-async fn read_public_point(
+/// [`ContextError::CryptoFailed`] if the key is not a valid 1,665-byte
+/// MLKEM1024-P384 public key (§9.5).
+async fn read_public_key(
     custody: &dyn WrappingCustody,
     handle: &KeyHandle,
-) -> Result<[u8; 65], ContextError> {
+) -> Result<MlKem1024P384PublicKey, ContextError> {
     let public = custody_bounded(custody.public_key(handle), "public_key").await?;
-    let point = scp_protocol::crypto::hpke::p256::validate_enc(public.as_bytes())
-        .map_err(|e| ContextError::CryptoFailed(format!("custody wrapping public key: {e}")))?;
-    Ok(*point.as_bytes())
+    MlKem1024P384PublicKey::from_bytes(public.as_bytes())
+        .map_err(|e| ContextError::CryptoFailed(format!("custody wrapping public key: {e}")))
 }
 
 /// Destroys `handle`'s key in `custody`, best effort: the caller is already
@@ -197,23 +197,24 @@ async fn destroy_handle(custody: &dyn WrappingCustody, handle: &KeyHandle) {
 }
 
 /// An identity's wrapping key: its custody, the custody's handle, and the
-/// 65-byte uncompressed public point read from custody when the key was
+/// 1,665-byte MLKEM1024-P384 public key read from custody when the key was
 /// loaded.
 ///
-/// `Debug` prints only the public point; the handle stays out of logs.
+/// `Debug` prints only the public key's wrapping key id; the handle stays
+/// out of logs.
 pub struct IdentityWrappingKey {
     custody: Arc<dyn WrappingCustody>,
     handle: KeyHandle,
-    public: [u8; 65],
+    public: MlKem1024P384PublicKey,
 }
 
 impl IdentityWrappingKey {
-    /// A key whose public point `public` the caller has read from `custody`
+    /// A key whose public key `public` the caller has read from `custody`
     /// for `handle`.
-    pub(crate) fn new(
+    pub(crate) const fn new(
         custody: Arc<dyn WrappingCustody>,
         handle: KeyHandle,
-        public: [u8; 65],
+        public: MlKem1024P384PublicKey,
     ) -> Self {
         Self {
             custody,
@@ -222,17 +223,17 @@ impl IdentityWrappingKey {
         }
     }
 
-    /// Generates a fresh `HpkeP256` key in `custody` and reads its public
-    /// point, each under the custody budget.
+    /// Generates a fresh `HpkeMlKem1024P384` key in `custody` and reads its
+    /// public key, each under the custody budget.
     ///
     /// # Errors
     ///
     /// The errors of [`Self::read_public`], and [`ContextError::Custody`] if
-    /// the generation fails. A key whose public point cannot be read is
+    /// the generation fails. A key whose public key cannot be read is
     /// destroyed (best effort) before the error returns.
     pub(crate) async fn generate(custody: Arc<dyn WrappingCustody>) -> Result<Self, ContextError> {
-        let handle = custody_bounded(custody.generate_hpke_p256(), "generate").await?;
-        match read_public_point(custody.as_ref(), &handle).await {
+        let handle = custody_bounded(custody.generate_hpke_mlkem1024p384(), "generate").await?;
+        match read_public_key(custody.as_ref(), &handle).await {
             Ok(public) => Ok(Self::new(custody, handle, public)),
             Err(e) => {
                 destroy_handle(custody.as_ref(), &handle).await;
@@ -241,9 +242,9 @@ impl IdentityWrappingKey {
         }
     }
 
-    /// The 65-byte uncompressed public point published in `0xFF01`.
+    /// The 1,665-byte public key published in `0xFF01`.
     #[must_use]
-    pub const fn public(&self) -> &[u8; 65] {
+    pub const fn public(&self) -> &MlKem1024P384PublicKey {
         &self.public
     }
 
@@ -262,29 +263,29 @@ impl IdentityWrappingKey {
         &self.handle
     }
 
-    /// Reads the public point from custody, under the custody budget.
+    /// Reads the public key from custody, under the custody budget.
     ///
     /// # Errors
     ///
     /// [`ContextError::Custody`] if custody refuses or times out, and
-    /// [`ContextError::CryptoFailed`] if the key is not a valid 65-byte
-    /// uncompressed P-256 point (§9.5).
-    pub(crate) async fn read_public(&self) -> Result<[u8; 65], ContextError> {
-        read_public_point(self.custody.as_ref(), &self.handle).await
+    /// [`ContextError::CryptoFailed`] if the key is not a valid 1,665-byte
+    /// MLKEM1024-P384 public key (§9.5).
+    pub(crate) async fn read_public(&self) -> Result<MlKem1024P384PublicKey, ContextError> {
+        read_public_key(self.custody.as_ref(), &self.handle).await
     }
 
     scp_runtime_types::pub_under_testing! {
-        /// The ECDH x-coordinate of the private key and `enc`, computed inside
-        /// custody under the custody budget.
+        /// The KEM shared secret of the private key and `enc`, decapsulated
+        /// inside custody under the custody budget (ADR-073 decision 7).
         ///
         /// # Errors
         ///
         /// [`ContextError::Custody`] if custody refuses (key-not-found is
         /// `SCP-CRYPTO-4006`) or times out (`SCP-CRYPTO-4062`).
         ///
-        /// `pub(crate)`; `pub` under `testing`, because `scp-runtime`'s actor-state tests run the agreement directly.
-        pub(crate) async fn agree(&self, enc: &ValidatedEnc) -> Result<Zeroizing<[u8; 32]>, ContextError> {
-            custody_bounded(self.custody.dh_agree(&self.handle, enc), "dh_agree").await
+        /// `pub(crate)`; `pub` under `testing`, because `scp-runtime`'s actor-state tests run the decapsulation directly.
+        pub(crate) async fn decapsulate(&self, enc: &MlKem1024P384Enc) -> Result<KemSharedSecret, ContextError> {
+            custody_bounded(self.custody.decapsulate(&self.handle, enc), "decapsulate").await
         }
     }
 
@@ -298,7 +299,13 @@ impl IdentityWrappingKey {
 impl std::fmt::Debug for IdentityWrappingKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IdentityWrappingKey")
-            .field("public", &hex::encode(self.public))
+            .field(
+                "wrapping_key_id",
+                &hex::encode(
+                    scp_protocol::crypto::hpke::mlkem1024p384::wrapping_key_id(&self.public)
+                        .as_bytes(),
+                ),
+            )
             .finish_non_exhaustive()
     }
 }

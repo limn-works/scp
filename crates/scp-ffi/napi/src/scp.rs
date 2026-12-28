@@ -374,8 +374,8 @@ impl Scp {
     /// §3.2.2), and the resulting handle reports that value.
     ///
     /// `provider` is a JS object implementing the `KeyCustodyProvider` record
-    /// (`generateKeypair`, `sign`, `getPublicKey`, `destroyKey`, `dhAgree`,
-    /// `derivePseudonym`, `deriveRotatablePseudonym`, `custodyType`). Every
+    /// (`generateKeypair`, `sign`, `signComposite`, `getPublicKey`,
+    /// `destroyKey`, `decapsulate`, `derivePseudonym`, `deriveRotatablePseudonym`, `custodyType`). Every
     /// operation keeps the private key inside the caller's custody — no key is
     /// imported into or exported to the Rust core (ADR-006); each operation is
     /// marshalled back to the Node.js event loop via threadsafe functions and
@@ -5166,8 +5166,8 @@ impl Scp {
 
     /// Per-instance equivalent of the free-function `broadcast_handle_key_request`.
     ///
-    /// `wrapping_pubkey` is the requester's 65-byte uncompressed DHKEM(P-256)
-    /// public key; any other length or an invalid point is a validation error.
+    /// `wrapping_pubkey` is the requester's 1,665-byte MLKEM1024-P384 public
+    /// key; a key that fails §9.5 key validation is a validation error.
     /// The broadcast key is HPKE-sealed to it inside the protocol layer
     /// (§5.14.2, §9.5).
     /// Returns `Some(json)` (a serialized `SealedBroadcastKey`) on grant or

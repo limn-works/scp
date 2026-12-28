@@ -1073,8 +1073,8 @@ export function checkChildProposalResponse(raw: string): ChildProposalResponse {
  * {@link SCP.contextJoinFromWelcome} on the joiner side.
  *
  * Flat named-field object mirroring the runtime wire type and the PyO3/UniFFI
- * reference bridges. `enc` is the RFC 9180 HPKE encapsulated key, a 65-byte
- * uncompressed DHKEM(P-256) point (spec 05 §5.12.3.1), and
+ * reference bridges. `enc` is the HPKE encapsulated key, the 1,665-byte
+ * MLKEM1024-P384 encapsulation (spec 09 §9.5, spec 05 §5.12.3.1), and
  * `ciphertext` is the HPKE ciphertext (`ct = ciphertext || tag`) of the
  * serialized, signed `ActorInvitationBundle` carrying the authoritative genesis
  * params + MLS Welcome. Both are opaque bytes — the joiner does not interpret
@@ -1090,9 +1090,9 @@ export interface SealedInvitation {
   /** Binding hint: the creator DID the bundle was sealed by. */
   readonly creatorDid: string;
   /**
-   * RFC 9180 HPKE encapsulated key (`enc`): a 65-byte uncompressed
-   * DHKEM(P-256) point. The join rejects any other form before it makes a
-   * custody call or consumes the KeyPackage.
+   * HPKE encapsulated key (`enc`): the 1,665-byte MLKEM1024-P384
+   * encapsulation (spec 09 §9.5). The join rejects any other form before it
+   * makes a custody call or consumes the KeyPackage.
    */
   readonly enc: Uint8Array;
   /** RFC 9180 HPKE ciphertext (`ct = ciphertext || tag`). */

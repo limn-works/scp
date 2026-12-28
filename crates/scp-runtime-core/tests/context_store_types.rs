@@ -11,12 +11,13 @@
 use std::sync::Arc;
 
 use scp_platform::traits::{KeyCustody, KeyType};
+use scp_runtime_core::context::actor::composite_signer::CompositeCommandSigner;
 use scp_runtime_core::context::store::{
     ContextSealedStorage, ContextStoreConfig, ContextStoreError, FreshStorageKey, HostWrapping,
     ObjectKind, create_context_store, open_context_store, rotate_context_store,
 };
 use scp_runtime_core::crypto::wrapping::ErasedCustody;
-use scp_runtime_types::crypto::dh_counting_custody::DhCountingCustody;
+use scp_runtime_types::crypto::kem_counting_custody::KemCountingCustody;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -33,10 +34,13 @@ const fn sends<T: Send>(value: T) -> T {
 #[tokio::test]
 async fn store_path_runs_from_outside_the_crate() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = Arc::new(DhCountingCustody::new());
-    let handle = custody.generate_keypair(KeyType::HpkeP256).await?;
+    let custody = Arc::new(KemCountingCustody::new());
+    let handle = custody.generate_keypair(KeyType::HpkeMlKem1024P384).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
-    let host = HostWrapping::new(&erased, &handle).await?;
+    let host_key = CompositeCommandSigner::new(Arc::new(
+        scp_runtime_types::crypto::forgeries::seeded_key(0x48).map_err(|e| e.to_string())?,
+    ));
+    let host = HostWrapping::new(&erased, &handle, &host_key).await?;
     let config = ContextStoreConfig {
         path: dir.path().join("context.db"),
         genesis_hash: [0x47; 32],

@@ -10,6 +10,7 @@
 
 use async_trait::async_trait;
 use ed25519_dalek::{Signer as _, SigningKey};
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_mls::credential::ScpCredential;
 use scp_mls::error::MlsError;
 
@@ -23,7 +24,7 @@ pub trait MintAttestedForTest {
     async fn mint_attested_for_test(
         &self,
         credential: &ScpCredential,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &MlKem1024P384PublicKey,
     ) -> Result<GeneratedKeyPackage, MlsError>;
 
     /// Mints a `KeyPackage` for `credential`'s DID (at `#active`) with `wrapping_pubkey` as its
@@ -31,7 +32,7 @@ pub trait MintAttestedForTest {
     async fn mint_attested_with_key_for_test(
         &self,
         credential: &ScpCredential,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &MlKem1024P384PublicKey,
         identity_key: &SigningKey,
     ) -> Result<GeneratedKeyPackage, MlsError>;
 }
@@ -41,7 +42,7 @@ impl<B: MlsBackend + ?Sized> MintAttestedForTest for B {
     async fn mint_attested_for_test(
         &self,
         credential: &ScpCredential,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &MlKem1024P384PublicKey,
     ) -> Result<GeneratedKeyPackage, MlsError> {
         let identity_key = SigningKey::from_bytes(&rand::random());
         self.mint_attested_with_key_for_test(credential, wrapping_pubkey, &identity_key)
@@ -51,7 +52,7 @@ impl<B: MlsBackend + ?Sized> MintAttestedForTest for B {
     async fn mint_attested_with_key_for_test(
         &self,
         credential: &ScpCredential,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &MlKem1024P384PublicKey,
         identity_key: &SigningKey,
     ) -> Result<GeneratedKeyPackage, MlsError> {
         let owning_did = scp_did::DID(credential.did.clone());

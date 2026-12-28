@@ -4918,14 +4918,17 @@ mod tests {
     mod enabled {
         use std::sync::Arc;
 
-        use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
+        use scp_crypto::SignatureContext;
+        use scp_crypto::composite::CompositeSigningKey;
+        use scp_crypto::p256::P256SecretKey;
+        use scp_crypto::seed::CompositeSeed;
+        use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
         use scp_did::DID;
         use scp_identity::push_verify::{KelPushVerifier, PushSignatureVerifier, TestPushVerifier};
         use scp_protocol::discovery::push::{
             PushDeregistration, PushPlatform, PushRegistration, PushRelay,
             push_deregistration_signing_bytes, push_registration_signing_bytes,
         };
-        use sha2::{Digest, Sha256};
 
         use super::*;
         use crate::relay::push::{ApnsConfig, ApnsEnvironment, ApnsSender, PushSender};
@@ -4937,21 +4940,31 @@ mod tests {
 
         const REGISTRANT: &str = "did:dht:push-registrant";
 
-        fn key(seed: u8) -> P256SecretKey {
-            P256SecretKey::from_scalar_bytes(&[seed; 32]).unwrap()
+        /// The composite `#active` key whose seed is `[seed; 32]`.
+        fn key(seed: u8) -> CompositeSigningKey {
+            CompositeSeed::from_bytes(&zeroize::Zeroizing::new([seed; 32]))
+                .unwrap()
+                .signing_key()
+                .unwrap()
+        }
+
+        /// An empty signature field, which a message holds until it is signed.
+        fn unsigned() -> ScpSignature {
+            ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES]).unwrap()
         }
 
         fn now() -> u64 {
             scp_clock::Clock::now_secs(&scp_clock::SystemClock)
         }
 
-        fn sign(key: &P256SecretKey, preimage: &[u8]) -> [u8; 64] {
-            let digest: [u8; 32] = Sha256::digest(preimage).into();
-            sign_prehash_rfc6979(key, &digest).unwrap()
+        /// `key`'s `#active` signature over the whole `preimage` (§9.5.2).
+        fn sign(key: &CompositeSigningKey, preimage: &[u8]) -> ScpSignature {
+            ScpSignature::from_composite(&key.sign(preimage, SignatureContext::Active).unwrap())
+                .unwrap()
         }
 
         fn registration(
-            signer: &P256SecretKey,
+            signer: &CompositeSigningKey,
             platform: PushPlatform,
             token: &[u8],
             timestamp: u64,
@@ -4963,7 +4976,7 @@ mod tests {
                 token: token.to_vec(),
                 routing_ids: vec![[0x11; 32], [0x22; 32]],
                 timestamp,
-                signature: [0; 64],
+                signature: unsigned(),
             };
             msg.signature = sign(
                 signer,
@@ -4974,7 +4987,7 @@ mod tests {
         }
 
         fn deregistration(
-            signer: &P256SecretKey,
+            signer: &CompositeSigningKey,
             token: &[u8],
             timestamp: u64,
         ) -> PushDeregistration {
@@ -4983,7 +4996,7 @@ mod tests {
                 platform: PushPlatform::Apns,
                 token: token.to_vec(),
                 timestamp,
-                signature: [0; 64],
+                signature: unsigned(),
             };
             msg.signature = sign(
                 signer,
@@ -5011,7 +5024,7 @@ mod tests {
         fn apns_sender() -> PushSender {
             PushSender::Apns(
                 ApnsSender::new(ApnsConfig {
-                    signing_key: key(3),
+                    signing_key: P256SecretKey::from_scalar_bytes(&[3; 32]).unwrap(),
                     key_id: "ABC123DEFG".to_owned(),
                     team_id: "TEAM456XYZ".to_owned(),
                     topic: "works.limn.app".to_owned(),
@@ -5182,7 +5195,7 @@ mod tests {
                     token: b"tok".to_vec(),
                     routing_ids: vec![[0x11; 32]],
                     timestamp: now(),
-                    signature: [0; 64],
+                    signature: unsigned(),
                 };
                 msg.signature = sign(
                     &key(7),

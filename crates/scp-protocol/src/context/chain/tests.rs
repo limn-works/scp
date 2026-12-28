@@ -1,79 +1,56 @@
 //! Chain entry and record signature tests (`05-contexts.md` §5.16.5), with
-//! known answers from spec 25 Vectors 109, 111, 113 and 115
-//! (`.docs/specs/25-test-vectors.md`).
+//! known answers from spec 25 Vectors 109 and 115 over the fields that
+//! carry no signature (`.docs/specs/25-test-vectors.md`).
 
 use crate::crypto::anchored_key::FreshState;
-use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
+use scp_crypto::composite::CompositeSigningKey;
 use scp_did::KeyCondition;
 use std::time::SystemTime;
 
 use super::*;
-use crate::context::genesis::ReaderGenesis;
+use crate::context::genesis::{MAX_OPERATORS, ReaderGenesis};
 use crate::context::host_assignment::{
     AssignmentInForce, CurrentAssignment, HostAssignment, VoidCause, current_assignment,
 };
 use crate::context::submission::{CheckInput, HeldGenesis, SenderRole, Submission, SubmissionKind};
 use crate::context::test_fixtures::{
-    CarryingRecord, VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_MEMBER_ASSIGNMENT,
-    VECTOR_115_MESSAGE_SUBMISSION_HASH, VECTOR_115_RESUBMISSION, fixture, high_s,
-    vector_101_genesis_hash,
+    CarryingRecord, VECTOR_115_MESSAGE_SUBMISSION_HASH, VECTOR_115_RESUBMISSION, assigned_signers,
+    fixture, unchecked_signature, vector_101_genesis_hash,
 };
-use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
-
-/// Spec 25 Vector 109's host private scalars.
-const HOST_SCALAR_MEMBER: &str = "b787bf39f3fe57004e8b12dcf73af1b455c35e7a76ae12cd2f700ac3fd2a7ef4";
-const HOST_SCALAR_ADMIN: &str = "0faadf2e078d21c26a9c7532546c7261b031835705bb36a3ca8db457921e8c5f";
-
-fn array<const N: usize>(hex_text: &str) -> TestResult<[u8; N]> {
-    Ok(hex::decode(hex_text)?
-        .try_into()
-        .map_err(|_| "hex is not the expected length")?)
-}
+use crate::test_kel::{Identity, TestResult, incept, key, key_id, public_key};
 
 /// A record signature under `host`, built as a running context's signer
-/// builds one: the host key signs `signer_digest` in RFC 6979 form.
+/// builds one: the host key signs the whole `signer_digest` preimage under
+/// `SCP-HOST-SIGNATURE-V1` (`09-security-model.md` §9.5).
 fn sign(
     record_digest: &[u8; 32],
     operator: Identifier,
-    host: &P256SecretKey,
+    host: &CompositeSigningKey,
     key_state_head: [u8; 32],
 ) -> TestResult<RecordSig> {
-    let host_key = host.public_key().to_compressed();
-    let signature = sign_prehash_rfc6979(
-        host,
-        &signer_digest(record_digest, &operator, &host_key, &key_state_head),
-    )?;
+    let host_key_id = *host.public_key().key_id().as_bytes();
+    let signature = ScpSignature::from_composite(&host.sign(
+        &signer_preimage(record_digest, &operator, &host_key_id, &key_state_head),
+        SignatureContext::Host,
+    )?)?;
     Ok(RecordSig {
         operator,
-        host_key,
+        host_key_id,
         key_state_head,
         record_digest: *record_digest,
         signature,
     })
 }
 
-/// Vector 111's two genesis operators, member first (ascending bytes), each
-/// with its Vector 109 host key and its genesis head as Vector 111's
-/// assignment names it.
-fn genesis_operators() -> TestResult<[(HostAssignment, P256SecretKey); 2]> {
-    Ok([
-        (
-            HostAssignment::decode(&hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?)?,
-            P256SecretKey::from_scalar_bytes(&array(HOST_SCALAR_MEMBER)?)?,
-        ),
-        (
-            HostAssignment::decode(&hex::decode(VECTOR_111_ADMIN_ASSIGNMENT)?)?,
-            P256SecretKey::from_scalar_bytes(&array(HOST_SCALAR_ADMIN)?)?,
-        ),
-    ])
-}
-
-/// `fields` with a record signature of each genesis operator over its
-/// `entry_digest`, pushed admin first.
+/// `fields` with a record signature of each of two operators over its
+/// `entry_digest`, pushed in descending operator order.
 fn signed_entry(fields: ChainEntryFields) -> TestResult<ChainEntry> {
     let mut entry = ChainEntry::new(fields)?;
-    for (assignment, host) in genesis_operators()?.iter().rev() {
-        assert_eq!(assignment.host_key, host.public_key().to_compressed());
+    for (assignment, host) in assigned_signers(&fields.genesis_hash)?.iter().rev() {
+        assert_eq!(
+            assignment.host_key_id,
+            *host.public_key().key_id().as_bytes()
+        );
         entry.push_signature(sign(
             &entry.entry_digest(),
             assignment.operator,
@@ -93,48 +70,6 @@ fn entry0_previous_is_sha256_of_the_zero_byte() {
     assert_eq!(ENTRY0_PREVIOUS, sha256(&[0]));
 }
 
-/// Spec 25 Vector 113: the start record `0x01 ‖ BE32(2) ‖` both of Vector
-/// 111's assignments is a context record (kind 0x11) at position 1, whose
-/// `previous_hash` is the founding entry's digest; its entry with both
-/// operators' record signatures hashes to the printed `se`.
-///
-/// Mutants (each run, then restored): `ENTRY0_PREVIOUS` all zero; `kind`
-/// omitted from the item preimage.
-#[test]
-fn entry_digest_matches_vector_113_position_1() -> TestResult {
-    let genesis_hash = vector_101_genesis_hash()?;
-    let mut start = vec![0x01, 0, 0, 0, 2];
-    start.extend(hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?);
-    start.extend(hex::decode(VECTOR_111_ADMIN_ASSIGNMENT)?);
-    let founding = ChainEntryFields {
-        genesis_hash,
-        position: 0,
-        item_hash: item_hash(&genesis_hash, ChainItem::Genesis)?,
-        previous_hash: ENTRY0_PREVIOUS,
-    };
-    let fields = ChainEntryFields {
-        genesis_hash,
-        position: 1,
-        item_hash: item_hash(
-            &genesis_hash,
-            ChainItem::Context {
-                kind: ItemKind::ContextRecord,
-                item: ItemBytes::new(&start)?,
-            },
-        )?,
-        previous_hash: founding.entry_digest(),
-    };
-    assert_eq!(
-        hex::encode(fields.entry_digest()),
-        "21002069d34bcb32f1d2976ae56c52ee689fb99ca9755392f504ec5c62c988b6"
-    );
-    assert_eq!(
-        hex::encode(sha256(&signed_entry(fields)?.encode())),
-        "6ccb8e09165b4b7ec3873da7040e34795e0959c93388db6d11eae6ebe5faeda5"
-    );
-    Ok(())
-}
-
 /// Vector 109's two entries at position 7, by their headers.
 fn vector_109_fields(item_label: &str) -> TestResult<ChainEntryFields> {
     Ok(ChainEntryFields {
@@ -150,11 +85,11 @@ fn vector_109_fields(item_label: &str) -> TestResult<ChainEntryFields> {
 fn entry_digest_matches_vector_109_e1_and_e2() -> TestResult {
     assert_eq!(
         hex::encode(vector_109_fields("equivocation item a")?.entry_digest()),
-        "367b817f620fac7376c41cf318e48eac89968f2cc3049b0482970113998430e4"
+        "58b7845fc359f6ad527780737f3df0eef851018c1a2875013b05c4c800498436"
     );
     assert_eq!(
         hex::encode(vector_109_fields("equivocation item b")?.entry_digest()),
-        "3eb939e655463218fab7dc79f71a744ffcd8e469d7d9d3db8a08ae1247a4bb63"
+        "9ee26e22920c591d3f11da1019da085a67b8cfedcd3ef02a7a6fb23963e69952"
     );
     Ok(())
 }
@@ -287,9 +222,10 @@ fn context_item_hash_binds_kind() -> TestResult {
 }
 
 /// A header at position 3 followed by `BE32(k)` and the record signatures
-/// of operators `[b; 32]` for each `b` in `operators`, each under one host
-/// key (the codec reads no signature).
-fn wire(count: u32, operators: &[u8]) -> Vec<u8> {
+/// of operators `[b; 32]` for each `b` in `operators`, each naming one host
+/// key and carrying one well-formed signature field (the codec verifies no
+/// signature).
+fn wire(count: u32, operators: &[u8]) -> TestResult<Vec<u8>> {
     let mut bytes = Vec::new();
     ChainEntryFields {
         genesis_hash: [0x1d; 32],
@@ -299,44 +235,47 @@ fn wire(count: u32, operators: &[u8]) -> Vec<u8> {
     }
     .write(&mut bytes);
     bytes.extend_from_slice(&count.to_be_bytes());
+    let signature = unchecked_signature()?;
     for operator in operators {
         bytes.extend_from_slice(&[*operator; 32]);
-        bytes.extend_from_slice(&point(0x61));
+        bytes.extend_from_slice(&[0x61; 32]);
         bytes.extend_from_slice(&[0x62; 32]);
-        bytes.extend_from_slice(&[0x63; 64]);
+        bytes.extend_from_slice(signature.as_bytes());
     }
-    bytes
+    Ok(bytes)
 }
 
 /// A record signature of operator `[b; 32]` over `record_digest`, with
-/// filler signature bytes.
-fn filler_sig(record_digest: [u8; 32], b: u8) -> RecordSig {
-    RecordSig {
+/// a well-formed signature field over nothing.
+fn filler_sig(record_digest: [u8; 32], b: u8) -> TestResult<RecordSig> {
+    Ok(RecordSig {
         operator: Identifier::from_bytes([b; 32]),
-        host_key: point(0x61),
+        host_key_id: [0x61; 32],
         key_state_head: [0x62; 32],
         record_digest,
-        signature: [0x63; 64],
-    }
+        signature: unchecked_signature()?,
+    })
 }
 
-/// RCTX-008 criterion 6: 15 and 16 record signatures are read; a count of
-/// 17 is refused before any signature byte is read, so a buffer holding
-/// only the header and `BE32(17)` gives `TooManySignatures`. A built entry
-/// refuses a 17th signature too.
+/// PQ-015: `MAX_OPERATORS` is 8 (`09-security-model.md` §9.18.11). Seven
+/// and eight record signatures are read; a count of 9 is refused before any
+/// signature byte is read, so a buffer holding only the header and
+/// `BE32(9)` gives `TooManySignatures`. A built entry refuses a ninth
+/// signature too.
 ///
 /// Mutants (each run, then restored): `count >= MAX_OPERATORS`; the bound
 /// checked after the signature reads.
 #[test]
 fn chain_entry_record_sigs_over_max_operators_rejected() -> TestResult {
-    for k in [15u8, 16] {
+    assert_eq!(MAX_OPERATORS, 8);
+    for k in [7u8, 8] {
         let operators: Vec<u8> = (1..=k).collect();
-        let read = ReceivedChainEntry::decode(&wire(u32::from(k), &operators))?;
+        let read = ReceivedChainEntry::decode(&wire(u32::from(k), &operators)?)?;
         assert_eq!(read.signatures().len(), usize::from(k));
     }
     assert_eq!(
-        ReceivedChainEntry::decode(&wire(17, &[])),
-        Err(ChainError::TooManySignatures(17))
+        ReceivedChainEntry::decode(&wire(9, &[])?),
+        Err(ChainError::TooManySignatures(9))
     );
     let mut entry = ChainEntry::new(ChainEntryFields {
         genesis_hash: [0x1d; 32],
@@ -344,15 +283,27 @@ fn chain_entry_record_sigs_over_max_operators_rejected() -> TestResult {
         item_hash: [0x1e; 32],
         previous_hash: [0x1f; 32],
     })?;
-    for b in 1..=16 {
-        entry.push_signature(filler_sig(entry.entry_digest(), b))?;
+    for b in 1..=8 {
+        entry.push_signature(filler_sig(entry.entry_digest(), b)?)?;
     }
     assert_eq!(
-        entry.push_signature(filler_sig(entry.entry_digest(), 17)),
-        Err(ChainError::TooManySignatures(17))
+        entry.push_signature(filler_sig(entry.entry_digest(), 9)?),
+        Err(ChainError::TooManySignatures(9))
     );
-    let operators: Vec<u8> = (1..=16).collect();
-    assert_eq!(entry.encode(), wire(16, &operators));
+    let operators: Vec<u8> = (1..=8).collect();
+    assert_eq!(entry.encode(), wire(8, &operators)?);
+    Ok(())
+}
+
+/// PQ-015: a `chain_entry` at its maximum, `MAX_OPERATORS` record
+/// signatures, is 104 + 4 + 8 × 4,828 = 38,732 bytes
+/// (`09-security-model.md` §9.18.11), and reads back whole.
+#[test]
+fn chain_entry_of_max_record_sigs_is_38732_bytes() -> TestResult {
+    let operators: Vec<u8> = (1..=8).collect();
+    let bytes = wire(8, &operators)?;
+    assert_eq!(bytes.len(), 38_732);
+    assert_eq!(ReceivedChainEntry::decode(&bytes)?.encode(), bytes);
     Ok(())
 }
 
@@ -361,7 +312,7 @@ fn chain_entry_record_sigs_over_max_operators_rejected() -> TestResult {
 #[test]
 fn chain_entry_record_sigs_out_of_order_rejected() -> TestResult {
     assert_eq!(
-        ReceivedChainEntry::decode(&wire(2, &[2, 1])),
+        ReceivedChainEntry::decode(&wire(2, &[2, 1])?),
         Err(ChainError::SignatureOrder)
     );
     let mut entry = ChainEntry::new(ChainEntryFields {
@@ -371,9 +322,9 @@ fn chain_entry_record_sigs_out_of_order_rejected() -> TestResult {
         previous_hash: [0x1f; 32],
     })?;
     for b in [3, 1, 2] {
-        entry.push_signature(filler_sig(entry.entry_digest(), b))?;
+        entry.push_signature(filler_sig(entry.entry_digest(), b)?)?;
     }
-    assert_eq!(entry.encode(), wire(3, &[1, 2, 3]));
+    assert_eq!(entry.encode(), wire(3, &[1, 2, 3])?);
     Ok(())
 }
 
@@ -381,7 +332,7 @@ fn chain_entry_record_sigs_out_of_order_rejected() -> TestResult {
 #[test]
 fn chain_entry_two_sigs_of_one_operator_rejected() -> TestResult {
     assert_eq!(
-        ReceivedChainEntry::decode(&wire(2, &[1, 1])),
+        ReceivedChainEntry::decode(&wire(2, &[1, 1])?),
         Err(ChainError::DuplicateOperator)
     );
     let mut entry = ChainEntry::new(ChainEntryFields {
@@ -390,16 +341,16 @@ fn chain_entry_two_sigs_of_one_operator_rejected() -> TestResult {
         item_hash: [0x1e; 32],
         previous_hash: [0x1f; 32],
     })?;
-    entry.push_signature(filler_sig(entry.entry_digest(), 1))?;
+    entry.push_signature(filler_sig(entry.entry_digest(), 1)?)?;
     assert_eq!(
-        entry.push_signature(filler_sig(entry.entry_digest(), 1)),
+        entry.push_signature(filler_sig(entry.entry_digest(), 1)?),
         Err(ChainError::DuplicateOperator)
     );
     Ok(())
 }
 
 /// Bytes cut inside each field name that field, a byte after the last
-/// record signature is refused, a host key that is no point is refused, and
+/// record signature is refused, a malformed signature field is refused, and
 /// a whole entry of two record signatures re-encodes from its fields to its
 /// bytes.
 ///
@@ -407,14 +358,14 @@ fn chain_entry_two_sigs_of_one_operator_rejected() -> TestResult {
 /// signatures in reverse order.
 #[test]
 fn chain_entry_truncated_in_each_field_names_it() -> TestResult {
-    let whole = wire(1, &[1]);
+    let whole = wire(1, &[1])?;
     for (len, field) in [
         (31, ChainField::GenesisHash),
         (39, ChainField::Position),
         (71, ChainField::ItemHash),
         (103, ChainField::PreviousHash),
         (107, ChainField::SignatureCount),
-        (108 + 160, ChainField::RecordSignature),
+        (108 + RECORD_SIG_LEN - 1, ChainField::RecordSignature),
     ] {
         assert_eq!(
             ReceivedChainEntry::decode(&whole[..len]),
@@ -427,42 +378,33 @@ fn chain_entry_truncated_in_each_field_names_it() -> TestResult {
         ReceivedChainEntry::decode(&trailing),
         Err(ChainError::TrailingBytes(1))
     );
-    let mut no_point = whole.clone();
-    no_point[108 + 32] = 0x05;
-    assert_eq!(
-        ReceivedChainEntry::decode(&no_point),
-        Err(ChainError::RecordSig(RecordSigError::NotAPoint))
-    );
+    let mut bad_field = whole.clone();
+    bad_field[108 + 96..108 + 98].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert!(matches!(
+        ReceivedChainEntry::decode(&bad_field),
+        Err(ChainError::RecordSig(RecordSigError::SignatureField(_)))
+    ));
     let read = ReceivedChainEntry::decode(&whole)?;
     assert_eq!(read.signatures()[0].encode().as_slice(), &whole[108..]);
-    let two = wire(2, &[1, 2]);
+    let two = wire(2, &[1, 2])?;
     assert_eq!(ReceivedChainEntry::decode(&two)?.encode(), two);
     Ok(())
 }
 
-/// RCTX-008 criterion 2: spec 25 Vector 109's two 430-byte chain entries,
-/// rebuilt from its host scalars, hash to the printed values, and each
-/// record signature counts as log-anchored evidence nowhere without its
-/// operator's log (checked below with test logs).
+/// PQ-015: a record signature is 4,828 bytes, `operator ‖ host_key_id ‖
+/// key_state_head ‖ signature (4,732)`, and two operators' signatures over a
+/// Vector 109 entry read back to the bytes they were built from.
 #[test]
-fn record_sig_is_161_bytes_and_matches_vector_109() -> TestResult {
-    for (label, sha) in [
-        (
-            "equivocation item a",
-            "bdaf1e32f935c09a72dc543cd4c1d1c20dc96b50db81eec129adf1b404384812",
-        ),
-        (
-            "equivocation item b",
-            "eea343d9ce21c1991b43f38d4e1733e413efadf60f1a43994b10415df0f241bc",
-        ),
-    ] {
+fn record_sig_is_4828_bytes() -> TestResult {
+    assert_eq!(RECORD_SIG_LEN, 4828);
+    for label in ["equivocation item a", "equivocation item b"] {
         let entry = signed_entry(vector_109_fields(label)?)?;
         let bytes = entry.encode();
-        assert_eq!(bytes.len(), 430);
-        assert_eq!(hex::encode(sha256(&bytes)), sha);
+        assert_eq!(bytes.len(), 104 + 4 + 2 * RECORD_SIG_LEN);
         let read = ReceivedChainEntry::decode(&bytes)?;
         for (sig, held) in read.signatures().iter().zip(entry.signatures()) {
             assert_eq!(sig.encode(), held.encode());
+            assert_eq!(held.encode().len(), RECORD_SIG_LEN);
         }
     }
     Ok(())
@@ -518,7 +460,7 @@ fn operator() -> TestResult<Identity> {
 /// at `head`, as received.
 fn received(id: &Identity, host: u8, head: [u8; 32]) -> TestResult<ReceivedRecordSig> {
     Ok(ReceivedRecordSig::decode(
-        &sign(&record()?.entry_digest(), id.identifier, &key(host), head)?.encode(),
+        &sign(&record()?.entry_digest(), id.identifier, &key(host)?, head)?.encode(),
     )?)
 }
 
@@ -554,7 +496,9 @@ fn record_sig_rejected_under_host_key_compromised_at_head() -> TestResult {
     Ok(())
 }
 
-/// The `#active` key signs no record: it is in no host role.
+/// PQ-015: the `#active` key signs no record. Its `key_id` is the one the
+/// signature names, but the operator's key state lists that key in no
+/// `Host` role, so the signature is refused before it is verified.
 #[test]
 fn record_sig_rejected_under_key_not_host_role_at_head() -> TestResult {
     let id = operator()?;
@@ -584,10 +528,10 @@ fn record_sig_counts_after_later_retirement() -> TestResult {
     let counted = sig.verify_log_anchored(&record()?, &state, SystemTime::now())?;
     assert_eq!(counted.standing(), HostKeyStanding::Uncompromised);
     assert_eq!(counted.sig(), &sig);
-    assert_eq!(
+    assert!(matches!(
         sig.verify_log_anchored(&entry_at(POSITION + 1)?, &state, SystemTime::now()),
-        Err(RecordSigError::Signature(P256Error::VerificationFailed))
-    );
+        Err(RecordSigError::Signature(_))
+    ));
     Ok(())
 }
 
@@ -645,19 +589,22 @@ fn record_sig_under_later_compromised_host_key_names_the_mark() -> TestResult {
     Ok(())
 }
 
-/// The `n − s` twin of a valid record signature is refused.
+/// A signature field whose bytes do not verify is refused as a failed
+/// composite signature: here the first byte of the ML-DSA-87 part, after
+/// the field's `BE16(len)`, is flipped.
 ///
-/// Mutant (run, then restored): `verify_prehash_lenient` in place of the
-/// strict check.
+/// Mutant (run, then restored): `verify_record_signature` returns `Ok`
+/// once the key ids match.
 #[test]
-fn record_sig_rejected_high_s() -> TestResult {
+fn record_sig_rejected_with_a_flipped_signature_byte() -> TestResult {
     let id = operator()?;
-    let mut sig = received(&id, HOST.0, id.head)?;
-    sig.signature = high_s(&sig.signature);
-    assert_eq!(
+    let mut bytes = received(&id, HOST.0, id.head)?.encode();
+    bytes[96 + 2] ^= 0x01;
+    let sig = ReceivedRecordSig::decode(&bytes)?;
+    assert!(matches!(
         sig.verify_log_anchored(&record()?, &id.resolved()?, SystemTime::now()),
-        Err(RecordSigError::Signature(P256Error::HighS))
-    );
+        Err(RecordSigError::Signature(_))
+    ));
     Ok(())
 }
 
@@ -666,8 +613,8 @@ fn record_sig_rejected_high_s() -> TestResult {
 #[test]
 fn push_signature_takes_a_record_sig() -> TestResult {
     let mut entry = ChainEntry::new(vector_109_fields("equivocation item b")?)?;
-    let sig: RecordSig = filler_sig(entry.entry_digest(), 1);
-    entry.push_signature(sig)?;
+    let sig: RecordSig = filler_sig(entry.entry_digest(), 1)?;
+    entry.push_signature(sig.clone())?;
     assert_eq!(entry.signatures(), &[sig]);
     Ok(())
 }
@@ -683,13 +630,13 @@ fn assigned(id: &Identity, context: [u8; 32], position: u64) -> TestResult<Assig
     let mut assignment = HostAssignment {
         operator: id.identifier,
         assign_seq: 0,
-        host_key: host_point(HOST.0),
-        host_wrap_key: host_point(HOST.1),
+        host_key_id: key_id(HOST.0)?,
+        host_wrap_key_id: crate::test_kel::wrap_key_id(HOST.1)?,
         key_state_head: id.head,
-        signature: [0; 64],
+        signature: unchecked_signature()?,
     };
     assignment.signature =
-        sign_prehash_rfc6979(&key(ACTIVE), &assignment.assignment_digest(&context))?;
+        crate::context::test_fixtures::sign_active(ACTIVE, &assignment.signed_preimage(&context))?;
     let anchored = assignment.verify_anchored(
         &HeldGenesis::for_testing(context),
         &id.resolved()?,
@@ -713,11 +660,12 @@ fn request(
 }
 
 /// RCTX-008 criteria 3 and 5: a request's signature, made by the host key
-/// over `digest()`, is a `RecordSig` that names its record and that a
-/// receiver counts as log-anchored evidence. `digest()` is `signer_digest`
-/// over the record's `entry_digest`, the operator, the host key and the
-/// head; a later `KeyState` that adds a host key moves the head the request
-/// names. The test is also the positive control of `RecordSig`'s
+/// over `signed_preimage()` under `SCP-HOST-SIGNATURE-V1`, is a
+/// `RecordSig` that names its record and that a receiver counts as
+/// log-anchored evidence. `signed_preimage()` is the preimage of
+/// `signer_digest` over the record's `entry_digest`, the operator, the host
+/// key's `key_id` and the head; a later `KeyState` that adds a host key
+/// moves the head the request names. The test is also the positive control of `RecordSig`'s
 /// `compile_fail` doctest.
 ///
 /// Mutant (run, then restored): the assignment's `key_state_head` named in
@@ -730,19 +678,29 @@ fn signed_record_sig_verifies_log_anchored() -> TestResult {
     let entry = record()?;
     let request = request(&assignment, &entry, &later)??;
     assert_eq!(request.operator(), &later.identifier);
-    assert_eq!(request.host_key(), &point(HOST.0));
-    assert_eq!(request.host_wrap_key(), &point(HOST.1));
-    assert_eq!(request.key_state_head(), &later.head);
+    assert_eq!(request.host_key_id(), &key_id(HOST.0)?);
     assert_eq!(
-        request.digest(),
+        request.host_wrap_key_id(),
+        &crate::test_kel::wrap_key_id(HOST.1)?
+    );
+    assert_eq!(request.key_state_head(), &later.head);
+    let preimage = signer_preimage(
+        &entry.entry_digest(),
+        &later.identifier,
+        &key_id(HOST.0)?,
+        &later.head,
+    );
+    assert_eq!(request.signed_preimage(), preimage);
+    assert_eq!(
+        sha256(&preimage),
         signer_digest(
             &entry.entry_digest(),
             &later.identifier,
-            &point(HOST.0),
+            &key_id(HOST.0)?,
             &later.head
         )
     );
-    let signature = sign_prehash_rfc6979(&key(HOST.0), &request.digest())?;
+    let signature = host_signs(&request)?;
     let sig = request.signed(signature)?;
     assert_eq!(sig.record_digest(), &entry.entry_digest());
     let counted = ReceivedRecordSig::decode(&sig.encode())?.verify_log_anchored(
@@ -765,21 +723,31 @@ fn push_signature_refuses_signature_over_other_record() -> TestResult {
     let id = operator()?;
     let earlier = entry_at(2)?;
     let request = request(&assigned(&id, CONTEXT, 2)?, &earlier, &id)??;
-    let signature = sign_prehash_rfc6979(&key(HOST.0), &request.digest())?;
+    let signature = host_signs(&request)?;
     let sig = request.signed(signature)?;
     let mut entry = record()?;
     assert_eq!(
-        entry.push_signature(sig),
+        entry.push_signature(sig.clone()),
         Err(ChainError::SignatureForOtherRecord)
     );
     let mut own = earlier;
-    own.push_signature(sig)?;
+    own.push_signature(sig.clone())?;
     assert_eq!(own.signatures(), &[sig]);
     Ok(())
 }
 
-/// A signature by a key other than the host key, and the high-S twin of the
-/// host key's own signature, build no `RecordSig`.
+/// `HOST`'s key's signature over `request`'s preimage under
+/// `SCP-HOST-SIGNATURE-V1`, as a host custody makes it.
+fn host_signs(request: &RecordSigRequest) -> TestResult<ScpSignature> {
+    crate::context::test_fixtures::sign_with(
+        HOST.0,
+        &request.signed_preimage(),
+        SignatureContext::Host,
+    )
+}
+
+/// A signature by a key other than the host key, and the host key's
+/// signature under the `#active` context string, build no `RecordSig`.
 ///
 /// Mutant (run, then restored): the verification in `signed` deleted.
 #[test]
@@ -788,17 +756,25 @@ fn record_sig_request_signed_refuses_other_key() -> TestResult {
     let assignment = assigned(&id, CONTEXT, POSITION)?;
     let entry = record()?;
     let other = request(&assignment, &entry, &id)??;
-    let by_active = sign_prehash_rfc6979(&key(ACTIVE), &other.digest())?;
-    assert_eq!(
+    let by_active = crate::context::test_fixtures::sign_with(
+        ACTIVE,
+        &other.signed_preimage(),
+        SignatureContext::Host,
+    )?;
+    assert!(matches!(
         other.signed(by_active),
-        Err(RecordSigError::Signature(P256Error::VerificationFailed))
-    );
+        Err(RecordSigError::Signature(_))
+    ));
     let twin = request(&assignment, &entry, &id)??;
-    let low = sign_prehash_rfc6979(&key(HOST.0), &twin.digest())?;
-    assert_eq!(
-        twin.signed(high_s(&low)),
-        Err(RecordSigError::Signature(P256Error::HighS))
-    );
+    let wrong_context = crate::context::test_fixtures::sign_with(
+        HOST.0,
+        &twin.signed_preimage(),
+        SignatureContext::Active,
+    )?;
+    assert!(matches!(
+        twin.signed(wrong_context),
+        Err(RecordSigError::Signature(_))
+    ));
     Ok(())
 }
 
@@ -886,13 +862,13 @@ fn current(id: &Identity, assign_seq: u64) -> TestResult<CurrentAssignment> {
     let mut assignment = HostAssignment {
         operator: id.identifier,
         assign_seq,
-        host_key: host_point(HOST.0),
-        host_wrap_key: host_point(HOST.1),
+        host_key_id: key_id(HOST.0)?,
+        host_wrap_key_id: crate::test_kel::wrap_key_id(HOST.1)?,
         key_state_head: id.head,
-        signature: [0; 64],
+        signature: unchecked_signature()?,
     };
     assignment.signature =
-        sign_prehash_rfc6979(&key(ACTIVE), &assignment.assignment_digest(&CONTEXT))?;
+        crate::context::test_fixtures::sign_active(ACTIVE, &assignment.signed_preimage(&CONTEXT))?;
     let genesis = HeldGenesis::for_testing(CONTEXT);
     let state = id.resolved()?;
     let verified = assignment.accept_current(
@@ -937,14 +913,14 @@ fn request_current(
 fn record_sig_request_signs_under_a_carried_current_assignment() -> TestResult {
     let id = operator()?;
     let current = current(&id, 0)?;
-    let record = carrying(vec![*current.assignment()]);
+    let record = carrying(vec![current.assignment().clone()]);
     let request = request_current(&current, &record, &id)??;
-    assert_eq!(request.host_key(), &point(HOST.0));
+    assert_eq!(request.host_key_id(), &key_id(HOST.0)?);
     assert_eq!(request.key_state_head(), &id.head);
-    let signature = sign_prehash_rfc6979(&key(HOST.0), &request.digest())?;
+    let signature = host_signs(&request)?;
     let sig = request.signed(signature)?;
     assert_eq!(sig.record_digest(), &record.record_digest());
-    ReceivedRecordSig::decode(&sig.encode())?.verify_own_key(&record)?;
+    ReceivedRecordSig::decode(&sig.encode())?.verify_under_key(&record, &public_key(HOST.0)?)?;
     Ok(())
 }
 
@@ -956,7 +932,7 @@ fn record_sig_request_signs_under_a_carried_current_assignment() -> TestResult {
 #[test]
 fn record_sig_request_refuses_a_current_assignment_the_record_does_not_carry() -> TestResult {
     let id = operator()?;
-    let record = carrying(vec![*current(&id, 1)?.assignment()]);
+    let record = carrying(vec![current(&id, 1)?.assignment().clone()]);
     assert_eq!(
         request_current(&current(&id, 0)?, &record, &id)?,
         Err(RecordSigRequestError::NotCarried)
@@ -970,7 +946,7 @@ fn record_sig_request_refuses_a_current_assignment_the_record_does_not_carry() -
 fn record_sig_request_refuses_an_assignment_in_force_for_a_carrying_record() -> TestResult {
     let id = operator()?;
     let in_force = assigned(&id, CONTEXT, POSITION)?;
-    let record = carrying(vec![*in_force.assignment()]);
+    let record = carrying(vec![in_force.assignment().clone()]);
     assert_eq!(
         RecordSigRequest::new(RecordSigRequestConfig {
             record: &record,
@@ -997,44 +973,72 @@ fn record_sig_request_refuses_a_current_assignment_for_a_chain_entry() -> TestRe
     Ok(())
 }
 
-/// `verify_own_key` reads no key-event log: a signature verifies under the
-/// host key it names, and one naming a `key_state_head` that is no event of
-/// any chain verifies as well.
+/// `verify_under_key` reads no key-event log: a signature verifies under
+/// the key handed in when that key's `key_id` is the one the signature
+/// names, and one naming a `key_state_head` that is no event of any chain
+/// verifies as well.
 #[test]
-fn verify_own_key_accepts_a_signature_under_its_own_host_key() -> TestResult {
+fn verify_under_key_accepts_a_signature_under_the_named_key() -> TestResult {
     let id = operator()?;
     let sig = received(&id, HOST.0, id.head)?;
-    sig.verify_own_key(&record()?)?;
+    sig.verify_under_key(&record()?, &public_key(HOST.0)?)?;
     let retired = received(&id, HOST.0, [0x77; 32])?;
-    retired.verify_own_key(&record()?)?;
+    retired.verify_under_key(&record()?, &public_key(HOST.0)?)?;
     Ok(())
 }
 
-/// A signature over another record, under another key than the one it
-/// names, or in high-S form does not verify.
+/// PQ-015: a public key whose `key_id` is not the signature's
+/// `host_key_id` is refused before any signature is checked, so a valid
+/// signature by that other key verifies nothing; a signature over another
+/// record does not verify.
 ///
-/// Mutant (run, then restored): `verify_own_key` verifies over the bare
-/// `record_digest` in place of `signer_digest`.
+/// Mutant (run, then restored): the `key_id` comparison in
+/// `verify_record_signature` deleted.
 #[test]
-fn verify_own_key_refuses_another_record_key_or_high_s() -> TestResult {
+fn verify_under_key_refuses_another_key_id_or_record() -> TestResult {
     let id = operator()?;
     let sig = received(&id, HOST.0, id.head)?;
+    assert!(matches!(
+        sig.verify_under_key(&entry_at(POSITION + 1)?, &public_key(HOST.0)?),
+        Err(RecordSigError::Signature(_))
+    ));
     assert_eq!(
-        sig.verify_own_key(&entry_at(POSITION + 1)?),
-        Err(RecordSigError::Signature(P256Error::VerificationFailed))
+        sig.verify_under_key(&record()?, &public_key(HOST_2.0)?),
+        Err(RecordSigError::KeyIdMismatch)
     );
-    let mut other_key = sig;
-    other_key.host_key = point(HOST_2.0);
+    let mut renamed = received(&id, HOST_2.0, id.head)?;
+    renamed.host_key_id = key_id(HOST.0)?;
     assert_eq!(
-        other_key.verify_own_key(&record()?),
-        Err(RecordSigError::Signature(P256Error::VerificationFailed))
+        renamed.verify_under_key(&record()?, &public_key(HOST_2.0)?),
+        Err(RecordSigError::KeyIdMismatch)
     );
-    let mut high = sig;
-    high.signature = high_s(&sig.signature);
-    assert_eq!(
-        high.verify_own_key(&record()?),
-        Err(RecordSigError::Signature(P256Error::HighS))
-    );
+    Ok(())
+}
+
+/// PQ-015: the log-anchored verifier takes the host key from the
+/// operator's key state by the `host_key_id` the signature names. A
+/// signature by host key B that names host key A's `key_id` reads A's
+/// public key there and fails, so no key the state lists in another entry
+/// verifies it.
+#[test]
+fn record_sig_naming_another_host_key_id_is_refused() -> TestResult {
+    let id = operator()?.install_hosts(&[HOST_2])?;
+    let mut bytes = sign(
+        &record()?.entry_digest(),
+        id.identifier,
+        &key(HOST_2.0)?,
+        id.head,
+    )?
+    .encode();
+    bytes[32..64].copy_from_slice(&key_id(HOST.0)?);
+    assert!(matches!(
+        ReceivedRecordSig::decode(&bytes)?.verify_log_anchored(
+            &record()?,
+            &id.resolved()?,
+            SystemTime::now()
+        ),
+        Err(RecordSigError::Signature(_))
+    ));
     Ok(())
 }
 

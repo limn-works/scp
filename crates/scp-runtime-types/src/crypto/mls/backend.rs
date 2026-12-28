@@ -46,6 +46,7 @@ use openmls::prelude::LeafNodeIndex;
 
 use super::storage_adapter::OpenMlsStorageAdapter;
 use scp_clock::Clock;
+use scp_crypto::mlkem1024p384::MlKem1024P384PublicKey;
 use scp_did::DID;
 use scp_mls::GovernanceLeafBlockInput;
 use scp_mls::attested_key_package::KeyPackageDraft;
@@ -53,7 +54,6 @@ use scp_mls::credential::ScpCredential;
 use scp_mls::encrypt::DecryptedContent;
 use scp_mls::error::MlsError;
 use scp_mls::group::ScpMlsGroup;
-use scp_protocol::crypto::hpke::p256::P256Point;
 
 // ---------------------------------------------------------------------------
 // Wrapper output types
@@ -207,7 +207,7 @@ pub trait MlsBackend: Send + Sync {
     async fn create_group(
         &self,
         credential: &ScpCredential,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &MlKem1024P384PublicKey,
     ) -> Result<ScpMlsGroup, MlsError>;
 
     /// Adds a member to `group` by their TLS-serialized `KeyPackage` bytes
@@ -271,8 +271,9 @@ pub trait MlsBackend: Send + Sync {
     ) -> Result<DecryptedContent, MlsError>;
 
     /// Advances the group epoch via a self-update Commit that republishes
-    /// the caller's `LeafNode` with `wrapping_pubkey` (§9.16.1), the 65-byte
-    /// DHKEM(P-256) point the extension carries. Returns the TLS-serialized
+    /// the caller's `LeafNode` with `wrapping_pubkey` (§9.16.1), the 1,665-byte
+    /// MLKEM1024-P384 public key the extension carries (`09-security-model.md`
+    /// §9.5). Returns the TLS-serialized
     /// Commit bytes, which carry `block` (spec 07 §7.3.1.1).
     ///
     /// # Errors
@@ -282,7 +283,7 @@ pub trait MlsBackend: Send + Sync {
     async fn advance_epoch(
         &self,
         group: &mut ScpMlsGroup,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &MlKem1024P384PublicKey,
         block: &GovernanceLeafBlockInput<'_>,
     ) -> Result<Vec<u8>, MlsError>;
 
@@ -327,7 +328,7 @@ pub trait MlsBackend: Send + Sync {
     async fn prepare_key_package(
         &self,
         owning_did: &DID,
-        wrapping_pubkey: &[u8; 65],
+        wrapping_pubkey: &MlKem1024P384PublicKey,
     ) -> Result<KeyPackageDraft, MlsError>;
 
     /// Verifies `signature` over `draft`'s attestation hash under
@@ -365,11 +366,11 @@ pub trait MlsBackend: Send + Sync {
     ///
     /// See [`MlsError`]: an unreadable signer state, a signer state with no
     /// bundle for its own `KeyPackage`, or an `0xFF01` that is not a valid
-    /// P-256 point.
+    /// MLKEM1024-P384 public key.
     async fn reserved_wrapping_key(
         &self,
         signer_state: &SignerState,
-    ) -> Result<Option<P256Point>, MlsError>;
+    ) -> Result<Option<MlKem1024P384PublicKey>, MlsError>;
 
     /// Joins a group from a TLS-serialized MLS Welcome message using the
     /// opaque `signer_state` previously returned by `finish_key_package`.

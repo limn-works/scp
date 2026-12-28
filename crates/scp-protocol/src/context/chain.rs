@@ -8,9 +8,14 @@
 //!               = genesis_hash                                         at position 0
 //! entry_digest  = SHA-256(CHAIN_TAG ‖ genesis_hash ‖ BE64(position) ‖ item_hash ‖ previous_hash)
 //! chain_entry   = genesis_hash ‖ BE64(position) ‖ item_hash ‖ previous_hash ‖ BE32(k) ‖ k × record_sig
-//! signer_digest = SHA-256(RECORD_SIG_TAG ‖ record_digest ‖ operator (32) ‖ host_key (33) ‖ key_state_head (32))
-//! record_sig    = operator ‖ host_key ‖ key_state_head ‖ Sign(host_key, signer_digest)        // 161 bytes
+//! signer_digest = SHA-256(RECORD_SIG_TAG ‖ record_digest ‖ operator (32) ‖ host_key_id (32) ‖ key_state_head (32))
+//! record_sig    = operator ‖ host_key_id ‖ key_state_head ‖ Sign(host key, signer_digest)     // 4,828 bytes
 //! ```
+//!
+//! The host key signs the whole preimage of `signer_digest` under
+//! `SCP-HOST-SIGNATURE-V1`, and its signature travels in the 4,732-byte
+//! signature field (`09-security-model.md` §9.5). A verifier takes the host
+//! key from its operator's key-event log, never from the record.
 //!
 //! `CHAIN_TAG`, `ITEM_TAG` and `RECORD_SIG_TAG` are the three domain
 //! separators this module defines once.
@@ -21,7 +26,9 @@
 
 use std::time::SystemTime;
 
-use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
+use scp_crypto::SignatureContext;
+use scp_crypto::composite::{self, CompositeError, CompositePublicKey};
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature, SignatureFieldError};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
@@ -44,13 +51,13 @@ pub const ENTRY0_PREVIOUS: [u8; 32] = [
 ];
 
 /// The length of one `record_sig`.
-pub const RECORD_SIG_LEN: usize = 161;
+pub const RECORD_SIG_LEN: usize = 4828;
 
 /// The bytes of a chain entry before its record signatures: `genesis_hash`,
 /// `BE64(position)`, `item_hash`, `previous_hash`.
 pub(crate) const CHAIN_ENTRY_HEADER_LEN: usize = 32 + 8 + 32 + 32;
 
-const _: () = assert!(32 + 33 + 32 + SIGNATURE_LEN == RECORD_SIG_LEN);
+const _: () = assert!(32 + 32 + 32 + SCP_SIGNATURE_BYTES == RECORD_SIG_LEN);
 
 /// The domain separator of `entry_digest`.
 const CHAIN_TAG: &[u8] = b"SCP-CONTEXT-CHAIN-V2:";
@@ -105,7 +112,7 @@ pub enum ChainError {
     /// that seats it is.
     #[error("a re-seat request is no chain item")]
     ReseatRequestIsNoItem,
-    /// A record signature's `host_key` is no P-256 point.
+    /// A record signature's signature field does not decode.
     #[error("record signature: {0}")]
     RecordSig(RecordSigError),
     /// A record signature covers another record than this entry.
@@ -390,7 +397,7 @@ impl ReceivedChainEntry {
     ///
     /// [`ChainError::Truncated`] naming the field the bytes end in;
     /// [`ChainError::TooManySignatures`]; [`ChainError::RecordSig`] for a
-    /// `host_key` that is no P-256 point; [`ChainError::SignatureOrder`]
+    /// signature field §9.5 refuses; [`ChainError::SignatureOrder`]
     /// and [`ChainError::DuplicateOperator`]; [`ChainError::TrailingBytes`];
     /// and [`ChainError::FoundingEntry`].
     pub fn decode(bytes: &[u8]) -> Result<Self, ChainError> {
@@ -488,41 +495,84 @@ impl SignedRecord for ReceivedChainEntry {
     }
 }
 
-/// `signer_digest`, which an operator's host key signs over a
-/// `record_digest`. Outside this crate a caller reads it from
-/// [`RecordSigRequest::digest`].
+/// The preimage of `signer_digest`: the bytes an operator's host key signs
+/// over a `record_digest` (`09-security-model.md` §9.5, "A signature over a
+/// §9.5.1 structure signs the whole §9.5.1 preimage"). Outside this crate a
+/// caller reads it from [`RecordSigRequest::signed_preimage`].
+#[must_use]
+pub(crate) fn signer_preimage(
+    record_digest: &[u8; 32],
+    operator: &Identifier,
+    host_key_id: &[u8; 32],
+    key_state_head: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RECORD_SIG_TAG.len() + 4 * 32);
+    out.extend_from_slice(RECORD_SIG_TAG);
+    out.extend_from_slice(record_digest);
+    out.extend_from_slice(operator.as_bytes());
+    out.extend_from_slice(host_key_id);
+    out.extend_from_slice(key_state_head);
+    out
+}
+
+/// `signer_digest`, SHA-256 of [`signer_preimage`]: the name of one record
+/// signature's statement, which a member's first-seen set keys on.
 #[must_use]
 pub(crate) fn signer_digest(
     record_digest: &[u8; 32],
     operator: &Identifier,
-    host_key: &[u8; 33],
+    host_key_id: &[u8; 32],
     key_state_head: &[u8; 32],
 ) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(RECORD_SIG_TAG);
-    hasher.update(record_digest);
-    hasher.update(operator.as_bytes());
-    hasher.update(host_key);
-    hasher.update(key_state_head);
-    hasher.finalize().into()
+    Sha256::digest(signer_preimage(
+        record_digest,
+        operator,
+        host_key_id,
+        key_state_head,
+    ))
+    .into()
 }
 
-/// Writes the 161 bytes of a `record_sig`.
-const fn record_sig_bytes(
+/// Writes the 4,828 bytes of a `record_sig`.
+fn record_sig_bytes(
     operator: &Identifier,
-    host_key: &[u8; 33],
+    host_key_id: &[u8; 32],
     key_state_head: &[u8; 32],
-    signature: &[u8; SIGNATURE_LEN],
+    signature: &ScpSignature,
 ) -> [u8; RECORD_SIG_LEN] {
     let mut out = [0u8; RECORD_SIG_LEN];
     let (op, rest) = out.split_at_mut(32);
     op.copy_from_slice(operator.as_bytes());
-    let (key, rest) = rest.split_at_mut(33);
-    key.copy_from_slice(host_key);
+    let (key, rest) = rest.split_at_mut(32);
+    key.copy_from_slice(host_key_id);
     let (head, sig) = rest.split_at_mut(32);
     head.copy_from_slice(key_state_head);
-    sig.copy_from_slice(signature);
+    sig.copy_from_slice(signature.as_bytes());
     out
+}
+
+/// Verifies `signature` over the preimage of `signer_digest` under `key`
+/// with the host context string (§9.5), after checking that `key` is the
+/// key `host_key_id` names: the one signature check of every record
+/// signature verifier.
+pub(crate) fn verify_record_signature(
+    key: &CompositePublicKey,
+    record_digest: &[u8; 32],
+    operator: &Identifier,
+    host_key_id: &[u8; 32],
+    key_state_head: &[u8; 32],
+    signature: &ScpSignature,
+) -> Result<(), RecordSigError> {
+    if key.key_id().as_bytes() != host_key_id {
+        return Err(RecordSigError::KeyIdMismatch);
+    }
+    composite::verify(
+        key,
+        &signer_preimage(record_digest, operator, host_key_id, key_state_head),
+        SignatureContext::Host,
+        signature.signature(),
+    )
+    .map_err(RecordSigError::Signature)
 }
 
 /// A record signature a running context made under one of its operators'
@@ -534,30 +584,31 @@ const fn record_sig_bytes(
 ///
 /// ```compile_fail,E0451
 /// use scp_protocol::context::RecordSig;
-/// fn forge(operator: scp_did::Identifier) -> RecordSig {
+/// fn forge(operator: scp_did::Identifier, signature: scp_crypto::signature_field::ScpSignature) -> RecordSig {
 ///     RecordSig {
 ///         operator,
-///         host_key: [2; 33],
+///         host_key_id: [2; 32],
 ///         key_state_head: [0; 32],
 ///         record_digest: [0; 32],
-///         signature: [0; 64],
+///         signature,
 ///     }
 /// }
 /// ```
 ///
 /// ```
+/// use scp_crypto::signature_field::ScpSignature;
 /// use scp_protocol::context::{RecordSig, RecordSigRequest};
-/// fn produce(request: RecordSigRequest, signature: [u8; 64]) -> Option<RecordSig> {
+/// fn produce(request: RecordSigRequest, signature: ScpSignature) -> Option<RecordSig> {
 ///     request.signed(signature).ok()
 /// }
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordSig {
     operator: Identifier,
-    host_key: [u8; 33],
+    host_key_id: [u8; 32],
     key_state_head: [u8; 32],
     record_digest: [u8; 32],
-    signature: [u8; SIGNATURE_LEN],
+    signature: ScpSignature,
 }
 
 impl RecordSig {
@@ -573,10 +624,10 @@ impl RecordSig {
         &self.operator
     }
 
-    /// The host key that signed.
+    /// The `key_id` of the host key that signed.
     #[must_use]
-    pub const fn host_key(&self) -> &[u8; 33] {
-        &self.host_key
+    pub const fn host_key_id(&self) -> &[u8; 32] {
+        &self.host_key_id
     }
 
     /// The key-state head of the operator's log that lists the host key.
@@ -585,18 +636,18 @@ impl RecordSig {
         &self.key_state_head
     }
 
-    /// The signature over `signer_digest`.
+    /// The signature over the preimage of `signer_digest`.
     #[must_use]
-    pub const fn signature(&self) -> &[u8; SIGNATURE_LEN] {
+    pub const fn signature(&self) -> &ScpSignature {
         &self.signature
     }
 
-    /// The 161 bytes of the `record_sig`.
+    /// The 4,828 bytes of the `record_sig`.
     #[must_use]
-    pub const fn encode(&self) -> [u8; RECORD_SIG_LEN] {
+    pub fn encode(&self) -> [u8; RECORD_SIG_LEN] {
         record_sig_bytes(
             &self.operator,
-            &self.host_key,
+            &self.host_key_id,
             &self.key_state_head,
             &self.signature,
         )
@@ -617,25 +668,24 @@ pub enum SigningAssignment<'a> {
 
 #[cfg(test)]
 impl RecordSig {
-    /// A record signature under `host` over `record`, signed in RFC 6979
-    /// form, for known-answer tests whose `key_state_head` is a spec 25
-    /// fixture digest that no resolved key state holds, so no
-    /// [`RecordSigRequest`] can be made for it.
+    /// A record signature under `host` over `record`, for tests whose
+    /// `key_state_head` is a fixture digest that no resolved key state
+    /// holds, so no [`RecordSigRequest`] can be made for it.
     pub(crate) fn sign_for_testing(
         record: &dyn SignedRecord,
         operator: Identifier,
-        host: &scp_crypto::p256::P256SecretKey,
+        host: &scp_crypto::composite::CompositeSigningKey,
         key_state_head: [u8; 32],
-    ) -> Result<Self, P256Error> {
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let record_digest = record.record_digest();
-        let host_key = host.public_key().to_compressed();
-        let signature = scp_crypto::p256::sign_prehash_rfc6979(
-            host,
-            &signer_digest(&record_digest, &operator, &host_key, &key_state_head),
-        )?;
+        let host_key_id = *host.public_key().key_id().as_bytes();
+        let signature = ScpSignature::from_composite(&host.sign(
+            &signer_preimage(&record_digest, &operator, &host_key_id, &key_state_head),
+            SignatureContext::Host,
+        )?)?;
         Ok(Self {
             operator,
-            host_key,
+            host_key_id,
             key_state_head,
             record_digest,
             signature,
@@ -712,17 +762,18 @@ pub enum RecordSigRequestError {
 /// The signing host key is the one that operator's assignment names: the
 /// assignment in force at the record's position, or for a record that
 /// carries its signers' assignments the operator's current assignment the
-/// record carries. The host runtime that holds the host key signs [`Self::digest`] and
-/// hands the signature to [`Self::signed`]. The request is neither `Clone`
-/// nor `Copy`, so each signature comes from one request.
+/// record carries. The host runtime that holds the host key signs
+/// [`Self::signed_preimage`] under [`SignatureContext::Host`] and hands the
+/// signature to [`Self::signed`]. The request is neither `Clone` nor
+/// `Copy`, so each signature comes from one request.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RecordSigRequest {
     operator: Identifier,
-    host_key: [u8; 33],
-    host_wrap_key: [u8; 33],
+    host_key_id: [u8; 32],
+    host_wrap_key_id: [u8; 32],
     key_state_head: [u8; 32],
     record_digest: [u8; 32],
-    key: P256PublicKey,
+    key: CompositePublicKey,
 }
 
 impl RecordSigRequest {
@@ -795,12 +846,12 @@ impl RecordSigRequest {
             .map_err(|_| RecordSigRequestError::Stale(StaleCause::KeyStateNotFresh))?;
         // `current_host` fails on another identity, which `void_cause`
         // excluded, and on a host key not `Current` in a host role.
-        let entry = current_host(&fresh, &held.operator, &held.host_key)
+        let entry = current_host(&fresh, &held.operator, &held.host_key_id)
             .map_err(|_| RecordSigRequestError::Stale(StaleCause::HostKeyNotCurrent))?;
         Ok(Self {
             operator: held.operator,
-            host_key: entry.host_key,
-            host_wrap_key: *held.host_wrap_key.as_bytes(),
+            host_key_id: entry.host_key_id,
+            host_wrap_key_id: held.host_wrap_key_id,
             key_state_head: operator_state.head_digest(),
             record_digest: record.record_digest(),
             key: entry.key,
@@ -813,16 +864,17 @@ impl RecordSigRequest {
         &self.operator
     }
 
-    /// The host key that must sign.
+    /// The `key_id` of the host key that must sign.
     #[must_use]
-    pub const fn host_key(&self) -> &[u8; 33] {
-        &self.host_key
+    pub const fn host_key_id(&self) -> &[u8; 32] {
+        &self.host_key_id
     }
 
-    /// The host wrapping key listed beside the host key.
+    /// The `wrapping_key_id` of the host wrapping key listed beside the
+    /// host key.
     #[must_use]
-    pub const fn host_wrap_key(&self) -> &[u8; 33] {
-        &self.host_wrap_key
+    pub const fn host_wrap_key_id(&self) -> &[u8; 32] {
+        &self.host_wrap_key_id
     }
 
     /// The operator's key-state head the signature names.
@@ -831,31 +883,38 @@ impl RecordSigRequest {
         &self.key_state_head
     }
 
-    /// `signer_digest`: the bytes the host key signs, and the bytes
+    /// The preimage of `signer_digest`: the bytes the host key signs under
+    /// [`SignatureContext::Host`], and the bytes
     /// [`ReceivedRecordSig::verify_log_anchored`] verifies.
     #[must_use]
-    pub fn digest(&self) -> [u8; 32] {
-        signer_digest(
+    pub fn signed_preimage(&self) -> Vec<u8> {
+        signer_preimage(
             &self.record_digest,
             &self.operator,
-            &self.host_key,
+            &self.host_key_id,
             &self.key_state_head,
         )
     }
 
     /// The record signature, when `signature` verifies over
-    /// [`Self::digest`] under the host key in low-S form, as
-    /// [`ReceivedRecordSig::verify_log_anchored`] verifies it.
+    /// [`Self::signed_preimage`] under the host key with the host context
+    /// string, as [`ReceivedRecordSig::verify_log_anchored`] verifies it.
     ///
     /// # Errors
     ///
     /// [`RecordSigError::Signature`] when it does not.
-    pub fn signed(self, signature: [u8; SIGNATURE_LEN]) -> Result<RecordSig, RecordSigError> {
-        verify_prehash_strict(&self.key, &self.digest(), &signature)
-            .map_err(RecordSigError::Signature)?;
+    pub fn signed(self, signature: ScpSignature) -> Result<RecordSig, RecordSigError> {
+        verify_record_signature(
+            &self.key,
+            &self.record_digest,
+            &self.operator,
+            &self.host_key_id,
+            &self.key_state_head,
+            &signature,
+        )?;
         Ok(RecordSig {
             operator: self.operator,
-            host_key: self.host_key,
+            host_key_id: self.host_key_id,
             key_state_head: self.key_state_head,
             record_digest: self.record_digest,
             signature,
@@ -950,7 +1009,7 @@ pub(crate) fn push_carried_record_sig(
         return Err(CarriedRecordSigError::Push(PushRecordSigError::OtherRecord));
     }
     if !carried.iter().any(|assignment| {
-        assignment.operator == sig.operator && assignment.host_key == sig.host_key
+        assignment.operator == sig.operator && assignment.host_key_id == sig.host_key_id
     }) {
         return Err(CarriedRecordSigError::NotCarried);
     }
@@ -1038,27 +1097,31 @@ pub enum RecordSigError {
     /// that head is not on the operator's chain.
     #[error("host key: {0}")]
     Key(AnchoredKeyError),
-    /// The signature does not verify, or is in high-S form.
+    /// The signature does not verify under the composite rules of §9.5.
     #[error("record signature: {0}")]
-    Signature(P256Error),
-    /// `host_key` is no P-256 point.
-    #[error("the host key is not a P-256 point")]
-    NotAPoint,
+    Signature(CompositeError),
+    /// The signature field breaks a rule of §9.5 "The signature field".
+    #[error("record signature field: {0}")]
+    SignatureField(SignatureFieldError),
+    /// The key handed to the verifier has another `key_id` than the
+    /// signature's `host_key_id`.
+    #[error("the key's key_id is not the signature's host_key_id")]
+    KeyIdMismatch,
 }
 
 /// A record signature read from bytes. Its fields are public because every
 /// value of them is well formed; [`Self::verify_log_anchored`] decides
 /// whether it counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceivedRecordSig {
     /// The operator whose host key signed.
     pub operator: Identifier,
-    /// The host key that signed.
-    pub host_key: [u8; 33],
+    /// The `key_id` of the host key that signed.
+    pub host_key_id: [u8; 32],
     /// The key-state head of the operator's log that lists the host key.
     pub key_state_head: [u8; 32],
-    /// The signature over `signer_digest`.
-    pub signature: [u8; SIGNATURE_LEN],
+    /// The signature over the preimage of `signer_digest`.
+    pub signature: ScpSignature,
 }
 
 /// Whether the operator's log marks a counted signature's host key
@@ -1079,7 +1142,7 @@ pub enum HostKeyStanding {
 
 /// A record signature that verified as log-anchored evidence over one
 /// record, with its host key's standing, which every caller matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CountedRecordSig {
     sig: ReceivedRecordSig,
     standing: HostKeyStanding,
@@ -1130,91 +1193,94 @@ impl CountedRecordSig {
         signer_digest(
             &self.record_digest,
             &self.sig.operator,
-            &self.sig.host_key,
+            &self.sig.host_key_id,
             &self.sig.key_state_head,
         )
     }
 }
 
 impl ReceivedRecordSig {
-    /// Reads a record signature from its 161 bytes.
+    /// Reads a record signature from its 4,828 bytes.
     ///
     /// # Errors
     ///
-    /// [`RecordSigError::NotAPoint`] when `host_key` is no P-256 point.
+    /// [`RecordSigError::SignatureField`] when the signature field breaks a
+    /// rule of §9.5 "The signature field".
     pub fn decode(bytes: &[u8; RECORD_SIG_LEN]) -> Result<Self, RecordSigError> {
         let (operator_bytes, rest) = bytes.split_at(32);
-        let (host_key_bytes, rest) = rest.split_at(33);
+        let (key_id_bytes, rest) = rest.split_at(32);
         let (head_bytes, signature_bytes) = rest.split_at(32);
-        let (mut operator, mut host_key, mut key_state_head, mut signature) =
-            ([0u8; 32], [0u8; 33], [0u8; 32], [0u8; SIGNATURE_LEN]);
+        let (mut operator, mut host_key_id, mut key_state_head) = ([0u8; 32], [0u8; 32], [0u8; 32]);
         operator.copy_from_slice(operator_bytes);
-        host_key.copy_from_slice(host_key_bytes);
+        host_key_id.copy_from_slice(key_id_bytes);
         key_state_head.copy_from_slice(head_bytes);
-        signature.copy_from_slice(signature_bytes);
-        P256PublicKey::from_sec1(&host_key).map_err(|_| RecordSigError::NotAPoint)?;
+        let signature =
+            ScpSignature::decode(signature_bytes).map_err(RecordSigError::SignatureField)?;
         Ok(Self {
             operator: Identifier::from_bytes(operator),
-            host_key,
+            host_key_id,
             key_state_head,
             signature,
         })
     }
 
-    /// The 161 bytes of the `record_sig`.
+    /// The 4,828 bytes of the `record_sig`.
     #[must_use]
-    pub const fn encode(&self) -> [u8; RECORD_SIG_LEN] {
+    pub fn encode(&self) -> [u8; RECORD_SIG_LEN] {
         record_sig_bytes(
             &self.operator,
-            &self.host_key,
+            &self.host_key_id,
             &self.key_state_head,
             &self.signature,
         )
     }
 
-    /// Verifies the signature over `signer_digest` of `record`'s
-    /// `record_digest` under the host key the signature names, in low-S
-    /// form.
+    /// Verifies the signature over the preimage of `signer_digest` of
+    /// `record`'s `record_digest` under `key`, which must be the key
+    /// `host_key_id` names.
     ///
     /// The check is for availability only (`09-security-model.md` §9.6.3
-    /// "What a node keeps"): a node runs it before it keeps a record, and no
-    /// reader's acceptance reads it, because it reads no key-event log and
-    /// so says nothing about whether the host key is its operator's.
+    /// "What a node keeps"; `05-contexts.md` §5.16.5 "Address record"): a
+    /// node runs it before it keeps a record, with `key` taken from the
+    /// operator's chain it retains, and no reader's acceptance reads it,
+    /// because it says nothing about whether the key is `Current` in its
+    /// operator's host role.
     ///
     /// # Errors
     ///
-    /// [`RecordSigError::NotAPoint`] when `host_key` is no P-256 point, and
-    /// [`RecordSigError::Signature`] when the signature does not verify.
-    pub fn verify_own_key(&self, record: &dyn SignedRecord) -> Result<(), RecordSigError> {
-        let key =
-            P256PublicKey::from_sec1(&self.host_key).map_err(|_| RecordSigError::NotAPoint)?;
-        verify_prehash_strict(
-            &key,
-            &signer_digest(
-                &record.record_digest(),
-                &self.operator,
-                &self.host_key,
-                &self.key_state_head,
-            ),
+    /// [`RecordSigError::KeyIdMismatch`] when `key`'s `key_id` is not
+    /// `host_key_id`, checked first, and [`RecordSigError::Signature`] when
+    /// the signature does not verify.
+    pub fn verify_under_key(
+        &self,
+        record: &dyn SignedRecord,
+        key: &CompositePublicKey,
+    ) -> Result<(), RecordSigError> {
+        verify_record_signature(
+            key,
+            &record.record_digest(),
+            &self.operator,
+            &self.host_key_id,
+            &self.key_state_head,
             &self.signature,
         )
-        .map_err(RecordSigError::Signature)
     }
 
     /// Verifies the signature over `record`'s `record_digest` as log-anchored
-    /// evidence
-    /// (`09-security-model.md` §9.7.1): the host key is `Current` in a host
-    /// role of the operator's key state at `key_state_head`, and the
-    /// signature verifies over `signer_digest` in low-S form. A later
-    /// rotation or retirement of the host key leaves it counted; a
-    /// `Compromised` mark anywhere on the chain is named in
+    /// evidence (`09-security-model.md` §9.7.1): the operator's key state at
+    /// `key_state_head` lists `host_key_id` `Current` in a `Host` role, the
+    /// key that entry installs has that `key_id`, and the composite signature
+    /// verifies over the preimage of `signer_digest` under the host context
+    /// string. A later rotation or retirement of the host key leaves it
+    /// counted; a `Compromised` mark anywhere on the chain is named in
     /// [`CountedRecordSig::standing`].
     ///
     /// # Errors
     ///
     /// [`RecordSigError::OperatorMismatch`] when `operator_state` is another
-    /// identity's, before any key read; [`RecordSigError::Key`]; and
-    /// [`RecordSigError::Signature`].
+    /// identity's, before any key read; [`RecordSigError::Key`] when the key
+    /// state lists `host_key_id` in no `Current` `Host` entry there;
+    /// [`RecordSigError::KeyIdMismatch`]; and [`RecordSigError::Signature`].
     pub fn verify_log_anchored(
         &self,
         record: &dyn SignedRecord,
@@ -1227,7 +1293,12 @@ impl ReceivedRecordSig {
         }
         let (entry, standing) = match FreshState::check(operator_state, now)
             .and_then(|fresh| {
-                host_entry_at(&fresh, &self.operator, &self.key_state_head, &self.host_key)
+                host_entry_at(
+                    &fresh,
+                    &self.operator,
+                    &self.key_state_head,
+                    &self.host_key_id,
+                )
             })
             .map_err(RecordSigError::Key)?
         {
@@ -1236,19 +1307,16 @@ impl ReceivedRecordSig {
                 (entry, HostKeyStanding::Compromised { from })
             }
         };
-        verify_prehash_strict(
+        verify_record_signature(
             &entry.key,
-            &signer_digest(
-                &record_digest,
-                &self.operator,
-                &self.host_key,
-                &self.key_state_head,
-            ),
+            &record_digest,
+            &self.operator,
+            &self.host_key_id,
+            &self.key_state_head,
             &self.signature,
-        )
-        .map_err(RecordSigError::Signature)?;
+        )?;
         Ok(CountedRecordSig {
-            sig: *self,
+            sig: self.clone(),
             standing,
             record_digest,
             genesis_hash: *record.genesis_hash(),
