@@ -252,7 +252,7 @@ def run_script(server: GitHub, root: pathlib.Path, *arguments: str, ref: str = "
 
 
 # What `restore --background` tells ./.github/actions/rust-toolchain.
-STARTED = "TOOLCHAIN_RESTORE_STARTED=true\n"
+STARTED = "TOOLCHAIN_RESTORE_STARTED=rust-toolchain.toml\n"
 EMPTY_MAP = {"main": {}, "pull request": {}}
 
 
@@ -653,7 +653,7 @@ class CompleteArchive(unittest.TestCase):
 
     def edited_library(self) -> list[bool]:
         """Whether each compiled library of `app` holds the text only the edit has."""
-        return [b"edited text" in path.read_bytes() for path in (self.checkout / "target").rglob("libapp-*.rlib")]
+        return [b"edited text" in path.read_bytes() for path in (self.checkout / "target").rglob("libapp-*.rmeta")]
 
     def test_an_absent_snapshot_is_not_complete(self):
         self.script("restore", "--background", "--name", "test-app", "--artifacts", "{}")
@@ -784,6 +784,18 @@ class Toolchain(unittest.TestCase):
                 self.assertIn("no archive named toolchain-1.2.3-Linux-X64", self.restore(artifacts))
                 self.assertFalse(self.home.exists())
 
+    def test_a_job_on_another_toolchain_waits_for_that_ones_archive(self):
+        (self.base / "nightly.toml").write_text('[toolchain]\nchannel = "nightly-2000-01-01"\n')
+        artifacts = '{"main": {"toolchain-1.2.3-Linux-X64": 5}}'
+        run_script(
+            self.server,
+            self.base,
+            *("restore", "--background", "--name", "leg", "--artifacts", artifacts, "--toolchain-file", "nightly.toml"),
+        )
+        finished = run_script(self.server, self.base, "finish-toolchain").stdout
+        self.assertIn("no archive named toolchain-nightly-2000-01-01-Linux-X64", finished)
+        self.assertIn("TOOLCHAIN_RESTORE_STARTED=nightly.toml\n", self.variables.read_text())
+
     def test_a_cut_archive_leaves_no_toolchain(self):
         whole = self.archive.read_bytes()
         self.archive.write_bytes(whole[: len(whole) // 2])
@@ -838,6 +850,23 @@ class Workflows(unittest.TestCase):
         for row in self.rows:
             with self.subTest(name=row["name"]):
                 self.assertEqual(found[row["name"]], (row["os"], [row["group"]] if row["group"] else []))
+
+    def test_every_leg_compiles_on_the_toolchain_its_snapshot_does(self):
+        def pinned_by(steps, action="./.github/actions/rust-toolchain"):
+            return next(step for step in steps if step.get("uses") == action).get("with", {}).get("toolchain-file")
+
+        found = {}
+        for job_id, job in self.ci["jobs"].items():
+            if any(step.get("uses") == snapshot.ACTION for step in job.get("steps", ())):
+                found[job_id] = pinned_by(job["steps"])
+                with self.subTest(job=job_id):
+                    self.assertEqual(found[job_id], pinned_by(job["steps"], snapshot.ACTION))
+        expression = pinned_by(self.writer["jobs"]["snapshot"]["steps"])
+        self.assertEqual(expression, "${{ matrix.toolchain-file || 'rust-toolchain.toml' }}")
+        for row in self.writer["jobs"]["snapshot"]["strategy"]["matrix"]["include"]:
+            with self.subTest(name=row["name"]):
+                job_id = snapshot.leg_commands(CI, row["name"]).job
+                self.assertEqual(row.get("toolchain-file"), found[job_id])
 
     def test_a_background_restore_comes_before_the_fetch_and_any_other_after(self):
         for job_id, job in self.ci["jobs"].items():

@@ -127,7 +127,7 @@ run_install() {
         printf '%s\n' "$toolchain_body" > "$CHECKOUT/rust-toolchain.toml"
     fi
     OUT=$(cd "$CHECKOUT" && env -u RUSTUP_TOOLCHAIN RUSTUP_AUTO_INSTALL=0 PATH="$STUB_BIN:$PATH" STUB_STATE="$STATE" RUNNER_TEMP="$STATE" "$@" \
-        bash "$INSTALL" rust-toolchain.toml "$components" "$targets" 2>&1)
+        bash "$INSTALL" rust-toolchain.toml "$components" "$targets" ${DIRECTORY+"$DIRECTORY"} 2>&1)
     RC=$?
 }
 
@@ -151,6 +151,10 @@ override_call=$(command grep -m1 '^override set ' "$STATE/calls")
 want_override="override set 1.98.0 --path $(cd "$CHECKOUT" && pwd -P)"
 [[ $override_call == "$want_override" ]]
 report "the override is set on the toolchain file's own directory" $? "called: '$override_call', wanted: '$want_override'"
+mkdir "$TMP_PARENT/other"
+DIRECTORY=$TMP_PARENT/other run_install "$PIN" "" ""
+[[ $(command grep -m1 '^override set ' "$STATE/calls") == "override set 1.98.0 --path $(cd "$TMP_PARENT/other" && pwd -P)" ]]
+report "a named directory gets the override instead" $? "calls: $(tr '\n' ';' < "$STATE/calls")"
 [[ ! -f $STATE/sleeps ]]
 report "a first attempt that succeeds waits for nothing" $? "slept: $(cat "$STATE/sleeps" 2>/dev/null | tr '\n' ' ')"
 

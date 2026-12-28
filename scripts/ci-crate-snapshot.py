@@ -884,9 +884,9 @@ def restore(root: Path, artifacts: str, name: str) -> bool:
     return bool(complete)
 
 
-def toolchain_name(root: Path) -> str:
-    """The archive of the toolchain rust-toolchain.toml pins, for this runner's system."""
-    pin = tomllib.loads((root / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+def toolchain_name(root: Path, pinned_by: str) -> str:
+    """The archive of the toolchain the file `pinned_by` names, for this runner's system."""
+    pin = tomllib.loads((root / pinned_by).read_text(encoding="utf-8"))["toolchain"]["channel"]
     return f"toolchain-{pin}-{os.environ['RUNNER_OS']}-{os.environ['RUNNER_ARCH']}"
 
 
@@ -901,7 +901,7 @@ def save_toolchain(root: Path, archive: Path) -> int:
     return 0
 
 
-def restore_toolchain(root: Path, artifacts: str) -> None:
+def restore_toolchain(root: Path, artifacts: str, pinned_by: str) -> None:
     """Put main's archive of the pinned toolchain where rustup looks for it.
 
     rustup installs whatever is missing afterwards, so any failure here costs only time. The
@@ -909,9 +909,10 @@ def restore_toolchain(root: Path, artifacts: str) -> None:
     """
     started = time.monotonic()
     try:
-        artifact = json.loads(artifacts or "{}").get(MAIN, {}).get(toolchain_name(root))
+        name = toolchain_name(root, pinned_by)
+        artifact = json.loads(artifacts or "{}").get(MAIN, {}).get(name)
         if artifact is None:
-            print(f"no archive named {toolchain_name(root)} exists")
+            print(f"no archive named {name} exists")
             return
         home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup")
         (home / "toolchains").mkdir(parents=True, exist_ok=True)
@@ -955,12 +956,15 @@ def detach(log: Path, *arguments: str) -> None:
     log.with_suffix(".pid").write_text(str(process.pid))
 
 
-def start(root: Path, artifacts: str, name: str) -> int:
+def start(root: Path, artifacts: str, name: str, pinned_by: str) -> int:
     """Restore the leg's archive and the toolchain in the background, each in its own process."""
     detach(background_log(), "--root", str(root), "restore", "--name", name, "--artifacts", artifacts)
-    detach(background_log("-toolchain"), "--root", str(root), "restore-toolchain", "--artifacts", artifacts)
+    detach(
+        background_log("-toolchain"),
+        *("--root", str(root), "restore-toolchain", "--artifacts", artifacts, "--toolchain-file", pinned_by),
+    )
     with Path(os.environ["GITHUB_ENV"]).open("a") as variables:
-        variables.write("TOOLCHAIN_RESTORE_STARTED=true\n")
+        variables.write(f"TOOLCHAIN_RESTORE_STARTED={pinned_by}\n")
     return 0
 
 
@@ -1027,9 +1031,11 @@ def main() -> int:
     finisher.add_argument("--limit", type=float, default=90, help="seconds to wait for a background restore")
     toolchain_saver = commands.add_parser("save-toolchain")
     toolchain_saver.add_argument("--archive", type=Path, required=True)
-    commands.add_parser("toolchain-name")
+    toolchain_namer = commands.add_parser("toolchain-name")
     toolchain_restorer = commands.add_parser("restore-toolchain")
     toolchain_restorer.add_argument("--artifacts", required=True)
+    for reader in (restorer, toolchain_namer, toolchain_restorer):
+        reader.add_argument("--toolchain-file", default="rust-toolchain.toml", help="names the toolchain")
     # rustup's own install takes about 10 s, so a slower restore is not worth waiting for.
     toolchain_finisher = commands.add_parser("finish-toolchain")
     toolchain_finisher.add_argument("--limit", type=float, default=15)
@@ -1037,10 +1043,10 @@ def main() -> int:
     if args.command == "save-toolchain":
         return save_toolchain(args.root, args.archive)
     if args.command == "toolchain-name":
-        print(toolchain_name(args.root))
+        print(toolchain_name(args.root, args.toolchain_file))
         return 0
     if args.command == "restore-toolchain":
-        restore_toolchain(args.root, args.artifacts)
+        restore_toolchain(args.root, args.artifacts, args.toolchain_file)
         print(TOOLCHAIN_ENDED)
         return 0
     if args.command == "finish-toolchain":
@@ -1049,7 +1055,7 @@ def main() -> int:
         return save(args.root, args.workflow, args.name, args.archive, args.tree, ours_only=args.ours_only)
     if args.command == "restore":
         if args.background:
-            return start(args.root, args.artifacts, args.name)
+            return start(args.root, args.artifacts, args.name, args.toolchain_file)
         print(f"{RESTORED}{restore(args.root, args.artifacts, args.name)}")
         return 0
     if args.command == "finish":

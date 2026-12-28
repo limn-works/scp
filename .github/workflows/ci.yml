@@ -501,6 +501,8 @@ jobs:
               # The pyo3, napi and uniffi production jobs run this script on their
               # builds, so a change to it must trigger them.
               - 'scripts/check-build-script-rerun.py'
+              # The nightly job rust-test compiles on.
+              - '.github/ci-nightly/**'
               # Nextest reads its `default-filter` out of this file, which decides
               # which tests every `cargo nextest run` in rust-test runs.
               - '.config/nextest.toml'
@@ -2295,7 +2297,14 @@ jobs:
         with:
           background: "true"
           artifacts: ${{ needs.crate-snapshots.outputs.found }}
+          toolchain-file: .github/ci-nightly/rust-toolchain.toml
+      # A dated nightly, which compiles scp-runtime and its tests in 74 s where the shipping
+      # compiler takes 92. toolchain-parity.yml runs every leg of this job on both and fails
+      # when a test's result differs, and release.yml requires it.
       - uses: ./.github/actions/rust-toolchain
+        with:
+          toolchain-file: .github/ci-nightly/rust-toolchain.toml
+          directory: .
       - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
         with:
@@ -2535,8 +2544,8 @@ jobs:
   #
   # The other two groups later split in two for the same reason: their feature sets share
   # no compiled SCP crate, and one leg spent 215 s and the other 229 s on them in a row.
-  # `node-quic` runs the quic set, `node-http3` the http3 sets, `node-relay` both binaries'
-  # `cloud-blobs` sets and `platform` the scp-platform runs. The scp-testing commands
+  # `node-quic` runs the quic set, `node-http3` the http3 sets, `node-cloud` and
+  # `relay-cloud` one binary's `cloud-blobs` set each, and `platform` the scp-platform runs. The scp-testing commands
   # have three groups, because one leg compiled for 61, 42 and 71 s in a row:
   # `testing-sync` the `sync,combined` runs, `testing-sqlite` the `sqlite` runs and
   # `testing-lib` the two library checks.
@@ -2571,7 +2580,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: ["transport-local", "transport-network", "transport-push", "transport-wake", "transport-blob", "node-quic", "node-http3", "node-relay", "platform", "testing-sync", "testing-sqlite", "testing-lib"]
+        group: ["transport-local", "transport-network", "transport-push", "transport-wake", "transport-blob", "node-quic", "node-http3", "node-cloud", "relay-cloud", "platform", "testing-sync", "testing-sqlite", "testing-lib"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -2684,8 +2693,8 @@ jobs:
           # features, which --workspace leaves off. This command runs the
           # `BackendChoice` unit tests with both arms compiled, the only build in
           # which they assert that `postgres` and `s3` parse in either case and
-          # are cloud backends. The node-relay group runs the two binaries'
-          # `cloud-blobs` tests.
+          # are cloud backends. The node-cloud and relay-cloud groups run
+          # the two binaries' `cloud-blobs` tests.
           cargo nextest run --no-tests=fail -p scp-transport --features sqlite-blob,redb-blob,postgres-blob,s3-blob,startup --lib startup::tests
           # The PostgreSQL and S3 blob stores' fail-closed construction tests
           # (persistence spec §17.17.1 SCP-CAPSEL-8001) are `[[test]]` targets
@@ -2757,8 +2766,8 @@ jobs:
           # The HTTP/3 `.well-known/scp` handler's VAPID key and CORS `*` test
           # compiles only under `http3`, so it runs on this exact path alone.
           cargo nextest run --no-tests=fail -p scp-node --features http3,testing --lib -E 'test(=http::tests::http3_well_known_carries_the_key_and_cors_star)'
-      - name: Run the node and relay backend-selection tests
-        if: matrix.group == 'node-relay'
+      - name: Run the node's backend-selection test
+        if: matrix.group == 'node-cloud'
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -2779,6 +2788,12 @@ jobs:
           # `--ephemeral` exits on `postgres` and `s3`. The transport group runs
           # the scp-transport `BackendChoice` unit tests with both arms compiled.
           cargo nextest run --no-tests=fail -p scp-node --features cloud-blobs,testing --test storage_backend_selection
+      - name: Run the relay's backend-selection test
+        if: matrix.group == 'relay-cloud'
+        run: |
+          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          # The node-cloud step above says what this asserts and why it runs apart.
           cargo nextest run --no-tests=fail -p scp-relay --features cloud-blobs --test storage_backend
       - name: Run the scp-platform tests
         if: matrix.group == 'platform'
