@@ -3090,6 +3090,29 @@ fn detector_flags_constant_success_under_an_innocent_name() -> Result<(), String
     Ok(())
 }
 
+/// A blob store whose delete-claim methods answer success without reading
+/// their inputs: each of the three is one finding. Fails if the registry
+/// left any of them unchecked.
+#[test]
+fn detector_flags_constant_delete_claim_answers() -> Result<(), String> {
+    let src = "impl BlobStorage for Lenient {
+        async fn store_claimed(&self, _r: [u8; 32], _b: [u8; 32], _h: Option<[u8; 32]>,
+            _ttl: u32, _blob: Vec<u8>, _claim: [u8; 32]) -> Result<ClaimedStore, StorageError> {
+            Ok(ClaimedStore::Stored(StoredBlob::default()))
+        }
+        async fn redeem_delete_claim(&self, _b: &[u8; 32], _claim: &[u8; 32])
+            -> Result<ClaimRedemption, StorageError> {
+            Ok(ClaimRedemption::Deleted)
+        }
+        async fn delete_claims(&self, _r: &[u8; 32], _b: &[u8; 32])
+            -> Result<Vec<[u8; 32]>, StorageError> {
+            Ok(Vec::new())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 3);
+    Ok(())
+}
+
 #[test]
 fn detector_flags_a_default_payload() -> Result<(), String> {
     let src = "impl Storage for SecureVault {
