@@ -60,7 +60,12 @@ from typing import (
 )
 
 from scp_sdk._extension import EXTENSION_LOAD_FAILED_CODE, mapped_native, native_module
-from scp_sdk.context import Context
+from scp_sdk.context import (
+    Context,
+    validate_content_path,
+    validate_deploy_id,
+    validate_mime_type,
+)
 from scp_sdk.errors import (
     IdentityError,
     ScpError,
@@ -109,6 +114,7 @@ if TYPE_CHECKING:
         ThresholdRequirement,
         TrustEvaluation,
     )
+    from scp_sdk.ucan import InvocationCaveats
 
 logger = logging.getLogger("scp_sdk")
 
@@ -127,15 +133,18 @@ __all__ = [
     "SealedInvitation",
     "SqliteStorage",
     "StorageConfig",
+    "mlkem1024p384_decapsulate",
+    "mlkem1024p384_public_key",
     "p256_pseudonym_point",
     "p256_software_pseudonym_point",
 ]
 
 
-CustodyKeyType = Literal["ed25519", "p256", "hpke-p256", "p256-key-event"]
+CustodyKeyType = Literal["ed25519", "p256", "hpke-p256", "p256-key-event", "hpke-mlkem1024-p384"]
 """The type of a custody key: Ed25519, ``"p256"`` (ECDSA P-256 signing),
-``"hpke-p256"`` (P-256 ECDH for HPKE) or ``"p256-key-event"`` (ECDSA P-256
-that signs only key-event-log changes and custody probes, spec §9.7.4.1)."""
+``"hpke-p256"`` (P-256 ECDH for HPKE), ``"p256-key-event"`` (ECDSA P-256
+that signs only key-event-log changes and custody probes, spec §9.7.4.1) or
+``"hpke-mlkem1024-p384"`` (the MLKEM1024-P384 HPKE KEM, ADR-073 decision 7)."""
 
 CustodyKeyRole = Literal["identity", "operational"]
 """The role a custody key was minted in: ``"identity"`` (the only source a
@@ -238,8 +247,9 @@ class KeyCustodyProvider(Protocol):
 
         ``public_key`` is 32
         bytes for Ed25519, the 33-byte compressed SEC1 point for
-        ``"p256"`` and ``"p256-key-event"``, and the 65-byte uncompressed
-        SEC1 point for ``"hpke-p256"``. The bridge rejects a length that does
+        ``"p256"`` and ``"p256-key-event"``, the 65-byte uncompressed
+        SEC1 point for ``"hpke-p256"``, and the 1,665-byte KEM encoding for
+        ``"hpke-mlkem1024-p384"``. The bridge rejects a length that does
         not match the stated type. A provider that holds no
         key for ``key_id`` raises :class:`~scp_sdk.errors.KeyNotFoundError`
         (or any exception whose ``code`` is ``"SCP-CRYPTO-4006"``), which
@@ -270,6 +280,20 @@ class KeyCustodyProvider(Protocol):
         Only an ``"hpke-p256"`` key agrees. It receives the 65-byte
         uncompressed SEC1 peer point, already validated on the curve, and
         returns the ECDH x-coordinate.
+        """
+        ...
+
+    def decapsulate(self, key_id: str, enc: bytes) -> bytes:
+        """Return the 32-byte KEM shared secret of ``enc`` (ADR-073 decision 7).
+
+        Only an ``"hpke-mlkem1024-p384"`` key decapsulates. It receives the
+        1,665-byte ``enc`` whose P-384 part the bridge already validated. No
+        platform key store runs this KEM, so an implementation stores the
+        key's 32-byte seed under its platform store and answers through
+        :func:`mlkem1024p384_public_key` and :func:`mlkem1024p384_decapsulate`
+        (``17-persistence-and-storage.md`` §17.8). A provider that cannot
+        hold the key raises; the bridge reports the custody error
+        ``SCP-CRYPTO-4060``.
         """
         ...
 
@@ -504,6 +528,42 @@ def p256_software_pseudonym_point(
         return fn(ikm, context_id, epoch)
     except OverflowError:
         raise
+    except Exception as exc:
+        raise _coded_bridge_error(exc) from _bridge_cause(exc)
+
+
+def mlkem1024p384_public_key(seed: bytes | bytearray) -> bytes:
+    """Return the 1,665-byte MLKEM1024-P384 public key of a 32-byte HPKE key ``seed``.
+
+    For a custody provider's :meth:`KeyCustodyProvider.get_public_key` on an
+    ``"hpke-mlkem1024-p384"`` key (ADR-073 decision 7). A host that must wipe
+    ``seed`` passes it as a ``bytearray`` and clears it after the call.
+
+    Raises:
+        ValidationError: ``SCP-VALID-7005`` when ``seed`` is not 32 bytes.
+    """
+    fn = _native_mod().mlkem1024p384_public_key
+    try:
+        return fn(seed)
+    except Exception as exc:
+        raise _coded_bridge_error(exc) from _bridge_cause(exc)
+
+
+def mlkem1024p384_decapsulate(seed: bytes | bytearray, enc: bytes) -> bytes:
+    """Return the 32-byte KEM shared secret of ``enc`` under a 32-byte HPKE key ``seed``.
+
+    For a custody provider's :meth:`KeyCustodyProvider.decapsulate`
+    (ADR-073 decision 7). A host that must wipe ``seed`` passes it as a
+    ``bytearray`` and clears it after the call.
+
+    Raises:
+        CryptoError: ``SCP-CRYPTO-4076`` when ``enc`` is not 1,665 bytes or
+            its P-384 part is not a point (checked before ``seed`` is read).
+        ValidationError: ``SCP-VALID-7005`` when ``seed`` is not 32 bytes.
+    """
+    fn = _native_mod().mlkem1024p384_decapsulate
+    try:
+        return fn(seed, enc)
     except Exception as exc:
         raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
@@ -2069,14 +2129,22 @@ class SCP:
         delegatee_did: str,
         parent_token: str,
         capabilities: list[str],
+        caveats: InvocationCaveats | None = None,
     ) -> Any:
         """Delegate to ``_scp_core.SCP.ucan_delegate`` (returns :class:`UcanToken`).
 
-        Raises :class:`~scp_sdk.errors.ContextError` carrying ``SCP-CTX-2023`` when
-        the context is not active.
-        """
-        from scp_sdk.ucan import UcanToken
+        ``caveats`` is the child's invocation-caveats overlay (spec 07 §7.3.8,
+        "Caller-supplied caveats at mint"): each field it sets replaces the
+        parent's value and must narrow it, each field it leaves ``None``
+        inherits the parent's value; the delegation is the narrow step.
 
+        Raises :class:`~scp_sdk.errors.ContextError` carrying ``SCP-CTX-2023`` when
+        the context is not active, and an error carrying ``SCP-OUTLET-6114`` when
+        the caveats break a mint limit.
+        """
+        from scp_sdk.ucan import UcanToken, _caveats_to_bridge
+
+        bridge_caveats = _caveats_to_bridge(caveats)
         try:
             raw = await asyncio.to_thread(
                 self._native.ucan_delegate,
@@ -2085,6 +2153,7 @@ class SCP:
                 delegatee_did,
                 parent_token,
                 capabilities,
+                bridge_caveats,
             )
         except Exception as exc:
             raise _coded_bridge_error(exc) from _bridge_cause(exc)
@@ -2096,17 +2165,28 @@ class SCP:
         member_did: str,
         capabilities: list[str],
         proofs: list[str] | None = None,
+        caveats: InvocationCaveats | None = None,
     ) -> Any:
         """Delegate to ``_scp_core.SCP.ucan_mint`` (returns :class:`UcanToken`).
 
-        Raises :class:`~scp_sdk.errors.ContextError` carrying ``SCP-CTX-2023`` when
-        the context is not active.
-        """
-        from scp_sdk.ucan import UcanToken
+        ``caveats`` is the invocation-caveat set the root token signs into its
+        ``nb`` (spec 07 §7.3.8, "Caller-supplied caveats at mint").
 
+        Raises :class:`~scp_sdk.errors.ContextError` carrying ``SCP-CTX-2023`` when
+        the context is not active, and an error carrying ``SCP-OUTLET-6114`` when
+        the caveats break a mint limit.
+        """
+        from scp_sdk.ucan import UcanToken, _caveats_to_bridge
+
+        bridge_caveats = _caveats_to_bridge(caveats)
         try:
             raw = await asyncio.to_thread(
-                self._native.ucan_mint, context_id, member_did, capabilities, proofs
+                self._native.ucan_mint,
+                context_id,
+                member_did,
+                capabilities,
+                proofs,
+                bridge_caveats,
             )
         except Exception as exc:
             raise _coded_bridge_error(exc) from _bridge_cause(exc)
@@ -2302,7 +2382,17 @@ class SCP:
         body: bytes,
         deploy_id: str | None = None,
     ) -> Any:
-        """Delegate to ``_scp_core.SCP.broadcast_publish_asset``."""
+        """Validate the asset, then delegate to ``_scp_core.SCP.broadcast_publish_asset``.
+
+        Raises:
+            ValidationError: With ``SCP-VALID-7500``, ``SCP-VALID-7501`` or
+                ``SCP-VALID-7502`` before any bridge call when ``path``,
+                ``content_type`` or ``deploy_id`` is invalid (spec §18.11.9).
+        """
+        validate_content_path(path)
+        validate_mime_type(content_type)
+        if deploy_id is not None:
+            validate_deploy_id(deploy_id)
         native_handle = _unwrap_handle(handle, Context, "broadcast_publish_asset", "handle")
         return await asyncio.to_thread(
             self._native.broadcast_publish_asset,
@@ -2321,7 +2411,22 @@ class SCP:
         assets: list[tuple[str, str, bytes]],
         deploy_id: str | None = None,
     ) -> Any:
-        """Delegate to ``_scp_core.SCP.broadcast_publish_assets``."""
+        """Validate every asset, then delegate to ``_scp_core.SCP.broadcast_publish_assets``.
+
+        ``assets`` holds ``(path, content_type, body)`` tuples.
+
+        Raises:
+            ValidationError: With ``SCP-VALID-7500``, ``SCP-VALID-7501`` or
+                ``SCP-VALID-7502`` before any bridge call when a path, a
+                content type or ``deploy_id`` is invalid (spec §18.11.9).
+        """
+        for asset in assets:
+            # A malformed entry is the bridge's to refuse, with its own code.
+            if isinstance(asset, tuple) and len(asset) == 3:
+                validate_content_path(asset[0])
+                validate_mime_type(asset[1])
+        if deploy_id is not None:
+            validate_deploy_id(deploy_id)
         native_handle = _unwrap_handle(handle, Context, "broadcast_publish_assets", "handle")
         return await asyncio.to_thread(
             self._native.broadcast_publish_assets, native_handle, author_did, assets, deploy_id

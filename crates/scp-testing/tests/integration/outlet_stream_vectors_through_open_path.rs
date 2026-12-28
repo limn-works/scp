@@ -229,7 +229,11 @@ async fn drive_vector(vec: &Vector) -> DrainOutcome {
         economic_policy_snapshot: None,
     };
 
-    let invocation_binding = Some(InvocationCaveatBinding { caveats, ucan_cid });
+    let invocation_binding = Some(InvocationCaveatBinding {
+        caveats,
+        ucan_cid,
+        ancestors: Vec::new(),
+    });
 
     let mut handle = node
         .manager

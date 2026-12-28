@@ -243,6 +243,14 @@ impl KeyCustody for RecordingKeyCustody {
         self.inner.dh_agree(key, peer_public).await
     }
 
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<scp_crypto::mlkem1024p384::KemSharedSecret, PlatformError> {
+        self.inner.decapsulate(key, enc).await
+    }
+
     async fn derive_pseudonym(
         &self,
         key: &KeyHandle,

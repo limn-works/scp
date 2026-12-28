@@ -259,7 +259,7 @@
       "gate": "gate-pq-primitives",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-platform/src/traits.rs",
         "crates/scp-platform/src/file.rs",
@@ -272,15 +272,15 @@
         "crates/scp-client-wasm/src/custody.rs",
         "bindings/typescript-wasm/src/adapters/web-crypto-custody.ts"
       ],
-      "description": "ADR-073 decision 7. `KeyCustody::decapsulate(handle, enc)` returns the KEM's 32-byte shared secret, and `dh_agree` goes. A custody holds an HPKE key as `KeyType::HpkeMlKem1024P384`, a 32-byte seed. `17-persistence-and-storage.md` §17.8 names each platform's store. No platform secure element supports this KEM, so an HPKE key is a software key that the platform store encrypts. A host-callback custody that has no KEM of its own may call one Rust function the bridge exports. File locations and type names are indicators.",
+      "description": "ADR-073 decision 7. `KeyCustody::decapsulate(handle, enc)` returns the KEM's 32-byte shared secret. A custody holds an HPKE key as `KeyType::HpkeMlKem1024P384`, a 32-byte seed. `17-persistence-and-storage.md` §17.8 names each platform's store. No platform secure element supports this KEM, so an HPKE key is a software key that the platform store encrypts. A host-callback custody that has no KEM of its own may call one Rust function the bridge exports. File locations and type names are indicators. A ruling of 2026-12-27 moved two criteria of this story to PQ-007, move every HPKE seal to the new suite and delete the P-256 one: the removal of `dh_agree` and the key file's refusal of type byte `0x04`. Every caller of `dh_agree` opens a P-256 seal that PQ-007 moves, so this story adds `decapsulate` and the MLKEM1024-P384 key type beside `dh_agree` and the P-256 HPKE type, and removes nothing.",
       "acceptanceCriteria": [
-        "`KeyCustody` declares `decapsulate` and not `dh_agree`, and `grep -rn 'dh_agree\\|dhAgree' crates/ bindings/` returns 0",
+        "`KeyCustody` declares `decapsulate`, and every shipped custody, each of the three bridges' host-callback custodies and each of the four SDKs' custody providers implements it and generates and holds `KeyType::HpkeMlKem1024P384`. `dh_agree`, the P-256 HPKE key type and every P-256 seal and open stay as they are until PQ-007 deletes them",
         "Each shipped custody passes one conformance test that seals to a generated key and opens through `decapsulate`",
         "`decapsulate` refuses a signing key's handle with a wrong-key-type error, and an `enc` of a length other than 1,665 bytes with a typed error",
-        "The encrypted key file writes the new type as `0x06` and refuses `0x02` and `0x04` (`17-persistence-and-storage.md` §17.8)",
+        "The encrypted key file writes the new type as `0x06` and reads it back as that type (`17-persistence-and-storage.md` §17.8)",
         "PyO3, napi and UniFFI each expose the callback under the method name their naming rule gives, and a test per bridge drives it through a host fake",
         "The Swift and Kotlin adapters generate, store and use the key on every OS version the SDK supports: a unit test per adapter",
-        "The browser client decapsulates. Every custody the browser client ships holds an HPKE key as the 32-byte `KeyType::HpkeMlKem1024P384` seed under the store that the Browser row of `17-persistence-and-storage.md` §17.8 names, and runs the KEM in the `wasm32-unknown-unknown` build of the suite that criterion 7 of PQ-004, the MLKEM1024-P384 HPKE suite story, requires. The test `browser_custody_decapsulate_opens_seal` seals to a key that custody generated and opens the seal through that custody's `decapsulate`. Indicators: `crates/scp-client-wasm/src/custody.rs` and the `bindings/typescript-wasm` custody adapter `src/adapters/web-crypto-custody.ts`, whose `dhAgree` seam criterion 1's grep also reaches.",
+        "The browser client decapsulates. Every custody the browser client ships holds an HPKE key as the 32-byte `KeyType::HpkeMlKem1024P384` seed under the store that the Browser row of `17-persistence-and-storage.md` §17.8 names, and runs the KEM in the `wasm32-unknown-unknown` build of the suite that criterion 7 of PQ-004, the MLKEM1024-P384 HPKE suite story, requires. The test `browser_custody_decapsulate_opens_seal` seals to a key that custody generated and opens the seal through that custody's `decapsulate`. Indicators: `crates/scp-client-wasm/src/custody.rs` and the `bindings/typescript-wasm` custody adapter `src/adapters/web-crypto-custody.ts` and its `decapsulate` seam beside `dhAgree`.",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
@@ -410,7 +410,7 @@
         "crates/scp-protocol/src/context/record_carrier.rs",
         ".docs/specs/25-test-vectors.md"
       ],
-      "description": "ADR-073 decision 3. The invitation bundle, sender keys, access keys, broadcast keys, the participation seed and the storage key are sealed with HPKE, each under its own `info`. This story moves each seal to the suite PQ-004 builds and deletes the P-256 suite. `storage_key_wrap` becomes a Base mode seal that the leaf operator's host key signs (`05-contexts.md` §5.16.2 item 8), which RCTX-016's first criterion states. File locations and type names are indicators. It also moves each wire field that carries a KEM public key, the sizes the suite fixes, and the vectors that print them, because each such field holds a key that a seal of this story encrypts to.",
+      "description": "ADR-073 decision 3. The invitation bundle, sender keys, access keys, broadcast keys, the participation seed and the storage key are sealed with HPKE, each under its own `info`. This story moves each seal to the suite PQ-004 builds and deletes the P-256 suite. `storage_key_wrap` becomes a Base mode seal that the leaf operator's host key signs (`05-contexts.md` §5.16.2 item 8), which RCTX-016's first criterion states. File locations and type names are indicators. It also moves each wire field that carries a KEM public key, the sizes the suite fixes, and the vectors that print them, because each such field holds a key that a seal of this story encrypts to. A ruling of 2026-12-27 moved here from PQ-005 the deletion of `dh_agree` and the key file's refusal of type byte `0x04`, because the seals this story moves are the last callers of both.",
       "acceptanceCriteria": [
         "Each seal the description names round-trips under MLKEM1024-P384 through `KeyCustody::decapsulate`: one test each",
         "No code under `crates/` or `bindings/` names the P-256 HPKE suite: `grep -rniE 'DHKEM\\(P-256|hpke::p256|HpkeP256' crates/ bindings/` returns 0, and WebPush keeps its own RFC 8291 key agreement. The search terms are indicators.",
@@ -419,6 +419,8 @@
         "The sizes that the suite fixes move in this story's pull request, one test each: `MAX_RECORD_CHUNK_BYTES` is 260,096 bytes (`09-security-model.md` §9.18.11), and a `join_key_seal` is 1,713 bytes and a joiner refuses a seal of any other length (`05-contexts.md` §5.16.7, \"Join-time key\"). PQ-013, which this story waits on, moves the `scp-kel` `Host` key-state entry to a 32-byte `host_key_id` and a 32-byte `host_wrap_key_id`. Indicators: `crates/scp-protocol/src/context/record_carrier.rs`, `context/join_bundle.rs` (`JOIN_KEY_GRANT_LEN`).",
         "`25-test-vectors.md` Vector 109 (an equivocation proof with full signature sets), Vector 118 (address records under Vector 111's assignments) and Vector 120 (founding evidence one byte past one chunk) print values under the sizes of the criterion above, `scripts/gen-test-vectors-p256.py` emits them, `scripts/check-test-vectors-p256.py` checks them, and `test_vectors.rs` asserts them, in this story's pull request.",
         "Each HPKE vector of `25-test-vectors.md` prints values under the new suite, and `test_vectors.rs` asserts them",
+        "After the last seal moves, this story deletes `KeyCustody::dh_agree` from the trait, every custody, bridge, SDK custody provider and caller: `git grep -n 'dh_agree\\|dhAgree' -- crates bindings` prints nothing",
+        "After the last seal moves, this story deletes the P-256 HPKE key type, and the encrypted key file refuses type byte `0x04` (`17-persistence-and-storage.md` §17.8)",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
@@ -657,7 +659,8 @@
         "crates/scp-platform/src/lib.rs",
         "crates/scp-ffi/uniffi/src/lib.rs",
         "crates/scp-protocol/src/service_record.rs",
-        ".docs/specs/25-test-vectors.md"
+        ".docs/specs/25-test-vectors.md",
+        "bindings/typescript-wasm/src/adapters/web-crypto-custody.ts"
       ],
       "description": "`09-security-model.md` §9.7.4.1 \"The seed envelope\" and \"A root member's unlock methods\". The 95-byte envelope, the unlock secret of each method, the two tested methods a root member needs, and the `ScpSeedEnvelopes` entry of the service record. This story declares `PasskeyUnlockProvider` and its fake; SCP-392 implements it on each platform and SCP-393 the FIDO2 token. File locations and type names are indicators.",
       "acceptanceCriteria": [
@@ -671,6 +674,7 @@
         "A next-set custody seals an SLH-DSA seed, reveals a 48-byte public key and signs `sign_change` and `sign_probe` under `SCP-RECOVERY-SIGNATURE-V1`; `next_set_custody_conformance!()` passes on it",
         "A credential that reports no PRF support, or returns no PRF output at its first assertion, during `Identity::create` makes the SDK use another method: one test replaces a root member's second method and shows the identifier and the other credentials unchanged, and one replaces a first method with one of another custody type and shows that each surviving credential's `user.id` carries the published identifier",
         "A generated passphrase of the encrypted offline backup is 24 BIP39 words of 32 random bytes, and Vector 141 of `25-test-vectors.md` is regenerated with one",
+        "The browser custody (`WebCryptoCustody`) seals each seed so that destroying a key leaves no copy that opens: a test copies a key's sealed record out of IndexedDB, destroys the key, and shows that the copy no longer opens under the custody's surviving keys, while every other key still decapsulates",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [

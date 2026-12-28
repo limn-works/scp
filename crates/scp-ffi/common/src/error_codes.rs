@@ -1085,6 +1085,17 @@ pub const CRYPTO_4074: &str = scp_protocol::error_codes::CRYPTO_4074;
 /// Defined once in [`scp_protocol::error_codes`], which the browser client
 /// also reads.
 pub const CRYPTO_4075: &str = scp_protocol::error_codes::CRYPTO_4075;
+/// A KEM `enc` is malformed (`09-security-model.md` §9.5).
+///
+/// The `enc` handed to a custody's `decapsulate`, or to the
+/// `mlkem1024p384_decapsulate` host helper, is not 1,665 bytes, or its P-384
+/// part is not a point (ADR-073 decision 7).
+///
+/// Maps from `PlatformError::InvalidEnc` and `MlKemHostError::InvalidEnc`.
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CRYPTO_4076: &str = scp_protocol::error_codes::CRYPTO_4076;
 
 // -------------------------------------------------------------------------
 // Transport (SCP-TRANS- 5000--5999)
@@ -1770,6 +1781,30 @@ pub const VALID_7401: &str = "SCP-VALID-7401";
 pub const VALID_7402: &str = "SCP-VALID-7402";
 /// Transport configure relay connection error.
 pub const VALID_7403: &str = "SCP-VALID-7403";
+/// SDK-wrapper local guard: a content path breaks the rule of spec 18
+/// §18.11.9.
+///
+/// Each SDK's broadcast asset publishes and its site projection's
+/// `index_path` refuse such a path with it before any bridge call (story
+/// SCP-297), naming the rule the path breaks. The rule is the one
+/// `scp_protocol::context::broadcast_content::ContentPath::new` applies. The
+/// code has one meaning in every SDK, and no FFI bridge mints it.
+pub const VALID_7500: &str = "SCP-VALID-7500";
+/// SDK-wrapper local guard: a MIME type breaks the rule of spec 18 §18.11.9.
+///
+/// Each SDK's broadcast asset publishes refuse such a content type with it
+/// before any bridge call (story SCP-297), naming the rule it breaks. The rule
+/// is the one `scp_protocol::context::broadcast_content::MimeType::new`
+/// applies. The code has one meaning in every SDK, and no FFI bridge mints it.
+pub const VALID_7501: &str = "SCP-VALID-7501";
+/// SDK-wrapper local guard: a deploy ID breaks the rule of spec 18 §18.11.9.
+///
+/// Each SDK's broadcast asset publishes, deploy commit and deploy rollback
+/// refuse such a deploy ID with it before any bridge call (story SCP-297),
+/// naming the rule it breaks. The rule is the one
+/// `scp_protocol::context::broadcast_content::validate_deploy_id` applies. The
+/// code has one meaning in every SDK, and no FFI bridge mints it.
+pub const VALID_7502: &str = "SCP-VALID-7502";
 
 // -------------------------------------------------------------------------
 // Storage (SCP-STORAGE- 8000--8999)
@@ -2075,9 +2110,11 @@ pub const fn custody_failure_class(kind: scp_crypto::CustodyFailureKind) -> Cust
     match kind {
         Kind::PseudonymRejected | Kind::AttestationFailed => CustodyFailureClass::Identity,
         Kind::StorageClosed | Kind::StorageLockHeld => CustodyFailureClass::Validation,
-        Kind::KeyNotFound | Kind::TimedOut | Kind::Unsupported | Kind::Failed => {
-            CustodyFailureClass::Crypto
-        }
+        Kind::KeyNotFound
+        | Kind::TimedOut
+        | Kind::Unsupported
+        | Kind::InvalidEnc
+        | Kind::Failed => CustodyFailureClass::Crypto,
         Kind::PushWakePayloadInvalid
         | Kind::PushRegistrationRejected
         | Kind::PushVerifierUnavailable
@@ -2102,6 +2139,7 @@ pub const fn is_key_custody_failure(kind: scp_crypto::CustodyFailureKind) -> boo
         | Kind::Failed => true,
         Kind::StorageClosed
         | Kind::StorageLockHeld
+        | Kind::InvalidEnc
         | Kind::AttestationFailed
         | Kind::PushWakePayloadInvalid
         | Kind::PushRegistrationRejected

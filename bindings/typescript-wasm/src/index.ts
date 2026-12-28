@@ -63,6 +63,8 @@ export {
   type InitInput,
   initScp,
   isScpInitialized,
+  mlkem1024p384Decapsulate,
+  mlkem1024p384PublicKey,
   type OutletStreamCreditPreimageParams,
   type OutletStreamSignCreditParams,
   outletStreamComputeCaveatsBinding,

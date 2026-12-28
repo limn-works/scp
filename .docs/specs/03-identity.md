@@ -260,6 +260,10 @@ Service {
 - `type`: `ScpIdentityLinkAttestation` (constant). Consumers filter service-record entries by this type to discover identity link attestations.
 - `serviceEndpoint`: The attestation ID (hex string). Consumers use this to look up the full `IdentityLinkAttestation` from the attestation store on the identity's `SCPNode` nodes (§3.10.13).
 
+**A builder admits an attestation into the record only after verifying it.** The issuer is the record's identifier; the subject equals the issuer; `id` equals hex(SHA-256(issuer ‖ platform ‖ handle ‖ issued_at)) (§3.5.2); `platform` names a row of the §3.5.1 registry and carries only ASCII letters, digits, `.`, `-`, `_` and `:`, so the fragment parses as one DID-URL fragment; `evidence.method` is the method that row names; and steps 1 to 4 of the Class 1 procedure of §3.5.4 pass under the identifier's resolved key state. A revoked attestation receives no entry (**Lifecycle** below), and any other failure refuses the record, because the record is the identity's own signed claim and a claim it never verified would assert another identity's link under this one's key.
+
+**A reader binds each entry to the record.** An entry of type `ScpIdentityLinkAttestation` is the identity's claim only where the attestation its `serviceEndpoint` names carries that `id`, names the record's identifier as its issuer, carries the platform the entry's fragment names, and passes the checks the builder runs, with a revoked attestation refused. The reader fetches that attestation from the attestation store on the identity's `SCPNode` nodes. **A bound entry is verified only where its method is Class 1** (§3.5.0). A bound entry whose method is Class 2 is unverified, the state §3.5.4 step 3 names, until the consumer's fetch of the proof resource confirms it, so a binding's verdict names which of the two it reached and no reader can take a Reference link as verified.
+
 **Maximum attestations per service record:** 64. This prevents service-record bloat — each entry adds to the record's size, which is replicated across resolvers — while providing enough headroom for users with many platform identities. The limit applies to service-record entries of type `ScpIdentityLinkAttestation` only; other entry types have their own limits.
 
 **Bridge-layer attestation store limit:** a bridge attestation store enforces that same 64-attestation cap, under the constant `MAX_IDENTITY_LINK_ATTESTATIONS_PER_DID` that `scp-ffi-common` defines, so the service record and the store share one bound.
@@ -275,7 +279,7 @@ Verification procedure depends on the attestation class (§3.5.0).
 1. Resolve the issuer's key state (§3.10.4). Read the public key it lists `Current` in the `#active` role.
 2. Verify the composite signature on the attestation envelope against the issuer's public key.
 3. Check `revocation_status` is `Active`. If `Revoked`, reject.
-4. Check `expires_at` (if present). If expired, reject.
+4. Check `expires_at` (if present). If expired, reject. An attestation is expired at every `now` with `now >= expires_at`, so `expires_at` is the first second at which it no longer holds, and every check of an attestation's expiry makes this one comparison.
 5. Check freshness: if `evidence.verified_at` is older than the renewal interval for the verification method (§3.5.1), the attestation is stale. Stale attestations are degraded (reduced trust weight), not rejected outright.
 6. **Trust the self-attestation.** Because issuer == subject, the `#active` signature is sufficient. The attestation asserts "I performed OAuth verification at `verified_at` and the OIDC `sub` was `subject_id`." There is no cryptographic proof that the OAuth flow actually occurred — this is a self-attestation. It is acceptable for identity links because: (a) the claim is minimal, (b) the only use case is linking identities the user actually controls, (c) falsifying a link provides no protocol benefit (social graph import only surfaces genuine contacts).
 
@@ -742,7 +746,7 @@ The resolution protocol runs seven steps.
 
 ### 3.10.5 Publishing Protocol
 
-On appending a key event the owner builds the chain from the inception event to the new head, and hands that chain to `publish` (§3.10.10). **`publish` and `publish_service_record` each address the publication set, which is the union of the `SCPNode` entries the identity's own accepted service record names and the fallback set** (`09-security-model.md` §9.7.4.2 definitions state the fallback set, and §3.10.13 states the record). The controller chooses its own nodes, the node-list context's operators choose the list the fallback set comes from, and the SDK computes the union. The SDK never adds the node that runs a context to the publication set because the identity belongs to that context (§3.10.9). **A publisher that holds no accepted service record of its own holds a publication set equal to the fallback set**, except at its inception, whose publication set is the `own_nodes` of its `IdentityConfig` together with the fallback set; `create` publishes the inception to that set and then a service record whose `SCPNode` entries are `own_nodes` (§3.10.10), which keeps them in every later publication set. **R10's self-observation cadence fetches over that same set**, and `PublishOutcome` carries one entry per member of it (§3.10.10). Without the union the first of the two node sets §3.10.1 makes a resolver query would be empty for the life of every identity, and step 3 of §3.2.1 would name an act no method performs. **The backend segments per entry**: it reads each entry's declared `max_blob_size` through `read_policy` and splits the chain into contiguous segments each fitting one frame at that entry, then publishes those frames to that entry in sequence order. `18-addressability-and-deployment.md` §18.3.3 states that the value is the node's own, so one segmentation for the whole publication set costs the publisher every entry that declares a smaller frame. **Where that entry's declared `max_blob_size` admits no segment of the chain** — a segment carries at least one whole event, so a ceiling below one frame's fixed prefix plus one maximal event admits none — **the publisher sends nothing to that entry and records `EntryResult::NotSent { reason: SegmentTooLarge }` for it**, because `PublishOutcome` names every entry of the publication set exactly once (§3.10.10). **`publish` sends each entry only the events that entry does not hold, starting at the first event it lacks**, which the publisher learns by querying the routing id rather than from its own memory of an acknowledgement, because `09-security-model.md` §9.7.4.2 R10's frame-admission rule refuses a frame that repeats a held event. **An entry that serves every event of the chain receives no frame, and its result is `Accepted`**, because it already holds the write the cycle would send. **The publisher sends an entry its frames one at a time in sequence order, and sends that entry no frame after the first one it does not store**, because a later frame's predecessor would be missing there and the entry would answer `4040`; the answer to that first frame is the entry's result. **Where an entry answers `4044`, the publisher runs R3's check order over the chain it was handed, from the inception to the frame's last event**: each event of the frame that check discards is one `DiscardedOwnEvent` in `PublishOutcome.discarded_own`, and where it discards none the publisher records the pair (entry, SHA-256(`routing_id ‖ frame`)) in the instance store and sends that frame to that entry in no later cycle, giving the entry `EntryResult::NotSent { reason: NonConforming }` in each later cycle that reaches it (`09-security-model.md` §9.7.4.2 R10). **Appending a key event is not the only publication**: `09-security-model.md` §9.7.4.2 R10's self-observation cadence re-reads every entry of the publication set and states which relation carries a publication and what each one publishes.
+On appending a key event the owner builds the chain from the inception event to the new head, and hands that chain to `publish` (§3.10.10). **`publish` and `publish_service_record` each address the publication set, which is the union of the `SCPNode` entries the identity's own accepted service record names and the fallback set** (`09-security-model.md` §9.7.4.2 definitions state the fallback set, and §3.10.13 states the record). The controller chooses its own nodes, the node-list context's operators choose the list the fallback set comes from, and the SDK computes the union. The SDK never adds the node that runs a context to the publication set because the identity belongs to that context (§3.10.9). **A publisher that holds no accepted service record of its own holds a publication set equal to the fallback set**, except at its inception, whose publication set is the `own_nodes` of its `IdentityConfig` together with the fallback set; `create` publishes the inception to that set and then a service record whose `SCPNode` entries are `own_nodes` (§3.10.10), which keeps them in every later publication set. **R10's self-observation cadence fetches over that same set**, and `PublishOutcome` carries one entry per member of it (§3.10.10). Without the union the first of the two node sets §3.10.1 makes a resolver query would be empty for the life of every identity, and step 3 of §3.2.1 would name an act no method performs. **The backend segments per entry**: it reads each entry's declared `max_blob_size` through `read_policy` and splits the chain into contiguous segments each fitting one frame at that entry, then publishes those frames to that entry in sequence order. `18-addressability-and-deployment.md` §18.3.3 states that the value is the node's own, so one segmentation for the whole publication set costs the publisher every entry that declares a smaller frame. **Where that entry's declared `max_blob_size` admits no segment of the chain** — a segment carries at least one whole event, so a ceiling below one frame's fixed prefix plus one maximal event admits none — **the publisher sends nothing to that entry and records `EntryResult::NotSent { reason: SegmentTooLarge }` for it**, because `PublishOutcome` names every entry of the publication set exactly once (§3.10.10). **`publish` sends each entry only the events that entry does not hold, starting at the first event it lacks**, which the publisher learns by querying the routing id rather than from its own memory of an acknowledgement, because `09-security-model.md` §9.7.4.2 R10's frame-admission rule refuses a frame that repeats a held event. **An entry that serves every event of the chain receives no frame, and its result is `Accepted`**, because it already holds the write the cycle would send. **The publisher sends an entry its frames one at a time in sequence order, and sends that entry no frame after the first one it does not store**, because a later frame's predecessor would be missing there and the entry would answer `4040`; the answer to that first frame is the entry's result. **Where an entry answers `4044`, the publisher runs R3's check order over the chain it was handed, from the inception to the frame's last event**: each event of the frame that check discards is one `DiscardedOwnEvent` in `PublishOutcome.discarded_own`, and where it discards none the publisher records the pair (entry, SHA-256(`routing_id ‖ frame`)) in the instance store and sends that frame to that entry in no later cycle, giving the entry `EntryResult::NotSent { reason: NonConforming }` in each later cycle that reaches it (`09-security-model.md` §9.7.4.2 R10). **A non-conforming record holds for `NON_CONFORMING_RETENTION_SECS` (604,800 s, seven days)**, after which the publisher sends that frame to that entry once more: a node whose check order was faulty and was corrected later receives the chain again, and a node still faulty costs one frame a week. **The publisher keeps at most 64 refusal keys per entry and 4,096 per identity**, dropping that entry's oldest key first, so no entry's refusals displace another entry's. **Where the publisher's own check discards an event, the verdict is terminal**: the publisher records that event's digest in the instance store beside the non-conforming record, frames every later cycle's chain only up to the first recorded event, gives an entry that lacks that event the frames before it and then `EntryResult::NotSent { reason: OwnEventDiscarded }`, and carries the event in each later outcome's `discarded_own`, because R10's frame-admission rule says such a publisher "re-sends none of the frame". A retry driver returns on an outcome whose `discarded_own` is not empty, because no later cycle publishes that event. **The publisher holds no served blob past the page it reads**: it folds each page at the identity's `scp:did:` routing id into the set of the chain's own event digests the page's frames carry, and each page at its `scp:svc:` routing id into whether a blob equals the record's frame, so what it holds for one entry is one page, as the transport's message bound limits it, plus 32 bytes per event of the chain. **Each entry's run, its walk, its `read_policy` read and every frame, completes within one total deadline, `PUBLISH_ENTRY_DEADLINE_SECS` (300 s)**; an entry whose run passes it is `Unreachable`, and every other entry's run and result go on unaffected. Without the total deadline, an entry that declares a one-event frame ceiling and answers each frame just inside the per-request deadline holds the cycle's outcome for that deadline times the chain's length. **Where an entry's walk ends unexhausted**, at the fetch bound, at a page error after its first page, or at the walk deadline, its held set is partial, so the publisher frames from the event after the last chain event the entry served and never from a gap the unread pages may fill. **An entry whose first QUERY page fails is read as serving no event**: the publisher still reads its `read_policy` and sends it the chain's frames from the inception, and sets `read_failed` in its `EntryOutcome`, because a node that refuses a read, for example with `4020`, may still store the write. An entry that answers neither the policy read nor a PUBLISH is `Unreachable`. Where that entry already holds an event the frame repeats, it answers `4040` under R10's frame-admission rule, the entry's result names that answer, and no refusal is recorded. The same holds for a walk at the identity's `scp:svc:` routing id. **Appending a key event is not the only publication**: `09-security-model.md` §9.7.4.2 R10's self-observation cadence re-reads every entry of the publication set and states which relation carries a publication and what each one publishes.
 
 **Confirmed publication is durable self-retention plus acceptance by any entry of the publication set** (`09-security-model.md` §9.7.4.2 R10). Every ceremony that destroys a spent key waits on confirmed publication and on nothing else (§3.2.1 step 5). Whether a cycle reached the fallback set is a separate report, `PublishOutcome.fallback_reached` (§3.10.6), and it gates no ceremony. A gate on a fallback-set acceptance would let the listed nodes, by all refusing an identity, freeze every reveal of an identity that runs its own node.
 
@@ -1137,7 +1141,12 @@ pub trait IdentityBackend: sealed::Sealed + Send + Sync {
     /// Publishes the identity's service record, signed under its designated
     /// key and checked under the writer's own retained chain (§3.10.13 **Who
     /// signs it**), to the same publication set `publish` addresses. Each
-    /// entry receives `record.frame()`, the signed frame a node stores.
+    /// entry receives `record.frame()`, the signed frame a node stores. The
+    /// controller retains the record for the self-observation cadence under
+    /// the identity's record lock, and only where its sequence exceeds the
+    /// retained record's: a lower sequence, or the retained sequence with
+    /// other bytes, which readers would refuse as an equivocation, is
+    /// `ServiceRecordNotNewer` and nothing is published.
     fn publish_service_record(&self, identifier: &Identifier, record: &SignedServiceRecord)
         -> impl Future<Output = Result<PublishOutcome, IdentityError>> + Send;
 
@@ -1397,6 +1406,10 @@ pub enum IdentityError {
     /// `min_list_sequence` is 0, so `NodeNetwork::new` builds no network
     /// and the SDK does not start (`09-security-model.md` §9.6.4).
     ReleasePointerRefused,
+    /// SCP-IDENT-1139. `publish_service_record` was handed a record whose
+    /// sequence `offered` is below the retained record's `held`, or equals it
+    /// with other bytes, so the SDK retained and published nothing (§3.10.10).
+    ServiceRecordNotNewer { held: u64, offered: u64 },
 }
 
 /// The step of `09-security-model.md` §9.7.4.2 R3's check order at which an
@@ -1492,8 +1505,9 @@ pub struct PublishOutcome {
     pub fallback_reached: bool,
     /// One `DiscardedOwnEvent` for each event of a frame an entry answered
     /// with `4044` that the publisher's own check of R3 then discarded
-    /// (`09-security-model.md` §9.7.4.2 R10); empty where no such check
-    /// discarded an event.
+    /// (`09-security-model.md` §9.7.4.2 R10), in this cycle or in an
+    /// earlier one whose recorded discard stopped this cycle's frames before
+    /// the event (§3.10.5); empty where neither holds.
     pub discarded_own: Vec<DiscardedOwnEvent>,
 }
 
@@ -1511,6 +1525,10 @@ pub struct PublishOutcome {
 pub struct EntryOutcome {
     pub entry: String,
     pub result: EntryResult,
+    /// True where the entry's QUERY walk ended at a failed page, so the
+    /// publisher read its held set as partial, or as empty where the first
+    /// page failed (§3.10.5).
+    pub read_failed: bool,
 }
 
 /// What one entry answered. Every SDK binding carries the type name and all
@@ -1541,7 +1559,8 @@ pub enum EntryResult {
     /// `Unreachable`, which says the entry answered nothing, and another
     /// recorded it as `Refused` with a ceiling the node never sent.
     Failed { code: u16 },
-    /// The entry answered nothing.
+    /// The entry answered nothing, or its run passed
+    /// `PUBLISH_ENTRY_DEADLINE_SECS` (§3.10.5).
     Unreachable,
     /// The publisher sent the entry nothing (§3.10.5), so the entry sent no
     /// code.
@@ -1557,6 +1576,10 @@ pub enum NotSentReason {
     /// a non-conforming node for that frame and sends it there in no later
     /// cycle (`09-security-model.md` §9.7.4.2 R10).
     NonConforming,
+    /// The entry lacks an own event the publisher's check discarded in this
+    /// cycle or an earlier one, and the publisher frames no event from that
+    /// one on (§3.10.5).
+    OwnEventDiscarded,
 }
 
 /// What one pass of the self-observation cadence observed.
@@ -1566,6 +1589,11 @@ pub struct SelfObservation {
     /// Every event of the controller's own retained log that R3's check
     /// order discards. The SDK alerted on each and republishes none of them.
     pub discarded_own: Vec<DiscardedOwnEvent>,
+    /// The error that stopped the pass's re-publication, such as a store
+    /// record that cannot be read or written; the entries observed before it
+    /// stay in `entries`, and a chain the re-publication did not reach keeps
+    /// `republished` absent.
+    pub republish_failure: Option<IdentityError>,
 }
 
 /// An event of the controller's own retained log that R3's check order

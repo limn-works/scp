@@ -362,14 +362,36 @@ public extension SCP {
         try await inner.broadcastPublish(handle: handle, identity: identity, payload: payload)
     }
 
-    /// Forwards to ``Scp/broadcastPublishAsset`` on ``inner``.
+    /// Validates the asset's path and content type and the deploy ID (spec
+    /// §18.11.9, SCP-297), then forwards to ``Scp/broadcastPublishAsset`` on
+    /// ``inner``.
+    ///
+    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7500`,
+    ///   `SCP-VALID-7501` or `SCP-VALID-7502` before any bridge call when the
+    ///   path, the content type or the deploy ID is invalid.
     func broadcastPublishAsset(handle: ContextHandle, identity: Identity, asset: AssetEntry, deployId: String?) async throws -> PublishResult {
-        try await inner.broadcastPublishAsset(handle: handle, identity: identity, asset: asset, deployId: deployId)
+        try validateAsset(asset)
+        if let deployId {
+            try validateDeployId(deployId)
+        }
+        return try await inner.broadcastPublishAsset(handle: handle, identity: identity, asset: asset, deployId: deployId)
     }
 
-    /// Forwards to ``Scp/broadcastPublishAssets`` on ``inner``.
+    /// Validates every asset's path and content type and the deploy ID (spec
+    /// §18.11.9, SCP-297), then forwards to ``Scp/broadcastPublishAssets`` on
+    /// ``inner``.
+    ///
+    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-VALID-7500`,
+    ///   `SCP-VALID-7501` or `SCP-VALID-7502` before any bridge call when a
+    ///   path, a content type or the deploy ID is invalid.
     func broadcastPublishAssets(handle: ContextHandle, identity: Identity, assets: [AssetEntry], deployId: String?) async throws -> BatchPublishResult {
-        try await inner.broadcastPublishAssets(handle: handle, identity: identity, assets: assets, deployId: deployId)
+        for asset in assets {
+            try validateAsset(asset)
+        }
+        if let deployId {
+            try validateDeployId(deployId)
+        }
+        return try await inner.broadcastPublishAssets(handle: handle, identity: identity, assets: assets, deployId: deployId)
     }
 
     /// Forwards to ``Scp/broadcastSubscribe`` on ``inner``.
@@ -1376,13 +1398,48 @@ public extension SCP {
     }
 
     /// Forwards to ``Scp/ucanDelegate`` on ``inner``.
-    func ucanDelegate(handle: ContextHandle, delegatorDid: String, delegateeDid: String, parentToken: String, capabilities: [String]) async throws -> UcanToken {
-        try await inner.ucanDelegate(handle: handle, delegatorDid: delegatorDid, delegateeDid: delegateeDid, parentToken: parentToken, capabilities: capabilities)
+    ///
+    /// `caveats` is the child's invocation-caveats overlay (spec 07 §7.3.8,
+    /// "Caller-supplied caveats at mint"): each field it sets replaces the
+    /// parent's value and must narrow it, and each field it leaves `nil`
+    /// inherits the parent's value.
+    func ucanDelegate(
+        handle: ContextHandle,
+        delegatorDid: String,
+        delegateeDid: String,
+        parentToken: String,
+        capabilities: [String],
+        caveats: InvocationCaveats? = nil
+    ) async throws -> UcanToken {
+        try await inner.ucanDelegate(
+            handle: handle,
+            delegatorDid: delegatorDid,
+            delegateeDid: delegateeDid,
+            parentToken: parentToken,
+            capabilities: capabilities,
+            caveats: caveats
+        )
     }
 
     /// Forwards to ``Scp/ucanMint`` on ``inner``.
-    func ucanMint(handle: ContextHandle, memberDid: String, capabilities: [String], proofs: [String]?) async throws -> UcanToken {
-        try await inner.ucanMint(handle: handle, memberDid: memberDid, capabilities: capabilities, proofs: proofs)
+    ///
+    /// `caveats` is the invocation-caveat set the root token signs into its
+    /// `nb` (spec 07 §7.3.8, "Caller-supplied caveats at mint"); a set that
+    /// breaks a mint limit throws `SCP-OUTLET-6114`.
+    func ucanMint(
+        handle: ContextHandle,
+        memberDid: String,
+        capabilities: [String],
+        proofs: [String]?,
+        caveats: InvocationCaveats? = nil
+    ) async throws -> UcanToken {
+        try await inner.ucanMint(
+            handle: handle,
+            memberDid: memberDid,
+            capabilities: capabilities,
+            proofs: proofs,
+            caveats: caveats
+        )
     }
 
     /// Forwards to ``Scp/ucanRevoke`` on ``inner``, which refuses every

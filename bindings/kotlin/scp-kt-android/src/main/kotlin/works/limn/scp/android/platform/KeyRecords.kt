@@ -82,6 +82,18 @@ internal class KeyRecords(private val prefs: SharedPreferences) {
         return decode(text) ?: throw ScpException("The record of key $id is malformed", CUSTODY_ERROR)
     }
 
+    /**
+     * The record of [id], or `null` for a key without one.
+     *
+     * @throws ScpException with code `SCP-CRYPTO-4006` when the record is still pending: the key
+     *   is not usable until its mint settles, and `AndroidKeyCustody.destroyKeyById` removes it.
+     */
+    fun settled(id: String): KeyRecord? {
+        val record = get(id) ?: return null
+        if (record.custody == null) throw ScpException("Key $id is not usable: its mint is pending", KEY_NOT_FOUND)
+        return record
+    }
+
     /** Whether a record exists for [id], readable or not. */
     fun contains(id: String): Boolean = prefs.getString(key(id), null) != null
 
@@ -175,6 +187,31 @@ internal const val CUSTODY_ERROR = "SCP-CRYPTO-4060"
 
 /** The code for a key the adapter does not hold, or whose mint is still pending. */
 internal const val KEY_NOT_FOUND = "SCP-CRYPTO-4006"
+
+/** The code every custody reports for a malformed MLKEM1024-P384 `enc` (spec §9.5). */
+internal const val INVALID_ENC = "SCP-CRYPTO-4076"
+
+/** The length of an MLKEM1024-P384 `enc`: 1,568 ML-KEM bytes, then a 97-byte P-384 point. */
+private const val ENC_SIZE = 1665
+
+/** The offset of the `enc`'s P-384 point, whose first byte is the uncompressed tag `0x04`. */
+private const val ENC_POINT_OFFSET = 1568
+
+/** The uncompressed SEC1 point tag. */
+private const val UNCOMPRESSED_TAG: Byte = 0x04
+
+/**
+ * Throws `SCP-CRYPTO-4076` unless [enc] is 1,665 bytes with an uncompressed P-384 tag, so a
+ * custody checks it before it reads any key (spec §9.5). The helper checks the point itself.
+ */
+internal fun requireWellFormedEnc(enc: ByteArray) {
+    if (enc.size != ENC_SIZE || enc[ENC_POINT_OFFSET] != UNCOMPRESSED_TAG) {
+        throw ScpException(
+            "enc must be $ENC_SIZE bytes ending in an uncompressed P-384 point, got ${enc.size} bytes",
+            INVALID_ENC,
+        )
+    }
+}
 
 /** The Keystore alias, and the alias prefix, of every key and identity the adapter holds. */
 internal const val KEY_ALIAS_PREFIX = "scp.key."

@@ -1590,4 +1590,46 @@ mod tests {
         };
         assert!(serialize_broadcast_content(&content).is_ok());
     }
+
+    // -- Shared table of SDK inputs (SCP-297) --
+
+    /// Whether the node's validator for one field accepts an input.
+    type Accepts = fn(&str) -> bool;
+
+    /// The verdict each case of
+    /// `tests/conformance/vectors/broadcast_content_inputs.json` carries is the
+    /// one the node's validators give it. Every SDK's client-side validators
+    /// run the same table, so a case on which an SDK and the node disagree
+    /// fails one of the five suites.
+    #[test]
+    fn shared_sdk_input_table_matches_the_node_validators() {
+        let table: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/conformance/vectors/broadcast_content_inputs.json"
+        ))
+        .expect("the shared table parses");
+        let fields: [(&str, Accepts); 3] = [
+            ("content_path", |input| ContentPath::new(input).is_ok()),
+            ("mime_type", |input| MimeType::new(input).is_ok()),
+            ("deploy_id", |input| validate_deploy_id(input).is_ok()),
+        ];
+        for (field, accepts) in fields {
+            let cases = table[field]
+                .as_array()
+                .expect("each field holds an array of cases");
+            assert!(
+                cases.iter().any(|case| case["valid"] == true)
+                    && cases.iter().any(|case| case["valid"] == false),
+                "{field}: the table holds valid and invalid cases"
+            );
+            for (index, case) in cases.iter().enumerate() {
+                let input = case["input"]
+                    .as_str()
+                    .expect("each case has a string input");
+                let valid = case["valid"]
+                    .as_bool()
+                    .expect("each case has a boolean verdict");
+                assert_eq!(accepts(input), valid, "{field} case {index}: {input:?}");
+            }
+        }
+    }
 }

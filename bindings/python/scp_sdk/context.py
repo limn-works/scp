@@ -85,9 +85,23 @@ _MAX_CONTENT_PATH_BYTES: int = 1024
 #: Maximum deploy ID length in bytes.
 _MAX_DEPLOY_ID_BYTES: int = 128
 
+#: The code a refused content path raises (``.docs/standards/sdk-common.md``).
+CONTENT_PATH_ERROR_CODE: str = "SCP-VALID-7500"
+
+#: The code a refused MIME type raises (``.docs/standards/sdk-common.md``).
+MIME_TYPE_ERROR_CODE: str = "SCP-VALID-7501"
+
+#: The code a refused deploy ID raises (``.docs/standards/sdk-common.md``).
+DEPLOY_ID_ERROR_CODE: str = "SCP-VALID-7502"
+
 
 # ---------------------------------------------------------------------------
 # Client-side validation helpers (SCP-297, spec §18.11.9)
+#
+# Each validator applies the rule spec §18.11.9 gives the node's
+# ``ContentPath::new``, ``MimeType::new`` and ``validate_deploy_id``. The cases
+# in ``tests/conformance/vectors/broadcast_content_inputs.json`` pin the
+# verdicts.
 # ---------------------------------------------------------------------------
 
 
@@ -113,91 +127,81 @@ def _is_unicode_formatting(ch: str) -> bool:
     )
 
 
-def validate_content_path(path: str) -> None:
-    """Validate a content path before FFI crossing (SCP-297).
+def _is_control(ch: str) -> bool:
+    """Return True for a C0 control, DEL, or a C1 control."""
+    cp = ord(ch)
+    return cp <= 0x1F or cp == 0x7F or 0x80 <= cp <= 0x9F
 
-    Mirrors the Rust ``ContentPath::new`` validation from
-    ``crates/scp-core/src/context/broadcast_content.rs``.
+
+def _utf8_length(value: str, field: str, code: str) -> int:
+    """Return the UTF-8 length of ``value``.
 
     Raises:
-        ValidationError: If the path is invalid, with a message
-            describing the specific violation.
+        ValidationError: ``SCP-VALID-7005`` when ``value`` is not a ``str``,
+            or ``code`` when it holds a lone surrogate, which has no UTF-8
+            form.
     """
-    # NFC-normalize before validation (Fix 3)
-    path = unicodedata.normalize("NFC", path)
+    if not isinstance(value, str):
+        raise ValidationError(
+            f"{field} must be a str, got {type(value).__qualname__}", code="SCP-VALID-7005"
+        )
+    try:
+        return len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValidationError(
+            f"{field} must be valid UTF-8, but it holds the unpaired surrogate "
+            f"U+{ord(value[exc.start]):04X}",
+            code=code,
+        ) from None
+
+
+def _content_path_refusal(path: str) -> str | None:
+    """Return the rule ``path`` breaks as a content path, or None."""
     if not path.startswith("/"):
-        raise ValidationError(
-            "ContentPath must start with '/'",
-            code="SCP-VALID-7010",
-        )
-    if len(path.encode("utf-8")) > _MAX_CONTENT_PATH_BYTES:
-        raise ValidationError(
-            f"ContentPath exceeds {_MAX_CONTENT_PATH_BYTES} bytes",
-            code="SCP-VALID-7010",
-        )
-    if "\\" in path:
-        raise ValidationError(
-            "ContentPath must not contain backslashes",
-            code="SCP-VALID-7010",
-        )
-    if "%" in path:
-        raise ValidationError(
-            "ContentPath must not contain percent-encoded bytes",
-            code="SCP-VALID-7010",
-        )
-    if "?" in path:
-        raise ValidationError(
-            "ContentPath must not contain query strings ('?')",
-            code="SCP-VALID-7010",
-        )
-    if "#" in path:
-        raise ValidationError(
-            "ContentPath must not contain fragments ('#')",
-            code="SCP-VALID-7010",
-        )
-    if "\0" in path:
-        raise ValidationError(
-            "ContentPath must not contain null bytes",
-            code="SCP-VALID-7010",
-        )
+        return "ContentPath must start with '/'"
+    if _utf8_length(path, "ContentPath", CONTENT_PATH_ERROR_CODE) > _MAX_CONTENT_PATH_BYTES:
+        return f"ContentPath exceeds {_MAX_CONTENT_PATH_BYTES} bytes"
+    for needle, message in (
+        ("\\", "ContentPath must not contain backslashes"),
+        ("%", "ContentPath must not contain percent-encoded bytes"),
+        ("?", "ContentPath must not contain query strings ('?')"),
+        ("#", "ContentPath must not contain fragments ('#')"),
+        ("\0", "ContentPath must not contain null bytes"),
+    ):
+        if needle in path:
+            return message
     for ch in path:
-        cp = ord(ch)
-        # C0 controls (U+0000-U+001F), DEL (U+007F), and C1 controls (U+0080-U+009F)
-        if cp <= 0x1F or cp == 0x7F or (0x80 <= cp <= 0x9F):
-            raise ValidationError(
-                f"ContentPath must not contain control character U+{cp:04X}",
-                code="SCP-VALID-7010",
-            )
-    # Reject non-ASCII whitespace, bidi, and formatting characters
+        if _is_control(ch):
+            return f"ContentPath must not contain control character U+{ord(ch):04X}"
     for ch in path:
-        if not ch.isascii() and (
-            unicodedata.category(ch) in ("Cc", "Zs") or _is_unicode_formatting(ch)
-        ):
-            raise ValidationError(
-                f"ContentPath must not contain non-ASCII whitespace/formatting U+{ord(ch):04X}",
-                code="SCP-VALID-7010",
-            )
+        if not ch.isascii() and (unicodedata.category(ch) == "Zs" or _is_unicode_formatting(ch)):
+            return f"ContentPath must not contain non-ASCII whitespace/formatting U+{ord(ch):04X}"
     if "//" in path:
-        raise ValidationError(
-            "ContentPath must not contain '//'",
-            code="SCP-VALID-7010",
-        )
+        return "ContentPath must not contain '//'"
     if len(path) > 1 and path.endswith("/"):
-        raise ValidationError(
-            "ContentPath must not have trailing slash (except root '/')",
-            code="SCP-VALID-7010",
-        )
+        return "ContentPath must not have trailing slash (except root '/')"
     for segment in path.split("/")[1:]:
         if segment == ".":
-            raise ValidationError(
-                "ContentPath must not contain '.' segments",
-                code="SCP-VALID-7010",
-            )
+            return "ContentPath must not contain '.' segments"
         if segment == "..":
-            raise ValidationError(
-                "ContentPath must not contain '..' segments (directory traversal)",
-                code="SCP-VALID-7010",
-            )
+            return "ContentPath must not contain '..' segments (directory traversal)"
+    return None
+
+
+def validate_content_path(path: str) -> None:
+    """Validate a content path before any bridge call (SCP-297).
+
+    Applies the rule spec §18.11.9 gives the node's ``ContentPath::new``,
+    after the same NFC normalization.
+
+    Raises:
+        ValidationError: With ``SCP-VALID-7500`` if the path is invalid,
+            naming the rule it breaks.
+    """
+    _utf8_length(path, "ContentPath", CONTENT_PATH_ERROR_CODE)
+    refusal = _content_path_refusal(unicodedata.normalize("NFC", path))
+    if refusal is not None:
+        raise ValidationError(refusal, code=CONTENT_PATH_ERROR_CODE)
 
 
 def _is_mime_tchar(ch: str) -> bool:
@@ -209,82 +213,64 @@ def _is_mime_tchar(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch in "!#$&'*+-.^_`|~")
 
 
-def validate_mime_type(content_type: str) -> None:
-    """Validate a MIME type before FFI crossing (SCP-297).
-
-    Mirrors the Rust ``MimeType::new`` validation from
-    ``crates/scp-core/src/context/broadcast_content.rs``.
-
-    Raises:
-        ValidationError: If the MIME type is invalid, with a message
-            describing the specific violation.
-    """
+def _mime_type_refusal(content_type: str) -> str | None:
+    """Return the rule ``content_type`` breaks as a MIME type, or None."""
     if not content_type:
-        raise ValidationError(
-            "MimeType must not be empty",
-            code="SCP-VALID-7011",
-        )
+        return "MimeType must not be empty"
     for ch in content_type:
-        cp = ord(ch)
-        # C0 controls (U+0000-U+001F), DEL (U+007F), and C1 controls (U+0080-U+009F)
-        if cp <= 0x1F or cp == 0x7F or (0x80 <= cp <= 0x9F):
-            raise ValidationError(
-                f"MimeType must not contain control character U+{cp:04X}",
-                code="SCP-VALID-7011",
-            )
+        if _is_control(ch):
+            return f"MimeType must not contain control character U+{ord(ch):04X}"
     if ";" in content_type:
-        raise ValidationError(
-            "MimeType must not contain parameters (';' not allowed)",
-            code="SCP-VALID-7011",
-        )
+        return "MimeType must not contain parameters (';' not allowed)"
     if content_type.count("/") != 1:
-        raise ValidationError(
-            "MimeType must be 'type/subtype' (exactly one '/')",
-            code="SCP-VALID-7011",
-        )
+        return "MimeType must be 'type/subtype' (exactly one '/')"
     type_part, subtype_part = content_type.split("/", 1)
     if not type_part or not subtype_part:
-        raise ValidationError(
-            "MimeType type and subtype must both be non-empty",
-            code="SCP-VALID-7011",
-        )
-    # RFC 7230 §3.2.6 tchar validation
+        return "MimeType type and subtype must both be non-empty"
     if not all(_is_mime_tchar(c) for c in type_part):
-        raise ValidationError(
-            "MimeType type part contains invalid characters",
-            code="SCP-VALID-7011",
-        )
+        return "MimeType type part contains invalid characters"
     if not all(_is_mime_tchar(c) for c in subtype_part):
-        raise ValidationError(
-            "MimeType subtype part contains invalid characters",
-            code="SCP-VALID-7011",
-        )
+        return "MimeType subtype part contains invalid characters"
+    return None
+
+
+def validate_mime_type(content_type: str) -> None:
+    """Validate a MIME type before any bridge call (SCP-297).
+
+    Applies the rule spec §18.11.9 gives the node's ``MimeType::new``:
+    exactly ``type/subtype``, each part RFC 7230 token characters, no
+    parameters, no control characters.
+
+    Raises:
+        ValidationError: With ``SCP-VALID-7501`` if the MIME type is invalid,
+            naming the rule it breaks.
+    """
+    _utf8_length(content_type, "MimeType", MIME_TYPE_ERROR_CODE)
+    refusal = _mime_type_refusal(content_type)
+    if refusal is not None:
+        raise ValidationError(refusal, code=MIME_TYPE_ERROR_CODE)
 
 
 def validate_deploy_id(deploy_id: str) -> None:
-    """Validate a deploy ID before FFI crossing (SCP-297).
+    """Validate a deploy ID before any bridge call (SCP-297).
 
-    Mirrors the Rust ``validate_deploy_id`` from
-    ``crates/scp-core/src/context/broadcast_content.rs``.
+    Applies the rule spec §18.11.9 gives the node's ``validate_deploy_id``:
+    1 to 128 bytes of ASCII letters, digits, ``-`` and ``_``.
 
     Raises:
-        ValidationError: If the deploy ID is invalid, with a message
-            describing the specific violation.
+        ValidationError: With ``SCP-VALID-7502`` if the deploy ID is invalid,
+            naming the rule it breaks.
     """
-    if not deploy_id:
+    length = _utf8_length(deploy_id, "deploy_id", DEPLOY_ID_ERROR_CODE)
+    if length == 0:
+        raise ValidationError("deploy_id must not be empty", code=DEPLOY_ID_ERROR_CODE)
+    if length > _MAX_DEPLOY_ID_BYTES:
         raise ValidationError(
-            "deploy_id must not be empty",
-            code="SCP-VALID-7012",
-        )
-    if len(deploy_id.encode("utf-8")) > _MAX_DEPLOY_ID_BYTES:
-        raise ValidationError(
-            f"deploy_id exceeds {_MAX_DEPLOY_ID_BYTES} bytes",
-            code="SCP-VALID-7012",
+            f"deploy_id exceeds {_MAX_DEPLOY_ID_BYTES} bytes", code=DEPLOY_ID_ERROR_CODE
         )
     if not all(c.isascii() and (c.isalnum() or c in "-_") for c in deploy_id):
         raise ValidationError(
-            "deploy_id must be ASCII alphanumeric, '-', or '_'",
-            code="SCP-VALID-7012",
+            "deploy_id must be ASCII alphanumeric, '-', or '_'", code=DEPLOY_ID_ERROR_CODE
         )
 
 

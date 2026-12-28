@@ -8669,6 +8669,16 @@ public protocol TestingCallbackCustodyProtocol: AnyObject, Sendable {
     func custodyType(keyId: String) throws  -> String
     
     /**
+     * Runs the adapter's `decapsulate` for `key_id` over `enc` and returns
+     * the 32-byte KEM shared secret the bridge read from the host.
+     *
+     * # Errors
+     *
+     * The custody error production reports.
+     */
+    func decapsulate(keyId: String, enc: Data) async throws  -> Data
+    
+    /**
      * Destroys `key_id` through the adapter.
      *
      * # Errors
@@ -8827,6 +8837,31 @@ open func custodyType(keyId: String)throws  -> String  {
         FfiConverterString.lower(keyId),$0
     )
 })
+}
+    
+    /**
+     * Runs the adapter's `decapsulate` for `key_id` over `enc` and returns
+     * the 32-byte KEM shared secret the bridge read from the host.
+     *
+     * # Errors
+     *
+     * The custody error production reports.
+     */
+open func decapsulate(keyId: String, enc: Data)async throws  -> Data  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_testingcallbackcustody_decapsulate(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(keyId),FfiConverterData.lower(enc)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterData.lift,
+            errorHandler: FfiConverterTypeScpError_lift
+        )
 }
     
     /**
@@ -15504,6 +15539,92 @@ public func FfiConverterTypeSyncPolicyResult_lower(_ value: SyncPolicyResult) ->
 
 
 /**
+ * An MLKEM1024-P384 encapsulation to a host's public key, from
+ * [`testing_mlkem1024p384_encapsulate`].
+ */
+public struct TestingMlKemEncapsulation {
+    /**
+     * The 1,665-byte `enc` the host's `decapsulate` receives.
+     */
+    public var enc: Data
+    /**
+     * The 32-byte shared secret the host's `decapsulate` must return.
+     */
+    public var sharedSecret: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The 1,665-byte `enc` the host's `decapsulate` receives.
+         */enc: Data, 
+        /**
+         * The 32-byte shared secret the host's `decapsulate` must return.
+         */sharedSecret: Data) {
+        self.enc = enc
+        self.sharedSecret = sharedSecret
+    }
+}
+
+#if compiler(>=6)
+extension TestingMlKemEncapsulation: Sendable {}
+#endif
+
+
+extension TestingMlKemEncapsulation: Equatable, Hashable {
+    public static func ==(lhs: TestingMlKemEncapsulation, rhs: TestingMlKemEncapsulation) -> Bool {
+        if lhs.enc != rhs.enc {
+            return false
+        }
+        if lhs.sharedSecret != rhs.sharedSecret {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(enc)
+        hasher.combine(sharedSecret)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTestingMlKemEncapsulation: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TestingMlKemEncapsulation {
+        return
+            try TestingMlKemEncapsulation(
+                enc: FfiConverterData.read(from: &buf), 
+                sharedSecret: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TestingMlKemEncapsulation, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.enc, into: &buf)
+        FfiConverterData.write(value.sharedSecret, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTestingMlKemEncapsulation_lift(_ buf: RustBuffer) throws -> TestingMlKemEncapsulation {
+    return try FfiConverterTypeTestingMlKemEncapsulation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTestingMlKemEncapsulation_lower(_ value: TestingMlKemEncapsulation) -> RustBuffer {
+    return FfiConverterTypeTestingMlKemEncapsulation.lower(value)
+}
+
+
+/**
  * Transport connection status.
  *
  * See ADR-005 (Transport Abstraction).
@@ -16968,6 +17089,10 @@ public enum CustodyKeyType {
      * custody probes (spec 09 §9.7.4.1, SCP-345).
      */
     case p256KeyEvent
+    /**
+     * An MLKEM1024-P384 HPKE key-encapsulation key (ADR-073 decision 7).
+     */
+    case hpkeMlKem1024P384
 }
 
 
@@ -16993,6 +17118,8 @@ public struct FfiConverterTypeCustodyKeyType: FfiConverterRustBuffer {
         
         case 4: return .p256KeyEvent
         
+        case 5: return .hpkeMlKem1024P384
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -17015,6 +17142,10 @@ public struct FfiConverterTypeCustodyKeyType: FfiConverterRustBuffer {
         
         case .p256KeyEvent:
             writeInt(&buf, Int32(4))
+        
+        
+        case .hpkeMlKem1024P384:
+            writeInt(&buf, Int32(5))
         
         }
     }
@@ -19969,8 +20100,9 @@ public protocol KeyCustodyProvider: AnyObject, Sendable {
      *
      * The bridge types the key by `key_type` alone and requires exactly that
      * type's length: 32 bytes (`"ed25519"`), the 33-byte
-     * compressed SEC1 point (P-256 signing and key event), or the 65-byte
-     * uncompressed SEC1 point (HPKE P-256). A length that does not match the stated type,
+     * compressed SEC1 point (P-256 signing and key event), the 65-byte
+     * uncompressed SEC1 point (HPKE P-256), or the 1,665-byte KEM encoding
+     * (HPKE MLKEM1024-P384). A length that does not match the stated type,
      * or an invalid point, is an error, and the bridge binds nothing. The bridge asks this for every key id it has not yet
      * registered, whichever operation names it first.
      *
@@ -20014,6 +20146,21 @@ public protocol KeyCustodyProvider: AnyObject, Sendable {
      * custody boundary.
      */
     func dhAgree(keyId: String, peerPublic: Data) async throws  -> Data
+    
+    /**
+     * Decapsulate an MLKEM1024-P384 `enc` (ADR-073 decision 7).
+     *
+     * `key_id` — the HPKE MLKEM1024-P384 key handle.
+     * `enc` — the 1,665-byte encapsulation, whose P-384 part the bridge
+     * validated on the curve before this call.
+     *
+     * Returns the KEM's 32-byte shared secret. No Apple or Android key store
+     * runs the KEM, so a host stores the key's 32-byte seed in its platform
+     * store and answers through
+     * [`mlkem1024p384_public_key`](crate::mlkem1024p384_host::mlkem1024p384_public_key)
+     * and [`mlkem1024p384_decapsulate`](crate::mlkem1024p384_host::mlkem1024p384_decapsulate).
+     */
+    func decapsulate(keyId: String, enc: Data) async throws  -> Data
     
     /**
      * Derive the deterministic, context-scoped P-256 pseudonym point (§9.10.4).
@@ -20285,6 +20432,51 @@ fileprivate struct UniffiCallbackInterfaceKeyCustodyProvider {
                 return try await uniffiObj.dhAgree(
                      keyId: try FfiConverterString.lift(keyId),
                      peerPublic: try FfiConverterData.lift(peerPublic)
+                )
+            }
+
+            let uniffiHandleSuccess = { (returnValue: Data) in
+                uniffiFutureCallback(
+                    uniffiCallbackData,
+                    UniffiForeignFutureStructRustBuffer(
+                        returnValue: FfiConverterData.lower(returnValue),
+                        callStatus: RustCallStatus()
+                    )
+                )
+            }
+            let uniffiHandleError = { (statusCode, errorBuf) in
+                uniffiFutureCallback(
+                    uniffiCallbackData,
+                    UniffiForeignFutureStructRustBuffer(
+                        returnValue: RustBuffer.empty(),
+                        callStatus: RustCallStatus(code: statusCode, errorBuf: errorBuf)
+                    )
+                )
+            }
+            let uniffiForeignFuture = uniffiTraitInterfaceCallAsyncWithError(
+                makeCall: makeCall,
+                handleSuccess: uniffiHandleSuccess,
+                handleError: uniffiHandleError,
+                lowerError: FfiConverterTypeScpError_lower
+            )
+            uniffiOutReturn.pointee = uniffiForeignFuture
+        },
+        decapsulate: { (
+            uniffiHandle: UInt64,
+            keyId: RustBuffer,
+            enc: RustBuffer,
+            uniffiFutureCallback: @escaping UniffiForeignFutureCompleteRustBuffer,
+            uniffiCallbackData: UInt64,
+            uniffiOutReturn: UnsafeMutablePointer<UniffiForeignFuture>
+        ) in
+            let makeCall = {
+                () async throws -> Data in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceKeyCustodyProvider.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try await uniffiObj.decapsulate(
+                     keyId: try FfiConverterString.lift(keyId),
+                     enc: try FfiConverterData.lift(enc)
                 )
             }
 
@@ -22956,6 +23148,38 @@ public func metadataRecordToJson(contextId: String, sequence: UInt64, signerDid:
 })
 }
 /**
+ * The 32-byte KEM shared secret of `enc` under the MLKEM1024-P384 key whose
+ * seed is `seed`, for a custody's `decapsulate`.
+ *
+ * # Errors
+ *
+ * `SCP-CRYPTO-4076` when `enc` is not 1,665 bytes or its P-384 part is not
+ * a point, and `SCP-VALID-7005` when `seed` is malformed.
+ */
+public func mlkem1024p384Decapsulate(seed: Data, enc: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
+    uniffi_scp_ffi_uniffi_fn_func_mlkem1024p384_decapsulate(
+        FfiConverterData.lower(seed),
+        FfiConverterData.lower(enc),$0
+    )
+})
+}
+/**
+ * The 1,665-byte public key of the MLKEM1024-P384 key whose 32-byte seed is
+ * `seed`, for a custody's `get_public_key`.
+ *
+ * # Errors
+ *
+ * `SCP-VALID-7005` when `seed` is not 32 bytes or names no key.
+ */
+public func mlkem1024p384PublicKey(seed: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
+    uniffi_scp_ffi_uniffi_fn_func_mlkem1024p384_public_key(
+        FfiConverterData.lower(seed),$0
+    )
+})
+}
+/**
  * The compressed pseudonym point of a §9.10.4 `context_seed`.
  *
  * The 33-byte SEC1 point of a 32-byte `context_seed` (v1 or v2), for a
@@ -23173,6 +23397,22 @@ public func templateGetParams(templateId: String, creatorDid: String, epochReten
         FfiConverterString.lower(templateId),
         FfiConverterString.lower(creatorDid),
         FfiConverterUInt32.lower(epochRetention),$0
+    )
+})
+}
+/**
+ * Encapsulates a fresh shared secret to the 1,665-byte MLKEM1024-P384
+ * `host_public` (ADR-073 decision 7), so a test checks a host's
+ * `decapsulate` against an oracle that is not the host's own helper.
+ *
+ * # Errors
+ *
+ * `SCP-VALID-7005` when `host_public` is not an MLKEM1024-P384 public key.
+ */
+public func testingMlkem1024p384Encapsulate(hostPublic: Data)throws  -> TestingMlKemEncapsulation  {
+    return try  FfiConverterTypeTestingMlKemEncapsulation_lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
+    uniffi_scp_ffi_uniffi_fn_func_testing_mlkem1024p384_encapsulate(
+        FfiConverterData.lower(hostPublic),$0
     )
 })
 }
@@ -23411,6 +23651,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_func_metadata_record_to_json() != 58960) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_scp_ffi_uniffi_checksum_func_mlkem1024p384_decapsulate() != 33367) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_func_mlkem1024p384_public_key() != 10924) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_scp_ffi_uniffi_checksum_func_p256_pseudonym_point() != 15648) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23448,6 +23694,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_func_template_get_params() != 33281) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_func_testing_mlkem1024p384_encapsulate() != 15239) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_func_testing_p256_ecdh() != 58120) {
@@ -24065,6 +24314,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_testingcallbackcustody_custody_type() != 42533) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_scp_ffi_uniffi_checksum_method_testingcallbackcustody_decapsulate() != 44914) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_scp_ffi_uniffi_checksum_method_testingcallbackcustody_destroy_key() != 53206) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -24143,7 +24395,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_sign() != 25409) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_get_public_key() != 10579) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_get_public_key() != 27053) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_destroy_key() != 48628) {
@@ -24155,13 +24407,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_dh_agree() != 28036) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_derive_pseudonym() != 1572) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_decapsulate() != 21487) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_derive_rotatable_pseudonym() != 54334) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_derive_pseudonym() != 24761) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_custody_type() != 59116) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_derive_rotatable_pseudonym() != 10068) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_method_keycustodyprovider_custody_type() != 30807) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_messagelistener_on_message() != 11557) {

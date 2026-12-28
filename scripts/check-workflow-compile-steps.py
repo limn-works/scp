@@ -2199,6 +2199,7 @@ PUSH_PLAIN_PROGRAMS = frozenset(
         "sdkmanager",
         "yes",
         "dpkg-query",
+        "tar",
         "tsup",
     }
 )
@@ -2209,7 +2210,9 @@ VERSION_ARGUMENTS = frozenset({"--version", "-version", "-V", "-VV"})
 # about the tree beyond its own outputs existing.
 PUSH_SCRIPTS = {
     "scripts/ci-crate-snapshot.py": "looks up, restores or saves compiled crates, asserting nothing",
+    "scripts/ci-date-by-content.py": "sets source files' modification times, asserting nothing",
     "scripts/compile-examples.sh": "compiles every example target, asserting nothing",
+    "scripts/gen-test-vectors-p256.py": "prints the test vectors the step then caches",
     "scripts/generate-uniffi-kotlin.sh": "builds the UniFFI library and generates Kotlin",
     "scripts/uniffi-bindgen.sh": "builds tools/uniffi-bindgen and generates Kotlin with it",
     "bindings/swift/build-xcframework.sh": "builds the XCFramework and its Swift bindings",
@@ -2222,8 +2225,6 @@ GRADLE_TASK = re.compile(
     r"(?:^|:)(?:compile\w*|assemble\w*|\w*[Cc]lasses|jar|\w*Jar|installDist|warmDependencyCache)$"
 )
 PYTHON_PROGRAMS = frozenset({"python", "python3", "python3.12"})
-# Python programs a push step may run, each printing what the step then caches.
-PUSH_PYTHON_SCRIPTS = frozenset({"scripts/gen-test-vectors-p256.py"})
 # A job a push runs that writes no cache and that no writer needs, mapped to the needed
 # job whose `if:` it must carry word for word. check-draft carries `changes`'s `if:` so
 # that `changes` starts with the run (ci_gate_selftest.py holds the two equal), so it
@@ -2274,7 +2275,7 @@ def push_command_problem(
     if program in PYTHON_PROGRAMS:
         if args[:2] in (["-m", "venv"], ["-m", "pip"]) or args[:1] == ["-c"]:
             return None
-        if len(args) == 1 and args[0] in PUSH_PYTHON_SCRIPTS:
+        if args and normalize_path(cwd, args[0]) in PUSH_SCRIPTS:
             return None
         return f"`{' '.join(words)}` runs Python that is not a venv, pip or inline `-c`"
     if program in ("cargo", "cross"):
@@ -2304,6 +2305,8 @@ def push_command_problem(
             f"only compiling (`cargo test` needs `--no-run` or `-- --list`, `cargo clippy` "
             f"takes nothing after `--`)"
         )
+    if program == "swift" and args[:1] == ["build"]:
+        return None
     if program == "maturin" and args and args[0] in ("develop", "build"):
         return None
     if program == "wasm-pack" and args:

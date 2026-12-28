@@ -206,6 +206,8 @@ from scp_sdk.scp import (
     SqlitePassphraseStorage,
     SqliteStorage,
     StorageConfig,
+    mlkem1024p384_decapsulate,
+    mlkem1024p384_public_key,
     p256_pseudonym_point,
     p256_software_pseudonym_point,
 )
@@ -332,7 +334,7 @@ from scp_sdk.types import (
     SessionId,
     SourceType,
 )
-from scp_sdk.ucan import UcanToken
+from scp_sdk.ucan import InvocationCaveats, RateWindow, UcanToken
 
 __version__ = "0.1.0"
 
@@ -445,6 +447,7 @@ __all__ = [
     "InMemoryStorage",
     "InvalidGrant",
     "InviteMemberOutcome",
+    "InvocationCaveats",
     "InvocationHandle",
     "InvokeCrossContextSagaOptions",
     "InvokeCrossContextStreamingSagaOptions",
@@ -495,6 +498,7 @@ __all__ = [
     "Provenance",
     "ProvenanceQuality",
     "PublishResult",
+    "RateWindow",
     "Reach",
     "ReachDomain",
     "ReachLocal",
@@ -570,6 +574,8 @@ __all__ = [
     "media_join_session",
     "media_send_signaling",
     "media_verify_sender_attribution",
+    "mlkem1024p384_decapsulate",
+    "mlkem1024p384_public_key",
     "normalize_address",
     "p256_pseudonym_point",
     "p256_software_pseudonym_point",

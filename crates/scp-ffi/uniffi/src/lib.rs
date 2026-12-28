@@ -78,6 +78,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod bridge;
+pub mod mlkem1024p384_host;
 pub mod outlet_stream;
 pub mod p256_host;
 pub mod push;
@@ -361,6 +362,8 @@ pub enum CustodyKeyType {
     /// A P-256 key-event key, which signs only key-event-log changes and
     /// custody probes (spec 09 §9.7.4.1, SCP-345).
     P256KeyEvent,
+    /// An MLKEM1024-P384 HPKE key-encapsulation key (ADR-073 decision 7).
+    HpkeMlKem1024P384,
 }
 
 impl From<scp_platform::KeyType> for CustodyKeyType {
@@ -370,6 +373,7 @@ impl From<scp_platform::KeyType> for CustodyKeyType {
             scp_platform::KeyType::P256Signing => Self::P256,
             scp_platform::KeyType::HpkeP256 => Self::HpkeP256,
             scp_platform::KeyType::P256KeyEvent => Self::P256KeyEvent,
+            scp_platform::KeyType::HpkeMlKem1024P384 => Self::HpkeMlKem1024P384,
         }
     }
 }
@@ -381,6 +385,7 @@ impl From<CustodyKeyType> for scp_platform::KeyType {
             CustodyKeyType::P256 => Self::P256Signing,
             CustodyKeyType::HpkeP256 => Self::HpkeP256,
             CustodyKeyType::P256KeyEvent => Self::P256KeyEvent,
+            CustodyKeyType::HpkeMlKem1024P384 => Self::HpkeMlKem1024P384,
         }
     }
 }
@@ -487,8 +492,9 @@ pub trait KeyCustodyProvider: Send + Sync {
     ///
     /// The bridge types the key by `key_type` alone and requires exactly that
     /// type's length: 32 bytes (`"ed25519"`), the 33-byte
-    /// compressed SEC1 point (P-256 signing and key event), or the 65-byte
-    /// uncompressed SEC1 point (HPKE P-256). A length that does not match the stated type,
+    /// compressed SEC1 point (P-256 signing and key event), the 65-byte
+    /// uncompressed SEC1 point (HPKE P-256), or the 1,665-byte KEM encoding
+    /// (HPKE MLKEM1024-P384). A length that does not match the stated type,
     /// or an invalid point, is an error, and the bridge binds nothing. The bridge asks this for every key id it has not yet
     /// registered, whichever operation names it first.
     ///
@@ -529,6 +535,19 @@ pub trait KeyCustodyProvider: Send + Sync {
     /// Returns the 32-byte shared secret. The private key never leaves the
     /// custody boundary.
     async fn dh_agree(&self, key_id: String, peer_public: Vec<u8>) -> Result<Vec<u8>, ScpError>;
+
+    /// Decapsulate an MLKEM1024-P384 `enc` (ADR-073 decision 7).
+    ///
+    /// `key_id` — the HPKE MLKEM1024-P384 key handle.
+    /// `enc` — the 1,665-byte encapsulation, whose P-384 part the bridge
+    /// validated on the curve before this call.
+    ///
+    /// Returns the KEM's 32-byte shared secret. No Apple or Android key store
+    /// runs the KEM, so a host stores the key's 32-byte seed in its platform
+    /// store and answers through
+    /// [`mlkem1024p384_public_key`](crate::mlkem1024p384_host::mlkem1024p384_public_key)
+    /// and [`mlkem1024p384_decapsulate`](crate::mlkem1024p384_host::mlkem1024p384_decapsulate).
+    async fn decapsulate(&self, key_id: String, enc: Vec<u8>) -> Result<Vec<u8>, ScpError>;
 
     /// Derive the deterministic, context-scoped P-256 pseudonym point (§9.10.4).
     ///

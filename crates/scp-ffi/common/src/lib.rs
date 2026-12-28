@@ -22,12 +22,15 @@
 // (ADR-049 Decision 7a; `scripts/check-bridge-block-on.py`).
 #[cfg(feature = "resolvers")]
 pub mod bridge_wait;
+// The bridges' one conversion of a caveats record to `InvocationCaveats`.
+pub mod caveats;
 // Overflow-safe deadlines from host-supplied budgets.
 pub mod context_error_class;
 pub mod custody_request;
 #[cfg(feature = "resolvers")]
 pub mod deadline;
 pub mod error_codes;
+pub mod mlkem1024p384_host;
 pub mod outlet_id;
 pub mod outlet_terms;
 pub mod p256_host;

@@ -8197,7 +8197,9 @@ impl Supervisor {
         // (test-only) callers depend on: mint the id, run, discard the
         // `needs_repair` flag, propagate the `ContextError`. The typed
         // `SagaError` lift lives only on the cross-context entry point.
-        self.run_saga(SagaId::new(), input, None, reservation)
+        // Boxed: the FSM future is large enough that every caller awaiting
+        // `start_saga` inline would carry it (`clippy::large_futures`).
+        Box::pin(self.run_saga(SagaId::new(), input, None, reservation))
             .await
             .map_err(|e| e.error)
     }
@@ -8924,7 +8926,7 @@ impl Supervisor {
                 }
                 Some(resolved) => self
                     .stream_caveat_gate(
-                        &resolved.caveats,
+                        resolved,
                         phase1.params.cost_per_chunk,
                         Some(DID(target_hex.clone())),
                         &caller_did,
@@ -11161,7 +11163,7 @@ impl Supervisor {
             .await?;
         match outcome {
             PrepareBOutcome::Prepared(prepared) => {
-                ctx.prepared_b = Some(prepared);
+                ctx.prepared_b = Some(*prepared);
                 Ok(())
             }
             PrepareBOutcome::Rejected(reject) => Err(reject),
@@ -16387,7 +16389,7 @@ impl Supervisor {
     /// onto the hosting context's Class-S `caveat_counters` via the mailbox.
     fn stream_caveat_gate(
         self: &Arc<Self>,
-        caveats: &scp_protocol::trust::caveats::InvocationCaveats,
+        binding: &crate::context::outlets::invoke::InvocationCaveatBinding,
         cost_per_chunk: scp_protocol::economy::types::Amount,
         target_did: Option<DID>,
         invoker: &DID,
@@ -16402,7 +16404,7 @@ impl Supervisor {
             ),
         );
         crate::context::shared::outlets::build_stream_post_input_hook(
-            caveats,
+            binding,
             cost_per_chunk,
             Some(&counter_store),
             self.payment_adapter_ref()
@@ -16506,14 +16508,15 @@ impl Supervisor {
         // hook nor a reservation (parity with the non-streaming free path).
         // Caller-built `params.caveats` / `params.ucan_cid` mirror this binding
         // (both minted from the same validated UCAN), so the pump's estimate
-        // coercion, `max_billable` ceiling, and counter-CAS key all agree. A
-        // same-context open names no cross-context target.
+        // coercion, `max_billable` ceiling, and counter-CAS key all agree. The
+        // target of a same-context open is the hosting context (spec 07 §7.3.8
+        // "The invocation guard").
         let (caveat_post_input_check, counter_reservation) = match caveat_binding {
             Some(binding) => {
                 match self.stream_caveat_gate(
-                    &binding.caveats,
+                    binding,
                     params.cost_per_chunk,
-                    None,
+                    Some(DID(context_id.to_owned())),
                     invoker_did,
                     now_secs,
                 ) {

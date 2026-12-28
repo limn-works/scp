@@ -232,7 +232,14 @@ fn guard_caveat_layers_run_first_and_in_order() {
             message: "q".to_owned(),
         }))
     };
-    let exhausted = || CounterVerdict(CounterState::Exhausted(CaveatKind::MaxCalls));
+    let exhausted = || {
+        CounterVerdict(CounterState::Exhausted(
+            crate::trust::caveat_counters::CounterExhausted::MaxCalls {
+                would_be: 2,
+                cap: 1,
+            },
+        ))
+    };
 
     let expired = InvocationCaveats {
         valid_until: Some(NOW - 1),
@@ -413,45 +420,101 @@ fn response_without_provenance_is_denied_only_when_required() {
 }
 
 #[test]
-fn counter_verdict_consumes_through_the_record_it_is_handed() {
+fn counter_verdict_stages_on_copies_of_the_records_it_reads() {
+    use std::collections::HashMap;
     let caveats = InvocationCaveats {
         max_calls: Some(1),
         amount_max_cumulative: Some(Amount::new(10)),
         ..InvocationCaveats::empty()
     };
-    let mut record = CaveatCounters::default();
-    let verdict = CounterVerdict::consume_on(&mut record, &caveats, Amount::new(4), NOW);
+    let mut records: HashMap<String, CaveatCounters> = HashMap::new();
+    let (verdict, staged) =
+        CounterVerdict::consume_on(&records, "leaf", &caveats, &[], Amount::new(4), NOW);
     assert_eq!(verdict.exhausted(), None);
+    assert!(records.is_empty(), "the verdict writes no record it reads");
+    let [(cid, record)] = staged.as_slice() else {
+        panic!("one staged record, got {staged:?}");
+    };
+    assert_eq!(cid, "leaf");
     assert_eq!(
         (record.max_calls_used, record.amount_cumulative_used),
         (1, 4),
-        "one call and the cost are consumed on the record"
+        "one call and the cost are staged"
     );
+    records.extend(staged);
 
     // The record has spent its one call, so the next consume refuses on
-    // `max_calls`.
-    let verdict = CounterVerdict::consume_on(&mut record, &caveats, Amount::new(4), NOW);
+    // `max_calls` and stages nothing.
+    let (verdict, staged) =
+        CounterVerdict::consume_on(&records, "leaf", &caveats, &[], Amount::new(4), NOW);
     assert_eq!(verdict.exhausted(), Some(CaveatKind::MaxCalls));
+    assert!(staged.is_empty());
 
     // A record with the call left but the cumulative amount spent refuses on
     // `amount_max_cumulative`.
-    let mut spent = CaveatCounters {
-        amount_cumulative_used: 8,
-        ..CaveatCounters::default()
-    };
-    let verdict = CounterVerdict::consume_on(&mut spent, &caveats, Amount::new(4), NOW);
+    let spent = HashMap::from([(
+        "leaf".to_owned(),
+        CaveatCounters {
+            amount_cumulative_used: 8,
+            ..CaveatCounters::default()
+        },
+    )]);
+    let (verdict, _) =
+        CounterVerdict::consume_on(&spent, "leaf", &caveats, &[], Amount::new(4), NOW);
     assert_eq!(verdict.exhausted(), Some(CaveatKind::AmountCumulative));
 
-    // A token with no counter-bearing caveat never touches the record.
-    let mut untouched = CaveatCounters::default();
-    let verdict = CounterVerdict::consume_on(
-        &mut untouched,
+    // A chain with no counter-bearing caveat stages nothing.
+    let (verdict, staged) = CounterVerdict::consume_on(
+        &HashMap::new(),
+        "leaf",
         &InvocationCaveats::empty(),
+        &[],
         Amount::new(4),
         NOW,
     );
     assert_eq!(verdict.exhausted(), None);
-    assert_eq!(untouched, CaveatCounters::default());
+    assert!(staged.is_empty());
+}
+
+/// Spec 07 §7.3.8 "Caveat counters": an ancestor's cap bounds every token
+/// delegated from it. A refusal at the ancestor stages nothing at any level,
+/// so the presenting token's own counter is unchanged.
+#[test]
+fn counter_verdict_refusal_at_an_ancestor_stages_no_level() {
+    use crate::trust::caveat_counters::ChainCounterCap;
+    use std::collections::HashMap;
+    let root = ChainCounterCap {
+        ucan_cid: "root".to_owned(),
+        caveats: InvocationCaveats {
+            max_calls: Some(1),
+            ..InvocationCaveats::empty()
+        },
+    };
+    let leaf_caveats = InvocationCaveats {
+        max_calls: Some(1),
+        ..InvocationCaveats::empty()
+    };
+    // The root's one call is spent by a sibling; this leaf's counter is fresh.
+    let records = HashMap::from([(
+        "root".to_owned(),
+        CaveatCounters {
+            max_calls_used: 1,
+            ..CaveatCounters::default()
+        },
+    )]);
+    let (verdict, staged) = CounterVerdict::consume_on(
+        &records,
+        "leaf",
+        &leaf_caveats,
+        std::slice::from_ref(&root),
+        Amount::new(0),
+        NOW,
+    );
+    assert_eq!(verdict.exhausted(), Some(CaveatKind::MaxCalls));
+    assert!(
+        staged.is_empty(),
+        "a refusal at the root stages the leaf too"
+    );
 }
 
 /// The forwarded length is the canonical encoding of the whole chunk

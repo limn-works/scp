@@ -171,6 +171,7 @@ pub fn custody_code_rows() -> Vec<CustodyCodeRow> {
         PushVerifierUnavailable,
         PushPlatformUnavailable,
         PushProviderFailed,
+        InvalidEnc,
     ]
     .into_iter()
     .map(|kind| {
@@ -272,6 +273,13 @@ fn custody_code_row(
             Class::Transport,
             codes::TRANS_5084,
             vec![push(Push::ProviderFailed)],
+        ),
+        K::InvalidEnc => (
+            Class::Crypto,
+            codes::CRYPTO_4076,
+            vec![P::InvalidEnc(
+                scp_crypto::mlkem1024p384::KemError::EncLength(1664),
+            )],
         ),
     }
 }

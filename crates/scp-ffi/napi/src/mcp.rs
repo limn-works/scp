@@ -625,6 +625,15 @@ fn held_role_state(
 const OUTLET_INVOCATION_UNAVAILABLE: &str = "outlet invocation through the NAPI MCP server is not implemented: no \
      tools/call can run on this bridge, whatever grant the agent holds";
 
+/// Why this bridge's MCP server neither lists nor runs the built-in
+/// `send_message` tool: the provider runs on the MCP transport task, a send
+/// waits on the context's actor, and a new synchronous wait in this bridge
+/// needs an entry in the caller list of `scripts/check-bridge-block-on.py`.
+/// The `PyO3` provider sends.
+// Stub — see SCP-048
+const BUILTIN_SEND_UNAVAILABLE: &str = "send_message through this bridge's MCP server is not \
+     implemented: no send can run on this bridge, whatever grant the agent holds";
+
 impl ContextProvider for McpNapiBridgeProvider {
     fn active_context_ids(&self) -> Result<Vec<scp_mcp::namespace::ContextId>, String> {
         // Configured ∩ live: a context the agent has left is no longer served,
@@ -745,6 +754,29 @@ impl ContextProvider for McpNapiBridgeProvider {
         let role_state = gate_role_state(&bi, context_id)?;
         let access = resource.check_access(&role_state, &self.agent_did, context_id);
         access.map_err(AccessRefusal::Denied)
+    }
+
+    fn validate_builtin_access(
+        &self,
+        context_id: &str,
+        tool: scp_mcp::namespace::BuiltinTool,
+    ) -> Result<(), scp_mcp::server::AccessRefusal> {
+        use scp_mcp::server::AccessRefusal;
+        if tool == scp_mcp::namespace::BuiltinTool::SendMessage {
+            // Stub — see SCP-048
+            return Err(AccessRefusal::Unsupported(
+                BUILTIN_SEND_UNAVAILABLE.to_owned(),
+            ));
+        }
+        let bi = self.upgrade_bi().map_err(AccessRefusal::Unreadable)?;
+        let role_state = gate_role_state(&bi, context_id)?;
+        let access = tool.check_call(&role_state, &self.agent_did, context_id);
+        access.map_err(AccessRefusal::Denied)
+    }
+
+    fn send_message(&self, _context_id: &str, _content: &str) -> Result<(), String> {
+        // Stub — see SCP-048
+        Err(BUILTIN_SEND_UNAVAILABLE.to_owned())
     }
 
     fn context_members(
@@ -2562,11 +2594,12 @@ mod tests {
     }
 
     /// `tools/list` must not name a tool that `tools/call` cannot run. The
-    /// NAPI `invoke_outlet` is not implemented, so the context creator,
-    /// who holds the admin role, sees an empty tool list and a `tools/call`
-    /// refused at the capability check. The context holds a registered
-    /// outlet, so the empty list comes from the capability filter, not from
-    /// an empty registry.
+    /// NAPI `invoke_outlet` and built-in send are not implemented, so the
+    /// context creator, who holds the admin role, sees only the built-in
+    /// `list_members`, and a `tools/call` of the outlet or of `send_message`
+    /// is refused at its check. The context holds a registered outlet, so the
+    /// outlet's absence comes from the capability filter, not from an empty
+    /// registry.
     // Gated on `testing`: a shipped build registers no identity (ADR-062
     // §Decision 6), so no custody holds a wrapping key and creating the
     // context this test needs fails closed with
@@ -2580,7 +2613,7 @@ mod tests {
         let role_state = live_role_state(&bi, SUB_CTX).expect("the actor holds SUB_CTX");
         crate::runtime::with_context(&bi, SUB_CTX, |rt| {
             let registration = scp_core::context::outlets::OutletRegistrationTerms {
-                outlet_id: "send_message".to_owned(),
+                outlet_id: "post_message".to_owned(),
                 kind: scp_core::context::outlets::OutletKind::default(),
                 reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
                 declared_capabilities: Vec::new(),
@@ -2637,24 +2670,54 @@ mod tests {
             ))
             .expect("tools/list must produce a response");
         let tools = listed.result.expect("tools/list must succeed")["tools"].clone();
+        let names: Vec<&str> = tools
+            .as_array()
+            .expect("a tool array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
         assert_eq!(
-            tools,
-            serde_json::json!([]),
-            "the NAPI server listed tools its invoke_outlet cannot execute"
+            names,
+            vec![format!("{SUB_CTX}/list_members")],
+            "the NAPI server listed a tool it cannot execute"
         );
 
-        let called = server
+        for (tool, message) in [
+            ("post_message", OUTLET_INVOCATION_UNAVAILABLE),
+            ("send_message", BUILTIN_SEND_UNAVAILABLE),
+        ] {
+            let called = server
+                .handle_request(&mcp_request(
+                    scp_mcp::protocol::METHOD_TOOLS_CALL,
+                    serde_json::json!({
+                        "name": format!("{SUB_CTX}/{tool}"),
+                        "arguments": {"content": "hello"},
+                    }),
+                ))
+                .expect("tools/call must produce a response");
+            let error = called.error.expect("tools/call must be refused");
+            assert_eq!(
+                error.code,
+                scp_mcp::protocol::CAPABILITY_UNSUPPORTED,
+                "{tool}"
+            );
+            assert_eq!(error.message, message, "{tool}");
+        }
+
+        let roster = server
             .handle_request(&mcp_request(
                 scp_mcp::protocol::METHOD_TOOLS_CALL,
-                serde_json::json!({
-                    "name": format!("{SUB_CTX}/send_message"),
-                    "arguments": {},
-                }),
+                serde_json::json!({"name": format!("{SUB_CTX}/list_members"), "arguments": {}}),
             ))
             .expect("tools/call must produce a response");
-        let error = called.error.expect("tools/call must be refused");
-        assert_eq!(error.code, scp_mcp::protocol::CAPABILITY_UNSUPPORTED);
-        assert_eq!(error.message, OUTLET_INVOCATION_UNAVAILABLE);
+        let text = roster.result.expect("list_members must succeed")["content"][0]["text"]
+            .as_str()
+            .expect("text content")
+            .to_owned();
+        assert!(
+            text.contains(AGENT_DID),
+            "the roster names the creator: {text}"
+        );
     }
 
     /// The NAPI provider must serve REAL context state, not empty stand-ins.
@@ -3049,7 +3112,16 @@ mod tests {
             "tools/list failed: {:?}",
             listed.error
         );
-        assert_eq!(listed.result.unwrap()["tools"], serde_json::json!([]));
+        // A built-in tool reads role state, not UCAN state, so only the
+        // outlets drop out: the creator still lists `list_members`.
+        assert_eq!(
+            listed.result.unwrap()["tools"],
+            serde_json::json!([{
+                "name": format!("{ctx}/list_members"),
+                "description": "List members of this context",
+                "inputSchema": {"type": "object", "properties": {}}
+            }])
+        );
     }
 
     /// With a supervisor attached, `scp://{ctx}/events` reports the actor's

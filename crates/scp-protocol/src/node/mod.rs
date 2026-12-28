@@ -71,11 +71,12 @@ pub use pointer::{
 };
 pub use publish::{
     ChainShapeError, DEFAULT_RATE_LIMIT_PUBLISH, EntryFacts, EntryPlan, EntryResult,
-    KEY_EVENT_FRAME_OVERHEAD, KEY_EVENT_ILLEGAL, NodePublisher, NotSentReason,
-    PUBLISH_DEGRADED_AFTER, PUBLISH_RETRY_CAP_SECS, PUBLISH_RETRY_SCHEDULE_SECS, PlannedFrame,
+    KEY_EVENT_FRAME_OVERHEAD, KEY_EVENT_ILLEGAL, MAX_REFUSALS_PER_ENTRY, MAX_REFUSALS_PER_IDENTITY,
+    NON_CONFORMING_RETENTION_SECS, NodePublisher, NotSentReason, PUBLISH_DEGRADED_AFTER,
+    PUBLISH_ENTRY_DEADLINE_SECS, PUBLISH_RETRY_CAP_SECS, PUBLISH_RETRY_SCHEDULE_SECS, PlannedFrame,
     PublishAnswer, PublishCounter, RATE_LIMITED, RetryTimer, SegmentError, chain_digests,
-    first_lacking, frame_ceiling, frame_refusal_key, held_digests, plan_entry, publish_retry_delay,
-    segment,
+    first_lacking, frame_ceiling, frame_refusal_key, own_digests_in, plan_entry,
+    publish_retry_delay, segment,
 };
 pub use resolve::{
     HeadProvenance, ResolutionOutcome, ResolutionQuery, ResolutionSources, ResolveCoreError,
@@ -83,11 +84,12 @@ pub use resolve::{
 };
 pub use service::{
     AdmittedServiceRecord, EncodedServiceRecord, IDENTITY_LINK_ATTESTATION_TYPE,
-    IDENTITY_PRIVATE_STATE_TYPE, IdentityLinkEntryError, MAX_IDENTITY_LINK_ENTRIES, SCP_NODE_TYPE,
-    SERVICE_RECORD_FRAME_VERSION, ServiceEntry, ServiceRecord, ServiceRecordDecodeError,
-    ServiceRecordEncodeError, ServiceRecordFrame, ServiceRecordVerifyError, SignedServiceRecord,
-    VerifiedServiceRecord, decode_service_record_frame, encode_service_record,
-    encode_service_record_frame, identity_link_entries,
+    IDENTITY_PRIVATE_STATE_TYPE, IdentityLinkEntryError, IdentityLinkError, IdentityLinkVerdict,
+    MAX_IDENTITY_LINK_ENTRIES, SCP_NODE_TYPE, SERVICE_RECORD_FRAME_VERSION, ServiceEntry,
+    ServiceRecord, ServiceRecordDecodeError, ServiceRecordEncodeError, ServiceRecordFrame,
+    ServiceRecordVerifyError, SignedServiceRecord, VerifiedServiceRecord,
+    decode_service_record_frame, encode_service_record, encode_service_record_frame,
+    identity_link_entries, verify_identity_link, verify_identity_link_entry,
 };
 pub use service_read::{
     KeyStateBasis, ServiceRecordMark, ServiceRecordRead, ServiceRecordRejection,

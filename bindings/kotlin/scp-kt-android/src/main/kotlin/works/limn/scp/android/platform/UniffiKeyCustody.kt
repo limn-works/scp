@@ -39,7 +39,8 @@ import uniffi.scp.ScpException as BridgeException
  * exception (carried as the cause), the bridge reports as the custody error `SCP-CRYPTO-4060`.
  * Coroutine cancellation propagates unchanged.
  *
- * The adapter holds Ed25519, P-256 signing and HPKE P-256 keys. A P-256 signature is Keystore's DER over the bridge's
+ * The adapter holds Ed25519, P-256 signing, HPKE P-256 and MLKEM1024-P384 keys. A P-256
+ * signature is Keystore's DER over the bridge's
  * 32-byte digest; the bridge converts it to raw low-s and verifies it.
  *
  * @param inner The custody whose keys this adapter exposes.
@@ -62,6 +63,7 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
             KeyType.P256 -> CustodyKeyType.P256
             KeyType.HPKE_P256 -> CustodyKeyType.HPKE_P256
             KeyType.P256_KEY_EVENT -> CustodyKeyType.P256_KEY_EVENT
+            KeyType.HPKE_MLKEM1024_P384 -> CustodyKeyType.HPKE_ML_KEM1024_P384
         }
         val role = when (inner.roleOf(keyId)) {
             KeyRole.IDENTITY -> CustodyKeyRole.IDENTITY
@@ -86,6 +88,7 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
             CustodyKeyType.P256 -> KeyType.P256
             CustodyKeyType.HPKE_P256 -> KeyType.HPKE_P256
             CustodyKeyType.P256_KEY_EVENT -> KeyType.P256_KEY_EVENT
+            CustodyKeyType.HPKE_ML_KEM1024_P384 -> KeyType.HPKE_MLKEM1024_P384
         }
         val androidRole = when (role) {
             CustodyKeyRole.IDENTITY -> KeyRole.IDENTITY
@@ -96,6 +99,13 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
 
     override suspend fun dhAgree(keyId: String, peerPublic: ByteArray): ByteArray =
         bridged { inner.dhAgree(inner.resolveKeyHandle(keyId), peerPublic) }
+
+    // The enc is checked before the key id is resolved, so no key store is read for a
+    // malformed enc (spec §9.5).
+    override suspend fun decapsulate(keyId: String, enc: ByteArray): ByteArray = bridged {
+        requireWellFormedEnc(enc)
+        inner.decapsulate(inner.resolveKeyHandle(keyId), enc)
+    }
 
     override suspend fun derivePseudonym(keyId: String, contextId: ByteArray): ByteArray =
         bridged { inner.derivePseudonym(inner.resolveKeyHandle(keyId), contextId) }
@@ -133,12 +143,14 @@ class UniffiKeyCustody(private val inner: AndroidKeyCustody) : uniffi.scp.KeyCus
 
     /**
      * The type of [keyId]: from its record for a P-256 key, from `softwareKeyTypes` for a
-     * software key, and Ed25519 for a Keystore key without a record, the only type
-     * [AndroidKeyCustody] keeps there. Anything else is `SCP-CRYPTO-4060`.
+     * software Ed25519 key, MLKEM1024-P384 for a key `mlkemKeys` holds, and Ed25519 for a
+     * Keystore key without a record, the only type [AndroidKeyCustody] keeps there. Anything
+     * else is `SCP-CRYPTO-4060`.
      */
     private fun keyTypeOf(keyId: String, handle: KeyHandle): KeyType =
         inner.keyRecords.get(keyId)?.type
             ?: inner.softwareKeyTypes[keyId]
+            ?: KeyType.HPKE_MLKEM1024_P384.takeIf { inner.mlkemKeys.contains(keyId) }
             ?: if (handle.custodyType == CustodyType.HARDWARE) {
                 KeyType.ED25519
             } else {

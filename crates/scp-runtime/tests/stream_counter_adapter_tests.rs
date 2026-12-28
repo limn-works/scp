@@ -3,7 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use scp_protocol::trust::CaveatKind;
-use scp_protocol::trust::caveat_counters::CounterExhausted;
+use scp_protocol::trust::caveat_counters::{ChainCounterCap, CounterExhausted};
+use scp_protocol::trust::caveats::InvocationCaveats;
 use scp_runtime_core::context::supervisor::supervisor::Supervisor;
 use scp_runtime_core::trust::caveat_counters::{CaveatCounterApi, CounterError};
 use std::sync::Arc;
@@ -19,6 +20,20 @@ const CTX_BYTE: u8 = 0x5C;
 
 fn ctx_key() -> String {
     hex::encode([CTX_BYTE; 32])
+}
+
+fn max_calls(cap: u64) -> InvocationCaveats {
+    InvocationCaveats {
+        max_calls: Some(cap),
+        ..InvocationCaveats::empty()
+    }
+}
+
+fn amount_cap(cap: u64) -> InvocationCaveats {
+    InvocationCaveats {
+        amount_max_cumulative: Some(scp_protocol::economy::types::Amount::new(cap)),
+        ..InvocationCaveats::empty()
+    }
 }
 
 /// Build a supervisor with a fixed clock + no-op persistence and REGISTER a
@@ -93,22 +108,22 @@ async fn supervisor_with_registered_context() -> Arc<Supervisor> {
 /// [`CounterExhausted::MaxCalls`] the pump maps to the §7.3.8 slug (a
 /// stringified `ContextError` would erase the variant).
 #[tokio::test]
-async fn check_and_increment_admits_then_exhausts_and_mutates_owned_state() {
+async fn reserve_chain_admits_then_exhausts_and_mutates_owned_state() {
     let supervisor = supervisor_with_registered_context().await;
     let adapter = ActorClassSCaveatCounterAdapter::new_for_test(Arc::downgrade(&supervisor));
     let cid = "cid-mc";
 
     adapter
-        .check_and_increment(&ctx_key(), cid, CaveatKind::MaxCalls, 1, 2, 0)
+        .reserve_chain(&ctx_key(), cid, &max_calls(2), &[], 0)
         .await
         .expect("first increment within max_calls=2 admits");
     adapter
-        .check_and_increment(&ctx_key(), cid, CaveatKind::MaxCalls, 1, 2, 0)
+        .reserve_chain(&ctx_key(), cid, &max_calls(2), &[], 0)
         .await
         .expect("second increment within max_calls=2 admits");
 
     let err = adapter
-        .check_and_increment(&ctx_key(), cid, CaveatKind::MaxCalls, 1, 2, 0)
+        .reserve_chain(&ctx_key(), cid, &max_calls(2), &[], 0)
         .await
         .expect_err("third increment exceeds max_calls=2 — proves owned state accrued");
     match err {
@@ -132,11 +147,11 @@ async fn release_returns_capacity_and_saturates_at_zero() {
 
     // Consume the single slot; a second consume must now reject.
     adapter
-        .check_and_increment(&ctx_key(), cid, CaveatKind::MaxCalls, 1, 1, 0)
+        .reserve_chain(&ctx_key(), cid, &max_calls(1), &[], 0)
         .await
         .expect("consume the single max_calls=1 slot");
     adapter
-        .check_and_increment(&ctx_key(), cid, CaveatKind::MaxCalls, 1, 1, 0)
+        .reserve_chain(&ctx_key(), cid, &max_calls(1), &[], 0)
         .await
         .expect_err("cap=1 is exhausted before release");
 
@@ -149,11 +164,11 @@ async fn release_returns_capacity_and_saturates_at_zero() {
     // The freed slot is reusable exactly once (used clamped to 0, not a
     // wrapped huge value that would still reject).
     adapter
-        .check_and_increment(&ctx_key(), cid, CaveatKind::MaxCalls, 1, 1, 0)
+        .reserve_chain(&ctx_key(), cid, &max_calls(1), &[], 0)
         .await
         .expect("the released slot admits a fresh consume");
     adapter
-        .check_and_increment(&ctx_key(), cid, CaveatKind::MaxCalls, 1, 1, 0)
+        .reserve_chain(&ctx_key(), cid, &max_calls(1), &[], 0)
         .await
         .expect_err("only one slot was freed — the cap re-exhausts");
 }
@@ -167,22 +182,22 @@ async fn per_ucan_cid_isolation() {
 
     // Exhaust cid-a's max_calls=1.
     adapter
-        .check_and_increment(&ctx_key(), "cid-a", CaveatKind::MaxCalls, 1, 1, 0)
+        .reserve_chain(&ctx_key(), "cid-a", &max_calls(1), &[], 0)
         .await
         .expect("cid-a first consume admits");
     adapter
-        .check_and_increment(&ctx_key(), "cid-a", CaveatKind::MaxCalls, 1, 1, 0)
+        .reserve_chain(&ctx_key(), "cid-a", &max_calls(1), &[], 0)
         .await
         .expect_err("cid-a is exhausted at cap=1");
 
     // cid-b is entirely independent — its own cap=1 still admits.
     adapter
-        .check_and_increment(&ctx_key(), "cid-b", CaveatKind::MaxCalls, 1, 1, 0)
+        .reserve_chain(&ctx_key(), "cid-b", &max_calls(1), &[], 0)
         .await
         .expect("cid-b admits — a different delegation's counter is isolated");
     // ...and cid-b now enforces its OWN cap independently.
     adapter
-        .check_and_increment(&ctx_key(), "cid-b", CaveatKind::MaxCalls, 1, 1, 0)
+        .reserve_chain(&ctx_key(), "cid-b", &max_calls(1), &[], 0)
         .await
         .expect_err("cid-b enforces its own cap=1 after its own single consume");
 }
@@ -196,11 +211,11 @@ async fn amount_cumulative_exhausts_structurally() {
     let cid = "cid-amt";
 
     adapter
-        .check_and_increment(&ctx_key(), cid, CaveatKind::AmountCumulative, 6, 10, 0)
+        .reserve_chain(&ctx_key(), cid, &amount_cap(10), &[], 6)
         .await
         .expect("6 <= cap 10 admits");
     let err = adapter
-        .check_and_increment(&ctx_key(), cid, CaveatKind::AmountCumulative, 6, 10, 0)
+        .reserve_chain(&ctx_key(), cid, &amount_cap(10), &[], 6)
         .await
         .expect_err("6 + 6 = 12 > cap 10 exhausts");
     match err {
@@ -223,11 +238,72 @@ async fn missing_actor_fails_closed_as_store_error() {
     let unregistered = hex::encode([0xEE_u8; 32]);
 
     let err = adapter
-        .check_and_increment(&unregistered, "cid-x", CaveatKind::MaxCalls, 1, 5, 0)
+        .reserve_chain(&unregistered, "cid-x", &max_calls(5), &[], 0)
         .await
         .expect_err("an unregistered context cannot enforce the cap");
     assert!(
         matches!(err, CounterError::Store(_)),
         "a routing miss must fail closed as Store(_), got {err:?}"
     );
+}
+
+/// Spec 07 §7.3.8 "Caveat counters": a streaming open charges the counter of
+/// every capped ancestor too. Two children of a `max_calls: 1` root open one
+/// stream each: the first admits and the second refuses at the root, and the
+/// refusal leaves the second child's own counter untouched. A release
+/// returns the first child's unspent amount to the root as well.
+#[tokio::test]
+async fn reserve_chain_bounds_every_child_by_its_ancestor_cap() {
+    let supervisor = supervisor_with_registered_context().await;
+    let adapter = ActorClassSCaveatCounterAdapter::new_for_test(Arc::downgrade(&supervisor));
+    let root = [ChainCounterCap {
+        ucan_cid: "cid-root".to_owned(),
+        caveats: InvocationCaveats {
+            max_calls: Some(1),
+            amount_max_cumulative: Some(scp_protocol::economy::types::Amount::new(100)),
+            ..InvocationCaveats::empty()
+        },
+    }];
+    let child = InvocationCaveats {
+        max_calls: Some(1),
+        amount_max_cumulative: Some(scp_protocol::economy::types::Amount::new(100)),
+        ..InvocationCaveats::empty()
+    };
+
+    adapter
+        .reserve_chain(&ctx_key(), "cid-child-a", &child, &root, 40)
+        .await
+        .expect("the first child's open fits the root's one call");
+    let err = adapter
+        .reserve_chain(&ctx_key(), "cid-child-b", &child, &root, 40)
+        .await
+        .expect_err("the root's one call is spent by the sibling");
+    assert!(
+        matches!(
+            err,
+            CounterError::Exhausted(CounterExhausted::MaxCalls { cap: 1, .. })
+        ),
+        "{err:?}"
+    );
+    // The refused open left child-b's own counter unconsumed: with no
+    // ancestor, its own max_calls 1 still admits.
+    adapter
+        .reserve_chain(&ctx_key(), "cid-child-b", &child, &[], 0)
+        .await
+        .expect("child-b's own counter was untouched by the refusal");
+
+    // child-a's unspent 40 returns to child-a and to the root, so a later
+    // root-bound charge of 100 fits only after the release.
+    adapter
+        .release(&ctx_key(), "cid-child-a", CaveatKind::AmountCumulative, 40)
+        .await
+        .expect("release");
+    let root_only = [ChainCounterCap {
+        ucan_cid: "cid-root".to_owned(),
+        caveats: amount_cap(100),
+    }];
+    adapter
+        .reserve_chain(&ctx_key(), "cid-child-c", &amount_cap(100), &root_only, 100)
+        .await
+        .expect("the release returned the root's 40, so 100 fits its cap");
 }

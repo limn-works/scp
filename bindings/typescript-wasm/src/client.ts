@@ -38,6 +38,8 @@ import wasmInit, {
   type WasmSenderKeyDistribution,
   outletStreamComputeCaveatsBinding as wasmComputeCaveatsBinding,
   outletStreamComputeCreditPreimage as wasmComputeCreditPreimage,
+  mlkem1024p384Decapsulate as wasmMlkemDecapsulate,
+  mlkem1024p384PublicKey as wasmMlkemPublicKey,
   outletStreamSignCredit as wasmSignCredit,
   outletStreamVerifyChunkSignature as wasmVerifyChunkSignature,
 } from "./wasm/scp_client_wasm.js";
@@ -667,6 +669,38 @@ export function outletStreamVerifyChunkSignature(
   return call(() =>
     wasmVerifyChunkSignature(chunk, operatorPk, contextId, outletId, caveatsBinding),
   );
+}
+
+// ---------------------------------------------------------------------------
+// MLKEM1024-P384 custody helpers (ADR-073 decision 7).
+//
+// No browser key store runs ML-KEM, so a custody holds an HPKE key as its
+// 32-byte seed and runs the KEM in wasm through these two functions, the
+// browser tier's counterparts of the native tier's helpers of the same names.
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns the 1,665-byte MLKEM1024-P384 public key of a 32-byte HPKE key
+ * `seed`. The caller owns `seed` and wipes it.
+ *
+ * @throws {ValidationError} `SCP-VALID-7028` when `seed` is not 32 bytes.
+ */
+export function mlkem1024p384PublicKey(seed: Uint8Array): Uint8Array {
+  assertInitialized();
+  return call(() => wasmMlkemPublicKey(seed));
+}
+
+/**
+ * Returns the 32-byte KEM shared secret of `enc` under a 32-byte HPKE key
+ * `seed`. The caller owns `seed` and the returned secret, and wipes both.
+ *
+ * @throws {CryptoError} `SCP-CRYPTO-4076` when `enc` is not 1,665 bytes or
+ *   its P-384 part is not a point, checked before `seed` is read.
+ * @throws {ValidationError} `SCP-VALID-7028` when `seed` is not 32 bytes.
+ */
+export function mlkem1024p384Decapsulate(seed: Uint8Array, enc: Uint8Array): Uint8Array {
+  assertInitialized();
+  return call(() => wasmMlkemDecapsulate(seed, enc));
 }
 
 // ---------------------------------------------------------------------------

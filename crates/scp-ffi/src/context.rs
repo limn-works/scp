@@ -7037,6 +7037,7 @@ mod tests {
                     "did:dht:z6MkMember",
                     vec!["messages:write".to_owned()],
                     None,
+                    None,
                 )
                 .expect_err("a mint under a destroyed signing key must fail")
                 .to_string();
@@ -12039,6 +12040,9 @@ class SignOnlyCustody:
 
     def dh_agree(self, key_id, peer_public):
         raise RuntimeError('sign-only custody: dh_agree unsupported')
+
+    def decapsulate(self, key_id, enc):
+        raise RuntimeError('sign-only custody: decapsulate unsupported')
 
     def derive_pseudonym(self, key_id, context_id):
         raise RuntimeError('sign-only custody: derive_pseudonym unsupported')

@@ -133,6 +133,10 @@ class WrappingAgreeKeychain implements KeyCustodyProvider {
     throw new Error(`dhAgree on a non-wrapping key: ${keyId}`);
   }
 
+  decapsulate(keyId: string): Uint8Array {
+    throw new Error(`decapsulate on a key this host never mints: ${keyId}`);
+  }
+
   derivePseudonym(keyId: string, contextId: Uint8Array): Uint8Array {
     return p256SoftwarePseudonymPoint(this.#seed(keyId), contextId);
   }
