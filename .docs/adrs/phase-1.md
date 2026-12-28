@@ -224,11 +224,11 @@ The inner signature is included inside the encrypted blob. Relays never see it. 
    - Constructs the minimal outer envelope.
    - Serializes to binary format.
 
-4. **Send path: `ContextCryptoState::seal`** (`scp-runtime`, `context/actor/state.rs`)
-   - Serializes the inner envelope, encrypts it with the sender key (AES-256-GCM, ADR-007) under the 16-byte epoch and sequence header of `09-security-model.md` §9.16.1, encrypts the result with MLS, and wraps it in an outer envelope.
+4. **Send path: `ContextCryptoState::seal`** (`scp-runtime-core`, `context/actor/state.rs`)
+   - Serializes the inner envelope, encrypts it with the sender key (AES-256-GCM, ADR-007) under the 16-byte epoch and sequence header of `09-security-model.md` §9.16.1, and encrypts the result with MLS. The send path frames that serialized MLS message once in the outer envelope, and no second outer envelope sits inside its `encrypted_blob`.
    - This is the only send-path sealing function; no separate `seal_envelope` exists.
 
-5. **Receive path: `ContextCryptoState::open`, then `messaging_helpers::verify_and_unwrap`** (`scp-runtime`)
+5. **Receive path: `ContextCryptoState::open` (`scp-runtime-core`), then `verify_and_unwrap`** (`scp-runtime-messaging`, `helpers.rs`)
    - `ContextCryptoState::open` decrypts the outer envelope's blob via MLS, removes the sender-key layer, and deserializes the inner envelope. It returns the MLS-credential sender DID beside the inner envelope.
    - Binding: `inner.sender_did` MUST equal the identifier that the `0xFF03` attestation on the MLS sender leaf binds, and the identity the MLS credential asserts is never used (`05-contexts.md` §5.9.1, 'Receive path', check 1); a mismatch is rejected before any key is read. The verification key is the leaf map entry of the MLS sender leaf in the tree of the epoch that decrypted the envelope (`09-security-model.md` §9.7.1 tree-key arm, 'The attested key is group state'; ADR-066 decision 27(d)), never a key for a DID the caller supplies.
    - Order: inner-signature verification, then the payload-hash check (`payload_hash == SHA256(stripped_payload)`, rejected on mismatch as a content integrity failure), then the Recovery admin gate. The per-sender `(epoch, sequence)` receive floor advances only after all three succeed, so an envelope that fails verification never moves the floor.
