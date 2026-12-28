@@ -985,17 +985,192 @@ jobs:
           path: ${{runner.temp}}/crate-archive-links.json
           retention-days: 1
 
-  # ── Error codes ───────────────────────────────────────────────────
-  error-codes:
+  # ── Checks that read source and compile nothing ─────────────────────
+  # Each of these scripts reads tracked files and takes under 15 s; together they take
+  # about 70 s. Nineteen jobs ran them, one machine each. GitHub runs about 400 of this
+  # organization's Linux jobs at once, and a job past that waits: in merge-queue run
+  # 52222658535 every job waited 23 to 36 s for a machine. One job holds one machine.
+  # `!cancelled()` runs every step whatever an earlier one reported, so a run names every
+  # check that fails.
+  source-checks:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Error code conformance
+    name: Source checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-error-codes.sh
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      # ruff.in says why ruff is pinned.
+      - run: pip install --require-hashes -r .github/requirements/gates.txt
+
+      # ── Error codes ───────────────────────────────────────────────────
+      - name: Error code conformance
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-error-codes.sh
+
+      # ── Bridge symmetry (ADR-047) ────────────────────────────────────────
+      # Verifies that the three FFI bridges (PyO3, UniFFI, NAPI) expose the
+      # same canonical operation set (per scripts/bridge-aliases.json). Scope is
+      # SURFACE-AREA symmetry only; call-ordering invariants are enforced by
+      # Layer B (scripts/check-call-invariants.py). Complements the Rust-side
+      # enforcement in crates/scp-testing/tests/integration/ffi_conformance.rs —
+      # the JSON alias table is the shared source of truth. See
+      # .docs/adrs/ADR-047-bridge-symmetry-enforcement.md for rationale,
+      # alternatives considered, and enforcement invariants.
+      # The runner image ships jq; this fails the job by name if an image drops it.
+      - name: Bridge symmetry, require jq
+        if: ${{ !cancelled() }}
+        run: command -v jq || { echo "::error::jq is not on PATH"; exit 1; }
+      - name: Bridge symmetry, run bridge-symmetry CI check
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-bridge-symmetry.sh
+      - name: Bridge symmetry, run bridge-symmetry fixture tests
+        if: ${{ !cancelled() }}
+        run: bash scripts/tests/bridge-symmetry/run-tests.sh
+
+      # ── SDK coverage self-tests ──────────────────────────────────────────
+      # The unit tests of scripts/check-sdk-coverage.py, scripts/check-call-invariants.py and
+      # one more script. Each builds its own matrix and sources, so a prose-only change alters
+      # no answer. The two checks themselves read `.docs/standards/`, and job docs-checks runs
+      # them on every change.
+      - name: SDK capability matrix / self-tests, gate self-tests (extractor null-safety)
+        if: ${{ !cancelled() }}
+        run: python3.12 -m pytest scripts/test_check_sdk_coverage.py -v
+      - name: SDK capability matrix / self-tests, cfg-walker unit tests (regression guard for MAJOR-1/MINOR-1/MINOR-2)
+        if: ${{ !cancelled() }}
+        run: python3.12 -m pytest scripts/tests/call-invariants/ -v
+      - name: SDK capability matrix / self-tests, summarize-cargo-timings unit tests
+        if: ${{ !cancelled() }}
+        run: python3.12 -m pytest scripts/tests/summarize-cargo-timings/ -v
+
+      # ── Protocol enforcement ─────────────────────────────────────────────
+      - name: Protocol sync check
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-protocol-sync.py
+
+      # ── Python stub parity ───────────────────────────────────────────────
+      # Self-test MUST run first: it plants a deliberately-transposed stub
+      # parameter and proves the gate REJECTS it, before we trust it on the
+      # real tree.
+      - name: Python stub signature parity, self-test gate
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-pyi-generated.sh --self-test
+      - name: Python stub signature parity, real check (.pyi ↔ PyO3 signature parity)
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-pyi-generated.sh
+
+      # ── Construction pattern (ADR-052) ──────────────────────────────────────
+      - name: Construction pattern (ADR-052)
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-construction-pattern.py
+
+      # ── FFI singleton enforcement (ADR-048, #1549 Phase 4) ──────────────────
+      - name: FFI / no-bridge-globals + OnceLock ratchet
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-bridge-globals.sh
+
+      - name: FFI / no-fallback-registry regression
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-fallback-registry.sh
+
+      - name: FFI / handle-affinity check
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-handle-affinity.sh
+
+      # ── Mutable shared process-global enforcement (ADR-048, #1549 Phase 4) ──
+      # Forward-prevention gates that forbid the DEFAULT_BRIDGE_INSTANCE pattern
+      # from creeping back in any language. Every new piece of per-system state
+      # must live on the bridge instance or the language SDK class — not in a
+      # module-level `static` / `let` / `var` / `static var` declaration.
+      #
+      # One step per language to keep failure attribution obvious.
+      - name: enforcement / no-mutable-globals (rust workspace)
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-mutable-globals.sh
+
+      - name: enforcement / no-mutable-module-globals (python sdk)
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-no-mutable-module-globals.py
+
+      - name: enforcement / no-mutable-globals (typescript sdk)
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-ts-mutable-globals.sh
+
+      - name: enforcement / no-mutable-globals (kotlin sdk)
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-kotlin-mutable-globals.sh
+      # Swift `no_static_var` / `no_static_lazy_var` custom rules live inside
+      # `bindings/swift/.swiftlint.yml` and are enforced by the existing
+      # `swift` job's `swiftlint --strict` step (see the Swift build matrix).
+
+      # ── Actor-refactor enforcement (ADR-049) ────────────────────────────
+      # Gates introduced by the actor-per-context refactor. Each script is
+      # documented in its own file header; see .docs/adrs/ADR-049-actor-per-context.md
+      # for the bigger picture.
+      # Self-test MUST run first: it proves the scanner catches every
+      # known bypass pattern before we trust it on the real tree.
+      - name: Actor / block-in-place AST check + ratchet, self-test scanner
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-block-in-place.py --self-test
+      - name: Actor / block-in-place AST check + ratchet, real scan
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-block-in-place.py
+      # ADR-049 Decision 7a: `bridge_block_on` is the only bridge wait, and
+      # only listed callers reach it. Self-test first, as above.
+      - name: Actor / block-in-place AST check + ratchet, bridge block_on self-test
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-bridge-block-on.py --self-test
+      - name: Actor / block-in-place AST check + ratchet, bridge block_on whitelist + caller list
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-bridge-block-on.py
+
+      - name: Actor / deleted primitives ban, check-deleted-primitives.sh
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-deleted-primitives.sh
+      - name: Actor / deleted primitives ban, run deleted-primitives fixture tests
+        if: ${{ !cancelled() }}
+        run: bash scripts/tests/deleted-primitives/run-tests.sh
+      - name: Actor / deleted primitives ban, check-runtime-clippy-config.sh --self-test
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-runtime-clippy-config.sh --self-test
+      - name: Actor / deleted primitives ban, check-runtime-clippy-config.sh
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-runtime-clippy-config.sh
+
+      - name: Actor / handler panic-family ban (ADR-049 §10)
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-handler-no-panic.sh
+
+      # Self-test MUST run first: it plants panic = "abort" in a scratch
+      # manifest (must be DETECTED) and confirms benign lines
+      # (panic = "unwind" / the clippy lint panic = "deny" / a comment) are
+      # NOT flagged — proving the gate is alive before we trust it on the tree.
+      - name: FFI / no panic=abort in cdylib profiles, self-test gate
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-panic-abort.sh --self-test
+      - name: FFI / no panic=abort in cdylib profiles, real check
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-no-panic-abort.sh
+
+      # Self-test MUST run first: it plants an instance-wide AtomicBool saga
+      # guard + a fake FFI saga export (must FAIL), correct per-set gating
+      # (must PASS), and a no-gating-at-all supervisor (must FAIL) — proving
+      # the gate is alive before we trust it on the real tree.
+      - name: Actor / saga gating granularity (ADR-049 §3a), self-test gate
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-saga-gating-granularity.sh --self-test
+      - name: Actor / saga gating granularity (ADR-049 §3a), real check
+        if: ${{ !cancelled() }}
+        run: bash scripts/check-saga-gating-granularity.sh
+
+      - name: Actor / BridgeInstance lifecycle drift
+        if: ${{ !cancelled() }}
+        run: python3.12 scripts/check-bridge-instance-lifecycle.py
 
   # ── Fail-closed pre-rotation (ADR-062 §Decision 6 / SCP-CAPINJECT-006) ──
   # Runs the production (no-`testing`) identity-creation paths and asserts they
@@ -1276,119 +1451,6 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: bash scripts/check-cross-layer.sh
 
-  # ── Bridge symmetry (ADR-047) ────────────────────────────────────────
-  # Verifies that the three FFI bridges (PyO3, UniFFI, NAPI) expose the
-  # same canonical operation set (per scripts/bridge-aliases.json). Scope is
-  # SURFACE-AREA symmetry only; call-ordering invariants are enforced by
-  # Layer B (scripts/check-call-invariants.py). Complements the Rust-side
-  # enforcement in crates/scp-testing/tests/integration/ffi_conformance.rs —
-  # the JSON alias table is the shared source of truth. See
-  # .docs/adrs/ADR-047-bridge-symmetry-enforcement.md for rationale,
-  # alternatives considered, and enforcement invariants.
-  bridge-symmetry:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Bridge symmetry
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      # The runner image ships jq; this fails the job by name if an image drops it.
-      - name: Require jq
-        run: command -v jq || { echo "::error::jq is not on PATH"; exit 1; }
-      - name: Run bridge-symmetry CI check
-        run: bash scripts/check-bridge-symmetry.sh
-      - name: Run bridge-symmetry fixture tests
-        run: bash scripts/tests/bridge-symmetry/run-tests.sh
-
-  # ── SDK coverage self-tests ──────────────────────────────────────────
-  # The unit tests of scripts/check-sdk-coverage.py, scripts/check-call-invariants.py and
-  # one more script. Each builds its own matrix and sources, so a prose-only change alters
-  # no answer. The two checks themselves read `.docs/standards/`, and job docs-checks runs
-  # them on every change.
-  sdk-coverage-selftest:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: SDK capability matrix / self-tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: pip install --require-hashes -r .github/requirements/gates.txt
-      - name: Gate self-tests (extractor null-safety)
-        run: python3.12 -m pytest scripts/test_check_sdk_coverage.py -v
-      - name: cfg-walker unit tests (regression guard for MAJOR-1/MINOR-1/MINOR-2)
-        run: python3.12 -m pytest scripts/tests/call-invariants/ -v
-      - name: summarize-cargo-timings unit tests
-        run: python3.12 -m pytest scripts/tests/summarize-cargo-timings/ -v
-
-  # ── Protocol enforcement ─────────────────────────────────────────────
-  protocol-sync:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Protocol sync check
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: pip install --require-hashes -r .github/requirements/gates.txt
-      - run: python3.12 scripts/check-protocol-sync.py
-
-  # ── Python stub parity ───────────────────────────────────────────────
-  pyi-generated:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Python stub signature parity
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      # ruff.in says why ruff is pinned.
-      - run: pip install --require-hashes -r .github/requirements/gates.txt
-      # Self-test MUST run first: it plants a deliberately-transposed stub
-      # parameter and proves the gate REJECTS it, before we trust it on the
-      # real tree.
-      - name: Self-test gate
-        run: bash scripts/check-pyi-generated.sh --self-test
-      - name: Real check (.pyi ↔ PyO3 signature parity)
-        run: bash scripts/check-pyi-generated.sh
-
-  # ── Construction pattern (ADR-052) ──────────────────────────────────────
-  construction-pattern:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Construction pattern (ADR-052)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: python3.12 scripts/check-construction-pattern.py
-
   protocol-deps:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
@@ -1431,44 +1493,6 @@ jobs:
       # The self-test plants each defect first and proves the gate rejects it.
       - run: python3 scripts/check-publish-graph.py --self-test
       - run: python3 scripts/check-publish-graph.py
-
-  # ── FFI singleton enforcement (ADR-048, #1549 Phase 4) ──────────────────
-  bridge-globals:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: FFI / no-bridge-globals + OnceLock ratchet
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: bash scripts/check-no-bridge-globals.sh
-
-  fallback-registry:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: FFI / no-fallback-registry regression
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-no-fallback-registry.sh
-
-  handle-affinity:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: FFI / handle-affinity check
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-handle-affinity.sh
 
   # ── Toolchain wiring cases ───────────────────────────────────────────
   # The fixture suite of scripts/check-toolchain-wiring.sh, other suites and the
@@ -1648,182 +1672,6 @@ jobs:
           name: fix-round-check-evidence-${{ matrix.shard }}
           path: ${{runner.temp}}/fix-round-check-evidence
           retention-days: 7
-
-  # ── Mutable shared process-global enforcement (ADR-048, #1549 Phase 4) ──
-  # Forward-prevention gates that forbid the DEFAULT_BRIDGE_INSTANCE pattern
-  # from creeping back in any language. Every new piece of per-system state
-  # must live on the bridge instance or the language SDK class — not in a
-  # module-level `static` / `let` / `var` / `static var` declaration.
-  #
-  # One job per language to keep failure attribution obvious.
-  no-mutable-globals-rust:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: enforcement / no-mutable-globals (rust workspace)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-no-mutable-globals.sh
-
-  no-mutable-globals-python:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: enforcement / no-mutable-module-globals (python sdk)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: python3.12 scripts/check-no-mutable-module-globals.py
-
-  no-mutable-globals-ts:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: enforcement / no-mutable-globals (typescript sdk)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-no-ts-mutable-globals.sh
-
-  no-mutable-globals-kotlin:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: enforcement / no-mutable-globals (kotlin sdk)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-no-kotlin-mutable-globals.sh
-
-  # Swift `no_static_var` / `no_static_lazy_var` custom rules live inside
-  # `bindings/swift/.swiftlint.yml` and are enforced by the existing
-  # `swift` job's `swiftlint --strict` step (see the Swift build matrix).
-  # This block is documentation — the gate runs elsewhere.
-
-  # ── Actor-refactor enforcement (ADR-049) ────────────────────────────
-  # Gates introduced by the actor-per-context refactor. Each script is
-  # documented in its own file header; see .docs/adrs/ADR-049-actor-per-context.md
-  # for the bigger picture.
-
-  block-in-place:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Actor / block-in-place AST check + ratchet
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: pip install --require-hashes -r .github/requirements/gates.txt
-      # Self-test MUST run first: it proves the scanner catches every
-      # known bypass pattern before we trust it on the real tree.
-      - name: Self-test scanner
-        run: python3.12 scripts/check-block-in-place.py --self-test
-      - name: Real scan
-        run: python3.12 scripts/check-block-in-place.py
-      # ADR-049 Decision 7a: `bridge_block_on` is the only bridge wait, and
-      # only listed callers reach it. Self-test first, as above.
-      - name: Bridge block_on self-test
-        run: python3.12 scripts/check-bridge-block-on.py --self-test
-      - name: Bridge block_on whitelist + caller list
-        run: python3.12 scripts/check-bridge-block-on.py
-
-  deleted-primitives:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Actor / deleted primitives ban
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-deleted-primitives.sh
-      - name: Run deleted-primitives fixture tests
-        run: bash scripts/tests/deleted-primitives/run-tests.sh
-      # check-runtime-clippy-config.sh reads each clippy configuration with
-      # Python's TOML parser.
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: bash scripts/check-runtime-clippy-config.sh --self-test
-      - run: bash scripts/check-runtime-clippy-config.sh
-
-  handler-no-panic:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Actor / handler panic-family ban (ADR-049 §10)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: bash scripts/check-handler-no-panic.sh
-
-  no-panic-abort:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: FFI / no panic=abort in cdylib profiles
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      # Self-test MUST run first: it plants panic = "abort" in a scratch
-      # manifest (must be DETECTED) and confirms benign lines
-      # (panic = "unwind" / the clippy lint panic = "deny" / a comment) are
-      # NOT flagged — proving the gate is alive before we trust it on the tree.
-      - name: Self-test gate
-        run: bash scripts/check-no-panic-abort.sh --self-test
-      - name: Real check
-        run: bash scripts/check-no-panic-abort.sh
-
-  saga-gating-granularity:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Actor / saga gating granularity (ADR-049 §3a)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      # Self-test MUST run first: it plants an instance-wide AtomicBool saga
-      # guard + a fake FFI saga export (must FAIL), correct per-set gating
-      # (must PASS), and a no-gating-at-all supervisor (must FAIL) — proving
-      # the gate is alive before we trust it on the real tree.
-      - name: Self-test gate
-        run: bash scripts/check-saga-gating-granularity.sh --self-test
-      - name: Real check
-        run: bash scripts/check-saga-gating-granularity.sh
-
-  bridge-instance-lifecycle:
-    needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Actor / BridgeInstance lifecycle drift
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *bounded-git
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      - run: pip install --require-hashes -r .github/requirements/gates.txt
-      - run: python3.12 scripts/check-bridge-instance-lifecycle.py
 
   wasm-protocol:
     needs: [changes, crate-snapshots]
@@ -7895,37 +7743,19 @@ jobs:
       - check-draft
       - changes
       - crate-snapshots
-      - error-codes
+      - source-checks
       - shipped-feature-graph
       - vendored-openssl-scope
       - examples-typecheck
       - wiping-allocator
       - fail-closed-pre-rotation
       - cross-layer
-      - bridge-symmetry
-      - sdk-coverage-selftest
-      - protocol-sync
-      - pyi-generated
-      - construction-pattern
       - protocol-deps
-      - bridge-globals
-      - fallback-registry
-      - handle-affinity
-      - block-in-place
-      - no-panic-abort
-      - handler-no-panic
-      - saga-gating-granularity
-      - deleted-primitives
-      - bridge-instance-lifecycle
       - toolchain-wiring-cases
       - fix-round-check-selftest
       - standalone-crates
       - docker-image
       - docker-image-cache
-      - no-mutable-globals-rust
-      - no-mutable-globals-python
-      - no-mutable-globals-ts
-      - no-mutable-globals-kotlin
       - wasm-protocol
       - wasm-test
       - rust-fmt

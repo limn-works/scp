@@ -119,9 +119,9 @@
 #      duplicate that gate's fixture suite: the gate reads a clean tree and passes, and
 #      the suite feeds it the planted violation that proves it still rejects. The suites,
 #      by the job that runs each: `scripts/tests/cross-layer/run-tests.sh` in
-#      `cross-layer`; `scripts/tests/bridge-symmetry/run-tests.sh` in `bridge-symmetry`;
+#      `cross-layer`; `scripts/tests/bridge-symmetry/run-tests.sh` in `source-checks`;
 #      `scripts/test_check_sdk_coverage.py`, `scripts/tests/call-invariants/` and
-#      `scripts/tests/summarize-cargo-timings/` in `sdk-coverage-selftest`;
+#      `scripts/tests/summarize-cargo-timings/` in `source-checks`;
 #      `scripts/tests/toolchain-wiring/run-tests.sh`,
 #      `scripts/tests/pre-commit-merge/run-tests.sh`,
 #      `scripts/tests/rust-toolchain-action/run-tests.sh`,
@@ -131,7 +131,7 @@
 #      `scripts/tests/fix-round-check/run-tests.sh` in `fix-round-check-selftest`;
 #      `scripts/tests/agent-verdict-criterion/run-tests.sh` in `docs-checks`;
 #      `scripts/tests/examples-compile/run-tests.sh` in `rust-clippy`;
-#      `scripts/tests/deleted-primitives/run-tests.sh` in `deleted-primitives`;
+#      `scripts/tests/deleted-primitives/run-tests.sh` in `source-checks`;
 #      `scripts/tests/standalone-crates/run-tests.sh` in `standalone-crates`;
 #      `scripts/tests/deny-bans/run-tests.sh` in `rust-deny`;
 #      `scripts/tests/ci-gate/run-tests.sh` in `docs-checks` and
