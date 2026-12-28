@@ -19,7 +19,7 @@ Run with:
 
     python3.12 -m pytest scripts/tests/call-invariants/ -v
 
-All cases must pass. CI wires this into the ``sdk-coverage`` job.
+All cases must pass. CI wires this into the ``sdk-coverage-selftest`` job.
 """
 
 from __future__ import annotations

@@ -1,0 +1,16 @@
+# Compiled into docs-checks.txt beside this file with every artifact's SHA-256, and CI
+# installs that file with `pip install --require-hashes`, so pip installs only the files
+# hashed there. Job docs-checks of ci.yml needs these packages and no other, and gates.txt
+# and python-test.txt, whose versions these are, take 6 s longer. Regenerate it after any
+# edit here or to those two:
+#   uv pip compile --universal --generate-hashes --python-version 3.10 \
+#     -c .github/requirements/gates.txt -c .github/requirements/python-test.txt \
+#     .github/requirements/docs-checks.in -o .github/requirements/docs-checks.txt
+cryptography
+pyyaml
+tree-sitter
+tree-sitter-kotlin
+tree-sitter-python
+tree-sitter-rust
+tree-sitter-swift
+tree-sitter-typescript

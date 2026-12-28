@@ -8,7 +8,7 @@ took 43 s of a docs-only run, and running every test beside the few that read a 
   save  crate-snapshot.yml runs it on each merge queue commit, for each ci.yml job
         rust-test-prose-*. It compiles that job's own commands, finds the tests that read
         prose, and archives the test programs with those tests' names.
-  run   ci.yml job prose-tests runs it for all of those jobs at once. It finds each job's
+  run   ci.yml job docs-checks runs it for all of those jobs at once. It finds each job's
         archive built from the same files and runs the named tests. It prints
         `passed=true` for `$GITHUB_OUTPUT` when every job's tests passed, and those jobs
         then skip. It exits 1 when one failed. It prints `passed=false` when a job has no

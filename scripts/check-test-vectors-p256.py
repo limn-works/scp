@@ -77,12 +77,16 @@ Usage, from the repository root:
     python3.12 scripts/check-test-vectors-p256.py              # real scan
     python3.12 scripts/check-test-vectors-p256.py --self-test  # must-fail cases
     python3.12 scripts/check-test-vectors-p256.py --self-test --scan  # both, on one generator run
+
+With TEST_VECTORS_DIR set, the generator's output is kept in that directory under the
+digest of the generator's source, and read from there when it is present.
 """
 
 from __future__ import annotations
 
 import functools
 import hashlib
+import os
 import pathlib
 import re
 import subprocess
@@ -305,6 +309,25 @@ ENTRY_FIELD_RE = re.compile(r"^(vector_48\.entry_\d+\.(\S+)) = ", re.MULTILINE)
 # The three strings `03-identity.md` §3.10.13 gives every entry.
 ENTRY_FIELDS = frozenset({"id", "type", "serviceEndpoint"})
 PUSH_BRIDGE_TARGET = "push.bridge_target"
+
+
+def generator_output(directory: str | None) -> str:
+    """Returns what the generator prints, kept in `directory` when one is given.
+
+    The generator reads no other file and no clock, so its source decides its output. The
+    kept file is named by the digest of that source, so an edit to the generator never
+    meets the output of an older one.
+    """
+    if directory is None:
+        return run_generator()
+    source = hashlib.sha256(GENERATOR.read_bytes()).hexdigest()
+    kept = pathlib.Path(directory, f"{source}.txt")
+    if kept.is_file():
+        return kept.read_text(encoding="utf-8")
+    generated = run_generator()
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    kept.write_text(generated, encoding="utf-8")
+    return generated
 
 
 def run_generator() -> str:
@@ -893,7 +916,7 @@ def main(argv: list[str]) -> int:
     if argv[1:] not in ([], ["--self-test"], ["--self-test", "--scan"]):
         print(__doc__, file=sys.stderr)
         return 2
-    generated = run_generator()
+    generated = generator_output(os.environ.get("TEST_VECTORS_DIR"))
     if argv[1:]:
         status = self_test(generated)
         if status or argv[-1] == "--self-test":

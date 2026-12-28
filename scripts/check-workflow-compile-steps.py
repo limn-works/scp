@@ -2129,6 +2129,7 @@ def check_group_coverage(workflows_dir: Path, repo_root: Path) -> list[str]:
 # Actions that set up a tool, fetch sources, restore or save a cache, upload a build output,
 # select jobs, or build an image.
 PUSH_ACTIONS = (
+    "./.github/actions/test-vector-output",
     "actions/checkout@",
     "actions/cache@",
     "actions/cache/restore@",
@@ -2221,6 +2222,8 @@ GRADLE_TASK = re.compile(
     r"(?:^|:)(?:compile\w*|assemble\w*|\w*[Cc]lasses|jar|\w*Jar|installDist|warmDependencyCache)$"
 )
 PYTHON_PROGRAMS = frozenset({"python", "python3", "python3.12"})
+# Python programs a push step may run, each printing what the step then caches.
+PUSH_PYTHON_SCRIPTS = frozenset({"scripts/gen-test-vectors-p256.py"})
 # A job a push runs that writes no cache and that no writer needs, mapped to the needed
 # job whose `if:` it must carry word for word. check-draft carries `changes`'s `if:` so
 # that `changes` starts with the run (ci_gate_selftest.py holds the two equal), so it
@@ -2270,6 +2273,8 @@ def push_command_problem(
         return None
     if program in PYTHON_PROGRAMS:
         if args[:2] in (["-m", "venv"], ["-m", "pip"]) or args[:1] == ["-c"]:
+            return None
+        if len(args) == 1 and args[0] in PUSH_PYTHON_SCRIPTS:
             return None
         return f"`{' '.join(words)}` runs Python that is not a venv, pip or inline `-c`"
     if program in ("cargo", "cross"):

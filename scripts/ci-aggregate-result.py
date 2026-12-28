@@ -52,9 +52,9 @@ AGGREGATE_JOB = "ci"
 DRAFT_GATE_JOB = "check-draft"
 FILTER_JOB = "changes"
 # The one operand an `if:` reads from a job other than `changes`. The jobs that compile the
-# tests prose-tests runs skip when it is 'true'. A prose-tests that published nothing leaves
+# tests docs-checks runs skip when it is 'true'. A docs-checks that published nothing leaves
 # it empty, as in GitHub's own evaluation, and those jobs are then expected to run.
-PROSE_PASSED = "needs.prose-tests.outputs.passed"
+PROSE_PASSED = "needs.docs-checks.outputs.passed"
 
 # A quoted literal operand.
 _QUOTED = re.compile(r"^'([^']*)'$")
@@ -263,7 +263,7 @@ def main() -> int:
         )
         return 1
     outputs = dict(needs[FILTER_JOB].get("outputs") or {})
-    outputs[PROSE_PASSED] = ((needs.get("prose-tests") or {}).get("outputs") or {}).get("passed", "")
+    outputs[PROSE_PASSED] = ((needs.get("docs-checks") or {}).get("outputs") or {}).get("passed", "")
 
     for job_id in sorted(defined - {DRAFT_GATE_JOB, FILTER_JOB}):
         result = needs[job_id]["result"]

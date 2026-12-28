@@ -976,17 +976,7 @@ PUSH_ONLY_FILTER_JOBS = ("docker-image-cache",)
 # Jobs whose `if:` reads the event and the draft state and no filter output. None of
 # these writes a cache, so each runs on every pull_request and merge_group run and
 # skips on every push.
-NOT_ON_PUSH_JOBS = (
-    "agent-verdict-criterion",
-    "ci-workflow-selftest-docs",
-    "doc-citations",
-    "doc-includes",
-    "noop-spelling",
-    "prose-tests",
-    "sdk-coverage",
-    "test-vectors",
-    "toolchain-wiring",
-)
+NOT_ON_PUSH_JOBS = ("docs-checks",)
 
 # Jobs a `changes` filter output selects whose `if:` also reads
 # `github.event_name != 'push' && …`. The filter jobs absent from this list (the five
@@ -4816,8 +4806,8 @@ def parse_condition(expression: str) -> tuple:
 
 
 CHANGES_OUTPUT_PREFIX = "needs.changes.outputs."
-# The one operand read from another job: whether job prose-tests ran the readers of prose.
-PROSE_PASSED = "needs.prose-tests.outputs.passed"
+# The one operand read from another job: whether job docs-checks ran the readers of prose.
+PROSE_PASSED = "needs.docs-checks.outputs.passed"
 
 
 @functools.lru_cache(maxsize=None)
@@ -5242,15 +5232,15 @@ def check_dependency_conditions_detect_a_narrowed_producer(doc: dict) -> None:
 def check_dependency_conditions_detect_a_conditionless_consumer(doc: dict) -> None:
     """A job with no `if:` whose dependency carries one is compared, not exempted."""
     mutated = copy.deepcopy(doc)
-    # Job doc-citations needs no job. Removing its `if:` makes it run on
+    # Job docs-checks needs no job. Removing its `if:` makes it run on
     # every run, and pointing it at a producer selected by one filter output gives the
     # shape a later change would create by having a gate job download a built artifact.
-    del mutated["jobs"]["doc-citations"]["if"]
-    mutated["jobs"]["doc-citations"]["needs"] = ["check-draft", "pyo3-module"]
+    del mutated["jobs"]["docs-checks"]["if"]
+    mutated["jobs"]["docs-checks"]["needs"] = ["check-draft", "pyo3-module"]
     gaps = dependency_condition_gaps(mutated)
     check(
         "a conditionless job whose dependency can skip is reported",
-        any("doc-citations runs and pyo3-module skips" in gap for gap in gaps),
+        any("docs-checks runs and pyo3-module skips" in gap for gap in gaps),
         f"a job with no `if:` was exempted from the comparison: {gaps}",
     )
 
@@ -5263,7 +5253,7 @@ def check_dependency_conditions_read_a_status_guarded_consumer(doc: dict) -> Non
     a skipped dependency. Exempting such a consumer would let the gap through to a
     later pull request's red aggregate exactly as an unexempted gap would, and would
     let it through silently, since the exemption runs before the branch that reports an expression this grammar
-    cannot read. Job `doc-citations` needs no job; replacing its `if:`
+    cannot read. Job `docs-checks` needs no job; replacing its `if:`
     and adding a producer selected by one filter output gives each mutant a pair to
     compare.
     """
@@ -5275,10 +5265,10 @@ def check_dependency_conditions_read_a_status_guarded_consumer(doc: dict) -> Non
         ("!cancelled()", True),
     ):
         mutated = copy.deepcopy(doc)
-        mutated["jobs"]["doc-citations"]["needs"] = ["check-draft", "pyo3-module"]
-        mutated["jobs"]["doc-citations"]["if"] = expression
+        mutated["jobs"]["docs-checks"]["needs"] = ["check-draft", "pyo3-module"]
+        mutated["jobs"]["docs-checks"]["if"] = expression
         gaps = dependency_condition_gaps(mutated)
-        named = [gap for gap in gaps if "doc-citations" in gap]
+        named = [gap for gap in gaps if gap.startswith("docs-checks ")]
         if exempt:
             check(
                 f"a consumer written `if: {expression}` is exempted",
@@ -11292,17 +11282,17 @@ def check_push_writer_mutants(live: dict) -> None:
         )
 
     writing = copy.deepcopy(doc)
-    writing["jobs"]["doc-citations"].setdefault("steps", []).append(
+    writing["jobs"]["docs-checks"].setdefault("steps", []).append(
         {"uses": "actions/cache@v4", "with": {"key": "k", "path": "p"}}
     )
     check(
         "a cache write in a job NOT_ON_PUSH_JOBS lists is reported",
-        any(found.startswith("doc-citations writes") for found in skipped_writers(writing)),
+        any(found.startswith("docs-checks writes") for found in skipped_writers(writing)),
         f"{skipped_writers(writing)}",
     )
 
     bun = copy.deepcopy(live)
-    bun["jobs"]["doc-citations"].setdefault("steps", []).append(
+    bun["jobs"]["docs-checks"].setdefault("steps", []).append(
         {"uses": "oven-sh/setup-bun@v2"}
     )
     # The workflows install bun through .github/actions/pinned-tool, so no live job
@@ -11362,7 +11352,7 @@ def check_push_writer_mutants(live: dict) -> None:
 
     for job_id, event, scenario in (
         ("rust-fmt", "merge_group", "rust-only, merge_group"),
-        ("doc-citations", "pull_request", "docs-only, pull_request"),
+        ("docs-checks", "pull_request", "docs-only, pull_request"),
         ("swift-lint", "merge_group", "swift-and-typescript, merge_group"),
         ("scaffold-typescript-web-check", "pull_request", "typescript-wasm-only, pull_request"),
     ):
@@ -11792,7 +11782,7 @@ def output_patterns(doc: dict, output: str) -> set[str] | str:
 # `#[path]` target onto `crates/`; the read sits under that directory, which the scan
 # reports, unless the data itself climbs out of it with `..`.
 # A rust-test input that no filter routes to rust-test, mapped to the name of the
-# always-on step in job `toolchain-wiring` that asserts what rust-test asserts of it.
+# always-on step in job `docs-checks` that asserts what rust-test asserts of it.
 RUST_TEST_MIRRORED = {"AGENTS.md": "AGENTS.md keeps its enforcement sections"}
 RUST_INCLUDE_LITERAL = re.compile(
     r'(?:include_(?:str|bytes)!\(\s*|#\[path\s*=\s*)"((?:[^"\\]|\\.)*)"', re.DOTALL
@@ -12343,11 +12333,11 @@ def check_every_path_routed(doc: dict) -> None:
         rust_test_reads({"crates/scp-kel/tests/fallible.rs": fallible}) == {"fuzz/corpus/fuzz_kel_decode_event"},
     )
     wiring_runs = {
-        str(step.get("name")): str(step.get("run") or "") for step in doc["jobs"]["toolchain-wiring"].get("steps") or []
+        str(step.get("name")): str(step.get("run") or "") for step in doc["jobs"]["docs-checks"].get("steps") or []
     }
     for path, step_name in RUST_TEST_MIRRORED.items():
         check(f"rust-test reads mirrored input {path}", path in reads)
-        check(f"job toolchain-wiring runs step '{step_name}' over {path}", path in wiring_runs.get(step_name, ""))
+        check(f"job docs-checks runs step '{step_name}' over {path}", path in wiring_runs.get(step_name, ""))
     gaps = rust_test_inputs_unselected(doc, paths, reads)
     check("ci.yml: the `rust` output selects every file rust-test reads", not gaps, f"{gaps[:20]}")
     check(
@@ -12972,7 +12962,7 @@ SCRIPT_UNREAD = re.compile(
 # A script the token scan does not read, mapped to the reason its reads are routed.
 SCRIPT_READS_ROUTED_ELSEWHERE = {
     "scripts/tests/ci-gate/ci_gate_selftest.py": (
-        "names paths as data for its checks; its `docs` group, which job ci-workflow-selftest-docs runs on "
+        "names paths as data for its checks; its `docs` group, which job docs-checks runs on "
         "every event, holds each check that reads prose"
     ),
 }
@@ -17466,7 +17456,7 @@ def run_prose_route(inputs: Inputs) -> None:
 # a run whose every selected job succeeded. Its `if:` is therefore `always() &&
 # github.event_name != 'push' && !( … )` around one conjunction, which holds exactly: `code`
 # is false, so each job only a file outside prose selects skipped by its own `if:`; job
-# prose-tests passed, so the jobs that compile the same tests skipped too; each job that still
+# docs-checks passed, so the jobs that compile the same tests skipped too; each job that still
 # runs then succeeded, so a runner that never came or a skipped dependency cannot pass; and
 # no job failed or was cancelled, which covers a job some other output selected.
 PROSE_SKIP = re.compile(r"always\(\) && github\.event_name != 'push' && !\( (.+) \)")
@@ -17513,7 +17503,7 @@ def check_prose_skip(doc: dict) -> None:
         mutant["jobs"]["ci"]["if"] = f"always() && github.event_name != 'push' && !( {' && '.join(kept)} )"
         check(f"a `ci` that skips without testing {term} is reported", len(prose_skip_gaps(mutant)) == 1)
     for label, text in (
-        ("either term", condition.replace(" && needs.prose-tests.outputs", " || needs.prose-tests.outputs")),
+        ("either term", condition.replace(" && needs.docs-checks.outputs", " || needs.docs-checks.outputs")),
         ("code alone", "needs.changes.outputs.code == 'true'"),
     ):
         mutant = copy.deepcopy(doc)
@@ -17950,7 +17940,7 @@ def run_skip(inputs: Inputs) -> None:
     check("docs-only change, filtered jobs skipped -> exit 0", code == 0, out)
 
     needs = build_needs(jobs, docs_pr)
-    needs["doc-citations"]["result"] = "skipped"
+    needs["docs-checks"]["result"] = "skipped"
     code, out = run_aggregate(needs, docs_pr.event)
     check("a job every pull request selects skipped -> exit 1", code == 1, out)
 
@@ -18098,14 +18088,14 @@ def run_push_skips(inputs: Inputs) -> None:
         f"exit {code}: {out}",
     )
 
-    # The jobs that compile what prose-tests runs may skip only when it passed.
+    # The jobs that compile what docs-checks runs may skip only when it passed.
     prose_pr = SCENARIOS["rust-prose-protocol-only, pull_request"]
     for outputs, want in (({"passed": "true"}, 0), ({"passed": "false"}, 1), ({}, 1)):
         needs = build_needs(jobs, prose_pr)
-        needs["prose-tests"]["outputs"] = outputs
+        needs["docs-checks"]["outputs"] = outputs
         needs["rust-test-prose-protocol"]["result"] = "skipped"
         code, out = run_aggregate(needs, prose_pr.event)
-        check(f"rust-test-prose-protocol skipped, prose-tests published {outputs} -> exit {want}", code == want, out)
+        check(f"rust-test-prose-protocol skipped, docs-checks published {outputs} -> exit {want}", code == want, out)
 
     needs = build_needs(jobs, docs_pr)
     needs.pop("wasm-test")
@@ -18570,7 +18560,7 @@ CHECKS: dict[str, Callable[[Inputs], None]] = {
 # ci-workflow-selftest runs `rest` under `needs.changes.outputs.code == 'true'`,
 # so a prose-only pull request skips it; a check in `rest` that read prose would
 # then let that pull request merge without the check ever reading the change.
-# Job ci-workflow-selftest-docs runs `docs` on every pull request. Every other
+# Job docs-checks runs `docs` on every pull request. Every other
 # check opens only `.github/workflows/*`, `scripts/**`, `Cargo.toml` files and
 # `crates/**`, which the `code` output selects. The two docs checks:
 #   doc-command  `git ls-files '*.md'` and the text of every Markdown file it

@@ -7493,6 +7493,7 @@ def mldsa87_public_key(xi):
 # ---------------------------------------------------------------- SLH-DSA-SHA2-192s (FIPS 205)
 SLH_N, SLH_H, SLH_D, SLH_HP, SLH_A, SLH_K, SLH_LGW, SLH_M = 24, 63, 7, 9, 14, 17, 4, 39
 SLH_W = 16
+SLH_LINKS = [link.to_bytes(4, "big") for link in range(SLH_W)]
 SLH_LEN1 = 2 * SLH_N
 SLH_LEN2 = 3
 SLH_LEN = SLH_LEN1 + SLH_LEN2
@@ -7584,9 +7585,17 @@ def base_2b(x, b, out_len):
 
 
 def slh_chain(x, i, s, pk_seed, adrs):
+    # slh_f written out: the chains call it four million times. Every link hashes the same
+    # first block, and the compressed address differs only in its last four bytes, the link.
+    if s == 0:
+        return x
+    adrs.hash(i + s - 1)
+    first_block = hashlib.sha256(pk_seed + bytes(64 - SLH_N))
+    address = adrs.compressed()[:-4]
     for j in range(i, i + s):
-        adrs.hash(j)
-        x = slh_f(pk_seed, adrs, x)
+        link = first_block.copy()
+        link.update(address + SLH_LINKS[j] + x)
+        x = link.digest()[:SLH_N]
     return x
 
 
