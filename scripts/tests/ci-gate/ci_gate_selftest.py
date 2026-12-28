@@ -8319,7 +8319,7 @@ def check_pinned_python(documents: list[tuple[Path, dict]]) -> None:
     mutated = copy.deepcopy(ci)
     mutated["env"].pop("PYO3_PYTHON", None)
     reported("ci.yml without its workflow-level PYO3_PYTHON", "ci.yml", mutated,
-             "ci.yml:rust-clippy, Run clippy over the workspace: compiles pyo3 with "
+             "ci.yml:rust-clippy, Run clippy over the PyO3 bridge and the code the bridges share: compiles pyo3 with "
              "PYO3_PYTHON unset")
 
     mutated = copy.deepcopy(ci)
@@ -10071,18 +10071,28 @@ RUST_TEST_SHARDS = (
         "scp-testing/testing"
     ),
     (
-        f"{NEXTEST} -p scp-runtime -p scp-runtime-types -p scp-runtime-core -p "
-        "scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p "
-        "scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p "
-        "scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p "
-        "scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p "
-        "scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-core --features "
-        "scp-core/testing,scp-core/allow_unencrypted_storage,scp-runtime/testing,"
+        f"{NEXTEST} -p scp-runtime -p scp-core --features scp-core/testing,"
+        "scp-core/allow_unencrypted_storage,scp-runtime/testing,"
         "scp-runtime/saga-witness-test-mint,scp-core/outlet-capability-test-grant,"
         "serde_json/raw_value,serde_json/unbounded_depth,tracing/log,"
         "scp-runtime/outlet-capability-test-grant,scp-dht/production-dht,"
         "scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,"
         "scp-runtime-core/context-store,tokio-util/codec,tokio-util/io"
+    ),
+    (
+        f"{NEXTEST} -p scp-runtime-types -p scp-runtime-core -p "
+        "scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p "
+        "scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p "
+        "scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p "
+        "scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p "
+        "scp-runtime-trust-recovery -p scp-runtime-ttl-close --features "
+        "serde_json/raw_value,serde_json/unbounded_depth,tracing/log,"
+        "scp-dht/production-dht,scp-identity/production-dht,scp-platform/file,"
+        "scp-platform/sqlite,tokio-util/codec,tokio-util/io,"
+        "scp-runtime-core/testing,scp-runtime-core/context-store,"
+        "scp-runtime-core/outlet-capability-test-grant,"
+        "scp-runtime-core/saga-witness-test-mint,"
+        "scp-runtime-messaging/outlet-capability-test-grant"
     ),
     (
         f"{NEXTEST} -p scp-testing --features openmls_basic_credential/test-utils,"
@@ -10095,7 +10105,12 @@ RUST_TEST_SHARDS = (
         f"{NEXTEST} -p scp-platform --features scp-platform/file,scp-platform/filesystem,scp-platform/sqlite"
     ),
     (
-        f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth"
+        f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth "
+        "--partition count:1/2"
+    ),
+    (
+        f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth "
+        "--partition count:2/2"
     ),
     (
         f"{NEXTEST} -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p "
@@ -10106,8 +10121,14 @@ RUST_TEST_SHARDS = (
         "scp-sqlite-pools/testing"
     ),
     (
-        f"{NEXTEST} -p scp-transport -p scp-mcp -p scp-media -p scp-node -p scp-relay "
-        "--features serde_json/unbounded_depth,rustix/net,scp-testing/testing,"
+        f"{NEXTEST} -p scp-transport -p scp-media --features "
+        "serde_json/unbounded_depth,scp-testing/testing,scp-transport/push-store,"
+        "scp-transport/redb-blob,scp-transport/sqlite-blob,scp-transport/startup,"
+        "scp-transport/testing,scp-transport/webpush"
+    ),
+    (
+        f"{NEXTEST} -p scp-mcp -p scp-node -p scp-relay --features "
+        "serde_json/unbounded_depth,rustix/net,"
         "scp-core/outlet-capability-test-grant,scp-mcp/testing,"
         "scp-node/allow_unencrypted_storage,scp-node/testing"
     ),
@@ -10155,11 +10176,12 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("rust-clippy",),
         ("merge_group", "pull_request"),
         (
-            (
-                f"cargo clippy --workspace --all-targets --features {CLIPPY_WORKSPACE_FEATURES} "
-                "-- -D warnings"
-            ),
-            "bash scripts/check-examples-compile.sh",
+            "cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets -- -D warnings",
+            "cargo clippy -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant --all-targets -- -D warnings",
+            "cargo clippy -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant --all-targets -- -D warnings",
+            "bash scripts/check-examples-compile.sh --part 1/3",
+            "bash scripts/check-examples-compile.sh --part 2/3",
+            "bash scripts/check-examples-compile.sh --part 3/3",
             "bash scripts/tests/examples-compile/run-tests.sh",
             (
                 f"cargo clippy -p scp-transport --features {TRANSPORT_FEATURES},push-store "
@@ -10257,7 +10279,8 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("rust-doc", "rust-doctest"),
         ("pull_request",),
         (
-            f"cargo test --workspace --doc --features {DOC_FEATURES}",
+            "cargo test --doc -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-runtime-core/context-store,scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-node/cloud-blobs,scp-relay/cloud-blobs",
+            "cargo test --doc -p scp-ffi -p scp-ffi-common -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant",
             f"cargo doc --workspace --no-deps --document-private-items --features {DOC_FEATURES}",
         ),
     ),
@@ -10431,7 +10454,7 @@ def check_leg_commands(doc: dict) -> None:
     gaps = leg_command_gaps(split)
     check(
         "a rust-doctest that a pull request skips is reported",
-        any("rust-doc + rust-doctest on pull_request: 'cargo test --workspace --doc" in gap and "runs on 0 legs" in gap for gap in gaps),
+        any("rust-doc + rust-doctest on pull_request: 'cargo test --doc" in gap and "runs on 0 legs" in gap for gap in gaps),
         f"{gaps}",
     )
 
@@ -10651,12 +10674,15 @@ def push_writer_shape(source: dict) -> dict:
         if rest.startswith("(") and rest.endswith(")"):
             rest = rest[1:-1]
         job["if"] = rest
+        # A group has one writer, so a second step that reads it stays a reader.
+        unwritten = set(groups)
         for step in job["steps"]:
             if (
                 isinstance(step, dict)
                 and str(step.get("uses", "")) == RUST_CACHE_ACTION
-                and (step.get("with") or {}).get("shared-key") in groups
+                and (step.get("with") or {}).get("shared-key") in unwritten
             ):
+                unwritten.remove(step["with"]["shared-key"])
                 step["with"]["save-if"] = "${{ github.ref == 'refs/heads/main' }}"
     return rebuilt
 
@@ -10711,7 +10737,13 @@ def check_push_writer_mutants(live: dict) -> None:
                 )
         return rebuilt
 
-    test_writer = with_push_leg(doc, "rust-test", "all")
+    # rust-test itself restores no cargo cache, because nothing writes one its nightly
+    # reads, so its controls run against a copy with the step its Linux legs once had.
+    cached_test = copy.deepcopy(doc)
+    cached_test["jobs"]["rust-test"]["steps"].append(
+        {"uses": RUST_CACHE_ACTION, "with": {"shared-key": "workspace-debug", "save-if": False}}
+    )
+    test_writer = with_push_leg(cached_test, "rust-test", "all")
     macos_writer = with_push_leg(doc, "rust-test-macos", "all")
     clippy_writer = with_push_leg(
         doc,
@@ -10844,7 +10876,7 @@ def check_push_writer_mutants(live: dict) -> None:
 
     # An actions/cache key splits by `runs-on` only when it names the platform.
     for key, split in (("deps-${{ runner.os }}-v1", True), ("deps-v1", False)):
-        cached = with_os_axis(doc, "rust-test")
+        cached = with_os_axis(cached_test, "rust-test")
         job = cached["jobs"]["rust-test"]
         job["strategy"]["matrix"]["os"] = (
             "${{ fromJSON(github.event_name == 'push' && '[\"ubuntu-latest\"]' "
@@ -16922,9 +16954,8 @@ def run_matrix_axis(inputs: Inputs) -> None:
 
 STANDALONE_COMMANDS = {
     "bash scripts/tests/standalone-crates/run-tests.sh",
-    "bash scripts/check-standalone-crates.sh --only lint",
-    "bash scripts/check-standalone-crates.sh --only test --part 1/2",
-    "bash scripts/check-standalone-crates.sh --only test --part 2/2",
+    *(f"bash scripts/check-standalone-crates.sh --only lint --part {part}/2" for part in (1, 2)),
+    *(f"bash scripts/check-standalone-crates.sh --only test --part {part}/4" for part in (1, 2, 3, 4)),
 }
 
 
@@ -16944,13 +16975,13 @@ def standalone_leg_gaps(doc: dict) -> list[str]:
 
 def check_standalone_legs(doc: dict) -> None:
     gaps = standalone_leg_gaps(doc)
-    check("the standalone-crates legs lint every root and test both parts", not gaps, f"{gaps}")
+    check("the standalone-crates legs lint every root and test every part", not gaps, f"{gaps}")
     mutant = copy.deepcopy(doc)
-    mutant["jobs"]["standalone-crates"]["strategy"]["matrix"]["half"].remove("test-2-of-2")
+    mutant["jobs"]["standalone-crates"]["strategy"]["matrix"]["half"].remove("test-2-of-4")
     gaps = standalone_leg_gaps(mutant)
     check(
         "a standalone-crates job without its second test leg is reported",
-        gaps == ["bash scripts/check-standalone-crates.sh --only test --part 2/2"],
+        gaps == ["bash scripts/check-standalone-crates.sh --only test --part 2/4"],
         f"{gaps}",
     )
 
@@ -18030,19 +18061,15 @@ def command_feature_set(tokens: list[str]) -> set[str]:
     return features
 
 
-WORKSPACE_CLIPPY_PREFIX = "cargo clippy --workspace --all-targets"
+def workspace_clippy_features(ci: dict) -> set[str]:
+    """Return the features rust-clippy lints the whole workspace with.
 
-
-def workspace_clippy_features(ci: dict) -> list[set[str]]:
-    """Return the `--features` set of each workspace clippy command in rust-clippy."""
-    found = []
-    for step in ci["jobs"]["rust-clippy"].get("steps") or []:
-        if not isinstance(step, dict):
-            continue
-        for line in logical_lines(str(step.get("run") or "")):
-            if line.startswith(WORKSPACE_CLIPPY_PREFIX):
-                found.append(command_feature_set(split_command(line)))
-    return found
+    The job's `workspace` legs each lint some of the packages. check-test-shard-features.py
+    fails unless they lint every package once, with the features that `--workspace` and this
+    `env:` value resolve it to.
+    """
+    declared = (ci["jobs"]["rust-clippy"].get("env") or {}).get("WORKSPACE_CLIPPY_FEATURES")
+    return set(filter(None, str(declared or "").split(",")))
 
 
 def release_test_feature_gaps(
@@ -18053,7 +18080,7 @@ def release_test_feature_gaps(
     CRITERION: a `cargo test --release` step in any workflow compiles every
     workspace test target in the release profile, and build-matrix.yml and
     release.yml run theirs under `RUSTFLAGS=-D warnings` at tag time. The
-    `workspace` leg of job rust-clippy in ci.yml is the only pull-request build
+    `workspace` legs of job rust-clippy in ci.yml are the only pull-request build
     that denies warnings across every workspace test target. A
     `#[cfg(feature = ...)]` test or helper is compiled by both exactly when both
     name the same feature set. A feature only one of them names lets a helper be
@@ -18061,18 +18088,18 @@ def release_test_feature_gaps(
     `documents` is (file name, parsed workflow) for every workflow file.
     """
     linted = workspace_clippy_features(ci)
-    if len(linted) != 1:
-        return [f"ci.yml rust-clippy runs {len(linted)} `{WORKSPACE_CLIPPY_PREFIX}` commands, not 1"]
+    if not linted:
+        return ["ci.yml rust-clippy sets no `env.WORKSPACE_CLIPPY_FEATURES`"]
     gaps = []
     for name, doc in documents:
         for job, released in release_test_features(doc):
             gaps += [
                 f"{name}:{job}: only the release test names {f}"
-                for f in sorted(released - linted[0])
+                for f in sorted(released - linted)
             ]
             gaps += [
                 f"{name}:{job}: only the workspace clippy names {f}"
-                for f in sorted(linted[0] - released)
+                for f in sorted(linted - released)
             ]
     return gaps
 

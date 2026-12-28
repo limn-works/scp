@@ -19,8 +19,11 @@
 #
 # The threads are an unfinished part of rustc, which can deadlock or crash on them. A compile
 # that runs longer than CI_RUSTC_THREADS_LIMIT seconds (default 180, over twice what our
-# slowest crate takes), or that ends in a crash and not in an ordinary error, runs once more on one
-# thread. The job log then says so.
+# slowest crate takes), or that ends in a crash and not in an ordinary error, runs once more
+# on one thread. The job log then says so. The second run keeps the other flags, because
+# `-Zallow-features=` is part of the crate's hash, and a dependent may already have been
+# compiled against the first run's metadata. It also leaves out each notice of a finished
+# file that the first run sent, because cargo stops with a panic on a second one.
 #
 # It is Perl because a POSIX shell drops an environment variable whose name it could not
 # assign, and cargo names a test's binaries in some: `CARGO_BIN_EXE_scp-node`. macOS and
@@ -29,19 +32,30 @@ use strict;
 use warnings;
 use POSIX ();
 
+# The files rustc has told cargo are ready.
+my %announced;
+
 sub compile {
     my ($limit, @command) = @_;
+    pipe(my $output, my $input) or die "cannot open a pipe: $!\n";
     my $child = fork() // die "cannot fork: $!\n";
     if (!$child) {
+        # A group of its own, so that the alarm also ends a linker rustc started.
+        setpgrp(0, 0);
+        open(STDERR, ">&", $input) or POSIX::_exit(127);
         exec { $command[0] } @command or do {
             print STDERR "cannot run $command[0]: $!\n";
             POSIX::_exit(127);
         };
     }
+    close $input;
     my $late = 0;
-    local $SIG{ALRM} = sub { $late = 1; kill "KILL", $child };
-    alarm $limit;
-    # The alarm interrupts the first wait.
+    local $SIG{ALRM} = sub { $late = 1; kill "KILL", -$child };
+    alarm $limit if $limit;
+    while (my $line = <$output>) {
+        next if $line =~ /^\{"\$message_type":"artifact"/ && $announced{$line}++;
+        print STDERR $line;
+    }
     until (waitpid($child, 0) == $child) { }
     alarm 0;
     return ($?, $late);
@@ -50,15 +64,15 @@ sub compile {
 my $directory = $ENV{CARGO_MANIFEST_DIR} // "";
 if (index("$directory/", "$ENV{GITHUB_WORKSPACE}/") == 0) {
     my $limit = $ENV{CI_RUSTC_THREADS_LIMIT} // 180;
-    my ($status, $late) = do {
-        local $ENV{RUSTC_BOOTSTRAP} = 1;
-        compile($limit, @ARGV, "-Zthreads=$ENV{CI_RUSTC_THREADS}", "-Zallow-features=");
-    };
+    $ENV{RUSTC_BOOTSTRAP} = 1;
+    my ($status, $late) = compile($limit, @ARGV, "-Zallow-features=", "-Zthreads=$ENV{CI_RUSTC_THREADS}");
     # rustc exits 1 after an error in the code and 101 after a panic of its own.
-    my $crashed = ($status & 127) || ($status >> 8) == 101;
-    exit($status >> 8) if !$late && !$crashed;
-    my $what = $late ? "ran longer than $limit s" : "crashed";
-    my $crate = $ENV{CARGO_CRATE_NAME} // $directory;
-    print STDERR "::warning title=rustc-threads::rustc $what on $crate with $ENV{CI_RUSTC_THREADS} threads, so it runs again on one\n";
+    if ($late || ($status & 127) || ($status >> 8) == 101) {
+        my $what = $late ? "ran longer than $limit s" : "crashed";
+        my $crate = $ENV{CARGO_CRATE_NAME} // $directory;
+        print STDERR "::warning title=rustc-threads::rustc $what on $crate with $ENV{CI_RUSTC_THREADS} threads, so it runs again on one\n";
+        ($status) = compile(0, @ARGV, "-Zallow-features=", "-Zthreads=1");
+    }
+    exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
 }
 exec { $ARGV[0] } @ARGV or die "cannot run $ARGV[0]: $!\n";
