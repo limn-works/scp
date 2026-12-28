@@ -5087,7 +5087,7 @@ pub(crate) fn validate_outlet_ucan_uniffi(
 
             let mut ctx = ValidationContext {
                 did_resolver: &did_resolver,
-                nonce_tracker: &mut nonce_adapter,
+                replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_adapter),
                 revocation_checker: &revocation_checker,
                 proof_resolver: &proof_resolver,
                 ceiling: &ceiling_strings,
@@ -6030,7 +6030,9 @@ impl McpUniFfiBridgeProvider {
 
                 let mut ctx = scp_core::crypto::ucan::validate::ValidationContext {
                     did_resolver: &did_resolver,
-                    nonce_tracker: &mut nonce_adapter,
+                    replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(
+                        &mut nonce_adapter,
+                    ),
                     revocation_checker: &revocation_checker,
                     proof_resolver: &proof_resolver,
                     ceiling: &ceiling_strings,
@@ -16085,7 +16087,9 @@ impl Scp {
 
                         let mut ctx = ValidationContext {
                             did_resolver: &did_resolver,
-                            nonce_tracker: &mut nonce_adapter,
+                            replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(
+                                &mut nonce_adapter,
+                            ),
                             revocation_checker: &revocation_checker,
                             proof_resolver: &proof_resolver,
                             ceiling: &ceiling_strings,
@@ -16268,7 +16272,9 @@ impl Scp {
 
                         let ctx = ValidationContext {
                             did_resolver: &did_resolver,
-                            nonce_tracker: &mut nonce_adapter,
+                            replay: scp_core::crypto::ucan::replay::ReplayDefense::Tracked(
+                                &mut nonce_adapter,
+                            ),
                             revocation_checker: &revocation_checker,
                             proof_resolver: &proof_resolver,
                             ceiling: &ceiling_strings,

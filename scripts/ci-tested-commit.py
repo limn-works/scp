@@ -28,18 +28,21 @@ GITHUB_REPOSITORY and GH_TOKEN, which needs `actions: read` and `pull-requests: 
 from __future__ import annotations
 
 import concurrent.futures
+import itertools
 import json
 import os
 import re
 import subprocess
 import sys
 import urllib.request
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime, timedelta
 
 QUEUE_REF = re.compile(r"refs/heads/gh-readonly-queue/.+/pr-(\d+)-[0-9a-f]{40}")
 JOB = "changes"
 STEP_PREFIX = "Record the commit this run tests: "
 MAX_AGE_HOURS = 24
+JOBS_PER_PAGE = 10
 
 
 def get(path: str) -> dict:
@@ -52,7 +55,19 @@ def get(path: str) -> dict:
         return json.load(response)
 
 
-def recorded_commit(jobs: list[dict]) -> str | None:
+def jobs_of(run: int) -> Iterator[dict]:
+    """The jobs of a run, in the order it created them, which puts JOB among the first.
+
+    Asked for 100 jobs with their steps, GitHub often took longer than the 10 s `get` allows.
+    """
+    for page in itertools.count(1):
+        jobs = get(f"/actions/runs/{run}/jobs?per_page={JOBS_PER_PAGE}&page={page}")["jobs"]
+        yield from jobs
+        if len(jobs) < JOBS_PER_PAGE:
+            return
+
+
+def recorded_commit(jobs: Iterable[dict]) -> str | None:
     """The commit job `changes` of one run names in a step."""
     for job in jobs:
         for step in job.get("steps") or () if job["name"] == JOB else ():
@@ -80,7 +95,7 @@ def tested_commit(ref: str, now: datetime) -> tuple[str | None, str]:
         return None, f"run {run['id']} is no green pull_request run of {head['sha']}"
     if now - datetime.fromisoformat(run["created_at"]) > timedelta(hours=MAX_AGE_HOURS):
         return None, f"run {run['id']} is more than {MAX_AGE_HOURS} hours old"
-    commit = recorded_commit(get(f"/actions/runs/{run['id']}/jobs?per_page=100")["jobs"])
+    commit = recorded_commit(jobs_of(run["id"]))
     if commit is None:
         return None, f"run {run['id']} records no commit"
     # Every job waits for this script, so the fetch runs beside the check of the parents.

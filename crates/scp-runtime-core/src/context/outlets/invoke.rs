@@ -39,8 +39,7 @@ use scp_protocol::context::params::MemoryScope;
 use scp_protocol::context::roles::ContextRoleState;
 use scp_protocol::crypto::ucan::capability::CapabilityUri;
 use scp_protocol::crypto::ucan::validate::{
-    DidResolver, NonceTracker, ProofResolver, RevocationChecker, ValidationContext, parse_ucan,
-    validate_ucan,
+    DidResolver, ProofResolver, RevocationChecker, ValidationContext, parse_ucan, validate_ucan,
 };
 use scp_protocol::crypto::ucan::{UcanError, UcanToken};
 use scp_protocol::trust::consequence::evaluate_consequence_rules;
@@ -912,16 +911,15 @@ pub fn has_outlet_invocation_capability(
 /// the required capability, or fails any of the 11 validation steps.
 ///
 /// See spec §6.2, §8, §5.4.2, ADR-016, and issue #319.
-pub fn validate_outlet_invocation_ucan<D, N, R, P, S>(
+pub fn validate_outlet_invocation_ucan<D, R, P, S>(
     encoded_token: &str,
     context_id: &str,
     outlet_name: &str,
     kind: scp_protocol::context::outlets::OutletKind,
-    ctx: &mut ValidationContext<'_, D, N, R, P, S>,
+    ctx: &mut ValidationContext<'_, D, R, P, S>,
 ) -> Result<(), UcanError>
 where
     D: DidResolver,
-    N: NonceTracker,
     R: RevocationChecker,
     P: ProofResolver,
     S: BuildHasher,
@@ -5153,7 +5151,7 @@ mod tests {
         let caveat_resolver = TokenNbCaveatResolver;
         let mut ctx = ValidationContext {
             did_resolver: &resolver,
-            nonce_tracker: &mut nonce_tracker,
+            replay: scp_protocol::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
             revocation_checker: &revocation_checker,
             proof_resolver: &proof_resolver,
             caveat_resolver: &caveat_resolver,
@@ -5273,7 +5271,9 @@ mod tests {
                 let caveat_resolver = TokenNbCaveatResolver;
                 let mut ctx = ValidationContext {
                     did_resolver: &resolver,
-                    nonce_tracker: &mut nonce_tracker,
+                    replay: scp_protocol::crypto::ucan::replay::ReplayDefense::Tracked(
+                        &mut nonce_tracker,
+                    ),
                     revocation_checker: &revocation_checker,
                     proof_resolver: &proof_resolver,
                     caveat_resolver: &caveat_resolver,

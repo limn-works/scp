@@ -5564,7 +5564,8 @@ fn import_test_snapshot(
         message_pricing: None,
         hard_rate_limit_config: None,
         hard_rate_limit_state: HashMap::new(),
-        spending_nonce_tracker_state: HashMap::new(),
+        ucan_nonce_tracker_state: HashMap::new(),
+        ucan_admission_nonce_state: HashMap::new(),
         revoked_spending_ucan_cids: HashSet::new(),
         pending_commits: std::collections::VecDeque::new(),
         commit_fault: None,
@@ -8090,6 +8091,114 @@ async fn restore_accepts_its_own_promoted_state_under_promotable() {
     assert_eq!(
         persisted.ttl_deadline_secs, None,
         "no deadline is armed for a promoted context"
+    );
+}
+
+/// A spending nonce and a broadcast admission nonce, valid in form, that the
+/// nonce tests below seed into a snapshot.
+const SEEDED_SPEND_NONCE: &str = "1700000000000-0123456789abcdef0123456789abcdef";
+const SEEDED_ADMISSION_NONCE: &str = "1700000000000-fedcba9876543210fedcba9876543210";
+
+/// Puts [`SEEDED_SPEND_NONCE`] and [`SEEDED_ADMISSION_NONCE`] in their
+/// partitions of `snapshot`'s nonce record, inside the 24-hour retention of
+/// the tests' clock. The expiry stays under 2^53 so the signed export's JCS
+/// encoding accepts it.
+fn seed_nonce_record(snapshot: &mut scp_runtime_core::context::state::ContextSnapshot) {
+    snapshot
+        .ucan_nonce_tracker_state
+        .insert(SEEDED_SPEND_NONCE.to_owned(), (RULE9_T0, RULE9_T0 + 3_600));
+    snapshot.ucan_admission_nonce_state.insert(
+        SEEDED_ADMISSION_NONCE.to_owned(),
+        (RULE9_T0, RULE9_T0 + 3_600),
+    );
+}
+
+/// Drops the stored copy of `context_id`, flushes every live actor, and
+/// returns the snapshot the live actor wrote, so what the test reads came from
+/// the actor's own nonce tracker and not from the snapshot it started from.
+async fn snapshot_of_live_actor(
+    sup: &Supervisor,
+    contexts: &DashMap<String, scp_runtime_core::context::state::ContextSnapshot>,
+    context_id: &str,
+) -> scp_runtime_core::context::state::ContextSnapshot {
+    contexts.remove(context_id);
+    sup.flush_all_contexts().await.expect("flush");
+    contexts
+        .get(context_id)
+        .expect("the live actor writes its snapshot")
+        .value()
+        .clone()
+}
+
+/// Spec 07 §7.2.1, "Broadcast admission": the lifecycle restore rebuilds the
+/// context's nonce tracker from its snapshot, both partitions, so a restored
+/// context still refuses a grant it admitted. The test fails if
+/// `restore_context` starts a new tracker, because the live actor's snapshot
+/// would then carry neither nonce.
+#[tokio::test]
+async fn gated_subscribe_nonce_survives_snapshot_restore() {
+    let (result, sup, contexts, context_id, _stored) = rule9_restore_edited(
+        0xB7,
+        &rule9_params(),
+        Some(CommittedT0::Value(RULE9_T0)),
+        RULE9_T0,
+        seed_nonce_record,
+    )
+    .await;
+    result.expect("an honest keyed snapshot restores");
+    let live = snapshot_of_live_actor(&sup, &contexts, &context_id).await;
+    assert!(
+        live.ucan_admission_nonce_state
+            .contains_key(SEEDED_ADMISSION_NONCE),
+        "the restored tracker keeps the admission nonce"
+    );
+    assert!(
+        live.ucan_nonce_tracker_state
+            .contains_key(SEEDED_SPEND_NONCE),
+        "the restored tracker keeps the spending nonce"
+    );
+    assert!(
+        !live
+            .ucan_nonce_tracker_state
+            .contains_key(SEEDED_ADMISSION_NONCE),
+        "the admission nonce stays in its own partition"
+    );
+}
+
+/// Spec 07 §7.2.1, "Broadcast admission", and spec 05 §5.16.2, "Move", step 4:
+/// an import keeps the spending nonces and the admission nonces its export
+/// carries, so a context that moves admits no token a second time.
+#[tokio::test]
+async fn import_keeps_the_nonce_record_its_export_carries() {
+    let persistence = MapPersistence::default();
+    let contexts = Arc::clone(&persistence.contexts);
+    let sup = supervisor_with_clock_persistence_and_merkle_log(
+        Arc::new(TestClock::new(RULE9_T0)),
+        Box::new(persistence),
+    );
+    let context_id = hex::encode([0xB8; 32]);
+    let mut snapshot = rule9_snapshot(
+        &sup,
+        &context_id,
+        "did:key:nonce-import-creator",
+        &rule9_params(),
+        None,
+    );
+    seed_nonce_record(&mut snapshot);
+    let (export, verifying_key) = rule9_export(snapshot).await;
+    sup.import_context(export, &verifying_key, None)
+        .await
+        .expect("the export imports");
+    let live = snapshot_of_live_actor(&sup, &contexts, &context_id).await;
+    assert!(
+        live.ucan_admission_nonce_state
+            .contains_key(SEEDED_ADMISSION_NONCE),
+        "the import keeps the admission nonce"
+    );
+    assert!(
+        live.ucan_nonce_tracker_state
+            .contains_key(SEEDED_SPEND_NONCE),
+        "the import keeps the spending nonce"
     );
 }
 
@@ -16319,7 +16428,7 @@ fn security_critical_state_is_class_s_or_m_not_coalesced() {
     let mut nonce_entries = std::collections::HashMap::new();
     nonce_entries.insert(consumed_nonce.clone(), (1_700_000_000_u64, u64::MAX));
     let nonce_clock: Arc<dyn Clock> = Arc::new(TestClock::new(1_700_000_000));
-    state.governance_mut().class_s.spending_nonce_tracker =
+    state.governance_mut().class_s.ucan_nonce_tracker =
         scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
             hex::encode(ctx_id_bytes),
             nonce_clock,
@@ -16424,7 +16533,7 @@ fn security_critical_state_is_class_s_or_m_not_coalesced() {
         scp_protocol::context::broadcast::SubscriberRecord {
             subscriber_did: bcast_subscriber.clone(),
             registered_at: 1_700_000_000,
-            has_ucan: false,
+            grant: None,
         },
     );
     state.broadcast_context =
@@ -16458,7 +16567,7 @@ fn security_critical_state_is_class_s_or_m_not_coalesced() {
     );
     assert!(
         restored
-            .spending_nonce_tracker_state
+            .ucan_nonce_tracker_state
             .contains_key(&consumed_nonce),
         "Class S: spending-nonce tracker must round-trip (replay protection)"
     );
@@ -16674,7 +16783,7 @@ async fn spending_nonce_consume_survives_crash_before_coalesce() {
     let mut seed_entries = std::collections::HashMap::new();
     seed_entries.insert(consumed_nonce.clone(), (1_700_000_000_u64, u64::MAX));
     let nonce_clock: Arc<dyn Clock> = Arc::new(TestClock::new(1_700_000_000));
-    state.governance_mut().class_s.spending_nonce_tracker =
+    state.governance_mut().class_s.ucan_nonce_tracker =
         scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
             ctx_key.clone(),
             nonce_clock,
@@ -16710,8 +16819,7 @@ async fn spending_nonce_consume_survives_crash_before_coalesce() {
         .expect("load")
         .expect("snapshot present after respawn");
     assert!(
-        snap.spending_nonce_tracker_state
-            .contains_key(&consumed_nonce),
+        snap.ucan_nonce_tracker_state.contains_key(&consumed_nonce),
         "crash+respawn must NOT drop the consumed spending-UCAN nonce"
     );
 }
@@ -16968,7 +17076,7 @@ async fn broadcast_key_request_denies_read_excluded_even_if_subscriber() {
         scp_protocol::context::broadcast::SubscriberRecord {
             subscriber_did: requester.to_string(),
             registered_at: 1_700_000_000,
-            has_ucan: false,
+            grant: None,
         },
     );
     state.broadcast_context =
@@ -17009,7 +17117,7 @@ fn seed_broadcast_subscriber(state: &mut PerContextState, subscriber: &DID) {
         scp_protocol::context::broadcast::SubscriberRecord {
             subscriber_did: subscriber.to_string(),
             registered_at: 1_700_000_000,
-            has_ucan: false,
+            grant: None,
         },
     );
     state.broadcast_context =
@@ -17126,6 +17234,8 @@ async fn broadcast_per_author_block_survives_crash_before_coalesce() {
         author.as_ref(),
         blocked.as_ref(),
         &scp_protocol::crypto::sender_keys::generate_wrapping_keypair().0,
+        &scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
+        0,
     );
     assert!(
         matches!(
@@ -17308,6 +17418,8 @@ async fn broadcast_governance_ban_survives_crash_before_coalesce() {
         author.as_ref(),
         banned.as_ref(),
         &scp_protocol::crypto::sender_keys::generate_wrapping_keypair().0,
+        &scp_protocol::crypto::ucan::validate::InMemoryRevocationChecker::new(),
+        0,
     );
     assert!(
         matches!(
@@ -17533,7 +17645,7 @@ async fn send_path_spending_nonce_consume_survives_crash_before_coalesce() {
     let mut seed_entries = std::collections::HashMap::new();
     seed_entries.insert(consumed_nonce.clone(), (1_700_000_000_u64, u64::MAX));
     let nonce_clock: Arc<dyn Clock> = Arc::new(TestClock::new(1_700_000_000));
-    state.governance_mut().class_s.spending_nonce_tracker =
+    state.governance_mut().class_s.ucan_nonce_tracker =
         scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
             ctx_key.clone(),
             nonce_clock,
@@ -17586,8 +17698,7 @@ async fn send_path_spending_nonce_consume_survives_crash_before_coalesce() {
         .expect("load")
         .expect("snapshot present after respawn");
     assert!(
-        snap.spending_nonce_tracker_state
-            .contains_key(&consumed_nonce),
+        snap.ucan_nonce_tracker_state.contains_key(&consumed_nonce),
         "crash+respawn must NOT drop the send-path consumed spending-UCAN nonce"
     );
 }

@@ -870,7 +870,11 @@ pub struct ContextSnapshot {
     /// is the same behavior as the pre-persistence runtime, so upgrade
     /// does not introduce any new risk.
     #[serde(default)]
-    pub spending_nonce_tracker_state: HashMap<String, (u64, u64)>,
+    pub ucan_nonce_tracker_state: HashMap<String, (u64, u64)>,
+    /// The broadcast admission partition of the same tracker (spec 07
+    /// §7.2.1, "Broadcast admission"), counted apart from
+    /// `ucan_nonce_tracker_state` and restored with it.
+    pub ucan_admission_nonce_state: HashMap<String, (u64, u64)>,
     /// Revoked spending-UCAN CIDs (ADR-049 §9 Class S — security-critical
     /// monotonic state).
     ///
@@ -1418,7 +1422,7 @@ pub struct GovernanceState {
 /// mutator boundary (so the fail-closed invariant is a compile error to
 /// violate, retiring the source-text gate) is a separate later PR.
 ///
-/// # `spending_nonce_tracker` is not `Clone`
+/// # `ucan_nonce_tracker` is not `Clone`
 ///
 /// [`NonceTracker`](scp_protocol::crypto::ucan::nonce::NonceTracker) holds a
 /// clock handle and is not `Clone`, so `Self::snapshot` / `Self::restore`
@@ -1434,16 +1438,18 @@ pub struct GovernanceClassS {
     /// Governance threshold value (quorum requirement). The signer set it
     /// counts is the role state's (ADR-031 §6), the one stored copy.
     pub threshold_value: u32,
-    /// Per-context nonce tracker for spending UCAN replay prevention (ADR-016 §6).
-    /// Validates that each spending UCAN nonce is used at most once, preventing
-    /// replay attacks where a valid spending UCAN is resubmitted.
-    pub spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker<Arc<dyn Clock>>,
+    /// The context's UCAN nonce tracker of ADR-016 step 9 (spec 07 §7.2.1):
+    /// the actor's gate calls record each presented token's nonce here, so a
+    /// token is admitted once. Spending UCANs (on a paid send, join or outlet
+    /// reserve) and the `messages:read` grant at gated broadcast admission
+    /// record into it.
+    pub ucan_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker<Arc<dyn Clock>>,
 }
 
 /// Lossless, `Clone`-able mirror of [`GovernanceClassS`] (ADR-049 §9).
 ///
 /// The live sub-struct cannot derive `Clone` because its
-/// `spending_nonce_tracker` holds a clock handle; this snapshot captures the
+/// `ucan_nonce_tracker` holds a clock handle; this snapshot captures the
 /// tracker's `(context_id, entries)` so [`GovernanceClassS::restore`] can
 /// rebuild it from a caller-supplied clock. The other three fields are stored
 /// by clone. Used only for the in-memory snapshot/restore round-trip — the
@@ -1459,12 +1465,15 @@ pub(crate) struct GovernanceClassSSnapshot {
     pub(crate) executed_proposals: HashMap<ProposalId, u64>,
     /// Mirror of [`GovernanceClassS::threshold_value`].
     pub(crate) threshold_value: u32,
-    /// Context id of the `spending_nonce_tracker`, needed to rebuild it on
+    /// Context id of the `ucan_nonce_tracker`, needed to rebuild it on
     /// restore via [`NonceTracker::from_snapshot`](scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot).
-    pub(crate) spending_nonce_tracker_context_id: String,
+    pub(crate) ucan_nonce_tracker_context_id: String,
     /// `(nonce → (first_seen_secs, token_expiry_secs))` entries of the
-    /// `spending_nonce_tracker`, projected via `snapshot_entries`.
-    pub(crate) spending_nonce_tracker_entries: HashMap<String, (u64, u64)>,
+    /// `ucan_nonce_tracker`, projected via `snapshot_entries`.
+    pub(crate) ucan_nonce_tracker_entries: HashMap<String, (u64, u64)>,
+    /// The tracker's broadcast admission partition, projected via
+    /// `admission_snapshot_entries`.
+    pub(crate) ucan_admission_nonce_entries: HashMap<String, (u64, u64)>,
 }
 
 #[allow(
@@ -1479,13 +1488,14 @@ impl GovernanceClassS {
         GovernanceClassSSnapshot {
             executed_proposals: self.executed_proposals.clone(),
             threshold_value: self.threshold_value,
-            spending_nonce_tracker_context_id: self.spending_nonce_tracker.context_id().to_owned(),
-            spending_nonce_tracker_entries: self.spending_nonce_tracker.snapshot_entries(),
+            ucan_nonce_tracker_context_id: self.ucan_nonce_tracker.context_id().to_owned(),
+            ucan_nonce_tracker_entries: self.ucan_nonce_tracker.snapshot_entries(),
+            ucan_admission_nonce_entries: self.ucan_nonce_tracker.admission_snapshot_entries(),
         }
     }
 
     /// Restore this Class-S governance subset from its mirror (ADR-049 §9),
-    /// rebuilding the `spending_nonce_tracker` from `clock`. Lossless inverse
+    /// rebuilding the `ucan_nonce_tracker` from `clock`. Lossless inverse
     /// of [`Self::snapshot`].
     pub(crate) fn restore(&mut self, snap: GovernanceClassSSnapshot, clock: &Arc<dyn Clock>) {
         // Rebuild the whole sub-struct via a struct LITERAL (field `:` form)
@@ -1497,22 +1507,39 @@ impl GovernanceClassS {
         let GovernanceClassSSnapshot {
             executed_proposals,
             threshold_value,
-            spending_nonce_tracker_context_id,
-            spending_nonce_tracker_entries,
+            ucan_nonce_tracker_context_id,
+            ucan_nonce_tracker_entries,
+            ucan_admission_nonce_entries,
         } = snap;
         *self = Self {
             executed_proposals,
             threshold_value,
-            spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
-                spending_nonce_tracker_context_id,
-                Arc::clone(clock),
-                spending_nonce_tracker_entries,
-            ),
+            ucan_nonce_tracker:
+                scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot_with_admission(
+                    ucan_nonce_tracker_context_id,
+                    Arc::clone(clock),
+                    ucan_nonce_tracker_entries,
+                    ucan_admission_nonce_entries,
+                ),
         };
     }
 }
 
 impl GovernanceState {
+    /// The revoked UCAN CIDs that gated broadcast admission's step 10
+    /// (`07-trust-validation-and-capabilities.md` §7.2.1) and the §5.14.4
+    /// key-request check on a gated subscriber's grant read, so both read
+    /// revocation from one place.
+    ///
+    /// It is `revoked_spending_ucan_cids`, which no shipped code writes: a
+    /// revocation Commit writes the governance set `ucan_revocations`
+    /// (§7.3.1.1) under another CID encoding, and neither gate refuses a grant
+    /// that Commit revoked.
+    #[must_use]
+    pub const fn ucan_revocation_set(&self) -> &HashSet<String> {
+        &self.revoked_spending_ucan_cids
+    }
+
     /// Clears participation cache, cooldown state, and velocity tracker.
     ///
     /// Called on context close so stale participation records and cooldown
@@ -1681,7 +1708,7 @@ impl GovernanceState {
             class_s: GovernanceClassS {
                 executed_proposals: HashMap::new(),
                 threshold_value: 0,
-                spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
+                ucan_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
                     context_id.to_owned(),
                     clock,
                 ),
@@ -2073,7 +2100,7 @@ pub fn fresh_governance_state(
         class_s: GovernanceClassS {
             executed_proposals: HashMap::new(),
             threshold_value,
-            spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
+            ucan_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
                 context_id.to_owned(),
                 clock,
             ),

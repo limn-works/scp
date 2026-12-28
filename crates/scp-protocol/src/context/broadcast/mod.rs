@@ -24,8 +24,9 @@ use crate::crypto::sender_keys::{
 };
 use crate::crypto::ucan::UcanToken;
 use crate::crypto::ucan::capability::CapabilityUri;
+use crate::crypto::ucan::revoke::compute_revocation_cid;
 use crate::crypto::ucan::validate::{
-    DidResolver, NonceTracker, ProofResolver, RevocationChecker, ValidationContext, validate_ucan,
+    DidResolver, ProofResolver, RevocationChecker, ValidationContext, validate_ucan,
 };
 use scp_did::DID;
 
@@ -194,9 +195,82 @@ pub struct SubscriberRecord {
     pub subscriber_did: String,
     /// Unix timestamp (seconds) when the subscriber registered.
     pub registered_at: u64,
-    /// Whether the subscriber presented a UCAN (gated admission).
-    pub has_ucan: bool,
+    /// In a gated context, what the §5.14.4 check reads from the
+    /// `messages:read` UCAN admission verified; `None` for an open
+    /// subscriber.
+    pub grant: Option<AdmittedGrant>,
 }
+
+/// What an author's §5.14.4 check reads from a gated subscriber's grant.
+///
+/// The grant is the `messages:read` UCAN the author verified at the
+/// subscriber's admission. It passes while no token of its delegation chain
+/// is revoked and no `exp` in it has passed.
+///
+/// The chain's signatures and attenuation were verified at admission and do
+/// not change, so the check needs only the revocation CIDs and the earliest
+/// `exp` (spec 05 §5.14.4, "Key request validation").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmittedGrant {
+    /// The revocation CID of the grant and of every proof in its delegation
+    /// chain (`compute_revocation_cid` of each token's encoding).
+    pub revocation_cids: Vec<String>,
+    /// The earliest `exp` across the grant and its delegation chain.
+    pub exp: u64,
+}
+
+impl AdmittedGrant {
+    /// The record of `token`, a grant `validate_ucan` accepted with
+    /// `proof_resolver`.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextError::PermissionDenied`] when a proof of the chain no longer
+    /// resolves, or the chain is deeper than the validator admits.
+    pub fn from_verified<P: ProofResolver>(
+        token: &UcanToken,
+        proof_resolver: &P,
+    ) -> Result<Self, ContextError> {
+        let mut revocation_cids = Vec::new();
+        let mut exp = u64::MAX;
+        let mut pending: Vec<(UcanToken, usize)> = vec![(token.clone(), 0)];
+        while let Some((current, depth)) = pending.pop() {
+            if depth > ADMITTED_GRANT_MAX_DEPTH {
+                return Err(ContextError::PermissionDenied(
+                    "gated broadcast grant chain is too deep".to_owned(),
+                ));
+            }
+            revocation_cids.push(compute_revocation_cid(&current.encoded));
+            exp = exp.min(current.payload.exp);
+            for cid in &current.payload.prf {
+                let parent = proof_resolver.resolve_proof(cid).map_err(|e| {
+                    ContextError::PermissionDenied(format!("UCAN validation failed: {e}"))
+                })?;
+                pending.push((parent, depth + 1));
+            }
+        }
+        Ok(Self {
+            revocation_cids,
+            exp,
+        })
+    }
+
+    /// Whether the grant passes the §5.14.4 check at `now_secs`: no token of
+    /// its chain is revoked, and `now_secs` is before its earliest `exp`.
+    #[must_use]
+    pub fn holds(&self, revocation_checker: &dyn RevocationChecker, now_secs: u64) -> bool {
+        now_secs < self.exp
+            && !self
+                .revocation_cids
+                .iter()
+                .any(|cid| revocation_checker.is_revoked(cid))
+    }
+}
+
+/// The delegation depth [`AdmittedGrant::from_verified`] walks, the
+/// validator's own bound (spec 09 §9.18.7, "UCAN max delegation chain
+/// depth").
+const ADMITTED_GRANT_MAX_DEPTH: usize = 32;
 
 // ---------------------------------------------------------------------------
 // AuthorState
@@ -724,16 +798,15 @@ impl BroadcastContextClassCParts<'_> {
     /// # Errors
     ///
     /// See [`BroadcastContext::subscribe`].
-    pub fn subscribe<D, N, R, P, S>(
+    pub fn subscribe<D, R, P, S>(
         &mut self,
         subscriber_did: &str,
         ucan: Option<&UcanToken>,
         timestamp: u64,
-        validation_ctx: Option<&mut ValidationContext<'_, D, N, R, P, S>>,
+        validation_ctx: Option<&mut ValidationContext<'_, D, R, P, S>>,
     ) -> Result<SubscriptionResult, ContextError>
     where
         D: DidResolver,
-        N: NonceTracker,
         R: RevocationChecker,
         P: ProofResolver,
         S: BuildHasher,
@@ -759,8 +832,8 @@ impl BroadcastContextClassCParts<'_> {
             )));
         }
 
-        let has_ucan = match self.admission {
-            BroadcastAdmission::Open => ucan.is_some(),
+        let grant = match self.admission {
+            BroadcastAdmission::Open => None,
             BroadcastAdmission::Gated => {
                 let token = ucan.ok_or_else(|| {
                     ContextError::PermissionDenied(
@@ -774,7 +847,7 @@ impl BroadcastContextClassCParts<'_> {
                     )
                 })?;
                 validate_messages_read_ucan(token, self.context_id, ctx)?;
-                true
+                Some(AdmittedGrant::from_verified(token, ctx.proof_resolver)?)
             }
         };
 
@@ -783,7 +856,7 @@ impl BroadcastContextClassCParts<'_> {
             SubscriberRecord {
                 subscriber_did: subscriber_did.to_owned(),
                 registered_at: timestamp,
-                has_ucan,
+                grant,
             },
         );
 
@@ -1279,14 +1352,13 @@ impl BroadcastContext {
     /// - [`ContextError::PermissionDenied`] if wrapping key has invalid length.
     /// - All errors from [`subscribe()`](Self::subscribe) (gated UCAN
     ///   validation, duplicate subscriber, etc.).
-    pub fn register_subscriber<D, N, R, P, S>(
+    pub fn register_subscriber<D, R, P, S>(
         &mut self,
         registration: &SubscriberRegistration,
-        validation_ctx: Option<&mut ValidationContext<'_, D, N, R, P, S>>,
+        validation_ctx: Option<&mut ValidationContext<'_, D, R, P, S>>,
     ) -> Result<SubscriptionResult, ContextError>
     where
         D: DidResolver,
-        N: NonceTracker,
         R: RevocationChecker,
         P: ProofResolver,
         S: BuildHasher,
@@ -1338,16 +1410,15 @@ impl BroadcastContext {
     ///   expiry, revocation, capability match, etc.).
     /// - [`ContextError::MembershipFailed`] if the subscriber is already
     ///   registered.
-    pub fn subscribe<D, N, R, P, S>(
+    pub fn subscribe<D, R, P, S>(
         &mut self,
         subscriber_did: &str,
         ucan: Option<&UcanToken>,
         timestamp: u64,
-        validation_ctx: Option<&mut ValidationContext<'_, D, N, R, P, S>>,
+        validation_ctx: Option<&mut ValidationContext<'_, D, R, P, S>>,
     ) -> Result<SubscriptionResult, ContextError>
     where
         D: DidResolver,
-        N: NonceTracker,
         R: RevocationChecker,
         P: ProofResolver,
         S: BuildHasher,
@@ -2068,8 +2139,10 @@ impl BroadcastContext {
     ///
     /// 1. The requester is a registered subscriber (or author).
     /// 2. The requester is not on the author's block list.
-    /// 3. For gated contexts: the requester presented a valid UCAN at
-    ///    registration time (recorded in [`SubscriberRecord::has_ucan`]).
+    /// 3. For gated contexts: the `messages:read` UCAN verified at the
+    ///    requester's admission ([`SubscriberRecord::grant`]) still passes the
+    ///    §5.14.4 check at `now_secs`: no token of its chain is revoked under
+    ///    `revocation_checker`, and no `exp` in it has passed.
     ///
     /// If all checks pass, this function HPKE-seals (Base mode, §5.14.2) the
     /// author's current broadcast key to the requester's `wrapping_pubkey`
@@ -2088,6 +2161,8 @@ impl BroadcastContext {
         author_did: &str,
         requester_did: &str,
         wrapping_pubkey: &crate::crypto::hpke::p256::P256Point,
+        revocation_checker: &dyn RevocationChecker,
+        now_secs: u64,
     ) -> KeyRequestDecision {
         // All deny paths use a uniform reason string so denial causes
         // (blocked, unsubscribed, gated, unknown author) are indistinguishable
@@ -2137,12 +2212,16 @@ impl BroadcastContext {
             };
         }
 
-        // For gated contexts, the subscriber must have presented a UCAN at
-        // registration time. Authors requesting keys from other authors are
-        // always allowed (they hold messages:write which implies messages:read).
+        // For gated contexts, the grant verified at the subscriber's
+        // admission must still pass the §5.14.4 check: not revoked, not
+        // expired. Authors requesting keys from other authors are always
+        // allowed (they hold messages:write which implies messages:read).
         if self.admission == BroadcastAdmission::Gated
             && let Some(record) = self.subscribers.get(requester_did)
-            && !record.has_ucan
+            && !record
+                .grant
+                .as_ref()
+                .is_some_and(|grant| grant.holds(revocation_checker, now_secs))
         {
             return KeyRequestDecision::Deny {
                 reason: DENY_REASON.to_owned(),
@@ -2338,14 +2417,13 @@ pub struct AuthorStateSnapshot {
 /// subscriber, (6) capability match for `messages:read`, (7) attenuation
 /// narrowing, (8) ceiling compliance, (9) nonce freshness + uniqueness,
 /// (10) revocation check, (11) expiry + not-before bounds.
-fn validate_messages_read_ucan<D, N, R, P, S>(
+fn validate_messages_read_ucan<D, R, P, S>(
     token: &UcanToken,
     context_id: &str,
-    ctx: &mut ValidationContext<'_, D, N, R, P, S>,
+    ctx: &mut ValidationContext<'_, D, R, P, S>,
 ) -> Result<(), ContextError>
 where
     D: DidResolver,
-    N: NonceTracker,
     R: RevocationChecker,
     P: ProofResolver,
     S: BuildHasher,
@@ -2469,6 +2547,7 @@ mod tests {
     use crate::crypto::sender_keys::{
         decrypt_sender_layer, encrypt_sender_layer, open_broadcast_trusted,
     };
+    use crate::crypto::ucan::replay::ReplayDefense;
     use crate::crypto::ucan::validate::{
         DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, InMemoryDidResolver, InMemoryNonceTracker,
         InMemoryProofResolver, InMemoryRevocationChecker, TokenNbCaveatResolver,
@@ -2497,7 +2576,6 @@ mod tests {
     ) -> Result<SubscriptionResult, ContextError> {
         ctx.subscribe::<
             InMemoryDidResolver,
-            InMemoryNonceTracker,
             InMemoryRevocationChecker,
             InMemoryProofResolver,
             RandomState,
@@ -2799,7 +2877,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -2844,7 +2922,7 @@ mod tests {
         {
             let mut val_ctx = ValidationContext {
                 did_resolver: &setup.did_resolver,
-                nonce_tracker: &mut setup.nonce_tracker,
+                replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
                 revocation_checker: &setup.revocation_checker,
                 proof_resolver: &setup.proof_resolver,
                 ceiling: &setup.ceiling,
@@ -2866,7 +2944,7 @@ mod tests {
         {
             let mut val_ctx = ValidationContext {
                 did_resolver: &setup.did_resolver,
-                nonce_tracker: &mut setup.nonce_tracker,
+                replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
                 revocation_checker: &setup.revocation_checker,
                 proof_resolver: &setup.proof_resolver,
                 ceiling: &setup.ceiling,
@@ -2897,7 +2975,7 @@ mod tests {
             );
             let mut val_ctx = ValidationContext {
                 did_resolver: &setup.did_resolver,
-                nonce_tracker: &mut setup.nonce_tracker,
+                replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
                 revocation_checker: &setup.revocation_checker,
                 proof_resolver: &setup.proof_resolver,
                 ceiling: &setup.ceiling,
@@ -2927,7 +3005,7 @@ mod tests {
         {
             let mut val_ctx = ValidationContext {
                 did_resolver: &setup.did_resolver,
-                nonce_tracker: &mut setup.nonce_tracker,
+                replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
                 revocation_checker: &setup.revocation_checker,
                 proof_resolver: &setup.proof_resolver,
                 ceiling: &setup.ceiling,
@@ -2957,7 +3035,7 @@ mod tests {
         let mut restored = restored;
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3003,7 +3081,7 @@ mod tests {
         {
             let mut val_ctx = ValidationContext {
                 did_resolver: &setup.did_resolver,
-                nonce_tracker: &mut setup.nonce_tracker,
+                replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
                 revocation_checker: &setup.revocation_checker,
                 proof_resolver: &setup.proof_resolver,
                 ceiling: &setup.ceiling,
@@ -3033,7 +3111,7 @@ mod tests {
         let ucan2 = setup.make_ucan("ctx-gated-1", "did:example:bob");
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3060,7 +3138,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3127,7 +3205,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3152,7 +3230,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3297,7 +3375,13 @@ mod tests {
 
         // Key request for the blocked author returns Deny.
         assert!(matches!(
-            ctx.handle_key_request("did:example:sole-author", "did:example:sub1", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:sole-author",
+                "did:example:sub1",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Deny { .. }
         ));
     }
@@ -3326,7 +3410,13 @@ mod tests {
 
         // Key request succeeds before block.
         assert!(matches!(
-            ctx.handle_key_request("did:example:alice", "did:example:sub1", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:sub1",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Grant { .. }
         ));
 
@@ -3334,7 +3424,13 @@ mod tests {
 
         // Key request fails after block (author not found).
         assert!(matches!(
-            ctx.handle_key_request("did:example:alice", "did:example:sub1", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:sub1",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Deny { .. }
         ));
     }
@@ -3399,8 +3495,13 @@ mod tests {
         let _alice_envelope = test_publish(&mut ctx, "did:example:alice", alice_msg2).unwrap();
 
         // Subscribers can still decrypt Alice's messages via key request.
-        let alice_decision =
-            ctx.handle_key_request("did:example:alice", "did:example:sub1", &wp(0));
+        let alice_decision = ctx.handle_key_request(
+            "did:example:alice",
+            "did:example:sub1",
+            &wp(0),
+            &InMemoryRevocationChecker::new(),
+            0,
+        );
         assert!(matches!(alice_decision, KeyRequestDecision::Grant { .. }));
 
         // Bob cannot publish (PermissionDenied).
@@ -3408,7 +3509,13 @@ mod tests {
         assert!(bob_result.is_err());
 
         // Key request for Bob returns Deny (author not found).
-        let bob_decision = ctx.handle_key_request("did:example:bob", "did:example:sub1", &wp(0));
+        let bob_decision = ctx.handle_key_request(
+            "did:example:bob",
+            "did:example:sub1",
+            &wp(0),
+            &InMemoryRevocationChecker::new(),
+            0,
+        );
         assert!(matches!(bob_decision, KeyRequestDecision::Deny { .. }));
 
         // Subscribers cannot get Bob's key at any epoch — his key is destroyed.
@@ -3609,7 +3716,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3707,7 +3814,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -3780,7 +3887,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -4083,7 +4190,13 @@ mod tests {
             .unwrap();
 
         // Key request should now succeed (not blocked).
-        let decision = ctx.handle_key_request("did:example:alice", "did:example:dave", &wp(0));
+        let decision = ctx.handle_key_request(
+            "did:example:alice",
+            "did:example:dave",
+            &wp(0),
+            &InMemoryRevocationChecker::new(),
+            0,
+        );
         assert!(
             !matches!(decision, KeyRequestDecision::Deny { .. }),
             "unblocked subscriber should be able to request keys"
@@ -4277,6 +4390,8 @@ mod tests {
             "did:example:alice",
             "did:example:bob",
             &P256Point::from(&subscriber_pub),
+            &InMemoryRevocationChecker::new(),
+            0,
         );
         match decision {
             KeyRequestDecision::Grant { enc, ct, epoch } => {
@@ -4317,7 +4432,13 @@ mod tests {
         ctx.block_subscriber("did:example:alice", "did:example:dave")
             .unwrap();
 
-        let decision = ctx.handle_key_request("did:example:alice", "did:example:dave", &wp(0));
+        let decision = ctx.handle_key_request(
+            "did:example:alice",
+            "did:example:dave",
+            &wp(0),
+            &InMemoryRevocationChecker::new(),
+            0,
+        );
         assert!(
             matches!(decision, KeyRequestDecision::Deny { .. }),
             "blocked subscriber must be denied"
@@ -4329,7 +4450,13 @@ mod tests {
         let mut ctx = make_open_ctx();
         ctx.add_author("did:example:alice").unwrap();
 
-        let decision = ctx.handle_key_request("did:example:alice", "did:example:unknown", &wp(0));
+        let decision = ctx.handle_key_request(
+            "did:example:alice",
+            "did:example:unknown",
+            &wp(0),
+            &InMemoryRevocationChecker::new(),
+            0,
+        );
         assert!(
             matches!(decision, KeyRequestDecision::Deny { .. }),
             "unregistered DID must be denied"
@@ -4341,7 +4468,13 @@ mod tests {
         let mut ctx = make_open_ctx();
         subscribe_open(&mut ctx, "did:example:bob", None, 1000).unwrap();
 
-        let decision = ctx.handle_key_request("did:example:unknown", "did:example:bob", &wp(0));
+        let decision = ctx.handle_key_request(
+            "did:example:unknown",
+            "did:example:bob",
+            &wp(0),
+            &InMemoryRevocationChecker::new(),
+            0,
+        );
         assert!(
             matches!(decision, KeyRequestDecision::Deny { .. }),
             "unknown author must result in deny"
@@ -4355,7 +4488,13 @@ mod tests {
         ctx.add_author("did:example:carol").unwrap();
 
         // Authors have implicit read access and can request each other's keys.
-        let decision = ctx.handle_key_request("did:example:alice", "did:example:carol", &wp(0));
+        let decision = ctx.handle_key_request(
+            "did:example:alice",
+            "did:example:carol",
+            &wp(0),
+            &InMemoryRevocationChecker::new(),
+            0,
+        );
         assert!(
             matches!(decision, KeyRequestDecision::Grant { .. }),
             "authors should be able to request each other's keys"
@@ -4382,7 +4521,13 @@ mod tests {
         // Baseline: as an author, evil may request alice's key (author bypass).
         assert!(
             matches!(
-                ctx.handle_key_request("did:example:alice", "did:example:evil", &pubkey),
+                ctx.handle_key_request(
+                    "did:example:alice",
+                    "did:example:evil",
+                    &pubkey,
+                    &InMemoryRevocationChecker::new(),
+                    0
+                ),
                 KeyRequestDecision::Grant { .. }
             ),
             "precondition: an author may request another author's key"
@@ -4402,7 +4547,13 @@ mod tests {
         // Serve path now DENIES the banned author.
         assert!(
             matches!(
-                ctx.handle_key_request("did:example:alice", "did:example:evil", &pubkey),
+                ctx.handle_key_request(
+                    "did:example:alice",
+                    "did:example:evil",
+                    &pubkey,
+                    &InMemoryRevocationChecker::new(),
+                    0
+                ),
                 KeyRequestDecision::Deny { .. }
             ),
             "a banned author MUST be denied a broadcast key (BLACK-303)"
@@ -4428,7 +4579,13 @@ mod tests {
         // Serve path STILL denies: authorship grants write, not read; ban stands.
         assert!(
             matches!(
-                ctx.handle_key_request("did:example:alice", "did:example:evil", &wp(0)),
+                ctx.handle_key_request(
+                    "did:example:alice",
+                    "did:example:evil",
+                    &wp(0),
+                    &InMemoryRevocationChecker::new(),
+                    0
+                ),
                 KeyRequestDecision::Deny { .. }
             ),
             "becoming an author must NOT launder a durable ban (still denied)"
@@ -4450,7 +4607,13 @@ mod tests {
         ctx.governance_ban_subscriber("did:example:evil", AccessScope::Read)
             .unwrap();
         assert!(matches!(
-            ctx.handle_key_request("did:example:alice", "did:example:evil", &pubkey),
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:evil",
+                &pubkey,
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Deny { .. }
         ));
 
@@ -4460,7 +4623,13 @@ mod tests {
 
         assert!(
             matches!(
-                ctx.handle_key_request("did:example:alice", "did:example:evil", &pubkey),
+                ctx.handle_key_request(
+                    "did:example:alice",
+                    "did:example:evil",
+                    &pubkey,
+                    &InMemoryRevocationChecker::new(),
+                    0
+                ),
                 KeyRequestDecision::Grant { .. }
             ),
             "after un-ban the serve path grants the key again"
@@ -4478,7 +4647,13 @@ mod tests {
         ctx.block_subscriber("did:example:alice", "did:example:eve")
             .unwrap();
 
-        let decision = ctx.handle_key_request("did:example:alice", "did:example:bob", &wp(0));
+        let decision = ctx.handle_key_request(
+            "did:example:alice",
+            "did:example:bob",
+            &wp(0),
+            &InMemoryRevocationChecker::new(),
+            0,
+        );
         match decision {
             KeyRequestDecision::Grant { epoch, .. } => {
                 assert_eq!(epoch, 1, "should return the post-rotation epoch");
@@ -4492,7 +4667,7 @@ mod tests {
     #[test]
     fn handle_key_request_gated_denies_subscriber_without_ucan() {
         // In a gated context, if somehow a subscriber was registered without
-        // a UCAN (e.g. restored from storage with has_ucan=false), the key
+        // a UCAN (e.g. restored from storage with no grant), the key
         // request must be denied.
         let mut ctx = make_gated_ctx();
         ctx.add_author("did:example:alice").unwrap();
@@ -4504,11 +4679,17 @@ mod tests {
             SubscriberRecord {
                 subscriber_did: "did:example:bob".to_owned(),
                 registered_at: 1000,
-                has_ucan: false,
+                grant: None,
             },
         );
 
-        let decision = ctx.handle_key_request("did:example:alice", "did:example:bob", &wp(0));
+        let decision = ctx.handle_key_request(
+            "did:example:alice",
+            "did:example:bob",
+            &wp(0),
+            &InMemoryRevocationChecker::new(),
+            0,
+        );
         assert!(
             matches!(decision, KeyRequestDecision::Deny { .. }),
             "gated context must deny subscriber without UCAN"
@@ -4703,6 +4884,8 @@ mod tests {
             "did:example:alice",
             "did:example:bob",
             &P256Point::from(&subscriber_pub),
+            &InMemoryRevocationChecker::new(),
+            0,
         );
         let (enc, ct, epoch) = match key_decision {
             KeyRequestDecision::Grant { enc, ct, epoch } => (enc, ct, epoch),
@@ -4739,7 +4922,13 @@ mod tests {
         assert!(!ctx.can_read_any("did:example:bob"));
 
         // Step 6: Key request now denied.
-        let denied = ctx.handle_key_request("did:example:alice", "did:example:bob", &wp(0));
+        let denied = ctx.handle_key_request(
+            "did:example:alice",
+            "did:example:bob",
+            &wp(0),
+            &InMemoryRevocationChecker::new(),
+            0,
+        );
         assert!(matches!(denied, KeyRequestDecision::Deny { .. }));
 
         // Step 7: Old key cannot decrypt new content.
@@ -4766,7 +4955,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -4782,14 +4971,116 @@ mod tests {
             .unwrap();
         assert!(ctx.is_subscriber("did:example:sub1"));
 
-        // Key request succeeds (has_ucan = true).
-        let decision = ctx.handle_key_request("did:example:alice", "did:example:sub1", &wp(0));
+        // Key request succeeds (the admission recorded the grant).
+        let decision = ctx.handle_key_request(
+            "did:example:alice",
+            "did:example:sub1",
+            &wp(0),
+            &InMemoryRevocationChecker::new(),
+            0,
+        );
         assert!(matches!(decision, KeyRequestDecision::Grant { .. }));
 
         // Unsubscribe.
         let result = ctx.unsubscribe("did:example:sub1", false).unwrap();
         assert_eq!(result.subscriber_did, "did:example:sub1");
         assert!(!ctx.is_subscriber("did:example:sub1"));
+    }
+
+    /// A gated context with `did:example:alice` as author and
+    /// `did:example:sub1` admitted under a creator-issued grant, which it
+    /// returns.
+    fn gated_ctx_with_admitted_subscriber() -> (BroadcastContext, UcanToken) {
+        let mut ctx = make_gated_ctx();
+        ctx.add_author("did:example:alice").unwrap();
+        let mut setup = GatedTestSetup::new();
+        let ucan = setup.make_ucan("ctx-gated-1", "did:example:sub1");
+        let mut val_ctx = ValidationContext {
+            did_resolver: &setup.did_resolver,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
+            revocation_checker: &setup.revocation_checker,
+            proof_resolver: &setup.proof_resolver,
+            ceiling: &setup.ceiling,
+            context_creator_did: &setup.issuer_did,
+            presenting_agent_did: "did:example:sub1",
+            clock_skew_tolerance_secs: DEFAULT_CLOCK_SKEW_TOLERANCE_SECS,
+            clock: &scp_clock::SystemClock,
+            caveat_resolver: &TokenNbCaveatResolver,
+        };
+        ctx.subscribe("did:example:sub1", Some(&ucan), 1000, Some(&mut val_ctx))
+            .unwrap();
+        (ctx, ucan)
+    }
+
+    /// Spec 05 §5.14.4: the author re-checks the admitted grant before it
+    /// answers a key request, so a grant whose CID the revocation checker it
+    /// is handed holds after admission gets no key. Which set a context hands
+    /// it is the runtime's choice and is not tested here.
+    #[test]
+    fn gated_key_request_denies_a_grant_revoked_after_admission() {
+        let (ctx, ucan) = gated_ctx_with_admitted_subscriber();
+        let now = scp_clock::SystemClock.now_secs();
+        let mut revoked = InMemoryRevocationChecker::new();
+        assert!(matches!(
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:sub1",
+                &wp(0),
+                &revoked,
+                now
+            ),
+            KeyRequestDecision::Grant { .. }
+        ));
+        revoked
+            .revoked
+            .insert(compute_revocation_cid(&ucan.encoded));
+        assert!(matches!(
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:sub1",
+                &wp(0),
+                &revoked,
+                now
+            ),
+            KeyRequestDecision::Deny { .. }
+        ));
+    }
+
+    /// Spec 05 §5.14.4: a grant whose `exp` has passed by the author's clock
+    /// gets no key, though it verified at admission.
+    #[test]
+    fn gated_key_request_denies_an_expired_grant() {
+        let (ctx, ucan) = gated_ctx_with_admitted_subscriber();
+        let none = InMemoryRevocationChecker::new();
+        let exp = ucan.payload.exp;
+        assert!(matches!(
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:sub1",
+                &wp(0),
+                &none,
+                exp - 1
+            ),
+            KeyRequestDecision::Grant { .. }
+        ));
+        assert!(matches!(
+            ctx.handle_key_request("did:example:alice", "did:example:sub1", &wp(0), &none, exp),
+            KeyRequestDecision::Deny { .. }
+        ));
+    }
+
+    /// The admission records the grant's revocation CID and `exp`.
+    #[test]
+    fn gated_admission_records_the_grant() {
+        let (ctx, ucan) = gated_ctx_with_admitted_subscriber();
+        let grant = ctx.subscribers["did:example:sub1"].grant.clone();
+        assert_eq!(
+            grant,
+            Some(AdmittedGrant {
+                revocation_cids: vec![compute_revocation_cid(&ucan.encoded)],
+                exp: ucan.payload.exp,
+            })
+        );
     }
 
     /// Integration test: multiple subscribers, one unsubscribes, others
@@ -4808,17 +5099,35 @@ mod tests {
 
         // sub1 and sub3 can still request keys.
         assert!(matches!(
-            ctx.handle_key_request("did:example:alice", "did:example:sub1", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:sub1",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Grant { .. }
         ));
         assert!(matches!(
-            ctx.handle_key_request("did:example:alice", "did:example:sub3", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:sub3",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Grant { .. }
         ));
 
         // sub2 is denied.
         assert!(matches!(
-            ctx.handle_key_request("did:example:alice", "did:example:sub2", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:sub2",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Deny { .. }
         ));
     }
@@ -5457,7 +5766,13 @@ mod tests {
         // Legitimate sub1 (not banned) requests alice's key → GRANTED at epoch 1.
         let secret = scp_crypto::p256::P256SecretKey::random(&mut rand::rngs::OsRng);
         let pubkey = P256Point::from(&secret.public_key());
-        match ctx.handle_key_request("did:example:alice", "did:example:sub1", &pubkey) {
+        match ctx.handle_key_request(
+            "did:example:alice",
+            "did:example:sub1",
+            &pubkey,
+            &InMemoryRevocationChecker::new(),
+            0,
+        ) {
             KeyRequestDecision::Grant { epoch, .. } => assert_eq!(
                 epoch, 1,
                 "a legitimate subscriber must re-key to the NEW (post-rotation) epoch"
@@ -5495,7 +5810,13 @@ mod tests {
         subscribe_open(&mut ctx, "did:example:sub1", None, 2000).unwrap();
         let secret = scp_crypto::p256::P256SecretKey::random(&mut rand::rngs::OsRng);
         let pubkey = P256Point::from(&secret.public_key());
-        match ctx.handle_key_request("did:example:alice", "did:example:sub1", &pubkey) {
+        match ctx.handle_key_request(
+            "did:example:alice",
+            "did:example:sub1",
+            &pubkey,
+            &InMemoryRevocationChecker::new(),
+            0,
+        ) {
             KeyRequestDecision::Grant { epoch, .. } => assert_eq!(
                 epoch, 1,
                 "the re-subscriber must get the CURRENT key epoch, not a stale one"
@@ -5540,15 +5861,33 @@ mod tests {
 
         // Before ban: sub1 can get keys from all authors.
         assert!(matches!(
-            ctx.handle_key_request("did:example:alice", "did:example:sub1", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:sub1",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Grant { .. }
         ));
         assert!(matches!(
-            ctx.handle_key_request("did:example:bob", "did:example:sub1", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:bob",
+                "did:example:sub1",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Grant { .. }
         ));
         assert!(matches!(
-            ctx.handle_key_request("did:example:carol", "did:example:sub1", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:carol",
+                "did:example:sub1",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Grant { .. }
         ));
 
@@ -5558,29 +5897,65 @@ mod tests {
 
         // After ban: sub1 is denied from ALL authors.
         assert!(matches!(
-            ctx.handle_key_request("did:example:alice", "did:example:sub1", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:sub1",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Deny { .. }
         ));
         assert!(matches!(
-            ctx.handle_key_request("did:example:bob", "did:example:sub1", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:bob",
+                "did:example:sub1",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Deny { .. }
         ));
         assert!(matches!(
-            ctx.handle_key_request("did:example:carol", "did:example:sub1", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:carol",
+                "did:example:sub1",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Deny { .. }
         ));
 
         // sub2 is unaffected — still granted from all authors.
         assert!(matches!(
-            ctx.handle_key_request("did:example:alice", "did:example:sub2", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:sub2",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Grant { .. }
         ));
         assert!(matches!(
-            ctx.handle_key_request("did:example:bob", "did:example:sub2", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:bob",
+                "did:example:sub2",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Grant { .. }
         ));
         assert!(matches!(
-            ctx.handle_key_request("did:example:carol", "did:example:sub2", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:carol",
+                "did:example:sub2",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Grant { .. }
         ));
     }
@@ -5600,7 +5975,13 @@ mod tests {
         // After re-subscription, key requests are granted.
         assert!(ctx.is_subscriber("did:example:sub1"));
         assert!(matches!(
-            ctx.handle_key_request("did:example:alice", "did:example:sub1", &wp(0)),
+            ctx.handle_key_request(
+                "did:example:alice",
+                "did:example:sub1",
+                &wp(0),
+                &InMemoryRevocationChecker::new(),
+                0
+            ),
             KeyRequestDecision::Grant { .. }
         ));
     }
@@ -5856,7 +6237,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -5898,7 +6279,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -5973,7 +6354,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -6020,7 +6401,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -6103,7 +6484,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut setup.nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut setup.nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,
@@ -6145,7 +6526,7 @@ mod tests {
 
         let mut val_ctx = ValidationContext {
             did_resolver: &setup.did_resolver,
-            nonce_tracker: &mut nonce_tracker,
+            replay: ReplayDefense::Tracked(&mut nonce_tracker),
             revocation_checker: &setup.revocation_checker,
             proof_resolver: &setup.proof_resolver,
             ceiling: &setup.ceiling,

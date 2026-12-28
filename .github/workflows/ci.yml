@@ -398,20 +398,6 @@ jobs:
       # below lists.
       sqlite-exit: ${{ (steps.filter.outputs.sqlite-exit == 'true' || steps.filter.outputs.toolchain == 'true') && steps.untested.outputs.changes != '[]' }}
     steps:
-      # The checkout then fetches what changed since the copy, in about a third of the time.
-      # .github/workflows/docs-checks-setup.yml saves it on `main`, and the checkout fetches
-      # everything when there is none. For the jobs a docs-only change waits for.
-      - &job-start
-        name: Restore a recent copy of the repository
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            .git
-            ${{ runner.temp }}/docs-checks
-          key: job-start-${{ github.run_id }}
-          restore-keys: job-start-
       - &bounded-git
         name: Bound the checkout's git fetch
         shell: bash
@@ -465,9 +451,20 @@ jobs:
           echo "$RUNNER_TEMP/bounded-git" >> "$GITHUB_PATH"
       # Depth 2: a pull_request run checks out the merge commit, whose first parent is
       # the base branch's head, and step native-c reads the base's Cargo.lock from it.
+      # Every other job waits for this one, whose steps read the history, the lockfiles and
+      # `scripts` alone. `sparse-checkout` also leaves the content of other files on the server.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 2
+          sparse-checkout: scripts
+      # The paths filters below compare with this commit. Given a token they ask GitHub for a
+      # pull request's files instead, and this job failed whenever the repository's runs had
+      # spent the API requests they share for the hour. The action warns that it ignores `base`
+      # on a pull request, which is true only with a token.
+      - name: Find the commit a pull request's merge starts from
+        id: base
+        if: github.event_name == 'pull_request'
+        run: echo "commit=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
       # `shell: bash` runs the script under `-o pipefail`, so a lockfile the script
       # cannot read (exit 2) fails this job instead of reading as `changed=false`.
       - name: Detect a change to a package that compiles C
@@ -493,7 +490,8 @@ jobs:
           # grouping strategy is ALLGREEN, which merges no entry whose own run failed;
           # under HEADGREEN a failed entry can merge with the passing one behind it.
           # Empty on every other event, where the action's default applies.
-          base: ${{ github.event.merge_group.base_sha || inputs.base_sha }}
+          token: ""
+          base: ${{ github.event.merge_group.base_sha || inputs.base_sha || steps.base.outputs.commit }}
           filters: &filters |
             # The files that decide how every lane compiles, rather than what any one lane
             # compiles. The `outputs:` block above ORs this filter into every other lane,
@@ -580,6 +578,7 @@ jobs:
             rust:
               # Most Rust jobs restore the crates `main` or an earlier run compiled with these.
               - 'scripts/ci-crate-snapshot.py'
+              - 'scripts/ci-rustdoc-half.sh'
               - '.github/actions/crate-snapshot/**'
               - '.github/actions/crate-snapshot-finish/**'
               - '.github/actions/crate-snapshot-save/**'
@@ -725,6 +724,9 @@ jobs:
               # and every parity job, the Swift one included, starts on this filter.
               - 'tests/conformance/vectors/outlet_capability_parse.json'
             typescript:
+              # Jobs typescript-check and bridge-parity wait for their bridges with this script.
+              - 'scripts/ci-await-artifact.py'
+              - '.github/actions/artifact-service/**'
               - 'bindings/typescript/**'
               - 'crates/scp-ffi/napi/**'
               # scp-alloc is linked into every shipped artifact (its crate root
@@ -933,7 +935,8 @@ jobs:
       - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: untested
         with:
-          base: ${{ steps.tested.outputs.commit || github.event.merge_group.base_sha || inputs.base_sha }}
+          token: ""
+          base: ${{ steps.tested.outputs.commit || github.event.merge_group.base_sha || inputs.base_sha || steps.base.outputs.commit }}
           filters: *filters
 
   # ── Compiled crates of main ───────────────────────────────────────
@@ -951,17 +954,17 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
-      # The artifact id of each snapshot, as JSON by where it was built and snapshot name.
+      # Where each snapshot is, as JSON by snapshot name and where it was built.
       found: ${{ steps.locate.outputs.found }}
     # Both steps may fail without failing the job, because GitHub would then skip every job
     # that needs it, and those compile every crate when they are given no snapshot.
     steps:
-      - *job-start
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         continue-on-error: true
         with:
           fetch-depth: 2 # `locate` compares the commit with its parent
+          sparse-checkout: scripts
       # `locate` warns and prints `{}` when the lookup fails, and each job then compiles
       # every crate. The lookup takes 5 to 25 s, so on a change to prose alone it prints
       # `null` at once, and a job that compiles after all looks up its own snapshot.
@@ -969,7 +972,18 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: echo "found=$(scripts/ci-crate-snapshot.py locate)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "found=$(scripts/ci-crate-snapshot.py locate)" >> "$GITHUB_OUTPUT"
+          if [ -f "$RUNNER_TEMP/crate-archive-links.json" ]; then echo "asked=true" >> "$GITHUB_OUTPUT"; fi
+      # About one run in ten asks for the storage URLs, and the others take them from here.
+      - if: steps.locate.outputs.asked == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crate-archive-links
+          path: ${{runner.temp}}/crate-archive-links.json
+          retention-days: 1
 
   # ── Error codes ───────────────────────────────────────────────────
   error-codes:
@@ -1002,11 +1016,12 @@ jobs:
     name: Fail-closed pre-rotation (SCP-IDENT-1059, ${{ matrix.leg }})
     runs-on: ubuntu-latest
     timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 5 }}
-    # Two builds share no crate of ours under one feature set, and one leg ran both in 98 s.
+    # The three builds share no crate of ours under one feature set, and one leg took 141 s
+    # over the two scp-node ones.
     strategy:
       fail-fast: false
       matrix:
-        leg: ["node", "identity"]
+        leg: ["node", "node-without-acme", "identity"]
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -1061,7 +1076,7 @@ jobs:
         # disappearing turns its own step red.
         run: cargo nextest run --no-tests=fail -p scp-node --test run_mode_selection -E 'test(shipped_build_refuses_ephemeral_before_the_health_probe)'
       - name: scp-node without the acme feature refuses TlsMode::Acme
-        if: matrix.leg == 'node'
+        if: matrix.leg == 'node-without-acme'
         # The test carries `#[cfg(not(feature = "acme"))]`, and `acme` is a
         # default feature that every other test lane keeps on, so only this
         # `--no-default-features` build runs it. `--no-tests=fail` turns the
@@ -2438,7 +2453,19 @@ jobs:
       # `true` when the Rust tests that read prose passed here, so no job has to compile them.
       passed: ${{ steps.checks.outputs.passed }}
     steps:
-      - *job-start
+      # The checkout then fetches what changed since the copy, in about a third of the time.
+      # .github/workflows/docs-checks-setup.yml saves it on `main`, and the checkout fetches
+      # everything when there is none.
+      - name: Restore a recent copy of the repository
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            .git
+            ${{ runner.temp }}/docs-checks
+          key: job-start-${{ github.run_id }}
+          restore-keys: job-start-
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -3928,9 +3955,14 @@ jobs:
   rust-doc:
     needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
-    name: Rust / doc
+    name: Rust / doc (${{ matrix.half }})
     runs-on: ubuntu-latest
     timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
+    # One runner took 171 s to document the 45 crates after a change to scp-protocol.
+    strategy:
+      fail-fast: false
+      matrix:
+        half: ["runtime", "bindings"]
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -3970,6 +4002,9 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
       - name: Build docs
+        env:
+          RUSTDOC: ${{ github.workspace }}/scripts/ci-rustdoc-half.sh
+          DOC_HALF: ${{ matrix.half }}
         # `--document-private-items` is what lets this job reject a broken intra-doc
         # link written in a private module. Rustdoc resolves an intra-doc link only
         # inside an item it documents, so without that flag the workspace's
@@ -5077,8 +5112,9 @@ jobs:
   # reason.
   python-test:
     # Job pyo3-module builds the extension module this job imports. This job runs no
-    # cargo command, so it installs no Rust toolchain and reads no cargo cache.
-    needs: [changes, pyo3-module]
+    # cargo command, so it installs no Rust toolchain and reads no cargo cache. It names
+    # only `changes` in `needs`, so it is set up by the time that build ends.
+    needs: changes
     # The typescript, typescript-wasm, kotlin and swift outputs select this job
     # because tests/test_outlets_streaming.py scans every SDK's public sources
     # under bindings/ for a banned symbol, so a change to any of them can break it.
@@ -5092,7 +5128,11 @@ jobs:
       needs.changes.outputs.rust == 'true')
     name: Python / test
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 5 }}
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -5100,16 +5140,21 @@ jobs:
         with:
           tool: python
           version: "3.12"
-      - name: Download PyO3 native module
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: pyo3-module-linux
-          path: bindings/python/scp_sdk
       - name: Create virtualenv and install dependencies
         run: |
           python -m venv .venv
           source .venv/bin/activate
           pip install --require-hashes -r .github/requirements/python-test.txt
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
+      - name: Wait for this run's PyO3 native module
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
+        run: >-
+          python3 scripts/ci-await-artifact.py --name pyo3-module-linux
+          --producer "Bridge artifact / PyO3 module (linux)" --into bindings/python/scp_sdk
       # THE DEFECT THIS CLOSES: every real-FFI test module under bindings/python/tests
       # skips itself when the extension is absent, and so does the `scp` fixture in
       # bindings/python/tests/conftest.py, which skips a test only when `SCP(...)`
@@ -5203,9 +5248,14 @@ jobs:
       github.event_name != 'push' &&
       (needs.changes.outputs.rust == 'true' ||
       needs.changes.outputs.python == 'true')
-    name: Python / wheel (vendored OpenSSL)
+    name: Python / wheel (vendored OpenSSL, CPython ${{ matrix.python }})
     runs-on: ubuntu-latest
     timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
+    # pyo3 and scp-ffi compile again for each interpreter, so one runner took 111 s for both.
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -5243,10 +5293,10 @@ jobs:
       # No --features, no --manifest-path and no --release: maturin reads the
       # features and the manifest from the `[tool.maturin]` table of
       # bindings/python/pyproject.toml and builds the dev profile.
-      - name: Build a debug wheel for CPython 3.10 and 3.12
+      - name: Build a debug wheel
         working-directory: bindings/python
-        run: maturin build --out dist -i python3.10 python3.12 --locked
-      - name: Install each wheel, import every scp_sdk module, and read the extension's NEEDED entries
+        run: maturin build --out dist -i python${{ matrix.python }} --locked
+      - name: Install the wheel, import every scp_sdk module, and read the extension's NEEDED entries
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/import_every_module.py" <<'PY'
@@ -5271,29 +5321,28 @@ jobs:
           print(f"imported {len(installed)} modules: {', '.join(sorted(installed))}", file=sys.stderr)
           print(core.__file__)
           PY
-          for py in python3.10 python3.12; do
-            venv="$RUNNER_TEMP/venv-$py"
-            "$py" -m venv "$venv"
-            "$venv/bin/pip" install --no-index --find-links "$GITHUB_WORKSPACE/bindings/python/dist" scp-python
-            # Run from outside the checkout, so `import scp_sdk` resolves to the
-            # installed wheel and not to bindings/python/scp_sdk.
-            so="$(cd "$RUNNER_TEMP" && "$venv/bin/python" import_every_module.py "$GITHUB_WORKSPACE/bindings/python/scp_sdk")"
-            echo "$py imported $so"
-            # Captured before any grep, so a readelf failure stops the step under
-            # `set -e` instead of reading as an empty dependency list.
-            dynamic="$(readelf -d "$so")"
-            needed="$(printf '%s\n' "$dynamic" | grep -F '(NEEDED)' || true)"
-            if [ -z "$needed" ]; then
-              echo "::error::readelf lists no NEEDED entry for $so"
-              exit 1
-            fi
-            printf '%s\n' "$needed"
-            if printf '%s\n' "$needed" | grep -E 'lib(crypto|ssl)'; then
-              echo "::error::$so links OpenSSL dynamically"
-              exit 1
-            fi
-            echo "$py: no NEEDED entry names libcrypto or libssl"
-          done
+          py="python${{ matrix.python }}"
+          venv="$RUNNER_TEMP/venv-$py"
+          "$py" -m venv "$venv"
+          "$venv/bin/pip" install --no-index --find-links "$GITHUB_WORKSPACE/bindings/python/dist" scp-python
+          # Run from outside the checkout, so `import scp_sdk` resolves to the
+          # installed wheel and not to bindings/python/scp_sdk.
+          so="$(cd "$RUNNER_TEMP" && "$venv/bin/python" import_every_module.py "$GITHUB_WORKSPACE/bindings/python/scp_sdk")"
+          echo "$py imported $so"
+          # Captured before any grep, so a readelf failure stops the step under
+          # `set -e` instead of reading as an empty dependency list.
+          dynamic="$(readelf -d "$so")"
+          needed="$(printf '%s\n' "$dynamic" | grep -F '(NEEDED)' || true)"
+          if [ -z "$needed" ]; then
+            echo "::error::readelf lists no NEEDED entry for $so"
+            exit 1
+          fi
+          printf '%s\n' "$needed"
+          if printf '%s\n' "$needed" | grep -E 'lib(crypto|ssl)'; then
+            echo "::error::$so links OpenSSL dynamically"
+            exit 1
+          fi
+          echo "$py: no NEEDED entry names libcrypto or libssl"
       - uses: ./.github/actions/crate-snapshot-save
 
   # ── TypeScript ──────────────────────────────────────────────────────
@@ -5304,30 +5353,44 @@ jobs:
   typescript-check:
     # Job napi-addon builds the native addon this job loads. This job runs no cargo
     # command, so it installs no Rust toolchain and reads no cargo cache.
-    needs: [changes, napi-addon]
+    # It names only `changes` in `needs`, so it is set up by the time the addon is built.
+    needs: changes
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.typescript == 'true' ||
       needs.changes.outputs.rust == 'true')
     name: TypeScript / check + lint + test
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/pinned-tool
         with:
           tool: bun
-      - name: Download NAPI native addon
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          # Into the directory the wiring step below reads, so that step keeps its
-          # one source of truth for the cdylib's path.
-          name: napi-addon-linux
-          path: target/ci-bridge
       - name: Install TypeScript dependencies
         working-directory: bindings/typescript
         run: bun install --frozen-lockfile
+      # Neither reads the addon.
+      - name: Check types and lint
+        working-directory: bindings/typescript
+        run: |
+          bun run check
+          bun run lint
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
+      - name: Wait for this run's NAPI native addon
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
+        run: >-
+          python3 scripts/ci-await-artifact.py --name napi-addon-linux
+          --producer "Bridge artifact / NAPI addon (linux)" --into target/ci-bridge
       - name: Wire NAPI addon into node_modules
         run: |
           # Determine the platform-specific package name and library filename
@@ -5410,11 +5473,9 @@ jobs:
             console.log("NAPI addon loaded, constructed through the SDK, and carries the gated methods");
             process.exit(0);
           '
-      - name: Run checks
+      - name: Run tests
         working-directory: bindings/typescript
         run: |
-          bun run check
-          bun run lint
           bun test
 
   # ── TypeScript (wasm tier) ──────────────────────────────────────────
@@ -7187,7 +7248,8 @@ jobs:
     # Jobs pyo3-module and napi-addon build the two bridges this harness drives. This
     # job runs no cargo command, so it installs no Rust toolchain and reads no cargo
     # cache.
-    needs: [changes, pyo3-module, napi-addon]
+    # It names only `changes` in `needs`, so it is set up by the time both are built.
+    needs: changes
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.python == 'true' ||
@@ -7195,7 +7257,11 @@ jobs:
       needs.changes.outputs.rust == 'true')
     name: Cross-bridge runtime parity
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 45 || 6 }}
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -7232,21 +7298,32 @@ jobs:
       - uses: ./.github/actions/pinned-tool
         with:
           tool: bun
-      - name: Download PyO3 native module
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: pyo3-module-linux
-          path: bindings/python/scp_sdk
-      - name: Download NAPI native addon
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: napi-addon-linux
-          path: target/ci-bridge
       - name: Python deps
         run: |
           python -m venv .venv
           source .venv/bin/activate
           pip install --require-hashes -r .github/requirements/python-test.txt
+      - name: Install TypeScript workspace deps
+        working-directory: bindings/typescript
+        run: bun install --frozen-lockfile
+      - id: artifact-service
+        uses: ./.github/actions/artifact-service
+      - name: Wait for this run's PyO3 native module
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
+        run: >-
+          python3 scripts/ci-await-artifact.py --name pyo3-module-linux
+          --producer "Bridge artifact / PyO3 module (linux)" --into bindings/python/scp_sdk
+      - name: Wait for this run's NAPI native addon
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_SERVICE_URL: ${{ steps.artifact-service.outputs.url }}
+          ARTIFACT_SERVICE_TOKEN: ${{ steps.artifact-service.outputs.token }}
+        run: >-
+          python3 scripts/ci-await-artifact.py --name napi-addon-linux
+          --producer "Bridge artifact / NAPI addon (linux)" --into target/ci-bridge
       # See the step of this name in job python-test for the skip-on-absence defect it
       # closes.
       - name: Assert the downloaded extension imports, constructs, and carries the gated methods
@@ -7267,9 +7344,6 @@ jobs:
               raise SystemExit('the native SCP class is missing ' + ', '.join(missing) + ', so this extension was built without the feature that method needs')
           print('PyO3 extension carries the gated methods')
           "
-      - name: Install TypeScript workspace deps
-        working-directory: bindings/typescript
-        run: bun install --frozen-lockfile
       - name: Wire NAPI addon into node_modules
         run: |
           ARCH=$(uname -m)
@@ -7703,7 +7777,19 @@ jobs:
       # Pinned to a compatible range so a breaking upstream release cannot red
       # one required status check, matching a pytest pin in sdk-coverage-selftest.
       - run: pip install --require-hashes -r .github/requirements/docs-checks.txt # ci-parallel runs checks that import these
-      - run: bash scripts/tests/ci-gate/run-tests.sh --group rest
+      # One after another the three took 141 s, and each uses one of the four cores.
+      - name: Run the ci-gate assertions beside the two longest script suites
+        run: |
+          bash scripts/tests/ci-crate-snapshot/run-tests.sh > "$RUNNER_TEMP/ci-crate-snapshot.log" 2>&1 &
+          crate_snapshot=$!
+          bash scripts/tests/ci-await-artifact/run-tests.sh > "$RUNNER_TEMP/ci-await-artifact.log" 2>&1 &
+          await_artifact=$!
+          status=0
+          bash scripts/tests/ci-gate/run-tests.sh --group rest || status=1
+          wait "$crate_snapshot" || status=1
+          wait "$await_artifact" || status=1
+          cat "$RUNNER_TEMP/ci-crate-snapshot.log" "$RUNNER_TEMP/ci-await-artifact.log"
+          exit "$status"
       # A ci-gate assertion pins every release.yml job that uploads a
       # `-signed` artifact — sign-apple, sign-windows and sign-maven — to
       # running scripts/assert-nonempty-signing-set.sh before that upload.
@@ -7718,10 +7804,9 @@ jobs:
       - run: bash scripts/tests/ci-retry-hung-jobs/run-tests.sh
       # The criterion that decides whether the native-c-* jobs run.
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
-      - run: bash scripts/tests/ci-await-artifact/run-tests.sh
       - run: bash scripts/tests/ci-date-by-content/run-tests.sh
+      - run: bash scripts/tests/ci-rustdoc-half/run-tests.sh
       - run: bash scripts/tests/ci-tested-commit/run-tests.sh
-      - run: bash scripts/tests/ci-crate-snapshot/run-tests.sh
       - run: bash scripts/tests/ci-prose-tests/run-tests.sh
       - run: bash scripts/tests/ci-parallel/run-tests.sh
       # Jobs rust-build, python-wheels, python-wheels-linux, typescript-napi,
@@ -7873,6 +7958,10 @@ jobs:
     steps:
       - *bounded-git
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          sparse-checkout: |
+            .github
+            scripts
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: python

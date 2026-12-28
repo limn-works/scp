@@ -63,7 +63,7 @@ class TestedCommit(unittest.TestCase):
             f"/actions/workflows/ci.yml/runs?event=pull_request&head_sha={HEAD}&status=success&per_page=1": {
                 "workflow_runs": [run]
             },
-            "/actions/runs/5/jobs?per_page=100": {"jobs": self.jobs},
+            "/actions/runs/5/jobs?per_page=10&page=1": {"jobs": self.jobs},
             f"/git/commits/{self.commit}": {"parents": [{"sha": BASE}, {"sha": HEAD}]},
         }
         self.enterContext(mock.patch.object(script, "get", self.answers.__getitem__))
@@ -74,6 +74,12 @@ class TestedCommit(unittest.TestCase):
     def test_the_commit_of_the_green_run_is_returned_and_fetched(self):
         self.assertEqual(self.found(), self.commit)
         self.assertEqual(git(self.clone, "cat-file", "-t", self.commit), "commit")
+
+    def test_the_commit_is_found_on_a_later_page_and_no_page_after_it_is_read(self):
+        first = [{"name": f"job {number}"} for number in range(10)]
+        self.answers["/actions/runs/5/jobs?per_page=10&page=1"] = {"jobs": first}
+        self.answers["/actions/runs/5/jobs?per_page=10&page=2"] = {"jobs": self.jobs + first[2:]}
+        self.assertEqual(self.found(), self.commit)
 
     def test_a_fork_a_red_run_and_another_heads_run_are_refused(self):
         self.answers["/pulls/7"]["head"]["repo"] = {"full_name": "fork/r"}

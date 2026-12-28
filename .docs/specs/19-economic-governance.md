@@ -560,7 +560,7 @@ Properties:
 - Governance: single-admin
 - Memory scope: `full` (receipts are provenance)
 
-**`scp:template/paid-broadcast`:** Subscription-based broadcast context. `economic_policy.cost_schedule.per_period` required at creation. Gated subscriber registration — admin grants `messages:read` UCAN after payment verification. Extends `scp:template/gated-broadcast` (§5.14.4).
+**`scp:template/paid-broadcast`:** Subscription-based broadcast context. `economic_policy.cost_schedule.per_period` required at creation. Gated subscriber registration — admin grants `messages:read` UCAN after payment verification. Admission records the grant's nonce (`07-trust-validation-and-capabilities.md` §7.2.1, "Broadcast admission"), so the admin's software mints the grant at most 300 seconds before the subscriber subscribes, and a subscriber that subscribes again needs a new grant. Extends `scp:template/gated-broadcast` (§5.14.4).
 
 Properties:
 - Mode: `Broadcast`

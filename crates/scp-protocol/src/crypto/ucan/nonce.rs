@@ -104,9 +104,14 @@ pub fn generate_nonce(clock: &dyn Clock) -> String {
 /// # Capacity
 ///
 /// The tracker enforces a configurable maximum capacity (default:
-/// `DEFAULT_MAX_CAPACITY` = 100 000). When at capacity, a prune pass runs
-/// before inserting; if no entries can be pruned, the tracker returns
-/// [`UcanError::NonceTrackerFull`].
+/// `DEFAULT_MAX_CAPACITY` = 100 000) on each of its two partitions: the
+/// broadcast admission nonces ([`Self::admission`]) and the nonces of every
+/// other boundary, counted apart (spec 07 §7.2.1, "Broadcast admission"), so
+/// neither boundary can fill the capacity the other uses. When a partition is
+/// at capacity, a prune pass runs before inserting; if no entry of that
+/// partition can be pruned, the tracker returns
+/// [`UcanError::NonceTrackerFull`]. A nonce recorded in either partition is
+/// refused as reused in both.
 ///
 /// # Pruning strategy
 ///
@@ -126,8 +131,11 @@ pub fn generate_nonce(clock: &dyn Clock) -> String {
 /// See ADR-016 acceptance criterion 6.
 #[derive(Debug)]
 pub struct NonceTracker<C: Clock> {
-    /// Map of nonce string to (`first_seen_secs`, `token_expiry_secs`).
+    /// Map of nonce string to (`first_seen_secs`, `token_expiry_secs`) for
+    /// every boundary but broadcast admission.
     seen: HashMap<String, (u64, u64)>,
+    /// The same map for broadcast admission nonces, capped apart from `seen`.
+    admission_seen: HashMap<String, (u64, u64)>,
     /// The context this tracker is scoped to.
     context_id: String,
     /// Time source for testable time.
@@ -136,7 +144,7 @@ pub struct NonceTracker<C: Clock> {
     checks_since_prune: u64,
     /// Timestamp (seconds) of the last prune operation.
     last_prune_time: u64,
-    /// Maximum number of nonces the tracker will hold.
+    /// Maximum number of nonces each partition will hold.
     max_capacity: usize,
 }
 
@@ -160,6 +168,7 @@ impl<C: Clock> NonceTracker<C> {
         let now = clock.now_secs();
         Self {
             seen: HashMap::new(),
+            admission_seen: HashMap::new(),
             context_id,
             clock,
             checks_since_prune: 0,
@@ -168,7 +177,7 @@ impl<C: Clock> NonceTracker<C> {
         }
     }
 
-    /// Returns the maximum capacity of this tracker.
+    /// Returns the maximum capacity of each partition of this tracker.
     #[must_use]
     pub const fn max_capacity(&self) -> usize {
         self.max_capacity
@@ -180,16 +189,22 @@ impl<C: Clock> NonceTracker<C> {
         &self.context_id
     }
 
-    /// Returns the number of nonces currently tracked.
+    /// Returns the number of nonces currently tracked, in both partitions.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.seen.len()
+        self.seen.len() + self.admission_seen.len()
+    }
+
+    /// Returns the number of broadcast admission nonces currently tracked.
+    #[must_use]
+    pub fn admission_len(&self) -> usize {
+        self.admission_seen.len()
     }
 
     /// Returns `true` if no nonces are tracked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.seen.is_empty()
+        self.seen.is_empty() && self.admission_seen.is_empty()
     }
 
     /// Read-only probe: validates nonce format, freshness, and replay without
@@ -238,8 +253,8 @@ impl<C: Clock> NonceTracker<C> {
             return Err(UcanError::NonceFuture(nonce.to_owned()));
         }
 
-        // 3. Replay check.
-        if self.seen.contains_key(nonce) {
+        // 3. Replay check, across both partitions.
+        if self.seen.contains_key(nonce) || self.admission_seen.contains_key(nonce) {
             return Err(UcanError::NonceReused(nonce.to_owned()));
         }
 
@@ -258,14 +273,47 @@ impl<C: Clock> NonceTracker<C> {
     /// Returns [`UcanError::NonceTrackerFull`] if the tracker is at capacity
     /// and cannot be pruned.
     pub fn record(&mut self, nonce: &str, token_expiry: u64) -> Result<(), UcanError> {
+        self.record_in(Partition::Other, nonce, token_expiry)
+    }
+
+    /// Records a broadcast admission nonce, in the partition capped apart
+    /// from every other boundary's (spec 07 §7.2.1, "Broadcast admission").
+    ///
+    /// # Errors
+    ///
+    /// As [`record`](NonceTracker::record), with
+    /// [`UcanError::NonceTrackerFull`] when the admission partition is full.
+    pub fn record_admission(&mut self, nonce: &str, token_expiry: u64) -> Result<(), UcanError> {
+        self.record_in(Partition::Admission, nonce, token_expiry)
+    }
+
+    /// The step-9 tracker view of broadcast admission: it checks both
+    /// partitions and records into the admission partition.
+    pub const fn admission(&mut self) -> AdmissionNonces<'_, C> {
+        AdmissionNonces { tracker: self }
+    }
+
+    fn partition_len(&self, partition: Partition) -> usize {
+        match partition {
+            Partition::Other => self.seen.len(),
+            Partition::Admission => self.admission_seen.len(),
+        }
+    }
+
+    fn record_in(
+        &mut self,
+        partition: Partition,
+        nonce: &str,
+        token_expiry: u64,
+    ) -> Result<(), UcanError> {
         // Defensive re-check before inserting (guards against races and
         // callers that skipped check_replay).
         self.check_replay(nonce, token_expiry)?;
 
         // Capacity check: if at capacity, attempt a prune to free space.
-        if self.seen.len() >= self.max_capacity {
+        if self.partition_len(partition) >= self.max_capacity {
             self.prune();
-            if self.seen.len() >= self.max_capacity {
+            if self.partition_len(partition) >= self.max_capacity {
                 return Err(UcanError::NonceTrackerFull(self.max_capacity));
             }
         }
@@ -273,7 +321,11 @@ impl<C: Clock> NonceTracker<C> {
         let now_secs = self.clock.now_secs();
 
         // Record the nonce.
-        self.seen.insert(nonce.to_owned(), (now_secs, token_expiry));
+        let map = match partition {
+            Partition::Other => &mut self.seen,
+            Partition::Admission => &mut self.admission_seen,
+        };
+        map.insert(nonce.to_owned(), (now_secs, token_expiry));
 
         // Auto-prune check.
         self.checks_since_prune += 1;
@@ -315,9 +367,11 @@ impl<C: Clock> NonceTracker<C> {
     /// expiry or 24 hours past first observation, whichever is longer.
     pub fn prune(&mut self) {
         let now = self.clock.now_secs();
-        self.seen.retain(|_, (first_seen, token_expiry)| {
-            !entry_expired(now, *first_seen, *token_expiry)
-        });
+        for map in [&mut self.seen, &mut self.admission_seen] {
+            map.retain(|_, (first_seen, token_expiry)| {
+                !entry_expired(now, *first_seen, *token_expiry)
+            });
+        }
         self.checks_since_prune = 0;
         self.last_prune_time = now;
     }
@@ -326,7 +380,10 @@ impl<C: Clock> NonceTracker<C> {
     /// `nonce`, or `None` when the tracker holds no entry for it.
     #[must_use]
     pub fn entry(&self, nonce: &str) -> Option<(u64, u64)> {
-        self.seen.get(nonce).copied()
+        self.seen
+            .get(nonce)
+            .or_else(|| self.admission_seen.get(nonce))
+            .copied()
     }
 
     /// Whether an entry recorded at `first_seen` for a token expiring at
@@ -351,6 +408,7 @@ impl<C: Clock> NonceTracker<C> {
         let state = SerializableState {
             context_id: &self.context_id,
             seen: &self.seen,
+            admission_seen: &self.admission_seen,
         };
         serde_json::to_vec(&state)
             .map_err(|e| UcanError::MalformedToken(format!("nonce tracker serialization: {e}")))
@@ -388,6 +446,7 @@ impl<C: Clock> NonceTracker<C> {
         let now = clock.now_secs();
         let mut tracker = Self {
             seen: state.seen,
+            admission_seen: state.admission_seen,
             context_id: state.context_id,
             clock,
             checks_since_prune: 0,
@@ -420,6 +479,13 @@ impl<C: Clock> NonceTracker<C> {
         self.seen.clone()
     }
 
+    /// Exports the broadcast admission partition's entries, the counterpart
+    /// of [`Self::snapshot_entries`] for [`Self::from_snapshot_with_admission`].
+    #[must_use]
+    pub fn admission_snapshot_entries(&self) -> HashMap<String, (u64, u64)> {
+        self.admission_seen.clone()
+    }
+
     /// Reconstructs a tracker from a persisted snapshot of entries.
     ///
     /// Used by the context-restore path so spending-UCAN nonce state
@@ -438,7 +504,27 @@ impl<C: Clock> NonceTracker<C> {
         clock: C,
         entries: HashMap<String, (u64, u64)>,
     ) -> Self {
-        Self::from_snapshot_with_capacity(context_id, clock, entries, DEFAULT_MAX_CAPACITY)
+        Self::from_snapshot_with_admission(context_id, clock, entries, HashMap::new())
+    }
+
+    /// Like [`Self::from_snapshot`], also restoring the broadcast admission
+    /// partition from [`Self::admission_snapshot_entries`].
+    #[must_use]
+    pub fn from_snapshot_with_admission(
+        context_id: String,
+        clock: C,
+        entries: HashMap<String, (u64, u64)>,
+        admission_entries: HashMap<String, (u64, u64)>,
+    ) -> Self {
+        let mut tracker =
+            Self::from_snapshot_with_capacity(context_id, clock, entries, DEFAULT_MAX_CAPACITY);
+        tracker.admission_seen = admission_entries;
+        tracker.prune();
+        tracker.admission_seen = truncate_to_capacity(
+            std::mem::take(&mut tracker.admission_seen),
+            DEFAULT_MAX_CAPACITY,
+        );
+        tracker
     }
 
     /// Like [`Self::from_snapshot`] but with an explicit capacity limit.
@@ -457,6 +543,7 @@ impl<C: Clock> NonceTracker<C> {
         let now = clock.now_secs();
         let mut tracker = Self {
             seen: entries,
+            admission_seen: HashMap::new(),
             context_id,
             clock,
             checks_since_prune: 0,
@@ -488,22 +575,60 @@ impl<C: Clock> NonceTracker<C> {
         // (`check_and_record` rejects inserts at capacity), so the
         // sort cost is only ever paid on a snapshot that was tampered
         // or corrupted.
-        if tracker.seen.len() > max_capacity {
-            let mut all: Vec<(String, (u64, u64))> = tracker.seen.drain().collect();
-            all.sort_by(|a, b| {
-                // Primary: descending token_expiry.
-                b.1.1
-                    .cmp(&a.1.1)
-                    // Secondary: descending first_seen.
-                    .then_with(|| b.1.0.cmp(&a.1.0))
-                    // Tertiary: ascending nonce string for total order.
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            all.truncate(max_capacity);
-            tracker.seen = all.into_iter().collect();
-        }
+        tracker.seen = truncate_to_capacity(std::mem::take(&mut tracker.seen), max_capacity);
 
         tracker
+    }
+}
+
+/// The two partitions of a [`NonceTracker`], each capped at its capacity.
+#[derive(Debug, Clone, Copy)]
+enum Partition {
+    /// Every boundary but broadcast admission.
+    Other,
+    /// Broadcast admission (spec 07 §7.2.1).
+    Admission,
+}
+
+/// `entries` cut to `max_capacity`, keeping the latest `token_expiry`
+/// (tie-break by latest `first_seen`, then by ascending nonce string), so two
+/// instances restoring one oversized snapshot keep the same set.
+fn truncate_to_capacity(
+    entries: HashMap<String, (u64, u64)>,
+    max_capacity: usize,
+) -> HashMap<String, (u64, u64)> {
+    if entries.len() <= max_capacity {
+        return entries;
+    }
+    let mut all: Vec<(String, (u64, u64))> = entries.into_iter().collect();
+    all.sort_by(|a, b| {
+        // Primary: descending token_expiry.
+        b.1.1
+            .cmp(&a.1.1)
+            // Secondary: descending first_seen.
+            .then_with(|| b.1.0.cmp(&a.1.0))
+            // Tertiary: ascending nonce string for total order.
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    all.truncate(max_capacity);
+    all.into_iter().collect()
+}
+
+/// The step-9 tracker broadcast admission runs on (spec 07 §7.2.1): it
+/// refuses a nonce either partition of its [`NonceTracker`] holds and
+/// records into the admission partition.
+#[derive(Debug)]
+pub struct AdmissionNonces<'a, C: Clock> {
+    tracker: &'a mut NonceTracker<C>,
+}
+
+impl<C: Clock> super::validate::NonceTracker for AdmissionNonces<'_, C> {
+    fn check_replay(&self, nonce: &str, token_expiry: u64) -> Result<(), UcanError> {
+        self.tracker.check_replay(nonce, token_expiry)
+    }
+
+    fn record(&mut self, nonce: &str, token_expiry: u64) -> Result<(), UcanError> {
+        self.tracker.record_admission(nonce, token_expiry)
     }
 }
 
@@ -542,6 +667,7 @@ impl<C: Clock> super::validate::NonceTracker for NonceTracker<C> {
 struct SerializableState<'a> {
     context_id: &'a str,
     seen: &'a HashMap<String, (u64, u64)>,
+    admission_seen: &'a HashMap<String, (u64, u64)>,
 }
 
 /// Owned deserialization state (needed for restoration).
@@ -549,6 +675,7 @@ struct SerializableState<'a> {
 struct OwnedSerializableState {
     context_id: String,
     seen: HashMap<String, (u64, u64)>,
+    admission_seen: HashMap<String, (u64, u64)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,5 +1286,102 @@ mod tests {
         assert!(tracker.check_and_record(&nonce, expiry).is_ok());
         // 1 old long-lived + 1 new = 2
         assert_eq!(tracker.len(), 2);
+    }
+
+    // -------------------------------------------------------------------
+    // Broadcast admission partition (spec 07 §7.2.1)
+    // -------------------------------------------------------------------
+
+    /// The `i`th distinct valid nonce at the tracker's current time.
+    fn nth_nonce(clock: &TestClock, i: u32) -> String {
+        make_nonce(u128::from(clock.now_secs()) * 1000, &format!("{i:032x}"))
+    }
+
+    /// Filling the admission partition refuses the next admission with
+    /// `NonceTrackerFull` and still admits a nonce of every other boundary.
+    #[test]
+    fn full_admission_partition_refuses_admission_and_admits_spending() {
+        use super::super::validate::NonceTracker as _;
+        let clock = Arc::new(TestClock::new(BASE_SECS));
+        let mut tracker = NonceTracker::with_max_capacity("ctx".to_owned(), Arc::clone(&clock), 2);
+        let expiry = BASE_SECS + 3600;
+        for i in 0..2 {
+            tracker
+                .admission()
+                .record(&nth_nonce(&clock, i), expiry)
+                .expect("the admission partition has room");
+        }
+        let err = tracker
+            .admission()
+            .record(&nth_nonce(&clock, 2), expiry)
+            .expect_err("a full admission partition refuses the next admission");
+        assert!(matches!(err, UcanError::NonceTrackerFull(2)), "{err:?}");
+        tracker
+            .record(&nth_nonce(&clock, 3), expiry)
+            .expect("a spending nonce is recorded while admission is full");
+        assert_eq!(tracker.admission_len(), 2);
+        assert_eq!(tracker.len(), 3);
+    }
+
+    /// Filling the partition of every other boundary refuses the next
+    /// spending nonce with `NonceTrackerFull` and still admits a subscriber.
+    #[test]
+    fn full_spending_partition_refuses_spending_and_admits_admission() {
+        use super::super::validate::NonceTracker as _;
+        let clock = Arc::new(TestClock::new(BASE_SECS));
+        let mut tracker = NonceTracker::with_max_capacity("ctx".to_owned(), Arc::clone(&clock), 2);
+        let expiry = BASE_SECS + 3600;
+        for i in 0..2 {
+            tracker
+                .record(&nth_nonce(&clock, i), expiry)
+                .expect("the spending partition has room");
+        }
+        let err = tracker
+            .record(&nth_nonce(&clock, 2), expiry)
+            .expect_err("a full spending partition refuses the next spending nonce");
+        assert!(matches!(err, UcanError::NonceTrackerFull(2)), "{err:?}");
+        tracker
+            .admission()
+            .record(&nth_nonce(&clock, 3), expiry)
+            .expect("an admission nonce is recorded while spending is full");
+        assert_eq!(tracker.admission_len(), 1);
+    }
+
+    /// A nonce recorded in one partition is refused as reused in the other,
+    /// and the admission partition survives a snapshot round trip.
+    #[test]
+    fn partitions_share_uniqueness_and_survive_snapshot() {
+        use super::super::validate::NonceTracker as _;
+        let (mut tracker, clock) = setup();
+        let expiry = BASE_SECS + 3600;
+        let spent = nth_nonce(&clock, 1);
+        let admitted = nth_nonce(&clock, 2);
+        tracker.record(&spent, expiry).expect("spending records");
+        tracker
+            .admission()
+            .record(&admitted, expiry)
+            .expect("admission records");
+        assert!(matches!(
+            tracker.admission().check_replay(&spent, expiry),
+            Err(UcanError::NonceReused(_))
+        ));
+        assert!(matches!(
+            tracker.check_replay(&admitted, expiry),
+            Err(UcanError::NonceReused(_))
+        ));
+        let restored = NonceTracker::from_snapshot_with_admission(
+            "ctx-test".to_owned(),
+            Arc::clone(&clock),
+            tracker.snapshot_entries(),
+            tracker.admission_snapshot_entries(),
+        );
+        assert_eq!(restored.admission_len(), 1);
+        assert!(matches!(
+            restored.check_replay(&admitted, expiry),
+            Err(UcanError::NonceReused(_))
+        ));
+        let bytes = tracker.to_bytes().expect("serializes");
+        let decoded = NonceTracker::from_bytes(&bytes, Arc::clone(&clock)).expect("decodes");
+        assert_eq!(decoded.admission_len(), 1);
     }
 }

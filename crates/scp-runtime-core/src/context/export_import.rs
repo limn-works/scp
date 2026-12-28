@@ -780,7 +780,8 @@ fn strip_snapshot_for_public(snapshot: &ContextSnapshot) -> Result<ContextSnapsh
         // Nonce tracker state is strictly local — it has no meaning
         // to a joiner and could leak activity patterns. Always empty
         // in public scope.
-        spending_nonce_tracker_state: HashMap::new(),
+        ucan_nonce_tracker_state: HashMap::new(),
+        ucan_admission_nonce_state: HashMap::new(),
         // Revoked spending-UCAN CIDs are internal governance state with no
         // meaning to a public observer (and could leak activity). Always empty
         // in public scope, like the nonce tracker.
@@ -1126,7 +1127,8 @@ mod tests {
             message_pricing: None,
             hard_rate_limit_config: None,
             hard_rate_limit_state: std::collections::HashMap::new(),
-            spending_nonce_tracker_state: std::collections::HashMap::new(),
+            ucan_nonce_tracker_state: std::collections::HashMap::new(),
+            ucan_admission_nonce_state: std::collections::HashMap::new(),
             revoked_spending_ucan_cids: std::collections::HashSet::new(),
             pending_commits: std::collections::VecDeque::new(),
             commit_fault: None,

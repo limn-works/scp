@@ -156,7 +156,7 @@ pub fn enforce_send_economy(
                 context_id,
                 clock: &*deps.clock,
                 pricing,
-                nonce_tracker: &mut governance.class_s.spending_nonce_tracker,
+                nonce_tracker: &mut governance.class_s.ucan_nonce_tracker,
                 revoked_spending_ucan_cids: &governance.revoked_spending_ucan_cids,
                 key_resolver: &deps.key_resolver,
             },
@@ -1220,7 +1220,7 @@ pub async fn send_message(
     //
     // ADR-049 §9 Class S (BLACK-001): the spending-nonce consume that
     // `enforce_send_economy` performed in Phase 1 mutated the actor-owned
-    // `spending_nonce_tracker` — security-critical monotonic state that does
+    // `ucan_nonce_tracker` — security-critical monotonic state that does
     // NOT survive an actor crash. It MUST be durably persisted (fail-closed)
     // BEFORE this paid send is acknowledged to the caller, exactly as the
     // structurally-identical OUTLET-INVOKE path does in `reserve_outlet_economy`.
@@ -2094,7 +2094,7 @@ fn record_send_participation(
 /// `token` carries the ADR-049 §9 deferred-persist obligation for this send
 /// (BLACK-001): it is `Some` when a paid send burned a spending-UCAN nonce in
 /// Phase 1 (`enforce_send_economy` mutated the actor-owned
-/// `spending_nonce_tracker`, Class S monotonic state that does NOT survive an
+/// `ucan_nonce_tracker`, Class S monotonic state that does NOT survive an
 /// actor crash), and `None` for a free / non-spending send. When `Some`, the
 /// final persist is the token's FAIL-CLOSED `commit`: a persist failure returns
 /// [`ContextError::PersistenceFailed`] so the paid send is NOT acknowledged

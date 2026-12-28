@@ -1053,7 +1053,7 @@ pub struct ClassSState {
     /// tests assert a ≥2× margin against the default and a documented
     /// configuration ceiling so a future high `max_calls_per_minute` cannot
     /// silently erode the eviction-based bound.
-    pub xctx_nonce_dedup: NonceDedup,
+    pub xctx_nonce_dedup: scp_protocol::crypto::ucan::replay::CrossContextNonceCache,
 
     /// Target-side (B-owned) durable capture of COMMITTED cross-context outlet
     /// invocations, keyed by `SagaId` (spec §6.2.4 "Exactly-once execution with
@@ -1340,10 +1340,13 @@ impl ClassSState {
             .into_iter()
             .map(|(id, mirror)| (id, mirror.into_prepared()))
             .collect();
-        self.xctx_nonce_dedup = NonceDedup::from_entries_with_ttl(
-            snap.xctx_nonce_dedup_entries,
-            snap.xctx_nonce_dedup_ttl_secs,
-        );
+        // The rebuilt cache keeps the context's clock.
+        self.xctx_nonce_dedup =
+            scp_protocol::crypto::ucan::replay::CrossContextNonceCache::from_entries(
+                snap.xctx_nonce_dedup_entries,
+                snap.xctx_nonce_dedup_ttl_secs,
+                Arc::clone(self.xctx_nonce_dedup.clock()),
+            );
         self.xctx_committed_outputs = snap.xctx_committed_outputs;
         self.xctx_committed_stream_outputs = snap.xctx_committed_stream_outputs;
         self.xctx_committed_invocations = snap.xctx_committed_invocations;
@@ -2103,7 +2106,10 @@ impl PerContextState {
                 // coterminous with the skew tolerance, the condition the spec
                 // FORBIDS, and would make test-window behaviour diverge from
                 // production.
-                xctx_nonce_dedup: NonceDedup::with_ttl(SAGA_NONCE_DEDUP_TTL_SECS),
+                xctx_nonce_dedup: scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(
+                    SAGA_NONCE_DEDUP_TTL_SECS,
+                    Arc::new(SystemClock),
+                ),
                 xctx_committed_outputs: HashMap::new(),
                 xctx_committed_stream_outputs: HashMap::new(),
                 xctx_committed_invocations: std::collections::HashSet::new(),
@@ -4532,8 +4538,7 @@ mod tests {
         // UCAN proofs indexed, no nonces seen (spec §6.2.4).
         assert!(xctx_ucan_proofs.proofs.is_empty());
         {
-            let mut dedup = xctx_nonce_dedup;
-            assert!(!dedup.is_replayed(&[0u8; 16], 0));
+            assert!(!xctx_nonce_dedup.is_replayed_read(&[0u8; 16], 0));
         }
         // No committed cross-context outlet invocations on a fresh context
         // (target-side durable output capture + caller-side commit witness).
@@ -4859,7 +4864,7 @@ mod tests {
         let spend_nonce = "1700000000000-aabbccddeeff00112233445566778899".to_owned();
         let mut spend_entries = HashMap::new();
         spend_entries.insert(spend_nonce.clone(), (1_700_000_000_u64, u64::MAX));
-        state.governance.class_s.spending_nonce_tracker =
+        state.governance.class_s.ucan_nonce_tracker =
             scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
                 hex_encode_context_id(&[0xC5u8; 32]),
                 Arc::new(SystemClock) as Arc<dyn Clock>,
@@ -4873,13 +4878,17 @@ mod tests {
 
         // --- MUTATE the live state away from the snapshot ---
         state.class_s.saga_pending.clear();
-        state.class_s.xctx_nonce_dedup = NonceDedup::new();
+        state.class_s.xctx_nonce_dedup =
+            scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(
+                1,
+                Arc::new(SystemClock),
+            );
         state.class_s.xctx_committed_outputs.clear();
         state.class_s.xctx_committed_invocations.clear();
         state.class_s.xctx_caller_reservations.clear();
         state.governance.class_s.executed_proposals.clear();
         state.governance.class_s.threshold_value = 0;
-        state.governance.class_s.spending_nonce_tracker =
+        state.governance.class_s.ucan_nonce_tracker =
             scp_protocol::crypto::ucan::nonce::NonceTracker::new(
                 "wiped".to_owned(),
                 Arc::clone(&clock),
@@ -4994,7 +5003,7 @@ mod tests {
             state
                 .governance
                 .class_s
-                .spending_nonce_tracker
+                .ucan_nonce_tracker
                 .snapshot_entries()
                 .contains_key(&spend_nonce),
             "restored spending-nonce tracker retains the recorded nonce"

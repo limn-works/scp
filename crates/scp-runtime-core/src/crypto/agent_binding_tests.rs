@@ -156,7 +156,7 @@ mod tests {
         let caveat_resolver = TokenNbCaveatResolver;
         let mut ctx = ValidationContext {
             did_resolver: &resolver,
-            nonce_tracker: &mut nonce_tracker,
+            replay: scp_protocol::crypto::ucan::replay::ReplayDefense::Tracked(&mut nonce_tracker),
             revocation_checker: &revocation_checker,
             proof_resolver: &proof_resolver,
             caveat_resolver: &caveat_resolver,

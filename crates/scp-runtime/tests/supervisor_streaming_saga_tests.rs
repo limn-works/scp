@@ -384,6 +384,13 @@ fn ss_caller_state_for(caller_id: [u8; 32], target_id: [u8; 32]) -> PerContextSt
 /// economic policy set (payee for the close-time capture).
 fn ss_paid_target_state(ctx_id: [u8; 32]) -> PerContextState {
     let mut st = PerContextState::new_for_test_encrypted(ctx_id, SS_NOW, DID(ss_creator()));
+    // The envelope check runs at the cache's clock, which production builds
+    // from the context's clock: the supervisor's test clock here.
+    st.class_s_mut().xctx_nonce_dedup =
+        scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(
+            scp_runtime_core::context::actor::state::SAGA_NONCE_DEDUP_TTL_SECS,
+            Arc::new(scp_clock::TestClock::new(SS_NOW)),
+        );
     st.handle
         .transition_to(&ContextState::Active)
         .expect("active");

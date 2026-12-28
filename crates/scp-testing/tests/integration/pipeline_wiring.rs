@@ -9572,24 +9572,45 @@ mod syn_scan {
                 crate_dirs.push(path);
             }
         }
+        let roots: Vec<PathBuf> = crate_dirs
+            .iter()
+            .filter(|d| d.join("Cargo.toml").is_file())
+            .flat_map(|d| crate_roots(d))
+            .collect();
+        assert!(!roots.is_empty(), "no crate root under {}", dir.display());
+        files_from_roots(roots)
+    }
+
+    /// Every production source file of the one crate whose `Cargo.toml` sits
+    /// in `crate_dir`, parsed, with the same rules and panics as
+    /// [`production_files`].
+    pub fn crate_production_files(crate_dir: &Path) -> Vec<(PathBuf, syn::File)> {
+        files_from_roots(crate_roots(crate_dir))
+    }
+
+    /// The crate roots of the crate in `crate_dir`: `src/lib.rs`,
+    /// `src/main.rs`, `build.rs` and `src/bin/*.rs`.
+    fn crate_roots(crate_dir: &Path) -> Vec<PathBuf> {
         let mut roots = Vec::new();
-        for crate_dir in crate_dirs.iter().filter(|d| d.join("Cargo.toml").is_file()) {
-            for root in ["src/lib.rs", "src/main.rs", "build.rs"] {
-                let path = crate_dir.join(root);
-                if path.is_file() {
+        for root in ["src/lib.rs", "src/main.rs", "build.rs"] {
+            let path = crate_dir.join(root);
+            if path.is_file() {
+                roots.push(path);
+            }
+        }
+        if let Ok(bins) = std::fs::read_dir(crate_dir.join("src/bin")) {
+            for bin in bins {
+                let path = bin.expect("bin entry").path();
+                if path.extension().is_some_and(|ext| ext == "rs") {
                     roots.push(path);
                 }
             }
-            if let Ok(bins) = std::fs::read_dir(crate_dir.join("src/bin")) {
-                for bin in bins {
-                    let path = bin.expect("bin entry").path();
-                    if path.extension().is_some_and(|ext| ext == "rs") {
-                        roots.push(path);
-                    }
-                }
-            }
         }
-        assert!(!roots.is_empty(), "no crate root under {}", dir.display());
+        roots
+    }
+
+    /// The files of the module trees under `roots`, parsed.
+    fn files_from_roots(roots: Vec<PathBuf>) -> Vec<(PathBuf, syn::File)> {
         let mut files = Vec::new();
         let mut pending = roots;
         while let Some(path) = pending.pop() {
@@ -11538,5 +11559,496 @@ fn every_bridge_tests_its_registration_exports() {
                 "the {bridge} test outlet_update_and_deregister_validate_then_refuse_with_6036 must contain {needle}"
             );
         }
+    }
+}
+
+/// Every directory under `dir` whose `Cargo.toml` declares a package,
+/// skipping build output (`target`, `node_modules`, `build`) and hidden
+/// directories.
+fn package_dirs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let manifest = dir.join("Cargo.toml");
+    if std::fs::read_to_string(&manifest).is_ok_and(|m| m.contains("[package]")) {
+        out.push(dir.to_path_buf());
+    }
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir()
+            && !name.starts_with('.')
+            && !matches!(name.as_ref(), "target" | "node_modules" | "build")
+        {
+            package_dirs(&path, out);
+        }
+    }
+}
+
+/// The production source of every shipped crate: each package under
+/// `crates/`, `scaffolds/` and `templates/` but the test-only ones
+/// ([`TEST_ONLY_CRATES`]). `fuzz/` holds the fuzz harness and `tools/` the
+/// binding generator, and no build ships the code of either. Each crate is walked from its roots through its module tree with
+/// test-gated modules skipped ([`syn_scan::crate_production_files`]). Paths
+/// are relative to the repository root.
+fn shipped_crate_files() -> Vec<(String, syn::File)> {
+    let mut packages = Vec::new();
+    for tree in [
+        workspace_root().join("crates"),
+        workspace_root().join("scaffolds"),
+        workspace_root().join("templates"),
+    ] {
+        package_dirs(&tree, &mut packages);
+    }
+    let members: Vec<String> = std::fs::read_to_string(workspace_root().join("Cargo.toml"))
+        .expect("the workspace manifest is readable")
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| line.strip_prefix("\"crates/"))
+        .filter_map(|line| line.split('"').next())
+        .map(|member| format!("crates/{member}"))
+        .collect();
+    assert!(
+        members.len() > 30,
+        "the workspace lists {} members",
+        members.len()
+    );
+    let mut files = Vec::new();
+    let mut scanned = std::collections::BTreeSet::new();
+    for dir in packages {
+        let manifest =
+            std::fs::read_to_string(dir.join("Cargo.toml")).expect("a manifest is readable");
+        let name = manifest_package_name(&manifest).expect("a manifest names its package");
+        let rel = dir
+            .strip_prefix(workspace_root())
+            .expect("a package is under the repository root")
+            .display()
+            .to_string();
+        if TEST_ONLY_CRATES.contains(&name.as_str()) {
+            scanned.insert(rel);
+            continue;
+        }
+        let parsed = syn_scan::crate_production_files(&dir);
+        assert!(!parsed.is_empty(), "{rel} has no crate root");
+        scanned.insert(rel);
+        for (path, file) in parsed {
+            let path = path
+                .strip_prefix(workspace_root())
+                .expect("a source file is under the repository root")
+                .display()
+                .to_string();
+            files.push((path, file));
+        }
+    }
+    for member in &members {
+        assert!(
+            scanned.contains(member),
+            "the walk missed workspace member {member}"
+        );
+    }
+    for outside in ["scaffolds/relay", "templates/personal-relay"] {
+        assert!(scanned.contains(outside), "the walk missed {outside}");
+    }
+    files
+}
+
+/// The cache type whose constructors and check the witness scan follows.
+const WITNESS_CACHE: &str = "CrossContextNonceCache";
+/// The one method that returns a `CrossContextEnvelopeFresh`.
+const WITNESS_CHECK: &str = "check_envelope";
+
+/// What one file's production code does with [`WITNESS_CACHE`] and
+/// [`WITNESS_CHECK`].
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WitnessUse {
+    /// Calls of `CrossContextNonceCache::new(..)`, by any path to the type.
+    new_calls: usize,
+    /// Calls of `CrossContextNonceCache::from_entries(..)`, by any path.
+    from_entries_calls: usize,
+    /// Calls of `check_envelope`, as a method or through a path.
+    check_calls: usize,
+    /// The last argument of each construction, its clock, whitespace dropped.
+    clocks: Vec<String>,
+    /// Occurrences of either name outside every admitted form: the forms are
+    /// a constructor call or a `check_envelope` call (above), a type, and a
+    /// `use` that does not rename. A rename, a type alias, a function value,
+    /// an `impl` for the type and a macro body each land here.
+    unadmitted: usize,
+}
+
+/// The identifiers that are [`WITNESS_CACHE`] or [`WITNESS_CHECK`] in `tokens`,
+/// macro bodies included.
+fn witness_names_in(tokens: proc_macro2::TokenStream) -> usize {
+    tokens
+        .into_iter()
+        .map(|tree| match tree {
+            proc_macro2::TokenTree::Ident(ident) => {
+                usize::from(ident == WITNESS_CACHE || ident == WITNESS_CHECK)
+            }
+            proc_macro2::TokenTree::Group(group) => witness_names_in(group.stream()),
+            proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => 0,
+        })
+        .sum()
+}
+
+/// Counts every occurrence of the two names in production code and the
+/// subset in admitted forms; test-gated items are skipped
+/// ([`syn_scan::gated_on_test`]).
+#[derive(Default)]
+struct WitnessVisitor {
+    seen: usize,
+    admitted: usize,
+    found: WitnessUse,
+}
+
+impl WitnessVisitor {
+    fn of(file: &syn::File) -> WitnessUse {
+        let mut visitor = Self::default();
+        syn::visit::Visit::visit_file(&mut visitor, file);
+        visitor.found.unadmitted = visitor.seen - visitor.admitted;
+        visitor.found
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for WitnessVisitor {
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        let attrs: &[syn::Attribute] = match node {
+            syn::Item::Const(i) => &i.attrs,
+            syn::Item::Enum(i) => &i.attrs,
+            syn::Item::Fn(i) => &i.attrs,
+            syn::Item::Impl(i) => &i.attrs,
+            syn::Item::Macro(i) => &i.attrs,
+            syn::Item::Mod(i) => &i.attrs,
+            syn::Item::Static(i) => &i.attrs,
+            syn::Item::Struct(i) => &i.attrs,
+            syn::Item::Trait(i) => &i.attrs,
+            syn::Item::Type(i) => &i.attrs,
+            syn::Item::Union(i) => &i.attrs,
+            syn::Item::Use(i) => &i.attrs,
+            _ => &[],
+        };
+        if !syn_scan::gated_on_test(attrs) {
+            syn::visit::visit_item(self, node);
+        }
+    }
+
+    fn visit_impl_item(&mut self, node: &'ast syn::ImplItem) {
+        let attrs: &[syn::Attribute] = match node {
+            syn::ImplItem::Const(i) => &i.attrs,
+            syn::ImplItem::Fn(i) => &i.attrs,
+            syn::ImplItem::Type(i) => &i.attrs,
+            syn::ImplItem::Macro(i) => &i.attrs,
+            _ => &[],
+        };
+        if !syn_scan::gated_on_test(attrs) {
+            syn::visit::visit_impl_item(self, node);
+        }
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        if !syn_scan::gated_on_test(&node.attrs) {
+            syn::visit::visit_local(self, node);
+        }
+    }
+
+    fn visit_ident(&mut self, node: &'ast proc_macro2::Ident) {
+        self.seen += usize::from(node == WITNESS_CACHE || node == WITNESS_CHECK);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        syn::visit::visit_macro(self, node);
+        self.seen += witness_names_in(node.tokens.clone());
+    }
+
+    fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+        self.admitted += node
+            .path
+            .segments
+            .iter()
+            .filter(|s| s.ident == WITNESS_CACHE)
+            .count();
+        syn::visit::visit_type_path(self, node);
+    }
+
+    fn visit_use_tree(&mut self, node: &'ast syn::UseTree) {
+        if let syn::UseTree::Name(name) = node {
+            self.admitted +=
+                usize::from(name.ident == WITNESS_CACHE || name.ident == WITNESS_CHECK);
+        }
+        syn::visit::visit_use_tree(self, node);
+    }
+
+    fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+        // An alias is a second name for the type: nothing in it is admitted.
+        self.seen += witness_names_in(quote::ToTokens::to_token_stream(node));
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        // An `impl` for the type reaches its constructors through `Self`.
+        if witness_names_in(quote::ToTokens::to_token_stream(&*node.self_ty)) > 0 {
+            self.seen += witness_names_in(quote::ToTokens::to_token_stream(node));
+        } else {
+            syn::visit::visit_item_impl(self, node);
+        }
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        // A path in value position (a function value, a callee the call arm
+        // below does not admit) is not a type: count it, admit nothing.
+        self.seen += witness_names_in(quote::ToTokens::to_token_stream(node));
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(callee) = &*node.func
+            && let Some(last) = callee.path.segments.last()
+        {
+            let named = witness_names_in(quote::ToTokens::to_token_stream(callee));
+            let cache_named = callee.qself.as_ref().map_or(0, |q| {
+                witness_names_in(quote::ToTokens::to_token_stream(&*q.ty))
+            }) + callee
+                .path
+                .segments
+                .iter()
+                .filter(|s| s.ident == WITNESS_CACHE)
+                .count();
+            let constructor = last.ident == "new" || last.ident == "from_entries";
+            if (constructor && cache_named > 0) || last.ident == WITNESS_CHECK {
+                if last.ident == WITNESS_CHECK {
+                    self.found.check_calls += 1;
+                } else {
+                    if last.ident == "new" {
+                        self.found.new_calls += 1;
+                    } else {
+                        self.found.from_entries_calls += 1;
+                    }
+                    let clock = node.args.last().map_or_else(String::new, |arg| {
+                        quote::ToTokens::to_token_stream(arg)
+                            .to_string()
+                            .split_whitespace()
+                            .collect()
+                    });
+                    self.found.clocks.push(clock);
+                }
+                self.seen += named;
+                self.admitted += named;
+                for attr in &node.attrs {
+                    syn::visit::Visit::visit_attribute(self, attr);
+                }
+                for arg in &node.args {
+                    syn::visit::Visit::visit_expr(self, arg);
+                }
+                return;
+            }
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if node.method == WITNESS_CHECK {
+            self.found.check_calls += 1;
+            self.admitted += 1;
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+}
+
+/// What `src`'s production code does with the cache and its check.
+fn witness_use_in(src: &str) -> WitnessUse {
+    WitnessVisitor::of(&syn::parse_file(src).expect("a fixture parses"))
+}
+
+/// Spec 07 §7.2.1, "Cross-context outlet invocation": only target context
+/// B's own §6.2.4 envelope check, run against B's own nonce-dedup cache at
+/// B's own clock, yields the witness that exempts a stored proof from step 9.
+///
+/// The witness's constructor is private to `replay.rs`, its one source is
+/// `CrossContextNonceCache::check_envelope`, and the cache checks at the
+/// clock it was built with. Rust visibility cannot confine the cache's
+/// constructors to the code that owns a context's state, which lives in
+/// other crates than `scp-protocol`, so this pins who builds a cache (the
+/// context-state construction and restore sites, each with the context's
+/// clock) and who runs the check (the saga's `validate_freshness`), over the
+/// syntax tree of every shipped crate, whatever path names the type.
+#[test]
+fn only_the_target_context_check_yields_the_stored_proof_witness() {
+    let mut found = std::collections::BTreeMap::new();
+    let mut unadmitted = Vec::new();
+    let mut clocks = std::collections::BTreeSet::new();
+    for (path, file) in shipped_crate_files() {
+        if path == "crates/scp-protocol/src/crypto/ucan/replay.rs" {
+            continue;
+        }
+        let uses = WitnessVisitor::of(&file);
+        if uses.unadmitted > 0 {
+            unadmitted.push(format!("{path}: {}", uses.unadmitted));
+        }
+        clocks.extend(uses.clocks);
+        let counts = (uses.new_calls, uses.from_entries_calls, uses.check_calls);
+        if counts != (0, 0, 0) {
+            found.insert(path, counts);
+        }
+    }
+    assert!(
+        unadmitted.is_empty(),
+        "the cache type or its check is named in a form the scan does not admit \
+         (an alias, a type alias, a function value, an impl for the type, a macro body): \
+         {unadmitted:?}"
+    );
+    let expect: std::collections::BTreeMap<String, (usize, usize, usize)> = [
+        (
+            "crates/scp-runtime-core/src/context/actor/state.rs",
+            (0, 1, 0),
+        ),
+        (
+            "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
+            (1, 0, 0),
+        ),
+        ("crates/scp-runtime-lifecycle/src/helpers.rs", (2, 1, 0)),
+        ("crates/scp-runtime-saga/src/handler.rs", (0, 0, 1)),
+    ]
+    .into_iter()
+    .map(|(path, counts)| (path.to_owned(), counts))
+    .collect();
+    assert_eq!(
+        found, expect,
+        "a cache is built only where a context's state is built or restored, \
+         and only the saga's freshness check runs the envelope check \
+         (new, from_entries, check_envelope per file)"
+    );
+    let context_clocks: std::collections::BTreeSet<String> = [
+        "Arc::clone(&deps.clock)",
+        "Arc::clone(self.xctx_nonce_dedup.clock())",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert!(
+        clocks.is_subset(&context_clocks),
+        "every cache is built with the context's own clock, found {clocks:?}"
+    );
+    assert!(
+        fn_body_contains(SAGA_HANDLER_SRC, "validate_freshness", "xctx_nonce_dedup"),
+        "validate_freshness must run the check against the context's own cache"
+    );
+}
+
+/// The witness scan's forms. Each must-fail spelling (an alias, a type
+/// alias, a function value, an `impl` for the type, a macro body) is
+/// unadmitted; a construction or check through a re-exported path, a
+/// qualified path or a split method call is counted; a comment, a string and
+/// a test-gated item count nothing.
+#[test]
+fn the_witness_scan_counts_every_form() {
+    let alias = witness_use_in(
+        "use scp_protocol::crypto::ucan::replay::CrossContextNonceCache as Cache;\n\
+         fn f(k: K) -> Cache { Cache::new(1, k) }\n",
+    );
+    assert_eq!(alias.unadmitted, 1, "a renaming use must fail: {alias:?}");
+
+    let type_alias = witness_use_in(
+        "type Cache = scp_protocol::crypto::ucan::replay::CrossContextNonceCache;\n\
+         fn f(k: K) -> Cache { Cache::new(1, k) }\n",
+    );
+    assert_eq!(
+        type_alias.unadmitted, 1,
+        "a type alias must fail: {type_alias:?}"
+    );
+
+    let value = witness_use_in(
+        "fn f(k: K) { let mk = CrossContextNonceCache::new; let _ = mk(1, k); \
+         let chk = CrossContextNonceCache::check_envelope; }\n",
+    );
+    assert_eq!(value.unadmitted, 3, "a function value must fail: {value:?}");
+    assert_eq!((value.new_calls, value.check_calls), (0, 0));
+
+    let in_impl = witness_use_in(
+        "impl Make for CrossContextNonceCache { fn make(k: K) -> Self { Self::new(1, k) } }\n",
+    );
+    assert_eq!(
+        in_impl.unadmitted, 1,
+        "an impl for the type must fail: {in_impl:?}"
+    );
+
+    let in_macro = witness_use_in(
+        "fn f(k: K) { let _ = build!(CrossContextNonceCache::new(1, k)); \
+         let _ = run!(c.check_envelope(&n, t)); }\n",
+    );
+    assert_eq!(
+        in_macro.unadmitted, 2,
+        "a macro body must fail: {in_macro:?}"
+    );
+
+    let reexported = witness_use_in(
+        "pub use scp_protocol::crypto::ucan::replay::CrossContextNonceCache;\n\
+         use scp_protocol::crypto::ucan::replay as r;\n\
+         fn f(k: K) { let _ = shim::CrossContextNonceCache::new(1, k); \
+         let _ = r::CrossContextNonceCache::from_entries(e, 1, Arc::clone(&deps.clock)); }\n",
+    );
+    assert_eq!(
+        (
+            reexported.new_calls,
+            reexported.from_entries_calls,
+            reexported.unadmitted
+        ),
+        (1, 1, 0),
+        "a re-exported path counts as a construction: {reexported:?}"
+    );
+    assert_eq!(reexported.clocks, ["k", "Arc::clone(&deps.clock)"]);
+
+    let qualified = witness_use_in(
+        "fn f(c: &CrossContextNonceCache, k: K) { \
+         let _ = CrossContextNonceCache::check_envelope(c, &n, t); \
+         let _ = <CrossContextNonceCache>::new(1, k); \
+         let _ = c\n    .check_envelope(&n, t); }\n",
+    );
+    assert_eq!(
+        (
+            qualified.new_calls,
+            qualified.check_calls,
+            qualified.unadmitted
+        ),
+        (1, 2, 0),
+        "a qualified call and a split method call count: {qualified:?}"
+    );
+
+    let inert = witness_use_in(
+        "// CrossContextNonceCache::new(1, k); c.check_envelope(&n, t);\n\
+         /// [`CrossContextNonceCache::check_envelope`]\n\
+         fn f() { let _ = \"CrossContextNonceCache::new(\"; }\n\
+         #[cfg(test)]\nmod tests { fn t(k: K) { let _ = CrossContextNonceCache::new(1, k); } }\n\
+         #[cfg(any(test, feature = \"testing\"))]\nfn fixture(c: &C) { let _ = c.check_envelope(&n, t); }\n",
+    );
+    assert_eq!(
+        inert,
+        WitnessUse::default(),
+        "nothing here is production code"
+    );
+
+    let platform =
+        witness_use_in("#[cfg(unix)]\nfn f(c: &C) { let _ = c.check_envelope(&n, t); }\n");
+    assert_eq!(platform.check_calls, 1, "a platform cfg is production code");
+}
+
+/// Gated broadcast admission's step 10 and the §5.14.4 key-request check on
+/// a gated subscriber's grant read revocation through one function,
+/// `GovernanceState::ucan_revocation_set`, so a change to the set the gates
+/// read changes one place.
+#[test]
+fn gated_admission_and_key_request_read_one_revocation_source() {
+    for (src, gate) in [
+        (HANDLERS_BROADCAST_SRC, "handle_subscribe_broadcast"),
+        (MANAGER_SRC, "handle_broadcast_key_request"),
+    ] {
+        let body = extract_fn_body(src, gate).unwrap_or_else(|| panic!("{gate} is defined"));
+        let code = strip_non_code(&body);
+        assert!(
+            code.contains(".ucan_revocation_set()"),
+            "{gate} must read revocation through ucan_revocation_set"
+        );
+        assert!(
+            !code.contains("revoked_spending_ucan_cids"),
+            "{gate} must not read a revocation set by its field"
+        );
     }
 }
