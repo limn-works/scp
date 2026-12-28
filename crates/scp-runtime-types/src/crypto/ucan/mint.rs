@@ -154,38 +154,34 @@ fn infer_origin_kind_from_capabilities(
     }
 }
 
-/// Builds the delegated child's `nb` (invocation caveats) — the §7.3.8
-/// rule-4 `origin_kind` materialization half of the canonical model.
-///
-/// SCOPE (PR-3): this port materializes ONLY the `origin_kind` field plus the
-/// per-field narrow against whatever `nb` the parent carries. The value-caveat
-/// fields (`max_calls` / `amount_max_*` / `rate_window` / adapter / target /
-/// schema / time-box) and their delegation-param plumbing + runtime counter
-/// enforcement are a DEFERRED slice — `DelegateParams` carries no caveat
-/// params, so there is nothing to overlay. When a parent ever carries a real
-/// caveat field, the narrow below still faithfully inherits it (the child is
-/// built from `parent_effective`), so this stays correct if a parent gains
-/// caveats in a later slice.
-///
-/// Construction:
+/// Builds the delegated child's `nb` (invocation caveats) under the §7.3.8
+/// canonical model and its "Caller-supplied caveats at mint" rules.
 ///
 /// - **Non-outlet child** — invocation caveats are outlet-scoped (§7.3.8), so a
 ///   delegated set with NO outlet stem carries no `nb`. Returns `None` (the
-///   validator's per-edge outlet gate treats such a child symmetrically).
-/// - **Outlet child** — the child inherits the parent's effective caveat set
-///   verbatim and materializes an explicit `origin_kind`: inherited from the
-///   parent when present, otherwise inferred from the delegated capability
-///   stems (the first delegation off an unconstrained single-family root pins
-///   the kind). The materialized child is then run through
-///   [`InvocationCaveats::try_new`](scp_protocol::trust::caveats::InvocationCaveats::try_new) (mint limits) and narrowed against the
-///   parent (`parent.narrow(child)` — rejects widening / field removal /
-///   `origin_kind` change; `empty().narrow(child)` when the parent is a
-///   caveat-free root, which still enforces rule-4's explicit-`origin_kind`
-///   requirement).
+///   validator's per-edge outlet gate treats such a child symmetrically); a
+///   caller-supplied overlay on such a child refuses with
+///   [`UcanError::CaveatsOnNonOutletToken`] rather than being dropped.
+/// - **Outlet child** — the child starts from the parent's effective set and
+///   folds the caller's overlay (`params.caveats`) onto it field by field: a
+///   field the overlay carries replaces the parent's value, a field it leaves
+///   absent takes the parent's value, and `origin_kind` is the overlay's, else
+///   the parent's, else the kind the delegated stem family implies (the first
+///   delegation off an unconstrained single-family root pins the kind). The
+///   materialized `origin_kind` must agree with the delegated stem family; the
+///   result then runs through
+///   [`InvocationCaveats::try_new`](scp_protocol::trust::caveats::InvocationCaveats::try_new)
+///   (mint limits) and is narrowed against the parent (`parent.narrow(child)`
+///   — rejects widening / `origin_kind` change; `empty().narrow(child)` when
+///   the parent is a caveat-free root, which still enforces rule-4's
+///   explicit-`origin_kind` requirement).
 ///
 /// # Errors
 ///
-/// Returns [`UcanError::MalformedToken`] when the materialized child fails
+/// Returns [`UcanError::CaveatsOnNonOutletToken`] when an overlay is supplied
+/// for a child with no outlet stem. Returns [`UcanError::CaveatMintLimit`]
+/// when the materialized `origin_kind` disagrees with the stem family or the
+/// child fails
 /// [`scp_protocol::trust::caveats::InvocationCaveats::try_new`]. Returns
 /// [`UcanError::AttenuationViolation`] when the parent rejects the child via
 /// [`scp_protocol::trust::caveats::InvocationCaveats::narrow`], or when
@@ -193,7 +189,7 @@ fn infer_origin_kind_from_capabilities(
 fn build_delegated_caveats(
     params: &DelegateParams<'_>,
 ) -> Result<Option<scp_protocol::trust::caveats::InvocationCaveats>, UcanError> {
-    use scp_protocol::trust::caveats::InvocationCaveats;
+    use scp_protocol::trust::caveats::{CaveatMintError, InvocationCaveats};
 
     let parent_nb = params.parent_token.payload.nb.as_ref();
 
@@ -210,38 +206,72 @@ fn build_delegated_caveats(
         UcanError::AttenuationViolation(format!("outlet-scope classification failed: {e}"))
     })?;
     if !child_is_outlet_edge {
+        if params.caveats.is_some() {
+            return Err(UcanError::CaveatsOnNonOutletToken);
+        }
         return Ok(None);
     }
 
     // The parent's effective set: a root with no nb contributes no field bounds
-    // (empty). A non-root parent (or a root minted WITH caveats in a future
-    // slice) already carries its complete validated set.
+    // (empty). A non-root parent, or a root minted with caveats, already
+    // carries its complete validated set.
     let parent_effective = parent_nb.map_or_else(InvocationCaveats::empty, Clone::clone);
 
     // Infer the origin_kind implied by the delegated capability stems. Errors on
     // a mixed-stem set (ambiguous kind).
     let inferred_origin_kind = infer_origin_kind_from_capabilities(params.attenuated_capabilities)?;
 
-    // Materialize an explicit origin_kind: inherit the parent's value when
-    // present; otherwise — the parent is a root with origin_kind = None
-    // (permitted by §7.3.8 rule 3) — use the inferred stem kind. This is the
-    // point at which the chain's origin_kind becomes a signed, explicit,
+    // Fold the caller's overlay onto the parent's effective set: a field the
+    // overlay carries replaces the parent's value; a field it omits inherits
+    // the parent's value, so no parent bound is dropped. origin_kind is the
+    // overlay's, else the parent's, else the stem-implied kind — the point at
+    // which the chain's origin_kind becomes a signed, explicit,
     // equality-checked value for every hop below the root (rule 4).
-    let inherited_origin_kind = parent_effective.origin_kind.or(inferred_origin_kind);
-
-    // The child's effective set is the parent's effective set (no caller-
-    // supplied caveat overlay in PR-3) with the materialized origin_kind. This
-    // guarantees an outlet child is never silently `origin_kind = None`.
+    let overlay = params
+        .caveats
+        .clone()
+        .unwrap_or_else(InvocationCaveats::empty);
     let materialized = InvocationCaveats {
-        origin_kind: inherited_origin_kind,
-        ..parent_effective
+        amount_max_per_call: overlay
+            .amount_max_per_call
+            .or(parent_effective.amount_max_per_call),
+        amount_max_cumulative: overlay
+            .amount_max_cumulative
+            .or(parent_effective.amount_max_cumulative),
+        valid_from: overlay.valid_from.or(parent_effective.valid_from),
+        valid_until: overlay.valid_until.or(parent_effective.valid_until),
+        hours_of_day: overlay.hours_of_day.or(parent_effective.hours_of_day),
+        days_of_week: overlay.days_of_week.or(parent_effective.days_of_week),
+        max_calls: overlay.max_calls.or(parent_effective.max_calls),
+        rate_window: overlay.rate_window.or(parent_effective.rate_window),
+        input_schema: overlay.input_schema.or(parent_effective.input_schema),
+        allowed_adapters: overlay
+            .allowed_adapters
+            .or(parent_effective.allowed_adapters),
+        allowed_target_dids: overlay
+            .allowed_target_dids
+            .or(parent_effective.allowed_target_dids),
+        origin_kind: overlay
+            .origin_kind
+            .or(parent_effective.origin_kind)
+            .or(inferred_origin_kind),
     };
 
+    // The child's origin_kind must agree with its own stem family (§7.3.8
+    // per-edge rule, Action ⇔ outlet_call, Query ⇔ outlet_query): an overlay
+    // that names the other kind refuses here instead of at the validator.
+    if let (Some(declared), Some(inferred)) = (materialized.origin_kind, inferred_origin_kind)
+        && declared != inferred
+    {
+        return Err(UcanError::CaveatMintLimit(
+            CaveatMintError::OriginKindStemMismatch { declared, inferred },
+        ));
+    }
+
     // Final gates: mint limits, then per-field attenuation against the parent.
-    // narrow() rejects any widening / field removal / origin_kind change and
-    // rejects a still-absent origin_kind (OriginKindUnspecified).
-    let validated = InvocationCaveats::try_new(materialized)
-        .map_err(|e| UcanError::MalformedToken(format!("caveat-mint-limit-exceeded: {e}")))?;
+    // narrow() rejects any widening / origin_kind change and rejects a
+    // still-absent origin_kind (OriginKindUnspecified).
+    let validated = InvocationCaveats::try_new(materialized).map_err(UcanError::CaveatMintLimit)?;
     if let Some(parent_caveats) = parent_nb {
         parent_caveats.narrow(&validated).map_err(|e| {
             UcanError::AttenuationViolation(format!("caveat narrow violation: {e}"))
@@ -259,22 +289,25 @@ fn build_delegated_caveats(
     Ok(Some(validated))
 }
 
-/// Builds the ROOT token's `nb` (invocation caveats) per §7.3.8 outlet-scoping
-/// and the root stem/`origin_kind` agreement gate.
+/// Builds the ROOT token's `nb` (invocation caveats) per §7.3.8 outlet-scoping,
+/// the root stem/`origin_kind` agreement gate, and "Caller-supplied caveats at
+/// mint" rule 1.
 ///
-/// SCOPE (PR-3): no caveat params exist on `MintParams`, so this never emits a
-/// populated caveat set — it exists to run the UNCONDITIONAL root stem/kind
-/// agreement gate ([`InvocationCaveats::try_new_for_root`](scp_protocol::trust::caveats::InvocationCaveats::try_new_for_root)) so a mixed-family
-/// outlet root can never be signed, then returns `None` (a single-family outlet
-/// root legitimately carries `nb = None`; the first delegation materializes the
-/// kind). Value-caveat routing on the root is a DEFERRED slice.
+/// For an outlet root the UNCONDITIONAL root stem/kind agreement gate
+/// ([`InvocationCaveats::try_new_for_root`](scp_protocol::trust::caveats::InvocationCaveats::try_new_for_root))
+/// always runs, so a mixed-family outlet root can never be signed. With a
+/// caller-supplied set the gate and the mint limits run over that set and the
+/// root signs it; with none, a single-family root carries `nb = None` (the
+/// first delegation materializes the kind).
 ///
 /// # Errors
 ///
-/// Returns [`UcanError::MalformedToken`] when `try_new_for_root` rejects the
-/// stem set (mixed-family outlet root).
+/// Returns [`UcanError::CaveatMintLimit`] when `try_new_for_root` rejects the
+/// stem set or the supplied set, and [`UcanError::CaveatsOnNonOutletToken`]
+/// when a set is supplied for a root with no outlet stem.
 fn build_root_caveats(
     parsed_stems: &[scp_protocol::context::roles::Capability],
+    caveats: Option<&scp_protocol::trust::caveats::InvocationCaveats>,
 ) -> Result<Option<scp_protocol::trust::caveats::InvocationCaveats>, UcanError> {
     use scp_protocol::context::roles::Capability;
     use scp_protocol::trust::caveats::InvocationCaveats;
@@ -290,19 +323,27 @@ fn build_root_caveats(
     });
 
     // Non-outlet root: invocation caveats are outlet-scoped (§7.3.8), and there
-    // is no stem family to mix, so the gate does not apply.
+    // is no stem family to mix, so the gate does not apply. A supplied set has
+    // nothing to bind and refuses rather than being dropped.
     if !root_has_outlet_stem {
+        if caveats.is_some() {
+            return Err(UcanError::CaveatsOnNonOutletToken);
+        }
         return Ok(None);
     }
 
-    // Outlet root: ALWAYS run the root stem/kind agreement gate. try_new_for_root
-    // performs the UNCONDITIONAL mixed-family rejection (§7.3.8) plus the mint-
-    // limit check over `empty()`. A single-family root then carries `nb = None`
-    // (the validated `empty()` is not a real caveat set — it existed only to run
-    // the mixed-family gate).
-    InvocationCaveats::try_new_for_root(InvocationCaveats::empty(), parsed_stems)
-        .map_err(|e| UcanError::MalformedToken(format!("caveat-mint-limit-exceeded: {e}")))?;
-    Ok(None)
+    match caveats {
+        // Outlet root without a supplied set: run the gate over `empty()` (it
+        // exists only to run the mixed-family rejection) and sign `nb = None`.
+        None => {
+            InvocationCaveats::try_new_for_root(InvocationCaveats::empty(), parsed_stems)
+                .map_err(UcanError::CaveatMintLimit)?;
+            Ok(None)
+        }
+        Some(supplied) => InvocationCaveats::try_new_for_root(supplied.clone(), parsed_stems)
+            .map(Some)
+            .map_err(UcanError::CaveatMintLimit),
+    }
 }
 
 /// Builds the `fct` (facts) section, merging `scp_key_scope` when present.
@@ -420,6 +461,14 @@ pub struct MintParams<'a> {
     ///
     /// `None` means no ceiling enforcement (backward-compatible default).
     pub ceiling: Option<HashSet<String>>,
+    /// The invocation caveats the root token signs into its `nb`
+    /// (`07-trust-validation-and-capabilities.md` §7.3.8, "Caller-supplied
+    /// caveats at mint" rule 1), or `None` for a root with no caveats.
+    ///
+    /// The set must pass the root `origin_kind` consistency check and the mint
+    /// limits; a set on a token with no outlet stem refuses with
+    /// [`UcanError::CaveatsOnNonOutletToken`].
+    pub caveats: Option<scp_protocol::trust::caveats::InvocationCaveats>,
 }
 
 /// Mints a new UCAN token with Ed25519 signature.
@@ -643,7 +692,7 @@ fn build_unsigned(
     // §7.3.8 root stem/origin_kind agreement gate (rejects a mixed-family
     // outlet root). A single-family outlet root legitimately carries `nb =
     // None` — the first delegation materializes the inferred origin_kind.
-    let nb = build_root_caveats(&parsed_stems)?;
+    let nb = build_root_caveats(&parsed_stems, params.caveats.as_ref())?;
 
     let payload = UcanPayload {
         iss: params.issuer_did.to_owned(),
@@ -761,6 +810,15 @@ pub struct DelegateParams<'a> {
     ///
     /// `None` means no ceiling enforcement (backward-compatible default).
     pub ceiling: Option<HashSet<String>>,
+    /// The caller's caveats overlay for the delegated token
+    /// (`07-trust-validation-and-capabilities.md` §7.3.8, "Caller-supplied
+    /// caveats at mint" rule 2): each field it carries replaces the parent's
+    /// value and must narrow it, each field it leaves absent inherits the
+    /// parent's value. `None` inherits the parent's whole set.
+    ///
+    /// An overlay on a delegation with no outlet stem refuses with
+    /// [`UcanError::CaveatsOnNonOutletToken`].
+    pub caveats: Option<scp_protocol::trust::caveats::InvocationCaveats>,
 }
 
 /// Creates a delegated UCAN token from a parent token.
@@ -973,6 +1031,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1025,6 +1084,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1069,6 +1129,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1109,6 +1170,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token1 = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1142,6 +1204,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let err = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1168,6 +1231,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         assert!(
@@ -1199,6 +1263,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1238,6 +1303,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1270,6 +1336,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1310,6 +1377,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1341,6 +1409,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1370,6 +1439,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token1 = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1406,6 +1476,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -1450,6 +1521,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         mint_ucan(&params, custody, &scp_clock::SystemClock)
             .await
@@ -1476,6 +1548,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         let err = mint_ucan(&params, &custody, &scp_clock::SystemClock)
             .await
@@ -1519,6 +1592,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         let err = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
             .await
@@ -1564,6 +1638,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let delegated = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -1622,6 +1697,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let delegated = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -1667,6 +1743,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let delegated = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -1726,6 +1803,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let delegated = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -1771,6 +1849,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let delegated = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -1812,6 +1891,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let delegated = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -1855,6 +1935,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let d1 = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -1919,6 +2000,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let bob_to_carol =
@@ -1948,6 +2030,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let carol_to_dave = delegate_ucan(
@@ -2003,6 +2086,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let err = delegate_ucan(&delegate_params, &eve_custody, &scp_clock::SystemClock)
@@ -2048,6 +2132,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let err = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -2098,6 +2183,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let err = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -2142,6 +2228,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let err = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -2185,6 +2272,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let err = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -2228,6 +2316,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let err = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -2269,6 +2358,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let delegated = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -2303,6 +2393,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         let mut root_token = mint_ucan(&params, &alice_custody, &scp_clock::SystemClock)
             .await
@@ -2327,6 +2418,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let delegated = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -2360,6 +2452,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2406,6 +2499,7 @@ mod tests {
             key_scope: Some("#agent".to_owned()),
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2450,6 +2544,7 @@ mod tests {
             key_scope: Some("#active".to_owned()),
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2494,6 +2589,7 @@ mod tests {
             key_scope: Some("#agent".to_owned()),
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2534,6 +2630,7 @@ mod tests {
             key_scope: Some("#agent".to_owned()),
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2574,6 +2671,7 @@ mod tests {
             key_scope: Some("#agent".to_owned()),
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2613,6 +2711,7 @@ mod tests {
             key_scope: Some("#agent".to_owned()),
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2662,6 +2761,7 @@ mod tests {
             key_scope: Some("#agent".to_owned()),
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2700,6 +2800,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2737,6 +2838,7 @@ mod tests {
             key_scope: Some("#agent".to_owned()),
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let err = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2767,6 +2869,7 @@ mod tests {
             key_scope: Some("#agent".to_owned()),
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2797,6 +2900,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let err = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2826,6 +2930,7 @@ mod tests {
             key_scope: Some("#agent".to_owned()),
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2852,6 +2957,7 @@ mod tests {
             key_scope: Some("agent".to_owned()),
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let err = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -2884,6 +2990,7 @@ mod tests {
                 key_scope: None,
                 signing_key_id: None,
                 ceiling: None,
+                caveats: None,
             },
             &custody,
             &scp_clock::SystemClock,
@@ -2903,6 +3010,7 @@ mod tests {
                 key_scope: Some("no-hash".to_owned()),
                 signing_key_id: None,
                 ceiling: None,
+                caveats: None,
             },
             &custody_b,
             &scp_clock::SystemClock,
@@ -2935,6 +3043,7 @@ mod tests {
                 key_scope: None,
                 signing_key_id: None,
                 ceiling: None,
+                caveats: None,
             },
             &custody,
             &scp_clock::SystemClock,
@@ -2954,6 +3063,7 @@ mod tests {
                 key_scope: None,
                 signing_key_id: None,
                 ceiling: None,
+                caveats: None,
             },
             &custody_b,
             &scp_clock::SystemClock,
@@ -2986,6 +3096,7 @@ mod tests {
                 key_scope: None,
                 signing_key_id: None,
                 ceiling: None,
+                caveats: None,
             },
             &custody,
             &scp_clock::SystemClock,
@@ -3005,6 +3116,7 @@ mod tests {
                 key_scope: Some("#agent".to_owned()),
                 signing_key_id: None,
                 ceiling: None,
+                caveats: None,
             },
             &custody_b,
             &scp_clock::SystemClock,
@@ -3039,6 +3151,7 @@ mod tests {
             key_scope: None,
             signing_key_id: Some(SigningKeyId::Agent),
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -3071,6 +3184,7 @@ mod tests {
             key_scope: None,
             signing_key_id: Some(SigningKeyId::Active),
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -3106,6 +3220,7 @@ mod tests {
             key_scope: Some("#active".to_owned()),
             signing_key_id: Some(SigningKeyId::Agent),
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -3146,6 +3261,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -3184,6 +3300,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: Some(ceiling),
+            caveats: None,
         };
 
         let err = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -3220,6 +3337,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: Some(ceiling),
+            caveats: None,
         };
 
         assert!(
@@ -3254,6 +3372,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         assert!(
@@ -3286,6 +3405,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let err = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -3340,6 +3460,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: Some(ceiling),
+            caveats: None,
         };
 
         let err = delegate_ucan(&delegate_params, &bob_custody, &scp_clock::SystemClock)
@@ -3389,6 +3510,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: Some(ceiling),
+            caveats: None,
         };
 
         assert!(
@@ -3423,6 +3545,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -3455,6 +3578,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -3490,6 +3614,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: Some(ceiling),
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -3522,6 +3647,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
 
         let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -3557,6 +3683,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: Some(ceiling),
+            caveats: None,
         };
 
         assert!(
@@ -3588,6 +3715,7 @@ mod tests {
             key_scope: None,
             signing_key_id: None,
             ceiling: Some(ceiling),
+            caveats: None,
         };
 
         let err = mint_ucan(&params, &custody, &scp_clock::SystemClock)
@@ -3618,11 +3746,433 @@ mod tests {
             key_scope: Some("#agent".to_owned()),
             signing_key_id: None,
             ceiling: None,
+            caveats: None,
         };
         assert!(matches!(
             unsigned_ucan_es256(&params, &scp_clock::SystemClock),
             Err(UcanError::KeyScopeMismatch { expected_scope, actual_kid })
                 if expected_scope == "#agent" && actual_kid == "#active"
         ));
+    }
+
+    // -----------------------------------------------------------------------
+    // Caller-supplied invocation caveats (§7.3.8, "Caller-supplied caveats at
+    // mint")
+    // -----------------------------------------------------------------------
+
+    use scp_protocol::context::outlets::OutletKind;
+    use scp_protocol::economy::types::Amount;
+    use scp_protocol::trust::caveats::{
+        CaveatMintError, DaysOfWeekMask, HoursOfDayMask, InvocationCaveats, RateWindow,
+    };
+
+    /// A caveat set carrying every one of the twelve §7.3.8 fields: eleven
+    /// non-`origin_kind` fields, over the mint limit of eight.
+    fn all_twelve_caveats() -> InvocationCaveats {
+        InvocationCaveats {
+            amount_max_per_call: Some(Amount::new(100)),
+            amount_max_cumulative: Some(Amount::new(1_000)),
+            valid_from: Some(1_000),
+            valid_until: Some(4_000_000_000),
+            hours_of_day: HoursOfDayMask::from_bits(0x00FF_FFFF),
+            days_of_week: DaysOfWeekMask::from_bits(0x7F),
+            max_calls: Some(50),
+            rate_window: Some(RateWindow {
+                max: 10,
+                window_secs: 60,
+            }),
+            input_schema: Some(serde_json::json!({ "type": "object", "maxLength": 64 })),
+            allowed_adapters: Some(vec!["x402".to_owned(), "lightning".to_owned()]),
+            allowed_target_dids: Some(vec![scp_did::DID::from("did:dht:target")]),
+            origin_kind: Some(OutletKind::Action),
+        }
+    }
+
+    /// Two sets within the mint limit that together carry all twelve fields.
+    fn twelve_fields_in_two_sets() -> [InvocationCaveats; 2] {
+        let all = all_twelve_caveats();
+        [
+            InvocationCaveats {
+                input_schema: None,
+                allowed_adapters: None,
+                allowed_target_dids: None,
+                ..all.clone()
+            },
+            InvocationCaveats {
+                input_schema: all.input_schema,
+                allowed_adapters: all.allowed_adapters,
+                allowed_target_dids: all.allowed_target_dids,
+                origin_kind: all.origin_kind,
+                ..InvocationCaveats::empty()
+            },
+        ]
+    }
+
+    fn outlet_ceiling() -> HashSet<String> {
+        [
+            "outlet_call:*".to_owned(),
+            "outlet_query:*".to_owned(),
+            "messages:read".to_owned(),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    /// Mints a root token in `ctx-cav` granting `caps`, carrying `caveats`.
+    async fn mint_caveated_root(
+        custody: &InMemoryKeyCustody,
+        key: &KeyHandle,
+        issuer: &str,
+        audience: &str,
+        caps: &[String],
+        caveats: Option<InvocationCaveats>,
+    ) -> Result<UcanToken, UcanError> {
+        let params = MintParams {
+            issuer_did: issuer,
+            issuer_key: key,
+            audience_did: audience,
+            context_id: "ctx-cav",
+            capabilities: caps,
+            lifetime_secs: 3600,
+            not_before: None,
+            proofs: vec![],
+            facts: None,
+            key_scope: None,
+            signing_key_id: None,
+            ceiling: Some(outlet_ceiling()),
+            caveats,
+        };
+        mint_ucan(&params, custody, &scp_clock::SystemClock).await
+    }
+
+    /// Delegates every capability of `parent` to Carol with `caveats`.
+    async fn delegate_caveated(
+        custody: &InMemoryKeyCustody,
+        key: &KeyHandle,
+        delegator: &str,
+        parent: &UcanToken,
+        caveats: Option<InvocationCaveats>,
+    ) -> Result<UcanToken, UcanError> {
+        let params = DelegateParams {
+            parent_token: parent,
+            delegator_did: delegator,
+            delegator_key: key,
+            delegatee_did: "did:dht:z6MkCarol",
+            attenuated_capabilities: &parent.payload.att,
+            lifetime_secs: 1800,
+            facts: None,
+            key_scope: None,
+            signing_key_id: None,
+            ceiling: Some(outlet_ceiling()),
+            caveats,
+        };
+        delegate_ucan(&params, custody, &scp_clock::SystemClock).await
+    }
+
+    /// The `nb` the signed JWT payload carries, decoded from the wire form.
+    fn signed_nb(token: &UcanToken) -> Option<InvocationCaveats> {
+        let payload_b64 = token.encoded.split('.').nth(1).unwrap();
+        let payload: UcanPayload =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload_b64).unwrap()).unwrap();
+        payload.nb
+    }
+
+    #[tokio::test]
+    async fn a_root_mint_signs_all_twelve_supplied_caveat_fields() {
+        let (custody, key, alice) = setup_custody().await;
+        let caps = vec!["outlet_call:*".to_owned()];
+        for supplied in twelve_fields_in_two_sets() {
+            let token = mint_caveated_root(
+                &custody,
+                &key,
+                &alice,
+                "did:dht:z6MkBob",
+                &caps,
+                Some(supplied.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(signed_nb(&token), Some(supplied));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_root_mint_with_no_caveats_signs_no_nb() {
+        let (custody, key, alice) = setup_custody().await;
+        let caps = vec!["outlet_call:*".to_owned()];
+        let token = mint_caveated_root(&custody, &key, &alice, "did:dht:z6MkBob", &caps, None)
+            .await
+            .unwrap();
+        assert_eq!(signed_nb(&token), None);
+    }
+
+    #[tokio::test]
+    async fn a_root_mint_refuses_caveats_on_a_token_with_no_outlet_stem() {
+        let (custody, key, alice) = setup_custody().await;
+        let caps = vec!["messages:read".to_owned()];
+        let err = mint_caveated_root(
+            &custody,
+            &key,
+            &alice,
+            "did:dht:z6MkBob",
+            &caps,
+            Some(InvocationCaveats {
+                max_calls: Some(3),
+                ..InvocationCaveats::empty()
+            }),
+        )
+        .await
+        .expect_err("caveats on a non-outlet token must refuse");
+        assert!(matches!(err, UcanError::CaveatsOnNonOutletToken), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_root_mint_refuses_more_populated_caveats_than_the_mint_limit() {
+        let (custody, key, alice) = setup_custody().await;
+        let caps = vec!["outlet_call:*".to_owned()];
+        // Nine non-origin_kind fields populated; the cap is eight.
+        let over_limit = InvocationCaveats {
+            input_schema: None,
+            allowed_adapters: None,
+            ..all_twelve_caveats()
+        };
+        assert_eq!(over_limit.populated_non_origin_kind_count(), 9);
+        let err = mint_caveated_root(
+            &custody,
+            &key,
+            &alice,
+            "did:dht:z6MkBob",
+            &caps,
+            Some(over_limit),
+        )
+        .await
+        .expect_err("nine populated caveats exceed the cap of eight");
+        assert!(
+            matches!(
+                err,
+                UcanError::CaveatMintLimit(CaveatMintError::TooManyCaveats {
+                    populated: 9,
+                    cap: 8
+                })
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_root_mint_refuses_an_origin_kind_that_disagrees_with_its_stem() {
+        let (custody, key, alice) = setup_custody().await;
+        let caps = vec!["outlet_call:*".to_owned()];
+        let err = mint_caveated_root(
+            &custody,
+            &key,
+            &alice,
+            "did:dht:z6MkBob",
+            &caps,
+            Some(InvocationCaveats {
+                origin_kind: Some(OutletKind::Query),
+                ..InvocationCaveats::empty()
+            }),
+        )
+        .await
+        .expect_err("a Query origin_kind on an outlet_call root must refuse");
+        assert!(
+            matches!(
+                err,
+                UcanError::CaveatMintLimit(CaveatMintError::OriginKindStemMismatch {
+                    declared: OutletKind::Query,
+                    inferred: OutletKind::Action,
+                })
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A root carrying `max_calls` 10 and `valid_until` far ahead.
+    fn parent_caveats() -> InvocationCaveats {
+        InvocationCaveats {
+            max_calls: Some(10),
+            valid_until: Some(4_000_000_000),
+            origin_kind: Some(OutletKind::Action),
+            ..InvocationCaveats::empty()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delegation_folds_the_overlay_onto_the_parent_set() {
+        let (alice_custody, alice_key, alice) = setup_custody().await;
+        let (bob_custody, bob_key, bob) = setup_custody().await;
+        let caps = vec!["outlet_call:*".to_owned()];
+        let root = mint_caveated_root(
+            &alice_custody,
+            &alice_key,
+            &alice,
+            &bob,
+            &caps,
+            Some(parent_caveats()),
+        )
+        .await
+        .unwrap();
+        let overlay = InvocationCaveats {
+            max_calls: Some(5),
+            amount_max_per_call: Some(Amount::new(7)),
+            ..InvocationCaveats::empty()
+        };
+        let child = delegate_caveated(&bob_custody, &bob_key, &bob, &root, Some(overlay))
+            .await
+            .unwrap();
+        // max_calls tightens, amount_max_per_call is introduced, valid_until
+        // and origin_kind are inherited from the parent unchanged.
+        assert_eq!(
+            signed_nb(&child),
+            Some(InvocationCaveats {
+                max_calls: Some(5),
+                amount_max_per_call: Some(Amount::new(7)),
+                valid_until: Some(4_000_000_000),
+                origin_kind: Some(OutletKind::Action),
+                ..InvocationCaveats::empty()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delegation_with_no_overlay_inherits_the_parent_set() {
+        let (alice_custody, alice_key, alice) = setup_custody().await;
+        let (bob_custody, bob_key, bob) = setup_custody().await;
+        let caps = vec!["outlet_call:*".to_owned()];
+        let root = mint_caveated_root(
+            &alice_custody,
+            &alice_key,
+            &alice,
+            &bob,
+            &caps,
+            Some(parent_caveats()),
+        )
+        .await
+        .unwrap();
+        let child = delegate_caveated(&bob_custody, &bob_key, &bob, &root, None)
+            .await
+            .unwrap();
+        assert_eq!(signed_nb(&child), Some(parent_caveats()));
+    }
+
+    #[tokio::test]
+    async fn a_delegation_refuses_an_overlay_that_widens_a_parent_bound() {
+        let (alice_custody, alice_key, alice) = setup_custody().await;
+        let (bob_custody, bob_key, bob) = setup_custody().await;
+        let caps = vec!["outlet_call:*".to_owned()];
+        let root = mint_caveated_root(
+            &alice_custody,
+            &alice_key,
+            &alice,
+            &bob,
+            &caps,
+            Some(parent_caveats()),
+        )
+        .await
+        .unwrap();
+        let err = delegate_caveated(
+            &bob_custody,
+            &bob_key,
+            &bob,
+            &root,
+            Some(InvocationCaveats {
+                max_calls: Some(11),
+                ..InvocationCaveats::empty()
+            }),
+        )
+        .await
+        .expect_err("max_calls 11 widens the parent's 10");
+        assert!(matches!(err, UcanError::AttenuationViolation(_)), "{err:?}");
+    }
+
+    /// §7.3.8 `rate_window`: the same `max` in a shorter window admits more
+    /// calls, so an overlay that shortens the parent's window refuses.
+    #[tokio::test]
+    async fn a_delegation_refuses_an_overlay_that_shortens_the_parent_rate_window() {
+        use scp_protocol::trust::caveats::RateWindow;
+        let (alice_custody, alice_key, alice) = setup_custody().await;
+        let (bob_custody, bob_key, bob) = setup_custody().await;
+        let caps = vec!["outlet_call:*".to_owned()];
+        let window = |window_secs| InvocationCaveats {
+            rate_window: Some(RateWindow {
+                max: 10,
+                window_secs,
+            }),
+            ..InvocationCaveats::empty()
+        };
+        let root = mint_caveated_root(
+            &alice_custody,
+            &alice_key,
+            &alice,
+            &bob,
+            &caps,
+            Some(window(86_400)),
+        )
+        .await
+        .unwrap();
+        let err = delegate_caveated(&bob_custody, &bob_key, &bob, &root, Some(window(1)))
+            .await
+            .expect_err("10 calls a second is looser than 10 a day");
+        assert!(
+            matches!(&err, UcanError::AttenuationViolation(msg) if msg.contains("windowSecs")),
+            "{err:?}"
+        );
+        delegate_caveated(&bob_custody, &bob_key, &bob, &root, Some(window(86_400)))
+            .await
+            .expect("the parent's own window narrows");
+    }
+
+    #[tokio::test]
+    async fn a_delegation_refuses_an_overlay_origin_kind_that_disagrees_with_its_stem() {
+        let (alice_custody, alice_key, alice) = setup_custody().await;
+        let (bob_custody, bob_key, bob) = setup_custody().await;
+        let caps = vec!["outlet_call:*".to_owned()];
+        // An unconstrained root: no parent origin_kind to compare against.
+        let root = mint_caveated_root(&alice_custody, &alice_key, &alice, &bob, &caps, None)
+            .await
+            .unwrap();
+        let err = delegate_caveated(
+            &bob_custody,
+            &bob_key,
+            &bob,
+            &root,
+            Some(InvocationCaveats {
+                origin_kind: Some(OutletKind::Query),
+                ..InvocationCaveats::empty()
+            }),
+        )
+        .await
+        .expect_err("a Query origin_kind on an outlet_call child must refuse");
+        assert!(
+            matches!(
+                err,
+                UcanError::CaveatMintLimit(CaveatMintError::OriginKindStemMismatch { .. })
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delegation_refuses_an_overlay_on_a_child_with_no_outlet_stem() {
+        let (alice_custody, alice_key, alice) = setup_custody().await;
+        let (bob_custody, bob_key, bob) = setup_custody().await;
+        let caps = vec!["messages:read".to_owned()];
+        let root = mint_caveated_root(&alice_custody, &alice_key, &alice, &bob, &caps, None)
+            .await
+            .unwrap();
+        let err = delegate_caveated(
+            &bob_custody,
+            &bob_key,
+            &bob,
+            &root,
+            Some(InvocationCaveats {
+                max_calls: Some(1),
+                ..InvocationCaveats::empty()
+            }),
+        )
+        .await
+        .expect_err("caveats on a non-outlet child must refuse");
+        assert!(matches!(err, UcanError::CaveatsOnNonOutletToken), "{err:?}");
     }
 }

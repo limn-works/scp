@@ -1466,6 +1466,10 @@ pub struct StreamCounterReservation {
     /// Only the counter-bearing fields (`max_calls`, `amount_max_cumulative`,
     /// `rate_window`) are consulted here.
     pub caveats: scp_protocol::trust::caveats::InvocationCaveats,
+    /// The ancestors in the token's chain that carry a counter-bearing cap;
+    /// the open charges their counters too (spec 07 §7.3.8 "Caveat
+    /// counters").
+    pub ancestors: Vec<scp_protocol::trust::caveat_counters::ChainCounterCap>,
 }
 
 /// Outcome of committing the durable counter reservation at the final gate.
@@ -1487,16 +1491,14 @@ struct CounterCommitOutcome {
 
 /// Commits the durable counter CAS for a streaming open at the FINAL gate.
 ///
-/// Order is fixed `max_calls → amount_max_cumulative → rate_window` so the
-/// rejection slug stays deterministic when more than one counter caveat would
-/// fail — mirroring the non-streaming `build_post_input_hook` OUT-021 branch.
-///
-/// On the FIRST genuinely-exhausted counter this returns the precise
-/// `OpenStreamRejection::CaveatPostInputViolation { slug }`. Any counters
-/// already incremented earlier in the same call are rolled back via
-/// [`crate::trust::CaveatCounterApi::release`] so a partial commit never
-/// leaves capacity stranded (e.g. `max_calls` committed, then
-/// `amount_cumulative` exhausted → release the `max_calls` increment).
+/// One atomic reservation on the actor
+/// ([`crate::trust::CaveatCounterApi::reserve_chain`]): one call against
+/// `max_calls`, the cumulative reserve against `amount_max_cumulative` and
+/// one entry against `rate_window`, on the counter of the invocation token
+/// and of every capped ancestor (spec 07 §7.3.8 "Caveat counters"). A
+/// refusal at any level consumes nothing at any level, so no rollback is
+/// needed; the first exhausted counter maps to the precise
+/// `OpenStreamRejection::CaveatPostInputViolation { slug }`.
 ///
 /// Cumulative-cap reserve: the `AmountCumulative` charge is the WORST-CASE
 /// billable spend from
@@ -1508,7 +1510,9 @@ struct CounterCommitOutcome {
 /// top-up, but the durable cumulative cap reserves the worst case so a small
 /// declared estimate can never under-count the cap). The same effective ceiling
 /// is pinned into the `CreditTracker`, so the per-chunk gate physically blocks
-/// billing past it — the reserve and the runtime billing ceiling agree.
+/// billing past it — the reserve and the runtime billing ceiling agree. The
+/// token's caveats are narrowed from every ancestor's (Step 7b), so its
+/// reserve also bounds the stream's spend against each ancestor's cap.
 async fn commit_counter_reservation(
     reservation: &StreamCounterReservation,
     context_id: &str,
@@ -1516,98 +1520,25 @@ async fn commit_counter_reservation(
     cost_per_chunk: Amount,
     estimated_chunk_count: u32,
 ) -> Result<CounterCommitOutcome, OpenStreamRejection> {
-    use scp_protocol::trust::CaveatKind;
-
-    let store = reservation.counter_store.as_ref();
     let caveats = &reservation.caveats;
-    let mut max_calls_committed = false;
-    let mut amount_cumulative_reserved: u64 = 0;
-
-    // 1. max_calls — one invocation (the open) per counter increment.
-    if let Some(max) = caveats.max_calls
-        && let Err(err) = store
-            .check_and_increment(context_id, ucan_cid, CaveatKind::MaxCalls, 1, max, 0)
-            .await
-    {
-        return Err(counter_error_to_open_rejection(&err));
-    }
-    if caveats.max_calls.is_some() {
-        max_calls_committed = true;
-    }
-
-    // 2. amount_max_cumulative — RESERVE the WORST-CASE billable spend, NOT
-    //    the invoker-declared `estimated_chunk_count`. The declared estimate is
-    //    invoker-controlled and may be as low as 1 even when `max_calls = 50`,
-    //    so reserving over it lets a stream bill up to its effective ceiling
-    //    while the cumulative cap is debited for only the tiny declared estimate
-    //    — the cap is evaded cross-stream. `cumulative_reserve_amount` instead
-    //    reserves `cost_per_chunk × effective_max_billable_chunks` (the
-    //    §5.4.5:758 ceiling AND-folded with `floor(cap / cost)`), which is
-    //    `<= cap` by construction. The same effective ceiling is pinned into the
-    //    `CreditTracker` (`build_shared_state`), so the per-chunk gate physically
-    //    blocks billing past it. Close-time settlement releases the unspent
-    //    portion, so the counter ends at exactly the billed spend. The
-    //    invariant: a stream can never bill more cumulative value than it
-    //    reserved here.
-    if let Some(reserve) = cumulative_reserve_amount(cost_per_chunk, caveats)
-        && let Some(max) = caveats.amount_max_cumulative
-    {
-        if let Err(err) = store
-            .check_and_increment(
-                context_id,
-                ucan_cid,
-                CaveatKind::AmountCumulative,
-                reserve,
-                max.value(),
-                0,
-            )
-            .await
-        {
-            // Roll back the max_calls increment so the rejected open
-            // leaves NO counter consumed.
-            if max_calls_committed {
-                let _ = store
-                    .release(context_id, ucan_cid, CaveatKind::MaxCalls, 1)
-                    .await;
-            }
-            return Err(counter_error_to_open_rejection(&err));
-        }
-        amount_cumulative_reserved = reserve;
-    }
-
-    // 3. rate_window — admission by count within the sliding window.
-    if let Some(window) = caveats.rate_window
-        && let Err(err) = store
-            .check_and_increment(
-                context_id,
-                ucan_cid,
-                CaveatKind::RateWindow,
-                0,
-                u64::from(window.max),
-                window.window_secs,
-            )
-            .await
-    {
-        // Roll back the earlier increments (max_calls + cumulative reserve)
-        // so the rejected open leaves NO counter consumed.
-        if max_calls_committed {
-            let _ = store
-                .release(context_id, ucan_cid, CaveatKind::MaxCalls, 1)
-                .await;
-        }
-        if amount_cumulative_reserved > 0 {
-            let _ = store
-                .release(
-                    context_id,
-                    ucan_cid,
-                    CaveatKind::AmountCumulative,
-                    amount_cumulative_reserved,
-                )
-                .await;
-        }
-        return Err(counter_error_to_open_rejection(&err));
-    }
-
+    // amount_max_cumulative — RESERVE the WORST-CASE billable spend, NOT the
+    // invoker-declared `estimated_chunk_count`, which the invoker may set as
+    // low as 1 even when `max_calls = 50` to evade the cap cross-stream.
+    // Close-time settlement releases the unspent portion, so each counter
+    // ends at exactly the billed spend.
+    let amount_cumulative_reserved =
+        cumulative_reserve_amount(cost_per_chunk, caveats).unwrap_or(0);
+    reservation
+        .counter_store
+        .reserve_chain(
+            context_id,
+            ucan_cid,
+            caveats,
+            &reservation.ancestors,
+            amount_cumulative_reserved,
+        )
+        .await
+        .map_err(|err| counter_error_to_open_rejection(&err))?;
     Ok(CounterCommitOutcome {
         amount_cumulative_reserved,
         reserved_chunks: estimated_chunk_count,

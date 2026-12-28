@@ -196,8 +196,8 @@ impl ValueVerdict {
 
 /// The caveat-counter verdict for one invocation.
 ///
-/// Only [`Self::consume_on`] (which consumes on the counter record it is
-/// handed, a copy of the token's record) and
+/// Only [`Self::consume_on`] (which stages on copies of the counter records
+/// of every token in the chain that carries a counter cap) and
 /// [`Self::reserved_at_stream_open`] produce one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CounterVerdict(CounterState);
@@ -205,46 +205,79 @@ pub struct CounterVerdict(CounterState);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CounterState {
     Admit,
-    Exhausted(CaveatKind),
+    Exhausted(crate::trust::caveat_counters::CounterExhausted),
     ReservedAtStreamOpen,
 }
 
 impl CounterVerdict {
-    /// Consumes `cost` against every counter-bearing caveat of `caveats` on
-    /// `record`, the token's counter record: `max_calls` one call,
-    /// `amount_max_cumulative` the cost, `rate_window` one entry. A token with
-    /// no counter-bearing caveat admits and leaves `record` unchanged. A
-    /// refusal can leave an earlier kind consumed on `record`, so the caller
-    /// hands in a copy and writes it back only when every layer admits.
-    pub fn consume_on(
-        record: &mut CaveatCounters,
+    /// Consumes `cost` on copies of the counter records of the presenting
+    /// token (`ucan_cid`, `caveats`) and of every ancestor in `ancestors`,
+    /// each against its own signed cap: `max_calls` one call,
+    /// `amount_max_cumulative` the cost, `rate_window` one entry (spec 07
+    /// §7.3.8 "Caveat counters": a cap bounds its token's subtree). `records`
+    /// is read, never written: the staged copies come back for the caller to
+    /// write back only when every layer admits, and a refusal at any level
+    /// stages nothing at any level. A chain with no counter-bearing cap
+    /// admits and stages nothing.
+    #[must_use]
+    pub fn consume_on<S: std::hash::BuildHasher>(
+        records: &std::collections::HashMap<String, CaveatCounters, S>,
+        ucan_cid: &str,
         caveats: &InvocationCaveats,
+        ancestors: &[crate::trust::caveat_counters::ChainCounterCap],
         cost: Amount,
         now_secs: u64,
-    ) -> Self {
-        let mut try_consume = |kind, amount, cap, window_secs| {
-            record
-                .try_consume(kind, amount, cap, window_secs, now_secs)
-                .map_err(|exhausted| exhausted.kind())
-        };
-        let consumed = (|| {
-            if let Some(cap) = caveats.max_calls {
-                try_consume(CaveatKind::MaxCalls, 1, cap, 0)?;
+    ) -> (Self, Vec<(String, CaveatCounters)>) {
+        if !caveats.has_counter_bearing_caveat() && ancestors.is_empty() {
+            return (Self(CounterState::Admit), Vec::new());
+        }
+        // The presenting token first, then each ancestor; the token's staged
+        // record names the ancestors so a release reaches the same set
+        // (`release_chain`).
+        let holders = std::iter::once((ucan_cid, caveats)).chain(
+            ancestors
+                .iter()
+                .map(|cap| (cap.ucan_cid.as_str(), &cap.caveats)),
+        );
+        let mut staged: Vec<(String, CaveatCounters)> = Vec::new();
+        for (cid, caps) in holders {
+            if staged.iter().any(|(staged_cid, _)| staged_cid == cid) {
+                continue;
             }
-            if let Some(cap) = caveats.amount_max_cumulative {
-                try_consume(CaveatKind::AmountCumulative, cost.value(), cap.value(), 0)?;
+            let mut record = records.get(cid).cloned().unwrap_or_default();
+            let consumed = (|| {
+                if let Some(cap) = caps.max_calls {
+                    record.try_consume(CaveatKind::MaxCalls, 1, cap, 0, now_secs)?;
+                }
+                if let Some(cap) = caps.amount_max_cumulative {
+                    record.try_consume(
+                        CaveatKind::AmountCumulative,
+                        cost.value(),
+                        cap.value(),
+                        0,
+                        now_secs,
+                    )?;
+                }
+                if let Some(window) = caps.rate_window {
+                    record.try_consume(
+                        CaveatKind::RateWindow,
+                        0,
+                        u64::from(window.max),
+                        window.window_secs,
+                        now_secs,
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(exhausted) = consumed {
+                return (Self(CounterState::Exhausted(exhausted)), Vec::new());
             }
-            if let Some(rate_window) = caveats.rate_window {
-                try_consume(
-                    CaveatKind::RateWindow,
-                    0,
-                    u64::from(rate_window.max),
-                    rate_window.window_secs,
-                )?;
+            if cid == ucan_cid {
+                record.chain_ancestors = ancestors.iter().map(|cap| cap.ucan_cid.clone()).collect();
             }
-            Ok(())
-        })();
-        Self(consumed.map_or_else(CounterState::Exhausted, |()| CounterState::Admit))
+            staged.push((cid.to_owned(), record));
+        }
+        (Self(CounterState::Admit), staged)
     }
 
     /// The streaming open reserves the counters (spec 06 §6.2.0.1, the
@@ -259,7 +292,17 @@ impl CounterVerdict {
     #[must_use]
     pub const fn exhausted(self) -> Option<CaveatKind> {
         match self.0 {
-            CounterState::Exhausted(kind) => Some(kind),
+            CounterState::Exhausted(exhausted) => Some(exhausted.kind()),
+            CounterState::Admit | CounterState::ReservedAtStreamOpen => None,
+        }
+    }
+
+    /// The counter that refused, with the value it would have reached and
+    /// its cap; `None` when the verdict admits.
+    #[must_use]
+    pub const fn exhaustion(self) -> Option<crate::trust::caveat_counters::CounterExhausted> {
+        match self.0 {
+            CounterState::Exhausted(exhausted) => Some(exhausted),
             CounterState::Admit | CounterState::ReservedAtStreamOpen => None,
         }
     }

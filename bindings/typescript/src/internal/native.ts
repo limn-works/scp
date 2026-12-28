@@ -43,6 +43,7 @@ import type {
   UcanToken,
 } from "../types";
 import { memberRoleFromBridge } from "../types";
+import { caveatsToNative, type InvocationCaveats } from "../ucan";
 import type {
   Bridge,
   BridgeChildContextProposal,
@@ -1127,6 +1128,7 @@ export function createNativeBridge(scp: SCP): Bridge {
       memberDid: string,
       capabilities: readonly string[],
       proofs?: readonly string[],
+      caveats?: InvocationCaveats,
     ): Promise<UcanToken> {
       const token = await (
         native.ucanMint as (
@@ -1134,8 +1136,9 @@ export function createNativeBridge(scp: SCP): Bridge {
           d: string,
           c: readonly string[],
           p: readonly string[] | null,
+          cv: object | null,
         ) => Promise<UcanToken>
-      )(handle, memberDid, capabilities, proofs ?? null);
+      )(handle, memberDid, capabilities, proofs ?? null, caveatsToNative(caveats) ?? null);
       return token;
     },
 
@@ -1157,6 +1160,7 @@ export function createNativeBridge(scp: SCP): Bridge {
       delegateeDid: string,
       parentToken: string,
       capabilities: readonly string[],
+      caveats?: InvocationCaveats,
     ): Promise<UcanToken> {
       return await (
         native.ucanDelegate as (
@@ -1165,8 +1169,16 @@ export function createNativeBridge(scp: SCP): Bridge {
           to: string,
           parent: string,
           caps: readonly string[],
+          cv: object | null,
         ) => Promise<UcanToken>
-      )(handle, delegatorDid, delegateeDid, parentToken, capabilities);
+      )(
+        handle,
+        delegatorDid,
+        delegateeDid,
+        parentToken,
+        capabilities,
+        caveatsToNative(caveats) ?? null,
+      );
     },
 
     // Trust Aggregation

@@ -160,10 +160,9 @@ pub async fn dispatch(
         OutletsCommand::ReserveStreamCaveatCounter {
             context_id,
             ucan_cid,
-            kind,
+            caveats,
+            ancestors,
             amount,
-            cap,
-            window_secs,
             now_secs,
             reply,
         } => {
@@ -171,12 +170,13 @@ pub async fn dispatch(
                 cell,
                 deps,
                 &context_id,
-                &ucan_cid,
-                kind,
-                amount,
-                cap,
-                window_secs,
-                now_secs,
+                StreamChainReservation {
+                    ucan_cid: &ucan_cid,
+                    caveats: &caveats,
+                    ancestors: &ancestors,
+                    amount,
+                    now_secs,
+                },
                 reply,
             )
             .await
@@ -645,52 +645,61 @@ async fn handle_reverse_stream_grant_escrow(
     outcome
 }
 
+/// One streaming open's chain reservation, as
+/// [`OutletsCommand::ReserveStreamCaveatCounter`] carries it.
+struct StreamChainReservation<'a> {
+    ucan_cid: &'a str,
+    caveats: &'a scp_protocol::trust::caveats::InvocationCaveats,
+    ancestors: &'a [scp_protocol::trust::caveat_counters::ChainCounterCap],
+    amount: u64,
+    now_secs: u64,
+}
+
 /// Handle [`OutletsCommand::ReserveStreamCaveatCounter`] — the off-mailbox
 /// streaming §7.3.8 value-caveat counter reservation.
 ///
-/// Mirrors the unary `consume_caveat_counters` gate for ONE counter kind, but
-/// split across the mailbox: the supervisor-side stream pump cannot take `&mut`
-/// to actor-owned Class-S state, so its per-kind
-/// [`CaveatCounters::try_consume`](scp_protocol::trust::caveat_counters::CaveatCounters::try_consume)
-/// runs here on the owned record keyed by `ucan_cid`.
+/// The unary reserve's counter verdict, split across the mailbox: the
+/// supervisor-side stream pump cannot take `&mut` to actor-owned Class-S
+/// state, so
+/// [`CounterVerdict::consume_on`](scp_protocol::context::outlets::guard::CounterVerdict::consume_on)
+/// runs here on the owned records of the token and of every capped ancestor
+/// (spec 07 §7.3.8 "Caveat counters").
 ///
-/// The admission check runs on a CLONE first, so a rejection mutates nothing
-/// and performs NO persist (mirroring the unary "reject before persist"
-/// semantics — and avoiding a spurious durable write on a rate-limited open).
-/// Only an ADMITTED consume writes the mutated record back under a fail-closed
+/// The admission check runs on copies first, so a rejection at any level
+/// mutates nothing at any level and performs NO persist (mirroring the unary
+/// "reject before persist" semantics — and avoiding a spurious durable write
+/// on a rate-limited open). Only an ADMITTED reservation writes the staged
+/// records back under a fail-closed
 /// [`commit_class_s_keep`](scp_runtime_core::context::actor::class_s::ClassSCell::commit_class_s_keep)
 /// (durable via the ADR-049 §9 snapshot). The structured
 /// [`CounterExhausted`](scp_protocol::trust::caveat_counters::CounterExhausted) is threaded through the
 /// reply's inner `Result` so the pump can map the precise §7.3.8 slug; the
 /// outer `Result` carries only persist / transport infrastructure failures.
-#[allow(clippy::too_many_arguments)]
 async fn handle_reserve_stream_caveat_counter(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: &str,
-    ucan_cid: &str,
-    kind: scp_protocol::trust::CaveatKind,
-    amount: u64,
-    cap: u64,
-    window_secs: u32,
-    now_secs: u64,
+    reservation: StreamChainReservation<'_>,
     reply: oneshot::Sender<
         Result<Result<(), scp_protocol::trust::caveat_counters::CounterExhausted>, ContextError>,
     >,
 ) -> Outcome<()> {
-    // Phase 1 — pure admission on a clone. `try_consume` leaves the record
-    // unchanged on exhaustion; consuming a clone means a rejection touches no
-    // owned state and triggers no persist.
-    let mut record = cell
-        .class_s()
-        .caveat_counters
-        .get(ucan_cid)
-        .cloned()
-        .unwrap_or_default();
-
-    if let Err(exhausted) = record.try_consume(kind, amount, cap, window_secs, now_secs) {
-        // Rejected: owned state untouched, nothing to persist.
+    // Phase 1 — pure admission on copies: a rejection touches no owned state
+    // and triggers no persist.
+    let (verdict, staged) = scp_protocol::context::outlets::guard::CounterVerdict::consume_on(
+        &cell.class_s().caveat_counters,
+        reservation.ucan_cid,
+        reservation.caveats,
+        reservation.ancestors,
+        scp_protocol::economy::types::Amount::new(reservation.amount),
+        reservation.now_secs,
+    );
+    if let Some(exhausted) = verdict.exhaustion() {
         let _ = reply.send(Ok(Err(exhausted)));
+        return Outcome::ok(());
+    }
+    if staged.is_empty() {
+        let _ = reply.send(Ok(Ok(())));
         return Outcome::ok(());
     }
 
@@ -699,12 +708,11 @@ async fn handle_reserve_stream_caveat_counter(
     // (KEEP-on-persist-failure) is the correct combinator: the reservation is
     // kept in memory even if the durable write fails, and the persist error is
     // surfaced to the caller.
-    let ucan_cid_owned = ucan_cid.to_owned();
     let commit_fut = cell.commit_class_s_keep(deps, context_id, move |mut view| {
-        view.rest_mut()
-            .class_s_mut()
-            .caveat_counters
-            .insert(ucan_cid_owned, record);
+        let counters = &mut view.rest_mut().class_s_mut().caveat_counters;
+        for (ucan_cid, record) in staged {
+            counters.insert(ucan_cid, record);
+        }
         Ok(())
     });
 
@@ -734,10 +742,9 @@ async fn handle_reserve_stream_caveat_counter(
 /// streaming §7.3.8 counter RELEASE.
 ///
 /// Returns the unspent portion of a stream's open-time reservation (SCP R4
-/// HIGH-1), or rolls back an earlier-kind increment when a later kind rejects
-/// the open. Runs [`CaveatCounters::release`](scp_protocol::trust::caveat_counters::CaveatCounters::release)
+/// HIGH-1). Runs [`release_chain`](scp_protocol::trust::caveat_counters::release_chain)
 /// — infallible / saturating at `0` — on the owned record keyed by `ucan_cid`
-/// under a fail-closed
+/// and every ancestor record its reservation charged, under a fail-closed
 /// [`commit_class_s_keep`](scp_runtime_core::context::actor::class_s::ClassSCell::commit_class_s_keep),
 /// so the returned capacity survives a coalesce-window crash the same way the
 /// original consume does. Release itself never rejects; the reply carries only
@@ -753,12 +760,12 @@ async fn handle_release_stream_caveat_counter(
 ) -> Outcome<()> {
     let ucan_cid_owned = ucan_cid.to_owned();
     let commit_fut = cell.commit_class_s_keep(deps, context_id, move |mut view| {
-        view.rest_mut()
-            .class_s_mut()
-            .caveat_counters
-            .entry(ucan_cid_owned)
-            .or_default()
-            .release(kind, amount);
+        scp_protocol::trust::caveat_counters::release_chain(
+            &mut view.rest_mut().class_s_mut().caveat_counters,
+            &ucan_cid_owned,
+            kind,
+            amount,
+        );
         Ok(())
     });
 

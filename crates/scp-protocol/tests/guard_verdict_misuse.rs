@@ -30,9 +30,11 @@ fn evaluator_verdicts_reach_the_guard() {
     ] {
         let target = DID(target.to_owned());
         let value = ValueVerdict::check(&caveats, &input, cost, None, Some(&target));
-        let counters = CounterVerdict::consume_on(
-            &mut scp_protocol::trust::caveat_counters::CaveatCounters::default(),
+        let (counters, _) = CounterVerdict::consume_on(
+            &std::collections::HashMap::new(),
+            "cid-guard-verdict",
             &caveats,
+            &[],
             cost,
             0,
         );

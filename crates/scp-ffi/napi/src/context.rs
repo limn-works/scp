@@ -6950,6 +6950,7 @@ mod tests {
                     holder_did.to_owned(),
                     vec!["messages:read".to_owned()],
                     None,
+                    None,
                 )
                 .await
                 .map(drop),
@@ -6963,6 +6964,7 @@ mod tests {
                     "did:dht:z6MkNapiWithheldDelegatee".to_owned(),
                     token.to_owned(),
                     vec![capability.to_owned()],
+                    None,
                 )
                 .await
                 .map(drop),
@@ -7046,6 +7048,7 @@ mod tests {
             &handle,
             holder_did.clone(),
             vec!["messages:write".to_owned()],
+            None,
             None,
         )
         .await
@@ -7208,6 +7211,7 @@ mod tests {
             "did:dht:z6MkNapiLiveCeilingMember".to_owned(),
             vec!["messages:write".to_owned()],
             None,
+            None,
         )
         .await
         else {
@@ -7225,6 +7229,7 @@ mod tests {
             &handle,
             "did:dht:z6MkNapiLiveCeilingMember".to_owned(),
             vec!["messages:read".to_owned()],
+            None,
             None,
         )
         .await
@@ -7286,6 +7291,7 @@ mod tests {
                 delegatee.clone(),
                 token.clone(),
                 vec![cap.clone()],
+                None,
             )
             .await;
             let validation = crate::ucan::ucan_validate_on(
@@ -7374,6 +7380,7 @@ mod tests {
             holder_did.clone(),
             vec!["outlet_call:*".to_owned()],
             None,
+            None,
         )
         .await
         .expect("outlet mint");
@@ -7449,6 +7456,7 @@ mod tests {
             delegatee.clone(),
             live.clone(),
             vec![f.cap.clone()],
+            None,
         )
         .await
         .expect("delegate")
@@ -7482,6 +7490,229 @@ mod tests {
         crate::ucan::ucan_validate_on(&f.bi, &f.handle, f.plain, f.plain_cap, f.holder_did, None)
             .await
             .expect("a messages:write token must validate");
+    }
+
+    /// A caveats object with every field absent.
+    #[cfg(feature = "testing")]
+    fn no_caveats() -> crate::ucan::NapiInvocationCaveats {
+        crate::ucan::NapiInvocationCaveats {
+            amount_max_per_call: None,
+            amount_max_cumulative: None,
+            valid_from: None,
+            valid_until: None,
+            hours_of_day: None,
+            days_of_week: None,
+            max_calls: None,
+            rate_window: None,
+            input_schema: None,
+            allowed_adapters: None,
+            allowed_target_dids: None,
+            origin_kind: None,
+        }
+    }
+
+    /// The `nb` the token's signed JWT payload carries.
+    #[cfg(feature = "testing")]
+    fn signed_nb(encoded: &str) -> Option<scp_core::trust::caveats::InvocationCaveats> {
+        scp_core::crypto::ucan::validate::parse_ucan(encoded)
+            .unwrap()
+            .payload
+            .nb
+    }
+
+    /// §7.3.8 "Caller-supplied caveats at mint": `ucan_mint_on` signs every
+    /// field of the caveats object into the root's `nb` unchanged, the
+    /// `bigint` fields across the whole `u64` range.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ucan_mint_signs_the_caveats_object_into_nb_unchanged() {
+        use napi::bindgen_prelude::BigInt;
+        use scp_core::trust::caveats::{
+            DaysOfWeekMask, HoursOfDayMask, InvocationCaveats, RateWindow,
+        };
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let f = nb_fixture(&scp).await;
+        let first = crate::ucan::NapiInvocationCaveats {
+            amount_max_per_call: Some(BigInt::from(100_u64)),
+            amount_max_cumulative: Some(BigInt::from(u64::MAX)),
+            valid_from: Some(BigInt::from(1_000_u64)),
+            valid_until: Some(BigInt::from(4_000_000_000_u64)),
+            hours_of_day: Some(0x00FF_FFFF),
+            days_of_week: Some(0x7F),
+            max_calls: Some(BigInt::from(50_u64)),
+            rate_window: Some(crate::ucan::NapiRateWindow {
+                max: 10,
+                window_secs: 60,
+            }),
+            origin_kind: Some(crate::outlets::NapiOutletKind::Action),
+            ..no_caveats()
+        };
+        let second = crate::ucan::NapiInvocationCaveats {
+            input_schema: Some(r#"{"type":"object","maxLength":64}"#.to_owned()),
+            allowed_adapters: Some(vec!["x402".to_owned()]),
+            allowed_target_dids: Some(vec![f.holder_did.clone()]),
+            ..no_caveats()
+        };
+        let expected = [
+            InvocationCaveats {
+                amount_max_per_call: Some(scp_core::economy::Amount::new(100)),
+                amount_max_cumulative: Some(scp_core::economy::Amount::new(u64::MAX)),
+                valid_from: Some(1_000),
+                valid_until: Some(4_000_000_000),
+                hours_of_day: HoursOfDayMask::from_bits(0x00FF_FFFF),
+                days_of_week: DaysOfWeekMask::from_bits(0x7F),
+                max_calls: Some(50),
+                rate_window: Some(RateWindow {
+                    max: 10,
+                    window_secs: 60,
+                }),
+                origin_kind: Some(scp_core::context::outlets::OutletKind::Action),
+                ..InvocationCaveats::empty()
+            },
+            InvocationCaveats {
+                input_schema: Some(serde_json::json!({ "type": "object", "maxLength": 64 })),
+                allowed_adapters: Some(vec!["x402".to_owned()]),
+                allowed_target_dids: Some(vec![scp_did::DID::from(f.holder_did.as_str())]),
+                ..InvocationCaveats::empty()
+            },
+        ];
+        for (caveats, expected) in [first, second].into_iter().zip(expected) {
+            let token = crate::ucan::ucan_mint_on(
+                &f.bi,
+                &f.handle,
+                f.holder_did.clone(),
+                vec!["outlet_call:*".to_owned()],
+                None,
+                Some(caveats),
+            )
+            .await
+            .expect("caveated mint");
+            assert_eq!(signed_nb(&token.encoded()), Some(expected));
+        }
+    }
+
+    /// §7.3.8 rule 2: `ucan_delegate_on` folds the overlay onto the parent's
+    /// set and refuses one that widens a parent bound.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ucan_delegate_narrows_the_parent_caveats_by_the_overlay() {
+        use napi::bindgen_prelude::BigInt;
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let f = nb_fixture(&scp).await;
+        let parent = crate::ucan::ucan_mint_on(
+            &f.bi,
+            &f.handle,
+            f.holder_did.clone(),
+            vec!["outlet_call:*".to_owned()],
+            None,
+            Some(crate::ucan::NapiInvocationCaveats {
+                max_calls: Some(BigInt::from(10_u64)),
+                ..no_caveats()
+            }),
+        )
+        .await
+        .expect("parent mint")
+        .encoded();
+        let delegatee = "did:dht:z6MkNapiCaveatDelegatee".to_owned();
+        let delegate = |max_calls: u64| {
+            crate::ucan::ucan_delegate_on(
+                &f.bi,
+                &f.handle,
+                f.holder_did.clone(),
+                delegatee.clone(),
+                parent.clone(),
+                vec![f.cap.clone()],
+                Some(crate::ucan::NapiInvocationCaveats {
+                    max_calls: Some(BigInt::from(max_calls)),
+                    ..no_caveats()
+                }),
+            )
+        };
+        let child = delegate(4).await.expect("narrowing delegation").encoded();
+        assert_eq!(
+            signed_nb(&child),
+            Some(scp_core::trust::caveats::InvocationCaveats {
+                max_calls: Some(4),
+                origin_kind: Some(scp_core::context::outlets::OutletKind::Action),
+                ..scp_core::trust::caveats::InvocationCaveats::empty()
+            })
+        );
+        let err = delegate(11)
+            .await
+            .map(drop)
+            .expect_err("max_calls 11 widens the parent's 10")
+            .to_string();
+        assert!(err.contains("caveat narrow violation"), "{err}");
+    }
+
+    /// §7.3.8 rules 3 and 4: a mask bit outside its width and too many
+    /// populated fields refuse with `SCP-OUTLET-6114`, a negative `bigint`
+    /// with `SCP-VALID-7005`, and caveats on a non-outlet token with
+    /// `SCP-PERM-3001`.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ucan_mint_refuses_caveats_it_cannot_sign_unchanged() {
+        use napi::bindgen_prelude::BigInt;
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let f = nb_fixture(&scp).await;
+        let one = || Some(BigInt::from(1_u64));
+        let cases = [
+            (
+                "outlet_call:*",
+                crate::ucan::NapiInvocationCaveats {
+                    days_of_week: Some(0x80),
+                    ..no_caveats()
+                },
+                scp_core::context::outlets::error_codes::CODE_AUTHORIZATION_ATTENUATION,
+            ),
+            (
+                "outlet_call:*",
+                crate::ucan::NapiInvocationCaveats {
+                    amount_max_per_call: one(),
+                    amount_max_cumulative: one(),
+                    valid_from: one(),
+                    valid_until: Some(BigInt::from(4_000_000_000_u64)),
+                    hours_of_day: Some(1),
+                    days_of_week: Some(1),
+                    max_calls: one(),
+                    allowed_adapters: Some(vec!["x402".to_owned()]),
+                    allowed_target_dids: Some(vec![f.holder_did.clone()]),
+                    ..no_caveats()
+                },
+                scp_core::context::outlets::error_codes::CODE_AUTHORIZATION_ATTENUATION,
+            ),
+            (
+                "outlet_call:*",
+                crate::ucan::NapiInvocationCaveats {
+                    max_calls: Some(BigInt::from(-1_i64)),
+                    ..no_caveats()
+                },
+                "SCP-VALID-7005",
+            ),
+            (
+                "messages:write",
+                crate::ucan::NapiInvocationCaveats {
+                    max_calls: one(),
+                    ..no_caveats()
+                },
+                "SCP-PERM-3001",
+            ),
+        ];
+        for (cap, caveats, code) in cases {
+            let err = crate::ucan::ucan_mint_on(
+                &f.bi,
+                &f.handle,
+                f.holder_did.clone(),
+                vec![cap.to_owned()],
+                None,
+                Some(caveats),
+            )
+            .await
+            .map(drop)
+            .expect_err("these caveats must refuse")
+            .to_string();
+            assert!(err.contains(code), "expected {code}: {err}");
+        }
     }
 
     /// `ucan_mint_on` signs with the custody this bridge holds for the
@@ -7542,6 +7773,7 @@ mod tests {
             &handle,
             holder_did.clone(),
             vec!["messages:write".to_owned()],
+            None,
             None,
         )
         .await
@@ -10189,6 +10421,7 @@ mod tests {
                     holder_did.clone(),
                     vec!["outlet_call:*".to_owned()],
                     None,
+                    None,
                 )
                 .await
                 .expect("the supervisor ceiling carries outlet_call:*")
@@ -10765,6 +10998,7 @@ mod tests {
                 &handle,
                 member.clone(),
                 vec!["messages:read".to_owned()],
+                None,
                 None,
             )
             .await

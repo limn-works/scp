@@ -627,7 +627,7 @@ pub(crate) async fn outlet_stream_open_on(
         stream_credit_stall_secs: 0,
         stream_cancel_ack_secs: 0,
         stream_ucan_recheck_secs: 0,
-        ucan_cid: ucan_cid.clone(),
+        ucan_cid,
         request_id,
         revocation_checker,
         economic_policy_snapshot: None,
@@ -636,7 +636,19 @@ pub(crate) async fn outlet_stream_open_on(
     // The §7.3.8 value-caveat binding drives the post-input hook + counter
     // reservation. `None` when the token narrows to nothing.
     let value_caveat_binding = if has_caveats {
-        Some(scp_core::context::outlets::InvocationCaveatBinding { caveats, ucan_cid })
+        Some(
+            scp_ffi_common::invocation_caveat_binding(
+                &invocation_ucan,
+                caveats,
+                proof_tokens.as_deref(),
+            )
+            .map_err(|e| {
+                napi::Error::from(ScpNapiError::Permission {
+                    message: format!("invocation UCAN chain for '{outlet_id}': {e}"),
+                    code: codes::PERM_3001.to_owned(),
+                })
+            })?,
+        )
     } else {
         None
     };

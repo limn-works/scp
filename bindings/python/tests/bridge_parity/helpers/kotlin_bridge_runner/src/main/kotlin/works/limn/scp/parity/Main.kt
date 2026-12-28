@@ -452,7 +452,7 @@ private suspend fun opUcanMint(args: JsonObject): JsonObject =
         val ceiling = ceilingFromArgs(args, listOf("messages:read", "messages:write"))
         val identity = scp.identityCreate("in_memory", null)
         val handle = scp.contextCreate(identity, buildContextParams(ceiling))
-        val token = scp.ucanMint(handle, memberDid, capabilities, null)
+        val token = scp.ucanMint(handle, memberDid, capabilities, null, null)
         buildJsonObject {
             put("issuer", JsonPrimitive(token.issuer()))
             put("audience", JsonPrimitive(token.audience()))
@@ -559,7 +559,7 @@ private suspend fun opUcanEvaluateStructured(args: JsonObject): JsonObject =
         val ceiling = ceilingFromArgs(args, listOf("messages:read", "messages:write"))
         val identity = scp.identityCreate("in_memory", null)
         val handle = scp.contextCreate(identity, buildContextParams(ceiling))
-        val token = scp.ucanMint(handle, memberDid, capabilities, null)
+        val token = scp.ucanMint(handle, memberDid, capabilities, null, null)
         val required = "scp:ctx:${handle.contextId()}/$requiredCap"
         val result = scp.ucanEvaluate(handle, token.encoded(), required, memberDid, null)
         buildJsonObject {

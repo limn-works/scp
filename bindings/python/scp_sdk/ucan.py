@@ -1,7 +1,8 @@
-"""UCAN token data type for the SCP Python SDK.
+"""UCAN token and invocation-caveat data types for the SCP Python SDK.
 
-Phase 4 PR 5 Agent B+C (#1549) reduced this module to the
-:class:`UcanToken` dataclass — every UCAN operation (mint, revoke,
+This module holds the :class:`UcanToken` dataclass and the
+:class:`InvocationCaveats` / :class:`RateWindow` dataclasses a mint or a
+delegation signs into a token's ``nb``. Every UCAN operation (mint, revoke,
 delegate, validate) now lives on :class:`scp_sdk.SCP` as
 :meth:`~scp_sdk.SCP.ucan_mint`, :meth:`~scp_sdk.SCP.ucan_revoke`,
 :meth:`~scp_sdk.SCP.ucan_delegate`, and
@@ -17,7 +18,96 @@ specification and ADR-048 for the façade consolidation rationale.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+from typing import Any
+
+from scp_sdk.outlets import OutletKind
+
+
+@dataclass(frozen=True)
+class RateWindow:
+    """A sliding-window rate cap (spec 07 §7.3.8 ``RateWindow``).
+
+    Attributes:
+        max: Maximum calls within the window.
+        window_secs: Sliding window length in seconds, in ``[1, 86400]``.
+    """
+
+    max: int
+    window_secs: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class InvocationCaveats:
+    """The invocation caveats a UCAN mint or delegation signs into ``nb``.
+
+    Spec 07 §7.3.8 ("Caller-supplied caveats at mint"): pass one to
+    :meth:`scp_sdk.SCP.ucan_mint` to sign it into a root token, or to
+    :meth:`scp_sdk.SCP.ucan_delegate` as the child's overlay, where each field
+    it sets replaces the parent's value and must narrow it and each field it
+    leaves ``None`` inherits the parent's value. Every field crosses the
+    bridge unchanged; the Rust core checks the mint limits and refuses a
+    violation with ``SCP-OUTLET-6114``.
+
+    Attributes:
+        amount_max_per_call: Per-invocation economic ceiling, in the smallest
+            currency unit.
+        amount_max_cumulative: Cumulative ceiling across invocations.
+        valid_from: Unix seconds before which the token is not valid.
+        valid_until: Unix seconds after which the token is not valid.
+        hours_of_day: 24-bit UTC-hour mask (bit 0 is 00:00 UTC).
+        days_of_week: 7-bit weekday mask (bit 0 is Sunday).
+        max_calls: Absolute invocation cap.
+        rate_window: Sliding-window rate cap.
+        input_schema: The JSON text of a JSON Schema narrowing the parent's
+            ``input_schema``.
+        allowed_adapters: Payment adapter identifiers the invocation may use.
+        allowed_target_dids: Peer DIDs a cross-context invocation may target.
+        origin_kind: The Query/Action amplification pin.
+    """
+
+    amount_max_per_call: int | None = None
+    amount_max_cumulative: int | None = None
+    valid_from: int | None = None
+    valid_until: int | None = None
+    hours_of_day: int | None = None
+    days_of_week: int | None = None
+    max_calls: int | None = None
+    rate_window: RateWindow | None = None
+    input_schema: str | None = None
+    allowed_adapters: list[str] | None = None
+    allowed_target_dids: list[str] | None = None
+    origin_kind: OutletKind | None = None
+
+    def _to_bridge(self) -> dict[str, Any]:
+        """Return the dict ``_scp_core.SCP.ucan_mint`` / ``ucan_delegate`` take.
+
+        Every set field is copied under its own name; ``rate_window`` becomes
+        a ``{"max", "window_secs"}`` dict and ``origin_kind`` its variant
+        name. A field left ``None`` is left out.
+        """
+        out: dict[str, Any] = {}
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if value is None:
+                continue
+            if isinstance(value, RateWindow):
+                value = {"max": value.max, "window_secs": value.window_secs}
+            elif isinstance(value, OutletKind):
+                value = value.value
+            elif isinstance(value, list):
+                value = list(value)
+            out[f.name] = value
+        return out
+
+
+def _caveats_to_bridge(caveats: InvocationCaveats | None) -> dict[str, Any] | None:
+    """Return the bridge dict for ``caveats``, refusing any other type."""
+    if caveats is None:
+        return None
+    if not isinstance(caveats, InvocationCaveats):
+        raise TypeError(f"caveats must be an InvocationCaveats, got {type(caveats).__name__}")
+    return caveats._to_bridge()
 
 
 @dataclass(frozen=True)
@@ -93,5 +183,7 @@ class UcanToken:
 
 
 __all__ = [
+    "InvocationCaveats",
+    "RateWindow",
     "UcanToken",
 ]

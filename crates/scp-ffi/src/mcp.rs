@@ -1109,14 +1109,15 @@ impl FfiBridgeProvider {
                 use scp_core::crypto::ucan::validate::CaveatResolver as _;
                 scp_core::crypto::ucan::validate::TokenNbCaveatResolver
                     .resolve_caveats(&token)
-                    .map(
-                        |caveats| scp_core::context::outlets::InvocationCaveatBinding {
+                    .map(|caveats| {
+                        scp_ffi_common::invocation_caveat_binding(
+                            &token,
                             caveats,
-                            ucan_cid: scp_core::crypto::ucan::revoke::compute_revocation_cid(
-                                &token.encoded,
-                            ),
-                        },
-                    )
+                            self.agent_proof_tokens.as_deref(),
+                        )
+                    })
+                    .transpose()
+                    .map_err(|e| format!("invocation UCAN chain for outlet '{outlet_name}': {e}"))?
             }
             // A missing token is refused before the Invoke check runs, with the
             // refusal the check gives for it; nothing is spent.
@@ -3869,6 +3870,7 @@ mod tests {
                 key_scope: None,
                 signing_key_id: None,
                 ceiling: None,
+                caveats: None,
             };
             crate::runtime()
                 .unwrap()

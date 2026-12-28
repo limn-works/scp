@@ -512,7 +512,14 @@ mod live {
         }
 
         let ucan = scp
-            .ucan_mint(py, &ctx, &invoker, vec!["outlet_call:*".to_owned()], None)
+            .ucan_mint(
+                py,
+                &ctx,
+                &invoker,
+                vec!["outlet_call:*".to_owned()],
+                None,
+                None,
+            )
             .unwrap();
 
         let input = PyDict::new(py);

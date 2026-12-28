@@ -42,7 +42,7 @@ pub enum CounterError {
 /// through this type-erased trait object. Boxing the concrete store as
 /// `Arc<dyn CaveatCounterApi>` removes the storage generic from the pump and
 /// manager call sites while preserving the CAS-style
-/// `check_and_increment` / `release` operations.
+/// `reserve_chain` / `release` operations.
 ///
 /// The concrete durable implementation (a `ProtocolRepository`-backed store)
 /// is supplied by the manager/FFI wiring; this crate defines only the seam so
@@ -50,24 +50,28 @@ pub enum CounterError {
 /// `Send + Sync` because invocation enforcement runs from async tasks shared
 /// across executors (napi, uniffi, etc.).
 pub trait CaveatCounterApi: Send + Sync {
-    /// Atomically checks the `(context_id, ucan_cid, kind)` counter against
-    /// `cap` (within `window_secs` for the rate window) and, on success,
-    /// increments it by `amount`. Returns
-    /// [`CounterError::Exhausted`] when the increment would breach the cap
-    /// and [`CounterError::Store`] on a persistence failure.
-    fn check_and_increment<'a>(
+    /// Atomically reserves one streaming open against the counter of the
+    /// invocation token (`ucan_cid`, `caveats`) and of every ancestor in
+    /// `ancestors`, each against its own signed cap: one call against
+    /// `max_calls`, `amount` against `amount_max_cumulative`, one entry
+    /// against `rate_window` (spec 07 §7.3.8 "Caveat counters"). A refusal at
+    /// any level consumes nothing at any level. Returns
+    /// [`CounterError::Exhausted`] for the first counter that would breach
+    /// its cap and [`CounterError::Store`] on a persistence failure.
+    fn reserve_chain<'a>(
         &'a self,
         context_id: &'a str,
         ucan_cid: &'a str,
-        kind: scp_protocol::trust::CaveatKind,
+        caveats: &'a scp_protocol::trust::caveats::InvocationCaveats,
+        ancestors: &'a [scp_protocol::trust::caveat_counters::ChainCounterCap],
         amount: u64,
-        cap: u64,
-        window_secs: u32,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CounterError>> + Send + 'a>>;
 
-    /// Returns the unspent portion of a stream's open-time reservation to the
-    /// counter at close-time settlement (SCP R4 HIGH-1). Decrements the
-    /// `(context_id, ucan_cid, kind)` counter by `amount`.
+    /// Returns the unspent portion of a stream's open-time reservation at
+    /// close-time settlement (SCP R4 HIGH-1). Decrements the
+    /// `(context_id, ucan_cid, kind)` counter and the counter of every
+    /// ancestor the reservation charged by `amount`
+    /// ([`scp_protocol::trust::caveat_counters::release_chain`]).
     fn release<'a>(
         &'a self,
         context_id: &'a str,

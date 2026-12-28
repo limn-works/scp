@@ -959,9 +959,15 @@ class SCP:
         delegatee_did: Any,
         parent_token: Any,
         capabilities: Any,
+        caveats: Any = ...,
     ) -> Any: ...
     def ucan_mint(
-        self, context_id: Any, member_did: Any, capabilities: Any, proofs: Any = ...
+        self,
+        context_id: Any,
+        member_did: Any,
+        capabilities: Any,
+        proofs: Any = ...,
+        caveats: Any = ...,
     ) -> Any: ...
     def ucan_revoke(self, context_id: Any, token: Any, revoker_did: Any) -> Any: ...
     def ucan_validate(
