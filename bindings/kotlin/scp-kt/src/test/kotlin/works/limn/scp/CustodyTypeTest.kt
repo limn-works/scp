@@ -68,7 +68,7 @@ class CustodyTypeTest {
     fun tearDown() {
         if (!this::scp.isInitialized) return
         // The stub-backed bridge only satisfies the shutdown signature; shutdown
-        // reaches the real cdylib through `inner` (IdentityAgentKeyRealFfiTest
+        // reaches the real cdylib through `inner` (IdentityMigrateRealFfiTest
         // explains the same teardown).
         val bridge =
             CoroutineBridge(
@@ -123,8 +123,7 @@ class CustodyTypeTest {
 
     /**
      * Strings outside the vocabulary, including the retired `platform`,
-     * `software`, `file` and `callback`, are `SCP-VALID-7005` on both entry
-     * points.
+     * `software`, `file` and `callback`, are `SCP-VALID-7005`.
      */
     @Test
     fun `strings outside the vocabulary are VALID-7005`() {
@@ -132,15 +131,13 @@ class CustodyTypeTest {
             for (custody in listOf("platform", "software", "file", "callback", "EncryptedFile")) {
                 val create = errorCode { scp.inner.identityCreate(custody = custody, testingSeed = null) }
                 assertEquals("SCP-VALID-7005", create, "identityCreate($custody)")
-                val agent = errorCode { scp.inner.identityCreateWithAgentKey(custody = custody) }
-                assertEquals("SCP-VALID-7005", agent, "identityCreateWithAgentKey($custody)")
             }
         }
     }
 
     /**
-     * OS_KEYSTORE needs a `KeyCustodyProvider`, which neither method takes, so
-     * both answer it with `SCP-IDENT-1003` naming the method that does.
+     * OS_KEYSTORE needs a `KeyCustodyProvider`, which [SCP.identityCreate] does
+     * not take, so it answers with `SCP-IDENT-1003` naming the method that does.
      */
     @Test
     fun `OS_KEYSTORE without a provider is IDENT-1003`() {
@@ -150,10 +147,6 @@ class CustodyTypeTest {
             }
         assertEquals("SCP-IDENT-1003", rejection.code)
         assertTrue(rejection.msg.contains("identity_create_with_custody"), rejection.msg)
-        runBlocking {
-            val agent = errorCode { scp.identityCreateWithAgentKey(custody = CustodyType.OS_KEYSTORE) }
-            assertEquals("SCP-IDENT-1003", agent)
-        }
     }
 
     /**
@@ -174,17 +167,15 @@ class CustodyTypeTest {
 
     /**
      * The test-harness helpers reach the in-memory key store with the raw
-     * `in_memory` string through both identity-create methods on the testing
-     * build, and the handle reports that string.
+     * `in_memory` string on the testing build, and the handle reports that
+     * string.
      */
     @Test
-    fun `the harness reaches in_memory through both methods`() {
+    fun `the harness reaches in_memory`() {
         runBlocking {
             val identity = scp.identityCreateInMemory()
             assertEquals(IN_MEMORY_CUSTODY, identity.custodyType())
             assertFalse(identity.verifyingKey().isNullOrEmpty(), "in_memory holds no key")
-            val agent = scp.identityCreateWithAgentKeyInMemory()
-            assertEquals(IN_MEMORY_CUSTODY, agent.custodyType())
         }
     }
 
@@ -205,7 +196,7 @@ class CustodyTypeTest {
 
     /**
      * ENCRYPTED_FILE opens `$HOME/.scp/keys.bin` under `SCP_KEY_PASSPHRASE`
-     * through both methods, and the handle reports the request value. A missing
+     * and the handle reports the request value. A missing
      * passphrase is `SCP-VALID-7001`, and a key file sealed under another
      * passphrase is `SCP-IDENT-1008`. The variables are restored before the test
      * returns.
@@ -215,7 +206,6 @@ class CustodyTypeTest {
         @TempDir base: File,
     ) {
         val createHome = File(base, "create")
-        val agentHome = File(base, "agent")
         withKeyFileEnvironment(createHome, "kotlin-encrypted-file-passphrase") {
             runBlocking {
                 val identity = scp.identityCreate(custody = CustodyType.ENCRYPTED_FILE)
@@ -224,18 +214,12 @@ class CustodyTypeTest {
                 val keyFile = File(createHome, ".scp/keys.bin")
                 assertTrue(keyFile.isFile, keyFile.path)
 
-                libc.setenv("HOME", agentHome.absolutePath, 1)
-                val agent = scp.identityCreateWithAgentKey(custody = CustodyType.ENCRYPTED_FILE)
-                assertEquals("encrypted_file", agent.custodyType())
-
-                libc.setenv("HOME", createHome.absolutePath, 1)
                 libc.setenv("SCP_KEY_PASSPHRASE", "another-passphrase", 1)
                 val wrongPassphrase = errorCode { scp.identityCreate(custody = CustodyType.ENCRYPTED_FILE) }
                 assertEquals("SCP-IDENT-1008", wrongPassphrase)
 
                 libc.unsetenv("SCP_KEY_PASSPHRASE")
-                val noPassphrase =
-                    errorCode { scp.identityCreateWithAgentKey(custody = CustodyType.ENCRYPTED_FILE) }
+                val noPassphrase = errorCode { scp.identityCreate(custody = CustodyType.ENCRYPTED_FILE) }
                 assertEquals("SCP-VALID-7001", noPassphrase)
             }
         }

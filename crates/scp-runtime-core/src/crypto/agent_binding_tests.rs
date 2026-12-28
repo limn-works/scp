@@ -1,9 +1,7 @@
-//! Negative tests for ADR-039 agent binding.
-//!
-//! Tests the one-`#agent`-VM DID document constraint (SCP-AB-008), UCAN
-//! self-delegation and key-scope semantics (SCP-AB-012, SCP-AB-013), and
-//! governance one-vote-per-DID enforcement. The §9.11
-//! key-continuity fingerprint has no agent key; its tests live in
+//! Negative tests for UCAN self-delegation semantics (SCP-AB-012), root
+//! issuance by a separate identity, and governance one-vote-per-DID
+//! enforcement. ADR-063 leaves an identity no agent key. The §9.11
+//! key-continuity fingerprint tests live in
 //! `scp_protocol::crypto::key_continuity`.
 
 #[cfg(test)]
@@ -19,7 +17,6 @@ mod tests {
     use scp_protocol::context::governance::GovernanceEngineRawKey as _;
     use std::collections::HashSet;
 
-    use scp_did::{DidDocument, VerificationMethod};
     use scp_platform::testing::InMemoryKeyCustody;
     use scp_platform::traits::{KeyCustody, KeyType};
 
@@ -49,88 +46,10 @@ mod tests {
         (custody, handle, did, pk_bytes)
     }
 
-    /// Creates a `DidDocument` with identity + active keys and optionally an agent key.
-    fn make_did_document(
-        did: &str,
-        identity_pk: &[u8; 32],
-        active_pk: &[u8; 32],
-        agent_pk: Option<&[u8; 32]>,
-    ) -> DidDocument {
-        let mut doc = DidDocument::new(did, identity_pk, active_pk, &[0u8; 32]);
-        if let Some(apk) = agent_pk {
-            let agent_vm = VerificationMethod {
-                id: format!("{did}#agent"),
-                method_type: "Ed25519VerificationKey2020".to_owned(),
-                controller: did.to_owned(),
-                public_key_multibase: format!("z{}", bs58::encode(apk).into_string()),
-            };
-            doc.verification_method.push(agent_vm);
-        }
-        doc
-    }
-
-    // -----------------------------------------------------------------------
-    // Test 1: Agent uses key_scope UCAN with wrong key
-    //
-    // Per ADR-039, a UCAN with `fct.scp_key_scope: "#agent"` must be signed
-    // by the `#agent` key, not the `#active` key. This test mints a UCAN
-    // with key_scope "#agent" in its `fct` but signs it with the `#active`
-    // key. The validation pipeline (step 5b) should reject this.
-    //
-    // Step 5b (key scope verification) is implemented in validate.rs via
-    // `validate_key_scope()`. This test verifies UCAN construction with
-    // key_scope and kid header fields set correctly.
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn agent_key_scope_ucan_signed_with_active_key_is_detectable() {
-        // Create a human identity (this signs with #active).
-        let (custody, active_key, did, _pk) = setup_identity().await;
-
-        // Create a separate agent key (which SHOULD sign the scoped UCAN).
-        let agent_handle = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
-        let _agent_pk = custody.public_key(&agent_handle).await.unwrap();
-
-        // Mint a UCAN with key_scope: "#agent" in fct, but sign with #active key.
-        let caps = vec!["messages:write".to_owned()];
-        let params = MintParams {
-            issuer_did: &did,
-            issuer_key: &active_key, // WRONG: should be agent_handle
-            audience_did: &did,      // Self-delegation
-            context_id: "ctx-test",
-            capabilities: &caps,
-            lifetime_secs: 3600,
-            not_before: None,
-            proofs: vec![],
-            facts: Some(serde_json::json!({
-                "scp_key_scope": "#agent"
-            })),
-            key_scope: Some("#agent".to_owned()),
-            signing_key_id: None, // Deliberately not setting — tests key_scope mismatch
-            ceiling: None,
-            caveats: None,
-        };
-
-        let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
-            .await
-            .unwrap();
-
-        // The token was minted successfully (step 5b is enforced at validation
-        // time, not mint time). Verify the facts contain the key_scope claim.
-        let fct = token.payload.fct.as_ref().unwrap();
-        assert_eq!(fct["scp_key_scope"], "#agent");
-
-        // Verify it's a self-delegation (iss == aud).
-        assert_eq!(token.payload.iss, token.payload.aud);
-
-        // Verify the kid header is set from key_scope.
-        assert_eq!(token.header.kid.as_deref(), Some("#agent"));
-    }
-
     // -----------------------------------------------------------------------
     // Test 2: Self-delegation without key_scope
     //
-    // Per ADR-039, self-delegation (iss == aud) is ONLY valid when the
+    // Self-delegation (iss == aud) is ONLY valid when the
     // token's `fct` contains `scp_key_scope`. Without it, iss == aud is
     // ambiguous and should be rejected by step 5.
     //
@@ -179,10 +98,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // Test 3: Agent mints root UCAN (not sub-delegated)
     //
-    // Per ADR-039 step 4: "Agent keys (#agent) cannot issue root UCANs —
-    // root UCAN issuance requires #active (the human signing key)."
-    //
-    // However, structurally a root UCAN is just one with empty `prf`.
+    // A root UCAN is one with empty `prf`.
     // The enforcement is at validation step 4 (root issuer must be context
     // creator) and step 5b (signing key must match declared scope). This
     // test verifies that an agent key CAN mint a token (it's just bytes)
@@ -262,62 +178,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Test 4: DID document with two #agent VMs
-    //
-    // Per spec §4.2: "The human's DID document contains at most one #agent
-    // verification method." Adding a second agent key should be rejected.
-    //
-    // The `DidDocument::validate_agent_keys()` method enforces this constraint.
-    // This test validates the constraint by both direct structural inspection
-    // and calling `validate_agent_keys()`.
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn did_document_with_two_agent_vms_violates_constraint() {
-        let did = "did:dht:z6MkTestDualAgent";
-        let identity_pk = [1u8; 32];
-        let active_pk = [2u8; 32];
-        let agent_pk_1 = [3u8; 32];
-        let agent_pk_2 = [4u8; 32];
-
-        let mut doc = make_did_document(did, &identity_pk, &active_pk, Some(&agent_pk_1));
-
-        // Manually add a second #agent VM (this should violate the constraint).
-        let second_agent_vm = VerificationMethod {
-            id: format!("{did}#agent"),
-            method_type: "Ed25519VerificationKey2020".to_owned(),
-            controller: did.to_owned(),
-            public_key_multibase: format!("z{}", bs58::encode(&agent_pk_2).into_string()),
-        };
-        doc.verification_method.push(second_agent_vm);
-
-        // Count #agent VMs. The invariant requires at most 1.
-        let agent_vm_count = doc
-            .verification_method
-            .iter()
-            .filter(|vm| vm.id.ends_with("#agent"))
-            .count();
-
-        assert_eq!(
-            agent_vm_count, 2,
-            "test setup: should have 2 agent VMs to violate constraint"
-        );
-
-        // validate_agent_keys() enforces the at-most-one constraint.
-        assert!(
-            doc.validate_agent_keys().is_err(),
-            "DID document with multiple #agent VMs must be rejected by validate_agent_keys()"
-        );
-    }
-
-    // -----------------------------------------------------------------------
     // Test 5: One DID casts two governance votes
     //
-    // The governance module uses DID-based vote deduplication. In the
-    // shared-DID model (ADR-039), a human and their agent share the same
-    // DID. This means the governance `has_voted` check naturally prevents
-    // a DID from voting twice, regardless of whether the vote comes from
-    // the human (#active key) or the agent (#agent key).
+    // The governance module uses DID-based vote deduplication, so the
+    // `has_voted` check prevents a DID from voting twice whatever key signs.
     //
     // This test exercises the existing MajorityVoteEngine to confirm that
     // a second vote from the same DID is rejected with AlreadyVoted.
@@ -334,9 +198,6 @@ mod tests {
         let admin_did = DID::from("did:dht:z6MkAdmin");
         let voter_did = DID::from("did:dht:z6MkVoter");
         let third_did = DID::from("did:dht:z6MkThird");
-
-        // The voter's DID is shared between human and agent (ADR-039).
-        // Both the human (#active) and agent (#agent) would present the same DID.
 
         let eligible_voters = vec![admin_did.clone(), voter_did.clone(), third_did.clone()];
 
@@ -407,9 +268,8 @@ mod tests {
             .approve(&proposal_id, &voter_did, &ctx, &signing_key)
             .unwrap();
 
-        // Second vote: same DID votes again (this would be the "agent" side).
-        // Even though the agent has a different signing key (#agent), it
-        // presents the same DID. The governance engine should reject this.
+        // Second vote: same DID votes again under a different signing key.
+        // The governance engine should reject this.
         let agent_signing_key = ed25519_dalek::SigningKey::from_bytes(&[0xCC; 32]);
         let result = engine.approve(&proposal_id, &voter_did, &ctx, &agent_signing_key);
 

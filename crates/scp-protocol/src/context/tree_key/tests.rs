@@ -229,24 +229,6 @@ fn tree_key_rejects_signer_mismatch() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn tree_key_rejects_agent_key_id() -> TestResult {
-    let x = Signer::x()?;
-    let maps = one(7, x.entry(LeafStatus::Current))?;
-    assert_eq!(
-        verify_in_group(
-            &maps,
-            AT,
-            &x.name(),
-            SigningKeyId::Agent,
-            &DIGEST,
-            &x.sign(&DIGEST)?
-        ),
-        Err(TreeKeyError::NotActive)
-    );
-    Ok(())
-}
-
 /// A signature by another key, a signature over another digest, and an
 /// entry whose `active_key` is not a point.
 #[test]

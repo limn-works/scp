@@ -74,9 +74,8 @@ object Capability {
 }
 
 /**
- * The custody choice a caller passes to [SCP.identityCreate],
- * [SCP.identityCreateWithAgentKey], [works.limn.scp.bridge.IdentityBridge.create],
- * and [IdentityAdvancedBridge.createWithAgentKey]: the custody request
+ * The custody choice a caller passes to [SCP.identityCreate] and
+ * [works.limn.scp.bridge.IdentityBridge.create]: the custody request
  * vocabulary of spec section 3.2.2.
  *
  * None of those methods gives the parameter a default: which key store holds a
@@ -129,8 +128,8 @@ enum class CustodyType(val rawValue: String) {
      * The host operating system's key store, reached only through a
      * `KeyCustodyProvider`.
      *
-     * [SCP.identityCreate] and [SCP.identityCreateWithAgentKey] take no
-     * provider, so they answer this entry with `SCP-IDENT-1003`; pass the
+     * [SCP.identityCreate] takes no
+     * provider, so it answers this entry with `SCP-IDENT-1003`; pass the
      * provider to [SCP.identityCreateWithCustody]. The value promises that the
      * keys sit in the host's store and that every use of them goes through the
      * provider. It promises no hardware backing.

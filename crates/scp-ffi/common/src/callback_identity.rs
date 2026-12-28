@@ -247,13 +247,9 @@ where
     let Err(cause) = written else {
         return Ok(());
     };
-    let minted = [
-        identity.agent_signing_key,
-        Some(identity.active_signing_key),
-        Some(identity.identity_key),
-    ];
+    let minted = [identity.active_signing_key, identity.identity_key];
     let mut orphaned = Vec::new();
-    for key in minted.into_iter().flatten() {
+    for key in minted {
         match custody.destroy_key(&key).await {
             Ok(()) | Err(PlatformError::KeyNotFound) => {}
             Err(e) => orphaned.push((key, e)),
@@ -272,8 +268,8 @@ where
 /// Rewrites the callback custody identity entry after an operation changed
 /// the identity's key handles or document (spec §17.3).
 ///
-/// The operations are rotation of the active or agent key, an agent key's
-/// addition or removal, a device attestation, and a migration. The entry keeps `namespace` and takes `identity`
+/// The operations are rotation of the active key, a device attestation, and a
+/// migration. The entry keeps `namespace` and takes `identity`
 /// and `document`, under `identity`'s DID; when the operation moved the
 /// identity to a new DID, the entry under the DID `update` holds is removed
 /// after the new one is written, so a load of the retired DID finds no entry.

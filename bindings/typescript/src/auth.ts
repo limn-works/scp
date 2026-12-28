@@ -35,7 +35,7 @@ export interface ScpIdResponse {
   readonly protocol: string;
   /** The signer's DID (e.g. `"did:dht:z6Mk..."`). */
   readonly did: string;
-  /** Which verification method signed: `"#active"` or `"#agent"`. */
+  /** Which verification method signed: `"#active"`. */
   readonly signing_key_id: string;
   /** Echo of the challenge nonce (hex-encoded string). */
   readonly nonce: string;

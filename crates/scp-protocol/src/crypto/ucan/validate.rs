@@ -14,7 +14,7 @@
 //!    5a. **Self-delegation** — Reject `iss == aud` unless `scp_key_scope` present (ADR-039).
 //!    5b. **Key scope** — If `fct.scp_key_scope` present, verify signing key matches scope (ADR-039).
 //! 6. **Capability match** — Verify `att` includes required capability.
-//!    6b. **Category A enforcement** — If `kid` is `#agent`, reject Category A capabilities (ADR-039).
+//!    6b. **Key ID** — Reject a `kid` that names no verification method SCP defines.
 //! 7. **Attenuation** — Verify delegations narrow or preserve.
 //! 8. **Ceiling** — Verify every granted capability is within context ceiling.
 //! 9. **Nonce** — Validate format, freshness, uniqueness.
@@ -35,7 +35,6 @@ use scp_did::SigningKeyId;
 use super::capability::{CapabilityUri, check_capability_match, verify_ceiling_compliance};
 use super::revoke::compute_revocation_cid;
 use super::{UcanError, UcanHeader, UcanPayload, UcanToken};
-use crate::trust::category_a::{ActionCategory, classify_action};
 
 /// Maximum token lifetime: 24 hours in seconds (spec section 9.5).
 const MAX_EXPIRY_SECS: u64 = 24 * 60 * 60;
@@ -65,10 +64,11 @@ const MAX_CHAIN_DEPTH: usize = 32;
 /// can be a simple in-memory map. For production, this resolves DIDs via the
 /// DHT or a local cache.
 ///
-/// The `resolve_public_key_by_kid` method supports ADR-039's shared-DID model
-/// where a single DID has multiple verification methods (`#active`, `#agent`).
-/// When a UCAN header includes a `kid` field, the validator uses this method
-/// to resolve the specific verification method's public key.
+/// The `resolve_public_key_by_kid` method resolves the verification method a
+/// typed [`SigningKeyId`] names. The validator parses every token's `kid` into
+/// a [`SigningKeyId`] before it calls this method, so no resolver is handed a
+/// fragment such as `#0` or `#retired-N` (`09-security-model.md` §9.5, UCAN
+/// signing: "A verifier refuses ... every other `kid`").
 pub trait DidResolver {
     /// Resolves a DID to its Ed25519 public key (32 bytes).
     ///
@@ -79,30 +79,22 @@ pub trait DidResolver {
     /// Returns [`UcanError::MalformedToken`] if the DID cannot be resolved.
     fn resolve_public_key(&self, did: &str) -> Result<[u8; 32], UcanError>;
 
-    /// Resolves a specific verification method on a DID document by `kid`
-    /// (Key ID) fragment identifier (ADR-039, SCP-AB-013).
+    /// Resolves the verification method `kid` names on `did`'s document.
     ///
-    /// The `kid` is a verification method fragment identifier such as
-    /// `"#active"` or `"#agent"`. Implementations should look up the
-    /// verification method matching this fragment on the DID document and
-    /// return its Ed25519 public key bytes.
-    ///
-    /// The default implementation falls back to [`DidResolver::resolve_public_key`] when
-    /// `kid` is `"#active"` (the default key), making this backward-compatible
-    /// with existing implementations that only support single-key DIDs.
+    /// The default implementation resolves [`SigningKeyId::Active`] through
+    /// [`DidResolver::resolve_public_key`].
     ///
     /// # Errors
     ///
     /// Returns [`UcanError::MalformedToken`] if the DID or verification
     /// method cannot be resolved.
-    fn resolve_public_key_by_kid(&self, did: &str, kid: &str) -> Result<[u8; 32], UcanError> {
-        if kid == "#active" {
-            self.resolve_public_key(did)
-        } else {
-            Err(UcanError::MalformedToken(format!(
-                "verification method '{kid}' not found on DID '{did}' \
-                 (default resolver only supports #active)"
-            )))
+    fn resolve_public_key_by_kid(
+        &self,
+        did: &str,
+        kid: SigningKeyId,
+    ) -> Result<[u8; 32], UcanError> {
+        match kid {
+            SigningKeyId::Active => self.resolve_public_key(did),
         }
     }
 }
@@ -201,7 +193,7 @@ pub struct InMemoryDidResolver {
     /// Map of DID string to 32-byte Ed25519 public key (default / `#active`).
     pub keys: std::collections::HashMap<String, [u8; 32]>,
     /// Map of `(DID, kid)` to 32-byte Ed25519 public key for specific
-    /// verification methods (e.g., `#agent`). Used by
+    /// verification methods. Used by
     /// [`DidResolver::resolve_public_key_by_kid`] when `kid` is not `#active`.
     pub kid_keys: std::collections::HashMap<(String, String), [u8; 32]>,
 }
@@ -227,18 +219,21 @@ impl DidResolver for InMemoryDidResolver {
             .ok_or_else(|| UcanError::MalformedToken(format!("DID not found: {did}")))
     }
 
-    fn resolve_public_key_by_kid(&self, did: &str, kid: &str) -> Result<[u8; 32], UcanError> {
+    fn resolve_public_key_by_kid(
+        &self,
+        did: &str,
+        kid: SigningKeyId,
+    ) -> Result<[u8; 32], UcanError> {
         // First check kid_keys for an explicit entry.
-        if let Some(pk) = self.kid_keys.get(&(did.to_owned(), kid.to_owned())) {
+        if let Some(pk) = self
+            .kid_keys
+            .get(&(did.to_owned(), kid.as_fragment().to_owned()))
+        {
             return Ok(*pk);
         }
-        // Fall back: if kid is #active, use the default key.
-        if kid == "#active" {
-            return self.resolve_public_key(did);
+        match kid {
+            SigningKeyId::Active => self.resolve_public_key(did),
         }
-        Err(UcanError::MalformedToken(format!(
-            "verification method '{kid}' not found on DID '{did}'"
-        )))
     }
 }
 
@@ -882,11 +877,6 @@ where
     let granted_caps = parse_granted_caps(token)?;
     check_capability_match(&granted_caps, required_capability)?;
 
-    // Step 6b: Category A enforcement (ADR-039 Enforcement Stack layer 3).
-    // If the token is signed by #agent, reject any Category A capabilities
-    // (DID document modifications, pre-rotation, identity migration).
-    enforce_ucan_category_a(token, &granted_caps)?;
-
     // Step 7 + 7b: Attenuation (capability subset + §7.3.8 caveat narrow) is
     // now enforced at EVERY edge inside the Step 3 chain walk
     // (`verify_delegation_chain` -> `verify_chain_recursive` ->
@@ -1039,7 +1029,7 @@ pub struct CapabilityValidation {
     /// set parsed into capability URIs.
     pub tokens_valid: bool,
     /// Steps 2-7: signature, delegation chain, root issuer, audience, key
-    /// scope, capability grant-match, Category-A enforcement, and attenuation
+    /// scope, capability grant-match, key-ID check, and attenuation
     /// all passed. The capability grant-match (step 6) only runs when
     /// `evaluate_ucan` is called with a challenge capability (`Some`); in
     /// intrinsic-validity mode (`None`) it is skipped, so this field reflects
@@ -1091,7 +1081,7 @@ impl CapabilityValidation {
 /// # Relationship to [`validate_ucan`]
 ///
 /// - It calls the EXACT same sub-checks as [`validate_ucan`] (signature,
-///   delegation chain, issuer/audience, key scope, grant-match, Category-A,
+///   delegation chain, issuer/audience, key scope, grant-match, key ID,
 ///   attenuation, all-attestation ceiling, revocation, expiry). No validation
 ///   logic is duplicated.
 /// - The nonce step uses [`NonceTracker::check_replay`] (read-only). It NEVER
@@ -1161,7 +1151,7 @@ where
     result.tokens_valid = true;
 
     // Steps 2-7: signature, delegation chain + root issuer, audience, key
-    // scope, grant-match, Category-A, attenuation. Any failure stops here.
+    // scope, grant-match, key ID, attenuation. Any failure stops here.
     let sigs_ok = (|| -> Result<(), UcanError> {
         // Step 2: signature.
         verify_signature(token, ctx.did_resolver)?;
@@ -1199,9 +1189,6 @@ where
         if let Some(required) = required_capability {
             check_capability_match(&granted_caps, required)?;
         }
-
-        // Step 6b: Category-A enforcement.
-        enforce_ucan_category_a(token, &granted_caps)?;
 
         // Step 7 + 7b: attenuation (capability subset + §7.3.8 caveat narrow)
         // is enforced at EVERY edge inside the Step 3 chain walk above, so the
@@ -1360,8 +1347,8 @@ pub(super) fn validate_key_scope(token: &UcanToken) -> Result<(), UcanError> {
         let actual_kid = token.header.kid.as_deref().unwrap_or("#active");
         if actual_kid != scope {
             return Err(UcanError::KeyScopeMismatch {
-                expected_scope: scope.clone(),
-                actual_kid: actual_kid.to_owned(),
+                expected_scope: bounded_for_error(scope),
+                actual_kid: bounded_for_error(actual_kid),
             });
         }
     }
@@ -1369,55 +1356,37 @@ pub(super) fn validate_key_scope(token: &UcanToken) -> Result<(), UcanError> {
     Ok(())
 }
 
-/// Step 6b: Enforces Category A restrictions on a UCAN token (ADR-039
-/// Enforcement Stack layer 3).
+/// Parses a token's `kid` header into the closed [`SigningKeyId`] set.
 ///
-/// If the token is signed by `#agent` (indicated by the `kid` header field)
-/// and any granted capability is a Category A action, the token is rejected
-/// with [`UcanError::CategoryAViolation`].
-///
-/// This is a network-level enforcement point: non-conformant SDKs can produce
-/// these signatures but they cannot propagate through the network.
-///
-/// # Arguments
-///
-/// * `token` - The parsed UCAN token (reads `kid` from the header).
-/// * `granted_caps` - The parsed capability URIs from the token's attestations.
+/// `kid` defaults to `#active` when absent. A verifier refuses every `kid`
+/// other than `#active` (`09-security-model.md` §9.5, UCAN signing), so
+/// `#0`, `#retired-N` and any other fragment are refused here, before any
+/// key lookup. [`verify_signature`] calls this for the presented token and
+/// for every parent the chain walk verifies.
 ///
 /// # Errors
 ///
-/// Returns [`UcanError::CategoryAViolation`] if any capability is Category A
-/// and the signing key is `#agent`.
-fn enforce_ucan_category_a(
-    token: &UcanToken,
-    granted_caps: &[CapabilityUri],
-) -> Result<(), UcanError> {
-    let kid_str = token.header.kid.as_deref().unwrap_or("#active");
-
-    // Parse kid to SigningKeyId via the canonical fragment decoder. Only
-    // #active and #agent are valid UCAN signing keys; `from_fragment` returns
-    // `None` for anything else, which we reject fail-closed (identical behavior
-    // to the prior hand-rolled match).
-    let Some(signing_key_id) = SigningKeyId::from_fragment(kid_str) else {
-        return Err(UcanError::MalformedToken(format!(
-            "unrecognized signing key ID (kid): {kid_str}"
-        )));
+/// Returns [`UcanError::MalformedToken`] if the `kid` names no
+/// [`SigningKeyId`]; the error prints the `kid` escaped and truncated.
+pub(super) fn parse_kid(token: &UcanToken) -> Result<SigningKeyId, UcanError> {
+    let Some(kid) = token.header.kid.as_deref() else {
+        return Ok(SigningKeyId::Active);
     };
+    SigningKeyId::from_fragment(kid).ok_or_else(|| {
+        UcanError::MalformedToken(format!(
+            "unrecognized signing key ID (kid): {:?}",
+            bounded_for_error(kid)
+        ))
+    })
+}
 
-    if signing_key_id != SigningKeyId::Agent {
-        return Ok(());
-    }
+/// The most characters of a peer-supplied key ID an error carries.
+const KID_ERROR_CHARS: usize = 64;
 
-    for cap in granted_caps {
-        if classify_action(cap.resource()) == ActionCategory::CategoryA {
-            return Err(UcanError::CategoryAViolation {
-                action: cap.capability_name(),
-                kid: kid_str.to_owned(),
-            });
-        }
-    }
-
-    Ok(())
+/// Truncates a peer-supplied key ID or key scope to [`KID_ERROR_CHARS`]
+/// characters for an error; the error's message prints it escaped.
+fn bounded_for_error(value: &str) -> String {
+    value.chars().take(KID_ERROR_CHARS).collect()
 }
 
 /// Step 2: Verify the Ed25519 signature over `base64url(header).base64url(payload)`.
@@ -1435,12 +1404,10 @@ pub(super) fn verify_signature(
     token: &UcanToken,
     did_resolver: &impl DidResolver,
 ) -> Result<(), UcanError> {
-    // When kid is present in the header, resolve the specific verification
-    // method from the DID document (ADR-039, SCP-AB-013).
-    let pk_bytes = match &token.header.kid {
-        Some(kid) => did_resolver.resolve_public_key_by_kid(&token.payload.iss, kid)?,
-        None => did_resolver.resolve_public_key(&token.payload.iss)?,
-    };
+    // Parse the kid into the closed typed set before any key lookup, so no
+    // resolver is ever handed `#0`, `#retired-N` or an unknown fragment.
+    let kid = parse_kid(token)?;
+    let pk_bytes = did_resolver.resolve_public_key_by_kid(&token.payload.iss, kid)?;
 
     // Extract signing input from encoded token: everything before the last '.'
     let signing_input = token
@@ -3471,5 +3438,129 @@ mod tests {
         );
         run_chain(&chain, &TokenNbCaveatResolver)
             .expect("an honest outlet chain with origin_kind materialized at every edge must pass");
+    }
+
+    // -----------------------------------------------------------------------
+    // kid parsing: every token of a chain, before any key lookup
+    // -----------------------------------------------------------------------
+
+    /// A token with no `kid`, or `kid: "#active"`, parses to
+    /// [`SigningKeyId::Active`]; a `kid` naming any other fragment, `#agent`,
+    /// `#0` and `#retired-1` included, is a malformed token.
+    #[test]
+    fn parse_kid_admits_only_the_active_kid() {
+        let mut token = synthetic_token("T", &["scp:ctx:abc/messages:write"], &[]);
+        assert!(
+            matches!(parse_kid(&token), Ok(SigningKeyId::Active)),
+            "absent kid is #active"
+        );
+
+        token.header = UcanHeader::with_kid("#active".to_owned());
+        assert!(matches!(parse_kid(&token), Ok(SigningKeyId::Active)));
+
+        for kid in ["#agent", "#0", "#retired-1", "active", ""] {
+            token.header = UcanHeader::with_kid(kid.to_owned());
+            assert!(
+                matches!(parse_kid(&token), Err(UcanError::MalformedToken(_))),
+                "kid {kid:?} must be rejected"
+            );
+        }
+    }
+
+    /// A refused `kid` reaches the error message escaped and truncated, so a
+    /// peer cannot write raw control characters or an unbounded string into
+    /// a log or an SDK error.
+    #[test]
+    fn parse_kid_error_escapes_and_bounds_the_kid() {
+        let mut token = synthetic_token("T", &["scp:ctx:abc/messages:write"], &[]);
+        token.header = UcanHeader::with_kid(format!("#x\n{}", "y".repeat(500)));
+        let Err(UcanError::MalformedToken(message)) = parse_kid(&token) else {
+            panic!("an unknown kid must be a malformed token");
+        };
+        assert!(!message.contains('\n'), "newline is escaped: {message}");
+        assert!(
+            message.contains("\\n"),
+            "escaped newline is shown: {message}"
+        );
+        assert!(
+            message.len() < 200,
+            "kid is truncated: {} bytes",
+            message.len()
+        );
+    }
+
+    /// Re-stamps the interior (mid) token's `kid` and registers the mid
+    /// issuer's key under that fragment, so a resolver that looked a raw
+    /// fragment up would find the key and the signature would verify. The
+    /// signing input does not cover the header in this fixture, so only the
+    /// kid parse can refuse the chain.
+    fn chain_with_mid_kid(kid: &str) -> SignedChain {
+        let action_nb = || InvocationCaveats {
+            max_calls: Some(10),
+            origin_kind: Some(crate::context::outlets::OutletKind::Action),
+            ..InvocationCaveats::empty()
+        };
+        let mut chain = build_depth3(
+            &[CAP],
+            &[CAP],
+            &[CAP],
+            Some(action_nb()),
+            Some(action_nb()),
+            Some(action_nb()),
+        );
+        let mid = chain
+            .proof_resolver
+            .proofs
+            .get_mut("hdr.MID.sig")
+            .expect("fixture stores the mid token");
+        mid.header = UcanHeader::with_kid(kid.to_owned());
+        let mid_pk = chain
+            .did_resolver
+            .resolve_public_key("did:example:mid")
+            .expect("fixture registers the mid issuer");
+        chain
+            .did_resolver
+            .kid_keys
+            .insert(("did:example:mid".to_owned(), kid.to_owned()), mid_pk);
+        chain
+    }
+
+    /// Control: a parent stamped `kid: "#active"` walks.
+    #[test]
+    fn chain_parent_signed_under_active_kid_passes() {
+        run_chain(&chain_with_mid_kid("#active"), &TokenNbCaveatResolver)
+            .expect("a parent signed under #active must pass the chain walk");
+    }
+
+    fn assert_parent_kid_refused(kid: &str) {
+        let err = run_chain(&chain_with_mid_kid(kid), &TokenNbCaveatResolver)
+            .expect_err("a parent signed under a kid other than #active must be refused");
+        match err {
+            UcanError::MalformedToken(message) => assert!(
+                message.contains("unrecognized signing key ID"),
+                "kid {kid:?}: {message}"
+            ),
+            other => panic!("kid {kid:?}: expected MalformedToken, got {other:?}"),
+        }
+    }
+
+    /// A parent signed by a rotated-out key under `#retired-1` is refused
+    /// before any key lookup: rotation revokes that key's power to delegate.
+    #[test]
+    fn chain_parent_signed_under_retired_kid_is_refused() {
+        assert_parent_kid_refused("#retired-1");
+    }
+
+    /// A parent signed by the identity key under `#0` is refused.
+    #[test]
+    fn chain_parent_signed_under_identity_key_kid_is_refused() {
+        assert_parent_kid_refused("#0");
+    }
+
+    /// A parent naming a fragment SCP does not define is refused.
+    #[test]
+    fn chain_parent_signed_under_unknown_kid_is_refused() {
+        assert_parent_kid_refused("#agent");
+        assert_parent_kid_refused("#unknown");
     }
 }

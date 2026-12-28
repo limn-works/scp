@@ -98,7 +98,6 @@ def _scp_with_mock_native() -> SCP:
     # Identity accepts only a PyIdentity, so the identity methods that wrap the
     # bridge's return get a PyIdentity double back.
     scp._native.identity_rotate_key.return_value = native_identity()
-    scp._native.identity_add_agent_key.return_value = native_identity()
     return scp
 
 
@@ -122,7 +121,6 @@ _CASES: list[tuple[str, Callable[[object], tuple[Any, ...]], type, str]] = [
     ("broadcast_publish", lambda h: (h, "did:dht:z6MkAlice", b"x"), Context, "broadcast_publish"),
     ("governance_list_proposals", lambda h: (h,), Context, "governance_list_proposals"),
     ("identity_rotate_key", lambda h: (h,), Identity, "identity_rotate_key"),
-    ("identity_add_agent_key", lambda h: (h,), Identity, "identity_add_agent_key"),
     ("mcp_client_info", lambda h: (h,), McpClient, "py_mcp_client_info"),
     ("mcp_server_stop", lambda h: (h,), McpServer, "py_mcp_server_stop"),
     (

@@ -1568,7 +1568,7 @@ async fn validate_ucan_accepts_self_delegation_with_key_scope() {
         not_before: None,
         proofs: vec![],
         facts: None,
-        key_scope: Some("#active".to_owned()),
+        key_scope: Some(scp_did::SigningKeyId::Active),
         signing_key_id: None,
         ceiling: None,
         caveats: None,
@@ -1611,136 +1611,6 @@ async fn validate_ucan_accepts_self_delegation_with_key_scope() {
 // ---------------------------------------------------------------------------
 // Step 5b: Key scope verification (SCP-AB-013)
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn validate_ucan_accepts_matching_key_scope() {
-    // Token with key_scope="#agent", signed by #agent key -> accepted.
-    let (custody, _key_active, issuer_did, pk_active) = setup_identity().await;
-
-    // Generate a second key pair for the agent key.
-    let agent_key = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
-    let agent_pubkey = custody.public_key(&agent_key).await.unwrap();
-    let pk_agent: [u8; 32] = agent_pubkey.as_bytes().try_into().unwrap();
-
-    let caps = vec!["messages:write".to_owned()];
-
-    // Mint a token with key_scope="#agent", signed by the agent key.
-    let params = MintParams {
-        issuer_did: &issuer_did,
-        issuer_key: &agent_key,    // Signed by agent key
-        audience_did: &issuer_did, // self-delegation
-        context_id: "ctx-scope",
-        capabilities: &caps,
-        lifetime_secs: 3600,
-        not_before: None,
-        proofs: vec![],
-        facts: None,
-        key_scope: Some("#agent".to_owned()),
-        signing_key_id: None,
-        ceiling: None,
-        caveats: None,
-    };
-
-    let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
-        .await
-        .unwrap();
-
-    // kid should be "#agent" in the header.
-    assert_eq!(token.header.kid, Some("#agent".to_owned()));
-
-    // Register the agent key under the kid_keys resolver.
-    let resolver = InMemoryDidResolver {
-        keys: std::iter::once((issuer_did.clone(), pk_active)).collect(),
-        kid_keys: std::iter::once(((issuer_did.clone(), "#agent".to_owned()), pk_agent)).collect(),
-    };
-    let mut nonce_tracker = InMemoryNonceTracker::new();
-    let revocation_checker = InMemoryRevocationChecker::new();
-    let proof_resolver = InMemoryProofResolver::new();
-    let ceiling = default_ceiling();
-
-    let required_cap = CapabilityUri::new("ctx-scope", "messages", "write");
-
-    let mut ctx = build_context(
-        &resolver,
-        &mut nonce_tracker,
-        &revocation_checker,
-        &proof_resolver,
-        &ceiling,
-        &issuer_did,
-        &issuer_did, // self-delegation
-    );
-
-    let result = validate_ucan(&token, &required_cap, &mut ctx);
-    assert!(
-        result.is_ok(),
-        "matching key_scope (#agent signed by #agent) must pass: {result:?}"
-    );
-}
-
-#[tokio::test]
-async fn validate_ucan_rejects_mismatched_key_scope() {
-    let (custody, key_active, issuer_did, pk_active) = setup_identity().await;
-
-    // Generate a separate agent keypair.
-    let agent_key = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
-    let agent_pubkey = custody.public_key(&agent_key).await.unwrap();
-    let pk_agent: [u8; 32] = agent_pubkey.as_bytes().try_into().unwrap();
-
-    let caps = vec!["messages:write".to_owned()];
-
-    // Mint with key_scope="#agent" but sign with the ACTIVE key.
-    let params = MintParams {
-        issuer_did: &issuer_did,
-        issuer_key: &key_active, // WRONG key: signing with #active
-        audience_did: &issuer_did,
-        context_id: "ctx-scope",
-        capabilities: &caps,
-        lifetime_secs: 3600,
-        not_before: None,
-        proofs: vec![],
-        facts: None,
-        key_scope: Some("#agent".to_owned()), // Says #agent
-        signing_key_id: None,
-        ceiling: None,
-        caveats: None,
-    };
-
-    let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
-        .await
-        .unwrap();
-
-    // Register both keys. The #agent key is different from #active.
-    let resolver = InMemoryDidResolver {
-        keys: std::iter::once((issuer_did.clone(), pk_active)).collect(),
-        kid_keys: std::iter::once((
-            (issuer_did.clone(), "#agent".to_owned()),
-            pk_agent, // Different from the key that actually signed
-        ))
-        .collect(),
-    };
-    let mut nonce_tracker = InMemoryNonceTracker::new();
-    let revocation_checker = InMemoryRevocationChecker::new();
-    let proof_resolver = InMemoryProofResolver::new();
-    let ceiling = default_ceiling();
-
-    let required_cap = CapabilityUri::new("ctx-scope", "messages", "write");
-
-    let mut ctx = build_context(
-        &resolver,
-        &mut nonce_tracker,
-        &revocation_checker,
-        &proof_resolver,
-        &ceiling,
-        &issuer_did,
-        &issuer_did,
-    );
-
-    let result = validate_ucan(&token, &required_cap, &mut ctx);
-    assert!(
-        matches!(result, Err(UcanError::SignatureInvalid)),
-        "token signed by wrong key must fail signature verification: {result:?}"
-    );
-}
 
 #[tokio::test]
 async fn validate_ucan_skips_key_scope_check_when_absent() {
@@ -1794,71 +1664,6 @@ async fn validate_ucan_skips_key_scope_check_when_absent() {
     assert!(
         result.is_ok(),
         "token without key_scope must pass (backward compat): {result:?}"
-    );
-}
-
-#[tokio::test]
-async fn validate_ucan_scoped_ucan_cannot_be_exercised_by_wrong_key() {
-    let (custody, key_handle, issuer_did, pk_active) = setup_identity().await;
-
-    // Generate a different key that represents the "real" agent key.
-    let real_agent_key = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
-    let real_agent_pubkey = custody.public_key(&real_agent_key).await.unwrap();
-    let pk_real_agent: [u8; 32] = real_agent_pubkey.as_bytes().try_into().unwrap();
-
-    let caps = vec!["messages:write".to_owned()];
-
-    // Mint with key_scope="#agent" signed by the active key (not the real agent key).
-    let params = MintParams {
-        issuer_did: &issuer_did,
-        issuer_key: &key_handle, // #active key signing
-        audience_did: &issuer_did,
-        context_id: "ctx-wrong",
-        capabilities: &caps,
-        lifetime_secs: 3600,
-        not_before: None,
-        proofs: vec![],
-        facts: None,
-        key_scope: Some("#agent".to_owned()),
-        signing_key_id: None,
-        ceiling: None,
-        caveats: None,
-    };
-
-    let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
-        .await
-        .unwrap();
-
-    // The resolver maps #agent to the REAL agent key (different from #active).
-    let resolver = InMemoryDidResolver {
-        keys: std::iter::once((issuer_did.clone(), pk_active)).collect(),
-        kid_keys: std::iter::once((
-            (issuer_did.clone(), "#agent".to_owned()),
-            pk_real_agent, // Different from the key that actually signed
-        ))
-        .collect(),
-    };
-    let mut nonce_tracker = InMemoryNonceTracker::new();
-    let revocation_checker = InMemoryRevocationChecker::new();
-    let proof_resolver = InMemoryProofResolver::new();
-    let ceiling = default_ceiling();
-
-    let required_cap = CapabilityUri::new("ctx-wrong", "messages", "write");
-
-    let mut ctx = build_context(
-        &resolver,
-        &mut nonce_tracker,
-        &revocation_checker,
-        &proof_resolver,
-        &ceiling,
-        &issuer_did,
-        &issuer_did,
-    );
-
-    let result = validate_ucan(&token, &required_cap, &mut ctx);
-    assert!(
-        matches!(result, Err(UcanError::SignatureInvalid)),
-        "scoped UCAN exercised by wrong key must fail: {result:?}"
     );
 }
 

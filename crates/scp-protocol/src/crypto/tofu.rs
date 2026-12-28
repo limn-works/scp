@@ -1,15 +1,13 @@
 //! Trust On First Use (TOFU) key tracking for SCP (spec section 9.11).
 //!
-//! When a DID is first encountered, the SDK records all three verification
-//! method public keys (`#0` Identity Key, `#active` Active Signing Key,
-//! `#agent` Agent Signing Key). On any subsequent DID resolution that returns
-//! different keys, the SDK detects the change and reports it to the
-//! application for user action.
+//! When a DID is first encountered, the SDK records both verification
+//! method public keys (`#0` Identity Key, `#active` Active Signing Key). On
+//! any subsequent DID resolution that returns different keys, the SDK detects
+//! the change and reports it to the application for user action.
 //!
-//! Per-VM tracking (ADR-039): each verification method is tracked
-//! independently. A change in any single VM triggers the key change alert,
-//! even if others remain stable. This enables precise identification of
-//! which key changed (agent rotation vs. identity compromise).
+//! Per-VM tracking: each verification method is tracked independently. A
+//! change in either VM triggers the key change alert, even if the other
+//! remains stable. This identifies which key changed.
 //!
 //! # Persistence
 //!
@@ -23,19 +21,14 @@ use serde::{Deserialize, Serialize};
 
 /// A snapshot of a DID's verification method public keys at a point in time.
 ///
-/// Tracks all three verification methods independently per ADR-039:
-/// `#0` (Identity Key), `#active` (Active Signing Key), and `#agent`
-/// (Agent Signing Key, optional). Agent key absence is represented as
-/// `None`.
+/// Tracks both verification methods independently: `#0` (Identity Key) and
+/// `#active` (Active Signing Key).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TofuRecord {
     /// The `#0` Identity Key (32-byte Ed25519 public key).
     pub identity_key: [u8; 32],
     /// The `#active` Active Signing Key (32-byte Ed25519 public key).
     pub active_key: [u8; 32],
-    /// The `#agent` Agent Signing Key (32-byte Ed25519 public key), or
-    /// `None` if no agent is bound to the DID.
-    pub agent_key: Option<[u8; 32]>,
     /// Unix timestamp (seconds) when this DID was first encountered.
     pub first_seen_at: u64,
     /// Unix timestamp (seconds) of the most recent successful verification.
@@ -53,16 +46,13 @@ pub struct KeyChanges {
     pub identity_key_changed: bool,
     /// `true` if the `#active` Active Signing Key changed.
     pub active_key_changed: bool,
-    /// `true` if the `#agent` Agent Signing Key changed (including
-    /// transitions between `Some` and `None`).
-    pub agent_key_changed: bool,
 }
 
 impl KeyChanges {
     /// Returns `true` if any verification method key changed.
     #[must_use]
     pub const fn any_changed(&self) -> bool {
-        self.identity_key_changed || self.active_key_changed || self.agent_key_changed
+        self.identity_key_changed || self.active_key_changed
     }
 }
 
@@ -103,8 +93,6 @@ pub struct ObservedKeys {
     pub identity_key: [u8; 32],
     /// The `#active` Active Signing Key (32-byte Ed25519 public key).
     pub active_key: [u8; 32],
-    /// The `#agent` Agent Signing Key, or `None` if absent.
-    pub agent_key: Option<[u8; 32]>,
 }
 
 /// Compares newly observed keys against a stored TOFU record.
@@ -126,12 +114,10 @@ pub fn check_tofu(stored: Option<&TofuRecord>, observed: &ObservedKeys) -> TofuR
 
     let identity_key_changed = record.identity_key != observed.identity_key;
     let active_key_changed = record.active_key != observed.active_key;
-    let agent_key_changed = record.agent_key != observed.agent_key;
 
     let changes = KeyChanges {
         identity_key_changed,
         active_key_changed,
-        agent_key_changed,
     };
 
     if changes.any_changed() {
@@ -154,7 +140,6 @@ pub const fn create_tofu_record(observed: &ObservedKeys, now_secs: u64) -> TofuR
     TofuRecord {
         identity_key: observed.identity_key,
         active_key: observed.active_key,
-        agent_key: observed.agent_key,
         first_seen_at: now_secs,
         last_verified_at: now_secs,
         verified_out_of_band: false,
@@ -200,7 +185,6 @@ pub const fn accept_key_change(
     TofuRecord {
         identity_key: new_keys.identity_key,
         active_key: new_keys.active_key,
-        agent_key: new_keys.agent_key,
         first_seen_at: old_record.first_seen_at,
         last_verified_at: now_secs,
         verified_out_of_band: false,
@@ -220,7 +204,6 @@ mod tests {
         ObservedKeys {
             identity_key: [1u8; 32],
             active_key: [2u8; 32],
-            agent_key: Some([3u8; 32]),
         }
     }
 
@@ -228,15 +211,6 @@ mod tests {
         ObservedKeys {
             identity_key: [1u8; 32],
             active_key: [99u8; 32],
-            agent_key: Some([3u8; 32]),
-        }
-    }
-
-    fn keys_c_no_agent() -> ObservedKeys {
-        ObservedKeys {
-            identity_key: [1u8; 32],
-            active_key: [2u8; 32],
-            agent_key: None,
         }
     }
 
@@ -270,40 +244,7 @@ mod tests {
             TofuResult::Changed { changes, .. } => {
                 assert!(!changes.identity_key_changed);
                 assert!(changes.active_key_changed);
-                assert!(!changes.agent_key_changed);
                 assert!(changes.any_changed());
-            }
-            other => panic!("expected Changed, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn changed_when_agent_key_removed() {
-        let original = keys_a();
-        let record = record_from(&original);
-        let no_agent = keys_c_no_agent();
-
-        let result = check_tofu(Some(&record), &no_agent);
-        match result {
-            TofuResult::Changed { changes, .. } => {
-                assert!(!changes.identity_key_changed);
-                assert!(!changes.active_key_changed);
-                assert!(changes.agent_key_changed);
-            }
-            other => panic!("expected Changed, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn changed_when_agent_key_added() {
-        let no_agent = keys_c_no_agent();
-        let record = record_from(&no_agent);
-        let with_agent = keys_a();
-
-        let result = check_tofu(Some(&record), &with_agent);
-        match result {
-            TofuResult::Changed { changes, .. } => {
-                assert!(changes.agent_key_changed);
             }
             other => panic!("expected Changed, got {other:?}"),
         }
@@ -316,7 +257,6 @@ mod tests {
         let all_different = ObservedKeys {
             identity_key: [10u8; 32],
             active_key: [20u8; 32],
-            agent_key: Some([30u8; 32]),
         };
 
         let result = check_tofu(Some(&record), &all_different);
@@ -324,7 +264,6 @@ mod tests {
             TofuResult::Changed { changes, .. } => {
                 assert!(changes.identity_key_changed);
                 assert!(changes.active_key_changed);
-                assert!(changes.agent_key_changed);
             }
             other => panic!("expected Changed, got {other:?}"),
         }
@@ -337,7 +276,6 @@ mod tests {
 
         assert_eq!(record.identity_key, keys.identity_key);
         assert_eq!(record.active_key, keys.active_key);
-        assert_eq!(record.agent_key, keys.agent_key);
         assert_eq!(record.first_seen_at, 5000);
         assert_eq!(record.last_verified_at, 5000);
         assert!(!record.verified_out_of_band);
@@ -351,7 +289,6 @@ mod tests {
 
         assert_eq!(updated.identity_key, record.identity_key);
         assert_eq!(updated.active_key, record.active_key);
-        assert_eq!(updated.agent_key, record.agent_key);
         assert_eq!(updated.first_seen_at, 1000);
         assert_eq!(updated.last_verified_at, 2000);
         assert!(!updated.verified_out_of_band);
@@ -389,7 +326,6 @@ mod tests {
         let changes = KeyChanges {
             identity_key_changed: false,
             active_key_changed: false,
-            agent_key_changed: false,
         };
         assert!(!changes.any_changed());
     }
@@ -400,7 +336,6 @@ mod tests {
             KeyChanges {
                 identity_key_changed: true,
                 active_key_changed: false,
-                agent_key_changed: false,
             }
             .any_changed()
         );
@@ -409,16 +344,6 @@ mod tests {
             KeyChanges {
                 identity_key_changed: false,
                 active_key_changed: true,
-                agent_key_changed: false,
-            }
-            .any_changed()
-        );
-
-        assert!(
-            KeyChanges {
-                identity_key_changed: false,
-                active_key_changed: false,
-                agent_key_changed: true,
             }
             .any_changed()
         );

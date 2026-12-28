@@ -42,28 +42,14 @@ use scp_protocol::crypto::ucan::{Attenuation, UcanError, UcanHeader, UcanPayload
 /// Maximum token lifetime: 24 hours in seconds (spec section 9.5).
 const MAX_EXPIRY_SECS: u64 = 24 * 60 * 60;
 
-/// Validates `key_scope` format: must start with `#` (verification method fragment).
-///
-/// Returns `Ok(())` if `key_scope` is `None` or a valid fragment.
-fn validate_key_scope(key_scope: Option<&String>) -> Result<(), UcanError> {
-    if let Some(scope) = key_scope
-        && !scope.starts_with('#')
-    {
-        return Err(UcanError::MalformedToken(format!(
-            "key_scope must be a verification method fragment starting with '#', got: {scope}"
-        )));
-    }
-    Ok(())
-}
-
 /// Rejects self-delegation (iss == aud) without `key_scope` (ADR-039).
 ///
-/// Self-delegation is the mechanism for human-to-agent key delegation on the
-/// same DID. Without `key_scope`, such tokens always fail validation.
+/// Self-delegation scopes a token to one verification method of the same DID.
+/// Without `key_scope`, such tokens always fail validation.
 fn reject_self_delegation_without_scope(
     issuer: &str,
     audience: &str,
-    key_scope: Option<&String>,
+    key_scope: Option<SigningKeyId>,
 ) -> Result<(), UcanError> {
     if issuer == audience && key_scope.is_none() {
         return Err(UcanError::MalformedToken(
@@ -352,7 +338,7 @@ fn build_root_caveats(
 /// conflicts with the `key_scope` parameter.
 fn build_facts_with_key_scope(
     facts: Option<&serde_json::Value>,
-    key_scope: Option<&String>,
+    key_scope: Option<SigningKeyId>,
 ) -> Result<Option<serde_json::Value>, UcanError> {
     match key_scope {
         Some(scope) => {
@@ -368,14 +354,9 @@ fn build_facts_with_key_scope(
                 }
                 None => serde_json::Map::new(),
             };
-            let old = facts_obj.insert(
-                "scp_key_scope".to_owned(),
-                serde_json::Value::String(scope.clone()),
-            );
-            if old
-                .as_ref()
-                .is_some_and(|existing| *existing != serde_json::Value::String(scope.clone()))
-            {
+            let scope = serde_json::Value::String(scope.as_fragment().to_owned());
+            let old = facts_obj.insert("scp_key_scope".to_owned(), scope.clone());
+            if old.as_ref().is_some_and(|existing| *existing != scope) {
                 return Err(UcanError::MalformedToken(
                     "facts.scp_key_scope conflicts with key_scope parameter".to_owned(),
                 ));
@@ -392,9 +373,9 @@ fn build_facts_with_key_scope(
 /// token. The caller provides the issuer's signing key handle, the audience
 /// DID, the context ID, the capabilities to grant, and the desired expiry.
 ///
-/// # Key scope delegation (ADR-039)
+/// # Key scope delegation
 ///
-/// When `key_scope` is set (e.g., `Some("#agent".to_owned())`), the minted
+/// When `key_scope` is set (e.g., `Some("#active".to_owned())`), the minted
 /// token includes:
 /// - `kid` in the JWT header — identifies which verification method signed
 ///   the token (RFC 7515).
@@ -402,10 +383,9 @@ fn build_facts_with_key_scope(
 ///   to the specified key.
 ///
 /// Self-delegation (`iss == aud`, same DID) with `key_scope` is explicitly
-/// valid per ADR-039 acceptance criterion 8. This is the mechanism by which
-/// a human delegates permissions to their agent key on the same DID.
+/// valid (spec 07).
 ///
-/// See ADR-016 acceptance criterion 3 and ADR-039 acceptance criterion 6.
+/// See ADR-016 acceptance criterion 3.
 pub struct MintParams<'a> {
     /// The issuer's DID string (context creator).
     pub issuer_did: &'a str,
@@ -430,18 +410,18 @@ pub struct MintParams<'a> {
     /// Optional key scope for key-specific delegation (ADR-039).
     ///
     /// When set, identifies which verification method on the issuer's DID
-    /// document this token is scoped to (e.g., `"#active"` or `"#agent"`).
+    /// document this token is scoped to. The type admits only a verification
+    /// method SCP defines, so minting never stamps an arbitrary fragment.
     /// The value is included as `scp_key_scope` in the payload `fct` section
     /// and also sets `kid` in the JWT header (unless overridden by
     /// `signing_key_id`).
     ///
     /// Self-delegation (`iss == aud`) is valid when `key_scope` is present.
-    pub key_scope: Option<String>,
+    pub key_scope: Option<SigningKeyId>,
     /// Optional signing key identity for the JWT `kid` header (ADR-039).
     ///
     /// When set, explicitly identifies which verification method signed this
-    /// token. This ensures agent-signed UCANs have `kid: "#agent"` in the
-    /// header, enabling Category A enforcement during validation.
+    /// token (`kid: "#active"` in the header).
     ///
     /// If both `signing_key_id` and `key_scope` are set, `signing_key_id`
     /// takes precedence for the `kid` header value, while `key_scope` is
@@ -503,15 +483,12 @@ pub async fn mint_ucan(
     // Build header — include kid when signing_key_id or key_scope is present
     // (ADR-039). signing_key_id takes precedence over key_scope for the kid
     // header value.
-    let header = params.signing_key_id.as_ref().map_or_else(
-        || {
-            params
-                .key_scope
-                .as_ref()
-                .map_or_else(UcanHeader::new, |scope| UcanHeader::with_kid(scope.clone()))
-        },
-        |signing_key_id| UcanHeader::with_kid(signing_key_id.as_fragment().to_owned()),
-    );
+    let header = params
+        .signing_key_id
+        .or(params.key_scope)
+        .map_or_else(UcanHeader::new, |kid| {
+            UcanHeader::with_kid(kid.as_fragment().to_owned())
+        });
     let unsigned = build_unsigned(params, header, clock)?;
 
     // Sign with Ed25519 via KeyCustody.
@@ -592,13 +569,13 @@ pub fn unsigned_ucan_es256(
             actual_kid: signing_key_id.as_fragment().to_owned(),
         });
     }
-    if let Some(key_scope) = params.key_scope.as_ref()
-        && key_scope != scp_protocol::crypto::ucan::ES256_KID
+    if let Some(key_scope) = params.key_scope
+        && key_scope != SigningKeyId::Active
     {
         // The ES256 header names `kid` `#active`; a token whose
         // `scp_key_scope` names another key fails validation's kid check.
         return Err(UcanError::KeyScopeMismatch {
-            expected_scope: key_scope.clone(),
+            expected_scope: key_scope.as_fragment().to_owned(),
             actual_kid: scp_protocol::crypto::ucan::ES256_KID.to_owned(),
         });
     }
@@ -611,12 +588,7 @@ fn build_unsigned(
     header: UcanHeader,
     clock: &dyn Clock,
 ) -> Result<UnsignedUcan, UcanError> {
-    validate_key_scope(params.key_scope.as_ref())?;
-    reject_self_delegation_without_scope(
-        params.issuer_did,
-        params.audience_did,
-        params.key_scope.as_ref(),
-    )?;
+    reject_self_delegation_without_scope(params.issuer_did, params.audience_did, params.key_scope)?;
 
     // Enforce 24-hour maximum expiry.
     if params.lifetime_secs > MAX_EXPIRY_SECS {
@@ -687,7 +659,7 @@ fn build_unsigned(
 
     // Build facts — merge scp_key_scope into existing facts when key_scope
     // is present (ADR-039 acceptance criterion 6).
-    let fct = build_facts_with_key_scope(params.facts.as_ref(), params.key_scope.as_ref())?;
+    let fct = build_facts_with_key_scope(params.facts.as_ref(), params.key_scope)?;
 
     // §7.3.8 root stem/origin_kind agreement gate (rejects a mixed-family
     // outlet root). A single-family outlet root legitimately carries `nb =
@@ -789,10 +761,11 @@ pub struct DelegateParams<'a> {
     /// Optional key scope for key-specific delegation (ADR-039).
     ///
     /// When set, identifies which verification method on the delegator's DID
-    /// document signed this token (e.g., `"#active"` or `"#agent"`). Included
+    /// document signed this token; the type admits only a verification method
+    /// SCP defines. Included
     /// as `scp_key_scope` in the payload `fct` and also sets `kid` in the
     /// JWT header (unless overridden by `signing_key_id`).
-    pub key_scope: Option<String>,
+    pub key_scope: Option<SigningKeyId>,
     /// Optional signing key identity for the JWT `kid` header (ADR-039).
     ///
     /// When set, explicitly identifies which verification method signed this
@@ -856,11 +829,10 @@ pub async fn delegate_ucan(
     custody: &impl KeyCustody,
     clock: &dyn Clock,
 ) -> Result<UcanToken, UcanError> {
-    validate_key_scope(params.key_scope.as_ref())?;
     reject_self_delegation_without_scope(
         params.delegator_did,
         params.delegatee_did,
-        params.key_scope.as_ref(),
+        params.key_scope,
     )?;
 
     // Step 1: Verify delegator DID matches parent token's audience.
@@ -933,19 +905,16 @@ pub async fn delegate_ucan(
 
     // Build header — include kid when signing_key_id or key_scope is present
     // (ADR-039). signing_key_id takes precedence.
-    let header = params.signing_key_id.as_ref().map_or_else(
-        || {
-            params
-                .key_scope
-                .as_ref()
-                .map_or_else(UcanHeader::new, |scope| UcanHeader::with_kid(scope.clone()))
-        },
-        |signing_key_id| UcanHeader::with_kid(signing_key_id.as_fragment().to_owned()),
-    );
+    let header = params
+        .signing_key_id
+        .or(params.key_scope)
+        .map_or_else(UcanHeader::new, |kid| {
+            UcanHeader::with_kid(kid.as_fragment().to_owned())
+        });
 
     // Build facts — merge scp_key_scope into existing facts when key_scope
     // is present (ADR-039).
-    let fct = build_facts_with_key_scope(params.facts.as_ref(), params.key_scope.as_ref())?;
+    let fct = build_facts_with_key_scope(params.facts.as_ref(), params.key_scope)?;
 
     // §7.3.8 rule-4: materialize an explicit `origin_kind` on a delegated
     // OUTLET child (inherited from the parent, or inferred from the delegated
@@ -2482,51 +2451,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mint_ucan_with_key_scope_agent_sets_kid_in_header() {
-        let (custody, key_handle, issuer_did) = setup_custody().await;
-        let caps = vec!["messages:write".to_owned()];
-
-        let params = MintParams {
-            issuer_did: &issuer_did,
-            issuer_key: &key_handle,
-            audience_did: "did:dht:z6MkMember",
-            context_id: "ctx-1",
-            capabilities: &caps,
-            lifetime_secs: 3600,
-            not_before: None,
-            proofs: vec![],
-            facts: None,
-            key_scope: Some("#agent".to_owned()),
-            signing_key_id: None,
-            ceiling: None,
-            caveats: None,
-        };
-
-        let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
-            .await
-            .unwrap();
-
-        // Header must have kid="#agent".
-        assert_eq!(
-            token.header.kid,
-            Some("#agent".to_owned()),
-            "kid must be #agent"
-        );
-
-        // Facts must contain scp_key_scope="#agent".
-        let fct = token
-            .payload
-            .fct
-            .as_ref()
-            .expect("fct must be present with key_scope");
-        assert_eq!(
-            fct.get("scp_key_scope").and_then(|v| v.as_str()),
-            Some("#agent"),
-            "fct.scp_key_scope must be #agent"
-        );
-    }
-
-    #[tokio::test]
     async fn mint_ucan_with_key_scope_active_sets_kid_in_header() {
         let (custody, key_handle, issuer_did) = setup_custody().await;
         let caps = vec!["messages:write".to_owned()];
@@ -2541,7 +2465,7 @@ mod tests {
             not_before: None,
             proofs: vec![],
             facts: None,
-            key_scope: Some("#active".to_owned()),
+            key_scope: Some(SigningKeyId::Active),
             signing_key_id: None,
             ceiling: None,
             caveats: None,
@@ -2586,7 +2510,7 @@ mod tests {
             not_before: None,
             proofs: vec![],
             facts: None,
-            key_scope: Some("#agent".to_owned()),
+            key_scope: Some(SigningKeyId::Active),
             signing_key_id: None,
             ceiling: None,
             caveats: None,
@@ -2599,12 +2523,12 @@ mod tests {
         // Verify self-delegation fields.
         assert_eq!(token.payload.iss, issuer_did);
         assert_eq!(token.payload.aud, issuer_did);
-        assert_eq!(token.header.kid, Some("#agent".to_owned()));
+        assert_eq!(token.header.kid, Some("#active".to_owned()));
 
         let fct = token.payload.fct.as_ref().expect("fct must be present");
         assert_eq!(
             fct.get("scp_key_scope").and_then(|v| v.as_str()),
-            Some("#agent"),
+            Some("#active"),
         );
 
         // Verify JWT structure is valid (3 segments, signature verifies).
@@ -2627,7 +2551,7 @@ mod tests {
             not_before: None,
             proofs: vec![],
             facts: None,
-            key_scope: Some("#agent".to_owned()),
+            key_scope: Some(SigningKeyId::Active),
             signing_key_id: None,
             ceiling: None,
             caveats: None,
@@ -2644,7 +2568,7 @@ mod tests {
 
         assert_eq!(
             header_value.get("kid").and_then(|v| v.as_str()),
-            Some("#agent"),
+            Some("#active"),
             "kid must appear in serialized JWT header"
         );
         assert_eq!(
@@ -2668,7 +2592,7 @@ mod tests {
             not_before: None,
             proofs: vec![],
             facts: None,
-            key_scope: Some("#agent".to_owned()),
+            key_scope: Some(SigningKeyId::Active),
             signing_key_id: None,
             ceiling: None,
             caveats: None,
@@ -2688,7 +2612,7 @@ mod tests {
             .expect("fct must be present in serialized payload");
         assert_eq!(
             fct.get("scp_key_scope").and_then(|v| v.as_str()),
-            Some("#agent"),
+            Some("#active"),
             "scp_key_scope must appear in deserialized fct"
         );
     }
@@ -2708,7 +2632,7 @@ mod tests {
             not_before: None,
             proofs: vec![],
             facts: None,
-            key_scope: Some("#agent".to_owned()),
+            key_scope: Some(SigningKeyId::Active),
             signing_key_id: None,
             ceiling: None,
             caveats: None,
@@ -2725,7 +2649,7 @@ mod tests {
         // Parse header.
         let header_bytes = URL_SAFE_NO_PAD.decode(parts[0]).unwrap();
         let parsed_header: UcanHeader = serde_json::from_slice(&header_bytes).unwrap();
-        assert_eq!(parsed_header.kid, Some("#agent".to_owned()));
+        assert_eq!(parsed_header.kid, Some("#active".to_owned()));
         assert_eq!(parsed_header.alg, "EdDSA");
         assert_eq!(parsed_header.typ, "JWT");
         assert_eq!(parsed_header.ucv, "0.10.0");
@@ -2739,7 +2663,7 @@ mod tests {
         let fct = parsed_payload.fct.expect("fct must be present");
         assert_eq!(
             fct.get("scp_key_scope").and_then(|v| v.as_str()),
-            Some("#agent"),
+            Some("#active"),
         );
     }
 
@@ -2758,7 +2682,7 @@ mod tests {
             not_before: None,
             proofs: vec![],
             facts: Some(serde_json::json!({"role": "admin", "note": "test"})),
-            key_scope: Some("#agent".to_owned()),
+            key_scope: Some(SigningKeyId::Active),
             signing_key_id: None,
             ceiling: None,
             caveats: None,
@@ -2773,7 +2697,7 @@ mod tests {
         // scp_key_scope must be present.
         assert_eq!(
             fct.get("scp_key_scope").and_then(|v| v.as_str()),
-            Some("#agent"),
+            Some("#active"),
         );
 
         // Original facts must be preserved.
@@ -2835,7 +2759,7 @@ mod tests {
             not_before: None,
             proofs: vec![],
             facts: Some(serde_json::json!({"scp_key_scope": "#wrong"})),
-            key_scope: Some("#agent".to_owned()),
+            key_scope: Some(SigningKeyId::Active),
             signing_key_id: None,
             ceiling: None,
             caveats: None,
@@ -2865,8 +2789,8 @@ mod tests {
             lifetime_secs: 3600,
             not_before: None,
             proofs: vec![],
-            facts: Some(serde_json::json!({"scp_key_scope": "#agent"})),
-            key_scope: Some("#agent".to_owned()),
+            facts: Some(serde_json::json!({"scp_key_scope": "#active"})),
+            key_scope: Some(SigningKeyId::Active),
             signing_key_id: None,
             ceiling: None,
             caveats: None,
@@ -2878,7 +2802,7 @@ mod tests {
         let fct = token.payload.fct.as_ref().expect("fct must be present");
         assert_eq!(
             fct.get("scp_key_scope").and_then(|v| v.as_str()),
-            Some("#agent")
+            Some("#active")
         );
     }
 
@@ -2927,7 +2851,7 @@ mod tests {
             not_before: None,
             proofs: vec![],
             facts: None,
-            key_scope: Some("#agent".to_owned()),
+            key_scope: Some(SigningKeyId::Active),
             signing_key_id: None,
             ceiling: None,
             caveats: None,
@@ -2937,90 +2861,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(token.payload.iss, token.payload.aud);
-    }
-
-    #[tokio::test]
-    async fn mint_ucan_rejects_key_scope_without_hash_prefix() {
-        let (custody, key_handle, issuer_did) = setup_custody().await;
-        let caps = vec!["messages:write".to_owned()];
-
-        let params = MintParams {
-            issuer_did: &issuer_did,
-            issuer_key: &key_handle,
-            audience_did: "did:dht:z6MkMember",
-            context_id: "ctx-1",
-            capabilities: &caps,
-            lifetime_secs: 3600,
-            not_before: None,
-            proofs: vec![],
-            facts: None,
-            key_scope: Some("agent".to_owned()),
-            signing_key_id: None,
-            ceiling: None,
-            caveats: None,
-        };
-
-        let err = mint_ucan(&params, &custody, &scp_clock::SystemClock)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, UcanError::MalformedToken(ref msg) if msg.contains("'#'")),
-            "key_scope without '#' prefix must be rejected: {err:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn delegate_ucan_rejects_key_scope_without_hash_prefix() {
-        let (custody, key_handle, issuer_did) = setup_custody().await;
-        let (custody_b, key_b, audience_did) = setup_custody().await;
-        let caps = vec!["messages:write".to_owned()];
-
-        // First mint a valid root token.
-        let root_token = mint_ucan(
-            &MintParams {
-                issuer_did: &issuer_did,
-                issuer_key: &key_handle,
-                audience_did: &audience_did,
-                context_id: "ctx-1",
-                capabilities: &caps,
-                lifetime_secs: 3600,
-                not_before: None,
-                proofs: vec![],
-                facts: None,
-                key_scope: None,
-                signing_key_id: None,
-                ceiling: None,
-                caveats: None,
-            },
-            &custody,
-            &scp_clock::SystemClock,
-        )
-        .await
-        .unwrap();
-
-        let err = delegate_ucan(
-            &DelegateParams {
-                parent_token: &root_token,
-                delegator_did: &audience_did,
-                delegator_key: &key_b,
-                delegatee_did: "did:dht:z6MkSomeone",
-                attenuated_capabilities: &root_token.payload.att,
-                lifetime_secs: 1800,
-                facts: None,
-                key_scope: Some("no-hash".to_owned()),
-                signing_key_id: None,
-                ceiling: None,
-                caveats: None,
-            },
-            &custody_b,
-            &scp_clock::SystemClock,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, UcanError::MalformedToken(ref msg) if msg.contains("'#'")),
-            "delegate_ucan must reject key_scope without '#' prefix: {err:?}"
-        );
     }
 
     #[tokio::test]
@@ -3113,7 +2953,7 @@ mod tests {
                 attenuated_capabilities: &root_token.payload.att,
                 lifetime_secs: 1800,
                 facts: Some(serde_json::json!({"scp_key_scope": "#wrong"})),
-                key_scope: Some("#agent".to_owned()),
+                key_scope: Some(SigningKeyId::Active),
                 signing_key_id: None,
                 ceiling: None,
                 caveats: None,
@@ -3132,39 +2972,6 @@ mod tests {
     // -------------------------------------------------------------------
     // signing_key_id — Category A enforcement
     // -------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn mint_ucan_with_agent_signing_key_id_sets_kid_header() {
-        let (custody, key_handle, issuer_did) = setup_custody().await;
-        let caps = vec!["messages:write".to_owned()];
-
-        let params = MintParams {
-            issuer_did: &issuer_did,
-            issuer_key: &key_handle,
-            audience_did: "did:dht:z6MkMember",
-            context_id: "ctx-1",
-            capabilities: &caps,
-            lifetime_secs: 3600,
-            not_before: None,
-            proofs: vec![],
-            facts: None,
-            key_scope: None,
-            signing_key_id: Some(SigningKeyId::Agent),
-            ceiling: None,
-            caveats: None,
-        };
-
-        let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
-            .await
-            .unwrap();
-
-        // Header must have kid="#agent" from signing_key_id.
-        assert_eq!(
-            token.header.kid,
-            Some("#agent".to_owned()),
-            "signing_key_id=Agent must set kid=#agent in header"
-        );
-    }
 
     #[tokio::test]
     async fn mint_ucan_with_active_signing_key_id_sets_kid_header() {
@@ -3196,50 +3003,6 @@ mod tests {
             token.header.kid,
             Some("#active".to_owned()),
             "signing_key_id=Active must set kid=#active in header"
-        );
-    }
-
-    #[tokio::test]
-    async fn mint_ucan_signing_key_id_takes_precedence_over_key_scope() {
-        let (custody, key_handle, issuer_did) = setup_custody().await;
-        let caps = vec!["messages:write".to_owned()];
-
-        // Self-delegation with key_scope="#active" but signing_key_id=Agent.
-        // signing_key_id should win for the kid header, while key_scope still
-        // populates scp_key_scope in facts.
-        let params = MintParams {
-            issuer_did: &issuer_did,
-            issuer_key: &key_handle,
-            audience_did: &issuer_did,
-            context_id: "ctx-1",
-            capabilities: &caps,
-            lifetime_secs: 3600,
-            not_before: None,
-            proofs: vec![],
-            facts: None,
-            key_scope: Some("#active".to_owned()),
-            signing_key_id: Some(SigningKeyId::Agent),
-            ceiling: None,
-            caveats: None,
-        };
-
-        let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
-            .await
-            .unwrap();
-
-        // kid header comes from signing_key_id, not key_scope.
-        assert_eq!(
-            token.header.kid,
-            Some("#agent".to_owned()),
-            "signing_key_id must take precedence over key_scope for kid"
-        );
-
-        // scp_key_scope in facts comes from key_scope.
-        let fct = token.payload.fct.as_ref().unwrap();
-        assert_eq!(
-            fct.get("scp_key_scope"),
-            Some(&serde_json::Value::String("#active".to_owned())),
-            "scp_key_scope must come from key_scope parameter"
         );
     }
 
@@ -3725,34 +3488,6 @@ mod tests {
             matches!(err, UcanError::CapabilityOutsideCeiling(_)),
             "outlet:call:* must be rejected when not in ceiling: {err:?}"
         );
-    }
-
-    /// An ES256 UCAN is signed under `#active`, so a `key_scope` naming
-    /// another key is refused before any signing: validation would refuse
-    /// the token's `kid` against that scope.
-    #[test]
-    fn unsigned_ucan_es256_refuses_another_key_scope() {
-        let caps = vec!["messages:write".to_owned()];
-        let params = MintParams {
-            issuer_did: "scp:issuer",
-            issuer_key: &KeyHandle::new(0),
-            audience_did: "scp:issuer",
-            context_id: "ctx-abc123",
-            capabilities: &caps,
-            lifetime_secs: 3600,
-            not_before: None,
-            proofs: vec![],
-            facts: None,
-            key_scope: Some("#agent".to_owned()),
-            signing_key_id: None,
-            ceiling: None,
-            caveats: None,
-        };
-        assert!(matches!(
-            unsigned_ucan_es256(&params, &scp_clock::SystemClock),
-            Err(UcanError::KeyScopeMismatch { expected_scope, actual_kid })
-                if expected_scope == "#agent" && actual_kid == "#active"
-        ));
     }
 
     // -----------------------------------------------------------------------

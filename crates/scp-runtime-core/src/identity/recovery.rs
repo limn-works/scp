@@ -3,7 +3,7 @@
 //! Implements the 6-step ordered recovery protocol from spec §9.12. When a key
 //! is known or suspected to be compromised, the orchestrator coordinates:
 //!
-//! 1. **Key rotation** on a trusted device (3 tiers: agent, active, identity).
+//! 1. **Key rotation** on a trusted device (2 tiers: active, identity).
 //! 2. **MLS `Update`** in all active contexts (per-context, failure-isolated).
 //! 3. **UCAN revocation** of all tokens issued by the compromised key.
 //! 4. **`KeyPackage` rotation** — delete old, publish new.
@@ -14,9 +14,7 @@
 //! in one context does not block recovery in others. Each per-context step
 //! retries independently.
 //!
-//! Three compromise tiers:
-//! - **Agent key** (cheapest): DID doc update → scoped UCAN revocation → MLS
-//!   `Update` → new `KeyPackages`. No identity migration.
+//! Two compromise tiers:
 //! - **Active signing key**: Includes PSK re-encryption.
 //! - **Identity key** (most severe): Pre-rotation, new DID, forwarding record.
 //!
@@ -41,20 +39,12 @@ use scp_clock::Clock;
 
 /// The tier of key compromise, determining the scope of recovery actions.
 ///
-/// Ordered by severity: `Agent` (cheapest recovery) < `ActiveSigning`
-/// < `IdentityKey` (most severe, requires identity migration).
+/// Ordered by severity: `ActiveSigning` < `IdentityKey` (most severe,
+/// requires identity migration).
 ///
 /// See spec §9.12 steps 1a–1c.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CompromiseTier {
-    /// Agent Signing Key (`#agent`) compromise — most common case.
-    ///
-    /// The agent runtime is typically less secure than device HSM. Recovery:
-    /// publish new DID document removing/replacing `#agent` VM, revoke only
-    /// agent-scoped UCANs, MLS `Update`, new `KeyPackages`. No identity
-    /// migration.
-    Agent,
-
     /// Active Signing Key (`#active`) compromise.
     ///
     /// Calls `rotate_active_key` (ADR-003 §4a). DID string unchanged. Includes
@@ -186,10 +176,6 @@ pub enum RecoveryError {
         attempted: usize,
     },
 
-    /// The compromise tier requires an agent key but none exists.
-    #[error("agent key not found in identity")]
-    AgentKeyNotFound,
-
     /// The compromise tier requires a pre-rotation key but none is available.
     #[error("pre-rotation key not available for identity migration")]
     PreRotationKeyNotAvailable,
@@ -268,7 +254,7 @@ pub struct KeyRotationOutcome {
     /// The compromise tier that was addressed.
     pub tier: CompromiseTier,
 
-    /// The DID after rotation. Same as original for `Agent`/`ActiveSigning`
+    /// The DID after rotation. Same as original for `ActiveSigning`
     /// tiers; new DID for `IdentityKey` tier.
     pub did_after: DID,
 
@@ -277,9 +263,8 @@ pub struct KeyRotationOutcome {
 
     /// Key scope(s) that were rotated — used to scope UCAN revocation.
     ///
-    /// For `Agent` tier: `["#agent"]`.
     /// For `ActiveSigning` tier: `["#active"]`.
-    /// For `IdentityKey` tier: `["#active", "#agent"]` (all signing keys).
+    /// For `IdentityKey` tier: `["#active"]` (all signing keys).
     pub rotated_key_scopes: Vec<String>,
 
     /// Unix timestamp (milliseconds) of the rotation.
@@ -381,9 +366,8 @@ pub trait RecoveryBackend {
 
     /// Step 3: Revoke all UCAN tokens issued by the compromised key.
     ///
-    /// For agent key compromise: revoke only tokens with
-    /// `fct.scp_key_scope: "#agent"`. The `key_rotation.rotated_key_scopes`
-    /// field indicates which scopes to revoke.
+    /// The `key_rotation.rotated_key_scopes` field indicates which scopes to
+    /// revoke.
     ///
     /// Adds revocations to the context's `RevocationList` and distributes
     /// via MLS application messages (§9.5). Issues new tokens signed by the
@@ -457,10 +441,10 @@ pub trait RecoveryBackend {
 ///     context_ids.clone(),
 /// );
 /// let result = orchestrator.execute_recovery(
-///     CompromiseTier::Agent,
+///     CompromiseTier::ActiveSigning,
 ///     Some(&key_rotation_outcome), // step 1 ran; None would fail closed
 ///     &contact_dids,
-///     None, // no PSK rotation for agent key compromise
+///     Some(&psk_params),
 ///     &backend,
 ///     &clock,
 /// ).await?;
@@ -512,8 +496,7 @@ impl CompromiseRecoveryOrchestrator {
     ///   not happen" state unrepresentable, and drives
     ///   `RecoveryResult::key_rotation_completed` (`= key_rotation.is_some()`).
     /// * `contact_dids` — DIDs to notify in step 5. Empty set skips notification.
-    /// * `psk_params` — Parameters for step 6. `None` skips PSK re-encryption
-    ///   (appropriate for agent key compromise where PSK is unaffected).
+    /// * `psk_params` — Parameters for step 6. `None` skips PSK re-encryption.
     /// * `backend` — Platform-specific implementation of recovery operations.
     ///
     /// # Errors
@@ -655,9 +638,7 @@ impl CompromiseRecoveryOrchestrator {
         };
 
         // Step 6: Identity private state re-encryption.
-        // Only for ActiveSigning and IdentityKey tiers.
         let private_state_reencrypted = match tier {
-            CompromiseTier::Agent => true, // PSK unaffected for agent-only compromise.
             CompromiseTier::ActiveSigning | CompromiseTier::IdentityKey => match psk_params {
                 Some(params) => backend.rotate_psk(params).await,
                 None => false,
@@ -706,21 +687,7 @@ impl CompromiseRecoveryOrchestrator {
 // Helper: build KeyRotationOutcome for each tier
 // ---------------------------------------------------------------------------
 
-/// Builds a [`KeyRotationOutcome`] for agent key compromise (tier 1).
-///
-/// The DID does not change. Only `#agent` key scope is rotated.
-#[must_use]
-pub fn agent_key_rotation_outcome(did: &DID, rotated_at: u64) -> KeyRotationOutcome {
-    KeyRotationOutcome {
-        tier: CompromiseTier::Agent,
-        did_after: did.clone(),
-        did_changed: false,
-        rotated_key_scopes: vec!["#agent".to_owned()],
-        rotated_at,
-    }
-}
-
-/// Builds a [`KeyRotationOutcome`] for active signing key compromise (tier 2).
+/// Builds a [`KeyRotationOutcome`] for active signing key compromise.
 ///
 /// The DID does not change. Only `#active` key scope is rotated.
 #[must_use]
@@ -734,7 +701,7 @@ pub fn active_key_rotation_outcome(did: &DID, rotated_at: u64) -> KeyRotationOut
     }
 }
 
-/// Builds a [`KeyRotationOutcome`] for identity key compromise (tier 3).
+/// Builds a [`KeyRotationOutcome`] for identity key compromise.
 ///
 /// The DID changes — `new_did` is the migrated identity.
 #[must_use]
@@ -748,7 +715,7 @@ pub fn identity_key_rotation_outcome(
         tier: CompromiseTier::IdentityKey,
         did_after: new_did,
         did_changed: true,
-        rotated_key_scopes: vec!["#active".to_owned(), "#agent".to_owned()],
+        rotated_key_scopes: vec!["#active".to_owned()],
         rotated_at,
     }
 }
@@ -1451,11 +1418,7 @@ mod tests {
 
     #[test]
     fn compromise_tier_serialization_roundtrip() {
-        for tier in [
-            CompromiseTier::Agent,
-            CompromiseTier::ActiveSigning,
-            CompromiseTier::IdentityKey,
-        ] {
+        for tier in [CompromiseTier::ActiveSigning, CompromiseTier::IdentityKey] {
             let json = serde_json::to_string(&tier).unwrap();
             let parsed: CompromiseTier = serde_json::from_str(&json).unwrap();
             assert_eq!(tier, parsed);
@@ -1464,11 +1427,7 @@ mod tests {
 
     #[test]
     fn compromise_tier_msgpack_roundtrip() {
-        for tier in [
-            CompromiseTier::Agent,
-            CompromiseTier::ActiveSigning,
-            CompromiseTier::IdentityKey,
-        ] {
+        for tier in [CompromiseTier::ActiveSigning, CompromiseTier::IdentityKey] {
             let bytes = rmp_serde::to_vec(&tier).unwrap();
             let parsed: CompromiseTier = rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(tier, parsed);
@@ -1478,15 +1437,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // KeyRotationOutcome helper tests
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn agent_key_rotation_outcome_does_not_change_did() {
-        let outcome = agent_key_rotation_outcome(&did("did:dht:alice"), 1000);
-        assert_eq!(outcome.tier, CompromiseTier::Agent);
-        assert_eq!(outcome.did_after, did("did:dht:alice"));
-        assert!(!outcome.did_changed);
-        assert_eq!(outcome.rotated_key_scopes, vec!["#agent"]);
-    }
 
     #[test]
     fn active_key_rotation_outcome_does_not_change_did() {
@@ -1504,7 +1454,7 @@ mod tests {
         assert_eq!(outcome.tier, CompromiseTier::IdentityKey);
         assert_eq!(outcome.did_after, did("did:dht:alice-new"));
         assert!(outcome.did_changed);
-        assert_eq!(outcome.rotated_key_scopes, vec!["#active", "#agent"]);
+        assert_eq!(outcome.rotated_key_scopes, vec!["#active"]);
     }
 
     // -----------------------------------------------------------------------
@@ -1585,7 +1535,7 @@ mod tests {
         let notif = ContactNotification {
             did: did("did:dht:alice"),
             new_did: None,
-            tier: CompromiseTier::Agent,
+            tier: CompromiseTier::ActiveSigning,
             timestamp: 1_700_000_000_000,
             kcv_reverification_required: true,
         };
@@ -1623,42 +1573,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // CompromiseRecoveryOrchestrator — execute_recovery tests
     // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn agent_key_recovery_all_contexts_succeed() {
-        let orch = CompromiseRecoveryOrchestrator::new(
-            did("did:dht:alice"),
-            vec!["ctx-1".to_owned(), "ctx-2".to_owned()],
-        );
-
-        let key_rotation = agent_key_rotation_outcome(&did("did:dht:alice"), 1000);
-        let contacts = HashSet::new();
-        let backend = MockRecoveryBackend::new();
-
-        let result = orch
-            .execute_recovery(
-                CompromiseTier::Agent,
-                Some(&key_rotation),
-                &contacts,
-                None,
-                &backend,
-                &scp_clock::SystemClock,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(result.tier, CompromiseTier::Agent);
-        assert_eq!(result.did, did("did:dht:alice"));
-        assert!(result.new_did.is_none());
-        assert_eq!(result.completed_contexts.len(), 2);
-        assert!(result.failed_contexts.is_empty());
-        assert!(result.pending_rejoin.is_empty());
-        assert!(result.key_rotation_completed);
-        assert!(result.contacts_notified);
-        // Agent tier: PSK unaffected, so private_state_reencrypted is true.
-        assert!(result.private_state_reencrypted);
-        assert!(result.completed_at >= result.initiated_at);
-    }
 
     #[tokio::test]
     async fn active_signing_key_recovery_with_psk_rotation() {
@@ -1729,13 +1643,13 @@ mod tests {
     async fn recovery_with_no_contexts() {
         let orch = CompromiseRecoveryOrchestrator::new(did("did:dht:alice"), vec![]);
 
-        let key_rotation = agent_key_rotation_outcome(&did("did:dht:alice"), 1000);
+        let key_rotation = active_key_rotation_outcome(&did("did:dht:alice"), 1000);
         let contacts = HashSet::new();
         let backend = MockRecoveryBackend::new();
 
         let result = orch
             .execute_recovery(
-                CompromiseTier::Agent,
+                CompromiseTier::ActiveSigning,
                 Some(&key_rotation),
                 &contacts,
                 None,
@@ -1762,7 +1676,7 @@ mod tests {
             did("did:dht:alice"),
             vec!["ctx-ok".to_owned(), "ctx-fail".to_owned()],
         );
-        let key_rotation = agent_key_rotation_outcome(&did("did:dht:alice"), 1000);
+        let key_rotation = active_key_rotation_outcome(&did("did:dht:alice"), 1000);
         let contacts = HashSet::new();
         let backend = MockRecoveryBackend {
             mls_update_error: Some((
@@ -1777,7 +1691,7 @@ mod tests {
 
         let result = orch
             .execute_recovery(
-                CompromiseTier::Agent,
+                CompromiseTier::ActiveSigning,
                 Some(&key_rotation),
                 &contacts,
                 None,
@@ -1802,7 +1716,7 @@ mod tests {
         // that could be observed as success (#2240).
         let orch =
             CompromiseRecoveryOrchestrator::new(did("did:dht:alice"), vec!["ctx-1".to_owned()]);
-        let key_rotation = agent_key_rotation_outcome(&did("did:dht:alice"), 1000);
+        let key_rotation = active_key_rotation_outcome(&did("did:dht:alice"), 1000);
         let contacts = HashSet::new();
         let backend = MockRecoveryBackend {
             mls_update_error: Some((
@@ -1817,7 +1731,7 @@ mod tests {
 
         let err = orch
             .execute_recovery(
-                CompromiseTier::Agent,
+                CompromiseTier::ActiveSigning,
                 Some(&key_rotation),
                 &contacts,
                 None,
@@ -1845,7 +1759,7 @@ mod tests {
 
         let err = orch
             .execute_recovery(
-                CompromiseTier::Agent,
+                CompromiseTier::ActiveSigning,
                 None,
                 &contacts,
                 None,
@@ -1875,7 +1789,7 @@ mod tests {
 
         let err = orch
             .execute_recovery(
-                CompromiseTier::Agent,
+                CompromiseTier::ActiveSigning,
                 None,
                 &contacts,
                 None,
@@ -1984,13 +1898,13 @@ mod tests {
         let orch =
             CompromiseRecoveryOrchestrator::new(did("did:dht:alice"), vec!["ctx-1".to_owned()]);
 
-        let key_rotation = agent_key_rotation_outcome(&did("did:dht:alice"), 1000);
+        let key_rotation = active_key_rotation_outcome(&did("did:dht:alice"), 1000);
         let contacts = HashSet::new();
         let backend = MockRecoveryBackend::new();
 
         let result = orch
             .execute_recovery(
-                CompromiseTier::Agent,
+                CompromiseTier::ActiveSigning,
                 Some(&key_rotation),
                 &contacts,
                 None,
@@ -2056,11 +1970,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Three recovery tiers — end-to-end test
+    // Both recovery tiers — end-to-end test
     // -----------------------------------------------------------------------
 
     #[tokio::test]
-    async fn three_tiers_end_to_end() {
+    async fn both_tiers_end_to_end() {
         let contexts = vec!["ctx-1".to_owned(), "ctx-2".to_owned(), "ctx-3".to_owned()];
         let alice = did("did:dht:alice");
         let contacts = HashSet::from([did("did:dht:bob"), did("did:dht:carol")]);
@@ -2071,29 +1985,7 @@ mod tests {
         };
         let backend = MockRecoveryBackend::new();
 
-        // Tier 1: Agent key compromise (cheapest).
-        {
-            let orch = CompromiseRecoveryOrchestrator::new(alice.clone(), contexts.clone());
-            let kr = agent_key_rotation_outcome(&alice, 1000);
-            let result = orch
-                .execute_recovery(
-                    CompromiseTier::Agent,
-                    Some(&kr),
-                    &contacts,
-                    None,
-                    &backend,
-                    &scp_clock::SystemClock,
-                )
-                .await
-                .unwrap();
-
-            assert_eq!(result.tier, CompromiseTier::Agent);
-            assert!(result.new_did.is_none()); // No DID change.
-            assert_eq!(result.completed_contexts.len(), 3);
-            assert!(result.private_state_reencrypted); // PSK unaffected.
-        }
-
-        // Tier 2: Active signing key compromise.
+        // Active signing key compromise.
         {
             let orch = CompromiseRecoveryOrchestrator::new(alice.clone(), contexts.clone());
             let kr = active_key_rotation_outcome(&alice, 2000);
@@ -2114,7 +2006,7 @@ mod tests {
             assert!(result.private_state_reencrypted);
         }
 
-        // Tier 3: Identity key compromise (most severe).
+        // Identity key compromise (most severe).
         {
             let orch = CompromiseRecoveryOrchestrator::new(alice.clone(), contexts.clone());
             let kr = identity_key_rotation_outcome(&alice, did("did:dht:alice-new"), 3000);

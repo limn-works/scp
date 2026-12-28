@@ -316,12 +316,6 @@
       "reason": "Python string-conversion dunder on bridge result types; not a protocol operation."
     },
     {
-      "name": "agent_public_key",
-      "path": "crates/scp-ffi/src/identity.rs",
-      "kind": "getter",
-      "reason": "Getter for an identity's agent public key on a result type."
-    },
-    {
       "name": "also_known_as",
       "path": "crates/scp-ffi/src/identity.rs",
       "kind": "getter",
@@ -350,18 +344,6 @@
       "path": "crates/scp-ffi/src/identity.rs",
       "kind": "getter",
       "reason": "Getter for the DID string on a result type."
-    },
-    {
-      "name": "get_agent_public_key",
-      "path": "crates/scp-ffi/src/identity.rs",
-      "kind": "getter",
-      "reason": "Getter for an identity's agent public key on a result type."
-    },
-    {
-      "name": "has_agent_key",
-      "path": "crates/scp-ffi/src/identity.rs",
-      "kind": "getter",
-      "reason": "Boolean getter: whether an identity has an agent key."
     },
     {
       "name": "id",
@@ -678,18 +660,6 @@
       "reason": "Getter for UCAN token expiry on a result type."
     },
     {
-      "name": "get_agent_public_key",
-      "path": "crates/scp-ffi/uniffi/src/bridge.rs",
-      "kind": "getter",
-      "reason": "Getter for an identity's agent public key on a result type."
-    },
-    {
-      "name": "has_agent_key",
-      "path": "crates/scp-ffi/uniffi/src/bridge.rs",
-      "kind": "getter",
-      "reason": "Boolean getter: whether an identity has an agent key."
-    },
-    {
       "name": "is_connected",
       "path": "crates/scp-ffi/uniffi/src/bridge.rs",
       "kind": "getter",
@@ -950,12 +920,6 @@
       "reason": "Getter for context TTL seconds on a metadata result type."
     },
     {
-      "name": "agent_public_key",
-      "path": "crates/scp-ffi/napi/src/identity.rs",
-      "kind": "getter",
-      "reason": "Getter for an identity's agent public key on a result type."
-    },
-    {
       "name": "custody_type",
       "path": "crates/scp-ffi/napi/src/identity.rs",
       "kind": "getter",
@@ -966,12 +930,6 @@
       "path": "crates/scp-ffi/napi/src/identity.rs",
       "kind": "getter",
       "reason": "Getter for the DID string on a result type."
-    },
-    {
-      "name": "has_agent_key",
-      "path": "crates/scp-ffi/napi/src/identity.rs",
-      "kind": "getter",
-      "reason": "Boolean getter: whether an identity has an agent key."
     },
     {
       "name": "rotation_event_json",

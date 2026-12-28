@@ -384,13 +384,13 @@ impl std::error::Error for LinkVerifyError {}
 ///    `AttestationRevocations` service endpoint (§3.5.2 revocation check).
 /// 4. Run
 ///    [`verify_identity_link_attestation`](scp_core::identity::attestation::verify_identity_link_attestation):
-///    structural validation, document-to-issuer binding, signature under an
-///    `#active` or `#agent` key that document publishes under an issuer's
+///    structural validation, document-to-issuer binding, signature under the
+///    `#active` key that document publishes under an issuer's
 ///    control (§3.5.4 steps 1–2), `revocation_status` (step 3), `expires_at`
 ///    (step 4), and evidence freshness (step 5, which degrades rather than
 ///    rejects).
 /// 5. Check that `issuer_public_key_hex` names a key that same document
-///    publishes at `#active` or `#agent` under an issuer's control.
+///    publishes at `#active` under an issuer's control.
 ///
 /// # What a caller still owes
 ///
@@ -424,10 +424,7 @@ impl std::error::Error for LinkVerifyError {}
 /// §3.5.4 step 1 takes a signing key from an issuer's resolved DID document, so
 /// a key a caller supplies is an assertion this function checks against that
 /// document rather than a source of truth. Step 5 above holds a caller to that
-/// assertion without asking a caller to know which of two admissible fragments
-/// signed: an attestation an `#agent` key signed, presented by a caller naming
-/// that issuer's `#active` key, verifies, while an attacker's unpublished key
-/// does not.
+/// assertion: an attacker's unpublished key does not verify.
 ///
 /// # Returns
 ///
@@ -562,10 +559,7 @@ where
     }
 
     // --- 5. A caller's assertion about which key signed, checked against that
-    // same document. §3.5.2 admits both `#active` and `#agent`, and an
-    // attestation carries no field naming which fragment signed, so requiring a
-    // caller to name the exact signing key would reject an honest caller who
-    // named the other admissible fragment.
+    // same document's published `#active` key (§3.5.2).
     if !published_signing_keys(issuer_document, issuer)
         .iter()
         .any(|(_, key)| *key == caller_key)
@@ -574,7 +568,7 @@ where
             attestation_id = %attestation.id,
             issuer = %attestation.issuer,
             "identity link attestation rejected: issuer_public_key_hex names a key the \
-             issuer's DID document publishes at neither #active nor #agent (spec §3.5.4 step 1)"
+             issuer's DID document does not publish at #active (spec §3.5.4 step 1)"
         );
         return Ok(false);
     }
@@ -638,21 +632,10 @@ mod link_verification_tests {
         attestation
     }
 
-    /// Builds a DID document for `did_str` publishing `active` at `#active`,
-    /// and `agent` at `#agent` when supplied.
-    fn document(
-        did_str: &str,
-        active: &[u8; 32],
-        agent: Option<&[u8; 32]>,
-    ) -> scp_did::DidDocument {
+    /// Builds a DID document for `did_str` publishing `active` at `#active`.
+    fn document(did_str: &str, active: &[u8; 32]) -> scp_did::DidDocument {
         let identity_key = signing_key(0x11).verifying_key().to_bytes();
-        scp_did::DidDocument::new_with_agent_key(
-            did_str,
-            &identity_key,
-            active,
-            &[0u8; 32],
-            agent.map(<[u8; 32]>::as_slice),
-        )
+        scp_did::DidDocument::new(did_str, &identity_key, active, &[0u8; 32])
     }
 
     fn run(
@@ -700,11 +683,7 @@ mod link_verification_tests {
     fn accepts_a_key_the_document_publishes_at_active() {
         let active = signing_key(0xAA);
         let attestation = mint(DID, &active, "oauth");
-        let resolver = FixedResolver(Some(document(
-            DID,
-            &active.verifying_key().to_bytes(),
-            None,
-        )));
+        let resolver = FixedResolver(Some(document(DID, &active.verifying_key().to_bytes())));
         let key_hex = hex::encode(active.verifying_key().to_bytes());
         assert!(
             run(
@@ -734,11 +713,7 @@ mod link_verification_tests {
         .unwrap();
         let mut attestation = built.attestation;
         attestation.signature = active.sign(&built.canonical_bytes).to_bytes().to_vec();
-        let resolver = FixedResolver(Some(document(
-            DID,
-            &active.verifying_key().to_bytes(),
-            None,
-        )));
+        let resolver = FixedResolver(Some(document(DID, &active.verifying_key().to_bytes())));
         let key_hex = hex::encode(active.verifying_key().to_bytes());
         assert!(
             !run(
@@ -776,11 +751,7 @@ mod link_verification_tests {
             "the forgery must verify under an attacker's own key, or this test exercises nothing"
         );
 
-        let resolver = FixedResolver(Some(document(
-            DID,
-            &honest.verifying_key().to_bytes(),
-            None,
-        )));
+        let resolver = FixedResolver(Some(document(DID, &honest.verifying_key().to_bytes())));
         let attacker_hex = hex::encode(attacker.verifying_key().to_bytes());
         assert!(
             !run(
@@ -793,44 +764,12 @@ mod link_verification_tests {
         );
     }
 
-    /// An `#agent` key signed, and a caller named that issuer's `#active` key.
-    /// An attestation carries no field naming which fragment signed, so a
-    /// caller cannot know; requiring an exact match returned `false` for an
-    /// honest caller. A caller's key now has to be one that document
-    /// publishes, which keeps an attacker's key failing.
-    #[test]
-    fn accepts_a_published_sibling_fragment_key() {
-        let active = signing_key(0xAA);
-        let agent = signing_key(0xBB);
-        let attestation = mint(DID, &agent, "oauth");
-        let resolver = FixedResolver(Some(document(
-            DID,
-            &active.verifying_key().to_bytes(),
-            Some(&agent.verifying_key().to_bytes()),
-        )));
-        let active_hex = hex::encode(active.verifying_key().to_bytes());
-        assert!(
-            run(
-                &resolver,
-                &attestation,
-                &active_hex,
-                REFERENCE_PROOF_NOT_FETCHED
-            )
-            .unwrap(),
-            "an #agent-signed attestation presented with a published #active key must verify"
-        );
-    }
-
     #[test]
     fn rejects_a_tampered_attestation() {
         let active = signing_key(0xAA);
         let mut attestation = mint(DID, &active, "oauth");
         attestation.claim.platform_handle = "mallory".to_owned();
-        let resolver = FixedResolver(Some(document(
-            DID,
-            &active.verifying_key().to_bytes(),
-            None,
-        )));
+        let resolver = FixedResolver(Some(document(DID, &active.verifying_key().to_bytes())));
         let key_hex = hex::encode(active.verifying_key().to_bytes());
         assert!(
             !run(
@@ -850,7 +789,7 @@ mod link_verification_tests {
     fn fails_closed_when_an_issuer_publishes_a_revocation_endpoint() {
         let active = signing_key(0xAA);
         let attestation = mint(DID, &active, "oauth");
-        let mut doc = document(DID, &active.verifying_key().to_bytes(), None);
+        let mut doc = document(DID, &active.verifying_key().to_bytes());
         doc.service.push(scp_did::Service {
             id: format!("{DID}#scp-attestation-revocations"),
             service_type: SERVICE_TYPE_ATTESTATION_REVOCATIONS.to_owned(),
@@ -892,11 +831,7 @@ mod link_verification_tests {
     fn raises_rather_than_reporting_false_for_an_unfetched_reference_proof() {
         let active = signing_key(0xAA);
         let attestation = mint(DID, &active, "dns_record");
-        let resolver = FixedResolver(Some(document(
-            DID,
-            &active.verifying_key().to_bytes(),
-            None,
-        )));
+        let resolver = FixedResolver(Some(document(DID, &active.verifying_key().to_bytes())));
         let key_hex = hex::encode(active.verifying_key().to_bytes());
 
         match run(
@@ -930,11 +865,7 @@ mod link_verification_tests {
     fn a_confirmed_reference_proof_verifies_a_class_2_attestation() {
         let active = signing_key(0xAA);
         let attestation = mint(DID, &active, "dns_record");
-        let resolver = FixedResolver(Some(document(
-            DID,
-            &active.verifying_key().to_bytes(),
-            None,
-        )));
+        let resolver = FixedResolver(Some(document(DID, &active.verifying_key().to_bytes())));
         let key_hex = hex::encode(active.verifying_key().to_bytes());
 
         assert!(
@@ -950,11 +881,7 @@ mod link_verification_tests {
         let active = signing_key(0xAA);
         let mut attestation = mint(DID, &active, "dns_record");
         attestation.claim.platform_handle = "mallory".to_owned();
-        let resolver = FixedResolver(Some(document(
-            DID,
-            &active.verifying_key().to_bytes(),
-            None,
-        )));
+        let resolver = FixedResolver(Some(document(DID, &active.verifying_key().to_bytes())));
         let key_hex = hex::encode(active.verifying_key().to_bytes());
 
         assert!(
@@ -970,11 +897,7 @@ mod link_verification_tests {
     fn an_unknown_reference_proof_value_fails_closed() {
         let active = signing_key(0xAA);
         let attestation = mint(DID, &active, "oauth");
-        let resolver = FixedResolver(Some(document(
-            DID,
-            &active.verifying_key().to_bytes(),
-            None,
-        )));
+        let resolver = FixedResolver(Some(document(DID, &active.verifying_key().to_bytes())));
         let key_hex = hex::encode(active.verifying_key().to_bytes());
 
         let err = run(&resolver, &attestation, &key_hex, "Confirmed").unwrap_err();

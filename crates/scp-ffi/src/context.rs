@@ -2294,64 +2294,6 @@ fn mint_self_join_key_package(
     .map_err(|e| PyErr::from(crate::error::ScpPyError::from(e)))
 }
 
-/// Resolves the [`ResolvedMessageSigner`](scp_ffi_common::persona::ResolvedMessageSigner)
-/// for a **message send** under the requested persona (ADR-039 Enforcement-Stack
-/// Layer 2).
-///
-/// This is the persona-aware counterpart of [`resolve_signer`] (which
-/// stays hard-`#active` for governance / Category-A signing). It selects BOTH
-/// the key handle AND the persona in a single match, so the `#active`/`#agent`
-/// stamp and the signing key are chosen together and cannot diverge:
-/// - [`SigningKeyId::Active`](scp_did::SigningKeyId::Active) → the identity's
-///   active signing key.
-/// - [`SigningKeyId::Agent`](scp_did::SigningKeyId::Agent) → the identity's
-///   agent signing key. **Fail-closed**: if the identity has no agent key this
-///   returns `SCP-IDENT-1023`; it NEVER falls back to `#active` (that would let
-///   an `#agent`-intended send be silently attributed to the human).
-///
-/// The signer signs through custody (ADR-049 Decision 7a); no key is exported.
-/// The custody `Arc` and key handle are cloned OUT of the `with_identity`
-/// closure before the signer is built, so no `DashMap` shard guard is held
-/// across the await.
-///
-/// # Errors
-///
-/// - `SCP-IDENT-1023` when `persona` is `#agent` and the identity has no agent
-///   key, and the registry's typed identity error when `identity_did` is not
-///   registered.
-/// - The custody's error through [`ScpPyError::from`](crate::error::ScpPyError)
-///   when the signer cannot be built; a destroyed key is `SCP-CRYPTO-4006`.
-fn resolve_message_signer(
-    py: Python<'_>,
-    bi: &crate::runtime::PyBridgeInstance,
-    identity_did: &str,
-    persona: scp_did::SigningKeyId,
-) -> PyResult<scp_ffi_common::persona::ResolvedMessageSigner> {
-    let (custody, handle) = crate::runtime::with_identity(bi, identity_did, |entry| {
-        let handle = match persona {
-            scp_did::SigningKeyId::Active => entry.identity.active_signing_key,
-            scp_did::SigningKeyId::Agent => entry.identity.agent_signing_key.ok_or_else(|| {
-                crate::error::ScpPyError::identity_with_code(
-                    format!(
-                        "identity '{identity_did}' has no agent signing key — cannot send \
-                             under #agent; add one with add_agent_key first"
-                    ),
-                    scp_ffi_common::error_codes::IDENT_1023,
-                )
-            })?,
-        };
-        Ok((entry.custody.clone(), handle))
-    })?;
-    let signer = crate::actor_wait::block_on_released(
-        py,
-        scp_ffi_common::signer::identity_command_signer(custody, handle),
-    )?
-    .map_err(crate::error::ScpPyError::from)?;
-    Ok(scp_ffi_common::persona::ResolvedMessageSigner::new(
-        signer, persona,
-    ))
-}
-
 /// Helper: resolve the Ed25519 *verifying* key for an identity DID without
 /// materializing the private signing key (ADR-006).
 ///
@@ -2416,8 +2358,8 @@ fn resolve_verifying_key(
 ///    `#active` key handle (no private-key materialization, ADR-006).
 ///    This works even when the DID document has not been published to the DHT
 ///    (in-memory identities are not auto-published).
-/// 2. **DID resolver** — otherwise resolve the creator DID's `#active` (then
-///    `#agent`, ADR-039 shared-DID model) verification-method key.
+/// 2. **DID resolver** — otherwise resolve the creator DID's `#active`
+///    verification-method key.
 ///
 /// Fails closed: if the creator is neither local nor resolvable, the import is
 /// rejected with [`scp_ffi_common::error_codes::CTX_2093`] rather than
@@ -4077,15 +4019,9 @@ impl crate::scp::PyScp {
         let context_id = handle.context_id.clone();
         let identity_did_owned = identity_did.to_owned();
 
-        // ADR-039 Enforcement-Stack Layer 2: consult the per-instance
-        // persona-source seam to choose the send persona (default `#active`;
-        // a future determiner — RFC #2242 — overrides it), then resolve BOTH
-        // the VM stamp and the matching key handle from that one persona so the
-        // stamped persona and the signing key cannot diverge. Fail-closed on a
-        // `#agent` request with no agent key. Passing no signer would cause the
+        // The identity's `#active` signer. Passing no signer would cause the
         // encrypted send path to fail with "signing key required".
-        let persona = (bi.core.persona_source())();
-        let resolved_signer = resolve_message_signer(py, bi, &identity_did_owned, persona)?;
+        let active_signer = resolve_signer(py, bi, &identity_did_owned)?;
 
         // Delegate to ContextManager for message delivery through the transport.
         let context_id_for_drain = context_id.clone();
@@ -4100,11 +4036,7 @@ impl crate::scp::PyScp {
                     &context_id,
                     &sender_did,
                     &payload_bytes,
-                    // The `MessageSigner` is derived from the same persona that
-                    // selected the key handle (see `resolve_message_signer`), so
-                    // the persona stamped on the wire and the key that signs are
-                    // one source of truth (ADR-039).
-                    resolved_signer.message_signer(),
+                    scp_core::context::supervisor::MessageSigner::Active(&active_signer),
                     None,
                     spending_ucan.as_ref(),
                 )
@@ -6766,7 +6698,6 @@ mod tests {
                     did: did.to_owned(),
                     identity_key,
                     active_signing_key: identity_key,
-                    agent_signing_key: None,
                     pre_rotation_commitment: [0u8; 32],
                 },
                 custody,
@@ -12292,174 +12223,6 @@ class SignOnlyCustody:
             vec!["outlet:query:*".to_owned()],
             "not-a-capability".to_owned()
         ));
-    }
-
-    // -----------------------------------------------------------------------
-    // ADR-039 Enforcement-Stack Layer 2 — message-send persona-source seam.
-    //
-    // These exercise the NEW FFI code directly: the per-instance persona-source
-    // seam (default `#active`) and `resolve_message_signer`, which binds the VM
-    // stamp and the key handle from ONE persona (fail-closed on `#agent` with no
-    // agent key). The encrypted-#agent-verifying end-to-end for the exact
-    // `MessageSigner` this produces is proven at the runtime layer
-    // (`scp_runtime::context::agent_binding_pipeline_tests::live_supervisor_send`,
-    // tests (d)) — the two-party MLS decrypt harness it uses is scp-runtime
-    // internal and not reachable from this bridge crate.
-    // -----------------------------------------------------------------------
-
-    /// Registers a fresh identity in `bi` (optionally carrying an `#agent`
-    /// signing key) and returns `(did, active_key, agent_key)`, the two keys'
-    /// public keys as custody reports them, so the resolver's output can be
-    /// byte-compared against them.
-    #[cfg(feature = "testing")]
-    fn register_persona_test_identity(
-        bi: &crate::runtime::PyBridgeInstance,
-        with_agent_key: bool,
-    ) -> (String, [u8; 32], Option<[u8; 32]>) {
-        crate::init_runtime().ok();
-        let rt = crate::runtime().unwrap();
-        let custody = std::sync::Arc::new(crate::custody::FfiKeyCustody::InMemory(
-            scp_platform::testing::InMemoryKeyCustody::new(),
-        ));
-        let pre_rotation_custody =
-            std::sync::Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let (identity, document, pre_rotation_handle) = rt.block_on(async {
-            let did_method = scp_identity::DidDht::with_client(std::sync::Arc::new(
-                scp_dht::InMemoryDhtClient::new(),
-            ));
-            if with_agent_key {
-                did_method
-                    .create_with_agent_key(custody.as_ref(), pre_rotation_custody.as_ref())
-                    .await
-                    .unwrap()
-            } else {
-                scp_identity::DidMethod::create(
-                    &did_method,
-                    custody.as_ref(),
-                    pre_rotation_custody.as_ref(),
-                )
-                .await
-                .unwrap()
-            }
-        });
-        let did = identity.did.clone();
-        // Read the public keys BEFORE moving `identity` and `custody` into the
-        // registry entry (`KeyHandle` is `Copy`).
-        let public_key = |handle: &scp_platform::KeyHandle| -> [u8; 32] {
-            let key = rt
-                .block_on(scp_platform::KeyCustody::public_key(
-                    custody.as_ref(),
-                    handle,
-                ))
-                .unwrap();
-            <[u8; 32]>::try_from(key.as_bytes()).unwrap()
-        };
-        let active_key = public_key(&identity.active_signing_key);
-        let agent_key = identity.agent_signing_key.map(|h| public_key(&h));
-        crate::runtime::register_identity(
-            bi,
-            &did,
-            crate::runtime::IdentityEntry {
-                identity,
-                custody,
-                document,
-                identity_link_attestations: Vec::new(),
-                pre_rotation_handle,
-                pre_rotation_custody,
-            },
-        );
-        (did, active_key, agent_key)
-    }
-
-    /// The default persona source is `#active` — the permanent conservative
-    /// fail-safe (persona-uncertain ⇒ attribute to the human).
-    #[test]
-    fn persona_source_defaults_to_active() {
-        let bi = __bi();
-        assert_eq!(
-            (bi.core.persona_source())(),
-            scp_did::SigningKeyId::Active,
-            "the default (no determiner) persona source must be #active"
-        );
-    }
-
-    /// The test seam installs a non-default source; production has no such
-    /// setter (RFC #2242 owns the determiner). Proves the send path actually
-    /// *consults* the seam rather than pinning a constant.
-    #[cfg(feature = "testing")]
-    #[test]
-    fn persona_source_test_seam_overrides_default() {
-        let bi = __bi();
-        bi.core
-            .set_persona_source_for_test(std::sync::Arc::new(|| scp_did::SigningKeyId::Agent));
-        assert_eq!((bi.core.persona_source())(), scp_did::SigningKeyId::Agent);
-    }
-
-    /// `resolve_message_signer` binds the `#agent` VM stamp to the identity's
-    /// AGENT key (never the active key), and `#active` to the active key —
-    /// atomically. This is the property that makes an `#agent`-stamped-but-
-    /// `#active`-signed message unrepresentable at the FFI send boundary.
-    #[cfg(feature = "testing")]
-    #[test]
-    fn resolve_message_signer_binds_stamp_and_key_atomically() {
-        pyo3::Python::with_gil(|py| {
-            use scp_core::context::supervisor::MessageSigner;
-            let bi = __bi();
-            let (did, active_key, agent_key) = register_persona_test_identity(&bi, true);
-            let agent_key = agent_key.expect("agent-keyed identity has an agent key");
-            assert_ne!(
-                active_key, agent_key,
-                "test identity must have distinct active and agent keys"
-            );
-
-            // #agent persona → agent key + #agent stamp.
-            let signer =
-                resolve_message_signer(py, &bi, &did, scp_did::SigningKeyId::Agent).unwrap();
-            assert_eq!(signer.persona(), scp_did::SigningKeyId::Agent);
-            assert!(matches!(signer.message_signer(), MessageSigner::Agent(_)));
-            assert_eq!(
-                signer.message_signer().signing_key_id(),
-                scp_did::SigningKeyId::Agent
-            );
-            assert_eq!(
-                signer.message_signer().signer().public_key(),
-                agent_key,
-                "#agent persona MUST resolve the agent key, never the active key"
-            );
-
-            // #active persona → active key + #active stamp (default path unchanged).
-            let signer =
-                resolve_message_signer(py, &bi, &did, scp_did::SigningKeyId::Active).unwrap();
-            assert_eq!(signer.persona(), scp_did::SigningKeyId::Active);
-            assert!(matches!(signer.message_signer(), MessageSigner::Active(_)));
-            assert_eq!(signer.message_signer().signer().public_key(), active_key);
-        });
-    }
-
-    /// Fail-closed: `#agent` requested for an identity with NO agent key returns
-    /// a typed error (SCP-IDENT-1023) and NEVER falls back to the active key.
-    #[cfg(feature = "testing")]
-    #[test]
-    fn resolve_message_signer_agent_without_agent_key_fails_closed() {
-        pyo3::Python::with_gil(|py| {
-            let bi = __bi();
-            let (did, active_key, agent_key) = register_persona_test_identity(&bi, false);
-            assert!(agent_key.is_none(), "active-only identity has no agent key");
-
-            let err = resolve_message_signer(py, &bi, &did, scp_did::SigningKeyId::Agent)
-                .expect_err("#agent send without an agent key must fail closed");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("SCP-IDENT-1023"),
-                "expected fail-closed no-agent-key code SCP-IDENT-1023, got: {msg}"
-            );
-
-            // The active path still resolves — the failure is specific to #agent,
-            // not a broken identity.
-            let signer =
-                resolve_message_signer(py, &bi, &did, scp_did::SigningKeyId::Active).unwrap();
-            assert_eq!(signer.message_signer().signer().public_key(), active_key);
-        });
     }
 
     /// Process exit after a shutdown that ran out of time (spec §17.6,

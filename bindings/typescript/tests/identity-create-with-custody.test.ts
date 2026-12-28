@@ -503,10 +503,10 @@ suite.describe("identityCreateWithCustody", () => {
 
     // Spec §17.3: every operation that changes a callback custody identity
     // rewrites its stored entry. A new instance resolves the document a
-    // rotation alone published, and after an agent key's addition to the
-    // loaded identity, a third instance resolves that document, never the
+    // rotation alone published, and after a second rotation of the loaded
+    // identity, a third instance resolves that document, never the
     // one an earlier write stored.
-    test("a reload after a rotation and an agent key carries the changed keys", async () => {
+    test("a reload after two rotations carries the changed keys", async () => {
       const dir = await freshDir();
       const provider = new CryptoKeychain();
       try {
@@ -529,7 +529,7 @@ suite.describe("identityCreateWithCustody", () => {
         try {
           const loaded = await second.identityLoadWithCustody(did, provider);
           expect(await second.identityResolve(did)).toEqual(rotatedDocument);
-          await second.identityAddAgentKey(loaded);
+          await second.identityRotateKey(loaded);
           changedDocument = await second.identityResolve(did);
           expect(changedDocument).not.toEqual(rotatedDocument);
         } finally {

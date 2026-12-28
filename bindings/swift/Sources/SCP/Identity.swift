@@ -7,11 +7,6 @@ import Foundation
 //   - did() -> String
 //   - custodyType() -> String
 //   - rotateKey() async throws -> Identity
-//   - hasAgentKey() -> Bool
-//   - getAgentPublicKey() -> String?
-//   - addAgentKey() async throws -> Identity
-//   - removeAgentKey() async throws -> Identity
-//   - rotateAgentKey() async throws -> Identity
 //
 // All caller-owned identity operations live on ``SCP`` (ADR-048), e.g.
 // ``SCP/identityCreate(custody:)``, ``SCP/identityLoad(did:)``,

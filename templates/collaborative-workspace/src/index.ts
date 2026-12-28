@@ -115,8 +115,7 @@ export async function runWorkspace(
     // =======================================================================
     divider("1. Admin Identity");
 
-    const created = await scp.identityCreateWithCustody(custody);
-    const admin = await scp.identityAddAgentKey(created);
+    const admin = await scp.identityCreateWithCustody(custody);
     log("identity", `Admin DID: ${admin.did}`);
 
     // Attach the relay transport before the first context: the context

@@ -796,24 +796,6 @@ public func FfiConverterTypeContextHandle_lower(_ value: ContextHandle) -> Unsaf
 public protocol IdentityProtocol: AnyObject, Sendable {
     
     /**
-     * Adds an agent signing key to this identity (ADR-039).
-     *
-     * Generates a new Ed25519 keypair for the `#agent` verification method,
-     * adds it to the DID document, publishes the updated document to the DHT,
-     * and returns a new `Identity` handle with the agent key.
-     *
-     * # Errors
-     *
-     * Returns `ScpError::Identity` if:
-     * - The identity already has an agent key
-     * - No retained key custody is available
-     * - Key generation or DHT publishing fails
-     *
-     * See ADR-039 acceptance criterion 4.
-     */
-    func addAgentKey() async throws  -> Identity
-    
-    /**
      * Returns the custody request value this identity was created with
      * (spec `03-identity.md` §3.2.2): `"encrypted_file"` or `"os_keystore"`,
      * `"in_memory"` on a `testing` build, or `"external"` for an identity
@@ -825,79 +807,6 @@ public protocol IdentityProtocol: AnyObject, Sendable {
      * Returns the DID string for this identity.
      */
     func did()  -> String
-    
-    /**
-     * Returns the agent signing key's public key as a multibase-encoded string.
-     *
-     * Retrieves the `#agent` verification method's `publicKeyMultibase` from
-     * the retained DID document (`core_document`). Returns `None` if no
-     * agent key exists or if the identity has no retained document.
-     *
-     * **Note:** This method checks `core_document` (DID document contents),
-     * while [`has_agent_key`](Self::has_agent_key) checks `core_id` (key
-     * handle existence). Both should agree for identities created via
-     * `identity_create_with_agent_key` or after calling `add_agent_key`.
-     * For loaded identities without retained crypto state, both return
-     * `false`/`None`.
-     *
-     * See ADR-039 acceptance criterion 4.
-     */
-    func getAgentPublicKey()  -> String?
-    
-    /**
-     * Returns whether this identity has an agent signing key (`#agent` VM).
-     *
-     * Checks the retained `ScpIdentity`'s `agent_signing_key` field
-     * (`core_id`). Returns `false` for external/loaded identities that
-     * have no retained `ScpIdentity` (even if the DID document on the DHT
-     * contains an `#agent` verification method).
-     *
-     * **Note:** This method checks `core_id` (key handle existence), while
-     * [`get_agent_public_key`](Self::get_agent_public_key) checks
-     * `core_document` (DID document contents). Both should agree for
-     * identities created via `identity_create_with_agent_key` or after
-     * calling `add_agent_key`. For loaded identities without retained
-     * crypto state, both return `false`/`None`.
-     *
-     * See ADR-039 acceptance criterion 4.
-     */
-    func hasAgentKey()  -> Bool
-    
-    /**
-     * Removes the agent signing key from this identity (ADR-039).
-     *
-     * Removes the `#agent` verification method from the DID document,
-     * publishes the updated document to the DHT, and returns a new `Identity`
-     * handle without the agent key.
-     *
-     * # Errors
-     *
-     * Returns `ScpError::Identity` if:
-     * - The identity has no agent key
-     * - No retained key custody is available
-     * - DHT publishing fails
-     *
-     * See ADR-039 acceptance criterion 4.
-     */
-    func removeAgentKey() async throws  -> Identity
-    
-    /**
-     * Rotates the agent signing key for this identity (ADR-039).
-     *
-     * Generates a new Ed25519 keypair, moves the old `#agent` key to
-     * `#retired-agent-{sequence}`, installs the new key as `#agent`, publishes
-     * the updated DID document, and returns a new `Identity` handle.
-     *
-     * # Errors
-     *
-     * Returns `ScpError::Identity` if:
-     * - The identity has no agent key to rotate
-     * - No retained key custody is available
-     * - Key generation or DHT publishing fails
-     *
-     * See ADR-039 acceptance criterion 4.
-     */
-    func rotateAgentKey() async throws  -> Identity
     
     /**
      * Rotates the active signing key for this identity (async).
@@ -1009,39 +918,6 @@ open class Identity: IdentityProtocol, @unchecked Sendable {
 
     
     /**
-     * Adds an agent signing key to this identity (ADR-039).
-     *
-     * Generates a new Ed25519 keypair for the `#agent` verification method,
-     * adds it to the DID document, publishes the updated document to the DHT,
-     * and returns a new `Identity` handle with the agent key.
-     *
-     * # Errors
-     *
-     * Returns `ScpError::Identity` if:
-     * - The identity already has an agent key
-     * - No retained key custody is available
-     * - Key generation or DHT publishing fails
-     *
-     * See ADR-039 acceptance criterion 4.
-     */
-open func addAgentKey()async throws  -> Identity  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_scp_ffi_uniffi_fn_method_identity_add_agent_key(
-                    self.uniffiClonePointer()
-                    
-                )
-            },
-            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_pointer,
-            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_pointer,
-            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_pointer,
-            liftFunc: FfiConverterTypeIdentity_lift,
-            errorHandler: FfiConverterTypeScpError_lift
-        )
-}
-    
-    /**
      * Returns the custody request value this identity was created with
      * (spec `03-identity.md` §3.2.2): `"encrypted_file"` or `"os_keystore"`,
      * `"in_memory"` on a `testing` build, or `"external"` for an identity
@@ -1062,119 +938,6 @@ open func did() -> String  {
     uniffi_scp_ffi_uniffi_fn_method_identity_did(self.uniffiClonePointer(),$0
     )
 })
-}
-    
-    /**
-     * Returns the agent signing key's public key as a multibase-encoded string.
-     *
-     * Retrieves the `#agent` verification method's `publicKeyMultibase` from
-     * the retained DID document (`core_document`). Returns `None` if no
-     * agent key exists or if the identity has no retained document.
-     *
-     * **Note:** This method checks `core_document` (DID document contents),
-     * while [`has_agent_key`](Self::has_agent_key) checks `core_id` (key
-     * handle existence). Both should agree for identities created via
-     * `identity_create_with_agent_key` or after calling `add_agent_key`.
-     * For loaded identities without retained crypto state, both return
-     * `false`/`None`.
-     *
-     * See ADR-039 acceptance criterion 4.
-     */
-open func getAgentPublicKey() -> String?  {
-    return try!  FfiConverterOptionString.lift(try! rustCall() {
-    uniffi_scp_ffi_uniffi_fn_method_identity_get_agent_public_key(self.uniffiClonePointer(),$0
-    )
-})
-}
-    
-    /**
-     * Returns whether this identity has an agent signing key (`#agent` VM).
-     *
-     * Checks the retained `ScpIdentity`'s `agent_signing_key` field
-     * (`core_id`). Returns `false` for external/loaded identities that
-     * have no retained `ScpIdentity` (even if the DID document on the DHT
-     * contains an `#agent` verification method).
-     *
-     * **Note:** This method checks `core_id` (key handle existence), while
-     * [`get_agent_public_key`](Self::get_agent_public_key) checks
-     * `core_document` (DID document contents). Both should agree for
-     * identities created via `identity_create_with_agent_key` or after
-     * calling `add_agent_key`. For loaded identities without retained
-     * crypto state, both return `false`/`None`.
-     *
-     * See ADR-039 acceptance criterion 4.
-     */
-open func hasAgentKey() -> Bool  {
-    return try!  FfiConverterBool.lift(try! rustCall() {
-    uniffi_scp_ffi_uniffi_fn_method_identity_has_agent_key(self.uniffiClonePointer(),$0
-    )
-})
-}
-    
-    /**
-     * Removes the agent signing key from this identity (ADR-039).
-     *
-     * Removes the `#agent` verification method from the DID document,
-     * publishes the updated document to the DHT, and returns a new `Identity`
-     * handle without the agent key.
-     *
-     * # Errors
-     *
-     * Returns `ScpError::Identity` if:
-     * - The identity has no agent key
-     * - No retained key custody is available
-     * - DHT publishing fails
-     *
-     * See ADR-039 acceptance criterion 4.
-     */
-open func removeAgentKey()async throws  -> Identity  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_scp_ffi_uniffi_fn_method_identity_remove_agent_key(
-                    self.uniffiClonePointer()
-                    
-                )
-            },
-            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_pointer,
-            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_pointer,
-            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_pointer,
-            liftFunc: FfiConverterTypeIdentity_lift,
-            errorHandler: FfiConverterTypeScpError_lift
-        )
-}
-    
-    /**
-     * Rotates the agent signing key for this identity (ADR-039).
-     *
-     * Generates a new Ed25519 keypair, moves the old `#agent` key to
-     * `#retired-agent-{sequence}`, installs the new key as `#agent`, publishes
-     * the updated DID document, and returns a new `Identity` handle.
-     *
-     * # Errors
-     *
-     * Returns `ScpError::Identity` if:
-     * - The identity has no agent key to rotate
-     * - No retained key custody is available
-     * - Key generation or DHT publishing fails
-     *
-     * See ADR-039 acceptance criterion 4.
-     */
-open func rotateAgentKey()async throws  -> Identity  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_scp_ffi_uniffi_fn_method_identity_rotate_agent_key(
-                    self.uniffiClonePointer()
-                    
-                )
-            },
-            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_pointer,
-            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_pointer,
-            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_pointer,
-            liftFunc: FfiConverterTypeIdentity_lift,
-            errorHandler: FfiConverterTypeScpError_lift
-        )
 }
     
     /**
@@ -2676,16 +2439,6 @@ public protocol ScpProtocol: AnyObject, Sendable {
     func identityCreateLinkAttestation(identity: Identity, platform: String, handle: String, proof: String, verificationMethod: String, platformId: String?) async throws  -> String
     
     /**
-     * Per-instance equivalent of the free-function `identity_create_with_agent_key`.
-     *
-     * Creates a new SCP identity with an agent signing key. `custody` takes
-     * the values [`Self::identity_create`] takes, with the same codes (spec
-     * `03-identity.md` §3.2.2). Routes through `&*self.inner` so the returned
-     * `Identity`'s `instance_id` is stamped against this `SCP`.
-     */
-    func identityCreateWithAgentKey(custody: String) async throws  -> Identity
-    
-    /**
      * Per-instance equivalent of the free-function
      * `identity_create_with_custody`.
      *
@@ -2832,7 +2585,7 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * resolves an issuer's DID document (§3.5.4 step 1), fails closed when
      * that document publishes an `AttestationRevocations` service endpoint
      * (§3.5.2), and runs structural validation, document-to-issuer binding,
-     * signature under an `#active` or `#agent` key that document publishes
+     * signature under the `#active` key that document publishes
      * (steps 1–2), `revocation_status` (step 3), `expires_at` (step 4), and
      * evidence freshness (step 5, which degrades rather than rejects).
      *
@@ -5875,31 +5628,6 @@ open func identityCreateLinkAttestation(identity: Identity, platform: String, ha
 }
     
     /**
-     * Per-instance equivalent of the free-function `identity_create_with_agent_key`.
-     *
-     * Creates a new SCP identity with an agent signing key. `custody` takes
-     * the values [`Self::identity_create`] takes, with the same codes (spec
-     * `03-identity.md` §3.2.2). Routes through `&*self.inner` so the returned
-     * `Identity`'s `instance_id` is stamped against this `SCP`.
-     */
-open func identityCreateWithAgentKey(custody: String)async throws  -> Identity  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_scp_ffi_uniffi_fn_method_scp_identity_create_with_agent_key(
-                    self.uniffiClonePointer(),
-                    FfiConverterString.lower(custody)
-                )
-            },
-            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_pointer,
-            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_pointer,
-            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_pointer,
-            liftFunc: FfiConverterTypeIdentity_lift,
-            errorHandler: FfiConverterTypeScpError_lift
-        )
-}
-    
-    /**
      * Per-instance equivalent of the free-function
      * `identity_create_with_custody`.
      *
@@ -6146,7 +5874,7 @@ open func identityRemoveLinkAttestation(did: String, attestationId: String) -> B
      * resolves an issuer's DID document (§3.5.4 step 1), fails closed when
      * that document publishes an `AttestationRevocations` service endpoint
      * (§3.5.2), and runs structural validation, document-to-issuer binding,
-     * signature under an `#active` or `#agent` key that document publishes
+     * signature under the `#active` key that document publishes
      * (steps 1–2), `revocation_status` (step 3), `expires_at` (step 4), and
      * evidence freshness (step 5, which degrades rather than rejects).
      *
@@ -23729,25 +23457,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_contexthandle_state() != 4611) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_identity_add_agent_key() != 23309) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_scp_ffi_uniffi_checksum_method_identity_custody_type() != 11101) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_identity_did() != 6016) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_scp_ffi_uniffi_checksum_method_identity_get_agent_public_key() != 3768) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_scp_ffi_uniffi_checksum_method_identity_has_agent_key() != 16136) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_scp_ffi_uniffi_checksum_method_identity_remove_agent_key() != 64312) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_scp_ffi_uniffi_checksum_method_identity_rotate_agent_key() != 8500) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_identity_rotate_key() != 21897) {
@@ -24003,9 +23716,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_identity_create_link_attestation() != 29874) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_identity_create_with_agent_key() != 53250) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_identity_create_with_custody() != 65486) {

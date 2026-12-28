@@ -47,7 +47,7 @@ class IdentityAttestationTest {
                 id = "def456",
                 platform = "x.com",
                 platformHandle = "bob",
-                verificationMethod = "did:dht:z6Mk...#agent",
+                verificationMethod = "did:dht:z6Mk...#active",
                 verifiedAt = 1_700_000_000L,
                 revocationStatus =
                     RevocationStatus.Revoked(
@@ -184,7 +184,7 @@ class IdentityAttestationTest {
                 "id": "def456",
                 "platform": "x.com",
                 "platform_handle": "bob",
-                "verification_method": "did:dht:z6Mk...#agent",
+                "verification_method": "did:dht:z6Mk...#active",
                 "verified_at": 1700000000,
                 "revocation_status": {
                     "Revoked": {

@@ -4,16 +4,10 @@
 //! attribute access, plus identity lifecycle methods on the `SCP` class:
 //!
 //! - `PyScp::identity_create` — creates a new DID identity.
-//! - `PyScp::identity_create_with_agent_key` — creates a new DID identity
-//!   with an agent signing key.
 //! - `PyScp::identity_load` — loads an existing identity from storage.
 //! - `PyScp::identity_resolve` — resolves a DID to its document.
 //! - `PyScp::identity_rotate_key` — rotates the identity's active signing
 //!   key.
-//! - `PyScp::identity_add_agent_key` — adds an agent signing key to an
-//!   identity.
-//! - `PyScp::identity_rotate_agent_key` — rotates the agent signing key.
-//! - `PyScp::identity_remove_agent_key` — removes the agent signing key.
 //! - `PyScp::identity_migrate` — migrates an identity to a new DID.
 //!
 //! Plus device-attestation and identity-link-attestation methods. All free
@@ -223,8 +217,7 @@ fn shared_did_method(
 /// locally; only resolver discoverability is affected).
 ///
 /// This is the FIRST publish of a freshly minted DID, so `seq = 1` is correct
-/// by construction. SUBSEQUENT publishes (key rotation, agent-key add/rotate/
-/// remove, migration) do NOT route through here: they go through a `DidDht`
+/// by construction. SUBSEQUENT publishes (key rotation, migration) do NOT route through here: they go through a `DidDht`
 /// built against the same resolver client (see `rotation_publish_client`) whose
 /// monotonic BEP44 sequence is bootstrapped via `DidDht::initialize_sequence`,
 /// guaranteeing each re-publish carries a strictly higher `seq` that overwrites
@@ -295,9 +288,6 @@ async fn publish_to_resolver_dht_for(
 #[derive(Debug, Clone, Copy)]
 enum DocumentUpdate {
     ActiveRotation,
-    AgentAddition,
-    AgentRotation,
-    AgentRemoval,
 }
 
 impl DocumentUpdate {
@@ -305,15 +295,6 @@ impl DocumentUpdate {
         match self {
             Self::ActiveRotation => {
                 "identity_rotate_key: rotation/republish failed — resolver may still serve the pre-rotation key"
-            }
-            Self::AgentAddition => {
-                "identity_add_agent_key: add/republish failed — resolver may not serve the new agent key"
-            }
-            Self::AgentRotation => {
-                "identity_rotate_agent_key: rotation/republish failed — resolver may still serve the retired agent key"
-            }
-            Self::AgentRemoval => {
-                "identity_remove_agent_key: removal/republish failed — resolver may still serve the removed agent key"
             }
         }
     }
@@ -366,19 +347,6 @@ fn republish_identity(
                     .rotate_active_key(&identity, &document, custody.as_ref())
                     .await?
             }
-            DocumentUpdate::AgentAddition => {
-                did_method
-                    .add_agent_key(&identity, &document, custody.as_ref())
-                    .await?
-            }
-            DocumentUpdate::AgentRotation => {
-                did_method
-                    .rotate_agent_key(&identity, &document, custody.as_ref())
-                    .await?
-            }
-            DocumentUpdate::AgentRemoval => {
-                did_method.remove_agent_key(&identity, &document).await?
-            }
         };
         let verifying_key = custody.public_key(&new_identity.identity_key).await.ok();
         Ok::<_, scp_identity::dht::IdentityError>(((new_identity, new_document), verifying_key))
@@ -403,20 +371,19 @@ fn republish_identity(
     crate::runtime::with_identity_mut(bi, did, |entry| {
         entry.identity = new_identity;
         entry.document = new_document;
-        Ok(PyIdentity::from_document(
+        Ok(PyIdentity::new(
             bi,
             did.to_owned(),
             custody_str.to_owned(),
-            &entry.document,
             verifying_key.map(|pk| hex::encode(pk.as_bytes())),
         ))
     })
 }
 
-/// Selects the DHT client that key-rotation / agent-key / migration operations
+/// Selects the DHT client that key-rotation / migration operations
 /// should publish their UPDATED DID document into.
 ///
-/// Rotation, agent-key, and migration operations re-publish a NEW DID document
+/// Rotation and migration operations re-publish a NEW DID document
 /// (a higher BEP44 sequence). That document MUST land in the per-instance
 /// resolver DHT client — the one [`IdentityBackedDidResolver`](scp_ffi_common::IdentityBackedDidResolver) reads from
 /// (seeded by [`set_resolver_dht_client`](crate::runtime::set_resolver_dht_client) / read via [`resolver_dht_client`](crate::runtime::resolver_dht_client)) —
@@ -426,7 +393,7 @@ fn republish_identity(
 /// permanently serving the stale, pre-rotation document, silently defeating
 /// rotation's revocation purpose.
 ///
-/// Returns the shared resolver client. Rotation / agent-key / migration
+/// Returns the shared resolver client. Rotation / migration
 /// operations only run against an identity already in the registry, which is
 /// only populated by `identity_create` — and `identity_create` initializes the
 /// resolver DHT client first. So by the time any re-publish runs, the shared
@@ -529,16 +496,6 @@ pub struct PyIdentity {
     /// `"encrypted_file"`, `"os_keystore"`, or `"in_memory"` on a `testing`
     /// build (spec 03 §3.2.2).
     custody: String,
-    /// Whether this identity has an agent signing key (`#agent` VM).
-    has_agent_key: bool,
-    /// The agent verification method's public key in multibase form (if any).
-    ///
-    /// Snapshot of `DidDocument::agent_verification_method().public_key_multibase`
-    /// at construction time. We store it on the handle (instead of looking it
-    /// up through the bridge instance on each call) because `PyIdentity` is
-    /// a `frozen` `#[pyclass]` with no access to the owning `PyBridgeInstance`
-    /// from its getter methods. Returned by [`PyIdentity::get_agent_public_key`].
-    agent_public_key_multibase: Option<String>,
     /// Hex-encoded Ed25519 verifying-key bytes for the identity key
     /// (VM `#0`, the key that derives the DID). 64 hex chars = 32 raw
     /// bytes. Populated for identities created via `PyScp::identity_create`;
@@ -572,15 +529,6 @@ impl PyIdentity {
         &self.custody
     }
 
-    /// Returns `True` if this identity has an agent signing key (`#agent`
-    /// verification method in the DID document).
-    ///
-    /// See ADR-039 acceptance criterion 19.
-    #[getter]
-    const fn has_agent_key(&self) -> bool {
-        self.has_agent_key
-    }
-
     /// Returns the hex-encoded Ed25519 verifying-key bytes for the
     /// identity key (VM `#0`, the key that derives the DID), or `None`
     /// if this handle was loaded without live key material (e.g. via
@@ -595,29 +543,8 @@ impl PyIdentity {
         self.verifying_key_hex.clone()
     }
 
-    /// Returns the agent key's public key as a multibase-encoded string, or
-    /// `None` if no agent key exists.
-    ///
-    /// The value is snapshotted from the `DidDocument`'s `#agent`
-    /// verification method at the time this [`PyIdentity`] was constructed.
-    /// Rotating or removing the agent key returns a new `PyIdentity` with
-    /// the updated snapshot; callers must use the returned handle rather
-    /// than the stale one.
-    ///
-    /// Mirrors the `UniFFI` bridge's `Identity::get_agent_public_key`
-    /// (see `crates/scp-ffi/uniffi/src/bridge.rs`) and the `NAPI` bridge.
-    ///
-    /// See ADR-039 acceptance criterion 19 and 4.
-    #[must_use]
-    fn get_agent_public_key(&self) -> Option<String> {
-        self.agent_public_key_multibase.clone()
-    }
-
     fn __repr__(&self) -> String {
-        format!(
-            "PyIdentity(did={:?}, custody={:?}, has_agent_key={})",
-            self.did, self.custody, self.has_agent_key
-        )
+        format!("PyIdentity(did={:?}, custody={:?})", self.did, self.custody)
     }
 
     fn __str__(&self) -> &str {
@@ -629,12 +556,6 @@ impl PyIdentity {
     /// Creates a new `PyIdentity` tagged with the given bridge instance's
     /// `instance_id`.
     ///
-    /// `agent_public_key_multibase` should be the `#agent` verification
-    /// method's `publicKeyMultibase` from the identity's DID document, or
-    /// `None` if the identity has no agent key. Use
-    /// [`PyIdentity::from_document`] when a `DidDocument` is in scope to
-    /// avoid computing `has_agent_key` and the agent key multibase twice.
-    ///
     /// `verifying_key_hex` is the hex-encoded VM `#0` public key for
     /// deterministic cross-bridge parity assertions (ADR-046). Pass `None`
     /// when the handle is loaded without live key material (e.g. via
@@ -644,43 +565,11 @@ impl PyIdentity {
         bi: &crate::runtime::PyBridgeInstance,
         did: String,
         custody: String,
-        has_agent_key: bool,
-        agent_public_key_multibase: Option<String>,
         verifying_key_hex: Option<String>,
     ) -> Self {
         Self {
             did,
             custody,
-            has_agent_key,
-            agent_public_key_multibase,
-            verifying_key_hex,
-            instance_id: bi.core.instance_id(),
-        }
-    }
-
-    /// Creates a new `PyIdentity` by snapshotting agent key state from the
-    /// given [`DidDocument`].
-    ///
-    /// Prefer this over [`PyIdentity::new`] at callsites that already have a
-    /// `DidDocument` in scope — it guarantees `has_agent_key` and
-    /// `agent_public_key_multibase` agree (both derived from the same
-    /// document).
-    #[must_use]
-    pub fn from_document(
-        bi: &crate::runtime::PyBridgeInstance,
-        did: String,
-        custody: String,
-        document: &DidDocument,
-        verifying_key_hex: Option<String>,
-    ) -> Self {
-        let agent_vm = document.agent_verification_method();
-        let has_agent_key = agent_vm.is_some();
-        let agent_public_key_multibase = agent_vm.map(|vm| vm.public_key_multibase.clone());
-        Self {
-            did,
-            custody,
-            has_agent_key,
-            agent_public_key_multibase,
             verifying_key_hex,
             instance_id: bi.core.instance_id(),
         }
@@ -792,25 +681,6 @@ impl PyDIDDocument {
             list.append(am)?;
         }
         Ok(list)
-    }
-
-    /// Returns `True` if this document contains an `#agent` verification method.
-    ///
-    /// See ADR-039 acceptance criterion 19.
-    #[getter]
-    fn has_agent_key(&self) -> bool {
-        self.inner.has_agent_key()
-    }
-
-    /// Returns the agent key's public key as a multibase-encoded string, or
-    /// `None` if no agent key exists.
-    ///
-    /// See ADR-039 acceptance criterion 19.
-    #[getter]
-    fn agent_public_key(&self) -> Option<String> {
-        self.inner
-            .agent_verification_method()
-            .map(|vm| vm.public_key_multibase.clone())
     }
 
     fn __repr__(&self) -> String {
@@ -947,8 +817,7 @@ struct CreateCustody {
 enum CreateCustody {}
 
 /// The one refusal point of every shipped identity-creation entry point
-/// (`identity_create`, `identity_create_with_agent_key`,
-/// `identity_create_with_custody`): no substrate satisfies the
+/// (`identity_create`, `identity_create_with_custody`): no substrate satisfies the
 /// independent-residence requirement of `09-security-model.md` §9.7.4.1 item
 /// 3a, so it returns `SCP-IDENT-1100` (`03-identity.md` §3.10.10) and its
 /// success type has no value.
@@ -1634,7 +1503,6 @@ impl crate::scp::PyScp {
                         .map_err(ScpPyError::from)?;
 
                     let did = identity.did.clone();
-                    let document_for_handle = document.clone();
 
                     // Extract the verifying-key bytes for the identity (`#0`)
                     // signing key BEFORE moving the custody into the registry.
@@ -1690,137 +1558,10 @@ impl crate::scp::PyScp {
                         })?;
                     }
 
-                    Ok(PyIdentity::from_document(
+                    Ok(PyIdentity::new(
                         &bi_arc,
                         did,
                         custody_str,
-                        &document_for_handle,
-                        verifying_key_hex,
-                    ))
-                }
-            }
-            .await
-        })?
-    }
-
-    /// Creates a new DID identity with an agent signing key.
-    ///
-    /// Like `PyScp::identity_create`, but the resulting identity also has
-    /// an `#agent` verification method in its DID document.
-    ///
-    /// # Arguments
-    ///
-    /// * `custody` — The custody request value of spec 03 §3.2.2:
-    ///   `"encrypted_file"`, or `"in_memory"` in a build carrying the `testing`
-    ///   feature. `"os_keystore"` returns `SCP-IDENT-1003` here, because it needs
-    ///   the provider `identity_create_with_custody` takes; any other string
-    ///   returns `SCP-VALID-7005`.
-    ///
-    /// # Returns
-    ///
-    /// A [`PyIdentity`] with `has_agent_key == True`.
-    ///
-    /// # Errors
-    ///
-    /// Raises `IdentityError` if key generation or DID creation fails.
-    /// Raises `ValidationError` if the custody string is invalid.
-    ///
-    /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    pub fn identity_create_with_agent_key(
-        &self,
-        py: Python<'_>,
-        custody: &str,
-    ) -> PyResult<PyIdentity> {
-        let bi_arc = Arc::clone(&self.inner);
-        let created = open_custody_for_create(py, resolve_custody(custody, None, None)?, &bi_arc)?;
-        let rt = crate::runtime()?;
-
-        // Ensure the production DID resolver is initialized on this bridge
-        // (idempotent). #311.
-        ensure_did_resolver_initialized_on(&bi_arc, rt.handle().clone()).map_err(PyErr::from)?;
-
-        crate::actor_wait::block_on_released(py, async {
-            async {
-                let did_method = shared_did_method(&bi_arc)?;
-
-                // A shipped build refused in `open_custody_for_create` with
-                // SCP-IDENT-1100 (`03-identity.md` §3.10.10), so `created` has
-                // no value there.
-                #[cfg(not(feature = "testing"))]
-                {
-                    let _ = (&bi_arc, &did_method);
-                    match created {}
-                }
-                #[cfg(feature = "testing")]
-                {
-                    let CreateCustody {
-                        custody: key_custody,
-                        request: custody_str,
-                    } = created;
-                    // Fresh per-identity pre-rotation custody (see
-                    // `identity_create` for rationale).
-                    let pre_rotation_custody =
-                        Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-                    let (identity, document, pre_rotation_handle) = did_method
-                        .create_with_agent_key(key_custody.as_ref(), pre_rotation_custody.as_ref())
-                        .await
-                        .map_err(ScpPyError::from)?;
-
-                    let did = identity.did.clone();
-                    let document_for_handle = document.clone();
-
-                    // Extract the verifying-key bytes for the identity (`#0`)
-                    // signing key BEFORE moving the custody into the registry
-                    // (ADR-046 parity).
-                    let pk = key_custody
-                        .public_key(&identity.identity_key)
-                        .await
-                        .map_err(|e| {
-                            ScpPyError::custody_failure(
-                                format!("failed to read identity key after identity create: {e}"),
-                                &scp_crypto::CustodyFailure::from(&e),
-                            )
-                        })?;
-                    let verifying_key_hex = Some(hex::encode(pk.as_bytes()));
-
-                    // Publish into the resolver DHT (best-effort) so the DID is
-                    // resolvable for signature verification, before moving owned
-                    // state into the registry. See `identity_create`.
-                    publish_to_resolver_dht_for(
-                        &bi_arc,
-                        &identity,
-                        &document,
-                        key_custody.as_ref(),
-                    )
-                    .await;
-
-                    crate::runtime::register_identity(
-                        &bi_arc,
-                        &did,
-                        IdentityEntry {
-                            identity,
-                            custody: key_custody,
-                            document,
-                            identity_link_attestations: Vec::new(),
-                            pre_rotation_handle,
-                            pre_rotation_custody,
-                        },
-                    );
-
-                    // Persist identity state if storage is initialized (SCP-217).
-                    if let Ok(storage) = crate::runtime::get_storage(&bi_arc) {
-                        let key = identity_state_key(&did);
-                        let data = serialize_identity_state(&did, &custody_str);
-                        storage.store(&key, &data).await.map_err(|e| {
-                            ScpPyError::identity(format!("failed to persist identity state: {e}"))
-                        })?;
-                    }
-
-                    Ok(PyIdentity::from_document(
-                        &bi_arc,
-                        did,
-                        custody_str,
-                        &document_for_handle,
                         verifying_key_hex,
                     ))
                 }
@@ -1937,7 +1678,6 @@ impl crate::scp::PyScp {
                     write_callback_entry(&bi_arc, &key_custody, &identity, &document).await?;
 
                     let did = identity.did.clone();
-                    let document_for_handle = document.clone();
 
                     // Snapshot the #0 (identity) verifying key for ADR-046 parity
                     // BEFORE moving the custody into the registry.
@@ -1985,11 +1725,10 @@ impl crate::scp::PyScp {
                         })?;
                     }
 
-                    Ok(PyIdentity::from_document(
+                    Ok(PyIdentity::new(
                         &bi_arc,
                         did,
                         custody_str,
-                        &document_for_handle,
                         verifying_key_hex,
                     ))
                 }
@@ -2090,34 +1829,25 @@ impl crate::scp::PyScp {
                 // minting, signing, pseudonym derivation, key rotation) would
                 // fail with "identity not found in registry".
                 if crate::runtime::identity_registry_contains(&bi_arc, &did_owned) {
-                    let document_snapshot =
+                    let custody_and_handle =
                         crate::runtime::with_identity(&bi_arc, &did_owned, |entry| {
-                            Ok(entry.document.clone())
+                            Ok((Arc::clone(&entry.custody), entry.identity.identity_key))
                         })
                         .ok();
-                    if let Some(document) = document_snapshot {
+                    if let Some((custody, handle)) = custody_and_handle {
                         // Recover the identity (#0) verifying key from the
                         // live registry entry so loaded identities also
                         // populate the ADR-046 parity field. Failures are
                         // non-fatal.
-                        let custody_and_handle =
-                            crate::runtime::with_identity(&bi_arc, &did_owned, |entry| {
-                                Ok((Arc::clone(&entry.custody), entry.identity.identity_key))
-                            })
-                            .ok();
-                        let verifying_key_hex = match custody_and_handle {
-                            Some((custody, handle)) => custody
-                                .public_key(&handle)
-                                .await
-                                .ok()
-                                .map(|pk| hex::encode(pk.as_bytes())),
-                            None => None,
-                        };
-                        return Ok(PyIdentity::from_document(
+                        let verifying_key_hex = custody
+                            .public_key(&handle)
+                            .await
+                            .ok()
+                            .map(|pk| hex::encode(pk.as_bytes()));
+                        return Ok(PyIdentity::new(
                             &bi_arc,
                             stored_did,
                             custody_str,
-                            &document,
                             verifying_key_hex,
                         ));
                     }
@@ -2216,13 +1946,12 @@ impl crate::scp::PyScp {
             // resolver reads it there to verify the identity's signatures.
             #[cfg(feature = "testing")]
             publish_to_resolver_dht_for(&bi_arc, &identity, &document, custody.as_ref()).await;
-            let loaded = PyIdentity::from_document(
+            let loaded = PyIdentity::new(
                 &bi_arc,
                 identity.did.clone(),
                 scp_ffi_common::custody_request::CustodyRequest::OsKeystore
                     .as_str()
                     .to_owned(),
-                &document,
                 verifying_key_hex,
             );
             crate::runtime::register_identity(
@@ -2291,7 +2020,7 @@ impl crate::scp::PyScp {
     /// resolves an issuer's DID document (§3.5.4 step 1), fails closed when
     /// that document publishes an `AttestationRevocations` service endpoint
     /// (§3.5.2), and runs structural validation, document-to-issuer binding,
-    /// signature under an `#active` or `#agent` key that document publishes
+    /// signature under the `#active` key that document publishes
     /// (steps 1–2), `revocation_status` (step 3), `expires_at` (step 4), and
     /// evidence freshness (step 5, which degrades rather than rejects).
     ///
@@ -2302,7 +2031,7 @@ impl crate::scp::PyScp {
     ///   a caller asserts belongs to this issuer. This method checks that
     ///   assertion against an issuer's resolved DID document; it never uses
     ///   this key as a substitute for that document. A caller who names a key
-    ///   that document publishes at neither `#active` nor `#agent` receives
+    ///   that document does not publish at `#active` receives
     ///   `False`.
     /// * `reference_proof` — What this caller did about a class 2
     ///   (`signed_post` / `dns_record`) proof resource, per spec §3.5.4 Class 2
@@ -2420,149 +2149,6 @@ impl crate::scp::PyScp {
         Ok(updated)
     }
 
-    /// Adds an agent signing key to an identity (ADR-039).
-    ///
-    /// Generates a new Ed25519 keypair for the `#agent` verification method,
-    /// updates the DID document, and publishes to the DHT. The identity
-    /// registry entry is updated in-place.
-    ///
-    /// # Arguments
-    ///
-    /// * `identity` — The [`PyIdentity`] to add an agent key to.
-    ///
-    /// # Returns
-    ///
-    /// An updated [`PyIdentity`] with `has_agent_key == True`.
-    ///
-    /// # Errors
-    ///
-    /// Raises `IdentityError` if:
-    /// - The identity already has an agent key (`AgentKeyAlreadyExists`).
-    /// - Key generation fails.
-    /// - DHT publishing fails.
-    /// - The identity is not in the runtime registry.
-    ///
-    /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    pub fn identity_add_agent_key(
-        &self,
-        py: Python<'_>,
-        identity: &PyIdentity,
-    ) -> PyResult<PyIdentity> {
-        let bi = &*self.inner;
-        crate::pyscp_check_handle!(&bi.core, identity);
-        let did = identity.did.clone();
-        let custody_str = identity.custody.clone();
-        let publish_client = rotation_publish_client(&self.inner).map_err(PyErr::from)?;
-        let updated = republish_identity(
-            py,
-            &self.inner,
-            &did,
-            &custody_str,
-            &publish_client,
-            DocumentUpdate::AgentAddition,
-        )?;
-        // The re-published document carries a higher BEP44 sequence; drop
-        // the resolver's now-stale cached copy so the next resolution reads
-        // the fresh document (with the rotated/updated keys).
-        crate::runtime::invalidate_resolver_cache(py, &self.inner, &did)?;
-        Ok(updated)
-    }
-
-    /// Rotates the agent signing key for an identity (ADR-039).
-    ///
-    /// Generates a new Ed25519 keypair, retires the old `#agent` key as
-    /// `#retired-agent-{sequence}`, and installs the new key as `#agent`.
-    /// The identity registry entry is updated in-place.
-    ///
-    /// # Arguments
-    ///
-    /// * `identity` — The [`PyIdentity`] whose agent key should be rotated.
-    ///
-    /// # Returns
-    ///
-    /// An updated [`PyIdentity`] with the same DID but a new agent key.
-    ///
-    /// # Errors
-    ///
-    /// Raises `IdentityError` if:
-    /// - The identity has no agent key (`AgentKeyNotFound`).
-    /// - Key generation fails.
-    /// - DHT publishing fails.
-    /// - The identity is not in the runtime registry.
-    ///
-    /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    pub fn identity_rotate_agent_key(
-        &self,
-        py: Python<'_>,
-        identity: &PyIdentity,
-    ) -> PyResult<PyIdentity> {
-        let bi = &*self.inner;
-        crate::pyscp_check_handle!(&bi.core, identity);
-        let did = identity.did.clone();
-        let custody_str = identity.custody.clone();
-        let publish_client = rotation_publish_client(&self.inner).map_err(PyErr::from)?;
-        let updated = republish_identity(
-            py,
-            &self.inner,
-            &did,
-            &custody_str,
-            &publish_client,
-            DocumentUpdate::AgentRotation,
-        )?;
-        // The re-published document carries a higher BEP44 sequence; drop
-        // the resolver's now-stale cached copy so the next resolution reads
-        // the fresh document (with the rotated/updated keys).
-        crate::runtime::invalidate_resolver_cache(py, &self.inner, &did)?;
-        Ok(updated)
-    }
-
-    /// Removes the agent signing key from an identity (ADR-039).
-    ///
-    /// Removes the `#agent` verification method from the DID document and
-    /// publishes the update to the DHT. The identity registry entry is
-    /// updated in-place with `agent_signing_key: None`.
-    ///
-    /// # Arguments
-    ///
-    /// * `identity` — The [`PyIdentity`] whose agent key should be removed.
-    ///
-    /// # Returns
-    ///
-    /// An updated [`PyIdentity`] with `has_agent_key == False`.
-    ///
-    /// # Errors
-    ///
-    /// Raises `IdentityError` if:
-    /// - The identity has no agent key (`AgentKeyNotFound`).
-    /// - DHT publishing fails.
-    /// - The identity is not in the runtime registry.
-    ///
-    /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    pub fn identity_remove_agent_key(
-        &self,
-        py: Python<'_>,
-        identity: &PyIdentity,
-    ) -> PyResult<PyIdentity> {
-        let bi = &*self.inner;
-        crate::pyscp_check_handle!(&bi.core, identity);
-        let did = identity.did.clone();
-        let custody_str = identity.custody.clone();
-        let publish_client = rotation_publish_client(&self.inner).map_err(PyErr::from)?;
-        let updated = republish_identity(
-            py,
-            &self.inner,
-            &did,
-            &custody_str,
-            &publish_client,
-            DocumentUpdate::AgentRemoval,
-        )?;
-        // The re-published document carries a higher BEP44 sequence; drop
-        // the resolver's now-stale cached copy so the next resolution reads
-        // the fresh document (with the rotated/updated keys).
-        crate::runtime::invalidate_resolver_cache(py, &self.inner, &did)?;
-        Ok(updated)
-    }
-
     /// Removes a DID from this instance's SCP-side identity registry.
     ///
     /// Drops the retained identity state (opaque key handles, custody
@@ -2670,7 +2256,6 @@ impl crate::scp::PyScp {
                         custody,
                         old_identity_key,
                         old_active_key,
-                        old_agent_key,
                         pre_rotation_commitment,
                         pre_rotation_handle,
                         pre_rotation_custody,
@@ -2680,7 +2265,6 @@ impl crate::scp::PyScp {
                             Arc::clone(&entry.custody),
                             entry.identity.identity_key,
                             entry.identity.active_signing_key,
-                            entry.identity.agent_signing_key,
                             entry.identity.pre_rotation_commitment,
                             entry.pre_rotation_handle,
                             Arc::clone(&entry.pre_rotation_custody),
@@ -2693,7 +2277,6 @@ impl crate::scp::PyScp {
                     let old_identity = ScpIdentity {
                         identity_key: old_identity_key,
                         active_signing_key: old_active_key,
-                        agent_signing_key: old_agent_key,
                         pre_rotation_commitment,
                         did: old_did.clone(),
                     };
@@ -2717,7 +2300,6 @@ impl crate::scp::PyScp {
                         ..
                     } = outcome;
                     let new_did = new_identity.did.clone();
-                    let document_for_handle = new_document.clone();
                     // The stored entry moves to the new DID before the
                     // registry does (spec §17.3).
                     rewrite_callback_entry(
@@ -2772,13 +2354,7 @@ impl crate::scp::PyScp {
                     }
 
                     Ok((
-                        PyIdentity::from_document(
-                            &bi_arc,
-                            new_did,
-                            custody_str,
-                            &document_for_handle,
-                            verifying_key_hex,
-                        ),
+                        PyIdentity::new(&bi_arc, new_did, custody_str, verifying_key_hex),
                         rotation_event_json,
                     ))
                 }
@@ -3035,8 +2611,7 @@ impl crate::scp::PyScp {
     /// # Arguments
     ///
     /// * `did` — The DID string to recover.
-    /// * `tier` — Compromise tier: `"agent"`, `"active_signing"`, or
-    ///   `"identity_key"`.
+    /// * `tier` — Compromise tier: `"active_signing"` or `"identity_key"`.
     /// * `context_ids` — List of context IDs where the DID is a member.
     ///
     /// # Errors
@@ -3087,11 +2662,11 @@ impl crate::scp::PyScp {
         // Validate the tier first so callers still get the precise invalid-tier
         // error rather than the generic fail-closed one.
         match tier {
-            "agent" | "active_signing" | "identity_key" => {}
+            "active_signing" | "identity_key" => {}
             other => {
                 return Err(PyErr::from(ScpPyError::identity_with_code(
                     format!(
-                        "invalid compromise tier: {other}; expected 'agent', 'active_signing', or 'identity_key'"
+                        "invalid compromise tier: {other}; expected 'active_signing' or 'identity_key'"
                     ),
                     scp_ffi_common::error_codes::IDENT_1021,
                 )));
@@ -3404,10 +2979,9 @@ mod tests {
     /// valid new identity.
     /// Spec §17.3: a key change holds its DID's update slot from its
     /// registry read through its install. While another update holds the
-    /// slot, a rotation and an agent key's addition started at once on two
-    /// threads both wait; released, they run one after the other, the
-    /// second from the first's result, so the registry ends with both
-    /// changes rather than refusing or dropping one.
+    /// slot, two rotations started at once on two threads both wait;
+    /// released, they run one after the other, the second from the first's
+    /// result, rather than refusing or dropping one.
     #[test]
     #[cfg(feature = "testing")]
     fn py_concurrent_key_changes_wait_for_the_update_slot_and_converge() {
@@ -3429,39 +3003,26 @@ mod tests {
                 Python::with_gil(|py| scp.identity_rotate_key(py, &identity).map(|_| ()))
             })
         };
-        let addition = {
+        let second = {
             let (scp, identity) = (Arc::clone(&scp), identity);
             std::thread::spawn(move || {
-                Python::with_gil(|py| scp.identity_add_agent_key(py, &identity).map(|_| ()))
+                Python::with_gil(|py| scp.identity_rotate_key(py, &identity).map(|_| ()))
             })
         };
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(
-            !rotation.is_finished() && !addition.is_finished(),
+            !rotation.is_finished() && !second.is_finished(),
             "both updates wait while another holds the slot"
         );
         drop(held);
         rotation.join().expect("join").expect("identity_rotate_key");
-        addition
-            .join()
-            .expect("join")
-            .expect("identity_add_agent_key");
+        second.join().expect("join").expect("identity_rotate_key");
 
-        let (registered, document) = crate::runtime::with_identity(&bi, &did, |e| {
-            Ok((e.identity.clone(), e.document.clone()))
-        })
-        .expect("registered");
-        assert!(
-            registered.agent_signing_key.is_some(),
-            "the addition installed"
-        );
+        let registered = crate::runtime::with_identity(&bi, &did, |e| Ok(e.identity.clone()))
+            .expect("registered");
         assert_ne!(
             registered.active_signing_key, initial.active_signing_key,
-            "the rotation installed"
-        );
-        assert!(
-            document.agent_verification_method().is_some(),
-            "the registered document lists the agent key"
+            "the rotations installed"
         );
     }
 
@@ -3637,8 +3198,7 @@ mod tests {
     /// returns that boolean answers `True` here, because the attacker's own
     /// signature verifies under the attacker's own key. Taking the signing key
     /// from an issuer's resolved DID document instead answers `False`, because
-    /// that document publishes neither the attacker's key at `#active` nor at
-    /// `#agent`.
+    /// that document does not publish the attacker's key at `#active`.
     ///
     /// Passing a key nobody signed with does NOT exhibit that gap — a
     /// signature check rejects it either way — so this test forges rather than
@@ -3684,7 +3244,7 @@ mod tests {
             assert!(
                 !verified,
                 "an attestation an attacker signed with a key an issuer's DID document \
-                 publishes at neither #active nor #agent must not verify (spec §3.5.4 step 1)"
+                 does not publish at #active must not verify (spec §3.5.4 step 1)"
             );
         });
     }

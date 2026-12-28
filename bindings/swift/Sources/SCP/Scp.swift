@@ -923,18 +923,6 @@ public extension SCP {
         try await inner.identityCreateLinkAttestation(identity: identity, platform: platform, handle: handle, proof: proof, verificationMethod: verificationMethod, platformId: platformId)
     }
 
-    /// Forwards to ``Scp/identityCreateWithAgentKey`` on ``inner``, sending
-    /// `custody.rawValue`.
-    ///
-    /// `custody` is required and typed (``CustodyType``): the caller names the
-    /// key store, and the compiler rejects a string outside the custody request
-    /// vocabulary (spec section 3.2.2). ``CustodyType/osKeystore`` throws
-    /// `SCP-IDENT-1003`, because only a `KeyCustodyProvider` reaches the host
-    /// key store.
-    func identityCreateWithAgentKey(custody: CustodyType) async throws -> Identity {
-        try await inner.identityCreateWithAgentKey(custody: custody.rawValue)
-    }
-
     /// Forwards to ``Scp/identityCreateWithCustody`` on ``inner``: the
     /// `os_keystore` custody request (spec section 3.2.2). The identity it
     /// returns reports `"os_keystore"` from `custodyType()`.
@@ -954,7 +942,7 @@ public extension SCP {
     /// error ("recovery backend not configured — provide a real backend via SDK
     /// layer") rather than fabricating a success. A `did` this instance does not
     /// host is rejected with `SCP-IDENT-1020`, and an unknown `tier`
-    /// ("agent", "active_signing", or "identity_key") with `SCP-IDENT-1021`,
+    /// (not "active_signing" or "identity_key") with `SCP-IDENT-1021`,
     /// before the fail-closed return.
     func identityExecuteRecovery(did: String, tier: String, contextIds: [String]) throws -> String {
         try inner.identityExecuteRecovery(did: did, tier: tier, contextIds: contextIds)

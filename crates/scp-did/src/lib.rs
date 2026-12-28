@@ -212,23 +212,20 @@ pub fn did_dht_from_public_key(public_key: &[u8; 32]) -> DID {
 /// Identifies which verification method signed an action.
 ///
 /// Used in `ScpCredential`, `InnerEnvelope`, and `SenderKeyEpochAdvance` to
-/// indicate whether the `#active` (human) or `#agent` (agent software) signing
-/// key produced a signature. Verifiers resolve the correct public key from the
-/// sender's DID document using this field.
+/// name the verification method that produced a signature. Under ADR-063 an
+/// identity's key state names one operational role, `#active`, and no agent
+/// key; an agent signs under the `#active` key of its own delegated identity
+/// (`09-security-model.md` §9.1 invariant 1).
 ///
-/// Wire-serializes as `"#active"` / `"#agent"` for JSON interoperability.
-///
-/// See ADR-039 in `.docs/adrs/phase-1.md`.
+/// Wire-serializes as `"#active"` for JSON interoperability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SigningKeyId {
-    /// The human's active signing key (`#active` verification method).
+    /// The identity's active signing key (`#active` verification method).
     Active,
-    /// The agent's signing key (`#agent` verification method).
-    Agent,
 }
 
 impl SigningKeyId {
-    /// Returns the full DID document fragment reference (e.g., `"#active"` or `"#agent"`).
+    /// Returns the full DID document fragment reference (`"#active"`).
     ///
     /// This is the canonical string representation used in serialization,
     /// display, and hash preimages.
@@ -236,7 +233,6 @@ impl SigningKeyId {
     pub const fn as_fragment(&self) -> &'static str {
         match self {
             Self::Active => "#active",
-            Self::Agent => "#agent",
         }
     }
 
@@ -246,12 +242,11 @@ impl SigningKeyId {
         self.as_fragment()
     }
 
-    /// Returns the bare fragment name without the `#` prefix (e.g., `"active"` or `"agent"`).
+    /// Returns the bare fragment name without the `#` prefix (`"active"`).
     #[must_use]
     pub const fn fragment(&self) -> &'static str {
         match self {
             Self::Active => "active",
-            Self::Agent => "agent",
         }
     }
 
@@ -263,12 +258,11 @@ impl SigningKeyId {
     pub const fn as_bytes(&self) -> &'static [u8] {
         match self {
             Self::Active => b"#active",
-            Self::Agent => b"#agent",
         }
     }
 
     /// Parses a DID document verification-method fragment reference
-    /// (`"#active"` / `"#agent"`) into the corresponding [`SigningKeyId`].
+    /// (`"#active"`) into the corresponding [`SigningKeyId`].
     ///
     /// The exact inverse of [`as_fragment`](Self::as_fragment). Returns `None`
     /// for any unrecognized fragment. This is the single canonical string →
@@ -278,7 +272,6 @@ impl SigningKeyId {
     pub fn from_fragment(fragment: &str) -> Option<Self> {
         match fragment {
             "#active" => Some(Self::Active),
-            "#agent" => Some(Self::Agent),
             _ => None,
         }
     }
@@ -314,8 +307,9 @@ impl<'de> Deserialize<'de> for SigningKeyId {
     {
         let s = String::deserialize(deserializer)?;
         Self::from_fragment(&s).ok_or_else(|| {
+            let shown: String = s.chars().take(64).collect();
             serde::de::Error::custom(format!(
-                "unknown SigningKeyId: {s}, expected \"#active\" or \"#agent\""
+                "unknown SigningKeyId: {shown:?}, expected \"#active\""
             ))
         })
     }
@@ -333,25 +327,24 @@ mod tests {
     #[test]
     fn signing_key_id_fragment() {
         assert_eq!(SigningKeyId::Active.fragment(), "active");
-        assert_eq!(SigningKeyId::Agent.fragment(), "agent");
     }
 
     #[test]
     fn signing_key_id_fragment_ref() {
         assert_eq!(SigningKeyId::Active.fragment_ref(), "#active");
-        assert_eq!(SigningKeyId::Agent.fragment_ref(), "#agent");
     }
 
     #[test]
     fn signing_key_id_from_fragment_roundtrips_and_rejects_unknown() {
-        // Exact inverse of `as_fragment` for the two known verification methods.
-        for kid in [SigningKeyId::Active, SigningKeyId::Agent] {
-            assert_eq!(SigningKeyId::from_fragment(kid.as_fragment()), Some(kid));
-        }
+        // Exact inverse of `as_fragment` for the one verification method.
+        assert_eq!(
+            SigningKeyId::from_fragment(SigningKeyId::Active.as_fragment()),
+            Some(SigningKeyId::Active)
+        );
         // Unrecognized fragments (including the bare names without `#`) are
         // rejected — the permitted set is closed.
         assert_eq!(SigningKeyId::from_fragment("active"), None);
-        assert_eq!(SigningKeyId::from_fragment("agent"), None);
+        assert_eq!(SigningKeyId::from_fragment("#agent"), None);
         assert_eq!(SigningKeyId::from_fragment("#0"), None);
         assert_eq!(SigningKeyId::from_fragment("#unknown"), None);
         assert_eq!(SigningKeyId::from_fragment(""), None);
@@ -360,25 +353,18 @@ mod tests {
     #[test]
     fn signing_key_id_display() {
         assert_eq!(format!("{}", SigningKeyId::Active), "#active");
-        assert_eq!(format!("{}", SigningKeyId::Agent), "#agent");
     }
 
     #[test]
     fn signing_key_id_serialize() {
         let active_json = serde_json::to_string(&SigningKeyId::Active).unwrap();
         assert_eq!(active_json, "\"#active\"");
-
-        let agent_json = serde_json::to_string(&SigningKeyId::Agent).unwrap();
-        assert_eq!(agent_json, "\"#agent\"");
     }
 
     #[test]
     fn signing_key_id_deserialize() {
         let active: SigningKeyId = serde_json::from_str("\"#active\"").unwrap();
         assert_eq!(active, SigningKeyId::Active);
-
-        let agent: SigningKeyId = serde_json::from_str("\"#agent\"").unwrap();
-        assert_eq!(agent, SigningKeyId::Agent);
     }
 
     #[test]
@@ -394,23 +380,14 @@ mod tests {
 
     #[test]
     fn signing_key_id_roundtrip() {
-        for key_id in [SigningKeyId::Active, SigningKeyId::Agent] {
-            let json = serde_json::to_string(&key_id).unwrap();
-            let parsed: SigningKeyId = serde_json::from_str(&json).unwrap();
-            assert_eq!(key_id, parsed);
-        }
-    }
-
-    #[test]
-    fn signing_key_id_equality() {
-        assert_eq!(SigningKeyId::Active, SigningKeyId::Active);
-        assert_eq!(SigningKeyId::Agent, SigningKeyId::Agent);
-        assert_ne!(SigningKeyId::Active, SigningKeyId::Agent);
+        let json = serde_json::to_string(&SigningKeyId::Active).unwrap();
+        let parsed: SigningKeyId = serde_json::from_str(&json).unwrap();
+        assert_eq!(SigningKeyId::Active, parsed);
     }
 
     #[test]
     fn signing_key_id_copy_clone() {
-        let original = SigningKeyId::Agent;
+        let original = SigningKeyId::Active;
         let copied = original;
         let cloned = original.clone();
         assert_eq!(original, copied);
@@ -427,10 +404,6 @@ mod tests {
             serde_json::to_string(&SigningKeyId::Active).unwrap(),
             "\"#active\""
         );
-        assert_eq!(
-            serde_json::to_string(&SigningKeyId::Agent).unwrap(),
-            "\"#agent\""
-        );
     }
 
     // -----------------------------------------------------------------------
@@ -439,11 +412,9 @@ mod tests {
 
     #[test]
     fn signing_key_id_msgpack_roundtrip() {
-        for key_id in [SigningKeyId::Active, SigningKeyId::Agent] {
-            let bytes = rmp_serde::to_vec(&key_id).unwrap();
-            let parsed: SigningKeyId = rmp_serde::from_slice(&bytes).unwrap();
-            assert_eq!(key_id, parsed);
-        }
+        let bytes = rmp_serde::to_vec(&SigningKeyId::Active).unwrap();
+        let parsed: SigningKeyId = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(SigningKeyId::Active, parsed);
     }
 
     // -----------------------------------------------------------------------

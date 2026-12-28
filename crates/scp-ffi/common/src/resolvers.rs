@@ -501,7 +501,7 @@ impl IdentityBackedDidResolver {
     /// method fragment.
     ///
     /// Looks up the verification method matching `fragment` (e.g., `"active"`,
-    /// `"agent"`, `"0"`) and decodes the `publicKeyMultibase` field.
+    /// `"0"`) and decodes the `publicKeyMultibase` field.
     fn extract_public_key(
         doc: &ResolvedDidDocument,
         fragment: &str,
@@ -530,7 +530,7 @@ impl IdentityBackedDidResolver {
     /// implementations — live (cache-backed) DID document resolution with BEP44
     /// signature verification and self-certification, sequence-number rotation
     /// tracking / downgrade prevention — then extracts the requested
-    /// verification method (`#active` or `#agent`, via
+    /// verification method (`#active`, via
     /// [`SigningKeyId::fragment`](scp_did::SigningKeyId::fragment)) and
     /// parses the public key bytes into an [`ed25519_dalek::VerifyingKey`].
     ///
@@ -609,8 +609,9 @@ impl IdentityBackedDidResolver {
 /// DID resolution via the identity layer.
 ///
 /// The `#active` key is the default for `resolve_public_key`. The
-/// `resolve_public_key_by_kid` method supports ADR-039's shared-DID model
-/// by looking up the specific verification method (`#active`, `#agent`).
+/// `resolve_public_key_by_kid` method looks up the verification method a typed
+/// [`SigningKeyId`](scp_did::SigningKeyId) names, so no raw fragment such as
+/// `#0` or `#retired-N` reaches the document lookup.
 impl DidResolver for IdentityBackedDidResolver {
     fn resolve_public_key(&self, did: &str) -> Result<[u8; 32], CoreUcanError> {
         debug!(did = %did, "resolving DID public key via identity layer (default #active)");
@@ -623,17 +624,18 @@ impl DidResolver for IdentityBackedDidResolver {
         Self::extract_public_key(&resolved, "active").map_err(CoreUcanError::from)
     }
 
-    fn resolve_public_key_by_kid(&self, did: &str, kid: &str) -> Result<[u8; 32], CoreUcanError> {
+    fn resolve_public_key_by_kid(
+        &self,
+        did: &str,
+        kid: scp_did::SigningKeyId,
+    ) -> Result<[u8; 32], CoreUcanError> {
         debug!(did = %did, kid = %kid, "resolving DID public key via identity layer");
 
         let resolved = self.resolve_sync(did).map_err(CoreUcanError::from)?;
         self.check_sequence(did, resolved.seq)
             .map_err(CoreUcanError::from)?;
 
-        // Strip leading '#' from kid fragment if present.
-        let fragment = kid.strip_prefix('#').unwrap_or(kid);
-
-        Self::extract_public_key(&resolved, fragment).map_err(CoreUcanError::from)
+        Self::extract_public_key(&resolved, kid.fragment()).map_err(CoreUcanError::from)
     }
 }
 
@@ -813,7 +815,11 @@ impl DidResolver for DispatchDidResolver<'_> {
         }
     }
 
-    fn resolve_public_key_by_kid(&self, did: &str, kid: &str) -> Result<[u8; 32], CoreUcanError> {
+    fn resolve_public_key_by_kid(
+        &self,
+        did: &str,
+        kid: scp_did::SigningKeyId,
+    ) -> Result<[u8; 32], CoreUcanError> {
         match self {
             Self::Identity(r) => DidResolver::resolve_public_key_by_kid(*r, did, kid),
             Self::Bridge(r) => r.resolve_public_key_by_kid(did, kid),
@@ -1496,39 +1502,35 @@ mod tests {
     // document_vm_key_resolver — VM-aware, document-derived governance resolver
     // -----------------------------------------------------------------------
 
-    /// A resolvable identity seeded into a real DHT: the DID, the document's
-    /// `#active` and `#agent` verifying keys (the latter present only when the
-    /// document carries an `#agent` verification method).
+    /// A resolvable identity seeded into a real DHT: the DID and the document's
+    /// `#active` verifying key.
     struct SeededIdentity {
         did: String,
         active_vk: ed25519_dalek::VerifyingKey,
-        agent_vk: Option<ed25519_dalek::VerifyingKey>,
     }
 
-    /// Builds a self-certifying, BEP44-signed DID document with `#active`
-    /// (always) and `#agent` (optional) verification methods, and publishes it
+    /// Builds a self-certifying, BEP44-signed DID document with an `#active`
+    /// verification method, and publishes it
     /// into `dht` so a [`DualLayerResolver`] can resolve and validate it.
     ///
     /// The DID is derived from the identity key, which also BEP44-signs the
     /// document — exactly the production self-certification invariant
     /// (`verify_self_certification`) the real resolver enforces.
     #[allow(clippy::similar_names)]
-    async fn seed_identity(dht: &InMemoryDhtClient, with_agent: bool) -> SeededIdentity {
+    async fn seed_identity(dht: &InMemoryDhtClient) -> SeededIdentity {
         use scp_dht::DhtClient;
 
         // All RNG-bound key generation and signing happens synchronously and is
         // scoped into this block so the non-`Send` `ThreadRng` is dropped before
         // the `.await` below (clippy::future_not_send).
-        let (did, identity_pk, active_vk, agent_vk, value, signature) = {
+        let (did, identity_pk, active_vk, value, signature) = {
             use ed25519_dalek::{Signer, SigningKey};
 
             let identity_sk = SigningKey::from_bytes(&rand::random());
             let active_sk = SigningKey::from_bytes(&rand::random());
-            let agent_sk = SigningKey::from_bytes(&rand::random());
 
             let identity_vk = identity_sk.verifying_key();
             let active_vk = active_sk.verifying_key();
-            let agent_vk = agent_sk.verifying_key();
 
             let did = format!("did:dht:z{}", zbase32::encode(identity_vk.as_bytes()));
 
@@ -1543,13 +1545,11 @@ mod tests {
                 .into()
             };
 
-            let agent_key_bytes = with_agent.then(|| *agent_vk.as_bytes());
-            let doc = DidDocument::new_with_agent_key(
+            let doc = DidDocument::new(
                 &did,
                 identity_vk.as_bytes(),
                 active_vk.as_bytes(),
                 &pre_rotation_commitment,
-                agent_key_bytes.as_ref().map(<[u8; 32]>::as_slice),
             );
 
             // BEP44-sign the serialized document with the identity key (seq = 1),
@@ -1558,14 +1558,7 @@ mod tests {
             let signable = scp_dht::bep44_signable(&value, 1);
             let signature: [u8; 64] = identity_sk.sign(&signable).to_bytes();
 
-            (
-                did,
-                *identity_vk.as_bytes(),
-                active_vk,
-                agent_vk,
-                value,
-                signature,
-            )
+            (did, *identity_vk.as_bytes(), active_vk, value, signature)
         };
 
         // Publish under the identity public key.
@@ -1573,11 +1566,7 @@ mod tests {
             .await
             .unwrap();
 
-        SeededIdentity {
-            did,
-            active_vk,
-            agent_vk: with_agent.then_some(agent_vk),
-        }
+        SeededIdentity { did, active_vk }
     }
 
     /// Constructs an `IdentityBackedDidResolver` over a `DualLayerResolver`
@@ -1629,62 +1618,27 @@ mod tests {
 
         let dht = Arc::new(InMemoryDhtClient::new());
 
-        // Seed one identity WITH an #agent key, and one WITHOUT.
-        let (with_agent, no_agent) = rt.block_on(async {
-            let with_agent = seed_identity(&dht, true).await;
-            let no_agent = seed_identity(&dht, false).await;
-            (with_agent, no_agent)
-        });
+        let seeded = rt.block_on(seed_identity(&dht));
 
         // Build the production VM-aware governance key resolver over the seeded DHT.
         let did_resolver = identity_resolver_over(Arc::clone(&dht), rt.handle().clone());
         let key_resolver = crate::bridge_runtime::document_vm_key_resolver(did_resolver);
 
         // (DID, Active) → Some(vk) equal to the document's #active key.
-        let with_agent_did = scp_did::DID::from(with_agent.did.clone());
-        let active = key_resolver(&with_agent_did, scp_did::SigningKeyId::Active);
+        let seeded_did = scp_did::DID::from(seeded.did.clone());
+        let active = key_resolver(&seeded_did, scp_did::SigningKeyId::Active);
         assert_eq!(
             active,
-            Some(with_agent.active_vk),
+            Some(seeded.active_vk),
             "Active VM must resolve to the document's #active key"
         );
 
-        // (DID, Agent) → Some(vk) equal to the document's #agent key, distinct
-        // from #active.
-        let agent = key_resolver(&with_agent_did, scp_did::SigningKeyId::Agent);
-        assert_eq!(
-            agent, with_agent.agent_vk,
-            "Agent VM must resolve to the document's #agent key"
-        );
-        assert_ne!(
-            agent,
-            Some(with_agent.active_vk),
-            "Agent and active keys must be distinct (proves VM-awareness)"
-        );
-
-        // (DID with no #agent VM, Agent) → None.
-        let no_agent_did = scp_did::DID::from(no_agent.did.clone());
-        assert!(
-            key_resolver(&no_agent_did, scp_did::SigningKeyId::Agent).is_none(),
-            "Agent VM lookup must fail closed when the document has no #agent key"
-        );
-        // Sanity: the no-agent identity still resolves its #active key.
-        assert_eq!(
-            key_resolver(&no_agent_did, scp_did::SigningKeyId::Active),
-            Some(no_agent.active_vk),
-            "the no-agent identity must still resolve its #active key"
-        );
-
-        // (unknown DID, either VM) → None.
+        // (unknown DID, Active) → None.
         let unknown_pk: [u8; 32] = [0x11; 32];
         let unknown_did = scp_did::DID::from(format!("did:dht:z{}", zbase32::encode(&unknown_pk)));
         assert!(
             key_resolver(&unknown_did, scp_did::SigningKeyId::Active).is_none(),
             "unknown DID (Active) must resolve to None"
-        );
-        assert!(
-            key_resolver(&unknown_did, scp_did::SigningKeyId::Agent).is_none(),
-            "unknown DID (Agent) must resolve to None"
         );
     }
 
@@ -1701,7 +1655,7 @@ mod tests {
             .unwrap();
 
         let dht = Arc::new(InMemoryDhtClient::new());
-        let identity = rt.block_on(async { seed_identity(&dht, false).await });
+        let identity = rt.block_on(async { seed_identity(&dht).await });
 
         // The bridge KeyResolver is built exactly as production wires it.
         let did_resolver = identity_resolver_over(Arc::clone(&dht), rt.handle().clone());

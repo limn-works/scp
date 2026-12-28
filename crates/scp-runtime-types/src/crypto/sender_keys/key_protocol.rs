@@ -980,56 +980,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn epoch_advance_with_agent_signing_key() {
-        let (custody, signing_key) = setup().await;
-        let pubkey = custody.public_key(&signing_key).await.unwrap();
-
-        let message = publish_sender_key_epoch_advance(
-            &custody,
-            &signing_key,
-            "ctx-1",
-            "did:dht:alice",
-            3,
-            SigningKeyId::Agent,
-        )
-        .await
-        .unwrap();
-
-        let advance: SenderKeyEpochAdvance = rmp_serde::from_slice(&message).unwrap();
-        assert_eq!(advance.signer_key_ref, SigningKeyId::Agent);
-
-        let valid = verify_epoch_advance(&advance, "ctx-1", pubkey.as_bytes()).unwrap();
-        assert!(valid, "Agent signing key epoch advance should verify");
-    }
-
-    #[tokio::test]
-    async fn epoch_advance_rejects_tampered_signer_key_ref() {
-        let (custody, signing_key) = setup().await;
-        let pubkey = custody.public_key(&signing_key).await.unwrap();
-
-        let message = publish_sender_key_epoch_advance(
-            &custody,
-            &signing_key,
-            "ctx-1",
-            "did:dht:alice",
-            3,
-            SigningKeyId::Active,
-        )
-        .await
-        .unwrap();
-
-        let mut advance: SenderKeyEpochAdvance = rmp_serde::from_slice(&message).unwrap();
-        // Tamper: flip signer_key_ref from Active to Agent.
-        advance.signer_key_ref = SigningKeyId::Agent;
-
-        let valid = verify_epoch_advance(&advance, "ctx-1", pubkey.as_bytes()).unwrap();
-        assert!(
-            !valid,
-            "tampering with signer_key_ref must invalidate signature"
-        );
-    }
-
-    #[tokio::test]
     async fn epoch_advance_serde_defaults_signer_key_ref_to_active() {
         // Simulate an old-format message without signer_key_ref by
         // constructing a minimal struct that omits the field.

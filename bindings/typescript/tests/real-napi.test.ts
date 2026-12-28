@@ -276,50 +276,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       expect(doc.verificationMethods.length).toBeGreaterThanOrEqual(1);
       expect(doc.verificationMethods[0]?.publicKeyMultibase).toBeTruthy();
       expect(doc.verificationMethods[0]?.publicKeyMultibase.startsWith("z")).toBe(true);
-      // Identity created without agent key: hasAgentKey must be false.
-      expect(doc.hasAgentKey).toBe(false);
-      expect(doc.agentPublicKey).toBeUndefined();
-    });
-
-    test("resolves a DID to a DID document (with agent key, ADR-039)", async () => {
-      const handle = await napi.identityCreateWithAgentKey(HARNESS_IN_MEMORY_CUSTODY);
-      const doc = await napi.identityResolve(handle.did);
-      expect(doc.id).toBe(handle.did);
-      // Identity created with agent key: hasAgentKey must be true.
-      expect(doc.hasAgentKey).toBe(true);
-      expect(doc.agentPublicKey).toBeDefined();
-      expect(typeof doc.agentPublicKey).toBe("string");
-      // Agent public key should be multibase-encoded (starts with 'z' for base58btc).
-      expect(doc.agentPublicKey?.startsWith("z")).toBe(true);
     });
 
     test("rotates an identity key and preserves the DID", async () => {
       const handle = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const rotated = await napi.identityRotateKey(handle);
       expect(rotated.did).toBe(handle.did);
-    });
-
-    test("creates an identity with an agent key (ADR-039)", async () => {
-      const handle = await napi.identityCreateWithAgentKey(HARNESS_IN_MEMORY_CUSTODY);
-      expect(handle.did).toMatch(/^did:dht:/);
-    });
-
-    test("adds an agent key to an existing identity", async () => {
-      const handle = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const withAgent = await napi.identityAddAgentKey(handle);
-      expect(withAgent.did).toBe(handle.did);
-    });
-
-    test("rotates an agent key", async () => {
-      const handle = await napi.identityCreateWithAgentKey(HARNESS_IN_MEMORY_CUSTODY);
-      const rotated = await napi.identityRotateAgentKey(handle);
-      expect(rotated.did).toBe(handle.did);
-    });
-
-    test("removes an agent key", async () => {
-      const handle = await napi.identityCreateWithAgentKey(HARNESS_IN_MEMORY_CUSTODY);
-      const removed = await napi.identityRemoveAgentKey(handle);
-      expect(removed.did).toBe(handle.did);
     });
 
     test("migrates an identity to a new DID", async () => {

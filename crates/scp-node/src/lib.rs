@@ -2970,9 +2970,8 @@ async fn resolve_identity<K: KeyCustody, D: DidMethod>(
 /// custody backend and that the derived public keys match the corresponding
 /// verification methods in the DID document.
 ///
-/// Checks all three key slots (identity `#0`, active `#active`, and agent
-/// `#agent` if present) for both existence in custody and public-key
-/// consistency with the document.
+/// Checks both key slots (identity `#0` and active `#active`) for both
+/// existence in custody and public-key consistency with the document.
 async fn validate_persisted_custody<K: KeyCustody>(
     persisted: &PersistedIdentity,
     key_custody: &K,
@@ -3024,30 +3023,14 @@ async fn validate_persisted_custody<K: KeyCustody>(
         "active signing key",
     )?;
 
-    // --- #agent Signing Key (optional) ---
-    if let Some(ref agent_key) = persisted.identity.agent_signing_key {
-        let agent_pub = key_custody.public_key(agent_key).await.map_err(|e| {
-            NodeError::Storage(format!(
-                "persisted agent signing key handle not found in custody: {e}"
-            ))
-        })?;
-        verify_vm_match(
-            &persisted.document,
-            "#agent",
-            &agent_pub,
-            "agent signing key",
-        )?;
-    }
-
     Ok(())
 }
 
 /// Checks that a custody-derived public key matches the corresponding
 /// verification method in the DID document.
 ///
-/// `vm_suffix` is the fragment suffix to search for (e.g. `"#0"`, `"#active"`,
-/// `"#agent"`). If the VM is not found in the document, this is a no-op (the
-/// VM may not exist for optional keys like `#agent`).
+/// `vm_suffix` is the fragment suffix to search for (e.g. `"#0"`, `"#active"`).
+/// If the VM is not found in the document, this is a no-op.
 fn verify_vm_match(
     document: &DidDocument,
     vm_suffix: &str,
@@ -6989,7 +6972,6 @@ mod tests {
         let identity = ScpIdentity {
             identity_key: scp_platform::KeyHandle::new(1),
             active_signing_key: scp_platform::KeyHandle::new(2),
-            agent_signing_key: None,
             pre_rotation_commitment: [0u8; 32],
             did: "did:dht:test123".to_owned(),
         };
@@ -7085,7 +7067,6 @@ mod tests {
         let identity = ScpIdentity {
             identity_key: scp_platform::KeyHandle::new(1),
             active_signing_key: scp_platform::KeyHandle::new(2),
-            agent_signing_key: None,
             pre_rotation_commitment: [0u8; 32],
             did: "did:dht:testnet123".to_owned(),
         };
@@ -7181,7 +7162,6 @@ mod tests {
         let identity = ScpIdentity {
             identity_key: scp_platform::KeyHandle::new(1),
             active_signing_key: scp_platform::KeyHandle::new(2),
-            agent_signing_key: None,
             pre_rotation_commitment: [0u8; 32],
             did: "did:dht:unchanged123".to_owned(),
         };
@@ -7287,7 +7267,6 @@ mod tests {
         let identity = ScpIdentity {
             identity_key: scp_platform::KeyHandle::new(1),
             active_signing_key: scp_platform::KeyHandle::new(2),
-            agent_signing_key: None,
             pre_rotation_commitment: [0u8; 32],
             did: "did:dht:resilient123".to_owned(),
         };
@@ -7455,7 +7434,6 @@ mod tests {
             ScpIdentity {
                 identity_key: scp_platform::KeyHandle::new(1),
                 active_signing_key: scp_platform::KeyHandle::new(2),
-                agent_signing_key: None,
                 pre_rotation_commitment: [0u8; 32],
                 did: "did:dht:slowdrop".to_owned(),
             },
@@ -8828,7 +8806,6 @@ mod tests {
         ScpIdentity {
             identity_key: scp_platform::KeyHandle::new(1),
             active_signing_key: scp_platform::KeyHandle::new(2),
-            agent_signing_key: None,
             pre_rotation_commitment: [0u8; 32],
             did: "did:dht:slottest".to_owned(),
         }
@@ -9703,16 +9680,13 @@ mod tests {
         }
     }
 
-    /// Regression: persisted `ScpIdentity` blobs from interim builds
-    /// (where `pre_rotation_key: KeyHandle` was briefly a field on the
-    /// struct) MUST deserialize cleanly into the post-revert struct,
-    /// since msgpack-named ignores unknown fields and the
-    /// `PreRotationCustody` workstream replaced that field with a
-    /// separate cold-storage substrate. Without this regression test,
-    /// a future change adding `#[serde(deny_unknown_fields)]` would
-    /// silently break upgrades from interim builds.
+    /// A persisted `ScpIdentity` blob carrying a field the struct does not
+    /// define (here an interim build's `pre_rotation_key: KeyHandle`) is
+    /// refused on load, never loaded with that field dropped: `ScpIdentity`
+    /// refuses unknown fields, and nothing has shipped, so no build owes a
+    /// compatibility path.
     #[tokio::test]
-    async fn identity_with_storage_deserialises_blob_with_extra_pre_rotation_key_field() {
+    async fn identity_with_storage_refuses_blob_with_extra_pre_rotation_key_field() {
         use scp_platform::traits::KeyHandle;
 
         // Synthesize a `PersistedIdentity` shape that mirrors the
@@ -9722,9 +9696,8 @@ mod tests {
         struct InterimIdentity {
             identity_key: KeyHandle,
             active_signing_key: KeyHandle,
-            agent_signing_key: Option<KeyHandle>,
             pre_rotation_commitment: [u8; 32],
-            // The extra field that should be silently ignored on read.
+            // The extra field the load must refuse.
             pre_rotation_key: KeyHandle,
             did: String,
         }
@@ -9739,7 +9712,6 @@ mod tests {
             identity: InterimIdentity {
                 identity_key: KeyHandle::new(1),
                 active_signing_key: KeyHandle::new(2),
-                agent_signing_key: None,
                 pre_rotation_commitment: [7u8; 32],
                 pre_rotation_key: KeyHandle::new(3),
                 did: "did:dht:zinterim".to_owned(),
@@ -9761,14 +9733,12 @@ mod tests {
         };
         let bytes = rmp_serde::to_vec_named(&envelope).unwrap();
 
-        // The post-revert struct (no `pre_rotation_key` field) MUST
-        // deserialize successfully — the extra field is silently
-        // dropped.
-        let decoded: StoredValue<PersistedIdentity> = rmp_serde::from_slice(&bytes)
-            .expect("interim-build blob with extra pre_rotation_key field MUST deserialize");
-        assert_eq!(decoded.version, CURRENT_STORE_VERSION);
-        assert_eq!(decoded.data.identity.did, "did:dht:zinterim");
-        assert_eq!(decoded.data.identity.pre_rotation_commitment, [7u8; 32]);
+        let err = rmp_serde::from_slice::<StoredValue<PersistedIdentity>>(&bytes)
+            .expect_err("a blob with an extra pre_rotation_key field must be refused");
+        assert!(
+            err.to_string().contains("pre_rotation_key"),
+            "the refusal names the unknown field, got: {err}"
+        );
     }
 
     #[tokio::test]
@@ -9780,7 +9750,6 @@ mod tests {
             identity: ScpIdentity {
                 identity_key: KeyHandle::new(1),
                 active_signing_key: KeyHandle::new(2),
-                agent_signing_key: None,
                 pre_rotation_commitment: [0u8; 32],
                 did: "did:dht:zroundtrip".to_owned(),
             },
@@ -9815,7 +9784,6 @@ mod tests {
             identity: ScpIdentity {
                 identity_key: KeyHandle::new(1),
                 active_signing_key: KeyHandle::new(2),
-                agent_signing_key: None,
                 pre_rotation_commitment: [0u8; 32],
                 did: "did:dht:zfuture".to_owned(),
             },

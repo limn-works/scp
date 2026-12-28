@@ -157,7 +157,6 @@ describe("type definitions", () => {
       assertionMethods: [],
       alsoKnownAs: [],
       serviceEndpoints: [],
-      hasAgentKey: false,
     };
     expect(doc.verificationMethods).toHaveLength(1);
   });
