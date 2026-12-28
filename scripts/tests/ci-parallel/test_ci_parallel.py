@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -153,9 +154,17 @@ class Parallel(unittest.TestCase):
         is_prose = ci_parallel.load_snapshot().is_prose
         for reads, command in commands:
             with self.subTest(command), tempfile.TemporaryDirectory() as scratch:
-                # One Python program, which the audit hook sees every read of.
-                python, *program = shlex.split(command)
-                self.assertRegex(python, r"^python3(\.12)?$")
+                # One Python program, which the audit hook sees every read of, or a suite's
+                # run-tests.sh, whose last line starts one.
+                interpreter, *program = shlex.split(command)
+                if interpreter == "bash":
+                    self.assertEqual(Path(program[0]).name, "run-tests.sh")
+                    last = (ROOT / program[0]).read_text().splitlines()[-1]
+                    started = re.fullmatch(r'exec "\$PYTHON" (\S+\.py) "\$@"', last)
+                    self.assertIsNotNone(started, last)
+                    program[0] = started[1]
+                else:
+                    self.assertRegex(interpreter, r"^python3(\.12)?$")
                 self.assertFalse(set(command) & set(";&|<>$`"), command)
                 listed = Path(scratch, "opened.json")
                 ended = subprocess.run(
