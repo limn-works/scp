@@ -724,7 +724,7 @@ async fn invoke_with_a_fresh_leaf(
     )
     .expect("the chain resolves through its proofs");
     assert!(
-        binding.caveats.amount_max_cumulative.is_some(),
+        binding.caveats().amount_max_cumulative.is_some(),
         "the leaf inherits the root's caveats"
     );
     let mut registry = OutletRegistry::new();
@@ -823,7 +823,6 @@ async fn an_ancestor_amount_max_cumulative_bounds_every_leaf_beneath_it() {
 /// so the next call on the same token runs and is charged once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pre_run_refusal_runs_no_outlet_and_returns_the_reserve() {
-    use scp_protocol::trust::caveats::InvocationCaveatBinding;
     use scp_protocol::trust::caveats::InvocationCaveats;
 
     let invoker = DID::from("did:dht:z6MkOutletEconomyPreRun");
@@ -855,10 +854,9 @@ async fn pre_run_refusal_runs_no_outlet_and_returns_the_reserve() {
     registry.insert(echo_outlet());
     let mut caveats = InvocationCaveats::empty();
     caveats.max_calls = Some(1);
-    let binding = || InvocationCaveatBinding {
-        caveats: caveats.clone(),
-        ucan_cid: "cid-pre-run".to_owned(),
-        ancestors: Vec::new(),
+    let binding = || {
+        scp_protocol::trust::caveats::test_binding::binding("cid-pre-run", caveats.clone(), &[])
+            .expect("the test chain resolves")
     };
     let budget_before = remaining_budget(&sup, context_id, &invoker).await;
 

@@ -21,15 +21,33 @@ use scp_protocol::trust::caveats::{InvocationCaveatBinding, InvocationCaveats};
 /// unary Prepare-B constructor, and `StreamCaveats::reserved_at_open` through
 /// the streaming one; a refused value caveat is the guard's denial on both.
 #[test]
-fn evaluator_verdicts_reach_the_guard() {
+fn evaluator_verdicts_reach_the_guard() -> Result<(), scp_protocol::crypto::ucan::UcanError> {
     let invoker = DID("did:dht:z6MkGuardVerdictInvoker".to_owned());
     let mut caveats = InvocationCaveats::empty();
     caveats.allowed_target_dids = Some(vec![DID("did:dht:z6MkAllowedTarget".to_owned())]);
-    let binding = InvocationCaveatBinding {
-        caveats,
-        ucan_cid: "cid-guard-verdict".to_owned(),
-        ancestors: Vec::new(),
+    // The binding's one constructor, over a token whose `nb` carries the
+    // caveats; its fields are private (the `compile_fail,E0451` doctest on
+    // `InvocationCaveatBinding`).
+    let token = scp_protocol::crypto::ucan::UcanToken {
+        header: scp_protocol::crypto::ucan::UcanHeader::new(),
+        payload: scp_protocol::crypto::ucan::UcanPayload {
+            iss: "did:dht:z6MkGuardVerdictIssuer".to_owned(),
+            aud: invoker.0.clone(),
+            exp: u64::MAX,
+            nbf: None,
+            nnc: "guard-verdict".to_owned(),
+            att: Vec::new(),
+            prf: Vec::new(),
+            fct: None,
+            nb: Some(caveats),
+        },
+        signature: Vec::new(),
+        encoded: "guard-verdict-token".to_owned(),
     };
+    let binding = InvocationCaveatBinding::of_token(
+        &token,
+        &scp_protocol::crypto::ucan::validate::InMemoryProofResolver::new(),
+    )?;
     let input = serde_json::json!({});
     let call = Invocation {
         now_secs: 0,
@@ -37,7 +55,7 @@ fn evaluator_verdicts_reach_the_guard() {
         input: &input,
         cost: Amount::new(0),
     };
-    let records = std::collections::HashMap::new();
+    let records = scp_protocol::trust::caveat_counters::CaveatCounterLedger::default();
     for (target, admits) in [
         ("did:dht:z6MkAllowedTarget", true),
         ("did:dht:z6MkOtherTarget", false),
@@ -84,4 +102,5 @@ fn evaluator_verdicts_reach_the_guard() {
             "stream, target {target:?}"
         );
     }
+    Ok(())
 }

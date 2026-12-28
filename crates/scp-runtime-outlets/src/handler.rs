@@ -159,9 +159,7 @@ pub async fn dispatch(
         }
         OutletsCommand::ReserveStreamCaveatCounter {
             context_id,
-            ucan_cid,
-            caveats,
-            ancestors,
+            binding,
             amount,
             now_secs,
             reply,
@@ -171,11 +169,7 @@ pub async fn dispatch(
                 deps,
                 &context_id,
                 StreamChainReservation {
-                    binding: scp_protocol::trust::caveats::InvocationCaveatBinding {
-                        caveats,
-                        ucan_cid,
-                        ancestors,
-                    },
+                    binding,
                     amount,
                     now_secs,
                 },
@@ -711,10 +705,7 @@ async fn handle_reserve_stream_caveat_counter(
     // kept in memory even if the durable write fails, and the persist error is
     // surfaced to the caller.
     let commit_fut = cell.commit_class_s_keep(deps, context_id, move |mut view| {
-        let counters = &mut view.rest_mut().class_s_mut().caveat_counters;
-        for (ucan_cid, record) in staged {
-            counters.insert(ucan_cid, record);
-        }
+        view.rest_mut().class_s_mut().caveat_counters.write(staged);
         Ok(())
     });
 
@@ -744,7 +735,7 @@ async fn handle_reserve_stream_caveat_counter(
 /// streaming §7.3.8 counter RELEASE.
 ///
 /// Returns the unspent portion of a stream's open-time reservation (SCP R4
-/// HIGH-1). Runs [`release_chain`](scp_protocol::trust::caveat_counters::release_chain)
+/// HIGH-1). Runs [`release_chain`](scp_protocol::trust::caveat_counters::CaveatCounterLedger::release_chain)
 /// — infallible / saturating at `0` — on the owned record keyed by `ucan_cid`
 /// and every ancestor record its reservation charged, under a fail-closed
 /// [`commit_class_s_keep`](scp_runtime_core::context::actor::class_s::ClassSCell::commit_class_s_keep),
@@ -762,12 +753,10 @@ async fn handle_release_stream_caveat_counter(
 ) -> Outcome<()> {
     let ucan_cid_owned = ucan_cid.to_owned();
     let commit_fut = cell.commit_class_s_keep(deps, context_id, move |mut view| {
-        scp_protocol::trust::caveat_counters::release_chain(
-            &mut view.rest_mut().class_s_mut().caveat_counters,
-            &ucan_cid_owned,
-            kind,
-            amount,
-        );
+        view.rest_mut()
+            .class_s_mut()
+            .caveat_counters
+            .release_chain(&ucan_cid_owned, kind, amount);
         Ok(())
     });
 

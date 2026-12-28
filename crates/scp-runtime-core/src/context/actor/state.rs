@@ -1194,7 +1194,11 @@ pub struct ClassSState {
     /// whole-token revocation is the eviction seam (a later slice). Same-node
     /// restore rehydrates the map; cross-node public export strips it (a
     /// foreign node starts its own accounting) — see the snapshot wiring.
-    pub caveat_counters: HashMap<String, scp_protocol::trust::caveat_counters::CaveatCounters>,
+    ///
+    /// The guard's counter consume reads this ledger itself, so no caller
+    /// hands the guard a counter snapshot; it changes only through what a
+    /// consume staged, a release, and the return of a call that never ran.
+    pub caveat_counters: scp_protocol::trust::caveat_counters::CaveatCounterLedger,
 
     /// Fix-D durable crash-recovery records for in-flight STREAMING
     /// reservations, keyed by the stream `request_id` (hex). Each
@@ -1317,7 +1321,7 @@ impl ClassSState {
             xctx_committed_stream_outputs: self.xctx_committed_stream_outputs.clone(),
             xctx_committed_invocations: self.xctx_committed_invocations.clone(),
             xctx_caller_reservations: self.xctx_caller_reservations.clone(),
-            caveat_counters: self.caveat_counters.clone(),
+            caveat_counters: self.caveat_counters.records().clone(),
             stream_reservations: self.stream_reservations.clone(),
             pseudonym_rotation: self.pseudonym_rotation.clone(),
         }
@@ -1351,7 +1355,9 @@ impl ClassSState {
         self.xctx_committed_stream_outputs = snap.xctx_committed_stream_outputs;
         self.xctx_committed_invocations = snap.xctx_committed_invocations;
         self.xctx_caller_reservations = snap.xctx_caller_reservations;
-        self.caveat_counters = snap.caveat_counters;
+        self.caveat_counters = scp_protocol::trust::caveat_counters::CaveatCounterLedger::restore(
+            snap.caveat_counters,
+        );
         self.stream_reservations = snap.stream_reservations;
         self.pseudonym_rotation = snap.pseudonym_rotation;
     }
@@ -2114,7 +2120,8 @@ impl PerContextState {
                 xctx_committed_stream_outputs: HashMap::new(),
                 xctx_committed_invocations: std::collections::HashSet::new(),
                 xctx_caller_reservations: std::collections::HashMap::new(),
-                caveat_counters: HashMap::new(),
+                caveat_counters: scp_protocol::trust::caveat_counters::CaveatCounterLedger::default(
+                ),
                 stream_reservations: HashMap::new(),
                 pseudonym_rotation:
                     crate::context::actor::pseudonym_rotation::PseudonymRotationState::anchored(
