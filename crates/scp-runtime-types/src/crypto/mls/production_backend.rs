@@ -241,6 +241,7 @@ impl ProductionMlsBackend {
                 "deserializing key package for init-key: {e}"
             ))
         })?;
+        scp_mls::require_key_package_suite(&kp_in)?;
         let provider = InMemoryMlsProvider::default();
         let validated = kp_in
             .validate(provider.crypto(), ProtocolVersion::Mls10)
@@ -491,6 +492,7 @@ impl MlsBackend for ProductionMlsBackend {
         let kp_in = scp_mls::wire::parse_key_package_in(&*key_package_bytes)
             .map_err(|e| MlsError::AddMemberFailed(format!("deserializing key package: {e}")))?;
 
+        scp_mls::require_key_package_suite(&kp_in)?;
         let provider = InMemoryMlsProvider::default();
         let validated = kp_in
             .validate(provider.crypto(), ProtocolVersion::Mls10)
@@ -2040,6 +2042,42 @@ mod tests {
             "expired lifetime under the injected clock must return \
              KeyPackageLifetimeInvalid, got: {err:?}"
         );
+    }
+
+    /// A `KeyPackage` whose `cipher_suite` names `0x0002` is refused with the
+    /// typed suite error by `validate_key_package` and by the init-key marker,
+    /// before openmls validates it (`09-security-model.md` §9.5).
+    #[tokio::test]
+    async fn a_key_package_under_another_suite_is_refused_with_the_suite_error() {
+        let backend = ProductionMlsBackend::new(Arc::new(SystemClock));
+        let cred = test_credential("dave-suite");
+        let generated = backend
+            .mint_attested_for_test(
+                &cred,
+                &scp_crypto::p256::testing::uncompressed_point_for(&cred.did),
+            )
+            .await
+            .unwrap();
+        let mut foreign = generated.key_package_bytes.clone();
+        // `KeyPackage`: version (2) ‖ `cipher_suite` (2).
+        assert_eq!(foreign[2..4], 0xF014u16.to_be_bytes());
+        foreign[2..4].copy_from_slice(&0x0002u16.to_be_bytes());
+        let refused = |e: &MlsError| {
+            matches!(
+                e,
+                MlsError::UnsupportedCiphersuite {
+                    expected: 0xF014,
+                    got: 0x0002
+                }
+            )
+        };
+        let err = backend
+            .validate_key_package(&foreign, &SystemClock)
+            .await
+            .unwrap_err();
+        assert!(refused(&err), "got {err:?}");
+        let err = ProductionMlsBackend::consumed_init_key_key(&foreign).unwrap_err();
+        assert!(refused(&err), "got {err:?}");
     }
 
     /// Security-model spec §9.7.1, the adder: `validate_key_package` (every

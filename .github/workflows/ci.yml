@@ -500,14 +500,15 @@ jobs:
             # file a second time.
             lock:
               - 'Cargo.lock'
-              # SCP's copy of openmls_traits (`vendor/openmls_traits/SCP-COPY.md`): every
-              # Cargo root patches openmls_traits to it, so it is compiled into every
-              # Rust lane, the wasm builds and the bridges.
-              - 'vendor/**'
               # rust-test's compiler: a new one makes every archived crate useless to it.
               - '.github/ci-nightly/**'
             toolchain:
               - 'rust-toolchain.toml'
+              # SCP's copy of openmls_traits (`vendor/openmls_traits/SCP-COPY.md`). Every
+              # Cargo root patches openmls_traits to it, so every Rust lane, the wasm
+              # builds and the bridges compile it; listing it here, in the filter every
+              # output but `fuzz` ORs in, runs each of them when the copy alone changes.
+              - 'vendor/**'
               # This file itself. Every job a filter in this workflow guards takes its
               # command, its feature list, its matrix and its cache group from this file:
               # pyo3-module runs `maturin develop`, napi-addon runs

@@ -1003,6 +1003,7 @@ GATES=(
     scripts/check-test-shard-features.py
     scripts/check-test-vectors-p256.py
     scripts/check-toolchain-wiring.sh
+    scripts/check-vendor-copy.py
     scripts/check-vendored-openssl-scope.sh
     scripts/check-wiping-allocator.sh
     scripts/check-workflow-compile-steps.py

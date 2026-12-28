@@ -825,9 +825,10 @@ mod tests {
     /// Sends a 100-byte application message from `group` and asserts it
     /// carries no MLS padding: its `ciphertext` is the 16-byte tag plus the
     /// unpadded `PrivateMessageContent`, `application_data<V>` then
-    /// `signature<V>`. A P-256 ECDSA signature is DER and varies in length,
-    /// 8 to 72 bytes, so `signature<V>` with its varint prefix is bounded,
-    /// 9 to 74 bytes, rather than known.
+    /// `signature<V>`. A 0xFE14 composite signature is the 4,627-byte
+    /// ML-DSA-87 part and a low-`s` P-384 DER of 8 to 103 bytes (spec 09
+    /// §9.5), so `signature<V>` with its varint prefix is bounded, 4,637 to
+    /// 4,732 bytes, rather than known.
     fn assert_unpadded_application(group: &mut ScpMlsGroup) {
         const APP: usize = 100;
         let message = encrypt(group, &[7u8; APP]).unwrap();
@@ -837,7 +838,9 @@ mod tests {
             .ciphertext_len
             .checked_sub(GOVERNANCE_LEAF_TAG_LEN + varint_len(APP) + APP)
             .expect("ciphertext shorter than its content");
-        let bounds = (1 + 8)..=(varint_len(72) + 72);
+        let shortest = scp_crypto::composite::MLDSA87_SIGNATURE_LEN + 8;
+        let longest = scp_crypto::composite::MAX_SIGNATURE_LEN;
+        let bounds = (varint_len(shortest) + shortest)..=(varint_len(longest) + longest);
         assert!(
             bounds.contains(&signature),
             "application ciphertext {} leaves {signature} bytes for signature<V>: padded",

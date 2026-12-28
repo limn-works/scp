@@ -207,10 +207,13 @@ pub enum CompositeAttestationVerifyError {
     #[error("the attestation window is not the leaf's Lifetime")]
     LifetimeMismatch,
     /// Check 12: `expires_at - issued_at` exceeds
-    /// `MAX_KEYPACKAGE_ATTESTATION_LIFETIME`, or `expires_at` precedes
-    /// `issued_at`.
+    /// `MAX_KEYPACKAGE_ATTESTATION_LIFETIME`.
     #[error("the attestation window exceeds the protocol maximum")]
     LifetimeTooLong,
+    /// Check 13, the part every verifier applies: `expires_at` is not after
+    /// `issued_at`.
+    #[error("the attestation expires_at is not after its issued_at")]
+    WindowNotPositive,
     /// Check 3: the signature does not verify under `active_key` over the
     /// preimage this leaf's fields give.
     #[error("the attestation signature does not verify under its active_key")]
@@ -369,9 +372,11 @@ impl CompositeAttestation {
         source: LeafSource<'_>,
     ) -> Result<(), CompositeAttestationVerifyError> {
         use CompositeAttestationVerifyError as E;
-        match self.expires_at.checked_sub(self.issued_at) {
-            Some(window) if window <= MAX_KEYPACKAGE_ATTESTATION_LIFETIME => {}
-            _ => return Err(E::LifetimeTooLong),
+        if self.expires_at <= self.issued_at {
+            return Err(E::WindowNotPositive);
+        }
+        if self.expires_at - self.issued_at > MAX_KEYPACKAGE_ATTESTATION_LIFETIME {
+            return Err(E::LifetimeTooLong);
         }
         if let LeafSource::KeyPackageAdd { lifetime, .. }
         | LeafSource::KeyPackageInTree { lifetime } = source

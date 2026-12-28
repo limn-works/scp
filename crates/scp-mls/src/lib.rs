@@ -150,7 +150,7 @@ pub use group::{
     AddMemberResult, PendingSigners, RemoveMemberResult, SCP_CIPHERSUITE, ScpMlsGroup, add_member,
     add_member_with_convergent_timestamp, create_group, create_group_with_context, destroy_group,
     generate_key_package, generate_key_package_with_context_params, join_group, key_package_in_did,
-    remove_member, require_scp_ciphersuite,
+    remove_member, require_key_package_suite, require_scp_ciphersuite,
 };
 pub use leaf_key::{LEAF_SIGNATURE_KEY_LEN, LEAF_SIGNATURE_SCHEME, LeafSigner};
 pub use lifetime::{

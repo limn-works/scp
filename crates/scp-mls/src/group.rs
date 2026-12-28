@@ -154,20 +154,18 @@ fn require_scp_ciphersuite_code(code: u16) -> Result<(), MlsError> {
     }
 }
 
-/// Validates a peer's `KeyPackage` after refusing one under another suite with
-/// [`MlsError::UnsupportedCiphersuite`]. The suite is read from the encoded
-/// `KeyPackage` (`version` (2) then `cipher_suite` (2), RFC 9420 §10) before
-/// openmls validates it, so no signature or extension check runs on it.
+/// Refuses a parsed peer `KeyPackage` under another suite with
+/// [`MlsError::UnsupportedCiphersuite`], before openmls validates it.
+///
+/// The suite is read from the re-encoded `KeyPackage` (`version` (2) then
+/// `cipher_suite` (2), RFC 9420 §10), which carries the suite openmls parsed.
+/// Every path that validates a peer's `KeyPackage` calls it first.
 ///
 /// # Errors
 ///
 /// [`MlsError::UnsupportedCiphersuite`] for another suite, and
-/// [`MlsError::AddMemberFailed`] when openmls refuses the `KeyPackage`.
-fn validate_key_package_in(
-    key_package: KeyPackageIn,
-    crypto: &impl openmls_traits::crypto::OpenMlsCrypto,
-    protocol_version: ProtocolVersion,
-) -> Result<KeyPackage, MlsError> {
+/// [`MlsError::AddMemberFailed`] when the `KeyPackage` does not re-encode.
+pub fn require_key_package_suite(key_package: &KeyPackageIn) -> Result<(), MlsError> {
     let encoded = key_package
         .tls_serialize_detached()
         .map_err(|e| MlsError::AddMemberFailed(format!("key package encoding: {e}")))?;
@@ -176,7 +174,22 @@ fn validate_key_package_in(
         .and_then(|b| <[u8; 2]>::try_from(b).ok())
         .map(u16::from_be_bytes)
         .ok_or_else(|| MlsError::AddMemberFailed("key package has no cipher_suite".to_string()))?;
-    require_scp_ciphersuite_code(code)?;
+    require_scp_ciphersuite_code(code)
+}
+
+/// Validates a peer's `KeyPackage` after [`require_key_package_suite`], so no
+/// signature or extension check runs on one under another suite.
+///
+/// # Errors
+///
+/// The errors of [`require_key_package_suite`], and
+/// [`MlsError::AddMemberFailed`] when openmls refuses the `KeyPackage`.
+fn validate_key_package_in(
+    key_package: KeyPackageIn,
+    crypto: &impl openmls_traits::crypto::OpenMlsCrypto,
+    protocol_version: ProtocolVersion,
+) -> Result<KeyPackage, MlsError> {
+    require_key_package_suite(&key_package)?;
     key_package
         .validate(crypto, protocol_version)
         .map_err(|e| MlsError::AddMemberFailed(format!("key package validation: {e}")))

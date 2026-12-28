@@ -874,7 +874,10 @@ impl NodeMlsFactory {
         let kp_in = scp_mls::wire::parse_key_package_in(bytes)
             .map_err(|e| ContextError::InvalidKeyPackage(format!("TLS deserialization: {e}")))?;
 
-        // Validate ciphersuite and signature.
+        // Validate ciphersuite and signature; another suite is refused with
+        // the typed suite error before openmls validates it.
+        scp_mls::require_key_package_suite(&kp_in)
+            .map_err(|e| ContextError::InvalidKeyPackage(e.to_string()))?;
         let provider = scp_mls::InMemoryMlsProvider::default();
         let verified = kp_in
             .validate(provider.crypto(), ProtocolVersion::Mls10)
@@ -1108,9 +1111,10 @@ impl NodeMlsFactory {
             })?;
 
         // `ScpMlsGroup::from_parts` runs the restore checks (spec 09 §9.5): the
-        // loaded group runs `SCP_CIPHERSUITE`, the signer and each pending leaf
-        // signer are P-256 pairs whose public key is scalar·G, and the signer's
-        // key is the own leaf's signature key. SCP migrates no state from
+        // loaded group runs `SCP_CIPHERSUITE`, and the signer's key is the own
+        // leaf's signature key. `decode_signers` above already refused a signer
+        // or pending leaf signer whose seed does not derive its composite
+        // public key. SCP migrates no state from
         // another suite, so any failure fails the restore closed. The signer and
         // the pending leaf signers stay beside the group, never in the
         // provider's key store.
@@ -1535,6 +1539,42 @@ mod tests {
         // Add Bob on the actor-owned group.
         let result = actor.add_member(&bob_cred.did, Some(&kp_bytes), &SystemClock);
         assert!(result.is_ok(), "add_member failed: {result:?}");
+    }
+
+    /// The eager join gate refuses a `KeyPackage` whose `cipher_suite` names
+    /// `0x0002` with the typed suite error, before openmls validates it
+    /// (`09-security-model.md` §9.5).
+    #[test]
+    fn validate_key_package_refuses_another_suite() {
+        let bob_cred = ScpCredential::new(
+            "did:dht:z6MkBobBobBobBobBobBobBobBobBobBobBobBobBo".to_string(),
+            None,
+            SigningKeyId::Active,
+        )
+        .unwrap();
+        let (bob_kp_bundle, _bob_signer, _bob_provider) = generate_key_package(
+            &bob_cred,
+            &scp_crypto::p256::testing::uncompressed_point_for(&bob_cred.did),
+            &SystemClock,
+        )
+        .unwrap();
+        let mut kp_bytes = bob_kp_bundle
+            .key_package()
+            .tls_serialize_detached()
+            .unwrap();
+        // `KeyPackage`: version (2) ‖ `cipher_suite` (2).
+        assert_eq!(kp_bytes[2..4], 0xF014u16.to_be_bytes());
+        kp_bytes[2..4].copy_from_slice(&0x0002u16.to_be_bytes());
+        let provider = NodeMlsFactory::new(TEST_DID.to_string(), Arc::new(SystemClock));
+        let expected = scp_mls::MlsError::UnsupportedCiphersuite {
+            expected: 0xF014,
+            got: 0x0002,
+        }
+        .to_string();
+        match provider.validate_key_package(&bob_cred.did, Some(&kp_bytes)) {
+            Err(ContextError::InvalidKeyPackage(message)) => assert_eq!(message, expected),
+            other => panic!("expected the suite refusal, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2762,8 +2802,14 @@ mod tests {
             public: other.public(),
         };
         snapshot.signer_bytes = Zeroizing::new(rmp_serde::to_vec_named(&tampered).unwrap());
+        // The composite signer form is checked as it decodes, before the
+        // group loads: a seed that does not derive the stored public key is
+        // refused there with the typed signer defect.
         let err = restore_error(&snapshot);
-        assert!(err.contains("restored group: invalid MLS signer"), "{err}");
+        assert_eq!(
+            err,
+            scp_mls::MlsError::InvalidSigner(scp_mls::SignerDefect::PublicKeyMismatch).to_string()
+        );
     }
 
     /// A snapshot whose signer is a valid composite pair but not the key of

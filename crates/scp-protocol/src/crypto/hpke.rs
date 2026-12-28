@@ -14,8 +14,10 @@
 //!   recovery wrap included, still seals to a P-256 key.
 //! - [`mlkem1024p384`]: the suite §9.5 now mandates, MLKEM1024-P384 (KEM
 //!   `0x0051`), `HKDF-SHA384` (KDF `0x0002`), `AES-256-GCM` (AEAD `0x0002`),
-//!   Base mode only (ADR-073 decisions 3 and 6). No caller uses it yet: PQ-005
-//!   moves custody and PQ-007 moves each caller to it and deletes [`p256`].
+//!   Base mode only (ADR-073 decisions 3 and 6). Key custody opens through it
+//!   (PQ-005), and the MLS provider `scp_mls::ScpMlsCrypto` seals, opens and
+//!   exports every MLS HPKE call through it (PQ-006); PQ-007 moves each other
+//!   caller to it and deletes [`p256`].
 //!
 //! Only **single-shot** Base mode and Auth mode are implemented: each seal
 //! generates a fresh ephemeral keypair, the HPKE context performs exactly one

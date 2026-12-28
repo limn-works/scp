@@ -352,7 +352,8 @@ doc = false
 # crypto-bigint 0.7.6, but no release carries it yet. This pins every openmls crate
 # to one reviewed commit by its full hash; `deny.toml` [sources] allows exactly this
 # repository.
-# The identical block sits in the repository root `Cargo.toml`, which explains it.
+# The same block sits in the repository root `Cargo.toml`, which explains it; this one
+# omits `openmls_basic_credential`, which no fuzz target reaches.
 # Release swap: once an openmls release carries the RustCrypto 0.14 move, drop
 # the openmls git entries of this block from all six Cargo roots and the openmls
 # `allow-git` entry in `deny.toml`, and raise the openmls requirements if that
@@ -364,7 +365,6 @@ doc = false
 [patch.crates-io]
 openmls = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
 openmls_traits = { path = "../vendor/openmls_traits" }
-openmls_basic_credential = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
 openmls_memory_storage = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
 openmls_serialization_helpers = { git = "https://github.com/openmls/openmls", rev = "be248d4b1306d87a641ce24ed0ffcab2b27967f6" }
 

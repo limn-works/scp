@@ -382,7 +382,7 @@ fn a_signature_over_the_preimage_hash_is_refused() -> TestResult {
 /// leaf's `Lifetime`, and check 12 one whose window exceeds the maximum or
 /// runs backwards.
 #[test]
-fn checks_11_and_12_bind_the_window() -> TestResult {
+fn checks_11_to_13_bind_the_window() -> TestResult {
     use CompositeAttestationVerifyError as E;
     let f = fixture()?;
     let kp = f.signed(LeafRole::Active, f.key_package_binding())?;
@@ -417,11 +417,21 @@ fn checks_11_and_12_bind_the_window() -> TestResult {
         long.verify(&f.leaf(), LeafSource::UpdateOrCommit),
         Err(E::LifetimeTooLong)
     );
-    let mut backwards = kp;
-    backwards.expires_at = backwards.issued_at - 1;
-    assert_eq!(
-        backwards.verify(&f.leaf(), LeafSource::UpdateOrCommit),
+    let mut longest = kp.clone();
+    longest.expires_at = longest.issued_at + MAX_KEYPACKAGE_ATTESTATION_LIFETIME;
+    assert_ne!(
+        longest.verify(&f.leaf(), LeafSource::UpdateOrCommit),
         Err(E::LifetimeTooLong)
     );
+    // Check 13: a window of zero, or one that runs backwards, is refused by
+    // every verifier, on a leaf check 11 does not bind.
+    for expires_at in [kp.issued_at, kp.issued_at - 1] {
+        let mut empty = kp.clone();
+        empty.expires_at = expires_at;
+        assert_eq!(
+            empty.verify(&f.leaf(), LeafSource::UpdateOrCommit),
+            Err(E::WindowNotPositive)
+        );
+    }
     Ok(())
 }

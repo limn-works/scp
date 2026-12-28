@@ -190,11 +190,15 @@ const ANY: Accepts = Accepts::Answer("..");
 /// No accepting answer.
 const NOTHING: Accepts = Accepts::Nothing;
 
-/// One registered trait name and the accepting answer of each method that a
-/// definition of that name declares. Same-named definitions share one entry,
-/// whose methods are the union of theirs.
+/// One registered trait, identified by its name and the packages that define
+/// it, and the accepting answer of each method that a definition of that name
+/// in one of those packages declares. Same-named definitions in the listed
+/// packages share one entry, whose methods are the union of theirs; a
+/// same-named trait any other package defines is a different trait.
 struct RegisteredTrait {
     name: &'static str,
+    /// The packages whose definition of `name` this entry means.
+    crates: &'static [&'static str],
     methods: &'static [(&'static str, Accepts)],
 }
 
@@ -215,6 +219,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         traits: &[
             RegisteredTrait {
                 name: "Storage",
+                crates: &["scp-client", "scp-platform"],
                 methods: &[
                     ("get", OK),
                     ("put", OK),
@@ -228,10 +233,12 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "EncryptedStorage",
+                crates: &["scp-platform"],
                 methods: &[],
             },
             RegisteredTrait {
                 name: "StorageProvider",
+                crates: &["scp-ffi-uniffi"],
                 methods: &[
                     ("get", OK),
                     ("set", OK),
@@ -248,6 +255,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         traits: &[
             RegisteredTrait {
                 name: "BlobStorage",
+                crates: &["scp-transport"],
                 methods: &[
                     ("store", OK),
                     ("get", OK),
@@ -265,6 +273,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "ColdTierProvider",
+                crates: &["scp-event-log"],
                 methods: &[("fetch_inclusion_proof", OK)],
             },
         ],
@@ -274,6 +283,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         traits: &[
             RegisteredTrait {
                 name: "DidResolver",
+                crates: &["scp-identity", "scp-protocol"],
                 methods: &[
                     ("resolve", OK),
                     ("resolve_public_key", OK),
@@ -282,22 +292,27 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "DhtClient",
+                crates: &["scp-dht"],
                 methods: &[("publish", OK), ("resolve", OK)],
             },
             RegisteredTrait {
                 name: "SequenceStore",
+                crates: &["scp-identity"],
                 methods: &[("load", OK), ("store", OK)],
             },
             RegisteredTrait {
                 name: "RelayPublisher",
+                crates: &["scp-identity"],
                 methods: &[("publish", OK)],
             },
             RegisteredTrait {
                 name: "DidPublisher",
+                crates: &["scp-node"],
                 methods: &[("publish", OK), ("initialize_sequence", OK)],
             },
             RegisteredTrait {
                 name: "DidMethod",
+                crates: &["scp-identity"],
                 methods: &[
                     ("dht_client", NOTHING),
                     ("create", OK),
@@ -310,6 +325,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "IdentityBackend",
+                crates: &["scp-identity"],
                 methods: &[
                     ("resolve", OK),
                     (
@@ -325,14 +341,17 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "HealingPublisher",
+                crates: &["scp-identity"],
                 methods: &[("heal", OK)],
             },
             RegisteredTrait {
                 name: "ActiveKeyResolver",
+                crates: &["scp-protocol"],
                 methods: &[("resolve_active_key", OK)],
             },
             RegisteredTrait {
                 name: "PublicRecordStore",
+                crates: &["scp-transport"],
                 methods: &[("admit", OK), ("store_ttl", OK)],
             },
         ],
@@ -341,6 +360,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         capability: "relay querier (§3.10.2)",
         traits: &[RegisteredTrait {
             name: "MultiRelayQuerier",
+            crates: &["scp-identity"],
             methods: &[("query", OK)],
         }],
     },
@@ -349,6 +369,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         traits: &[
             RegisteredTrait {
                 name: "KeyCustody",
+                crates: &["scp-platform"],
                 methods: &[
                     ("generate_keypair", OK),
                     ("generate_key_event_keypair", OK),
@@ -367,6 +388,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "PreRotationCustody",
+                crates: &["scp-platform"],
                 methods: &[
                     ("store_committed_pre_rotation_key", OK),
                     ("reveal_public_key", OK),
@@ -376,6 +398,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "NextSetCustody",
+                crates: &["scp-platform"],
                 methods: &[
                     ("generate", OK),
                     ("reveal_public_key", OK),
@@ -389,6 +412,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "KeyCustodyProvider",
+                crates: &["scp-ffi-uniffi"],
                 methods: &[
                     ("sign", OK),
                     ("get_public_key", OK),
@@ -403,22 +427,27 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "KeyEventSigner",
+                crates: &["scp-kel"],
                 methods: &[("sign_change", OK), ("sign_probe", OK)],
             },
             RegisteredTrait {
                 name: "KeyAgreementCustody",
+                crates: &["scp-runtime-core"],
                 methods: &[("public_key", OK), ("dh_agree", OK)],
             },
             RegisteredTrait {
                 name: "WrappingCustody",
+                crates: &["scp-runtime-core"],
                 methods: &[("generate_hpke_p256", OK), ("destroy_key", OK)],
             },
             RegisteredTrait {
                 name: "CustodyRecordStore",
+                crates: &["scp-platform"],
                 methods: &[("put", OK), ("get", OK), ("remove", OK)],
             },
             RegisteredTrait {
                 name: "RecoveryBackend",
+                crates: &["scp-runtime-core"],
                 methods: &[
                     ("mls_update", OK),
                     ("revoke_ucans", OK),
@@ -429,6 +458,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "RecoveryHandleStore",
+                crates: &["scp-kel"],
                 methods: &[
                     ("read_entry", Accepts::Answer("Reached(..)")),
                     ("write_entry", OK),
@@ -436,6 +466,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "RecoveryEventStore",
+                crates: &["scp-kel"],
                 methods: &[
                     ("read_event", Accepts::Answer("Reached(..)")),
                     ("write_event", OK),
@@ -443,6 +474,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "RecoveryRecordStore",
+                crates: &["scp-kel"],
                 methods: &[
                     ("read_record", Accepts::Answer("Reached(..)")),
                     ("write_record", OK),
@@ -450,6 +482,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "CredentialBlobProvider",
+                crates: &["scp-ffi-uniffi"],
                 methods: &[
                     ("read_blob", OK),
                     ("write_blob", Accepts::Answer("Ok(Landed)")),
@@ -457,6 +490,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "CredentialBlobHost",
+                crates: &["scp-ffi-common"],
                 methods: &[
                     ("read_blob", OK),
                     ("write_blob", Accepts::Answer("Ok(Landed)")),
@@ -469,10 +503,12 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         traits: &[
             RegisteredTrait {
                 name: "DeviceAttestation",
+                crates: &["scp-platform"],
                 methods: &[("attest", OK), ("verify", Accepts::Answer("Ok(true)"))],
             },
             RegisteredTrait {
                 name: "DeviceAttestationProvider",
+                crates: &["scp-ffi-uniffi"],
                 methods: &[("attest", OK), ("assert_request", OK)],
             },
         ],
@@ -482,18 +518,22 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         traits: &[
             RegisteredTrait {
                 name: "PushSignatureVerifier",
+                crates: &["scp-identity"],
                 methods: &[("verify", OK)],
             },
             RegisteredTrait {
                 name: "Push",
+                crates: &["scp-platform"],
                 methods: &[("register", OK), ("handle_notification", OK)],
             },
             RegisteredTrait {
                 name: "PushProvider",
+                crates: &["scp-ffi-uniffi"],
                 methods: &[("register_push", OK), ("handle_notification", OK)],
             },
             RegisteredTrait {
                 name: "PushRelayPublisher",
+                crates: &["scp-runtime-types"],
                 methods: &[("publish", OK)],
             },
         ],
@@ -503,6 +543,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         traits: &[
             RegisteredTrait {
                 name: "ContextPersistence",
+                crates: &["scp-runtime-core"],
                 methods: &[
                     ("persist_context", OK),
                     ("load_context", OK),
@@ -512,6 +553,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "SagaJournal",
+                crates: &["scp-runtime-types"],
                 methods: &[
                     ("append", OK),
                     ("load_unresolved", OK),
@@ -520,6 +562,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "EventLogPersistence",
+                crates: &["scp-runtime-core"],
                 methods: &[
                     ("persist_unit", OK),
                     ("replace", OK),
@@ -529,6 +572,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "RelayPersistence",
+                crates: &["scp-transport"],
                 methods: &[
                     ("persist_subscription", OK),
                     ("remove_subscription", OK),
@@ -540,6 +584,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "RelayContactStore",
+                crates: &["scp-runtime-core"],
                 methods: &[
                     ("store_last_relay_contact", OK),
                     ("load_last_relay_contact", OK),
@@ -548,10 +593,12 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "OpenMlsStorageAdapter",
+                crates: &["scp-runtime-types"],
                 methods: &[("store", OK), ("retrieve", OK), ("delete", OK)],
             },
             RegisteredTrait {
                 name: "TrustProtocolRepository",
+                crates: &["scp-protocol"],
                 methods: &[
                     ("get_cached_attestations", OK),
                     ("store_cached_attestation", OK),
@@ -563,6 +610,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "AdapterCredentialStore",
+                crates: &["scp-runtime-types"],
                 methods: &[
                     ("store_adapter_credential", OK),
                     ("load_adapter_credential", OK),
@@ -577,14 +625,17 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         traits: &[
             RegisteredTrait {
                 name: "RevocationChecker",
+                crates: &["scp-protocol"],
                 methods: &[("is_revoked", Accepts::Answer("false"))],
             },
             RegisteredTrait {
                 name: "AttestationRevocationChecker",
+                crates: &["scp-protocol"],
                 methods: &[("check_revocation", Accepts::Answer("None"))],
             },
             RegisteredTrait {
                 name: "ProofResolver",
+                crates: &["scp-protocol"],
                 methods: &[("resolve_proof", OK)],
             },
             RegisteredTrait {
@@ -601,6 +652,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         capability: "invitation auto-accept trust (§5.12.2)",
         traits: &[RegisteredTrait {
             name: "TrustOracle",
+            crates: &["scp-protocol"],
             methods: &[("satisfies_trust", Accepts::Answer("true"))],
         }],
     },
@@ -609,10 +661,12 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         traits: &[
             RegisteredTrait {
                 name: "Clock",
+                crates: &["scp-clock"],
                 methods: &[("now_secs", ANY), ("now_millis", ANY)],
             },
             RegisteredTrait {
                 name: "MonotonicClock",
+                crates: &["scp-clock"],
                 methods: &[("monotonic_millis", ANY)],
             },
         ],
@@ -622,6 +676,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
         traits: &[
             RegisteredTrait {
                 name: "TlsProvider",
+                crates: &["scp-node"],
                 methods: &[
                     ("provision", OK),
                     ("challenges", NOTHING),
@@ -630,6 +685,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "PaymentAdapter",
+                crates: &["scp-runtime-types"],
                 methods: &[
                     ("adapter_id", NOTHING),
                     ("capabilities", NOTHING),
@@ -646,6 +702,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "PaymentVerifier",
+                crates: &["scp-runtime-types"],
                 methods: &[
                     ("adapter_id", NOTHING),
                     (
@@ -682,6 +739,8 @@ struct Registry {
     /// Trait name to method name to its accepting answer, `None` for a method
     /// with none.
     answers: BTreeMap<String, BTreeMap<String, Option<syn::Expr>>>,
+    /// Trait name to the packages whose definition the entry means.
+    crates: BTreeMap<String, BTreeSet<String>>,
     /// `Ok(..)`, the answer of a `Result` method the table does not list.
     ok_any: syn::Expr,
 }
@@ -691,10 +750,18 @@ impl Registry {
     /// on an answer that is not an expression.
     fn load() -> Result<Self, String> {
         let mut answers: BTreeMap<String, BTreeMap<String, Option<syn::Expr>>> = BTreeMap::new();
+        let mut crates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for registered in CAPABILITY_TRAITS.iter().flat_map(|c| c.traits.iter()) {
             if answers.contains_key(registered.name) {
                 return Err(format!("`{}` is registered twice", registered.name));
             }
+            if registered.crates.is_empty() {
+                return Err(format!("`{}` names no defining package", registered.name));
+            }
+            crates.insert(
+                registered.name.to_owned(),
+                registered.crates.iter().map(|c| (*c).to_owned()).collect(),
+            );
             let mut methods = BTreeMap::new();
             for (method, accepts) in registered.methods {
                 let answer = match accepts {
@@ -709,12 +776,26 @@ impl Registry {
         }
         Ok(Self {
             answers,
+            crates,
             ok_any: parse_answer("Ok(..)")?,
         })
     }
 
     fn contains(&self, trait_name: &str) -> bool {
         self.answers.contains_key(trait_name)
+    }
+
+    /// Whether package `krate`'s definition of `trait_name` is the registered
+    /// trait.
+    fn defines(&self, trait_name: &str, krate: &str) -> bool {
+        self.crates
+            .get(trait_name)
+            .is_some_and(|crates| crates.contains(krate))
+    }
+
+    /// The packages whose definition of `trait_name` the entry means.
+    fn defining_crates(&self, trait_name: &str) -> BTreeSet<String> {
+        self.crates.get(trait_name).cloned().unwrap_or_default()
     }
 
     fn names(&self) -> BTreeSet<String> {
@@ -1932,6 +2013,8 @@ struct FileScan {
     findings: Vec<NullifierFinding>,
     /// Each registered trait defined here, with the methods it declares.
     traits_defined: BTreeMap<String, BTreeSet<String>>,
+    /// The package the file belongs to, when the walk knows it.
+    crate_name: Option<String>,
     unparsed: Vec<UnparsedRegion>,
     /// Each production `macro_rules!` that can emit a registered impl, by name.
     impl_macros: Vec<UnparsedRegion>,
@@ -2153,6 +2236,19 @@ struct FileWalk<'a> {
     including: Vec<PathBuf>,
     /// The first error the walk met; the walk stops visiting once it is set.
     error: Option<String>,
+    /// The package the file belongs to and the registered names it defines as
+    /// a trait of its own, or `None` for a fixture that names no package.
+    scope: Option<CrateScope>,
+}
+
+/// The package a walked file belongs to.
+#[derive(Debug, Clone)]
+struct CrateScope {
+    name: String,
+    /// The registered trait names this package defines as a different trait
+    /// (one the registry does not attribute to it): a local path to such a
+    /// name names that trait, not the registered one.
+    shadowed: BTreeSet<String>,
 }
 
 impl<'a> FileWalk<'a> {
@@ -2175,7 +2271,15 @@ impl<'a> FileWalk<'a> {
             pending: Vec::new(),
             including: Vec::new(),
             error: None,
+            scope: None,
         }
+    }
+
+    /// The walk of a file of package `scope.name`.
+    fn in_crate(mut self, scope: CrateScope) -> Self {
+        self.scan.crate_name = Some(scope.name.clone());
+        self.scope = Some(scope);
+        self
     }
 
     /// Walks a file's items under `gating`.
@@ -2219,11 +2323,19 @@ impl<'a> FileWalk<'a> {
             .iter()
             .map(|s| s.ident.unraw().to_string())
             .collect();
+        let mut bound_by_use = false;
         if path.leading_colon.is_some() {
             segments.insert(0, "::".to_owned());
         } else if let Some(bound) = segments.first().and_then(|first| self.uses.get(first)) {
             segments.splice(0..1, bound.iter().cloned());
+            bound_by_use = true;
         }
+        // A path inside the package: `crate::`, `self::` or `super::`, or a
+        // bare name no `use` binds.
+        let local = segments
+            .first()
+            .is_some_and(|s| matches!(s.as_str(), "crate" | "self" | "super"))
+            || (segments.len() == 1 && !bound_by_use);
         if segments.first().is_some_and(|s| s == "::") {
             segments.remove(0);
             if segments.len() > 1 && self.foreign.0.contains(&segments[0]) {
@@ -2235,6 +2347,13 @@ impl<'a> FileWalk<'a> {
         segments
             .last()
             .filter(|name| self.registry.contains(name))
+            .filter(|name| {
+                !(local
+                    && self
+                        .scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.shadowed.contains(*name)))
+            })
             .cloned()
     }
 
@@ -2379,6 +2498,12 @@ impl<'a> FileWalk<'a> {
     fn trait_definition(&mut self, item_trait: &syn::ItemTrait) {
         let name = item_trait.ident.unraw().to_string();
         if !self.registry.contains(&name) {
+            return;
+        }
+        // Another package's same-named trait is a different trait.
+        if let Some(scope) = &self.scope
+            && !self.registry.defines(&name, &scope.name)
+        {
             return;
         }
         let mut declared = BTreeSet::new();
@@ -2558,6 +2683,19 @@ fn fixture_foreign_crates() -> ForeignCrates {
 /// production crate root written in `dir`, which is also the fixture's
 /// repository root. A fixture holds inline modules only.
 fn scan_fixture_in(src: &str, dir: &Path) -> Result<FileScan, String> {
+    scan_fixture_scoped(src, dir, None)
+}
+
+/// [`scan_fixture`] as a file of the package `scope` names.
+fn scan_fixture_as(src: &str, scope: CrateScope) -> Result<FileScan, String> {
+    scan_fixture_scoped(src, Path::new("fixture"), Some(scope))
+}
+
+fn scan_fixture_scoped(
+    src: &str,
+    dir: &Path,
+    scope: Option<CrateScope>,
+) -> Result<FileScan, String> {
     let file = syn::parse_file(src).map_err(|err| format!("fixture does not parse: {err}"))?;
     let registry = Registry::load()?;
     let foreign = fixture_foreign_crates();
@@ -2567,6 +2705,9 @@ fn scan_fixture_in(src: &str, dir: &Path) -> Result<FileScan, String> {
         file_dir: dir.to_path_buf(),
     };
     let mut walk = FileWalk::new("fixture.rs", dir, &registry, &foreign, dirs);
+    if let Some(scope) = scope {
+        walk = walk.in_crate(scope);
+    }
     walk.walk(&file.items, attrs_gating(&file.attrs))?;
     if !walk.pending.is_empty() {
         return Err("a fixture declares an out-of-line module".to_owned());
@@ -2858,6 +2999,23 @@ impl WorkspaceScan {
         )
     }
 
+    /// Each registered trait name to the packages whose scanned files define
+    /// it.
+    fn defining_crates(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut crates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for file in self.files.values() {
+            for name in file.traits_defined.keys() {
+                if let Some(krate) = &file.crate_name {
+                    crates
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(krate.clone());
+                }
+            }
+        }
+        crates
+    }
+
     /// Each registered trait defined in a scanned file, with the union of the
     /// methods its same-named definitions declare.
     fn traits_defined(&self) -> BTreeMap<String, BTreeSet<String>> {
@@ -2890,10 +3048,12 @@ fn scan_workspace() -> Result<WorkspaceScan, String> {
         crates_walked: BTreeSet::new(),
         proc_macro_crates: metadata.proc_macro_crates.clone(),
     };
+    let scopes = crate_scopes(&metadata.roots, &registry)?;
     let context = WalkContext {
         registry: &registry,
         foreign: &metadata.foreign,
         root,
+        scopes: &scopes,
     };
     let mut visited: BTreeMap<PathBuf, Gating> = BTreeMap::new();
     for (crate_name, crate_root) in metadata.roots {
@@ -2903,6 +3063,7 @@ fn scan_workspace() -> Result<WorkspaceScan, String> {
                 path: &path,
                 gating,
                 owns_directory,
+                crate_name: &crate_name,
             };
             let pending = walk_file(&mut scan, &mut visited, &context, &file)?;
             for module in pending {
@@ -2916,12 +3077,71 @@ fn scan_workspace() -> Result<WorkspaceScan, String> {
     Ok(scan)
 }
 
+/// Each package's scope: the registered names it defines as a trait of its
+/// own that the registry does not attribute to it. The names come from every
+/// trait item at any depth of every `.rs` file under each root's directory, a
+/// superset of the module tree the walk reaches, so a local path to such a
+/// name in that package is never filed under the registered trait.
+fn crate_scopes(
+    roots: &[(String, PathBuf)],
+    registry: &Registry,
+) -> Result<BTreeMap<String, CrateScope>, String> {
+    struct TraitNames(BTreeSet<String>);
+    impl syn::visit::Visit<'_> for TraitNames {
+        fn visit_item_trait(&mut self, node: &syn::ItemTrait) {
+            self.0.insert(node.ident.unraw().to_string());
+            syn::visit::visit_item_trait(self, node);
+        }
+    }
+    let mut scopes: BTreeMap<String, CrateScope> = BTreeMap::new();
+    for (crate_name, crate_root) in roots {
+        let dir = crate_root
+            .parent()
+            .ok_or_else(|| format!("{} has no directory", crate_root.display()))?;
+        let mut names = TraitNames(BTreeSet::new());
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(at) = stack.pop() {
+            let entries = std::fs::read_dir(&at)
+                .map_err(|err| format!("cannot read {}: {err}", at.display()))?;
+            for entry in entries {
+                let path = entry
+                    .map_err(|err| format!("cannot read {}: {err}", at.display()))?
+                    .path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let src = std::fs::read_to_string(&path)
+                        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+                    let parsed = syn::parse_file(&src)
+                        .map_err(|err| format!("syn cannot parse {}: {err}", path.display()))?;
+                    syn::visit::Visit::visit_file(&mut names, &parsed);
+                }
+            }
+        }
+        let scope = scopes
+            .entry(crate_name.clone())
+            .or_insert_with(|| CrateScope {
+                name: crate_name.clone(),
+                shadowed: BTreeSet::new(),
+            });
+        scope.shadowed.extend(
+            names
+                .0
+                .into_iter()
+                .filter(|name| registry.contains(name) && !registry.defines(name, crate_name)),
+        );
+    }
+    Ok(scopes)
+}
+
 /// What every file's walk shares.
 struct WalkContext<'a> {
     registry: &'a Registry,
     foreign: &'a ForeignCrates,
     /// The canonical repository root.
     root: &'a Path,
+    /// Each walked package's scope, by package name.
+    scopes: &'a BTreeMap<String, CrateScope>,
 }
 
 /// One module file the workspace walk reaches. `owns_directory` marks a crate
@@ -2931,6 +3151,8 @@ struct FileToWalk<'a> {
     path: &'a Path,
     gating: Gating,
     owns_directory: bool,
+    /// The package the file belongs to.
+    crate_name: &'a str,
 }
 
 /// Walks one module file and returns its out-of-line `mod` declarations.
@@ -2977,7 +3199,13 @@ fn walk_file(
         path_attr: parent.to_path_buf(),
         file_dir: parent.to_path_buf(),
     };
-    let mut walk = FileWalk::new(&rel, context.root, context.registry, context.foreign, dirs);
+    let scope = context
+        .scopes
+        .get(file.crate_name)
+        .cloned()
+        .ok_or_else(|| format!("no scope for package `{}`", file.crate_name))?;
+    let mut walk =
+        FileWalk::new(&rel, context.root, context.registry, context.foreign, dirs).in_crate(scope);
     walk.walk(&parsed.items, file_gating)
         .map_err(|err| format!("{}: {err}", path.display()))?;
     scan.files.insert(canonical, walk.scan);
@@ -3043,6 +3271,23 @@ fn registry_resolves_in_the_scanned_tree(scan: &WorkspaceScan) -> Result<(), Str
         undefined.is_empty(),
         "registered capability traits defined in no scanned file (renamed or moved \
          out of every shipped crate): {undefined:?}"
+    );
+    let defining = scan.defining_crates();
+    let unattested: Vec<String> = names
+        .iter()
+        .flat_map(|name| {
+            let found = defining.get(name).cloned().unwrap_or_default();
+            registry
+                .defining_crates(name)
+                .into_iter()
+                .filter(move |krate| !found.contains(krate))
+                .map(move |krate| format!("{name} in {krate}"))
+        })
+        .collect();
+    assert!(
+        unattested.is_empty(),
+        "registered traits name a defining package with no scanned definition of them: \
+         {unattested:?}"
     );
     let (unlisted, stale) = answer_table_differences(&defined, &registry);
     assert!(
@@ -3929,6 +4174,75 @@ fn walk_does_not_file_a_foreign_same_named_trait() -> Result<(), String> {
         fn store(&self, _k: &str, _v: &[u8]) -> Result<(), E> { Ok(()) }
     }";
     assert_eq!(records_and_findings(src)?, (0, 0));
+    Ok(())
+}
+
+/// The scope of a package that defines its own `StorageProvider`, as the
+/// `openmls_traits` copy does, and of the package the registry attributes
+/// SCP's `StorageProvider` to.
+fn storage_provider_scopes() -> (CrateScope, CrateScope) {
+    (
+        CrateScope {
+            name: "openmls_traits".to_owned(),
+            shadowed: BTreeSet::from(["StorageProvider".to_owned()]),
+        },
+        CrateScope {
+            name: "scp-ffi-uniffi".to_owned(),
+            shadowed: BTreeSet::new(),
+        },
+    )
+}
+
+/// A same-named trait another package defines is not merged into the
+/// registered one: its definition adds no method to the registered trait, and
+/// a local impl of it is not filed. The same source in the registered
+/// package is merged and filed, so the identity, not the source, decides.
+#[test]
+fn walk_does_not_merge_a_same_named_trait_of_another_package() -> Result<(), String> {
+    let src = "pub trait StorageProvider<const V: u16> {
+        fn append_own_leaf_node(&self) -> Result<(), E>;
+    }
+    impl StorageProvider<1> for MlsStore {
+        fn append_own_leaf_node(&self) -> Result<(), E> { Ok(()) }
+    }
+    impl crate::StorageProvider<1> for Other {
+        fn append_own_leaf_node(&self) -> Result<(), E> { Ok(()) }
+    }";
+    let (copy, scp) = storage_provider_scopes();
+    let scanned = scan_fixture_as(src, copy)?;
+    assert!(
+        scanned.traits_defined.is_empty(),
+        "{:?}",
+        scanned.traits_defined
+    );
+    assert!(scanned.impls.is_empty(), "{:?}", scanned.impls);
+    assert!(scanned.findings.is_empty());
+    let merged = scan_fixture_as(src, scp)?;
+    assert_eq!(
+        merged.traits_defined.get("StorageProvider"),
+        Some(&BTreeSet::from(["append_own_leaf_node".to_owned()]))
+    );
+    assert_eq!(merged.impls.len(), 2);
+    Ok(())
+}
+
+/// A no-op impl of SCP's `StorageProvider`, imported by path, is filed and
+/// flagged even in a package that defines a same-named trait of its own.
+#[test]
+fn walk_flags_a_no_op_impl_of_the_registered_trait_beside_a_same_named_one() -> Result<(), String> {
+    let src = "use scp_ffi_uniffi::StorageProvider;
+    impl StorageProvider for Fake {
+        fn set(&self, _key: String, _value: Vec<u8>) -> Result<(), ScpError> { Ok(()) }
+    }";
+    let (copy, _) = storage_provider_scopes();
+    let scanned = scan_fixture_as(src, copy)?;
+    let traits: Vec<&str> = scanned
+        .impls
+        .iter()
+        .map(|r| r.trait_name.as_str())
+        .collect();
+    assert_eq!(traits, vec!["StorageProvider"]);
+    assert_eq!(scanned.findings.len(), 1);
     Ok(())
 }
 
