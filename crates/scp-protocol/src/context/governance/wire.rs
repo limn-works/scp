@@ -1154,11 +1154,6 @@ fn action_identifiers<'a>(action: &'a GovernanceAction, out: &mut Found<'a>) {
         | A::ExtendTtl { additional_secs: _ }
         | A::ModifyPruningPolicy { new_policy: _ }
         | A::ModifyThreshold { new_threshold: _ }
-        | A::ResolveConflict {
-            proposal_a: _,
-            proposal_b: _,
-            resolution: _,
-        }
         | A::PromoteContext
         | A::RotateContentKeys { reason: _ }
         | A::LockEconomicPolicy
@@ -2880,8 +2875,6 @@ fn payload_signature_digests(
         | EventType::GovernanceVoteCast
         | EventType::GovernanceVoteWithdrawn
         | EventType::GovernanceProposalResolved
-        | EventType::GovernanceConflictDetected
-        | EventType::GovernanceConflictResolved
         | EventType::GovernanceDeadlockRecovery
         | EventType::GovernanceActionExecuted
         | EventType::ProvenanceAttached

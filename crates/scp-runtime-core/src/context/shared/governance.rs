@@ -194,12 +194,8 @@ impl MigrationBootstrap {
 
     /// The bootstrap of `proposal`, as the propose or vote call about to
     /// record it would leave it, when that call goes on to execute it: the
-    /// action is a migration, the proposal is `Approved` and not yet
-    /// executed, no governance freeze stands, and no approved conflicting
-    /// proposal makes it lose or freezes governance
-    /// (`scp_runtime_governance::helpers::detect_and_handle_conflicts`). Decided with reads only, before
-    /// the call's first record. `freeze_expires` says the call clears the
-    /// standing freeze as expired before it records the proposal.
+    /// action is a migration and the proposal is `Approved` and not yet
+    /// executed. Decided with reads only, before the call's first record.
     ///
     /// # Errors
     ///
@@ -209,26 +205,13 @@ impl MigrationBootstrap {
         deps: &ActorDeps,
         context_id: &str,
         proposal: &GovernanceProposal,
-        freeze_expires: bool,
     ) -> Result<Option<Self>, ContextError> {
-        let governance = &cell.governance;
-        let cleared = governance
-            .freeze
-            .filter(|_| freeze_expires)
-            .map(|(a, b, _)| [a, b]);
         let executes = proposal.status == ProposalStatus::Approved
-            && !governance
+            && !cell
+                .governance
                 .class_s
                 .executed_proposals
-                .contains_key(&proposal.proposal_id)
-            && (governance.freeze.is_none() || freeze_expires)
-            // The new proposal takes `next_proposal_seq`: an equal sequence
-            // freezes governance and a greater one loses, so either skips the
-            // execution.
-            && !conflicting_approved(cell, proposal).any(|(id, (_, seq, _))| {
-                !cleared.is_some_and(|pair| pair.contains(id))
-                    && governance.next_proposal_seq >= *seq
-            });
+                .contains_key(&proposal.proposal_id);
         if executes {
             Self::for_migration(None, deps, context_id, proposal)
         } else {
@@ -307,23 +290,4 @@ pub struct EnforceConsequencesCtx<'a> {
             scp_protocol::context::membership::ContextEvent,
         )>,
     >,
-}
-
-/// The approved proposals whose actions conflict with `proposal`'s
-/// (ADR-031 §7).
-pub fn conflicting_approved<'c>(
-    cell: &'c crate::context::actor::class_s::ClassSCell,
-    proposal: &'c GovernanceProposal,
-) -> impl Iterator<Item = (&'c ProposalId, &'c (GovernanceProposal, u64, u64))> + 'c {
-    cell.governance
-        .approved_proposals
-        .iter()
-        .filter(move |(_, (existing, _, _))| {
-            scp_protocol::context::governance::actions_conflict(
-                proposal.action(),
-                &proposal.proposer_did,
-                existing.action(),
-                &existing.proposer_did,
-            )
-        })
 }

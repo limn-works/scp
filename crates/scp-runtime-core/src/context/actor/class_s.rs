@@ -969,12 +969,10 @@ pub struct GovernanceClassCMut<'a> {
     economic_policy: &'a mut Option<EconomicPolicy>,
     /// `&mut` to the governance engine (ADR-031).
     engine: &'a mut GovernanceEngines,
-    /// `&mut` to the approved-proposals conflict-tracking map (ADR-031 §7).
+    /// `&mut` to the approved-and-pending proposals map.
     approved_proposals: &'a mut HashMap<ProposalId, (GovernanceProposal, u64, u64)>,
-    /// `&mut` to the monotonic proposal sequence counter (H10, ADR-031 §7).
+    /// `&mut` to the monotonic proposal sequence counter (H10).
     next_proposal_seq: &'a mut u64,
-    /// `&mut` to the governance freeze state (ADR-031 §7).
-    freeze: &'a mut Option<(ProposalId, ProposalId, u64)>,
     /// `&mut` to the per-context deadlock detection state (ADR-031 §10).
     deadlock: &'a mut DeadlockDetectionState,
     /// `&mut` to the dynamically registered outlets list (§5.9).
@@ -1001,7 +999,7 @@ pub struct GovernanceClassCMut<'a> {
 
 #[allow(
     dead_code,
-    reason = "ADR-049 §9 scaffolding: the field-granular Class-C governance accessors (`velocity_tracker_mut`, `budget_tracker_mut`, `cooldown_until_mut`, `economic_policy_mut`, `next_proposal_seq`, `next_proposal_seq_mut`, `engine_mut`, `approved_proposals_mut`, `freeze_mut`, `deadlock_mut`, `registered_outlets_mut`, `outlet_interfaces_mut`, `pruning_policy_mut`, `last_known_members_mut`, `pending_epoch_resets_mut`, `consequence_rules_mut`, `participation_cache_mut`, `message_pricing_mut`, `hard_rate_limit_mut`, `proposal_timestamps_mut`, `evict_stale_entries`, `detection_borrows`) get their first PRODUCTION callers when the best-effort handlers + `ConsequenceStateSplit` / economy-compensation paths migrate onto the combinators. Exercised by this module's unit tests now."
+    reason = "ADR-049 §9 scaffolding: the field-granular Class-C governance accessors (`velocity_tracker_mut`, `budget_tracker_mut`, `cooldown_until_mut`, `economic_policy_mut`, `next_proposal_seq`, `next_proposal_seq_mut`, `engine_mut`, `approved_proposals_mut`, `deadlock_mut`, `registered_outlets_mut`, `outlet_interfaces_mut`, `pruning_policy_mut`, `last_known_members_mut`, `pending_epoch_resets_mut`, `consequence_rules_mut`, `participation_cache_mut`, `message_pricing_mut`, `hard_rate_limit_mut`, `proposal_timestamps_mut`, `evict_stale_entries`, `detection_borrows`) get their first PRODUCTION callers when the best-effort handlers + `ConsequenceStateSplit` / economy-compensation paths migrate onto the combinators. Exercised by this module's unit tests now."
 )]
 impl<'a> GovernanceClassCMut<'a> {
     /// Wrap a borrowed [`GovernanceState`] by DESTRUCTURING it into the
@@ -1033,7 +1031,6 @@ impl<'a> GovernanceClassCMut<'a> {
             engine,
             approved_proposals,
             next_proposal_seq,
-            freeze,
             deadlock,
             registered_outlets,
             outlet_interfaces,
@@ -1060,7 +1057,6 @@ impl<'a> GovernanceClassCMut<'a> {
             engine,
             approved_proposals,
             next_proposal_seq,
-            freeze,
             deadlock,
             registered_outlets,
             outlet_interfaces,
@@ -1124,19 +1120,13 @@ impl<'a> GovernanceClassCMut<'a> {
         self.engine
     }
 
-    /// `&mut` access to the approved-proposals conflict-tracking map (ADR-031 §7).
+    /// `&mut` access to the approved-and-pending proposals map.
     /// Class-C: a coalesce-window rollback re-derives from the durable proposal
     /// flow; it is not a replay/authorization witness.
     pub const fn approved_proposals_mut(
         &mut self,
     ) -> &mut HashMap<ProposalId, (GovernanceProposal, u64, u64)> {
         self.approved_proposals
-    }
-
-    /// `&mut` access to the governance freeze state (ADR-031 §7). Class-C
-    /// structural liveness state.
-    pub const fn freeze_mut(&mut self) -> &mut Option<(ProposalId, ProposalId, u64)> {
-        self.freeze
     }
 
     /// `&mut` access to the per-context deadlock detection state (ADR-031 §10).
@@ -1276,7 +1266,6 @@ impl<'a> GovernanceClassCMut<'a> {
             engine: &mut *self.engine,
             approved_proposals: &mut *self.approved_proposals,
             next_proposal_seq: &mut *self.next_proposal_seq,
-            freeze: &mut *self.freeze,
             deadlock: &mut *self.deadlock,
             registered_outlets: &mut *self.registered_outlets,
             outlet_interfaces: &mut *self.outlet_interfaces,

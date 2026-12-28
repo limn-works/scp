@@ -22,12 +22,12 @@
 //! 5.  Unanimity: propose -> all approve -> execute
 //! 6.  Rejected proposals do not execute
 //! 7.  Expired proposals do not execute
-//! 8.  All 8 governance event types
+//! 8.  Every governance event type
 //! 9.  Governance bypass prevention
 //! 10. 7+ `GovernanceAction` variants exercised
 //! 11. `ExtendTtl` unanimity override in Threshold context
 //! 12. `PromoteContext` unanimity override in Majority context
-//! 13. Conflict detection and resolution
+//! 13. Conflict detection
 //! 14. Deadlock detection for Threshold model
 //! 15. Checkpoint cosignature quorum for Threshold model
 
@@ -1427,7 +1427,7 @@ async fn ac7_expired_proposal_does_not_execute() {
 }
 
 // =========================================================================
-// AC-8: All 8 governance event types appear
+// AC-8: Every governance event type appears
 // =========================================================================
 
 #[tokio::test]
@@ -1437,8 +1437,6 @@ async fn ac8_all_governance_event_types() {
     // 3. VoteWithdrawn — from withdraw
     // 4. ProposalResolved — from approval/rejection/expiry
     // 5. DeadlockRecovery — from ReconfigureGovernance
-    // 6. ConflictDetected — from conflict detection
-    // 7. ConflictResolved — from conflict resolution
     // These are tested individually below; here we verify the enum variants
     // can be constructed and pattern-matched.
 
@@ -1484,20 +1482,6 @@ async fn ac8_all_governance_event_types() {
         changes: vec![GovernanceReconfigAction::RemoveInactiveSigner { did: carol() }],
     };
     assert!(matches!(event, GovernanceEvent::DeadlockRecovery { .. }));
-
-    // ConflictDetected
-    let event = GovernanceEvent::ConflictDetected {
-        proposal_a: [1u8; 32],
-        proposal_b: [2u8; 32],
-    };
-    assert!(matches!(event, GovernanceEvent::ConflictDetected { .. }));
-
-    // ConflictResolved
-    let event = GovernanceEvent::ConflictResolved {
-        winner_id: [1u8; 32],
-        loser_id: [2u8; 32],
-    };
-    assert!(matches!(event, GovernanceEvent::ConflictResolved { .. }));
 }
 
 /// Verify that `VoteWithdrawn` events are produced by the manager's withdraw method.
@@ -7045,10 +7029,10 @@ async fn an_extension_short_of_an_approval_expires_with_its_window() {
 /// invalidates a proposal that fails it, so it never executes later. Every
 /// member approved, but the execute Carol's approval started failed on an
 /// event-log read before any effect, so the proposal waits `Approved` and
-/// tracked for conflicts. Carol leaves and is admitted again: her approval left
+/// held in `approved_proposals`. Carol leaves and is admitted again: her approval left
 /// with her, so the direct execute is refused naming one missing approval of
 /// three; the proposal is `Invalidated`; the snapshot holds no replay marker
-/// and no conflict-tracking entry for it. After Carol leaves again a direct
+/// and no `approved_proposals` entry for it. After Carol leaves again a direct
 /// execute is still refused, and the deadline never moved.
 #[tokio::test(start_paused = true)]
 async fn a_refused_extension_never_executes_later() {
@@ -7070,7 +7054,7 @@ async fn a_refused_extension_never_executes_later() {
             .await
             .approved_proposals
             .contains_key(&id),
-        "the approved proposal is tracked for conflicts"
+        "the approved proposal is held in approved_proposals"
     );
     assert!(h.new_leaves(ctx_id, &before).is_empty());
     h.sup
@@ -7101,7 +7085,7 @@ async fn a_refused_extension_never_executes_later() {
     );
     assert!(
         !snapshot.approved_proposals.contains_key(&id),
-        "no conflict-tracking entry"
+        "no approved_proposals entry"
     );
 
     h.sup
@@ -7889,8 +7873,7 @@ fn eve_to(role: &str) -> GovernanceAction {
     }
 }
 
-/// The governance-decision leaf types of `ctx_id`, in log order: conflict
-/// detection and resolution, and executed actions.
+/// The executed-action leaf types of `ctx_id`, in log order.
 fn gov_leaves(h: &EveryMember, ctx_id: &str) -> Vec<scp_event_log::EventType> {
     h.sup
         .event_log_entries(&scp_protocol::context::context_id_bytes(ctx_id))
@@ -7898,18 +7881,11 @@ fn gov_leaves(h: &EveryMember, ctx_id: &str) -> Vec<scp_event_log::EventType> {
         .expect("the log is loaded")
         .into_iter()
         .map(|e| e.event_type)
-        .filter(|t| {
-            matches!(
-                t,
-                scp_event_log::EventType::GovernanceConflictDetected
-                    | scp_event_log::EventType::GovernanceConflictResolved
-                    | scp_event_log::EventType::GovernanceActionExecuted
-            )
-        })
+        .filter(|t| matches!(t, scp_event_log::EventType::GovernanceActionExecuted))
         .collect()
 }
 
-/// The governance-decision leaf types `ctx_id` appended after the first
+/// The executed-action leaf types `ctx_id` appended after the first
 /// `before` of them.
 fn leaf_types(h: &EveryMember, ctx_id: &str, before: usize) -> Vec<scp_event_log::EventType> {
     gov_leaves(h, ctx_id).split_off(before)
@@ -7935,10 +7911,11 @@ async fn below_floor_p1(
 }
 
 /// A `Majority` proposal the tick approves below the floor never enters
-/// conflict tracking, so a conflicting proposal that meets the floor executes
-/// on its last vote. P1 (Eve to observer) resolves `Approved` on the tick at
-/// two of three and is held back and absent from `approved_proposals`; P2
-/// (Eve to member) takes three approvals and executes, with no conflict leaf.
+/// `approved_proposals`, so a conflicting proposal that meets the floor
+/// executes on its last vote. P1 (Eve to observer) resolves `Approved` on the
+/// tick at two of three and is held back and absent from
+/// `approved_proposals`; P2 (Eve to member) takes three approvals and
+/// executes.
 #[tokio::test(start_paused = true)]
 async fn a_proposal_below_the_floor_never_blocks_a_conflicting_vote() {
     let h = EveryMember::new();
@@ -7975,8 +7952,7 @@ async fn a_proposal_below_the_floor_never_blocks_a_conflicting_vote() {
 }
 
 /// A late approval that resolves a `Majority` proposal below the floor
-/// returns `Ok(Approved)`, as a freeze hold does, and the late vote is not
-/// recorded under either hold: the engine resolves a vote cast after the
+/// returns `Ok(Approved)`, and the late vote is not recorded: the engine resolves a vote cast after the
 /// deadline without recording it. Dave's approval after P1's window resolves
 /// it at two of three; P1 is held, untracked and unexecuted. P2 (Eve to
 /// member), approved by Alice and Bob, then resolves `Approved` on the tick
@@ -8025,101 +8001,5 @@ async fn a_late_vote_below_the_floor_returns_approved_and_never_blocks_the_tick(
     assert_eq!(
         leaf_types(&h, ctx_id, before),
         vec![scp_event_log::EventType::GovernanceActionExecuted]
-    );
-}
-
-/// P1, Eve to the undefined role `ghost`, reaches `Approved` on Alice's,
-/// Bob's and Carol's approvals; conflict detection tracks it and its execute
-/// fails, so it stays in `approved_proposals`.
-async fn tracked_unexecuted_p1(
-    h: &EveryMember,
-    ctx_id: &str,
-) -> scp_protocol::context::governance::ProposalId {
-    let id = h
-        .propose(ctx_id, &alice(), eve_to("ghost"))
-        .await
-        .expect("propose P1")
-        .proposal_id;
-    h.approve(ctx_id, &id, &alice()).await.expect("Alice");
-    h.approve(ctx_id, &id, &bob()).await.expect("Bob");
-    assert!(
-        h.approve(ctx_id, &id, &carol()).await.is_err(),
-        "the execute of an undefined role fails"
-    );
-    let snapshot = h.snapshot(ctx_id).await;
-    assert!(
-        snapshot.approved_proposals.contains_key(&id),
-        "P1 stays tracked"
-    );
-    assert!(!snapshot.executed_proposals.contains(&id));
-    id
-}
-
-/// A later conflicting proposal that a vote approves loses conflict
-/// detection to the tracked P1 (ADR-031 §7): P2 (Eve to observer) takes three
-/// approvals, the vote returns `Approved`, its action does not run, one
-/// `GovernanceConflictResolved` leaf lands and no executed leaf, and P2 is
-/// absent from `approved_proposals`.
-#[tokio::test]
-async fn a_conflict_loser_its_last_vote_approves_does_not_execute() {
-    let h = EveryMember::new();
-    let ctx_id = "ctx-conflict-loser-vote";
-    let _handle = majority_context(&h, ctx_id, &[bob(), carol(), dave(), eve()]).await;
-    let _p1 = tracked_unexecuted_p1(&h, ctx_id).await;
-    let p2 = h
-        .propose(ctx_id, &alice(), eve_to("observer"))
-        .await
-        .expect("propose P2")
-        .proposal_id;
-    h.approve(ctx_id, &p2, &alice()).await.expect("Alice");
-    h.approve(ctx_id, &p2, &bob()).await.expect("Bob");
-    let before = gov_leaves(&h, ctx_id).len();
-    assert_eq!(
-        h.approve(ctx_id, &p2, &carol()).await.ok(),
-        Some(ProposalStatus::Approved)
-    );
-    let snapshot = h.snapshot(ctx_id).await;
-    assert!(!snapshot.executed_proposals.contains(&p2));
-    assert!(!snapshot.approved_proposals.contains_key(&p2));
-    assert_eq!(role_of(&h, ctx_id, &eve()).await.as_deref(), Some("admin"));
-    assert_eq!(
-        leaf_types(&h, ctx_id, before),
-        vec![scp_event_log::EventType::GovernanceConflictResolved]
-    );
-}
-
-/// The same loss when the tick approves the later proposal: P2 (Eve to
-/// observer), approved by Alice and Bob, resolves `Approved` on the tick once
-/// Carol and Dave leave, loses to the tracked P1, and does not run.
-#[tokio::test(start_paused = true)]
-async fn a_conflict_loser_the_tick_approves_does_not_execute() {
-    let h = EveryMember::new();
-    let ctx_id = "ctx-conflict-loser-tick";
-    let handle = majority_context(&h, ctx_id, &[bob(), carol(), dave(), eve()]).await;
-    let _p1 = tracked_unexecuted_p1(&h, ctx_id).await;
-    let p2 = h
-        .propose(ctx_id, &alice(), eve_to("observer"))
-        .await
-        .expect("propose P2")
-        .proposal_id;
-    h.approve(ctx_id, &p2, &alice()).await.expect("Alice");
-    h.approve(ctx_id, &p2, &bob()).await.expect("Bob");
-    fire_governance_tick().await;
-    for leaver in [carol(), dave()] {
-        h.sup
-            .leave_context(handle.context_id(), &leaver, &leaver)
-            .await
-            .expect("leave");
-    }
-    let before = gov_leaves(&h, ctx_id).len();
-    fire_governance_tick().await;
-    assert_eq!(h.status(ctx_id, &p2).await, ProposalStatus::Approved);
-    let snapshot = h.snapshot(ctx_id).await;
-    assert!(!snapshot.executed_proposals.contains(&p2));
-    assert!(!snapshot.approved_proposals.contains_key(&p2));
-    assert_eq!(role_of(&h, ctx_id, &eve()).await.as_deref(), Some("admin"));
-    assert_eq!(
-        leaf_types(&h, ctx_id, before),
-        vec![scp_event_log::EventType::GovernanceConflictResolved]
     );
 }

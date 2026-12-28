@@ -35,7 +35,6 @@ use scp_protocol::context::roles::{self, Capability};
 use scp_protocol::context::{ContextError, ContextState};
 use scp_protocol::economy::types::EconomicPolicy;
 use scp_runtime_core::context::actor::class_s::CommitBroadcastBorrows;
-use scp_runtime_core::context::shared::governance::conflicting_approved;
 use scp_runtime_core::context::shared::governance::{
     BroadcastFailure, CommitMeta, MigrationBootstrap, MigrationBootstrapParts, check_commit_fault,
     migration_destination_id,
@@ -105,12 +104,6 @@ pub fn build_governance_context(state: &PerContextState, clock: &dyn Clock) -> G
 // governance_event_label (transitive helper, actor-shape — pure)
 // ---------------------------------------------------------------------------
 
-/// Governance-freeze auto-resolution timeout (§ SCP-272): a simultaneous-
-/// conflict freeze auto-resolves this many seconds after it began. The expiry
-/// instant (`freeze_start + FREEZE_TIMEOUT_SECONDS`) is the convergent deadline
-/// recorded on the `GovernanceFreezeExpired` leaf (§7.3.1, §9.9.3).
-const FREEZE_TIMEOUT_SECONDS: u64 = 48 * 60 * 60; // 48 hours
-
 /// Returns the [`scp_event_log::EventType`] for a [`GovernanceEvent`] variant.
 ///
 /// Pure projection over a borrowed event; no `state`/`deps` needed.
@@ -123,8 +116,6 @@ pub const fn governance_event_label(event: &GovernanceEvent) -> scp_event_log::E
         GovernanceEvent::VoteWithdrawn { .. } => EventType::GovernanceVoteWithdrawn,
         GovernanceEvent::ProposalResolved { .. } => EventType::GovernanceProposalResolved,
         GovernanceEvent::DeadlockRecovery { .. } => EventType::GovernanceDeadlockRecovery,
-        GovernanceEvent::ConflictDetected { .. } => EventType::GovernanceConflictDetected,
-        GovernanceEvent::ConflictResolved { .. } => EventType::GovernanceConflictResolved,
         GovernanceEvent::GovernanceActionExecuted { .. } => EventType::GovernanceActionExecuted,
     }
 }
@@ -388,165 +379,6 @@ pub async fn withdraw_governance_vote(
     .await;
 
     Ok(status)
-}
-
-// ---------------------------------------------------------------------------
-// detect_and_handle_conflicts (transitive helper, actor-shape)
-// ---------------------------------------------------------------------------
-
-/// Detects and handles conflicts when a proposal becomes approved
-/// (ADR-031 §7).
-pub fn detect_and_handle_conflicts(
-    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
-    deps: &ActorDeps,
-    new_proposal: &GovernanceProposal,
-) -> Vec<GovernanceEvent> {
-    let mut events = Vec::new();
-    // Wall-clock timestamp — used ONLY for the local audit slot of
-    // `approved_proposals`. NOT used for the freeze start time (that is
-    // derived convergently from the conflicting proposals' signed
-    // `created_at`, below) and never used for sequence comparison (H10).
-    let current_timestamp = deps.clock.now_secs();
-
-    // H10: assign the monotonic seq for the new proposal up front, and
-    // bump the counter immediately so any nested or concurrent call
-    // cannot reuse it.
-    let new_seq = {
-        let mut view = cell.class_c_view();
-        let gov = view.governance_class_c_mut();
-        let seq = gov.next_proposal_seq();
-        *gov.next_proposal_seq_mut() = seq.saturating_add(1);
-        seq
-    };
-
-    // Check for conflicts with existing approved proposals (read via the
-    // cell's `Deref`).
-    let conflicts: Vec<_> = conflicting_approved(cell, new_proposal)
-        .map(
-            |(existing_id, (existing_proposal, existing_seq, existing_timestamp))| {
-                (
-                    *existing_id,
-                    *existing_seq,
-                    *existing_timestamp,
-                    existing_proposal.clone(),
-                )
-            },
-        )
-        .collect();
-
-    for (conflicting_id, conflicting_seq, _conflicting_timestamp, conflicting_proposal) in conflicts
-    {
-        match new_seq.cmp(&conflicting_seq) {
-            std::cmp::Ordering::Equal => {
-                // Convergent freeze start: derive from the conflicting proposals'
-                // signed `created_at` values, never local `now()`. Every member
-                // observes the same two signed proposals, so
-                // `max(created_at_a, created_at_b)` is identical across members and
-                // tamper-evident (it is bound into the signed proposals). The
-                // `GovernanceFreezeExpired` leaf (`freeze_start + FREEZE_TIMEOUT`)
-                // is thus convergent-by-construction (§7.3.1, §9.9.3), matching the
-                // committer-assigned-timestamp treatment of other governance leaves.
-                //
-                // SECURITY (residual, accepted): `created_at` is proposer-chosen
-                // and backdatable (signature-bound only against third parties), so
-                // `freeze_start` — and thus the auto-resolution deadline — can be
-                // pulled earlier than honest wall-clock. The freeze is NOT an
-                // authorization control: it is a liveness safety valve that
-                // auto-resolves a stuck two-proposal deadlock. Backdating only ENDS
-                // a deadlock earlier (benign for safety, and never grants
-                // capability), and it requires TWO
-                // conflicting SIGNED proposals at the same sequence — i.e. two
-                // colluding signers, not a unilateral proposer. A local
-                // non-backdatable floor is therefore intentionally not applied
-                // here: it would force widening the `governance.freeze` tuple and
-                // its expiry/leaf-deadline consumers for no authorization gain.
-                let freeze_start = new_proposal.created_at.max(conflicting_proposal.created_at);
-                *cell.class_c_view().governance_class_c_mut().freeze_mut() =
-                    Some((new_proposal.proposal_id, conflicting_id, freeze_start));
-                events.push(GovernanceEvent::ConflictDetected {
-                    proposal_a: new_proposal.proposal_id,
-                    proposal_b: conflicting_id,
-                });
-            }
-            std::cmp::Ordering::Less => {
-                cell.class_c_view()
-                    .governance_class_c_mut()
-                    .approved_proposals_mut()
-                    .remove(&conflicting_id);
-                events.push(GovernanceEvent::ConflictResolved {
-                    winner_id: new_proposal.proposal_id,
-                    loser_id: conflicting_id,
-                });
-            }
-            std::cmp::Ordering::Greater => {
-                events.push(GovernanceEvent::ConflictResolved {
-                    winner_id: conflicting_id,
-                    loser_id: new_proposal.proposal_id,
-                });
-                return events; // Don't add the new proposal
-            }
-        }
-    }
-
-    if !events.iter().any(|e| matches!(e, GovernanceEvent::ConflictResolved { loser_id, .. } if *loser_id == new_proposal.proposal_id))
-    {
-        cell.class_c_view()
-            .governance_class_c_mut()
-            .approved_proposals_mut()
-            .insert(
-                new_proposal.proposal_id,
-                (new_proposal.clone(), new_seq, current_timestamp),
-            );
-    }
-
-    events
-}
-
-// ---------------------------------------------------------------------------
-// check_and_resolve_expired_freezes (transitive helper, actor-shape)
-// ---------------------------------------------------------------------------
-
-/// Whether the standing governance freeze has passed its timeout at `now`
-/// (ADR-031 §7), so [`check_and_resolve_expired_freezes`] at `now` clears it.
-fn freeze_has_expired(
-    cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
-    now: u64,
-) -> bool {
-    cell.governance()
-        .freeze
-        .is_some_and(|(_, _, freeze_start)| {
-            now.saturating_sub(freeze_start) >= FREEZE_TIMEOUT_SECONDS
-        })
-}
-
-/// Checks for and resolves the governance freeze expired at `now` (ADR-031
-/// §7).
-pub fn check_and_resolve_expired_freezes(
-    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
-    now: u64,
-) -> Vec<GovernanceEvent> {
-    if freeze_has_expired(cell, now)
-        && let Some((proposal_a, proposal_b, _)) = cell.governance().freeze
-    {
-        let mut view = cell.class_c_view();
-        let gov = view.governance_class_c_mut();
-        gov.approved_proposals_mut().remove(&proposal_a);
-        gov.approved_proposals_mut().remove(&proposal_b);
-        *gov.freeze_mut() = None;
-
-        return vec![
-            GovernanceEvent::ConflictResolved {
-                winner_id: proposal_b,
-                loser_id: proposal_a,
-            },
-            GovernanceEvent::ConflictResolved {
-                winner_id: proposal_a,
-                loser_id: proposal_b,
-            },
-        ];
-    }
-
-    Vec::new()
 }
 
 // ---------------------------------------------------------------------------
@@ -2615,135 +2447,6 @@ pub async fn execute_reset_member(
 }
 
 // ---------------------------------------------------------------------------
-// execute_resolve_conflict (per-action leaf helper)
-// ---------------------------------------------------------------------------
-
-#[allow(
-    clippy::too_many_lines,
-    reason = "single-pipeline conflict-resolution scope"
-)]
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_resolve_conflict(
-    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
-    deps: &ActorDeps,
-    context_id: &str,
-    proposal_a: &ProposalId,
-    proposal_b: &ProposalId,
-    resolution: &scp_protocol::context::governance::ConflictResolution,
-    meta: CommitMeta<'_>,
-) -> Result<(), ContextError> {
-    let CommitMeta {
-        pid: _,
-        actor_did,
-        timestamp_secs,
-    } = meta;
-    let context_id_bytes = context_id_to_bytes(context_id);
-
-    // ADR-049 §9 Class S: `executed_proposals` is security-critical replay-
-    // protection state that does NOT survive an actor crash (it lives in the
-    // actor-owned `GovernanceState`). `commit_class_s_keep` persists fail-closed
-    // BEFORE acknowledging the resolution — un-recording an executed-proposal
-    // marker re-opens the replay window (the canonical keep criterion), so on
-    // persist failure the markers STAY recorded and the persist error is
-    // returned. All reject-before-mutate guards return `Err` from inside the
-    // closure (no persist runs); `governance.freeze = None` (Class-C) rides the
-    // same fail-closed persist.
-    cell.commit_class_s_keep(deps, context_id, |mut view| {
-        require_active(&view.handle)?;
-
-        let (freeze_a, freeze_b, _) = view.governance().freeze.ok_or_else(|| {
-            ContextError::PermissionDenied(
-                "context is not in governance freeze state — no conflict to resolve".into(),
-            )
-        })?;
-        let proposals_match = (*proposal_a == freeze_a && *proposal_b == freeze_b)
-            || (*proposal_a == freeze_b && *proposal_b == freeze_a);
-        if !proposals_match {
-            return Err(ContextError::PermissionDenied(
-                "ResolveConflict proposals do not match the governance freeze".into(),
-            ));
-        }
-
-        let action_a = view
-            .governance()
-            .approved_proposals
-            .get(proposal_a)
-            .map(|(p, _, _)| p.action());
-        let action_b = view
-            .governance()
-            .approved_proposals
-            .get(proposal_b)
-            .map(|(p, _, _)| p.action());
-
-        let (Some(act_a), Some(act_b)) = (action_a, action_b) else {
-            return Err(ContextError::PermissionDenied(
-                "one or both conflict proposals are not in the approved set — \
-                 cannot verify conflict"
-                    .into(),
-            ));
-        };
-
-        let proposer_a = &view.governance().approved_proposals[proposal_a]
-            .0
-            .proposer_did;
-        let proposer_b = &view.governance().approved_proposals[proposal_b]
-            .0
-            .proposer_did;
-        if !scp_protocol::sync::conflict_resolution::actions_conflict(
-            act_a, proposer_a, act_b, proposer_b,
-        ) {
-            return Err(ContextError::PermissionDenied(
-                "the specified proposals do not conflict per \
-                 sync::conflict_resolution::actions_conflict"
-                    .into(),
-            ));
-        }
-
-        match resolution {
-            scp_protocol::context::governance::ConflictResolution::AcceptProposal { winner_id } => {
-                let loser = if *winner_id == *proposal_a {
-                    proposal_b
-                } else if *winner_id == *proposal_b {
-                    proposal_a
-                } else {
-                    return Err(ContextError::PermissionDenied(format!(
-                        "winner_id {winner_id:?} is not one of the conflicting proposals"
-                    )));
-                };
-                let now = deps.clock.now_secs();
-                view.governance_class_s_mut()
-                    .executed_proposals
-                    .insert(*loser, now);
-            }
-            scp_protocol::context::governance::ConflictResolution::InvalidateBoth => {
-                let now = deps.clock.now_secs();
-                view.governance_class_s_mut()
-                    .executed_proposals
-                    .insert(*proposal_a, now);
-                view.governance_class_s_mut()
-                    .executed_proposals
-                    .insert(*proposal_b, now);
-            }
-        }
-
-        view.rest_mut().governance_mut().freeze = None;
-        Ok(())
-    })
-    .await?;
-    deps.event_log
-        .append_context_event(
-            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-            &context_id_bytes,
-            scp_event_log::EventType::GovernanceConflictResolved,
-            actor_did,
-            timestamp_secs,
-        )
-        .await?;
-    *cell.class_c_view().checkpoint_events_since_mut() += 1;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // execute_promote_context (per-action leaf helper)
 // ---------------------------------------------------------------------------
 
@@ -3904,20 +3607,6 @@ pub async fn propose_governance_action_inner(
     // limit) runs against actor-owned state via `actor_check_proposer_eligibility`.
     actor_check_proposer_eligibility(cell, proposer_did, deps.clock.now_secs(), &*deps.event_log)?;
 
-    // SCP-272 freeze gate, read before anything is recorded: a freeze past its
-    // timeout is resolved below, after the migration reservation, so it does
-    // not refuse the proposal.
-    let freeze_now = deps.clock.now_secs();
-    let freeze_expires = freeze_has_expired(cell, freeze_now);
-    if cell.governance().freeze.is_some()
-        && !freeze_expires
-        && !matches!(action, GovernanceAction::ResolveConflict { .. })
-    {
-        return Err(ContextError::GovernanceFailed(
-            "governance is frozen due to simultaneous conflict — only ResolveConflict proposals are accepted".into(),
-        ));
-    }
-
     // The destination of a migration and a child context are created with the
     // params the proposal carries, and that create runs
     // `params_validation::validate_params` with `Creation`, so a proposal whose
@@ -3929,7 +3618,7 @@ pub async fn propose_governance_action_inner(
     // that refuses the proposer: the capability check (when
     // `check_propose_capability` is set) and the presence-only check
     // (`PermissionDenied`), the proposer-eligibility gate (`PermissionDenied`),
-    // the freeze gate (`GovernanceFailed`), and the governance engine's own
+    // and the governance engine's own
     // proposer check (`GovernanceFailed`), which `check_proposer` runs here
     // without recording and `propose` runs again below.
     let proposed_params = match &action {
@@ -4009,8 +3698,7 @@ pub async fn propose_governance_action_inner(
     // ADR-049 Decision 9: a migration this propose executes reserves its
     // bootstrap before the first record, decided on a copy of the engine, so
     // a busy lock or claim fails the propose with a retryable `ActorBusy`
-    // that left no freeze resolution, proposal or rate-limit timestamp
-    // behind. No await separates the reservation from the records.
+    // that left no proposal or rate-limit timestamp behind. No await separates the reservation from the records.
     let bootstrap = if matches!(action, GovernanceAction::ProposeContextMigration { .. }) {
         let (previewed, _) = cell
             .governance()
@@ -4018,41 +3706,10 @@ pub async fn propose_governance_action_inner(
             .boxed_clone()
             .propose_signed(proposer_did, input.clone(), &gov_ctx, proposer_vote.clone())
             .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
-        MigrationBootstrap::if_executed(cell, deps, context_id, &previewed, freeze_expires)?
+        MigrationBootstrap::if_executed(cell, deps, context_id, &previewed)?
     } else {
         None
     };
-    // SCP-272: Check and auto-resolve expired governance freezes.
-    // Timer-triggered expiry: capture the pre-computed freeze deadline
-    // (freeze_start + timeout) BEFORE resolution clears the freeze, so the
-    // GovernanceFreezeExpired leaf carries that convergent deadline rather than
-    // a per-member local `now()` (§7.3.1, §9.9.3).
-    let freeze_expiry_deadline = cell
-        .governance()
-        .freeze
-        .map(|(_, _, freeze_start)| freeze_start.saturating_add(FREEZE_TIMEOUT_SECONDS));
-    let freeze_events = check_and_resolve_expired_freezes(cell, freeze_now);
-    if !freeze_events.is_empty() {
-        let cid_bytes = context_id_to_bytes(context_id);
-        // The freeze was present when `freeze_events` is non-empty (expiry just
-        // fired), so the deadline is always `Some` here.
-        let freeze_ts = freeze_expiry_deadline.unwrap_or(0);
-        for event in &freeze_events {
-            if let GovernanceEvent::ConflictResolved { .. } = event {
-                deps.event_log
-                    .append_context_event(
-                        scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-                        &cid_bytes,
-                        scp_event_log::EventType::GovernanceFreezeExpired,
-                        proposer_did.as_ref(),
-                        freeze_ts,
-                    )
-                    .await?;
-                *cell.class_c_view().checkpoint_events_since_mut() += 1;
-            }
-        }
-    }
-
     let (proposal, events) = cell
         .class_c_view()
         .governance_class_c_mut()
@@ -4068,63 +3725,13 @@ pub async fn propose_governance_action_inner(
         .push(deps.clock.now_secs());
 
     let should_execute = proposal.status == ProposalStatus::Approved;
-
-    let conflict_events = if should_execute {
-        detect_and_handle_conflicts(cell, deps, &proposal)
-    } else {
-        Vec::new()
-    };
-
-    let invalidated_by_conflict = conflict_events.iter().any(|e| {
-        matches!(e, GovernanceEvent::ConflictResolved { loser_id, .. } if *loser_id == proposal.proposal_id)
-    });
-
-    let in_freeze = cell.governance().freeze.is_some();
-
-    // Emit conflict events to the event log.
-    if !conflict_events.is_empty() {
-        let context_id_bytes = context_id_to_bytes(context_id);
-        let mut conflict_event_count: u64 = 0;
-        for event in &conflict_events {
-            match event {
-                GovernanceEvent::ConflictDetected { .. } => {
-                    deps.event_log
-                        .append_context_event(
-                            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-                            &context_id_bytes,
-                            scp_event_log::EventType::GovernanceConflictDetected,
-                            proposer_did.as_ref(),
-                            // Conflict detected deterministically while processing
-                            // this proposal: the convergent leaf timestamp is the
-                            // proposal's signed `created_at` (§7.3.1, §9.9.3).
-                            proposal.created_at,
-                        )
-                        .await?;
-                    conflict_event_count += 1;
-                }
-                GovernanceEvent::ConflictResolved { .. } => {
-                    deps.event_log
-                        .append_context_event(
-                            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-                            &context_id_bytes,
-                            scp_event_log::EventType::GovernanceConflictResolved,
-                            proposer_did.as_ref(),
-                            proposal.created_at,
-                        )
-                        .await?;
-                    conflict_event_count += 1;
-                }
-                _ => {}
-            }
-        }
-        if conflict_event_count > 0 {
-            *cell.class_c_view().checkpoint_events_since_mut() += conflict_event_count;
-        }
+    if should_execute {
+        record_approved_proposal(cell, deps, &proposal);
     }
 
     // If the proposal was auto-approved (SingleAdmin), execute
-    // immediately — unless invalidated by conflict or in freeze.
-    let execution_result = if should_execute && !invalidated_by_conflict && !in_freeze {
+    // immediately.
+    let execution_result = if should_execute {
         // The top `state` borrow has ended (NLL); hand the cell to the execute
         // path so the governance leaves it reaches can later migrate.
         //
@@ -4416,7 +4023,7 @@ pub async fn vote_on_proposal_inner(
             Ok(VoteIntent::Resolved(..) | VoteIntent::NoOp(..)) => {
                 match engine.get_proposal(proposal_id) {
                     Some(previewed) => {
-                        MigrationBootstrap::if_executed(cell, deps, context_id, previewed, false)?
+                        MigrationBootstrap::if_executed(cell, deps, context_id, previewed)?
                     }
                     None => None,
                 }
@@ -4446,9 +4053,9 @@ pub async fn vote_on_proposal_inner(
                     }
                     .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
                     match engine.get_proposal(proposal_id) {
-                        Some(previewed) => MigrationBootstrap::if_executed(
-                            cell, deps, context_id, previewed, false,
-                        )?,
+                        Some(previewed) => {
+                            MigrationBootstrap::if_executed(cell, deps, context_id, previewed)?
+                        }
                         None => None,
                     }
                 }
@@ -4471,15 +4078,7 @@ pub async fn vote_on_proposal_inner(
     };
 
     if status == ProposalStatus::Approved
-        && Box::pin(clear_approved_proposal(
-            cell,
-            deps,
-            context_id,
-            proposal_id,
-            voter_did,
-        ))
-        .await?
-        .is_none()
+        && clear_approved_proposal(cell, deps, proposal_id)?.is_none()
     {
         // Quorum-approval path: the executor is THIS voter — the member whose
         // approval crossed quorum and therefore committed the action (ADR-031
@@ -4513,7 +4112,8 @@ pub async fn vote_on_proposal_inner(
 pub enum ApprovalHold {
     /// A proposal decided under `Majority` holds fewer than
     /// `floor(eligible / 2) + 1` approvals from the members holding
-    /// `GovernanceVote` (spec 07 §7.3.1.1); it never enters conflict tracking.
+    /// `GovernanceVote` (spec 07 §7.3.1.1); it never enters
+    /// `approved_proposals`.
     BelowMajorityFloor {
         /// Approvals from distinct eligible voters.
         approvals: usize,
@@ -4522,10 +4122,6 @@ pub enum ApprovalHold {
         /// Members holding `GovernanceVote`.
         eligible: usize,
     },
-    /// The conflict detection of ADR-031 §7 made the proposal the loser.
-    LostConflict,
-    /// A governance freeze (ADR-031 §7) holds every execution back.
-    Freeze,
     /// The engine no longer holds the proposal.
     Untracked,
 }
@@ -4541,35 +4137,31 @@ impl std::fmt::Display for ApprovalHold {
                 f,
                 "it holds {approvals} of the {required} approvals the Majority floor needs from {eligible} eligible voters"
             ),
-            Self::LostConflict => f.write_str("it lost a governance conflict"),
-            Self::Freeze => f.write_str("a governance freeze holds it back"),
             Self::Untracked => f.write_str("the engine no longer holds it"),
         }
     }
 }
 
-/// Runs conflict detection on the `Approved` proposal `proposal_id`, appends
-/// its conflict leaves, and returns `None` when the proposal may execute, or
-/// the [`ApprovalHold`] that holds it back. A `Majority` proposal below the
-/// spec 07 §7.3.1.1 floor is held back first, before conflict detection, so
-/// it never enters `approved_proposals` and never wins a conflict it cannot
-/// execute.
+/// Records the `Approved` proposal `proposal_id` in `approved_proposals` and
+/// returns `None` when the proposal may execute, or the [`ApprovalHold`] that
+/// holds it back. A `Majority` proposal below the spec 07 §7.3.1.1 floor is
+/// held back first, so it never enters `approved_proposals`.
 ///
 /// Every path that leaves a proposal `Approved` runs this step and then
-/// `execute_governance_action` when it returns `true`: a vote that completes
+/// `execute_governance_action` when it returns `None`: a vote that completes
 /// the approval set (`vote_on_proposal_inner`) and the governance timeout
 /// tick, which resolves a proposal when a voter departs
-/// (`evaluate_governance_timeouts`). `actor_did` signs the conflict leaves.
+/// (`evaluate_governance_timeouts`).
 ///
 /// # Errors
 ///
-/// Returns the error of a conflict-leaf append.
-pub async fn clear_approved_proposal(
+/// Returns the error of the Majority floor check other than
+/// [`ContextError::MajorityFloorNotMet`], which becomes
+/// [`ApprovalHold::BelowMajorityFloor`].
+pub fn clear_approved_proposal(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
-    context_id: &str,
     proposal_id: &ProposalId,
-    actor_did: &DID,
 ) -> Result<Option<ApprovalHold>, ContextError> {
     let Some(proposal) = cell.governance().engine.get_proposal(proposal_id).cloned() else {
         return Ok(Some(ApprovalHold::Untracked));
@@ -4589,50 +4181,26 @@ pub async fn clear_approved_proposal(
         }
         Err(other) => return Err(other),
     }
-    let conflict_events = detect_and_handle_conflicts(cell, deps, &proposal);
+    record_approved_proposal(cell, deps, &proposal);
+    Ok(None)
+}
 
-    // Conflict detected/resolved deterministically while processing this
-    // approved proposal: the convergent leaf timestamp is the proposal's
-    // signed `created_at` (§7.3.1, §9.9.3).
-    let context_id_bytes = context_id_to_bytes(context_id);
-    let mut conflict_event_count: u64 = 0;
-    for event in &conflict_events {
-        let event_type = match event {
-            GovernanceEvent::ConflictDetected { .. } => {
-                scp_event_log::EventType::GovernanceConflictDetected
-            }
-            GovernanceEvent::ConflictResolved { .. } => {
-                scp_event_log::EventType::GovernanceConflictResolved
-            }
-            _ => continue,
-        };
-        deps.event_log
-            .append_context_event(
-                scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-                &context_id_bytes,
-                event_type,
-                actor_did.as_ref(),
-                proposal.created_at,
-            )
-            .await?;
-        conflict_event_count += 1;
-    }
-    if conflict_event_count > 0 {
-        *cell.class_c_view().checkpoint_events_since_mut() += conflict_event_count;
-    }
-
-    if conflict_events.iter().any(|e| {
-        matches!(e, GovernanceEvent::ConflictResolved { loser_id, .. } if *loser_id == *proposal_id)
-    }) {
-        return Ok(Some(ApprovalHold::LostConflict));
-    }
-    // A freeze, standing or set by the conflict detection above, holds the
-    // execution back.
-    Ok(cell
-        .governance()
-        .freeze
-        .is_some()
-        .then_some(ApprovalHold::Freeze))
+/// Inserts the `Approved` `proposal` into `approved_proposals` under the next
+/// `next_proposal_seq`, so the set holds it until its execution consumes it.
+fn record_approved_proposal(
+    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+    deps: &ActorDeps,
+    proposal: &GovernanceProposal,
+) {
+    // Wall-clock timestamp for the local audit slot of `approved_proposals`;
+    // no decision reads it.
+    let approved_at = deps.clock.now_secs();
+    let mut view = cell.class_c_view();
+    let gov = view.governance_class_c_mut();
+    let seq = gov.next_proposal_seq();
+    *gov.next_proposal_seq_mut() = seq.saturating_add(1);
+    gov.approved_proposals_mut()
+        .insert(proposal.proposal_id, (proposal.clone(), seq, approved_at));
 }
 
 // The unchecked actor-shape twin of `vote_on_proposal` is not provided
@@ -4819,27 +4387,6 @@ pub async fn dispatch_content_governance_action(
                     reset_output.commit_bytes,
                 ),
             })
-        }
-        GovernanceAction::ResolveConflict {
-            proposal_a,
-            proposal_b,
-            resolution,
-        } => {
-            execute_resolve_conflict(
-                cell,
-                deps,
-                context_id,
-                proposal_a,
-                proposal_b,
-                resolution,
-                CommitMeta {
-                    pid,
-                    actor_did,
-                    timestamp_secs,
-                },
-            )
-            .await?;
-            Ok(GovernanceActionResult::ConflictResolved)
         }
         GovernanceAction::RotateContentKeys { reason } => {
             execute_rotate_content_keys(
@@ -5130,7 +4677,6 @@ pub async fn dispatch_context_governance_action(
         | GovernanceAction::ModifyThreshold { .. }
         | GovernanceAction::EstablishOutletInterface { .. }
         | GovernanceAction::ResetMember { .. }
-        | GovernanceAction::ResolveConflict { .. }
         | GovernanceAction::RotateContentKeys { .. }
         | GovernanceAction::ReconfigureGovernance { .. } => {
             dispatch_content_governance_action(
@@ -5460,7 +5006,6 @@ async fn dispatch_governance_action(
         | GovernanceAction::ModifyThreshold { .. }
         | GovernanceAction::EstablishOutletInterface { .. }
         | GovernanceAction::ResetMember { .. }
-        | GovernanceAction::ResolveConflict { .. }
         | GovernanceAction::RotateContentKeys { .. }
         | GovernanceAction::ReconfigureGovernance { .. }
         | GovernanceAction::ProposeContextMigration { .. }
@@ -5976,9 +5521,10 @@ pub async fn execute_governance_action(
     //     ban and the anchor-leaf append that follows it failed). Keep the
     //     marker, persist it fail-closed, and surface the error. The proposal
     //     is consumed, so `discharge_and_order_governance_action` also removes
-    //     it from `approved_proposals` (the conflict-tracking set), fail-closed
-    //     in the same persist: an entry that stays there makes every later
-    //     conflicting proposal lose to a proposal that can never run. Finalize
+    //     it from `approved_proposals` (the approved-and-pending set),
+    //     fail-closed in the same persist: an entry that stays there outlives
+    //     a proposal that can never run, and a `RemoveMember` entry keeps
+    //     refusing its target's proposals as a pending ejection. Finalize
     //     does NOT run on this path: `finalize_governance_action` appends the
     //     `GovernanceActionExecuted` leaf and emits the executed event, and
     //     each of those asserts a completed action, while the helper reported
@@ -6120,7 +5666,8 @@ fn check_still_executable(
 /// so a voter that left or lost the capability counts for nothing.
 ///
 /// The one computation of the floor: [`clear_approved_proposal`] reads it to
-/// hold a proposal below the floor back before conflict tracking, and
+/// hold a proposal below the floor back before it enters
+/// `approved_proposals`, and
 /// [`execute_governance_action`] reads it again for a direct execute.
 ///
 /// # Errors
@@ -6187,9 +5734,9 @@ enum Unexecutable {
 ///
 /// The engine marks the proposal `Invalidated` or `Expired`, as `refused`
 /// names, so no later execute runs it, and it leaves `approved_proposals`,
-/// the conflict-tracking set `detect_and_handle_conflicts` reads on each
-/// later approval, because an entry that stays there makes every later
-/// conflicting proposal lose to one that cannot run. Both changes commit
+/// the approved-and-pending set, because an entry that stays there outlives
+/// a proposal that cannot run, and a `RemoveMember` entry keeps refusing its
+/// target's proposals as a pending ejection. Both changes commit
 /// fail-closed, keep-direction (a crash must not resurrect the entry). No
 /// replay marker is written and nothing is dispatched or recorded: the
 /// resolution's `ProposalResolved` event is not appended, because no Commit
@@ -6245,9 +5792,9 @@ async fn refuse_unexecutable_proposal(
 /// therefore removes the proposal from `approved_proposals` on EVERY path,
 /// inside the RAII `begin_discharge` guard, so the single fail-closed persist
 /// covers the kept marker and the removal together. `approved_proposals` is the
-/// conflict-tracking set `detect_and_handle_conflicts` reads on each later
-/// approval: an entry that outlives its marker makes every later conflicting
-/// proposal lose to a proposal that cannot run, and the marker's own TTL
+/// approved-and-pending set the proposer-eligibility gate reads: an entry that
+/// outlives its marker keeps a consumed `RemoveMember` refusing its target's
+/// proposals as a pending ejection, and the marker's own TTL
 /// (`EXECUTED_PROPOSALS_TTL_SECS`) never reaches the entry. Removing the entry
 /// records consumption, not completion — `finalize_governance_action` used to
 /// own this removal, which meant a finalize error before its removal step, or
@@ -6284,7 +5831,7 @@ async fn discharge_and_order_governance_action(
         Err(_) => Ok(()),
     };
     // The proposal is consumed on every path that reaches here (the replay
-    // marker is kept), so it leaves the conflict-tracking set whichever way
+    // marker is kept), so it leaves the approved-and-pending set whichever way
     // the dispatch and finalize resolved.
     discharge
         .view()
@@ -6583,9 +6130,7 @@ pub fn translate_timeout_events(
             // listed explicitly so the compiler warns on new variants.
             GovernanceEvent::ProposalCreated { .. }
             | GovernanceEvent::VoteCast { .. }
-            | GovernanceEvent::DeadlockRecovery { .. }
-            | GovernanceEvent::ConflictDetected { .. }
-            | GovernanceEvent::ConflictResolved { .. } => continue,
+            | GovernanceEvent::DeadlockRecovery { .. } => continue,
         };
         ctx_events.push(ctx_event);
     }

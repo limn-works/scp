@@ -112,8 +112,8 @@ pub trait ContextEventLogProvider: Send + Sync {
     /// since the Unix epoch. For a commit-ordered event it is the `created_at`
     /// of the signed SCP envelope carrying the commit, copied by every member
     /// so that all honest members hash the identical leaf preimage (§7.3.1,
-    /// §9.9.3). For timer-triggered events (TTL/close, governance-freeze expiry)
-    /// it is the pre-computed convergent
+    /// §9.9.3). For a timer-triggered event (TTL/close) it is the
+    /// pre-computed convergent
     /// deadline already held in context state — never a per-member local clock
     /// reading, which would diverge and break the equal-count/equal-root test.
     ///

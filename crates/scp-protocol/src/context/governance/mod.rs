@@ -859,27 +859,6 @@ impl Default for PruningPolicy {
 }
 
 // ---------------------------------------------------------------------------
-// ConflictResolution (ADR-031 §7)
-// ---------------------------------------------------------------------------
-
-/// Governance-level conflict resolution for simultaneous-commit scenarios
-/// (ADR-031 §7).
-///
-/// When two conflicting proposals land at the same event log sequence,
-/// governance enters a freeze. A `ResolveConflict` action with this payload
-/// specifies how to lift the freeze.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConflictResolution {
-    /// Accept one proposal, invalidate the other.
-    AcceptProposal {
-        /// The winning proposal ID.
-        winner_id: ProposalId,
-    },
-    /// Invalidate both proposals, return to pre-proposal state.
-    InvalidateBoth,
-}
-
-// ---------------------------------------------------------------------------
 // Deadlock recovery types (ADR-031 §10)
 // ---------------------------------------------------------------------------
 
@@ -1067,19 +1046,6 @@ pub enum GovernanceAction {
         did: DID,
         /// Reason for the reset.
         reason: String,
-    },
-    /// Resolve a governance conflict (ADR-031 §7).
-    ///
-    /// Used when two conflicting proposals land at the same event log
-    /// sequence. Exempt from governance freeze — this is the designated
-    /// mechanism for lifting the freeze.
-    ResolveConflict {
-        /// The first conflicting proposal ID.
-        proposal_a: ProposalId,
-        /// The second conflicting proposal ID.
-        proposal_b: ProposalId,
-        /// How to resolve the conflict.
-        resolution: ConflictResolution,
     },
     /// Promote a context from ephemeral to persistent (§5.10).
     ///
@@ -1276,7 +1242,6 @@ impl GovernanceAction {
             | Self::ModifyPruningPolicy { .. }
             | Self::EstablishOutletInterface { .. }
             | Self::ResetMember { .. }
-            | Self::ResolveConflict { .. }
             | Self::PromoteContext
             | Self::RotateContentKeys { .. }
             | Self::SetEconomicPolicy { .. }
@@ -1341,7 +1306,6 @@ impl GovernanceAction {
             Self::ModifyThreshold { .. } => "ModifyThreshold",
             Self::EstablishOutletInterface { .. } => "EstablishOutletInterface",
             Self::ResetMember { .. } => "ResetMember",
-            Self::ResolveConflict { .. } => "ResolveConflict",
             Self::PromoteContext => "PromoteContext",
             Self::RotateContentKeys { .. } => "RotateContentKeys",
             Self::ReconfigureGovernance { .. } => "ReconfigureGovernance",
@@ -1400,7 +1364,6 @@ impl GovernanceAction {
             | Self::RemoveSigner { .. }
             | Self::ModifyThreshold { .. }
             | Self::EstablishOutletInterface { .. }
-            | Self::ResolveConflict { .. }
             | Self::PromoteContext
             | Self::RotateContentKeys { .. }
             | Self::ReconfigureGovernance { .. }
@@ -1499,7 +1462,6 @@ impl GovernanceAction {
             | Self::ModifyPruningPolicy { .. }
             | Self::ModifyThreshold { .. }
             | Self::EstablishOutletInterface { .. }
-            | Self::ResolveConflict { .. }
             | Self::PromoteContext
             | Self::RotateContentKeys { .. }
             | Self::ReconfigureGovernance { .. }
@@ -2595,26 +2557,6 @@ pub enum GovernanceEvent {
         /// The governance parameter changes applied.
         changes: Vec<GovernanceReconfigAction>,
     },
-    /// A simultaneous governance conflict was detected (ADR-031 §7).
-    ///
-    /// Logged when two conflicting proposals land at the same event log
-    /// sequence, triggering a governance freeze state.
-    ConflictDetected {
-        /// The first conflicting proposal.
-        proposal_a: ProposalId,
-        /// The second conflicting proposal.
-        proposal_b: ProposalId,
-    },
-    /// A governance conflict was resolved (ADR-031 §7).
-    ///
-    /// Logged when a sequential conflict is resolved (lower sequence wins)
-    /// or when a `ResolveConflict` action is executed.
-    ConflictResolved {
-        /// The proposal that won the conflict.
-        winner_id: ProposalId,
-        /// The proposal that lost the conflict.
-        loser_id: ProposalId,
-    },
     /// A governance action was successfully executed (ADR-031 §8).
     ///
     /// Emitted after every successful governance action execution in
@@ -3475,8 +3417,7 @@ pub fn actions_conflict(
         RevokeAccess, RotateContentKeys, SuspendAccess, SuspendCapability,
     };
 
-    // Canonical conflict matrix. The sync module's `actions_conflict`
-    // delegates here for offline-merge conflict detection (ADR-029 / ADR-031).
+    // Canonical conflict matrix (ADR-031 §7).
 
     match (action_a, action_b) {
         // Competing ChangeRole proposals for the same DID with different roles
@@ -3881,13 +3822,6 @@ mod tests {
             GovernanceAction::ResetMember {
                 did: bob(),
                 reason: "group state corruption".to_owned(),
-            },
-            GovernanceAction::ResolveConflict {
-                proposal_a: [1u8; 32],
-                proposal_b: [2u8; 32],
-                resolution: ConflictResolution::AcceptProposal {
-                    winner_id: [1u8; 32],
-                },
             },
             GovernanceAction::PromoteContext,
             GovernanceAction::RotateContentKeys {

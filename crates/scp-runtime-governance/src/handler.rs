@@ -1036,25 +1036,22 @@ async fn handle_process_pending_commits_actor(
     Outcome::ok_mutated(())
 }
 
-/// Executes, once, each proposal that `events` resolves to `Approved`: the
-/// conflict detection of [`crate::helpers::clear_approved_proposal`], then
+/// Executes, once, each proposal that `events` resolves to `Approved`:
+/// [`crate::helpers::clear_approved_proposal`], then
 /// [`crate::helpers::execute_governance_action`], the two steps the vote path
-/// runs. The executor, and the actor of any conflict leaf, is the proposal's
-/// proposer, the executor a direct execute with no executor uses, because a
-/// tick has no voter whose approval completed the set.
+/// runs. The executor is the one a direct execute with no executor uses,
+/// because a tick has no voter whose approval completed the set.
 ///
-/// The tick has no caller to answer. A proposal that a governance freeze or a
-/// lost conflict holds back, or whose execute fails, stays `Approved` until a
-/// direct execute, and the tick logs the proposal id and the reason.
+/// The tick has no caller to answer. A proposal that the Majority floor holds
+/// back, or whose execute fails, stays `Approved` until a direct execute, and
+/// the tick logs the proposal id and the reason.
 async fn execute_proposals_the_tick_approved(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: &str,
     events: &[scp_protocol::context::governance::GovernanceEvent],
 ) {
-    use scp_protocol::context::governance::{
-        GovernanceEngine as _, GovernanceEvent, ProposalStatus,
-    };
+    use scp_protocol::context::governance::{GovernanceEvent, ProposalStatus};
 
     for event in events {
         let GovernanceEvent::ProposalResolved {
@@ -1064,23 +1061,7 @@ async fn execute_proposals_the_tick_approved(
         else {
             continue;
         };
-        let Some(proposer) = cell
-            .governance()
-            .engine
-            .get_proposal(proposal_id)
-            .map(|p| p.proposer_did.clone())
-        else {
-            continue;
-        };
-        let executed = match Box::pin(crate::helpers::clear_approved_proposal(
-            cell,
-            deps,
-            context_id,
-            proposal_id,
-            &proposer,
-        ))
-        .await
-        {
+        let executed = match crate::helpers::clear_approved_proposal(cell, deps, proposal_id) {
             Ok(Some(hold)) => {
                 tracing::info!(
                     context_id,

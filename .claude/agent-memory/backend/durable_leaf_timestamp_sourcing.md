@@ -11,9 +11,8 @@ stamped with each member's local `now()` diverges between honest members and rea
 equivocation. Every durable append site therefore takes a value every member already holds.
 
 **Sourcing rules (reuse for a new append site):**
-- Governance-executed leaves and conflict leaves: `proposal.created_at` (signed, replicated).
-- `GovernanceFreezeExpired`: `freeze_start + FREEZE_TIMEOUT_SECONDS`, captured before
-  resolution clears the freeze.
+- Governance-executed leaves: `proposal.created_at` (signed, replicated). The governance
+  freeze and its conflict and freeze-expiry leaves are gone (ADR-031 §7 amendment, SCP-335).
 - Deferred ceiling or economic-policy application: `pending.effective_at`.
 - `ContextTombstoned`: `migration.grace_period_end`.
 - TTL `ContextExpired` / `ContextClosed`: `state.ttl.timer.deadline_unix_secs`.
