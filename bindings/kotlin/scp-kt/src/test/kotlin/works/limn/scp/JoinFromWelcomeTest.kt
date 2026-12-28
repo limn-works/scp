@@ -323,9 +323,10 @@ class JoinFromWelcomeTest {
                 val custodied = scp.identityCreateInMemory()
                 val loaded = scp.identityLoad(custodied.did())
                 val wellFormedEnc =
-                    uniffi.scp.testingMlkem1024p384Encapsulate(
-                        uniffi.scp.mlkem1024p384PublicKey(ByteArray(32) { 0x5A }),
-                    ).enc
+                    uniffi.scp
+                        .testingMlkem1024p384Encapsulate(
+                            uniffi.scp.mlkem1024p384PublicKey(ByteArray(32) { 0x5A }),
+                        ).enc
 
                 val sealed =
                     SealedInvitation(

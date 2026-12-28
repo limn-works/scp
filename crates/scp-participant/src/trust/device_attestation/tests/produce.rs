@@ -28,7 +28,7 @@ use crate::trust::device_attestation::app_attest::{
 use crate::trust::device_attestation::cbor::{Value, decode_exact, encode_canonical, lookup};
 use crate::trust::device_attestation::digest::device_attestation_tag;
 use crate::trust::device_attestation::play_integrity::tests::{
-    Identity, NOW, V87_PREIMAGE, fixture_identifier, v87_verdict, verifier_a,
+    Identity, NOW, fixture_identifier, v87_verdict, verifier_a,
 };
 use crate::trust::device_attestation::play_integrity::{
     PlayIntegrityRead, PreimageFields, VERDICT_LEN, read_play_integrity,
@@ -572,7 +572,9 @@ fn assemble_verdict_matches_vector_87() -> TestResult {
     let field = |range: std::ops::Range<usize>| expected.get(range).unwrap_or_default();
     let be64 = |range| -> BoxResult<u64> { Ok(u64::from_be_bytes(field(range).try_into()?)) };
     let verifier = Identifier::from_bytes(field(0..32).try_into()?);
-    let signature = verifier_a()?.sign(&hex::decode(V87_PREIMAGE)?)?;
+    // Composite signing is randomized, so a second signing of the preimage
+    // gives other bytes: the response carries the field `expected` holds.
+    let signature = ScpSignature::decode(field(112..expected.len()))?;
     let members = [
         (
             "cert_digest",

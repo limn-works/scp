@@ -902,8 +902,13 @@ fn vector_80_unheld_payload_matches_spec() {
 #[test]
 fn vector_80_contested_payload_matches_spec() {
     let fields = position_fields("contested");
-    // The position line lists d2 before d1, and d1 and d2 are the branch
-    // digests the vector's first block prints.
+    // The position line lists the two branch digests the vector's first
+    // block prints (d1 and d2), in ascending digest order.
+    let mut branches = [
+        (1, vector_80_digest("rollover branch digest d1:")),
+        (1, vector_80_digest("recovery branch digest d2:")),
+    ];
+    branches.sort_by_key(|&(_, digest)| digest);
     assert_eq!(
         fields
             .heads
@@ -911,10 +916,7 @@ fn vector_80_contested_payload_matches_spec() {
             .iter()
             .map(|head| (head.seq, head.event_digest))
             .collect::<Vec<_>>(),
-        [
-            (1, vector_80_digest("recovery branch digest d2:")),
-            (1, vector_80_digest("rollover branch digest d1:")),
-        ]
+        branches
     );
     let bytes = vector_80_hex("**The `KeyPositionRecorded` payload of the contested position.**");
     assert_eq!(bytes.len(), 136);

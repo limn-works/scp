@@ -19,7 +19,9 @@ use scp_protocol::context::chain::{RecordSigRequest, RecordSigRequestConfig, Sig
 use scp_protocol::context::genesis::{
     CommitmentMismatch, OperatorSet, ReaderGenesis, genesis_hash_from_commitment,
 };
-use scp_protocol::context::host_assignment::{HostAssignment, current_assignment};
+use scp_protocol::context::host_assignment::{
+    HOST_ASSIGNMENT_LEN, HostAssignment, current_assignment,
+};
 use scp_protocol::context::submission::HeldGenesis;
 use scp_protocol::node::{
     NodeListConfig, NodeListError, NodeListPointer, NodeListPointerConfig, NodeListRecord,
@@ -980,7 +982,8 @@ async fn step2_two_assignments_one_operator_refused() -> TestResult {
     let mut frame = ctx.record(1, &[LISTED_A], &[&a, &b])?;
     let first = at_assignments(2);
     let first_operator: [u8; 32] = frame[first..first + 32].try_into()?;
-    frame[first + 202..first + 234].copy_from_slice(&first_operator);
+    let second = first + HOST_ASSIGNMENT_LEN;
+    frame[second..second + 32].copy_from_slice(&first_operator);
     assert_eq!(
         refused_with(&ctx, &[&a, &b], frame).await?,
         vec![NodeListRejection::Decode(

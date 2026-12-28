@@ -3706,18 +3706,21 @@ async fn next_set_size_and_threshold_refusals_mint_no_key() -> TestResult {
     Ok(())
 }
 
-// SCP-391 criterion 2: sixteen floor members at nine pass the check and
-// reach generation, one member at a time.
+// SCP-391 criterion 2: a full next set (`MAX_NEXT_SET_SIZE` floor members)
+// at the smallest threshold above half passes the check and reaches
+// generation, one member at a time.
 #[tokio::test]
-async fn sixteen_members_reach_generation() -> TestResult {
+async fn a_full_next_set_reaches_generation() -> TestResult {
+    let size = scp_kel::constants::MAX_NEXT_SET_SIZE;
+    let threshold = size / 2 + 1;
     let keys = Arc::new(Rec::default());
     let next = Arc::new(Rec::default());
-    let set = (0..16)
+    let set = (0..size)
         .map(|_| member(&next, PreRotationCustodyKind::IndependentPrincipalBackend))
         .collect();
-    let config = set_config(&keys, set, 9, CustodyProfile::Headless);
+    let config = set_config(&keys, set, threshold, CustodyProfile::Headless);
     let (_, pending) = created(config).await?;
-    assert_eq!(next.count("generate"), 16);
+    assert_eq!(next.count("generate"), usize::try_from(size)?);
     let fields = pending
         .preimage
         .strip_prefix(SEPARATOR)
@@ -3726,8 +3729,8 @@ async fn sixteen_members_reach_generation() -> TestResult {
     let Some(Continuation::FixesCommitment(fixed)) = &decoded.preimage().continuation else {
         return Err("the inception fixes no commitment".into());
     };
-    assert_eq!(fixed.commitments.len(), 16);
-    assert_eq!(fixed.next_threshold, 9);
+    assert_eq!(fixed.commitments.len(), usize::try_from(size)?);
+    assert_eq!(fixed.next_threshold, threshold);
     Ok(())
 }
 

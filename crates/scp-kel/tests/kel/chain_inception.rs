@@ -973,9 +973,12 @@ fn unframed_and_unseparated_inceptions_are_discarded() -> TestResult {
         other => return Err(format!("C10: {other:?}").into()),
     }
 
+    // A length prefix that claims every byte of the unit, so the preimage
+    // it frames runs past the unit's end whatever the signature bytes hold.
     let mut unframed = unit;
+    let past_end = u32::try_from(unframed.len())?;
     let prefix = unframed.first_chunk_mut::<4>().ok_or("no prefix")?;
-    *prefix = (u32::from_be_bytes(*prefix) + 1000).to_be_bytes();
+    *prefix = past_end.to_be_bytes();
     assert_single(
         &no_inception(&f, &[&unframed])?,
         &Single {

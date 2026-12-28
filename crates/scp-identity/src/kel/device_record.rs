@@ -627,18 +627,20 @@ mod tests {
         let mut no_root = golden();
         no_root[1] = 0;
         assert_eq!(refusal(&no_root), Some(RecordDefect::CountOutOfRange));
+        let root_bound = u8::try_from(MAX_ROOT_SET_SIZE)?;
+        let next_bound = u8::try_from(MAX_NEXT_SET_SIZE)?;
         let mut many_root = golden();
-        many_root[1] = 17;
+        many_root[1] = root_bound + 1;
         assert_eq!(refusal(&many_root), Some(RecordDefect::CountOutOfRange));
         let mut two_active = golden();
         two_active[12] = 2;
         assert_eq!(refusal(&two_active), Some(RecordDefect::CountOutOfRange));
         let mut many_next = golden();
-        many_next[N_NEXT] = 17;
+        many_next[N_NEXT] = next_bound + 1;
         assert_eq!(refusal(&many_next), Some(RecordDefect::CountOutOfRange));
-        // Sixteen members is the bound, and decodes.
-        let sixteen = DeviceRecord {
-            next: (0..16u8)
+        // `MAX_NEXT_SET_SIZE` members is the bound, and decodes.
+        let full = DeviceRecord {
+            next: (0..next_bound)
                 .map(|member| NextSetEntry {
                     member,
                     custody_id: [member; 16],
@@ -648,23 +650,24 @@ mod tests {
                 .collect(),
             ..inception_record()
         };
-        let bytes = sixteen.encode(&ID)?;
-        assert_eq!(bytes[N_NEXT], 16);
-        assert_eq!(DeviceRecord::decode(&ID, &bytes)?, sixteen);
+        let bytes = full.encode(&ID)?;
+        assert_eq!(bytes[N_NEXT], next_bound);
+        assert_eq!(DeviceRecord::decode(&ID, &bytes)?, full);
         Ok(())
     }
 
     /// A member at or above `MAX_NEXT_SET_SIZE` names no slot (§17.3).
     #[test]
     fn decoder_refuses_a_member_out_of_range() {
+        let bound = u8::try_from(MAX_NEXT_SET_SIZE).unwrap_or(u8::MAX);
         let mut bytes = golden();
-        bytes[MEMBER] = 16;
+        bytes[MEMBER] = bound;
         assert_eq!(refusal(&bytes), Some(RecordDefect::MemberOutOfRange));
-        bytes[MEMBER] = 15;
+        bytes[MEMBER] = bound - 1;
         assert_eq!(refusal(&bytes), None);
         let record = DeviceRecord {
             next: vec![NextSetEntry {
-                member: 16,
+                member: bound,
                 custody_id: [0x66; 16],
                 handle: NextSetKeyHandle::new(9),
                 commitment: [0x44; 32],
