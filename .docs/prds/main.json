@@ -14335,7 +14335,7 @@
       "gate": "gate-node-order",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/governance/mod.rs",
         "crates/scp-runtime-governance/src/helpers.rs",
@@ -14383,7 +14383,7 @@
       "gate": "gate-message-lifetime",
       "priority": "P1",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-ffi/common/src/reconnect.rs",
         "crates/scp-transport/src/native/client.rs",
