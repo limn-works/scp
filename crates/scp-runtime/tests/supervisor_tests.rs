@@ -19858,6 +19858,7 @@ async fn pre_admission_refusal_for(cause: PreAdmissionCause) -> (SagaError, usiz
                 key_scope: None,
                 signing_key_id: None,
                 ceiling: None,
+                caveats: None,
             };
             let token = scp_runtime_types::crypto::ucan::mint::mint_ucan(
                 &params,
