@@ -14,7 +14,6 @@
 //!
 //! See ADR-037 in `.docs/adrs/phase-2.md` for the transport binding design.
 
-use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -40,35 +39,18 @@ const DTLS_RECV_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub struct ConnectedUdpSocket {
     socket: UdpSocket,
-    /// Datagrams of this peer that another socket already received, which the
-    /// first reads return in order.
-    received: VecDeque<Vec<u8>>,
 }
 
 impl ConnectedUdpSocket {
     /// Wraps a connected socket.
     #[must_use]
     pub const fn new(socket: UdpSocket) -> Self {
-        Self {
-            socket,
-            received: VecDeque::new(),
-        }
-    }
-
-    /// Wraps a connected socket whose first reads return `received`, the
-    /// datagrams another socket received from the same peer.
-    #[must_use]
-    pub const fn with_received(socket: UdpSocket, received: VecDeque<Vec<u8>>) -> Self {
-        Self { socket, received }
+        Self { socket }
     }
 }
 
 impl Read for ConnectedUdpSocket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // As `recv` does, a datagram longer than `buf` loses its tail.
-        if let Some(datagram) = self.received.pop_front() {
-            return datagram.as_slice().read(buf);
-        }
         self.socket.recv(buf)
     }
 }
@@ -83,13 +65,127 @@ impl Write for ConnectedUdpSocket {
     }
 }
 
+/// How long [`RoutedDatagrams`] waits between sends that the shared socket refused
+/// because its send buffer was full.
+const SEND_RETRY_INTERVAL: Duration = Duration::from_millis(1);
+
+/// How long [`RoutedDatagrams`] retries a send the shared socket keeps refusing before
+/// it reports the refusal to OpenSSL.
+const SEND_RETRY_LIMIT: Duration = Duration::from_secs(1);
+
+/// One peer's datagrams on a socket that several peers share, implementing
+/// [`Read`] and [`Write`] for a server-side DTLS session.
+///
+/// The listener reads every datagram off its one socket and hands each peer's to
+/// that peer's `incoming` queue, so no datagram depends on which socket the kernel
+/// chose. A read waits [`DTLS_RECV_TIMEOUT`] for the next datagram, as a socket read
+/// timeout would, and fails once the listener drops the queue's sender. A write sends
+/// from the shared socket to `peer`.
+#[derive(Debug)]
+pub struct RoutedDatagrams {
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    incoming: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+impl RoutedDatagrams {
+    /// Reads `peer`'s datagrams from `incoming` and writes to `peer` from `socket`,
+    /// a non-blocking socket other peers' sessions share.
+    #[must_use]
+    pub const fn new(
+        socket: Arc<UdpSocket>,
+        peer: SocketAddr,
+        incoming: std::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> Self {
+        Self {
+            socket,
+            peer,
+            incoming,
+        }
+    }
+}
+
+impl Read for RoutedDatagrams {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.incoming.recv_timeout(DTLS_RECV_TIMEOUT) {
+            // As `recv` does, a datagram longer than `buf` loses its tail.
+            Ok(datagram) => datagram.as_slice().read(buf),
+            // The error kind a socket read timeout reports, so OpenSSL handles both alike.
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the listener no longer routes this peer's datagrams",
+            )),
+        }
+    }
+}
+
+impl Write for RoutedDatagrams {
+    /// Sends `buf` to the peer. The shared socket is non-blocking, so a full send
+    /// buffer refuses the datagram; the write retries for up to [`SEND_RETRY_LIMIT`]
+    /// and then returns the refusal.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut waited = Duration::ZERO;
+        loop {
+            match self.socket.send_to(buf, self.peer) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) && waited < SEND_RETRY_LIMIT =>
+                {
+                    std::thread::sleep(SEND_RETRY_INTERVAL);
+                    waited += SEND_RETRY_INTERVAL;
+                }
+                sent => return sent,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The datagram path under a [`DtlsStream`]: a client's own connected socket, or a
+/// server session's share of the listener's socket.
+#[derive(Debug)]
+enum DatagramLink {
+    Connected(ConnectedUdpSocket),
+    Routed(RoutedDatagrams),
+}
+
+impl Read for DatagramLink {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Connected(socket) => socket.read(buf),
+            Self::Routed(routed) => routed.read(buf),
+        }
+    }
+}
+
+impl Write for DatagramLink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Connected(socket) => socket.write(buf),
+            Self::Routed(routed) => routed.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A DTLS-encrypted stream over a connected UDP socket.
 ///
 /// Wraps `openssl::ssl::SslStream<ConnectedUdpSocket>` to provide
 /// encrypted datagram send/recv. Created via [`DtlsStream::connect`]
 /// (client-side) or [`DtlsStream::accept`] (server-side).
 pub struct DtlsStream {
-    inner: SslStream<ConnectedUdpSocket>,
+    inner: SslStream<DatagramLink>,
 }
 
 impl DtlsStream {
@@ -112,10 +208,8 @@ impl DtlsStream {
     /// Identical to [`DtlsStream::connect`] but allows the caller to choose the
     /// blocking UDP socket read timeout instead of the default
     /// [`DTLS_RECV_TIMEOUT`]. Production code uses [`DtlsStream::connect`]
-    /// (10 s). A shorter timeout is only appropriate for environments — such as
-    /// loopback tests with many concurrent listeners — where a misrouted
-    /// handshake datagram should fail fast and be retried rather than block the
-    /// full 10 s. See `create_dtls_client` in `udp/listener.rs`.
+    /// (10 s). The listener's tests use a longer one, so a client on a loaded
+    /// runner waits for the listener's answer instead of sending its flight again.
     ///
     /// # Errors
     ///
@@ -141,7 +235,7 @@ impl DtlsStream {
             TransportError::ConnectionFailed(format!("failed to set read timeout: {e}"))
         })?;
 
-        let connected = ConnectedUdpSocket::new(socket);
+        let connected = DatagramLink::Connected(ConnectedUdpSocket::new(socket));
 
         let ssl = Ssl::new(ssl_ctx).map_err(|e| {
             TransportError::ConnectionFailed(format!("failed to create SSL object: {e}"))
@@ -156,38 +250,23 @@ impl DtlsStream {
         Ok(Self { inner: stream })
     }
 
-    /// Performs a server-side DTLS accept on a connected UDP socket.
-    ///
-    /// The caller provides a `std::net::UdpSocket` that has been connected
-    /// to the remote client address, and `received`, the client's
-    /// datagrams that the listener's main socket received: its `ClientHello`,
-    /// or the leading fragments of one. The handshake reads them first; without
-    /// them it would wait for the client to send them again. This is a blocking
-    /// operation.
+    /// Performs a server-side DTLS accept over `datagrams`, the peer's share of the
+    /// listener's socket. A read waits [`DTLS_RECV_TIMEOUT`] for the peer's next
+    /// datagram. This is a blocking operation.
     ///
     /// # Errors
     ///
     /// Returns [`TransportError::ConnectionFailed`] if the DTLS accept fails.
     pub fn accept(
         ssl_ctx: &SslContext,
-        socket: UdpSocket,
-        received: VecDeque<Vec<u8>>,
+        datagrams: RoutedDatagrams,
     ) -> Result<Self, TransportError> {
-        // Set a read timeout to prevent blocking forever during handshake.
-        socket
-            .set_read_timeout(Some(DTLS_RECV_TIMEOUT))
-            .map_err(|e| {
-                TransportError::ConnectionFailed(format!("failed to set read timeout: {e}"))
-            })?;
-
-        let connected = ConnectedUdpSocket::with_received(socket, received);
-
         let ssl = Ssl::new(ssl_ctx).map_err(|e| {
             TransportError::ConnectionFailed(format!("failed to create SSL object: {e}"))
         })?;
 
         let stream = ssl
-            .accept(connected)
+            .accept(DatagramLink::Routed(datagrams))
             .map_err(|e| TransportError::ConnectionFailed(format!("DTLS accept failed: {e}")))?;
 
         debug!("DTLS server accept complete");
@@ -285,7 +364,7 @@ impl AsyncDtlsSession {
     ///
     /// See [`DtlsStream::connect_with_timeout`] for the timeout semantics.
     /// Production code uses [`AsyncDtlsSession::connect`]; this variant exists
-    /// for loopback test clients that need a short, fail-fast handshake timeout.
+    /// for test clients that choose their own read timeout.
     ///
     /// # Errors
     ///
@@ -315,15 +394,13 @@ impl AsyncDtlsSession {
     /// Returns [`TransportError::ConnectionFailed`] if the accept fails.
     pub async fn accept(
         ssl_ctx: SslContext,
-        socket: UdpSocket,
-        received: VecDeque<Vec<u8>>,
+        datagrams: RoutedDatagrams,
     ) -> Result<Self, TransportError> {
-        let stream =
-            tokio::task::spawn_blocking(move || DtlsStream::accept(&ssl_ctx, socket, received))
-                .await
-                .map_err(|e| {
-                    TransportError::ConnectionFailed(format!("DTLS accept task panicked: {e}"))
-                })??;
+        let stream = tokio::task::spawn_blocking(move || DtlsStream::accept(&ssl_ctx, datagrams))
+            .await
+            .map_err(|e| {
+                TransportError::ConnectionFailed(format!("DTLS accept task panicked: {e}"))
+            })??;
 
         Ok(Self {
             inner: Arc::new(Mutex::new(stream)),
@@ -487,13 +564,13 @@ mod tests {
 
         // Spawn client and server handshakes concurrently on blocking threads.
         let client_handle = tokio::task::spawn_blocking(move || {
-            let connected = ConnectedUdpSocket::new(sock_a);
+            let connected = DatagramLink::Connected(ConnectedUdpSocket::new(sock_a));
             let ssl = Ssl::new(&client_ctx).unwrap();
             ssl.connect(connected).unwrap()
         });
 
         let server_handle = tokio::task::spawn_blocking(move || {
-            let connected = ConnectedUdpSocket::new(sock_b);
+            let connected = DatagramLink::Connected(ConnectedUdpSocket::new(sock_b));
             let ssl = Ssl::new(&server_ctx).unwrap();
             ssl.accept(connected).unwrap()
         });
@@ -529,11 +606,13 @@ mod tests {
         let server_ctx = build_test_server_ctx();
         let client = tokio::task::spawn_blocking(move || {
             let ssl = Ssl::new(&client_ctx).unwrap();
-            ssl.connect(ConnectedUdpSocket::new(sock_a)).unwrap()
+            ssl.connect(DatagramLink::Connected(ConnectedUdpSocket::new(sock_a)))
+                .unwrap()
         });
         let server = tokio::task::spawn_blocking(move || {
             let ssl = Ssl::new(&server_ctx).unwrap();
-            ssl.accept(ConnectedUdpSocket::new(sock_b)).unwrap()
+            ssl.accept(DatagramLink::Connected(ConnectedUdpSocket::new(sock_b)))
+                .unwrap()
         });
         let (client, server) = tokio::join!(client, server);
         let client = DtlsStream {
@@ -559,6 +638,36 @@ mod tests {
         );
     }
 
+    /// A routed read returns the queued datagrams in order and fails once the listener
+    /// drops the queue's sender; a routed write reaches the peer from the shared socket.
+    #[test]
+    fn routed_datagrams_read_their_queue_and_write_to_the_peer() {
+        let shared = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (route, incoming) = std::sync::mpsc::sync_channel(4);
+        let mut routed =
+            RoutedDatagrams::new(Arc::clone(&shared), peer.local_addr().unwrap(), incoming);
+
+        route.try_send(b"first".to_vec()).unwrap();
+        route.try_send(b"second".to_vec()).unwrap();
+        let mut buf = [0u8; 16];
+        let n = routed.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"first");
+        let n = routed.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"second");
+
+        routed.write_all(b"reply").unwrap();
+        let (n, from) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"reply");
+        assert_eq!(from, shared.local_addr().unwrap());
+
+        drop(route);
+        let error = routed.read(&mut buf).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
     #[tokio::test]
     async fn async_dtls_session_roundtrip() {
         let (sock_e, sock_f) = connected_socket_pair();
@@ -567,12 +676,12 @@ mod tests {
         let sc = build_test_server_ctx();
 
         let client_h = tokio::task::spawn_blocking(move || {
-            let connected = ConnectedUdpSocket::new(sock_e);
+            let connected = DatagramLink::Connected(ConnectedUdpSocket::new(sock_e));
             let ssl = Ssl::new(&cc).unwrap();
             ssl.connect(connected).unwrap()
         });
         let server_h = tokio::task::spawn_blocking(move || {
-            let connected = ConnectedUdpSocket::new(sock_f);
+            let connected = DatagramLink::Connected(ConnectedUdpSocket::new(sock_f));
             let ssl = Ssl::new(&sc).unwrap();
             ssl.accept(connected).unwrap()
         });

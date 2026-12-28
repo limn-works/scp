@@ -7,26 +7,30 @@
 //!
 //! # DTLS Session Management
 //!
-//! The listener tracks concurrent DTLS sessions by remote `SocketAddr`. Each
-//! session holds an OpenSSL DTLS stream for encrypted communication. When a
-//! new client's initial datagram arrives on the main socket, the listener
-//! creates a new connected UDP socket for that client and performs the DTLS
-//! accept handshake. All subsequent datagrams from that client are routed
-//! through the per-client DTLS session.
+//! The listener reads every datagram from its one socket and routes it by source
+//! address: each client's datagrams go to a bounded queue that the client's DTLS
+//! handshake, and then its session, reads. The kernel never chooses which socket
+//! gets a client's datagram, so no datagram of one client reaches another's
+//! handshake. Each handshake runs in its own task, so a client whose handshake
+//! stalls delays no other client.
+//!
+//! The listener discards a datagram only for a reason [`DiscardReason`] names, and
+//! keeps the latest [`MAX_DISCARD_RECORDS`] discards in a [`DiscardLog`].
 //!
 //! # Graceful Shutdown
 //!
 //! The listener respects a [`CancellationToken`] for cooperative shutdown.
-//! When cancelled, the accept loop exits and all active sessions are allowed
-//! to drain naturally.
+//! When cancelled, the receive loop exits and stops routing datagrams: each
+//! handshake and session reads the datagrams already queued for it and ends.
 //!
 //! See ADR-037 in `.docs/adrs/phase-2.md` for the transport binding design.
 //! See SCP-262 in `.docs/prds/transport-expansion.json` for the story.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use openssl::ssl::{SslContext, SslMethod};
@@ -36,7 +40,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use super::dtls::AsyncDtlsSession;
+use super::dtls::{AsyncDtlsSession, RoutedDatagrams};
 use crate::native::public_records;
 use crate::native::server::RelayConfig;
 use crate::native::storage::BlobStorage;
@@ -121,6 +125,201 @@ struct DtlsSession {
     /// without keeping the session map's `RwLock` held during blocking
     /// DTLS operations.
     dtls: Arc<AsyncDtlsSession>,
+
+    /// The id of the route that feeds this session, which tells this session apart
+    /// from a later one of the same address.
+    route_id: u64,
+}
+
+/// The established sessions, by client address.
+type Sessions = Arc<RwLock<HashMap<SocketAddr, DtlsSession>>>;
+
+// ---------------------------------------------------------------------------
+// Discard records
+// ---------------------------------------------------------------------------
+
+/// The most discards a [`DiscardLog`] keeps; a new one replaces the oldest.
+pub const MAX_DISCARD_RECORDS: usize = 256;
+
+/// Why the listener discarded a datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardReason {
+    /// The first datagram of a source without a session exceeded the source IP's
+    /// rate limit, which every transport shares.
+    RateLimited,
+    /// The first datagram of a source without a session was not a DTLS handshake
+    /// record, such as the `close_notify` of a session the listener already removed.
+    NotHandshake,
+    /// The listener already held `max_sessions` sessions and handshakes.
+    SessionLimit,
+    /// The source IP already held `max_sessions_per_ip` connections.
+    PerIpLimit,
+    /// The source's handshake or session already had [`ROUTE_QUEUE_DATAGRAMS`]
+    /// datagrams waiting to be read.
+    QueueFull,
+    /// The source's DTLS handshake failed; the datagrams it had read are gone.
+    HandshakeFailed,
+}
+
+/// One datagram the listener discarded. It holds no datagram content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discarded {
+    /// The datagram's source address.
+    pub from: SocketAddr,
+    /// Why the listener discarded it.
+    pub reason: DiscardReason,
+    /// The datagram's length in bytes; 0 for [`DiscardReason::HandshakeFailed`].
+    pub len: usize,
+    /// Whether the source had an established session at the time.
+    pub had_session: bool,
+}
+
+/// The latest [`MAX_DISCARD_RECORDS`] datagrams a listener discarded, oldest first.
+///
+/// Clones share one log.
+#[derive(Debug, Clone, Default)]
+pub struct DiscardLog {
+    inner: Arc<Mutex<DiscardRing>>,
+}
+
+#[derive(Debug, Default)]
+struct DiscardRing {
+    records: VecDeque<Discarded>,
+    /// Records a newer one replaced.
+    overwritten: u64,
+}
+
+impl DiscardLog {
+    fn ring(&self) -> MutexGuard<'_, DiscardRing> {
+        // A panic while the lock was held leaves whole records behind, so the log
+        // stays readable.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records `discarded`, replacing the oldest record when the log is full.
+    fn record(&self, discarded: Discarded) {
+        debug!(
+            remote = %discarded.from,
+            reason = ?discarded.reason,
+            len = discarded.len,
+            had_session = discarded.had_session,
+            "UDP/DTLS listener discarded a datagram"
+        );
+        let mut ring = self.ring();
+        if ring.records.len() == MAX_DISCARD_RECORDS {
+            ring.records.pop_front();
+            ring.overwritten += 1;
+        }
+        ring.records.push_back(discarded);
+    }
+
+    /// Every record the log holds, oldest first.
+    #[must_use]
+    pub fn records(&self) -> Vec<Discarded> {
+        self.ring().records.iter().cloned().collect()
+    }
+
+    /// The records of datagrams from `from`, oldest first.
+    #[must_use]
+    pub fn records_from(&self, from: SocketAddr) -> Vec<Discarded> {
+        self.ring()
+            .records
+            .iter()
+            .filter(|record| record.from == from)
+            .cloned()
+            .collect()
+    }
+
+    /// How many records newer ones replaced.
+    #[must_use]
+    pub fn overwritten(&self) -> u64 {
+        self.ring().overwritten
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Routing by source address
+// ---------------------------------------------------------------------------
+
+/// The most datagrams one client's queue holds before its handshake or session
+/// reads them. A `ClientHello` of OpenSSL 4.1 arrives in about seven.
+pub const ROUTE_QUEUE_DATAGRAMS: usize = 32;
+
+/// The queue of one client's datagrams, which its handshake and then its session read.
+struct Route {
+    /// Tells this route apart from a later one of the same address.
+    id: u64,
+    datagrams: SyncSender<Vec<u8>>,
+}
+
+/// The routes of the clients that have a handshake or a session, by address.
+type Routes = Arc<Mutex<HashMap<SocketAddr, Route>>>;
+
+fn lock_routes(
+    routes: &Mutex<HashMap<SocketAddr, Route>>,
+) -> MutexGuard<'_, HashMap<SocketAddr, Route>> {
+    // Every critical section leaves the map whole, so a poisoned lock still holds a
+    // consistent map.
+    routes.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where [`route_datagram`] put a datagram.
+#[derive(Debug, PartialEq, Eq)]
+enum Routed {
+    /// On its client's queue.
+    Queued,
+    /// Nowhere: its client's queue was full.
+    QueueFull { len: usize },
+    /// Back to the caller: its source has no route.
+    NoRoute(Vec<u8>),
+}
+
+/// Puts `datagram` on the queue of its source `from`.
+///
+/// A route whose reader ended is removed here, so the datagram comes back as from a
+/// new client.
+fn route_datagram(
+    routes: &Mutex<HashMap<SocketAddr, Route>>,
+    from: SocketAddr,
+    datagram: Vec<u8>,
+) -> Routed {
+    let mut map = lock_routes(routes);
+    let Some(route) = map.get(&from) else {
+        return Routed::NoRoute(datagram);
+    };
+    let sent = route.datagrams.try_send(datagram);
+    if matches!(sent, Err(TrySendError::Disconnected(_))) {
+        map.remove(&from);
+    }
+    drop(map);
+    match sent {
+        Ok(()) => Routed::Queued,
+        Err(TrySendError::Full(datagram)) => Routed::QueueFull {
+            len: datagram.len(),
+        },
+        Err(TrySendError::Disconnected(datagram)) => Routed::NoRoute(datagram),
+    }
+}
+
+/// Removes the route of `addr` if it is still the route `id`.
+fn remove_route(routes: &Mutex<HashMap<SocketAddr, Route>>, addr: SocketAddr, id: u64) {
+    let mut map = lock_routes(routes);
+    if map.get(&addr).is_some_and(|route| route.id == id) {
+        map.remove(&addr);
+    }
+}
+
+/// Removes its route when the handshake or session it belongs to ends, however it ends.
+struct RouteGuard {
+    routes: Routes,
+    addr: SocketAddr,
+    id: u64,
+}
+
+impl Drop for RouteGuard {
+    fn drop(&mut self) {
+        remove_route(&self.routes, self.addr, self.id);
+    }
 }
 
 /// The relay-side UDP/DTLS listener.
@@ -178,6 +377,9 @@ pub struct UdpDtlsListener<S: BlobStorage> {
 
     /// Shared connection tracker (same instance as WebSocket/QUIC handlers).
     connection_tracker: ConnectionTracker,
+
+    /// The datagrams this listener discarded.
+    discards: DiscardLog,
 }
 
 /// Handle for gracefully shutting down the UDP/DTLS listener.
@@ -231,7 +433,15 @@ impl<S: BlobStorage + 'static> UdpDtlsListener<S> {
             ssl_ctx,
             publish_rate_limiter,
             connection_tracker,
+            discards: DiscardLog::default(),
         })
+    }
+
+    /// The log of the datagrams this listener discarded, which every later
+    /// discard extends.
+    #[must_use]
+    pub fn discard_log(&self) -> DiscardLog {
+        self.discards.clone()
     }
 
     /// Starts the UDP/DTLS listener and returns a shutdown handle and bound address.
@@ -244,14 +454,17 @@ impl<S: BlobStorage + 'static> UdpDtlsListener<S> {
     /// Returns an error string if the UDP socket cannot be bound.
     #[allow(clippy::unused_async)] // Async for API consistency with other listeners.
     pub async fn start(&self) -> Result<(UdpDtlsShutdownHandle, SocketAddr), String> {
-        // Bind with SO_REUSEPORT so per-client DTLS sockets can share the
-        // same local address. The kernel routes datagrams from connected
-        // clients to their respective connected sockets.
         let socket = create_listener_socket(self.config.bind_addr)?;
 
         let local_addr = socket
             .local_addr()
             .map_err(|e| format!("failed to get local address: {e}"))?;
+
+        // Sessions send from blocking threads, so they write through a second handle
+        // to the same socket.
+        let send_socket = socket2::SockRef::from(&socket)
+            .try_clone()
+            .map_err(|e| format!("failed to clone the listener socket: {e}"))?;
 
         info!(
             bind_addr = %local_addr,
@@ -261,137 +474,68 @@ impl<S: BlobStorage + 'static> UdpDtlsListener<S> {
         );
 
         let token = CancellationToken::new();
-        let socket = Arc::new(socket);
+        let shared = Arc::new(Shared {
+            send_socket: Arc::new(send_socket.into()),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            routes: Arc::new(Mutex::new(HashMap::new())),
+            storage: Arc::clone(&self.storage),
+            relay_config: self.relay_config.clone(),
+            listener_config: self.config.clone(),
+            rate_limiter: self.publish_rate_limiter.clone(),
+            conn_tracker: Arc::clone(&self.connection_tracker),
+            ssl_ctx: self.ssl_ctx.clone(),
+            pending_sessions: AtomicUsize::new(0),
+            next_route_id: AtomicU64::new(0),
+            discards: self.discards.clone(),
+        });
 
-        let sessions: Arc<RwLock<HashMap<SocketAddr, DtlsSession>>> =
-            Arc::new(RwLock::new(HashMap::new()));
-
-        // Spawn session cleanup task.
-        {
-            let sessions = Arc::clone(&sessions);
-            let timeout = self.config.session_timeout;
-            let interval = self.config.cleanup_interval;
-            let cleanup_conn_tracker = Arc::clone(&self.connection_tracker);
-            let cleanup_token = token.clone();
-
-            tokio::spawn(async move {
-                session_cleanup_task(
-                    sessions,
-                    cleanup_conn_tracker,
-                    timeout,
-                    interval,
-                    cleanup_token,
-                )
-                .await;
-            });
-        }
-
-        // Spawn the main datagram receive loop.
-        {
-            let socket = Arc::clone(&socket);
-            let sessions = Arc::clone(&sessions);
-            let storage = Arc::clone(&self.storage);
-            let relay_config = self.relay_config.clone();
-            let listener_config = self.config.clone();
-            let rate_limiter = self.publish_rate_limiter.clone();
-            let conn_tracker = Arc::clone(&self.connection_tracker);
-            let recv_token = token.clone();
-            let ssl_ctx = self.ssl_ctx.clone();
-
-            tokio::spawn(async move {
-                datagram_recv_loop(
-                    socket,
-                    sessions,
-                    storage,
-                    relay_config,
-                    listener_config,
-                    rate_limiter,
-                    conn_tracker,
-                    recv_token,
-                    ssl_ctx,
-                )
-                .await;
-            });
-        }
+        tokio::spawn(session_cleanup_task(Arc::clone(&shared), token.clone()));
+        tokio::spawn(datagram_recv_loop(shared, socket, token.clone()));
 
         Ok((UdpDtlsShutdownHandle { token }, local_addr))
     }
 }
 
 // ---------------------------------------------------------------------------
-// Datagram receive loop (split into receive + dispatch for clippy line count)
+// Datagram receive loop
 // ---------------------------------------------------------------------------
 
-/// Shared context passed to the dispatch function so that `datagram_recv_loop`
-/// stays under the 100-line clippy threshold.
-struct DispatchCtx<S: BlobStorage> {
-    socket: Arc<UdpSocket>,
-    sessions: Arc<RwLock<HashMap<SocketAddr, DtlsSession>>>,
+/// What the receive loop, the handshakes and the sessions share.
+struct Shared<S: BlobStorage> {
+    /// The listener's socket, through which every session sends.
+    send_socket: Arc<std::net::UdpSocket>,
+    sessions: Sessions,
+    routes: Routes,
     storage: Arc<S>,
     relay_config: RelayConfig,
     listener_config: UdpDtlsListenerConfig,
     rate_limiter: PublishRateLimiter,
     conn_tracker: ConnectionTracker,
     ssl_ctx: SslContext,
-    /// Atomic counter for sessions currently in DTLS handshake but not yet
-    /// inserted into `sessions`. Prevents TOCTOU on the global session limit:
-    /// we increment before the handshake and decrement on failure.
-    pending_sessions: Arc<AtomicUsize>,
+    /// Sessions in DTLS handshake, not yet in `sessions`. Only the receive loop
+    /// starts a handshake, so its check of the session limit and its increment of
+    /// this count cannot interleave with another start.
+    pending_sessions: AtomicUsize,
+    next_route_id: AtomicU64,
+    discards: DiscardLog,
 }
 
-/// Main datagram receive loop.
-///
-/// Receives UDP datagrams on the main socket. For new clients, the listener
-/// creates a per-client connected UDP socket and performs a DTLS accept
-/// handshake. For existing clients with established DTLS sessions, incoming
-/// datagrams are forwarded to the per-client DTLS session for decryption.
-///
-/// Since DTLS sessions use their own per-client connected sockets, the main
-/// socket only handles initial `ClientHello` messages from new clients.
-/// Established sessions receive datagrams directly on their connected sockets.
-#[allow(clippy::too_many_arguments)]
+/// Receives every datagram on the listener's socket and routes it by source address.
 async fn datagram_recv_loop<S: BlobStorage + 'static>(
-    socket: Arc<UdpSocket>,
-    sessions: Arc<RwLock<HashMap<SocketAddr, DtlsSession>>>,
-    storage: Arc<S>,
-    relay_config: RelayConfig,
-    listener_config: UdpDtlsListenerConfig,
-    rate_limiter: PublishRateLimiter,
-    conn_tracker: ConnectionTracker,
+    shared: Arc<Shared<S>>,
+    socket: UdpSocket,
     token: CancellationToken,
-    ssl_ctx: SslContext,
 ) {
-    let ctx = DispatchCtx {
-        socket,
-        sessions,
-        storage,
-        relay_config,
-        listener_config,
-        rate_limiter,
-        conn_tracker,
-        ssl_ctx,
-        pending_sessions: Arc::new(AtomicUsize::new(0)),
-    };
-
-    let mut buf = vec![0u8; ctx.listener_config.recv_buffer_size];
-    let mut backlog = Backlog::new();
+    let mut buf = vec![0u8; shared.listener_config.recv_buffer_size];
 
     loop {
-        if let Some((datagram, remote_addr)) = backlog.pop_front() {
-            if token.is_cancelled() {
-                break;
-            }
-            dispatch_datagram(&ctx, datagram, remote_addr, &mut backlog).await;
-            continue;
-        }
-
         let recv_result = tokio::select! {
             biased;
             () = token.cancelled() => {
                 info!("UDP/DTLS listener shutting down");
                 break;
             }
-            result = ctx.socket.recv_from(&mut buf) => result,
+            result = socket.recv_from(&mut buf) => result,
         };
 
         let (n, remote_addr) = match recv_result {
@@ -402,388 +546,222 @@ async fn datagram_recv_loop<S: BlobStorage + 'static>(
             }
         };
 
-        let datagram = buf[..n].to_vec();
-        dispatch_datagram(&ctx, datagram, remote_addr, &mut backlog).await;
+        dispatch_datagram(&shared, buf[..n].to_vec(), remote_addr).await;
     }
-}
 
-/// Datagrams taken off the main socket and not yet dispatched, oldest first.
-type Backlog = VecDeque<(Vec<u8>, SocketAddr)>;
-
-/// The most datagrams [`take_datagrams_of`] leaves in the backlog. Later ones stay
-/// in the kernel's receive buffer, which drops what it cannot hold.
-const MAX_BACKLOG: usize = 64;
-
-/// Reads up to `limit` datagrams already queued on a non-blocking `socket`.
-fn read_queued(socket: &std::net::UdpSocket, limit: usize, max_len: usize) -> Backlog {
-    let mut buf = vec![0u8; max_len];
-    // `WouldBlock` means the queue is empty. Any other error shows again on the
-    // socket's next read, which reports it.
-    std::iter::from_fn(|| {
-        socket
-            .recv_from(&mut buf)
-            .ok()
-            .map(|(n, from)| (buf[..n].to_vec(), from))
-    })
-    .take(limit)
-    .collect()
-}
-
-/// Takes the datagrams of `remote_addr` that already arrived, in order, and leaves
-/// those of other clients in `backlog`.
-///
-/// A `ClientHello` larger than one DTLS record arrives as several datagrams:
-/// OpenSSL 4.1 sends one of about 1.6 kB in seven. They can be on either socket:
-///
-/// - `main`, the listener's socket, has those that arrived before `client` was
-///   connected.
-/// - `client`, the client's own socket, shares the listener's address without a
-///   remote address between its `bind` and its `connect`. In that time the kernel
-///   gives it datagrams of any client, and `connect` keeps them queued.
-///
-/// `main` is read without tokio, whose `try_recv_from` reports an empty queue until
-/// the runtime has seen the arrival.
-fn take_datagrams_of(
-    main: &std::net::UdpSocket,
-    client: &std::net::UdpSocket,
-    remote_addr: SocketAddr,
-    backlog: &mut Backlog,
-    max_len: usize,
-) -> std::io::Result<VecDeque<Vec<u8>>> {
-    client.set_nonblocking(true)?;
-    let room = MAX_BACKLOG.saturating_sub(backlog.len());
-    let on_client = read_queued(client, room, max_len);
-    client.set_nonblocking(false)?;
-    backlog.extend(read_queued(main, room - on_client.len(), max_len));
-    backlog.extend(on_client);
-    let (own, others): (Backlog, Backlog) = std::mem::take(backlog)
-        .into_iter()
-        .partition(|(_, from)| *from == remote_addr);
-    *backlog = others;
-    Ok(own.into_iter().map(|(datagram, _)| datagram).collect())
-}
-
-/// Creates the socket of the new client at `remote_addr` on the listener's address,
-/// through `SO_REUSEPORT`, and takes the client's datagrams that already arrived. The
-/// kernel routes the client's later datagrams to this socket.
-fn open_client_socket<S: BlobStorage + 'static>(
-    ctx: &DispatchCtx<S>,
-    remote_addr: SocketAddr,
-    backlog: &mut Backlog,
-) -> Result<(std::net::UdpSocket, VecDeque<Vec<u8>>), String> {
-    let local_addr = ctx
-        .socket
-        .local_addr()
-        .map_err(|e| format!("failed to get listener local address: {e}"))?;
-    let client = create_reuse_port_socket(local_addr, remote_addr)?;
-    let main = socket2::SockRef::from(ctx.socket.as_ref())
-        .try_clone()
-        .map_err(|e| format!("failed to clone the listener socket: {e}"))?;
-    let max_len = ctx.listener_config.recv_buffer_size;
-    let received = take_datagrams_of(&main.into(), &client, remote_addr, backlog, max_len)
-        .map_err(|e| format!("failed to read the client's queued datagrams: {e}"))?;
-    Ok((client, received))
+    // Dropping every route's sender ends each handshake and session once it has
+    // read the datagrams already queued for it.
+    lock_routes(&shared.routes).clear();
 }
 
 /// The content type of a DTLS handshake record (RFC 5246 §6.2.1), the first byte of
 /// a record and sent in the clear.
 const DTLS_CONTENT_TYPE_HANDSHAKE: u8 = 22;
 
-/// Processes a single received datagram: rate-limiting, DTLS session
-/// management, decryption, deserialization, validation, and handler dispatch.
+/// Routes one datagram to its client's handshake or session, or starts a handshake
+/// for a new client, or records why it discards the datagram.
 async fn dispatch_datagram<S: BlobStorage + 'static>(
-    ctx: &DispatchCtx<S>,
+    shared: &Arc<Shared<S>>,
     datagram: Vec<u8>,
     remote_addr: SocketAddr,
-    backlog: &mut Backlog,
 ) {
-    // Rate-limit per IP (shared across all transports).
-    if !ctx.rate_limiter.check(remote_addr.ip()).await {
-        debug!(remote = %remote_addr, "UDP rate limit exceeded, dropping datagram");
+    let datagram = match route_datagram(&shared.routes, remote_addr, datagram) {
+        Routed::Queued => return,
+        Routed::QueueFull { len } => {
+            let had_session = shared.sessions.read().await.contains_key(&remote_addr);
+            shared.discards.record(Discarded {
+                from: remote_addr,
+                reason: DiscardReason::QueueFull,
+                len,
+                had_session,
+            });
+            return;
+        }
+        Routed::NoRoute(datagram) => datagram,
+    };
+    let discard = |reason| Discarded {
+        from: remote_addr,
+        reason,
+        len: datagram.len(),
+        had_session: false,
+    };
+
+    // Rate-limit a new client per IP (shared across all transports). A routed
+    // client's messages are rate-limited in its session loop.
+    if !shared.rate_limiter.check(remote_addr.ip()).await {
+        shared.discards.record(discard(DiscardReason::RateLimited));
+        return;
+    }
+    // A new client's first record is a handshake record. Anything else is left over
+    // from a session this listener already removed, such as the client's
+    // `close_notify`.
+    if datagram.first() != Some(&DTLS_CONTENT_TYPE_HANDSHAKE) {
+        shared.discards.record(discard(DiscardReason::NotHandshake));
+        return;
+    }
+    if let Err(reason) = reserve_session(shared, remote_addr).await {
+        shared.discards.record(discard(reason));
         return;
     }
 
-    // Check if we have an existing DTLS session for this client.
-    let has_session = ctx.sessions.read().await.contains_key(&remote_addr);
-
-    if !has_session {
-        // A new client's first record is a handshake record. Anything else is left
-        // over from a session this listener already removed, such as the client's
-        // `close_notify`, and `handle_new_client` would hold this receive loop until
-        // the handshake's 10 s read timeout waiting for a `ClientHello`.
-        if datagram.first() != Some(&DTLS_CONTENT_TYPE_HANDSHAKE) {
-            debug!(remote = %remote_addr, "non-handshake datagram without a session, dropping");
-            return;
-        }
-        // New client -- attempt DTLS accept. `handle_new_client` checks the
-        // session limit and inserts the session under a single write lock,
-        // preventing TOCTOU on the limit check.
-        if !handle_new_client(ctx, datagram, remote_addr, backlog).await {
-            return;
-        }
-        // After successful DTLS accept, the session is now running its own
-        // receive loop on the per-client socket. The initial datagram was
-        // part of the DTLS handshake and has been consumed.
+    let id = shared.next_route_id.fetch_add(1, Ordering::Relaxed);
+    let (sender, incoming) = std::sync::mpsc::sync_channel(ROUTE_QUEUE_DATAGRAMS);
+    // A new queue has room for its first datagram, so this send cannot fail.
+    if let Err(TrySendError::Full(first) | TrySendError::Disconnected(first)) =
+        sender.try_send(datagram)
+    {
+        shared.discards.record(Discarded {
+            from: remote_addr,
+            reason: DiscardReason::QueueFull,
+            len: first.len(),
+            had_session: false,
+        });
+        release_session(shared, remote_addr).await;
         return;
     }
-
-    // For existing sessions: the per-client DTLS session handles its own
-    // datagrams on its connected socket. If we receive a datagram for an
-    // existing session on the main socket, it may be a retransmitted
-    // handshake message or a stale packet -- drop it.
-    debug!(
-        remote = %remote_addr,
-        "received datagram on main socket for existing DTLS session, ignoring"
+    lock_routes(&shared.routes).insert(
+        remote_addr,
+        Route {
+            id,
+            datagrams: sender,
+        },
     );
+    let guard = RouteGuard {
+        routes: Arc::clone(&shared.routes),
+        addr: remote_addr,
+        id,
+    };
+    tokio::spawn(run_client(Arc::clone(shared), remote_addr, guard, incoming));
 }
 
-/// Handles a new client connection: creates a per-client socket on the same
-/// local address (via `SO_REUSEPORT`), performs DTLS accept, and spawns a
-/// per-client receive loop.
-///
-/// # DTLS Server Socket Strategy
-///
-/// The standard DTLS server pattern for multiplexing multiple clients on a
-/// single port requires per-client sockets bound to the **same** local
-/// address as the main listener socket, using `SO_REUSEPORT`. The kernel
-/// routes datagrams from a connected client to the connected socket (which
-/// has higher routing priority than the unconnected main socket).
-///
-/// The main socket already received the start of the `ClientHello`, so the accept
-/// is given every datagram of the client that reached that socket and answers at
-/// once. Once the per-client socket is connected, the kernel routes the client's
-/// later datagrams to it.
-///
-/// Returns `true` if the DTLS session was successfully established.
-async fn handle_new_client<S: BlobStorage + 'static>(
-    ctx: &DispatchCtx<S>,
-    client_hello: Vec<u8>,
+/// Reserves a session for a new client at `remote_addr`: a pending slot under the
+/// global limit and a connection under the per-IP budget that every transport shares.
+async fn reserve_session<S: BlobStorage>(
+    shared: &Shared<S>,
     remote_addr: SocketAddr,
-    backlog: &mut Backlog,
-) -> bool {
-    // Check global session limit using atomic counter to avoid TOCTOU.
+) -> Result<(), DiscardReason> {
     // We include pending (mid-handshake) sessions in the count so that
     // concurrent handshakes cannot exceed the limit.
-    {
-        let current_sessions = ctx.sessions.read().await.len();
-        let pending = ctx.pending_sessions.load(Ordering::Acquire);
-        if current_sessions + pending >= ctx.listener_config.max_sessions {
-            warn!(
-                remote = %remote_addr,
-                active_sessions = current_sessions,
-                pending_sessions = pending,
-                max = ctx.listener_config.max_sessions,
-                "max DTLS sessions reached, rejecting new client"
-            );
-            // Silent drop: do not send plaintext error responses before DTLS
-            // is established. Responding in cleartext leaks protocol identity
-            // and internal state to unauthenticated peers (SEC-002).
-            return false;
-        }
+    let current_sessions = shared.sessions.read().await.len();
+    let pending = shared.pending_sessions.load(Ordering::Acquire);
+    if current_sessions + pending >= shared.listener_config.max_sessions {
+        warn!(
+            remote = %remote_addr,
+            active_sessions = current_sessions,
+            pending_sessions = pending,
+            max = shared.listener_config.max_sessions,
+            "max DTLS sessions reached, rejecting new client"
+        );
+        // Silent drop: do not send plaintext error responses before DTLS
+        // is established. Responding in cleartext leaks protocol identity
+        // and internal state to unauthenticated peers (SEC-002).
+        return Err(DiscardReason::SessionLimit);
     }
-    // Reserve a slot before the DTLS handshake. Decrement on failure.
-    ctx.pending_sessions.fetch_add(1, Ordering::AcqRel);
+    shared.pending_sessions.fetch_add(1, Ordering::AcqRel);
 
-    // Check per-IP connection budget (shared across WS/QUIC/UDP).
     // Uses atomic check+increment under a single write lock (no TOCTOU).
     if let Err(e) = rate_limit::register_connection(
-        &ctx.conn_tracker,
+        &shared.conn_tracker,
         remote_addr.ip(),
-        ctx.listener_config.max_sessions_per_ip,
+        shared.listener_config.max_sessions_per_ip,
         None,
     )
     .await
     {
-        ctx.pending_sessions.fetch_sub(1, Ordering::AcqRel);
+        shared.pending_sessions.fetch_sub(1, Ordering::AcqRel);
         warn!(
             remote = %remote_addr,
             current = e.current,
             max = e.max,
             "per-IP connection limit exceeded, rejecting new client"
         );
-        // Silent drop: do not send plaintext error responses before DTLS
-        // is established (SEC-002).
-        return false;
+        // Silent drop (SEC-002).
+        return Err(DiscardReason::PerIpLimit);
     }
+    Ok(())
+}
 
-    let (client_socket, mut received) = match open_client_socket(ctx, remote_addr, backlog) {
-        Ok(opened) => opened,
-        Err(e) => {
-            warn!(remote = %remote_addr, error = %e, "failed to open per-client socket");
-            ctx.pending_sessions.fetch_sub(1, Ordering::AcqRel);
-            rate_limit::unregister_connection(&ctx.conn_tracker, remote_addr.ip()).await;
-            return false;
-        }
-    };
-    received.push_front(client_hello);
+/// Releases what [`reserve_session`] reserved for a handshake that ended without a
+/// session.
+async fn release_session<S: BlobStorage>(shared: &Shared<S>, remote_addr: SocketAddr) {
+    shared.pending_sessions.fetch_sub(1, Ordering::AcqRel);
+    rate_limit::unregister_connection(&shared.conn_tracker, remote_addr.ip()).await;
+}
 
-    let ssl_ctx = ctx.ssl_ctx.clone();
-
-    // Perform DTLS accept on the per-client socket (blocking).
-    let dtls = match AsyncDtlsSession::accept(ssl_ctx, client_socket, received).await {
-        Ok(session) => session,
+/// Runs one client's DTLS handshake over the datagrams routed to it, then its
+/// session. `guard` removes the client's route when either ends.
+async fn run_client<S: BlobStorage + 'static>(
+    shared: Arc<Shared<S>>,
+    remote_addr: SocketAddr,
+    guard: RouteGuard,
+    incoming: Receiver<Vec<u8>>,
+) {
+    let datagrams = RoutedDatagrams::new(Arc::clone(&shared.send_socket), remote_addr, incoming);
+    let dtls = match AsyncDtlsSession::accept(shared.ssl_ctx.clone(), datagrams).await {
+        Ok(session) => Arc::new(session),
         Err(e) => {
             debug!(remote = %remote_addr, error = %e, "DTLS accept failed for new client");
-            // Release the pending slot and per-IP registration on failure.
-            ctx.pending_sessions.fetch_sub(1, Ordering::AcqRel);
-            rate_limit::unregister_connection(&ctx.conn_tracker, remote_addr.ip()).await;
-            return false;
+            shared.discards.record(Discarded {
+                from: remote_addr,
+                reason: DiscardReason::HandshakeFailed,
+                len: 0,
+                had_session: false,
+            });
+            release_session(&shared, remote_addr).await;
+            return;
         }
     };
 
     debug!(remote = %remote_addr, "DTLS session accepted");
 
-    // Store the session and spawn the recv loop.
-    let session = DtlsSession {
-        last_activity: Instant::now(),
-        dtls: Arc::new(dtls),
-    };
-
-    ctx.sessions.write().await.insert(remote_addr, session);
+    let replaced = shared.sessions.write().await.insert(
+        remote_addr,
+        DtlsSession {
+            last_activity: Instant::now(),
+            dtls: Arc::clone(&dtls),
+            route_id: guard.id,
+        },
+    );
     // Handshake succeeded — release the pending slot (session is now tracked).
-    ctx.pending_sessions.fetch_sub(1, Ordering::AcqRel);
+    shared.pending_sessions.fetch_sub(1, Ordering::AcqRel);
+    if replaced.is_some() {
+        // The replaced session's loop finds its entry gone and leaves the
+        // connection count alone, so its connection is released here.
+        rate_limit::unregister_connection(&shared.conn_tracker, remote_addr.ip()).await;
+    }
 
-    // Spawn a per-client receive loop that reads from the DTLS session.
-    let sessions = Arc::clone(&ctx.sessions);
-    let storage = Arc::clone(&ctx.storage);
-    let relay_config = ctx.relay_config.clone();
-    let rate_limiter = ctx.rate_limiter.clone();
-    let conn_tracker = Arc::clone(&ctx.conn_tracker);
-    tokio::spawn(async move {
-        per_client_recv_loop(
-            remote_addr,
-            sessions,
-            storage,
-            relay_config,
-            rate_limiter,
-            conn_tracker,
-        )
-        .await;
-    });
-
-    true
+    per_client_recv_loop(&shared, remote_addr, guard.id, &dtls).await;
+    drop(guard);
 }
 
-/// Sets `SO_REUSEPORT` on a socket (Unix only; no-op on Windows).
-///
-/// `SO_REUSEPORT` allows multiple sockets to bind to the same address:port.
-/// The kernel routes datagrams to connected sockets when available (more
-/// specific match), enabling per-client DTLS multiplexing.
-fn set_reuse_port(socket: &socket2::Socket) -> Result<(), std::io::Error> {
-    #[cfg(not(windows))]
-    {
-        socket.set_reuse_port(true)?;
-    }
-    #[cfg(windows)]
-    {
-        let _ = socket;
-    }
-    Ok(())
-}
-
-/// Creates the main listener `tokio::net::UdpSocket` with `SO_REUSEPORT`.
-///
-/// `SO_REUSEPORT` is required so that per-client DTLS sockets can be bound
-/// to the same local address. Without it, the per-client bind would fail
-/// with `EADDRINUSE`.
+/// Opens the listener's socket. It takes no `SO_REUSEPORT`, so no other socket
+/// shares its address and every datagram to the address reaches this one.
 fn create_listener_socket(bind_addr: SocketAddr) -> Result<UdpSocket, String> {
-    use socket2::{Domain, Protocol, Socket, Type};
-
-    let domain = if bind_addr.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-
-    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
-        .map_err(|e| format!("failed to create listener socket: {e}"))?;
-
-    socket
-        .set_reuse_address(true)
-        .map_err(|e| format!("failed to set SO_REUSEADDR on listener: {e}"))?;
-
-    set_reuse_port(&socket).map_err(|e| format!("failed to set SO_REUSEPORT on listener: {e}"))?;
+    let socket = std::net::UdpSocket::bind(bind_addr)
+        .map_err(|e| format!("failed to bind listener socket to {bind_addr}: {e}"))?;
 
     socket
         .set_nonblocking(true)
         .map_err(|e| format!("failed to set non-blocking on listener: {e}"))?;
 
-    socket
-        .bind(&bind_addr.into())
-        .map_err(|e| format!("failed to bind listener socket to {bind_addr}: {e}"))?;
-
-    let std_socket: std::net::UdpSocket = socket.into();
-    UdpSocket::from_std(std_socket)
-        .map_err(|e| format!("failed to convert to tokio UdpSocket: {e}"))
-}
-
-/// Creates a `std::net::UdpSocket` bound to the same local address as the
-/// listener (via `SO_REUSEPORT`) and connected to the given remote address.
-///
-/// The kernel routes datagrams from the connected remote to this socket
-/// instead of the main listener socket, enabling per-client DTLS sessions
-/// on a shared port.
-fn create_reuse_port_socket(
-    local_addr: SocketAddr,
-    remote_addr: SocketAddr,
-) -> Result<std::net::UdpSocket, String> {
-    use socket2::{Domain, Protocol, Socket, Type};
-
-    let domain = if local_addr.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-
-    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
-        .map_err(|e| format!("failed to create socket: {e}"))?;
-
-    socket
-        .set_reuse_address(true)
-        .map_err(|e| format!("failed to set SO_REUSEADDR: {e}"))?;
-
-    // SO_REUSEPORT is required on macOS/Linux to bind multiple sockets to
-    // the same address. The kernel routes packets from connected clients to
-    // their respective connected sockets.
-    set_reuse_port(&socket).map_err(|e| format!("failed to set SO_REUSEPORT: {e}"))?;
-
-    socket
-        .bind(&local_addr.into())
-        .map_err(|e| format!("failed to bind per-client socket to {local_addr}: {e}"))?;
-
-    socket
-        .connect(&remote_addr.into())
-        .map_err(|e| format!("failed to connect per-client socket to {remote_addr}: {e}"))?;
-
-    Ok(socket.into())
+    UdpSocket::from_std(socket).map_err(|e| format!("failed to convert to tokio UdpSocket: {e}"))
 }
 
 /// Per-client receive loop: reads DTLS-decrypted datagrams from the client's
 /// DTLS session and dispatches operations.
 ///
-/// The DTLS session `Arc` is extracted from the session map under a brief read
-/// lock, then the lock is dropped before the blocking `recv()` call. This
-/// prevents read-lock starvation of write operations (session insert, cleanup).
-#[allow(clippy::too_many_arguments)]
+/// The loop holds `dtls` itself, so no session map lock is held during the
+/// blocking `recv()` call.
 async fn per_client_recv_loop<S: BlobStorage + 'static>(
+    shared: &Shared<S>,
     remote_addr: SocketAddr,
-    sessions: Arc<RwLock<HashMap<SocketAddr, DtlsSession>>>,
-    storage: Arc<S>,
-    relay_config: RelayConfig,
-    rate_limiter: PublishRateLimiter,
-    conn_tracker: ConnectionTracker,
+    route_id: u64,
+    dtls: &AsyncDtlsSession,
 ) {
-    // Extract the DTLS session Arc once — it remains valid for the session's
-    // lifetime. The session map read lock is released immediately.
-    let session_map = sessions.read().await;
-    let Some(session) = session_map.get(&remote_addr) else {
-        drop(session_map);
-        debug!(remote = %remote_addr, "DTLS session removed before recv loop started");
-        rate_limit::unregister_connection(&conn_tracker, remote_addr.ip()).await;
-        return;
-    };
-    let dtls = Arc::clone(&session.dtls);
-    drop(session_map);
+    let sessions = &shared.sessions;
+    let storage = &shared.storage;
+    let relay_config = &shared.relay_config;
+    let rate_limiter = &shared.rate_limiter;
 
     loop {
         // Read a decrypted datagram. No session map lock is held during this
@@ -794,8 +772,18 @@ async fn per_client_recv_loop<S: BlobStorage + 'static>(
             Ok(data) => data,
             Err(e) => {
                 debug!(remote = %remote_addr, error = %e, "DTLS recv failed, closing session");
-                sessions.write().await.remove(&remote_addr);
-                rate_limit::unregister_connection(&conn_tracker, remote_addr.ip()).await;
+                let mut session_map = sessions.write().await;
+                // A session the cleanup task evicted, or a later session of the same
+                // address, is not this loop's to remove; the evicting task released
+                // the evicted session's connection.
+                if session_map
+                    .get(&remote_addr)
+                    .is_some_and(|session| session.route_id == route_id)
+                {
+                    session_map.remove(&remote_addr);
+                    drop(session_map);
+                    rate_limit::unregister_connection(&shared.conn_tracker, remote_addr.ip()).await;
+                }
                 break;
             }
         };
@@ -810,8 +798,8 @@ async fn per_client_recv_loop<S: BlobStorage + 'static>(
 
         // Rate-limit publishes per IP (shared across all transports).
         // Applied here in addition to `dispatch_datagram` (which only covers
-        // the initial datagram on the main socket) so that established
-        // sessions are also rate-limited.
+        // a new client's first datagram) so that established sessions are
+        // also rate-limited.
         if !rate_limiter.check(remote_addr.ip()).await {
             debug!(remote = %remote_addr, "UDP per-client rate limit exceeded, dropping datagram");
             continue;
@@ -825,7 +813,7 @@ async fn per_client_recv_loop<S: BlobStorage + 'static>(
             Err(e) => {
                 debug!(remote = %remote_addr, "failed to deserialize UDP datagram");
                 let err = public_records::decode_refusal(&e);
-                send_dtls_response(&sessions, &remote_addr, &err).await;
+                send_dtls_response(sessions, &remote_addr, &err).await;
                 continue;
             }
         };
@@ -838,18 +826,18 @@ async fn per_client_recv_loop<S: BlobStorage + 'static>(
                 code: e.code(),
                 msg: "request validation failed".to_owned(),
             };
-            send_dtls_response(&sessions, &remote_addr, &err).await;
+            send_dtls_response(sessions, &remote_addr, &err).await;
             continue;
         }
 
         // Dispatch to the appropriate handler.
         dispatch_client_message(
-            &sessions,
-            &storage,
-            &relay_config,
+            sessions,
+            storage,
+            relay_config,
             client_msg,
             remote_addr,
-            &rate_limiter,
+            rate_limiter,
         )
         .await;
     }
@@ -1196,16 +1184,12 @@ fn extract_ref_id(msg: &ClientMessage) -> Option<String> {
 
 /// Background task that periodically evicts inactive DTLS sessions.
 ///
-/// When sessions are evicted, their per-IP connection count is decremented
-/// in the shared `ConnectionTracker` to free the cross-transport budget.
-async fn session_cleanup_task(
-    sessions: Arc<RwLock<HashMap<SocketAddr, DtlsSession>>>,
-    conn_tracker: ConnectionTracker,
-    timeout: Duration,
-    interval: Duration,
-    token: CancellationToken,
-) {
-    let mut ticker = tokio::time::interval(interval);
+/// An evicted session's route is removed, which ends its loop, and its per-IP
+/// connection count is decremented in the shared `ConnectionTracker` to free the
+/// cross-transport budget.
+async fn session_cleanup_task<S: BlobStorage>(shared: Arc<Shared<S>>, token: CancellationToken) {
+    let timeout = shared.listener_config.session_timeout;
+    let mut ticker = tokio::time::interval(shared.listener_config.cleanup_interval);
 
     loop {
         tokio::select! {
@@ -1216,41 +1200,41 @@ async fn session_cleanup_task(
 
         let now = Instant::now();
 
-        // Evict idle DTLS sessions and collect their IPs for connection
-        // tracker cleanup. The sessions write lock is dropped before
-        // acquiring the connection tracker lock to prevent deadlock.
-        let evicted_ips: Vec<std::net::IpAddr> = {
-            let mut session_map = sessions.write().await;
+        // Evict idle DTLS sessions and collect them for route and connection
+        // tracker cleanup. The sessions write lock is dropped before acquiring
+        // the connection tracker lock to prevent deadlock.
+        let evicted: Vec<(SocketAddr, u64)> = {
+            let mut session_map = shared.sessions.write().await;
             let before = session_map.len();
-            let mut ips = Vec::new();
+            let mut evicted = Vec::new();
 
             session_map.retain(|addr, session| {
                 let elapsed = now.duration_since(session.last_activity);
                 if elapsed > timeout {
                     debug!(remote = %addr, idle_secs = elapsed.as_secs(), "evicting idle DTLS session");
-                    ips.push(addr.ip());
+                    evicted.push((*addr, session.route_id));
                     false
                 } else {
                     true
                 }
             });
 
-            let evicted = before - session_map.len();
-            if evicted > 0 {
+            let count = before - session_map.len();
+            if count > 0 {
                 debug!(
-                    evicted,
+                    evicted = count,
                     remaining = session_map.len(),
                     "session cleanup complete"
                 );
             }
 
-            ips
+            evicted
         };
         // Sessions write lock dropped.
 
-        // Unregister evicted sessions from the shared connection tracker.
-        for ip in evicted_ips {
-            rate_limit::unregister_connection(&conn_tracker, ip).await;
+        for (addr, route_id) in evicted {
+            remove_route(&shared.routes, addr, route_id);
+            rate_limit::unregister_connection(&shared.conn_tracker, addr.ip()).await;
         }
     }
 }
@@ -1325,10 +1309,30 @@ mod tests {
     use crate::native::storage::InMemoryBlobStorage;
     use crate::udp::dtls::AsyncDtlsSession;
     use openssl::ssl::{SslMethod, SslVerifyMode};
+    use tokio::sync::{Notify, oneshot};
+
+    /// A started listener and what its tests read.
+    struct TestListener {
+        handle: UdpDtlsShutdownHandle,
+        addr: SocketAddr,
+        storage: Arc<InMemoryBlobStorage>,
+        discards: DiscardLog,
+    }
+
+    impl TestListener {
+        /// Connects a client with the production cipher settings; see [`connect_through`].
+        async fn connect(&self) -> TestClient {
+            connect_through(
+                self,
+                build_test_client_ctx(),
+                Proxy::start(self.addr, Mode::Forward),
+            )
+            .await
+        }
+    }
 
     /// Helper: create a test listener and return the bound address and shutdown handle.
-    async fn start_test_listener() -> (UdpDtlsShutdownHandle, SocketAddr, Arc<InMemoryBlobStorage>)
-    {
+    async fn start_test_listener() -> TestListener {
         start_test_listener_with_relay_config(RelayConfig::defaults(
             crate::relay::push_gate::test_relay_url(),
         ))
@@ -1336,9 +1340,7 @@ mod tests {
     }
 
     /// Helper: create a test listener with a custom `RelayConfig`.
-    async fn start_test_listener_with_relay_config(
-        relay_config: RelayConfig,
-    ) -> (UdpDtlsShutdownHandle, SocketAddr, Arc<InMemoryBlobStorage>) {
+    async fn start_test_listener_with_relay_config(relay_config: RelayConfig) -> TestListener {
         let storage = Arc::new(InMemoryBlobStorage::new());
         let listener_config = UdpDtlsListenerConfig {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -1357,7 +1359,12 @@ mod tests {
         )
         .unwrap();
         let (handle, addr) = listener.start().await.unwrap();
-        (handle, addr, storage)
+        TestListener {
+            handle,
+            addr,
+            storage,
+            discards: listener.discard_log(),
+        }
     }
 
     /// Helper: build a client DTLS context (no certificate verification).
@@ -1375,75 +1382,301 @@ mod tests {
         builder.build()
     }
 
-    /// Per-attempt DTLS handshake read timeout for the test client.
-    ///
-    /// Production clients use [`AsyncDtlsSession::connect`] with a 10 s read
-    /// timeout (`DTLS_RECV_TIMEOUT`) — generous for high-latency constrained
-    /// links. Loopback tests are the opposite regime and need a shorter,
-    /// fail-fast timeout, but it cannot be made arbitrarily short.
-    ///
-    /// The listener answers the first `ClientHello`, so a handshake whose
-    /// datagrams all reach the right socket takes milliseconds. A misrouted one
-    /// waits out this timeout, and `OpenSSL` then sends its flight again. The
-    /// timeout MUST exceed OpenSSL's ~1 s DTLS1.2 initial retransmission
-    /// interval: below that the `recv` times out before a retransmission is due
-    /// and `OpenSSL` aborts the handshake with "a nonblocking read call would
-    /// have blocked".
-    const TEST_DTLS_RECV_TIMEOUT: Duration = Duration::from_millis(1500);
+    /// A client context whose `ClientHello` OpenSSL splits across several datagrams:
+    /// it splits one larger than 256 bytes, and the ALPN list makes it about 1.2 kB.
+    fn build_split_hello_client_ctx() -> SslContext {
+        let mut builder = SslContext::builder(SslMethod::dtls()).unwrap();
+        builder.set_verify(SslVerifyMode::NONE);
+        builder
+            .set_alpn_protos(&[&[200], [b'a'; 200].as_slice()].concat().repeat(6))
+            .unwrap();
+        builder.build()
+    }
 
-    /// Hard ceiling on a single handshake attempt.
+    /// The read timeout of a test client.
     ///
-    /// `TEST_DTLS_RECV_TIMEOUT` bounds an individual blocking `recv`, but a
-    /// misrouted handshake may chain several reads via OpenSSL's DTLS
-    /// retransmission timer. This wall-clock ceiling (comfortably above the
-    /// `TEST_DTLS_RECV_TIMEOUT` floor) lets the retry loop abandon a stuck
-    /// attempt and move on. The orphaned `spawn_blocking` thread cannot be
-    /// cancelled and finishes on its own read timeout; we simply stop awaiting
-    /// it.
-    const TEST_DTLS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+    /// A client sends its flight again only when a read times out, and the proxy
+    /// withholds a second `ClientHello` flight in any case, so this bound decides no
+    /// assertion: it only ends a test whose listener never answers. A long one lets a
+    /// loaded runner be slow without failing a test.
+    const CLIENT_READ_TIMEOUT: Duration = Duration::from_mins(1);
 
-    /// Number of handshake attempts before giving up.
-    ///
-    /// Eight attempts with capped exponential backoff tolerate repeated
-    /// reuseport misrouting under the heavy parallelism of the full CI test run
-    /// (the workspace suite plus the transport suite at high thread counts),
-    /// where the loopback routing race is far more frequent than in isolation.
-    const TEST_DTLS_MAX_ATTEMPTS: u32 = 8;
-
-    /// Helper: create a DTLS client connected to the given server address.
-    ///
-    /// Retries the full handshake to absorb kernel UDP routing races on
-    /// localhost: when many test listeners run concurrently, the `SO_REUSEPORT`
-    /// reuseport group that the listener uses for per-client DTLS multiplexing
-    /// can deliver a handshake datagram to the wrong socket. Each
-    /// attempt uses a short read timeout (`TEST_DTLS_RECV_TIMEOUT`) and a hard
-    /// wall-clock ceiling (`TEST_DTLS_ATTEMPT_TIMEOUT`) so a misrouted attempt
-    /// fails fast and is retried, rather than blocking on the production 10 s
-    /// timeout. Backoff is capped exponential to avoid hammering the listener.
-    async fn create_dtls_client(server_addr: SocketAddr) -> AsyncDtlsSession {
-        let mut last_err: Option<String> = None;
-        for attempt in 0..TEST_DTLS_MAX_ATTEMPTS {
-            let client_ctx = build_test_client_ctx();
-            let handshake = AsyncDtlsSession::connect_with_timeout(
-                client_ctx,
-                server_addr,
-                TEST_DTLS_RECV_TIMEOUT,
-            );
-            match tokio::time::timeout(TEST_DTLS_ATTEMPT_TIMEOUT, handshake).await {
-                Ok(Ok(session)) => return session,
-                Ok(Err(e)) => last_err = Some(e.to_string()),
-                Err(_) => last_err = Some("handshake attempt exceeded ceiling".to_string()),
+    /// The `ClientHello` fragments of `datagram` (RFC 6347 §4.2.2), as
+    /// `(message length, fragment offset, fragment length)`. A record is 13 header
+    /// bytes, then a handshake header of message type, length, message sequence,
+    /// fragment offset and fragment length. Only `ClientHello`s with message
+    /// sequence 0, the first, count.
+    fn client_hello_fragments(mut datagram: &[u8]) -> Vec<(usize, usize, usize)> {
+        let be = |bytes: &[u8]| bytes.iter().fold(0usize, |n, b| (n << 8) | usize::from(*b));
+        let mut fragments = Vec::new();
+        while datagram.len() >= 13 {
+            let length = be(&datagram[11..13]);
+            let Some(body) = datagram.get(13..13 + length) else {
+                break;
+            };
+            let first_epoch = datagram[3..5] == [0, 0];
+            if datagram[0] == DTLS_CONTENT_TYPE_HANDSHAKE
+                && first_epoch
+                && body.len() >= 12
+                && body[0] == 1
+                && body[4..6] == [0, 0]
+            {
+                fragments.push((be(&body[1..4]), be(&body[6..9]), be(&body[9..12])));
             }
-            if attempt + 1 < TEST_DTLS_MAX_ATTEMPTS {
-                // Capped exponential backoff: 50, 100, 200, 400, 800, 800, ...
-                let backoff = Duration::from_millis(50u64 << attempt.min(4));
-                tokio::time::sleep(backoff).await;
+            datagram = &datagram[13 + length..];
+        }
+        fragments
+    }
+
+    /// How many `ClientHello` flights `datagram` starts: its fragments at offset 0.
+    fn client_hello_starts(datagram: &[u8]) -> usize {
+        client_hello_fragments(datagram)
+            .iter()
+            .filter(|(_, offset, _)| *offset == 0)
+            .count()
+    }
+
+    /// Whether `datagrams` hold every byte of a `ClientHello`.
+    fn client_hello_complete(datagrams: &[Vec<u8>]) -> bool {
+        let mut fragments: Vec<_> = datagrams
+            .iter()
+            .flat_map(|datagram| client_hello_fragments(datagram))
+            .collect();
+        let Some(&(total, _, _)) = fragments.first() else {
+            return false;
+        };
+        fragments.sort_by_key(|(_, offset, _)| *offset);
+        let covered = fragments.iter().fold(0, |covered, (_, offset, len)| {
+            if *offset <= covered {
+                covered.max(offset + len)
+            } else {
+                covered
+            }
+        });
+        covered >= total
+    }
+
+    /// How a [`Proxy`] forwards a client's first flight.
+    enum Mode {
+        /// Forwards each datagram as it comes.
+        Forward,
+        /// Keeps the client's whole first `ClientHello` flight and hands it to the
+        /// test, which sends it through [`Proxy::send_to_listener`].
+        Capture(oneshot::Sender<Vec<Vec<u8>>>),
+        /// Forwards the first datagram and holds the rest until `release` is
+        /// notified. Until then it sends the first datagram again every second, so
+        /// the listener's handshake for this client reads a datagram before its
+        /// 10 s read timeout and keeps waiting.
+        HoldAfterFirst(Arc<Notify>),
+    }
+
+    /// What a [`Proxy`] saw of its client's handshake.
+    #[derive(Debug, Default)]
+    struct ProxyState {
+        /// The client's address, known from its first datagram.
+        client: Option<SocketAddr>,
+        /// The `ClientHello` flights the proxy forwarded before the listener's first
+        /// reply. A listener that answers a client's first flight sees exactly one.
+        hello_flights_forwarded: usize,
+        /// The client datagrams the proxy withheld because they belonged to a second
+        /// flight sent before the listener's first reply.
+        withheld: usize,
+        /// Whether the listener has sent the client anything.
+        answered: bool,
+    }
+
+    /// A forwarder between one test client and the listener.
+    ///
+    /// It never forwards a second `ClientHello` flight before the listener answers
+    /// the first, so a client completes its handshake only if the listener answered
+    /// the first flight it was given: a listener that lost one of its datagrams
+    /// leaves the client without an answer, whatever the client's own timers do.
+    struct Proxy {
+        /// The address the client connects to.
+        front_addr: SocketAddr,
+        /// The proxy's socket toward the listener, which the listener sees as the
+        /// client.
+        back: Arc<tokio::net::UdpSocket>,
+        state: Arc<Mutex<ProxyState>>,
+        tasks: [tokio::task::JoinHandle<()>; 2],
+    }
+
+    impl Drop for Proxy {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
             }
         }
-        panic!(
-            "DTLS handshake failed after {TEST_DTLS_MAX_ATTEMPTS} attempts: {}",
-            last_err.unwrap_or_else(|| "unknown error".to_string())
-        )
+    }
+
+    impl Proxy {
+        fn start(listener: SocketAddr, mode: Mode) -> Self {
+            let front = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let back = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            back.connect(listener).unwrap();
+            front.set_nonblocking(true).unwrap();
+            back.set_nonblocking(true).unwrap();
+            let front = Arc::new(tokio::net::UdpSocket::from_std(front).unwrap());
+            let back = Arc::new(tokio::net::UdpSocket::from_std(back).unwrap());
+            let state = Arc::new(Mutex::new(ProxyState::default()));
+            let up = tokio::spawn(forward_up(
+                Arc::clone(&front),
+                Arc::clone(&back),
+                Arc::clone(&state),
+                mode,
+            ));
+            let down = tokio::spawn(forward_down(
+                Arc::clone(&front),
+                Arc::clone(&back),
+                Arc::clone(&state),
+            ));
+            Self {
+                front_addr: front.local_addr().unwrap(),
+                back,
+                state,
+                tasks: [up, down],
+            }
+        }
+
+        /// Sends `datagram` to the listener as this proxy's client.
+        async fn send_to_listener(&self, datagram: &[u8]) {
+            self.back.send(datagram).await.unwrap();
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, ProxyState> {
+            self.state.lock().unwrap()
+        }
+    }
+
+    /// Whether the proxy forwards `datagram` from the client, counting its
+    /// `ClientHello` flights.
+    fn admit_up(state: &Mutex<ProxyState>, from: SocketAddr, datagram: &[u8]) -> bool {
+        let mut state = state.lock().unwrap();
+        state.client = Some(from);
+        if state.answered {
+            return true;
+        }
+        let starts = client_hello_starts(datagram);
+        if state.withheld > 0 || (starts > 0 && state.hello_flights_forwarded > 0) {
+            state.withheld += 1;
+            return false;
+        }
+        state.hello_flights_forwarded += starts;
+        true
+    }
+
+    async fn forward_up(
+        front: Arc<tokio::net::UdpSocket>,
+        back: Arc<tokio::net::UdpSocket>,
+        state: Arc<Mutex<ProxyState>>,
+        mode: Mode,
+    ) {
+        let mut buf = vec![0u8; 65535];
+        match mode {
+            Mode::Forward => {}
+            Mode::Capture(flight_out) => {
+                let mut flight = Vec::new();
+                while !client_hello_complete(&flight) {
+                    let (n, from) = front.recv_from(&mut buf).await.unwrap();
+                    state.lock().unwrap().client = Some(from);
+                    flight.push(buf[..n].to_vec());
+                }
+                state.lock().unwrap().hello_flights_forwarded = 1;
+                flight_out.send(flight).unwrap();
+            }
+            Mode::HoldAfterFirst(release) => {
+                let (n, from) = front.recv_from(&mut buf).await.unwrap();
+                let first = buf[..n].to_vec();
+                if admit_up(&state, from, &first) {
+                    back.send(&first).await.unwrap();
+                }
+                let mut held = Vec::new();
+                let mut keepalive = tokio::time::interval(Duration::from_secs(1));
+                keepalive.tick().await;
+                loop {
+                    tokio::select! {
+                        () = release.notified() => break,
+                        received = front.recv_from(&mut buf) => {
+                            let (n, from) = received.unwrap();
+                            held.push((buf[..n].to_vec(), from));
+                        }
+                        _ = keepalive.tick() => back.send(&first).await.map(drop).unwrap(),
+                    }
+                }
+                for (datagram, from) in held {
+                    if admit_up(&state, from, &datagram) {
+                        back.send(&datagram).await.unwrap();
+                    }
+                }
+            }
+        }
+        loop {
+            let (n, from) = front.recv_from(&mut buf).await.unwrap();
+            if admit_up(&state, from, &buf[..n]) {
+                back.send(&buf[..n]).await.unwrap();
+            }
+        }
+    }
+
+    async fn forward_down(
+        front: Arc<tokio::net::UdpSocket>,
+        back: Arc<tokio::net::UdpSocket>,
+        state: Arc<Mutex<ProxyState>>,
+    ) {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let n = back.recv(&mut buf).await.unwrap();
+            let client = {
+                let mut state = state.lock().unwrap();
+                state.answered = true;
+                state.client
+            };
+            if let Some(client) = client {
+                front.send_to(&buf[..n], client).await.unwrap();
+            }
+        }
+    }
+
+    /// A DTLS session to the listener through its [`Proxy`].
+    struct TestClient {
+        // Declared first so it drops first: its `close_notify` goes through the proxy.
+        session: AsyncDtlsSession,
+        /// Kept so the proxy runs as long as the session.
+        _proxy: Proxy,
+    }
+
+    impl std::ops::Deref for TestClient {
+        type Target = AsyncDtlsSession;
+
+        fn deref(&self) -> &AsyncDtlsSession {
+            &self.session
+        }
+    }
+
+    /// Connects a client with `ctx` to `listener` through `proxy`, and asserts that
+    /// the listener answered the client's first `ClientHello` flight: the proxy
+    /// forwarded exactly one. On a failed handshake it prints what the listener
+    /// discarded and what the proxy saw.
+    async fn connect_through(listener: &TestListener, ctx: SslContext, proxy: Proxy) -> TestClient {
+        let connected =
+            AsyncDtlsSession::connect_with_timeout(ctx, proxy.front_addr, CLIENT_READ_TIMEOUT)
+                .await;
+        let state = format!("{:?}", *proxy.state());
+        let session = connected.unwrap_or_else(|e| {
+            panic!(
+                "the handshake failed ({e}); proxy: {state}; the listener discarded: {:?}",
+                listener.discards.records()
+            )
+        });
+        assert_eq!(
+            proxy.state().hello_flights_forwarded,
+            1,
+            "the listener must answer the first ClientHello flight; proxy: {state}"
+        );
+        TestClient {
+            session,
+            _proxy: proxy,
+        }
     }
 
     /// Helper: send a `ClientMessage` and receive the response via DTLS.
@@ -1454,22 +1687,13 @@ mod tests {
     /// Helper: send raw frame bytes and receive the response via DTLS.
     async fn send_bytes_and_recv(client: &AsyncDtlsSession, data: Vec<u8>) -> RelayMessage {
         client.send(data).await.unwrap();
-
-        let response_data = tokio::time::timeout(Duration::from_secs(5), client.recv())
-            .await
-            .expect("recv should complete within 5s")
-            .expect("recv should succeed");
-
-        rmp_serde::from_slice(&response_data).unwrap()
+        recv_msg(client).await
     }
 
-    /// Helper: receive a `RelayMessage` via DTLS.
+    /// Helper: receive a `RelayMessage` via DTLS. The client's read waits up to
+    /// [`CLIENT_READ_TIMEOUT`].
     async fn recv_msg(client: &AsyncDtlsSession) -> RelayMessage {
-        let data = tokio::time::timeout(Duration::from_secs(5), client.recv())
-            .await
-            .expect("recv should complete within 5s")
-            .expect("recv should succeed");
-
+        let data = client.recv().await.expect("recv should succeed");
         rmp_serde::from_slice(&data).unwrap()
     }
 
@@ -1501,8 +1725,8 @@ mod tests {
 
     #[tokio::test]
     async fn publish_and_query_roundtrip() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let client = create_dtls_client(addr).await;
+        let listener = start_test_listener().await;
+        let client = listener.connect().await;
 
         let routing_id = [0xAA; 32];
         let blob_data = vec![0x01, 0x02, 0x03, 0x04];
@@ -1567,15 +1791,15 @@ mod tests {
             other => panic!("expected query_complete Event, got: {other:?}"),
         }
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     #[tokio::test]
     /// ADR-004 operation 5: a write-key DELETE at a routing id that carries
     /// no guard is `4043` with its `ref`.
     async fn write_key_delete_without_a_guard_is_4043() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let client = create_dtls_client(addr).await;
+        let listener = start_test_listener().await;
+        let client = listener.connect().await;
 
         let delete_msg = ClientMessage::Delete {
             ref_id: Some("del-1".to_string()),
@@ -1594,13 +1818,13 @@ mod tests {
             other => panic!("expected ERR, got: {other:?}"),
         }
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     #[tokio::test]
     async fn subscribe_returns_error() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let client = create_dtls_client(addr).await;
+        let listener = start_test_listener().await;
+        let client = listener.connect().await;
 
         let subscribe_msg = ClientMessage::Subscribe {
             ref_id: Some("sub-1".to_string()),
@@ -1622,13 +1846,13 @@ mod tests {
             other => panic!("expected Err, got: {other:?}"),
         }
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     #[tokio::test]
     async fn unsubscribe_returns_error() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let client = create_dtls_client(addr).await;
+        let listener = start_test_listener().await;
+        let client = listener.connect().await;
 
         let unsubscribe_msg = ClientMessage::Unsubscribe {
             ref_id: Some("unsub-1".to_string()),
@@ -1644,13 +1868,13 @@ mod tests {
             other => panic!("expected Err, got: {other:?}"),
         }
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     #[tokio::test]
     async fn ping_returns_pong() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let client = create_dtls_client(addr).await;
+        let listener = start_test_listener().await;
+        let client = listener.connect().await;
 
         let ping_msg = ClientMessage::Ping { ts: 1_234_567_890 };
         let response = send_and_recv(&client, &ping_msg).await;
@@ -1662,7 +1886,7 @@ mod tests {
             other => panic!("expected Pong, got: {other:?}"),
         }
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     #[tokio::test]
@@ -1671,9 +1895,8 @@ mod tests {
             max_blob_size: 1024,
             ..RelayConfig::defaults(crate::relay::push_gate::test_relay_url())
         };
-        let (handle, addr, _storage) =
-            start_test_listener_with_relay_config(small_relay_config).await;
-        let client = create_dtls_client(addr).await;
+        let listener = start_test_listener_with_relay_config(small_relay_config).await;
+        let client = listener.connect().await;
 
         let oversized_blob = vec![0xFF; 1025];
         let publish_msg = ClientMessage::Publish {
@@ -1695,13 +1918,13 @@ mod tests {
             other => panic!("expected Err for oversized blob, got: {other:?}"),
         }
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     #[tokio::test]
     async fn publish_invalid_ttl_returns_error() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let client = create_dtls_client(addr).await;
+        let listener = start_test_listener().await;
+        let client = listener.connect().await;
 
         let frame =
             crate::native::public_records::publish_frame_with_ttl("ttl-0", [0xFF; 32], 0, &[0x01])
@@ -1716,13 +1939,13 @@ mod tests {
             other => panic!("expected Err for invalid TTL, got: {other:?}"),
         }
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     #[tokio::test]
     async fn query_empty_returns_only_complete_event() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let client = create_dtls_client(addr).await;
+        let listener = start_test_listener().await;
+        let client = listener.connect().await;
 
         let query_msg = ClientMessage::Query {
             ref_id: Some("empty-q".to_string()),
@@ -1744,145 +1967,358 @@ mod tests {
             other => panic!("expected query_complete Event for empty query, got: {other:?}"),
         }
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     /// An alert from an address with no session, such as the `close_notify` of a client
-    /// whose idle session the listener removed, does not hold up the next client.
+    /// whose idle session the listener removed, is discarded as such and does not hold
+    /// up the next client, which connects on its first hello.
     #[tokio::test]
     async fn an_alert_without_a_session_does_not_block_new_clients() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let stale = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listener = start_test_listener().await;
+        let stale = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         // A DTLS 1.2 alert record header: type 21, version, epoch, sequence, length.
-        stale
-            .send_to(&[21, 254, 253, 0, 1, 0, 0, 0, 0, 0, 1, 0, 2, 1, 0], addr)
-            .unwrap();
+        let alert = [21, 254, 253, 0, 1, 0, 0, 0, 0, 0, 1, 0, 2, 1, 0];
+        stale.send_to(&alert, listener.addr).await.unwrap();
 
-        let client = tokio::time::timeout(Duration::from_secs(8), create_dtls_client(addr))
-            .await
-            .expect("the alert must not hold the listener for its 10 s handshake timeout");
+        let client = listener.connect().await;
         let resp = send_and_recv(&client, &ClientMessage::Ping { ts: 1 }).await;
         assert!(
             matches!(resp, RelayMessage::Pong { .. }),
             "unexpected: {resp:?}"
         );
-        handle.shutdown();
-    }
-
-    /// Connects as the production client does, which sends its `ClientHello` again
-    /// only after a 10 s read timeout, so a listener that discarded any datagram of
-    /// the first one would hold the connect that long.
-    async fn connect_on_the_first_hello(ctx: SslContext, addr: SocketAddr) -> AsyncDtlsSession {
-        tokio::time::timeout(Duration::from_secs(5), AsyncDtlsSession::connect(ctx, addr))
-            .await
-            .expect("the connect must not wait for a retransmission")
-            .expect("the handshake succeeds")
+        // The listener reads its socket in order, so it read the alert before the
+        // client's hello.
+        assert_eq!(
+            listener.discards.records_from(stale.local_addr().unwrap()),
+            [Discarded {
+                from: stale.local_addr().unwrap(),
+                reason: DiscardReason::NotHandshake,
+                len: alert.len(),
+                had_session: false,
+            }]
+        );
+        listener.handle.shutdown();
     }
 
     #[tokio::test]
     async fn the_first_client_hello_opens_the_session() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let client = connect_on_the_first_hello(build_test_client_ctx(), addr).await;
+        let listener = start_test_listener().await;
+        let client = listener.connect().await;
         let response = send_and_recv(&client, &ClientMessage::Ping { ts: 7 }).await;
         assert!(matches!(response, RelayMessage::Pong { ts: 7 }));
-        handle.shutdown();
+        assert!(
+            listener.discards.records().is_empty(),
+            "{:?}",
+            listener.discards.records()
+        );
+        listener.handle.shutdown();
     }
 
     /// OpenSSL splits a `ClientHello` larger than 256 bytes across datagrams. OpenSSL
     /// 4.1 sends one that large by default; the ALPN list makes older versions do so.
     #[tokio::test]
     async fn a_client_hello_in_several_datagrams_opens_the_session() {
-        let mut builder = SslContext::builder(SslMethod::dtls()).unwrap();
-        builder.set_verify(SslVerifyMode::NONE);
-        builder
-            .set_alpn_protos(&[&[200], [b'a'; 200].as_slice()].concat().repeat(6))
-            .unwrap();
-        let (handle, addr, _storage) = start_test_listener().await;
-        let client = connect_on_the_first_hello(builder.build(), addr).await;
+        let listener = start_test_listener().await;
+        let (flight_tx, flight_rx) = oneshot::channel();
+        let proxy = Proxy::start(listener.addr, Mode::Capture(flight_tx));
+        let connecting = tokio::spawn(AsyncDtlsSession::connect_with_timeout(
+            build_split_hello_client_ctx(),
+            proxy.front_addr,
+            CLIENT_READ_TIMEOUT,
+        ));
+        let flight = flight_rx.await.unwrap();
+        assert!(
+            flight.len() > 1,
+            "the hello fits one datagram: {}",
+            flight.len()
+        );
+        for datagram in &flight {
+            proxy.send_to_listener(datagram).await;
+        }
+        let session = connecting.await.unwrap().unwrap();
+        assert_eq!(
+            proxy.state().hello_flights_forwarded,
+            1,
+            "{:?}",
+            *proxy.state()
+        );
+        let client = TestClient {
+            session,
+            _proxy: proxy,
+        };
         let response = send_and_recv(&client, &ClientMessage::Ping { ts: 7 }).await;
         assert!(matches!(response, RelayMessage::Pong { ts: 7 }));
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
-    /// A handshake takes only its own client's datagrams off the main socket: the
-    /// other clients that arrived with it still connect on their first hello.
+    /// The hellos of clients that connect together reach the listener interleaved,
+    /// one datagram of each client in turn, and every client opens its session on its
+    /// first hello. The test sends the interleaved datagrams itself, so the order the
+    /// listener reads does not depend on scheduling.
     #[tokio::test]
     async fn clients_that_connect_together_all_open_on_their_first_hello() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let connects = (0..4).map(|_| connect_on_the_first_hello(build_test_client_ctx(), addr));
-        let clients = futures::future::join_all(connects).await;
-        assert_eq!(clients.len(), 4);
-        handle.shutdown();
-    }
-
-    /// Waits until a datagram is queued on the non-blocking `socket`: macOS can deliver
-    /// one shortly after `send_to` returns.
-    fn wait_for_datagram(socket: &std::net::UdpSocket) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while socket.peek_from(&mut [0; 8]).is_err() {
-            assert!(Instant::now() < deadline, "the datagram must arrive");
-            std::thread::sleep(Duration::from_millis(1));
+        const CLIENTS: usize = 8;
+        let listener = start_test_listener().await;
+        let mut proxies = Vec::new();
+        let mut flights = Vec::new();
+        let mut connecting = Vec::new();
+        for _ in 0..CLIENTS {
+            let (flight_tx, flight_rx) = oneshot::channel();
+            let proxy = Proxy::start(listener.addr, Mode::Capture(flight_tx));
+            connecting.push(tokio::spawn(AsyncDtlsSession::connect_with_timeout(
+                build_split_hello_client_ctx(),
+                proxy.front_addr,
+                CLIENT_READ_TIMEOUT,
+            )));
+            flights.push(flight_rx.await.unwrap());
+            proxies.push(proxy);
         }
+        let rounds = flights.iter().map(Vec::len).max().unwrap();
+        for round in 0..rounds {
+            for (proxy, flight) in proxies.iter().zip(&flights) {
+                if let Some(datagram) = flight.get(round) {
+                    proxy.send_to_listener(datagram).await;
+                }
+            }
+        }
+        for (proxy, handshake) in proxies.iter().zip(connecting) {
+            let state = format!("{:?}", *proxy.state());
+            handshake.await.unwrap().unwrap_or_else(|e| {
+                panic!(
+                    "a client's handshake failed ({e}); proxy: {state}; the listener discarded: {:?}",
+                    listener.discards.records()
+                )
+            });
+            assert_eq!(proxy.state().hello_flights_forwarded, 1, "{state}");
+        }
+        assert!(
+            listener.discards.records().is_empty(),
+            "{:?}",
+            listener.discards.records()
+        );
+        listener.handle.shutdown();
     }
 
-    /// A client's own socket receives any client's datagrams between its `bind` and
-    /// its `connect`, and tokio learns of a datagram on the main socket only when the
-    /// runtime polls. Neither may cost a client part of its hello.
+    /// A client whose hello stays incomplete does not delay another client: the
+    /// second client opens its session while the first one's handshake still waits for
+    /// the rest of its hello, which then completes it on its first flight.
     #[tokio::test]
-    async fn datagrams_queued_on_either_socket_reach_their_own_client() {
-        let localhost = SocketAddr::from(([127, 0, 0, 1], 0));
-        let bind = || std::net::UdpSocket::bind(localhost).unwrap();
-        for new_client_reached_main in [true, false] {
-            let (new, other, own) = (bind(), bind(), bind());
-            let main = create_listener_socket(localhost).unwrap();
-            // tokio now takes the main socket for empty until the runtime polls again.
-            assert!(main.try_recv_from(&mut [0; 8]).is_err());
-            let main: std::net::UdpSocket =
-                socket2::SockRef::from(&main).try_clone().unwrap().into();
-            own.set_nonblocking(true).unwrap();
+    async fn a_stalled_handshake_does_not_delay_another_client() {
+        let listener = start_test_listener().await;
+        let release = Arc::new(Notify::new());
+        let stalled = Proxy::start(listener.addr, Mode::HoldAfterFirst(Arc::clone(&release)));
+        let stalled_handshake = tokio::spawn(AsyncDtlsSession::connect_with_timeout(
+            build_split_hello_client_ctx(),
+            stalled.front_addr,
+            CLIENT_READ_TIMEOUT,
+        ));
 
-            // One datagram per socket, so that a wait covers all that was sent to it.
-            let (new_to, other_to) = if new_client_reached_main {
-                (&main, &own)
-            } else {
-                (&own, &main)
-            };
-            new.send_to(b"new", new_to.local_addr().unwrap()).unwrap();
-            other
-                .send_to(b"other", other_to.local_addr().unwrap())
-                .unwrap();
-            wait_for_datagram(&main);
-            wait_for_datagram(&own);
-            let new_addr = new.local_addr().unwrap();
-            own.connect(new_addr).unwrap();
-
-            let mut backlog = Backlog::new();
-            let taken = take_datagrams_of(&main, &own, new_addr, &mut backlog, 64).unwrap();
-            assert_eq!(taken, [b"new"]);
-            assert_eq!(backlog, [(b"other".to_vec(), other.local_addr().unwrap())]);
+        // The proxy forwarded the stalled hello's first datagram before the other
+        // client starts, so the listener reads it first and starts that handshake.
+        while stalled.state().hello_flights_forwarded == 0 {
+            tokio::task::yield_now().await;
         }
+        let other = listener.connect().await;
+        let response = send_and_recv(&other, &ClientMessage::Ping { ts: 3 }).await;
+        assert!(matches!(response, RelayMessage::Pong { ts: 3 }));
+        assert!(
+            !stalled.state().answered,
+            "the stalled client's hello is incomplete: {:?}",
+            *stalled.state()
+        );
+
+        release.notify_one();
+        let session = stalled_handshake.await.unwrap().unwrap_or_else(|e| {
+            panic!(
+                "the stalled client's handshake failed ({e}); the listener discarded: {:?}",
+                listener.discards.records()
+            )
+        });
+        assert_eq!(
+            stalled.state().hello_flights_forwarded,
+            1,
+            "{:?}",
+            *stalled.state()
+        );
+        let stalled = TestClient {
+            session,
+            _proxy: stalled,
+        };
+        let response = send_and_recv(&stalled, &ClientMessage::Ping { ts: 4 }).await;
+        assert!(matches!(response, RelayMessage::Pong { ts: 4 }));
+        listener.handle.shutdown();
+    }
+
+    /// The receive loop puts each datagram on its own source's queue in arrival order,
+    /// whatever the interleaving of sources; it hands back a datagram of a source with
+    /// no route, and of a source whose reader ended, whose route it removes; and it
+    /// keeps nothing of a datagram whose queue is full.
+    #[test]
+    fn datagrams_of_interleaved_clients_reach_their_own_queue() {
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let (a, b, unknown) = (addr(1001), addr(1002), addr(1003));
+        let routes = Mutex::new(HashMap::new());
+        let (to_a, from_a) = std::sync::mpsc::sync_channel(ROUTE_QUEUE_DATAGRAMS);
+        let (to_b, from_b) = std::sync::mpsc::sync_channel(ROUTE_QUEUE_DATAGRAMS);
+        lock_routes(&routes).insert(
+            a,
+            Route {
+                id: 0,
+                datagrams: to_a,
+            },
+        );
+        lock_routes(&routes).insert(
+            b,
+            Route {
+                id: 1,
+                datagrams: to_b,
+            },
+        );
+
+        for (from, datagram) in [(a, "a1"), (b, "b1"), (a, "a2"), (b, "b2"), (a, "a3")] {
+            assert_eq!(
+                route_datagram(&routes, from, datagram.into()),
+                Routed::Queued
+            );
+        }
+        assert_eq!(
+            route_datagram(&routes, unknown, b"u1".to_vec()),
+            Routed::NoRoute(b"u1".to_vec())
+        );
+        assert_eq!(from_a.try_iter().collect::<Vec<_>>(), [b"a1", b"a2", b"a3"]);
+        assert_eq!(from_b.try_iter().collect::<Vec<_>>(), [b"b1", b"b2"]);
+
+        for _ in 0..ROUTE_QUEUE_DATAGRAMS {
+            assert_eq!(route_datagram(&routes, a, vec![0]), Routed::Queued);
+        }
+        assert_eq!(
+            route_datagram(&routes, a, vec![0; 5]),
+            Routed::QueueFull { len: 5 }
+        );
+        assert_eq!(from_a.try_iter().count(), ROUTE_QUEUE_DATAGRAMS);
+
+        drop(from_b);
+        assert_eq!(
+            route_datagram(&routes, b, b"b3".to_vec()),
+            Routed::NoRoute(b"b3".to_vec())
+        );
+        assert!(!lock_routes(&routes).contains_key(&b));
+    }
+
+    /// A guard removes its own route and leaves a later route of the same address.
+    #[test]
+    fn a_route_guard_removes_only_its_own_route() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1001));
+        let routes: Routes = Arc::new(Mutex::new(HashMap::new()));
+        let (first, _first_reader) = std::sync::mpsc::sync_channel(1);
+        lock_routes(&routes).insert(
+            addr,
+            Route {
+                id: 0,
+                datagrams: first,
+            },
+        );
+        let stale = RouteGuard {
+            routes: Arc::clone(&routes),
+            addr,
+            id: 0,
+        };
+        let (later, _later_reader) = std::sync::mpsc::sync_channel(1);
+        lock_routes(&routes).insert(
+            addr,
+            Route {
+                id: 1,
+                datagrams: later,
+            },
+        );
+        drop(stale);
+        assert_eq!(
+            lock_routes(&routes).get(&addr).map(|route| route.id),
+            Some(1)
+        );
+
+        drop(RouteGuard {
+            routes: Arc::clone(&routes),
+            addr,
+            id: 1,
+        });
+        assert!(lock_routes(&routes).is_empty());
+    }
+
+    /// The log keeps the latest [`MAX_DISCARD_RECORDS`] records, counts the ones it
+    /// replaced, and selects a source's records.
+    #[test]
+    fn the_discard_log_keeps_the_latest_records() {
+        let log = DiscardLog::default();
+        let record = |port, len| Discarded {
+            from: SocketAddr::from(([127, 0, 0, 1], port)),
+            reason: DiscardReason::NotHandshake,
+            len,
+            had_session: false,
+        };
+        for len in 0..MAX_DISCARD_RECORDS + 3 {
+            log.record(record(if len % 2 == 0 { 1 } else { 2 }, len));
+        }
+        let records = log.records();
+        assert_eq!(records.len(), MAX_DISCARD_RECORDS);
+        assert_eq!(records.first(), Some(&record(2, 3)));
+        assert_eq!(log.overwritten(), 3);
+        let from_two = log.records_from(SocketAddr::from(([127, 0, 0, 1], 2)));
+        assert!(from_two.iter().all(|r| r.len % 2 == 1));
+        assert_eq!(from_two.len(), MAX_DISCARD_RECORDS / 2);
+    }
+
+    /// A handshake that ends without a session is recorded with its source. The
+    /// listener's handshake waits 10 s for the rest of this hello, then fails.
+    #[tokio::test]
+    async fn a_handshake_that_ends_without_a_session_is_recorded() {
+        let listener = start_test_listener().await;
+        let source = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // The first 4 bytes of a 1000-byte `ClientHello`: a handshake record of epoch 0
+        // whose handshake header names type 1, length 1000, sequence 0, offset 0.
+        let mut fragment = vec![22, 254, 253, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16];
+        fragment.extend([1, 0, 3, 232, 0, 0, 0, 0, 0, 0, 0, 4, 254, 253, 0, 0]);
+        source.send_to(&fragment, listener.addr).await.unwrap();
+
+        let failed = Discarded {
+            from: source.local_addr().unwrap(),
+            reason: DiscardReason::HandshakeFailed,
+            len: 0,
+            had_session: false,
+        };
+        let started = Instant::now();
+        while !listener.discards.records().contains(&failed) {
+            assert!(
+                started.elapsed() < CLIENT_READ_TIMEOUT,
+                "no handshake failure recorded: {:?}",
+                listener.discards.records()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        listener.handle.shutdown();
     }
 
     #[tokio::test]
     async fn graceful_shutdown_stops_listener() {
-        let (handle, addr, _storage) = start_test_listener().await;
+        let listener = start_test_listener().await;
 
-        let client = create_dtls_client(addr).await;
+        let client = listener.connect().await;
         let ping = ClientMessage::Ping { ts: 42 };
         let resp = send_and_recv(&client, &ping).await;
         assert!(matches!(resp, RelayMessage::Pong { ts: 42 }));
 
-        handle.shutdown();
-        assert!(handle.is_shutdown());
+        listener.handle.shutdown();
+        assert!(listener.handle.is_shutdown());
 
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(handle.is_shutdown());
+        assert!(listener.handle.is_shutdown());
     }
 
     #[tokio::test]
     async fn bridge_operations_return_error() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let client = create_dtls_client(addr).await;
+        let listener = start_test_listener().await;
+        let client = listener.connect().await;
 
         let bridge_msg = ClientMessage::BridgeRegister {
             ref_id: Some("bridge-1".to_string()),
@@ -1902,13 +2338,13 @@ mod tests {
             other => panic!("expected Err for bridge operation, got: {other:?}"),
         }
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     #[tokio::test]
     async fn publish_with_recipient_hint() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let client = create_dtls_client(addr).await;
+        let listener = start_test_listener().await;
+        let client = listener.connect().await;
 
         let routing_id = [0x44; 32];
         let hint = [0x55; 32];
@@ -1959,7 +2395,7 @@ mod tests {
         // Consume the query_complete event.
         let _ = recv_msg(&client).await;
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     /// A DTLS client of the listener under test.
@@ -1985,8 +2421,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_token_delete_without_a_matching_claim_keeps_the_blob() {
-        let (handle, addr, _storage) = start_test_listener().await;
-        let client = create_dtls_client(addr).await;
+        let listener = start_test_listener().await;
+        let client = listener.connect().await;
 
         let routing_id = [0x66; 32];
 
@@ -2039,7 +2475,7 @@ mod tests {
             "{response:?}"
         );
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     /// The UDP/DTLS listener runs the same push gate as the WebSocket relay
@@ -2053,10 +2489,10 @@ mod tests {
         let old = PushReservation::new("ws://198.51.100.7:32891/scp/v1").unwrap();
         let new = PushReservation::new("ws://203.0.113.42:8443/scp/v1").unwrap();
         let live = LiveRelayUrl::new(old.clone());
-        let (handle, addr, storage) =
+        let listener =
             start_test_listener_with_relay_config(RelayConfig::defaults(live.clone())).await;
         live.set(new.clone());
-        let client = create_dtls_client(addr).await;
+        let client = listener.connect().await;
 
         for rid in [new.push_routing_id(), old.push_routing_id()] {
             let response = send_and_recv(
@@ -2080,7 +2516,8 @@ mod tests {
                 "{response:?}"
             );
             assert!(
-                storage
+                listener
+                    .storage
                     .query(
                         &rid,
                         crate::native::storage::QueryCursor::All,
@@ -2093,7 +2530,7 @@ mod tests {
             );
         }
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     /// The BLOBs a QUERY at `routing_id` returns, read up to `query_complete`.
@@ -2131,9 +2568,9 @@ mod tests {
         let fixture = crate::relay::push_gate::tier3_fixture().unwrap();
         let direct = crate::relay::push_gate::PushReservation::new("wss://relay.udp.test").unwrap();
         let live = crate::relay::push_gate::LiveRelayUrl::new(direct.clone());
-        let (handle, addr, _storage) =
+        let listener =
             start_test_listener_with_relay_config(RelayConfig::defaults(live.clone())).await;
-        let client = create_dtls_client(addr).await;
+        let client = listener.connect().await;
         let rid = fixture.entry_a.push_routing_id();
 
         let response = send_and_recv(
@@ -2170,7 +2607,7 @@ mod tests {
             0,
             "released tier 3 ID"
         );
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     /// §10.7.1 "Tier 3 relays" at the UDP/DTLS listener: with the handle
@@ -2180,10 +2617,10 @@ mod tests {
     #[tokio::test]
     async fn udp_listener_intercepts_the_tier3_id_of_a_bridge_entry() {
         let fixture = crate::relay::push_gate::tier3_fixture().unwrap();
-        let (handle, addr, storage) =
+        let listener =
             start_test_listener_with_relay_config(RelayConfig::defaults(fixture.live.clone()))
                 .await;
-        let client = create_dtls_client(addr).await;
+        let client = listener.connect().await;
         let publish = |rid: [u8; 32]| ClientMessage::Publish {
             ref_id: Some("push".to_string()),
             routing_id: rid,
@@ -2207,7 +2644,8 @@ mod tests {
                 "{response:?}"
             );
             assert!(
-                storage
+                listener
+                    .storage
                     .query(
                         &rid,
                         crate::native::storage::QueryCursor::All,
@@ -2231,7 +2669,8 @@ mod tests {
             "{response:?}"
         );
         assert_eq!(
-            storage
+            listener
+                .storage
                 .query(
                     &fixture.bridge_own_id,
                     crate::native::storage::QueryCursor::All,
@@ -2244,7 +2683,7 @@ mod tests {
             1
         );
 
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     /// PUSH-012 criterion 10 at the UDP/DTLS listener: with push enabled
@@ -2258,14 +2697,14 @@ mod tests {
     async fn enabled_udp_listener_rejects_a_tier3_publish_with_4060() {
         let fixture = crate::relay::push_gate::tier3_fixture().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let (handle, addr, storage) = start_test_listener_with_relay_config(RelayConfig {
+        let listener = start_test_listener_with_relay_config(RelayConfig {
             push: crate::relay::push_gate::PushRole::Enabled(
                 crate::relay::push_gate::kel_service_for_tests(dir.path()).await,
             ),
             ..RelayConfig::defaults(fixture.live.clone())
         })
         .await;
-        let client = create_dtls_client(addr).await;
+        let client = listener.connect().await;
         for rid in [
             fixture.entry_a.push_routing_id(),
             fixture.entry_b.push_routing_id(),
@@ -2288,7 +2727,8 @@ mod tests {
                 "{response:?}"
             );
             assert!(
-                storage
+                listener
+                    .storage
                     .query(
                         &rid,
                         crate::native::storage::QueryCursor::All,
@@ -2300,7 +2740,7 @@ mod tests {
                     .is_empty()
             );
         }
-        handle.shutdown();
+        listener.handle.shutdown();
     }
 
     // -- Store-site wakes (§10.7.1 step 5, PUSH-008) --
@@ -2316,12 +2756,12 @@ mod tests {
         /// the harness's, and waits for one wake.
         async fn publish_and_wake(rid: [u8; 32], blob: Vec<u8>) {
             let harness = WakeHarness::start(&[rid]).await.unwrap();
-            let (handle, addr, _storage) = start_test_listener_with_relay_config(RelayConfig {
+            let listener = start_test_listener_with_relay_config(RelayConfig {
                 push: harness.push.clone(),
                 ..RelayConfig::defaults(crate::relay::push_gate::test_relay_url())
             })
             .await;
-            let client = create_dtls_client(addr).await;
+            let client = listener.connect().await;
             let response = send_and_recv(
                 &client,
                 &ClientMessage::Publish {
@@ -2346,7 +2786,7 @@ mod tests {
                 "{response:?}"
             );
             harness.wait_for_wakes(1).await.unwrap();
-            handle.shutdown();
+            listener.handle.shutdown();
         }
 
         #[tokio::test]
