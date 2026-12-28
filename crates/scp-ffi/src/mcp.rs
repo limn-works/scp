@@ -1125,7 +1125,7 @@ impl FfiBridgeProvider {
         }
         let output = invocation?
             .map_err(|e| {
-                scp_ffi_common::context_error_class::outlet_invocation_failure(outlet_name, &e)
+                scp_ffi_common::context_error_class::outlet_invocation_error(outlet_name, &e)
             })?
             .output;
 

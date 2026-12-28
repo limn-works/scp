@@ -6746,7 +6746,7 @@ impl McpUniFfiBridgeProvider {
                         )
                         .await
                         .map_err(|e| {
-                            scp_ffi_common::context_error_class::outlet_invocation_failure(
+                            scp_ffi_common::context_error_class::outlet_invocation_error(
                                 outlet_name,
                                 &e,
                             )
@@ -6781,7 +6781,7 @@ impl McpUniFfiBridgeProvider {
                             "UCAN state could not be registered for the OutletInvokedEvent append"
                         );
                     }
-                    Ok::<_, String>((output, output_hash, elapsed))
+                    Ok::<_, scp_mcp::server::OutletInvokeError>((output, output_hash, elapsed))
                 },
             )
             .map_err(|e| format!("outlet handler for '{outlet_name}' wait failed: {e}"));
