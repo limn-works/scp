@@ -87,11 +87,11 @@ pull+decrypt:
   `broadcast.rs:615`) has **zero production callers** — only the host-side
   `open_broadcast_trusted` is wired, inside `scp-node`'s HTTP projection.
 - `broadcast_subscribe` (FFI `crates/scp-ffi/src/context.rs:4052` →
-  `subscribe_broadcast` `crates/scp-runtime/src/context/broadcast_helpers.rs:58`)
+  `subscribe_broadcast` `crates/scp-runtime-broadcast/src/helpers.rs`)
   is **local roster membership bookkeeping only** — it opens no socket and
   decrypts nothing.
 - The generic transport-receive path `deliver_incoming`
-  (`crates/scp-runtime/src/context/messaging_helpers.rs:1002`) is **MLS-only**; it
+  (`crates/scp-runtime-messaging/src/helpers.rs`) is **MLS-only**; it
   has no `BroadcastEnvelope` branch.
 
 **Consequence:** "is the website reachable?" reduces exactly to "**is the origin
@@ -115,7 +115,7 @@ Three addressing paths, none requiring DNS-as-central-authority:
 - **The published DID document carries only relay endpoints — there is *no*
   HTTP/site service-endpoint type** (`SCPRelay` and `SCPBroadcastContext` are the
   network endpoint types in the closed set at
-  `crates/scp-identity/src/document.rs`; both point at relay URLs, not an origin
+  `crates/scp-did/src/document.rs`; both point at relay URLs, not an origin
   HTTP `IP:port`; no `SCPSite`/`SCPHttp` exists). So a client
   **cannot today discover the website's `IP:port` from `did:dht` alone** — it
   learns the relay, not the site. Closing the loop needs a new service-endpoint
