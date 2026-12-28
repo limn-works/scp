@@ -96,7 +96,8 @@ ARTIFACT_PREFIX = "crate-snapshot-"
 MANIFEST = "ci-crate-snapshot.json"
 # How many runs `locate` reads before it settles for what it found.
 # Up to five queue entries build at once, and each failure starts the later ones again.
-RUNS_SEARCHED = 12
+# The run of a prose-only commit uploads nothing and counts too.
+RUNS_SEARCHED = 24
 PULL_REQUEST_RUNS_SEARCHED = 4
 # Runs whose archives `locate` lists side by side. The first batch usually holds a complete one.
 RUNS_AT_ONCE = 6
@@ -611,7 +612,7 @@ def pull_request_archives() -> dict[str, int]:
         return {}
     branch = urllib.parse.quote(head["ref"], safe="")
     query = f"runs?branch={branch}&event=pull_request&per_page={PULL_REQUEST_RUNS_SEARCHED}"
-    # crate-snapshot.yml compiles for a pull request what ci.yml compiles only in the queue.
+    # crate-snapshot.yml may run on a pull request too, for a leg ci.yml does not archive.
     paths = [f"/actions/workflows/{workflow}/{query}" for workflow in ("ci.yml", "crate-snapshot.yml")]
     with concurrent.futures.ThreadPoolExecutor() as pool:
         runs = [run for listed in pool.map(get, paths) for run in listed["workflow_runs"]]
