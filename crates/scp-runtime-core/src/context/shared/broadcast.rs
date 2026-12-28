@@ -67,7 +67,7 @@ pub fn handle_broadcast_key_request(
     // The §5.14.4 check on a gated subscriber's grant reads the revocation set
     // the grant's admission read at step 10 and the context's clock.
     let revocations = crate::context::shared::economy::ContextRevocationChecker {
-        revoked_cids: &cell.governance().revoked_spending_ucan_cids,
+        revoked_cids: cell.governance().ucan_revocation_set(),
     };
     Ok(bc.handle_key_request(
         author_did,

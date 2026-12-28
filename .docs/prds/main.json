@@ -14269,9 +14269,10 @@
       "files": [
         "crates/scp-protocol/src/crypto/sender_keys/mod.rs",
         "crates/scp-runtime/src/crypto/sender_keys/key_protocol.rs",
-        "crates/scp-runtime/src/context/actor/handlers/messaging.rs"
+        "crates/scp-runtime/src/context/actor/handlers/messaging.rs",
+        "crates/scp-protocol/src/context/broadcast/mod.rs"
       ],
-      "description": "Per `09-security-model.md` §9.16.9 and §9.16.3 (ADR-066 decision 37), every `SenderKeyResponse` starts a push chain between the key holder and the requesting device, seeded by `Export(\"scp-sender-key-chain-v1\", 32)` from the response's HPKE context, and every `SenderKeyEpochAdvance` carries `pushed`, one `PushedSenderKey { chain_id, chain_index, sealed_key }` per chain the sender keeps, so a member installs the sender's new key from the advance itself. Alec ruled on 2026-10-21: \"Yes to block app msg but it needs to become effective asap so blockees lose read access immediately upon being blocked and I don't want confusing epoch delivery fragmentation\". A blocker drops its chains with the blocked identity before it writes the advance, and the blocked identity's own rotation drops its chains with the blocker. Today the advance carries no key and every member must request it (§9.16.2). File locations and function names are indicators.",
+      "description": "Per `09-security-model.md` §9.16.9 and §9.16.3 (ADR-066 decision 37), every `SenderKeyResponse` starts a push chain between the key holder and the requesting device, seeded by `Export(\"scp-sender-key-chain-v1\", 32)` from the response's HPKE context, and every `SenderKeyEpochAdvance` carries `pushed`, one `PushedSenderKey { chain_id, chain_index, sealed_key }` per chain the sender keeps, so a member installs the sender's new key from the advance itself. Alec ruled on 2026-10-21: \"Yes to block app msg but it needs to become effective asap so blockees lose read access immediately upon being blocked and I don't want confusing epoch delivery fragmentation\". A blocker drops its chains with the blocked identity before it writes the advance, and the blocked identity's own rotation drops its chains with the blocker. Today the advance carries no key and every member must request it (§9.16.2). In a gated broadcast context an author also pushes keys to gated subscribers, and before each such push it runs the §5.14.4 check on the UCAN it retained at admission. File locations and function names are indicators.",
       "acceptanceCriteria": [
         "Chain derivation (§9.16.9 'Push chains'): a test with fixed HPKE inputs fixes `ck_0`, `k_0`, `ck_1`, and `k_1` for one response, the key holder and the requester derive equal values, `chain_id` equals the first 8 bytes of SHA-256 of the request's `wrapping_pubkey`, and after one push neither side still holds `ck_0` or `k_0`; `k_i` takes BE64 of the pushed key's epoch after its label, and the fixed values change when only the epoch changes",
         "Persist before publish (§9.16.9 'Persist before publish', ADR-066 decision 39): a key holder persists the new key, its epoch, and every `ck_{i+1}`, and deletes each `ck_i`, in one durable step before it publishes the advance; a holder killed before that step publishes nothing, and one killed after it re-publishes the persisted advance on restart and seals no second key at any index it used, one test each",
@@ -14280,12 +14281,14 @@
         "Block (§9.16.3 steps 2, 3, 5, and 6): in a three-member context, after A blocks B, the advance A publishes carries an entry for C and none for B, C decrypts A's first message under the new epoch with no `SenderKeyRequest` sent, and B cannot decrypt it; B's own advance carries an entry for C and none for A; A encrypts no message under the new epoch before the advance is published",
         "Cap exemption (§9.16.1, §9.16.9): an advance with 1,200 entries is published and processed although it exceeds 65,536 bytes, and any other management payload over 65,536 bytes is still rejected",
         "Fallback (§9.16.2): a member that holds no chain with the sender installs the key through `SenderKeyRequest` and `SenderKeyResponse`, and that response starts a chain the sender's next advance uses",
+        "Gated-subscriber push check (`05-contexts.md` §5.14.4, §9.16.9): before each push on a chain with a gated broadcast subscriber, the author runs the §5.14.4 check on the UCAN it last verified for that subscriber (every proof in its delegation chain verifies, no proof's CID is in the authors group's `ucan_revocations`, and its `exp` has not passed by the author's clock); when the check fails, the advance carries no entry for that subscriber and the author drops its chains with it. One test each: a subscriber whose grant was revoked after admission, and one whose grant expired after admission, receive no pushed key in the author's next advance, and a subscriber whose grant still holds receives one",
         "CI-feature `cargo clippy` over the touched crates and their tests pass"
       ],
       "actionItems": [
         "Derive and store push chains at both ends of every sender key response",
         "Write and read `pushed` entries in the epoch advance",
         "Drop chains on block, departure, and loss of read access",
+        "Run the §5.14.4 check before each push to a gated broadcast subscriber, and drop the chains of a subscriber that fails it",
         "Exempt the advance from the management payload cap",
         "Add the tests the criteria name"
       ],
@@ -14294,6 +14297,10 @@
         {
           "file": ".docs/specs/09-security-model.md",
           "section": "## 9.16 Sender-Side Key Layer (Blocking)"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.14.4 Open vs. Gated Broadcast"
         },
         {
           "file": ".docs/adrs/phase-6.md",

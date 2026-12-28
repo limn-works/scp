@@ -18179,6 +18179,7 @@ impl Supervisor {
                 xctx_caller_reservations: std::collections::HashMap::new(),
                 xctx_nonce_dedup: scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(
                     crate::context::actor::state::SAGA_NONCE_DEDUP_TTL_SECS,
+                    Arc::clone(&deps.clock),
                 ),
                 // §7.3.8 value-caveat counters: a fresh joiner carries none.
                 caveat_counters: HashMap::new(),

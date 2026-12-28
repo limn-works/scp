@@ -34,8 +34,19 @@
 //!         .unwrap()
 //! }
 //! ```
+//!
+//! No caller passes the check a clock: the cache checks at the clock it was
+//! built with, the target context's own.
+//!
+//! ```compile_fail,E0061
+//! use scp_protocol::crypto::ucan::replay::CrossContextNonceCache;
+//! fn stepped(cache: &CrossContextNonceCache, clock: &dyn scp_clock::Clock) {
+//!     let _ = cache.check_envelope(&[0; 16], 0, clock);
+//! }
+//! ```
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use scp_clock::Clock;
 
@@ -102,33 +113,59 @@ impl CrossContextEnvelopeFresh {
 ///
 /// It is the one source of a [`CrossContextEnvelopeFresh`]:
 /// [`Self::check_envelope`] runs the §6.2.4 check on one envelope against
-/// this cache, with the §9.14 clock-skew tolerance fixed, and the witness's
+/// this cache at the clock the cache was built with, the target context's
+/// own, with the §9.14 clock-skew tolerance fixed, and the witness's
 /// constructor is private to this module. Reads go to the inner
 /// [`NonceDedup`] through `Deref`; [`Self::record`] and
 /// [`Self::evict_expired`] are its two writes.
-#[derive(Debug)]
+///
+/// No caller passes a clock to the check. Which code may build a cache is
+/// pinned by the `pipeline_wiring` assertion
+/// `only_the_target_context_check_yields_the_stored_proof_witness`: Rust
+/// visibility cannot confine a constructor to one module of another crate,
+/// and the code that owns a context's state lives in the runtime crates.
 pub struct CrossContextNonceCache {
     dedup: NonceDedup,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for CrossContextNonceCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrossContextNonceCache")
+            .field("dedup", &self.dedup)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CrossContextNonceCache {
-    /// An empty cache whose entries live `ttl_secs`.
+    /// An empty cache whose entries live `ttl_secs`, checking envelopes at
+    /// `clock`, the target context's clock.
     #[must_use]
-    pub fn new(ttl_secs: u64) -> Self {
+    pub fn new(ttl_secs: u64, clock: Arc<dyn Clock>) -> Self {
         Self {
             dedup: NonceDedup::with_ttl(ttl_secs),
+            clock,
         }
     }
 
-    /// A cache rebuilt from persisted [`NonceDedup::entries`] and TTL.
+    /// A cache rebuilt from persisted [`NonceDedup::entries`] and TTL,
+    /// checking envelopes at `clock`, the target context's clock.
     #[must_use]
-    pub const fn from_entries(
+    pub fn from_entries(
         entries: HashMap<[u8; REQUEST_NONCE_SIZE], u64>,
         ttl_secs: u64,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             dedup: NonceDedup::from_entries_with_ttl(entries, ttl_secs),
+            clock,
         }
+    }
+
+    /// The clock this cache checks envelopes at.
+    #[must_use]
+    pub const fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
     }
 
     /// Runs the §6.2.4 *Freshness / anti-replay* check on one envelope.
@@ -136,8 +173,8 @@ impl CrossContextNonceCache {
     /// The check refuses the envelope when `|now − asserted_timestamp_ms|`
     /// exceeds the §9.14 clock-skew tolerance
     /// ([`DEFAULT_CLOCK_SKEW_TOLERANCE_SECS`]), and then when this cache holds
-    /// an unexpired entry for `nonce`. `clock` is the target context's clock.
-    /// It changes nothing.
+    /// an unexpired entry for `nonce`, both at the cache's own clock. It
+    /// changes nothing.
     ///
     /// # Errors
     ///
@@ -148,8 +185,8 @@ impl CrossContextNonceCache {
         &self,
         nonce: &[u8; REQUEST_NONCE_SIZE],
         asserted_timestamp_ms: u64,
-        clock: &dyn Clock,
     ) -> Result<CrossContextEnvelopeFresh, CrossContextEnvelopeError> {
+        let clock = &*self.clock;
         let skew_ms = DEFAULT_CLOCK_SKEW_TOLERANCE_SECS.saturating_mul(1000);
         let delta_ms = clock.now_millis().abs_diff(asserted_timestamp_ms);
         if delta_ms > skew_ms {

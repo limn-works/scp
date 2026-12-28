@@ -5013,7 +5013,9 @@ mod tests {
     }
 
     /// Spec 05 §5.14.4: the author re-checks the admitted grant before it
-    /// answers a key request, so a grant revoked after admission gets no key.
+    /// answers a key request, so a grant whose CID the revocation checker it
+    /// is handed holds after admission gets no key. Which set a context hands
+    /// it is the runtime's choice and is not tested here.
     #[test]
     fn gated_key_request_denies_a_grant_revoked_after_admission() {
         let (ctx, ucan) = gated_ctx_with_admitted_subscriber();

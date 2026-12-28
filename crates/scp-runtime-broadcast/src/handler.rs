@@ -166,7 +166,7 @@ async fn handle_subscribe_broadcast(
     // creator / revocation set are all materialised as owned values first.
     let ceiling = cell.role_state.ceiling().to_ucan_string_set();
     let creator_did = cell.role_state.creator_did.clone();
-    let revoked = cell.governance().revoked_spending_ucan_cids.clone();
+    let revoked = cell.governance().ucan_revocation_set().clone();
     // Proof resolver: EMPTY, by design. Per spec §5.14.4 a gated `messages:read`
     // grant is issued DIRECTLY by the context admin/creator — a ROOT token
     // (`prf = []`) whose root issuer IS `context_creator_did`. Intra-context
@@ -237,13 +237,34 @@ async fn handle_subscribe_broadcast(
     let subscribe_fut =
         crate::helpers::subscribe_broadcast(cell, deps, &p.context_id, &p.subscriber_did, admit);
 
-    let (outcome, reply_result) = match tokio::time::timeout(HANDLER_TIMEOUT, subscribe_fut).await {
+    // Bound first, so the timed-out future and its borrow of `cell` are gone
+    // before the timeout arm persists.
+    let subscribed = tokio::time::timeout(HANDLER_TIMEOUT, subscribe_fut).await;
+    let (outcome, reply_result) = match subscribed {
         Ok(Ok(result)) => (Outcome::ok_mutated(()), Ok(result)),
         Ok(Err(e)) => {
             let sketch = outcome_error_sketch(&e);
             (Outcome::err_mutated(sketch), Err(e))
         }
         Err(_elapsed) => {
+            // The timeout dropped a gated admission's persist, and the drop
+            // ran its compensation, so memory lists no subscriber. A write the
+            // storage backend took before the drop can still land and list
+            // it; persisting the compensated state overwrites that write, so a
+            // restore after a crash does not bring the subscriber back.
+            let repersist = cell.commit_class_s_keep(deps, &context_id, |_| Ok(()));
+            match tokio::time::timeout(HANDLER_TIMEOUT, repersist).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(
+                    context_id = %context_id,
+                    error = %e,
+                    "subscribe: persisting the state of a timed-out admission failed"
+                ),
+                Err(_) => tracing::warn!(
+                    context_id = %context_id,
+                    "subscribe: persisting the state of a timed-out admission timed out"
+                ),
+            }
             let err = ContextError::TransportTimeout(format!(
                 "subscribe_broadcast exceeded {HANDLER_TIMEOUT:?} budget for context {context_id}"
             ));
@@ -691,25 +712,43 @@ mod tests {
     }
 
     /// A context persistence whose writes fail while `fail_writes` is set,
-    /// and never complete while `hang_writes` is set.
+    /// and never complete while `hang_writes` is set. While `land_then_hang`
+    /// is set, the next write lands in `stored` and then never completes, as
+    /// a backend that took a write before its caller dropped the future.
+    /// Every write that succeeds lands in `stored`.
     #[derive(Default)]
     struct TestPersistence {
         fail_writes: Arc<std::sync::atomic::AtomicBool>,
         hang_writes: Arc<std::sync::atomic::AtomicBool>,
+        land_then_hang: Arc<std::sync::atomic::AtomicBool>,
+        stored: Arc<std::sync::RwLock<Option<scp_runtime_core::context::state::ContextSnapshot>>>,
+    }
+    impl TestPersistence {
+        fn store(&self, snapshot: &scp_runtime_core::context::state::ContextSnapshot) {
+            *self
+                .stored
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot.clone());
+        }
     }
     #[async_trait::async_trait]
     impl scp_runtime_core::context::persistence::ContextPersistence for TestPersistence {
         async fn persist_context(
             &self,
             _: &str,
-            _: &scp_runtime_core::context::state::ContextSnapshot,
+            snapshot: &scp_runtime_core::context::state::ContextSnapshot,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            if self.land_then_hang.swap(false, Ordering::SeqCst) {
+                self.store(snapshot);
+                std::future::pending::<()>().await;
+            }
             if self.hang_writes.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
             if self.fail_writes.load(Ordering::SeqCst) {
                 return Err("injected context persist failure".into());
             }
+            self.store(snapshot);
             Ok(())
         }
         async fn load_context(
@@ -775,6 +814,21 @@ mod tests {
 
     /// [`build_deps`] over a persistence whose writes hang while the returned
     /// flag is set.
+    /// Deps whose persistence lands the next write and then hangs while the
+    /// returned flag is set, plus the stored snapshot.
+    async fn build_deps_with_late_landing_write() -> (
+        ActorDeps,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::RwLock<Option<scp_runtime_core::context::state::ContextSnapshot>>>,
+    ) {
+        let persistence = TestPersistence::default();
+        let land_then_hang = Arc::clone(&persistence.land_then_hang);
+        let stored = Arc::clone(&persistence.stored);
+        let (_supervisor, deps, _appended, _recorded) =
+            build_supervisor_and_deps_over(persistence).await;
+        (deps, land_then_hang, stored)
+    }
+
     async fn build_deps_with_persist_hang() -> (ActorDeps, Arc<std::sync::atomic::AtomicBool>) {
         let persistence = TestPersistence::default();
         let hang_writes = Arc::clone(&persistence.hang_writes);
@@ -1192,6 +1246,40 @@ mod tests {
         assert!(
             matches!(&retry, Err(ContextError::PermissionDenied(m)) if m.contains("nonce reused")),
             "the grant of the refused admission is not admitted again, got: {retry:?}"
+        );
+    }
+
+    /// A write the storage backend took before the handler's timeout dropped
+    /// the admission's persist lists the subscriber; the handler then
+    /// persists the compensated state, so the stored snapshot a restore reads
+    /// lists no subscriber.
+    #[tokio::test(start_paused = true)]
+    async fn gated_subscribe_timed_out_after_the_write_landed_stores_no_subscriber() {
+        let (deps, land_then_hang, stored) = build_deps_with_late_landing_write().await;
+        let (mut cell, ctx_hex) = build_gated_cell();
+        let ucan = mint_read_ucan(&ctx_hex, CREATOR_DID, SUBSCRIBER_DID, &creator_key());
+
+        land_then_hang.store(true, Ordering::SeqCst);
+        let result = dispatch_subscribe(&mut cell, &deps, &ctx_hex, Some(ucan)).await;
+        assert!(
+            matches!(result, Err(ContextError::TransportTimeout(_))),
+            "a persist past the handler budget answers a timeout, got: {result:?}"
+        );
+        assert!(
+            !crate::helpers::is_broadcast_subscriber(&mut cell, SUBSCRIBER_DID),
+            "the timed-out admission leaves no registry entry"
+        );
+        let stored = stored
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .expect("the landed write and the persist after it each stored a snapshot");
+        let roster = stored
+            .broadcast
+            .expect("a broadcast context stores its roster");
+        assert!(
+            !roster.subscribers.contains_key(SUBSCRIBER_DID),
+            "the stored snapshot lists no subscriber of a timed-out admission"
         );
     }
 

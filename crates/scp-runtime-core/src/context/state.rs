@@ -1526,6 +1526,20 @@ impl GovernanceClassS {
 }
 
 impl GovernanceState {
+    /// The revoked UCAN CIDs that gated broadcast admission's step 10
+    /// (`07-trust-validation-and-capabilities.md` §7.2.1) and the §5.14.4
+    /// key-request check on a gated subscriber's grant read, so both read
+    /// revocation from one place.
+    ///
+    /// It is `revoked_spending_ucan_cids`, which no shipped code writes: a
+    /// revocation Commit writes the governance set `ucan_revocations`
+    /// (§7.3.1.1) under another CID encoding, and neither gate refuses a grant
+    /// that Commit revoked.
+    #[must_use]
+    pub const fn ucan_revocation_set(&self) -> &HashSet<String> {
+        &self.revoked_spending_ucan_cids
+    }
+
     /// Clears participation cache, cooldown state, and velocity tracker.
     ///
     /// Called on context close so stale participation records and cooldown

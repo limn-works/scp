@@ -1846,6 +1846,7 @@ pub async fn create_context(
             xctx_caller_reservations: std::collections::HashMap::new(),
             xctx_nonce_dedup: scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(
                 scp_runtime_core::context::actor::state::SAGA_NONCE_DEDUP_TTL_SECS,
+                Arc::clone(&deps.clock),
             ),
             // §7.3.8 value-caveat counters: fresh on create.
             caveat_counters: HashMap::new(),
@@ -2572,6 +2573,7 @@ pub async fn import_context(
             xctx_caller_reservations: std::collections::HashMap::new(),
             xctx_nonce_dedup: scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(
                 scp_runtime_core::context::actor::state::SAGA_NONCE_DEDUP_TTL_SECS,
+                Arc::clone(&deps.clock),
             ),
             // §7.3.8 value-caveat counters: fresh on create.
             caveat_counters: HashMap::new(),
@@ -3291,6 +3293,7 @@ pub async fn restore_context(
                     scp_protocol::crypto::ucan::replay::CrossContextNonceCache::from_entries(
                         ctx_snapshot.xctx_nonce_dedup,
                         scp_runtime_core::context::actor::state::SAGA_NONCE_DEDUP_TTL_SECS,
+                        Arc::clone(&deps.clock),
                     ),
                 // ADR-049 §9 Class S (line 144): same-node restore REHYDRATES the
                 // durable Commit-B output captures (spec §6.2.4 "Exactly-once execution

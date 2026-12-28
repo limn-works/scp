@@ -1542,7 +1542,7 @@ fn run_prepare_b_checks(
     //     §9.14 skew OR the nonce is already in B's TTL dedup cache. It runs
     //     first because its witness is what lets the re-validation below skip
     //     step 9 on the stored proof (spec 07 §7.2.1).
-    let envelope = validate_freshness(state, deps, req)?;
+    let envelope = validate_freshness(state, req)?;
 
     // (1) Confused-deputy: resolve the UCAN proof from B's OWN store and re-run
     //     full §7 validation RE-BOUND to caller_did + outlet_registration_id
@@ -2078,7 +2078,6 @@ fn validate_input_specificity(
 /// mirroring the ADR-049 §3a forward-obligation discipline.
 fn validate_freshness(
     state: &PerContextState,
-    deps: &ActorDeps,
     req: &PrepareBRequest,
 ) -> Result<CrossContextEnvelopeFresh, SagaReject> {
     // PURE READ (ADR-049 §9): the check decides replay with `is_replayed_read`
@@ -2091,7 +2090,7 @@ fn validate_freshness(
     state
         .class_s()
         .xctx_nonce_dedup
-        .check_envelope(&req.asserted_nonce, req.asserted_timestamp_ms, &*deps.clock)
+        .check_envelope(&req.asserted_nonce, req.asserted_timestamp_ms)
         .map_err(|e| match e {
             CrossContextEnvelopeError::Stale { delta_ms, skew_ms } => saga_reject!(
                 13018,
@@ -6887,6 +6886,7 @@ mod tests {
             scp_protocol::crypto::ucan::replay::CrossContextNonceCache::from_entries(
                 snapshot.xctx_nonce_dedup,
                 scp_runtime_core::context::actor::state::SAGA_NONCE_DEDUP_TTL_SECS,
+                Arc::clone(&deps.clock),
             );
 
         // Re-submit the SAME envelope under a FRESH SagaId after the "crash".

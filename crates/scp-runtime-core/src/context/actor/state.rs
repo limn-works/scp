@@ -1340,10 +1340,12 @@ impl ClassSState {
             .into_iter()
             .map(|(id, mirror)| (id, mirror.into_prepared()))
             .collect();
+        // The rebuilt cache keeps the context's clock.
         self.xctx_nonce_dedup =
             scp_protocol::crypto::ucan::replay::CrossContextNonceCache::from_entries(
                 snap.xctx_nonce_dedup_entries,
                 snap.xctx_nonce_dedup_ttl_secs,
+                Arc::clone(self.xctx_nonce_dedup.clock()),
             );
         self.xctx_committed_outputs = snap.xctx_committed_outputs;
         self.xctx_committed_stream_outputs = snap.xctx_committed_stream_outputs;
@@ -2106,6 +2108,7 @@ impl PerContextState {
                 // production.
                 xctx_nonce_dedup: scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(
                     SAGA_NONCE_DEDUP_TTL_SECS,
+                    Arc::new(SystemClock),
                 ),
                 xctx_committed_outputs: HashMap::new(),
                 xctx_committed_stream_outputs: HashMap::new(),
@@ -4876,7 +4879,10 @@ mod tests {
         // --- MUTATE the live state away from the snapshot ---
         state.class_s.saga_pending.clear();
         state.class_s.xctx_nonce_dedup =
-            scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(1);
+            scp_protocol::crypto::ucan::replay::CrossContextNonceCache::new(
+                1,
+                Arc::new(SystemClock),
+            );
         state.class_s.xctx_committed_outputs.clear();
         state.class_s.xctx_committed_invocations.clear();
         state.class_s.xctx_caller_reservations.clear();

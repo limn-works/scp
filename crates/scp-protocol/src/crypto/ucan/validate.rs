@@ -3685,8 +3685,8 @@ mod tests {
         /// The witness for an envelope with `nonce`, stamped now, checked
         /// against an empty cache at the rig's clock.
         fn fresh_envelope(&self, nonce: [u8; 16]) -> CrossContextEnvelopeFresh {
-            CrossContextNonceCache::new(600)
-                .check_envelope(&nonce, GATE_NOW_MS, &*self.clock)
+            CrossContextNonceCache::new(600, Arc::clone(&self.clock) as Arc<dyn Clock>)
+                .check_envelope(&nonce, GATE_NOW_MS)
                 .expect("a fresh envelope with an unseen nonce passes")
         }
     }
@@ -3758,12 +3758,12 @@ mod tests {
     #[test]
     fn envelope_fresh_refuses_a_recorded_nonce() {
         let rig = GateRig::new();
-        let mut cache = CrossContextNonceCache::new(600);
+        let mut cache = CrossContextNonceCache::new(600, Arc::clone(&rig.clock) as Arc<dyn Clock>);
         cache.record([9u8; 16], GATE_NOW_SECS);
-        let result = cache.check_envelope(&[9u8; 16], GATE_NOW_MS, &*rig.clock);
+        let result = cache.check_envelope(&[9u8; 16], GATE_NOW_MS);
         assert_eq!(result, Err(CrossContextEnvelopeError::Replayed));
         let other = cache
-            .check_envelope(&[8u8; 16], GATE_NOW_MS, &*rig.clock)
+            .check_envelope(&[8u8; 16], GATE_NOW_MS)
             .expect("an unseen nonce passes");
         assert_eq!(other.nonce(), &[8u8; 16]);
     }
@@ -3773,8 +3773,8 @@ mod tests {
     #[test]
     fn envelope_fresh_refuses_a_stale_timestamp() {
         let rig = GateRig::new();
-        let cache = CrossContextNonceCache::new(600);
-        let check = |asserted_ms: u64| cache.check_envelope(&[3u8; 16], asserted_ms, &*rig.clock);
+        let cache = CrossContextNonceCache::new(600, Arc::clone(&rig.clock) as Arc<dyn Clock>);
+        let check = |asserted_ms: u64| cache.check_envelope(&[3u8; 16], asserted_ms);
         for asserted_ms in [GATE_NOW_MS - 301_000, GATE_NOW_MS + 301_000] {
             assert!(
                 matches!(
