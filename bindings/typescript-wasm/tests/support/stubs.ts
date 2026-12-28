@@ -23,8 +23,9 @@ export function stubCustody(did: string): JsKeyCustody {
     sign: seam,
     getPublicKey: seam,
     generateKeypair: seam,
-    destroyKey: () => {},
+    destroyKey: async () => {},
     dhAgree: seam,
+    decapsulate: seam,
   };
 }
 

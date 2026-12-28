@@ -139,6 +139,7 @@ pub mod event_log;
 pub mod identity;
 pub mod mcp;
 pub mod media;
+pub mod mlkem1024p384_host;
 pub mod outlet_stream;
 pub mod outlets;
 pub mod p256_host;

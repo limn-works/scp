@@ -275,6 +275,91 @@
             try await custody.destroyKey(handle)
         }
 
+        // MARK: - decapsulate
+
+        /// An MLKEM1024-P384 key the adapter generates holds its seed in the
+        /// Keychain and decapsulates through the shared Rust helper to the
+        /// secret the bridge's independent encapsulation oracle produced,
+        /// both directly and through the bridge's callback custody. Fails if
+        /// the adapter stores, reports or uses the key under another type.
+        @Test("an MLKEM1024-P384 key decapsulates an encapsulation to its public key, directly and through the bridge")
+        func mlkem1024p384DecapsulatesTheOraclesEncapsulation() async throws {
+            let handle = try await custody.generateKeypair(keyType: "hpke-mlkem1024-p384")
+            let publicKey = try await custody.publicKey(handle)
+            #expect(publicKey.count == 1665)
+            let sealed = try testingMlkem1024p384Encapsulate(hostPublic: publicKey)
+            let shared = try await custody.decapsulate(handle, enc: sealed.enc)
+            #expect(shared == sealed.sharedSecret)
+
+            let bridge = TestingCallbackCustody(provider: custody)
+            let bridged = try await bridge.generateKeypair(keyType: .hpkeMlKem1024P384)
+            let bridgedPublic = try await bridge.publicKey(keyId: bridged)
+            let bridgedSealed = try testingMlkem1024p384Encapsulate(hostPublic: bridgedPublic)
+            #expect(try await bridge.decapsulate(keyId: bridged, enc: bridgedSealed.enc) == bridgedSealed.sharedSecret)
+
+            try await bridge.destroyKey(keyId: bridged)
+            try await custody.destroyKey(handle)
+            expectKeyNotFound(await #expect(throws: PlatformError.self) {
+                _ = try await custody.decapsulate(handle, enc: sealed.enc)
+            })
+        }
+
+        @Test("decapsulate refuses a signing key and an HPKE P-256 key with wrongKeyType")
+        func decapsulateRefusesOtherKeyTypes() async throws {
+            // A well-formed enc, so the refusal is the key type's and not the enc check's.
+            let kem = try await custody.generateKeypair(keyType: "hpke-mlkem1024-p384")
+            let enc = try testingMlkem1024p384Encapsulate(hostPublic: await custody.publicKey(kem)).enc
+            try await custody.destroyKey(kem)
+            for keyType in ["ed25519", "hpke-p256"] {
+                let handle = try await custody.generateKeypair(keyType: keyType)
+                await #expect {
+                    _ = try await custody.decapsulate(handle, enc: enc)
+                } throws: { error in
+                    if case PlatformError.wrongKeyType = error {
+                        return true
+                    }
+                    return false
+                }
+                try await custody.destroyKey(handle)
+            }
+        }
+
+        @Test("decapsulate refuses a malformed enc with SCP-CRYPTO-4076, before it reads any key")
+        func decapsulateRefusesMalformedEnc() async throws {
+            let handle = try await custody.generateKeypair(keyType: "hpke-mlkem1024-p384")
+            let hostPublic = try await custody.publicKey(handle)
+            let enc = try testingMlkem1024p384Encapsulate(hostPublic: hostPublic).enc
+            var offCurve = enc
+            offCurve[offCurve.count - 1] ^= 1
+            var untagged = enc
+            untagged[1568] = 0x02
+            try await custody.destroyKey(handle)
+            // The key is gone, so an enc checked after the key lookup would be
+            // keyNotFound; each is the enc's own code instead. The off-curve
+            // enc passes the SDK's check and reaches the helper, which needs
+            // a live key, so it runs below.
+            for bad in [Data(count: 0), Data(enc.prefix(1664)), enc + Data([0]), untagged] {
+                await #expect {
+                    _ = try await custody.decapsulate(handle, enc: bad)
+                } throws: { error in
+                    if case let ScpError.Crypto(_, code) = error {
+                        return code == "SCP-CRYPTO-4076"
+                    }
+                    return false
+                }
+            }
+            let live = try await custody.generateKeypair(keyType: "hpke-mlkem1024-p384")
+            await #expect {
+                _ = try await custody.decapsulate(live, enc: offCurve)
+            } throws: { error in
+                if case let ScpError.Crypto(_, code) = error {
+                    return code == "SCP-CRYPTO-4076"
+                }
+                return false
+            }
+            try await custody.destroyKey(live)
+        }
+
         // MARK: - derivePseudonym
 
         @Test("derivePseudonym is deterministic for same inputs")

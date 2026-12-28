@@ -56,11 +56,13 @@ export interface JsNodeSocketPort {
 }
 
 /**
- * The type of a custody key: `"ed25519"`, `"p256"` (ECDSA P-256 signing) or
- * `"hpke-p256"` (P-256 ECDH for HPKE). The same three strings as the native
- * SDK's `CustodyKeyType`.
+ * The type of a custody key: `"ed25519"`, `"p256"` (ECDSA P-256 signing),
+ * `"hpke-p256"` (P-256 ECDH for HPKE) or `"hpke-mlkem1024-p384"` (the
+ * MLKEM1024-P384 HPKE KEM, ADR-073 decision 7). The same strings as the native
+ * SDK's `CustodyKeyType`, less `"p256-key-event"`, which the browser never
+ * mints through `generateKeypair`.
  */
-export type CustodyKeyType = "ed25519" | "p256" | "hpke-p256";
+export type CustodyKeyType = "ed25519" | "p256" | "hpke-p256" | "hpke-mlkem1024-p384";
 
 /**
  * On-device key custody — the driver's `Signer`
@@ -68,11 +70,17 @@ export type CustodyKeyType = "ed25519" | "p256" | "hpke-p256";
  *
  * In this slice only {@link JsKeyCustody.did} has a driver call site (the bound
  * DID becomes the participant identity). `sign` / `getPublicKey` /
- * `generateKeypair` / `destroyKey` / `dhAgree` are the typed custody SEAM the
- * MLS-signing-key→WebCrypto move consumes next; they are declared so an
- * embedder satisfies the whole contract, but no driver signing call site exists
- * yet (the MLS key still lives in `scp-mls`, per the Rust module docs). The
- * browser default is {@link WebCryptoCustody}.
+ * `generateKeypair` / `destroyKey` / `dhAgree` / `decapsulate` are the typed
+ * custody SEAM the MLS-signing-key→WebCrypto move and the move of the browser's
+ * HPKE seals to MLKEM1024-P384 consume next; they are declared so an embedder
+ * satisfies the whole contract, but no driver call site exists yet (the MLS key
+ * still lives in `scp-mls`, per the Rust module docs). An
+ * `"hpke-mlkem1024-p384"` key is the one key type the browser custody holds
+ * today: its 32-byte seed under the store `17-persistence-and-storage.md`
+ * §17.8 names for the browser, a non-extractable WebCrypto AES-256-GCM key in
+ * IndexedDB. WebCrypto and IndexedDB are asynchronous, so the methods that
+ * reach that store return a `Promise`. The browser default is
+ * {@link WebCryptoCustody}.
  *
  * This seam's shape is not the native host contract (`KeyCustodyProvider` in
  * the native SDK): {@link JsKeyCustody.getPublicKey} returns bare bytes with no
@@ -133,22 +141,23 @@ export interface JsKeyCustody {
 
   /**
    * Raw public key bytes for `keyId`: 32 bytes for `"ed25519"`, the 33-byte
-   * compressed SEC1 point for `"p256"`, and the
-   * 65-byte uncompressed SEC1 point for `"hpke-p256"`. Throws if `keyId`
-   * names no key; no error type or code is fixed for that throw until the
-   * seam is wired. SEAM.
+   * compressed SEC1 point for `"p256"`, the 65-byte uncompressed SEC1 point
+   * for `"hpke-p256"`, and the 1,665-byte KEM encoding for
+   * `"hpke-mlkem1024-p384"`. Rejects with key-not-found (`SCP-CRYPTO-4006`)
+   * if `keyId` names no key. SEAM.
    */
-  getPublicKey(keyId: string): Uint8Array;
+  getPublicKey(keyId: string): Promise<Uint8Array>;
 
   /**
-   * Generates a keypair of type `keyType` (`"ed25519"`, `"p256"`
-   * for ECDSA P-256 signing, or `"hpke-p256"` for P-256 ECDH under HPKE) and
-   * returns its opaque `keyId`. SEAM.
+   * Generates a keypair of type `keyType` (`"ed25519"`, `"p256"` for ECDSA
+   * P-256 signing, `"hpke-p256"` for P-256 ECDH under HPKE, or
+   * `"hpke-mlkem1024-p384"` for the MLKEM1024-P384 KEM) and resolves to its
+   * opaque `keyId`. SEAM.
    */
-  generateKeypair(keyType: CustodyKeyType): string;
+  generateKeypair(keyType: CustodyKeyType): Promise<string>;
 
   /** Destroys the key identified by `keyId`, zeroing its material. Idempotent. SEAM. */
-  destroyKey(keyId: string): void;
+  destroyKey(keyId: string): Promise<void>;
 
   /**
    * DH agreement against `peerPublic`, returning the 32-byte shared secret:
@@ -160,6 +169,16 @@ export interface JsKeyCustody {
    * the result. SEAM.
    */
   dhAgree(keyId: string, peerPublic: Uint8Array): Uint8Array;
+
+  /**
+   * Resolves to the 32-byte KEM shared secret of `enc` under the
+   * `"hpke-mlkem1024-p384"` key `keyId` (ADR-073 decision 7). `enc` is the
+   * 1,665-byte encapsulation; a malformed one rejects with `SCP-CRYPTO-4076`
+   * before any key is read.
+   * A key of another type rejects with `SCP-CRYPTO-4060`, and an unknown or
+   * destroyed key with `SCP-CRYPTO-4006`. SEAM.
+   */
+  decapsulate(keyId: string, enc: Uint8Array): Promise<Uint8Array>;
 }
 
 /**

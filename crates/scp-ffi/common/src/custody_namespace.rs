@@ -402,6 +402,7 @@ mod tests {
             KeyType::P256Signing,
             KeyType::HpkeP256,
             KeyType::P256KeyEvent,
+            KeyType::HpkeMlKem1024P384,
         ] {
             for role in [KeyRole::Operational, KeyRole::Identity] {
                 id += 1;
@@ -524,7 +525,7 @@ mod tests {
             ("unknown version 0", vec![0x00, 2, 0x00]),
             ("unknown version 2", vec![0x02, 2, 0x00]),
             ("retired type code 1", vec![0x01, 1, 0x00]),
-            ("unknown type code 5", vec![0x01, 5, 0x00]),
+            ("unknown type code 6", vec![0x01, 6, 0x00]),
             ("unknown role", vec![0x01, 2, 0x02]),
             ("short", vec![0x01, 2]),
             ("long", vec![0x01, 2, 0x00, 0x00]),

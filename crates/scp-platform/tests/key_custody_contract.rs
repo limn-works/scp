@@ -8,6 +8,7 @@
 //! the rustdoc twin because `cargo nextest` runs no doctests.
 
 use core::future::{Future, ready};
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_platform::{
     CustodyProbe, CustodyType, IndexedSignature, KeyCustody, KeyEventSignError, KeyEventSigner,
     KeyHandle, KeyType, MaybeSend, PlatformError, ProbeSignature, Pseudonym, PublicKey,
@@ -84,6 +85,14 @@ impl KeyCustody for Custody {
         _peer_public: &[u8],
     ) -> impl Future<Output = Result<SharedSecret, PlatformError>> + Send {
         ready(Err(PlatformError::Unsupported("no agreement")))
+    }
+
+    fn decapsulate(
+        &self,
+        _key: &KeyHandle,
+        _enc: &[u8],
+    ) -> impl Future<Output = Result<KemSharedSecret, PlatformError>> + Send {
+        ready(Err(PlatformError::Unsupported("no decapsulation")))
     }
 
     fn derive_pseudonym(

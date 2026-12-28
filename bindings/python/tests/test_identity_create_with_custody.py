@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from typing import Literal
 
 import pytest
@@ -33,6 +34,8 @@ from scp_sdk import (
     CustodyKeyType,
     CustodyPublicKey,
     CustodyType,
+    mlkem1024p384_decapsulate,
+    mlkem1024p384_public_key,
     p256_software_pseudonym_point,
 )
 from scp_sdk.errors import KeyNotFoundError, ScpError, ValidationError
@@ -191,6 +194,9 @@ class _FakeKeychain:
         self._seeds: dict[str, bytes] = {}
         # HPKE P-256 keys (the identity wrapping key).
         self._hpke: dict[str, ec.EllipticCurvePrivateKey] = {}
+        # MLKEM1024-P384 HPKE keys: the 32-byte seed, as a platform store
+        # holds it (spec §17.8).
+        self._kem: dict[str, bytearray] = {}
         # Every (identity key id, context) a derivation received.
         self.derive_calls: list[tuple[str, bytes]] = []
         # Key id -> the role generate_keypair minted it in.
@@ -198,11 +204,14 @@ class _FakeKeychain:
         self._next = 1
 
     def generate_keypair(self, key_type: CustodyKeyType, role: CustodyKeyRole) -> str:
-        if key_type not in ("ed25519", "hpke-p256"):
-            raise ValueError(f"this keychain holds ed25519 and hpke-p256 keys, not {key_type}")
+        if key_type not in ("ed25519", "hpke-p256", "hpke-mlkem1024-p384"):
+            raise ValueError(f"this keychain holds no {key_type} keys")
         kid = str(self._next)
         self._next += 1
         self._roles[kid] = role
+        if key_type == "hpke-mlkem1024-p384":
+            self._kem[kid] = bytearray(os.urandom(32))
+            return kid
         if key_type == "hpke-p256":
             self._hpke[kid] = ec.generate_private_key(ec.SECP256R1())
             return kid
@@ -215,6 +224,12 @@ class _FakeKeychain:
         return ed25519_sign(self._seeds[key_id], bytes(message))
 
     def get_public_key(self, key_id: str) -> CustodyPublicKey:
+        if key_id in self._kem:
+            return CustodyPublicKey(
+                key_type="hpke-mlkem1024-p384",
+                public_key=mlkem1024p384_public_key(self._kem[key_id]),
+                role=self._roles[key_id],
+            )
         if key_id in self._hpke:
             return CustodyPublicKey(
                 key_type="hpke-p256",
@@ -232,6 +247,9 @@ class _FakeKeychain:
     def destroy_key(self, key_id: str) -> None:
         self._seeds.pop(key_id, None)
         self._hpke.pop(key_id, None)
+        seed = self._kem.pop(key_id, None)
+        if seed is not None:
+            seed[:] = bytes(len(seed))
         self._roles.pop(key_id, None)
 
     def dh_agree(self, key_id: str, peer_public: bytes) -> bytes:
@@ -239,6 +257,13 @@ class _FakeKeychain:
             return _p256_agree(self._hpke[key_id], peer_public)
         if key_id in self._seeds:
             raise ValueError(f"key {key_id} is ed25519; it cannot agree")
+        raise KeyNotFoundError(f"unknown key id: {key_id}")
+
+    def decapsulate(self, key_id: str, enc: bytes) -> bytes:
+        if key_id in self._kem:
+            return mlkem1024p384_decapsulate(self._kem[key_id], bytes(enc))
+        if key_id in self._seeds or key_id in self._hpke:
+            raise ValueError(f"key {key_id} is not an MLKEM1024-P384 key")
         raise KeyNotFoundError(f"unknown key id: {key_id}")
 
     def _point(self, key_id: str, context_id: bytes, epoch: int | None = None) -> bytes:
@@ -306,6 +331,28 @@ def test_fake_keychain_hpke_p256_refuses_bad_peers_and_ed25519_keys() -> None:
     ed = keychain.generate_keypair("ed25519", "identity")
     with pytest.raises(ValueError):
         keychain.dh_agree(ed, point)
+
+
+def test_fake_keychain_mlkem1024p384_generates_stores_and_decapsulates() -> None:
+    """The keychain's hpke-mlkem1024-p384 key is a stored seed the SDK helpers
+    run: decapsulating Vector 154's enc under that vector's seed gives its
+    shared secret, a generated key's public key is 1,665 bytes, and a key of
+    another type or a destroyed key refuses."""
+    from tests.test_mlkem1024p384_host_helpers import ENC, SHARED_SECRET, SK_RM
+
+    keychain = _FakeKeychain()
+    kem = keychain.generate_keypair("hpke-mlkem1024-p384", "operational")
+    public = keychain.get_public_key(kem)
+    assert public.key_type == "hpke-mlkem1024-p384"
+    assert len(public.public_key) == 1665
+    keychain._kem[kem][:] = SK_RM
+    assert keychain.decapsulate(kem, ENC).hex() == SHARED_SECRET
+    ed = keychain.generate_keypair("ed25519", "identity")
+    with pytest.raises(ValueError):
+        keychain.decapsulate(ed, ENC)
+    keychain.destroy_key(kem)
+    with pytest.raises(KeyNotFoundError):
+        keychain.decapsulate(kem, ENC)
 
 
 @pytest.mark.asyncio
@@ -437,7 +484,7 @@ async def test_host_reporting_the_retired_x25519_key_type_fails_with_4060(scp) -
     assert 'unknown key type "x25519"' in message, message
 
 
-def test_custody_key_type_names_the_four_types_the_bridge_parses() -> None:
+def test_custody_key_type_names_the_five_types_the_bridge_parses() -> None:
     """``CustodyKeyType`` names exactly the host key types the bridge parses,
     the key-event type of spec 09 §9.7.4.1 (SCP-345) among them."""
     import typing
@@ -447,6 +494,7 @@ def test_custody_key_type_names_the_four_types_the_bridge_parses() -> None:
         "p256",
         "hpke-p256",
         "p256-key-event",
+        "hpke-mlkem1024-p384",
     }
 
 

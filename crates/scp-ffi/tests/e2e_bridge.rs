@@ -456,6 +456,9 @@ class SignOnlyCustody:
     def dh_agree(self, key_id, peer_public):
         raise RuntimeError('sign-only custody: dh_agree unsupported')
 
+    def decapsulate(self, key_id, enc):
+        raise RuntimeError('sign-only custody: decapsulate unsupported')
+
     def derive_pseudonym(self, key_id, context_id):
         raise RuntimeError('sign-only custody: derive_pseudonym unsupported')
 

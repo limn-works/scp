@@ -87,6 +87,7 @@ pub mod identity;
 pub(crate) mod log_bridge;
 pub mod mcp;
 pub mod media;
+pub mod mlkem1024p384_host;
 pub mod outlet_stream;
 pub mod outlets;
 pub mod p256_host;
@@ -240,6 +241,7 @@ pub fn _scp_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     scpid::register_scpid(m)?;
     media::register_media(m)?;
     p256_host::register_p256_host(m)?;
+    mlkem1024p384_host::register_mlkem1024p384_host(m)?;
     push::register_push(m)?;
     sqlite_page_cache::register_sqlite_page_cache(m)?;
 

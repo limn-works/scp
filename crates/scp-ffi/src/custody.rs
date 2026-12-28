@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use scp_crypto::mlkem1024p384::KemSharedSecret;
 use scp_platform::error::PlatformError;
 use scp_platform::file::FileKeyCustody;
 #[cfg(feature = "testing")]
@@ -155,6 +156,19 @@ impl KeyCustody for FfiKeyCustody {
         }
     }
 
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        match self {
+            #[cfg(feature = "testing")]
+            Self::InMemory(kc) => kc.decapsulate(key, enc).await,
+            Self::File(kc) => kc.decapsulate(key, enc).await,
+            Self::Callback(kc) => kc.decapsulate(key, enc).await,
+        }
+    }
+
     async fn derive_pseudonym(
         &self,
         key: &KeyHandle,
@@ -275,12 +289,13 @@ impl PyKeyCustodyProvider {
     /// up-front by [`Self::validate`] so a malformed provider fails fast at
     /// the FFI boundary with a clear `ValidationError` rather than deep
     /// inside an async DID-creation flow.
-    const REQUIRED_METHODS: [&'static str; 8] = [
+    const REQUIRED_METHODS: [&'static str; 9] = [
         "sign",
         "get_public_key",
         "destroy_key",
         "generate_keypair",
         "dh_agree",
+        "decapsulate",
         "derive_pseudonym",
         "derive_rotatable_pseudonym",
         "custody_type",
@@ -589,7 +604,8 @@ impl PyKeyCustodyProvider {
 ///   leading zero, no whitespace), which
 ///   [`parse_handle`](scp_ffi_common::custody_parse::parse_handle) enforces
 ///   (`SCP-CRYPTO-4060` otherwise). `key_type` is `"ed25519"`,
-///   `"p256"` or `"hpke-p256"` (`scp_sdk.CustodyKeyType`), and `role` is
+///   `"p256"`, `"hpke-p256"` or `"hpke-mlkem1024-p384"`
+///   (`scp_sdk.CustodyKeyType`), and `role` is
 ///   `"identity"` (the only pseudonym-derivation source) or `"operational"`
 ///   (`scp_sdk.CustodyKeyRole`). The host records `role` and reports it from
 ///   `get_public_key` for the key's lifetime; the bridge refuses and destroys
@@ -606,7 +622,8 @@ impl PyKeyCustodyProvider {
 ///   whose `key_type` attribute is the key's type (as above), whose
 ///   `public_key` attribute is its public key, exactly 32 bytes (Ed25519),
 ///   33 (compressed SEC1, `"p256"` and `"p256-key-event"`) or 65
-///   (uncompressed SEC1, `"hpke-p256"`), and whose `role` attribute is the
+///   (uncompressed SEC1, `"hpke-p256"`) or 1,665 (`"hpke-mlkem1024-p384"`,
+///   the KEM's encoding), and whose `role` attribute is the
 ///   role `generate_keypair` minted it in. The bridge refuses any other
 ///   length, any type or role name outside the two `Literal`s, and an answer
 ///   that disagrees with the type and role it recorded when it minted the
@@ -618,6 +635,12 @@ impl PyKeyCustodyProvider {
 /// - `destroy_key(key_id: str) -> None`.
 /// - `dh_agree(key_id: str, peer_public: bytes) -> bytes` — 32 shared bytes;
 ///   an `"hpke-p256"` key receives the 65-byte uncompressed peer point.
+/// - `decapsulate(key_id: str, enc: bytes) -> bytes` — the 32-byte KEM
+///   shared secret of an `"hpke-mlkem1024-p384"` key; `enc` is 1,665 bytes
+///   whose P-384 part the bridge already validated. A host with no KEM of its
+///   own stores the key's 32-byte seed and answers through
+///   `scp_sdk.mlkem1024p384_public_key` and `scp_sdk.mlkem1024p384_decapsulate`
+///   (ADR-073 decision 7).
 /// - `derive_pseudonym(key_id: str, context_id: bytes) -> bytes` — the 33-byte
 ///   compressed P-256 pseudonym point and nothing else; a pseudonym has no
 ///   private key, so the host stores nothing (ADR-021's 2026-09-29
@@ -822,6 +845,22 @@ impl KeyCustody for PyCallbackKeyCustody {
             key,
             peer_public,
             |key_id, peer| p.call_str_bytes("dh_agree", key_id, peer),
+            |key_id| p.host_public_key(key_id),
+        )
+        .await
+    }
+
+    async fn decapsulate(
+        &self,
+        key: &KeyHandle,
+        enc: &[u8],
+    ) -> Result<KemSharedSecret, PlatformError> {
+        let p = &self.provider;
+        scp_ffi_common::callback_custody::decapsulate(
+            &self.registry,
+            key,
+            enc,
+            |key_id, enc| p.call_str_bytes("decapsulate", key_id, enc),
             |key_id| p.host_public_key(key_id),
         )
         .await
@@ -1125,6 +1164,10 @@ class FakeCustody:
         self._count('dh_agree')
         return hmac.new(self._seed(key_id), bytes(peer_public), hashlib.sha256).digest()
 
+    def decapsulate(self, key_id, enc):
+        self._count('decapsulate')
+        return hmac.new(self._seed(key_id), bytes(enc), hashlib.sha256).digest()
+
     def _point(self, seed):
         if self._fault == 'legacy32':
             return hashlib.sha256(seed).digest()
@@ -1196,7 +1239,19 @@ class P256Custody(FakeCustody):
         if t == 'hpke-p256':
             x, y = mul(self._hpke_d[key_id], G)
             return ('hpke-p256', bytes([4]) + x.to_bytes(32, 'big') + y.to_bytes(32, 'big'))
+        if t == 'hpke-mlkem1024-p384':
+            import mlkem_host
+            return (t, mlkem_host.mlkem1024p384_public_key(self._seed(key_id)))
         return super()._public(key_id)
+
+    def decapsulate(self, key_id, enc):
+        '''An hpke-mlkem1024-p384 key stores its 32-byte seed and decapsulates
+        through the bridge's helper, as a host with no KEM of its own does.'''
+        if self._types.get(key_id) != 'hpke-mlkem1024-p384':
+            return super().decapsulate(key_id, enc)
+        self._count('decapsulate')
+        import mlkem_host
+        return mlkem_host.mlkem1024p384_decapsulate(self._seed(key_id), bytes(enc))
 
     def sign(self, key_id, message):
         if self._types.get(key_id) not in ('p256', 'p256-key-event'):
@@ -1288,8 +1343,17 @@ class WrongLengthCustody(P256Custody):
     }
 
     /// Loads [`FAKE_PROVIDER_PY`] as the module `fake_custody`, so Python
-    /// code can subclass its hosts with `from fake_custody import ...`.
+    /// code can subclass its hosts with `from fake_custody import ...`, and
+    /// installs the bridge's MLKEM1024-P384 helpers as the module
+    /// `mlkem_host` its `P256Custody` imports.
     pub fn fake_custody_module(py: Python<'_>) -> Bound<'_, PyModule> {
+        let helpers = PyModule::new(py, "mlkem_host").expect("helper module");
+        crate::mlkem1024p384_host::register_mlkem1024p384_host(&helpers)
+            .expect("register the MLKEM1024-P384 helpers");
+        py.import("sys")
+            .and_then(|sys| sys.getattr("modules"))
+            .and_then(|modules| modules.set_item("mlkem_host", helpers))
+            .expect("install mlkem_host");
         PyModule::from_code(py, FAKE_PROVIDER_PY, c"fake_custody.py", c"fake_custody")
             .expect("fake provider module compiles")
     }
@@ -1651,6 +1715,61 @@ class SleepyAgreeCustody(P256Custody):
             .dh_agree(&handle, &peer)
             .await
             .expect("a quick host answers");
+    }
+
+    /// The bridge drives the host's `decapsulate` callback: an HPKE seal to
+    /// a key the Python host generated (its 32-byte seed behind the bridge's
+    /// helpers) opens under the secret the callback returns, and a malformed
+    /// `enc` or a signing key never reaches the host. Fails if the adapter
+    /// calls another host method, forwards an unchecked `enc`, or skips the
+    /// type check.
+    #[tokio::test]
+    async fn ffi_custody_callback_decapsulate_returns_the_hosts_secret() {
+        let (custody, host) = super::test_fakes::p256_py_custody_and_host();
+        let handle = custody
+            .generate_keypair(KeyType::HpkeMlKem1024P384)
+            .await
+            .expect("callback generate hpke-mlkem1024-p384");
+        let public = custody.public_key(&handle).await.expect("public_key");
+        let (enc, expected) =
+            scp_testing::conformance::key_custody::test_helpers::mlkem1024p384_encapsulate(
+                public.as_bytes(),
+            )
+            .expect("encapsulate");
+        let shared = custody
+            .decapsulate(&handle, &enc)
+            .await
+            .expect("decapsulate through the host");
+        assert!(
+            *shared.as_bytes() == expected,
+            "the host's secret is returned intact"
+        );
+        let calls = |m: &str| -> usize {
+            Python::with_gil(|py| {
+                host.bind(py)
+                    .getattr("calls")
+                    .and_then(|c| c.call_method1("get", (m, 0)))
+                    .and_then(|n| n.extract())
+                    .expect("call count")
+            })
+        };
+        assert_eq!(calls("decapsulate"), 1);
+        assert!(matches!(
+            custody.decapsulate(&handle, &enc[..1664]).await,
+            Err(PlatformError::InvalidEnc(_))
+        ));
+        let signing = custody
+            .generate_keypair(KeyType::P256Signing)
+            .await
+            .expect("generate p256");
+        assert!(matches!(
+            custody.decapsulate(&signing, &enc).await,
+            Err(PlatformError::WrongKeyType {
+                expected: KeyType::HpkeMlKem1024P384,
+                actual: KeyType::P256Signing,
+            })
+        ));
+        assert_eq!(calls("decapsulate"), 1, "no refused call reached the host");
     }
 
     #[tokio::test]

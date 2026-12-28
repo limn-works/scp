@@ -2879,6 +2879,34 @@
       ]
     },
     {
+      "canonical": "mlkem1024p384_public_key",
+      "category": "identity",
+      "pyo3": [
+        "py_mlkem1024p384_public_key",
+        "mlkem1024p384_public_key"
+      ],
+      "uniffi": [
+        "mlkem1024p384_public_key"
+      ],
+      "napi": [
+        "mlkem1024p384_public_key"
+      ]
+    },
+    {
+      "canonical": "mlkem1024p384_decapsulate",
+      "category": "identity",
+      "pyo3": [
+        "py_mlkem1024p384_decapsulate",
+        "mlkem1024p384_decapsulate"
+      ],
+      "uniffi": [
+        "mlkem1024p384_decapsulate"
+      ],
+      "napi": [
+        "mlkem1024p384_decapsulate"
+      ]
+    },
+    {
       "canonical": "push_enable",
       "category": "push",
       "pyo3": [

@@ -20,7 +20,7 @@ pub enum PlatformError {
     /// An operation was attempted with a key of the wrong type.
     ///
     /// For example, calling `sign` with an HPKE P-256 key handle, or calling
-    /// `dh_agree` with an Ed25519 key handle.
+    /// `dh_agree` or `decapsulate` with an Ed25519 key handle.
     ///
     /// When `actual` is a key-event key ([`KeyType::P256KeyEvent`]), the
     /// message names the one call that mints such a key, so a caller that
@@ -101,6 +101,12 @@ pub enum PlatformError {
     /// already bound to another pseudonym point.
     #[error("pseudonym rejected: {0}")]
     PseudonymRejected(String),
+
+    /// [`KeyCustody::decapsulate`](crate::traits::KeyCustody::decapsulate)
+    /// refused an encapsulated key before its KEM ran: it is not 1,665 bytes,
+    /// or its P-384 part is not a valid point (`09-security-model.md` §9.5).
+    #[error("invalid MLKEM1024-P384 enc: {0}")]
+    InvalidEnc(scp_crypto::mlkem1024p384::KemError),
 
     /// The custody backend does not support an optional operation.
     ///
@@ -183,6 +189,7 @@ impl From<&PlatformError> for scp_crypto::CustodyFailure {
             | PlatformError::NotIdentityKey
             | PlatformError::StorageError(_)
             | PlatformError::CustodyError(_) => Kind::Failed,
+            PlatformError::InvalidEnc(_) => Kind::InvalidEnc,
         };
         Self {
             kind,
@@ -221,6 +228,7 @@ impl From<PlatformError> for scp_kel::KeyEventSignError {
             | PlatformError::AttestationError(_)
             | PlatformError::PushError { .. }
             | PlatformError::CustodyError(_)
+            | PlatformError::InvalidEnc(_)
             | PlatformError::PseudonymRejected(_) => {
                 Self::Substrate(scp_crypto::CustodyFailure::from(&e))
             }
