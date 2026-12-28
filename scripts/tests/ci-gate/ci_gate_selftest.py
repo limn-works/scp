@@ -10041,18 +10041,28 @@ RUST_TEST_SHARDS = (
         "scp-testing/testing"
     ),
     (
-        f"{NEXTEST} -p scp-runtime -p scp-runtime-types -p scp-runtime-core -p "
-        "scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p "
-        "scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p "
-        "scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p "
-        "scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p "
-        "scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-core --features "
-        "scp-core/testing,scp-core/allow_unencrypted_storage,scp-runtime/testing,"
+        f"{NEXTEST} -p scp-runtime -p scp-core --features scp-core/testing,"
+        "scp-core/allow_unencrypted_storage,scp-runtime/testing,"
         "scp-runtime/saga-witness-test-mint,scp-core/outlet-capability-test-grant,"
         "serde_json/raw_value,serde_json/unbounded_depth,tracing/log,"
         "scp-runtime/outlet-capability-test-grant,scp-dht/production-dht,"
         "scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,"
         "scp-runtime-core/context-store,tokio-util/codec,tokio-util/io"
+    ),
+    (
+        f"{NEXTEST} -p scp-runtime-types -p scp-runtime-core -p "
+        "scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p "
+        "scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p "
+        "scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p "
+        "scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p "
+        "scp-runtime-trust-recovery -p scp-runtime-ttl-close --features "
+        "serde_json/raw_value,serde_json/unbounded_depth,tracing/log,"
+        "scp-dht/production-dht,scp-identity/production-dht,scp-platform/file,"
+        "scp-platform/sqlite,tokio-util/codec,tokio-util/io,"
+        "scp-runtime-core/testing,scp-runtime-core/context-store,"
+        "scp-runtime-core/outlet-capability-test-grant,"
+        "scp-runtime-core/saga-witness-test-mint,"
+        "scp-runtime-messaging/outlet-capability-test-grant"
     ),
     (
         f"{NEXTEST} -p scp-testing --features openmls_basic_credential/test-utils,"
@@ -10076,8 +10086,14 @@ RUST_TEST_SHARDS = (
         "scp-sqlite-pools/testing"
     ),
     (
-        f"{NEXTEST} -p scp-transport -p scp-mcp -p scp-media -p scp-node -p scp-relay "
-        "--features serde_json/unbounded_depth,rustix/net,scp-testing/testing,"
+        f"{NEXTEST} -p scp-transport -p scp-media --features "
+        "serde_json/unbounded_depth,scp-testing/testing,scp-transport/push-store,"
+        "scp-transport/redb-blob,scp-transport/sqlite-blob,scp-transport/startup,"
+        "scp-transport/testing,scp-transport/webpush"
+    ),
+    (
+        f"{NEXTEST} -p scp-mcp -p scp-node -p scp-relay --features "
+        "serde_json/unbounded_depth,rustix/net,"
         "scp-core/outlet-capability-test-grant,scp-mcp/testing,"
         "scp-node/allow_unencrypted_storage,scp-node/testing"
     ),

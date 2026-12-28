@@ -72,6 +72,7 @@ jobs:
         include:
           - { name: rust-test-testing, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-runtime, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-runtime-parts, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-protocol, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-bridge-pyo3, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-bridge-napi, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
@@ -79,6 +80,7 @@ jobs:
           - { name: rust-test-platform, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-identity, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-network, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
+          - { name: rust-test-transport, group: workspace-debug, os: ubuntu-latest, toolchain-file: .github/ci-nightly/rust-toolchain.toml }
           - { name: rust-test-prose-testing, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-prose-protocol, group: workspace-debug, os: ubuntu-latest }
           - { name: uniffi-cdylib-linux, group: workspace-debug, os: ubuntu-latest }
