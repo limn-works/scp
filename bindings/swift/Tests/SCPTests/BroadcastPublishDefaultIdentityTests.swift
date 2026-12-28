@@ -49,8 +49,15 @@ final class BroadcastPublishDefaultIdentityTests: XCTestCase {
 
     /// `broadcastPublish(payload:)` with no identity publishes as the
     /// context's creator, and an explicit identity still publishes.
+    ///
+    /// A publish goes to a relay, so the test starts an in-memory relay and
+    /// configures the instance's transport on it before it creates the
+    /// context, as the engine requires.
     func testBroadcastPublishWithoutIdentityPublishesAsTheCreator() async throws {
+        let relay = try await Relay.startInMemory(scp: scp)
+        defer { relay.shutdown() }
         let author = try await createInMemoryIdentity(scp)
+        try await scp.configureRelayTransport(relayUrl: relay.relayUrl, localDid: author.did())
         let ctx = try await Context.create(scp: scp, identity: author, params: makeBroadcastParams())
 
         try await ctx.broadcastPublish(payload: Data("published with the default identity".utf8))
