@@ -48,23 +48,7 @@ enum IdentityExample {
         print("  Service endpoints: \(doc.serviceEndpoints.count)")
         print()
 
-        // 3. Add an agent key to the identity.
-        let withAgent = try await identity.addAgentKey()
-        print("Added agent key to: \(withAgent.did())")
-        print("  Has agent key: \(withAgent.hasAgentKey())")
-        if let pubKey = withAgent.getAgentPublicKey() {
-            print("  Agent public key: \(pubKey)")
-        }
-
-        // 4. Rotate the agent key.
-        let rotated = try await withAgent.rotateAgentKey()
-        print("Rotated agent key for: \(rotated.did())")
-
-        // 5. Remove the agent key.
-        let cleaned = try await rotated.removeAgentKey()
-        print("Removed agent key from: \(cleaned.did())")
-
-        // 6. Load an existing identity by DID.
+        // 3. Load an existing identity by DID.
         let loaded = try await scp.identityLoad(did: identity.did())
         print("\nLoaded identity: \(loaded.did())")
 

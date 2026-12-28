@@ -15,6 +15,7 @@ import type {
   ContextParams,
   DIDDocument,
   Event,
+  EventClaim,
   GovernanceActionResult,
   GovernancePolicy,
   MemberRole,
@@ -71,6 +72,33 @@ describe("Capability strings", () => {
 });
 
 describe("type definitions", () => {
+  it("EventClaim requires the head the caller supplies", () => {
+    const inclusion: EventClaim = {
+      type: "inclusion",
+      leafIndex: 0,
+      treeSize: 1,
+      root: "ab".repeat(32),
+    };
+    const absence: EventClaim = {
+      type: "absence",
+      event: "97",
+      treeSize: 1,
+      root: "ab".repeat(32),
+    };
+    // @ts-expect-error `root` is required: the verifier never takes the prover's root (ADR-011 criterion 5).
+    const rootless: EventClaim = { type: "inclusion", leafIndex: 0, treeSize: 1 };
+    // @ts-expect-error `treeSize` is required.
+    const sizeless: EventClaim = { type: "absence", event: "97", root: "ab".repeat(32) };
+    const indexed: EventClaim = {
+      type: "absence",
+      // @ts-expect-error an absence claim names event bytes, not a leaf index.
+      leafIndex: 0,
+      treeSize: 1,
+      root: "ab".repeat(32),
+    };
+    expect([inclusion, absence, rootless, sizeless, indexed]).toHaveLength(5);
+  });
+
   it("ContextParams has required ceiling field", () => {
     const params: ContextParams = {
       ceiling: ["messages:read", "messages:write"],
@@ -157,7 +185,6 @@ describe("type definitions", () => {
       assertionMethods: [],
       alsoKnownAs: [],
       serviceEndpoints: [],
-      hasAgentKey: false,
     };
     expect(doc.verificationMethods).toHaveLength(1);
   });

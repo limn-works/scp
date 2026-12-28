@@ -621,6 +621,15 @@ pub enum ContextError {
     #[error("event log operation failed: {0}")]
     EventLogFailed(String),
 
+    /// An event-log proof or export refused with a typed
+    /// [`scp_event_log::EventLogError`], whose class and code every bridge
+    /// reports through
+    /// [`classify_event_log_error`](crate::error_codes::classify_event_log_error),
+    /// so a refusal such as `SCP-CTX-2160` keeps its code on the runtime seam
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1).
+    #[error("event log refused: {0}")]
+    EventLog(scp_event_log::EventLogError),
+
     /// The sender does not have the required UCAN capability.
     #[error("permission denied: {0}")]
     PermissionDenied(String),

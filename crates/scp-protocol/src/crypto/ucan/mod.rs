@@ -175,13 +175,12 @@ pub enum UcanError {
     TokenRevoked(String),
 
     /// The key used to sign the token does not match the `scp_key_scope`
-    /// declared in the token's facts. For example, a token scoped to
-    /// `#agent` was signed by the `#active` key.
+    /// declared in the token's facts.
     ///
-    /// See ADR-039 acceptance criterion 7 and SCP-AB-013.
-    #[error("key scope mismatch: token scoped to {expected_scope} but signed by {actual_kid}")]
+    /// See SCP-AB-013.
+    #[error("key scope mismatch: token scoped to {expected_scope:?} but signed by {actual_kid:?}")]
     KeyScopeMismatch {
-        /// The scope declared in `fct.scp_key_scope` (e.g., `"#agent"`).
+        /// The scope declared in `fct.scp_key_scope` (e.g., `"#active"`).
         expected_scope: String,
         /// The `kid` header value or default key ID (e.g., `"#active"`).
         actual_kid: String,
@@ -197,23 +196,6 @@ pub enum UcanError {
     /// See ADR-039 and SCP-AB-013.
     #[error("self-delegation (iss == aud) requires scp_key_scope in facts")]
     SelfDelegationWithoutKeyScope,
-
-    /// An agent key (`#agent`) attempted a Category A action (DID document
-    /// modification, pre-rotation, identity migration). The action was rejected
-    /// and a custody violation attestation should be generated.
-    ///
-    /// Category A actions are protocol-immutable: only `#0` or `#active` may
-    /// sign them. This is Enforcement Stack layer 3 (ADR-039): all conformant
-    /// verifiers reject these actions and log a custody violation.
-    ///
-    /// See ADR-039 and SCP-AB-020.
-    #[error("Category A violation: {action} signed by agent key (kid={kid})")]
-    CategoryAViolation {
-        /// The action that was attempted (e.g., `"did_document:update"`).
-        action: String,
-        /// The key identifier that signed the token (e.g., `"#agent"`).
-        kid: String,
-    },
 
     /// The revoker is not authorized to revoke the token (must be the token's
     /// issuer or the context creator).
@@ -285,8 +267,8 @@ pub const ES256_KID: &str = "#active";
 /// The optional `kid` field (Key ID, per RFC 7515) identifies which
 /// verification method on the issuer's DID document signed this token.
 /// When present, verifiers resolve the public key from the specified
-/// verification method (e.g., `"#active"` or `"#agent"`). When absent,
-/// verifiers default to `#active`. See ADR-039 acceptance criterion 6.
+/// verification method (`"#active"`). When absent, verifiers default to
+/// `#active`.
 ///
 /// See ADR-016 acceptance criterion 2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,9 +281,8 @@ pub struct UcanHeader {
     pub ucv: String,
     /// Optional Key ID per RFC 7515 (ADR-039). Identifies which verification
     /// method on the issuer's DID document signed this token. Values are
-    /// verification method fragment identifiers: `"#active"` for the human
-    /// signing key, `"#agent"` for the agent signing key. When absent,
-    /// verifiers default to `#active`.
+    /// verification method fragment identifiers: `"#active"` for the
+    /// identity's signing key. When absent, verifiers default to `#active`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kid: Option<String>,
 }
@@ -325,7 +306,7 @@ impl UcanHeader {
     /// Creates a new UCAN header with a Key ID (ADR-039).
     ///
     /// The `kid` identifies which verification method on the issuer's DID
-    /// document signed this token (e.g., `"#active"` or `"#agent"`).
+    /// document signed this token (e.g., `"#active"`).
     #[must_use]
     pub fn with_kid(kid: impl Into<String>) -> Self {
         Self {
@@ -347,21 +328,6 @@ impl UcanHeader {
             typ: "JWT".to_owned(),
             ucv: "0.10.0".to_owned(),
             kid: Some(ES256_KID.to_owned()),
-        }
-    }
-
-    /// Returns the `SigningKeyId` corresponding to this header's `kid` field.
-    ///
-    /// Returns `SigningKeyId::Active` when `kid` is `None` or `"#active"`,
-    /// `SigningKeyId::Agent` when `kid` is `"#agent"`.
-    ///
-    /// Unknown `kid` values default to `SigningKeyId::Active` for backward
-    /// compatibility (fail-open on identification, fail-closed on enforcement).
-    #[must_use]
-    pub fn signing_key_id(&self) -> scp_did::SigningKeyId {
-        match self.kid.as_deref() {
-            Some("#agent") => scp_did::SigningKeyId::Agent,
-            _ => scp_did::SigningKeyId::Active,
         }
     }
 
@@ -841,12 +807,12 @@ mod tests {
     #[test]
     fn ucan_error_display_key_scope_variants() {
         let err = UcanError::KeyScopeMismatch {
-            expected_scope: "#agent".to_owned(),
+            expected_scope: "#scoped".to_owned(),
             actual_kid: "#active".to_owned(),
         };
         assert_eq!(
             err.to_string(),
-            "key scope mismatch: token scoped to #agent but signed by #active"
+            "key scope mismatch: token scoped to \"#scoped\" but signed by \"#active\""
         );
 
         let err = UcanError::SelfDelegationWithoutKeyScope;

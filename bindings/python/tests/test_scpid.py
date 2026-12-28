@@ -40,10 +40,7 @@ except Exception as _exc:
 
 from scp_sdk import SCP
 from scp_sdk.auth import ScpIdChallenge, ScpIdResponse
-from tests.harness_custody import (
-    create_in_memory_identity,
-    create_in_memory_identity_with_agent_key,
-)
+from tests.harness_custody import create_in_memory_identity
 
 
 def _run(coro):  # type: ignore[no-untyped-def]
@@ -119,13 +116,12 @@ class TestScpIdSign:
         assert isinstance(response.signature, str)
         assert len(response.signature) > 0
 
-    def test_sign_with_agent_key(self, scp: SCP) -> None:
-        identity = _run(create_in_memory_identity_with_agent_key(scp))
-        challenge = _run(scp.scpid_challenge("https://agent-service.example.com", 60))
+    def test_sign_rejects_the_agent_key_id(self, scp: SCP) -> None:
+        identity = _run(create_in_memory_identity(scp))
+        challenge = _run(scp.scpid_challenge("https://example.com", 60))
 
-        response = _run(scp.scpid_sign(identity.did, "#agent", challenge.to_json()))
-        assert response.did == identity.did
-        assert response.signing_key_id == "#agent"
+        with pytest.raises(Exception, match="SCP-IDENT-1034"):
+            _run(scp.scpid_sign(identity.did, "#agent", challenge.to_json()))
 
     def test_sign_rejects_invalid_key_id(self, scp: SCP) -> None:
         identity = _run(create_in_memory_identity(scp))

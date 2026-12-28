@@ -55,7 +55,7 @@ data class ScpIdChallenge(
  *
  * @property protocolVersion Protocol identifier and version (always `"scpid/1.0"`).
  * @property did The signer's DID.
- * @property signingKeyId Which verification method signed: `"#active"` or `"#agent"`.
+ * @property signingKeyId Which verification method signed: `"#active"`.
  * @property nonce Echo of the challenge nonce (hex-encoded).
  * @property audience Echo of the challenge audience URI.
  * @property signedAt Unix timestamp (milliseconds) when the client signed.
@@ -117,7 +117,7 @@ interface ScpIdBindings {
      * Signs an SCPID challenge with an identity's key.
      *
      * @param identityHandle Opaque identity handle from identity create.
-     * @param signingKeyId `"#active"` or `"#agent"`.
+     * @param signingKeyId `"#active"`.
      * @param challengeJson JSON string of the challenge.
      * @return JSON string of the signed response.
      * @throws Exception if identity lacks the requested key or signing fails.
@@ -182,7 +182,7 @@ class ScpIdBridge internal constructor(
      * Signs an SCPID challenge with an identity's key (spec section 3.11.3).
      *
      * @param identityHandle Opaque identity handle from identity create.
-     * @param signingKeyId Which key to sign with: `"#active"` or `"#agent"`.
+     * @param signingKeyId Which key to sign with: `"#active"`.
      * @param challenge The challenge to sign.
      * @return An [ScpIdResponse] with the signed response fields.
      */

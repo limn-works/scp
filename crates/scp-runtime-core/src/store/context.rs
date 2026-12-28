@@ -900,9 +900,10 @@ impl<S: Storage + 'static> crate::context::providers::event_log::EventLogPersist
         &self,
         context_id: &str,
         entries: &[scp_event_log::Event],
+        numbering: scp_event_log::LogNumbering,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.store
-            .replace_merkle_event_log_entries(context_id, entries)
+            .replace_merkle_event_log_entries(context_id, entries, numbering)
             .await?;
         Ok(())
     }
@@ -910,8 +911,11 @@ impl<S: Storage + 'static> crate::context::providers::event_log::EventLogPersist
     async fn load_entries(
         &self,
         context_id: &str,
-    ) -> Result<Option<Vec<scp_event_log::Event>>, Box<dyn std::error::Error + Send + Sync>> {
-        let result = self.store.load_merkle_event_log_entries(context_id).await?;
+    ) -> Result<
+        Option<crate::context::providers::event_log::StoredEventLog>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let result = self.store.load_merkle_event_log(context_id).await?;
         Ok(result)
     }
 
@@ -1045,7 +1049,11 @@ mod tests {
             signature: Vec::new(),
         };
         store
-            .replace_merkle_event_log_entries("ctx-1", std::slice::from_ref(&entry))
+            .replace_merkle_event_log_entries(
+                "ctx-1",
+                std::slice::from_ref(&entry),
+                scp_event_log::LogNumbering::Original,
+            )
             .await
             .unwrap();
         faulty.fail_delete_prefix_calls("context/ctx-1/");
@@ -1639,7 +1647,9 @@ mod tests {
             .await
             .unwrap();
 
-        let loaded = bridge.load_entries("ctx-bridge-el").await.unwrap().unwrap();
+        let stored = bridge.load_entries("ctx-bridge-el").await.unwrap().unwrap();
+        assert_eq!(stored.numbering, scp_event_log::LogNumbering::Original);
+        let loaded = stored.entries;
         assert_eq!(loaded.len(), 2);
         assert_eq!(
             loaded[0].event_type,
@@ -1685,13 +1695,26 @@ mod tests {
             },
         ];
 
-        bridge.replace("ctx-bridge-bulk", &entries).await.unwrap();
+        bridge
+            .replace(
+                "ctx-bridge-bulk",
+                &entries,
+                scp_event_log::LogNumbering::RenumberedByPrune,
+            )
+            .await
+            .unwrap();
 
-        let loaded = bridge
+        let stored = bridge
             .load_entries("ctx-bridge-bulk")
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(
+            stored.numbering,
+            scp_event_log::LogNumbering::RenumberedByPrune,
+            "the replace's numbering reaches the stored head"
+        );
+        let loaded = stored.entries;
         assert_eq!(loaded.len(), 2);
         assert_eq!(
             loaded[0].event_type,

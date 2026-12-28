@@ -50,18 +50,6 @@ fun identityExample(
     println("Loaded identity: ${loaded.did()}")
     println()
 
-    // 3. Add an agent key to the identity.
-    val withAgent = scp.identityAddAgentKey(identity)
-    println("Added agent key to: ${withAgent.did()}")
-
-    // 4. Rotate the agent key.
-    val rotated = scp.identityRotateAgentKey(withAgent)
-    println("Rotated agent key for: ${rotated.did()}")
-
-    // 5. Remove the agent key.
-    val cleaned = scp.identityRemoveAgentKey(rotated)
-    println("Removed agent key from: ${cleaned.did()}")
-
     // SCP.shutdown takes a CoroutineBridge, and the SDK ships no NativeBindings
     // implementation to build one with, so this example cannot shut the
     // instance down. The finalizer logs a warning when the JVM collects it.

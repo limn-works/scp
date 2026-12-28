@@ -315,13 +315,10 @@ impl KeyPackageAttestation {
         let skid_bytes = cursor.take_var_bytes()?;
         let skid_str = core::str::from_utf8(skid_bytes)
             .map_err(|_| ext_err("scp_keypackage_attestation signing_key_id is not valid UTF-8"))?;
-        let signing_key_id = match SigningKeyId::from_fragment(skid_str) {
-            Some(SigningKeyId::Active) => SigningKeyId::Active,
-            Some(SigningKeyId::Agent) | None => {
-                return Err(ext_err(format!(
-                    "scp_keypackage_attestation signing_key_id must be \"#active\", got {skid_str:?}"
-                )));
-            }
+        let Some(signing_key_id) = SigningKeyId::from_fragment(skid_str) else {
+            return Err(ext_err(format!(
+                "scp_keypackage_attestation signing_key_id must be \"#active\", got {skid_str:?}"
+            )));
         };
 
         let issued_at = cursor.take_u64()?;
@@ -399,7 +396,8 @@ pub const CLOCK_SKEW_TOLERANCE_SECS: u64 = 300;
 /// verifier) learns *which* invariant broke without string parsing. The numbers
 /// in each variant's docs are the §9.7.1 check numbers.
 ///
-/// Check 1's role rule is [`SignerNotActive`](Self::SignerNotActive). Check 1's
+/// Check 1's role rule holds by construction: [`SigningKeyId`] names `#active`
+/// alone (ADR-063), so a record naming another role does not decode. Check 1's
 /// current-key resolution and check 2 (the resolving document's resolution is
 /// fresh under [`MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`], as
 /// `scp_kel::ResolvedState::is_fresh` defines it) are the runtime caller's: the
@@ -408,14 +406,6 @@ pub const CLOCK_SKEW_TOLERANCE_SECS: u64 = 300;
 /// [`verify_attestation`] for the exact caller contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AttestationVerifyError {
-    /// Check 1 (role): the attestation's or the leaf credential's
-    /// `signing_key_id` names a role other than `#active`. A `KeyPackage`
-    /// attestation is signed by the Active Signing Key only, and a verifier
-    /// takes that role from the specification, never from the record it
-    /// checks. Requiring both to be `#active` also makes check 10 hold.
-    #[error("attestation or credential signing_key_id is not #active")]
-    SignerNotActive,
-
     /// Check 3: the Ed25519 signature does not verify against the resolved
     /// current verification method. This is also what makes **rotation =
     /// revocation** (§9.12): an attestation signed by a rotated-away key fails
@@ -543,28 +533,6 @@ pub struct AttestationVerificationContext<'a> {
     pub trigger: AttestationTrigger<'a>,
 }
 
-/// Rejects a `KeyPackage` attestation whose signer role is not `#active`
-/// (§9.7.1 check 1): `attestation` is the attestation's `signing_key_id` and
-/// `credential` the leaf credential's.
-///
-/// A `KeyPackage` attestation is signed by the Active Signing Key only. A
-/// verifier takes that role from the specification, never from the record it
-/// checks, so it calls this before it resolves any key and then resolves
-/// `#active` itself. [`verify_attestation`] calls it first.
-///
-/// # Errors
-///
-/// [`AttestationVerifyError::SignerNotActive`] if either names another role.
-pub const fn require_active_signer(
-    attestation: SigningKeyId,
-    credential: SigningKeyId,
-) -> Result<(), AttestationVerifyError> {
-    match (attestation, credential) {
-        (SigningKeyId::Active, SigningKeyId::Active) => Ok(()),
-        _ => Err(AttestationVerifyError::SignerNotActive),
-    }
-}
-
 /// Verifies a [`KeyPackageAttestation`] against already-resolved ground-truth
 /// inputs — the **pure** core of §9.7.1 "Verification (MUST) — the checks".
 ///
@@ -576,9 +544,9 @@ pub const fn require_active_signer(
 ///
 /// # Which checks this performs (pure) vs. the caller's job
 ///
-/// Performs check 1's role rule first ([`require_active_signer`]: the
-/// attestation and the leaf credential both name `#active`, which also makes
-/// check 10 hold), then §9.7.1 checks **3–13**: signature (3); the four key
+/// Check 1's role rule holds by construction (the attestation and the leaf
+/// credential both name `#active`, the one [`SigningKeyId`], which also makes
+/// check 10 hold). This performs §9.7.1 checks **3–13**: signature (3); the four key
 /// bindings (4–6 always, 7 on Add); the RFC 9420 §10.1 malformed-KeyPackage
 /// guard (8, Add); `did` equality (9); the leaf-`Lifetime` window equality
 /// (11); the lifetime cap (12); and freshness/expiry/future-date (13). See
@@ -608,19 +576,13 @@ pub const fn require_active_signer(
 /// # Errors
 ///
 /// Returns the [`AttestationVerifyError`] for the first failing check (checks
-/// are evaluated role-first, then the signature, then bindings, then credential
+/// are evaluated signature-first, then bindings, then credential
 /// equality, then the time/lifetime window).
 pub fn verify_attestation(
     attestation: &KeyPackageAttestation,
     ctx: &AttestationVerificationContext<'_>,
 ) -> Result<(), AttestationVerifyError> {
     use AttestationVerifyError as E;
-
-    // --- Check 1 (role): both records name #active before any signature work.
-    require_active_signer(
-        attestation.signing_key_id,
-        ctx.leaf_credential_signing_key_id,
-    )?;
 
     // --- Check 3: signature over the §9.5.1 signing hash against the CURRENT
     // key (rotation ⇒ revocation). The attestation's eight fields are all inside
@@ -1050,20 +1012,6 @@ mod tests {
         );
         // Body ends with the raw signature.
         assert_eq!(&body[body.len() - SIGNATURE_SIZE..], &att.signature);
-    }
-
-    /// A body naming `#agent` does not decode: a `KeyPackage` attestation is
-    /// signed by `#active` only (§9.7.1 check 1).
-    #[test]
-    fn from_extension_body_rejects_an_agent_signing_key_id() {
-        let mut att = eight_field_attestation();
-        att.signing_key_id = SigningKeyId::Agent;
-        let body = att.to_extension_body();
-        let err = KeyPackageAttestation::from_extension_body(&body).unwrap_err();
-        assert!(
-            err.to_string().contains("must be \"#active\""),
-            "unexpected error: {err}"
-        );
     }
 
     // -- strict-parse negative tests -----------------------------------------
@@ -1523,41 +1471,6 @@ mod tests {
         assert_eq!(
             verify_attestation(&att, &truth.ctx()),
             Err(AttestationVerifyError::DidMismatch)
-        );
-    }
-
-    #[test]
-    fn credential_naming_agent_is_signer_not_active() {
-        // Attestation signed under #active; credential claims #agent.
-        let (att, mut truth, _s) = valid_fixture(TriggerKind::Add);
-        assert_eq!(att.signing_key_id, SigningKeyId::Active);
-        truth.skid = SigningKeyId::Agent;
-        assert_eq!(
-            verify_attestation(&att, &truth.ctx()),
-            Err(AttestationVerifyError::SignerNotActive)
-        );
-    }
-
-    /// An attestation and credential that both name `#agent`, signed by the
-    /// key the verifier was handed, are refused before the signature check:
-    /// the role comes from the specification, not from the record.
-    #[test]
-    fn agent_signed_attestation_with_agent_credential_is_signer_not_active() {
-        let (mut att, mut truth, signer) = valid_fixture(TriggerKind::Add);
-        att.signing_key_id = SigningKeyId::Agent;
-        sign_in_place(&mut att, &signer);
-        truth.skid = SigningKeyId::Agent;
-        assert_eq!(
-            verify_attestation(&att, &truth.ctx()),
-            Err(AttestationVerifyError::SignerNotActive)
-        );
-        assert_eq!(
-            require_active_signer(SigningKeyId::Agent, SigningKeyId::Agent),
-            Err(AttestationVerifyError::SignerNotActive)
-        );
-        assert_eq!(
-            require_active_signer(SigningKeyId::Active, SigningKeyId::Active),
-            Ok(())
         );
     }
 

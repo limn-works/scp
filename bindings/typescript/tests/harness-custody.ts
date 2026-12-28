@@ -28,7 +28,6 @@ export const HARNESS_IN_MEMORY_CUSTODY = "in_memory";
 /** The addon methods these helpers call, typed to take a raw custody string. */
 interface RawIdentityCreate {
   identityCreate(custody: string): Promise<unknown>;
-  identityCreateWithAgentKey(custody: string): Promise<unknown>;
 }
 
 function rawAddon(scp: SCP): RawIdentityCreate {
@@ -42,22 +41,6 @@ function rawAddon(scp: SCP): RawIdentityCreate {
 export async function createInMemoryIdentity(scp: SCP): Promise<Identity> {
   try {
     return Identity._fromHandle(scp, await rawAddon(scp).identityCreate(HARNESS_IN_MEMORY_CUSTODY));
-  } catch (err) {
-    throw mapBridgeError(err);
-  }
-}
-
-/**
- * Same as {@link createInMemoryIdentity}, and the identity also carries an
- * `#agent` signing key (ADR-039), as {@link SCP.identityCreateWithAgentKey}
- * builds it.
- */
-export async function createInMemoryIdentityWithAgentKey(scp: SCP): Promise<Identity> {
-  try {
-    return Identity._fromHandle(
-      scp,
-      await rawAddon(scp).identityCreateWithAgentKey(HARNESS_IN_MEMORY_CUSTODY),
-    );
   } catch (err) {
     throw mapBridgeError(err);
   }

@@ -31,12 +31,12 @@ therefore merges with every job that reads it skipped.
   `scripts/tests/ci-gate/ci_gate_selftest.py` names the jobs it guards. A job that reads a prose
   file needs a filter that selects that file: the `rust` filter lists `.docs/adrs/**`,
   `.docs/prds/**` and `.docs/standards/sdk-capability-matrix.json`, which rust-test reads. Job
-  `toolchain-wiring` checks on every pull request that `AGENTS.md` keeps the two headings
+  `docs-checks` checks on every pull request that `AGENTS.md` keeps the two headings
   `pipeline_wiring.rs` asserts, because no filter of job `changes` selects `AGENTS.md`.
 - **Split a suite whose checks read both prose and code, and prove the split covers it.**
   `scripts/tests/ci-gate/ci_gate_selftest.py` assigns each check to `docs` (it opens a file
   outside the `code` patterns, or lists tracked paths) or `rest`. Job
-  ci-workflow-selftest-docs runs `--group docs` on every pull request, and job
+  docs-checks runs `--group docs` on every pull request, and job
   ci-workflow-selftest runs `--group rest` under `code`. The `group-partition` assertion fails
   when a check is in neither group or in both, so a new check cannot run in no job.
 - **A positive list needs a coverage check, or a new file falls between it and prose.**

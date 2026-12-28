@@ -54,7 +54,7 @@ nothing.
 
 | File | Description |
 |------|-------------|
-| `Identity.swift` | Create identity, resolve DID, inspect document, agent key management |
+| `Identity.swift` | Create identity, resolve DID, inspect document |
 | `Context.swift` | Create a context, reserve a KeyPackage, invite a member, join from the sealed invitation, read members, close |
 | `Messaging.swift` | Two-party message exchange over a relay, received through a `MessageListener`. The receive does not work yet; see below |
 | `Tools.swift` | Define an outlet with JSON schemas and test vectors, call `ctx.outlets.register` (it refuses with `SCP-OUTLET-6036` until SCP-342), and list the context's outlets |

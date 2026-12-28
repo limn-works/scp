@@ -1,1 +1,2 @@
-zig.py
+#!/bin/sh
+exec "$(dirname "$0")/zig.py" ar "$@"

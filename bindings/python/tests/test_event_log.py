@@ -26,6 +26,7 @@ import pytest
 
 from scp_sdk.event_log import (
     _EMPTY_ROOT_HASH,
+    AbsenceClaim,
     Checkpoint,
     Event,
     Proof,
@@ -388,7 +389,9 @@ class TestScpEventLogVerify:
         scp = _make_scp(native)
 
         proof = await SCP.event_log_verify(
-            scp, "ctx-verify", {"type": "inclusion", "leaf_index": 0}
+            scp,
+            "ctx-verify",
+            {"type": "inclusion", "leaf_index": 0, "tree_size": 1, "root": "ab" * 32},
         )
         assert isinstance(proof, Proof)
         assert proof.verified is True
@@ -406,7 +409,12 @@ class TestScpEventLogVerify:
         )
         scp = _make_scp(native)
 
-        claim = {"type": "absence", "event_hash": "ff" * 32}
+        claim: AbsenceClaim = {
+            "type": "absence",
+            "event": "97" * 8,
+            "tree_size": 1,
+            "root": "ab" * 32,
+        }
         await SCP.event_log_verify(scp, "ctx-claim", claim)
         native.event_log_verify.assert_called_once_with("ctx-claim", claim)
 

@@ -50,11 +50,3 @@ async def create_in_memory_identity(scp: SCP, seed: bytes | None = None) -> Iden
     """
     raw = await asyncio.to_thread(create_in_memory_native_identity, scp._native, seed)
     return Identity(raw)
-
-
-async def create_in_memory_identity_with_agent_key(scp: SCP) -> Identity:
-    """Create an identity carrying an ``#agent`` signing key (ADR-039) in the
-    test-only in-memory key store.
-    """
-    raw = await asyncio.to_thread(scp._native.identity_create_with_agent_key, IN_MEMORY_CUSTODY)
-    return Identity(raw)

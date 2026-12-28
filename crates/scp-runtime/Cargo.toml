@@ -69,7 +69,6 @@ metrics-util = "0.19"
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
-bs58 = { workspace = true }
 dashmap = { workspace = true }
 ed25519-dalek = { workspace = true }
 futures = { workspace = true }

@@ -24,6 +24,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for TestEventLo
         Ok(None)
     }
 
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, scp_protocol::context::ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
+    }
+
     async fn init_event_log(
         &self,
         _id: &[u8; 32],
@@ -184,6 +192,14 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for CountingEve
         _context_id: &[u8; 32],
     ) -> Result<Option<Vec<scp_event_log::Event>>, ContextError> {
         Ok(None)
+    }
+
+    fn event_log_numbering(
+        &self,
+        _context_id: &[u8; 32],
+    ) -> Result<scp_event_log::LogNumbering, ContextError> {
+        // This log is never pruned, so no prune renumbered it.
+        Ok(scp_event_log::LogNumbering::Original)
     }
 
     async fn init_event_log(

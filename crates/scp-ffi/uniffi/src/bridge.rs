@@ -233,11 +233,10 @@ impl KeyCustody for OpaqueInMemoryKeyCustody {
 ///
 /// Intentionally swallows errors (`.ok()`) because a missing verifying-key
 /// only disables the parity-harness assertion; the rest of the identity
-/// remains usable. Nine call-sites across identity construction
-/// (`create`, `rotate_active_key`, `add_agent_key`, `rotate_agent_key`,
-/// `remove_agent_key`, `identity_migrate` in-memory arm,
-/// `identity_migrate` callback arm, `identity_create_with_custody`,
-/// `identity_create_with_agent_key`) delegate here.
+/// remains usable. The identity-construction call-sites (`create`,
+/// `rotate_active_key`, `identity_migrate` in-memory arm,
+/// `identity_migrate` callback arm, `identity_create_with_custody`) delegate
+/// here.
 // Only reached from the testing-gated identity create/rotate/migrate paths
 // (production create fails closed before any custody signing — ADR-062
 // §Decision 6).
@@ -368,9 +367,8 @@ fn rotation_publish_client(
 /// returns signature bytes.
 ///
 /// `DidDht::new()` creates an instance with `sign_fn: None`, which causes
-/// all DHT publish operations (used by `add_agent_key`, `rotate_agent_key`,
-/// `remove_agent_key`, `rotate_key` (active-key rotation), and
-/// `migrate_identity`) to fail. This helper constructs a properly configured
+/// all DHT publish operations (used by `rotate_key` (active-key rotation)
+/// and `migrate_identity`) to fail. This helper constructs a properly configured
 /// instance with the signing function wired to the custody's key material.
 ///
 /// The DHT client is passed in by the caller (via [`rotation_publish_client`])
@@ -3641,11 +3639,8 @@ pub struct Identity {
     /// signing or key-rotation operation on this handle.
     #[allow(dead_code)]
     pub(crate) core_id: Option<ScpIdentity>,
-    /// Retained DID document for agent key operations.
-    ///
-    /// Needed by `add_agent_key`, `rotate_agent_key`, `remove_agent_key` which
-    /// take the current document as input. Updated in place when agent key
-    /// operations succeed.
+    /// Retained DID document for key rotation and migration, which take the
+    /// current document as input.
     #[allow(dead_code)]
     pub(crate) core_document: Option<CoreDidDocument>,
     /// Retained custody backend for this identity, the one place its key
@@ -3676,8 +3671,7 @@ pub struct Identity {
     /// map to `ScpError::Permission` with code `SCP-PERM-3030`.
     pub(crate) instance_id: u64,
     /// The bridge instance that minted this handle — retained so mutable
-    /// identity methods (`rotate_key`, `add_agent_key`, `rotate_agent_key`,
-    /// `remove_agent_key`, migrate) can reach the per-instance shared DHT
+    /// identity methods (`rotate_key`, migrate) can reach the per-instance shared DHT
     /// client and resolver cache. Mirrors the NAPI bridge's `bi` field.
     ///
     /// READ by the mutable identity methods, which all fail closed on a
@@ -3909,451 +3903,6 @@ impl Identity {
                     code: codes::IDENT_1002.to_owned(),
                 }),
             }
-        }
-    }
-
-    /// Returns whether this identity has an agent signing key (`#agent` VM).
-    ///
-    /// Checks the retained `ScpIdentity`'s `agent_signing_key` field
-    /// (`core_id`). Returns `false` for external/loaded identities that
-    /// have no retained `ScpIdentity` (even if the DID document on the DHT
-    /// contains an `#agent` verification method).
-    ///
-    /// **Note:** This method checks `core_id` (key handle existence), while
-    /// [`get_agent_public_key`](Self::get_agent_public_key) checks
-    /// `core_document` (DID document contents). Both should agree for
-    /// identities created via `identity_create_with_agent_key` or after
-    /// calling `add_agent_key`. For loaded identities without retained
-    /// crypto state, both return `false`/`None`.
-    ///
-    /// See ADR-039 acceptance criterion 4.
-    #[must_use]
-    pub fn has_agent_key(&self) -> bool {
-        self.core_id
-            .as_ref()
-            .is_some_and(|id| id.agent_signing_key.is_some())
-    }
-
-    /// Returns the agent signing key's public key as a multibase-encoded string.
-    ///
-    /// Retrieves the `#agent` verification method's `publicKeyMultibase` from
-    /// the retained DID document (`core_document`). Returns `None` if no
-    /// agent key exists or if the identity has no retained document.
-    ///
-    /// **Note:** This method checks `core_document` (DID document contents),
-    /// while [`has_agent_key`](Self::has_agent_key) checks `core_id` (key
-    /// handle existence). Both should agree for identities created via
-    /// `identity_create_with_agent_key` or after calling `add_agent_key`.
-    /// For loaded identities without retained crypto state, both return
-    /// `false`/`None`.
-    ///
-    /// See ADR-039 acceptance criterion 4.
-    #[must_use]
-    pub fn get_agent_public_key(&self) -> Option<String> {
-        self.core_document
-            .as_ref()
-            .and_then(|doc| doc.agent_verification_method())
-            .map(|vm| vm.public_key_multibase.clone())
-    }
-
-    /// Adds an agent signing key to this identity (ADR-039).
-    ///
-    /// Generates a new Ed25519 keypair for the `#agent` verification method,
-    /// adds it to the DID document, publishes the updated document to the DHT,
-    /// and returns a new `Identity` handle with the agent key.
-    ///
-    /// # Errors
-    ///
-    /// Returns `ScpError::Identity` if:
-    /// - The identity already has an agent key
-    /// - No retained key custody is available
-    /// - Key generation or DHT publishing fails
-    ///
-    /// See ADR-039 acceptance criterion 4.
-    #[cfg_attr(not(feature = "testing"), allow(clippy::unused_async))]
-    pub async fn add_agent_key(self: Arc<Self>) -> Result<Arc<Self>, ScpError> {
-        // FAIL CLOSED on a shipped build (ADR-062 §Decision 6, IDENT_1059): the
-        // rebuilt handle carries the test-harness-only `pre_rotation_custody`
-        // field. No identity can exist in a bare build (creates fail closed), so
-        // this path is unreachable; decline with a typed error. See rotate_key.
-        #[cfg(not(feature = "testing"))]
-        {
-            let _ = &self;
-            Err::<Arc<Self>, ScpError>(no_pre_rotation_backend())
-        }
-        #[cfg(feature = "testing")]
-        {
-            // Phase D (#1695): lifecycle gate deleted — handle's own custody
-            // `Arc` keeps state alive; DID resolver is per-`Scp` now.
-            let core_id = self.core_id.as_ref().ok_or_else(|| ScpError::Identity {
-                msg: "cannot add agent key to an external/loaded identity \
-                      without core state — use identity_create first"
-                    .to_owned(),
-                code: codes::IDENT_1005.to_owned(),
-            })?;
-            let core_doc = self
-                .core_document
-                .as_ref()
-                .ok_or_else(|| ScpError::Identity {
-                    msg: "cannot add agent key without a retained DID document".to_owned(),
-                    code: codes::IDENT_1005.to_owned(),
-                })?;
-            // Resolve custody (callback custody first, in-memory only in dev
-            // builds). Externally-loaded identities with no custody fail closed.
-            let custody = resolve_identity_custody(&self).ok_or_else(|| ScpError::Identity {
-                msg: "cannot add agent key without retained key custody \
-                      (DHT publish requires a signing key)"
-                    .to_owned(),
-                code: codes::IDENT_1008.to_owned(),
-            })?;
-
-            // Clone what we need for the spawned task.
-            let identity_clone = core_id.clone();
-            let doc_clone = core_doc.clone();
-            let did = self.did.clone();
-            let custody_type = self.custody_type.clone();
-            // Carry forward whichever custody the original handle held so the
-            // rebuilt handle keeps working for subsequent ops over the SAME
-            // custody (callback in production, in-memory in dev builds).
-            let retained_custody = self.custody.clone();
-            let instance_id = self.instance_id;
-            let bi = Arc::clone(&self.bi);
-            // Agent-key operations don't change the pre-rotation commitment
-            // — preserve the existing handle and custody.
-            let pre_rotation_handle = self.pre_rotation_handle;
-            let pre_rotation_custody = Arc::clone(&self.pre_rotation_custody);
-            let publish_client = rotation_publish_client(&self.bi)?;
-            let dht = make_dht_with_signer(&custody, publish_client);
-
-            runtime()
-                .spawn(async move {
-                    // Bootstrap the BEP44 sequence past the shared DHT's current
-                    // record so the agent-key-bearing document strictly overwrites
-                    // it (see rotate_key). Mirrors PyO3/NAPI.
-                    // The update holds the DID's update slot from here through
-                    // the install (spec §17.3) and starts from the last installed
-                    // state, which a handle taken before it does not carry.
-                    let mut slot = lock_identity_update(&bi, &did).await?;
-                    let (identity_clone, doc_clone) =
-                        slot.committed().map_or((identity_clone, doc_clone), |c| {
-                            (c.identity.clone(), c.document.clone())
-                        });
-                    dht.initialize_sequence(&did)
-                        .await
-                        .map_err(ScpError::from)?;
-                    let (updated_identity, updated_doc) = dht
-                        .add_agent_key(&identity_clone, &doc_clone, &*custody)
-                        .await
-                        .map_err(ScpError::from)?;
-
-                    // The stored entry takes the change before the handle
-                    // returns (spec §17.3), so a restart loads it.
-                    rewrite_callback_entry(
-                        &bi,
-                        &mut slot,
-                        &custody,
-                        &updated_identity,
-                        &updated_doc,
-                    )
-                    .await?;
-
-                    let verifying_key_hex =
-                        snapshot_verifying_key_hex(&*custody, &updated_identity.identity_key).await;
-
-                    // Drop the resolver's stale cached document so the next resolve
-                    // serves the new agent key (AC[6]). The updated document already
-                    // landed at a higher BEP44 `seq` in the shared DHT client above.
-                    invalidate_resolver_cache(&bi, &updated_identity.did).await;
-
-                    let handle = Arc::new(Self {
-                        did,
-                        custody_type,
-                        core_id: Some(updated_identity),
-                        core_document: Some(updated_doc),
-                        custody: retained_custody,
-                        verifying_key_hex,
-                        instance_id,
-                        bi,
-                        rotation_event_json: None,
-                        pre_rotation_handle,
-                        pre_rotation_custody,
-                    });
-                    increment_handle_count();
-                    Ok(handle)
-                })
-                .await
-                .map_err(|e| ScpError::Identity {
-                    msg: format!("tokio task join error during add_agent_key: {e}"),
-                    code: codes::IDENT_1007.to_owned(),
-                })?
-        }
-    }
-
-    /// Removes the agent signing key from this identity (ADR-039).
-    ///
-    /// Removes the `#agent` verification method from the DID document,
-    /// publishes the updated document to the DHT, and returns a new `Identity`
-    /// handle without the agent key.
-    ///
-    /// # Errors
-    ///
-    /// Returns `ScpError::Identity` if:
-    /// - The identity has no agent key
-    /// - No retained key custody is available
-    /// - DHT publishing fails
-    ///
-    /// See ADR-039 acceptance criterion 4.
-    #[cfg_attr(not(feature = "testing"), allow(clippy::unused_async))]
-    pub async fn remove_agent_key(self: Arc<Self>) -> Result<Arc<Self>, ScpError> {
-        // FAIL CLOSED on a shipped build (ADR-062 §Decision 6, IDENT_1059): the
-        // rebuilt handle carries the test-harness-only `pre_rotation_custody`
-        // field. No identity can exist in a bare build (creates fail closed), so
-        // this path is unreachable; decline with a typed error. See rotate_key.
-        #[cfg(not(feature = "testing"))]
-        {
-            let _ = &self;
-            Err::<Arc<Self>, ScpError>(no_pre_rotation_backend())
-        }
-        #[cfg(feature = "testing")]
-        {
-            // Phase D (#1695): lifecycle gate deleted — handle's own custody
-            // `Arc` keeps state alive; DID resolver is per-`Scp` now.
-            let core_id = self.core_id.as_ref().ok_or_else(|| ScpError::Identity {
-                msg: "cannot remove agent key from an external/loaded identity \
-                      without core state"
-                    .to_owned(),
-                code: codes::IDENT_1005.to_owned(),
-            })?;
-            let core_doc = self
-                .core_document
-                .as_ref()
-                .ok_or_else(|| ScpError::Identity {
-                    msg: "cannot remove agent key without a retained DID document".to_owned(),
-                    code: codes::IDENT_1005.to_owned(),
-                })?;
-            // Resolve custody (callback custody first, in-memory only in dev
-            // builds). Externally-loaded identities with no custody fail closed.
-            let custody = resolve_identity_custody(&self).ok_or_else(|| ScpError::Identity {
-                msg: "cannot remove agent key without retained key custody \
-                      (needed for DHT publish signing)"
-                    .to_owned(),
-                code: codes::IDENT_1008.to_owned(),
-            })?;
-
-            // Clone what we need for the spawned task.
-            let identity_clone = core_id.clone();
-            let doc_clone = core_doc.clone();
-            let did = self.did.clone();
-            let custody_type = self.custody_type.clone();
-            // Carry forward whichever custody the original handle held so the
-            // rebuilt handle keeps working for subsequent ops over the SAME
-            // custody (callback in production, in-memory in dev builds).
-            let retained_custody = self.custody.clone();
-            let instance_id = self.instance_id;
-            let bi = Arc::clone(&self.bi);
-            // Agent-key operations don't change the pre-rotation commitment
-            // — preserve the existing handle and custody.
-            let pre_rotation_handle = self.pre_rotation_handle;
-            let pre_rotation_custody = Arc::clone(&self.pre_rotation_custody);
-            let publish_client = rotation_publish_client(&self.bi)?;
-            let dht = make_dht_with_signer(&custody, publish_client);
-
-            runtime()
-                .spawn(async move {
-                    // Bootstrap the BEP44 sequence past the shared DHT's current
-                    // record so the agent-key-removed document strictly overwrites
-                    // it (see rotate_key). Mirrors PyO3/NAPI.
-                    // The update holds the DID's update slot from here through
-                    // the install (spec §17.3) and starts from the last installed
-                    // state, which a handle taken before it does not carry.
-                    let mut slot = lock_identity_update(&bi, &did).await?;
-                    let (identity_clone, doc_clone) =
-                        slot.committed().map_or((identity_clone, doc_clone), |c| {
-                            (c.identity.clone(), c.document.clone())
-                        });
-                    dht.initialize_sequence(&did)
-                        .await
-                        .map_err(ScpError::from)?;
-                    let (updated_identity, updated_doc) = dht
-                        .remove_agent_key(&identity_clone, &doc_clone)
-                        .await
-                        .map_err(ScpError::from)?;
-
-                    // The stored entry takes the change before the handle
-                    // returns (spec §17.3), so a restart loads it.
-                    rewrite_callback_entry(
-                        &bi,
-                        &mut slot,
-                        &custody,
-                        &updated_identity,
-                        &updated_doc,
-                    )
-                    .await?;
-
-                    let verifying_key_hex =
-                        snapshot_verifying_key_hex(&*custody, &updated_identity.identity_key).await;
-
-                    // Drop the resolver's stale cached document so the next resolve
-                    // stops serving the removed agent key (AC[6]). The updated
-                    // document already landed at a higher BEP44 `seq` in the shared
-                    // DHT client above.
-                    invalidate_resolver_cache(&bi, &updated_identity.did).await;
-
-                    let handle = Arc::new(Self {
-                        did,
-                        custody_type,
-                        core_id: Some(updated_identity),
-                        core_document: Some(updated_doc),
-                        custody: retained_custody,
-                        verifying_key_hex,
-                        instance_id,
-                        bi,
-                        rotation_event_json: None,
-                        pre_rotation_handle,
-                        pre_rotation_custody,
-                    });
-                    increment_handle_count();
-                    Ok(handle)
-                })
-                .await
-                .map_err(|e| ScpError::Identity {
-                    msg: format!("tokio task join error during remove_agent_key: {e}"),
-                    code: codes::IDENT_1007.to_owned(),
-                })?
-        }
-    }
-
-    /// Rotates the agent signing key for this identity (ADR-039).
-    ///
-    /// Generates a new Ed25519 keypair, moves the old `#agent` key to
-    /// `#retired-agent-{sequence}`, installs the new key as `#agent`, publishes
-    /// the updated DID document, and returns a new `Identity` handle.
-    ///
-    /// # Errors
-    ///
-    /// Returns `ScpError::Identity` if:
-    /// - The identity has no agent key to rotate
-    /// - No retained key custody is available
-    /// - Key generation or DHT publishing fails
-    ///
-    /// See ADR-039 acceptance criterion 4.
-    #[cfg_attr(not(feature = "testing"), allow(clippy::unused_async))]
-    pub async fn rotate_agent_key(self: Arc<Self>) -> Result<Arc<Self>, ScpError> {
-        // FAIL CLOSED on a shipped build (ADR-062 §Decision 6, IDENT_1059): the
-        // rebuilt handle carries the test-harness-only `pre_rotation_custody`
-        // field. No identity can exist in a bare build (creates fail closed), so
-        // this path is unreachable; decline with a typed error. See rotate_key.
-        #[cfg(not(feature = "testing"))]
-        {
-            let _ = &self;
-            Err::<Arc<Self>, ScpError>(no_pre_rotation_backend())
-        }
-        #[cfg(feature = "testing")]
-        {
-            // Phase D (#1695): lifecycle gate deleted — handle's own custody
-            // `Arc` keeps state alive; DID resolver is per-`Scp` now.
-            let core_id = self.core_id.as_ref().ok_or_else(|| ScpError::Identity {
-                msg: "cannot rotate agent key on an external/loaded identity \
-                      without core state"
-                    .to_owned(),
-                code: codes::IDENT_1005.to_owned(),
-            })?;
-            let core_doc = self
-                .core_document
-                .as_ref()
-                .ok_or_else(|| ScpError::Identity {
-                    msg: "cannot rotate agent key without a retained DID document".to_owned(),
-                    code: codes::IDENT_1005.to_owned(),
-                })?;
-            // Resolve custody (callback custody first, in-memory only in dev
-            // builds). Externally-loaded identities with no custody fail closed.
-            let custody = resolve_identity_custody(&self).ok_or_else(|| ScpError::Identity {
-                msg: "cannot rotate agent key without retained key custody \
-                      (key generation + DHT publish require custody)"
-                    .to_owned(),
-                code: codes::IDENT_1008.to_owned(),
-            })?;
-
-            // Clone what we need for the spawned task.
-            let identity_clone = core_id.clone();
-            let doc_clone = core_doc.clone();
-            let did = self.did.clone();
-            let custody_type = self.custody_type.clone();
-            // Carry forward whichever custody the original handle held so the
-            // rebuilt handle keeps working for subsequent ops over the SAME
-            // custody (callback in production, in-memory in dev builds).
-            let retained_custody = self.custody.clone();
-            let instance_id = self.instance_id;
-            let bi = Arc::clone(&self.bi);
-            // Agent-key rotation doesn't change the pre-rotation commitment
-            // — preserve the existing handle and custody.
-            let pre_rotation_handle = self.pre_rotation_handle;
-            let pre_rotation_custody = Arc::clone(&self.pre_rotation_custody);
-            let publish_client = rotation_publish_client(&self.bi)?;
-            let dht = make_dht_with_signer(&custody, publish_client);
-
-            runtime()
-                .spawn(async move {
-                    // Bootstrap the BEP44 sequence past the shared DHT's current
-                    // record so the rotated-agent-key document strictly overwrites
-                    // it (see rotate_key). Mirrors PyO3/NAPI.
-                    // The update holds the DID's update slot from here through
-                    // the install (spec §17.3) and starts from the last installed
-                    // state, which a handle taken before it does not carry.
-                    let mut slot = lock_identity_update(&bi, &did).await?;
-                    let (identity_clone, doc_clone) =
-                        slot.committed().map_or((identity_clone, doc_clone), |c| {
-                            (c.identity.clone(), c.document.clone())
-                        });
-                    dht.initialize_sequence(&did)
-                        .await
-                        .map_err(ScpError::from)?;
-                    let (updated_identity, updated_doc) = dht
-                        .rotate_agent_key(&identity_clone, &doc_clone, &*custody)
-                        .await
-                        .map_err(ScpError::from)?;
-
-                    // The stored entry takes the change before the handle
-                    // returns (spec §17.3), so a restart loads it.
-                    rewrite_callback_entry(
-                        &bi,
-                        &mut slot,
-                        &custody,
-                        &updated_identity,
-                        &updated_doc,
-                    )
-                    .await?;
-
-                    let verifying_key_hex =
-                        snapshot_verifying_key_hex(&*custody, &updated_identity.identity_key).await;
-
-                    // Drop the resolver's stale cached document so the next resolve
-                    // rejects the retired agent key (AC[6]). The updated document
-                    // already landed at a higher BEP44 `seq` in the shared DHT
-                    // client above.
-                    invalidate_resolver_cache(&bi, &updated_identity.did).await;
-
-                    let handle = Arc::new(Self {
-                        did,
-                        custody_type,
-                        core_id: Some(updated_identity),
-                        core_document: Some(updated_doc),
-                        custody: retained_custody,
-                        verifying_key_hex,
-                        instance_id,
-                        bi,
-                        rotation_event_json: None,
-                        pre_rotation_handle,
-                        pre_rotation_custody,
-                    });
-                    increment_handle_count();
-                    Ok(handle)
-                })
-                .await
-                .map_err(|e| ScpError::Identity {
-                    msg: format!("tokio task join error during rotate_agent_key: {e}"),
-                    code: codes::IDENT_1007.to_owned(),
-                })?
         }
     }
 }
@@ -7818,77 +7367,6 @@ pub(crate) async fn resolve_uniffi_signer(
         .map_err(ScpError::from)
 }
 
-/// Resolves the [`ResolvedMessageSigner`](scp_ffi_common::persona::ResolvedMessageSigner)
-/// for a **message send** under the requested persona (ADR-039 Enforcement-Stack
-/// Layer 2). The signer signs through custody (ADR-049 Decision 7a); no key is
-/// exported.
-///
-/// Selects BOTH the key handle and the persona so the `#active`/`#agent` stamp
-/// and the signing key are chosen together and cannot diverge:
-/// - [`SigningKeyId::Active`](scp_did::SigningKeyId::Active) → the handle's
-///   retained active signing key, through [`resolve_uniffi_signer`].
-/// - [`SigningKeyId::Agent`](scp_did::SigningKeyId::Agent) → the sender
-///   identity's agent signing key, signed through the sender identity's OWN
-///   retained custody, so the key handle and the custody that holds it come
-///   from the same identity. **Fail-closed** with `SCP-IDENT-1023` when the
-///   identity has no retained key material, no agent key, or no custody —
-///   NEVER falls back to `#active`.
-///
-/// # Errors
-///
-/// - `SCP-CTX-2040` when the handle carries no custody or no active key
-///   (`#active`); `SCP-IDENT-1023` as above (`#agent`).
-/// - The custody's own code through `ScpError::from(PlatformError)` when the
-///   signer cannot be built; a destroyed key is `SCP-CRYPTO-4006`.
-async fn resolve_uniffi_message_signer(
-    handle: &ContextHandle,
-    identity: &Identity,
-    persona: scp_did::SigningKeyId,
-) -> Result<scp_ffi_common::persona::ResolvedMessageSigner, ScpError> {
-    let signer = match persona {
-        scp_did::SigningKeyId::Active => resolve_uniffi_signer(handle).await?,
-        scp_did::SigningKeyId::Agent => {
-            let core_id = identity
-                .core_id
-                .as_ref()
-                .ok_or_else(|| ScpError::Identity {
-                    msg: format!(
-                        "identity '{}' has no retained key material — cannot send under #agent",
-                        identity.did
-                    ),
-                    code: codes::IDENT_1023.to_owned(),
-                })?;
-            let agent_handle = core_id
-                .agent_signing_key
-                .ok_or_else(|| ScpError::Identity {
-                    msg: format!(
-                        "identity '{}' has no agent signing key — cannot send under #agent; \
-                     add one with add_agent_key first",
-                        identity.did
-                    ),
-                    code: codes::IDENT_1023.to_owned(),
-                })?;
-            let custody = identity
-                .custody
-                .as_ref()
-                .ok_or_else(|| ScpError::Identity {
-                    msg: format!(
-                        "identity '{}' has an agent key but no usable custody backend to \
-                         sign with it — cannot send under #agent",
-                        identity.did
-                    ),
-                    code: codes::IDENT_1023.to_owned(),
-                })?;
-            scp_ffi_common::signer::identity_command_signer(Arc::clone(custody), agent_handle)
-                .await
-                .map_err(ScpError::from)?
-        }
-    };
-    Ok(scp_ffi_common::persona::ResolvedMessageSigner::new(
-        signer, persona,
-    ))
-}
-
 // ---------------------------------------------------------------------------
 // Cross-context outlet-invocation saga (§6.2.4, ADR-049 §3a) — bridge helpers
 // ---------------------------------------------------------------------------
@@ -8027,8 +7505,8 @@ pub(crate) async fn enforce_caller_principal_binding(
 ///    when the DID document has not been published to the DHT (in-memory
 ///    identities are not auto-published), which is exactly the self-import
 ///    round-trip the previous resolver-only path could not satisfy.
-/// 2. **DID resolver** — otherwise resolve the creator DID's `#active` (then
-///    `#agent`, ADR-039 shared-DID model) verification-method key.
+/// 2. **DID resolver** — otherwise resolve the creator DID's `#active`
+///    verification-method key.
 ///
 /// Fails closed: if the creator is neither local nor resolvable, the import is
 /// rejected with [`codes::CTX_2093`] rather than proceeding unverified.
@@ -10293,21 +9771,19 @@ pub fn scpid_challenge(audience: String, ttl_seconds: u64) -> Result<String, Scp
 
 /// Signs an SCPID challenge with the identity's key (§3.11.3).
 ///
-/// Selects the appropriate signing key (`#active` or `#agent`) from the
-/// identity handle, and produces a signed SCPID response as a JSON string.
+/// Selects the identity handle's `#active` signing key, and produces a signed SCPID response as a JSON string.
 ///
 /// # Arguments
 ///
 /// * `identity` — The identity handle (from `identity_create`).
-/// * `signing_key_id` — `"#active"` or `"#agent"`.
+/// * `signing_key_id` — `"#active"`.
 /// * `challenge_json` — JSON string of the challenge (from [`scpid_challenge`]).
 ///
 /// # Errors
 ///
 /// Returns `ScpError::Validation` if `signing_key_id` is invalid or the
 /// challenge JSON is malformed.
-/// Returns `ScpError::Identity` if the identity has no agent key when
-/// `#agent` is requested, or if signing fails.
+/// Returns `ScpError::Identity` if signing fails.
 /// Phase D (#1695): moved from a free function exported via
 /// `#[uniffi::export]` to an `Scp::scpid_sign` method so that the
 /// `Identity` handle-affinity check routes against the caller's `Scp`
@@ -10354,18 +9830,6 @@ pub(crate) fn scpid_sign_impl(
 
     let key_handle = match key_id {
         scp_did::SigningKeyId::Active => core_id.active_signing_key,
-        scp_did::SigningKeyId::Agent => {
-            core_id
-                .agent_signing_key
-                .ok_or_else(|| ScpError::Identity {
-                    msg: format!(
-                        "identity '{}' has no agent signing key — \
-                         add one with identity_add_agent_key first",
-                        identity.did
-                    ),
-                    code: codes::IDENT_1034.to_owned(),
-                })?
-        }
     };
 
     // Resolve the retained custody: production identities sign through the
@@ -10462,15 +9926,14 @@ fn scpid_verify_on(
     })
 }
 
-/// Parses an SCPID signing key ID string (`"#active"` or `"#agent"`).
+/// Parses an SCPID signing key ID string (`"#active"`).
 // Called from `#[uniffi::export]` `scpid_sign` which the dead_code lint cannot trace.
 #[allow(dead_code)]
 fn parse_scpid_signing_key_id(s: &str) -> Result<scp_did::SigningKeyId, ScpError> {
     match s {
         "#active" => Ok(scp_did::SigningKeyId::Active),
-        "#agent" => Ok(scp_did::SigningKeyId::Agent),
         other => Err(ScpError::Validation {
-            msg: format!("invalid signing_key_id '{other}': expected '#active' or '#agent'"),
+            msg: format!("invalid signing_key_id '{other}': expected '#active'"),
             code: codes::IDENT_1034.to_owned(),
         }),
     }
@@ -10988,21 +10451,11 @@ pub(crate) fn ensure_did_resolver_initialized_on(
 /// Delegates to the shared [`CoreFields::invalidate_resolver_cache`](scp_ffi_common::bridge_instance::CoreFields::invalidate_resolver_cache)
 /// (the single implementation of the invalidation body, shared across bridges).
 ///
-/// Only reached from the testing-gated identity rotate/agent-key/migrate paths
+/// Only reached from the testing-gated identity rotate/migrate paths
 /// (production create fails closed first — ADR-062 §Decision 6).
 #[cfg(feature = "testing")]
 async fn invalidate_resolver_cache(bi: &crate::runtime::UniffiBridgeInstance, did: &str) {
     bi.core.invalidate_resolver_cache(did).await;
-}
-
-/// Which `DidDht` constructor [`mint_identity`] calls.
-#[cfg(feature = "testing")]
-#[derive(Debug, Clone, Copy)]
-enum MintShape {
-    /// `DidDht::create`: the identity key and the active signing key.
-    IdentityOnly,
-    /// `DidDht::create_with_agent_key`: those keys plus an `#agent` key.
-    WithAgentKey,
 }
 
 /// Mints a new identity over the custody [`open_custody_for_create`] built,
@@ -11020,7 +10473,6 @@ enum MintShape {
 async fn mint_identity(
     bi: &Arc<crate::runtime::UniffiBridgeInstance>,
     created: CreateCustody,
-    shape: MintShape,
 ) -> Result<Arc<Identity>, ScpError> {
     let CreateCustody { custody, method } = created;
     let dht = DidDht::with_client(rotation_publish_client(bi)?);
@@ -11030,17 +10482,10 @@ async fn mint_identity(
     // migrations. Issue #1729, production `PreRotationCustody` backends, tracks
     // the substrate a shipped build will use instead.
     let pre_rotation_custody = Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-    let (identity, document, pre_rotation_handle) = match shape {
-        MintShape::IdentityOnly => {
-            dht.create(custody.as_ref(), pre_rotation_custody.as_ref())
-                .await
-        }
-        MintShape::WithAgentKey => {
-            dht.create_with_agent_key(custody.as_ref(), pre_rotation_custody.as_ref())
-                .await
-        }
-    }
-    .map_err(ScpError::from)?;
+    let (identity, document, pre_rotation_handle) = dht
+        .create(custody.as_ref(), pre_rotation_custody.as_ref())
+        .await
+        .map_err(ScpError::from)?;
 
     // A callback custody identity stores its namespace, handles and document
     // before the create returns (spec §17.3, SCP-345 decision D1), so
@@ -11252,7 +10697,7 @@ impl Scp {
                     // SAME client the resolver reads from (H4 — matching
                     // PyO3/NAPI behavior).
                     ensure_did_resolver_initialized_on(&bi, tokio::runtime::Handle::current())?;
-                    mint_identity(&bi, created, MintShape::IdentityOnly).await
+                    mint_identity(&bi, created).await
                 }
             })
             .await
@@ -11309,7 +10754,7 @@ impl Scp {
                     // SAME client the resolver reads from (matching PyO3/NAPI
                     // behavior).
                     ensure_did_resolver_initialized_on(&bi, tokio::runtime::Handle::current())?;
-                    mint_identity(&bi, created, MintShape::IdentityOnly).await
+                    mint_identity(&bi, created).await
                 }
             })
             .await
@@ -11592,7 +11037,7 @@ impl Scp {
     /// resolves an issuer's DID document (§3.5.4 step 1), fails closed when
     /// that document publishes an `AttestationRevocations` service endpoint
     /// (§3.5.2), and runs structural validation, document-to-issuer binding,
-    /// signature under an `#active` or `#agent` key that document publishes
+    /// signature under the `#active` key that document publishes
     /// (steps 1–2), `revocation_status` (step 3), `expires_at` (step 4), and
     /// evidence freshness (step 5, which degrades rather than rejects).
     ///
@@ -12729,16 +12174,9 @@ impl Scp {
                 // Decision 7a), so no separate custody check signs here: a
                 // second sign would prompt a biometric custody twice per send.
 
-                // ADR-039 Enforcement-Stack Layer 2: consult the per-instance
-                // persona-source seam to choose the send persona (default
-                // `#active`; a future determiner — RFC #2242 — overrides it),
-                // then resolve BOTH the VM stamp and the matching key handle
-                // from that one persona (fail-closed on `#agent` with no agent
-                // key). Passing no signer would cause the encrypted send path to
-                // fail with "signing key required".
-                let persona = (bi.core.persona_source())();
-                let resolved_signer =
-                    resolve_uniffi_message_signer(&handle, &identity, persona).await?;
+                // The handle's `#active` signer. Passing no signer would cause
+                // the encrypted send path to fail with "signing key required".
+                let active_signer = resolve_uniffi_signer(&handle).await?;
 
                 // Delegate to the shared ContextManager for message delivery
                 // through the transport provider.
@@ -12760,12 +12198,7 @@ impl Scp {
                         handle.context_id.as_str(),
                         &sender_did,
                         &payload,
-                        // The `MessageSigner` is derived from the same persona
-                        // that selected the key handle (see
-                        // `resolve_uniffi_message_signer`), so the persona
-                        // stamped on the wire and the key that signs are one
-                        // source of truth (ADR-039).
-                        resolved_signer.message_signer(),
+                        scp_core::context::supervisor::MessageSigner::Active(&active_signer),
                         None,
                         spending_ucan.as_ref(),
                     )
@@ -16381,6 +15814,14 @@ impl Scp {
     ///
     /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
     /// `instance_id` does not match this `SCP`'s.
+    ///
+    /// The claim JSON carries the head the caller trusts, every field required:
+    /// `{"type":"inclusion","leaf_index":u64,"tree_size":u64,"root":hex}` or
+    /// `{"type":"absence","event":hex of rmp_serde(Event),"tree_size":u64,"root":hex}`.
+    /// The bridge proves from its synced log at `tree_size` and verifies against
+    /// `root` (`scp_ffi_common::event_log::verify_claim`; spec 07 §7.3.1;
+    /// ADR-011 criteria 3 to 5). A missing or malformed field, a `tree_size`
+    /// past the log, or non-canonical event bytes fail with `SCP-VALID-7022`.
     pub async fn event_log_verify(
         &self,
         handle: Arc<ContextHandle>,
@@ -16400,13 +15841,13 @@ impl Scp {
                         code: codes::VALID_7022.to_owned(),
                     })?;
 
-                let claim_type = claim.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
-                    ScpError::Validation {
-                        msg: "claim must include 'type' field ('inclusion' or 'absence')"
-                            .to_owned(),
-                        code: codes::VALID_7022.to_owned(),
-                    }
-                })?;
+                let claim =
+                    scp_ffi_common::event_log::parse_verify_claim(&claim).map_err(|msg| {
+                        ScpError::Validation {
+                            msg,
+                            code: codes::VALID_7022.to_owned(),
+                        }
+                    })?;
 
                 // Ensure UCAN state (which contains the event log) is registered
                 // on this instance while the supervisor reports the context
@@ -16434,10 +15875,21 @@ impl Scp {
                             )
                         })?;
                     if let Some(entries) = entries {
+                        // Read after the entries (`Supervisor::event_log_numbering`).
+                        let numbering = bi
+                            .context_manager_or_error()?
+                            .event_log_numbering(&ctx_id_bytes)
+                            .map_err(|e| {
+                                ScpError::from_context_error(
+                                    format!("reading the event log failed: {e}"),
+                                    &e,
+                                )
+                            })?;
                         bi.with_ucan_state(&handle.context_id, |ucan_state| {
                             scp_ffi_common::event_log::sync_leaves_from_entries(
                                 &mut ucan_state.event_log,
                                 &entries,
+                                numbering,
                             )
                         })
                         .ok_or_else(|| ScpError::Context {
@@ -16453,152 +15905,21 @@ impl Scp {
                     }
                 }
 
-                match claim_type {
-                    "inclusion" => {
-                        let leaf_index = claim
-                            .get("leaf_index")
-                            .and_then(serde_json::Value::as_u64)
-                            .ok_or_else(|| ScpError::Validation {
-                                msg: "inclusion claim must include 'leaf_index' (integer)"
-                                    .to_owned(),
-                                code: codes::VALID_7022.to_owned(),
-                            })?;
-
-                        bi.with_ucan_state(&handle.context_id, |ucan_state| {
-                            let proof = scp_event_log::proof::prove_inclusion(
-                                &ucan_state.event_log,
-                                leaf_index,
-                            )
-                            .map_err(|e| {
-                                ScpError::event_log_failure(
-                                    format!("inclusion proof failed: {e}"),
-                                    &e,
-                                )
-                            })?;
-                            let verified = scp_event_log::proof::verify_inclusion(&proof);
-
-                            let path_steps: Vec<serde_json::Value> = proof
-                                .path
-                                .iter()
-                                .map(|step| {
-                                    let direction = match step.direction {
-                                        scp_event_log::proof::Direction::Left => "left",
-                                        scp_event_log::proof::Direction::Right => "right",
-                                    };
-                                    serde_json::json!({
-                                        "sibling_hash": hex::encode(step.sibling_hash),
-                                        "direction": direction,
-                                    })
-                                })
-                                .collect();
-
-                            let details = serde_json::json!({
-                                "leaf_index": proof.leaf_index,
-                                "leaf_hash": hex::encode(proof.leaf_hash),
-                                "root": hex::encode(proof.root),
-                                "path": path_steps,
-                                "path_length": proof.path.len(),
-                            });
-
-                            Ok(Proof {
-                                verified,
-                                proof_type: "inclusion".to_owned(),
-                                details_json: details.to_string(),
-                            })
+                bi.with_ucan_state(&handle.context_id, |ucan_state| {
+                    scp_ffi_common::event_log::verify_claim(&ucan_state.event_log, &claim)
+                        .map(|outcome| Proof {
+                            verified: outcome.verified,
+                            proof_type: outcome.proof_type.to_owned(),
+                            details_json: outcome.details.to_string(),
                         })
-                        .ok_or_else(|| ScpError::Context {
-                            msg: format!(
-                                "context '{}' not found in UCAN registry",
-                                handle.context_id
-                            ),
-                            code: codes::CTX_2002.to_owned(),
-                        })?
-                    }
-                    "absence" => {
-                        let event_hash_hex = claim
-                            .get("event_hash")
-                            .and_then(|v| v.as_str())
-                            .ok_or_else(|| ScpError::Validation {
-                                msg: "absence claim must include 'event_hash' (hex string)"
-                                    .to_owned(),
-                                code: codes::VALID_7022.to_owned(),
-                            })?;
-
-                        let event_hash_bytes =
-                            hex::decode(event_hash_hex).map_err(|e| ScpError::Validation {
-                                msg: format!("invalid event_hash hex: {e}"),
-                                code: codes::VALID_7022.to_owned(),
-                            })?;
-                        let event_hash: [u8; 32] =
-                            event_hash_bytes.try_into().map_err(|v: Vec<u8>| {
-                                ScpError::Validation {
-                                    msg: format!("event_hash must be 32 bytes, got {}", v.len()),
-                                    code: codes::VALID_7022.to_owned(),
-                                }
-                            })?;
-
-                        bi.with_ucan_state(&handle.context_id, |ucan_state| {
-                            let proof = scp_event_log::proof::prove_absence(
-                                &ucan_state.event_log,
-                                &event_hash,
-                            )
-                            .map_err(|e| {
-                                ScpError::event_log_failure(
-                                    format!("absence proof failed: {e}"),
-                                    &e,
-                                )
-                            })?;
-
-                            let lower = proof.lower.as_ref().map(|lwp| {
-                                serde_json::json!({
-                                    "leaf_hash": hex::encode(lwp.leaf_hash),
-                                    "leaf_index": lwp.leaf_index,
-                                })
-                            });
-                            let upper = proof.upper.as_ref().map(|uwp| {
-                                serde_json::json!({
-                                    "leaf_hash": hex::encode(uwp.leaf_hash),
-                                    "leaf_index": uwp.leaf_index,
-                                })
-                            });
-
-                            let lower_verified = proof.lower.as_ref().is_none_or(|lwp| {
-                                scp_event_log::proof::verify_inclusion(&lwp.inclusion_proof)
-                            });
-                            let upper_verified = proof.upper.as_ref().is_none_or(|uwp| {
-                                scp_event_log::proof::verify_inclusion(&uwp.inclusion_proof)
-                            });
-                            let verified = lower_verified && upper_verified;
-
-                            let details = serde_json::json!({
-                                "query_hash": hex::encode(proof.query_hash),
-                                "root": hex::encode(proof.root),
-                                "leaf_count": proof.leaf_count,
-                                "lower": lower,
-                                "upper": upper,
-                            });
-
-                            Ok(Proof {
-                                verified,
-                                proof_type: "absence".to_owned(),
-                                details_json: details.to_string(),
-                            })
+                        .map_err(|e| {
+                            ScpError::event_log_failure(format!("event log proof failed: {e}"), &e)
                         })
-                        .ok_or_else(|| ScpError::Context {
-                            msg: format!(
-                                "context '{}' not found in UCAN registry",
-                                handle.context_id
-                            ),
-                            code: codes::CTX_2002.to_owned(),
-                        })?
-                    }
-                    other => Err(ScpError::Validation {
-                        msg: format!(
-                            "unsupported claim type '{other}': expected 'inclusion' or 'absence'"
-                        ),
-                        code: codes::VALID_7022.to_owned(),
-                    }),
-                }
+                })
+                .ok_or_else(|| ScpError::Context {
+                    msg: format!("context '{}' not found in UCAN registry", handle.context_id),
+                    code: codes::CTX_2002.to_owned(),
+                })?
             })
             .await
             .map_err(|e| ScpError::Context {
@@ -18555,7 +17876,7 @@ impl Scp {
     //
     // The remaining state-touching operations live on `impl Scp`, routing
     // through `&self.inner` and the inline handle-affinity check. Covers:
-    //   - `identity_migrate`, `identity_create_with_agent_key`,
+    //   - `identity_migrate`,
     //     `identity_execute_recovery`, `identity_execute_custody_migration`
     //   - `provenance_attach`
     //   - `petname_*` (8), `handle_*` (3), `scope_*` (3), `address_resolve`
@@ -18762,50 +18083,6 @@ impl Scp {
         }
     }
 
-    /// Per-instance equivalent of the free-function `identity_create_with_agent_key`.
-    ///
-    /// Creates a new SCP identity with an agent signing key. `custody` takes
-    /// the values [`Self::identity_create`] takes, with the same codes (spec
-    /// `03-identity.md` §3.2.2). Routes through `&*self.inner` so the returned
-    /// `Identity`'s `instance_id` is stamped against this `SCP`.
-    pub async fn identity_create_with_agent_key(
-        &self,
-        custody: String,
-    ) -> Result<Arc<Identity>, ScpError> {
-        let bi = Arc::clone(&self.inner);
-
-        runtime()
-            .spawn(async move {
-                let created = open_custody_for_create(
-                    &custody,
-                    None,
-                    None,
-                    bi.protocol_repository(),
-                    bi.core.custody_namespaces(),
-                )
-                .await?;
-                #[cfg(not(feature = "testing"))]
-                {
-                    let _ = &bi;
-                    match created {}
-                }
-                #[cfg(feature = "testing")]
-                {
-                    // Initialize the production DID resolver + shared DHT
-                    // client BEFORE minting so `create_with_agent_key` and the
-                    // freshly-minted-document publish run against the SAME
-                    // client the resolver reads from.
-                    ensure_did_resolver_initialized_on(&bi, tokio::runtime::Handle::current())?;
-                    mint_identity(&bi, created, MintShape::WithAgentKey).await
-                }
-            })
-            .await
-            .map_err(|e| ScpError::Identity {
-                msg: format!("tokio task join error during identity creation with agent key: {e}"),
-                code: codes::IDENT_1007.to_owned(),
-            })?
-    }
-
     /// Per-instance equivalent of the free-function `identity_execute_recovery`.
     ///
     /// # Fails closed (#2240)
@@ -18858,11 +18135,11 @@ impl Scp {
         // Validate the tier first so callers still get the precise invalid-tier
         // error rather than the generic fail-closed one.
         match tier.as_str() {
-            "agent" | "active_signing" | "identity_key" => {}
+            "active_signing" | "identity_key" => {}
             other => {
                 return Err(ScpError::Identity {
                     msg: format!(
-                        "invalid compromise tier: {other}; expected 'agent', 'active_signing', or 'identity_key'"
+                        "invalid compromise tier: {other}; expected 'active_signing' or 'identity_key'"
                     ),
                     code: codes::IDENT_1021.to_owned(),
                 });
@@ -20950,14 +20227,10 @@ mod tests {
     /// `SCP_KEY_PASSPHRASE`, so no test sets an environment variable in a process
     /// where other tests run.
     #[cfg(not(feature = "testing"))]
-    fn run_encrypted_file_create_cases(test_name: &str, with_agent_key: bool) {
+    fn run_encrypted_file_create_cases(test_name: &str) {
         if let Some(case) = crate::test_env::child_case() {
             let scp = scp_test();
-            let result = if with_agent_key {
-                runtime().block_on(scp.identity_create_with_agent_key("encrypted_file".to_owned()))
-            } else {
-                runtime().block_on(scp.identity_create("encrypted_file".to_owned(), None))
-            };
+            let result = runtime().block_on(scp.identity_create("encrypted_file".to_owned(), None));
             let want = match case.as_str() {
                 "with a passphrase" => codes::IDENT_1100,
                 "without a passphrase" => codes::VALID_7001,
@@ -21003,35 +20276,20 @@ mod tests {
     #[cfg(not(feature = "testing"))]
     #[test]
     fn identity_create_encrypted_file_refuses_with_ident_1100() {
-        run_encrypted_file_create_cases(
-            "identity_create_encrypted_file_refuses_with_ident_1100",
-            false,
-        );
-    }
-
-    /// `identity_create_with_agent_key("encrypted_file")` on a shipped build
-    /// refuses with `SCP-IDENT-1100` before the key file opens. Named in job
-    /// rust-build-uniffi-production's `-E` filter.
-    #[cfg(not(feature = "testing"))]
-    #[test]
-    fn identity_create_with_agent_key_encrypted_file_refuses_with_ident_1100() {
-        run_encrypted_file_create_cases(
-            "identity_create_with_agent_key_encrypted_file_refuses_with_ident_1100",
-            true,
-        );
+        run_encrypted_file_create_cases("identity_create_encrypted_file_refuses_with_ident_1100");
     }
 
     /// Every identity operation a released Swift/Kotlin SDK reaches over
     /// callback custody compiles into a shipped (no-`testing`) library, and
-    /// each states an outcome there. This test names and calls all fourteen of
+    /// each states an outcome there. This test names and calls all eleven of
     /// them, so re-gating any one on `testing` stops the test target compiling
     /// that job rust-build-uniffi-production builds. The two callback-custody
     /// test blocks below claimed that coverage for tests which now carry
     /// `#[cfg(feature = "testing")]`, and this test replaces it.
     ///
-    /// `rotate_key`, `identity_migrate` and the three agent-key ops decline
-    /// with `SCP-IDENT-1059`, because their shipped bodies fail closed for
-    /// want of a `PreRotationCustody` backend (ADR-062, capability injection
+    /// `rotate_key` and `identity_migrate` decline with `SCP-IDENT-1059`,
+    /// because their shipped bodies fail closed for want of a
+    /// `PreRotationCustody` backend (ADR-062, capability injection
     /// and prove-absent dev backends, §Decision 6). `identity_load`,
     /// `scpid_sign`, `identity_create_link_attestation`,
     /// `identity_link_attestations`, `identity_remove_link_attestation`,
@@ -21073,20 +20331,10 @@ mod tests {
             other => panic!("expected SCP-IDENT-1010 from shipped scpid_sign, got: {other:?}"),
         }
 
-        // Five ops ship as symbols whose bodies fail closed: the three
-        // agent-key ops, plus `rotate_key` and `identity_migrate`. Each one
-        // reads or re-mints the pre-rotation commitment, and this tree ships
+        // Two ops ship as symbols whose bodies fail closed: `rotate_key` and
+        // `identity_migrate`. Each one reads or re-mints the pre-rotation commitment, and this tree ships
         // no `PreRotationCustody` backend to hold that commitment.
         for (name, result) in [
-            ("add_agent_key", Arc::clone(&identity).add_agent_key().await),
-            (
-                "rotate_agent_key",
-                Arc::clone(&identity).rotate_agent_key().await,
-            ),
-            (
-                "remove_agent_key",
-                Arc::clone(&identity).remove_agent_key().await,
-            ),
             ("rotate_key", Arc::clone(&identity).rotate_key().await),
             (
                 "identity_migrate",
@@ -21895,7 +21143,7 @@ mod tests {
             .expect("identity_create failed");
 
         let err = scp
-            .identity_execute_recovery(identity.did(), "agent".to_owned(), Vec::new())
+            .identity_execute_recovery(identity.did(), "active_signing".to_owned(), Vec::new())
             .expect_err("recovery must fail closed — it has no configured backend (#2240)");
         match err {
             ScpError::Identity { msg, code } => {
@@ -21923,7 +21171,7 @@ mod tests {
         let err = scp
             .identity_execute_recovery(
                 "did:dht:unowned-attacker-did".to_owned(),
-                "agent".to_owned(),
+                "active_signing".to_owned(),
                 Vec::new(),
             )
             .expect_err("recovery against an unowned DID must be rejected");
@@ -26460,258 +25708,6 @@ mod tests {
         })
     }
 
-    // -----------------------------------------------------------------------
-    // ADR-039 Enforcement-Stack Layer 2 — message-send persona-source seam.
-    //
-    // Mirrors the PyO3 reference persona resolver tests
-    // (`resolve_message_signer_binds_stamp_and_key_atomically` +
-    // `..._fails_closed`) against the UniFFI bridge, whose custody sourcing is
-    // materially different (context-handle custody for `#active`; the SENDER
-    // identity's OWN custody for `#agent`). These exercise the REAL
-    // `resolve_uniffi_message_signer`, which binds the VM stamp and the key
-    // handle from ONE persona (fail-closed on `#agent` with no agent key).
-    // -----------------------------------------------------------------------
-
-    /// The 32-byte public key `custody` reports for `handle`.
-    #[cfg(feature = "testing")]
-    async fn persona_public_key(custody: &InMemoryKeyCustody, handle: &KeyHandle) -> [u8; 32] {
-        let key = scp_platform::KeyCustody::public_key(custody, handle)
-            .await
-            .expect("custody reports the public key");
-        <[u8; 32]>::try_from(key.as_bytes()).expect("an Ed25519 public key")
-    }
-
-    /// Builds a fresh in-memory `Identity` (optionally carrying an `#agent`
-    /// signing key) plus a `ContextHandle` that shares the identity's custody +
-    /// active key handle, returning `(identity, handle, active_key, agent_key)`
-    /// with the two keys' public keys, as custody reports them, for
-    /// byte-comparison. The `#active` resolution path signs through the
-    /// handle's custody; the `#agent` path signs through the identity's OWN
-    /// custody — both wrap the SAME in-memory custody instance here so the
-    /// resolved keys can be compared against the reported public keys.
-    #[cfg(feature = "testing")]
-    async fn build_persona_test_identity(
-        scp: &Arc<crate::scp::Scp>,
-        with_agent_key: bool,
-    ) -> (Identity, ContextHandle, [u8; 32], Option<[u8; 32]>) {
-        let instance_id = scp.instance_id();
-        let custody = InMemoryKeyCustody::new();
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let dht = DidDht::with_client(Arc::new(InMemoryDhtClient::new()));
-        let (core_id, _document, _prk) = if with_agent_key {
-            dht.create_with_agent_key(&custody, pre_rotation_custody.as_ref())
-                .await
-                .expect("agent-keyed in-memory identity creation succeeds")
-        } else {
-            DidMethod::create(&dht, &custody, pre_rotation_custody.as_ref())
-                .await
-                .expect("in-memory identity creation succeeds")
-        };
-        let did = core_id.did.clone();
-        // `KeyHandle` is `Copy` — read handles before moving `core_id`/`custody`.
-        let active_handle = core_id.active_signing_key;
-        let active_key = persona_public_key(&custody, &active_handle).await;
-        let agent_key = match core_id.agent_signing_key {
-            Some(h) => Some(persona_public_key(&custody, &h).await),
-            None => None,
-        };
-        // Wrap the SAME custody instance so identity + handle share key material.
-        let opaque = Arc::new(OpaqueInMemoryKeyCustody(custody));
-        let identity = Identity {
-            did: did.clone(),
-            custody_type: CustodyMethod::InMemory,
-            core_id: Some(core_id),
-            core_document: None,
-            custody: Some(Arc::new(UniffiKeyCustody::InMemory(Arc::clone(&opaque)))),
-            verifying_key_hex: None,
-            instance_id,
-            bi: Arc::clone(&scp.inner),
-            rotation_event_json: None,
-            pre_rotation_handle: scp_platform::PreRotationKeyHandle::new(0),
-            pre_rotation_custody,
-        };
-        let handle = ContextHandle {
-            context_id: format!("persona-test-{}", uuid::Uuid::new_v4()),
-            state: tokio::sync::Mutex::new(ContextState::Active),
-            creator_did: did,
-            custody: Some(Arc::new(UniffiKeyCustody::InMemory(Arc::clone(&opaque)))),
-            signing_key: Some(active_handle),
-            outlet_registry: std::sync::Mutex::new(
-                scp_core::context::outlets::OutletRegistry::new(),
-            ),
-            outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
-            session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
-            economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::for_test(),
-            instance_id,
-        };
-        (identity, handle, active_key, agent_key)
-    }
-
-    /// `resolve_uniffi_message_signer` binds the `#agent` VM stamp to the
-    /// identity's AGENT key (never the active key), and `#active` to the active
-    /// key — atomically. This is the property that makes an `#agent`-stamped-
-    /// but-`#active`-signed message unrepresentable at the FFI send boundary.
-    #[cfg(feature = "testing")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn resolve_message_signer_binds_stamp_and_key_atomically() {
-        use scp_core::context::supervisor::MessageSigner;
-        let scp = scp_test();
-        let (identity, handle, active_key, agent_key) =
-            build_persona_test_identity(&scp, true).await;
-        let agent_key = agent_key.expect("agent-keyed identity has an agent key");
-        assert_ne!(
-            active_key, agent_key,
-            "test identity must have distinct active and agent keys"
-        );
-
-        // #agent persona → agent key + #agent stamp.
-        let signer =
-            super::resolve_uniffi_message_signer(&handle, &identity, scp_did::SigningKeyId::Agent)
-                .await
-                .unwrap();
-        assert_eq!(signer.persona(), scp_did::SigningKeyId::Agent);
-        assert!(matches!(signer.message_signer(), MessageSigner::Agent(_)));
-        assert_eq!(
-            signer.message_signer().signing_key_id(),
-            scp_did::SigningKeyId::Agent
-        );
-        assert_eq!(
-            signer.message_signer().signer().public_key(),
-            agent_key,
-            "#agent persona MUST resolve the agent key, never the active key"
-        );
-
-        // #active persona → active key + #active stamp (default path unchanged).
-        let signer =
-            super::resolve_uniffi_message_signer(&handle, &identity, scp_did::SigningKeyId::Active)
-                .await
-                .unwrap();
-        assert_eq!(signer.persona(), scp_did::SigningKeyId::Active);
-        assert!(matches!(signer.message_signer(), MessageSigner::Active(_)));
-        assert_eq!(signer.message_signer().signer().public_key(), active_key);
-    }
-
-    /// Fail-closed: `#agent` requested for an identity with NO agent key returns
-    /// a typed error (SCP-IDENT-1023) and NEVER falls back to the active key.
-    #[cfg(feature = "testing")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn resolve_message_signer_agent_without_agent_key_fails_closed() {
-        let scp = scp_test();
-        let (identity, handle, active_key, agent_key) =
-            build_persona_test_identity(&scp, false).await;
-        assert!(agent_key.is_none(), "active-only identity has no agent key");
-
-        let err =
-            super::resolve_uniffi_message_signer(&handle, &identity, scp_did::SigningKeyId::Agent)
-                .await
-                .expect_err("#agent send without an agent key must fail closed");
-        match err {
-            ScpError::Identity { ref code, .. } => assert_eq!(
-                code,
-                codes::IDENT_1023,
-                "expected fail-closed no-agent-key code SCP-IDENT-1023"
-            ),
-            other => panic!("expected ScpError::Identity SCP-IDENT-1023, got: {other:?}"),
-        }
-
-        // The active path still resolves — the failure is specific to #agent,
-        // not a broken identity.
-        let signer =
-            super::resolve_uniffi_message_signer(&handle, &identity, scp_did::SigningKeyId::Active)
-                .await
-                .unwrap();
-        assert_eq!(signer.message_signer().signer().public_key(), active_key);
-    }
-
-    /// REGRESSION GUARD (fix 3): the `#agent` arm MUST export the agent key
-    /// through the sender identity's OWN custody, NOT the context handle's
-    /// custody. This test makes those two custodies DIFFER — the `Identity`
-    /// carries `custody_a` (which holds the agent key), while the `ContextHandle`
-    /// carries a DIFFERENT, empty `custody_b` that does NOT hold the agent key
-    /// handle.
-    ///
-    /// Under the fixed code the export sources custody from the identity
-    /// (`custody_a`) and returns the correct agent key. Under a revert to
-    /// context-handle custody sourcing, the export would run against `custody_b`
-    /// — which has no key at the agent handle's index — and return
-    /// `PlatformError::KeyNotFound`, so `resolve_uniffi_message_signer` would
-    /// fail and the `.expect()` below would panic. That is exactly the regression
-    /// this guards.
-    #[cfg(feature = "testing")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn agent_persona_uses_identity_custody_not_handle_custody() {
-        let scp = scp_test();
-        let instance_id = scp.instance_id();
-
-        // custody_A: the sender identity's OWN custody — holds the agent key.
-        let custody_a = InMemoryKeyCustody::new();
-        let pre_rotation_custody =
-            Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
-        let dht = DidDht::with_client(Arc::new(InMemoryDhtClient::new()));
-        let (core_id, _document, _prk) = dht
-            .create_with_agent_key(&custody_a, pre_rotation_custody.as_ref())
-            .await
-            .expect("agent-keyed in-memory identity creation succeeds");
-        let did = core_id.did.clone();
-        let active_handle = core_id.active_signing_key;
-        let agent_handle = core_id
-            .agent_signing_key
-            .expect("agent-keyed identity has an agent key handle");
-        let agent_key = persona_public_key(&custody_a, &agent_handle).await;
-
-        let opaque_a = Arc::new(OpaqueInMemoryKeyCustody(custody_a));
-        let identity = Identity {
-            did: did.clone(),
-            custody_type: CustodyMethod::InMemory,
-            core_id: Some(core_id),
-            core_document: None,
-            custody: Some(Arc::new(UniffiKeyCustody::InMemory(Arc::clone(&opaque_a)))),
-            verifying_key_hex: None,
-            instance_id,
-            bi: Arc::clone(&scp.inner),
-            rotation_event_json: None,
-            pre_rotation_handle: scp_platform::PreRotationKeyHandle::new(0),
-            pre_rotation_custody,
-        };
-
-        // custody_B: a DIFFERENT, empty custody on the context handle. It does
-        // NOT hold the agent key handle — so a resolver that (wrongly) sourced
-        // #agent custody from the handle would fail against it.
-        let opaque_b = Arc::new(OpaqueInMemoryKeyCustody(InMemoryKeyCustody::new()));
-        let handle = ContextHandle {
-            context_id: format!("persona-regress-{}", uuid::Uuid::new_v4()),
-            state: tokio::sync::Mutex::new(ContextState::Active),
-            creator_did: did.clone(),
-            custody: Some(Arc::new(UniffiKeyCustody::InMemory(Arc::clone(&opaque_b)))),
-            signing_key: Some(active_handle),
-            outlet_registry: std::sync::Mutex::new(
-                scp_core::context::outlets::OutletRegistry::new(),
-            ),
-            outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
-            session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
-            economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::for_test(),
-            instance_id,
-        };
-
-        let signer =
-            super::resolve_uniffi_message_signer(&handle, &identity, scp_did::SigningKeyId::Agent)
-                .await
-                .expect(
-                    "#agent must resolve via the sender identity's OWN custody (custody_A); a \
-                     resolver sourcing custody from the context handle (custody_B) would fail",
-                );
-        assert_eq!(
-            signer.message_signer().signer().public_key(),
-            agent_key,
-            "#agent MUST sign with the agent key through the sender identity's own custody \
-             (custody_A); sourcing from the context handle's custody_B would sign with the \
-             wrong key or fail closed"
-        );
-    }
-
     /// SECURITY (Finding 2). `ucan_evaluate` MUST reject an empty/whitespace
     /// `presenting_agent_did` rather than defaulting to the token's own `aud`
     /// (which would make the step-5 audience check tautological and inflate
@@ -27173,25 +26169,24 @@ mod tests {
         assert_eq!(loaded.core_document.as_ref(), Some(&rotated_document));
 
         let changed = Arc::clone(&loaded)
-            .add_agent_key()
+            .rotate_key()
             .await
-            .expect("add_agent_key");
+            .expect("second rotate_key");
         let changed_id = changed.core_id.clone().expect("changed state");
         let changed_document = changed.core_document.clone().expect("changed document");
-        assert!(changed_id.agent_signing_key.is_some());
+        assert_ne!(changed_id.active_signing_key, loaded_id.active_signing_key);
         drop((loaded, changed));
         let third = scp_persistent_over(second.closed());
 
         let reloaded = third
             .identity_load_with_custody(did, Box::new(FakeHostProvider::over(&host)))
             .await
-            .expect("identity_load_with_custody after an agent key");
+            .expect("identity_load_with_custody after a second rotation");
         let reloaded_id = reloaded.core_id.clone().expect("reloaded state");
         assert_eq!(
             reloaded_id.active_signing_key,
             changed_id.active_signing_key
         );
-        assert_eq!(reloaded_id.agent_signing_key, changed_id.agent_signing_key);
         assert_eq!(reloaded.core_document.as_ref(), Some(&changed_document));
     }
 
@@ -27206,9 +26201,9 @@ mod tests {
         scp_did::decode_multibase_key(&method.public_key_multibase).expect("an Ed25519 key")
     }
 
-    /// Spec §17.3: a rotation and an agent key's addition started at once
-    /// from one handle of a callback custody identity run one after the
-    /// other, the second from the first's result. The custody registry, the
+    /// Spec §17.3: two rotations started at once from one handle of a
+    /// callback custody identity run one after the other, the second from
+    /// the first's result. The custody registry, the
     /// stored entry and a reload then all hold the last published document
     /// and the active key it lists; without the per-DID update slot both
     /// would start from the handle, and the entry would keep one change and
@@ -27227,26 +26222,36 @@ mod tests {
             .as_ref()
             .expect("created state")
             .active_signing_key;
-        let (rotated, added) = tokio::join!(
+        let (rotated, second) = tokio::join!(
             Arc::clone(&created).rotate_key(),
-            Arc::clone(&created).add_agent_key()
+            Arc::clone(&created).rotate_key()
         );
-        let (rotated, added) = (rotated.expect("rotate_key"), added.expect("add_agent_key"));
-        let last = [&rotated, &added]
+        let (rotated, second) = (rotated.expect("rotate_key"), second.expect("rotate_key"));
+        let keys = [&rotated, &second].map(|handle| {
+            handle
+                .core_id
+                .as_ref()
+                .expect("updated state")
+                .active_signing_key
+        });
+        assert!(
+            keys[0] != keys[1] && !keys.contains(&created_key),
+            "both rotations install a fresh active key"
+        );
+        let registered = identity_custody_registry(&first.inner)
+            .get(&rotated.did)
+            .map(|entry| entry.value().1)
+            .expect("registered");
+        let last = [&rotated, &second]
             .into_iter()
             .find(|handle| {
-                let id = handle.core_id.as_ref().expect("updated state");
-                id.agent_signing_key.is_some() && id.active_signing_key != created_key
+                handle.core_id.as_ref().map(|id| id.active_signing_key) == Some(registered)
             })
-            .expect("one update starts from the other's result");
+            .expect("the registry holds the last update's key");
         let last_id = last.core_id.clone().expect("last state");
         let last_document = last.core_document.clone().expect("last document");
-        let registered = identity_custody_registry(&first.inner)
-            .get(&last.did)
-            .map(|entry| entry.value().1);
-        assert_eq!(registered, Some(last_id.active_signing_key));
         let did = last.did.clone();
-        drop((created, rotated, added));
+        drop((created, rotated, second));
         let second = scp_persistent_over(first.closed());
 
         let loaded = second
@@ -27256,7 +26261,6 @@ mod tests {
         let loaded_id = loaded.core_id.clone().expect("loaded state");
         assert_eq!(loaded.core_document.as_ref(), Some(&last_document));
         assert_eq!(loaded_id.active_signing_key, last_id.active_signing_key);
-        assert_eq!(loaded_id.agent_signing_key, last_id.agent_signing_key);
         let active = loaded
             .custody
             .as_ref()
@@ -27832,7 +26836,31 @@ mod tests {
             .context_create(Arc::clone(&identity), encrypted_join_test_params())
             .await
             .expect("context_create attaches the supervisor");
-        let claim = r#"{"type":"inclusion","leaf_index":0}"#.to_owned();
+        // The head of record: the supervisor log's count and root (ADR-011
+        // criterion 5, a caller-supplied head).
+        let entries = scp
+            .inner
+            .context_manager_or_error()
+            .expect("supervisor attached")
+            .event_log_entries(&scp_core::context::state::context_id_to_bytes(
+                &handle.context_id,
+            ))
+            .expect("the supervisor log reads")
+            .expect("the supervisor log is loaded");
+        let mut head = scp_event_log::EventLog::new(handle.context_id.clone());
+        scp_ffi_common::event_log::sync_leaves_from_entries(
+            &mut head,
+            &entries,
+            scp_event_log::LogNumbering::Original,
+        )
+        .expect("the supervisor leaves hash");
+        let claim = serde_json::json!({
+            "type": "inclusion",
+            "leaf_index": 0,
+            "tree_size": scp_event_log::tree::event_count(&head),
+            "root": hex::encode(scp_event_log::tree::root(&head)),
+        })
+        .to_string();
         let running = scp
             .event_log_verify(Arc::clone(&handle), claim.clone())
             .await;
@@ -28738,16 +27766,13 @@ mod tests {
             parse_scpid_signing_key_id("#active").unwrap(),
             scp_did::SigningKeyId::Active
         );
-        assert_eq!(
-            parse_scpid_signing_key_id("#agent").unwrap(),
-            scp_did::SigningKeyId::Agent
-        );
     }
 
     #[test]
     fn parse_scpid_signing_key_id_invalid() {
         assert!(parse_scpid_signing_key_id("active").is_err());
         assert!(parse_scpid_signing_key_id("#owner").is_err());
+        assert!(parse_scpid_signing_key_id("#agent").is_err());
         assert!(parse_scpid_signing_key_id("").is_err());
     }
 
@@ -33329,8 +32354,8 @@ mod tests {
     // -----------------------------------------------------------------------
     // Production (callback-custody) path coverage.
     //
-    // These tests drive `scpid_sign`, `identity_create_link_attestation`,
-    // `identity_remove*` and the three agent-key ops over a callback
+    // These tests drive `scpid_sign`, `identity_create_link_attestation`
+    // and `identity_remove*` over a callback
     // (Secure Enclave / Android Keystore) `KeyCustodyProvider` — the custody a
     // released Swift/Kotlin SDK uses. Re-typing the identity custody registry
     // to the `UniffiKeyCustody` enum un-gated those ops; before that change
@@ -34067,188 +33092,6 @@ mod tests {
         assert!(
             scp.identity_remove_link_attestation(did, attestation_id),
             "removing an existing attestation on a registered DID must report true"
-        );
-    }
-
-    /// `add_agent_key` must work over callback custody (production path),
-    /// returning a handle whose DID document and retained identity both carry
-    /// the new `#agent` key. Before the fix this op was `#[cfg(testing)]`-gated
-    /// and a bare build returned SCP-IDENT-1008 unconditionally. Pins that the
-    /// op resolves custody via `resolve_identity_custody` →
-    /// `UniffiKeyCustody::Callback` and signs the DHT publish with the callback
-    /// key. A shipped build reaches the op and declines with SCP-IDENT-1059
-    /// instead, which
-    /// `shipped_build_reaches_every_callback_custody_identity_op` asserts.
-    #[cfg(feature = "testing")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn add_agent_key_works_over_callback_custody() {
-        let scp = scp_persistent_test();
-        let identity = scp
-            .identity_create_with_custody(Box::new(ProdLikeCustody::new()))
-            .await
-            .expect("identity_create_with_custody");
-        assert!(
-            !identity.has_agent_key(),
-            "a freshly created identity must not yet have an agent key"
-        );
-
-        let with_agent = Arc::clone(&identity)
-            .add_agent_key()
-            .await
-            .expect("add_agent_key over callback custody must succeed");
-
-        assert!(
-            with_agent.has_agent_key(),
-            "the rebuilt handle's retained identity must carry the agent key"
-        );
-        assert!(
-            with_agent.get_agent_public_key().is_some(),
-            "the rebuilt handle's DID document must expose the #agent key"
-        );
-        // The rebuilt handle must carry the SAME callback custody forward so a
-        // subsequent op over it still resolves custody (no drop to `None`).
-        assert!(
-            matches!(
-                with_agent.custody.as_deref(),
-                Some(UniffiKeyCustody::Callback(_))
-            ),
-            "callback custody must be carried forward onto the rebuilt handle"
-        );
-    }
-
-    /// `rotate_agent_key` must work over callback custody (production path): it
-    /// generates a fresh `#agent` key, retires the old one, republishes the DID
-    /// document, and returns a handle that still has an agent key (with a
-    /// different public key than before rotation). A shipped build reaches the
-    /// op and declines with SCP-IDENT-1059 instead, which
-    /// `shipped_build_reaches_every_callback_custody_identity_op` asserts.
-    #[cfg(feature = "testing")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rotate_agent_key_works_over_callback_custody() {
-        let scp = scp_persistent_test();
-        let identity = scp
-            .identity_create_with_custody(Box::new(ProdLikeCustody::new()))
-            .await
-            .expect("identity_create_with_custody");
-
-        let with_agent = Arc::clone(&identity)
-            .add_agent_key()
-            .await
-            .expect("add_agent_key over callback custody must succeed");
-        let pre_rotation_pub = with_agent
-            .get_agent_public_key()
-            .expect("agent key present before rotation");
-
-        let rotated = Arc::clone(&with_agent)
-            .rotate_agent_key()
-            .await
-            .expect("rotate_agent_key over callback custody must succeed");
-
-        assert!(
-            rotated.has_agent_key(),
-            "the rotated handle must still carry an agent key"
-        );
-        let post_rotation_pub = rotated
-            .get_agent_public_key()
-            .expect("agent key present after rotation");
-        assert_ne!(
-            pre_rotation_pub, post_rotation_pub,
-            "rotation must install a different #agent public key"
-        );
-        assert!(
-            matches!(
-                rotated.custody.as_deref(),
-                Some(UniffiKeyCustody::Callback(_))
-            ),
-            "callback custody must be carried forward onto the rotated handle"
-        );
-    }
-
-    /// `remove_agent_key` must work over callback custody (production path): it
-    /// strips the `#agent` verification method, republishes the DID document,
-    /// and returns a handle with no agent key. A shipped build reaches the op
-    /// and declines with SCP-IDENT-1059 instead, which
-    /// `shipped_build_reaches_every_callback_custody_identity_op` asserts.
-    #[cfg(feature = "testing")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn remove_agent_key_works_over_callback_custody() {
-        let scp = scp_persistent_test();
-        let identity = scp
-            .identity_create_with_custody(Box::new(ProdLikeCustody::new()))
-            .await
-            .expect("identity_create_with_custody");
-
-        let with_agent = Arc::clone(&identity)
-            .add_agent_key()
-            .await
-            .expect("add_agent_key over callback custody must succeed");
-        assert!(with_agent.has_agent_key(), "agent key present after add");
-
-        let without_agent = Arc::clone(&with_agent)
-            .remove_agent_key()
-            .await
-            .expect("remove_agent_key over callback custody must succeed");
-
-        assert!(
-            !without_agent.has_agent_key(),
-            "the rebuilt handle's retained identity must no longer carry an agent key"
-        );
-        assert!(
-            without_agent.get_agent_public_key().is_none(),
-            "the rebuilt handle's DID document must no longer expose the #agent key"
-        );
-        assert!(
-            matches!(
-                without_agent.custody.as_deref(),
-                Some(UniffiKeyCustody::Callback(_))
-            ),
-            "callback custody must be carried forward onto the rebuilt handle"
-        );
-    }
-
-    /// Fail-closed: an identity with retained core state (DID document) but no
-    /// live key custody — the shape of an externally-loaded identity — must
-    /// reject `add_agent_key` with SCP-IDENT-1008. Without custody there is no
-    /// signing key for the DHT publish, so the op cannot proceed.
-    #[cfg(feature = "testing")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn add_agent_key_without_custody_returns_ident_1008() {
-        let scp = scp_persistent_test();
-        // Create a real identity (populating `core_id` + `core_document`),
-        // then rebuild a handle that drops ALL custody — modelling an
-        // externally-loaded identity that retains its document but not its
-        // keys.
-        let live = scp
-            .identity_create_with_custody(Box::new(ProdLikeCustody::new()))
-            .await
-            .expect("identity_create_with_custody");
-
-        let custodyless = Arc::new(Identity {
-            did: live.did.clone(),
-            custody_type: live.custody_type.clone(),
-            core_id: live.core_id.clone(),
-            core_document: live.core_document.clone(),
-            custody: None,
-            verifying_key_hex: live.verifying_key_hex.clone(),
-            instance_id: live.instance_id,
-            bi: Arc::clone(&live.bi),
-            rotation_event_json: None,
-            pre_rotation_handle: live.pre_rotation_handle,
-            // `Identity` declares this field `#[cfg(feature = "testing")]`, so
-            // the initializer carries the same gate. Without it this test fails
-            // to compile in the shipped configuration job
-            // rust-build-uniffi-production tests.
-            #[cfg(feature = "testing")]
-            pre_rotation_custody: Arc::clone(&live.pre_rotation_custody),
-        });
-
-        let Err(err) = custodyless.add_agent_key().await else {
-            panic!("add_agent_key without any retained custody must fail closed")
-        };
-        let err_str = err.to_string();
-        assert!(
-            err_str.contains(codes::IDENT_1008),
-            "expected SCP-IDENT-1008, got: {err_str}"
         );
     }
 
@@ -38171,8 +37014,7 @@ mod tests {
     /// returns that boolean answers `true` here, because the attacker's own
     /// signature verifies under the attacker's own key. Taking the signing key
     /// from an issuer's resolved DID document instead answers `false`, because
-    /// that document publishes neither the attacker's key at `#active` nor at
-    /// `#agent`.
+    /// that document does not publish the attacker's key at `#active`.
     ///
     /// Passing a key nobody signed with does NOT exhibit that gap — a
     /// signature check rejects it either way — so this test forges rather than
@@ -38218,7 +37060,7 @@ mod tests {
             assert!(
                 !verified,
                 "an attestation an attacker signed with a key an issuer's DID document \
-                 publishes at neither #active nor #agent must not verify (spec §3.5.4 step 1)"
+                 does not publish at #active must not verify (spec §3.5.4 step 1)"
             );
         });
     }

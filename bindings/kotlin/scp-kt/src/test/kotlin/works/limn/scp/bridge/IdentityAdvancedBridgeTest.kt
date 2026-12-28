@@ -5,7 +5,7 @@
 // propagation, and error handling.
 //
 // Provenance: §3.2 (Key Custody), §3.2.1 (Key Custody Migration),
-//   §3.4 (Linking Identities), ADR-039 (Shared-DID Agent Binding)
+//   §3.4 (Linking Identities)
 
 package works.limn.scp.bridge
 
@@ -16,7 +16,6 @@ import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
-import works.limn.scp.CustodyType
 import works.limn.scp.IdentityAdvancedBindings
 import works.limn.scp.IdentityAdvancedBridge
 import kotlin.test.assertEquals
@@ -31,10 +30,6 @@ import kotlin.test.assertTrue
  */
 class StubIdentityAdvancedBindings : IdentityAdvancedBindings {
     // Call tracking
-    var createWithAgentKeyCalled = false
-    var addAgentKeyCalled = false
-    var rotateAgentKeyCalled = false
-    var removeAgentKeyCalled = false
     var migrateCalled = false
     var attestDeviceCalled = false
     var verifyDeviceAttestationCalled = false
@@ -42,7 +37,6 @@ class StubIdentityAdvancedBindings : IdentityAdvancedBindings {
     var executeCustodyMigrationCalled = false
 
     // Argument captures
-    var lastCustody: String? = null
     var lastIdentityHandle: Long? = null
     var lastDid: String? = null
     var lastTier: String? = null
@@ -51,10 +45,6 @@ class StubIdentityAdvancedBindings : IdentityAdvancedBindings {
     var lastTokenBase64: String? = null
 
     // Configurable results
-    var createWithAgentKeyResult = 100L
-    var addAgentKeyResult = 101L
-    var rotateAgentKeyResult = 102L
-    var removeAgentKeyResult = 103L
     var migrateResult = 104L
     var rotationEventJsonResult: String? =
         """{"old_did":"did:dht:zOld","new_did":"did:dht:zNew","rotated_at":1700000000}"""
@@ -69,34 +59,8 @@ class StubIdentityAdvancedBindings : IdentityAdvancedBindings {
     var executeCustodyMigrationResult = """{"key_generated":true,"authorized":true}"""
 
     // Configurable errors
-    var createWithAgentKeyError: Exception? = null
     var executeCustodyMigrationError: Exception? = null
     var executeRecoveryError: Exception? = null
-
-    override fun identityCreateWithAgentKey(custody: String): Long {
-        createWithAgentKeyCalled = true
-        lastCustody = custody
-        createWithAgentKeyError?.let { throw it }
-        return createWithAgentKeyResult
-    }
-
-    override fun identityAddAgentKey(identityHandle: Long): Long {
-        addAgentKeyCalled = true
-        lastIdentityHandle = identityHandle
-        return addAgentKeyResult
-    }
-
-    override fun identityRotateAgentKey(identityHandle: Long): Long {
-        rotateAgentKeyCalled = true
-        lastIdentityHandle = identityHandle
-        return rotateAgentKeyResult
-    }
-
-    override fun identityRemoveAgentKey(identityHandle: Long): Long {
-        removeAgentKeyCalled = true
-        lastIdentityHandle = identityHandle
-        return removeAgentKeyResult
-    }
 
     override fun identityMigrate(identityHandle: Long): Long {
         migrateCalled = true
@@ -199,63 +163,6 @@ class IdentityAdvancedBridgeTest {
     }
 
     @Nested
-    inner class CreateWithAgentKey {
-        @Test
-        fun `createWithAgentKey sends the custody choice's raw value to bindings`() =
-            runTest(testDispatcher) {
-                val result = advancedBridge.createWithAgentKey(CustodyType.ENCRYPTED_FILE)
-                assertTrue(stubAdvanced.createWithAgentKeyCalled)
-                assertEquals("encrypted_file", stubAdvanced.lastCustody)
-                assertEquals(100L, result)
-            }
-
-        @Test
-        fun `createWithAgentKey propagates bridge error`() =
-            runTest(testDispatcher) {
-                stubAdvanced.createWithAgentKeyError = BridgeException("custody not available", "SCP-IDENT-1020")
-                assertFailsWith<BridgeException> {
-                    advancedBridge.createWithAgentKey(CustodyType.ENCRYPTED_FILE)
-                }
-            }
-    }
-
-    @Nested
-    inner class AddAgentKey {
-        @Test
-        fun `addAgentKey delegates handle to bindings`() =
-            runTest(testDispatcher) {
-                val result = advancedBridge.addAgentKey(42L)
-                assertTrue(stubAdvanced.addAgentKeyCalled)
-                assertEquals(42L, stubAdvanced.lastIdentityHandle)
-                assertEquals(101L, result)
-            }
-    }
-
-    @Nested
-    inner class RotateAgentKey {
-        @Test
-        fun `rotateAgentKey delegates handle to bindings`() =
-            runTest(testDispatcher) {
-                val result = advancedBridge.rotateAgentKey(42L)
-                assertTrue(stubAdvanced.rotateAgentKeyCalled)
-                assertEquals(42L, stubAdvanced.lastIdentityHandle)
-                assertEquals(102L, result)
-            }
-    }
-
-    @Nested
-    inner class RemoveAgentKey {
-        @Test
-        fun `removeAgentKey delegates handle to bindings`() =
-            runTest(testDispatcher) {
-                val result = advancedBridge.removeAgentKey(42L)
-                assertTrue(stubAdvanced.removeAgentKeyCalled)
-                assertEquals(42L, stubAdvanced.lastIdentityHandle)
-                assertEquals(103L, result)
-            }
-    }
-
-    @Nested
     inner class Migrate {
         // The simpler `migrate` overload is deprecated at ERROR level
         // because it drops the rotation event required by spec §9.12, ADR-003 §4b.
@@ -334,10 +241,10 @@ class IdentityAdvancedBridgeTest {
         @Test
         fun `executeRecovery delegates did, tier, and contextIds`() =
             runTest(testDispatcher) {
-                val result = advancedBridge.executeRecovery("did:dht:z6MkTest", "agent", listOf("ctx-1"))
+                val result = advancedBridge.executeRecovery("did:dht:z6MkTest", "active_signing", listOf("ctx-1"))
                 assertTrue(stubAdvanced.executeRecoveryCalled)
                 assertEquals("did:dht:z6MkTest", stubAdvanced.lastDid)
-                assertEquals("agent", stubAdvanced.lastTier)
+                assertEquals("active_signing", stubAdvanced.lastTier)
                 assertEquals(listOf("ctx-1"), stubAdvanced.lastContextIds)
                 assertEquals("""{"status":"delegated"}""", result)
             }

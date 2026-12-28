@@ -31,18 +31,30 @@ use crate::crypto::class_arm::ClassArmError;
 pub const IDENT_1055: &str = "SCP-IDENT-1055";
 /// Context operation failed.
 pub const CTX_2001: &str = "SCP-CTX-2001";
-/// Absence claim refused: the context's event log holds a leaf whose hash is
-/// the claimed event hash, so no absence proof exists.
+/// Absence claim refused: the context's event log holds the claimed event at
+/// its `sequence`, so no absence proof exists
+/// (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence").
 ///
 /// Maps from `EventLogError::AbsenceProofForPresentEvent`
 /// ([`classify_event_log_error`]).
 pub const CTX_2150: &str = "SCP-CTX-2150";
-/// Event-log proof or checkpoint refused: the context's event log holds no
-/// leaf, so no proof or checkpoint covers it.
+/// Inclusion proof or checkpoint refused: the context's event log holds no
+/// leaf, so no inclusion proof or checkpoint covers it. An absence claim on an
+/// empty log is provable.
 ///
 /// Maps from `EventLogError::EmptyLog`
 /// ([`classify_event_log_error`]).
 pub const CTX_2151: &str = "SCP-CTX-2151";
+/// Event-log proof refused: a renumbering prune produced the context's log.
+///
+/// No absence claim and no inclusion proof holds against any of its heads
+/// (`07-trust-validation-and-capabilities.md` §7.3.1, "A log a renumbering
+/// prune produced").
+///
+/// Maps from `EventLogError::LogRenumberedByPrune`
+/// ([`classify_event_log_error`]).
+// Stub — see SCP-337
+pub const CTX_2160: &str = "SCP-CTX-2160";
 /// Key not found: the key handle is unknown or its key was destroyed.
 ///
 /// Every native bridge reports `PlatformError::KeyNotFound` with this code,
@@ -275,16 +287,23 @@ pub const fn classify_event_log_error(e: &EventLogError) -> EventLogErrorClass<'
     use EventLogErrorClass as K;
     match e {
         EventLogError::Custody(failure) => K::Custody(failure),
-        // An event that breaks the log's hash chain, signature, sequence or
-        // §5.4.5 billing rule is refused at insert.
+        // An event that breaks the log's hash chain, signature, sequence,
+        // §5.4.5 billing rule or leaf form is refused at insert.
         EventLogError::PrevHashMismatch { .. }
         | EventLogError::InvalidSignature { .. }
         | EventLogError::SequenceMismatch { .. }
-        | EventLogError::ChunksBilledMismatch { .. } => K::Validation(VALID_7020),
-        // An inclusion claim names a leaf index past the end of the log.
-        EventLogError::LeafIndexOutOfBounds { .. } => K::Validation(VALID_7022),
+        | EventLogError::ChunksBilledMismatch { .. }
+        | EventLogError::LeafFormMismatch { .. } => K::Validation(VALID_7020),
+        // A verify claim names a leaf index at or past its tree size, a tree
+        // size past the end of the log, or event bytes that are not canonical
+        // in the log's leaf form (§7.3.1, "Proof of absence", "The form of E").
+        EventLogError::LeafIndexOutOfBounds { .. }
+        | EventLogError::TreeSizeBeyondLog { .. }
+        | EventLogError::ClaimEventNotCanonical
+        | EventLogError::ClaimEventWrongLeafForm { .. } => K::Validation(VALID_7022),
         EventLogError::AbsenceProofForPresentEvent => K::Context(CTX_2150),
         EventLogError::EmptyLog => K::Context(CTX_2151),
+        EventLogError::LogRenumberedByPrune => K::Context(CTX_2160),
         // An event or payload that cannot be serialized: no code names the
         // case, so it takes the context's generic operation failure.
         EventLogError::SerializationFailed(_) => K::Context(CTX_2001),
@@ -306,6 +325,7 @@ mod tests {
             (CTX_2001, "SCP-CTX-2001"),
             (CTX_2150, "SCP-CTX-2150"),
             (CTX_2151, "SCP-CTX-2151"),
+            (CTX_2160, "SCP-CTX-2160"),
             (CRYPTO_4006, "SCP-CRYPTO-4006"),
             (CRYPTO_4060, "SCP-CRYPTO-4060"),
             (CRYPTO_4061, "SCP-CRYPTO-4061"),

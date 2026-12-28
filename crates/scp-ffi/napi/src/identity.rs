@@ -4,8 +4,6 @@
 //! the identity lifecycle:
 //!
 //! - `identity_create` — Creates a new DID identity (returns `Promise<NapiIdentity>`).
-//! - `identity_create_with_agent_key` — Creates a new DID identity with an
-//!   agent signing key.
 //! - `identity_load` — Loads an existing identity by DID string.
 //! - `identity_resolve` — Resolves a DID to its document.
 //!
@@ -13,14 +11,6 @@
 //!
 //! - [`NapiIdentity::migrate`] — Performs Layer 2 DID rotation, creating a new
 //!   DID with a pre-rotation key while preserving identity continuity.
-//!
-//! Agent key management (ADR-039):
-//!
-//! - [`NapiIdentity::add_agent_key`] — Adds an agent signing key.
-//! - [`NapiIdentity::rotate_agent_key`] — Rotates the agent signing key.
-//! - [`NapiIdentity::remove_agent_key`] — Removes the agent signing key.
-//! - [`NapiIdentity::has_agent_key`] — Checks if an agent key exists.
-//! - [`NapiIdentity::agent_public_key`] — Returns the agent key's public key.
 //!
 //! This bridge calls `scp-core` directly for identity creation — the tokio
 //! multi-thread runtime is available in the Bun/Node environment.
@@ -360,8 +350,8 @@ impl fmt::Debug for OpaqueInMemoryKeyCustody {
 /// [`NapiKeyCustody`](crate::custody::NapiKeyCustody), over the **process-shared**
 /// DHT client.
 ///
-/// A `DidDht` with `sign_fn: None` cannot publish (used by `add_agent_key`,
-/// `rotate_agent_key`, `remove_agent_key`, `rotate_active_key`), so this helper
+/// A `DidDht` with `sign_fn: None` cannot publish (used by
+/// `rotate_active_key`), so this helper
 /// constructs a properly configured instance with the signing function wired to
 /// the custody's key material — dispatching through the enum so it works for both
 /// in-memory and callback custody.
@@ -445,15 +435,9 @@ pub(crate) struct NapiIdentityInner {
     /// `Arc` destroys all in-memory private keys. `None` for externally loaded
     /// identities (DID-string-only handles).
     pub(crate) custody: Option<Arc<crate::custody::NapiKeyCustody>>,
-    /// Retained DID document for this identity.
-    ///
-    /// Used by agent key operations to read/modify the document. `None` for
-    /// externally loaded identities.
-    pub(crate) document: Option<DidDocument>,
     /// The `NapiBridgeInstance` that minted this identity.
     ///
-    /// Retained so mutable identity methods (rotateKey, addAgentKey,
-    /// rotateAgentKey, removeAgentKey, migrate) can register the derived
+    /// Retained so mutable identity methods (rotateKey, migrate) can register the derived
     /// identity state on the correct bridge registry without depending on
     /// the process-global default bridge. Phase D (#1695).
     ///
@@ -536,39 +520,6 @@ impl NapiIdentity {
         self.inner.custody_type.clone()
     }
 
-    /// Returns `true` if this identity has an agent signing key (`#agent`
-    /// verification method in the DID document).
-    ///
-    /// Returns `false` for externally loaded identities (no retained
-    /// document state).
-    ///
-    /// See ADR-039 acceptance criterion 19 and SCP-AB-016.
-    #[napi(getter, js_name = "hasAgentKey")]
-    #[must_use]
-    pub fn has_agent_key(&self) -> bool {
-        self.inner
-            .document
-            .as_ref()
-            .is_some_and(DidDocument::has_agent_key)
-    }
-
-    /// Returns the agent key's public key as a multibase-encoded string, or
-    /// `null` if no agent key exists.
-    ///
-    /// The returned string is z-base-32 multibase-encoded (prefix `z`),
-    /// matching the `publicKeyMultibase` field in the DID document.
-    ///
-    /// See ADR-039 acceptance criterion 19 and SCP-AB-016.
-    #[napi(getter, js_name = "agentPublicKey")]
-    #[must_use]
-    pub fn agent_public_key(&self) -> Option<String> {
-        self.inner
-            .document
-            .as_ref()
-            .and_then(|doc| doc.agent_verification_method())
-            .map(|vm| vm.public_key_multibase.clone())
-    }
-
     /// Returns the hex-encoded Ed25519 verifying-key bytes for the
     /// identity key (VM `#0`, the DID-deriving key), or `null` if this
     /// handle was loaded without live key material.
@@ -593,63 +544,6 @@ impl NapiIdentity {
         let update = {
             let this = self.clone();
             async move { this.run_rotate_key().await }
-        };
-        // A build without `testing` has no pre-rotation custody, so the
-        // operation fails closed here, before any work (ADR-062 §Decision 6).
-        #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(Err(NapiError::from(no_pre_rotation_backend())));
-        env.spawn_future(update)
-    }
-
-    /// The JS entry point of `run_add_agent_key`, which a build with `testing` runs;
-    /// a build without it returns `SCP-IDENT-1059`.
-    #[napi(js_name = "addAgentKey")]
-    pub fn add_agent_key<'env>(
-        &self,
-        env: &'env napi::Env,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        #[cfg(feature = "testing")]
-        let update = {
-            let this = self.clone();
-            async move { this.run_add_agent_key().await }
-        };
-        // A build without `testing` has no pre-rotation custody, so the
-        // operation fails closed here, before any work (ADR-062 §Decision 6).
-        #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(Err(NapiError::from(no_pre_rotation_backend())));
-        env.spawn_future(update)
-    }
-
-    /// The JS entry point of `run_rotate_agent_key`, which a build with `testing` runs;
-    /// a build without it returns `SCP-IDENT-1059`.
-    #[napi(js_name = "rotateAgentKey")]
-    pub fn rotate_agent_key<'env>(
-        &self,
-        env: &'env napi::Env,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        #[cfg(feature = "testing")]
-        let update = {
-            let this = self.clone();
-            async move { this.run_rotate_agent_key().await }
-        };
-        // A build without `testing` has no pre-rotation custody, so the
-        // operation fails closed here, before any work (ADR-062 §Decision 6).
-        #[cfg(not(feature = "testing"))]
-        let update = std::future::ready(Err(NapiError::from(no_pre_rotation_backend())));
-        env.spawn_future(update)
-    }
-
-    /// The JS entry point of `run_remove_agent_key`, which a build with `testing` runs;
-    /// a build without it returns `SCP-IDENT-1059`.
-    #[napi(js_name = "removeAgentKey")]
-    pub fn remove_agent_key<'env>(
-        &self,
-        env: &'env napi::Env,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Self>> {
-        #[cfg(feature = "testing")]
-        let update = {
-            let this = self.clone();
-            async move { this.run_remove_agent_key().await }
         };
         // A build without `testing` has no pre-rotation custody, so the
         // operation fails closed here, before any work (ADR-062 §Decision 6).
@@ -715,7 +609,7 @@ impl NapiIdentity {
     /// `testing`, the entry point returns `SCP-IDENT-1059` itself.
     #[cfg(feature = "testing")]
     pub async fn run_rotate_key(&self) -> napi::Result<Self> {
-        let (_, custody, _) = self.extract_in_memory_state("rotateKey")?;
+        let (_, custody) = self.extract_in_memory_state("rotateKey")?;
 
         let bi = &self.inner.bi;
 
@@ -797,353 +691,6 @@ impl NapiIdentity {
                 custody_type: self.inner.custody_type.clone(),
                 scp_identity: Some(new_identity),
                 custody: self.inner.custody.clone(),
-                document: Some(new_document),
-                bi: Arc::clone(&self.inner.bi),
-                verifying_key_hex,
-                instance_id: self.inner.bi.instance_id(),
-                rotation_event_json: None,
-            }),
-        };
-        increment_handle_count();
-        Ok(handle)
-    }
-
-    /// Adds an agent signing key to this identity (ADR-039).
-    ///
-    /// Generates a new Ed25519 keypair for the `#agent` verification method,
-    /// updates the DID document, and publishes to the DHT.
-    ///
-    /// # Returns
-    ///
-    /// A new `NapiIdentity` with the agent key added. The original
-    /// `NapiIdentity` is NOT mutated — callers must use the returned value.
-    /// Any references to the original instance retain the old state (pre-agent-key).
-    ///
-    /// # Errors
-    ///
-    /// - `SCP-IDENT-1006`: The identity already has an agent key.
-    /// - `SCP-IDENT-1007`: The identity was externally loaded (no retained
-    ///   crypto state).
-    /// - `SCP-IDENT-1001`: Key generation or DHT publishing failed.
-    ///
-    /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    ///
-    /// This body compiles only under `testing`, the one build with the
-    /// in-memory pre-rotation custody it updates. In a build without
-    /// `testing`, the entry point returns `SCP-IDENT-1059` itself.
-    #[cfg(feature = "testing")]
-    pub async fn run_add_agent_key(&self) -> napi::Result<Self> {
-        let (_, custody, _) = self.extract_in_memory_state("addAgentKey")?;
-
-        let bi = &self.inner.bi;
-
-        // Read attestations + pre-rotation state BEFORE async operation.
-        // `add_agent_key` does not touch the pre-rotation key.
-        // The update holds the DID's update slot from this registry read
-        // through the install (spec §17.3), so a concurrent update of the
-        // identity reads this one's result rather than the handle's.
-        let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
-        let (
-            scp_identity,
-            document,
-            existing_attestations,
-            pre_rotation_handle,
-            pre_rotation_custody,
-        ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
-            Ok((
-                e.identity.clone(),
-                e.document.clone(),
-                e.identity_link_attestations.clone(),
-                e.pre_rotation_handle,
-                Arc::clone(&e.pre_rotation_custody),
-            ))
-        })
-        .map_err(|e| {
-            // Fail-fast rather than fabricate a synthetic
-            // `(handle = 0, fresh empty custody)` pair: a fresh
-            // empty custody would silently overwrite the
-            // registered pre-rotation state, leaving the
-            // identity un-migratable. Surface the real error
-            // so the caller can recover.
-            NapiError::from(e)
-        })?;
-
-        let dht = make_dht_with_signer(&custody)?;
-        // Bootstrap the BEP44 sequence past the shared DHT's current record so
-        // the agent-key-bearing document strictly overwrites it (see rotate_key).
-        dht.initialize_sequence(&scp_identity.did)
-            .await
-            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-        let (new_identity, new_document) = dht
-            .add_agent_key(&scp_identity, &document, &*custody)
-            .await
-            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-
-        // The stored entry takes the change before the registry does
-        // (spec §17.3), so a restart loads the changed identity.
-        crate::scp::rewrite_callback_entry(bi, &mut slot, &custody, &new_identity, &new_document)
-            .await?;
-
-        let verifying_key_hex =
-            identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
-
-        // Update the identity registry with the new key state so that
-        // bridge functions (ucan_delegate, etc.) see the updated identity.
-        crate::runtime::register_identity(
-            bi,
-            &new_identity.did,
-            crate::runtime::NapiIdentityEntry {
-                identity: new_identity.clone(),
-                custody: Arc::clone(&custody),
-                document: new_document.clone(),
-                identity_link_attestations: existing_attestations,
-                pre_rotation_handle,
-                pre_rotation_custody,
-            },
-        );
-
-        // The agent-key-bearing document was re-published at a higher BEP44
-        // `seq` into the shared DHT client; drop the resolver's stale cached
-        // copy so the next resolve serves the new agent key (AC[6]).
-        invalidate_resolver_cache(bi, &new_identity.did).await;
-
-        let handle = Self {
-            inner: Arc::new(NapiIdentityInner {
-                did: new_identity.did.clone(),
-                custody_type: self.inner.custody_type.clone(),
-                scp_identity: Some(new_identity),
-                custody: self.inner.custody.clone(),
-                document: Some(new_document),
-                bi: Arc::clone(&self.inner.bi),
-                verifying_key_hex,
-                instance_id: self.inner.bi.instance_id(),
-                rotation_event_json: None,
-            }),
-        };
-        increment_handle_count();
-        Ok(handle)
-    }
-
-    /// Rotates the agent signing key for this identity (ADR-039).
-    ///
-    /// Generates a new Ed25519 keypair, retires the old `#agent` key as
-    /// `#retired-agent-{sequence}`, and installs the new key as `#agent`.
-    ///
-    /// # Returns
-    ///
-    /// A new `NapiIdentity` with the rotated agent key. The original
-    /// `NapiIdentity` is NOT mutated — callers must use the returned value.
-    /// Any references to the original instance retain the old (pre-rotation) state.
-    ///
-    /// # Errors
-    ///
-    /// - `SCP-IDENT-1008`: The identity has no agent key to rotate.
-    /// - `SCP-IDENT-1007`: The identity was externally loaded (no retained
-    ///   crypto state).
-    /// - `SCP-IDENT-1001`: Key generation or DHT publishing failed.
-    ///
-    /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    ///
-    /// This body compiles only under `testing`, the one build with the
-    /// in-memory pre-rotation custody it updates. In a build without
-    /// `testing`, the entry point returns `SCP-IDENT-1059` itself.
-    #[cfg(feature = "testing")]
-    pub async fn run_rotate_agent_key(&self) -> napi::Result<Self> {
-        let (_, custody, _) = self.extract_in_memory_state("rotateAgentKey")?;
-
-        let bi = &self.inner.bi;
-
-        // Read attestations + pre-rotation state BEFORE async operation.
-        // `rotate_agent_key` does not touch the pre-rotation key.
-        // The update holds the DID's update slot from this registry read
-        // through the install (spec §17.3), so a concurrent update of the
-        // identity reads this one's result rather than the handle's.
-        let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
-        let (
-            scp_identity,
-            document,
-            existing_attestations,
-            pre_rotation_handle,
-            pre_rotation_custody,
-        ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
-            Ok((
-                e.identity.clone(),
-                e.document.clone(),
-                e.identity_link_attestations.clone(),
-                e.pre_rotation_handle,
-                Arc::clone(&e.pre_rotation_custody),
-            ))
-        })
-        .map_err(|e| {
-            // Fail-fast rather than fabricate a synthetic
-            // `(handle = 0, fresh empty custody)` pair: a fresh
-            // empty custody would silently overwrite the
-            // registered pre-rotation state, leaving the
-            // identity un-migratable. Surface the real error
-            // so the caller can recover.
-            NapiError::from(e)
-        })?;
-
-        let dht = make_dht_with_signer(&custody)?;
-        // Bootstrap the BEP44 sequence past the shared DHT's current record so
-        // the rotated-agent-key document strictly overwrites it (see rotate_key).
-        dht.initialize_sequence(&scp_identity.did)
-            .await
-            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-        let (new_identity, new_document) = dht
-            .rotate_agent_key(&scp_identity, &document, &*custody)
-            .await
-            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-
-        // The stored entry takes the change before the registry does
-        // (spec §17.3), so a restart loads the changed identity.
-        crate::scp::rewrite_callback_entry(bi, &mut slot, &custody, &new_identity, &new_document)
-            .await?;
-
-        let verifying_key_hex =
-            identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
-
-        // Update the identity registry with the rotated key state.
-        crate::runtime::register_identity(
-            bi,
-            &new_identity.did,
-            crate::runtime::NapiIdentityEntry {
-                identity: new_identity.clone(),
-                custody: Arc::clone(&custody),
-                document: new_document.clone(),
-                identity_link_attestations: existing_attestations,
-                pre_rotation_handle,
-                pre_rotation_custody,
-            },
-        );
-
-        // The rotated-agent-key document was re-published at a higher BEP44
-        // `seq` into the shared DHT client; drop the resolver's stale cached
-        // copy so the next resolve rejects the retired agent key (AC[6]).
-        invalidate_resolver_cache(bi, &new_identity.did).await;
-
-        let handle = Self {
-            inner: Arc::new(NapiIdentityInner {
-                did: new_identity.did.clone(),
-                custody_type: self.inner.custody_type.clone(),
-                scp_identity: Some(new_identity),
-                custody: self.inner.custody.clone(),
-                document: Some(new_document),
-                bi: Arc::clone(&self.inner.bi),
-                verifying_key_hex,
-                instance_id: self.inner.bi.instance_id(),
-                rotation_event_json: None,
-            }),
-        };
-        increment_handle_count();
-        Ok(handle)
-    }
-
-    /// Removes the agent signing key from this identity (ADR-039).
-    ///
-    /// Removes the `#agent` verification method from the DID document and
-    /// publishes the update to the DHT.
-    ///
-    /// # Returns
-    ///
-    /// A new `NapiIdentity` with the agent key removed. The original
-    /// `NapiIdentity` is NOT mutated — callers must use the returned value.
-    /// Any references to the original instance retain the old (pre-removal) state.
-    ///
-    /// # Errors
-    ///
-    /// - `SCP-IDENT-1009`: The identity has no agent key to remove.
-    /// - `SCP-IDENT-1007`: The identity was externally loaded (no retained
-    ///   crypto state).
-    /// - `SCP-IDENT-1001`: DHT publishing failed.
-    ///
-    /// See ADR-039 acceptance criterion 4 and SCP-AB-016.
-    ///
-    /// This body compiles only under `testing`, the one build with the
-    /// in-memory pre-rotation custody it updates. In a build without
-    /// `testing`, the entry point returns `SCP-IDENT-1059` itself.
-    #[cfg(feature = "testing")]
-    pub async fn run_remove_agent_key(&self) -> napi::Result<Self> {
-        let (_, custody, _) = self.extract_in_memory_state("removeAgentKey")?;
-
-        let bi = &self.inner.bi;
-
-        // Read attestations + pre-rotation state BEFORE async operation.
-        // `remove_agent_key` does not touch the pre-rotation key.
-        // The update holds the DID's update slot from this registry read
-        // through the install (spec §17.3), so a concurrent update of the
-        // identity reads this one's result rather than the handle's.
-        let mut slot = crate::scp::lock_identity_update(bi, &self.inner.did).await?;
-        let (
-            scp_identity,
-            document,
-            existing_attestations,
-            pre_rotation_handle,
-            pre_rotation_custody,
-        ) = crate::runtime::with_identity(bi, &self.inner.did, |e| {
-            Ok((
-                e.identity.clone(),
-                e.document.clone(),
-                e.identity_link_attestations.clone(),
-                e.pre_rotation_handle,
-                Arc::clone(&e.pre_rotation_custody),
-            ))
-        })
-        .map_err(|e| {
-            // Fail-fast rather than fabricate a synthetic
-            // `(handle = 0, fresh empty custody)` pair: a fresh
-            // empty custody would silently overwrite the
-            // registered pre-rotation state, leaving the
-            // identity un-migratable. Surface the real error
-            // so the caller can recover.
-            NapiError::from(e)
-        })?;
-
-        let dht = make_dht_with_signer(&custody)?;
-        // Bootstrap the BEP44 sequence past the shared DHT's current record so
-        // the agent-key-removed document strictly overwrites it (see rotate_key).
-        dht.initialize_sequence(&scp_identity.did)
-            .await
-            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-        let (new_identity, new_document) = dht
-            .remove_agent_key(&scp_identity, &document)
-            .await
-            .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
-
-        // The stored entry takes the change before the registry does
-        // (spec §17.3), so a restart loads the changed identity.
-        crate::scp::rewrite_callback_entry(bi, &mut slot, &custody, &new_identity, &new_document)
-            .await?;
-
-        let verifying_key_hex =
-            identity_verifying_key_hex(&custody, &new_identity.identity_key).await;
-
-        // Update the identity registry with the post-removal key state.
-        crate::runtime::register_identity(
-            bi,
-            &new_identity.did,
-            crate::runtime::NapiIdentityEntry {
-                identity: new_identity.clone(),
-                custody: Arc::clone(&custody),
-                document: new_document.clone(),
-                identity_link_attestations: existing_attestations,
-                pre_rotation_handle,
-                pre_rotation_custody,
-            },
-        );
-
-        // The agent-key-removed document was re-published at a higher BEP44
-        // `seq` into the shared DHT client; drop the resolver's stale cached
-        // copy so the next resolve stops serving the removed agent key (AC[6]).
-        invalidate_resolver_cache(bi, &new_identity.did).await;
-
-        let handle = Self {
-            inner: Arc::new(NapiIdentityInner {
-                did: new_identity.did.clone(),
-                custody_type: self.inner.custody_type.clone(),
-                scp_identity: Some(new_identity),
-                custody: self.inner.custody.clone(),
-                document: Some(new_document),
                 bi: Arc::clone(&self.inner.bi),
                 verifying_key_hex,
                 instance_id: self.inner.bi.instance_id(),
@@ -1190,7 +737,7 @@ impl NapiIdentity {
     /// `testing`, the entry point returns `SCP-IDENT-1059` itself.
     #[cfg(feature = "testing")]
     pub async fn run_migrate(&self) -> napi::Result<Self> {
-        let (_, custody, _) = self.extract_in_memory_state("migrate")?;
+        let (_, custody) = self.extract_in_memory_state("migrate")?;
 
         let bi = &self.inner.bi;
 
@@ -1299,7 +846,6 @@ impl NapiIdentity {
                 custody_type: self.inner.custody_type.clone(),
                 scp_identity: Some(new_identity),
                 custody: self.inner.custody.clone(),
-                document: Some(new_document),
                 bi: Arc::clone(&self.inner.bi),
                 verifying_key_hex,
                 instance_id: self.inner.bi.instance_id(),
@@ -1354,13 +900,13 @@ impl NapiIdentity {
         self.inner.scp_identity.as_ref()
     }
 
-    /// Extracts the retained crypto state required for agent key operations.
+    /// Extracts the retained crypto state required for key rotation and migration.
     ///
-    /// Returns the `ScpIdentity`, custody (via `Arc<NapiKeyCustody>`), and
-    /// `DidDocument` if this identity has retained crypto state. Returns an
-    /// error for externally loaded identities that have none. The custody is
-    /// enum-dispatched so the agent-key paths work for both in-memory and
-    /// callback-backed identities.
+    /// Returns the `ScpIdentity` and custody (via `Arc<NapiKeyCustody>`) if
+    /// this identity has retained crypto state. Returns an error for
+    /// externally loaded identities that have none. The custody is
+    /// enum-dispatched so the rotation and migration paths work for both
+    /// in-memory and callback-backed identities.
     ///
     /// Only reached from the `testing`-gated rotation / migration methods
     /// (production create fails closed, so no identity has retained state —
@@ -1369,11 +915,7 @@ impl NapiIdentity {
     fn extract_in_memory_state(
         &self,
         operation: &str,
-    ) -> napi::Result<(
-        ScpIdentity,
-        Arc<crate::custody::NapiKeyCustody>,
-        DidDocument,
-    )> {
+    ) -> napi::Result<(ScpIdentity, Arc<crate::custody::NapiKeyCustody>)> {
         let scp_identity = self
             .inner
             .scp_identity
@@ -1404,22 +946,7 @@ impl NapiIdentity {
             })?
             .clone();
 
-        let document = self
-            .inner
-            .document
-            .as_ref()
-            .ok_or_else(|| {
-                NapiError::from(ScpNapiError::Identity {
-                    message: format!(
-                        "{operation} requires a retained DID document — this identity \
-                         was externally loaded"
-                    ),
-                    code: codes::IDENT_1007.to_owned(),
-                })
-            })?
-            .clone();
-
-        Ok((scp_identity, custody, document))
+        Ok((scp_identity, custody))
     }
 }
 
@@ -1490,15 +1017,6 @@ pub struct NapiDIDDocument {
     pub also_known_as: Vec<String>,
     /// Service endpoint URLs declared in the DID document.
     pub service_endpoints: Vec<String>,
-    /// Whether this document contains an `#agent` verification method.
-    ///
-    /// See ADR-039 acceptance criterion 19 and SCP-AB-016.
-    pub has_agent_key: bool,
-    /// The agent key's public key as a multibase-encoded string, or `null`
-    /// if no agent key exists.
-    ///
-    /// See ADR-039 acceptance criterion 19 and SCP-AB-016.
-    pub agent_public_key: Option<String>,
 }
 
 impl From<&DidDocument> for NapiDIDDocument {
@@ -1526,10 +1044,6 @@ impl From<&DidDocument> for NapiDIDDocument {
                 .iter()
                 .map(|s| s.service_endpoint.clone())
                 .collect(),
-            has_agent_key: document.has_agent_key(),
-            agent_public_key: document
-                .agent_verification_method()
-                .map(|vm| vm.public_key_multibase.clone()),
         }
     }
 }
@@ -1652,7 +1166,6 @@ mod tests {
                 custody_type: "in_memory".to_owned(),
                 scp_identity: Some(scp_identity),
                 custody: Some(key_custody),
-                document: Some(document),
                 bi,
                 verifying_key_hex,
                 instance_id,
@@ -1665,10 +1178,9 @@ mod tests {
 
     /// Spec §17.3: a key change holds its DID's update slot from its
     /// registry read through its install. While another update holds the
-    /// slot, a rotation and an agent key's addition started at once both
-    /// wait; released, they run one after the other, the second from the
-    /// first's result, so the registry ends with both changes and the
-    /// document the last publish returned.
+    /// slot, two rotations started at once both wait; released, they run
+    /// one after the other, the second from the first's result, so the
+    /// registry ends with the document the last publish returned.
     #[test]
     fn concurrent_key_changes_wait_for_the_update_slot_and_converge() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1687,27 +1199,21 @@ mod tests {
             let identity = Arc::clone(&identity);
             rt.spawn(async move { identity.run_rotate_key().await })
         };
-        let addition = {
+        let second = {
             let identity = Arc::clone(&identity);
-            rt.spawn(async move { identity.run_add_agent_key().await })
+            rt.spawn(async move { identity.run_rotate_key().await })
         };
         rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(200)).await });
         assert!(
-            !rotation.is_finished() && !addition.is_finished(),
+            !rotation.is_finished() && !second.is_finished(),
             "both updates wait while another holds the slot"
         );
         drop(held);
         let rotated = rt.block_on(rotation).expect("join").expect("rotate_key");
-        let added = rt.block_on(addition).expect("join").expect("add_agent_key");
+        let second = rt.block_on(second).expect("join").expect("rotate_key");
 
-        let (registered, document) = crate::runtime::with_identity(&bi, &did, |e| {
-            Ok((e.identity.clone(), e.document.clone()))
-        })
-        .expect("registered");
-        assert!(
-            registered.agent_signing_key.is_some(),
-            "the addition installed"
-        );
+        let document = crate::runtime::with_identity(&bi, &did, |e| Ok(e.document.clone()))
+            .expect("registered");
         let listed = document
             .verification_method
             .iter()
@@ -1716,10 +1222,19 @@ mod tests {
             .public_key_multibase
             .clone();
         assert_ne!(listed, initial_active_key, "the rotation installed");
-        let returned = [rotated.inner.document.clone(), added.inner.document.clone()];
+        let registered =
+            crate::runtime::with_identity(&bi, &did, |e| Ok(e.identity.active_signing_key))
+                .expect("registered");
+        let returned = [rotated, second].map(|handle| {
+            handle
+                .inner
+                .scp_identity
+                .as_ref()
+                .map(|id| id.active_signing_key)
+        });
         assert!(
-            returned.contains(&Some(document)),
-            "the registry holds the document the last update published"
+            returned.contains(&Some(registered)),
+            "the registry holds the key the last update installed"
         );
     }
 
@@ -1768,11 +1283,10 @@ mod tests {
             .resolver_cache()
             .expect("resolver init must retain the resolver cache")
             .clone();
-        let pre_doc = identity
-            .inner
-            .document
-            .clone()
-            .expect("created identity retains its DID document");
+        let pre_doc = crate::runtime::with_identity(&identity.inner.bi, &identity.inner.did, |e| {
+            Ok(e.document.clone())
+        })
+        .expect("created identity retains its DID document");
         rt.block_on(cache.insert(&did, pre_doc, 1));
         assert!(
             rt.block_on(cache.get(&did)).is_some(),
@@ -1800,10 +1314,10 @@ mod tests {
             .block_on(identity.run_rotate_key())
             .expect("rotate_key must succeed");
 
-        let rotated_doc = rotated
-            .inner
-            .document
-            .as_ref()
+        let rotated_doc =
+            crate::runtime::with_identity(&rotated.inner.bi, &rotated.inner.did, |e| {
+                Ok(e.document.clone())
+            })
             .expect("rotated identity must have a document");
         let new_active_key = rotated_doc
             .verification_method
@@ -1828,10 +1342,10 @@ mod tests {
             .block_on(identity.run_rotate_key())
             .expect("rotate_key must succeed");
 
-        let rotated_doc = rotated
-            .inner
-            .document
-            .as_ref()
+        let rotated_doc =
+            crate::runtime::with_identity(&rotated.inner.bi, &rotated.inner.did, |e| {
+                Ok(e.document.clone())
+            })
             .expect("rotated identity must have a document");
 
         // The old active key should appear as a retired verification method.
@@ -1864,10 +1378,10 @@ mod tests {
             .block_on(identity.run_rotate_key())
             .expect("rotate_key must succeed");
 
-        let rotated_doc = rotated
-            .inner
-            .document
-            .as_ref()
+        let rotated_doc =
+            crate::runtime::with_identity(&rotated.inner.bi, &rotated.inner.did, |e| {
+                Ok(e.document.clone())
+            })
             .expect("rotated identity must have a document");
 
         // The document must have the new #active key in authentication refs.
@@ -1911,7 +1425,6 @@ mod tests {
                 custody_type: "external".to_owned(),
                 scp_identity: None,
                 custody: None,
-                document: None,
                 bi,
                 verifying_key_hex: None,
                 instance_id,
@@ -1941,11 +1454,10 @@ mod tests {
             .block_on(identity.run_rotate_key())
             .expect("first rotate_key must succeed");
 
-        let doc_1 = rotated_1
-            .inner
-            .document
-            .as_ref()
-            .expect("first rotated identity must have a document");
+        let doc_1 = crate::runtime::with_identity(&rotated_1.inner.bi, &rotated_1.inner.did, |e| {
+            Ok(e.document.clone())
+        })
+        .expect("first rotated identity must have a document");
         let active_key_1 = doc_1
             .verification_method
             .iter()
@@ -1959,11 +1471,10 @@ mod tests {
             .block_on(rotated_1.run_rotate_key())
             .expect("second rotate_key must succeed");
 
-        let doc_2 = rotated_2
-            .inner
-            .document
-            .as_ref()
-            .expect("second rotated identity must have a document");
+        let doc_2 = crate::runtime::with_identity(&rotated_2.inner.bi, &rotated_2.inner.did, |e| {
+            Ok(e.document.clone())
+        })
+        .expect("second rotated identity must have a document");
         let active_key_2 = doc_2
             .verification_method
             .iter()
@@ -2025,13 +1536,13 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let (identity, _) = rt.block_on(create_test_identity());
 
-        let document = identity
-            .inner
-            .document
-            .as_ref()
+        let document =
+            crate::runtime::with_identity(&identity.inner.bi, &identity.inner.did, |e| {
+                Ok(e.document.clone())
+            })
             .expect("identity must have a document");
 
-        let napi_doc = NapiDIDDocument::from(document);
+        let napi_doc = NapiDIDDocument::from(&document);
 
         // Verification methods must be non-empty.
         assert!(
@@ -2149,10 +1660,6 @@ mod tests {
             "migrated identity must retain ScpIdentity"
         );
         assert!(
-            migrated.inner.document.is_some(),
-            "migrated identity must retain DidDocument"
-        );
-        assert!(
             migrated.inner.custody.is_some(),
             "migrated identity must retain InMemoryKeyCustody"
         );
@@ -2172,9 +1679,13 @@ mod tests {
         // `create_test_identity` already registered the entry — read its
         // pre-rotation state so we can re-register without losing the
         // committed handle that `migrate()` will consume.
-        let (pre_rotation_handle, pre_rotation_custody) =
+        let (pre_rotation_handle, pre_rotation_custody, document) =
             crate::runtime::with_identity(&bi, &old_did, |e| {
-                Ok((e.pre_rotation_handle, Arc::clone(&e.pre_rotation_custody)))
+                Ok((
+                    e.pre_rotation_handle,
+                    Arc::clone(&e.pre_rotation_custody),
+                    e.document.clone(),
+                ))
             })
             .expect("create_test_identity must have registered the entry");
         crate::runtime::register_identity(
@@ -2183,7 +1694,7 @@ mod tests {
             crate::runtime::NapiIdentityEntry {
                 identity: identity.inner.scp_identity.clone().expect("scp_identity"),
                 custody: identity.inner.custody.as_ref().expect("custody").clone(),
-                document: identity.inner.document.clone().expect("document"),
+                document,
                 identity_link_attestations: Vec::new(),
                 pre_rotation_handle,
                 pre_rotation_custody,
@@ -2221,7 +1732,6 @@ mod tests {
                 custody_type: "external".to_owned(),
                 scp_identity: None,
                 custody: None,
-                document: None,
                 bi,
                 verifying_key_hex: None,
                 instance_id,
@@ -2282,7 +1792,7 @@ mod tests {
                 crate::runtime::NapiIdentityEntry {
                     identity: scp_identity.clone(),
                     custody: Arc::clone(&key_custody),
-                    document: document.clone(),
+                    document,
                     identity_link_attestations: Vec::new(),
                     pre_rotation_handle,
                     pre_rotation_custody,
@@ -2295,7 +1805,6 @@ mod tests {
                     custody_type: "in_memory".to_owned(),
                     scp_identity: Some(scp_identity),
                     custody: Some(key_custody),
-                    document: Some(document),
                     bi,
                     verifying_key_hex: None,
                     instance_id,
@@ -2420,8 +1929,7 @@ mod tests {
     /// returns that boolean answers `true` here, because the attacker's own
     /// signature verifies under the attacker's own key. Taking the signing key
     /// from an issuer's resolved DID document instead answers `false`, because
-    /// that document publishes neither the attacker's key at `#active` nor at
-    /// `#agent`.
+    /// that document does not publish the attacker's key at `#active`.
     ///
     /// Passing a key nobody signed with does NOT exhibit that gap — a
     /// signature check rejects it either way — so this test forges rather than
@@ -2467,7 +1975,7 @@ mod tests {
             assert!(
                 !verified,
                 "an attestation an attacker signed with a key an issuer's DID document \
-                 publishes at neither #active nor #agent must not verify (spec §3.5.4 step 1)"
+                 does not publish at #active must not verify (spec §3.5.4 step 1)"
             );
         });
     }

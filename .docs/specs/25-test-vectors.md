@@ -463,6 +463,191 @@ Root: SHA-256(0x01 || interior_L || interior_R)
     = 0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
 ```
 
+### Vector 162: Index-Bound Inclusion Paths (RFC 9162 §2.1.3)
+
+The leaves are those of Vectors 18 and 19 continued, `"A"` (0x41) to `"H"` (0x48), each `SHA-256(0x00 || byte)`. For every tree size n from 1 to 8 and every leaf index i < n, the audit path below is RFC 9162 §2.1.3.1's `PATH(i, D[n])`, nearest sibling first, and the root is the RFC 6962 root of the first n leaves. A verifier follows RFC 9162 §2.1.3.2: it derives each step's side from i and n, never from the path, and it accepts a path only when its length is the one i and n fix and the computed root equals the root it supplies (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence"). The path of index i presented as any other index j < n of the same tree fails. The §25.1 generator (`scripts/gen-test-vectors-p256.py`) prints each value as `vector_156.*`, and asserts that the reference verifier accepts every path and rejects every relabelled one. A tree of one leaf has an empty path.
+
+```
+n = 1: root = 0xc00b4d3c929cb5cc316691ed4636f634576f2c9b2954767234c5274e9dde185d
+  i = 0: path = []
+n = 2: root = 0xed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25
+  i = 0: path =
+    0x87afe6086fe4571e37657e76281301f189c75ebae1d2eaafb56d578067a1d95e
+  i = 1: path =
+    0xc00b4d3c929cb5cc316691ed4636f634576f2c9b2954767234c5274e9dde185d
+n = 3: root = 0x961d2e2be20f538ffdf56962a86d1bd165498f222684ee4c5e02c1e9f852adc5
+  i = 0: path =
+    0x87afe6086fe4571e37657e76281301f189c75ebae1d2eaafb56d578067a1d95e
+    0xb563a5e69628743929eddec0ccfeb0745c39577e12a72e84915edd6633cb97f2
+  i = 1: path =
+    0xc00b4d3c929cb5cc316691ed4636f634576f2c9b2954767234c5274e9dde185d
+    0xb563a5e69628743929eddec0ccfeb0745c39577e12a72e84915edd6633cb97f2
+  i = 2: path =
+    0xed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25
+n = 4: root = 0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
+  i = 0: path =
+    0x87afe6086fe4571e37657e76281301f189c75ebae1d2eaafb56d578067a1d95e
+    0xd62c77efa9be96355bb8b07aefc985914377de5aec1287998c9a10f11cd8d075
+  i = 1: path =
+    0xc00b4d3c929cb5cc316691ed4636f634576f2c9b2954767234c5274e9dde185d
+    0xd62c77efa9be96355bb8b07aefc985914377de5aec1287998c9a10f11cd8d075
+  i = 2: path =
+    0x08a2afecc9feaef6737f055c177a56a363d28a78d7b259b8c5f66b32174f2e7d
+    0xed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25
+  i = 3: path =
+    0xb563a5e69628743929eddec0ccfeb0745c39577e12a72e84915edd6633cb97f2
+    0xed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25
+n = 5: root = 0x2bdbcd79bf92b8dad52ba685f01bef520f0cda04468a13a6bd27bfbeebff64d7
+  i = 0: path =
+    0x87afe6086fe4571e37657e76281301f189c75ebae1d2eaafb56d578067a1d95e
+    0xd62c77efa9be96355bb8b07aefc985914377de5aec1287998c9a10f11cd8d075
+    0x6a8fd6b98e6e602358b45ef3d81dd9fab39900137bed7c806a2fd18fd1701ec9
+  i = 1: path =
+    0xc00b4d3c929cb5cc316691ed4636f634576f2c9b2954767234c5274e9dde185d
+    0xd62c77efa9be96355bb8b07aefc985914377de5aec1287998c9a10f11cd8d075
+    0x6a8fd6b98e6e602358b45ef3d81dd9fab39900137bed7c806a2fd18fd1701ec9
+  i = 2: path =
+    0x08a2afecc9feaef6737f055c177a56a363d28a78d7b259b8c5f66b32174f2e7d
+    0xed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25
+    0x6a8fd6b98e6e602358b45ef3d81dd9fab39900137bed7c806a2fd18fd1701ec9
+  i = 3: path =
+    0xb563a5e69628743929eddec0ccfeb0745c39577e12a72e84915edd6633cb97f2
+    0xed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25
+    0x6a8fd6b98e6e602358b45ef3d81dd9fab39900137bed7c806a2fd18fd1701ec9
+  i = 4: path =
+    0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
+n = 6: root = 0x27f629c55e28c78c848084f537a9171f55a615667f24318c9992cab36f6c7d7f
+  i = 0: path =
+    0x87afe6086fe4571e37657e76281301f189c75ebae1d2eaafb56d578067a1d95e
+    0xd62c77efa9be96355bb8b07aefc985914377de5aec1287998c9a10f11cd8d075
+    0x0cf787b60da0e474cd87dcbb091f118e364a9a7ceb481845c6b414e98020afe9
+  i = 1: path =
+    0xc00b4d3c929cb5cc316691ed4636f634576f2c9b2954767234c5274e9dde185d
+    0xd62c77efa9be96355bb8b07aefc985914377de5aec1287998c9a10f11cd8d075
+    0x0cf787b60da0e474cd87dcbb091f118e364a9a7ceb481845c6b414e98020afe9
+  i = 2: path =
+    0x08a2afecc9feaef6737f055c177a56a363d28a78d7b259b8c5f66b32174f2e7d
+    0xed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25
+    0x0cf787b60da0e474cd87dcbb091f118e364a9a7ceb481845c6b414e98020afe9
+  i = 3: path =
+    0xb563a5e69628743929eddec0ccfeb0745c39577e12a72e84915edd6633cb97f2
+    0xed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25
+    0x0cf787b60da0e474cd87dcbb091f118e364a9a7ceb481845c6b414e98020afe9
+  i = 4: path =
+    0xc02b4bb4ab96197a9a5a4537d8b87f27c1c8f3f9572d215c505c5f3339ee4399
+    0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
+  i = 5: path =
+    0x6a8fd6b98e6e602358b45ef3d81dd9fab39900137bed7c806a2fd18fd1701ec9
+    0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
+n = 7: root = 0x316cc65a242cdebb8795b5d051b4912380e76ed2e4e64dae44a5fd04e7251951
+  i = 0: path =
+    0x87afe6086fe4571e37657e76281301f189c75ebae1d2eaafb56d578067a1d95e
+    0xd62c77efa9be96355bb8b07aefc985914377de5aec1287998c9a10f11cd8d075
+    0xf24f4fc768c14e1903bd09721502e97b5b058db6439d64662a64d9e0c4a20598
+  i = 1: path =
+    0xc00b4d3c929cb5cc316691ed4636f634576f2c9b2954767234c5274e9dde185d
+    0xd62c77efa9be96355bb8b07aefc985914377de5aec1287998c9a10f11cd8d075
+    0xf24f4fc768c14e1903bd09721502e97b5b058db6439d64662a64d9e0c4a20598
+  i = 2: path =
+    0x08a2afecc9feaef6737f055c177a56a363d28a78d7b259b8c5f66b32174f2e7d
+    0xed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25
+    0xf24f4fc768c14e1903bd09721502e97b5b058db6439d64662a64d9e0c4a20598
+  i = 3: path =
+    0xb563a5e69628743929eddec0ccfeb0745c39577e12a72e84915edd6633cb97f2
+    0xed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25
+    0xf24f4fc768c14e1903bd09721502e97b5b058db6439d64662a64d9e0c4a20598
+  i = 4: path =
+    0xc02b4bb4ab96197a9a5a4537d8b87f27c1c8f3f9572d215c505c5f3339ee4399
+    0x81904e68a8b9a2427e9e87e2c61b1098057608d18357d70d9281e8513941cf53
+    0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
+  i = 5: path =
+    0x6a8fd6b98e6e602358b45ef3d81dd9fab39900137bed7c806a2fd18fd1701ec9
+    0x81904e68a8b9a2427e9e87e2c61b1098057608d18357d70d9281e8513941cf53
+    0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
+  i = 6: path =
+    0x0cf787b60da0e474cd87dcbb091f118e364a9a7ceb481845c6b414e98020afe9
+    0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
+n = 8: root = 0xb13f019bd17bf7371b2ac2427a7c3780cab6c4281ff23af529f2ab2e6030cfae
+  i = 0: path =
+    0x87afe6086fe4571e37657e76281301f189c75ebae1d2eaafb56d578067a1d95e
+    0xd62c77efa9be96355bb8b07aefc985914377de5aec1287998c9a10f11cd8d075
+    0x6163f4ef47d3c2ab5a35357ca6031af809f7dd4a2b786c949f06bb6e163ba2e7
+  i = 1: path =
+    0xc00b4d3c929cb5cc316691ed4636f634576f2c9b2954767234c5274e9dde185d
+    0xd62c77efa9be96355bb8b07aefc985914377de5aec1287998c9a10f11cd8d075
+    0x6163f4ef47d3c2ab5a35357ca6031af809f7dd4a2b786c949f06bb6e163ba2e7
+  i = 2: path =
+    0x08a2afecc9feaef6737f055c177a56a363d28a78d7b259b8c5f66b32174f2e7d
+    0xed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25
+    0x6163f4ef47d3c2ab5a35357ca6031af809f7dd4a2b786c949f06bb6e163ba2e7
+  i = 3: path =
+    0xb563a5e69628743929eddec0ccfeb0745c39577e12a72e84915edd6633cb97f2
+    0xed692f01f7f6c46930d7ad8f9adad3f9f38b7379cf6a8d2f399a0ba1e914fe25
+    0x6163f4ef47d3c2ab5a35357ca6031af809f7dd4a2b786c949f06bb6e163ba2e7
+  i = 4: path =
+    0xc02b4bb4ab96197a9a5a4537d8b87f27c1c8f3f9572d215c505c5f3339ee4399
+    0xe6d17fcacd978e9756cc20d565e9daed7e1a79b4c1c445e96a0223ccd2791a28
+    0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
+  i = 5: path =
+    0x6a8fd6b98e6e602358b45ef3d81dd9fab39900137bed7c806a2fd18fd1701ec9
+    0xe6d17fcacd978e9756cc20d565e9daed7e1a79b4c1c445e96a0223ccd2791a28
+    0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
+  i = 6: path =
+    0x4d2ae2d6e0000b72a5739078e0e83bc029b6232edabff84d012acd1d4803db51
+    0x0cf787b60da0e474cd87dcbb091f118e364a9a7ceb481845c6b414e98020afe9
+    0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
+  i = 7: path =
+    0x81904e68a8b9a2427e9e87e2c61b1098057608d18357d70d9281e8513941cf53
+    0x0cf787b60da0e474cd87dcbb091f118e364a9a7ceb481845c6b414e98020afe9
+    0x5c8dc617d287a4297eb2bcb81b37644b5138e57ad461c657db152109e3fc9fca
+```
+
+### Vector 163: Proof of Absence by Position (§7.3.1)
+
+The log holds seven unsigned `MessageSent` events, sequences 0 to 6. Event s has `actor_did` the identifier below, `timestamp` 1700000000 + s, payload the ASCII bytes `"message s"`, `prev_hash` the leaf hash before it (zeros for event 0), and an empty signature; each leaf is `SHA-256(0x00 || rmp_serde(Event))` (Vector 32). The head is the leaf count 7 and the root below. E1 is event 3 with `timestamp` 1700000004: the leaf at index 3 is not E1, and E1's proof is the inclusion proof of leaf 3 at tree size 7, whose path is Vector 162's form. E2 is an event with `sequence` 9, `timestamp` 1700000009 and payload `"message 9"`: 9 is 7 or more, so its proof is empty, and a proof that carries an occupant fails. E3 is event 3's bytes with `timestamp` written in the 9-byte `0xcf` form: it decodes to event 3 but is not `rmp_serde` of it, so a verifier refuses it and a prover never reports it absent (`07-trust-validation-and-capabilities.md` §7.3.1, "Proof of absence"). A proof of absence of event 3 itself does not exist. The §25.1 generator prints each value as `vector_157.*`.
+
+```
+actor_did = scp:gweyicxangesw4cafjfvafnt2cusxvt7nxked4z6356q4fzkmqoa
+leaf_0 = 0x679b53ea24f98bd20c819e46a71eb9dc400c336a9e2fffd992b11dd9402be9c4
+leaf_1 = 0xeecac56a0324bba13833b28f86574271d574d696440fec3ea63c6774ed1f8d20
+leaf_2 = 0x924c92e3918407bceae4b9cb310c3b6fa09597b685004480f7d78bb9d391e7cd
+leaf_3 = 0x1b43d951999b9ec5b2a478be5ca1dfcfea15dd54d5cddf9a2d994773cda90563
+leaf_4 = 0x1a04f00503d8d5bf4bed88909eac1c2398826ad26ca6bb79e9a08ae6420f555e
+leaf_5 = 0xa22feb08b60297fe41d0c6d3aac7da01c58533a9807e65fd57b0ec483646a1cd
+leaf_6 = 0x6b5edf64d5edc084180afd030b471cc1a5047b665e33a97aa3bf3bf25b94941e
+root (n = 7) = 0xb005c46af1801d26d32236b1200bd0d1ace15691656441e236fe1a733a4c228a
+event 3 bytes =
+  97ab4d65737361676553656e74d9387363703a67776579696378616e67657377
+  346361666a667661666e7432637573787674376e786b6564347a363335367134
+  667a6b6d716f61ce6553f1030391c4096d6573736167652033dc0020cc924ccc
+  92cce3cc91cc8407ccbccceacce4ccb9cccb310c3b6fcca0cc95cc97ccb6cc85
+  0044cc80ccf7ccd7cc8bccb9ccd3cc91cce7cccdc400
+E1 bytes =
+  97ab4d65737361676553656e74d9387363703a67776579696378616e67657377
+  346361666a667661666e7432637573787674376e786b6564347a363335367134
+  667a6b6d716f61ce6553f1040391c4096d6573736167652033dc0020cc924ccc
+  92cce3cc91cc8407ccbccceacce4ccb9cccb310c3b6fcca0cc95cc97ccb6cc85
+  0044cc80ccf7ccd7cc8bccb9ccd3cc91cce7cccdc400
+E1 leaf hash = 0x1de41c1f6e2e663713b6617ef964bc788f4dc79f6a9831ae6cf2ee26cbb64223
+E1 proof: occupant leaf_index 3, tree_size 7, leaf_hash = leaf_3, path =
+  0x924c92e3918407bceae4b9cb310c3b6fa09597b685004480f7d78bb9d391e7cd
+  0x658ede70a0b41c980fd9f71902e68b94e9d4b66989f0644908d87ee54733e965
+  0xa2a344a9ef25a5fbaba1cc4c2703d923bedbacfbb1e6258cfcea7df634701dee
+E2 bytes =
+  97ab4d65737361676553656e74d9387363703a67776579696378616e67657377
+  346361666a667661666e7432637573787674376e786b6564347a363335367134
+  667a6b6d716f61ce6553f1090991c4096d6573736167652039dc00206b5eccdf
+  64ccd5ccedccc0cc84180accfd030b471cccc1cca5047b665e33cca97acca3cc
+  bf3bccf25bcc94cc941ec400
+E2 proof: no occupant
+E3 bytes (refused) =
+  97ab4d65737361676553656e74d9387363703a67776579696378616e67657377
+  346361666a667661666e7432637573787674376e786b6564347a363335367134
+  667a6b6d716f61cf000000006553f1030391c4096d6573736167652033dc0020
+  cc924ccc92cce3cc91cc8407ccbccceacce4ccb9cccb310c3b6fcca0cc95cc97
+  ccb6cc850044cc80ccf7ccd7cc8bccb9ccd3cc91cce7cccdc400
+```
+
 ### Vector 89: Compact Range of a Pruned Prefix (§17.3)
 
 The prefix record of a log pruned to p leaves holds the compact range of leaves 0 to p − 1: one subtree hash for each bit set in p, largest subtree first (`17-persistence-and-storage.md` §17.3, "Prefix record"). The fold of the compact range from the right, `r = SHA-256(0x01 || c_i || r)`, equals the RFC 6962 root of the first p leaves. Appending leaf p adds a one-leaf subtree and merges the last two subtrees while they cover equal leaf counts, and the fold of the result equals the root of the first p + 1 leaves. The data leaves continue those of Vectors 18 and 19, `"A"` (0x41) to `"I"` (0x49), and each `[a, b)` below covers leaves a to b − 1. The §25.1 generator (`scripts/gen-test-vectors-p256.py`) prints every hash below as `vector_89.*`, and asserts that each fold and each root after the append equal its RFC 6962 root over the same leaves.
@@ -523,7 +708,7 @@ Note: The vectors above use abstract `data` leaves to pin the RFC 6962 tree cons
 
 Each leaf is `SHA-256(0x00 || rmp_serde(Event))` over a canonical `scp_event_log::Event` whose `event_type` is one of the closed `EventType` taxonomy (ADR-011 AC1 + typed-event unification Amendment + the cross-context-saga event model — Amendment §6 added `CrossContextOutletInvoked` (tag 76) and spec §6.2.4 added `CrossContextDivergenceMarker` (tag 77); the ADR-031 amendment of 2026-10-12 (`phase-6.md`) added the `ModifyPseudonymRotationPolicy` action that `PseudonymRotationPolicyModified` (tag 78) records; ADR-066 decision 24 added `Checkpoint` (tag 79) and decision 40 added `KeyPositionRecorded` (tag 80)). The events are signed with the §25.2 reference P-256 key under RFC 6979, so the full-event MessagePack bytes — and therefore the leaf hashes — are reproducible across runs and implementations. Structured payloads are encoded with positional `rmp_serde::to_vec` of the per-variant payload struct (`scp_event_log::payload`), except the `KeyPositionRecorded` payload, which is the six-item array `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 defines item by item; the two opaque payloads carry the documented `key=value;…` bytes shown.
 
-**`EventType` tags.** This table is the complete closed `EventType` taxonomy and fixes the `event_type_tag` that the signed value below carries for each variant. The tags are protocol constants and never change. Tag 59 is retired: it belonged to `PseudonymAnnounced`, which is not a durable event, and no event carries it. Row 18 names `KeyEpochAdvance`, which the code carries today: no key epoch advance is a log record (ADR-066 decisions 36 and 37), so SCP-349 removes the variant from the code and retires tag 18 in this row together, as tag 59 was retired. Row 38 names `CeilingModificationPending`, the name the code carries today: ADR-066 decision 21 renames that variant `GovernanceProposalRecorded`, keeping tag 38, and SCP-335 renames it in the code and in this row together. Row 15 names `ConsistencyCheckpoint`, which the code carries today: members exchange no consistency checkpoint (`23-sync-and-offline-strategy.md` §23.16.1), so RCTX-055 removes the variant from the code and retires tag 15 in this row together, as tag 59 was retired. Row 79 names `Checkpoint`, the leaf a checkpoint Commit carries (ADR-066 decision 24). SCP-401 added the variant with no payload codec, and SCP-337 adds its payload, `CheckpointPayload`. Row 80 names `KeyPositionRecorded`, the leaf a key-position Commit derives for each identity it advances (`09-security-model.md` §9.7.1), whose payload Vector 80 fixes. SCP-401 added the variant and its payload codec. A new `EventType` variant takes the lowest tag above every tag ever allocated, and no tag is reused, a retired tag included.
+**`EventType` tags.** This table is the complete closed `EventType` taxonomy and fixes the `event_type_tag` that the signed value below carries for each variant. The tags are protocol constants and never change. Tag 59 is retired: it belonged to `PseudonymAnnounced`, which is not a durable event, and no event carries it. Tag 16 is retired: it belonged to `AbsenceProofRequested`, the record of a rate limit on absence proofs that ADR-011's amendment of 2026-12-27 withdrew, and no event carries it. Row 18 names `KeyEpochAdvance`, which the code carries today: no key epoch advance is a log record (ADR-066 decisions 36 and 37), so SCP-349 removes the variant from the code and retires tag 18 in this row together, as tag 59 was retired. Row 38 names `CeilingModificationPending`, the name the code carries today: ADR-066 decision 21 renames that variant `GovernanceProposalRecorded`, keeping tag 38, and SCP-335 renames it in the code and in this row together. Row 15 names `ConsistencyCheckpoint`, which the code carries today: members exchange no consistency checkpoint (`23-sync-and-offline-strategy.md` §23.16.1), so RCTX-055 removes the variant from the code and retires tag 15 in this row together, as tag 59 was retired. Row 79 names `Checkpoint`, the leaf a checkpoint Commit carries (ADR-066 decision 24). SCP-401 added the variant with no payload codec, and SCP-337 adds its payload, `CheckpointPayload`. Row 80 names `KeyPositionRecorded`, the leaf a key-position Commit derives for each identity it advances (`09-security-model.md` §9.7.1), whose payload Vector 80 fixes. SCP-401 added the variant and its payload codec. A new `EventType` variant takes the lowest tag above every tag ever allocated, and no tag is reused, a retired tag included.
 
 | Tag | `EventType` variant |
 |-----|---------------------|
@@ -543,7 +728,7 @@ Each leaf is `SHA-256(0x00 || rmp_serde(Event))` over a canonical `scp_event_log
 | 13 | `OutletInterfaceEstablished` |
 | 14 | `GovernanceAction` |
 | 15 | `ConsistencyCheckpoint` |
-| 16 | `AbsenceProofRequested` |
+| 16 | retired |
 | 17 | `MemberBlocked` |
 | 18 | `KeyEpochAdvance` |
 | 19 | `MediaSessionStarted` |

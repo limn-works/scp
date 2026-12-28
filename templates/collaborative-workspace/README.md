@@ -5,7 +5,7 @@ shared outlets, UCAN capability delegation, and governance.
 
 ## What this demonstrates
 
-- **Identity**: Admin identity with agent key binding (ADR-039)
+- **Identity**: Admin identity created over a caller custody provider
 - **Governed context**: Encrypted workspace with `single_admin` governance,
   a capability ceiling that governance may change, and a TTL
 - **Roles**: Admin, Moderator, Member, Observer -- each with a scoped

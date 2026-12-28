@@ -1605,7 +1605,7 @@ case_23() {
 # `scripts/test…` name keeps this case closed: a suite a later round files under any other
 # directory name still has to appear in the lane.
 ci_script_starts() {
-    grep -oE '(bash +|python3(\.12)?( +-m +pytest)? +|\./)scripts/[^ "]+' | grep -oE 'scripts/[^ "]+$' | sort -u
+    grep -oE '(bash +|python3(\.12)?( +-m +pytest)? +|\./)scripts/[^][ "'"'"';]+' | grep -oE 'scripts/[^ ]+$' | sort -u
 }
 # The extractor's own check, on a fixture holding each start form this case claims to
 # read. A narrower pattern, such as one anchored on `run:`, drops the start inside the
@@ -1618,9 +1618,10 @@ CI_STARTS_FIXTURE=$(ci_script_starts <<'YAML'
       - run: python3.12 -m pytest scripts/tests/pytest-dir/ -v
       - run: python3 scripts/plain-python.py .github/workflows/ci.yml
       - run: ./scripts/dot-slash.sh --skip-build
+      - run: python3.12 scripts/runs-each.py 'bash scripts/quoted.sh; bash scripts/quoted-last.sh'
 YAML
 )
-CI_STARTS_WANT=$(printf '%s\n' scripts/dot-slash.sh scripts/in-block.sh scripts/one-line.sh scripts/plain-python.py scripts/tests/pytest-dir/ | sort -u)
+CI_STARTS_WANT=$(printf '%s\n' scripts/dot-slash.sh scripts/in-block.sh scripts/one-line.sh scripts/plain-python.py scripts/quoted-last.sh scripts/quoted.sh scripts/runs-each.py scripts/tests/pytest-dir/ | sort -u)
 if [[ $CI_STARTS_FIXTURE == "$CI_STARTS_WANT" ]]; then
     report "case 23 reads a scripts/ start in every run-step form" 0 ""
 else

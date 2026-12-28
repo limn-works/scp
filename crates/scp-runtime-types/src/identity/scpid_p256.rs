@@ -7,13 +7,11 @@
 //! A relying party runs the binding checks of `scpid_verify` (protocol,
 //! nonce, audience, timestamp window) and then verifies the signature under
 //! the identity's current `#active` key, read from its [`ResolvedState`].
-//! Under ADR-063 an identity has no agent key, so a response that names
-//! `#agent` is refused.
 
 use std::str::FromStr;
 use std::time::SystemTime;
 
-use scp_did::{Identifier, SigningKeyId};
+use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use scp_protocol::crypto::class_arm::{ClassArmError, verify_attestation_arm};
 
@@ -30,7 +28,7 @@ use super::scpid::{
 /// The binding errors of `scpid_verify` ([`ScpIdError::InvalidInput`],
 /// [`ScpIdError::ChallengeExpired`], [`ScpIdError::AudienceMismatch`],
 /// [`ScpIdError::TimestampInvalid`]); [`ScpIdError::KeyNotAuthorized`] when
-/// the response names `#agent`, when its `did` is not an identifier, or
+/// its `did` is not an identifier, or
 /// when `subject` is not that identifier's state or lists no single P-256
 /// `#active` key; [`ScpIdError::DidDocumentStale`] when `subject` is not
 /// fresh at `now`; [`ScpIdError::SignatureInvalid`] when the signature does
@@ -42,9 +40,6 @@ pub fn verify_scpid_response_p256(
     now: SystemTime,
 ) -> Result<ScpIdAuthentication, ScpIdError> {
     check_response_binding(response, challenge)?;
-    if response.signing_key_id != SigningKeyId::Active {
-        return Err(ScpIdError::KeyNotAuthorized);
-    }
     let named = Identifier::from_str(&response.did).map_err(|_| ScpIdError::KeyNotAuthorized)?;
     let digest = scpid_response_digest(
         &response.did,

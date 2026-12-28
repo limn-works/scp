@@ -69,6 +69,11 @@ enforces two inclusions:
    a generator whose absent form is wrong, because the spec and the Rust
    tests copy its output.
 
+8. Each vector number heads one section of spec 25: two `### Vector N`
+   headings, or bold `**Vector N:` lines, with one N fail, because a
+   citation of "Vector N" then names two sets of bytes and checks 1 to 3,
+   which compare values, not numbers, pass both.
+
 The check fails when either inclusion finds no candidate at all, so an empty
 generator run or a renamed test file cannot pass it.
 
@@ -77,12 +82,16 @@ Usage, from the repository root:
     python3.12 scripts/check-test-vectors-p256.py              # real scan
     python3.12 scripts/check-test-vectors-p256.py --self-test  # must-fail cases
     python3.12 scripts/check-test-vectors-p256.py --self-test --scan  # both, on one generator run
+
+With TEST_VECTORS_DIR set, the generator's output is kept in that directory under the
+digest of the generator's source, and read from there when it is present.
 """
 
 from __future__ import annotations
 
 import functools
 import hashlib
+import os
 import pathlib
 import re
 import subprocess
@@ -293,6 +302,9 @@ RUST_CONTINUATION_RE = re.compile(r"\\\n\s*")
 SPEC_HEX_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{16,})\s*$")
 SPEC_HEX_TOKEN_RE = re.compile(r"(?<![0-9A-Za-z])([0-9a-fA-F]{32,})(?![0-9A-Za-z])")
 SPEC_HEADING_RE = re.compile(r"^#{2,} ")
+# A vector's section opens with a `### Vector N:` heading, or, for Vectors 1
+# to 4 of §25.1, a bold `**Vector N:` line.
+VECTOR_HEADING_RE = re.compile(r"^(?:#{2,} |\*\*)Vector (\d+)\b", re.MULTILINE)
 # Vector headings whose bytes spec 25 says no script generates.
 NOT_GENERATED = ("### Vector 58:",)
 WHITESPACE_RE = re.compile(r"\s")
@@ -305,6 +317,25 @@ ENTRY_FIELD_RE = re.compile(r"^(vector_48\.entry_\d+\.(\S+)) = ", re.MULTILINE)
 # The three strings `03-identity.md` §3.10.13 gives every entry.
 ENTRY_FIELDS = frozenset({"id", "type", "serviceEndpoint"})
 PUSH_BRIDGE_TARGET = "push.bridge_target"
+
+
+def generator_output(directory: str | None) -> str:
+    """Returns what the generator prints, kept in `directory` when one is given.
+
+    The generator reads no other file and no clock, so its source decides its output. The
+    kept file is named by the digest of that source, so an edit to the generator never
+    meets the output of an older one.
+    """
+    if directory is None:
+        return run_generator()
+    source = hashlib.sha256(GENERATOR.read_bytes()).hexdigest()
+    kept = pathlib.Path(directory, f"{source}.txt")
+    if kept.is_file():
+        return kept.read_text(encoding="utf-8")
+    generated = run_generator()
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    kept.write_text(generated, encoding="utf-8")
+    return generated
 
 
 def run_generator() -> str:
@@ -430,6 +461,18 @@ def problems(generated: str, spec: str, rust_tests: dict[str, str]) -> list[str]
 @functools.lru_cache(maxsize=None)
 def cites_spec_25(source: str) -> bool:
     return CITES_SPEC_25_RE.search(source) is not None
+
+
+def vector_number_problems(spec: str) -> list[str]:
+    """Refuses a vector number that heads more than one spec 25 section (check 8)."""
+    numbers = VECTOR_HEADING_RE.findall(spec)
+    if not numbers:
+        return ["spec 25 has no `### Vector N` heading"]
+    return [
+        f"spec 25 has {numbers.count(n)} headings for Vector {n}; give each vector its own number"
+        for n in sorted(set(numbers), key=int)
+        if numbers.count(n) > 1
+    ]
 
 
 def rust_vector_files(rust_tests: dict[str, str]) -> dict[str, str]:
@@ -696,6 +739,7 @@ def self_test(generated: str) -> int:
         or node_list_problems(generated)
         or required_label_problems(generated)
         or absent_form_problems(generated)
+        or vector_number_problems(spec)
     ):
         print("self-test: the unmodified tree must pass first", file=sys.stderr)
         return 1
@@ -741,6 +785,10 @@ def self_test(generated: str) -> int:
         "Vector 27's pseudonym_key moved or is now generated"
     )
     cases = {
+        "a second spec 25 heading for Vector 1": (
+            vector_number_problems(spec + "\n### Vector 1: a planted second section\n"),
+            "headings for Vector 1;",
+        ),
         f"the first digit of the spec 25 run at line {first_line}": (
             problems(
                 generated, plant_in_spec_line(spec, first_line, False), rust_tests
@@ -893,7 +941,7 @@ def main(argv: list[str]) -> int:
     if argv[1:] not in ([], ["--self-test"], ["--self-test", "--scan"]):
         print(__doc__, file=sys.stderr)
         return 2
-    generated = run_generator()
+    generated = generator_output(os.environ.get("TEST_VECTORS_DIR"))
     if argv[1:]:
         status = self_test(generated)
         if status or argv[-1] == "--self-test":
@@ -903,6 +951,7 @@ def main(argv: list[str]) -> int:
     found += node_list_problems(generated)
     found += required_label_problems(generated)
     found += absent_form_problems(generated)
+    found += vector_number_problems(SPEC.read_text(encoding="utf-8"))
     for line in found:
         print(line, file=sys.stderr)
     if found:

@@ -34,10 +34,12 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -657,54 +659,143 @@ private suspend fun opEventLogQueryFiltered(args: JsonObject): JsonObject =
         }
     }
 
+/** The most compact MessagePack encoding of a non-negative integer. */
+private fun mpUint(value: Long): ByteArray {
+    fun be(prefix: Int, width: Int) =
+        byteArrayOf(prefix.toByte()) + ByteArray(width) { ((value ushr (8 * (width - 1 - it))) and 0xFF).toByte() }
+    return when {
+        value < 0x80 -> byteArrayOf(value.toByte())
+        value < 0x100 -> be(0xCC, 1)
+        value < 0x10000 -> be(0xCD, 2)
+        value < 0x1_0000_0000L -> be(0xCE, 4)
+        else -> be(0xCF, 8)
+    }
+}
+
+private fun mpStr(text: String): ByteArray {
+    val raw = text.toByteArray(StandardCharsets.UTF_8)
+    return when {
+        raw.size < 32 -> byteArrayOf((0xA0 or raw.size).toByte()) + raw
+        raw.size < 0x100 -> byteArrayOf(0xD9.toByte(), raw.size.toByte()) + raw
+        else -> byteArrayOf(0xDA.toByte(), (raw.size shr 8).toByte(), (raw.size and 0xFF).toByte()) + raw
+    }
+}
+
 /**
- * Claims inclusion of the `ContextCreated` leaf, then absence of that same
- * leaf hash, through the UniFFI `eventLogVerify` export. Mirrors
- * `seed_operations.py::_py_event_log_verify`.
+ * `rmp_serde(Event)` of a `ContextCreated` event at `sequence` 0: an empty
+ * payload, a zero `prev_hash`, an empty signature. Mirrors
+ * `seed_operations.py::_context_created_bytes`.
  */
-@Suppress("UnusedParameter")
+private fun contextCreatedBytes(actorDid: String, timestamp: Long, sequence: ByteArray = byteArrayOf(0)): ByteArray =
+    byteArrayOf(0x97.toByte()) + mpStr("ContextCreated") + mpStr(actorDid) + mpUint(timestamp) + sequence +
+        byteArrayOf(0x91.toByte(), 0xC4.toByte(), 0x00, 0xDC.toByte(), 0x00, 0x20) + ByteArray(32) +
+        byteArrayOf(0xC4.toByte(), 0x00)
+
+private fun sha256(bytes: ByteArray): ByteArray = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+
+private fun hexEncode(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+private fun hexDecode(hex: String): ByteArray = ByteArray(hex.length / 2) { hex.substring(2 * it, 2 * it + 2).toInt(16).toByte() }
+
+/** The RFC 6962 Merkle tree hash of `leaves` (leaf hashes). */
+private fun rfc6962Root(leaves: List<ByteArray>): ByteArray {
+    if (leaves.isEmpty()) return sha256(ByteArray(0))
+    if (leaves.size == 1) return leaves[0]
+    var split = 1
+    while (split * 2 < leaves.size) split *= 2
+    return sha256(byteArrayOf(0x01) + rfc6962Root(leaves.subList(0, split)) + rfc6962Root(leaves.subList(split, leaves.size)))
+}
+
+private const val FOREIGN_ROOT = "abababababababababababababababababababababababababababababababab"
+
+/**
+ * Answers the seven claims of `seed_operations.py::_py_event_log_verify`
+ * through the UniFFI `eventLogVerify` export, at a head this runner computes
+ * from the bridge's own event-log query.
+ */
+@Suppress("UnusedParameter", "LongMethod")
 private suspend fun opEventLogVerify(args: JsonObject): JsonObject =
     uniffi.scp.Scp.withStorage(uniffi.scp.StorageConfig.InMemory).use { scp ->
         val identity = scp.identityCreate("in_memory", null)
         val handle = scp.contextCreate(identity, buildContextParams())
-        val created = scp.eventLogQuery(handle, """{"event_type":"ContextCreated"}""")
+        val events = scp.eventLogQuery(handle, null).sortedBy { it.sequence }
+        val created = events.filter { it.eventType == "ContextCreated" }
         check(created.size == 1) { "expected one ContextCreated event, got ${created.size}" }
-        val leafIndex = created.first().sequence.toLong()
-        val proof = scp.eventLogVerify(
-            handle,
-            """{"type":"inclusion","leaf_index":$leafIndex}"""
-        )
-        val details = JSON.parseToJsonElement(proof.detailsJson).jsonObject
-        val leafHash = details.getValue("leaf_hash").jsonPrimitive.content
-        val absence = try {
-            scp.eventLogVerify(handle, """{"type":"absence","event_hash":"$leafHash"}""")
-            buildJsonObject {
-                put("type", JsonPrimitive("none"))
-                put("code", JsonPrimitive("NONE"))
+        val first = created.first()
+        fun leafHash(payloadJson: String): String =
+            JSON.parseToJsonElement(payloadJson).jsonObject.getValue("hash").jsonPrimitive.content
+        val treeSize = events.size.toLong()
+        val root = hexEncode(rfc6962Root(events.map { hexDecode(leafHash(it.payloadJson)) }))
+        val leafIndex = first.sequence.toLong()
+        val timestamp = first.timestamp.toLong()
+        val present = contextCreatedBytes(first.actorDid, timestamp)
+        fun inclusionClaim(size: Long, claimRoot: String) =
+            """{"type":"inclusion","leaf_index":$leafIndex,"tree_size":$size,"root":"$claimRoot"}"""
+        fun absenceClaim(event: ByteArray, claimRoot: String) =
+            """{"type":"absence","event":"${hexEncode(event)}","tree_size":$treeSize,"root":"$claimRoot"}"""
+        suspend fun verifyError(claim: String): JsonObject {
+            val error = try {
+                scp.eventLogVerify(handle, claim)
+                buildJsonObject {
+                    put("type", JsonPrimitive("none"))
+                    put("code", JsonPrimitive("NONE"))
+                }
+            } catch (e: Throwable) {
+                buildJsonObject {
+                    put("type", JsonPrimitive(e::class.simpleName ?: "Exception"))
+                    put("code", JsonPrimitive(extractScpCode(e.message ?: e.toString())))
+                }
             }
-        } catch (e: Throwable) {
-            buildJsonObject {
-                put("type", JsonPrimitive(e::class.simpleName ?: "Exception"))
-                put("code", JsonPrimitive(extractScpCode(e.message ?: e.toString())))
-            }
+            return buildJsonObject { put("error", error) }
         }
+
+        val proof = scp.eventLogVerify(handle, inclusionClaim(treeSize, root))
+        val details = JSON.parseToJsonElement(proof.detailsJson).jsonObject
+        val foreign = scp.eventLogVerify(handle, inclusionClaim(treeSize, FOREIGN_ROOT))
+        val absent = contextCreatedBytes(first.actorDid, timestamp + 1)
+        val honest = scp.eventLogVerify(handle, absenceClaim(absent, root))
+        val honestDetails = JSON.parseToJsonElement(honest.detailsJson).jsonObject
+        val occupant = honestDetails.getValue("occupant").jsonObject
+        val absenceForeign = scp.eventLogVerify(handle, absenceClaim(absent, FOREIGN_ROOT))
+        val nonCanonical = contextCreatedBytes(first.actorDid, timestamp, byteArrayOf(0xCC.toByte(), 0x00))
         buildJsonObject {
             put("leaf_index_claimed", JsonPrimitive(leafIndex))
+            put("tree_size", JsonPrimitive(treeSize))
+            put(
+                "event_bytes_match_leaf",
+                JsonPrimitive(hexEncode(sha256(byteArrayOf(0x00) + present)) == leafHash(first.payloadJson))
+            )
             put(
                 "inclusion",
                 buildJsonObject {
                     put("proof_type", JsonPrimitive(proof.proofType))
                     put("verified", JsonPrimitive(proof.verified))
                     put("leaf_index", details.getValue("leaf_index"))
-                    put("path_length", details.getValue("path_length"))
-                    put("leaf_hash_hex_length", JsonPrimitive(leafHash.length))
+                    put("tree_size", details.getValue("tree_size"))
+                    put("path_length", JsonPrimitive(details.getValue("path").jsonArray.size))
                     put(
-                        "root_hex_length",
-                        JsonPrimitive(details.getValue("root").jsonPrimitive.content.length)
+                        "leaf_hash_hex_length",
+                        JsonPrimitive(details.getValue("leaf_hash").jsonPrimitive.content.length)
                     )
+                    put("detail_keys", JsonArray(details.keys.sorted().map { JsonPrimitive(it) }))
                 }
             )
-            put("absence", buildJsonObject { put("error", absence) })
+            put("inclusion_foreign_root_verified", JsonPrimitive(foreign.verified))
+            put("inclusion_beyond_log", verifyError(inclusionClaim(treeSize + 1, root)))
+            put("absence_present", verifyError(absenceClaim(present, root)))
+            put(
+                "absence_honest",
+                buildJsonObject {
+                    put("proof_type", JsonPrimitive(honest.proofType))
+                    put("verified", JsonPrimitive(honest.verified))
+                    put("sequence", honestDetails.getValue("sequence"))
+                    put("tree_size", honestDetails.getValue("tree_size"))
+                    put("occupant_leaf_index", occupant.getValue("leaf_index"))
+                    put("detail_keys", JsonArray(honestDetails.keys.sorted().map { JsonPrimitive(it) }))
+                }
+            )
+            put("absence_foreign_root_verified", JsonPrimitive(absenceForeign.verified))
+            put("absence_non_canonical", verifyError(absenceClaim(nonCanonical, root)))
         }
     }
 

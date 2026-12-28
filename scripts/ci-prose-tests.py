@@ -8,16 +8,17 @@ took 43 s of a docs-only run, and running every test beside the few that read a 
   save  crate-snapshot.yml runs it on each merge queue commit, for each ci.yml job
         rust-test-prose-*. It compiles that job's own commands, finds the tests that read
         prose, and archives the test programs with those tests' names.
-  run   The job itself runs it first. It finds the archive built from the same files and
-        runs the named tests. It prints `done=true` for `$GITHUB_OUTPUT` when they
-        passed, and exits 1 when one failed. It prints `done=false` when no archive
-        exists or one cannot be fetched, and the job then compiles and runs its commands.
+  run   ci.yml job docs-checks runs it for all of those jobs at once. It finds each job's
+        archive built from the same files and runs the named tests. It prints
+        `passed=true` for `$GITHUB_OUTPUT` when every job's tests passed, and those jobs
+        then skip. It exits 1 when one failed. It prints `passed=false` when a job has no
+        archive or one cannot be fetched, and the jobs then compile and run their commands.
 
 SAME FILES. An archive's name holds a digest of the path, mode and git blob of every
 tracked file outside prose, so a change to a source, a manifest, the compiler pin, a
-workflow or this script finds no archive. `is_prose` states what prose is, and the
-`prose-route` check of scripts/tests/ci-gate/ci_gate_selftest.py holds it to that check's
-own definition. Only an archive of a crate-snapshot.yml run on a merge queue commit counts.
+workflow or this script finds no archive. `is_prose` of scripts/ci-crate-snapshot.py
+states what prose is, and the `prose-route` check of scripts/tests/ci-gate/ci_gate_selftest.py
+holds it to that check's own definition. Only an archive of a crate-snapshot.yml run on a merge queue commit counts.
 
 WHICH TESTS. `save` runs every test with `.docs/` moved away, and the ones that fail read
 it: each reads a spec at run time and panics or returns an error when it cannot. A
@@ -30,6 +31,7 @@ compiled program would hold `main`'s text of it, and prose outside `.docs/`.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import importlib.util
 import json
@@ -63,6 +65,7 @@ def load_snapshot() -> ModuleType:
 
 
 snapshot = load_snapshot()
+is_prose = snapshot.is_prose
 
 
 class Program(NamedTuple):
@@ -71,15 +74,6 @@ class Program(NamedTuple):
     path: Path
     directory: str
     tests: list[str]
-
-
-def is_prose(path: str) -> bool:
-    """Whether a tracked path is prose, which cargo compiles nothing from."""
-    if path.startswith(".docs/migration/"):
-        return False
-    if path.startswith((".docs/", ".claude/")):
-        return True
-    return path.endswith(".md") and ("/" not in path or path.startswith("docs/guides/"))
 
 
 def artifact_name(root: Path, job: str) -> str:
@@ -205,20 +199,31 @@ def fetch(name: str, into: Path) -> list[Program]:
     return [Program(unpacked / one["name"], one["directory"], one["tests"]) for one in listed]
 
 
-def run(root: Path, job: str) -> int:
+def fetched(name: str, into: Path) -> list[Program]:
+    """What `fetch` returns, or none when it fails, which costs a compile and must not fail the job."""
+    try:
+        into.mkdir()
+        return fetch(name, into)
+    except Exception as error:  # noqa: BLE001
+        print(f"::warning::compiling the tests instead: {type(error).__name__}: {error}", file=sys.stderr)
+        return []
+
+
+def run(root: Path, jobs: list[str]) -> int:
     root = root.resolve()
     started = time.monotonic()
-    with tempfile.TemporaryDirectory() as scratch:
-        # An archive that cannot be fetched costs the job its compile and must not fail it.
-        try:
-            programs = fetch(artifact_name(root, job), Path(scratch))
-        except Exception as error:  # noqa: BLE001
-            print(f"::warning::compiling the tests instead: {type(error).__name__}: {error}", file=sys.stderr)
-            programs = []
+    # A change to anything else has no archive yet, and each lookup spends an API request.
+    if not snapshot.prose_only(root):
+        print("passed=false")
+        return 0
+    names = [artifact_name(root, job) for job in jobs]
+    with tempfile.TemporaryDirectory() as scratch, concurrent.futures.ThreadPoolExecutor() as pool:
+        archives = list(pool.map(fetched, names, [Path(scratch, job) for job in jobs]))
+        programs = [program for archive in archives for program in archive]
         print(f"fetched {len(programs)} programs in {time.monotonic() - started:.1f} s", file=sys.stderr)
-        if not all([passed(root, program) for program in programs]):
+        if not all(list(pool.map(lambda program: passed(root, program), programs))):
             return 1
-    print(f"done={str(bool(programs)).lower()}")
+    print(f"passed={str(all(archives)).lower()}")
     return 0
 
 
@@ -226,7 +231,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("--root", type=Path, default=Path("."))
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("save", "run", "name"):
+    commands.add_parser("run").add_argument("--job", action="append", required=True, dest="jobs")
+    for name in ("save", "name"):
         command = commands.add_parser(name)
         command.add_argument("--job", required=True)
         if name == "save":
@@ -238,7 +244,7 @@ def main() -> int:
     if given.command == "name":
         print(f"name={artifact_name(given.root, given.job)}")
         return 0
-    return run(given.root, given.job)
+    return run(given.root, given.jobs)
 
 
 if __name__ == "__main__":

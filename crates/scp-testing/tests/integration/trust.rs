@@ -32,7 +32,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use scp_core::context::roles::Capability;
 use scp_core::identity::block_list::{BlockListEvent, BlockListState};
 use scp_core::trust::{
-    ActionCategory, Attestation, AttestationEvidence, AttestationType, AttestorInfo, CapabilityUri,
+    Attestation, AttestationEvidence, AttestationType, AttestorInfo, CapabilityUri,
     ChallengePolicy, ChallengeSigner, ConsequenceAction, ConsequenceRule, ConsequenceTrigger,
     ContextSybilPolicy, EarnedCapacityLevel, EnforcementSeverity, ExpectedOutput, FreshnessStatus,
     FreshnessWeight, IdentityDepthAssessment, MinCases, NewChallenge, ParticipationFact,
@@ -42,13 +42,12 @@ use scp_core::trust::{
     authenticate_challenge_response, challenge_request_signing_digest,
     challenge_response_signing_digest, challenge_response_unsigned,
     challenge_verification_signing_digest, challenge_verification_unsigned,
-    check_attestation_freshness, check_threshold_attestation, classify_action,
-    compute_participation_record, enforce_category_a, evaluate_consequence_rules,
-    evaluate_earned_capacity, evaluate_sybil_resistance, grade, issue_challenge,
-    produce_participation_profile, verify_attestation, verify_challenge_verification,
-    verify_participation_requirements,
+    check_attestation_freshness, check_threshold_attestation, compute_participation_record,
+    evaluate_consequence_rules, evaluate_earned_capacity, evaluate_sybil_resistance, grade,
+    issue_challenge, produce_participation_profile, verify_attestation,
+    verify_challenge_verification, verify_participation_requirements,
 };
-use scp_did::{DID, SigningKeyId};
+use scp_did::DID;
 use scp_event_log::{Event, EventPayload, EventType};
 use scp_platform::testing::InMemoryDeviceAttestation;
 use scp_platform::traits::DeviceAttestation;
@@ -786,78 +785,6 @@ async fn consequence_rules_evaluation() {
         ConsequenceAction::Enforcement(EnforcementSeverity::SuspendAccess)
     );
     assert_eq!(triggered[1].evidence.len(), 2);
-}
-
-// ---------------------------------------------------------------------------
-// 7. action_classification
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn action_classification() {
-    // Category A resources (DID document modifications)
-    assert_eq!(classify_action("did_document"), ActionCategory::CategoryA);
-    assert_eq!(
-        classify_action("verification_method"),
-        ActionCategory::CategoryA
-    );
-    assert_eq!(classify_action("identity"), ActionCategory::CategoryA);
-    assert_eq!(classify_action("pre_rotation"), ActionCategory::CategoryA);
-    assert_eq!(classify_action("service"), ActionCategory::CategoryA);
-    assert_eq!(classify_action("relay_config"), ActionCategory::CategoryA);
-    assert_eq!(classify_action("did_migration"), ActionCategory::CategoryA);
-    assert_eq!(classify_action("key_management"), ActionCategory::CategoryA);
-
-    // Category B resources (operational)
-    assert_eq!(classify_action("messages"), ActionCategory::CategoryB);
-    assert_eq!(classify_action("outlet_call"), ActionCategory::CategoryB);
-    assert_eq!(classify_action("member"), ActionCategory::CategoryB);
-    assert_eq!(classify_action("role"), ActionCategory::CategoryB);
-    assert_eq!(classify_action("context"), ActionCategory::CategoryB);
-    assert_eq!(classify_action("spending"), ActionCategory::CategoryB);
-    assert_eq!(
-        classify_action("unknown_resource"),
-        ActionCategory::CategoryB
-    );
-}
-
-// ---------------------------------------------------------------------------
-// 8. category_a_enforcement
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn category_a_enforcement() {
-    // enforce_category_a: agent key + Category A = violation
-    let result = enforce_category_a(
-        SigningKeyId::Agent,
-        ActionCategory::CategoryA,
-        "did:dht:z6MkBad",
-        "did_document_update",
-    );
-    assert!(result.is_err());
-    let violation_result = result.unwrap_err();
-    assert_eq!(violation_result.violator_did, "did:dht:z6MkBad");
-
-    // enforce_category_a: active key + Category A = ok
-    assert!(
-        enforce_category_a(
-            SigningKeyId::Active,
-            ActionCategory::CategoryA,
-            "did:dht:z6MkGood",
-            "did_document_update",
-        )
-        .is_ok()
-    );
-
-    // enforce_category_a: agent key + Category B = ok
-    assert!(
-        enforce_category_a(
-            SigningKeyId::Agent,
-            ActionCategory::CategoryB,
-            "did:dht:z6MkAgent",
-            "messages_send",
-        )
-        .is_ok()
-    );
 }
 
 // ---------------------------------------------------------------------------

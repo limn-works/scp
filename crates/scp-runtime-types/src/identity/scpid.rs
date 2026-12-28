@@ -228,7 +228,7 @@ pub async fn scpid_sign(
 /// 4. Timestamp window validation.
 /// 5. DID resolution via dual-layer resolver.
 /// 6. Public key extraction from DID document verification methods.
-/// 7. Signing key ID validation (`#active` or `#agent`).
+/// 7. Signing key ID validation (`#active`, the only [`SigningKeyId`]).
 /// 8. Authentication relationship check.
 /// 9. Canonical hash reconstruction.
 /// 10. Ed25519 strict signature verification.
@@ -286,12 +286,8 @@ fn verify_resolved_document(
         ScpIdError::DidResolutionFailed(format!("failed to decode public key: {e}"))
     })?;
 
-    // Step 7: Confirm signing_key_id is #active or #agent.
-    // The SigningKeyId enum is already constrained to these two variants at the
-    // type level, but we verify defensively for correctness.
-    match response.signing_key_id {
-        SigningKeyId::Active | SigningKeyId::Agent => {}
-    }
+    // Step 7: signing_key_id is #active; the SigningKeyId type admits no
+    // other role, so decoding the response already enforced it.
 
     // Step 8: Confirm signing_key_id is in the authentication relationship.
     // Authentication entries are full DID URI + fragment: "did:dht:z...#active".
@@ -744,54 +740,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_scpid_sign_with_agent_key() {
-        use ed25519_dalek::Verifier;
-        use scp_platform::KeyType;
-        use scp_platform::testing::InMemoryKeyCustody;
-
-        let custody = InMemoryKeyCustody::new();
-        let handle = custody.generate_keypair(KeyType::Ed25519).await.unwrap();
-        let pubkey = custody.public_key(&handle).await.unwrap();
-
-        let challenge =
-            scpid_challenge("https://agent-service.example.com", Duration::from_mins(1)).unwrap();
-
-        let response = scpid_sign(
-            &custody,
-            &handle,
-            "did:dht:z6MkAgent",
-            SigningKeyId::Agent,
-            &challenge,
-            None,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(response.signing_key_id, SigningKeyId::Agent);
-        assert_eq!(response.did, "did:dht:z6MkAgent");
-
-        // Verify the signature with #agent fragment in the hash.
-        let hash = canonical_hash(
-            SCPID_DOMAIN_SEPARATOR,
-            &[
-                CanonicalField::VarBytes(b"did:dht:z6MkAgent"),
-                CanonicalField::VarBytes(SigningKeyId::Agent.as_fragment().as_bytes()),
-                CanonicalField::Fixed32(&response.nonce),
-                CanonicalField::VarBytes(b"https://agent-service.example.com"),
-                CanonicalField::U64(response.signed_at),
-            ],
-        )
-        .unwrap();
-
-        let pk_bytes: [u8; 32] = pubkey.as_bytes().try_into().unwrap();
-        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes).unwrap();
-        let signature = ed25519_dalek::Signature::from_bytes(&response.signature);
-        verifying_key
-            .verify(&hash, &signature)
-            .expect("agent-signed response should verify");
-    }
-
-    #[tokio::test]
     async fn test_scpid_sign_expired_challenge() {
         use scp_platform::KeyType;
         use scp_platform::testing::InMemoryKeyCustody;
@@ -1138,19 +1086,11 @@ mod tests {
             .await
             .unwrap();
 
-        // Build a DID document with the signing key in the correct VM slot.
+        // Build a DID document with the signing key in the `#active` VM slot.
         let doc = match signing_key_id {
-            SigningKeyId::Active => scp_did::DidDocument::new_with_agent_key(
+            SigningKeyId::Active => scp_did::DidDocument::new(
                 did, &[0u8; 32], // identity key (not used for SCPID)
                 &pk_bytes, &[0u8; 32], // pre-rotation commitment (not used for SCPID)
-                None,
-            ),
-            SigningKeyId::Agent => scp_did::DidDocument::new_with_agent_key(
-                did,
-                &[0u8; 32],
-                &[1u8; 32], // different active key
-                &[0u8; 32],
-                Some(&pk_bytes),
             ),
         };
 
@@ -1171,22 +1111,6 @@ mod tests {
         assert_eq!(auth.did, did);
         assert_eq!(auth.signing_key_id, SigningKeyId::Active);
         assert_eq!(auth.signed_at, response.signed_at);
-    }
-
-    #[tokio::test]
-    async fn test_scpid_sign_then_verify_roundtrip_agent() {
-        let did = "did:dht:z6MkAgent";
-        let challenge =
-            scpid_challenge("https://agent-service.example.com", Duration::from_mins(1)).unwrap();
-        let (response, doc) = sign_and_build_doc(did, SigningKeyId::Agent, &challenge).await;
-
-        let resolver = TestDidResolver::with_document(doc);
-        let auth = scpid_verify(&resolver, &response, &challenge)
-            .await
-            .expect("agent verification should succeed");
-
-        assert_eq!(auth.did, did);
-        assert_eq!(auth.signing_key_id, SigningKeyId::Agent);
     }
 
     #[tokio::test]
@@ -1320,13 +1244,8 @@ mod tests {
         let wrong_active_pk = ed25519_dalek::SigningKey::from_bytes(&rand::random())
             .verifying_key()
             .to_bytes();
-        let wrong_doc = scp_did::DidDocument::new_with_agent_key(
-            did,
-            &wrong_identity_pk,
-            &wrong_active_pk,
-            &[0u8; 32],
-            None,
-        );
+        let wrong_doc =
+            scp_did::DidDocument::new(did, &wrong_identity_pk, &wrong_active_pk, &[0u8; 32]);
 
         let resolver = TestDidResolver::with_document(wrong_doc);
         let result = scpid_verify(&resolver, &response, &challenge).await;

@@ -26,22 +26,20 @@ use std::sync::Arc;
 /// Adapts the [`KeyResolver`] closure that the `ContextManager` already
 /// holds for governance vote verification into a UCAN [`DidResolver`].
 ///
-/// The [`KeyResolver`] is VM-aware (ADR-039): it takes a `(DID, SigningKeyId)`
-/// pair and returns the verifying key for that specific verification method.
-/// This adapter threads the UCAN `kid` header through to the resolver so that
-/// a spending UCAN declaring `kid: "#agent"` is verified against the agent key
-/// and one declaring (or defaulting to) `#active` is verified against the
-/// human key — they no longer collapse to a single key.
+/// The [`KeyResolver`] is VM-aware: it takes a `(DID, SigningKeyId)` pair and
+/// returns the verifying key for that specific verification method. This
+/// adapter threads the UCAN `kid` header through to the resolver, so a spending
+/// UCAN declaring (or defaulting to) `#active` is verified against that key.
 ///
 /// The bare [`resolve_public_key`](DidResolver::resolve_public_key) path (no
 /// `kid` in the header) resolves `#active`, the default verification method.
 /// [`resolve_public_key_by_kid`](DidResolver::resolve_public_key_by_kid) parses
-/// the `kid` fragment (`"#active"` / `"#agent"`) into a [`SigningKeyId`] and
+/// the `kid` fragment (`"#active"`) into a [`SigningKeyId`] and
 /// passes it to the resolver; an unrecognized fragment is rejected as
 /// [`UcanError::MalformedToken`].
 ///
 /// When a DID has no key registered for the requested verification method (the
-/// `noop_key_resolver` test path, or a DID with no `#agent` key), resolution
+/// `noop_key_resolver` test path), resolution
 /// returns [`UcanError::MalformedToken`] which the spending UCAN validator
 /// surfaces as a signature failure — closing the C1 attack where a fabricated
 /// UCAN with no real signer was accepted.
@@ -49,7 +47,7 @@ use std::sync::Arc;
 /// Public so the cross-context outlet-invocation saga handler
 /// (`scp_runtime_saga::handler`) reuses the SAME VM-aware DID→key
 /// adapter for its §7 UCAN re-validation (spec §6.2.4), rather than
-/// reimplementing the `#active`/`#agent` resolution and so producing a divergent
+/// reimplementing the `#active` resolution and so producing a divergent
 /// answer than the rest of the runtime.
 pub struct KeyResolverDidResolver<'a> {
     /// The resolver that maps a DID's verification method to its public key.
@@ -78,19 +76,15 @@ impl DidResolver for KeyResolverDidResolver<'_> {
             })
     }
 
-    fn resolve_public_key_by_kid(&self, did: &str, kid: &str) -> Result<[u8; 32], UcanError> {
-        // VM-aware resolution (ADR-039): map the UCAN `kid` fragment to the
-        // verification method it names (via the single canonical parser), then
-        // resolve that specific key from the DID document. An unrecognized
-        // fragment is a malformed token.
-        let signing_key_id = SigningKeyId::from_fragment(kid).ok_or_else(|| {
-            UcanError::MalformedToken(format!(
-                "UCAN kid '{kid}' is not a known verification method \
-                 (expected \"#active\" or \"#agent\") for DID '{did}'"
-            ))
-        })?;
+    fn resolve_public_key_by_kid(
+        &self,
+        did: &str,
+        kid: SigningKeyId,
+    ) -> Result<[u8; 32], UcanError> {
+        // The validator parsed the UCAN `kid` into the typed set before this
+        // call, so `kid` names a verification method SCP defines.
         let did_owned = scp_did::DID::from(did.to_owned());
-        (self.key_resolver)(&did_owned, signing_key_id)
+        (self.key_resolver)(&did_owned, kid)
             .map(|vk| vk.to_bytes())
             .ok_or_else(|| {
                 UcanError::MalformedToken(format!(
@@ -191,9 +185,9 @@ pub struct EnforceEconomyRequest<'a> {
     pub revoked_spending_ucan_cids: &'a HashSet<String>,
     /// Resolver for the actor's UCAN signing key (C1, PR #1606).
     ///
-    /// VM-aware per ADR-039: the [`KeyResolver`] takes a `(DID, SigningKeyId)`
-    /// pair, so a spending UCAN declaring `kid: "#agent"` is verified against
-    /// the agent key and one defaulting to `#active` against the human key.
+    /// VM-aware: the [`KeyResolver`] takes a `(DID, SigningKeyId)` pair, so a
+    /// spending UCAN declaring or defaulting to `#active` is verified against
+    /// that key.
     /// The [`KeyResolverDidResolver`] adapter parses the UCAN `kid` header into
     /// a [`SigningKeyId`] and threads it through. This is the same resolver
     /// used for governance vote verification.

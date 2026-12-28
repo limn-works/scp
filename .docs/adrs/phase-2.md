@@ -699,13 +699,15 @@ pub struct OutletSession {
 
 ## ADR-011: Verifiable Event Log (Merkle Tree)
 
-**Status:** Accepted. **Amended:** 2026-09-10 (the P-256 curve ruling); 2026-12-19 (ADR-071, a running context is its context's authority: the amendment's convergence requirement, exclusion taxonomy item 2, consequence emission, and `outlet_invocation_count`).
+**Status:** Accepted. **Amended:** 2026-09-10 (the P-256 curve ruling); 2026-12-19 (ADR-071, a running context is its context's authority: the amendment's convergence requirement, exclusion taxonomy item 2, consequence emission, and `outlet_invocation_count`); 2026-12-27 (sound absence proofs).
 
 **Amended 2026-12-19 by ADR-071:** criterion 8, consistency checkpoints, is withdrawn: its struct, `generate_checkpoint`, `compare_checkpoint`, the 50-event and 10-minute cadence, and the MLS application message that carried it. So are the Context sentence that has members exchange checkpoints, the Rationale bullet "Consistency checkpoints", the Scope row `checkpoint.rs`, `EventType::ConsistencyCheckpoint` (tag 15, retired), and step 9 of the Phase 2 integration test. Rule 11 of `05-contexts.md` §5.13.3 checks every member's log against its group context's committed head, and head records detect a split (`09-security-model.md` §9.9.2).
 
 **Amended 2026-09-10.** ADR-063, inception-derived self-certifying identity over a key-event log, left one operational role, and a verifier resolves an actor's key by replaying that actor's key-event log (`03-identity.md` §3.10.4, `09-security-model.md` §9.1 invariant 1).
 
 **Amendment (2026-09-10 — every event and checkpoint signature is ECDSA on P-256).** ADR-063, inception-derived self-certifying identity over a key-event log, carries the curve ruling in §The curve and the root's custody, which names §9.5 of `09-security-model.md` as the home of its reason, and carries the provenance of the curve it superseded in §Alternatives considered. Each `signature` field on this ADR's event and checkpoint structures carries the type `P256Signature`, and the sentence separating an event signature from every other signature in the protocol names P-256. The Merkle construction, the leaf hashing, the inclusion-proof shape, and the `signing_key_id` apparatus are untouched: the ruling changed the signature algorithm and no part of the tree.
+
+**Amendment (2026-12-27, sound absence proofs).** Criterion 4's construction accepted forged proofs. No root a verifier holds authenticated its sorted index, nothing showed that its two neighbours were adjacent, and criterion 5's verifier took each step's side from the proof and its root from the prover, so it never bound a leaf index. A proof made of two present but non-adjacent neighbours of a present hash verified. Options considered: a second RFC 6962 tree over ascending leaf hashes, and a sparse Merkle tree keyed by leaf hash, each with its root in the log head. Both were rejected because every member recomputes the head at every Commit (`05-contexts.md` §5.13.3 rule 11), and neither a pruned member nor a Welcome joiner holds the earlier leaf hashes that a keyed root's update needs. Carrying insertion witnesses would need about 11 KB in a block that has 742 bytes free, and keeping every pruned leaf hash is the option ADR-030's root-keeping amendment rejected. A root per checkpoint segment was rejected because its proof grows with the number of checkpoints. Disclosing every leaf hash was rejected because its proof is 32 bytes per leaf. Chosen: `07-trust-validation-and-capabilities.md` §7.3.1 "Proof of absence", which needs no new root, because every leaf's `sequence` is its index. The sorted index, `LeafWithProof`, the privacy analysis, and the rate limit with its `AbsenceProofRequested` record are withdrawn. The proof discloses one leaf hash and its audit path, which an inclusion proof of that leaf already discloses, and no rate limit applies to inclusion proofs. Criterion 3's `ProofStep`, `Direction` and `root` field are withdrawn with them: an inclusion proof carries its tree size, and its verifier derives each step's side from the leaf index and the tree size and takes the root from the caller. `EventType::AbsenceProofRequested` is deleted and its tag 16 stays unassigned.
 
 ### Context
 
@@ -1099,64 +1101,35 @@ pub enum EventType {
    - Recomputes affected interior nodes.
    - Returns the leaf index (position in the log).
 
-3. **`prove_inclusion(log: &EventLog, leaf_index: u64) -> Result<InclusionProof, EventLogError>`**
-   - Returns the Merkle path from the leaf to the root.
-   - Proof consists of sibling hashes at each tree level and left/right direction indicators.
-   - Proof size: O(log n) hashes where n is the number of leaves.
+3. **`prove_inclusion(log: &EventLog, leaf_index: u64, tree_size: u64) -> Result<InclusionProof, EventLogError>`**
+   - Returns the RFC 6962 audit path of the leaf at `leaf_index` in the tree of the log's first `tree_size` leaves (RFC 9162 §2.1.3.1), for any `tree_size` up to the log's length.
+   - Proof size: at most ⌈log2 n⌉ hashes where n is `tree_size`.
 
 ```rust
 pub struct InclusionProof {
     pub leaf_index: u64,
+    pub tree_size: u64,
     pub leaf_hash: [u8; 32],
-    pub path: Vec<ProofStep>,
-    pub root: [u8; 32],
-}
-
-pub struct ProofStep {
-    pub sibling_hash: [u8; 32],
-    pub direction: Direction,       // Is sibling Left or Right of our path
+    pub path: Vec<[u8; 32]>,
 }
 ```
 
-4. **`prove_absence(log: &EventLog, event_hash: &[u8; 32]) -> Result<AbsenceProof, EventLogError>`**
+   The proof carries no root, no step direction, and no `ProofStep`.
 
-   Non-membership proofs use a **sorted leaf hash** approach with a documented privacy trade-off.
+4. **`prove_absence(log: &EventLog, event: &[u8], tree_size: u64) -> Result<AbsenceProof, EventLogError>`** and **`verify_absence(event: &[u8], proof: &AbsenceProof, tree_size: u64, root: &[u8; 32]) -> bool`**
 
    ```rust
    pub struct AbsenceProof {
-       /// The event hash being proven absent.
-       pub query_hash: [u8; 32],
-       /// The two adjacent leaf hashes that bracket the query hash
-       /// in sorted order. If query_hash < all leaves, `lower` is None.
-       /// If query_hash > all leaves, `upper` is None.
-       pub lower: Option<LeafWithProof>,
-       pub upper: Option<LeafWithProof>,
-       /// Merkle root at the time of the proof.
-       pub root: [u8; 32],
-       /// Total number of leaves in the log.
-       pub leaf_count: u64,
-   }
-
-   pub struct LeafWithProof {
-       pub leaf_hash: [u8; 32],
-       pub leaf_index: u64,
-       pub inclusion_proof: InclusionProof,
+       pub occupant: Option<InclusionProof>,
    }
    ```
 
-   **Algorithm:**
-   1. Maintain a sorted index of leaf hashes alongside the append-order Merkle tree (`BTreeSet<([u8; 32], u64)>`).
-   2. To prove absence of `query_hash`: find the two adjacent entries that bracket `query_hash`. Generate inclusion proofs for both.
-   3. The verifier confirms: (a) both adjacent leaves are in the tree, (b) they are truly adjacent in sorted order, (c) `query_hash` falls between them.
+   `occupant` is none exactly when the event's `sequence` is `tree_size` or more. The rule is `07-trust-validation-and-capabilities.md` §7.3.1 "Proof of absence": `event` is the exact bytes `rmp_serde(Event)`; the occupant is the inclusion proof of the leaf at the event's `sequence`; the verifier refuses bytes that are not `rmp_serde` of the `Event` they decode to, requires the occupant's leaf index to equal the event's `sequence` and its tree size to equal `tree_size`, verifies it against `root`, and accepts only when the occupant's leaf hash differs from `SHA-256(0x00 ‖ event)`. `prove_absence` refuses a present event with `AbsenceProofForPresentEvent`.
 
-   **Privacy analysis:** This approach reveals exactly two leaf hashes (the neighbors of the query point). It does NOT require disclosing the full leaf hash set.
-
-   **Residual privacy risk:** Repeated absence queries can gradually reveal more of the sorted hash set. Mitigation: absence proof requests are rate-limited (maximum 10 per member per hour per context) and logged as `AbsenceProofRequested` events. Context governance can restrict which roles may request absence proofs (default: `admin` only).
-
-5. **`verify_inclusion(proof: &InclusionProof) -> bool`**
-   - Recomputes the root hash from the leaf hash and proof path.
-   - Returns true if the computed root matches the proof's stated root.
-   - Pure function — no access to the log needed. Any third party can verify.
+5. **`verify_inclusion(proof: &InclusionProof, root: &[u8; 32]) -> bool`**
+   - The RFC 9162 §2.1.3.2 algorithm: each step's side comes from the leaf index and the tree size, never from the proof.
+   - Returns false when `leaf_index ≥ tree_size`, when the path length is wrong for the index and size, or when the computed root differs from `root`, which the caller supplies. It compares the root in constant time.
+   - Pure function — no access to the log needed. Any third party that holds the root can verify.
 
 6. **`root(log: &EventLog) -> [u8; 32]`**
    - Returns the current Merkle root hash of the log.
@@ -1193,7 +1166,7 @@ pub struct ConsistencyCheckpoint {
 |------|---------|
 | `mod.rs` | Module root, `EventLog` struct, `Event`, `EventType`, re-exports |
 | `tree.rs` | Merkle tree operations: `append`, `root`, `event_count`, internal node computation, tree maintenance |
-| `proof.rs` | `prove_inclusion`, `prove_absence`, `verify_inclusion`, `InclusionProof`, `AbsenceProof` types |
+| `proof.rs` | `prove_inclusion`, `prove_absence`, `verify_inclusion`, `verify_absence`, `InclusionProof`, `AbsenceProof` types |
 | `checkpoint.rs` | `ConsistencyCheckpoint`, `generate_checkpoint`, `compare_checkpoint`, checkpoint scheduling logic |
 
 **Estimated functions:** ~12-15 public functions, ~8-10 internal helpers.

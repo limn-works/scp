@@ -369,17 +369,6 @@ impl Scp {
         env.spawn_future(async move { this.run_identity_create(custody, testing_seed).await })
     }
 
-    /// The JS entry point of [`Self::run_identity_create_with_agent_key`].
-    #[napi(js_name = "identityCreateWithAgentKey")]
-    pub fn identity_create_with_agent_key<'env>(
-        &self,
-        env: &'env napi::Env,
-        custody: String,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::identity::NapiIdentity>> {
-        let this = self.clone();
-        env.spawn_future(async move { this.run_identity_create_with_agent_key(custody).await })
-    }
-
     /// Creates a new DID identity whose key material lives in a caller-provided
     /// custody backend: custody `"os_keystore"` (spec `03-identity.md`
     /// §3.2.2), and the resulting handle reports that value.
@@ -466,7 +455,7 @@ impl Scp {
             // On the tokio runtime, unlike this function's JS-thread body, so
             // the resolver the identity publishes into exists.
             ensure_did_resolver_initialized_on(&bi_arc).map_err(NapiError::from)?;
-            create_identity(bi_arc, selection, false).await
+            create_identity(bi_arc, selection).await
         })
     }
 
@@ -583,7 +572,6 @@ impl Scp {
                     custody_type: custody.custody_type_label().to_owned(),
                     scp_identity: Some(identity),
                     custody: Some(custody),
-                    document: Some(document),
                     bi: Arc::clone(&bi_arc),
                     verifying_key_hex,
                     instance_id: bi.instance_id(),
@@ -785,11 +773,11 @@ impl Scp {
         // error rather than the generic fail-closed one. The `_permit` acquired
         // above is dropped when this method returns.
         match tier.as_str() {
-            "agent" | "active_signing" | "identity_key" => {}
+            "active_signing" | "identity_key" => {}
             other => {
                 return Err(NapiError::from(ScpNapiError::Identity {
                     message: format!(
-                        "invalid compromise tier: {other}; expected 'agent', 'active_signing', or 'identity_key'"
+                        "invalid compromise tier: {other}; expected 'active_signing' or 'identity_key'"
                     ),
                     code: codes::IDENT_1021.to_owned(),
                 }));
@@ -4394,31 +4382,7 @@ impl Scp {
 
         ensure_did_resolver_initialized_on(&self.inner).map_err(NapiError::from)?;
 
-        create_identity(Arc::clone(&self.inner), selection, false).await
-    }
-
-    /// Per-instance equivalent of `identity_create_with_agent_key`.
-    ///
-    /// Same as [`Self::identity_create`] with no `testing_seed`, and the
-    /// resulting identity also includes an `#agent` verification method in
-    /// the DID document.
-    pub async fn run_identity_create_with_agent_key(
-        &self,
-        custody: String,
-    ) -> napi::Result<crate::identity::NapiIdentity> {
-        use crate::identity::ensure_did_resolver_initialized_on;
-
-        let selection = crate::custody::select_key_custody(
-            &custody,
-            None,
-            None,
-            scp_ffi_common::custody_file::resolve_file_custody_inputs,
-        )
-        .map_err(NapiError::from)?;
-
-        ensure_did_resolver_initialized_on(&self.inner).map_err(NapiError::from)?;
-
-        create_identity(Arc::clone(&self.inner), selection, true).await
+        create_identity(Arc::clone(&self.inner), selection).await
     }
 
     /// Per-instance equivalent of `identity_load`.
@@ -4453,14 +4417,10 @@ impl Scp {
         // any locally created identity — in-memory or production callback
         // custody — before falling back to DHT resolution.
         let local_result = crate::runtime::with_identity(bi, &did, |entry| {
-            Ok((
-                entry.identity.clone(),
-                Arc::clone(&entry.custody),
-                entry.document.clone(),
-            ))
+            Ok((entry.identity.clone(), Arc::clone(&entry.custody)))
         });
 
-        if let Ok((identity, custody, document)) = local_result {
+        if let Ok((identity, custody)) = local_result {
             let custody_type = custody.custody_type_label().to_owned();
             let verifying_key_hex =
                 crate::identity::identity_verifying_key_hex(&custody, &identity.identity_key).await;
@@ -4470,7 +4430,6 @@ impl Scp {
                     custody_type,
                     scp_identity: Some(identity),
                     custody: Some(custody),
-                    document: Some(document),
                     bi: Arc::clone(&self.inner),
                     verifying_key_hex,
                     instance_id: bi.instance_id(),
@@ -4481,9 +4440,9 @@ impl Scp {
             return Ok(handle);
         }
 
+        // A DID outside the registry loads only when it resolves.
         let dht = crate::identity::shared_did_method()?;
-        let document = dht
-            .resolve(&did)
+        dht.resolve(&did)
             .await
             .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
 
@@ -4493,7 +4452,6 @@ impl Scp {
                 custody_type: "external".to_owned(),
                 scp_identity: None,
                 custody: None,
-                document: Some(document),
                 bi: Arc::clone(&self.inner),
                 verifying_key_hex: None,
                 instance_id: bi.instance_id(),
@@ -4634,7 +4592,7 @@ impl Scp {
     /// resolves an issuer's DID document (§3.5.4 step 1), fails closed when
     /// that document publishes an `AttestationRevocations` service endpoint
     /// (§3.5.2), and runs structural validation, document-to-issuer binding,
-    /// signature under an `#active` or `#agent` key that document publishes
+    /// signature under the `#active` key that document publishes
     /// (steps 1–2), `revocation_status` (step 3), `expires_at` (step 4), and
     /// evidence freshness (step 5, which degrades rather than rejects).
     ///
@@ -7061,7 +7019,7 @@ mod concurrency_cap_tests {
         // N+1 call must fail-fast with SCP-VALID-7140, not block on the
         // permit wait.
         let err = scp
-            .identity_execute_recovery(did.clone(), "agent".to_owned(), Vec::new())
+            .identity_execute_recovery(did.clone(), "active_signing".to_owned(), Vec::new())
             .expect_err("N+1 recovery call must be rejected with busy error");
         let msg = err.to_string();
         assert!(
@@ -7079,7 +7037,7 @@ mod concurrency_cap_tests {
         // permit gate no longer rejects it: whatever it returns, it must NOT be
         // a VALID-7140 busy rejection.
         drop(permits.pop());
-        let result = scp.identity_execute_recovery(did, "agent".to_owned(), Vec::new());
+        let result = scp.identity_execute_recovery(did, "active_signing".to_owned(), Vec::new());
         match result {
             Ok(_) => {
                 // Not expected post-#2240, but a non-busy Ok would still satisfy
@@ -7104,7 +7062,7 @@ mod concurrency_cap_tests {
         let (scp, did) = build_scp_with_identity();
 
         let err = scp
-            .identity_execute_recovery(did, "agent".to_owned(), Vec::new())
+            .identity_execute_recovery(did, "active_signing".to_owned(), Vec::new())
             .expect_err("recovery must fail closed — it has no configured backend (#2240)");
         let msg = err.to_string();
         assert!(
@@ -7185,7 +7143,7 @@ mod concurrency_cap_tests {
 
         let unowned_did = "did:dht:unowned-attacker-did".to_owned();
         let err = scp
-            .identity_execute_recovery(unowned_did, "agent".to_owned(), Vec::new())
+            .identity_execute_recovery(unowned_did, "active_signing".to_owned(), Vec::new())
             .expect_err("recovery against unowned DID must be rejected");
         let msg = err.to_string();
         assert!(
@@ -7233,7 +7191,11 @@ mod concurrency_cap_tests {
             let did_cl = did.clone();
             handles.push(std::thread::spawn(move || {
                 barrier_cl.wait();
-                let res = scp_cl.identity_execute_recovery(did_cl, "agent".to_owned(), Vec::new());
+                let res = scp_cl.identity_execute_recovery(
+                    did_cl,
+                    "active_signing".to_owned(),
+                    Vec::new(),
+                );
                 if let Err(e) = res
                     && e.to_string().contains("SCP-VALID-7140")
                 {
@@ -7652,8 +7614,7 @@ mod identity_remove_validation_tests {
     }
 }
 
-/// Creates and registers an identity over the custody `selection` names,
-/// with an `#agent` verification method when `with_agent_key` is set.
+/// Creates and registers an identity over the custody `selection` names.
 ///
 /// Every identity-creating entry point ends here, so each mints the same
 /// registry entry and handle, and the handle's `custodyType` is the request
@@ -7662,7 +7623,6 @@ mod identity_remove_validation_tests {
 async fn create_identity(
     bi_arc: Arc<NapiBridgeInstance>,
     selection: crate::custody::CustodySelection,
-    with_agent_key: bool,
 ) -> napi::Result<crate::identity::NapiIdentity> {
     use crate::identity::NapiIdentityInner;
 
@@ -7670,15 +7630,10 @@ async fn create_identity(
     let bi = &*bi_arc;
     let pre_rotation_custody = Arc::new(scp_platform::testing::InMemoryPreRotationCustody::new());
     let dht = crate::identity::shared_did_method()?;
-    let created = if with_agent_key {
-        dht.create_with_agent_key(&*key_custody, pre_rotation_custody.as_ref())
-            .await
-    } else {
-        dht.create(&*key_custody, pre_rotation_custody.as_ref())
-            .await
-    };
-    let (scp_identity, document, pre_rotation_handle) =
-        created.map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
+    let (scp_identity, document, pre_rotation_handle) = dht
+        .create(&*key_custody, pre_rotation_custody.as_ref())
+        .await
+        .map_err(|e| NapiError::from(ScpNapiError::from(e)))?;
 
     // A callback custody identity stores its namespace, handles and document
     // before the create returns (spec §17.3, SCP-345 decision D1), so
@@ -7710,7 +7665,6 @@ async fn create_identity(
             custody_type: key_custody.custody_type_label().to_owned(),
             scp_identity: Some(scp_identity),
             custody: Some(key_custody),
-            document: Some(document),
             bi: Arc::clone(&bi_arc),
             verifying_key_hex,
             instance_id: bi.instance_id(),
@@ -7837,7 +7791,6 @@ fn callback_identity_error(
 fn create_identity(
     _bi_arc: Arc<NapiBridgeInstance>,
     selection: crate::custody::CustodySelection,
-    _with_agent_key: bool,
 ) -> std::future::Ready<napi::Result<crate::identity::NapiIdentity>> {
     std::future::ready(Err(NapiError::from(selection.refuse_create())))
 }
@@ -7873,17 +7826,6 @@ mod custody_request_tests {
             )
     }
 
-    fn create_with_agent_key_error(custody: &str) -> String {
-        let scp = Scp::new_in_memory_for_test();
-        crate::runtime()
-            .block_on(scp.run_identity_create_with_agent_key(custody.to_owned()))
-            .err()
-            .map_or_else(
-                || format!("{custody:?} created an identity"),
-                |e| e.to_string(),
-            )
-    }
-
     /// Resolves `encrypted_file` inputs under `home` without reading the
     /// process environment, so a test never races another on `HOME`.
     #[cfg(feature = "testing")]
@@ -7909,32 +7851,24 @@ mod custody_request_tests {
     }
 
     /// Row 2: `os_keystore` on a string entry point has no provider, so it is
-    /// `SCP-IDENT-1003` on both, and the message sends the caller to
+    /// `SCP-IDENT-1003`, and the message sends the caller to
     /// `identity_create_with_custody`.
     #[test]
     fn os_keystore_without_a_provider_rejects_with_ident_1003() {
-        for msg in [
-            create_error("os_keystore", None),
-            create_with_agent_key_error("os_keystore"),
-        ] {
-            assert!(msg.contains(codes::IDENT_1003), "{msg}");
-            assert!(msg.contains("identity_create_with_custody"), "{msg}");
-            assert!(msg.contains(ACCEPTED_CUSTODY), "{msg}");
-        }
+        let msg = create_error("os_keystore", None);
+        assert!(msg.contains(codes::IDENT_1003), "{msg}");
+        assert!(msg.contains("identity_create_with_custody"), "{msg}");
+        assert!(msg.contains(ACCEPTED_CUSTODY), "{msg}");
     }
 
-    /// Row 5: every string outside the vocabulary is `SCP-VALID-7005` on both
-    /// string entry points, the four retired names included.
+    /// Row 5: every string outside the vocabulary is `SCP-VALID-7005` on the
+    /// string entry point, the four retired names included.
     #[test]
     fn every_other_string_rejects_with_valid_7005() {
         for custody in ["platform", "software", "file", "callback", "keychain", ""] {
-            for msg in [
-                create_error(custody, None),
-                create_with_agent_key_error(custody),
-            ] {
-                assert!(msg.contains(codes::VALID_7005), "{custody:?}: {msg}");
-                assert!(msg.contains(ACCEPTED_CUSTODY), "{custody:?}: {msg}");
-            }
+            let msg = create_error(custody, None);
+            assert!(msg.contains(codes::VALID_7005), "{custody:?}: {msg}");
+            assert!(msg.contains(ACCEPTED_CUSTODY), "{custody:?}: {msg}");
         }
     }
 
@@ -7946,7 +7880,6 @@ mod custody_request_tests {
         for msg in [
             create_error("in_memory", None),
             create_error("in_memory", Some(vec![7u8; 32])),
-            create_with_agent_key_error("in_memory"),
         ] {
             assert!(msg.contains(codes::IDENT_1008), "{msg}");
             assert!(msg.contains(ACCEPTED_CUSTODY), "{msg}");
@@ -7955,7 +7888,7 @@ mod custody_request_tests {
 
     /// `identity_create` resolves `encrypted_file` from the process
     /// environment: with `SCP_KEY_PASSPHRASE` unset it is `SCP-VALID-7001`
-    /// naming the variable, on both string entry points, and no key file is
+    /// naming the variable, and no key file is
     /// opened.
     #[test]
     fn encrypted_file_without_a_passphrase_rejects_with_valid_7001() {
@@ -7964,13 +7897,9 @@ mod custody_request_tests {
             "unset SCP_KEY_PASSPHRASE to run this test: with it set, identity_create would \
              open the key file under the real HOME"
         );
-        for msg in [
-            create_error("encrypted_file", None),
-            create_with_agent_key_error("encrypted_file"),
-        ] {
-            assert!(msg.contains(codes::VALID_7001), "{msg}");
-            assert!(msg.contains("SCP_KEY_PASSPHRASE"), "{msg}");
-        }
+        let msg = create_error("encrypted_file", None);
+        assert!(msg.contains(codes::VALID_7001), "{msg}");
+        assert!(msg.contains("SCP_KEY_PASSPHRASE"), "{msg}");
     }
 
     /// A bad `HOME` for `encrypted_file` is `SCP-VALID-7001` naming `HOME`.
@@ -8002,7 +7931,7 @@ mod custody_request_tests {
         )
         .expect("encrypted_file selects the key file");
         let identity = crate::runtime()
-            .block_on(create_identity(Arc::clone(&scp.inner), selection, false))
+            .block_on(create_identity(Arc::clone(&scp.inner), selection))
             .expect("encrypted_file creates an identity");
 
         assert_eq!(identity.custody_type(), "encrypted_file");
@@ -8028,7 +7957,7 @@ mod custody_request_tests {
         )
         .expect("encrypted_file selects the key file");
         crate::runtime()
-            .block_on(create_identity(Arc::clone(&scp.inner), first, false))
+            .block_on(create_identity(Arc::clone(&scp.inner), first))
             .expect("the first identity seals the key file");
 
         let second = crate::custody::select_key_custody(
@@ -8038,16 +7967,15 @@ mod custody_request_tests {
             inputs_under(home.path(), "a-different-passphrase"),
         )
         .expect("resolution reads no file, so a wrong passphrase resolves");
-        let Err(err) =
-            crate::runtime().block_on(create_identity(Arc::clone(&scp.inner), second, false))
+        let Err(err) = crate::runtime().block_on(create_identity(Arc::clone(&scp.inner), second))
         else {
             panic!("a wrong passphrase must be refused");
         };
         assert!(err.to_string().contains(codes::IDENT_1008), "{err}");
     }
 
-    /// A testing build creates an `in_memory` identity on both string entry
-    /// points, and the handle reports `in_memory`.
+    /// A testing build creates an `in_memory` identity, seeded or not, and
+    /// the handle reports `in_memory`.
     #[cfg(feature = "testing")]
     #[test]
     fn in_memory_creates_an_identity_on_a_testing_build() {
@@ -8063,30 +7991,19 @@ mod custody_request_tests {
             ))
             .expect("a seeded in_memory creates an identity");
         assert_eq!(seeded.custody_type(), "in_memory");
-        let agent = crate::runtime()
-            .block_on(scp.run_identity_create_with_agent_key("in_memory".to_owned()))
-            .expect("in_memory creates an identity with an agent key");
-        assert_eq!(agent.custody_type(), "in_memory");
-        assert!(agent.has_agent_key());
     }
 
-    /// Calls the `identityCreate` export (or `identityCreateWithAgentKey`
-    /// when `with_agent_key`) with `"encrypted_file"` in a child process whose
+    /// Calls the `identityCreate` export with `"encrypted_file"` in a child process whose
     /// `HOME` is a fresh directory. With `SCP_KEY_PASSPHRASE` set, a shipped
     /// build refuses with `SCP-IDENT-1100` (`03-identity.md` §3.10.10);
     /// without it, with `SCP-VALID-7001`. Neither case leaves `$HOME/.scp`
     /// behind.
     #[cfg(not(feature = "testing"))]
-    fn run_encrypted_file_export_cases(test_name: &str, with_agent_key: bool) {
+    fn run_encrypted_file_export_cases(test_name: &str) {
         if let Some(case) = crate::test_env::child_case() {
             let scp = Scp::new_in_memory_for_test();
-            let result = if with_agent_key {
-                crate::runtime()
-                    .block_on(scp.run_identity_create_with_agent_key("encrypted_file".to_owned()))
-            } else {
-                crate::runtime()
-                    .block_on(scp.run_identity_create("encrypted_file".to_owned(), None))
-            };
+            let result = crate::runtime()
+                .block_on(scp.run_identity_create("encrypted_file".to_owned(), None));
             let want = match case.as_str() {
                 "with a passphrase" => codes::IDENT_1100,
                 "without a passphrase" => codes::VALID_7001,
@@ -8128,18 +8045,6 @@ mod custody_request_tests {
     fn encrypted_file_on_a_shipped_build_refuses_with_ident_1100_before_opening() {
         run_encrypted_file_export_cases(
             "encrypted_file_on_a_shipped_build_refuses_with_ident_1100_before_opening",
-            false,
-        );
-    }
-
-    /// The `identityCreateWithAgentKey` export refuses `encrypted_file` on a
-    /// shipped build with `SCP-IDENT-1100` before the key file opens.
-    #[cfg(not(feature = "testing"))]
-    #[test]
-    fn identity_create_with_agent_key_encrypted_file_refuses_with_ident_1100() {
-        run_encrypted_file_export_cases(
-            "identity_create_with_agent_key_encrypted_file_refuses_with_ident_1100",
-            true,
         );
     }
 }

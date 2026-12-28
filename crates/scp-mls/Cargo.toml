@@ -88,7 +88,6 @@ scp-protocol = { path = "../scp-protocol", features = ["testing"] }
 scp-event-log = { path = "../scp-event-log" }
 openmls_basic_credential = { workspace = true, features = ["test-utils"] }
 rand = { workspace = true }
-bs58 = { workspace = true }
 # Hex encoding of the golden `KeyPackage` fixture (`attested_key_package.rs` tests).
 hex = { workspace = true }
 serde = { workspace = true }

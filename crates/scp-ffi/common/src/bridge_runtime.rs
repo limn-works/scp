@@ -71,7 +71,7 @@ pub fn not_configured_key_resolver() -> scp_core::context::governance::KeyResolv
 ///
 /// The returned closure resolves the voter's DID document live (cache-backed)
 /// and extracts the Ed25519 verifying key for the *exact* signing key the
-/// caller claims (`#active` or `#agent`, via
+/// caller claims (`#active`, via
 /// [`IdentityBackedDidResolver::verifying_key_for`]). Governance vote signatures
 /// are therefore verified against the document-derived key rather than any
 /// key supplied by the caller (ADR-039 §3a).

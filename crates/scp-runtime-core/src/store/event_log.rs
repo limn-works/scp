@@ -165,6 +165,11 @@ struct MerkleEventLogHead {
     generation: u64,
     /// The number of entries in the live log.
     len: u64,
+    /// Whether a prune renumbered the live log: the replace that commits the
+    /// pruned log writes it in this `head` put, and an append keeps it
+    /// (spec section 17.3, "Merkle event log entries").
+    // Stub — see SCP-337
+    numbering: scp_event_log::LogNumbering,
 }
 
 /// Converts an entry count to `u64`, the type of every stored sequence.
@@ -715,7 +720,11 @@ impl<S: Storage> ProtocolRepository<S> {
                 });
             }
             return self
-                .replace_merkle_event_log_entries(context_id, entries)
+                .replace_merkle_event_log_entries(
+                    context_id,
+                    entries,
+                    scp_event_log::LogNumbering::Original,
+                )
                 .await;
         };
         if base_seq != head.len {
@@ -738,6 +747,7 @@ impl<S: Storage> ProtocolRepository<S> {
             &MerkleEventLogHead {
                 generation: head.generation,
                 len,
+                numbering: head.numbering,
             },
         )
         .await
@@ -764,6 +774,7 @@ impl<S: Storage> ProtocolRepository<S> {
         &self,
         context_id: &str,
         entries: &[scp_event_log::Event],
+        numbering: scp_event_log::LogNumbering,
     ) -> Result<(), StoreError> {
         let head_key = merkle_event_log_head_key(context_id)?;
         let old_generation = self
@@ -799,6 +810,7 @@ impl<S: Storage> ProtocolRepository<S> {
             &MerkleEventLogHead {
                 generation,
                 len: base_seq,
+                numbering,
             },
         )
         .await?;
@@ -844,6 +856,23 @@ impl<S: Storage> ProtocolRepository<S> {
         &self,
         context_id: &str,
     ) -> Result<Option<Vec<scp_event_log::Event>>, StoreError> {
+        Ok(self
+            .load_merkle_event_log(context_id)
+            .await?
+            .map(|stored| stored.entries))
+    }
+
+    /// Loads a context's `MerkleEventLogProvider` log with the numbering its
+    /// `head` records, under the rules of
+    /// [`Self::load_merkle_event_log_entries`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::load_merkle_event_log_entries`].
+    pub(crate) async fn load_merkle_event_log(
+        &self,
+        context_id: &str,
+    ) -> Result<Option<crate::context::providers::event_log::StoredEventLog>, StoreError> {
         let head_key = merkle_event_log_head_key(context_id)?;
         let Some(head) = self.load_value::<MerkleEventLogHead>(&head_key).await? else {
             return Ok(None);
@@ -914,7 +943,10 @@ impl<S: Storage> ProtocolRepository<S> {
         }
         self.delete_stale_event_log_generations(context_id, &stale_generations)
             .await;
-        Ok(Some(entries))
+        Ok(Some(crate::context::providers::event_log::StoredEventLog {
+            entries,
+            numbering: head.numbering,
+        }))
     }
 
     /// Deletes a context's `MerkleEventLogProvider` log.
@@ -1534,7 +1566,8 @@ mod tests {
                 .unwrap(),
             Some(MerkleEventLogHead {
                 generation: 0,
-                len: 1
+                len: 1,
+                numbering: scp_event_log::LogNumbering::Original,
             })
         );
     }
@@ -1583,7 +1616,11 @@ mod tests {
         let store = make_store();
         let mut expected = merkle_events(0, 2);
         store
-            .replace_merkle_event_log_entries("ctx-1", &expected)
+            .replace_merkle_event_log_entries(
+                "ctx-1",
+                &expected,
+                scp_event_log::LogNumbering::Original,
+            )
             .await
             .unwrap();
         let unit = merkle_events(2, 3);
@@ -1606,11 +1643,48 @@ mod tests {
         assert_eq!(log_bytes(&loaded), log_bytes(&expected));
     }
 
+    /// The numbering a replace records reaches the `head` in the commit put,
+    /// a load reads it back, an append keeps it, and the next replace sets
+    /// it again (spec section 17.3, "Merkle event log entries";
+    /// `07-trust-validation-and-capabilities.md` §7.3.1).
+    #[tokio::test]
+    async fn replace_records_the_numbering_and_an_append_keeps_it() {
+        use scp_event_log::LogNumbering;
+        let store = make_store();
+        store
+            .replace_merkle_event_log_entries(
+                "ctx-1",
+                &merkle_events(0, 2),
+                LogNumbering::RenumberedByPrune,
+            )
+            .await
+            .unwrap();
+        let loaded = store.load_merkle_event_log("ctx-1").await.unwrap().unwrap();
+        assert_eq!(loaded.numbering, LogNumbering::RenumberedByPrune);
+        store
+            .store_merkle_event_log_unit("ctx-1", 2, &merkle_events(2, 1))
+            .await
+            .unwrap();
+        let appended = store.load_merkle_event_log("ctx-1").await.unwrap().unwrap();
+        assert_eq!(appended.numbering, LogNumbering::RenumberedByPrune);
+        assert_eq!(appended.entries.len(), 3);
+        store
+            .replace_merkle_event_log_entries("ctx-1", &merkle_events(0, 1), LogNumbering::Original)
+            .await
+            .unwrap();
+        let replaced = store.load_merkle_event_log("ctx-1").await.unwrap().unwrap();
+        assert_eq!(replaced.numbering, LogNumbering::Original);
+    }
+
     #[tokio::test]
     async fn replace_spans_several_units_and_drops_the_old_generation() {
         let store = make_store();
         store
-            .replace_merkle_event_log_entries("ctx-1", &merkle_events(0, 5))
+            .replace_merkle_event_log_entries(
+                "ctx-1",
+                &merkle_events(0, 5),
+                scp_event_log::LogNumbering::Original,
+            )
             .await
             .unwrap();
         let big = merkle_events(
@@ -1618,7 +1692,7 @@ mod tests {
             u64::try_from(2 * MERKLE_EVENT_LOG_REPLACE_UNIT_ENTRIES + 3).unwrap(),
         );
         store
-            .replace_merkle_event_log_entries("ctx-1", &big)
+            .replace_merkle_event_log_entries("ctx-1", &big, scp_event_log::LogNumbering::Original)
             .await
             .unwrap();
 
@@ -1660,7 +1734,11 @@ mod tests {
     async fn delete_merkle_event_log_entries() {
         let store = make_store();
         store
-            .replace_merkle_event_log_entries("ctx-del", &merkle_events(0, 3))
+            .replace_merkle_event_log_entries(
+                "ctx-del",
+                &merkle_events(0, 3),
+                scp_event_log::LogNumbering::Original,
+            )
             .await
             .unwrap();
         store
@@ -1691,7 +1769,11 @@ mod tests {
     async fn delete_with_failed_generation_delete_still_removes_the_log() {
         let (store, faulty) = make_faulty_store();
         store
-            .replace_merkle_event_log_entries("ctx-del", &merkle_events(0, 3))
+            .replace_merkle_event_log_entries(
+                "ctx-del",
+                &merkle_events(0, 3),
+                scp_event_log::LogNumbering::Original,
+            )
             .await
             .unwrap();
         faulty.fail_delete_prefix_calls("context/ctx-del/merkle_event_log/");
@@ -1709,7 +1791,11 @@ mod tests {
         );
         let new = merkle_events(0, 1);
         store
-            .replace_merkle_event_log_entries("ctx-del", &new)
+            .replace_merkle_event_log_entries(
+                "ctx-del",
+                &new,
+                scp_event_log::LogNumbering::Original,
+            )
             .await
             .unwrap();
         let loaded = store
@@ -1734,11 +1820,21 @@ mod tests {
         for n in 1..=5 {
             let (store, faulty) = make_faulty_store();
             store
-                .replace_merkle_event_log_entries("ctx-1", &old)
+                .replace_merkle_event_log_entries(
+                    "ctx-1",
+                    &old,
+                    scp_event_log::LogNumbering::Original,
+                )
                 .await
                 .unwrap();
             faulty.fail_nth_store(n);
-            let result = store.replace_merkle_event_log_entries("ctx-1", &new).await;
+            let result = store
+                .replace_merkle_event_log_entries(
+                    "ctx-1",
+                    &new,
+                    scp_event_log::LogNumbering::Original,
+                )
+                .await;
             faulty.clear_fail();
             let loaded = store
                 .load_merkle_event_log_entries("ctx-1")
@@ -1773,12 +1869,12 @@ mod tests {
         let old = merkle_events(100, 4);
         let new = merkle_events(0, 2);
         store
-            .replace_merkle_event_log_entries("ctx-1", &old)
+            .replace_merkle_event_log_entries("ctx-1", &old, scp_event_log::LogNumbering::Original)
             .await
             .unwrap();
         faulty.fail_delete_prefix_calls("context/ctx-1/merkle_event_log/g00000000000000000000/");
         store
-            .replace_merkle_event_log_entries("ctx-1", &new)
+            .replace_merkle_event_log_entries("ctx-1", &new, scp_event_log::LogNumbering::Original)
             .await
             .unwrap();
         let loaded = store
@@ -1817,7 +1913,11 @@ mod tests {
         for n in 1..=u64::try_from(unit.len()).unwrap() {
             let (store, faulty) = make_faulty_store();
             store
-                .replace_merkle_event_log_entries("ctx-1", &base)
+                .replace_merkle_event_log_entries(
+                    "ctx-1",
+                    &base,
+                    scp_event_log::LogNumbering::Original,
+                )
                 .await
                 .unwrap();
             faulty.fail_nth_store(n);
@@ -1843,7 +1943,7 @@ mod tests {
         // N = 1 always fails the unit's put.
         let (store, faulty) = make_faulty_store();
         store
-            .replace_merkle_event_log_entries("ctx-1", &base)
+            .replace_merkle_event_log_entries("ctx-1", &base, scp_event_log::LogNumbering::Original)
             .await
             .unwrap();
         faulty.fail_nth_store(1);
@@ -1884,6 +1984,7 @@ mod tests {
         let head = MerkleEventLogHead {
             generation: 0,
             len: 6,
+            numbering: scp_event_log::LogNumbering::Original,
         };
         write_raw_log(&store, head, &[(0, 0, 2), (0, 5, 1)]).await;
         let err = store
@@ -1908,6 +2009,7 @@ mod tests {
         let head = MerkleEventLogHead {
             generation: 0,
             len: 4,
+            numbering: scp_event_log::LogNumbering::Original,
         };
         write_raw_log(&store, head, &[(0, 0, 3), (0, 1, 1)]).await;
         let err = store
@@ -1933,7 +2035,7 @@ mod tests {
         let store = make_store();
         let base = merkle_events(0, 3);
         store
-            .replace_merkle_event_log_entries("ctx-1", &base)
+            .replace_merkle_event_log_entries("ctx-1", &base, scp_event_log::LogNumbering::Original)
             .await
             .unwrap();
         for base_seq in [1, 5] {
@@ -1977,7 +2079,11 @@ mod tests {
             u64::try_from(MERKLE_EVENT_LOG_REPLACE_UNIT_ENTRIES + 4).unwrap(),
         );
         store
-            .replace_merkle_event_log_entries("ctx-1", &entries)
+            .replace_merkle_event_log_entries(
+                "ctx-1",
+                &entries,
+                scp_event_log::LogNumbering::Original,
+            )
             .await
             .unwrap();
         store
@@ -2010,7 +2116,7 @@ mod tests {
         let store = make_store();
         let base = merkle_events(0, 2);
         store
-            .replace_merkle_event_log_entries("ctx-1", &base)
+            .replace_merkle_event_log_entries("ctx-1", &base, scp_event_log::LogNumbering::Original)
             .await
             .unwrap();
         let orphan = merkle_event_log_unit_key("ctx-1", 0, 2).unwrap();
@@ -2054,6 +2160,7 @@ mod tests {
         let head = MerkleEventLogHead {
             generation: 5,
             len: 1,
+            numbering: scp_event_log::LogNumbering::Original,
         };
         write_raw_log(&store, head, &[(4, 0, 2), (5, 0, 1), (6, 0, 3)]).await;
         let loaded = store
@@ -2098,7 +2205,11 @@ mod tests {
         );
         let entries = merkle_events(0, 2);
         store
-            .replace_merkle_event_log_entries("ctx-1", &entries)
+            .replace_merkle_event_log_entries(
+                "ctx-1",
+                &entries,
+                scp_event_log::LogNumbering::Original,
+            )
             .await
             .unwrap();
         let generation_dir = dir
@@ -2119,7 +2230,11 @@ mod tests {
     async fn non_canonical_unit_key_is_a_typed_error() {
         let store = make_store();
         store
-            .replace_merkle_event_log_entries("ctx-1", &merkle_events(0, 1))
+            .replace_merkle_event_log_entries(
+                "ctx-1",
+                &merkle_events(0, 1),
+                scp_event_log::LogNumbering::Original,
+            )
             .await
             .unwrap();
         store

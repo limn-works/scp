@@ -275,10 +275,8 @@ mod tests {
     async fn resolve_asks_for_the_active_role_only() {
         let active = SigningKey::from_bytes(&[0x41; 32]);
         let active_vk = active.verifying_key();
-        let agent_vk = SigningKey::from_bytes(&[0x42; 32]).verifying_key();
         let resolver: KeyResolver = Arc::new(move |_did: &DID, kid| match kid {
             SigningKeyId::Active => Some(active_vk),
-            SigningKeyId::Agent => Some(agent_vk),
         });
         let signer = KeyPackageAttestationSigner::resolve(
             owner(),

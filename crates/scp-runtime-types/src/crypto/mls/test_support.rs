@@ -64,59 +64,24 @@ impl<B: MlsBackend + ?Sized> MintAttestedForTest for B {
     }
 }
 
-/// Test-only reach into [`test_agent_key`] for tests outside this crate.
-/// Compiled only under `testing`, so no production or bridge build
-/// reaches it (ADR-070 §4).
-#[cfg(any(test, feature = "testing"))]
-#[must_use]
-pub fn test_agent_key_for_test(active: &SigningKey) -> SigningKey {
-    test_agent_key(active)
-}
-
-/// The `#agent` key the test resolvers name for an identity whose `#active` key is `active`.
-///
-/// It is a fixed key derived from `active` and distinct from it, so a test can
-/// sign with the `#agent` key of any fixture identity.
-#[must_use]
-pub(crate) fn test_agent_key(active: &SigningKey) -> SigningKey {
-    let mut seed = active.to_bytes();
-    for byte in &mut seed {
-        *byte ^= 0x5A;
-    }
-    SigningKey::from_bytes(&seed)
-}
-
 /// The resolver every runtime test uses.
 ///
-/// Each `(did, active)` pair resolves at `#active` to `active`'s key and at
-/// `#agent` to [`test_agent_key`]'s, and every other DID to nothing. Returning
-/// different keys per role is what lets a test catch a verifier or signer that
-/// asks for the wrong role.
+/// Each `(did, active)` pair resolves at `#active` to `active`'s key, and every
+/// other DID to nothing.
 #[must_use]
 pub fn role_resolver(
     identities: &[(scp_did::DID, SigningKey)],
 ) -> scp_protocol::context::governance::KeyResolver {
-    let table: Vec<(
-        scp_did::DID,
-        ed25519_dalek::VerifyingKey,
-        ed25519_dalek::VerifyingKey,
-    )> = identities
+    let table: Vec<(scp_did::DID, ed25519_dalek::VerifyingKey)> = identities
         .iter()
-        .map(|(did, active)| {
-            (
-                did.clone(),
-                active.verifying_key(),
-                test_agent_key(active).verifying_key(),
-            )
-        })
+        .map(|(did, active)| (did.clone(), active.verifying_key()))
         .collect();
     std::sync::Arc::new(move |did: &scp_did::DID, kid: scp_did::SigningKeyId| {
         table
             .iter()
-            .find(|(d, _, _)| d == did)
-            .map(|(_, active, agent)| match kid {
+            .find(|(d, _)| d == did)
+            .map(|(_, active)| match kid {
                 scp_did::SigningKeyId::Active => *active,
-                scp_did::SigningKeyId::Agent => *agent,
             })
     })
 }

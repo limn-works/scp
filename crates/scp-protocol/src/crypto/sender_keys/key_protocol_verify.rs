@@ -24,7 +24,6 @@ use super::{SenderKey, SenderKeyError};
 use crate::crypto::hpke;
 use crate::crypto::hpke::p256::P256Point;
 use crate::serde_util::{serde_hpke_sealed_48, serde_signature_64};
-use crate::trust::category_a::CategoryARejection;
 use scp_did::SigningKeyId;
 
 // ---------------------------------------------------------------------------
@@ -122,9 +121,8 @@ pub struct SenderKeyEpochAdvance {
     pub sender_did: String,
     /// The new epoch number for this sender's key.
     pub epoch: u64,
-    /// Identifies which DID verification method (`#active` or `#agent`)
-    /// produced the signature. Defaults to `Active` for backward
-    /// compatibility with epoch advances created before ADR-039.
+    /// Identifies which DID verification method (`#active`) produced the
+    /// signature. Defaults to `Active`.
     #[serde(default)]
     pub signer_key_ref: SigningKeyId,
     /// Ed25519 signature over the epoch advance payload.
@@ -213,15 +211,14 @@ pub struct BlockNotification {
     pub blocker: String,
     /// The DID of the member being blocked.
     pub blocked: String,
-    /// Identifies which DID verification method (`#active` or `#agent`)
-    /// produced the signature. Verifiers resolve the correct public key
-    /// from the blocker's DID document using this field (ADR-039).
+    /// Identifies which DID verification method (`#active`) produced the
+    /// signature. Verifiers resolve the correct public key from the
+    /// blocker's DID document using this field.
     #[serde(default)]
     pub signing_key_id: SigningKeyId,
     /// Unix timestamp in milliseconds when the block was issued.
     pub timestamp: u64,
-    /// Ed25519 signature from the blocker's Active Signing Key or Agent
-    /// Signing Key.
+    /// Ed25519 signature from the blocker's Active Signing Key.
     #[serde(with = "serde_signature_64")]
     pub signature: [u8; 64],
 }
@@ -367,7 +364,6 @@ pub struct RotateForBlockParams<'a> {
 /// **Key resolution:** Callers must inspect `advance.signer_key_ref` to
 /// determine which verification method public key to pass as
 /// `sender_public_key`. For [`SigningKeyId::Active`], use the `#active`
-/// verification method. For [`SigningKeyId::Agent`], use the `#agent`
 /// verification method from the sender's DID document.
 ///
 /// # Errors
@@ -387,47 +383,6 @@ pub fn verify_epoch_advance(
         advance.signer_key_ref,
     )?;
     verify_ed25519_signature(sender_public_key, &hash, &advance.signature)
-}
-
-// ---------------------------------------------------------------------------
-// Category A enforcement for sender key operations (ADR-039, SCP-AB-020)
-// ---------------------------------------------------------------------------
-
-/// Enforces Category A restrictions on a sender key operation.
-///
-/// Call this when a sender key protocol message (epoch advance, block
-/// notification, etc.) is associated with a DID-modifying action. If the
-/// `signer_key_ref` is [`SigningKeyId::Agent`] and the `action_resource`
-/// is a Category A resource, returns `Err` with the violation details.
-///
-/// Sender key rotation itself is Category B (operational), so this function
-/// should only be called when the caller knows the sender key operation is
-/// part of a larger DID-modification flow.
-///
-/// # Errors
-///
-/// Returns [`CategoryARejection`] if an agent key attempted a DID document
-/// modification via the sender key protocol.
-pub fn enforce_sender_key_category_a(
-    signer_key_ref: SigningKeyId,
-    sender_did: &str,
-    action_resource: &str,
-) -> Result<(), CategoryARejection> {
-    use crate::trust::category_a::{classify_action, enforce_category_a};
-
-    enforce_category_a(
-        signer_key_ref,
-        classify_action(action_resource),
-        sender_did,
-        &format!("sender key operation: {action_resource}"),
-    )
-}
-
-impl From<CategoryARejection> for SenderKeyError {
-    /// Keeps the rejection message.
-    fn from(rejection: CategoryARejection) -> Self {
-        Self::CategoryAViolation(rejection.to_string())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1760,97 +1715,6 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // Category A enforcement tests (ADR-039, SCP-AB-020)
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn enforce_rejects_agent_key_category_a_did_document() {
-        let result =
-            enforce_sender_key_category_a(SigningKeyId::Agent, "did:dht:alice", "did_document");
-        let rejection = result.expect_err("agent key should be rejected for did_document");
-        assert!(matches!(
-            SenderKeyError::from(rejection),
-            SenderKeyError::CategoryAViolation(_)
-        ));
-    }
-
-    /// The rejection names the sender, key and action.
-    #[test]
-    fn enforce_rejection_names_the_sender_key_and_action() {
-        let rejection =
-            enforce_sender_key_category_a(SigningKeyId::Agent, "did:dht:alice", "did_document")
-                .expect_err("agent key should be rejected for did_document");
-        assert_eq!(
-            rejection,
-            CategoryARejection {
-                violator_did: "did:dht:alice".to_owned(),
-                signing_key_id: SigningKeyId::Agent,
-                action: "sender key operation: did_document".to_owned(),
-            }
-        );
-    }
-
-    #[test]
-    fn enforce_rejects_agent_key_category_a_verification_method() {
-        let result = enforce_sender_key_category_a(
-            SigningKeyId::Agent,
-            "did:dht:alice",
-            "verification_method",
-        );
-        assert!(
-            result.is_err(),
-            "agent key should be rejected for verification_method"
-        );
-    }
-
-    #[test]
-    fn enforce_accepts_agent_key_category_b_messages() {
-        let result =
-            enforce_sender_key_category_a(SigningKeyId::Agent, "did:dht:alice", "messages");
-        assert!(result.is_ok(), "agent key should be accepted for messages");
-    }
-
-    #[test]
-    fn enforce_accepts_active_key_category_a() {
-        let result =
-            enforce_sender_key_category_a(SigningKeyId::Active, "did:dht:alice", "did_document");
-        assert!(
-            result.is_ok(),
-            "active key should be accepted for did_document"
-        );
-    }
-
-    #[test]
-    fn enforce_accepts_active_key_category_b() {
-        let result =
-            enforce_sender_key_category_a(SigningKeyId::Active, "did:dht:alice", "messages");
-        assert!(result.is_ok(), "active key should be accepted for messages");
-    }
-
-    #[test]
-    fn enforce_rejects_agent_key_all_category_a_resources() {
-        let category_a_resources = [
-            "did_document",
-            "verification_method",
-            "identity",
-            "pre_rotation",
-            "service",
-            "relay_config",
-            "did_migration",
-            "key_management",
-        ];
-
-        for resource in &category_a_resources {
-            let result =
-                enforce_sender_key_category_a(SigningKeyId::Agent, "did:dht:alice", resource);
-            assert!(
-                result.is_err(),
-                "agent key should be rejected for Category A resource: {resource}"
-            );
-        }
-    }
-
-    // -------------------------------------------------------------------
     // Deserialization size-limit tests (#347)
     // -------------------------------------------------------------------
 
@@ -1977,20 +1841,6 @@ mod tests {
         assert_eq!(deserialized.sender_did, advance.sender_did);
         assert_eq!(deserialized.epoch, advance.epoch);
         assert_eq!(deserialized.signer_key_ref, advance.signer_key_ref);
-        assert_eq!(deserialized.signature, advance.signature);
-    }
-
-    #[test]
-    fn sender_key_epoch_advance_agent_key_roundtrip() {
-        let advance = SenderKeyEpochAdvance {
-            sender_did: "did:dht:bob".to_owned(),
-            epoch: 1,
-            signer_key_ref: SigningKeyId::Agent,
-            signature: [0xCD; 64],
-        };
-        let bytes = rmp_serde::to_vec_named(&advance).unwrap();
-        let deserialized: SenderKeyEpochAdvance = rmp_serde::from_slice(&bytes).unwrap();
-        assert_eq!(deserialized.signer_key_ref, SigningKeyId::Agent);
         assert_eq!(deserialized.signature, advance.signature);
     }
 

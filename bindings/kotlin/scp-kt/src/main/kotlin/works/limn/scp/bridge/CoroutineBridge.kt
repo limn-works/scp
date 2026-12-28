@@ -1095,18 +1095,20 @@ interface InfraBindings {
     /**
      * Verifies a claim against the context event log using a Merkle proof.
      *
-     * Generates and verifies an inclusion or absence proof for the given
-     * claim against the event log's Merkle tree.
+     * Generates an inclusion or absence proof from the event log at the
+     * claim's `tree_size` and verifies it against the claim's `root`, a head
+     * the caller trusts (spec 07 §7.3.1; ADR-011 criteria 3 to 5).
      *
      * @param contextHandle Opaque handle from context create or join.
-     * @param claimJson JSON-encoded claim with `type` (`"inclusion"` or
-     *   `"absence"`), `leaf_index` (for inclusion proofs), or
-     *   `event_hash` (hex-encoded, for absence proofs).
-     * @return `true` if the Merkle proof is valid.
-     * @throws BridgeException with `SCP-VALID-7022` if the claim JSON is
-     *   invalid or names a leaf index past the end of the log, with
-     *   `SCP-CTX-2150` if an absence claim names a hash the log holds, or
-     *   with `SCP-CTX-2151` if the log is empty.
+     * @param claimJson JSON-encoded claim, every field required:
+     *   `{"type":"inclusion","leaf_index":u64,"tree_size":u64,"root":hex}` or
+     *   `{"type":"absence","event":hex of rmp_serde(Event),"tree_size":u64,"root":hex}`.
+     * @return `true` if the proof verifies against the claim's root.
+     * @throws BridgeException with `SCP-VALID-7022` if a field is missing or
+     *   malformed, `tree_size` exceeds the log, `leaf_index` is `tree_size`
+     *   or more, or the event bytes are not canonical; with `SCP-CTX-2150` if
+     *   an absence claim names an event the log holds at its `sequence`; or
+     *   with `SCP-CTX-2151` if an inclusion claim meets an empty log.
      */
     fun eventLogVerify(
         contextHandle: Long,

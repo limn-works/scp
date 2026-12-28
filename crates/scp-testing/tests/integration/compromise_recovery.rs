@@ -14,8 +14,7 @@ use async_trait::async_trait;
 use scp_core::identity::recovery::{
     CompromiseRecoveryOrchestrator, CompromiseTier, ContactNotification, ContextRecoveryState,
     KeyRotationOutcome, PskRotationParams, RecoveryBackend, RecoveryError, RecoveryResult,
-    RecoveryStepError, active_key_rotation_outcome, agent_key_rotation_outcome,
-    identity_key_rotation_outcome,
+    RecoveryStepError, active_key_rotation_outcome, identity_key_rotation_outcome,
 };
 use scp_did::DID;
 use scp_protocol::crypto::hpke::p256::P256Point;
@@ -113,46 +112,6 @@ impl RecoveryBackend for MockBackend {
 }
 
 // ---------------------------------------------------------------------------
-// 1. compromise_tier_agent — Agent tier rotates agent key only, DID unchanged
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn compromise_tier_agent() {
-    let alice = did("did:dht:alice");
-    let orch = CompromiseRecoveryOrchestrator::new(
-        alice.clone(),
-        vec!["ctx-a".to_owned(), "ctx-b".to_owned()],
-    );
-    let kr = agent_key_rotation_outcome(&alice, 1000);
-    let backend = MockBackend::new();
-
-    // Agent tier: DID unchanged, only #agent scope rotated.
-    assert_eq!(kr.tier, CompromiseTier::Agent);
-    assert_eq!(kr.did_after, alice);
-    assert!(!kr.did_changed);
-    assert_eq!(kr.rotated_key_scopes, vec!["#agent"]);
-
-    let result = orch
-        .execute_recovery(
-            CompromiseTier::Agent,
-            Some(&kr),
-            &HashSet::new(),
-            None,
-            &backend,
-            &scp_clock::SystemClock,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(result.tier, CompromiseTier::Agent);
-    assert!(result.new_did.is_none());
-    assert_eq!(result.completed_contexts.len(), 2);
-    assert!(result.failed_contexts.is_empty());
-    // Agent tier: PSK unaffected → private_state_reencrypted is true.
-    assert!(result.private_state_reencrypted);
-}
-
-// ---------------------------------------------------------------------------
 // 2. compromise_tier_active_signing — ActiveSigning rotates active key
 // ---------------------------------------------------------------------------
 
@@ -212,11 +171,11 @@ async fn compromise_tier_identity_key() {
     };
     let backend = MockBackend::new();
 
-    // IdentityKey tier: DID changes, both #active and #agent scopes rotated.
+    // IdentityKey tier: DID changes, the #active scope rotated.
     assert_eq!(kr.tier, CompromiseTier::IdentityKey);
     assert_eq!(kr.did_after, alice_new);
     assert!(kr.did_changed);
-    assert_eq!(kr.rotated_key_scopes, vec!["#active", "#agent"]);
+    assert_eq!(kr.rotated_key_scopes, vec!["#active"]);
 
     let result = orch
         .execute_recovery(
@@ -245,14 +204,6 @@ async fn compromise_tier_identity_key() {
 async fn key_rotation_outcome_fields() {
     let d = did("did:dht:z6MkTest");
 
-    // Agent outcome.
-    let agent = agent_key_rotation_outcome(&d, 100);
-    assert_eq!(agent.tier, CompromiseTier::Agent);
-    assert_eq!(agent.did_after, d);
-    assert!(!agent.did_changed);
-    assert_eq!(agent.rotated_key_scopes, vec!["#agent"]);
-    assert_eq!(agent.rotated_at, 100);
-
     // Active outcome.
     let active = active_key_rotation_outcome(&d, 200);
     assert_eq!(active.tier, CompromiseTier::ActiveSigning);
@@ -267,7 +218,7 @@ async fn key_rotation_outcome_fields() {
     assert_eq!(identity.tier, CompromiseTier::IdentityKey);
     assert_eq!(identity.did_after, new_d);
     assert!(identity.did_changed);
-    assert_eq!(identity.rotated_key_scopes, vec!["#active", "#agent"]);
+    assert_eq!(identity.rotated_key_scopes, vec!["#active"]);
     assert_eq!(identity.rotated_at, 300);
 }
 
@@ -278,19 +229,6 @@ async fn key_rotation_outcome_fields() {
 #[tokio::test]
 async fn contact_notification_construction() {
     let alice = did("did:dht:alice");
-
-    // Agent compromise: no DID change, KCV re-verification still required
-    // (the agent key is part of the trust chain).
-    let notif_agent = ContactNotification {
-        did: alice.clone(),
-        new_did: None,
-        tier: CompromiseTier::Agent,
-        timestamp: 1_700_000_000_000,
-        kcv_reverification_required: true,
-    };
-    assert!(notif_agent.new_did.is_none());
-    assert!(notif_agent.kcv_reverification_required);
-    assert_eq!(notif_agent.tier, CompromiseTier::Agent);
 
     // ActiveSigning compromise: no DID change, KCV re-verification required.
     let notif_active = ContactNotification {
@@ -431,7 +369,7 @@ async fn recovery_result_completed_vs_failed() {
         ],
     );
 
-    let kr = agent_key_rotation_outcome(&alice, 5000);
+    let kr = active_key_rotation_outcome(&alice, 5000);
     let backend = MockBackend {
         // ctx-fail: MLS update fails fatally (not a rejoin case).
         mls_update_error: Some((
@@ -446,7 +384,7 @@ async fn recovery_result_completed_vs_failed() {
 
     let result = orch
         .execute_recovery(
-            CompromiseTier::Agent,
+            CompromiseTier::ActiveSigning,
             Some(&kr),
             &HashSet::new(),
             None,
@@ -479,7 +417,7 @@ async fn recovery_result_with_rejoin_context() {
         vec!["ctx-ok".to_owned(), "ctx-rejoin".to_owned()],
     );
 
-    let kr = agent_key_rotation_outcome(&alice, 6000);
+    let kr = active_key_rotation_outcome(&alice, 6000);
     let backend = MockBackend {
         // ctx-rejoin triggers the Tier 3 rejoin path.
         mls_update_error: Some((
@@ -494,7 +432,7 @@ async fn recovery_result_with_rejoin_context() {
 
     let result = orch
         .execute_recovery(
-            CompromiseTier::Agent,
+            CompromiseTier::ActiveSigning,
             Some(&kr),
             &HashSet::new(),
             None,
@@ -590,10 +528,6 @@ async fn recovery_error_variants() {
     assert!(e1.to_string().contains("key rotation failed"));
     assert!(e1.to_string().contains("HSM unreachable"));
 
-    // AgentKeyNotFound.
-    let e2 = RecoveryError::AgentKeyNotFound;
-    assert!(e2.to_string().contains("agent key not found"));
-
     // PreRotationKeyNotAvailable.
     let e3 = RecoveryError::PreRotationKeyNotAvailable;
     assert!(e3.to_string().contains("pre-rotation key"));
@@ -645,7 +579,7 @@ async fn orchestrator_accessors() {
 async fn recovery_with_contact_notification_failure() {
     let alice = did("did:dht:alice");
     let orch = CompromiseRecoveryOrchestrator::new(alice.clone(), vec!["ctx-1".to_owned()]);
-    let kr = agent_key_rotation_outcome(&alice, 8000);
+    let kr = active_key_rotation_outcome(&alice, 8000);
     let contacts = HashSet::from([did("did:dht:bob")]);
 
     let backend = MockBackend {
@@ -655,7 +589,7 @@ async fn recovery_with_contact_notification_failure() {
 
     let result = orch
         .execute_recovery(
-            CompromiseTier::Agent,
+            CompromiseTier::ActiveSigning,
             Some(&kr),
             &contacts,
             None,
@@ -757,12 +691,12 @@ async fn recovery_result_serialization() {
 async fn recovery_with_no_contexts() {
     let alice = did("did:dht:alice");
     let orch = CompromiseRecoveryOrchestrator::new(alice.clone(), vec![]);
-    let kr = agent_key_rotation_outcome(&alice, 10_000);
+    let kr = active_key_rotation_outcome(&alice, 10_000);
     let backend = MockBackend::new();
 
     let result = orch
         .execute_recovery(
-            CompromiseTier::Agent,
+            CompromiseTier::ActiveSigning,
             Some(&kr),
             &HashSet::new(),
             None,
