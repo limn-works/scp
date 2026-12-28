@@ -383,12 +383,26 @@ async fn event_log_summary_without_a_provider_is_not_initialized() {
     );
 }
 
-/// A supervisor with no key resolver refuses the attestation check that
-/// `invite_member` runs before it seals (`09-security-model.md` §9.7.1, the
-/// adder) with `NotInitialized`, and constructs no resolver of its own.
+/// A supervisor that holds a crypto provider and a clock but no key resolver
+/// refuses the attestation check that `invite_member` runs before it seals
+/// (`09-security-model.md` §9.7.1, the adder) with `NotInitialized`, and
+/// constructs no resolver of its own. With crypto and clock present, only the
+/// missing resolver can produce the refusal, and the garbage `KeyPackage`
+/// would otherwise fail as `InvalidKeyPackage`.
 #[tokio::test]
 async fn verify_key_package_attestation_without_a_key_resolver_is_not_initialized() {
     let s = test_supervisor();
+    let clock: Arc<dyn scp_clock::Clock> = Arc::new(scp_clock::SystemClock);
+    s.install_crypto_and_clock_for_test(
+        Arc::new(
+            scp_runtime_core::crypto::mls::provider::NodeMlsFactory::new(
+                "did:dht:z6MkSupervisor".to_owned(),
+                Arc::clone(&clock),
+            ),
+        ),
+        clock,
+    );
+    assert!(s.crypto_ref_for_test().is_some() && s.clock_ref_for_test().is_some());
     let refused = s
         .verify_key_package_attestation(&DID::from("did:dht:z6MkInvitee"), b"not a key package")
         .await;
