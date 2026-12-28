@@ -445,7 +445,8 @@ def record_cargo(arguments: list[str]) -> int:
         arguments = [*arguments[: verb + 1], "--message-format=json-render-diagnostics", *arguments[verb + 1 :]]
     with (
         subprocess.Popen([cargo, *arguments], stdout=subprocess.PIPE) as built,
-        Path(os.environ["SNAPSHOT_MESSAGES"]).open("ab") as log,
+        # Unbuffered, because a script can run two cargos at once, and each line is then one append.
+        Path(os.environ["SNAPSHOT_MESSAGES"]).open("ab", buffering=0) as log,
     ):
         assert built.stdout is not None
         for line in built.stdout:
