@@ -319,6 +319,9 @@ class Locate(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = pathlib.Path(scratch.name)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.enterContext(unittest.mock.patch.dict(os.environ, {"RUNNER_TEMP": temporary.name}))
         subprocess.run(["git", "init", "-q", self.root], check=True)
         self.commit("crates/a/src/lib.rs")
         self.commit("crates/a/src/lib.rs", ".docs/specs/a.md")
@@ -364,6 +367,36 @@ class Locate(unittest.TestCase):
         answer = run_script(server, self.root, "locate")
         self.assertEqual((answer.returncode, json.loads(answer.stdout)), (0, EMPTY_MAP))
         self.assertIn("::warning::", answer.stderr)
+
+    def test_a_background_lookup_hands_over_the_same_map(self):
+        server = GitHub(None)
+        outputs = pathlib.Path(os.environ["RUNNER_TEMP"], "outputs")
+        with unittest.mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(outputs)}):
+            for ends in ("answered", "with the server gone", "after a change to prose"):
+                with self.subTest(ends):
+                    outputs.unlink(missing_ok=True)
+                    if ends == "with the server gone":
+                        server.shutdown()
+                        server.server_close()
+                    elif ends == "after a change to prose":
+                        self.commit("AGENTS.md")
+                    want = run_script(server, self.root, "locate")
+                    run_script(server, self.root, "locate", "--background")
+                    finished = run_script(server, self.root, "finish-locate")
+                    self.assertEqual(finished.returncode, 0, finished.stderr)
+                    found = outputs.read_text().partition("\n")[0].removeprefix("found=")
+                    self.assertEqual(json.loads(found), json.loads(want.stdout))
+                    self.assertEqual("::warning::" in finished.stdout, "::warning::" in want.stderr)
+
+    def test_a_lookup_that_never_ends_hands_over_nothing(self):
+        temporary = pathlib.Path(os.environ["RUNNER_TEMP"])
+        sleeper = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        (temporary / "ci-crate-snapshot-locate.pid").write_text(str(sleeper.pid))
+        (temporary / "ci-crate-snapshot-locate.log").write_text("{}\n")
+        with unittest.mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(temporary / "outputs")}):
+            run_script(GitHub(None), self.root, "finish-locate", "--limit", "0.2")
+        self.assertEqual((temporary / "outputs").read_text(), "found=\n")
+        self.assertEqual(sleeper.wait(timeout=10), -signal.SIGKILL)
 
     def test_a_run_that_cannot_be_read_costs_only_its_own_legs(self):
         server = GitHub(None)
@@ -1131,8 +1164,8 @@ class Workflows(unittest.TestCase):
                 if step.get("uses") == snapshot.ACTION:
                     with self.subTest(job=job_id):
                         self.assertEqual(job["permissions"].get("actions"), "read")
-                        self.assertIn("crate-snapshots", job["needs"])
-                        self.assertEqual(step["with"]["artifacts"], "${{ needs.crate-snapshots.outputs.found }}")
+                        self.assertIn("changes", job["needs"])
+                        self.assertEqual(step["with"]["artifacts"], "${{ needs.changes.outputs.found }}")
 
 
 if __name__ == "__main__":

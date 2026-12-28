@@ -11,7 +11,7 @@ four cores took 93 s that way and 21 s with the other crates' libraries already 
            That workflow runs on merge queue commits, each of which becomes `main` by merging.
            ./.github/actions/crate-snapshot-save runs it at the end of a pull request's own
            leg, so that the next push and the merge queue start from what that leg compiled.
-  locate   ci.yml's crate-snapshots job runs it once per run. It prints each leg's newest archive
+  locate   ci.yml's `changes` job runs it once per run. It prints each leg's newest archive
            from crate-snapshot.yml on `main`, and from ci.yml on the pull request being tested,
            as JSON: its artifact id and, for one of `main`, its storage URL and digest.
   restore  ./.github/actions/crate-snapshot runs it. It unpacks the leg's archive into the
@@ -123,7 +123,7 @@ LINK_SECONDS = 240
 # GitHub signs a URL for ten minutes. One that claims much longer was not signed by GitHub.
 LONGEST_LINK_SECONDS = 900
 LINK_REQUESTS_AT_ONCE = 30
-# What a job is given for its archives when job crate-snapshots left the lookup to it.
+# What a job is given for its archives when job `changes` left the lookup to it.
 LOOK_UP = "look up"
 TOOLCHAIN_PREFIX = "toolchain-"
 # Archive members under this name belong in cargo's home, and every other in the target directory.
@@ -136,6 +136,8 @@ TOOL_TARGET = "tools/uniffi-bindgen/target"
 RESTORED = "restored-complete="
 # The line that ends the log of a toolchain restore.
 TOOLCHAIN_ENDED = "toolchain restore ended"
+# The last line of a background lookup, after the map and any warning.
+LOOKUP_ENDED = "lookup ended"
 # A restore prints this line when no package differs from main's build, so a pull request's job
 # compiles nothing that is worth keeping for its next run.
 CURRENT = "main compiled every crate of this checkout"
@@ -1194,7 +1196,7 @@ def wait_for(log: Path, marker: str, limit: float) -> tuple[str, bool]:
     text = log.read_text()
     ended = marker in text
     if not ended:
-        print(f"::warning::the background restore did not finish within {limit:.0f} s, or died")
+        print(f"::warning::the background process did not finish within {limit:.0f} s, or died")
         with contextlib.suppress(ProcessLookupError):
             os.killpg(pid, signal.SIGKILL)
     return text, ended
@@ -1221,6 +1223,19 @@ def finish(limit: float) -> int:
     return 0
 
 
+def finish_locate(limit: float) -> int:
+    """Wait for the background lookup, and hand what it printed to the jobs that need it."""
+    text, ended = wait_for(background_log("-locate"), LOOKUP_ENDED, limit)
+    lines = text.splitlines()
+    found = lines.pop(-2) if ended else ""
+    print("\n".join(lines))
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as outputs:
+        outputs.write(f"found={found}\n")
+        if Path(os.environ["RUNNER_TEMP"], f"{SHARED_LINKS}.json").exists():
+            outputs.write("asked=true\n")
+    return 0
+
+
 def main() -> int:
     if sys.argv[1:2] == ["cargo"]:
         return record_cargo(sys.argv[2:])
@@ -1238,7 +1253,11 @@ def main() -> int:
         "--compiled", action="store_true", help="run nothing: archive the container image's build under target/"
     )
     saver.add_argument("--workflow", type=Path, default=Path(".github/workflows/ci.yml"))
-    commands.add_parser("locate")
+    locator = commands.add_parser("locate")
+    locator.add_argument("--background", action="store_true", help="return at once; `finish-locate` waits")
+    locator.add_argument("--marked", action="store_true", help="say when the lookup ended")
+    locate_finisher = commands.add_parser("finish-locate")
+    locate_finisher.add_argument("--limit", type=float, default=60, help="seconds to wait for a background lookup")
     restorer = commands.add_parser("restore")
     restorer.add_argument("--archives", required=True, help=f"what `locate` printed for this leg, null or `{LOOK_UP}`")
     restorer.add_argument("--name", required=True)
@@ -1279,7 +1298,14 @@ def main() -> int:
         return 0
     if args.command == "finish":
         return finish(args.limit)
+    if args.command == "finish-locate":
+        return finish_locate(args.limit)
+    if args.background:
+        detach(background_log("-locate"), "--root", str(args.root), "locate", "--marked")
+        return 0
     print(json.dumps(None if prose_only(args.root) else locate()))
+    if args.marked:
+        print(LOOKUP_ENDED)
     return 0
 
 

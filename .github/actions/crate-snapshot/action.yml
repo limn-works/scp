@@ -13,7 +13,7 @@ description: >-
   the one named after the calling job and its matrix values, or input `leg`, joined by `-`.
 inputs:
   artifacts:
-    description: The crate-snapshots job's `found` output, which maps a snapshot to its artifact.
+    description: Job `changes`'s `found` output, which maps a snapshot to its artifact.
     required: true
   leg:
     description: What the snapshot's name holds after the job's, in place of every matrix value.
@@ -36,7 +36,7 @@ runs:
         GH_TOKEN: ${{ github.token }}
         SNAPSHOT_LEG: ${{ inputs.leg || join(matrix.*, '-') }}
         # This leg's part of the map alone, because Windows lets no variable hold all of it.
-        # Job crate-snapshots printed `null` when the change was to prose and it looked up nothing.
+        # Job `changes` printed `null` when the change was to prose and it looked up nothing.
         SNAPSHOT_ARCHIVES: ${{ inputs.artifacts == 'null' && 'look up' || toJSON(fromJSON(inputs.artifacts || '{}').legs[format('{0}{1}{2}', github.job, (inputs.leg || join(matrix.*, '-')) && '-', inputs.leg || join(matrix.*, '-'))]) }}
         SNAPSHOT_TOOLCHAINS: ${{ toJSON(fromJSON(inputs.artifacts || '{}').toolchains) }}
         SNAPSHOT_BACKGROUND: ${{ inputs.background }}

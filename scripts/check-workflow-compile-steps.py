@@ -121,9 +121,7 @@ CHECK 4 — a push to `main` runs only cache writers, and they only set up and c
 
   The criterion: in every workflow a push to `main` starts that also runs on merge-queue
   runs or writes a cache on that push, every job the push can run writes a cache, or a
-  job that writes one needs it, or it is a companion PUSH_COMPANIONS names whose `if:`
-  equals its needed partner's; and no step of those jobs runs a test, a lint or a
-  gate.
+  job that writes one needs it; and no step of those jobs runs a test, a lint or a gate.
 
   Why: the merge-queue run already ran every test, lint and gate on the tree a push to
   `main` lands, so the push run re-proves nothing and spends runner time to write the
@@ -2229,11 +2227,6 @@ GRADLE_TASK = re.compile(
     r"(?:^|:)(?:compile\w*|assemble\w*|\w*[Cc]lasses|jar|\w*Jar|installDist|warmDependencyCache)$"
 )
 PYTHON_PROGRAMS = frozenset({"python", "python3", "python3.12"})
-# A job a push runs that writes no cache and that no writer needs, mapped to the needed
-# job whose `if:` it must carry word for word. check-draft carries `changes`'s `if:` so
-# that `changes` starts with the run (ci_gate_selftest.py holds the two equal), so it
-# runs wherever `changes` runs; its one step prints a line.
-PUSH_COMPANIONS = {"check-draft": "changes"}
 REDIRECT = re.compile(r"^\d*(?:<<<|<<|<|>>|>|>&|<&|&>|&>>)$")
 
 
@@ -2485,17 +2478,7 @@ def check_push_runs(workflows_dir: Path, repo_root: Path) -> list[str]:
         for job_id, job in push_jobs.items():
             checked += 1
             where = f"{path.name}: job {job_id}"
-            companion = PUSH_COMPANIONS.get(job_id)
-            if companion is not None and (
-                companion not in needed | writers
-                or jobs.get(companion, {}).get("if") != job.get("if")
-            ):
-                failures.append(
-                    f"{where} runs on a push as the companion of job {companion}, so "
-                    f"its `if:` must equal that job's and a cache-writing job must need "
-                    f"{companion}"
-                )
-            elif companion is None and job_id not in writers and job_id not in needed:
+            if job_id not in writers and job_id not in needed:
                 failures.append(
                     f"{where} can run on a push to {DEFAULT_BRANCH_REF}, writes no cache, "
                     f"and no cache-writing job needs it; the merge-queue run already ran "

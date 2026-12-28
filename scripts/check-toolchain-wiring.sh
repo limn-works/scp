@@ -565,7 +565,8 @@ check_pin_reaches_every_lane() {
         # `fuzz` is the one lane the pin does not decide: `fuzz-build` runs
         # `cargo check` with `working-directory: fuzz`, where rustup resolves
         # `fuzz/rust-toolchain.toml` instead. Check 2d covers that file.
-        if [[ $output_name == "fuzz" || $output_name == "$TOOLCHAIN_FILTER" ]]; then
+        # `found` guards no job: it is the map of compiled crates, not a filter's answer.
+        if [[ $output_name == "fuzz" || $output_name == "found" || $output_name == "$TOOLCHAIN_FILTER" ]]; then
             continue
         fi
         if [[ $output_expr != *"steps.filter.outputs.$TOOLCHAIN_FILTER"* ]]; then
@@ -594,6 +595,7 @@ check_workflow_routes_itself() {
         [[ -n $line ]] || continue
         output_name=${line%%=*}
         output_expr=${line#*=}
+        [[ $output_name != "found" ]] || continue # it guards no job, as check 2b says
         routed=0
         while IFS= read -r filter_name; do
             [[ -n $filter_name ]] || continue
