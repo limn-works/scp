@@ -4,7 +4,7 @@ Minimal Android app using the SCP Kotlin SDK. Creates a DID identity through you
 
 ## Prerequisites
 
-- JDK 17 (install via `mise install java@zulu-17`)
+- JDK 21 (install via `mise install java@zulu-21`)
 - Gradle 8.x
 - SCP Kotlin SDK (`works.limn:scp-kt:0.1.0`)
 - UniFFI native library (`libscp_ffi_uniffi.so`)

@@ -180,7 +180,12 @@ internal fun isCatalogKey(raw: String): Boolean {
     return raw.length <= CATALOG_KEY_MAX_BYTES && CATALOG_KEY.matches(raw)
 }
 
-private fun outletCodeNumber(code: String): Int? = OUTLET_CODE.matchEntire(code)?.groupValues?.get(1)?.toInt()
+private fun outletCodeNumber(code: String): Int? =
+    OUTLET_CODE
+        .matchEntire(code)
+        ?.groupValues
+        ?.get(1)
+        ?.toInt()
 
 /** Throws [MalformedOutletErrorDescriptor] for [field]; one throw site keeps every caller's throw count at zero. */
 internal fun rejectOutletErrorField(
@@ -663,12 +668,18 @@ public sealed class OutletError(
         val floor = errorClass.codeFloor
         val problem =
             when {
-                !errorClass.ownsCode(fields.code) ->
+                !errorClass.ownsCode(fields.code) -> {
                     "class" to "${errorClass.wire} owns SCP-OUTLET-$floor..${floor + 9}, not ${fields.code}"
-                detailShape != null && detailShape !in errorClass.allowedDetailShapes ->
+                }
+
+                detailShape != null && detailShape !in errorClass.allowedDetailShapes -> {
                     "detail.shape" to "${errorClass.wire} takes ${errorClass.allowedDetailShapes.map { it.wire }}, " +
                         "not ${detailShape.wire}"
-                else -> null
+                }
+
+                else -> {
+                    null
+                }
             }
         problem?.let { (field, reason) -> rejectOutletErrorField(field, reason) }
     }
@@ -704,9 +715,8 @@ public sealed class OutletError(
 
     final override fun toString(): String = "${javaClass.simpleName}(code=$code, slug=$slug, message=$message)"
 
-    final override fun equals(other: Any?): Boolean {
-        return other is OutletError && other.javaClass == javaClass && other.fields == fields
-    }
+    final override fun equals(other: Any?): Boolean =
+        other is OutletError && other.javaClass == javaClass && other.fields == fields
 
     final override fun hashCode(): Int = 31 * javaClass.hashCode() + fields.hashCode()
 
@@ -939,21 +949,31 @@ internal fun outletErrorFromBridge(error: ScpException.Outlet): OutletError? {
 internal fun redactedBridgeError(error: ScpException): ScpException {
     val rebuilt =
         when (error) {
-            is ScpException.Outlet ->
+            is ScpException.Outlet -> {
                 redactedOrNull(error.msg)?.let { ScpException.Outlet(msg = it, code = error.code) }
-            is ScpException.SagaAborted ->
+            }
+
+            is ScpException.SagaAborted -> {
                 redactedOrNull(error.msg)?.let {
                     ScpException.SagaAborted(msg = it, code = error.code, retryAfterMs = error.retryAfterMs)
                 }
-            is ScpException.SagaNeedsRepair ->
+            }
+
+            is ScpException.SagaNeedsRepair -> {
                 redactedOrNull(error.msg)?.let {
                     ScpException.SagaNeedsRepair(msg = it, code = error.code, sagaId = error.sagaId)
                 }
-            is ScpException.SagaBusy ->
+            }
+
+            is ScpException.SagaBusy -> {
                 redactedOrNull(error.msg)?.let {
                     ScpException.SagaBusy(msg = it, code = error.code, contendedContext = error.contendedContext)
                 }
-            else -> null
+            }
+
+            else -> {
+                null
+            }
         } ?: return error
     rebuilt.stackTrace = error.stackTrace
     return rebuilt

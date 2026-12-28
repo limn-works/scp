@@ -52,7 +52,9 @@ sealed class ConsequenceTrigger {
      * @property key Trigger key — must be 1-256 bytes, no control or
      *   HTML-special characters. Validated by the bridge.
      */
-    data class Custom(val key: String) : ConsequenceTrigger() {
+    data class Custom(
+        val key: String,
+    ) : ConsequenceTrigger() {
         init {
             require(key.isNotEmpty()) { "Custom trigger key must not be empty" }
             require(key.length <= 256) {
@@ -83,7 +85,9 @@ val CONSEQUENCE_TRIGGER_VARIANT_NAMES: List<String> =
  *
  * Mirrors `scp_protocol::context::governance::AccessScope`.
  */
-enum class AccessScope(val rawValue: String) {
+enum class AccessScope(
+    val rawValue: String,
+) {
     READ("Read"),
     WRITE("Write"),
     BOTH("Both"),
@@ -106,7 +110,9 @@ sealed class ConsequenceCapability {
      * [Capability] enum variant name from the Rust protocol crate exactly,
      * e.g. `MessagesRead`, `MessagesWrite`, `GovernanceVote`.
      */
-    data class Unit(val name: String) : ConsequenceCapability() {
+    data class Unit(
+        val name: String,
+    ) : ConsequenceCapability() {
         init {
             require(name.isNotEmpty()) { "Capability variant name must not be empty" }
         }
@@ -118,7 +124,9 @@ sealed class ConsequenceCapability {
      * Mirrors `Capability::OutletCall(OutletId)`. Serializes as
      * `{"OutletCall": "<id>"}` to match the Rust newtype.
      */
-    data class OutletCall(val outletId: String) : ConsequenceCapability() {
+    data class OutletCall(
+        val outletId: String,
+    ) : ConsequenceCapability() {
         init {
             require(outletId.isNotEmpty()) { "OutletCall outlet id must not be empty" }
         }
@@ -129,7 +137,9 @@ sealed class ConsequenceCapability {
      *
      * Serializes as `{"Custom": "<name>"}` to match the Rust newtype.
      */
-    data class Custom(val name: String) : ConsequenceCapability() {
+    data class Custom(
+        val name: String,
+    ) : ConsequenceCapability() {
         init {
             require(name.isNotEmpty()) { "Custom capability name must not be empty" }
         }
@@ -158,7 +168,9 @@ sealed class ConsequenceCapability {
  */
 sealed class EnforcementSeverity {
     /** Suspend specific capabilities for the subject (application-level enforcement). */
-    data class SuspendCapability(val capabilities: List<ConsequenceCapability>) : EnforcementSeverity() {
+    data class SuspendCapability(
+        val capabilities: List<ConsequenceCapability>,
+    ) : EnforcementSeverity() {
         init {
             require(capabilities.isNotEmpty()) {
                 "SuspendCapability must list at least one capability"
@@ -178,7 +190,10 @@ sealed class EnforcementSeverity {
      * Only allowed in a consequence rule when the context's
      * `allowAutomaticAccessRevocation` parameter is `true`.
      */
-    data class RevokeAccess(val did: String, val access: AccessScope) : EnforcementSeverity() {
+    data class RevokeAccess(
+        val did: String,
+        val access: AccessScope,
+    ) : EnforcementSeverity() {
         init {
             require(did.isNotEmpty()) { "RevokeAccess.did must not be empty" }
         }
@@ -189,7 +204,10 @@ sealed class EnforcementSeverity {
      * here for parity with the Rust enum and reuse from typed governance
      * action helpers in the future.
      */
-    data class RemoveMember(val did: String, val reason: String? = null) : EnforcementSeverity() {
+    data class RemoveMember(
+        val did: String,
+        val reason: String? = null,
+    ) : EnforcementSeverity() {
         init {
             require(did.isNotEmpty()) { "RemoveMember.did must not be empty" }
         }
@@ -224,10 +242,14 @@ val ENFORCEMENT_SEVERITY_VARIANT_NAMES: List<String> =
  */
 sealed class ConsequenceAction {
     /** Apply an enforcement severity to the subject. */
-    data class Enforcement(val severity: EnforcementSeverity) : ConsequenceAction()
+    data class Enforcement(
+        val severity: EnforcementSeverity,
+    ) : ConsequenceAction()
 
     /** Assign a role to the subject (replaces previous role). */
-    data class AssignRole(val toRole: String) : ConsequenceAction() {
+    data class AssignRole(
+        val toRole: String,
+    ) : ConsequenceAction() {
         init {
             require(toRole.isNotEmpty()) { "AssignRole.toRole must not be empty" }
             require(toRole.length <= 128) {
@@ -313,20 +335,26 @@ private fun encodeTriggerElement(trigger: ConsequenceTrigger): JsonElement =
 
 private fun encodeActionElement(action: ConsequenceAction): JsonElement =
     when (action) {
-        is ConsequenceAction.Enforcement ->
+        is ConsequenceAction.Enforcement -> {
             buildJsonObject {
                 put("Enforcement", encodeSeverityElement(action.severity))
             }
-        is ConsequenceAction.AssignRole ->
+        }
+
+        is ConsequenceAction.AssignRole -> {
             buildJsonObject {
                 putJsonObject("AssignRole") { put("to_role", action.toRole) }
             }
+        }
     }
 
 private fun encodeSeverityElement(severity: EnforcementSeverity): JsonElement =
     when (severity) {
-        EnforcementSeverity.SuspendAccess -> JsonPrimitive("SuspendAccess")
-        is EnforcementSeverity.SuspendCapability ->
+        EnforcementSeverity.SuspendAccess -> {
+            JsonPrimitive("SuspendAccess")
+        }
+
+        is EnforcementSeverity.SuspendCapability -> {
             buildJsonObject {
                 putJsonObject("SuspendCapability") {
                     putJsonArray("capabilities") {
@@ -334,20 +362,25 @@ private fun encodeSeverityElement(severity: EnforcementSeverity): JsonElement =
                     }
                 }
             }
-        is EnforcementSeverity.RevokeAccess ->
+        }
+
+        is EnforcementSeverity.RevokeAccess -> {
             buildJsonObject {
                 putJsonObject("RevokeAccess") {
                     put("did", severity.did)
                     put("access", severity.access.rawValue)
                 }
             }
-        is EnforcementSeverity.RemoveMember ->
+        }
+
+        is EnforcementSeverity.RemoveMember -> {
             buildJsonObject {
                 putJsonObject("RemoveMember") {
                     put("did", severity.did)
                     put("reason", severity.reason?.let { JsonPrimitive(it) } ?: JsonNull)
                 }
             }
+        }
     }
 
 private fun encodeCapabilityElement(capability: ConsequenceCapability): JsonElement =

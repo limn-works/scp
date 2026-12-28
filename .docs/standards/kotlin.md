@@ -6,14 +6,14 @@ Kotlin conventions, toolchain, and CI for the SCP Kotlin SDK. References `sdk-co
 
 | Tool | Version | Purpose |
 |------|---------|---------|
-| Kotlin | 2.0+ | Language version |
-| JVM | 11+ | Minimum target (Android API 26+, server-side) |
-| Gradle | 8.x (Kotlin DSL) | Build system |
+| Kotlin | 2.5 | Language version |
+| JVM | 17+ | Minimum target of the published classes (Android API 26+, server-side); JDK 21 builds and tests them, because detekt 1.23.8 does not run on JDK 25 |
+| Gradle | 9.x (Kotlin DSL) | Build system |
 | UniFFI | latest | FFI bridge from Rust (shared UDL with Swift) |
 | kotlinx.coroutines | latest | Async/coroutine support |
-| ktlint | latest | Linter (Kotlin style guide enforcement) |
-| detekt | latest | Static analysis (complexity, code smells) |
-| JUnit 5 | latest | Test framework |
+| ktlint | 1.8.0 | Linter (Kotlin style guide enforcement) |
+| detekt | 1.23.8 | Static analysis (complexity, code smells) |
+| JUnit 6 | latest | Test framework |
 | kotlinx.coroutines.test | latest | Coroutine test support |
 
 ### Native libraries and OpenSSL

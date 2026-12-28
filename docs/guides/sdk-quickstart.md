@@ -70,7 +70,7 @@ swift --version  # >= 6.2
 
 ### Kotlin
 
-- Kotlin >= 2.0, JDK >= 11
+- Kotlin >= 2.0, JDK >= 17
 - Gradle 8.x
 - `kotlinx-coroutines-core` for suspend function support
 - All tools managed via mise: `eval "$(mise env)"` sets `JAVA_HOME`
@@ -485,7 +485,7 @@ Runnable examples for each SDK sit in `docs/examples/`:
 - **Python:** Ships `py.typed` marker and `_scp_core.pyi` stubs for mypy/pyright.
 - **TypeScript:** Ships `.d.ts` type declarations bundled in `dist/`.
 - **Swift:** DocC documentation via `swift package generate-documentation`.
-- **Kotlin:** KDoc/Dokka documentation via `./gradlew dokkaHtml`.
+- **Kotlin:** KDoc/Dokka documentation via `./gradlew dokkaGeneratePublicationHtml`.
 
 ### Further reading
 

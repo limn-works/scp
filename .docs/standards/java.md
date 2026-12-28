@@ -7,7 +7,7 @@ Java conventions, toolchain, and CI for the SCP Java SDK. References `sdk-common
 | Tool | Version | Purpose |
 |------|---------|---------|
 | Java | 21 LTS | Minimum target (records, sealed classes, pattern matching, virtual threads) |
-| Gradle | 8.x (Kotlin DSL) | Build system |
+| Gradle | 9.x (Kotlin DSL) | Build system |
 | cbindgen + JNA | latest | C ABI bridge from Rust via Java Native Access |
 | google-java-format | latest | Formatter |
 | Checkstyle | latest | Linter (Google style) |

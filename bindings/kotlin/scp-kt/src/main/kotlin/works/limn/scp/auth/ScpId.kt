@@ -228,7 +228,9 @@ object ScpId {
      * @param json JSON string from the bridge.
      * @return Parsed [ScpIdChallenge].
      */
-    fun parseChallenge(json: String): ScpIdChallenge = works.limn.scp.auth.parseChallenge(json)
+    fun parseChallenge(json: String): ScpIdChallenge =
+        works.limn.scp.auth
+            .parseChallenge(json)
 
     /**
      * Parses a response JSON string into an [ScpIdResponse].
@@ -236,7 +238,9 @@ object ScpId {
      * @param json JSON string from the bridge.
      * @return Parsed [ScpIdResponse].
      */
-    fun parseResponse(json: String): ScpIdResponse = works.limn.scp.auth.parseResponse(json)
+    fun parseResponse(json: String): ScpIdResponse =
+        works.limn.scp.auth
+            .parseResponse(json)
 
     /**
      * Parses an authentication JSON string into an [ScpIdAuthentication].
@@ -244,7 +248,9 @@ object ScpId {
      * @param json JSON string from the bridge.
      * @return Parsed [ScpIdAuthentication].
      */
-    fun parseAuthentication(json: String): ScpIdAuthentication = works.limn.scp.auth.parseAuthentication(json)
+    fun parseAuthentication(json: String): ScpIdAuthentication =
+        works.limn.scp.auth
+            .parseAuthentication(json)
 }
 
 // ---------------------------------------------------------------------------

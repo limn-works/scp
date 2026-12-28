@@ -49,7 +49,9 @@ import uniffi.scp.ScpException
  *
  * @property wireName The serde-canonical variant string on the wire.
  */
-enum class AttestationType(val wireName: String) {
+enum class AttestationType(
+    val wireName: String,
+) {
     /** Links an identity to an external identifier. */
     IDENTITY_LINK("IdentityLink"),
 
@@ -345,16 +347,24 @@ private fun encodeOptionalEnvelopeElement(envelope: CachedAttestationEnvelope?):
  */
 sealed class ExpectedOutput {
     /** The output must equal [value]. */
-    data class ExactMatch(val value: JsonElement) : ExpectedOutput()
+    data class ExactMatch(
+        val value: JsonElement,
+    ) : ExpectedOutput()
 
     /** The output must validate against the JSON Schema [schema]. */
-    data class SchemaMatch(val schema: JsonElement) : ExpectedOutput()
+    data class SchemaMatch(
+        val schema: JsonElement,
+    ) : ExpectedOutput()
 
     /** The output must contain every string in [required]. */
-    data class ContainsAll(val required: List<String>) : ExpectedOutput()
+    data class ContainsAll(
+        val required: List<String>,
+    ) : ExpectedOutput()
 
     /** The output must contain none of the strings in [forbidden]. */
-    data class ContainsNone(val forbidden: List<String>) : ExpectedOutput()
+    data class ContainsNone(
+        val forbidden: List<String>,
+    ) : ExpectedOutput()
 
     /**
      * An outlet the verifier names judges the output.
@@ -552,11 +562,15 @@ internal fun requireLowerHex32(
 
 private fun encodeExpectedOutputElement(expected: ExpectedOutput): JsonObject =
     when (expected) {
-        is ExpectedOutput.ExactMatch ->
+        is ExpectedOutput.ExactMatch -> {
             buildJsonObject { put("ExactMatch", buildJsonObject { put("value", expected.value) }) }
-        is ExpectedOutput.SchemaMatch ->
+        }
+
+        is ExpectedOutput.SchemaMatch -> {
             buildJsonObject { put("SchemaMatch", buildJsonObject { put("schema", expected.schema) }) }
-        is ExpectedOutput.ContainsAll ->
+        }
+
+        is ExpectedOutput.ContainsAll -> {
             buildJsonObject {
                 put(
                     "ContainsAll",
@@ -565,7 +579,9 @@ private fun encodeExpectedOutputElement(expected: ExpectedOutput): JsonObject =
                     },
                 )
             }
-        is ExpectedOutput.ContainsNone ->
+        }
+
+        is ExpectedOutput.ContainsNone -> {
             buildJsonObject {
                 put(
                     "ContainsNone",
@@ -574,13 +590,16 @@ private fun encodeExpectedOutputElement(expected: ExpectedOutput): JsonObject =
                     },
                 )
             }
-        is ExpectedOutput.CustomEval ->
+        }
+
+        is ExpectedOutput.CustomEval -> {
             buildJsonObject {
                 put(
                     "CustomEval",
                     buildJsonObject { put("evaluator_outlet_id", expected.evaluatorOutletId) },
                 )
             }
+        }
     }
 
 private fun encodeTestCasesElement(testCases: List<TestCase>): JsonArray =

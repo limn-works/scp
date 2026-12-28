@@ -522,9 +522,8 @@ internal class ScpOffersNamespace(
             rateLimitJson = rateLimitJson,
         )
 
-    override suspend fun accept(offerJson: String): String {
-        return scp.outletInterfaceAccept(handle = handle, interfaceJson = offerJson)
-    }
+    override suspend fun accept(offerJson: String): String =
+        scp.outletInterfaceAccept(handle = handle, interfaceJson = offerJson)
 
     override suspend fun revoke(interfaceIdHex: String): String =
         scp.outletInterfaceRevoke(handle = handle, interfaceIdHex = interfaceIdHex)
@@ -549,9 +548,8 @@ internal class ScpOutletNamespace(
 
     override val offers: OffersNamespace = ScpOffersNamespace(scp, handle)
 
-    override suspend fun register(definition: OutletDefinition): OutletId {
-        return bridgeIdentifier("outlet id", scp.outletRegister(handle = handle, definition = definition), ::OutletId)
-    }
+    override suspend fun register(definition: OutletDefinition): OutletId =
+        bridgeIdentifier("outlet id", scp.outletRegister(handle = handle, definition = definition), ::OutletId)
 
     override fun invoke(
         outletId: OutletId,
@@ -577,20 +575,17 @@ internal class ScpOutletNamespace(
             ),
         )
 
-    override suspend fun update(definition: OutletDefinition): OutletId {
-        return bridgeIdentifier("outlet id", scp.outletUpdate(handle = handle, definition = definition), ::OutletId)
-    }
+    override suspend fun update(definition: OutletDefinition): OutletId =
+        bridgeIdentifier("outlet id", scp.outletUpdate(handle = handle, definition = definition), ::OutletId)
 
     override suspend fun get(outletId: OutletId): RegisteredOutlet =
         RegisteredOutlet.fromTermsJson(scp.outletGet(handle = handle, outletId = outletId.raw))
 
-    override suspend fun list(): List<RegisteredOutlet> {
-        return scp.outletList(handle = handle).map(RegisteredOutlet::fromTermsJson)
-    }
+    override suspend fun list(): List<RegisteredOutlet> =
+        scp.outletList(handle = handle).map(RegisteredOutlet::fromTermsJson)
 
-    override suspend fun verify(outletId: OutletId): OutletVerificationResult {
-        return scp.outletVerify(handle = handle, outletId = outletId.raw)
-    }
+    override suspend fun verify(outletId: OutletId): OutletVerificationResult =
+        scp.outletVerify(handle = handle, outletId = outletId.raw)
 
     override suspend fun deregister(outletId: OutletId) {
         scp.outletDeregister(handle = handle, outletId = outletId.raw)
@@ -665,9 +660,8 @@ internal class ScpOutletStreamNative(
             )
         }
 
-    override suspend fun outletStreamPollNext(handleId: String): ByteArray? {
-        return scp.callNative { it.outletStreamPollNext(handleId = handleId) }
-    }
+    override suspend fun outletStreamPollNext(handleId: String): ByteArray? =
+        scp.callNative { it.outletStreamPollNext(handleId = handleId) }
 
     override suspend fun outletStreamGrantCredit(
         handleId: String,

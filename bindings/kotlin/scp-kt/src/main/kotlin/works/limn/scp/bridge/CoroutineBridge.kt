@@ -1519,9 +1519,8 @@ class IdentityBridge internal constructor(
      *   caller names the key store (see [works.limn.scp.CustodyType]).
      * @return Opaque identity handle for use in subsequent operations.
      */
-    suspend fun create(custody: works.limn.scp.CustodyType): Long {
-        return bridge.ffiCall { bindings.identityCreate(custody.rawValue) }
-    }
+    suspend fun create(custody: works.limn.scp.CustodyType): Long =
+        bridge.ffiCall { bindings.identityCreate(custody.rawValue) }
 
     /**
      * Load an existing identity from storage by DID.
@@ -1699,9 +1698,8 @@ class ContextBridge internal constructor(
      * @param contextHandle Handle from context create or join.
      * @return JSON-encoded economic policy, or null if none is set.
      */
-    suspend fun getEconomicPolicy(contextHandle: Long): String? {
-        return bridge.ffiCall { bindings.contextGetEconomicPolicy(contextHandle) }
-    }
+    suspend fun getEconomicPolicy(contextHandle: Long): String? =
+        bridge.ffiCall { bindings.contextGetEconomicPolicy(contextHandle) }
 
     /**
      * Subscribe to incoming messages on a context as a cold [Flow].
@@ -2154,9 +2152,8 @@ class MembershipBridgeOps internal constructor(
      * @param contextHandle Handle from context create or join.
      * @return List of DID strings.
      */
-    suspend fun memberDids(contextHandle: Long): List<String> {
-        return bridge.ffiCall { bindings.contextMemberDids(contextHandle) }
-    }
+    suspend fun memberDids(contextHandle: Long): List<String> =
+        bridge.ffiCall { bindings.contextMemberDids(contextHandle) }
 
     /**
      * Return the role of a member in a context.
@@ -2533,9 +2530,8 @@ class BroadcastBridgeOps internal constructor(
      * @param contextHandle Handle from context create or join.
      * @return The subscriber count, or null if not a broadcast context.
      */
-    suspend fun subscriberCount(contextHandle: Long): Long? {
-        return bridge.ffiCall { bindings.broadcastSubscriberCount(contextHandle) }
-    }
+    suspend fun subscriberCount(contextHandle: Long): Long? =
+        bridge.ffiCall { bindings.broadcastSubscriberCount(contextHandle) }
 
     /**
      * Check whether a DID is a broadcast subscriber.
@@ -2669,7 +2665,12 @@ internal fun serializeAsset(asset: AssetEntry): String =
         buildJsonObject {
             put("path", asset.path)
             put("content_type", asset.contentType)
-            put("body", java.util.Base64.getEncoder().encodeToString(asset.body))
+            put(
+                "body",
+                java.util.Base64
+                    .getEncoder()
+                    .encodeToString(asset.body),
+            )
         },
     )
 
@@ -2684,7 +2685,12 @@ internal fun serializeAssets(assets: List<AssetEntry>): String =
                     buildJsonObject {
                         put("path", asset.path)
                         put("content_type", asset.contentType)
-                        put("body", java.util.Base64.getEncoder().encodeToString(asset.body))
+                        put(
+                            "body",
+                            java.util.Base64
+                                .getEncoder()
+                                .encodeToString(asset.body),
+                        )
                     },
                 )
             }
@@ -2717,9 +2723,8 @@ private fun JsonObject.toPublishResult(context: String = "publish result"): Publ
  *
  * @throws BridgeException if the JSON is malformed or missing required fields.
  */
-internal fun parsePublishResult(json: String): PublishResult {
-    return Json.parseToJsonElement(json).jsonObject.toPublishResult()
-}
+internal fun parsePublishResult(json: String): PublishResult =
+    Json.parseToJsonElement(json).jsonObject.toPublishResult()
 
 /**
  * Parses a JSON batch publish result into a [BatchPublishResult].

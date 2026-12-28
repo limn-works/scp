@@ -13,7 +13,7 @@ inputs:
   packages:
     description: >-
       Space-separated SDK package paths as sdkmanager spells them, each one install.py
-      pins (for example `ndk;27.3.13750724`).
+      pins (for example `ndk;30.0.16248370`).
     required: true
   background:
     description: >-

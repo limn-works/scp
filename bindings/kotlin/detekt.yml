@@ -21,7 +21,13 @@ complexity:
 
 style:
   ForbiddenComment:
-    values: ["TODO", "FIXME", "HACK"]
+    comments:
+      - value: "TODO"
+        reason: "Finish the work the comment names."
+      - value: "FIXME"
+        reason: "Fix the defect the comment names."
+      - value: "HACK"
+        reason: "Replace the workaround the comment names."
   MaxLineLength:
     maxLineLength: 120
   MagicNumber:

@@ -27,12 +27,12 @@
  */
 
 plugins {
-    kotlin("jvm") version "2.1.10"
+    kotlin("jvm") version "2.5.0"
     // kotlinx.serialization compiler plugin — required for @Serializable
     // data classes used in JSON-RPC frame parsing. Version pinned to the
-    // same Kotlin (2.1.10) compiler above so the plugin and compiler
+    // same Kotlin (2.5.0) compiler above so the plugin and compiler
     // stay in lock-step.
-    kotlin("plugin.serialization") version "2.1.10"
+    kotlin("plugin.serialization") version "2.5.0"
     application
 }
 
@@ -45,7 +45,7 @@ repositories {
 }
 
 kotlin {
-    jvmToolchain(17)
+    jvmToolchain(21)
 }
 
 dependencies {
@@ -54,9 +54,9 @@ dependencies {
     // plus its transitive JNA + coroutines dependencies, all version-
     // aligned with the in-tree Kotlin SDK.
     implementation("works.limn:scp-kt:0.1.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.0")
-    implementation("net.java.dev.jna:jna:5.18.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
+    implementation("net.java.dev.jna:jna:5.19.1")
 }
 
 application {

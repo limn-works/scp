@@ -45,19 +45,21 @@ object ConformanceFixtureLoader {
     fun loadFixtures(): List<ConformanceFixture> {
         val dir = repositoryRoot.resolve("tests/conformance")
         if (!dir.isDirectory) return emptyList()
-        return dir.walkTopDown()
+        return dir
+            .walkTopDown()
             .filter { it.isFile && it.extension == "json" }
             .mapNotNull { file ->
                 runCatching {
                     json.decodeFromString<ConformanceFixture>(file.readText())
                 }.getOrNull()
-            }
-            .toList()
+            }.toList()
     }
 
-    fun loadFixturesByCategory(category: String): List<ConformanceFixture> {
-        return loadFixtures().filter { it.category == category }
-    }
+    fun loadFixturesByCategory(category: String): List<ConformanceFixture> =
+        loadFixtures().filter {
+            it.category ==
+                category
+        }
 }
 
 /**

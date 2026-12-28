@@ -645,7 +645,11 @@ class CoroutineBridgeTest {
                 val messages = mutableListOf<String>()
                 val job =
                     launch {
-                        bridge.context.subscribe(42L).take(2).toList().also { messages.addAll(it) }
+                        bridge.context
+                            .subscribe(42L)
+                            .take(2)
+                            .toList()
+                            .also { messages.addAll(it) }
                     }
 
                 advanceUntilIdle()
@@ -696,7 +700,10 @@ class CoroutineBridgeTest {
                 val messages = mutableListOf<String>()
                 val job =
                     launch {
-                        bridge.context.subscribe(42L).toList().also { messages.addAll(it) }
+                        bridge.context
+                            .subscribe(42L)
+                            .toList()
+                            .also { messages.addAll(it) }
                     }
 
                 advanceUntilIdle()
@@ -953,9 +960,12 @@ private fun h15TypedRulesFixture(): List<works.limn.scp.ConsequenceRule> {
                 works.limn.scp.ConsequenceAction.Enforcement(
                     works.limn.scp.EnforcementSeverity.SuspendCapability(
                         listOf(
-                            works.limn.scp.ConsequenceCapability.Unit("MessagesWrite"),
-                            works.limn.scp.ConsequenceCapability.OutletCall("calculator"),
-                            works.limn.scp.ConsequenceCapability.Custom("my-custom-cap"),
+                            works.limn.scp.ConsequenceCapability
+                                .Unit("MessagesWrite"),
+                            works.limn.scp.ConsequenceCapability
+                                .OutletCall("calculator"),
+                            works.limn.scp.ConsequenceCapability
+                                .Custom("my-custom-cap"),
                         ),
                     ),
                 ),
@@ -964,8 +974,12 @@ private fun h15TypedRulesFixture(): List<works.limn.scp.ConsequenceRule> {
         )
     val custom =
         works.limn.scp.ConsequenceRule(
-            trigger = works.limn.scp.ConsequenceTrigger.Custom("spammy"),
-            action = works.limn.scp.ConsequenceAction.AssignRole("viewer"),
+            trigger =
+                works.limn.scp.ConsequenceTrigger
+                    .Custom("spammy"),
+            action =
+                works.limn.scp.ConsequenceAction
+                    .AssignRole("viewer"),
             threshold = 3,
             windowSecs = 600,
         )

@@ -30,7 +30,11 @@ class EventLogStreamTest {
             val filter = Json.parseToJsonElement(filterJson).jsonObject
             filters += filter
             val after = filter["after_sequence"]?.jsonPrimitive?.content?.toULong()
-            val limit = filter.getValue("limit").jsonPrimitive.content.toInt()
+            val limit =
+                filter
+                    .getValue("limit")
+                    .jsonPrimitive.content
+                    .toInt()
             return events.filter { after == null || it.sequence > after }.take(limit)
         }
     }

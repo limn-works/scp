@@ -258,9 +258,8 @@ class IdentityAdvancedBridge internal constructor(
      * @param identityHandle Handle from identity create.
      * @return Base64-encoded device attestation token.
      */
-    suspend fun attestDevice(identityHandle: Long): String {
-        return bridge.ffiCall { bindings.identityAttestDevice(identityHandle) }
-    }
+    suspend fun attestDevice(identityHandle: Long): String =
+        bridge.ffiCall { bindings.identityAttestDevice(identityHandle) }
 
     /**
      * Verifies a device attestation token.
@@ -520,8 +519,14 @@ data class IdentityAttestation(
             val rsElement = obj["revocation_status"]
             val revocationStatus =
                 when {
-                    rsElement == null -> RevocationStatus.Active
-                    rsElement is JsonPrimitive && rsElement.content == "Active" -> RevocationStatus.Active
+                    rsElement == null -> {
+                        RevocationStatus.Active
+                    }
+
+                    rsElement is JsonPrimitive && rsElement.content == "Active" -> {
+                        RevocationStatus.Active
+                    }
+
                     rsElement is JsonObject && rsElement.containsKey("Revoked") -> {
                         val revoked = rsElement["Revoked"]!!.jsonObject
                         RevocationStatus.Revoked(
@@ -529,11 +534,14 @@ data class IdentityAttestation(
                             reason = revoked["reason"]?.jsonPrimitive?.content,
                         )
                     }
-                    else -> throw IllegalArgumentException(
-                        "Unrecognized revocation_status JSON shape: $rsElement. " +
-                            "Expected JsonPrimitive(\"Active\") or JsonObject({\"Revoked\": {...}}). " +
-                            "Failing closed rather than defaulting to Active.",
-                    )
+
+                    else -> {
+                        throw IllegalArgumentException(
+                            "Unrecognized revocation_status JSON shape: $rsElement. " +
+                                "Expected JsonPrimitive(\"Active\") or JsonObject({\"Revoked\": {...}}). " +
+                                "Failing closed rather than defaulting to Active.",
+                        )
+                    }
                 }
             return IdentityAttestation(
                 id = obj["id"]!!.jsonPrimitive.content,

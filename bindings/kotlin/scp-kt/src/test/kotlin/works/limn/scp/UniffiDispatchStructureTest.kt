@@ -88,9 +88,10 @@ class UniffiDispatchStructureTest {
     @Test
     fun `no other UniFFI free function is imported by name`() {
         val imported =
-            sources.flatMap { file ->
-                file.readLines().map(String::trim).filter { it.matches(Regex("""import uniffi\.scp\.[a-z]\w*""")) }
-            }.toSet()
+            sources
+                .flatMap { file ->
+                    file.readLines().map(String::trim).filter { it.matches(Regex("""import uniffi\.scp\.[a-z]\w*""")) }
+                }.toSet()
         assertEquals(
             setOf(
                 "import uniffi.scp.mlkem1024p384Decapsulate",

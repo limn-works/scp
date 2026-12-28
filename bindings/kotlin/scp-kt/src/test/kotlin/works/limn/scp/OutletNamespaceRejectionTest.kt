@@ -16,9 +16,8 @@ import kotlin.test.assertFailsWith
 class OutletNamespaceRejectionTest {
     private val outletId = OutletId("outlet-1")
 
-    private fun rejecting(failure: ScpException): BoundNamespace {
-        return BoundNamespace(OutletRecordingNativeScp(failure = failure))
-    }
+    private fun rejecting(failure: ScpException): BoundNamespace =
+        BoundNamespace(OutletRecordingNativeScp(failure = failure))
 
     private fun sagaOptions(): InvokeCrossContextSagaOptions =
         InvokeCrossContextSagaOptions(

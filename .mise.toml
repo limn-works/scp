@@ -48,11 +48,11 @@
 min_version = "2026.9.15"
 
 [tools]
-java = "zulu-17.64.17"
+java = "zulu-21.54.201.0"
 bun = "1.4.5"
 python = "3.12.12"
-kotlin = "2.3.10"
-gradle = "8.14.4"
+kotlin = "2.5.0"
+gradle = "9.9.4"
 "cargo:cargo-nextest" = "latest"
 "cargo:maturin" = "latest"
 "cargo:cargo-deny" = "latest"
@@ -70,7 +70,7 @@ gradle = "8.14.4"
 package_manager = "bun"
 
 [env]
-ANDROID_NDK_VERSION = "27.3.13750724"
+ANDROID_NDK_VERSION = "30.0.16248370"
 ANDROID_HOME = "{% if os() == 'macos' %}{{ env.HOME }}/Library/Android/sdk{% else %}{{ env.HOME }}/Android/Sdk{% endif %}"
 ANDROID_NDK_HOME = "{{ env.ANDROID_HOME }}/ndk/{{ env.ANDROID_NDK_VERSION }}"
 
