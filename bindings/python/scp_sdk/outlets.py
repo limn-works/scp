@@ -11,7 +11,19 @@ Registration / definition types:
 The streaming invocation surface (§5.4.5, SCP-OUT-006 / SCP-OUT-038) — the
 SINGLE public verb ``ctx.outlets.invoke(...)`` and the objects it returns:
 
-- :class:`Outlets` -- the ``ctx.outlets`` accessor holding :meth:`Outlets.invoke`.
+- :class:`OutletNamespace` -- the ``ctx.outlets`` accessor holding
+  :meth:`OutletNamespace.invoke` and the register / update / get / list /
+  verify / deregister verbs and the two cross-context sagas
+  (:meth:`OutletNamespace.invoke_cross_context_saga`,
+  :meth:`OutletNamespace.invoke_cross_context_streaming_saga`), with
+  :class:`SessionsNamespace` (``ctx.outlets.sessions``) and
+  :class:`OffersNamespace` (``ctx.outlets.offers``).
+- :class:`RegisteredOutlet` -- an outlet the context holds.
+- :class:`~scp_sdk.types.ContextId`, :class:`~scp_sdk.types.OutletId` and
+  :class:`~scp_sdk.types.SessionId` -- the opaque ids the namespace takes.
+- :class:`InvokeCrossContextSagaOptions` and
+  :class:`InvokeCrossContextStreamingSagaOptions` -- the options of the two
+  cross-context sagas.
 - :class:`InvocationHandle` -- awaitable (aggregated ``End`` result) + async-iterable
   (per-chunk) handle with :meth:`~InvocationHandle.grant_credit` /
   :meth:`~InvocationHandle.cancel` control-plane methods.
@@ -30,11 +42,13 @@ See ``.docs/adrs/phase-3.md`` ADR-014 acceptance criterion 3,
 from __future__ import annotations
 
 import asyncio
+import builtins
+import dataclasses
 import enum
 import json
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, TypeAlias, final
+from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, final
 
 from scp_sdk.errors import (
     BRIDGE_ERROR_MAP,
@@ -48,13 +62,18 @@ from scp_sdk.errors import (
     ValidationError,
     _bridge_cause,
     _coded_bridge_error,
+    _require_type,
     _saga_terminal_from_bridge,
 )
+from scp_sdk.types import ContextId, OutletId, SessionId
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Generator
+    from collections.abc import AsyncIterator, Callable, Generator
 
+    from scp_sdk._scp_core import OutletVerificationResult
+    from scp_sdk.context import Context
     from scp_sdk.identity import Identity
+    from scp_sdk.scp import SCP
 
 
 #: Matches the leading ``[SCP-CAT-NNNN]`` code the bridge's ``ScpPyError``
@@ -192,8 +211,9 @@ class OutletField(enum.Enum):
     Catalog = "Catalog"
 
 
-#: The largest ``u64``, the largest amount a price floor carries.
-_U64_MAX = 2**64 - 1
+#: The largest ``u64``: the largest amount a price floor carries, and the
+#: bound of every ``u64`` bridge parameter a namespace option crosses as.
+_U64_MAX: Final = 2**64 - 1
 
 
 @dataclass(frozen=True)
@@ -559,7 +579,7 @@ class OutletDefinition:
 class SagaResult:
     """The committed terminal of a §6.2.4 cross-context outlet-invocation saga.
 
-    Returned by :meth:`scp_sdk.SCP.outlet_invoke_cross_context_saga` only on a
+    Returned by :meth:`OutletNamespace.invoke_cross_context_saga` only on a
     ``Committed`` terminal — every non-committed terminal raises a typed saga
     exception (:class:`~scp_sdk.errors.SagaAbortedError`,
     :class:`~scp_sdk.errors.SagaNeedsRepairError`, or
@@ -768,10 +788,15 @@ class Aggregate:
     execution_time_ms: int
 
 
-@dataclass
+#: The token fields of the stream-open parameter sets their ``repr`` redacts.
+_STREAM_OPEN_SECRET_FIELDS: Final = frozenset({"ucan_token", "proof_tokens", "spending_ucan"})
+
+
+@dataclass(repr=False)
 class _StreamOpenParams:
     """The immutable ``outlet_stream_open`` argument set, captured at
-    :meth:`Outlets.invoke` and replayed on the (lazy) first open."""
+    :meth:`OutletNamespace.invoke` and replayed on the (lazy) first open.
+    ``repr`` prints every token field as ``<redacted>``."""
 
     context_id: str
     outlet_id: str
@@ -782,6 +807,9 @@ class _StreamOpenParams:
     spending_ucan: str | None = None
     timeout_ms: int | None = None
     estimated_chunk_count: int | None = None
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self, _STREAM_OPEN_SECRET_FIELDS)
 
 
 class InvocationHandle:
@@ -1087,47 +1115,632 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-class Outlets:
-    """The ``ctx.outlets`` accessor — the home of the single ``invoke`` verb.
+#: The code a malformed bridge reply carries: a ``Protocol``-class outlet
+#: violation (spec 05 §5.4.4).
+_PROTOCOL_VIOLATION_CODE: Final = "SCP-OUTLET-6100"
 
-    Bound to one :class:`~scp_sdk.context.Context`: it carries the context id
-    and the caller DID that context is scoped to, and dispatches to the
-    context's owning :class:`~scp_sdk.SCP` native bridge. Construct via
-    :attr:`scp_sdk.context.Context.outlets`, never directly.
+#: The code a namespace argument outside its bridge parameter's range or
+#: form carries.
+_INVALID_ARGUMENT_CODE: Final = "SCP-VALID-7002"
+
+#: The largest value of each unsigned bridge parameter type a namespace
+#: option crosses as: ``chain_depth`` is a ``u8``, ``timeout_ms`` and
+#: ``estimated_chunk_count`` are ``u32``; ``ttl_seconds`` and
+#: ``timestamp_ms`` are ``u64`` (:data:`_U64_MAX`).
+_U8_MAX: Final = 2**8 - 1
+_U32_MAX: Final = 2**32 - 1
+
+#: The one ``registered_at`` form every SDK accepts from the bridge: a
+#: decimal string of ASCII digits with no sign and no leading zero except
+#: ``"0"`` itself.
+_DECIMAL_U64: Final = re.compile(r"0|[1-9][0-9]*")
+
+#: What a UCAN token or proof-token field prints as in a ``repr``.
+_REDACTED: Final = "<redacted>"
+
+_T = TypeVar("_T")
+
+
+def _redacted_repr(obj: Any, secret_fields: frozenset[str]) -> str:
+    """The dataclass ``repr`` of ``obj`` with every field in ``secret_fields``
+    printed as ``<redacted>``, so logging the object logs no token."""
+    parts = ", ".join(
+        f"{f.name}={_REDACTED if f.name in secret_fields else repr(getattr(obj, f.name))}"
+        for f in dataclasses.fields(obj)
+    )
+    return f"{type(obj).__name__}({parts})"
+
+
+def _require_uint(value: object, name: str, maximum: int) -> int:
+    """Return ``value`` when it is an ``int`` in ``0..maximum``, else raise
+    :class:`~scp_sdk.errors.ValidationError` ``SCP-VALID-7002``.
+
+    Refuses ``bool`` (an ``int`` subclass) and every ``float``, so no value
+    is truncated or wrapped where the bridge converts it.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum:
+        raise ValidationError(
+            f"{name} must be an integer in range 0-{maximum}, got {value!r}",
+            code=_INVALID_ARGUMENT_CODE,
+        )
+    return value
+
+
+def _parse_input_json(input_json: object, where: str) -> dict[str, Any]:
+    """Parse an outlet input JSON text into the object the PyO3 bridge takes.
+
+    Raises :class:`~scp_sdk.errors.ValidationError` ``SCP-VALID-7002`` for a
+    non-string, for text that is not JSON, and for JSON that is not an
+    object, before any bridge call.
+    """
+    if not isinstance(input_json, str):
+        raise ValidationError(
+            f"{where}: input_json must be a JSON text string, got {type(input_json).__name__}",
+            code=_INVALID_ARGUMENT_CODE,
+        )
+    try:
+        value = json.loads(input_json)
+    except ValueError as exc:
+        raise ValidationError(
+            f"{where}: input_json is not JSON: {exc}",
+            code=_INVALID_ARGUMENT_CODE,
+        ) from exc
+    if not isinstance(value, dict):
+        raise ValidationError(
+            f"{where}: input_json must be a JSON object, got {type(value).__name__}",
+            code=_INVALID_ARGUMENT_CODE,
+        )
+    return value
+
+
+def _id_from_bridge(make: Callable[[str], _T], raw: object, what: str) -> _T:
+    """Wrap a bridge-returned id in its SDK type, refusing an empty or
+    non-string value with :class:`~scp_sdk.errors.ProtocolError`
+    ``SCP-OUTLET-6100``."""
+    if not isinstance(raw, str) or raw == "":
+        raise ProtocolError(
+            f"the bridge returned {what} {raw!r}; expected a non-empty string",
+            code=_PROTOCOL_VIOLATION_CODE,
+        )
+    return make(raw)
+
+
+def _malformed_terms(detail: str) -> ProtocolError:
+    return ProtocolError(
+        f"malformed outlet registration terms from bridge: {detail}",
+        code=_PROTOCOL_VIOLATION_CODE,
+    )
+
+
+def _terms_str(terms: dict[str, Any], field: str) -> str:
+    value = terms.get(field)
+    if not isinstance(value, str):
+        raise _malformed_terms(f"{field!r} must be a string, got {value!r}")
+    return value
+
+
+def _parse_registered_at(value: object) -> int:
+    """Parse the bridge's ``registered_at`` decimal string into an ``int``.
+
+    Accepts only ASCII digits with no sign and no leading zero except
+    ``"0"``, at most ``2**64 - 1``; anything else raises
+    :class:`~scp_sdk.errors.ProtocolError` ``SCP-OUTLET-6100``.
+    """
+    if not isinstance(value, str) or _DECIMAL_U64.fullmatch(value) is None:
+        raise _malformed_terms(f"'registered_at' must be a decimal string, got {value!r}")
+    parsed = int(value)
+    if parsed > _U64_MAX:
+        raise _malformed_terms(f"'registered_at' exceeds 2**64 - 1, got {value!r}")
+    return parsed
+
+
+@dataclass(frozen=True, kw_only=True)
+class RegisteredOutlet:
+    """An outlet the context holds, parsed from its ``OutletRegistrationTerms``
+    JSON (spec 05 §5.4.1).
+
+    Returned by :meth:`OutletNamespace.get` and :meth:`OutletNamespace.list`.
+    ``terms`` is the whole decoded terms object, so no term is dropped; the
+    named fields are read from it. ``terms["registered_at"]`` holds the same
+    parsed ``int`` as :attr:`registered_at`, not the bridge's decimal string.
+    A field missing or mistyped in the JSON
+    raises :class:`~scp_sdk.errors.ProtocolError` (``SCP-OUTLET-6100``),
+    never a default.
     """
 
-    __slots__ = ("_context_id", "_default_caller_did", "_native")
+    #: The outlet's registration id, unique within the context.
+    outlet_id: OutletId
 
-    def __init__(self, native: Any, context_id: str, default_caller_did: str) -> None:
-        self._native = native
-        self._context_id = context_id
-        self._default_caller_did = default_caller_did
+    #: Query or Action (§5.4.2).
+    kind: OutletKind
+
+    #: Human-readable name.
+    name: str
+
+    #: Operator-authored description.
+    description: str
+
+    #: The identity accountable for the outlet.
+    operator_did: str
+
+    #: Unix seconds of registration, operator-declared. The bridge carries it
+    #: as a decimal string so no 64-bit value loses precision.
+    registered_at: int
+
+    #: The whole decoded ``OutletRegistrationTerms`` JSON object, with
+    #: ``registered_at`` as the parsed ``int``.
+    terms: dict[str, Any]
+
+    @classmethod
+    def _from_terms_json(cls, raw: str) -> RegisteredOutlet:
+        """Parse one ``OutletRegistrationTerms`` JSON text from the bridge."""
+        try:
+            terms = json.loads(raw)
+        except (ValueError, TypeError) as exc:
+            raise _malformed_terms(str(exc)) from exc
+        if not isinstance(terms, dict):
+            raise _malformed_terms("expected a JSON object")
+        kind = terms.get("kind")
+        if kind not in (OutletKind.Query.value, OutletKind.Action.value):
+            raise _malformed_terms(f"'kind' must be 'Query' or 'Action', got {kind!r}")
+        outlet_id = _terms_str(terms, "outlet_id")
+        if outlet_id == "":
+            raise _malformed_terms("'outlet_id' is empty")
+        registered_at = _parse_registered_at(terms.get("registered_at"))
+        terms["registered_at"] = registered_at
+        return cls(
+            outlet_id=OutletId(outlet_id),
+            kind=OutletKind(kind),
+            name=_terms_str(terms, "name"),
+            description=_terms_str(terms, "description"),
+            operator_did=_terms_str(terms, "operator_did"),
+            registered_at=registered_at,
+            terms=terms,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class InvokeCrossContextSagaOptions:
+    """The options of :meth:`OutletNamespace.invoke_cross_context_saga`, the
+    §6.2.4 atomic cross-context outlet-invocation saga; one flat named-field
+    object per ADR-052.
+
+    Keyword-only, and ``target`` and ``outlet_id`` are distinct types, so
+    neither can stand for the other. No member names the source context or
+    the caller: the source is the namespace's own context and the caller is
+    the identity that context is bound to.
+    """
+
+    #: The target context that holds the outlet (spec 06 §6.2
+    #: ``target_context: ContextId``).
+    target: ContextId
+
+    #: Registration id of the outlet in ``target``.
+    outlet_id: OutletId
+
+    #: The input, a JSON object as text.
+    input_json: str
+
+    #: The caller-asserted freshness nonce, hex.
+    asserted_nonce_hex: str
+
+    #: The caller-asserted timestamp in Unix milliseconds, an integer in
+    #: ``0..2**64 - 1``.
+    timestamp_ms: int
+
+    #: The cross-context chain depth, an integer in ``0..255``. Required.
+    chain_depth: int
+
+    #: Optional id of the UCAN proof the saga presents.
+    ucan_proof_id: str | None = None
+
+
+#: The fields of :class:`InvokeCrossContextStreamingSagaOptions` its
+#: ``repr`` redacts.
+_STREAMING_SAGA_SECRET_FIELDS: Final = frozenset({"ucan_token", "proof_tokens"})
+
+
+@dataclass(frozen=True, kw_only=True, repr=False)
+class InvokeCrossContextStreamingSagaOptions:
+    """The options of
+    :meth:`OutletNamespace.invoke_cross_context_streaming_saga`, the §5.4.5 /
+    §6.2.4 cross-context streaming saga; one flat named-field object per
+    ADR-052.
+
+    The members of :class:`InvokeCrossContextSagaOptions` plus the stream
+    members. Keyword-only, and ``target`` and ``outlet_id`` are distinct
+    types. No member names the source context or the caller: the source is
+    the namespace's own context and the caller is the identity that context
+    is bound to. ``repr`` prints ``ucan_token`` and ``proof_tokens`` as
+    ``<redacted>``.
+    """
+
+    #: The target context that holds the outlet.
+    target: ContextId
+
+    #: Registration id of the outlet in ``target``.
+    outlet_id: OutletId
+
+    #: The input, a JSON object as text.
+    input_json: str
+
+    #: The caller-asserted freshness nonce, hex.
+    asserted_nonce_hex: str
+
+    #: The caller-asserted timestamp in Unix milliseconds, an integer in
+    #: ``0..2**64 - 1``.
+    timestamp_ms: int
+
+    #: The cross-context chain depth, an integer in ``0..255``. Required.
+    chain_depth: int
+
+    #: The invoker's authorizing UCAN. Required.
+    ucan_token: str
+
+    #: Optional id of the UCAN proof the saga presents.
+    ucan_proof_id: str | None = None
+
+    #: Optional UCAN delegation-chain proof tokens.
+    proof_tokens: list[str] | None = None
+
+    #: Optional per-stream timeout in milliseconds, an integer in
+    #: ``0..2**32 - 1``.
+    timeout_ms: int | None = None
+
+    #: Optional invoker-declared upper bound on billable chunks (the credit
+    #: ceiling, §6.2.5), an integer in ``0..2**32 - 1``.
+    estimated_chunk_count: int | None = None
+
+    def __repr__(self) -> str:
+        return _redacted_repr(self, _STREAMING_SAGA_SECRET_FIELDS)
+
+
+class _BoundContext:
+    """The SCP instance and context one outlet namespace is bound to."""
+
+    __slots__ = ("_context", "_scp")
+
+    def __init__(self, scp: SCP, context: Context) -> None:
+        self._scp = scp
+        self._context = context
+
+    @property
+    def _context_id(self) -> str:
+        return self._context.context_id
+
+    def _invoker_did(self) -> str:
+        """The DID of the identity this context is bound to."""
+        did = self._context.identity_did
+        if not did:
+            raise ContextError(
+                "Context is bound to no identity; obtain the context from an "
+                "SCP factory method that names its identity",
+                code="SCP-CTX-2000",
+            )
+        return did
+
+
+class SessionsNamespace(_BoundContext):
+    """``ctx.outlets.sessions`` — stateful outlet sessions (spec 06 §6.2.1).
+
+    ``sessions.invoke`` routes an invocation through an existing session and
+    is distinct from ``ctx.outlets.invoke``, which opens a non-session stream.
+    """
+
+    __slots__ = ()
+
+    async def open(
+        self,
+        outlet_id: OutletId,
+        source_context_id: ContextId,
+        ttl_seconds: int | None = None,
+    ) -> SessionId:
+        """Open a session on ``outlet_id`` for ``source_context_id`` (bridge
+        ``outlet_session_create``) and return its :class:`SessionId`.
+
+        Omit ``ttl_seconds`` and the session persists for the lifetime of the
+        context; set it and the outlet's context garbage-collects the session
+        once it expires (spec 06 §6.2.1). ``ttl_seconds`` is an integer in
+        ``0..2**64 - 1``; any other value, ``bool`` and ``float`` included,
+        raises :class:`~scp_sdk.errors.ValidationError` ``SCP-VALID-7002``
+        before the bridge call.
+        """
+        _require_type(outlet_id, OutletId, "SessionsNamespace.open(): outlet_id")
+        _require_type(source_context_id, ContextId, "SessionsNamespace.open(): source_context_id")
+        if ttl_seconds is not None:
+            _require_uint(ttl_seconds, "ttl_seconds", _U64_MAX)
+        raw = await self._scp._outlet_session_create(
+            self._context_id, outlet_id.raw, source_context_id.raw, ttl_seconds
+        )
+        return _id_from_bridge(SessionId, raw, "session id")
+
+    async def invoke(
+        self,
+        session_id: SessionId,
+        input_json: str,
+        *,
+        ucan_token: str,
+        proof_tokens: builtins.list[str] | None = None,
+    ) -> str:
+        """Invoke the session's outlet (bridge ``outlet_session_invoke``) as
+        the identity this context is bound to; returns the output JSON text.
+
+        ``input_json`` is a JSON object as text; anything else raises
+        :class:`~scp_sdk.errors.ValidationError` ``SCP-VALID-7002`` before
+        the bridge call. The result is the bridge's JSON text unchanged, as
+        every SDK returns it.
+        """
+        _require_type(session_id, SessionId, "SessionsNamespace.invoke(): session_id")
+        payload = _parse_input_json(input_json, "SessionsNamespace.invoke()")
+        return await self._scp._outlet_session_invoke(
+            self._context_id,
+            session_id.raw,
+            payload,
+            self._invoker_did(),
+            ucan_token,
+            proof_tokens,
+        )
+
+    async def close(self, session_id: SessionId) -> None:
+        """Close the session (bridge ``outlet_session_close``)."""
+        _require_type(session_id, SessionId, "SessionsNamespace.close(): session_id")
+        await self._scp._outlet_session_close(self._context_id, session_id.raw)
+
+
+class OffersNamespace(_BoundContext):
+    """``ctx.outlets.offers`` — cross-context outlet interfaces (spec 06
+    §6.2.0.1)."""
+
+    __slots__ = ()
+
+    async def propose(
+        self,
+        outlet_id: OutletId,
+        target_context_id: ContextId,
+        rate_limit_json: str | None = None,
+    ) -> str:
+        """Offer ``outlet_id`` to ``target_context_id`` (bridge
+        ``outlet_interface_expose``); returns the offer JSON text."""
+        _require_type(outlet_id, OutletId, "OffersNamespace.propose(): outlet_id")
+        _require_type(target_context_id, ContextId, "OffersNamespace.propose(): target_context_id")
+        return str(
+            await self._scp._outlet_interface_expose(
+                self._context_id, outlet_id.raw, target_context_id.raw, rate_limit_json
+            )
+        )
+
+    async def accept(self, offer_json: str) -> str:
+        """Accept an offer made to this context (bridge
+        ``outlet_interface_accept``); returns the interface JSON text."""
+        return str(await self._scp._outlet_interface_accept(self._context_id, offer_json))
+
+    async def revoke(self, interface_id_hex: str) -> str:
+        """Revoke an interface (bridge ``outlet_interface_revoke``); returns
+        the revocation JSON text."""
+        return str(await self._scp._outlet_interface_revoke(self._context_id, interface_id_hex))
+
+    async def list(self) -> builtins.list[str]:
+        """The ``OutletInterface`` JSON text of every interface this context
+        has established (bridge ``outlet_interface_list``)."""
+        return await self._scp._outlet_interface_list(self._context_id)
+
+
+class OutletNamespace(_BoundContext):
+    """``ctx.outlets`` — every outlet verb of one context (spec 05 §5.4).
+
+    Bound to one :class:`~scp_sdk.context.Context` and its owning
+    :class:`~scp_sdk.SCP`. Construct via
+    :attr:`scp_sdk.context.Context.outlets`, never directly.
+    :attr:`sessions` holds the session verbs and :attr:`offers` the
+    cross-context interface verbs. Every verb raises the typed SDK error
+    (:class:`~scp_sdk.errors.OutletError`,
+    :class:`~scp_sdk.errors.ContextError`, ...) carrying the bridge's code.
+    """
+
+    __slots__ = ("offers", "sessions")
+
+    def __init__(self, scp: SCP, context: Context) -> None:
+        super().__init__(scp, context)
+        #: Stateful outlet sessions (spec 06 §6.2.1).
+        self.sessions = SessionsNamespace(scp, context)
+        #: Cross-context outlet interfaces (spec 06 §6.2.0.1).
+        self.offers = OffersNamespace(scp, context)
+
+    async def register(self, definition: OutletDefinition) -> OutletId:
+        """Register ``definition`` in this context (bridge ``outlet_register``).
+
+        The bridge validates the registration, then refuses with
+        :class:`~scp_sdk.errors.OutletError` code ``SCP-OUTLET-6036``: no
+        outlet Commit can be built yet (SCP-342).
+        """
+        if not isinstance(definition, OutletDefinition):
+            raise TypeError(
+                f"register takes an OutletDefinition, got {type(definition).__name__}",
+            )
+        raw = await self._scp._outlet_register(self._context_id, definition)
+        return _id_from_bridge(OutletId, raw, "outlet id")
+
+    async def update(self, definition: OutletDefinition) -> OutletId:
+        """Update the registered outlet ``definition`` names (bridge
+        ``outlet_update``).
+
+        The bridge validates the registration, then refuses with
+        :class:`~scp_sdk.errors.OutletError` code ``SCP-OUTLET-6036`` before
+        any name lookup: no outlet Commit can be built yet (SCP-342).
+        """
+        if not isinstance(definition, OutletDefinition):
+            raise TypeError(
+                f"update takes an OutletDefinition, got {type(definition).__name__}",
+            )
+        raw = await self._scp._outlet_update(self._context_id, definition)
+        return _id_from_bridge(OutletId, raw, "outlet id")
+
+    async def deregister(self, outlet_id: OutletId) -> None:
+        """Remove the registered outlet ``outlet_id`` (bridge
+        ``outlet_deregister``).
+
+        The bridge validates the id, then refuses with
+        :class:`~scp_sdk.errors.OutletError` code ``SCP-OUTLET-6036`` before
+        any lookup: removal is an outlet Commit carrying ``OutletRemoved``,
+        and none can be built yet (SCP-342).
+        """
+        _require_type(outlet_id, OutletId, "OutletNamespace.deregister(): outlet_id")
+        await self._scp._outlet_deregister(self._context_id, outlet_id.raw)
+
+    async def get(self, outlet_id: OutletId) -> RegisteredOutlet:
+        """The registered outlet ``outlet_id`` (bridge ``outlet_get``).
+
+        Raises :class:`~scp_sdk.errors.OutletError` code ``SCP-OUTLET-6002``
+        for an outlet the context does not hold.
+        """
+        _require_type(outlet_id, OutletId, "OutletNamespace.get(): outlet_id")
+        raw = await self._scp._outlet_get(self._context_id, outlet_id.raw)
+        return RegisteredOutlet._from_terms_json(raw)
+
+    async def list(self) -> builtins.list[RegisteredOutlet]:
+        """Every outlet the context holds (bridge ``outlet_list``)."""
+        raws = await self._scp._outlet_list(self._context_id)
+        return [RegisteredOutlet._from_terms_json(raw) for raw in raws]
+
+    async def verify(self, outlet_id: OutletId) -> OutletVerificationResult:
+        """Verify ``outlet_id`` against its test vectors (bridge
+        ``outlet_verify``).
+
+        Raises :class:`~scp_sdk.errors.OutletError` code ``SCP-OUTLET-6002``
+        for an outlet the context does not hold, and ``SCP-OUTLET-6037`` for
+        a registered one: no executor runs test vectors until SCP-026, so no
+        result is returned today.
+        """
+        _require_type(outlet_id, OutletId, "OutletNamespace.verify(): outlet_id")
+        return await self._scp._outlet_verify(self._context_id, outlet_id.raw)
+
+    async def invoke_cross_context_saga(self, options: InvokeCrossContextSagaOptions) -> SagaResult:
+        """Run the §6.2.4 atomic cross-context outlet-invocation saga from
+        this context against ``options.target`` (bridge
+        ``outlet_invoke_cross_context_saga``).
+
+        The source context is this namespace's context and the caller is the
+        identity it is bound to. Returns the :class:`SagaResult` of a
+        ``Committed`` terminal; every other terminal raises
+        :class:`~scp_sdk.errors.SagaAbortedError`,
+        :class:`~scp_sdk.errors.SagaNeedsRepairError` or
+        :class:`~scp_sdk.errors.SagaBusyError`, and any other bridge refusal
+        raises the typed SDK error carrying the bridge's code.
+
+        Raises :class:`~scp_sdk.errors.ValidationError` ``SCP-VALID-7002``,
+        before the bridge call, for a ``chain_depth`` outside ``0..255``, a
+        ``timestamp_ms`` outside ``0..2**64 - 1`` (``bool`` and ``float``
+        included), and an ``input_json`` that is not a JSON object as text.
+        See spec §6.2.4 and ADR-049 §3a.
+        """
+        if not isinstance(options, InvokeCrossContextSagaOptions):
+            raise TypeError(
+                "invoke_cross_context_saga takes an InvokeCrossContextSagaOptions, got "
+                f"{type(options).__name__}",
+            )
+        _require_type(options.target, ContextId, "InvokeCrossContextSagaOptions.target")
+        _require_type(options.outlet_id, OutletId, "InvokeCrossContextSagaOptions.outlet_id")
+        timestamp_ms = _require_uint(options.timestamp_ms, "timestamp_ms", _U64_MAX)
+        chain_depth = _require_uint(options.chain_depth, "chain_depth", _U8_MAX)
+        payload = _parse_input_json(
+            options.input_json, "OutletNamespace.invoke_cross_context_saga()"
+        )
+        return await self._scp._outlet_invoke_cross_context_saga(
+            self._context_id,
+            options.target.raw,
+            self._invoker_did(),
+            options.outlet_id.raw,
+            payload,
+            options.asserted_nonce_hex,
+            timestamp_ms,
+            chain_depth,
+            options.ucan_proof_id,
+        )
+
+    def invoke_cross_context_streaming_saga(
+        self, options: InvokeCrossContextStreamingSagaOptions
+    ) -> StreamingSagaHandle:
+        """Open the §5.4.5 / §6.2.4 cross-context streaming saga from this
+        context against ``options.target`` and return its
+        :class:`StreamingSagaHandle`.
+
+        The source context is this namespace's context and the caller is the
+        identity it is bound to. This method performs no I/O: the handle's
+        first ``await`` or iteration calls the bridge
+        ``outlet_streaming_saga_open``, and an open refusal raises there as
+        the matching SDK type (a saga terminal, or the typed error carrying
+        the bridge's code). There is no live control plane (§6.2.5): the
+        credit window is fixed at open by ``estimated_chunk_count``.
+
+        Raises :class:`~scp_sdk.errors.ValidationError` ``SCP-VALID-7002``,
+        before any bridge call, for a ``chain_depth`` outside ``0..255``, a
+        ``timestamp_ms`` outside ``0..2**64 - 1``, a ``timeout_ms`` or
+        ``estimated_chunk_count`` outside ``0..2**32 - 1`` (``bool`` and
+        ``float`` included), and an ``input_json`` that is not a JSON object
+        as text. See spec §6.2.4, §5.4.5 and ADR-049 §3a.
+        """
+        if not isinstance(options, InvokeCrossContextStreamingSagaOptions):
+            raise TypeError(
+                "invoke_cross_context_streaming_saga takes an "
+                f"InvokeCrossContextStreamingSagaOptions, got {type(options).__name__}",
+            )
+        _require_type(options.target, ContextId, "InvokeCrossContextStreamingSagaOptions.target")
+        _require_type(
+            options.outlet_id, OutletId, "InvokeCrossContextStreamingSagaOptions.outlet_id"
+        )
+        timestamp_ms = _require_uint(options.timestamp_ms, "timestamp_ms", _U64_MAX)
+        chain_depth = _require_uint(options.chain_depth, "chain_depth", _U8_MAX)
+        if options.timeout_ms is not None:
+            _require_uint(options.timeout_ms, "timeout_ms", _U32_MAX)
+        if options.estimated_chunk_count is not None:
+            _require_uint(options.estimated_chunk_count, "estimated_chunk_count", _U32_MAX)
+        payload = _parse_input_json(
+            options.input_json, "OutletNamespace.invoke_cross_context_streaming_saga()"
+        )
+        params = _StreamingSagaOpenParams(
+            caller_context_id=self._context_id,
+            target_context_id=options.target.raw,
+            caller_did=self._invoker_did(),
+            outlet_registration_id=options.outlet_id.raw,
+            input=payload,
+            asserted_nonce_hex=options.asserted_nonce_hex,
+            timestamp_ms=timestamp_ms,
+            chain_depth=chain_depth,
+            ucan_token=options.ucan_token,
+            proof_tokens=options.proof_tokens,
+            ucan_proof_id=options.ucan_proof_id,
+            timeout_ms=options.timeout_ms,
+            estimated_chunk_count=options.estimated_chunk_count,
+        )
+        return StreamingSagaHandle(self._scp._native, params)
 
     def invoke(
         self,
-        outlet_id: str,
-        input: dict[str, Any],
+        outlet_id: OutletId,
+        input_json: str,
         *,
         ucan_token: str,
         caller_did: str | None = None,
-        proof_tokens: list[str] | None = None,
+        proof_tokens: builtins.list[str] | None = None,
         spending_ucan: str | None = None,
         timeout_ms: int | None = None,
         estimated_chunk_count: int | None = None,
     ) -> InvocationHandle:
         """Invoke ``outlet_id`` and return its :class:`InvocationHandle`.
 
-        This is the ONLY public invocation verb (SCP-OUT-006). The returned
-        handle is both awaitable (``await handle`` -> :class:`Aggregate`) and
-        async-iterable (``async for chunk in handle``); the streaming FFI ops
-        are wrapped behind it. ``invoke`` itself performs no I/O and does not
-        block — the stream opens lazily on first ``await`` / iteration /
-        control-plane call.
+        The returned handle is both awaitable (``await handle`` ->
+        :class:`Aggregate`) and async-iterable (``async for chunk in
+        handle``); the streaming FFI ops are wrapped behind it. ``invoke``
+        itself performs no I/O and does not block — the stream opens lazily
+        on first ``await`` / iteration / control-plane call, and an open
+        refusal raises there as the typed SDK error carrying the bridge's
+        code. It opens a non-session stream; :meth:`SessionsNamespace.invoke`
+        routes through an existing session.
 
         Args:
             outlet_id: Registration id of the target outlet.
-            input: JSON-compatible input value (validated against the outlet's
-                ``input_schema`` at open).
+            input_json: The input, a JSON object as text (validated against
+                the outlet's ``input_schema`` at open).
             ucan_token: The invoker's authorizing UCAN (required).
             caller_did: The invoking DID. Defaults to the context's
                 ``identity_did`` when omitted; must equal the DID pinned as the
@@ -1135,22 +1748,36 @@ class Outlets:
             proof_tokens: Optional UCAN delegation-chain proof tokens.
             spending_ucan: Optional spending-authorization UCAN for a paid
                 (Action) outlet.
-            timeout_ms: Optional per-stream timeout in milliseconds.
+            timeout_ms: Optional per-stream timeout in milliseconds, an
+                integer in ``0..2**32 - 1``.
             estimated_chunk_count: Optional invoker-declared upper bound on
-                billable chunks (feeds the §5.4.5 ``caveats_binding``).
+                billable chunks (feeds the §5.4.5 ``caveats_binding``), an
+                integer in ``0..2**32 - 1``.
+
+        Raises:
+            ValidationError: ``SCP-VALID-7002`` for ``input_json`` that is not
+                a JSON object as text, or a ``timeout_ms`` or
+                ``estimated_chunk_count`` outside its range (``bool`` and
+                ``float`` included), before any bridge call.
         """
+        _require_type(outlet_id, OutletId, "OutletNamespace.invoke(): outlet_id")
+        payload = _parse_input_json(input_json, "OutletNamespace.invoke()")
+        if timeout_ms is not None:
+            _require_uint(timeout_ms, "timeout_ms", _U32_MAX)
+        if estimated_chunk_count is not None:
+            _require_uint(estimated_chunk_count, "estimated_chunk_count", _U32_MAX)
         params = _StreamOpenParams(
             context_id=self._context_id,
-            outlet_id=outlet_id,
-            input=input,
-            caller_did=caller_did if caller_did is not None else self._default_caller_did,
+            outlet_id=outlet_id.raw,
+            input=payload,
+            caller_did=caller_did if caller_did is not None else self._context.identity_did,
             ucan_token=ucan_token,
             proof_tokens=proof_tokens,
             spending_ucan=spending_ucan,
             timeout_ms=timeout_ms,
             estimated_chunk_count=estimated_chunk_count,
         )
-        return InvocationHandle(self._native, params)
+        return InvocationHandle(self._scp._native, params)
 
 
 # ---------------------------------------------------------------------------
@@ -1158,7 +1785,7 @@ class Outlets:
 # ---------------------------------------------------------------------------
 #
 # The STREAMING sibling of the unary block-until-terminal
-# :meth:`scp_sdk.SCP.outlet_invoke_cross_context_saga`. Per the ADR-049 §3a
+# :meth:`OutletNamespace.invoke_cross_context_saga`. Per the ADR-049 §3a
 # streaming wait-model amendment, the streaming saga returns its chunk receiver
 # PROMPTLY at the Commit-transition (the caller consumes chunks as produced) and
 # reaches ``Committed`` ASYNCHRONOUSLY at seal-close — it MUST NOT block until
@@ -1194,11 +1821,12 @@ def _translate_saga_open_error(exc: Exception) -> Exception:
     return translated if translated is not None else _translate_bridge_error(exc)
 
 
-@dataclass
+@dataclass(repr=False)
 class _StreamingSagaOpenParams:
     """The immutable ``outlet_streaming_saga_open`` argument set, captured at
-    :meth:`scp_sdk.SCP.outlet_invoke_cross_context_streaming_saga` and replayed
-    on the (lazy) first open. Mirrors the FFI open param order exactly."""
+    :meth:`OutletNamespace.invoke_cross_context_streaming_saga` and replayed
+    on the (lazy) first open. Mirrors the FFI open param order exactly.
+    ``repr`` prints every token field as ``<redacted>``."""
 
     caller_context_id: str
     target_context_id: str
@@ -1214,13 +1842,16 @@ class _StreamingSagaOpenParams:
     timeout_ms: int | None = None
     estimated_chunk_count: int | None = None
 
+    def __repr__(self) -> str:
+        return _redacted_repr(self, _STREAM_OPEN_SECRET_FIELDS)
+
 
 class StreamingSagaHandle:
     """The async-iterable + awaitable handle for a §6.2.4 cross-context
     STREAMING saga (SCP-OUT-047).
 
     Returned by
-    :meth:`scp_sdk.SCP.outlet_invoke_cross_context_streaming_saga`. Modelled on
+    :meth:`OutletNamespace.invoke_cross_context_streaming_saga`. Modelled on
     the same-context :class:`InvocationHandle`, minus the live control plane
     (there is no cross-context grant_credit / cancel — §6.2.5 / SCP-OUT-046).
     It is simultaneously:
@@ -1237,7 +1868,7 @@ class StreamingSagaHandle:
       the :class:`Aggregate` from the ``End`` chunk; a terminal ``Error`` chunk
       raises the typed :class:`~scp_sdk.errors.OutletError` it carried.
 
-    The saga is opened LAZILY — the ``outlet_invoke_cross_context_streaming_saga``
+    The saga is opened LAZILY — the ``invoke_cross_context_streaming_saga``
     call returns immediately without starting the saga; the open (which drives
     the saga to the Commit-transition and reserves escrow) happens on first
     iteration / ``await``. The blocking PyO3 calls (``open`` runs the saga to the
@@ -1431,14 +2062,19 @@ __all__ = [
     "Aggregate",
     "Credit",
     "InvocationHandle",
+    "InvokeCrossContextSagaOptions",
+    "InvokeCrossContextStreamingSagaOptions",
+    "OffersNamespace",
     "OutletCost",
     "OutletDefinition",
     "OutletKind",
     "OutletMessageTemplate",
+    "OutletNamespace",
     "OutletReadArea",
     "OutletStreamChunk",
-    "Outlets",
+    "RegisteredOutlet",
     "SagaResult",
+    "SessionsNamespace",
     "StreamingSagaHandle",
     "TestVector",
 ]

@@ -27,7 +27,7 @@
 //! | Code | Class | Default slug | Slugs covered (§5.4.4 + round-4/5/6) |
 //! |------|-------|--------------|--------------------------------------|
 //! | [`CODE_PROTOCOL_VIOLATION`] (`SCP-OUTLET-6100`) | `Protocol` | `protocol.violation` | `query-cost-violation`, `query-violation`, `kind-mismatch`, `amplification-violation`, `structural-floor-violation`, `schema-immutability-violation`, `query-misdeclaration`, `protocol.catalog-rotation-too-frequent`, `protocol.stream-already-open`, `protocol.violation` |
-//! | [`CODE_PROTOCOL_SESSION`] (`SCP-OUTLET-6101`) | `Protocol` | `protocol.session-id-conflict` | `protocol.session-id-conflict`, `protocol.malformed-session-id`, `protocol.unknown-session`, `protocol.context-closed-mid-stream`, `protocol.stream-already-closed` |
+//! | [`CODE_PROTOCOL_SESSION`] (`SCP-OUTLET-6101`) | `Protocol` | `protocol.session-id-conflict` | `protocol.session-id-conflict`, `protocol.unknown-session`, `protocol.context-closed-mid-stream`, `protocol.stream-already-closed` |
 //! | [`CODE_AUTHORIZATION_DENIED`] (`SCP-OUTLET-6110`) | `Authorization` | `authorization.denied` | `authorization.denied` (oracle-collapse target), `authorization.expired`, `authorization.revoked`, `authorization.missing`, `authorization.attenuation-violation`, `authorization.mint-limit-exceeded`, `authorization.time-box-violation`, `authorization.rate-exceeded`, `authorization.cumulative-exceeded`, `authorization.adapter-not-allowed`, `authorization.revoked-mid-stream`, `authorization.credit-stream-mismatch`, `authorization.ikm-signature-invalid`, `authorization.credit-replay` |
 //! | [`CODE_AUTHORIZATION_ATTENUATION`] (`SCP-OUTLET-6114`) | `Authorization` | `attenuation.mask-width-violation` | `attenuation.caveat-mint-limit-exceeded`, `attenuation.hours-of-day-high-bits-set`, `attenuation.days-of-week-high-bit-set`, `attenuation.origin-kind-stem-mismatch`, `attenuation.origin-kind-mixed-stem-root`, `attenuation.origin-kind-unspecified`, `attenuation.mask-width-violation` |
 //! | [`CODE_AUTHORIZATION_SALT_ROTATION`] (`SCP-OUTLET-6115`) | `Authorization` | `authorization.salt-rotation-unjustified` | `authorization.salt-rotation-unjustified` |
@@ -89,8 +89,8 @@ pub const CODE_PROTOCOL_VIOLATION: &str = "SCP-OUTLET-6100";
 /// `SCP-OUTLET-6101` — Protocol-class session-id format and uniqueness.
 ///
 /// Default slug `protocol.session-id-conflict`. Slugs:
-/// `protocol.session-id-conflict`, `protocol.malformed-session-id`,
-/// `protocol.unknown-session`, `protocol.context-closed-mid-stream`
+/// `protocol.session-id-conflict`, `protocol.unknown-session`,
+/// `protocol.context-closed-mid-stream`
 /// (round-8 context teardown mid-stream), `protocol.stream-already-closed`
 /// (control-plane call after terminal). See §6.2.1.1(a) (round-5
 /// `UUIDv7`) and §5.4.4.
@@ -265,7 +265,7 @@ pub const ALL_CODES: [&str; 15] = [
 /// this module, so a new `SLUG_*` constant that is not added here fails to
 /// build green. Every entry MUST resolve through [`slug_to_class`]
 /// (the `tests::all_slugs_resolve_through_slug_to_class` unit test).
-pub const ALL_SLUGS: [&str; 69] = [
+pub const ALL_SLUGS: [&str; 68] = [
     // Protocol class (6100 + 6101).
     SLUG_PROTOCOL_VIOLATION,
     SLUG_QUERY_COST_VIOLATION,
@@ -278,7 +278,6 @@ pub const ALL_SLUGS: [&str; 69] = [
     SLUG_PROTOCOL_CATALOG_ROTATION_TOO_FREQUENT,
     SLUG_PROTOCOL_STREAM_ALREADY_OPEN,
     SLUG_PROTOCOL_SESSION_ID_CONFLICT,
-    SLUG_PROTOCOL_MALFORMED_SESSION_ID,
     SLUG_PROTOCOL_UNKNOWN_SESSION,
     SLUG_PROTOCOL_CONTEXT_CLOSED_MID_STREAM,
     SLUG_PROTOCOL_STREAM_ALREADY_CLOSED,
@@ -378,8 +377,6 @@ pub const SLUG_PROTOCOL_CATALOG_ROTATION_TOO_FREQUENT: &str =
 pub const SLUG_PROTOCOL_STREAM_ALREADY_OPEN: &str = "protocol.stream-already-open";
 /// Slug `protocol.session-id-conflict` — §6.2.1.1(a) `UUIDv7` collision.
 pub const SLUG_PROTOCOL_SESSION_ID_CONFLICT: &str = "protocol.session-id-conflict";
-/// Slug `protocol.malformed-session-id` — §6.2.1.1(a) `UUIDv7` format.
-pub const SLUG_PROTOCOL_MALFORMED_SESSION_ID: &str = "protocol.malformed-session-id";
 /// Slug `protocol.unknown-session` — §6.2.1.1(a) `OutletStreamOpen.session_id`
 /// references an unknown or expired session.
 pub const SLUG_PROTOCOL_UNKNOWN_SESSION: &str = "protocol.unknown-session";
@@ -785,7 +782,6 @@ pub fn slug_to_class(slug: &str) -> Option<OutletErrorClass> {
         | SLUG_PROTOCOL_CATALOG_ROTATION_TOO_FREQUENT
         | SLUG_PROTOCOL_STREAM_ALREADY_OPEN
         | SLUG_PROTOCOL_SESSION_ID_CONFLICT
-        | SLUG_PROTOCOL_MALFORMED_SESSION_ID
         | SLUG_PROTOCOL_UNKNOWN_SESSION
         | SLUG_PROTOCOL_CONTEXT_CLOSED_MID_STREAM
         | SLUG_PROTOCOL_STREAM_ALREADY_CLOSED => Some(OutletErrorClass::Protocol),
@@ -1153,7 +1149,6 @@ mod tests {
             "protocol.catalog-rotation-too-frequent",
             "protocol.stream-already-open",
             "protocol.session-id-conflict",
-            "protocol.malformed-session-id",
             "protocol.interface-spam-cost",
             "authorization.ikm-signature-invalid",
             "authorization.salt-rotation-unjustified",
@@ -1265,7 +1260,7 @@ mod tests {
         // (slug, expected_class, expected_code).
         // The cross-class slug `protocol.interface-spam-cost` is intentional:
         // Protocol-prefixed name, Economic class, Economic code — see §6.2.0.1.
-        let cases: [(&str, OutletErrorClass, &str); 10] = [
+        let cases: [(&str, OutletErrorClass, &str); 9] = [
             (
                 SLUG_PROTOCOL_CATALOG_ROTATION_TOO_FREQUENT,
                 OutletErrorClass::Protocol,
@@ -1278,11 +1273,6 @@ mod tests {
             ),
             (
                 SLUG_PROTOCOL_SESSION_ID_CONFLICT,
-                OutletErrorClass::Protocol,
-                CODE_PROTOCOL_SESSION,
-            ),
-            (
-                SLUG_PROTOCOL_MALFORMED_SESSION_ID,
                 OutletErrorClass::Protocol,
                 CODE_PROTOCOL_SESSION,
             ),
@@ -1605,7 +1595,7 @@ mod tests {
     #[test]
     fn slug_count_is_at_least_forty() {
         let slugs: &[&str] = &[
-            // Protocol (15)
+            // Protocol (14)
             SLUG_PROTOCOL_VIOLATION,
             SLUG_QUERY_COST_VIOLATION,
             SLUG_QUERY_VIOLATION,
@@ -1617,7 +1607,6 @@ mod tests {
             SLUG_PROTOCOL_CATALOG_ROTATION_TOO_FREQUENT,
             SLUG_PROTOCOL_STREAM_ALREADY_OPEN,
             SLUG_PROTOCOL_SESSION_ID_CONFLICT,
-            SLUG_PROTOCOL_MALFORMED_SESSION_ID,
             SLUG_PROTOCOL_UNKNOWN_SESSION,
             SLUG_PROTOCOL_CONTEXT_CLOSED_MID_STREAM,
             SLUG_PROTOCOL_STREAM_ALREADY_CLOSED,

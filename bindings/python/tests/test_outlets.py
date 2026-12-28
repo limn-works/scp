@@ -1,20 +1,12 @@
-"""Tests for SCP Python SDK outlet wrappers (cross-context invocation and sessions).
+"""Tests for SCP Python SDK outlet types, the bridge-error translator, and the
+cross-context saga verb :meth:`OutletNamespace.invoke_cross_context_saga`.
 
-Phase 4 PR 5 Agent B+C (#1549) moved the cross-context / session outlet
-helpers onto :class:`scp_sdk.SCP`:
+The rest of the ``ctx.outlets`` namespace, including its ``ttl_seconds``
+range check, is tested in ``test_outlet_namespace.py``.
 
-- :meth:`SCP.outlet_invoke_cross_context` — cross-context invocation (§6.2)
-- :meth:`SCP.outlet_session_create` / :meth:`SCP.outlet_session_invoke`
-  / :meth:`SCP.outlet_session_close` — stateful outlet sessions (§6.2.1)
-
-These tests verify the SCP-level surface with mocked ``_native`` bridges:
-
-- ``chain_depth`` validation in :meth:`SCP.outlet_invoke_cross_context`
-  (0 OK, 255 OK, negative/overflow/float/bool rejected)
-- ``ttl_seconds`` validation in :meth:`SCP.outlet_session_create`
-  (None OK, 0 OK, negative/float/bool rejected)
-
-Tests mock the PyO3 ``_native`` bridge; no Rust extension required.
+Tests mock the PyO3 ``_native`` bridge; the saga tests build their
+:class:`~scp_sdk.context.Context` on a ``PyContextHandle`` double, which reads
+the extension's class.
 """
 
 from __future__ import annotations
@@ -23,6 +15,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from scp_sdk import ContextId, InvokeCrossContextSagaOptions, OutletId, SagaResult
+from scp_sdk.context import Context
 from scp_sdk.errors import (
     ContextError,
     CryptoError,
@@ -34,6 +28,8 @@ from scp_sdk.errors import (
     ValidationError,
     _coded_bridge_error,
 )
+from scp_sdk.scp import SCP
+from tests._native_doubles import native_context_handle
 
 # ---------------------------------------------------------------------------
 # _coded_bridge_error tests (centralized in scp_sdk.errors; used by outlets)
@@ -130,248 +126,15 @@ class TestCodedBridgeError:
 # Helpers
 # ---------------------------------------------------------------------------
 
-_DUMMY_CTX_SRC = "ctx-source-001"
 _DUMMY_CTX_TGT = "ctx-target-002"
-_DUMMY_OUTLET = "calculator"
 _DUMMY_DID = "did:dht:z6MkAlice"
-_DUMMY_UCAN = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9.test"
 
 
-def _make_scp(native: MagicMock | None = None) -> MagicMock:
-    """Build a mock SCP wrapper whose ``_native`` stands in for the bridge."""
-    scp = MagicMock()
+def _make_scp(native: MagicMock | None = None) -> SCP:
+    """Build a real SCP wrapper whose ``_native`` is a mock bridge."""
+    scp = SCP.__new__(SCP)
     scp._native = native if native is not None else MagicMock()
     return scp
-
-
-# ---------------------------------------------------------------------------
-# chain_depth validation tests (SCP.outlet_invoke_cross_context)
-# ---------------------------------------------------------------------------
-
-
-class TestChainDepthValidation:
-    """chain_depth must be an int in 0-255."""
-
-    async def test_chain_depth_zero_accepted(self) -> None:
-        from scp_sdk.scp import SCP
-
-        native = MagicMock()
-        native.outlet_invoke_cross_context.return_value = {"ok": True}
-        scp = _make_scp(native)
-
-        result = await SCP.outlet_invoke_cross_context(
-            scp,
-            _DUMMY_CTX_SRC,
-            _DUMMY_CTX_TGT,
-            _DUMMY_OUTLET,
-            {},
-            _DUMMY_DID,
-            _DUMMY_UCAN,
-            0,
-        )
-        assert result == {"ok": True}
-
-    async def test_chain_depth_255_accepted(self) -> None:
-        from scp_sdk.scp import SCP
-
-        native = MagicMock()
-        native.outlet_invoke_cross_context.return_value = {"ok": True}
-        scp = _make_scp(native)
-
-        result = await SCP.outlet_invoke_cross_context(
-            scp,
-            _DUMMY_CTX_SRC,
-            _DUMMY_CTX_TGT,
-            _DUMMY_OUTLET,
-            {},
-            _DUMMY_DID,
-            _DUMMY_UCAN,
-            255,
-        )
-        assert result == {"ok": True}
-
-    async def test_chain_depth_negative_rejected(self) -> None:
-        from scp_sdk.scp import SCP
-
-        scp = _make_scp()
-        with pytest.raises(ValidationError, match="chain_depth") as exc_info:
-            await SCP.outlet_invoke_cross_context(
-                scp,
-                _DUMMY_CTX_SRC,
-                _DUMMY_CTX_TGT,
-                _DUMMY_OUTLET,
-                {},
-                _DUMMY_DID,
-                _DUMMY_UCAN,
-                -1,
-            )
-        assert exc_info.value.code == "SCP-VALID-7002"
-
-    async def test_chain_depth_256_rejected(self) -> None:
-        from scp_sdk.scp import SCP
-
-        scp = _make_scp()
-        with pytest.raises(ValidationError, match="chain_depth") as exc_info:
-            await SCP.outlet_invoke_cross_context(
-                scp,
-                _DUMMY_CTX_SRC,
-                _DUMMY_CTX_TGT,
-                _DUMMY_OUTLET,
-                {},
-                _DUMMY_DID,
-                _DUMMY_UCAN,
-                256,
-            )
-        assert exc_info.value.code == "SCP-VALID-7002"
-
-    async def test_chain_depth_float_rejected(self) -> None:
-        from scp_sdk.scp import SCP
-
-        scp = _make_scp()
-        with pytest.raises(ValidationError, match="chain_depth") as exc_info:
-            await SCP.outlet_invoke_cross_context(
-                scp,
-                _DUMMY_CTX_SRC,
-                _DUMMY_CTX_TGT,
-                _DUMMY_OUTLET,
-                {},
-                _DUMMY_DID,
-                _DUMMY_UCAN,
-                1.5,  # type: ignore[arg-type]
-            )
-        assert exc_info.value.code == "SCP-VALID-7002"
-
-    async def test_chain_depth_bool_true_rejected(self) -> None:
-        from scp_sdk.scp import SCP
-
-        scp = _make_scp()
-        with pytest.raises(ValidationError, match="chain_depth") as exc_info:
-            await SCP.outlet_invoke_cross_context(
-                scp,
-                _DUMMY_CTX_SRC,
-                _DUMMY_CTX_TGT,
-                _DUMMY_OUTLET,
-                {},
-                _DUMMY_DID,
-                _DUMMY_UCAN,
-                True,  # type: ignore[arg-type]
-            )
-        assert exc_info.value.code == "SCP-VALID-7002"
-
-    async def test_chain_depth_bool_false_rejected(self) -> None:
-        from scp_sdk.scp import SCP
-
-        scp = _make_scp()
-        with pytest.raises(ValidationError, match="chain_depth") as exc_info:
-            await SCP.outlet_invoke_cross_context(
-                scp,
-                _DUMMY_CTX_SRC,
-                _DUMMY_CTX_TGT,
-                _DUMMY_OUTLET,
-                {},
-                _DUMMY_DID,
-                _DUMMY_UCAN,
-                False,  # type: ignore[arg-type]
-            )
-        assert exc_info.value.code == "SCP-VALID-7002"
-
-
-# ---------------------------------------------------------------------------
-# ttl_seconds validation tests (SCP.outlet_session_create)
-# ---------------------------------------------------------------------------
-
-
-class TestTtlSecondsValidation:
-    """ttl_seconds must be a non-negative int or None."""
-
-    async def test_ttl_none_accepted(self) -> None:
-        """``None`` passes validation — session persists for the context lifetime (§6.2.1)."""
-        from scp_sdk.scp import SCP
-
-        native = MagicMock()
-        native.outlet_session_create.return_value = "sess-new"
-        scp = _make_scp(native)
-
-        sid = await SCP.outlet_session_create(
-            scp,
-            _DUMMY_CTX_SRC,
-            _DUMMY_OUTLET,
-            _DUMMY_CTX_TGT,
-            None,
-        )
-        assert sid == "sess-new"
-
-    async def test_ttl_zero_accepted(self) -> None:
-        from scp_sdk.scp import SCP
-
-        native = MagicMock()
-        native.outlet_session_create.return_value = "sess-new"
-        scp = _make_scp(native)
-
-        sid = await SCP.outlet_session_create(
-            scp,
-            _DUMMY_CTX_SRC,
-            _DUMMY_OUTLET,
-            _DUMMY_CTX_TGT,
-            0,
-        )
-        assert sid == "sess-new"
-
-    async def test_ttl_negative_rejected(self) -> None:
-        from scp_sdk.scp import SCP
-
-        scp = _make_scp()
-        with pytest.raises(ValidationError, match="ttl_seconds") as exc_info:
-            await SCP.outlet_session_create(
-                scp,
-                _DUMMY_CTX_SRC,
-                _DUMMY_OUTLET,
-                _DUMMY_CTX_TGT,
-                -1,
-            )
-        assert exc_info.value.code == "SCP-VALID-7002"
-
-    async def test_ttl_float_rejected(self) -> None:
-        from scp_sdk.scp import SCP
-
-        scp = _make_scp()
-        with pytest.raises(ValidationError, match="ttl_seconds") as exc_info:
-            await SCP.outlet_session_create(
-                scp,
-                _DUMMY_CTX_SRC,
-                _DUMMY_OUTLET,
-                _DUMMY_CTX_TGT,
-                3.14,  # type: ignore[arg-type]
-            )
-        assert exc_info.value.code == "SCP-VALID-7002"
-
-    async def test_ttl_bool_true_rejected(self) -> None:
-        from scp_sdk.scp import SCP
-
-        scp = _make_scp()
-        with pytest.raises(ValidationError, match="ttl_seconds") as exc_info:
-            await SCP.outlet_session_create(
-                scp,
-                _DUMMY_CTX_SRC,
-                _DUMMY_OUTLET,
-                _DUMMY_CTX_TGT,
-                True,  # type: ignore[arg-type]
-            )
-        assert exc_info.value.code == "SCP-VALID-7002"
-
-    async def test_ttl_bool_false_rejected(self) -> None:
-        from scp_sdk.scp import SCP
-
-        scp = _make_scp()
-        with pytest.raises(ValidationError, match="ttl_seconds") as exc_info:
-            await SCP.outlet_session_create(
-                scp,
-                _DUMMY_CTX_SRC,
-                _DUMMY_OUTLET,
-                _DUMMY_CTX_TGT,
-                False,  # type: ignore[arg-type]
-            )
-        assert exc_info.value.code == "SCP-VALID-7002"
 
 
 # ---------------------------------------------------------------------------
@@ -413,7 +176,7 @@ class TestOutletsExports:
 
 # ---------------------------------------------------------------------------
 # Cross-context outlet-invocation saga (§6.2.4 / ADR-049 §3a)
-# SCP.outlet_invoke_cross_context_saga
+# ctx.outlets.invoke_cross_context_saga
 # ---------------------------------------------------------------------------
 
 _DUMMY_CTX_CALLER = "ctx-caller-001"
@@ -443,25 +206,27 @@ def _committed_native(
 
 
 async def _invoke_saga(
-    scp: MagicMock,
+    scp: SCP,
     *,
     chain_depth: int = 0,
     timestamp_ms: int = _DUMMY_TS_MS,
     ucan_proof_id: str | None = None,
-):
-    from scp_sdk.scp import SCP
-
-    return await SCP.outlet_invoke_cross_context_saga(
-        scp,
-        _DUMMY_CTX_CALLER,
-        _DUMMY_CTX_TGT,
-        _DUMMY_DID,
-        _DUMMY_REG_ID,
-        {"a": 1},
-        _DUMMY_NONCE_HEX,
-        timestamp_ms,
-        chain_depth,
-        ucan_proof_id,
+) -> SagaResult:
+    """Run the saga from the context ``_DUMMY_CTX_CALLER`` bound to
+    ``_DUMMY_DID`` against ``_DUMMY_CTX_TGT``."""
+    ctx = Context(
+        native_context_handle(context_id=_DUMMY_CTX_CALLER), identity_did=_DUMMY_DID, scp=scp
+    )
+    return await ctx.outlets.invoke_cross_context_saga(
+        InvokeCrossContextSagaOptions(
+            target=ContextId(_DUMMY_CTX_TGT),
+            outlet_id=OutletId(_DUMMY_REG_ID),
+            input_json='{"a": 1}',
+            asserted_nonce_hex=_DUMMY_NONCE_HEX,
+            timestamp_ms=timestamp_ms,
+            chain_depth=chain_depth,
+            ucan_proof_id=ucan_proof_id,
+        )
     )
 
 
@@ -744,17 +509,28 @@ class TestSagaBusyTranslation:
         assert exc_info.value.message == "busy"
 
 
-class TestSagaNonSagaErrorPassthrough:
-    """A non-saga bridge exception is re-raised unchanged (not swallowed)."""
+class TestSagaNonSagaErrorTranslation:
+    """A non-saga bridge exception surfaces as the coded SDK error, chained to
+    the bridge exception."""
 
-    async def test_unrelated_exception_reraised(self) -> None:
+    async def test_a_coded_bridge_refusal_surfaces_as_its_typed_error(self) -> None:
+        bridge_exc = type("OutletError", (Exception,), {})("[SCP-OUTLET-6002] outlet absent")
+        scp = _make_scp(_native_raising(bridge_exc))
+
+        with pytest.raises(OutletError) as exc_info:
+            await _invoke_saga(scp)
+
+        assert exc_info.value.code == "SCP-OUTLET-6002"
+        assert exc_info.value.__cause__ is bridge_exc
+
+    async def test_an_uncoded_exception_surfaces_as_scp_error(self) -> None:
         sentinel = RuntimeError("unrelated boom")
         scp = _make_scp(_native_raising(sentinel))
 
-        with pytest.raises(RuntimeError, match="unrelated boom") as exc_info:
+        with pytest.raises(ScpError, match="unrelated boom") as exc_info:
             await _invoke_saga(scp)
 
-        assert exc_info.value is sentinel
+        assert exc_info.value.__cause__ is sentinel
 
 
 class TestSagaChainDepthValidation:

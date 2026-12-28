@@ -1150,11 +1150,11 @@ pub(crate) fn outlet_stream_compute_caveats_binding_impl(
 // `NapiStreamRevocationChecker` this module already defines. Mirrors the
 // CANONICAL `PyO3` reference bridge's `outlet_stream.rs` cross-context section.
 //
-// Like the NAPI unary cross-context saga (and the 037 same-context open) this is
-// HANDLE-based: the caller/target contexts cross the FFI boundary as instance-
-// affine `NapiContextHandle`s (NOT context-id strings, as in the string-based
-// `PyO3` bridge) so `napi_check_handle!` enforces handle affinity — the SAME
-// divergence from the string-based reference that the unary saga already makes.
+// Like the NAPI unary cross-context saga, the caller context crosses the FFI
+// boundary as an instance-affine `NapiContextHandle`, so `napi_check_handle!`
+// enforces handle affinity, and the target crosses as a context-id string, as
+// on the `PyO3` and UniFFI bridges; the gate resolves it on the instance that
+// holds the source handle.
 // The logical param order matches the reference: caller ctx, target ctx,
 // caller_did, outlet, input, nonce, timestamp, chain_depth, ucan, proofs,
 // proof_id, timeout, estimated_chunk_count.
@@ -1199,7 +1199,7 @@ fn no_active_saga_err(saga_id: &str) -> ScpNapiError {
 pub(crate) async fn outlet_streaming_saga_open_on(
     bi: &NapiBridgeInstance,
     source_handle: &NapiContextHandle,
-    target_handle: &NapiContextHandle,
+    target_context_id: String,
     caller_did: String,
     outlet_registration_id: String,
     input_json: String,
@@ -1212,10 +1212,9 @@ pub(crate) async fn outlet_streaming_saga_open_on(
     timeout_ms: Option<u32>,
     estimated_chunk_count: Option<u32>,
 ) -> napi::Result<String> {
-    crate::napi_check_handle!(&bi.core, source_handle, target_handle);
+    crate::napi_check_handle!(&bi.core, source_handle);
 
     let caller_context_id = source_handle.context_id();
-    let target_context_id = target_handle.context_id();
 
     // Both contexts MUST be Active before this money-moving open touches any
     // state. Read the AUTHORITATIVE lifecycle state from the per-context
@@ -1248,7 +1247,10 @@ pub(crate) async fn outlet_streaming_saga_open_on(
         message,
         code: codes::OUTLET_6010.to_owned(),
     };
-    let target_refusal = |message: String| ScpNapiError::Outlet {
+    // The target crosses as an id. The gate reads it on this instance's
+    // supervisor, so an id this instance does not hold refuses here with the
+    // context-class `SCP-OUTLET-6011` the other two bridges raise.
+    let target_refusal = |message: String| ScpNapiError::Context {
         message,
         code: codes::OUTLET_6011.to_owned(),
     };
@@ -1314,7 +1316,13 @@ pub(crate) async fn outlet_streaming_saga_open_on(
     // state is registered (idempotent) so the outlet registry lookup below sees
     // the registered outlet. AFTER the caller-principal binding, so an
     // unauthenticated caller never triggers this lazy registration.
-    crate::runtime::ensure_registered(bi, target_handle).map_err(napi::Error::from)?;
+    let target_ceiling: Vec<String> = target_role_state
+        .ceiling()
+        .iter()
+        .map(|capability| capability.name().into_owned())
+        .collect();
+    crate::runtime::ensure_registered_id(bi, &target_context_id, &target_ceiling)
+        .map_err(napi::Error::from)?;
 
     // ----- (c) validate the invocation UCAN against the TARGET context --------
     //

@@ -860,38 +860,6 @@ interface OutletBindings {
     ): String
 
     /**
-     * Invokes an outlet across context boundaries (spec section 6.2).
-     *
-     * Validates UCAN authorization against the target context, chain depth,
-     * source context capability, and target context outlet existence.
-     *
-     * @param sourceContextHandle Opaque handle for the calling (source) context.
-     * @param targetContextHandle Opaque handle for the context containing the outlet.
-     * @param outletId The outlet's assigned ID.
-     * @param inputJson JSON-encoded outlet input.
-     * @param identityHandle Handle for the invoker's identity.
-     * @param ucanToken JWT-encoded UCAN token authorizing the invocation.
-     * @param chainDepth Current cross-context chain depth (0 for first hop).
-     *   Context-configurable max (default 8), range 0-255 (ADR-043, spec §24.4).
-     * @param proofTokens Optional parent UCAN tokens for delegation chain.
-     * @return JSON-encoded outlet output.
-     * @throws BridgeException with `SCP-OUTLET-6010` if source context not active,
-     *   `SCP-OUTLET-6011` if target context not active, `SCP-OUTLET-6012` if chain
-     *   depth exceeded, `SCP-OUTLET-6002` if outlet not found.
-     */
-    @Suppress("LongParameterList") // FFI bridge — must match UniFFI export signature
-    fun outletInvokeCrossContext(
-        sourceContextHandle: Long,
-        targetContextHandle: Long,
-        outletId: String,
-        inputJson: String,
-        identityHandle: Long,
-        ucanToken: String,
-        chainDepth: Int,
-        proofTokens: List<String>?,
-    ): String
-
-    /**
      * Runs the §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a).
      *
      * Blocks until the saga reaches a terminal state. On commit returns the
@@ -900,7 +868,7 @@ interface OutletBindings {
      * a bridge-surfaced validation/permission code.
      *
      * @param sourceContextHandle Opaque handle for the calling (source) context.
-     * @param targetContextHandle Opaque handle for the context holding the outlet.
+     * @param targetContextId Id of the context holding the outlet; the bridge resolves it on this SCP instance.
      * @param callerDid The invoking principal's DID.
      * @param outletRegistrationId The target outlet's cross-context registration id.
      * @param inputJson JSON-encoded outlet input.
@@ -916,7 +884,7 @@ interface OutletBindings {
     @Suppress("LongParameterList") // FFI bridge — must match UniFFI export signature
     fun outletInvokeCrossContextSaga(
         sourceContextHandle: Long,
-        targetContextHandle: Long,
+        targetContextId: String,
         callerDid: String,
         outletRegistrationId: String,
         inputJson: String,
@@ -1318,7 +1286,7 @@ class CoroutineBridge(
     val context = ContextBridge(nativeBindings, this)
 
     /** Outlet operations — FFI on IO. */
-    val outlets = OutletBridge(nativeBindings, this)
+    internal val outlets = OutletBridge(nativeBindings, this)
 
     /** UCAN operations — FFI on IO. */
     val ucan = UcanBridge(nativeBindings, this)
@@ -1753,7 +1721,7 @@ class ContextBridge internal constructor(
 /**
  * Outlet operations bridge. Wraps outlet-related FFI calls as suspend functions.
  */
-class OutletBridge internal constructor(
+internal class OutletBridge(
     private val bindings: OutletBindings,
     private val bridge: CoroutineBridge,
 ) {
@@ -1862,44 +1830,6 @@ class OutletBridge internal constructor(
         }
 
     /**
-     * Invoke an outlet across context boundaries (spec section 6.2).
-     *
-     * @param sourceContextHandle Handle for the calling (source) context.
-     * @param targetContextHandle Handle for the context containing the outlet.
-     * @param outletId The outlet's assigned ID.
-     * @param inputJson JSON-encoded outlet input.
-     * @param identityHandle Handle for the invoker's identity.
-     * @param ucanToken JWT-encoded UCAN token authorizing the invocation.
-     * @param chainDepth Current cross-context chain depth (0 for first hop).
-     *   Context-configurable max (default 8), range 0-255 (ADR-043, spec §24.4).
-     * @param proofTokens Optional parent UCAN tokens for delegation chain.
-     * @return JSON-encoded outlet output.
-     */
-    @Suppress("LongParameterList") // FFI bridge — must match UniFFI export signature
-    suspend fun invokeCrossContext(
-        sourceContextHandle: Long,
-        targetContextHandle: Long,
-        outletId: String,
-        inputJson: String,
-        identityHandle: Long,
-        ucanToken: String,
-        chainDepth: Int,
-        proofTokens: List<String>? = null,
-    ): String =
-        bridge.ffiCall {
-            bindings.outletInvokeCrossContext(
-                sourceContextHandle,
-                targetContextHandle,
-                outletId,
-                inputJson,
-                identityHandle,
-                ucanToken,
-                chainDepth,
-                proofTokens,
-            )
-        }
-
-    /**
      * Run the §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a).
      *
      * Blocks until the saga reaches a terminal state. On commit returns the
@@ -1907,7 +1837,7 @@ class OutletBridge internal constructor(
      * [BridgeException] carrying its typed code.
      *
      * @param sourceContextHandle Handle for the calling (source) context.
-     * @param targetContextHandle Handle for the context holding the outlet.
+     * @param targetContextId Id of the context holding the outlet; the bridge resolves it on this SCP instance.
      * @param callerDid The invoking principal's DID.
      * @param outletRegistrationId The target outlet's cross-context registration id.
      * @param inputJson JSON-encoded outlet input.
@@ -1921,7 +1851,7 @@ class OutletBridge internal constructor(
     @Suppress("LongParameterList") // FFI bridge — must match UniFFI export signature
     suspend fun invokeCrossContextSaga(
         sourceContextHandle: Long,
-        targetContextHandle: Long,
+        targetContextId: String,
         callerDid: String,
         outletRegistrationId: String,
         inputJson: String,
@@ -1933,7 +1863,7 @@ class OutletBridge internal constructor(
         bridge.ffiCall {
             bindings.outletInvokeCrossContextSaga(
                 sourceContextHandle,
-                targetContextHandle,
+                targetContextId,
                 callerDid,
                 outletRegistrationId,
                 inputJson,

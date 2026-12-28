@@ -26,6 +26,9 @@ import {
   type ContextParams,
   defineOutletDefinition,
   type KeyCustodyProvider,
+  type OutletDefinition,
+  OutletError,
+  type OutletNamespace,
   outletQuery,
   SCP,
 } from "@limn-works/scp-ts";
@@ -74,6 +77,24 @@ function divider(title: string): void {
   console.log(`\n${"=".repeat(60)}`);
   console.log(`  ${title}`);
   console.log("=".repeat(60));
+}
+
+/**
+ * Register `definition`, or log the refusal code. The bridge validates the
+ * definition, then refuses with `SCP-OUTLET-6036`: no outlet Commit can be
+ * built until SCP-342.
+ */
+async function registerOrReport(
+  outlets: OutletNamespace,
+  definition: OutletDefinition,
+): Promise<void> {
+  try {
+    const outletId = await outlets.register(definition);
+    log("outlets", `Registered '${definition.name}' outlet: ${outletId}`);
+  } catch (err) {
+    if (!(err instanceof OutletError)) throw err;
+    log("outlets", `Registration of '${definition.name}' refused: ${err.code}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -186,8 +207,7 @@ export async function runWorkspace(
       ],
     });
 
-    const summarizeId = await scp.outletRegister(ctx, summarizeOutlet);
-    log("outlets", `Registered 'summarize' outlet: ${summarizeId}`);
+    await registerOrReport(ctx.outlets, summarizeOutlet);
 
     // A code-review outlet.
     const reviewOutlet = defineOutletDefinition({
@@ -227,12 +247,7 @@ export async function runWorkspace(
       operator: admin.did,
     });
 
-    const reviewId = await scp.outletRegister(ctx, reviewOutlet);
-    log("outlets", `Registered 'code-review' outlet: ${reviewId}`);
-
-    // Verify outlet integrity against its test vectors.
-    const verification = await scp.outletVerify(ctx, summarizeId);
-    log("outlets", `Outlet verification: ${JSON.stringify(verification)}`);
+    await registerOrReport(ctx.outlets, reviewOutlet);
 
     // =======================================================================
     // 4. Add participants with different roles
@@ -259,18 +274,6 @@ export async function runWorkspace(
     // =======================================================================
     divider("5. Capability-Based Authorization");
 
-    // Mint a token scoped to the one outlet the member may call.
-    const summarizeCapability = outletQuery(summarizeId);
-    const memberOutletToken = stringField(
-      await scp.ucanMint(ctx, member.identity.did, [summarizeCapability]),
-      "encoded",
-    );
-    log("ucan", "Minted summarize token for member");
-
-    // Validate the token against the required capability.
-    await scp.ucanValidate(ctx, memberOutletToken, summarizeCapability, member.identity.did);
-    log("ucan", "Token validated for summarize invocation");
-
     // Delegate a subset of the moderator's capabilities to the member.
     const delegated = await scp.ucanDelegate(
       ctx,
@@ -281,14 +284,26 @@ export async function runWorkspace(
     );
     log("ucan", `Delegated token from moderator to member: ${stringField(delegated, "id")}`);
 
-    // Invoke the summarize outlet as the member. Awaiting the handle drains
-    // the stream to its aggregated result.
-    const summary = await ctx.outlets.invoke(
-      summarizeId,
-      { maxLength: 200, format: "paragraph" },
-      { ucanToken: memberOutletToken, callerDid: member.identity.did },
-    );
-    log("outlets", `Outlet output: ${JSON.stringify(summary.value)}`);
+    // For each summarize outlet the workspace holds: mint the member a token
+    // scoped to that one outlet, validate it, and invoke the outlet as the
+    // member. Awaiting the handle drains the stream to its aggregated result.
+    for (const outlet of await ctx.outlets.list()) {
+      if (outlet.name !== "summarize") continue;
+      const summarizeCapability = outletQuery(outlet.outletId);
+      const memberOutletToken = stringField(
+        await scp.ucanMint(ctx, member.identity.did, [summarizeCapability]),
+        "encoded",
+      );
+      await scp.ucanValidate(ctx, memberOutletToken, summarizeCapability, member.identity.did);
+      log("ucan", "Minted and validated the member's summarize token");
+
+      const summary = await ctx.outlets.invoke(
+        outlet.outletId,
+        JSON.stringify({ maxLength: 200, format: "paragraph" }),
+        { ucanToken: memberOutletToken, callerDid: member.identity.did },
+      );
+      log("outlets", `Outlet output: ${JSON.stringify(summary.value)}`);
+    }
 
     // =======================================================================
     // 6. Messaging

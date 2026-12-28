@@ -85,7 +85,8 @@ from scp_sdk.server import Node, NodeStartConfig, Relay
 from scp_sdk.types import ContextNodeList, ContextNodeLists, CustodyType, CustomRole, MemberRole
 
 if TYPE_CHECKING:
-    from scp_sdk.outlets import OutletDefinition, SagaResult, StreamingSagaHandle
+    from scp_sdk._scp_core import OutletVerificationResult
+    from scp_sdk.outlets import OutletDefinition, SagaResult
 
     # Imported under TYPE_CHECKING only to annotate ``ucan_evaluate`` /
     # ``participation_record`` return types without a runtime circular import
@@ -3635,7 +3636,38 @@ class SCP:
 
     # region Outlets
 
-    async def outlet_interface_accept(self, context_id: str, interface_json: str) -> Any:
+    # The ``_outlet_*`` forwarders below are internal: ``ctx.outlets``
+    # (:class:`~scp_sdk.outlets.OutletNamespace`) is each operation's one
+    # public shape, validates its arguments, and calls these. Each forwards
+    # its arguments to the PyO3 export of the same name and raises the typed
+    # SDK error carrying the bridge's code.
+
+    async def _outlet_get(self, context_id: str, outlet_id: str) -> str:
+        """Delegate to ``_scp_core.SCP.outlet_get``: the registered outlet's
+        ``OutletRegistrationTerms`` JSON text."""
+        try:
+            return await asyncio.to_thread(self._native.outlet_get, context_id, outlet_id)
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
+
+    async def _outlet_list(self, context_id: str) -> list[str]:
+        """Delegate to ``_scp_core.SCP.outlet_list``: one
+        ``OutletRegistrationTerms`` JSON text per outlet the context holds."""
+        try:
+            return await asyncio.to_thread(self._native.outlet_list, context_id)
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
+
+    async def _outlet_interface_list(self, context_id: str) -> list[str]:
+        """Delegate to ``_scp_core.SCP.outlet_interface_list``: one
+        ``OutletInterface`` JSON text per interface the context has
+        established."""
+        try:
+            return await asyncio.to_thread(self._native.outlet_interface_list, context_id)
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
+
+    async def _outlet_interface_accept(self, context_id: str, interface_json: str) -> Any:
         """Delegate to ``_scp_core.SCP.outlet_interface_accept``."""
         try:
             return await asyncio.to_thread(
@@ -3644,12 +3676,12 @@ class SCP:
         except Exception as exc:
             raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
-    async def outlet_interface_expose(
+    async def _outlet_interface_expose(
         self,
         context_id: str,
         outlet_id: str,
         target_context_id: str,
-        rate_limit_json: str | None = None,
+        rate_limit_json: str | None,
     ) -> Any:
         """Delegate to ``_scp_core.SCP.outlet_interface_expose``."""
         try:
@@ -3663,7 +3695,7 @@ class SCP:
         except Exception as exc:
             raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
-    async def outlet_interface_revoke(self, context_id: str, interface_id_hex: str) -> Any:
+    async def _outlet_interface_revoke(self, context_id: str, interface_id_hex: str) -> Any:
         """Delegate to ``_scp_core.SCP.outlet_interface_revoke``."""
         try:
             return await asyncio.to_thread(
@@ -3672,79 +3704,7 @@ class SCP:
         except Exception as exc:
             raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
-    async def outlet_invoke(
-        self,
-        context_id: str,
-        outlet_id: str,
-        input: dict[str, Any],
-        identity_did: str,
-        ucan_token: str,
-        proof_tokens: list[str] | None = None,
-        spending_ucan: str | None = None,
-    ) -> Any:
-        """Delegate to ``_scp_core.SCP.outlet_invoke``."""
-
-        try:
-            return await asyncio.to_thread(
-                self._native.outlet_invoke,
-                context_id,
-                outlet_id,
-                input,
-                identity_did,
-                ucan_token,
-                proof_tokens,
-                spending_ucan,
-            )
-        except Exception as exc:
-            raise _coded_bridge_error(exc) from _bridge_cause(exc)
-
-    async def outlet_invoke_cross_context(
-        self,
-        source_context_id: str,
-        target_context_id: str,
-        outlet_id: str,
-        input: dict[str, Any],
-        invoker_did: str,
-        ucan_token: str,
-        chain_depth: int = 0,
-        proof_tokens: list[str] | None = None,
-    ) -> Any:
-        """Delegate to ``_scp_core.SCP.outlet_invoke_cross_context``.
-
-        Validates ``chain_depth`` is an integer in the closed range
-        ``0..255`` (u8 on the bridge side). Rejects ``bool`` (Python's
-        ``bool`` passes ``isinstance(..., int)``) and floats, matching the
-        pre-Phase-4 validation the free function performed before
-        crossing FFI.
-        """
-        from scp_sdk.errors import ValidationError
-
-        if (
-            isinstance(chain_depth, bool)
-            or not isinstance(chain_depth, int)
-            or chain_depth < 0
-            or chain_depth > 255
-        ):
-            raise ValidationError(
-                f"chain_depth must be an integer in range 0-255, got {chain_depth!r}",
-                code="SCP-VALID-7002",
-            )
-        try:
-            return await asyncio.to_thread(
-                self._native.outlet_invoke_cross_context,
-                source_context_id,
-                target_context_id,
-                outlet_id,
-                input,
-                invoker_did,
-                ucan_token,
-                chain_depth,
-                proof_tokens,
-            )
-        except Exception as exc:
-            raise _coded_bridge_error(exc) from _bridge_cause(exc)
-
-    async def outlet_invoke_cross_context_saga(
+    async def _outlet_invoke_cross_context_saga(
         self,
         caller_context_id: str,
         target_context_id: str,
@@ -3754,48 +3714,17 @@ class SCP:
         asserted_nonce_hex: str,
         timestamp_ms: int,
         chain_depth: int,
-        ucan_proof_id: str | None = None,
+        ucan_proof_id: str | None,
     ) -> SagaResult:
-        """Run the §6.2.4 atomic cross-context outlet-invocation saga.
+        """Delegate to ``_scp_core.SCP.outlet_invoke_cross_context_saga`` for
+        :meth:`~scp_sdk.outlets.OutletNamespace.invoke_cross_context_saga`,
+        which checks every argument first.
 
-        Delegates to ``_scp_core.SCP.outlet_invoke_cross_context_saga``. The
-        saga either commits — returning a :class:`~scp_sdk.outlets.SagaResult`
-        carrying the supervisor-minted ``saga_id`` plus the target's signed
-        receipt and captured output bytes — or reaches a typed terminal,
-        which is re-raised as one of the SDK saga exceptions:
-
-        - :class:`~scp_sdk.errors.SagaAbortedError` — the code tells its
-          causes apart; carries ``retry_after_ms`` (``None``, never ``0``,
-          when no precise back-off exists).
-        - :class:`~scp_sdk.errors.SagaNeedsRepairError` — Commit retries
-          exhausted; carries the durable ``saga_id`` repair handle.
-        - :class:`~scp_sdk.errors.SagaBusyError` — the participant context
-          set overlapped an in-flight saga; carries ``contended_context``.
-
-        Validates ``chain_depth`` is an integer in the closed range
-        ``0..255`` (u8 on the bridge side) and ``timestamp_ms`` is a
-        non-negative integer. Both reject ``bool`` (Python's ``bool``
-        passes ``isinstance(..., int)``) and floats, matching the bridge's
-        ``u8`` / ``u64`` boundaries. See spec §6.2.4 and ADR-049 §3a.
+        A saga terminal raises its SDK saga exception; any other bridge
+        refusal raises the coded SDK error.
         """
-        from scp_sdk.errors import ValidationError, _saga_terminal_from_bridge
+        from scp_sdk.errors import _saga_terminal_from_bridge
         from scp_sdk.outlets import SagaResult
-
-        if (
-            isinstance(chain_depth, bool)
-            or not isinstance(chain_depth, int)
-            or chain_depth < 0
-            or chain_depth > 255
-        ):
-            raise ValidationError(
-                f"chain_depth must be an integer in range 0-255, got {chain_depth!r}",
-                code="SCP-VALID-7002",
-            )
-        if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, int) or timestamp_ms < 0:
-            raise ValidationError(
-                f"timestamp_ms must be a non-negative integer, got {timestamp_ms!r}",
-                code="SCP-VALID-7002",
-            )
 
         try:
             native_result = await asyncio.to_thread(
@@ -3812,112 +3741,15 @@ class SCP:
             )
         except Exception as exc:
             translated = _saga_terminal_from_bridge(exc)
-            if translated is None:
-                raise
-            raise translated from _bridge_cause(exc)
+            raise (
+                translated if translated is not None else _coded_bridge_error(exc)
+            ) from _bridge_cause(exc)
 
         return SagaResult(
             saga_id=native_result.saga_id,
             receipt=native_result.receipt,
             output=native_result.output,
         )
-
-    def outlet_invoke_cross_context_streaming_saga(
-        self,
-        caller_context_id: str,
-        target_context_id: str,
-        caller_did: str,
-        outlet_registration_id: str,
-        input: dict[str, Any],
-        asserted_nonce_hex: str,
-        timestamp_ms: int,
-        chain_depth: int,
-        ucan_token: str,
-        proof_tokens: list[str] | None = None,
-        ucan_proof_id: str | None = None,
-        timeout_ms: int | None = None,
-        estimated_chunk_count: int | None = None,
-    ) -> StreamingSagaHandle:
-        """Open the §5.4.5 / §6.2.4 cross-context STREAMING outlet-invocation saga.
-
-        The STREAMING sibling of :meth:`outlet_invoke_cross_context_saga`. Where
-        the unary saga BLOCKS the FFI worker until ``Committed`` (≤~95s) and
-        returns the result inline, the streaming saga returns its chunk receiver
-        PROMPTLY at the Commit-transition and reaches ``Committed``
-        ASYNCHRONOUSLY at seal-close (the ADR-049 §3a streaming wait-model
-        amendment) — an LLM stream can exceed the unary bound, so the credit
-        ceiling bounds chunk COUNT, not wall-clock.
-
-        Returns a :class:`~scp_sdk.outlets.StreamingSagaHandle` — an
-        async-iterable + awaitable handle whose FIRST pull opens the saga
-        (``outlet_streaming_saga_open`` mints the durable ``saga_id`` at the
-        Commit-transition) and whose iteration drains chunks via
-        ``outlet_streaming_saga_poll_next``. This method performs NO I/O and
-        does NOT block — the saga opens lazily on first ``await`` / iteration,
-        matching the same-context :meth:`~scp_sdk.outlets.Outlets.invoke`.
-
-        There is NO live control plane (grant_credit / cancel) for the
-        cross-context saga stream — per §6.2.5 / SCP-OUT-046 the credit window
-        is fixed at open via ``estimated_chunk_count`` (cancel_ack_ceiling =
-        u64::MAX). An open rejection — the §6.2.4 caller-principal binding
-        (a ``caller_did`` this instance does not host / not a member of
-        ``caller_context_id``), a Prepare/Commit saga terminal, or an
-        input/UCAN rejection — surfaces on the first ``await`` / iteration as
-        the matching SDK type (:class:`~scp_sdk.errors.SagaAbortedError` /
-        :class:`~scp_sdk.errors.SagaBusyError` /
-        :class:`~scp_sdk.errors.SagaNeedsRepairError` /
-        :class:`~scp_sdk.errors.ValidationError` /
-        :class:`~scp_sdk.errors.UcanPermissionError`), and the receiver is
-        never handed out.
-
-        The parameters mirror :meth:`outlet_invoke_cross_context_saga`
-        (``caller_context_id`` / ``target_context_id`` / ``caller_did`` /
-        ``outlet_registration_id`` / ``input`` / the ``asserted_nonce_hex`` /
-        ``timestamp_ms`` / ``chain_depth`` freshness triple / ``ucan_proof_id``)
-        plus the streaming-open extras: the required invocation ``ucan_token``,
-        optional ``proof_tokens`` delegation chain, per-stream ``timeout_ms``,
-        and the invoker-declared ``estimated_chunk_count`` credit ceiling.
-
-        Validates ``chain_depth`` is an integer in the closed range ``0..255``
-        (u8 on the bridge side) and ``timestamp_ms`` is a non-negative integer;
-        both reject ``bool`` and floats. See spec §6.2.4, §5.4.5, and
-        ADR-049 §3a.
-        """
-        from scp_sdk.errors import ValidationError
-        from scp_sdk.outlets import StreamingSagaHandle, _StreamingSagaOpenParams
-
-        if (
-            isinstance(chain_depth, bool)
-            or not isinstance(chain_depth, int)
-            or chain_depth < 0
-            or chain_depth > 255
-        ):
-            raise ValidationError(
-                f"chain_depth must be an integer in range 0-255, got {chain_depth!r}",
-                code="SCP-VALID-7002",
-            )
-        if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, int) or timestamp_ms < 0:
-            raise ValidationError(
-                f"timestamp_ms must be a non-negative integer, got {timestamp_ms!r}",
-                code="SCP-VALID-7002",
-            )
-
-        params = _StreamingSagaOpenParams(
-            caller_context_id=caller_context_id,
-            target_context_id=target_context_id,
-            caller_did=caller_did,
-            outlet_registration_id=outlet_registration_id,
-            input=input,
-            asserted_nonce_hex=asserted_nonce_hex,
-            timestamp_ms=timestamp_ms,
-            chain_depth=chain_depth,
-            ucan_token=ucan_token,
-            proof_tokens=proof_tokens,
-            ucan_proof_id=ucan_proof_id,
-            timeout_ms=timeout_ms,
-            estimated_chunk_count=estimated_chunk_count,
-        )
-        return StreamingSagaHandle(self._native, params)
 
     async def recover_streaming_saga_truncated_close(self, saga_id: str, caller_did: str) -> None:
         """Drive the key-bearing in-session reconnect/repair truncated-close for
@@ -3970,65 +3802,49 @@ class SCP:
                 translated if translated is not None else _translate_bridge_error(exc)
             ) from _bridge_cause(exc)
 
-    async def outlet_register(
-        self, context_id: str, registration: OutletDefinition | dict[str, Any]
-    ) -> Any:
-        """Register an outlet in a context via ``_scp_core.SCP.outlet_register``.
-
-        Accepts a typed :class:`~scp_sdk.outlets.OutletDefinition` (converted to
-        the bridge registration dict via
+    async def _outlet_register(self, context_id: str, definition: OutletDefinition) -> Any:
+        """Delegate to ``_scp_core.SCP.outlet_register`` with
         :meth:`~scp_sdk.outlets.OutletDefinition.to_dict`, which emits the
-        required §5.4.2 ``kind`` wire string) or a raw registration ``dict``
-        (passed through unchanged, e.g. for the bridge-parity harness).
-
-        The bridge validates the registration and runs the lifecycle gate and
-        the ``outlet:register`` check, then raises
-        :class:`~scp_sdk.errors.OutletError` with code ``SCP-OUTLET-6036`` and
-        installs nothing: no outlet Commit can be built and no operator
-        signature verified until SCP-342.
-        """
-        from scp_sdk.outlets import OutletDefinition
-
-        payload = (
-            registration.to_dict() if isinstance(registration, OutletDefinition) else registration
-        )
-        try:
-            return await asyncio.to_thread(self._native.outlet_register, context_id, payload)
-        except Exception as exc:
-            raise _coded_bridge_error(exc) from _bridge_cause(exc)
-
-    async def outlet_session_close(self, context_id: str, session_id: str) -> Any:
-        """Delegate to ``_scp_core.SCP.outlet_session_close``."""
+        required §5.4.2 ``kind`` wire string."""
         try:
             return await asyncio.to_thread(
-                self._native.outlet_session_close, context_id, session_id
+                self._native.outlet_register, context_id, definition.to_dict()
             )
         except Exception as exc:
             raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
-    async def outlet_session_create(
+    async def _outlet_update(self, context_id: str, definition: OutletDefinition) -> Any:
+        """Delegate to ``_scp_core.SCP.outlet_update`` with
+        :meth:`~scp_sdk.outlets.OutletDefinition.to_dict`."""
+        try:
+            return await asyncio.to_thread(
+                self._native.outlet_update, context_id, definition.to_dict()
+            )
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
+
+    async def _outlet_deregister(self, context_id: str, outlet_id: str) -> None:
+        """Delegate to ``_scp_core.SCP.outlet_deregister``."""
+        try:
+            await asyncio.to_thread(self._native.outlet_deregister, context_id, outlet_id)
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
+
+    async def _outlet_session_close(self, context_id: str, session_id: str) -> None:
+        """Delegate to ``_scp_core.SCP.outlet_session_close``."""
+        try:
+            await asyncio.to_thread(self._native.outlet_session_close, context_id, session_id)
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from _bridge_cause(exc)
+
+    async def _outlet_session_create(
         self,
         context_id: str,
         outlet_id: str,
         source_context_id: str,
-        ttl_seconds: int | None = None,
+        ttl_seconds: int | None,
     ) -> Any:
-        """Delegate to ``_scp_core.SCP.outlet_session_create``.
-
-        Validates ``ttl_seconds`` is a non-negative integer or ``None``.
-        Rejects ``bool`` (which passes ``isinstance(..., int)``) and
-        floats, matching the pre-Phase-4 validation the free function
-        performed before crossing FFI.
-        """
-        from scp_sdk.errors import ValidationError
-
-        if ttl_seconds is not None and (
-            isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds < 0
-        ):
-            raise ValidationError(
-                f"ttl_seconds must be a non-negative integer or None, got {ttl_seconds!r}",
-                code="SCP-VALID-7002",
-            )
+        """Delegate to ``_scp_core.SCP.outlet_session_create``."""
         try:
             return await asyncio.to_thread(
                 self._native.outlet_session_create,
@@ -4040,16 +3856,17 @@ class SCP:
         except Exception as exc:
             raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
-    async def outlet_session_invoke(
+    async def _outlet_session_invoke(
         self,
         context_id: str,
         session_id: str,
         input: dict[str, Any],
         invoker_did: str,
         ucan_token: str,
-        proof_tokens: list[str] | None = None,
-    ) -> Any:
-        """Delegate to ``_scp_core.SCP.outlet_session_invoke``."""
+        proof_tokens: list[str] | None,
+    ) -> str:
+        """Delegate to ``_scp_core.SCP.outlet_session_invoke``, which returns
+        the output JSON text."""
         try:
             return await asyncio.to_thread(
                 self._native.outlet_session_invoke,
@@ -4063,14 +3880,8 @@ class SCP:
         except Exception as exc:
             raise _coded_bridge_error(exc) from _bridge_cause(exc)
 
-    async def outlet_verify(self, context_id: str, outlet_id: str) -> Any:
-        """Delegate to ``_scp_core.SCP.outlet_verify``.
-
-        Raises :class:`~scp_sdk.errors.OutletError` with code ``SCP-OUTLET-6002``
-        for an outlet the context does not hold, and with ``SCP-OUTLET-6037``
-        for a registered one: no executor runs an outlet's test vectors until
-        SCP-026.
-        """
+    async def _outlet_verify(self, context_id: str, outlet_id: str) -> OutletVerificationResult:
+        """Delegate to ``_scp_core.SCP.outlet_verify``."""
         try:
             return await asyncio.to_thread(self._native.outlet_verify, context_id, outlet_id)
         except Exception as exc:

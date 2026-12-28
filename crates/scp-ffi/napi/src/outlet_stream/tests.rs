@@ -1280,7 +1280,7 @@ mod xctx_streaming_saga_tests {
         let err = Box::pin(outlet_streaming_saga_open_on(
             &bi,
             &handle_a,
-            &handle_b,
+            handle_b.context_id(),
             unhosted_caller,
             outlet_id,
             r#"{"a":"x","b":"y"}"#.to_owned(),
@@ -1499,7 +1499,7 @@ mod xctx_streaming_saga_tests {
         let err = Box::pin(outlet_streaming_saga_open_on(
             &bi,
             &handle_a,
-            &handle_b,
+            handle_b.context_id(),
             hosted_caller.clone(),
             outlet_id.clone(),
             r#"{"a":"x","b":"y"}"#.to_owned(),
@@ -1535,7 +1535,7 @@ mod xctx_streaming_saga_tests {
         let err = Box::pin(outlet_streaming_saga_open_on(
             &bi,
             &handle_c,
-            &handle_d,
+            handle_d.context_id(),
             hosted_caller,
             outlet_id,
             r#"{"a":"x","b":"y"}"#.to_owned(),
@@ -1643,7 +1643,7 @@ mod xctx_streaming_saga_tests {
         let err = Box::pin(outlet_streaming_saga_open_on(
             &bi,
             &source,
-            &target,
+            target.context_id(),
             invoker,
             outlet_id,
             r#"{"a":"x","b":"y"}"#.to_owned(),

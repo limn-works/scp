@@ -33,6 +33,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
+import uniffi.scp.ContextHandle
+import uniffi.scp.NoPointer
 import uniffi.scp.ScpException
 import java.io.File
 import kotlin.test.Test
@@ -245,8 +247,13 @@ private fun invoke(
     native: FakeNative,
     callerDid: String? = null,
 ): InvocationHandle =
-    Outlets(native, CALLER).invoke(
-        outletId = "outlet-1",
+    ScpOutletNamespace(
+        scp = SCP(OutletRecordingNativeScp()),
+        handle = ContextHandle(NoPointer),
+        identity = DidOnlyIdentity(CALLER),
+        stream = native,
+    ).invoke(
+        outletId = OutletId("outlet-1"),
         inputJson = """{"q":"x"}""",
         ucanToken = UCAN,
         callerDid = callerDid,

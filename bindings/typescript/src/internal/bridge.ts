@@ -279,7 +279,12 @@ export interface Bridge {
   contextDrainEvents(handle: BridgeContextHandle): Promise<readonly string[]>;
 
   // Outlets
+  /** Validates `definition`, then refuses `SCP-OUTLET-6036` (SCP-342). */
   outletRegister(handle: BridgeContextHandle, definition: OutletDefinition): Promise<string>;
+  /** Validates `definition` as `outletRegister` does, then refuses `SCP-OUTLET-6036` before any name lookup (SCP-342). */
+  outletUpdate(handle: BridgeContextHandle, definition: OutletDefinition): Promise<string>;
+  /** Validates `outletId`, then refuses `SCP-OUTLET-6036` before any lookup (SCP-342). */
+  outletDeregister(handle: BridgeContextHandle, outletId: string): Promise<void>;
   outletInvoke(
     handle: BridgeContextHandle,
     outletId: string,
@@ -290,6 +295,10 @@ export interface Bridge {
     spendingUcan?: string,
   ): Promise<string>;
   outletVerify(handle: BridgeContextHandle, outletId: string): Promise<OutletVerificationResult>;
+  /** One `OutletRegistrationTerms` JSON object; `SCP-OUTLET-6002` for an outlet the context does not hold. */
+  outletGet(handle: BridgeContextHandle, outletId: string): Promise<string>;
+  /** One `OutletRegistrationTerms` JSON object per outlet the context holds. */
+  outletList(handle: BridgeContextHandle): Promise<string[]>;
 
   // Bidirectional consent protocol (§6.2.0.1)
   outletInterfaceExpose(
@@ -300,23 +309,15 @@ export interface Bridge {
   ): Promise<string>;
   outletInterfaceAccept(handle: BridgeContextHandle, interfaceJson: string): Promise<string>;
   outletInterfaceRevoke(handle: BridgeContextHandle, interfaceIdHex: string): Promise<string>;
+  /** One `OutletInterface` JSON object per interface the context has established. */
+  outletInterfaceList(handle: BridgeContextHandle): Promise<string[]>;
 
-  // Cross-context outlet invocation (spec section 6.2)
-  outletInvokeCrossContext(
-    sourceHandle: BridgeContextHandle,
-    targetHandle: BridgeContextHandle,
-    outletId: string,
-    inputJson: string,
-    invokerDid: string,
-    ucanToken: string,
-    chainDepth: number,
-    proofTokens?: readonly string[],
-  ): Promise<string>;
-
-  // The §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a)
+  // The §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a). The
+  // target is a context id the bridge resolves on the instance holding the
+  // source handle.
   outletInvokeCrossContextSaga(
     sourceHandle: BridgeContextHandle,
-    targetHandle: BridgeContextHandle,
+    targetContextId: string,
     callerDid: string,
     outletRegistrationId: string,
     inputJson: string,
@@ -331,7 +332,7 @@ export interface Bridge {
     handle: BridgeContextHandle,
     outletId: string,
     sourceContextId: string,
-    ttlSeconds?: number,
+    ttlSeconds: bigint | null,
   ): Promise<string>;
   outletSessionInvoke(
     handle: BridgeContextHandle,

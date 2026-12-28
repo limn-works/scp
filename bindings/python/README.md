@@ -178,6 +178,79 @@ asyncio.run(main())
 
 `tests/test_readme_quickstart.py` runs this block too.
 
+## Outlets
+
+`ctx.outlets` holds every outlet verb of a context, with the sub-namespaces `ctx.outlets.sessions` and `ctx.outlets.offers`. `ctx.outlets.invoke(...)` opens a stream outside any session and returns an `InvocationHandle`, which is awaitable, for the aggregate, and async-iterable, for each chunk. `ctx.outlets.sessions.invoke(...)` calls the outlet through a session that `ctx.outlets.sessions.open(...)` opened (spec 06 §6.2.1) and returns the output JSON. `ContextId`, `OutletId` and `SessionId` are three distinct types, none a `str`, so a type checker rejects a context id passed where an outlet id belongs and an outlet id passed where a session id belongs. `ctx.id` is the context's own id as a `ContextId`. An outlet input is a JSON object as text, named `input_json`, and every JSON result is returned as text, `sessions.invoke` returning the bridge's text unchanged. `RegisteredOutlet.terms["registered_at"]` is the same `int` as `RegisteredOutlet.registered_at`.
+
+`ctx.outlets.invoke_cross_context_saga(options)` runs the spec 06 §6.2.4 cross-context saga from this context against `options.target` and returns a `SagaResult`; `ctx.outlets.invoke_cross_context_streaming_saga(options)` opens the streaming saga and returns a `StreamingSagaHandle`, which is awaitable and async-iterable like an `InvocationHandle`. Each takes a keyword-only options object (`InvokeCrossContextSagaOptions`, `InvokeCrossContextStreamingSagaOptions`) that names no source context and no caller: the source is `ctx` and the caller is the identity `ctx` is bound to.
+
+```python
+from scp_sdk import (
+    Context,
+    ContextId,
+    InvokeCrossContextSagaOptions,
+    InvokeCrossContextStreamingSagaOptions,
+)
+
+
+async def call_weather(
+    ctx: Context,
+    target_context_id: ContextId,
+    saga_nonce_hex: str,
+    stream_nonce_hex: str,
+    now_ms: int,
+    ucan_token: str,
+) -> None:
+    # list and get read the context's registered outlets.
+    weather = next(outlet for outlet in await ctx.outlets.list() if outlet.name == "weather")
+    print("Registered at:", (await ctx.outlets.get(weather.outlet_id)).registered_at)
+
+    # invoke: one stream, drained to its End aggregate.
+    handle = ctx.outlets.invoke(weather.outlet_id, '{"city": "Berlin"}', ucan_token=ucan_token)
+    aggregate = await handle
+    print("Aggregate:", aggregate.value)
+
+    # sessions.open, sessions.invoke, sessions.close: calls through an open session.
+    session_id = await ctx.outlets.sessions.open(weather.outlet_id, ctx.id)
+    output = await ctx.outlets.sessions.invoke(
+        session_id, '{"city": "Paris"}', ucan_token=ucan_token
+    )
+    print("Session output:", output)
+    await ctx.outlets.sessions.close(session_id)
+
+    # invoke_cross_context_saga: an outlet of another context, from this one.
+    saga = await ctx.outlets.invoke_cross_context_saga(
+        InvokeCrossContextSagaOptions(
+            target=target_context_id,
+            outlet_id=weather.outlet_id,
+            input_json='{"city": "Rome"}',
+            asserted_nonce_hex=saga_nonce_hex,
+            timestamp_ms=now_ms,
+            chain_depth=0,
+        )
+    )
+    print("Saga", saga.saga_id, "output:", saga.output)
+
+    # invoke_cross_context_streaming_saga: the same call, streamed chunk by chunk.
+    stream = ctx.outlets.invoke_cross_context_streaming_saga(
+        InvokeCrossContextStreamingSagaOptions(
+            target=target_context_id,
+            outlet_id=weather.outlet_id,
+            input_json='{"city": "Oslo"}',
+            asserted_nonce_hex=stream_nonce_hex,
+            timestamp_ms=now_ms,
+            chain_depth=0,
+            ucan_token=ucan_token,
+        )
+    )
+    async for chunk in stream:
+        print("Chunk", chunk.sequence, chunk.kind)
+```
+
+Omit `ttl_seconds` and the session persists for the lifetime of the context; set it and the outlet's context garbage-collects the session once it expires (spec 06 §6.2.1).
+
+`register(definition)` takes an `OutletDefinition` whose `kind` (`OutletKind.Query` or `OutletKind.Action`) has no default; the bridge validates the definition and then refuses with `SCP-OUTLET-6036`, because no code builds the outlet Commit until SCP-342. `update(definition)` and `deregister(outlet_id)` refuse with `SCP-OUTLET-6036` for the same reason, after the bridge validates their argument and before any lookup. `verify(outlet_id)` refuses an outlet the context does not hold with `SCP-OUTLET-6002` and a registered one with `SCP-OUTLET-6037`, because no executor runs test vectors until SCP-026. `offers` proposes, accepts, revokes and lists outlet interfaces with other contexts. Every verb raises the typed SDK error (`OutletError`, `ContextError`, `ValidationError`, ...) carrying the code the bridge or the SDK check raised.
+
 ## Source
 
 - Scaffold: `.docs/scaffold/python.md`

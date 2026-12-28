@@ -708,6 +708,55 @@ private suspend fun opEventLogVerify(args: JsonObject): JsonObject =
         }
     }
 
+/**
+ * Lists the outlets and outlet interfaces of a new context and reads an
+ * outlet it does not hold, through the UniFFI `outletList`,
+ * `outletInterfaceList` and `outletGet` exports; then closes the context
+ * through `contextClose` and makes the same three reads again, each of which
+ * must refuse because the context is not active. Mirrors
+ * `seed_operations.py::_py_outlet_registry_read`.
+ */
+private suspend fun opOutletRegistryRead(args: JsonObject): JsonObject =
+    uniffi.scp.Scp.withStorage(uniffi.scp.StorageConfig.InMemory).use { scp ->
+        val outletId = args.getValue("outlet_id").jsonPrimitive.content
+        val identity = scp.identityCreate("in_memory", null)
+        val handle = scp.contextCreate(identity, buildContextParams(ceiling = listOf("messages:read", "messages:write", "context:close")))
+        val outlets = scp.outletList(handle)
+        val interfaces = scp.outletInterfaceList(handle)
+        val absent = refusalOf { scp.outletGet(handle, outletId) }
+        scp.contextClose(handle, identity)
+        val closedList = refusalOf { scp.outletList(handle) }
+        val closedGet = refusalOf { scp.outletGet(handle, outletId) }
+        val closedInterfaces = refusalOf { scp.outletInterfaceList(handle) }
+        buildJsonObject {
+            put("outlet_count", JsonPrimitive(outlets.size))
+            put("interface_count", JsonPrimitive(interfaces.size))
+            put("absent_get", buildJsonObject { put("error", absent) })
+            put("closed_list", buildJsonObject { put("error", closedList) })
+            put("closed_get", buildJsonObject { put("error", closedGet) })
+            put("closed_interfaces", buildJsonObject { put("error", closedInterfaces) })
+        }
+    }
+
+/**
+ * Runs [call] and returns its refusal as `{"type": <class name>, "code":
+ * <SCP code>}`, or `{"type": "none", "code": "NONE"}` when it returns, so a
+ * read that should refuse and does not fails the parity comparison.
+ */
+private suspend fun refusalOf(call: suspend () -> Any?): JsonObject =
+    try {
+        call()
+        buildJsonObject {
+            put("type", JsonPrimitive("none"))
+            put("code", JsonPrimitive("NONE"))
+        }
+    } catch (e: Throwable) {
+        buildJsonObject {
+            put("type", JsonPrimitive(e::class.simpleName ?: "Exception"))
+            put("code", JsonPrimitive(extractScpCode(e.message ?: e.toString())))
+        }
+    }
+
 // Fixed 32-byte nonce used when `signed_at_override` pins the SCPID
 // response. Must match
 // `bindings/python/tests/bridge_parity/seed_operations.py::PARITY_NONCE_HEX`.
@@ -818,6 +867,7 @@ private suspend fun dispatch(req: RawRequest): String {
             "transport_status" -> opTransportStatus(req.args)
             "event_log_query_filtered" -> opEventLogQueryFiltered(req.args)
             "event_log_verify" -> opEventLogVerify(req.args)
+            "outlet_registry_read" -> opOutletRegistryRead(req.args)
             "unregistered_did_rejected" -> opUnregisteredDidRejected(req.args)
             "outlet_capability_parse" -> opOutletCapabilityParse(req.args)
             else -> return errResponse(

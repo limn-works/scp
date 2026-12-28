@@ -586,7 +586,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "Until SCP-342 every bridge's outlet_register validates the definition and then refuses with SCP-OUTLET-6036, installing nothing, and the runtime refuses a RegisterOutlet governance action and an imported or restored outlet registry the same way."
+          "notes": "The SDK surface is ctx.outlets.register (OutletNamespace.register). Until SCP-342 every bridge's outlet_register validates the definition and then refuses with SCP-OUTLET-6036, installing nothing, and the runtime refuses a RegisterOutlet governance action and an imported or restored outlet registry the same way."
         },
         {
           "name": "invoke",
@@ -594,7 +594,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
+          "notes": "The SDK surface is ctx.outlets.invoke (OutletNamespace.invoke), which returns the InvocationHandle. No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "verify",
@@ -602,14 +602,21 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "Until SCP-026 no bridge holds an executor that runs an outlet's test vectors, so every bridge's outlet_verify refuses an outlet the context does not hold with SCP-OUTLET-6002 and a registered one with SCP-OUTLET-6037, reporting no pass and no fail; no outlet can be registered until SCP-342 (SCP-OUTLET-6036)."
+          "notes": "The SDK surface is ctx.outlets.verify (OutletNamespace.verify). Until SCP-026 no bridge holds an executor that runs an outlet's test vectors, so every bridge's outlet_verify refuses an outlet the context does not hold with SCP-OUTLET-6002 and a registered one with SCP-OUTLET-6037, reporting no pass and no fail; no outlet can be registered until SCP-342 (SCP-OUTLET-6036)."
         },
         {
           "name": "invoke_cross_context",
-          "python": true,
-          "typescript": true,
-          "kotlin": true,
-          "swift": true
+          "python": false,
+          "typescript": false,
+          "kotlin": false,
+          "swift": false,
+          "notes": "The non-saga cross-context invoke reached the outlet handler without the spec 07 \u00a77.3.8 invocation guard (SCP-OUT-022), so no SDK exposes it; ctx.outlets.invokeCrossContextSaga and invokeCrossContextStreamingSaga are the cross-context calls.",
+          "exemptions": {
+            "python": "The non-saga cross-context invoke reached the outlet handler without the spec 07 \u00a77.3.8 invocation guard (SCP-OUT-022), so no SDK exposes it; ctx.outlets.invokeCrossContextSaga and invokeCrossContextStreamingSaga are the cross-context calls.",
+            "typescript": "The non-saga cross-context invoke reached the outlet handler without the spec 07 \u00a77.3.8 invocation guard (SCP-OUT-022), so no SDK exposes it; ctx.outlets.invokeCrossContextSaga and invokeCrossContextStreamingSaga are the cross-context calls.",
+            "kotlin": "The non-saga cross-context invoke reached the outlet handler without the spec 07 \u00a77.3.8 invocation guard (SCP-OUT-022), so no SDK exposes it; ctx.outlets.invokeCrossContextSaga and invokeCrossContextStreamingSaga are the cross-context calls.",
+            "swift": "The non-saga cross-context invoke reached the outlet handler without the spec 07 \u00a77.3.8 invocation guard (SCP-OUT-022), so no SDK exposes it; ctx.outlets.invokeCrossContextSaga and invokeCrossContextStreamingSaga are the cross-context calls."
+          }
         },
         {
           "name": "invoke_cross_context_saga",
@@ -617,7 +624,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "The §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a). Exported by all three native bridges — PyO3 outlet_invoke_cross_context_saga, UniFFI outlet_invoke_cross_context_saga, NAPI outletInvokeCrossContextSaga (js_name); see scripts/bridge-aliases.json (category outlets). Each export binds the caller principal to the authenticated FFI identity (enforce_caller_principal_binding) before dispatching to Supervisor::start_cross_context_outlet_invocation_saga, pinned by the pyo3/napi/uniffi saga-export assertions in pipeline_wiring.rs. All four SDK wrappers are live: Python (SCP.outlet_invoke_cross_context_saga), TypeScript (SCP.outletInvokeCrossContextSaga), Swift (Context.invokeOutletCrossContextSaga), and Kotlin (SCP.outletInvokeCrossContextSaga / OutletBridge.invokeCrossContextSaga)."
+          "notes": "The SDK surface is ctx.outlets.invokeCrossContextSaga (OutletNamespace.invokeCrossContextSaga; Python invoke_cross_context_saga), taking one InvokeCrossContextSagaOptions whose target is a ContextId and outlet an OutletId; the source is the namespace's context. The §6.2.4 atomic cross-context outlet-invocation saga (ADR-049 §3a). Exported by all three native bridges — PyO3 outlet_invoke_cross_context_saga, UniFFI outlet_invoke_cross_context_saga, NAPI outletInvokeCrossContextSaga (js_name); see scripts/bridge-aliases.json (category outlets). Each export binds the caller principal to the authenticated FFI identity (enforce_caller_principal_binding) before dispatching to Supervisor::start_cross_context_outlet_invocation_saga, pinned by the pyo3/napi/uniffi saga-export assertions in pipeline_wiring.rs. All four SDK wrappers are live as OutletNamespace methods: Python (OutletNamespace.invoke_cross_context_saga), TypeScript, Swift and Kotlin (OutletNamespace.invokeCrossContextSaga)."
         },
         {
           "name": "invoke_cross_context_streaming_saga",
@@ -625,7 +632,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "The §6.2.5 STREAMING cross-context outlet-invocation saga (ADR-049 §3a streaming wait-model amendment + ADR-061 seal phase, SCP-OUT-047) — DISTINCT from the unary invoke_cross_context_saga above: the streaming surface does NOT block-until-Committed. The open mints a durable saga_id PROMPTLY at the Commit-transition and the SDK drives chunks behind a StreamingSagaHandle by polling the bridge outlet_streaming_saga_poll_next; the saga reaches Committed ASYNCHRONOUSLY at seal-close (terminal on the channel + durable journal, not a saga_state poll). Exported by all three native bridges — PyO3 outlet_streaming_saga_open (+ outlet_streaming_saga_poll_next), UniFFI outlet_streaming_saga_open (+ outlet_streaming_saga_poll_next), NAPI outletStreamingSagaOpen (+ outletStreamingSagaPollNext) js_name; see scripts/bridge-aliases.json (canonical outlet_streaming_saga_open / outlet_streaming_saga_poll_next). Each open binds caller_did to the authenticated FFI principal/channel (the §3a forward obligation) BEFORE handing out the receiver, dispatching to Supervisor::start_cross_context_streaming_outlet_invocation_saga, pinned by out047_pyo3_streaming_saga_open_binds_caller_and_reaches_start_saga in pipeline_wiring.rs. All four SDK wrappers are live: Python (SCP.outlet_invoke_cross_context_streaming_saga → StreamingSagaHandle), TypeScript (SCP.outletInvokeCrossContextStreamingSaga), Swift (Context.invokeOutletCrossContextStreamingSaga), and Kotlin (SCP.outletInvokeCrossContextStreamingSaga). WASM (scp-client-wasm) is NODE-DELEGATED per the ADR-057 scope fence — it does NOT host the saga pump/open/poll/seal/escrow/receipt (that is SCP-OUT-048); WASM's streaming-saga surface is invoker-side pure predicates only (outlet_stream_compute_caveats_binding / outlet_stream_verify_chunk_signature, BrowserParticipant domain). SCP-OUT-048 adds the invoker credit signing predicate (outletStreamSignCredit) + its #1980-forward WebCrypto preimage seam to the scp-client-wasm crate; their BrowserParticipant matrix rows land with the @limn-works/scp-ts-wasm wrapper (SCP-OUT-048 unit B), when the typescript-wasm cell is verified true. Browser-initiated CANCEL is node-delegated (ADR-057; §5.4.5 runtime-derived next_seq — see outlet.json CRITICAL #3), deferred to a future cross-context-cancel slice, so WASM has no cancel signing predicate."
+          "notes": "The SDK surface is ctx.outlets.invokeCrossContextStreamingSaga (OutletNamespace.invokeCrossContextStreamingSaga; Python invoke_cross_context_streaming_saga), taking one InvokeCrossContextStreamingSagaOptions whose target is a ContextId and outlet an OutletId; the source is the namespace's context. The §6.2.5 STREAMING cross-context outlet-invocation saga (ADR-049 §3a streaming wait-model amendment + ADR-061 seal phase, SCP-OUT-047) — DISTINCT from the unary invoke_cross_context_saga above: the streaming surface does NOT block-until-Committed. The open mints a durable saga_id PROMPTLY at the Commit-transition and the SDK drives chunks behind a StreamingSagaHandle by polling the bridge outlet_streaming_saga_poll_next; the saga reaches Committed ASYNCHRONOUSLY at seal-close (terminal on the channel + durable journal, not a saga_state poll). Exported by all three native bridges — PyO3 outlet_streaming_saga_open (+ outlet_streaming_saga_poll_next), UniFFI outlet_streaming_saga_open (+ outlet_streaming_saga_poll_next), NAPI outletStreamingSagaOpen (+ outletStreamingSagaPollNext) js_name; see scripts/bridge-aliases.json (canonical outlet_streaming_saga_open / outlet_streaming_saga_poll_next). Each open binds caller_did to the authenticated FFI principal/channel (the §3a forward obligation) BEFORE handing out the receiver, dispatching to Supervisor::start_cross_context_streaming_outlet_invocation_saga, pinned by out047_pyo3_streaming_saga_open_binds_caller_and_reaches_start_saga in pipeline_wiring.rs. All four SDK wrappers are live as OutletNamespace methods returning a StreamingSagaHandle: Python (OutletNamespace.invoke_cross_context_streaming_saga), TypeScript, Swift and Kotlin (OutletNamespace.invokeCrossContextStreamingSaga). WASM (scp-client-wasm) is NODE-DELEGATED per the ADR-057 scope fence — it does NOT host the saga pump/open/poll/seal/escrow/receipt (that is SCP-OUT-048); WASM's streaming-saga surface is invoker-side pure predicates only (outlet_stream_compute_caveats_binding / outlet_stream_verify_chunk_signature, BrowserParticipant domain). SCP-OUT-048 adds the invoker credit signing predicate (outletStreamSignCredit) + its #1980-forward WebCrypto preimage seam to the scp-client-wasm crate; their BrowserParticipant matrix rows land with the @limn-works/scp-ts-wasm wrapper (SCP-OUT-048 unit B), when the typescript-wasm cell is verified true. Browser-initiated CANCEL is node-delegated (ADR-057; §5.4.5 runtime-derived next_seq — see outlet.json CRITICAL #3), deferred to a future cross-context-cancel slice, so WASM has no cancel signing predicate."
         },
         {
           "name": "recover_streaming_saga_truncated_close",
@@ -641,7 +648,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
+          "notes": "The SDK surface is ctx.outlets.sessions.open (SessionsNamespace.open), which returns a SessionId. No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "session_invoke",
@@ -649,7 +656,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
+          "notes": "The SDK surface is ctx.outlets.sessions.invoke (SessionsNamespace.invoke), which takes a SessionId. No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "session_close",
@@ -657,28 +664,71 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
+          "notes": "The SDK surface is ctx.outlets.sessions.close (SessionsNamespace.close), which takes a SessionId. No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "interface_expose",
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "The SDK surface is ctx.outlets.offers.propose (OffersNamespace.propose), taking an OutletId and the target ContextId."
         },
         {
           "name": "interface_accept",
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "The SDK surface is ctx.outlets.offers.accept (OffersNamespace.accept)."
         },
         {
           "name": "interface_revoke",
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "The SDK surface is ctx.outlets.offers.revoke (OffersNamespace.revoke)."
+        },
+        {
+          "name": "interface_list",
+          "python": true,
+          "typescript": true,
+          "kotlin": true,
+          "swift": true,
+          "notes": "The cross-context outlet interfaces a context holds (06 \u00a76.2.0.1), each as the OutletInterface JSON interface_expose and interface_accept return. Every bridge's outlet_interface_list reads the context actor through Supervisor::outlet_interfaces (QueriesCommand::OutletInterfaces), which refuses a context that is not Active (SCP-CTX-2001). The SDK surface is ctx.outlets.offers.list (OffersNamespace.list)."
+        },
+        {
+          "name": "get",
+          "python": true,
+          "typescript": true,
+          "kotlin": true,
+          "swift": true,
+          "notes": "One outlet a context holds, as its OutletRegistrationTerms JSON with registered_at as a decimal string, parsed by every SDK into RegisteredOutlet. Every bridge's outlet_get reads the context actor through Supervisor::registered_outlets (QueriesCommand::RegisteredOutlets), which refuses a context that is not Active (SCP-CTX-2001), and refuses an outlet the actor does not hold with SCP-OUTLET-6002. The SDK surface is ctx.outlets.get (OutletNamespace.get)."
+        },
+        {
+          "name": "list",
+          "python": true,
+          "typescript": true,
+          "kotlin": true,
+          "swift": true,
+          "notes": "The outlets a context holds, in the commit order of their OutletRegistered leaves (05 \u00a75.4 Registration and its policy), each parsed by every SDK into RegisteredOutlet. Every bridge's outlet_list reads the context actor through Supervisor::registered_outlets, which refuses a context that is not Active (SCP-CTX-2001). The SDK surface is ctx.outlets.list (OutletNamespace.list)."
+        },
+        {
+          "name": "update",
+          "python": true,
+          "typescript": true,
+          "kotlin": true,
+          "swift": true,
+          "notes": "The SDK surface is ctx.outlets.update (OutletNamespace.update), which calls the bridge's outlet_update. One outlet Commit registers a new outlet_id and updates a registered one (05 \u00a75.4); until SCP-342 builds it, every bridge's outlet_update validates the definition and refuses with SCP-OUTLET-6036 before any name lookup, installing nothing."
+        },
+        {
+          "name": "deregister",
+          "python": true,
+          "typescript": true,
+          "kotlin": true,
+          "swift": true,
+          "notes": "The SDK surface is ctx.outlets.deregister (OutletNamespace.deregister), which calls the bridge's outlet_deregister. Removal is an outlet Commit carrying OutletRemoved (05 \u00a75.4); until SCP-342 builds it, every bridge's outlet_deregister validates the outlet id and refuses with SCP-OUTLET-6036 before any lookup, removing nothing."
         },
         {
           "name": "stream_grant_credit",

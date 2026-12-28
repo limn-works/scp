@@ -32,6 +32,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use scp_clock::Clock;
 use scp_ffi_common::error_codes as codes;
+use scp_ffi_common::outlet_terms::RegistrationChange;
 
 use crate::error::ScpPyError;
 use crate::runtime::PyBridgeInstance;
@@ -217,33 +218,32 @@ pub(crate) fn active_outlet_role_state(
     .map_err(Into::into)
 }
 
-/// Refuses to register an outlet in an SCP context on the given bridge
-/// instance, after validating the registration.
+/// Refuses a registration change (`change`: `outlet_register` or
+/// `outlet_update`) in an SCP context on the given bridge instance, after
+/// validating the registration. Both exports share this one body, so an update
+/// validates exactly what a registration validates.
 ///
-/// An outlet is registered only by a Commit that carries its
+/// An outlet is registered or updated only by a Commit that carries its
 /// `OutletRegistered` leaf, and a member invokes it only once it holds a body
 /// whose operator signature verifies (`05-contexts.md` §5.4 "Registration and
 /// its policy"). No code builds that Commit or verifies that signature yet
 /// (SCP-342), so this converts and validates the registration, runs the
-/// lifecycle gate, and then refuses with `SCP-OUTLET-6036`, installing
-/// nothing. See ADR-013 §4.
+/// lifecycle gate and the registrant's capability check, and then refuses
+/// with `SCP-OUTLET-6036`, looking up no name and installing nothing. See
+/// ADR-013 §4.
 fn outlet_register_impl(
     py: Python<'_>,
     bi: &PyBridgeInstance,
     context_id: &str,
     registration: &Bound<'_, PyDict>,
+    change: RegistrationChange,
 ) -> PyResult<String> {
     validate::validate_context_id(context_id)?;
     let core_registration = registration_terms(registration)?;
 
     // The gate runs after the input validation above.
-    let role_state = active_outlet_role_state(
-        py,
-        bi,
-        context_id,
-        "register outlet in context",
-        codes::OUTLET_6003,
-    )?;
+    let role_state =
+        active_outlet_role_state(py, bi, context_id, change.verb(), change.gate_code())?;
     // The registrant's `outlet:register` capability and every check that
     // reads the registration alone, with the error registration reports for
     // each. The registrant is the context creator: this entry point receives
@@ -254,9 +254,31 @@ fn outlet_register_impl(
 
     // Stub — see SCP-342
     Err(ScpPyError::ContextError {
-        message: format!(
-            "outlet registration unavailable: no outlet Commit can be built and no operator signature verified in context '{context_id}'"
-        ),
+        message: change.unavailable(context_id),
+        code: codes::OUTLET_6036.to_owned(),
+    }
+    .into())
+}
+
+/// Refuses to deregister outlet `outlet_id`.
+///
+/// A deregistration is an outlet Commit too (`05-contexts.md` §5.4
+/// "Registration and its policy"), and no code builds one yet (SCP-342), so
+/// this validates both ids, runs the lifecycle gate, and then refuses with
+/// `SCP-OUTLET-6036`, looking up nothing and removing nothing.
+fn outlet_deregister_impl(
+    py: Python<'_>,
+    bi: &PyBridgeInstance,
+    context_id: &str,
+    outlet_id: &str,
+) -> PyResult<()> {
+    let change = RegistrationChange::Deregister;
+    validate::validate_context_id(context_id)?;
+    validate::validate_outlet_id(outlet_id)?;
+    active_outlet_role_state(py, bi, context_id, change.verb(), change.gate_code())?;
+    // Stub — see SCP-342
+    Err(ScpPyError::ContextError {
+        message: change.unavailable(context_id),
         code: codes::OUTLET_6036.to_owned(),
     }
     .into())
@@ -729,6 +751,113 @@ fn outlet_verify_impl(
         code: codes::OUTLET_6037.to_owned(),
     }
     .into())
+}
+
+/// The outlets `context_id` holds, each as the JSON of its
+/// `OutletRegistrationTerms`, in the commit order of their `OutletRegistered`
+/// leaves (`05-contexts.md` §5.4 "Registration and its policy").
+///
+/// Reads the context actor's registry through
+/// `Supervisor::registered_outlets`.
+///
+/// # Errors
+///
+/// Raises `ValidationError` for a malformed `context_id`, the supervisor's
+/// context error (by `classify_context_error`) for a context it does not
+/// serve or could not reach, and `ContextError` with `SCP-OUTLET-6001` when a
+/// registration does not serialize.
+fn outlet_list_impl(
+    py: Python<'_>,
+    bi: &PyBridgeInstance,
+    context_id: &str,
+) -> PyResult<Vec<String>> {
+    validate::validate_context_id(context_id)?;
+    let supervisor = crate::runtime::supervisor(bi)?.clone();
+    let outlets =
+        crate::actor_wait::block_on_released(py, supervisor.registered_outlets(context_id))?
+            .map_err(ScpPyError::from)?;
+    outlets.iter().map(registry_json).collect()
+}
+
+/// The registry-read JSON of `terms`, the rendering every bridge shares
+/// (`scp_ffi_common::outlet_terms::outlet_terms_json`: `registered_at` as a
+/// decimal string), or `ContextError` with `SCP-OUTLET-6001` when it does not
+/// serialize.
+fn registry_json(terms: &scp_core::context::outlets::OutletRegistrationTerms) -> PyResult<String> {
+    scp_ffi_common::outlet_terms::outlet_terms_json(terms).map_err(|e| {
+        ScpPyError::ContextError {
+            message: e.message,
+            code: e.code.to_owned(),
+        }
+        .into()
+    })
+}
+
+/// The JSON of the `OutletRegistrationTerms` of outlet `outlet_id` in
+/// `context_id`.
+///
+/// # Errors
+///
+/// Raises `ValidationError` for a malformed `context_id` or `outlet_id`, the
+/// errors of [`outlet_list_impl`], and `ContextError` with `SCP-OUTLET-6002`
+/// for an outlet the context does not hold.
+fn outlet_get_impl(
+    py: Python<'_>,
+    bi: &PyBridgeInstance,
+    context_id: &str,
+    outlet_id: &str,
+) -> PyResult<String> {
+    validate::validate_context_id(context_id)?;
+    validate::validate_outlet_id(outlet_id)?;
+    let supervisor = crate::runtime::supervisor(bi)?.clone();
+    let outlets =
+        crate::actor_wait::block_on_released(py, supervisor.registered_outlets(context_id))?
+            .map_err(ScpPyError::from)?;
+    let terms = outlets
+        .iter()
+        .find(|terms| terms.outlet_id == outlet_id)
+        .ok_or_else(|| ScpPyError::ContextError {
+            message: format!("outlet '{outlet_id}' not found in context '{context_id}'"),
+            code: codes::OUTLET_6002.to_owned(),
+        })?;
+    registry_json(terms)
+}
+
+/// The cross-context outlet interfaces `context_id` holds (`06-*.md`
+/// §6.2.0.1), each as the `OutletInterface` JSON that
+/// `outlet_interface_expose` and `outlet_interface_accept` return.
+///
+/// Reads the context actor's interfaces through
+/// `Supervisor::outlet_interfaces`.
+///
+/// # Errors
+///
+/// Raises `ValidationError` for a malformed `context_id`, the supervisor's
+/// context error for a context it does not serve or could not reach, and
+/// `ContextError` with `SCP-OUTLET-6012` when an interface does not
+/// serialize.
+fn outlet_interface_list_impl(
+    py: Python<'_>,
+    bi: &PyBridgeInstance,
+    context_id: &str,
+) -> PyResult<Vec<String>> {
+    validate::validate_context_id(context_id)?;
+    let supervisor = crate::runtime::supervisor(bi)?.clone();
+    let interfaces =
+        crate::actor_wait::block_on_released(py, supervisor.outlet_interfaces(context_id))?
+            .map_err(ScpPyError::from)?;
+    interfaces
+        .iter()
+        .map(|interface| {
+            serde_json::to_string(interface).map_err(|e| {
+                ScpPyError::ContextError {
+                    message: format!("failed to serialize OutletInterface: {e}"),
+                    code: codes::OUTLET_6012.to_owned(),
+                }
+                .into()
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1667,7 +1796,9 @@ fn outlet_session_create_impl(
 ///
 /// # Returns
 ///
-/// A Python object (dict) containing the outlet's JSON-compatible output.
+/// The outlet's output as JSON text, the same text the napi and `UniFFI`
+/// bridges return. A serialization failure raises `ContextError`
+/// (`SCP-OUTLET-6020`).
 ///
 /// # Errors
 ///
@@ -1686,7 +1817,7 @@ fn outlet_session_invoke_impl(
     invoker_did: &str,
     ucan_token: &str,
     proof_tokens: Option<Vec<String>>,
-) -> PyResult<PyObject> {
+) -> PyResult<String> {
     validate::validate_context_id(context_id)?;
     validate::validate_did(invoker_did)?;
     validate::validate_ucan_token(ucan_token)?;
@@ -1806,7 +1937,15 @@ fn outlet_session_invoke_impl(
         Ok(output)
     })?;
 
-    json_to_py_dict(py, &output_json)
+    // The same JSON text the napi and UniFFI bridges return, so every SDK
+    // decodes one result form.
+    serde_json::to_string(&output_json).map_err(|e| {
+        ScpPyError::ContextError {
+            message: format!("failed to serialize session invoke output: {e}"),
+            code: codes::OUTLET_6020.to_owned(),
+        }
+        .into()
+    })
 }
 
 /// Closes a stateful outlet session.
@@ -2091,7 +2230,68 @@ impl crate::scp::PyScp {
         registration: &Bound<'_, PyDict>,
     ) -> PyResult<String> {
         let bi = &*self.inner;
-        outlet_register_impl(py, bi, context_id, registration)
+        outlet_register_impl(
+            py,
+            bi,
+            context_id,
+            registration,
+            RegistrationChange::Register,
+        )
+    }
+
+    /// Updates an outlet's registration within an SCP context.
+    ///
+    /// An update changes a registration, so it needs the outlet Commit and
+    /// the operator signature that `outlet_register` needs (`05-contexts.md`
+    /// §5.4 "Registration and its policy", SCP-342). This call validates
+    /// `registration` as `outlet_register` does, runs the lifecycle gate, and
+    /// refuses before any name lookup; it changes nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `context_id` — The ID of the context that holds the outlet.
+    /// * `registration` — The new registration, in `outlet_register`'s form.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValidationError` for a malformed registration.
+    /// Raises `ContextError` (`SCP-OUTLET-6003`) if the context is not `Active`.
+    /// Raises `ContextError` if the registration fails a schema or operator
+    /// check.
+    /// Otherwise raises `ContextError` (`SCP-OUTLET-6036`).
+    #[pyo3(name = "outlet_update")]
+    pub fn outlet_update(
+        &self,
+        py: Python<'_>,
+        context_id: &str,
+        registration: &Bound<'_, PyDict>,
+    ) -> PyResult<String> {
+        let bi = &*self.inner;
+        outlet_register_impl(py, bi, context_id, registration, RegistrationChange::Update)
+    }
+
+    /// Deregisters an outlet from an SCP context.
+    ///
+    /// A deregistration is an outlet Commit (`05-contexts.md` §5.4
+    /// "Registration and its policy", SCP-342), so this call validates
+    /// `outlet_id`, runs the lifecycle gate, and refuses before any lookup;
+    /// it removes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValidationError` for a malformed `context_id` or `outlet_id`.
+    /// Raises `ContextError` (`SCP-OUTLET-6015`) if the context is not
+    /// `Active`.
+    /// Otherwise raises `ContextError` (`SCP-OUTLET-6036`).
+    #[pyo3(name = "outlet_deregister")]
+    pub fn outlet_deregister(
+        &self,
+        py: Python<'_>,
+        context_id: &str,
+        outlet_id: &str,
+    ) -> PyResult<()> {
+        let bi = &*self.inner;
+        outlet_deregister_impl(py, bi, context_id, outlet_id)
     }
 
     /// Invokes an outlet within an SCP context, fully wired through the
@@ -2150,6 +2350,46 @@ impl crate::scp::PyScp {
             proof_tokens,
             spending_ucan,
         )
+    }
+
+    /// The outlets the context holds, each as its registration terms JSON.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValidationError` for a malformed `context_id`, and
+    /// `ContextError` for a context the supervisor does not serve.
+    #[pyo3(name = "outlet_list")]
+    pub fn outlet_list(&self, py: Python<'_>, context_id: &str) -> PyResult<Vec<String>> {
+        outlet_list_impl(py, &self.inner, context_id)
+    }
+
+    /// The registration terms JSON of one outlet the context holds.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValidationError` for a malformed id, `ContextError` for a
+    /// context the supervisor does not serve, and `ContextError` with
+    /// `SCP-OUTLET-6002` for an outlet the context does not hold.
+    #[pyo3(name = "outlet_get")]
+    pub fn outlet_get(
+        &self,
+        py: Python<'_>,
+        context_id: &str,
+        outlet_id: &str,
+    ) -> PyResult<String> {
+        outlet_get_impl(py, &self.inner, context_id, outlet_id)
+    }
+
+    /// The cross-context outlet interfaces the context holds, each as its
+    /// `OutletInterface` JSON.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValidationError` for a malformed `context_id`, and
+    /// `ContextError` for a context the supervisor does not serve.
+    #[pyo3(name = "outlet_interface_list")]
+    pub fn outlet_interface_list(&self, py: Python<'_>, context_id: &str) -> PyResult<Vec<String>> {
+        outlet_interface_list_impl(py, &self.inner, context_id)
     }
 
     /// Verifies an outlet against its registered test vectors.
@@ -2406,7 +2646,7 @@ impl crate::scp::PyScp {
         invoker_did: &str,
         ucan_token: &str,
         proof_tokens: Option<Vec<String>>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<String> {
         let bi = &*self.inner;
         outlet_session_invoke_impl(
             bi,
@@ -3718,5 +3958,71 @@ mod tests {
         });
         crate::runtime::remove_context(&scp.inner, &source_id);
         crate::runtime::remove_context(&scp.inner, &target_id);
+    }
+
+    /// Both saga exports read the target id on this instance's supervisor: an
+    /// id only another instance holds, and an id no instance holds, raise
+    /// `ContextError` `SCP-OUTLET-6011`, the class and code the napi and
+    /// `UniFFI` bridges raise.
+    #[test]
+    fn cross_context_sagas_refuse_a_target_id_this_instance_does_not_hold() {
+        let creator = "did:dht:z6MkXctxSagaUnheldTarget";
+        let (scp, source_id) = live_scp("xctx-saga-source-live", creator, &["messages:write"]);
+        let (other, other_id) = live_scp("xctx-saga-other-instance", creator, &["messages:write"]);
+        let unheld_id = format!("xctx-saga-unheld-{}", uuid::Uuid::new_v4());
+
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let input = PyDict::new(py);
+            for target in [other_id.as_str(), unheld_id.as_str()] {
+                let unary = scp
+                    .outlet_invoke_cross_context_saga(
+                        py,
+                        &source_id,
+                        target,
+                        creator,
+                        "probe-outlet",
+                        &input,
+                        "000102030405060708090a0b0c0d0e0f",
+                        1,
+                        1,
+                        None,
+                    )
+                    .map(drop);
+                let streaming = scp
+                    .outlet_streaming_saga_open(
+                        py,
+                        &source_id,
+                        target,
+                        creator,
+                        "probe-outlet",
+                        &input,
+                        "000102030405060708090a0b0c0d0e0f",
+                        1,
+                        1,
+                        "not-a-real-token",
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .map(drop);
+                for (call, result) in [("unary saga", unary), ("streaming saga", streaming)] {
+                    let Err(err) = result else {
+                        panic!("the {call} must refuse target '{target}'");
+                    };
+                    assert!(
+                        err.is_instance_of::<crate::error::ContextError>(py),
+                        "the {call} must raise ContextError for target '{target}': {err}"
+                    );
+                    assert!(
+                        format!("{err}").contains(codes::OUTLET_6011),
+                        "the {call} must carry SCP-OUTLET-6011 for target '{target}': {err}"
+                    );
+                }
+            }
+        });
+        crate::runtime::remove_context(&scp.inner, &source_id);
+        crate::runtime::remove_context(&other.inner, &other_id);
     }
 }
