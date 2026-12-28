@@ -542,11 +542,13 @@ Every push to a PR branch. Target: at most 2 minutes 30 seconds.
 
 A pull request that changes only prose (`.docs/**`, `.claude/**`, a root-level `*.md`, or `docs/guides/**/*.md`) skips every job the `code` output of job `changes` in `.github/workflows/ci.yml` guards, which CODE_JOBS in `scripts/tests/ci-gate/ci_gate_selftest.py` names. Job ci-workflow-selftest runs `scripts/tests/ci-gate/run-tests.sh --group rest`; job ci-workflow-selftest-docs runs `--group docs`, the self-test checks that read tracked prose or list tracked paths, on every pull request. `.docs/lessons/route-a-changed-file-to-every-lane-it-decides.md` states the routing rules, and `scripts/tests/ci-gate/ci_gate_selftest.py` fails when a tracked path is neither prose nor selected by that output, and when the `docs` and `rest` groups do not split its checks between them.
 
+GitHub allows the tokens of this repository's workflows 15,000 REST API requests an hour in total, across every run, and answers 403 to the rest until the hour ends. A job that needs an artifact of its own run waits for it with `scripts/ci-await-artifact.py` and the outputs of `./.github/actions/artifact-service`, whose requests do not count. What every job of a run needs from the API, one job asks for and passes on, as job `crate-snapshots` in `.github/workflows/ci.yml` does.
+
 Unit tests and conformance macro suites (`transport_conformance!()`, `storage_conformance!()`, etc.) run as part of `cargo nextest run --workspace` against in-memory implementations.
 
 ### Tier 2 — Merge Gate
 
-Merge queue entry. Target: < 10 minutes. Required to merge.
+Merge queue entry. Target: at most 2 minutes 30 seconds. Required to merge.
 
 | Job | Runs on | Command |
 |-----|---------|---------|

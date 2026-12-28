@@ -8,12 +8,15 @@ A job that names its producer in `needs` starts only after the producer ends, so
 does its own checkout, setup and compile afterwards. A job that calls this script
 starts with the producer, does that work first, and waits here only for the artifact.
 
-The script asks for the artifact every 3 s with the ETag of the last answer. GitHub
-answers 304 while nothing changed, and a 304 does not count against the token's hourly
-request limit.
+The script looks for the artifact every 3 s. With ARTIFACT_SERVICE_URL and
+ARTIFACT_SERVICE_TOKEN, which ./.github/actions/artifact-service outputs, it asks the
+service that holds this run's artifacts, whose requests count against no hourly limit.
+Without them, on a later attempt of the run, or once that service failed three times, it
+asks the API with the ETag of the last answer. GitHub answers 304 while nothing changed, and a 304 does not count either.
 
 It takes only an artifact created after job JOB_NAME last started, so when every job of a
-run is run again it waits for the new build instead of taking the first attempt's. A
+run is run again it waits for the new build instead of taking the first attempt's. The
+first attempt has no earlier artifact, so there it does not wait to learn that time. A
 producer that a re-run of the failed jobs leaves alone keeps its start time and artifact.
 
 It exits 1 when job JOB_NAME ends in any conclusion but `success`, when that job
@@ -36,6 +39,7 @@ whose token needs `actions: read`. Runs on the standard library alone, and
 """
 
 import argparse
+import base64
 import hashlib
 import http.client
 import io
@@ -53,17 +57,20 @@ import zipfile
 from collections.abc import Iterator
 
 ARTIFACT_POLL_SECONDS = float(os.environ.get("CI_AWAIT_POLL_SECONDS", "3"))
+# Between retries of a failed request. Apart from the poll, so that a job that polls more
+# often still outlasts an outage of the same length.
+RETRY_SECONDS = float(os.environ.get("CI_AWAIT_RETRY_SECONDS", "3"))
 # Once found, the producer is read less often than the artifact: its status only matters
-# when it fails.
-JOB_POLL_SECONDS = 5 * ARTIFACT_POLL_SECONDS
+# when it fails, and each of its steps changes the answer, which then counts against the
+# request limit.
+JOB_POLL_SECONDS = 10 * RETRY_SECONDS
 # GitHub answered 502 to 80 or more jobs a page on the second attempt of a run with about
 # 130 jobs, and took 4 s for 30.
 JOBS_PER_PAGE = 30
 TRANSIENT_STATUSES = frozenset((429, 500, 502, 503, 504))
 CONNECTION_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException)
-# Between retries of a failed request. Apart from the poll, so that a job that polls more
-# often still outlasts an outage of the same length.
-RETRY_SECONDS = float(os.environ.get("CI_AWAIT_RETRY_SECONDS", "3"))
+# How many failures of the artifact service send a wait to the API.
+SERVICE_FAILURES = 3
 LONGEST_PAUSE_SECONDS = 20 * RETRY_SECONDS
 
 
@@ -91,16 +98,22 @@ class Api:
         self._base = base.rstrip("/")
         self._token = token
         self._seen: dict[str, tuple[str, dict]] = {}
+        self._limited_until = 0.0
         self._opener = urllib.request.build_opener(NoCrossHostAuth)
 
     def _open(self, url: str, etag: str | None = None):
-        headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {self._token}"}
+        headers = {}
+        # A storage URL carries its own signature, and the token is for GitHub alone.
+        if url.startswith(f"{self._base}/"):
+            headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {self._token}"}
         if etag:
             headers["If-None-Match"] = etag
         return self._opener.open(urllib.request.Request(url, headers=headers), timeout=60)
 
     def get(self, path: str) -> dict | None:
         """The JSON at `path`, or None when the server failed in a way a retry can fix."""
+        if time.monotonic() < self._limited_until:
+            return None
         etag, body = self._seen.get(path, (None, None))
         try:
             with self._open(self._base + path, etag) as response:
@@ -112,7 +125,7 @@ class Api:
             if error.code == 304:
                 return body
             if is_rate_limit(error):
-                time.sleep(LONGEST_PAUSE_SECONDS)
+                self._limited_until = time.monotonic() + LONGEST_PAUSE_SECONDS
                 return None
             if error.code in TRANSIENT_STATUSES:
                 return None
@@ -136,6 +149,52 @@ class Api:
                 return data
             problem = f"its digest is {actual}, not {digest}"
         raise SystemExit(f"::error::cannot download the artifact: {problem}")
+
+
+class ArtifactService:
+    """The service that holds the artifacts of this workflow run, as actions/download-artifact asks it."""
+
+    def __init__(self, url: str, token: str) -> None:
+        self._url = f"{url.rstrip('/')}/twirp/github.actions.results.api.v1.ArtifactService/"
+        self._token = token
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        scope = next(part for part in claims["scp"].split() if part.startswith("Actions.Results:"))
+        _, self._run, self._job = scope.split(":")
+
+    def _ask(self, method: str, **fields: str) -> dict:
+        request = urllib.request.Request(
+            self._url + method,
+            data=json.dumps(fields).encode(),
+            headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            answer = json.load(response)
+        # The service may spell a field either way, as protobuf's JSON form allows.
+        return {key.replace("_", "").lower(): value for key, value in answer.items()}
+
+    def artifacts(self, name: str) -> dict:
+        """The run's artifacts named `name`, in the shape the API lists them."""
+        answer = self._ask(
+            "ListArtifacts", workflow_run_backend_id=self._run, workflow_job_run_backend_id=self._job, name_filter=name
+        )
+        listed = []
+        for entry in answer.get("artifacts", ()):
+            held = {key.replace("_", "").lower(): value for key, value in entry.items()}
+            signed = self._ask(
+                "GetSignedArtifactURL",
+                workflow_run_backend_id=held["workflowrunbackendid"],
+                workflow_job_run_backend_id=held["workflowjobrunbackendid"],
+                name=held["name"],
+            )
+            listed.append({
+                "name": held["name"],
+                "expired": False,
+                "created_at": held["createdat"][:19] + "Z",
+                "archive_download_url": signed["signedurl"],
+                "digest": held["digest"],
+            })
+        return {"artifacts": listed}
 
 
 def newest_artifact(listing: dict | None, name: str, since: str) -> dict | None:
@@ -227,18 +286,40 @@ def main() -> int:
     environment = os.environ
     api = Api(environment.get("GITHUB_API_URL", "https://api.github.com"), environment["GH_TOKEN"])
     run_path = f"/repos/{environment['GITHUB_REPOSITORY']}/actions/runs/{environment['GITHUB_RUN_ID']}"
+    attempt = environment.get("GITHUB_RUN_ATTEMPT", "1")
     query = urllib.parse.urlencode({"name": arguments.name})
+    service: ArtifactService | None = None
+    service_failures = 0
+    if attempt == "1" and environment.get("ARTIFACT_SERVICE_TOKEN"):
+        try:
+            service = ArtifactService(environment["ARTIFACT_SERVICE_URL"], environment["ARTIFACT_SERVICE_TOKEN"])
+        except (KeyError, IndexError, StopIteration, ValueError) as error:
+            print(f"::warning::cannot read the artifact service's token, so this asks the API: {error!r}")
+
+    def list_artifacts() -> dict | None:
+        nonlocal service, service_failures
+        if service is not None:
+            try:
+                return service.artifacts(arguments.name)
+            except (*CONNECTION_ERRORS, KeyError, TypeError, ValueError) as error:
+                service_failures += 1
+                if service_failures < SERVICE_FAILURES:
+                    return None
+                print(f"::warning::the artifact service failed, so this asks the API: {error!r}")
+                service = None
+        return api.get(f"{run_path}/artifacts?{query}")
 
     started = time.monotonic()
-    next_job_poll = started
+    next_job_poll = started + (JOB_POLL_SECONDS if service else 0)
     job: dict | None = None
     while True:
         # Read before the artifact list: a producer seen as ended uploaded everything it
         # ever will, so an empty list read after that is final.
-        if job is None or time.monotonic() >= next_job_poll:
+        # Artifacts often exist already, and then the producer need not be read at all.
+        if time.monotonic() >= next_job_poll or (job is None and service is None):
             next_job_poll = time.monotonic() + JOB_POLL_SECONDS
             if job is None:
-                job = find_job(api, run_path, environment.get("GITHUB_RUN_ATTEMPT", "1"), arguments.producer)
+                job = find_job(api, run_path, attempt, arguments.producer)
             else:
                 job = api.get(f"/repos/{environment['GITHUB_REPOSITORY']}/actions/jobs/{job['id']}") or job
         ended = job is not None and job["status"] == "completed"
@@ -246,8 +327,9 @@ def main() -> int:
             print(f"::error::job '{arguments.producer}' ended in {job['conclusion']}, so artifact {arguments.name} will not come")
             return 1
 
-        listing = api.get(f"{run_path}/artifacts?{query}")
-        artifact = newest_artifact(listing, arguments.name, job["started_at"]) if job and job["started_at"] else None
+        listing = list_artifacts()
+        since = "" if attempt == "1" else job and job["started_at"]
+        artifact = None if since is None else newest_artifact(listing, arguments.name, since)
         if artifact:
             break
         if ended and listing is not None:

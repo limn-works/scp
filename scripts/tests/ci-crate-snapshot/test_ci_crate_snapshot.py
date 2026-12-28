@@ -77,6 +77,8 @@ class CompileOnly(unittest.TestCase):
     def test_each_command_form(self):
         for line, expected in {
             "cargo nextest run --no-tests=fail -p a --lib -E 'test(x) | test(y)'": ["cargo", "test", "-p", "a", "--lib", "--no-run"],
+            "cargo nextest run -p a --partition count:1/2": ["cargo", "test", "-p", "a", "--no-run"],
+            "cargo nextest run -p a --partition=count:1/2": ["cargo", "test", "-p", "a", "--no-run"],
             "  cargo test -p a --features b": ["cargo", "test", "-p", "a", "--features", "b", "--no-run"],
             "cargo test -p a -- --ignored": ["cargo", "test", "-p", "a", "--no-run"],
             "cargo test -p a --doc": ["cargo", "test", "-p", "a", "--doc", "--", "--list"],
@@ -160,8 +162,9 @@ class GitHub(http.server.ThreadingHTTPServer):
         self.requests = []
         self.ranges = True
         self.parts = []
-        self.position = "ahead"
+        self.on_main = ["abc"]
         self.unreadable = "/none"
+        self.failures = 100
         self.newest = "crate-snapshot-test-app"
         if archive:
             self.hold(5, archive)
@@ -189,7 +192,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append(self.path)
-        if self.path.startswith(self.server.unreadable):
+        if self.path.startswith(self.server.unreadable) and self.server.failures:
+            self.server.failures -= 1
             self.answer(500)
         elif self.path.startswith("/storage/"):
             self.server.tokens_at_storage.append(self.headers.get("Authorization"))
@@ -226,8 +230,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 *({"id": older, "head_sha": "abc", "conclusion": "success"} for older in (2, *range(100, 110))),
             ]
             self.answer(200, json.dumps({"workflow_runs": runs}).encode())
-        elif self.path.startswith("/repos/o/r/compare/abc...refs/heads/main?"):
-            self.answer(200, json.dumps({"status": self.server.position}).encode())
+        elif self.path.startswith("/repos/o/r/commits?sha=refs/heads/main&"):
+            self.answer(200, json.dumps([{"sha": commit} for commit in self.server.on_main]).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/5/artifacts?"):
             self.answer(200, json.dumps({"artifacts": []}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/4/artifacts?"):
@@ -304,14 +308,14 @@ class Locate(unittest.TestCase):
         # Run 3 uploaded every leg, so run 2 beside it gives nothing and no later batch is read.
         self.assertIn("/repos/o/r/actions/runs/2/artifacts?per_page=100", server.requests)
         self.assertFalse([path for path in server.requests if "/runs/109/" in path])
-        self.assertIn("event=merge_group", server.requests[0])
+        self.assertTrue([path for path in server.requests if "event=merge_group" in path])
 
     def test_a_run_of_a_commit_outside_main_is_refused(self):
         server = GitHub(None)
-        server.position = "diverged"
+        server.on_main = ["other"]
         answer = run_script(server, ROOT, "locate")
         self.assertEqual(json.loads(answer.stdout), EMPTY_MAP)
-        self.assertIn("which this run may not reuse", answer.stderr)
+        self.assertFalse([path for path in server.requests if "/artifacts" in path])
 
     def test_a_failed_lookup_prints_an_empty_map(self):
         server = GitHub(None)
@@ -327,12 +331,19 @@ class Locate(unittest.TestCase):
         answer = run_script(server, ROOT, "locate")
         self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "retired": 2}})
 
+    def test_a_request_that_fails_once_costs_nothing(self):
+        server = GitHub(None)
+        server.unreadable, server.failures = "/repos/o/r/commits?", 1
+        answer = run_script(server, ROOT, "locate")
+        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5, "slow": 9}})
+
     def test_a_pull_request_and_its_queue_run_find_its_own_runs_archives(self):
         for ref in ("refs/pull/12/merge", "refs/heads/gh-readonly-queue/main/pr-12-0123abcd"):
             with self.subTest(ref=ref):
-                answer = run_script(GitHub(None), ROOT, "locate", ref=ref)
+                server = GitHub(None)
+                answer = run_script(server, ROOT, "locate", ref=ref)
                 self.assertEqual(json.loads(answer.stdout)["pull request"], {"test-app": 221, "slow": 212, "mac": 241})
-                self.assertIn("skipped workflow run 23", answer.stderr)
+                self.assertFalse([path for path in server.requests if "/runs/23/" in path])
 
     def test_a_toolchain_archive_comes_with_its_storage_url(self):
         server = GitHub(None)

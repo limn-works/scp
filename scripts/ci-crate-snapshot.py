@@ -94,7 +94,7 @@ import zipfile
 from collections.abc import Callable, Iterator
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import tomllib
 
@@ -199,9 +199,10 @@ def compile_only(line: str) -> list[str] | None:
         kept = ["test"]
         rest = iter(words[2:])
         for word in rest:
-            if word in ("-E", "--filterset"):
+            # `--partition` picks which tests run, and `cargo test` refuses it.
+            if word in ("-E", "--filterset", "--partition"):
                 next(rest, None)
-            elif not word.startswith("--no-tests"):
+            elif not word.startswith(("--no-tests", "--partition=")):
                 kept.append(word)
         words = kept
     if not words or words[0] not in ("build", "check", "clippy", "doc", "test"):
@@ -587,7 +588,17 @@ def api_request(path: str) -> urllib.request.Request:
     )
 
 
-def get(path: str) -> dict:
+def get(path: str) -> Any:
+    """GitHub's answer, asked for a second time after a failure that is not a refusal."""
+    try:
+        return get_once(path)
+    except OSError as error:
+        if isinstance(error, urllib.error.HTTPError) and error.code < 500:
+            raise
+        return get_once(path)
+
+
+def get_once(path: str) -> Any:
     with urllib.request.urlopen(api_request(path), timeout=15) as response:
         remaining = response.headers.get("X-RateLimit-Remaining")
         # Every job of every run shares these, and each restored archive takes one.
@@ -595,7 +606,7 @@ def get(path: str) -> dict:
         return json.load(response)
 
 
-def newest_archives(runs: list[dict], accept: Callable[[dict], bool]) -> dict[str, int]:
+def newest_archives(runs: list[dict]) -> dict[str, int]:
     """Each leg's newest archive among some workflow runs, which are listed newest first.
 
     The search ends at a run whose every leg uploaded, which a crate-snapshot.yml run did
@@ -605,17 +616,14 @@ def newest_archives(runs: list[dict], accept: Callable[[dict], bool]) -> dict[st
     def archives(run: dict) -> dict[str, int]:
         # One failed request costs the legs of one run and not those already found.
         try:
-            artifacts = {
+            return {
                 artifact["name"].removeprefix(ARTIFACT_PREFIX): artifact["id"]
                 for artifact in get(f"/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
                 if artifact["name"].startswith(ARTIFACT_PREFIX) and not artifact["expired"]
             }
-            if artifacts and not accept(run):
-                raise ValueError(f"it built {run['head_sha']}, which this run may not reuse")
         except (OSError, ValueError, KeyError) as error:
             print(f"::warning::skipped workflow run {run['id']}: {error}", file=sys.stderr)
             return {}
-        return artifacts
 
     found: dict[str, int] = {}
     with concurrent.futures.ThreadPoolExecutor(RUNS_AT_ONCE) as pool:
@@ -638,12 +646,12 @@ def main_archives() -> dict[str, int]:
     each run's commit must be on the branch. `event=merge_group` excludes a pull request's runs.
     """
 
-    def on_main(run: dict) -> bool:
-        compared = get(f"/compare/{run['head_sha']}...refs/heads/main?per_page=1")
-        return compared["status"] in ("ahead", "identical")
-
     path = f"/actions/workflows/crate-snapshot.yml/runs?event=merge_group&per_page={RUNS_SEARCHED}"
-    return newest_archives(get(path)["workflow_runs"], on_main)
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        listed = pool.submit(get, path)
+        # One request for every run searched. A commit older than these counts as not on main.
+        merged = {commit["sha"] for commit in get("/commits?sha=refs/heads/main&per_page=100")}
+    return newest_archives([run for run in listed.result()["workflow_runs"] if run["head_sha"] in merged])
 
 
 def pull_request_archives() -> dict[str, int]:
@@ -664,11 +672,13 @@ def pull_request_archives() -> dict[str, int]:
     # crate-snapshot.yml may run on a pull request too, for a leg ci.yml does not archive.
     paths = [f"/actions/workflows/{workflow}/{query}" for workflow in ("ci.yml", "crate-snapshot.yml")]
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        runs = [run for listed in pool.map(get, paths) for run in listed["workflow_runs"]]
-    return newest_archives(
-        sorted(runs, key=lambda run: run["created_at"], reverse=True),
-        lambda run: (run["head_repository"] or {}).get("full_name") == repository,
-    )
+        runs = [
+            run
+            for listed in pool.map(get, paths)
+            for run in listed["workflow_runs"]
+            if (run["head_repository"] or {}).get("full_name") == repository
+        ]
+    return newest_archives(sorted(runs, key=lambda run: run["created_at"], reverse=True))
 
 
 def locate() -> dict[str, dict[str, int]]:
