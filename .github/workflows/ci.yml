@@ -1932,6 +1932,15 @@ jobs:
   # differ in one crate. cache-warm.yml's `clippy-packages` job writes the entry they all
   # restore by running every command.
   #
+  # ── Why the workspace sweep runs on three legs ──────────────────────────────
+  #
+  # `cargo clippy --workspace` took 160 s in merge-queue run 52192252824 on a change to
+  # scp-protocol. The bridges start after every other crate, and scp-ffi's tests alone took
+  # the last 60 s. The bridges' two legs check their dependencies without those crates'
+  # tests, and the `workspace` leg lints everything else.
+  # scripts/check-test-shard-features.py fails unless the legs lint every member once, with
+  # the features `--workspace` resolves for it. Job rust-doctest is split the same way.
+  #
   # Each command stays literal in one step, and that step's `if:` names the one leg that
   # runs it. Check `leg-commands` in scripts/tests/ci-gate/ci_gate_selftest.py fails when
   # the commands the legs run differ from the pinned list, or when two legs run one.
@@ -1945,10 +1954,14 @@ jobs:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
       actions: read
+    env:
+      # The features scripts/check-test-shard-features.py resolves the whole workspace
+      # with. No command reads it.
+      WORKSPACE_CLIPPY_FEATURES: scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant
     strategy:
       fail-fast: false
       matrix:
-        leg: ["workspace", "examples", "examples-2", "examples-3", "packages-network", "packages-node-network", "packages-platform", "packages-testing", "packages-runtime-core", "packages-blob", "packages-push", "packages-storage", "packages-cloud", "packages-relay-cloud", "packages-node-lib", "packages-node-lib-tests"]
+        leg: ["workspace", "workspace-ffi", "workspace-bridges", "examples", "examples-2", "examples-3", "packages-network", "packages-node-network", "packages-platform", "packages-testing", "packages-runtime-core", "packages-blob", "packages-push", "packages-storage", "packages-cloud", "packages-relay-cloud", "packages-node-lib", "packages-node-lib-tests"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -1991,7 +2004,7 @@ jobs:
       # mode under the workspace feature resolution, so it is the group's producer;
       # rust-doc reads the group for its `cargo doc`.
       - uses: ./.github/actions/rust-cache
-        if: matrix.leg == 'workspace'
+        if: matrix.leg == 'workspace' || matrix.leg == 'workspace-ffi' || matrix.leg == 'workspace-bridges'
         with:
           shared-key: workspace-check
           save-if: false
@@ -2025,7 +2038,19 @@ jobs:
           # in-memory custody code paths are lint-checked. Mobile production
           # builds (iOS XCFramework, Android .aar) MUST NOT enable this
           # feature. See GitHub issue #88.
-          cargo clippy --workspace --all-targets --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant -- -D warnings
+          cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets -- -D warnings
+      - name: Run clippy over the PyO3 bridge and the code the bridges share
+        if: matrix.leg == 'workspace-ffi'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo clippy -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant --all-targets -- -D warnings
+      - name: Run clippy over the napi and UniFFI bridges
+        if: matrix.leg == 'workspace-bridges'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo clippy -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant --all-targets -- -D warnings
       - name: Run the examples gate, part 1 of 3
         if: matrix.leg == 'examples'
         run: |
@@ -3720,13 +3745,21 @@ jobs:
   rust-doctest:
     needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
-    name: Rust / doctest
+    name: Rust / doctest (${{ matrix.leg }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
       actions: read
+    env:
+      # The features scripts/check-test-shard-features.py resolves the whole workspace
+      # with. No command reads it.
+      DOC_FEATURES: scp-runtime-core/context-store,scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant,scp-node/cloud-blobs,scp-relay/cloud-blobs
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ["workspace", "workspace-bridges"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -3760,11 +3793,18 @@ jobs:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - name: Run doc tests
+      - name: Run the doc tests of every crate but the bridges
+        if: matrix.leg == 'workspace'
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          cargo test --workspace --doc --features scp-runtime-core/context-store,scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant,scp-node/cloud-blobs,scp-relay/cloud-blobs
+          cargo test --doc -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-runtime-core/context-store,scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-node/cloud-blobs,scp-relay/cloud-blobs
+      - name: Run the bridges' doc tests
+        if: matrix.leg == 'workspace-bridges'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo test --doc -p scp-ffi -p scp-ffi-common -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant
       - uses: ./.github/actions/crate-snapshot-save
 
   rust-doc:

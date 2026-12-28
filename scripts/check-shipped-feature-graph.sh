@@ -579,7 +579,7 @@ MATURIN_PROJECT_FILES=(
 # naming that file. The two `cargo test` commands below compile no shipped
 # artifact, so neither one changes what ARTIFACTS must gate. Both are test runs,
 # and every feature they select is a test feature; both name the feature list
-# of ci.yml's workspace clippy leg. The two PowerShell commands below carry no
+# of ci.yml's workspace clippy legs. The two PowerShell commands below carry no
 # cargo flag at all: a PowerShell parameter is one dash plus a name
 # (`-FilePath`, `-Force`), which is the same token as cargo's `-F` with an
 # attached value, and the reader cannot tell a PowerShell command from a cargo

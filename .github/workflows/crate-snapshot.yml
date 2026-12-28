@@ -87,7 +87,10 @@ jobs:
           - { name: rust-build-uniffi-production-lint, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-uniffi-production-test, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-workspace, group: workspace-check, os: ubuntu-latest }
-          - { name: rust-doctest, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-clippy-workspace-ffi, group: workspace-check, os: ubuntu-latest }
+          - { name: rust-clippy-workspace-bridges, group: workspace-check, os: ubuntu-latest }
+          - { name: rust-doctest-workspace, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-doctest-workspace-bridges, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-examples, group: clippy-examples, os: ubuntu-latest }
           - { name: rust-clippy-examples-2, group: clippy-examples, os: ubuntu-latest }
           - { name: rust-clippy-examples-3, group: clippy-examples, os: ubuntu-latest }

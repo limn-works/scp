@@ -10141,10 +10141,9 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("rust-clippy",),
         ("merge_group", "pull_request"),
         (
-            (
-                f"cargo clippy --workspace --all-targets --features {CLIPPY_WORKSPACE_FEATURES} "
-                "-- -D warnings"
-            ),
+            "cargo clippy -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint --all-targets -- -D warnings",
+            "cargo clippy -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant --all-targets -- -D warnings",
+            "cargo clippy -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant --all-targets -- -D warnings",
             "bash scripts/check-examples-compile.sh --part 1/3",
             "bash scripts/check-examples-compile.sh --part 2/3",
             "bash scripts/check-examples-compile.sh --part 3/3",
@@ -10245,7 +10244,8 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
         ("rust-doc", "rust-doctest"),
         ("pull_request",),
         (
-            f"cargo test --workspace --doc --features {DOC_FEATURES}",
+            "cargo test --doc -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-dht -p scp-platform -p scp-kel -p scp-testing -p scp-core -p scp-mls -p scp-event-log -p scp-protocol -p scp-runtime -p scp-runtime-broadcast -p scp-runtime-core -p scp-relay-client -p scp-runtime-types -p scp-identity -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-node -p scp-transport -p scp-mcp -p scp-media -p scp-client -p scp-relay-mock -p scp-client-wasm -p scp-relay --features scp-runtime-core/context-store,scp-core/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-node/cloud-blobs,scp-relay/cloud-blobs",
+            "cargo test --doc -p scp-ffi -p scp-ffi-common -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant",
             f"cargo doc --workspace --no-deps --document-private-items --features {DOC_FEATURES}",
         ),
     ),
@@ -10419,7 +10419,7 @@ def check_leg_commands(doc: dict) -> None:
     gaps = leg_command_gaps(split)
     check(
         "a rust-doctest that a pull request skips is reported",
-        any("rust-doc + rust-doctest on pull_request: 'cargo test --workspace --doc" in gap and "runs on 0 legs" in gap for gap in gaps),
+        any("rust-doc + rust-doctest on pull_request: 'cargo test --doc" in gap and "runs on 0 legs" in gap for gap in gaps),
         f"{gaps}",
     )
 
@@ -17959,19 +17959,15 @@ def command_feature_set(tokens: list[str]) -> set[str]:
     return features
 
 
-WORKSPACE_CLIPPY_PREFIX = "cargo clippy --workspace --all-targets"
+def workspace_clippy_features(ci: dict) -> set[str]:
+    """Return the features rust-clippy lints the whole workspace with.
 
-
-def workspace_clippy_features(ci: dict) -> list[set[str]]:
-    """Return the `--features` set of each workspace clippy command in rust-clippy."""
-    found = []
-    for step in ci["jobs"]["rust-clippy"].get("steps") or []:
-        if not isinstance(step, dict):
-            continue
-        for line in logical_lines(str(step.get("run") or "")):
-            if line.startswith(WORKSPACE_CLIPPY_PREFIX):
-                found.append(command_feature_set(split_command(line)))
-    return found
+    The job's `workspace` legs each lint some of the packages. check-test-shard-features.py
+    fails unless they lint every package once, with the features that `--workspace` and this
+    `env:` value resolve it to.
+    """
+    declared = (ci["jobs"]["rust-clippy"].get("env") or {}).get("WORKSPACE_CLIPPY_FEATURES")
+    return set(filter(None, str(declared or "").split(",")))
 
 
 def release_test_feature_gaps(
@@ -17982,7 +17978,7 @@ def release_test_feature_gaps(
     CRITERION: a `cargo test --release` step in any workflow compiles every
     workspace test target in the release profile, and build-matrix.yml and
     release.yml run theirs under `RUSTFLAGS=-D warnings` at tag time. The
-    `workspace` leg of job rust-clippy in ci.yml is the only pull-request build
+    `workspace` legs of job rust-clippy in ci.yml are the only pull-request build
     that denies warnings across every workspace test target. A
     `#[cfg(feature = ...)]` test or helper is compiled by both exactly when both
     name the same feature set. A feature only one of them names lets a helper be
@@ -17990,18 +17986,18 @@ def release_test_feature_gaps(
     `documents` is (file name, parsed workflow) for every workflow file.
     """
     linted = workspace_clippy_features(ci)
-    if len(linted) != 1:
-        return [f"ci.yml rust-clippy runs {len(linted)} `{WORKSPACE_CLIPPY_PREFIX}` commands, not 1"]
+    if not linted:
+        return ["ci.yml rust-clippy sets no `env.WORKSPACE_CLIPPY_FEATURES`"]
     gaps = []
     for name, doc in documents:
         for job, released in release_test_features(doc):
             gaps += [
                 f"{name}:{job}: only the release test names {f}"
-                for f in sorted(released - linted[0])
+                for f in sorted(released - linted)
             ]
             gaps += [
                 f"{name}:{job}: only the workspace clippy names {f}"
-                for f in sorted(linted[0] - released)
+                for f in sorted(linted - released)
             ]
     return gaps
 
