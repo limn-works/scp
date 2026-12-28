@@ -6596,9 +6596,14 @@
       "severity": "major",
       "status": "pending",
       "files": [
-        "bindings/kotlin/src/main/kotlin/works/limn/scp/lifecycle/LifecycleManager.kt"
+        "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/ContextLifecycle.kt",
+        "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/ScpViewModel.kt",
+        "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/ContextLifecycleTest.kt",
+        "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/ScpViewModelTest.kt",
+        "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/ScpViewModelShutdownTest.kt",
+        "bindings/kotlin/README.md"
       ],
-      "description": "Implement LifecycleOwner-aware cleanup of SCP resources for the Kotlin SDK. SCP connections, MLS state, and streaming subscriptions must be tied to Android lifecycle events to prevent resource leaks when activities/fragments are destroyed.",
+      "description": "Implement LifecycleOwner-aware cleanup of SCP resources for the Kotlin SDK. SCP connections, MLS state, and streaming subscriptions must be tied to Android lifecycle events to prevent resource leaks when activities/fragments are destroyed.\n\nCorrection: the story named one `lifecycle/LifecycleManager.kt` LifecycleObserver under `bindings/kotlin/src/`, a path the two-module layout does not have. ADR-028's Decision places Android lifecycle integration in the `scp-kt-android` artifact as two pieces, and the files list now names them: `asLifecycleFlow(owner, minActiveState)` in `ContextLifecycle.kt` scopes a stream's collection to a `LifecycleOwner` through `flowWithLifecycle`, which cancels the collection below `minActiveState` and ends it at `DESTROYED`, so a `callbackFlow` subscription is released then; `ScpViewModel` in `ScpViewModel.kt` leaves every tracked context and then shuts down the `SCP` instance it holds in `scpInstance` when the ViewModel is cleared, which Android does when its Activity or Fragment is destroyed and not recreated. The ON_STOP behavior is configured by `minActiveState`: `STARTED`, the default, releases a stream's subscription at ON_STOP and opens a new one at ON_START, and `CREATED` keeps it through ON_STOP.",
       "acceptanceCriteria": [
         "SCP resources (connections, streams, subscriptions) tied to LifecycleOwner",
         "Resources cleaned up automatically on lifecycle ON_DESTROY",
@@ -6646,9 +6651,10 @@
       "severity": "minor",
       "status": "pending",
       "files": [
-        "bindings/kotlin/src/main/kotlin/works/limn/scp/compose/StateHolders.kt"
+        "bindings/kotlin/scp-kt-android/src/main/kotlin/works/limn/scp/android/compose/StateHolders.kt",
+        "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/compose/StateHoldersTest.kt"
       ],
-      "description": "Implement Jetpack Compose integration for the Kotlin SDK. State holders and remember patterns that expose SCP state as Compose-observable state. Mirrors SwiftUI integration patterns from ADR-026.",
+      "description": "Implement Jetpack Compose integration for the Kotlin SDK. State holders and remember patterns that expose SCP state as Compose-observable state. Mirrors SwiftUI integration patterns from ADR-026.\n\nCorrection: the story named `compose/StateHolders.kt` under `bindings/kotlin/src/`, a path the two-module layout does not have; ADR-028 places the Compose state holders in the `scp-kt-android` artifact, at the path the files list now names.",
       "acceptanceCriteria": [
         "Compose state holders expose SCP context state as observable State<T>",
         "remember-based patterns for SCP resource scoping within Composable functions",
