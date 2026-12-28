@@ -28,7 +28,7 @@
 //!
 //! Run:
 //! ```sh
-//! cargo test -p scp-testing --test saga_bridge_bootstrap
+//! cargo test -p scp-testing --test suite saga_bridge_bootstrap::
 //! ```
 
 #![allow(

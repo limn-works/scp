@@ -2366,7 +2366,7 @@ jobs:
       - name: Run scp-platform's tests
         if: matrix.leg == 'platform'
         run: |
-          cargo nextest run --no-tests=fail -p scp-platform --features scp-platform/filesystem,scp-platform/sqlite
+          cargo nextest run --no-tests=fail -p scp-platform --features scp-platform/file,scp-platform/filesystem,scp-platform/sqlite
       - name: Run scp-protocol's tests
         if: matrix.leg == 'protocol'
         run: |

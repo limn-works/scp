@@ -23,7 +23,7 @@
 //!
 //! Run:
 //! ```sh
-//! cargo test -p scp-testing --test multi_relay
+//! cargo test -p scp-testing --test suite multi_relay::
 //! ```
 
 #![allow(

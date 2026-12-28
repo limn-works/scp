@@ -1,6 +1,6 @@
 //! SCP-OUT-039 (C12) — shared harness for the outlet-streaming conformance
-//! vectors. Included by BOTH runtime tiers via
-//! `#[path = "outlet_stream_vectors_common.rs"] mod common;`:
+//! vectors. `suite.rs` declares it once, and both runtime tiers and the streaming-saga
+//! vectors import it as `common`:
 //!
 //!   * `outlet_stream_conformance.rs`            — raw `open_stream_session`.
 //!   * `outlet_stream_vectors_through_open_path.rs` — `Supervisor::open_outlet_stream`.
@@ -10,14 +10,9 @@
 //! (the `deny_unknown_fields` vector schema, the `ScriptedExecutor`, the
 //! `ReceiverSequenceTracker`, the transcript/terminal assertions, the credit-
 //! grant signer, the §25.2 reference key, the caveats-binding KAT, and the
-//! `sequence_gap` + schema-shape tests). This is the standard cargo shared-test-
-//! module pattern: each `[[test]]` binary compiles this file independently.
-//!
-//! `#![allow(dead_code)]` because each includer uses a subset of the shared
-//! surface (e.g. only one tier constructs `AdmissionCaps` directly), and a
-//! per-binary compile flags the unused remainder.
+//! `sequence_gap` + schema-shape tests).
 
-#![allow(dead_code)]
+#![allow(clippy::expect_used, clippy::panic)]
 
 use std::time::Duration;
 
@@ -136,6 +131,7 @@ pub struct VectorOpen {
     pub expected_caveats_binding: String,
     // Present so `deny_unknown_fields` accepts the vector's `session_id` key and
     // pins the schema; the runtime-layer replay uses stateless opens.
+    #[allow(dead_code)]
     pub session_id: Option<String>,
     pub timeout_ms: u32,
 }

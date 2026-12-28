@@ -78,7 +78,9 @@ fn bh() -> Vec<u8> {
 }
 
 fn framed(tag: u8, fields: &[&[u8]]) -> TestResult<Vec<u8>> {
-    let mut out = vec![tag];
+    let length = fields.iter().map(|field| 4 + field.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(1 + length);
+    out.push(tag);
     for field in fields {
         out.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
         out.extend_from_slice(field);
@@ -754,8 +756,9 @@ fn bh_over_max_operators_rejected() -> TestResult {
 fn drop_s_over_max_item_bytes_rejected() -> TestResult {
     let entry = chain_entry("equivocation item b", 2)?;
     let r = receipt_body(2);
-    let at_bound = vec![0x73; MAX_ITEM_BYTES];
-    let over = vec![0x73; MAX_ITEM_BYTES + 1];
+    // Zeros come from untouched pages. Any other byte writes a gigabyte twice per test.
+    let at_bound = vec![0; MAX_ITEM_BYTES];
+    let over = vec![0; MAX_ITEM_BYTES + 1];
     assert!(Evidence::decode(&with_tail(0x02, &[&r, &entry, &at_bound], &[])?).is_ok());
     assert_eq!(
         Evidence::decode(&with_tail(0x02, &[&r, &entry, &over], &[])?),
@@ -771,8 +774,9 @@ fn drop_s_over_max_item_bytes_rejected() -> TestResult {
 #[test]
 fn observation_i_over_max_item_bytes_rejected() -> TestResult {
     let entry = chain_entry("equivocation item b", 2)?;
-    let at_bound = vec![0x73; MAX_ITEM_BYTES];
-    let over = vec![0x73; MAX_ITEM_BYTES + 1];
+    // Zeros come from untouched pages. Any other byte writes a gigabyte twice per test.
+    let at_bound = vec![0; MAX_ITEM_BYTES];
+    let over = vec![0; MAX_ITEM_BYTES + 1];
     assert!(Evidence::decode(&framed(0x03, &[&entry, &at_bound])?).is_ok());
     assert_eq!(
         Evidence::decode(&framed(0x03, &[&entry, &over])?),

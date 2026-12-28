@@ -40,8 +40,8 @@ allow_unencrypted_storage = []
 # build via `scp-ffi/testing → dep:scp-testing →
 # scp-core/testing → scp-runtime-core/testing`, re-opening the forge. This feature is
 # enabled ONLY through `scp-runtime/saga-witness-test-mint`: by the
-# `required-features` of the `actor_saga_coordinator` /
-# `actor_saga_crash_recovery` test targets, by the CI test feature list, and by
+# `required-features` of the `suite` test target, which holds
+# `actor_saga_coordinator` and `actor_saga_crash_recovery`, by the CI test feature list, and by
 # `#[cfg]` on the individual supervisor tests that mint. No crate's non-dev
 # dependency enables it, so no production or FFI build can reach either mint.
 saga-witness-test-mint = []

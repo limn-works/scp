@@ -1,6 +1,7 @@
 [package]
 name = "scp-runtime"
 version = "0.1.0-beta.2"
+autotests = false
 description = "Core protocol implementation for SCP (Shared Context Protocol)"
 edition.workspace = true
 repository.workspace = true
@@ -93,71 +94,11 @@ z-base-32 = { workspace = true }
 zeroize = { workspace = true, features = ["serde"] }
 
 [[test]]
-name = "economy_integration"
-required-features = ["testing"]
-
-[[test]]
-name = "cancel_safety"
-required-features = ["testing"]
-
-[[test]]
-name = "persistence_ordering"
-required-features = ["testing"]
-
-[[test]]
-name = "phase2_integration"
-required-features = ["testing"]
-
-[[test]]
-name = "agent_binding_integration"
-required-features = ["testing"]
-
-[[test]]
-name = "participation_event_log"
-required-features = ["testing"]
+name = "suite"
+required-features = ["testing", "saga-witness-test-mint"]
 
 [[test]]
 name = "governance_integration"
-required-features = ["testing"]
-
-[[test]]
-name = "content_access_integration"
-required-features = ["testing"]
-
-[[test]]
-name = "event_channel_producer"
-required-features = ["testing"]
-
-[[test]]
-name = "actor_saga_concurrent"
-required-features = ["testing"]
-
-[[test]]
-name = "actor_saga_coordinator"
-required-features = ["testing", "saga-witness-test-mint"]
-
-[[test]]
-name = "actor_saga_crash_recovery"
-required-features = ["testing", "saga-witness-test-mint"]
-
-[[test]]
-name = "content_access_governance_integration"
-required-features = ["testing"]
-
-[[test]]
-name = "ucan_validate_integration"
-required-features = ["testing"]
-
-[[test]]
-name = "envelope_validation_integration"
-required-features = ["testing"]
-
-[[test]]
-name = "pseudonym_routing_integration"
-required-features = ["testing"]
-
-[[test]]
-name = "context_config_create"
 required-features = ["testing"]
 
 [[test]]
@@ -165,55 +106,7 @@ name = "supervisor_tests"
 required-features = ["testing"]
 
 [[test]]
-name = "supervisor_open_outlet_stream_tests"
-required-features = ["testing"]
-
-[[test]]
-name = "supervisor_streaming_saga_tests"
-required-features = ["testing"]
-
-[[test]]
 name = "spawn_from_welcome_tests"
-required-features = ["testing"]
-
-[[test]]
-name = "push_tests"
-required-features = ["testing"]
-
-[[test]]
-name = "class_s_tests"
-required-features = ["testing"]
-
-[[test]]
-name = "actor_tests"
-required-features = ["testing"]
-
-[[test]]
-name = "actor_state_tests"
-required-features = ["testing"]
-
-[[test]]
-name = "outlet_invoke_tests"
-required-features = ["testing"]
-
-[[test]]
-name = "stream_counter_adapter_tests"
-required-features = ["testing"]
-
-[[test]]
-name = "supervisor_floors_tests"
-required-features = ["testing"]
-
-[[test]]
-name = "supervisor_handle_tests"
-required-features = ["testing"]
-
-[[test]]
-name = "mls_provider_tests"
-required-features = ["testing"]
-
-[[test]]
-name = "identity_recovery_tests"
 required-features = ["testing"]
 
 # The examples declare no `required-features`, and this crate carries no dev-dependency
