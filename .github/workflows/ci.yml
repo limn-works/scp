@@ -2149,7 +2149,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["bridge-pyo3", "bridge-napi", "bridge-uniffi", "runtime", "runtime-2", "runtime-parts", "runtime-parts-2", "testing", "testing-2", "platform", "protocol", "protocol-2", "identity", "identity-2", "transport", "network"]
+        leg: ["bridge-pyo3", "bridge-pyo3-2", "bridge-napi", "bridge-uniffi", "bridge-uniffi-2", "runtime", "runtime-2", "runtime-parts", "runtime-parts-2", "testing", "testing-2", "platform", "protocol", "protocol-2", "identity", "identity-2", "transport", "network"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -2188,7 +2188,7 @@ jobs:
           background: "true"
           artifacts: ${{ needs.changes.outputs.found }}
           # Both halves of a pair compile the same crates, so the second restores the first's.
-          pairs: '{"runtime-2":"runtime","runtime-parts-2":"runtime-parts","testing-2":"testing","protocol-2":"protocol","identity-2":"identity"}'
+          pairs: '{"bridge-pyo3-2":"bridge-pyo3","bridge-uniffi-2":"bridge-uniffi","runtime-2":"runtime","runtime-parts-2":"runtime-parts","testing-2":"testing","protocol-2":"protocol","identity-2":"identity"}'
           toolchain-file: .github/ci-nightly/rust-toolchain.toml
       # A dated nightly, which compiles scp-runtime and its tests in 74 s where the shipping
       # compiler takes 92. toolchain-parity.yml runs every leg of this job on both and fails
@@ -2218,21 +2218,31 @@ jobs:
       # `--no-tests=fail` on each leg: a leg whose package list selects no test
       # must fail rather than report success over zero assertions, which is the
       # zero-test defect scripts/tests/ci-gate/ci_gate_selftest.py records.
-      - name: Run the PyO3 bridge's and the shared bridge crate's tests
+      # In merge-queue run 52227378094 the PyO3 leg compiled for 75 s and then ran its 1,583
+      # tests for 29 s, and the UniFFI leg compiled for 58 s and ran its 520 tests for 21 s.
+      - name: Run the first half of the PyO3 bridge's and the shared bridge crate's tests
         if: matrix.leg == 'bridge-pyo3'
         run: |
-          cargo nextest run --no-tests=fail -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing
+          cargo nextest run --no-tests=fail -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing --partition count:1/2
+      - name: Run the second half of the PyO3 bridge's and the shared bridge crate's tests
+        if: matrix.leg == 'bridge-pyo3-2'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing --partition count:2/2
       - name: Run the napi bridge's tests
         if: matrix.leg == 'bridge-napi'
         run: |
           cargo nextest run --no-tests=fail -p scp-ffi-napi -p scp-ffi-napi-test-stubs --features scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing
-      - name: Run the UniFFI bridge's tests
+      - name: Run the first half of the UniFFI bridge's tests
         if: matrix.leg == 'bridge-uniffi'
         run: |
           # Enable testing for scp-ffi-uniffi so that in-memory custody tests
           # run. Mobile production builds (iOS XCFramework, Android .aar) MUST
           # NOT enable this feature. See GitHub issue #88.
-          cargo nextest run --no-tests=fail -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing
+          cargo nextest run --no-tests=fail -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing --partition count:1/2
+      - name: Run the second half of the UniFFI bridge's tests
+        if: matrix.leg == 'bridge-uniffi-2'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing --partition count:2/2
       # In merge-queue run 52224652012 these 1,045 tests ran for 72 s and the 2,341 of the next
       # pair of legs for 31 s, after compiles of 40 and 49 s.
       - name: Run the first half of scp-runtime's and scp-core's tests
@@ -7857,13 +7867,10 @@ jobs:
           sparse-checkout: |
             .github
             scripts
-      - uses: ./.github/actions/toolcache-setup
-        with:
-          tool: python
-          version: "3.12"
-      # Pinned to a compatible range so a breaking upstream release cannot red
-      # one required status check, matching a pytest pin in source-checks.
-      - run: pip install --require-hashes -r .github/requirements/pyyaml.txt
+      # A merge waits for this job last of all, so it uses the runner image's own Python. In merge-queue
+      # runs 52228818706 and 52228562333 toolcache-setup took 3 and 13 s here.
+      - name: Install PyYAML when the runner image has none
+        run: python3 -c 'import yaml' || pip install --user --break-system-packages --require-hashes -r .github/requirements/pyyaml.txt
       - name: Check job results
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
