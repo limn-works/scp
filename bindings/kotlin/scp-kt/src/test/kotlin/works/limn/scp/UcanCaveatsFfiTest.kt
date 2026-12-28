@@ -168,4 +168,19 @@ class UcanCaveatsFfiTest {
             assertEquals("SCP-PERM-3001", nonOutlet.code)
         }
     }
+
+    // daysOfWeek is a UInt, so a bit above the seven weekday bits reaches the
+    // bridge, and the mask check refuses it with SCP-OUTLET-6114 instead of
+    // the integer conversion truncating it.
+    @Test
+    fun `ucanMint refuses a daysOfWeek bit above the week`() {
+        runBlocking {
+            val (handle, holder) = outletContext()
+            val mask =
+                assertFailsWith<ScpException.Permission> {
+                    scp.ucanMint(handle, holder, listOf("outlet_call:*"), null, InvocationCaveats(daysOfWeek = 0x0100u))
+                }
+            assertEquals("SCP-OUTLET-6114", mask.code)
+        }
+    }
 }

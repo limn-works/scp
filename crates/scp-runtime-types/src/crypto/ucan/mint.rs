@@ -806,9 +806,10 @@ pub struct DelegateParams<'a> {
 ///    parent token's `att`. Delegation can only narrow capabilities, never
 ///    widen them. This prevents privilege escalation through delegation chains.
 ///
-/// 3. **Proof chain** — The delegated token's `prf` field includes the parent
-///    token's CID (computed via [`compute_cid`]), linking the delegation chain
-///    for verification.
+/// 3. **Proof chain** — The delegated token's `prf` field holds exactly the
+///    parent token's CID (computed via [`compute_cid`]). Each ancestor is
+///    reached through its own child's `prf` (spec 07 §7.3.8 "Nested `prf`"),
+///    so a presenter supplies every token of the chain as proofs.
 ///
 /// 4. **Signing** — The delegated token is signed with the delegator's Ed25519
 ///    key, proving the delegation was authorized by the parent's audience.
@@ -899,9 +900,11 @@ pub async fn delegate_ucan(
     // Step 4: Compute the parent token's CID for the proof chain.
     let parent_cid = compute_cid(params.parent_token);
 
-    // Collect parent proofs and append the parent's own CID.
-    let mut proofs = params.parent_token.payload.prf.clone();
-    proofs.push(parent_cid);
+    // The child names its direct parent only (spec 07 §7.3.8 "Nested
+    // `prf`"): each ancestor is reached through its own child's `prf`, and
+    // the validator requires every listed proof's `aud` to be this token's
+    // `iss`, so a listed grandparent would break the chain.
+    let proofs = vec![parent_cid];
 
     // Build header — include kid when signing_key_id or key_scope is present
     // (ADR-039). signing_key_id takes precedence.
@@ -1925,8 +1928,9 @@ mod tests {
     // -------------------------------------------------------------------
 
     #[tokio::test]
-    async fn delegate_ucan_chained_delegation_accumulates_proof_chain() {
-        // Alice -> Bob -> Carol: verify the proof chain grows.
+    async fn delegate_ucan_chained_delegation_names_only_the_direct_parent() {
+        // Alice -> Bob -> Carol -> Dave: each token's `prf` is its direct
+        // parent alone (spec 07 §7.3.8 "Nested `prf`").
         let (alice_custody, alice_key, alice_did) = setup_custody().await;
         let (bob_custody, bob_key, bob_did) = setup_custody().await;
         let (carol_custody, carol_key, carol_did) = setup_custody().await;
@@ -2010,10 +2014,8 @@ mod tests {
         .await
         .unwrap();
 
-        // Carol's delegated token should have root CID AND Bob-to-Carol CID.
-        assert_eq!(carol_to_dave.payload.prf.len(), 2);
-        assert!(carol_to_dave.payload.prf.contains(&root_cid));
-        assert!(carol_to_dave.payload.prf.contains(&bob_to_carol_cid));
+        // Carol's delegated token names Bob-to-Carol and not the root.
+        assert_eq!(carol_to_dave.payload.prf, vec![bob_to_carol_cid]);
     }
 
     // -------------------------------------------------------------------
