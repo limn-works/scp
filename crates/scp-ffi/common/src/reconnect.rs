@@ -55,6 +55,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use futures::future::BoxFuture;
 use scp_core::context::actor::commands::{DeliverOutcome, DeliveryMode, MessagingCommand};
 use scp_core::context::actor::pseudonym_rotation::LocalRoutingIds;
 use scp_core::context::supervisor::Supervisor;
@@ -778,47 +779,54 @@ impl SnapshotTransport for RelayActorSyncDriver<'_> {
     /// Tier 2 — query the relay for the latest snapshot bytes at the
     /// context's well-known routing key. Returns `None` when no snapshot
     /// blob is stored.
-    async fn query_snapshot(&self, context_id: &str) -> Result<Option<Vec<u8>>, DaysOfflineError> {
-        let routing_id = self.shared_routing_id(context_id).await;
-        let envelopes = self.transport.query(&routing_id, None).await.map_err(|e| {
-            DaysOfflineError::SnapshotCodecFailed {
-                context_id: context_id.to_owned(),
-                reason: e.to_string(),
-            }
-        })?;
-        // The most recent snapshot blob is the newest envelope on the key;
-        // the snapshot payload is the encrypted blob (the engine decodes it).
-        Ok(envelopes
-            .last()
-            .map(|envelope| envelope.encrypted_blob.clone()))
+    fn query_snapshot<'a>(
+        &'a self,
+        context_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, DaysOfflineError>> {
+        Box::pin(async move {
+            let routing_id = self.shared_routing_id(context_id).await;
+            let envelopes = self.transport.query(&routing_id, None).await.map_err(|e| {
+                DaysOfflineError::SnapshotCodecFailed {
+                    context_id: context_id.to_owned(),
+                    reason: e.to_string(),
+                }
+            })?;
+            // The most recent snapshot blob is the newest envelope on the key;
+            // the snapshot payload is the encrypted blob (the engine decodes it).
+            Ok(envelopes
+                .last()
+                .map(|envelope| envelope.encrypted_blob.clone()))
+        })
     }
 
     /// Tier 2 — publish snapshot bytes to the relay at the context's
     /// well-known routing key (wrapped in an outer envelope).
-    async fn publish_snapshot_bytes(
-        &self,
-        context_id: &str,
-        data: &[u8],
-    ) -> Result<(), DaysOfflineError> {
-        let routing_id = self.shared_routing_id(context_id).await;
-        let envelope = create_outer_envelope(
-            routing_id.as_bytes(),
-            None,
-            SNAPSHOT_BLOB_TTL_SECS,
-            data.to_vec(),
-        )
-        .map_err(|e| DaysOfflineError::SnapshotCodecFailed {
-            context_id: context_id.to_owned(),
-            reason: format!("outer envelope for snapshot: {e}"),
-        })?;
-        self.transport
-            .send(&envelope)
-            .await
-            .map(|_blob_id| ())
+    fn publish_snapshot_bytes<'a>(
+        &'a self,
+        context_id: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), DaysOfflineError>> {
+        Box::pin(async move {
+            let routing_id = self.shared_routing_id(context_id).await;
+            let envelope = create_outer_envelope(
+                routing_id.as_bytes(),
+                None,
+                SNAPSHOT_BLOB_TTL_SECS,
+                data.to_vec(),
+            )
             .map_err(|e| DaysOfflineError::SnapshotCodecFailed {
                 context_id: context_id.to_owned(),
-                reason: e.to_string(),
-            })
+                reason: format!("outer envelope for snapshot: {e}"),
+            })?;
+            self.transport
+                .send(&envelope)
+                .await
+                .map(|_blob_id| ())
+                .map_err(|e| DaysOfflineError::SnapshotCodecFailed {
+                    context_id: context_id.to_owned(),
+                    reason: e.to_string(),
+                })
+        })
     }
 }
 
@@ -922,7 +930,7 @@ pub const fn catch_up_is_terminal(status: &CatchUpStatus) -> bool {
 // Bridge-facing orchestration
 // ---------------------------------------------------------------------------
 
-use scp_core::sync::days_offline::RelayBackedDeltaSyncEngine;
+use scp_core::sync::days_offline::{DeltaSyncEngine, RelayBackedDeltaSyncEngine};
 use scp_core::sync::hours_offline::ReconnectionCoordinator;
 use scp_core::sync::weeks_offline::{ReJoinExecutor, RelayBackedReJoinExecutor};
 use scp_protocol::sync::OfflineTier;
