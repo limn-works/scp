@@ -640,6 +640,7 @@ const CAPABILITY_TRAITS: &[CapabilityTraits] = &[
             },
             RegisteredTrait {
                 name: "NonceTracker",
+                crates: &["scp-protocol"],
                 methods: &[
                     ("check_replay", OK),
                     ("record", OK),
