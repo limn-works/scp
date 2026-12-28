@@ -546,9 +546,9 @@ blob_store_conformance!({
 
 | Implementation | Location | Use case |
 |----------------|----------|----------|
-| `InMemoryStorage` | `crates/scp-platform/src/testing.rs` | Testing and development. Data lost on restart. |
+| `InMemoryStorage` | `crates/scp-platform/src/in_memory/storage.rs` | Testing and development. Data lost on restart. |
 | `SqliteStorage` | `crates/scp-platform/src/sqlite/` | Production. SQLCipher-encrypted. |
-| `FilesystemStorage` | `crates/scp-platform/src/filesystem.rs` | Simple file-backed storage. |
+| `FilesystemStorage` | `crates/scp-platform/src/filesystem/mod.rs` | Simple file-backed storage. |
 
 ### BlobStorage implementations
 
