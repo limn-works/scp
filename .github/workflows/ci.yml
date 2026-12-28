@@ -1597,7 +1597,7 @@ jobs:
     name: enforcement / fix-round-check runner (${{ matrix.shard }}/6)
     runs-on: ubuntu-latest
     timeout-minutes: ${{ needs.changes.outputs.cold == 'true' && 30 || 6 }}
-    # Each case runs the script's whole gate list, and a third of them on one runner took 134 s.
+    # Six cases of the suite each run a sixth of the script's gate list, one on each runner.
     strategy:
       fail-fast: false
       matrix:
