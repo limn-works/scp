@@ -770,7 +770,7 @@ impl ContextProvider for McpNapiBridgeProvider {
         }
         let bi = self.upgrade_bi().map_err(AccessRefusal::Unreadable)?;
         let role_state = gate_role_state(&bi, context_id)?;
-        tool.check_access(&role_state, &self.agent_did, context_id)
+        tool.check_call(&role_state, &self.agent_did, context_id)
             .map_err(AccessRefusal::Denied)
     }
 
@@ -3112,7 +3112,16 @@ mod tests {
             "tools/list failed: {:?}",
             listed.error
         );
-        assert_eq!(listed.result.unwrap()["tools"], serde_json::json!([]));
+        // A built-in tool reads role state, not UCAN state, so only the
+        // outlets drop out: the creator still lists `list_members`.
+        assert_eq!(
+            listed.result.unwrap()["tools"],
+            serde_json::json!([{
+                "name": format!("{ctx}/list_members"),
+                "description": "List members of this context",
+                "inputSchema": {"type": "object", "properties": {}}
+            }])
+        );
     }
 
     /// With a supervisor attached, `scp://{ctx}/events` reports the actor's

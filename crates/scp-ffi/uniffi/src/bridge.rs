@@ -6447,7 +6447,7 @@ impl scp_mcp::server::ContextProvider for McpUniFfiBridgeProvider {
         let bi = self.upgrade_bi().map_err(AccessRefusal::Unreadable)?;
         let role_state = Self::gate_role_state(&bi, context_id)?;
         Self::gate_active_lifecycle(&bi, context_id)?;
-        tool.check_access(&role_state, &self.agent_did, context_id)
+        tool.check_call(&role_state, &self.agent_did, context_id)
             .map_err(AccessRefusal::Denied)
     }
 

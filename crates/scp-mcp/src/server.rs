@@ -218,7 +218,7 @@ impl BuiltinTool {
     /// # Errors
     ///
     /// Returns a message naming the capability the agent lacks.
-    pub fn check_access(
+    pub fn check_call(
         self,
         role_state: &ContextRoleState,
         agent: &str,
@@ -493,13 +493,13 @@ pub trait ContextProvider: Send + Sync {
     /// A built-in tool is a context operation, not an outlet, so this check
     /// reads no outlet registry and no UCAN token: an implementation reads the
     /// context's current role state and passes it to
-    /// [`BuiltinTool::check_access`]. The server lists a built-in tool only
+    /// [`BuiltinTool::check_call`]. The server lists a built-in tool only
     /// when this check passes, and runs one only after it passes.
     ///
     /// # Errors
     ///
     /// Returns [`AccessRefusal::Denied`] if the agent lacks the capability
-    /// [`BuiltinTool::check_access`] names or does not take part in the
+    /// [`BuiltinTool::check_call`] names or does not take part in the
     /// context, [`AccessRefusal::Unsupported`] if this provider cannot run the
     /// tool whatever the agent holds, and [`AccessRefusal::Unreadable`] if the
     /// provider cannot read the context's role state.
@@ -1028,7 +1028,7 @@ impl<P: ContextProvider> McpServer<P> {
         let mut tools: Vec<ToolDefinition> = Vec::new();
 
         // Built-in tools -- available to participants that hold the
-        // capability `BuiltinTool::check_access` names.
+        // capability `BuiltinTool::check_call` names.
         for builtin in BUILTIN_TOOLS {
             if self.builtin_granted(context_id, *builtin)? {
                 tools.push(builtin.to_tool_definition(context_id));
@@ -3660,7 +3660,7 @@ mod tests {
     /// `send_message` requires `messages:write`; `list_members` and
     /// `read_messages` require `messages:read`.
     #[test]
-    fn builtin_check_access_names_the_capability_each_tool_requires() {
+    fn builtin_check_call_names_the_capability_each_tool_requires() {
         let writer = "writer";
         let reader = "reader";
         let mut role_state = ContextRoleState::empty_for_test();
@@ -3690,16 +3690,16 @@ mod tests {
 
         assert!(
             BuiltinTool::SendMessage
-                .check_access(&role_state, writer, "ctx")
+                .check_call(&role_state, writer, "ctx")
                 .is_ok()
         );
         let err = BuiltinTool::SendMessage
-            .check_access(&role_state, reader, "ctx")
+            .check_call(&role_state, reader, "ctx")
             .unwrap_err();
         assert!(err.contains("messages:write"), "{err}");
         for tool in [BuiltinTool::ListMembers, BuiltinTool::ReadMessages] {
-            assert!(tool.check_access(&role_state, reader, "ctx").is_ok());
-            let err = tool.check_access(&role_state, writer, "ctx").unwrap_err();
+            assert!(tool.check_call(&role_state, reader, "ctx").is_ok());
+            let err = tool.check_call(&role_state, writer, "ctx").unwrap_err();
             assert!(err.contains("messages:read"), "{err}");
         }
     }
