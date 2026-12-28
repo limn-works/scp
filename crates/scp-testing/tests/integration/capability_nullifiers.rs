@@ -3119,7 +3119,9 @@ fn redefined_in_workspace(
 /// own that the registry does not attribute to it. The names come from every
 /// trait item at any depth of every `.rs` file under each root's directory, a
 /// superset of the module tree the walk reaches, so a local path to such a
-/// name in that package is never filed under the registered trait.
+/// name in that package is never filed under the registered trait. Every
+/// `.rs` file under the directory is parsed, a fixture or a file no module
+/// declares included, and one that `syn` cannot parse fails the check.
 fn crate_scopes(
     roots: &[(String, PathBuf)],
     registry: &Registry,
@@ -4332,6 +4334,25 @@ fn a_workspace_package_redefining_a_registered_trait_is_reported() -> Result<(),
     assert_eq!(
         redefined_in_workspace(&scopes, &members),
         vec!["KeyCustody in scp-new".to_owned()]
+    );
+    Ok(())
+}
+
+/// A `.rs` file under a package that `syn` cannot parse fails the scope
+/// read, whether or not a module declares it.
+#[test]
+fn an_unparsable_file_under_a_package_fails_the_check() -> Result<(), String> {
+    let (_dir, root) = package_dir(&[
+        ("lib.rs", "pub fn open() {}"),
+        ("fixtures/broken.rs", "pub fn open( {"),
+    ])?;
+    let registry = Registry::load()?;
+    let refused = crate_scopes(&[("scp-new".to_owned(), root)], &registry);
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|err| err.contains("syn cannot parse") && err.contains("broken.rs")),
+        "{refused:?}"
     );
     Ok(())
 }
