@@ -30,6 +30,7 @@ import {
   OutletOutputError,
   OutletProtocolError,
   OutletTransportError,
+  outletErrorDescriptor,
   PermissionError,
   redactPii,
   SagaAbortedError,
@@ -649,10 +650,20 @@ const OUTLET_FIXTURES = join(REPO_ROOT, "tests/conformance/vectors/outlet_error_
 
 type FixtureEntry = Record<string, unknown> & { code: string; slug: string; class: string };
 
+interface BridgeMessageEntry {
+  name: string;
+  message: string;
+  code: string;
+  class: string | null;
+  slug: string | null;
+}
+
 interface FixtureFile {
   fixtures: FixtureEntry[];
   malformed: FixtureEntry[];
   supplementary: FixtureEntry[];
+  malformed_descriptor: (FixtureEntry & { rule: string })[];
+  bridge_messages: BridgeMessageEntry[];
 }
 
 /**
@@ -674,7 +685,7 @@ function parseLossless(text: string): unknown {
 const FIXTURE_FILE = parseLossless(readFileSync(OUTLET_FIXTURES, "utf8")) as FixtureFile;
 
 /** The fixture keys that mark an entry and are not descriptor fields. */
-const MARKER_KEYS = new Set(["name", "malformed", "supplementary"]);
+const MARKER_KEYS = new Set(["name", "malformed", "supplementary", "rule"]);
 
 function descriptorOf(entry: FixtureEntry): FixtureEntry {
   return Object.fromEntries(
@@ -706,6 +717,17 @@ const GUARDS: Record<string, (err: unknown) => boolean> = {
   governance: OutletError.isOutletGovernanceError,
 };
 
+/** Runs `f` and returns the `ValidationError` it throws; fails when it throws none or another type. */
+function refusal(f: () => unknown): ValidationError {
+  try {
+    f();
+  } catch (e) {
+    expect(e).toBeInstanceOf(ValidationError);
+    return e as ValidationError;
+  }
+  throw new Error("expected a ValidationError, none was thrown");
+}
+
 /** Asserts `err` is the class type and passes only the guard `wireClass` names. */
 function expectClass(err: unknown, wireClass: string): void {
   const type = CLASS_TYPES[wireClass];
@@ -732,7 +754,9 @@ describe("outlet error descriptor round-trip (spec 05 §5.4.4)", () => {
   it("loads every section of the fixture file", () => {
     expect(FIXTURE_FILE.fixtures.length).toBeGreaterThanOrEqual(30);
     expect(FIXTURE_FILE.malformed).toHaveLength(8);
-    expect(FIXTURE_FILE.supplementary).toHaveLength(2);
+    expect(FIXTURE_FILE.supplementary.length).toBeGreaterThanOrEqual(2);
+    expect(FIXTURE_FILE.malformed_descriptor.length).toBeGreaterThan(0);
+    expect(FIXTURE_FILE.bridge_messages.length).toBeGreaterThan(0);
     // The lossless loader kept the u64 above 2^53.
     const timeout = fixtureNamed("supp--execution-timeout-large-u64").detail as {
       elapsed_ms: unknown;
@@ -744,10 +768,45 @@ describe("outlet error descriptor round-trip (spec 05 §5.4.4)", () => {
     for (const entry of [...FIXTURE_FILE.fixtures, ...FIXTURE_FILE.supplementary]) {
       const descriptor = descriptorOf(entry);
       const err = OutletError.fromDescriptor(descriptor);
-      expect([entry.name, err.toDescriptor()]).toEqual([entry.name, descriptor]);
+      expect([entry.name, outletErrorDescriptor(err)]).toEqual([entry.name, descriptor]);
       expectClass(err, entry.class);
       expect(err.code).toBe(entry.code);
       expect(err.slug).toBe(entry.slug);
+    }
+  });
+
+  it("round-trips every supplementary entry, its source chain included", () => {
+    const withChain = FIXTURE_FILE.supplementary.filter((e) => e.source_chain !== undefined);
+    // The one-, three- and sixteen-hop chains.
+    expect(
+      withChain.map((e) => (e.source_chain as unknown[]).length).sort((a, b) => a - b),
+    ).toEqual([1, 3, 16]);
+    for (const entry of FIXTURE_FILE.supplementary) {
+      const descriptor = descriptorOf(entry);
+      const err = OutletError.fromDescriptor(descriptor);
+      expect([entry.name, outletErrorDescriptor(err)]).toEqual([entry.name, descriptor]);
+      const chain = entry.source_chain as
+        | { context_id: string; hop_index: number; wrapped_code: string }[]
+        | undefined;
+      expect([entry.name, err.sourceChain]).toEqual([
+        entry.name,
+        chain?.map((h) => ({
+          contextId: h.context_id,
+          hopIndex: h.hop_index,
+          wrappedCode: h.wrapped_code,
+        })),
+      ]);
+    }
+  });
+
+  it("refuses every malformed_descriptor entry with SCP-VALID-7005", () => {
+    for (const entry of FIXTURE_FILE.malformed_descriptor) {
+      const err = refusal(() => OutletError.fromDescriptor(descriptorOf(entry)));
+      expect([entry.name, entry.rule, err.code]).toEqual([
+        entry.name,
+        entry.rule,
+        "SCP-VALID-7005",
+      ]);
     }
   });
 
@@ -770,7 +829,7 @@ describe("outlet error descriptor round-trip (spec 05 §5.4.4)", () => {
     for (const entry of FIXTURE_FILE.malformed) {
       classes.add(entry.class);
       const descriptor = descriptorOf(entry);
-      expect(() => OutletError.fromDescriptor(descriptor)).toThrow(ValidationError);
+      expect(refusal(() => OutletError.fromDescriptor(descriptor)).code).toBe("SCP-VALID-7005");
       // The detail alone makes the descriptor malformed.
       const { detail: _detail, ...withoutDetail } = descriptor;
       expect(OutletError.fromDescriptor(withoutDetail)).toBeInstanceOf(CLASS_TYPES[entry.class]);
@@ -807,10 +866,22 @@ describe("outlet error descriptor round-trip (spec 05 §5.4.4)", () => {
       "SCP-OUTLET-6110",
     ];
     for (const descriptor of malformed) {
-      expect(() => OutletError.fromDescriptor(descriptor)).toThrow(ValidationError);
+      expect(refusal(() => OutletError.fromDescriptor(descriptor)).code).toBe("SCP-VALID-7005");
     }
   });
 });
+
+/** Asserts the fields a bridge message never carries are absent, not defaulted. */
+function expectFieldsAbsent(label: string, err: OutletError): void {
+  expect([
+    label,
+    err.retry,
+    err.detail,
+    err.sourceChain,
+    err.padNonce,
+    err.registrationEventId,
+  ]).toEqual([label, undefined, undefined, undefined, undefined, undefined]);
+}
 
 describe("outlet bridge errors map to their spec 05 §5.4.4 class", () => {
   it("builds the class type for every fixture's code and slug", () => {
@@ -827,21 +898,39 @@ describe("outlet bridge errors map to their spec 05 §5.4.4 class", () => {
         entry.code,
         entry.slug,
       ]);
-      // A bridge message carries no retry policy, so the code's default applies.
-      expect([entry.name, classified.toDescriptor().retry]).toEqual([entry.name, entry.retry]);
-      expect(classified.detail).toBeNull();
-      expect(classified.sourceChain).toEqual([]);
+      expectFieldsAbsent(String(entry.name), classified);
     }
   });
 
-  it("reads the slug from the stream-open rejection render", () => {
+  it("maps every bridge_messages entry as the napi bridge raises it", () => {
+    for (const entry of FIXTURE_FILE.bridge_messages) {
+      // `ScpNapiError::Outlet` renders `[{code}] outlet error: {message}`.
+      const err = mapBridgeError(new Error(`[${entry.code}] outlet error: ${entry.message}`));
+      expect([entry.name, (err as ScpError).code]).toEqual([entry.name, entry.code]);
+      if (entry.class === null) {
+        expect([entry.name, err.constructor]).toEqual([entry.name, OutletError]);
+        expect([entry.name, (err as OutletError).class]).toEqual([entry.name, undefined]);
+        expect([entry.name, (err as OutletError).slug]).toEqual([entry.name, undefined]);
+      } else {
+        expectClass(err, entry.class);
+        expect([entry.name, (err as OutletError).slug ?? null]).toEqual([entry.name, entry.slug]);
+      }
+      expectFieldsAbsent(entry.name, err as OutletError);
+    }
+  });
+
+  it("keeps the stream-open rejection render generic, because it is not the outlet surface", () => {
     const err = mapBridgeError(
       new Error(
         "[SCP-OUTLET-6110] outlet error: outlet stream open rejected (SCP-OUTLET-6110): authorization.denied",
       ),
     );
-    expect(err).toBeInstanceOf(OutletAuthorizationError);
-    expect((err as OutletAuthorizationError).slug).toBe("authorization.denied");
+    expect(err.constructor).toBe(OutletError);
+    expect([err.code, (err as OutletError).class, (err as OutletError).slug]).toEqual([
+      "SCP-OUTLET-6110",
+      undefined,
+      undefined,
+    ]);
   });
 
   it("keeps the generic OutletError for a code outside the class ranges or a message naming no slug", () => {
@@ -860,7 +949,8 @@ describe("outlet bridge errors map to their spec 05 §5.4.4 class", () => {
     for (const message of generic) {
       const err = mapBridgeError(new Error(message));
       expect([message, err.constructor]).toEqual([message, OutletError]);
-      expect([message, (err as OutletError).class]).toEqual([message, null]);
+      expect([message, (err as OutletError).class]).toEqual([message, undefined]);
+      expectFieldsAbsent(message, err as OutletError);
     }
   });
 });
@@ -896,15 +986,12 @@ describe("an outlet refusal that crossed the napi-rs bridge", () => {
       "authorization.denied",
       OutletErrorClass.Authorization,
     ]);
-    expect(typed.retry).toEqual({ policy: "Never" });
+    expectFieldsAbsent("crossBridge", typed);
   });
 
-  it("stays an OutletAuthorizationError after a JSON round-trip through the descriptor factory", async () => {
+  it("refuses descriptor export of a bridge-built error, which carries no retry policy", async () => {
     const err = (await crossBridge()) as OutletAuthorizationError;
-    const back = OutletError.fromDescriptor(JSON.parse(JSON.stringify(err.toDescriptor())));
-    expect(back instanceof OutletAuthorizationError).toBe(true);
-    expect(OutletError.isOutletAuthorizationError(back)).toBe(true);
-    expect(back.toDescriptor()).toEqual(err.toDescriptor());
+    expect(refusal(() => outletErrorDescriptor(err)).code).toBe("SCP-VALID-7005");
   });
 
   it("the static guard reads the class tag of an error a second module copy built", () => {
@@ -944,8 +1031,44 @@ describe("outlet error PII redaction", () => {
       expect(printed).not.toContain("alice@example.com");
       expect(printed).not.toContain("did:key:");
     }
-    // The descriptor carries the message the error was built with.
-    expect(err.toDescriptor().message).toBe(raw);
+    // No public property or method holds the raw text; the module-internal
+    // descriptor export writes back the message the error was built with.
+    expect("toDescriptor" in err).toBe(false);
+    for (const key of Object.getOwnPropertyNames(err)) {
+      expect([key, String((err as unknown as Record<string, unknown>)[key])]).not.toEqual([
+        key,
+        expect.stringContaining("alice@example.com"),
+      ]);
+    }
+    expect(outletErrorDescriptor(err).message).toBe(raw);
+  });
+
+  it("a saga terminal whose message holds a DID holds no DID on any public surface", () => {
+    const did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    const messages = [
+      `[SCP-SAGA-13013] saga aborted: caller ${did} re-bound to caller_did '${did}' (retry_after_ms=null)`,
+      `[SCP-SAGA-13065] saga needs repair: commit for ${did} diverged (saga_id=${did})`,
+      `[SCP-SAGA-13066] saga busy: ${did} holds the context (contended_context=${did})`,
+    ];
+    for (const message of messages) {
+      const err = mapSagaError(new Error(message));
+      expect(err).toBeInstanceOf(OutletError);
+      const surfaces = [
+        err.message,
+        String(err),
+        JSON.stringify(err),
+        err.stack ?? "",
+        ...Object.getOwnPropertyNames(err).map((key) =>
+          String((err as unknown as Record<string, unknown>)[key]),
+        ),
+      ];
+      for (const printed of surfaces) {
+        expect([message, printed]).not.toEqual([message, expect.stringContaining("did:key:")]);
+      }
+    }
+    // The base constructor redacts, so a saga terminal built directly does too.
+    const direct = new SagaAbortedError(`refused ${did}`, "SCP-SAGA-13013");
+    expect(direct.message).toBe("refused [redacted]");
   });
 
   it("redacts a bridge message too", () => {

@@ -381,9 +381,10 @@ extension OutletStreamOpenParams: CustomStringConvertible, CustomDebugStringConv
 ///   the terminal chunk.
 /// - The home of the explicit ``aggregate()`` drain verb — `try await
 ///   handle.aggregate()` drains the stream to its terminal and returns the
-///   ``Aggregate`` built from the `End` chunk. A terminal `Error` chunk throws a
-///   typed ``ScpError/Outlet(msg:code:)`` carrying the chunk's `SCP-OUTLET-NNNN`
-///   code. (Swift is NOT awaitable-for-aggregate — `aggregate()` is the sole
+///   ``Aggregate`` built from the `End` chunk. A terminal `Error` chunk throws
+///   the ``OutletError`` its code and message stand for, or else
+///   ``ScpError/Outlet(msg:code:)`` with the chunk's `SCP-OUTLET-NNNN` code and
+///   its message redacted (``OutletError/fromBridge(_:)``). (Swift is NOT awaitable-for-aggregate — `aggregate()` is the sole
 ///   aggregate path, unlike Python/TS `await handle` sugar.)
 ///
 /// **One shared drain, three directions.** Both surfaces consume the SAME
@@ -408,9 +409,9 @@ extension OutletStreamOpenParams: CustomStringConvertible, CustomDebugStringConv
 /// live stream). ``cancel()`` on a never-opened handle is a local no-op close —
 /// it does NOT open the stream (no escrow reservation / admission slot) just to
 /// cancel it. Open-time and mid-drain bridge rejections surface on the first
-/// await / iteration / control call: a rejection coded `SCP-OUTLET-6100..6179`
-/// as the matching ``OutletError`` case, every other one as the bridge's typed
-/// ``ScpError``.
+/// await / iteration / control call, translated as ``OutletError`` describes:
+/// a `[<code>] <class>: <slug>` rejection as the matching ``OutletError`` case,
+/// every other one as the bridge's typed ``ScpError``.
 public actor InvocationHandle {
     private let bridge: any OutletStreamNative
     private let params: OutletStreamOpenParams
@@ -429,7 +430,8 @@ public actor InvocationHandle {
     private var draining = false
     /// Captured terminal state, read back by ``aggregate()``.
     private var aggregateResult: Aggregate?
-    private var terminalError: ScpError?
+    /// The terminal `Error` chunk as `outletBridgeError(_:)` translates it.
+    private var terminalError: (any Error)?
     /// Captured ``OutletError/outletExecutionError(_:)`` (`execution.stream-gap`) terminal, re-thrown by a
     /// re-``aggregate()`` after a gap closed the drain.
     private var streamGapError: OutletError?
@@ -539,7 +541,7 @@ public actor InvocationHandle {
             case "end":
                 aggregateResult = chunk.makeAggregate()
             case "error":
-                terminalError = ScpError.Outlet(msg: chunk.errorMessage, code: chunk.errorCode)
+                terminalError = outletBridgeError(ScpError.Outlet(msg: chunk.errorMessage, code: chunk.errorCode))
             default:
                 break
             }
@@ -551,7 +553,8 @@ public actor InvocationHandle {
     ///
     /// Idempotent: if the stream has already been drained (by full iteration),
     /// the captured ``Aggregate`` is returned without re-draining. A terminal
-    /// `Error` chunk throws the typed ``ScpError/Outlet(msg:code:)`` it carried;
+    /// `Error` chunk throws the ``OutletError`` its code and message stand for,
+    /// or else ``ScpError/Outlet(msg:code:)`` with its message redacted;
     /// a stream that ends without an `End` chunk throws
     /// ``OutletError/outletProtocolError(_:)`` (`protocol.violation`).
     ///
@@ -915,7 +918,8 @@ extension StreamingSagaOpenParams: CustomStringConvertible, CustomDebugStringCon
 ///   (`End` / terminal `Error`) OR on `nil` (an abnormal sender-drop terminal).
 /// - The home of the explicit ``aggregate()`` drain verb — drains to the terminal
 ///   and returns the ``Aggregate`` from the `End` chunk; a terminal `Error` chunk
-///   throws the typed ``ScpError/Outlet(msg:code:)`` it carried.
+///   throws the ``OutletError`` its code and message stand for, or else
+///   ``ScpError/Outlet(msg:code:)`` with its message redacted.
 ///
 /// The saga is opened LAZILY — the open method returns immediately without
 /// starting the saga; the open (which drives the saga to the Commit-transition
@@ -949,7 +953,8 @@ public actor StreamingSagaHandle {
     private var draining = false
     /// Captured terminal state, read back by ``aggregate()``.
     private var aggregateResult: Aggregate?
-    private var terminalError: ScpError?
+    /// The terminal `Error` chunk as `outletBridgeError(_:)` translates it.
+    private var terminalError: (any Error)?
     /// Captured ``OutletError/outletExecutionError(_:)`` (`execution.stream-gap`) terminal, re-thrown by a
     /// re-``aggregate()`` after a gap closed the drain.
     private var streamGapError: OutletError?
@@ -1048,7 +1053,7 @@ public actor StreamingSagaHandle {
             case "end":
                 aggregateResult = chunk.makeAggregate()
             case "error":
-                terminalError = ScpError.Outlet(msg: chunk.errorMessage, code: chunk.errorCode)
+                terminalError = outletBridgeError(ScpError.Outlet(msg: chunk.errorMessage, code: chunk.errorCode))
             default:
                 break
             }
@@ -1060,7 +1065,8 @@ public actor StreamingSagaHandle {
     ///
     /// Idempotent: if the stream has already been drained (by full iteration),
     /// the captured ``Aggregate`` is returned without re-draining. A terminal
-    /// `Error` chunk throws the typed ``ScpError/Outlet(msg:code:)`` it carried;
+    /// `Error` chunk throws the ``OutletError`` its code and message stand for,
+    /// or else ``ScpError/Outlet(msg:code:)`` with its message redacted;
     /// a stream that ends without an `End` chunk throws
     /// ``OutletError/outletProtocolError(_:)`` (`protocol.violation`).
     public func aggregate() async throws -> Aggregate {

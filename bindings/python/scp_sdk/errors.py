@@ -175,6 +175,36 @@ _MESSAGE_MAX_BYTES: Final = 1024
 #: Rust ``MAX_TRAIL_PAD_DEPTH``: §5.4.4 receivers reject a longer source chain.
 _MAX_SOURCE_CHAIN_LEN: Final = 16
 
+#: The byte cap on each string field of a per-class detail
+#: (``.docs/standards/sdk-common.md``, outlet error contract, descriptor caps).
+_DETAIL_STRING_MAX_BYTES: Final = 1024
+
+#: A hop's ``context_id``: a context id as 64 lowercase hex characters.
+_CONTEXT_ID_RE: Final = re.compile(r"[0-9a-f]{64}")
+
+#: The 15 allocated §5.4.4 codes, the Rust registry's ``ALL_CODES``
+#: (``crates/scp-protocol/src/context/outlets/error_codes.rs``). A bridge text
+#: builds a class error only for one of these.
+_ALLOCATED_OUTLET_CODES: Final = frozenset(
+    {
+        "SCP-OUTLET-6100",
+        "SCP-OUTLET-6101",
+        "SCP-OUTLET-6110",
+        "SCP-OUTLET-6114",
+        "SCP-OUTLET-6115",
+        "SCP-OUTLET-6120",
+        "SCP-OUTLET-6130",
+        "SCP-OUTLET-6131",
+        "SCP-OUTLET-6132",
+        "SCP-OUTLET-6133",
+        "SCP-OUTLET-6135",
+        "SCP-OUTLET-6140",
+        "SCP-OUTLET-6150",
+        "SCP-OUTLET-6160",
+        "SCP-OUTLET-6170",
+    }
+)
+
 #: Rust ``PAD_NONCE_LEN`` and ``REGISTRATION_EVENT_ID_LEN``.
 _PAD_NONCE_LEN: Final = 16
 _REGISTRATION_EVENT_ID_LEN: Final = 32
@@ -202,9 +232,9 @@ def redact_pii(text: str) -> str:
     ``[redacted]``.
 
     SCP-OUT-031 requires this pass on the developer-facing outlet message
-    before any log line prints it. Every §5.4.4 class error applies it in its
-    constructor, so ``str(err)``, ``repr(err)`` and ``err.message`` carry the
-    redacted text.
+    before any log line prints it. The :class:`OutletError` constructor applies
+    it for every outlet error and saga terminal, so ``str(err)``, ``repr(err)``,
+    ``err.message`` and ``err.args`` carry the redacted text.
     """
     return _DID_RE.sub(REDACTED, _EMAIL_RE.sub(REDACTED, text))
 
@@ -250,6 +280,18 @@ def _require_str(value: object, where: str) -> str:
             f"{where} must be a str, got {type(value).__name__}", "SCP-VALID-7005"
         )
     return value
+
+
+def _require_detail_str(value: object, where: str) -> str:
+    """Return ``value`` when it is a ``str`` of at most
+    :data:`_DETAIL_STRING_MAX_BYTES` UTF-8 bytes; otherwise raise
+    :class:`OutletDescriptorError`."""
+    text = _require_str(value, where)
+    if len(text.encode("utf-8")) > _DETAIL_STRING_MAX_BYTES:
+        raise OutletDescriptorError(
+            f"{where} exceeds {_DETAIL_STRING_MAX_BYTES} UTF-8 bytes", "SCP-VALID-7005"
+        )
+    return text
 
 
 @final
@@ -326,10 +368,23 @@ class RetryAfter:
 @final
 @dataclass(frozen=True, kw_only=True)
 class RetryWithBackoff:
-    """Retry policy ``WithBackoff``: back off between ``min`` and ``max``."""
+    """Retry policy ``WithBackoff``: back off between ``min`` and ``max``,
+    with ``min`` at most ``max``."""
 
     min: RetryDelay
     max: RetryDelay
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.min, RetryDelay) or not isinstance(self.max, RetryDelay):
+            raise OutletDescriptorError(
+                f"RetryWithBackoff min and max must be RetryDelay values, got {self.min!r} "
+                f"and {self.max!r}",
+                "SCP-VALID-7005",
+            )
+        if (self.min.secs, self.min.nanos) > (self.max.secs, self.max.nanos):
+            raise OutletDescriptorError(
+                f"RetryWithBackoff min {self.min!r} exceeds max {self.max!r}", "SCP-VALID-7005"
+            )
 
 
 #: The §5.4.4 ``RetryPolicy`` an envelope carries (tag 5).
@@ -344,7 +399,7 @@ class OutletProtocolDetail:
     rule: str
 
     def __post_init__(self) -> None:
-        _require_str(self.rule, "protocol detail rule")
+        _require_detail_str(self.rule, "protocol detail rule")
 
 
 @final
@@ -355,7 +410,7 @@ class OutletAuthorizationDetail:
     capability: str
 
     def __post_init__(self) -> None:
-        _require_str(self.capability, "authorization detail capability")
+        _require_detail_str(self.capability, "authorization detail capability")
 
 
 @final
@@ -368,8 +423,8 @@ class OutletFieldViolationDetail:
     violation: str
 
     def __post_init__(self) -> None:
-        _require_str(self.field_path, "field-violation detail field_path")
-        _require_str(self.violation, "field-violation detail violation")
+        _require_detail_str(self.field_path, "field-violation detail field_path")
+        _require_detail_str(self.violation, "field-violation detail violation")
 
 
 @final
@@ -414,7 +469,7 @@ class OutletEconomicInsufficientDetail:
 
     def __post_init__(self) -> None:
         _require_uint(self.needed, _U64_MAX, "economic-insufficient detail needed")
-        _require_str(self.currency, "economic-insufficient detail currency")
+        _require_detail_str(self.currency, "economic-insufficient detail currency")
 
 
 @final
@@ -425,7 +480,7 @@ class OutletEconomicAdapterDetail:
     adapter_id: str
 
     def __post_init__(self) -> None:
-        _require_str(self.adapter_id, "economic-adapter detail adapter_id")
+        _require_detail_str(self.adapter_id, "economic-adapter detail adapter_id")
 
 
 @final
@@ -465,7 +520,7 @@ class OutletGovernanceDetail:
     action: str
 
     def __post_init__(self) -> None:
-        _require_str(self.action, "governance detail action")
+        _require_detail_str(self.action, "governance detail action")
 
 
 #: The typed per-class ``detail`` (tag 6) of a §5.4.4 envelope.
@@ -562,9 +617,10 @@ def _expected_detail_types(
 class ContextHop:
     """One entry of an envelope's cross-context ``source_chain`` (§5.4.4 tag 8).
 
-    ``hop_index`` is the entry's slot: ``0`` is the outermost caller's own
-    context, and the chain reads inward from there. ``wrapped_code`` is the
-    code the caller at this hop received.
+    ``context_id`` is 64 lowercase hex characters. ``hop_index`` is the
+    entry's slot: ``0`` is the outermost caller's own context, and the chain
+    reads inward from there. ``wrapped_code`` is the code the caller at this
+    hop received, in ``SCP-OUTLET-6100..6199``.
     """
 
     context_id: str
@@ -572,7 +628,15 @@ class ContextHop:
     wrapped_code: str
 
     def __post_init__(self) -> None:
-        _require_str(self.context_id, "ContextHop.context_id")
+        if (
+            not isinstance(self.context_id, str)
+            or _CONTEXT_ID_RE.fullmatch(self.context_id) is None
+        ):
+            raise OutletDescriptorError(
+                f"ContextHop.context_id must be 64 lowercase hex characters, got "
+                f"{self.context_id!r}",
+                "SCP-VALID-7005",
+            )
         _require_uint(self.hop_index, _U16_MAX, "ContextHop.hop_index")
         if (
             not isinstance(self.wrapped_code, str)
@@ -599,16 +663,22 @@ class OutletError(ScpError):
     - ``retry``: the :data:`RetryPolicy`, or ``None`` when the source did not
       carry one (a bridge message carries only the code, class and slug).
     - ``detail``: the typed per-class :data:`OutletErrorDetail`, or ``None``.
-    - ``source_chain``: the cross-context hops, outermost first.
+    - ``source_chain``: the cross-context hops, outermost first; empty for an
+      error built from a bridge message.
     - ``pad_nonce`` and ``registration_event_id``: the envelope's 16-byte and
       32-byte opacity fields, or ``None`` when the source did not carry them.
     - ``message``: the developer-facing message after :func:`redact_pii`.
 
-    An ``OutletError`` that is none of the eight is an outlet failure outside
-    the §5.4.4 taxonomy (the ``SCP-OUTLET-6000`` band and the §6.2.4 saga
-    terminals). Its ``class_``, ``slug``, ``retry``, ``detail``, ``pad_nonce``
-    and ``registration_event_id`` are ``None`` and its ``source_chain`` is
-    empty.
+    An ``OutletError`` that is none of the eight is the generic outlet error:
+    a failure outside the §5.4.4 taxonomy (the ``SCP-OUTLET-6000`` band and
+    the §6.2.4 saga terminals), or a bridge error whose text is not exactly
+    ``[<code>] <class>: <slug>`` (``.docs/standards/sdk-common.md``, outlet
+    error contract). Its ``class_``, ``slug``, ``retry``, ``detail``,
+    ``pad_nonce`` and ``registration_event_id`` are ``None`` and its
+    ``source_chain`` is empty.
+
+    The constructor redacts the message for every outlet error and saga
+    terminal. No public attribute or method returns the unredacted text.
     """
 
     _default_code: str = "SCP-OUTLET-6000"
@@ -639,7 +709,7 @@ class OutletError(ScpError):
         self.source_chain: tuple[ContextHop, ...] = source_chain
         self.pad_nonce: bytes | None = pad_nonce
         self.registration_event_id: bytes | None = registration_event_id
-        # The plaintext catalog message, before redaction. Only to_descriptor
+        # The plaintext catalog message, before redaction. Only _to_descriptor
         # reads it, because a descriptor must reproduce its input exactly.
         self._unredacted_message = message
         if error_class is None:
@@ -657,7 +727,7 @@ class OutletError(ScpError):
                     "construct one of the eight Outlet*Error classes instead",
                     "SCP-VALID-7005",
                 )
-            super().__init__(message, code)
+            super().__init__(redact_pii(message), code)
             return
         resolved = code if code is not None else self._default_code
         _check_envelope(
@@ -700,7 +770,7 @@ class OutletError(ScpError):
         missing = sorted(_DESCRIPTOR_REQUIRED_KEYS - set(descriptor))
         if missing:
             raise OutletDescriptorError(
-                f"outlet error descriptor lacks required keys {missing}", "SCP-VALID-7004"
+                f"outlet error descriptor lacks required keys {missing}", "SCP-VALID-7005"
             )
         wire_class = _require_str(descriptor["class"], "descriptor class")
         try:
@@ -740,18 +810,22 @@ class OutletError(ScpError):
             ),
         )
 
-    def to_descriptor(self) -> dict[str, object]:
+    def _to_descriptor(self) -> dict[str, object]:
         """Write this error back as a fixture descriptor.
 
+        Internal to the SDK and its tests: ``message`` is the plaintext
+        catalog message before redaction, because the descriptor must
+        reproduce its input, and no public API returns that text
+        (``.docs/standards/sdk-common.md``, outlet error contract).
+
         The inverse of :meth:`from_descriptor`: for every descriptor that
-        method accepts, ``OutletError.from_descriptor(d).to_descriptor()``
+        method accepts, ``OutletError.from_descriptor(d)._to_descriptor()``
         equals ``d``, except that a ``detail`` of ``None`` and an empty
-        ``source_chain`` are left out. ``message`` is the plaintext catalog
-        message before redaction, because the descriptor must reproduce its
-        input. Raises :class:`OutletDescriptorError` for an error outside the
-        taxonomy, and for one that lacks the slug, retry policy, pad nonce or
-        registration event id a descriptor requires (an error the bridge
-        surfaced carries none of the last three).
+        ``source_chain`` are left out. Raises :class:`OutletDescriptorError`
+        for an error outside the taxonomy, and for one that lacks the slug,
+        retry policy, pad nonce or registration event id a descriptor
+        requires (an error the bridge surfaced carries none of the last
+        three).
         """
         error_class = self.class_
         if (
@@ -764,7 +838,7 @@ class OutletError(ScpError):
             raise OutletDescriptorError(
                 f"{type(self).__name__} {self.code} lacks the class, slug, retry policy, pad "
                 "nonce or registration event id a descriptor requires",
-                "SCP-VALID-7004",
+                "SCP-VALID-7005",
             )
         descriptor: dict[str, object] = {
             "code": self.code,
@@ -1134,36 +1208,49 @@ def _outlet_error_type(error_class: OutletErrorClass) -> type[OutletError]:
     raise OutletDescriptorError(f"{error_class!r} is not an OutletErrorClass", "SCP-VALID-7005")
 
 
-#: The ``ContextError::Outlet`` display the bridges render, ``[<code>] <class>:
-#: <slug>``, at the end of the bridge message. The PyO3 bridge prefixes it with
-#: ``[<code>] context error: ``; the leading ``.*`` admits that prefix.
-_BRIDGE_OUTLET_SURFACE_RE: Final = re.compile(
-    r".*\[(SCP-OUTLET-[0-9]{4})\] ([a-z]+): (\S+)\s*", re.DOTALL
+#: The ``ContextError::Outlet`` bridge text, ``[<code>] <class>: <slug>``, as
+#: the whole string. Applied with ``fullmatch`` only.
+_BRIDGE_OUTLET_SURFACE_RE: Final = re.compile(r"\[(SCP-OUTLET-[0-9]{4})\] ([a-z]+): (\S+)")
+
+#: The PyO3 ``ScpPyError::ContextError`` display, ``[<code>] context error:
+#: <message>``, which wraps the bridge text of an outlet error. Applied with
+#: ``fullmatch`` only.
+_PYO3_CONTEXT_ERROR_RE: Final = re.compile(
+    r"\[(SCP-OUTLET-[0-9]{4})\] context error: (.*)", re.DOTALL
 )
 
 
 def _outlet_error_for_code(raw_message: str, message: str, code: str) -> OutletError | None:
-    """Build the §5.4.4 class error for a bridge error carrying ``code``.
+    """Build the SDK error for a bridge error carrying ``code``
+    (``.docs/standards/sdk-common.md``, outlet error contract).
 
-    Returns ``None`` when no class owns ``code``, so the caller keeps its
-    generic mapping. ``raw_message`` is the bridge message as it arrived; the
-    slug is read from its trailing ``[<code>] <class>: <slug>`` surface, and is
-    ``None`` when that surface is absent, names another code or class, or
-    carries a malformed slug. ``message`` is the developer-facing text.
+    Returns ``None`` when ``code`` lies outside ``SCP-OUTLET-6100..6179``, so
+    the caller keeps its own mapping for the ``SCP-OUTLET-6000`` band and every
+    other family. ``raw_message`` is the bridge message as it arrived: the
+    bridge text itself, or that text inside the PyO3 ``[<code>] context error:
+    `` display. One of the eight class errors is built only when the whole
+    bridge text is ``[<code>] <class>: <slug>`` with ``code`` allocated, the
+    class the wire name of the class that owns the code's range, and the slug
+    a §5.4.4 catalog key; any other text yields the generic
+    :class:`OutletError` with ``code`` and no class, slug, retry, detail or
+    chain. ``message`` is the developer-facing text, which the constructor
+    redacts.
     """
     error_class = _outlet_class_for_code(code)
     if error_class is None:
         return None
-    slug: str | None = None
-    surface = _BRIDGE_OUTLET_SURFACE_RE.fullmatch(raw_message)
+    envelope = _PYO3_CONTEXT_ERROR_RE.fullmatch(raw_message)
+    text = envelope.group(2) if envelope is not None and envelope.group(1) == code else raw_message
+    surface = _BRIDGE_OUTLET_SURFACE_RE.fullmatch(text)
     if (
         surface is not None
+        and code in _ALLOCATED_OUTLET_CODES
         and surface.group(1) == code
         and surface.group(2) == error_class.value
         and _is_catalog_key(surface.group(3))
     ):
-        slug = surface.group(3)
-    return _outlet_error_type(error_class)(message, code, slug=slug)
+        return _outlet_error_type(error_class)(message, code, slug=surface.group(3))
+    return OutletError(message, code)
 
 
 class InvalidGrant(OutletInputError):
@@ -1219,12 +1306,17 @@ class ValidationError(ScpError):
 class OutletDescriptorError(ValidationError):
     """A value that does not form a spec 05 §5.4.4 outlet error envelope.
 
-    :meth:`OutletError.from_descriptor` raises it for a malformed descriptor,
-    with ``SCP-VALID-7004`` for a missing field and ``SCP-VALID-7005`` for
-    every other defect: a ``class`` that does not own the code's range, a
-    ``detail.shape`` the class does not take, and a field of the wrong type or
-    range. The class error constructors and :meth:`OutletError.to_descriptor`
-    raise it for the same defects.
+    :meth:`OutletError.from_descriptor` raises it with ``SCP-VALID-7005`` for
+    every malformed descriptor: a missing or unknown key, a ``class`` that
+    does not own the code's range, a ``detail.shape`` the class does not
+    take, a field of the wrong type or range, and every descriptor cap of
+    ``.docs/standards/sdk-common.md`` (outlet error contract): at most 16
+    hops, each ``hop_index`` equal to its slot, each ``wrapped_code`` in
+    ``SCP-OUTLET-6100..6199``, each ``context_id`` 64 lowercase hex
+    characters, a message of at most 1024 UTF-8 bytes, each detail string of
+    at most 1024 UTF-8 bytes, and a backoff ``min`` at most its ``max``. The
+    class error constructors, the detail, hop and retry types, and the
+    internal descriptor export raise it for the same defects.
     """
 
     _default_code: str = "SCP-VALID-7005"
@@ -1497,8 +1589,9 @@ def _coded_bridge_error(exc: Exception) -> ScpError:
     :data:`CODE_PREFIX_MAP` to select the SDK class.  When no code is
     present, the bridge exception's class name is looked up in
     :data:`BRIDGE_ERROR_MAP` as a fallback. A code in ``SCP-OUTLET-6100..6179``
-    builds the spec 05 §5.4.4 class subclass whose code range holds it, with
-    the slug the bridge's ``[<code>] <class>: <slug>`` surface names.  Unknown codes and class names
+    goes through :func:`_outlet_error_for_code`: the spec 05 §5.4.4 class
+    subclass when the whole bridge text is ``[<code>] <class>: <slug>``, and
+    the generic :class:`OutletError` otherwise.  Unknown codes and class names
     both fall back to the base :class:`ScpError`.  An already-typed
     :class:`ScpError` is returned unchanged.
     """

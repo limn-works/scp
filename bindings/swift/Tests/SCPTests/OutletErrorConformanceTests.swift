@@ -12,11 +12,13 @@ struct FixtureFormatError: Error {
     let reason: String
 }
 
-/// The three fixture arrays of the fixture file.
+/// The five entry arrays of the fixture file.
 struct FixtureFile {
     let fixtures: [JSONValue]
     let malformed: [JSONValue]
     let supplementary: [JSONValue]
+    let malformedDescriptor: [JSONValue]
+    let bridgeMessages: [JSONValue]
 }
 
 /// The repository root, five levels above this file
@@ -38,7 +40,13 @@ extension OutletErrorFixtureReading {
             }
             return entries
         }
-        return try FixtureFile(fixtures: array("fixtures"), malformed: array("malformed"), supplementary: array("supplementary"))
+        return try FixtureFile(
+            fixtures: array("fixtures"),
+            malformed: array("malformed"),
+            supplementary: array("supplementary"),
+            malformedDescriptor: array("malformed_descriptor"),
+            bridgeMessages: array("bridge_messages")
+        )
     }
 
     /// `entry` without the fixture-file marker keys.
@@ -49,6 +57,7 @@ extension OutletErrorFixtureReading {
         fields["name"] = nil
         fields["malformed"] = nil
         fields["supplementary"] = nil
+        fields["rule"] = nil
         return .object(fields)
     }
 
@@ -100,42 +109,62 @@ final class OutletErrorConformanceTests: XCTestCase, OutletErrorFixtureReading {
     // MARK: - Bridge error to class
 
     /// Every fixture's `(code, class, slug)`, rendered as the bridges render
-    /// `ContextError::Outlet`, maps to the case of the fixture's class with the
-    /// code and slug the message names. The bridge message carries no retry
-    /// policy and no detail, so both are absent.
-    func testFromBridgeBuildsTheCaseOfTheCodesClassForEveryFixture() throws {
+    /// `ContextError::Outlet` and raised by the UniFFI `Scp`, crosses the
+    /// production ``ContextOutletBridge`` as the case of the fixture's class
+    /// with the code and slug the message names. The bridge message carries no
+    /// retry policy, detail, chain, pad nonce or registration event id, so each
+    /// is absent.
+    func testEveryFixtureCrossesTheProductionBridgeAsTheCaseOfItsClass() async throws {
         for entry in try loadFixtures().fixtures {
             let code = try string(entry, "code")
             let slug = try string(entry, "slug")
             let wireClass = try string(entry, "class")
             let message = "[\(code)] \(wireClass): \(slug)"
-            let mapped = try XCTUnwrap(
-                OutletError.fromBridge(ScpError.Outlet(msg: message, code: code)),
-                message
-            )
+            let bridges = RefusingBridges(refusal: .Outlet(msg: message, code: code))
+            var thrown: (any Error)?
+            do {
+                _ = try await bridges.outlets.get(outletId: "summarizer")
+                XCTFail("\(message): the bridge refused")
+            } catch {
+                thrown = error
+            }
+            let mapped = try XCTUnwrap(thrown as? OutletError, "\(message): \(String(describing: thrown))")
             XCTAssertEqual(caseClass(mapped).rawValue, wireClass, message)
             XCTAssertEqual(mapped.class.rawValue, wireClass, message)
             XCTAssertEqual(mapped.code, code, message)
             XCTAssertEqual(mapped.slug, slug, message)
             XCTAssertNil(mapped.retry, message)
             XCTAssertNil(mapped.detail, message)
-            XCTAssertEqual(mapped.sourceChain, [], message)
+            XCTAssertNil(mapped.sourceChain, message)
+            XCTAssertNil(mapped.info.padNonce, message)
+            XCTAssertNil(mapped.info.registrationEventId, message)
         }
     }
 
-    /// The first and last code of each class's ten-code range map to that
-    /// class.
-    func testFromBridgeUsesTheTenCodeRangeOfEachClass() throws {
+    /// The SDK's allocated codes are the fifteen codes the fixture file
+    /// covers, one fixture per allocated code.
+    func testAllocatedCodesAreTheFixtureCodes() throws {
+        let codes = try Set(loadFixtures().fixtures.map { try string($0, "code") })
+        XCTAssertEqual(codes.count, 15)
+        XCTAssertEqual(allocatedOutletCodes, codes)
+    }
+
+    /// Every code of 6100..6179 in the class's form maps to the class whose
+    /// ten-code range holds it when the code is allocated, and to `nil` when
+    /// it is not.
+    func testFromBridgeAcceptsExactlyTheAllocatedCodes() throws {
         for (index, errorClass) in OutletErrorClass.allCases.enumerated() {
-            for number in [6100 + 10 * index, 6109 + 10 * index] {
+            for number in (6100 + 10 * index) ... (6109 + 10 * index) {
                 let code = "SCP-OUTLET-\(number)"
-                let mapped = try XCTUnwrap(
-                    OutletError.fromBridge(ScpError.Outlet(msg: "[\(code)] \(errorClass.rawValue): x.y", code: code)),
-                    code
-                )
-                XCTAssertEqual(caseClass(mapped), errorClass, code)
-                XCTAssertEqual(mapped.code, code)
-                XCTAssertEqual(mapped.slug, "x.y")
+                let mapped = OutletError.fromBridge(ScpError.Outlet(msg: "[\(code)] \(errorClass.rawValue): x.y", code: code))
+                guard allocatedOutletCodes.contains(code) else {
+                    XCTAssertNil(mapped, code)
+                    continue
+                }
+                let error = try XCTUnwrap(mapped, code)
+                XCTAssertEqual(caseClass(error), errorClass, code)
+                XCTAssertEqual(error.code, code)
+                XCTAssertEqual(error.slug, "x.y")
             }
         }
     }
@@ -153,6 +182,9 @@ final class OutletErrorConformanceTests: XCTestCase, OutletErrorFixtureReading {
             .Outlet(msg: "[SCP-OUTLET-6111] authorization: authorization.denied", code: "SCP-OUTLET-6110"),
             .Outlet(msg: "[SCP-OUTLET-6110] authorization: Not A Slug", code: "SCP-OUTLET-6110"),
             .Outlet(msg: "[SCP-OUTLET-6110] authorization: ", code: "SCP-OUTLET-6110"),
+            .Outlet(msg: "[SCP-OUTLET-6110] authorization: authorization.denied ", code: "SCP-OUTLET-6110"),
+            .Outlet(msg: "[SCP-OUTLET-6110] authorization: authorization.denied\n", code: "SCP-OUTLET-6110"),
+            .Outlet(msg: " [SCP-OUTLET-6110] authorization: authorization.denied", code: "SCP-OUTLET-6110"),
             .Outlet(msg: "[SCP-OUTLET-x6110] authorization: authorization.denied", code: "SCP-OUTLET-x6110")
         ]
         for error in kept {
@@ -196,33 +228,79 @@ final class OutletErrorConformanceTests: XCTestCase, OutletErrorFixtureReading {
     /// the caller as ``OutletError/outletAuthorizationError(_:)``.
     func testProductionBridgesThrowTheOutletErrorForABridgeRefusal() async throws {
         let refusal = ScpError.Outlet(msg: "[SCP-OUTLET-6110] authorization: authorization.denied", code: "SCP-OUTLET-6110")
-        let native = RefusingOutletScp(noPointer: Scp.NoPointer())
-        native.refusal = refusal
-        let scp = SCP(inner: native)
-        let context = Context(
-            scp: scp,
-            handle: ContextHandle(noPointer: ContextHandle.NoPointer()),
-            identity: Identity(noPointer: Identity.NoPointer()),
-            contextId: "ctx-source",
-            creatorDid: "did:dht:creator",
-            initialState: .active
-        )
+        let bridges = RefusingBridges(refusal: refusal)
         do {
-            _ = try await ContextOutletBridge(context: context).get(outletId: "summarizer")
+            _ = try await bridges.outlets.get(outletId: "summarizer")
             XCTFail("the bridge refused")
         } catch let OutletError.outletAuthorizationError(info) {
             XCTAssertEqual(info.code, "SCP-OUTLET-6110")
             XCTAssertEqual(info.slug, "authorization.denied")
         }
-        let streamBridge = ContextStreamBridge(scp: scp, handle: ContextHandle(noPointer: ContextHandle.NoPointer()))
         do {
-            _ = try await streamBridge.pollNext(handleId: "stream-1")
+            _ = try await bridges.stream.pollNext(handleId: "stream-1")
             XCTFail("the bridge refused")
         } catch let OutletError.outletAuthorizationError(info) {
             XCTAssertEqual(info.code, "SCP-OUTLET-6110")
             XCTAssertEqual(info.slug, "authorization.denied")
         }
-        XCTAssertEqual(native.calls, ["outletGet:summarizer", "outletStreamPollNext:stream-1"])
+        XCTAssertEqual(bridges.native.calls, ["outletGet:summarizer", "outletStreamPollNext:stream-1"])
+    }
+
+    /// Each `bridge_messages` entry, raised by the UniFFI `Scp` as the
+    /// `ScpError.Outlet` the bridges raise, crosses the production
+    /// ``ContextOutletBridge`` and ``ContextStreamBridge`` as the entry states:
+    /// the case of its class with its slug, or, for a `null` class, the
+    /// generated `ScpError.Outlet` with its code. The bridge text carries no
+    /// retry, detail, chain, pad nonce or registration event id, so each is
+    /// `nil` (`.docs/standards/sdk-common.md`, outlet error contract).
+    func testEveryBridgeMessageCrossesTheProductionBridgesAsTheFixtureStates() async throws {
+        let entries = try loadFixtures().bridgeMessages
+        XCTAssertGreaterThanOrEqual(entries.count, 8)
+        for entry in entries {
+            let name = try string(entry, "name")
+            let message = try string(entry, "message")
+            let code = try string(entry, "code")
+            let bridges = RefusingBridges(refusal: .Outlet(msg: message, code: code))
+            var thrown: [any Error] = []
+            do {
+                _ = try await bridges.outlets.get(outletId: "summarizer")
+                XCTFail("\(name): the bridge refused")
+            } catch {
+                thrown.append(error)
+            }
+            do {
+                _ = try await bridges.stream.pollNext(handleId: "stream-1")
+                XCTFail("\(name): the bridge refused")
+            } catch {
+                thrown.append(error)
+            }
+            XCTAssertEqual(thrown.count, 2, name)
+            for error in thrown {
+                if case let .string(wireClass)? = entry["class"] {
+                    guard let outletError = error as? OutletError else {
+                        XCTFail("\(name): expected an OutletError, got \(error)")
+                        continue
+                    }
+                    XCTAssertEqual(caseClass(outletError).rawValue, wireClass, name)
+                    XCTAssertEqual(outletError.code, code, name)
+                    XCTAssertEqual(outletError.slug, try string(entry, "slug"), name)
+                    XCTAssertNil(outletError.retry, name)
+                    XCTAssertNil(outletError.detail, name)
+                    XCTAssertNil(outletError.sourceChain, name)
+                    XCTAssertNil(outletError.info.padNonce, name)
+                    XCTAssertNil(outletError.info.registrationEventId, name)
+                } else {
+                    XCTAssertEqual(entry["class"], JSONValue.null, name)
+                    XCTAssertEqual(entry["slug"], JSONValue.null, name)
+                    guard case let ScpError.Outlet(msg, thrownCode)? = error as? ScpError else {
+                        XCTFail("\(name): expected ScpError.Outlet, got \(error)")
+                        continue
+                    }
+                    XCTAssertEqual(thrownCode, code, name)
+                    XCTAssertEqual(msg, OutletError.redact(message), name)
+                }
+            }
+        }
     }
 }
 
@@ -245,6 +323,90 @@ final class OutletErrorDescriptorTests: XCTestCase, OutletErrorFixtureReading {
         }
     }
 
+    /// Every `supplementary` entry that carries a `source_chain` (one, three
+    /// and sixteen hops) reads back hop for hop, and every entry without one
+    /// reads back a `nil` chain.
+    func testEverySupplementaryChainRoundTripsHopForHop() throws {
+        var chainLengths: [Int] = []
+        for entry in try loadFixtures().supplementary {
+            let name = try string(entry, "name")
+            let error = try OutletError.fromDescriptor(entry)
+            guard case let .array(hops)? = entry["source_chain"] else {
+                XCTAssertNil(error.sourceChain, name)
+                continue
+            }
+            let expected = try hops.map { hop -> ContextHop in
+                guard case let .integer(index)? = hop["hop_index"], let hopIndex = UInt16(exactly: index) else {
+                    throw FixtureFormatError(reason: "\(name) has a hop without an integer hop_index")
+                }
+                return try ContextHop(
+                    contextId: string(hop, "context_id"),
+                    hopIndex: hopIndex,
+                    wrappedCode: string(hop, "wrapped_code")
+                )
+            }
+            XCTAssertEqual(error.sourceChain, expected, name)
+            XCTAssertEqual(error.descriptor()["source_chain"], JSONValue.array(hops), name)
+            chainLengths.append(hops.count)
+        }
+        XCTAssertEqual(chainLengths.sorted(), [1, 3, 16])
+    }
+
+    /// Every `malformed_descriptor` entry is refused with
+    /// `SCP-VALID-7005`, naming a field of the cap its `rule` states.
+    func testEveryMalformedDescriptorEntryIsRefusedWithTheValidationCode() throws {
+        let fieldPrefix = ["chain": "source_chain", "message": "message", "detail": "detail.", "retry": "retry."]
+        let entries = try loadFixtures().malformedDescriptor
+        XCTAssertGreaterThanOrEqual(entries.count, 9)
+        for entry in entries {
+            let name = try string(entry, "name")
+            let prefix = try XCTUnwrap(fieldPrefix[string(entry, "rule")], name)
+            XCTAssertThrowsError(try OutletError.fromDescriptor(withoutMarkers(entry)), name) { error in
+                guard let refusal = error as? OutletErrorDescriptorError else {
+                    return XCTFail("\(name): expected OutletErrorDescriptorError, got \(error)")
+                }
+                XCTAssertEqual(refusal.code, "SCP-VALID-7005", name)
+                XCTAssertTrue(refusal.localizedDescription.hasPrefix("[SCP-VALID-7005] "), name)
+                guard case let .malformedField(field, _) = refusal else {
+                    return XCTFail("\(name): expected malformedField, got \(refusal)")
+                }
+                XCTAssertTrue(field.hasPrefix(prefix), "\(name): refused field \(field)")
+            }
+        }
+    }
+
+    /// ``ContextHop`` refuses a `context_id` that is not 64 lowercase hex
+    /// characters and a `wrapped_code` outside `SCP-OUTLET-6100..6199`, with
+    /// `SCP-VALID-7005`.
+    func testContextHopRefusesAMalformedIdOrCode() throws {
+        let valid = String(repeating: "0f", count: 32)
+        XCTAssertEqual(try ContextHop(contextId: valid, hopIndex: 0, wrappedCode: "SCP-OUTLET-6199").contextId, valid)
+        for contextId in ["", String(repeating: "0F", count: 32), String(repeating: "0f", count: 33)] {
+            assertHopRefused(field: "context_id") {
+                try ContextHop(contextId: contextId, hopIndex: 0, wrappedCode: "SCP-OUTLET-6130")
+            }
+        }
+        for wrappedCode in ["SCP-OUTLET-6099", "SCP-OUTLET-6200", "SCP-SAGA-13057"] {
+            assertHopRefused(field: "wrapped_code") {
+                try ContextHop(contextId: valid, hopIndex: 0, wrappedCode: wrappedCode)
+            }
+        }
+    }
+
+    /// Asserts that `build` throws `malformedField` naming `field`, with code
+    /// `SCP-VALID-7005`.
+    private func assertHopRefused(field: String, _ build: () throws -> ContextHop) {
+        XCTAssertThrowsError(try build(), field) { error in
+            guard let refusal = error as? OutletErrorDescriptorError,
+                  case let .malformedField(refusedField, _) = refusal
+            else {
+                return XCTFail("\(field): expected malformedField, got \(error)")
+            }
+            XCTAssertEqual(refusedField, field)
+            XCTAssertEqual(refusal.code, "SCP-VALID-7005")
+        }
+    }
+
     /// The supplementary entries keep the 32-byte panic hash and a `u64`
     /// elapsed time above 2^53 exactly.
     func testSupplementaryEntriesKeepExactFieldValues() throws {
@@ -260,6 +422,8 @@ final class OutletErrorDescriptorTests: XCTestCase, OutletErrorFixtureReading {
     /// The descriptor reader keeps `pad_nonce`, `registration_event_id`, a
     /// backoff retry and a source chain, and the writer emits them back.
     func testDescriptorKeepsEnvelopeFieldsAndSourceChain() throws {
+        let outerContextId = String(repeating: "ab", count: 32)
+        let innerContextId = String(repeating: "cd", count: 32)
         let descriptor: JSONValue = [
             "code": "SCP-OUTLET-6160",
             "slug": "transport.relay-unavailable",
@@ -268,8 +432,8 @@ final class OutletErrorDescriptorTests: XCTestCase, OutletErrorFixtureReading {
             "retry": ["policy": "with-backoff", "min": ["secs": 1, "nanos": 0], "max": ["secs": 30, "nanos": 5]],
             "detail": ["shape": "transport-relay", "relay_url_kind": "ws-loopback"],
             "source_chain": [
-                ["context_id": "ctx-outer", "hop_index": 0, "wrapped_code": "SCP-OUTLET-6160"],
-                ["context_id": "ctx-inner", "hop_index": 1, "wrapped_code": "SCP-OUTLET-6160"]
+                ["context_id": .string(outerContextId), "hop_index": 0, "wrapped_code": "SCP-OUTLET-6160"],
+                ["context_id": .string(innerContextId), "hop_index": 1, "wrapped_code": "SCP-OUTLET-6160"]
             ],
             "pad_nonce": "000102030405060708090a0b0c0d0e0f",
             "registration_event_id": "ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00"
@@ -280,9 +444,9 @@ final class OutletErrorDescriptorTests: XCTestCase, OutletErrorFixtureReading {
         }
         XCTAssertEqual(info.retry, try .withBackoff(min: RetryDelay(secs: 1, nanos: 0), max: RetryDelay(secs: 30, nanos: 5)))
         XCTAssertEqual(info.detail, .transportRelay(relayUrlKind: .wsLoopback))
-        XCTAssertEqual(info.sourceChain, [
-            ContextHop(contextId: "ctx-outer", hopIndex: 0, wrappedCode: "SCP-OUTLET-6160"),
-            ContextHop(contextId: "ctx-inner", hopIndex: 1, wrappedCode: "SCP-OUTLET-6160")
+        XCTAssertEqual(info.sourceChain, try [
+            ContextHop(contextId: outerContextId, hopIndex: 0, wrappedCode: "SCP-OUTLET-6160"),
+            ContextHop(contextId: innerContextId, hopIndex: 1, wrappedCode: "SCP-OUTLET-6160")
         ])
         XCTAssertEqual(info.padNonce, Array(UInt8(0) ... 15))
         XCTAssertEqual(error.descriptor(), descriptor)
@@ -329,6 +493,29 @@ final class OutletErrorDescriptorTests: XCTestCase, OutletErrorFixtureReading {
                 $0["source_chain"] = .array(Array(repeating: hop, count: 17))
             }),
             ("surprise", { $0["surprise"] = true })
+        ]
+    }
+
+    /// One change per broken cap of the outlet error contract, each paired
+    /// with the field the refusal must name.
+    static func capCases() -> [(field: String, change: (inout [String: JSONValue]) -> Void)] {
+        let hopContextId = String(repeating: "c1", count: 32)
+        return [
+            ("source_chain[0].wrapped_code", {
+                $0["source_chain"] = [["context_id": .string(hopContextId), "hop_index": 0, "wrapped_code": "SCP-OUTLET-6036"]]
+            }),
+            ("source_chain[0].hop_index", {
+                $0["source_chain"] = [["context_id": .string(hopContextId), "hop_index": 1, "wrapped_code": "SCP-OUTLET-6130"]]
+            }),
+            ("source_chain[0].context_id", {
+                $0["source_chain"] = [["context_id": "c", "hop_index": 0, "wrapped_code": "SCP-OUTLET-6130"]]
+            }),
+            ("detail.rule", {
+                $0["class"] = "protocol"
+                $0["code"] = "SCP-OUTLET-6100"
+                $0["slug"] = "protocol.violation"
+                $0["detail"] = ["shape": "protocol", "rule": .string(String(repeating: "r", count: 1025))]
+            })
         ]
     }
 
@@ -379,7 +566,7 @@ final class OutletErrorDescriptorTests: XCTestCase, OutletErrorFixtureReading {
             "detail": ["shape": "execution-timeout", "elapsed_ms": 5]
         ]
         XCTAssertNoThrow(try OutletError.fromDescriptor(.object(valid)))
-        for (field, change) in Self.malformedFieldCases() {
+        for (field, change) in Self.malformedFieldCases() + Self.capCases() {
             var fields = valid
             change(&fields)
             XCTAssertThrowsError(try OutletError.fromDescriptor(.object(fields)), field) { error in
@@ -427,6 +614,73 @@ final class OutletErrorRedactionAndKeyTests: XCTestCase, OutletErrorFixtureReadi
             XCTAssertFalse(form.contains("z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"), form)
         }
         XCTAssertEqual(error.descriptor()["message"], .string(raw))
+    }
+
+    /// A saga terminal and a generic outlet refusal whose message carries a
+    /// DID and an email address cross the production cross-context saga call
+    /// as the same generated case, with the code and every other field kept,
+    /// and no public surface of the thrown error holds the DID or the address
+    /// (`.docs/standards/sdk-common.md`, outlet error contract).
+    func testASagaTerminalWithADidHoldsNoDidOnAnyPublicSurface() async throws {
+        let did = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"
+        let text = "[SCP-SAGA-13013] UCAN re-bound to caller_did '\(did)' failed: owner alice@example.com"
+        let redacted = "[SCP-SAGA-13013] UCAN re-bound to caller_did '[redacted]' failed: owner [redacted]"
+        let refusals: [ScpError] = [
+            .SagaAborted(msg: text, code: "SCP-SAGA-13013", retryAfterMs: 250),
+            .SagaNeedsRepair(msg: text, code: "SCP-SAGA-13065", sagaId: "saga-7"),
+            .SagaBusy(msg: text, code: "SCP-SAGA-13066", contendedContext: "ctx-shared"),
+            .Outlet(msg: text, code: "SCP-OUTLET-6110")
+        ]
+        let options = try InvokeCrossContextSagaOptions(
+            target: ContextId(raw: "ctx-target"),
+            outletId: OutletId(raw: "summarizer"),
+            inputJson: "{}",
+            assertedNonceHex: String(repeating: "0", count: 32),
+            timestampMs: 1,
+            chainDepth: 0
+        )
+        for refusal in refusals {
+            let bridges = RefusingBridges(refusal: refusal)
+            var thrown: (any Error)?
+            do {
+                _ = try await bridges.outlets.invokeCrossContextSaga(options: options, callerDid: "did:dht:caller")
+                XCTFail("the bridge refused: \(refusal)")
+            } catch {
+                thrown = error
+            }
+            let error = try XCTUnwrap(thrown as? ScpError, "\(String(describing: thrown))")
+            assertSameCase(error, as: refusal, withMessage: redacted)
+            let surfaces = [
+                String(describing: error),
+                String(reflecting: error),
+                error.localizedDescription,
+                "\(error)"
+            ]
+            for surface in surfaces {
+                XCTAssertFalse(surface.contains("did:key:"), surface)
+                XCTAssertFalse(surface.contains("z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"), surface)
+                XCTAssertFalse(surface.contains("alice@example.com"), surface)
+            }
+            XCTAssertEqual(bridges.native.calls, ["outletInvokeCrossContextSaga:ctx-target"])
+        }
+    }
+
+    /// Asserts that `error` is the generated case of `refusal`, with
+    /// `message` and every other field of `refusal`.
+    private func assertSameCase(_ error: ScpError, as refusal: ScpError, withMessage message: String) {
+        switch (refusal, error) {
+        case let (.SagaAborted(_, code, retry), .SagaAborted(msg, thrownCode, thrownRetry)):
+            XCTAssertEqual([msg, thrownCode], [message, code])
+            XCTAssertEqual(thrownRetry, retry)
+        case let (.SagaNeedsRepair(_, code, sagaId), .SagaNeedsRepair(msg, thrownCode, thrownSagaId)):
+            XCTAssertEqual([msg, thrownCode, thrownSagaId], [message, code, sagaId])
+        case let (.SagaBusy(_, code, contended), .SagaBusy(msg, thrownCode, thrownContended)):
+            XCTAssertEqual([msg, thrownCode, thrownContended], [message, code, contended])
+        case let (.Outlet(_, code), .Outlet(msg, thrownCode)):
+            XCTAssertEqual([msg, thrownCode], [message, code])
+        default:
+            XCTFail("\(refusal) crossed as another case: \(error)")
+        }
     }
 
     func testRedactReplacesEveryEmailAndEveryDid() {
@@ -512,6 +766,31 @@ final class OutletErrorRedactionAndKeyTests: XCTestCase, OutletErrorFixtureReadi
     }
 }
 
+/// The production ``ContextOutletBridge`` and ``ContextStreamBridge`` over a
+/// ``RefusingOutletScp`` that throws `refusal` from every outlet call.
+struct RefusingBridges {
+    let native: RefusingOutletScp
+    let outlets: ContextOutletBridge
+    let stream: ContextStreamBridge
+
+    init(refusal: ScpError) {
+        let native = RefusingOutletScp(noPointer: Scp.NoPointer())
+        native.refusal = refusal
+        let scp = SCP(inner: native)
+        let context = Context(
+            scp: scp,
+            handle: ContextHandle(noPointer: ContextHandle.NoPointer()),
+            identity: Identity(noPointer: Identity.NoPointer()),
+            contextId: "ctx-source",
+            creatorDid: "did:dht:creator",
+            initialState: .active
+        )
+        self.native = native
+        outlets = ContextOutletBridge(context: context)
+        stream = ContextStreamBridge(scp: scp, handle: ContextHandle(noPointer: ContextHandle.NoPointer()))
+    }
+}
+
 /// A UniFFI `Scp` with no Rust pointer whose outlet calls throw `refusal`,
 /// recording each call. `contextClose` is a no-op because ``Context``'s
 /// `deinit` calls it, and the generated method would dereference the absent
@@ -529,6 +808,21 @@ final class RefusingOutletScp: Scp {
 
     override func outletStreamPollNext(handleId: String) async throws -> Data? {
         calls.append("outletStreamPollNext:\(handleId)")
+        throw refusal
+    }
+
+    override func outletInvokeCrossContextSaga(
+        sourceHandle _: ContextHandle,
+        targetContextId: String,
+        callerDid _: String,
+        outletRegistrationId _: String,
+        inputJson _: String,
+        assertedNonceHex _: String,
+        timestampMs _: UInt64,
+        chainDepth _: UInt8,
+        ucanProofId _: String?
+    ) async throws -> SagaResult {
+        calls.append("outletInvokeCrossContextSaga:\(targetContextId)")
         throw refusal
     }
 }

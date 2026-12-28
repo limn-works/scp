@@ -3706,9 +3706,11 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     // operator's signature over the outlet (spec 05 §5.4 "Registration and its
     // policy", SCP-342). With the interface established in A, the saga then
     // passes the producer's gates and aborts at B's Prepare-B, which finds no
-    // outlet in B's registry (SCP-SAGA-13016).
+    // outlet in B's registry. A caller holding no stem on the outlet receives
+    // that refusal as SCP-OUTLET-6110 `authorization.denied` (spec 05 §5.4.4
+    // "Cross-context wrapping").
     // -----------------------------------------------------------------------
-    test("a RegisterOutlet proposal refuses with SCP-OUTLET-6036 and the saga aborts at Prepare-B with SCP-SAGA-13016", async () => {
+    test("a RegisterOutlet proposal refuses with SCP-OUTLET-6036 and the saga's Prepare-B refusal reaches the caller as SCP-OUTLET-6110", async () => {
       const owner = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctxA = await createCallerContext(owner);
       const ctxB = await createTargetContext(owner);
@@ -3738,7 +3740,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
           1,
           undefined,
         ),
-      ).rejects.toThrow(/SCP-SAGA-13016/);
+      ).rejects.toThrow(/\[SCP-OUTLET-6110\] authorization: authorization\.denied/);
     });
   });
 

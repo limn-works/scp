@@ -29,8 +29,35 @@ private val CATALOG_KEY = Regex("[a-z][a-z0-9-]{0,63}(\\.[a-z][a-z0-9-]{0,63})*"
 /** A 16-byte `pad_nonce` as lowercase hex. */
 private val PAD_NONCE_HEX = Regex("[0-9a-f]{32}")
 
-/** A 32-byte `registration_event_id` as lowercase hex. */
-private val REGISTRATION_EVENT_ID_HEX = Regex("[0-9a-f]{64}")
+/** 32 bytes as lowercase hex: a `registration_event_id`, and a source-chain hop's `context_id`. */
+private val HEX_32_BYTES = Regex("[0-9a-f]{64}")
+
+/** A source-chain hop's `wrapped_code`: a §5.4.4 code of the `SCP-OUTLET-6100..6199` sub-block. */
+private val HOP_WRAPPED_CODE = Regex("SCP-OUTLET-(61[0-9]{2})")
+
+/**
+ * The 15 allocated §5.4.4 codes, `ALL_CODES` in
+ * `crates/scp-protocol/src/context/outlets/error_codes.rs`. A bridge text
+ * becomes one of the eight children only for a code in this set.
+ */
+private val ALLOCATED_OUTLET_CODES =
+    setOf(
+        "SCP-OUTLET-6100",
+        "SCP-OUTLET-6101",
+        "SCP-OUTLET-6110",
+        "SCP-OUTLET-6114",
+        "SCP-OUTLET-6115",
+        "SCP-OUTLET-6120",
+        "SCP-OUTLET-6130",
+        "SCP-OUTLET-6131",
+        "SCP-OUTLET-6132",
+        "SCP-OUTLET-6133",
+        "SCP-OUTLET-6135",
+        "SCP-OUTLET-6140",
+        "SCP-OUTLET-6150",
+        "SCP-OUTLET-6160",
+        "SCP-OUTLET-6170",
+    )
 
 /** An email address, the SCP-OUT-031 redaction pattern. */
 private val EMAIL = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
@@ -40,18 +67,26 @@ private val DID = Regex("did:[a-z0-9]+:[A-Za-z0-9._:%-]+")
 
 /**
  * The surface every bridge gives an outlet error, the display of the Rust
- * `ContextError::Outlet`: `[<code>] <class>: <slug>`. The slug group
- * stops before a `.` that no letter follows, so a sentence-ending period stays
- * outside it; [isCatalogKey] then checks the segment lengths and the byte cap.
+ * `ContextError::Outlet`: `[<code>] <class>: <slug>`. It is matched against
+ * the whole text (`matchEntire`), and [isCatalogKey] then checks the slug
+ * group, so text before or after the surface yields the generic error.
  */
-private val BRIDGE_OUTLET_SURFACE =
-    Regex("\\[(SCP-OUTLET-[0-9]{4})] ([a-z]+): ([a-z][a-z0-9-]*(?:\\.[a-z][a-z0-9-]*)*)")
+private val BRIDGE_OUTLET_SURFACE = Regex("\\[(SCP-OUTLET-[0-9]{4})] ([a-z]+): (.+)")
 
 /** What [redactPii] writes in place of an email or a DID. */
 public const val PII_REDACTED: String = "[redacted]"
 
 /** The byte cap on a [CatalogKey] (and on a slug), `CATALOG_KEY_MAX_BYTES` in errors.rs. */
 public const val CATALOG_KEY_MAX_BYTES: Int = 256
+
+/** The most hops a §5.4.4 source chain holds, `MAX_TRAIL_PAD_DEPTH` in errors.rs. */
+public const val OUTLET_SOURCE_CHAIN_MAX_HOPS: Int = 16
+
+/** The UTF-8 byte cap on an outlet error's message and on each string of its detail. */
+public const val OUTLET_TEXT_MAX_BYTES: Int = 1024
+
+/** The validation code every [MalformedOutletErrorDescriptor] carries (`.docs/standards/sdk-common.md`). */
+public const val OUTLET_DESCRIPTOR_REFUSAL_CODE: String = "SCP-VALID-7005"
 
 private const val CODE_PROTOCOL_VIOLATION = "SCP-OUTLET-6100"
 private const val CODE_PROTOCOL_SESSION = "SCP-OUTLET-6101"
@@ -86,6 +121,34 @@ internal fun rejectOutletErrorField(
     reason: String,
 ): Nothing = throw MalformedOutletErrorDescriptor(field, reason)
 
+/**
+ * `true` when [text] is more than [OUTLET_TEXT_MAX_BYTES] UTF-8 bytes. A string
+ * of more UTF-16 units than the cap is over it, since every unit encodes to at
+ * least one byte, so a long string is refused without being encoded.
+ */
+private fun exceedsTextCap(text: String): Boolean =
+    text.length > OUTLET_TEXT_MAX_BYTES || text.encodeToByteArray().size > OUTLET_TEXT_MAX_BYTES
+
+/** Refuses [text], the value at [field], when it exceeds [OUTLET_TEXT_MAX_BYTES] UTF-8 bytes. */
+private fun requireBoundedText(
+    field: String,
+    text: String,
+) {
+    if (exceedsTextCap(text)) {
+        rejectOutletErrorField(field, "expected at most $OUTLET_TEXT_MAX_BYTES UTF-8 bytes")
+    }
+}
+
+/** The rule [chain] breaks: more than [OUTLET_SOURCE_CHAIN_MAX_HOPS] hops, or a hop whose index is not its slot. */
+private fun sourceChainProblem(chain: List<OutletContextHop>): Pair<String, String>? {
+    if (chain.size > OUTLET_SOURCE_CHAIN_MAX_HOPS) {
+        return "source_chain" to "expected at most $OUTLET_SOURCE_CHAIN_MAX_HOPS hops, got ${chain.size}"
+    }
+    val misplaced = chain.withIndex().firstOrNull { (slot, hop) -> hop.hopIndex.toInt() != slot } ?: return null
+    return "source_chain[${misplaced.index}].hop_index" to
+        "expected the hop's slot ${misplaced.index}, got ${misplaced.value.hopIndex}"
+}
+
 // ---------------------------------------------------------------------------
 // Typed refusals
 // ---------------------------------------------------------------------------
@@ -97,15 +160,26 @@ internal fun rejectOutletErrorField(
  * `registration_event_id`, or a descriptor key that is missing, mistyped or
  * unknown.
  *
+ * It also covers the descriptor caps of `.docs/standards/sdk-common.md`: a
+ * source chain over [OUTLET_SOURCE_CHAIN_MAX_HOPS] hops, a hop whose
+ * `hop_index` is not its slot, a `wrapped_code` outside `SCP-OUTLET-6100..6199`, a
+ * `context_id` that is not 64 lowercase hex digits, a message or detail string
+ * over [OUTLET_TEXT_MAX_BYTES] UTF-8 bytes, and a backoff whose `min` exceeds
+ * its `max`.
+ *
  * [OutletError.fromDescriptor] raises it, and so does every constructor of the
- * outlet error types, so no instance that breaks a rule exists.
+ * outlet error types, so no instance that breaks a rule exists. Every refusal
+ * carries [code], [OUTLET_DESCRIPTOR_REFUSAL_CODE].
  */
 public class MalformedOutletErrorDescriptor(
     /** The descriptor path of the rejected value, for example `detail.shape`. */
     public val field: String,
     /** Which rule the value broke. */
     public val reason: String,
-) : Exception("outlet error field '$field' rejected: $reason")
+) : Exception("[$OUTLET_DESCRIPTOR_REFUSAL_CODE] outlet error field '$field' rejected: $reason") {
+    /** The validation code, always [OUTLET_DESCRIPTOR_REFUSAL_CODE]. */
+    public val code: String get() = OUTLET_DESCRIPTOR_REFUSAL_CODE
+}
 
 /**
  * A string that [CatalogKey] refuses: it fails the §5.4.4 regex
@@ -247,6 +321,10 @@ public sealed class OutletErrorDetail {
     public data class Protocol(
         public val rule: String,
     ) : OutletErrorDetail() {
+        init {
+            requireBoundedText("detail.rule", rule)
+        }
+
         override val shape: OutletErrorDetailShape get() = OutletErrorDetailShape.PROTOCOL
     }
 
@@ -254,6 +332,10 @@ public sealed class OutletErrorDetail {
     public data class Authorization(
         public val capability: String,
     ) : OutletErrorDetail() {
+        init {
+            requireBoundedText("detail.capability", capability)
+        }
+
         override val shape: OutletErrorDetailShape get() = OutletErrorDetailShape.AUTHORIZATION
     }
 
@@ -262,6 +344,11 @@ public sealed class OutletErrorDetail {
         public val fieldPath: String,
         public val violation: String,
     ) : OutletErrorDetail() {
+        init {
+            requireBoundedText("detail.field_path", fieldPath)
+            requireBoundedText("detail.violation", violation)
+        }
+
         override val shape: OutletErrorDetailShape get() = OutletErrorDetailShape.FIELD_VIOLATION
     }
 
@@ -295,6 +382,10 @@ public sealed class OutletErrorDetail {
         public val needed: ULong,
         public val currency: String,
     ) : OutletErrorDetail() {
+        init {
+            requireBoundedText("detail.currency", currency)
+        }
+
         override val shape: OutletErrorDetailShape get() = OutletErrorDetailShape.ECONOMIC_INSUFFICIENT
     }
 
@@ -302,6 +393,10 @@ public sealed class OutletErrorDetail {
     public data class EconomicAdapter(
         public val adapterId: String,
     ) : OutletErrorDetail() {
+        init {
+            requireBoundedText("detail.adapter_id", adapterId)
+        }
+
         override val shape: OutletErrorDetailShape get() = OutletErrorDetailShape.ECONOMIC_ADAPTER
     }
 
@@ -323,6 +418,10 @@ public sealed class OutletErrorDetail {
     public data class Governance(
         public val action: String,
     ) : OutletErrorDetail() {
+        init {
+            requireBoundedText("detail.action", action)
+        }
+
         override val shape: OutletErrorDetailShape get() = OutletErrorDetailShape.GOVERNANCE
     }
 }
@@ -357,46 +456,71 @@ public sealed class OutletRetryPolicy {
         public val delay: OutletRetryDelay,
     ) : OutletRetryPolicy()
 
-    /** Retry with a backoff curve the caller chooses between [min] and [max]. */
+    /**
+     * Retry with a backoff curve the caller chooses between [min] and [max].
+     *
+     * @throws MalformedOutletErrorDescriptor when [min] is longer than [max].
+     */
     public data class WithBackoff(
         public val min: OutletRetryDelay,
         public val max: OutletRetryDelay,
-    ) : OutletRetryPolicy()
+    ) : OutletRetryPolicy() {
+        init {
+            if (compareValuesBy(min, max, { it.secs }, { it.nanos }) > 0) {
+                rejectOutletErrorField("retry.min", "expected a min no longer than the max")
+            }
+        }
+    }
 }
 
 /**
  * One entry of an outlet error's §5.4.4 cross-context source chain (tag 8),
- * `ContextHop` in errors.rs: the context whose caller wrapped the error, the
- * entry's slot (`0` is the outermost caller's own context), and the code the
- * error carried at that hop.
+ * `ContextHop` in errors.rs: the context whose caller wrapped the error (32
+ * bytes as 64 lowercase hex digits), the entry's slot (`0` is the outermost
+ * caller's own context; [OutletErrorFields] checks that it equals the hop's
+ * position), and the `SCP-OUTLET-6100..6199` code the error carried at that hop.
+ *
+ * @throws MalformedOutletErrorDescriptor when [contextId] is not 64 lowercase
+ *   hex digits or [wrappedCode] is not `SCP-OUTLET-6100..6199`.
  */
 public data class OutletContextHop(
     public val contextId: String,
     public val hopIndex: UShort,
     public val wrappedCode: String,
-)
+) {
+    init {
+        if (!HEX_32_BYTES.matches(contextId)) {
+            rejectOutletErrorField("source_chain.context_id", "expected 64 lowercase hex digits")
+        }
+        if (!HOP_WRAPPED_CODE.matches(wrappedCode)) {
+            rejectOutletErrorField("source_chain.wrapped_code", "expected a code in SCP-OUTLET-6100..6199")
+        }
+    }
+}
 
 /**
  * The field values of one outlet error, shared by every [OutletError] child.
  *
- * [unredactedMessage] is the developer-facing text as the producer wrote it,
- * kept so [OutletError.toDescriptor] writes back what [OutletError.fromDescriptor]
- * read; [OutletError.message] and every `toString()` print it through
- * [redactPii] instead. [retry] and [envelope] are `null` when the producer did
- * not carry them: an error the bridge raised carries only its code and the
- * `[code] class: slug` text, and an error the SDK raised carries no envelope
- * nonce or registration id.
+ * [unredactedMessage] is the developer-facing text as the producer wrote it.
+ * It is internal: only the SDK's descriptor export, itself internal, writes it
+ * back, and [OutletError.message] and every `toString()` print it through
+ * [redactPii]. [retry], [sourceChain] and [envelope] are `null` when the
+ * producer did not carry them: an error the bridge raised carries only its code
+ * and the `[code] class: slug` text, and an error the SDK raised carries no
+ * envelope nonce or registration id.
  *
- * @throws MalformedOutletErrorDescriptor when [code] is not `SCP-OUTLET-NNNN`
- *   or [slug] fails the §5.4.4 slug regex or byte cap.
+ * @throws MalformedOutletErrorDescriptor when [code] is not `SCP-OUTLET-NNNN`,
+ *   [slug] fails the §5.4.4 slug regex or byte cap, the message exceeds
+ *   [OUTLET_TEXT_MAX_BYTES] UTF-8 bytes, or [sourceChain] holds more than
+ *   [OUTLET_SOURCE_CHAIN_MAX_HOPS] hops or a hop whose index is not its slot.
  */
 public data class OutletErrorFields(
     public val code: String,
     public val slug: String,
     public val retry: OutletRetryPolicy?,
     public val detail: OutletErrorDetail?,
-    public val sourceChain: List<OutletContextHop>,
-    public val unredactedMessage: String,
+    public val sourceChain: List<OutletContextHop>?,
+    internal val unredactedMessage: String,
     public val envelope: OutletEnvelopeIds?,
 ) {
     init {
@@ -404,7 +528,8 @@ public data class OutletErrorFields(
             when {
                 outletCodeNumber(code) == null -> "code" to "expected SCP-OUTLET- and four digits, got \"$code\""
                 !isCatalogKey(slug) -> "slug" to "\"$slug\" fails the §5.4.4 slug regex or the 256-byte cap"
-                else -> null
+                exceedsTextCap(unredactedMessage) -> "message" to "expected at most $OUTLET_TEXT_MAX_BYTES UTF-8 bytes"
+                else -> sourceChain?.let(::sourceChainProblem)
             }
         problem?.let { (field, reason) -> rejectOutletErrorField(field, reason) }
     }
@@ -431,7 +556,7 @@ public data class OutletEnvelopeIds(
         if (!PAD_NONCE_HEX.matches(padNonce)) {
             rejectOutletErrorField("pad_nonce", "expected 32 lowercase hex digits")
         }
-        if (!REGISTRATION_EVENT_ID_HEX.matches(registrationEventId)) {
+        if (!HEX_32_BYTES.matches(registrationEventId)) {
             rejectOutletErrorField("registration_event_id", "expected 64 lowercase hex digits")
         }
     }
@@ -496,11 +621,19 @@ public sealed class OutletError(
     /** The typed per-class detail, or `null` when the error carries none. */
     public val detail: OutletErrorDetail? get() = fields.detail
 
-    /** The cross-context source chain, outermost caller first; empty for an error that crossed no context. */
-    public val sourceChain: List<OutletContextHop> get() = fields.sourceChain
+    /**
+     * The cross-context source chain, outermost caller first: empty for an
+     * error that crossed no context, and `null` when the producer carried no
+     * chain, as the bridge text does not.
+     */
+    public val sourceChain: List<OutletContextHop>? get() = fields.sourceChain
 
-    /** Writes the error back as a descriptor in the `outlet_error_fixtures.json` object form. */
-    public fun toDescriptor(): JsonObject = encodeOutletErrorDescriptor(this)
+    /**
+     * Writes the error back as a descriptor in the `outlet_error_fixtures.json`
+     * object form. Internal to the SDK and its tests, because the descriptor
+     * holds the unredacted message.
+     */
+    internal fun toDescriptor(): JsonObject = encodeOutletErrorDescriptor(this)
 
     final override fun toString(): String = "${javaClass.simpleName}(code=$code, slug=$slug, message=$message)"
 
@@ -697,18 +830,20 @@ public class StreamGap(
 
 /**
  * The [OutletError] child for an outlet error a bridge raised, or `null` when
- * [error] keeps its generated type.
+ * [error] stays the generic [ScpException.Outlet].
  *
- * The child is the one whose class owns [error]'s code, carrying that code and
- * the slug of the `[<code>] <class>: <slug>` text in its message, with
- * [error] as its cause. A code outside `SCP-OUTLET-6100..6179`, or a message
- * whose bracketed code, class name or slug does not match the code, yields
- * `null`: the SDK reads no slug it cannot see.
+ * A child exists only when the whole message is `[<code>] <class>: <slug>`
+ * (`.docs/standards/sdk-common.md`, outlet error contract): the code equals
+ * [error]'s code and is one of the 15 allocated codes, the class is the wire
+ * name of the class that owns that code, and the slug matches the §5.4.4 slug
+ * regex. The child carries that code and slug, [error] as its cause, and no
+ * retry, detail, source chain or envelope ids, because the bridge text carries
+ * none. Any other text yields `null`: the SDK reads no slug it cannot see.
  */
 internal fun outletErrorFromBridge(error: ScpException.Outlet): OutletError? {
-    val errorClass = OutletErrorClass.forCode(error.code) ?: return null
-    val match = BRIDGE_OUTLET_SURFACE.find(error.msg) ?: return null
-    val (code, classWire, slug) = match.destructured
+    val errorClass =
+        OutletErrorClass.forCode(error.code)?.takeIf { error.code in ALLOCATED_OUTLET_CODES } ?: return null
+    val (code, classWire, slug) = BRIDGE_OUTLET_SURFACE.matchEntire(error.msg)?.destructured ?: return null
     if (code != error.code || classWire != errorClass.wire || !isCatalogKey(slug)) {
         return null
     }
@@ -718,7 +853,7 @@ internal fun outletErrorFromBridge(error: ScpException.Outlet): OutletError? {
             slug = slug,
             retry = null,
             detail = null,
-            sourceChain = emptyList(),
+            sourceChain = null,
             unredactedMessage = error.msg,
             envelope = null,
         )
@@ -726,26 +861,67 @@ internal fun outletErrorFromBridge(error: ScpException.Outlet): OutletError? {
 }
 
 /**
+ * [error] with its message passed through [redactPii], for the generic outlet
+ * error and the three saga terminals; every other family is returned as is.
+ *
+ * When redaction changes the text, the generated exception is rebuilt with the
+ * redacted message and the original stack trace, and the original, which holds
+ * the unredacted text, is not attached as the cause. When it changes nothing,
+ * [error] itself is returned.
+ */
+internal fun redactedBridgeError(error: ScpException): ScpException {
+    val rebuilt =
+        when (error) {
+            is ScpException.Outlet ->
+                redactedOrNull(error.msg)?.let { ScpException.Outlet(msg = it, code = error.code) }
+            is ScpException.SagaAborted ->
+                redactedOrNull(error.msg)?.let {
+                    ScpException.SagaAborted(msg = it, code = error.code, retryAfterMs = error.retryAfterMs)
+                }
+            is ScpException.SagaNeedsRepair ->
+                redactedOrNull(error.msg)?.let {
+                    ScpException.SagaNeedsRepair(msg = it, code = error.code, sagaId = error.sagaId)
+                }
+            is ScpException.SagaBusy ->
+                redactedOrNull(error.msg)?.let {
+                    ScpException.SagaBusy(msg = it, code = error.code, contendedContext = error.contendedContext)
+                }
+            else -> null
+        } ?: return error
+    rebuilt.stackTrace = error.stackTrace
+    return rebuilt
+}
+
+/** [text] through [redactPii], or `null` when it holds no email and no DID. */
+private fun redactedOrNull(text: String): String? = redactPii(text).takeUnless { it == text }
+
+/**
+ * The exception the SDK raises for [error], a bridge failure: the [OutletError]
+ * child [outletErrorFromBridge] maps an outlet error to, otherwise
+ * [redactedBridgeError].
+ */
+internal fun translateBridgeError(error: ScpException): Exception =
+    (error as? ScpException.Outlet)?.let(::outletErrorFromBridge) ?: redactedBridgeError(error)
+
+/**
  * The exception the SDK raises for an outlet error coded [code] with message
- * [msg]: the [OutletError] child [outletErrorFromBridge] maps it to, or the
- * generated [ScpException.Outlet] when no child applies.
+ * [msg], as a stream's terminal `Error` chunk reports it: [translateBridgeError]
+ * of the generated [ScpException.Outlet].
  */
 internal fun outletBridgeError(
     code: String,
     msg: String,
-): Exception {
-    val generated = ScpException.Outlet(msg = msg, code = code)
-    return outletErrorFromBridge(generated) ?: generated
-}
+): Exception = translateBridgeError(ScpException.Outlet(msg = msg, code = code))
 
 /**
- * Runs [block], a bridge call, and rethrows an [ScpException.Outlet] it raises
- * as the [OutletError] child [outletErrorFromBridge] maps it to. Every other
- * exception, and an outlet error no child applies to, propagates unchanged.
+ * Runs [block], a bridge call, and rethrows an [ScpException] it raises through
+ * [translateBridgeError]: an outlet error becomes its [OutletError] child or the
+ * redacted generic [ScpException.Outlet], a saga terminal is redacted, and every
+ * other exception propagates unchanged.
  */
 internal inline fun <T> mapOutletBridgeErrors(block: () -> T): T =
     try {
         block()
-    } catch (e: ScpException.Outlet) {
-        throw outletErrorFromBridge(e) ?: e
+    } catch (e: ScpException) {
+        throw translateBridgeError(e)
     }

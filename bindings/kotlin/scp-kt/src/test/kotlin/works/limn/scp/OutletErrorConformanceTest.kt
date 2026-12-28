@@ -1,13 +1,17 @@
 // OutletErrorConformanceTest.kt — SCP-OUT-031 against the shared fixture file
 // `tests/conformance/vectors/outlet_error_fixtures.json`: every `fixtures` and
 // `supplementary` descriptor builds the OutletError child of its class and
-// writes back field for field, every `malformed` descriptor is refused, a
-// bridge outlet error maps to the child whose class owns its code, the
-// developer-facing message is redacted, `Credit(0u)` raises InvalidGrant under
+// writes back field for field (source chains and cap boundaries included),
+// every `malformed` and `malformed_descriptor` descriptor is refused with
+// SCP-VALID-7005, every `bridge_messages` text goes through the production
+// bridge mapping to the child and slug it names or stays the generic
+// ScpException.Outlet, the developer-facing message of every outlet error and
+// saga terminal is redacted, `Credit(0u)` raises InvalidGrant under
 // OutletInputError, and CatalogKey accepts exactly what the Rust
 // `CatalogKey::try_new` accepts.
 //
-// Provenance: spec 05 §5.4.4, SCP-OUT-031,
+// Provenance: spec 05 §5.4.4, SCP-OUT-031, `.docs/standards/sdk-common.md`
+// (outlet error contract),
 // `crates/scp-testing/tests/integration/outlet_error_conformance.rs`.
 
 package works.limn.scp
@@ -15,6 +19,7 @@ package works.limn.scp
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
@@ -62,8 +67,21 @@ private fun supplementaryEndingIn(suffix: String): JsonObject {
     return section("supplementary").single { it.text("name").endsWith(suffix) }
 }
 
-private fun refusalOf(descriptor: JsonObject): MalformedOutletErrorDescriptor =
-    assertFailsWith<MalformedOutletErrorDescriptor>(descriptor.toString()) { OutletError.fromDescriptor(descriptor) }
+private fun refusalOf(descriptor: JsonObject): MalformedOutletErrorDescriptor {
+    val refusal =
+        assertFailsWith<MalformedOutletErrorDescriptor>(descriptor.toString()) {
+            OutletError.fromDescriptor(descriptor)
+        }
+    assertEquals("SCP-VALID-7005", refusal.code, descriptor.toString())
+    assertTrue(refusal.message.orEmpty().startsWith("[SCP-VALID-7005] "), refusal.message)
+    return refusal
+}
+
+/** 64 lowercase hex digits: a valid source-chain `context_id` built from one repeated byte. */
+private fun contextIdOf(byte: String): String = byte.repeat(32)
+
+/** A DID the redactor removes, as a 13013 saga refusal message carries the caller's DID. */
+private const val CALLER_DID = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"
 
 private fun JsonObject.withJson(
     key: String,
@@ -135,7 +153,40 @@ class OutletErrorDescriptorRoundTripTest {
             backoff.retry,
         )
         assertEquals(OutletErrorDetail.TransportRelay(OutletRelayUrlKind.WSS), backoff.detail)
-        assertEquals(emptyList(), backoff.sourceChain)
+        // The fixture carries no source_chain, so the error reports none, not an empty default.
+        assertNull(backoff.sourceChain)
+    }
+
+    @Test
+    fun `every supplementary source chain decodes hop for hop and writes back`() {
+        val chained = section("supplementary").filter { "source_chain" in it }
+        assertEquals(setOf(1, 3, 16), chained.map { it.getValue("source_chain").jsonArray.size }.toSet())
+        for (descriptor in chained) {
+            val name = descriptor.text("name")
+            val expected =
+                descriptor.getValue("source_chain").jsonArray.map { element ->
+                    val hop = element.jsonObject
+                    OutletContextHop(
+                        contextId = hop.text("context_id"),
+                        hopIndex = hop.text("hop_index").toUShort(),
+                        wrappedCode = hop.text("wrapped_code"),
+                    )
+                }
+            val error = OutletError.fromDescriptor(descriptor)
+            assertEquals(expected, error.sourceChain, name)
+            assertEquals(descriptor.getValue("source_chain"), error.toDescriptor().getValue("source_chain"), name)
+        }
+    }
+
+    @Test
+    fun `the cap boundaries the supplementary section holds are accepted`() {
+        val atCap = OutletError.fromDescriptor(supplementaryEndingIn("message-at-1024-bytes"))
+        assertEquals(1024, atCap.message.encodeToByteArray().size)
+        val equalBounds = OutletError.fromDescriptor(supplementaryEndingIn("backoff-min-equals-max"))
+        assertEquals(
+            OutletRetryPolicy.WithBackoff(min = OutletRetryDelay(1uL, 0u), max = OutletRetryDelay(1uL, 0u)),
+            equalBounds.retry,
+        )
     }
 
     @Test
@@ -149,14 +200,17 @@ class OutletErrorDescriptorRoundTripTest {
                 ).with(
                     "source_chain",
                     Json.parseToJsonElement(
-                        """[{"context_id":"aa","hop_index":0,"wrapped_code":"SCP-OUTLET-6160"},""" +
-                            """{"context_id":"bb","hop_index":65535,"wrapped_code":"SCP-OUTLET-6160"}]""",
+                        """[{"context_id":"${contextIdOf("aa")}","hop_index":0,"wrapped_code":"SCP-OUTLET-6160"},""" +
+                            """{"context_id":"${contextIdOf("bb")}","hop_index":1,"wrapped_code":"SCP-OUTLET-6199"}]""",
                     ),
                 )
         val error = OutletError.fromDescriptor(descriptor)
         assertEquals(OutletRetryPolicy.After(OutletRetryDelay(ULong.MAX_VALUE, 5u)), error.retry)
         assertEquals(
-            listOf(OutletContextHop("aa", 0u, "SCP-OUTLET-6160"), OutletContextHop("bb", 65535u, "SCP-OUTLET-6160")),
+            listOf(
+                OutletContextHop(contextIdOf("aa"), 0u, "SCP-OUTLET-6160"),
+                OutletContextHop(contextIdOf("bb"), 1u, "SCP-OUTLET-6199"),
+            ),
             error.sourceChain,
         )
         assertEquals(descriptor, error.toDescriptor())
@@ -176,16 +230,78 @@ class OutletErrorDescriptorRefusalTest {
     }
 
     @Test
+    fun `every malformed_descriptor entry is refused with SCP-VALID-7005 at the field its rule names`() {
+        val entries = section("malformed_descriptor")
+        assertEquals(setOf("chain", "message", "detail", "retry"), entries.map { it.text("rule") }.toSet())
+        for (descriptor in entries) {
+            val name = descriptor.text("name")
+            val field = refusalOf(descriptor).field
+            val expectedPrefix =
+                when (val rule = descriptor.text("rule")) {
+                    "chain" -> "source_chain"
+                    "message" -> "message"
+                    "detail" -> "detail."
+                    "retry" -> "retry"
+                    else -> error("$name names an unknown rule $rule")
+                }
+            assertTrue(field.startsWith(expectedPrefix), "$name was refused at $field, not under $expectedPrefix")
+        }
+    }
+
+    @Test
+    fun `the value types enforce the descriptor caps without a descriptor`() {
+        val hop = OutletContextHop(contextIdOf("c1"), 0u, "SCP-OUTLET-6130")
+        val cases: List<Pair<String, () -> Any>> =
+            listOf(
+                "source_chain.context_id" to { OutletContextHop(contextIdOf("C1"), 0u, "SCP-OUTLET-6130") },
+                "source_chain.context_id" to { OutletContextHop("c1".repeat(31), 0u, "SCP-OUTLET-6130") },
+                "source_chain.wrapped_code" to { OutletContextHop(contextIdOf("c1"), 0u, "SCP-OUTLET-6200") },
+                "retry.min" to {
+                    OutletRetryPolicy.WithBackoff(min = OutletRetryDelay(1uL, 1u), max = OutletRetryDelay(1uL, 0u))
+                },
+                "detail.rule" to { OutletErrorDetail.Protocol("r".repeat(1025)) },
+                // 342 three-byte characters are 1026 UTF-8 bytes in 342 UTF-16 units.
+                "detail.capability" to { OutletErrorDetail.Authorization("€".repeat(342)) },
+                "detail.field_path" to { OutletErrorDetail.FieldViolation("p".repeat(1025), "type") },
+                "detail.violation" to { OutletErrorDetail.FieldViolation("/x", "v".repeat(1025)) },
+                "detail.currency" to { OutletErrorDetail.EconomicInsufficient(1uL, "c".repeat(1025)) },
+                "detail.adapter_id" to { OutletErrorDetail.EconomicAdapter("a".repeat(1025)) },
+                "detail.action" to { OutletErrorDetail.Governance("g".repeat(1025)) },
+                "source_chain" to { chainFields(List(17) { hop.copy(hopIndex = it.toUShort()) }) },
+                "source_chain[1].hop_index" to { chainFields(listOf(hop, hop)) },
+                "message" to { chainFields(null, message = "€".repeat(342)) },
+            )
+        for ((field, build) in cases) {
+            val refusal = assertFailsWith<MalformedOutletErrorDescriptor>(field) { build() }
+            assertEquals(field, refusal.field)
+            assertEquals("SCP-VALID-7005", refusal.code, field)
+        }
+        // Each cap admits its boundary.
+        assertEquals(16, chainFields(List(16) { hop.copy(hopIndex = it.toUShort()) }).sourceChain?.size)
+        assertEquals("€".repeat(341), OutletErrorDetail.Governance("€".repeat(341)).action)
+    }
+
+    private fun chainFields(
+        chain: List<OutletContextHop>?,
+        message: String = "handler timed out",
+    ): OutletErrorFields =
+        OutletErrorFields(
+            code = "SCP-OUTLET-6130",
+            slug = "execution.timeout",
+            retry = OutletRetryPolicy.Never,
+            detail = null,
+            sourceChain = chain,
+            unredactedMessage = message,
+            envelope = null,
+        )
+
+    @Test
     fun `a class that does not own the code's range is refused for every class`() {
         val protocol = fixtureNamed("scp-outlet-6100--protocol.violation").withoutMarkers()
         for (errorClass in OutletErrorClass.entries.filter { it != OutletErrorClass.PROTOCOL }) {
             // Drop the Protocol-shaped detail, so the code range is the one rule the descriptor breaks.
             val descriptor = JsonObject(protocol - "detail").with("class", JsonPrimitive(errorClass.wire))
-            val refusal =
-                assertFailsWith<MalformedOutletErrorDescriptor>(errorClass.wire) {
-                    OutletError.fromDescriptor(descriptor)
-                }
-            assertEquals("class", refusal.field, errorClass.wire)
+            assertEquals("class", refusalOf(descriptor).field, errorClass.wire)
         }
     }
 
@@ -193,9 +309,7 @@ class OutletErrorDescriptorRefusalTest {
     fun `a code outside 6100 to 6179 is refused`() {
         val protocol = fixtureNamed("scp-outlet-6100--protocol.violation").withoutMarkers()
         for (code in listOf("SCP-OUTLET-6180", "SCP-OUTLET-6002", "SCP-OUTLET-x100")) {
-            assertFailsWith<MalformedOutletErrorDescriptor>(code) {
-                OutletError.fromDescriptor(protocol.with("code", JsonPrimitive(code)))
-            }
+            refusalOf(protocol.with("code", JsonPrimitive(code)))
         }
     }
 
@@ -259,18 +373,42 @@ class OutletBridgeErrorMappingTest {
             assertSame(generated, mapped.cause, name)
             assertNull(mapped.retry, name)
             assertNull(mapped.detail, name)
+            assertNull(mapped.sourceChain, name)
+            assertNull(mapped.fields.envelope, name)
         }
     }
 
     @Test
-    fun `the surface is found inside a longer bridge message`() {
-        val generated =
-            ScpException.Outlet(
-                msg = "outlet invocation failed: [SCP-OUTLET-6110] authorization: authorization.denied.",
-                code = "SCP-OUTLET-6110",
-            )
-        val mapped = assertIs<OutletAuthorizationError>(outletErrorFromBridge(generated))
-        assertEquals("authorization.denied", mapped.slug)
+    fun `every bridge_messages text maps through the production bridge mapping as the fixture names`() {
+        val entries = section("bridge_messages")
+        assertTrue(entries.any { it.getValue("class") is JsonNull }, "no bridge message stays generic")
+        assertTrue(entries.any { it.getValue("class") !is JsonNull }, "no bridge message maps to a child")
+        for (entry in entries) {
+            val name = entry.text("name")
+            val code = entry.text("code")
+            val generated = ScpException.Outlet(msg = entry.text("message"), code = code)
+            // mapOutletBridgeErrors is the wrapper every outlet bridge call in the SDK runs through.
+            val raised = assertFailsWith<Exception>(name) { mapOutletBridgeErrors { throw generated } }
+            val classWire = entry.getValue("class").takeUnless { it is JsonNull }?.jsonPrimitive?.content
+            if (classWire == null) {
+                // The generic error: its type carries a code and a message and no class, slug, retry,
+                // detail, chain, pad nonce or registration event id.
+                val generic = assertIs<ScpException.Outlet>(raised, name)
+                assertEquals(code, generic.code, name)
+                assertEquals(redactPii(entry.text("message")), generic.msg, name)
+            } else {
+                val expectedClass = assertNotNull(OutletErrorClass.fromWire(classWire), name)
+                val child = assertIs<OutletError>(raised, name)
+                assertTrue(isChildOf(child, expectedClass), "$name raised ${child.javaClass.simpleName}")
+                assertEquals(code, child.code, name)
+                assertEquals(entry.text("slug"), child.slug, name)
+                assertNull(child.retry, name)
+                assertNull(child.detail, name)
+                assertNull(child.sourceChain, name)
+                assertNull(child.fields.envelope, name)
+                assertSame(generated, child.cause, name)
+            }
+        }
     }
 
     @Test
@@ -329,6 +467,83 @@ class OutletBridgeErrorMappingTest {
 }
 
 class OutletErrorRedactionTest {
+    private fun sagaOptions(): InvokeCrossContextSagaOptions =
+        InvokeCrossContextSagaOptions(
+            target = ContextId("ctx-target"),
+            outletId = OutletId("outlet-1"),
+            inputJson = "{}",
+            assertedNonceHex = "00",
+            timestampMs = 1UL,
+            chainDepth = 0u,
+        )
+
+    /** The generated fields of [error], one of the four families this test feeds; the code comes first. */
+    private fun generatedFields(error: Throwable): List<String> =
+        when (error) {
+            is ScpException.SagaAborted -> listOf(error.code, error.msg, error.retryAfterMs.toString())
+            is ScpException.SagaNeedsRepair -> listOf(error.code, error.msg, error.sagaId)
+            is ScpException.SagaBusy -> listOf(error.code, error.msg, error.contendedContext)
+            is ScpException.Outlet -> listOf(error.code, error.msg)
+            else -> emptyList()
+        }
+
+    /** Every text a caller can read from [error] or its cause chain. */
+    private fun publicSurfaces(error: Throwable): List<String> =
+        generateSequence(error) { it.cause }
+            .flatMap { link ->
+                generatedFields(link) + listOfNotNull(link.message, link.localizedMessage, link.toString())
+            }
+            .toList()
+
+    @Test
+    fun `a saga terminal whose message carries a DID holds no DID on any public surface`() {
+        runTest {
+            val message = "[SCP-SAGA-13013] proof re-bound to caller_did '$CALLER_DID' failed: bad audience"
+            val terminals: List<ScpException> =
+                listOf(
+                    ScpException.SagaAborted(msg = message, code = "SCP-SAGA-13013", retryAfterMs = 1500uL),
+                    ScpException.SagaNeedsRepair(msg = message, code = "SCP-SAGA-13065", sagaId = "saga-7"),
+                    ScpException.SagaBusy(msg = message, code = "SCP-SAGA-13066", contendedContext = "ctx-shared"),
+                    ScpException.Outlet(msg = "outlet stream closed for $CALLER_DID", code = "SCP-OUTLET-6100"),
+                )
+            for (terminal in terminals) {
+                val bound = BoundNamespace(OutletRecordingNativeScp(failure = terminal))
+                val raised =
+                    assertFailsWith<ScpException>(terminal.javaClass.simpleName) {
+                        bound.outlets.invokeCrossContextSaga(sagaOptions())
+                    }
+                assertEquals(terminal.javaClass, raised.javaClass)
+                // The code and every field other than the message reach the caller unchanged.
+                assertEquals(generatedFields(terminal).drop(2), generatedFields(raised).drop(2))
+                assertEquals(generatedFields(terminal).first(), generatedFields(raised).first())
+                for (surface in publicSurfaces(raised)) {
+                    assertFalse(surface.contains("did:"), "${terminal.javaClass.simpleName} printed $surface")
+                }
+                assertTrue(raised.message.orEmpty().contains(PII_REDACTED), raised.message)
+            }
+            val aborted = assertIs<ScpException.SagaAborted>(redactedBridgeError(terminals.first()))
+            assertEquals(1500uL, aborted.retryAfterMs)
+            assertEquals(
+                "[SCP-SAGA-13013] proof re-bound to caller_did '[redacted]' failed: bad audience",
+                aborted.msg,
+            )
+        }
+    }
+
+    @Test
+    fun `a terminal Error chunk whose message carries a DID raises the generic error redacted`() {
+        val raised = outletBridgeError(code = "SCP-OUTLET-6130", msg = "handler for $CALLER_DID panicked")
+        val generic = assertIs<ScpException.Outlet>(raised)
+        assertEquals("handler for [redacted] panicked", generic.msg)
+        assertNull(generic.cause)
+    }
+
+    @Test
+    fun `a bridge error with nothing to redact keeps its identity`() {
+        val busy = ScpException.SagaBusy(msg = "contended", code = "SCP-SAGA-13066", contendedContext = "ctx-target")
+        assertSame(busy, redactedBridgeError(busy))
+    }
+
     @Test
     fun `the fixture message prints with its email and DID redacted`() {
         val descriptor = fixtureNamed("scp-outlet-6110--authorization.denied")

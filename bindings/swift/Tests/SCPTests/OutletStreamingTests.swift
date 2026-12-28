@@ -182,6 +182,43 @@ final class OutletStreamingTests: XCTestCase {
         }
     }
 
+    /// A terminal `Error` chunk goes through the bridge translation: a chunk
+    /// whose whole message is `[<code>] <class>: <slug>` throws the
+    /// ``OutletError`` case, and any other chunk throws `ScpError.Outlet` with
+    /// the DID and email address redacted (`.docs/standards/sdk-common.md`,
+    /// outlet error contract).
+    func testErrorTerminalIsTranslatedAndRedacted() async throws {
+        let typed = try FakeNative(chunks: [
+            errorChunk(0, code: "SCP-OUTLET-6130", message: "[SCP-OUTLET-6130] execution: execution.handler-panic")
+        ])
+        do {
+            _ = try await invoke(typed).aggregate()
+            XCTFail("expected a terminal-error throw")
+        } catch let OutletError.outletExecutionError(info) {
+            XCTAssertEqual(info.code, "SCP-OUTLET-6130")
+            XCTAssertEqual(info.slug, "execution.handler-panic")
+            XCTAssertNil(info.retry)
+            XCTAssertNil(info.sourceChain)
+        }
+        let generic = try FakeNative(chunks: [
+            errorChunk(0, code: "SCP-OUTLET-6130", message: "handler for did:key:z6MkCaller failed; ask ops@example.com")
+        ])
+        do {
+            _ = try await invoke(generic).aggregate()
+            XCTFail("expected a terminal-error throw")
+        } catch let error as ScpError {
+            guard case let .Outlet(msg, code) = error else {
+                return XCTFail("expected ScpError.Outlet, got \(error)")
+            }
+            XCTAssertEqual(code, "SCP-OUTLET-6130")
+            XCTAssertEqual(msg, "handler for [redacted] failed; ask [redacted]")
+            for form in [String(describing: error), String(reflecting: error), error.localizedDescription] {
+                XCTAssertFalse(form.contains("did:key:"), form)
+                XCTAssertFalse(form.contains("ops@example.com"), form)
+            }
+        }
+    }
+
     func testStreamWithoutEndThrowsProtocolError() async throws {
         // Sender drops without a terminal chunk (pollNext -> nil).
         let native = try FakeNative(chunks: [dataChunk(0, ["n": 1])])

@@ -388,8 +388,10 @@ protocol OutletNamespaceNative: Sendable {
 /// the context's cached state is not active, as the context's other write
 /// entry points do; the reads go to the bridge, which answers for the
 /// context's state. Every bridge call runs through
-/// `translatingOutletErrors`, so a bridge refusal coded
-/// `SCP-OUTLET-6100..6179` reaches the caller as an ``OutletError``.
+/// `translatingOutletErrors`, so a bridge refusal in the
+/// `[<code>] <class>: <slug>` form reaches the caller as an ``OutletError``,
+/// and every other outlet refusal and saga terminal as its generated
+/// ``ScpError`` case with the message redacted (``OutletError``).
 struct ContextOutletBridge: OutletNamespaceNative {
     let context: Context
 

@@ -98,8 +98,10 @@ def _translate_bridge_error(exc: Exception) -> Exception:
     grant/cancel/recover) surfaces ``.code == "SCP-PERM-3001"`` rather than the
     receiving SDK class's generic default. An unbracketed bridge message carries
     no recoverable code, so the SDK class default applies. A code in
-    ``SCP-OUTLET-6100..6179`` builds the spec 05 §5.4.4 class subclass whose
-    code range holds it, as :func:`~scp_sdk.errors._coded_bridge_error` does.
+    ``SCP-OUTLET-6100..6179`` builds the spec 05 §5.4.4 class subclass only
+    when the whole bridge text is ``[<code>] <class>: <slug>``, and the generic
+    :class:`~scp_sdk.errors.OutletError` otherwise, as
+    :func:`~scp_sdk.errors._coded_bridge_error` does.
     An SDK
     :class:`~scp_sdk.errors.ScpError`, which :mod:`scp_sdk._extension` has
     already translated, is returned as it is.
@@ -1124,10 +1126,12 @@ def _as_dict(value: Any) -> dict[str, Any]:
 def _terminal_chunk_error(payload: dict[str, Any]) -> OutletError:
     """The SDK error a terminal ``Error`` chunk carries (§5.4.5).
 
-    A code in ``SCP-OUTLET-6100..6179`` builds the spec 05 §5.4.4 class
-    subclass whose code range holds it; any other code builds the generic
-    :class:`~scp_sdk.errors.OutletError`. The chunk names no slug, so the class
-    error's ``slug`` is ``None``.
+    The chunk's message goes through the one bridge-text rule
+    (``.docs/standards/sdk-common.md``, outlet error contract): a code in
+    ``SCP-OUTLET-6100..6179`` builds the spec 05 §5.4.4 class subclass only
+    when the message is exactly ``[<code>] <class>: <slug>``. An operator
+    message, and any code outside that range, builds the generic
+    :class:`~scp_sdk.errors.OutletError`, with its message redacted.
     """
     message = str(payload.get("message", "outlet stream error"))
     code = str(payload.get("code", "SCP-OUTLET-6000"))

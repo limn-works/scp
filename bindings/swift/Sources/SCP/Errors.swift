@@ -126,19 +126,49 @@ public nonisolated enum RetryPolicy: Sendable, Hashable {
 /// `hopIndex` `0` is the outermost caller's context. `wrappedCode` is the code
 /// the caller at this hop received, before any outer hop wrapped it.
 public nonisolated struct ContextHop: Sendable, Hashable {
-    /// The pseudonymized id of the context whose caller wrapped the error.
+    /// The id of the context whose caller wrapped the error: 64 lowercase hex
+    /// characters.
     public let contextId: String
     /// The hop's slot in the chain, counted from the outermost caller.
     public let hopIndex: UInt16
-    /// The `SCP-OUTLET-NNNN` code the caller at this hop received.
+    /// The `SCP-OUTLET-6100..6199` code the caller at this hop received.
     public let wrappedCode: String
 
     /// Builds a hop.
-    public init(contextId: String, hopIndex: UInt16, wrappedCode: String) {
+    ///
+    /// - Throws: ``OutletErrorDescriptorError/malformedField(field:reason:)``
+    ///   (`SCP-VALID-7005`) when `contextId` is not 64 lowercase hex characters
+    ///   or `wrappedCode` is not an `SCP-OUTLET-6100..6199` code
+    ///   (`.docs/standards/sdk-common.md`, outlet error contract).
+    public init(contextId: String, hopIndex: UInt16, wrappedCode: String) throws {
+        guard isContextIdHex(contextId) else {
+            throw malformed("context_id", contextIdReason)
+        }
+        guard isChainWrappedCode(wrappedCode) else {
+            throw malformed("wrapped_code", wrappedCodeReason)
+        }
         self.contextId = contextId
         self.hopIndex = hopIndex
         self.wrappedCode = wrappedCode
     }
+}
+
+private let contextIdReason = "must be 64 lowercase hex characters"
+private let wrappedCodeReason = "must be an SCP-OUTLET-6100..6199 code"
+
+/// Whether `value` is 64 lowercase hex characters, the form of a hop's
+/// `context_id`.
+private func isContextIdHex(_ value: String) -> Bool {
+    value.utf8.count == 64 && value.utf8.allSatisfy { hexNibble($0) != nil }
+}
+
+/// Whether `code` is an `SCP-OUTLET-6100..6199` code, the form of a hop's
+/// `wrapped_code`.
+private func isChainWrappedCode(_ code: String) -> Bool {
+    guard let number = outletCodeNumber(code) else {
+        return false
+    }
+    return (6100 ... 6199).contains(number)
 }
 
 // MARK: - OutletErrorDetail
@@ -221,12 +251,12 @@ private let allDetailShapes: Set<String> = OutletErrorClass.allCases.reduce(into
 /// mapper (``OutletError/fromBridge(_:)``), the descriptor reader
 /// (``OutletError/fromDescriptor(_:)``), and the SDK's own checks (an invalid
 /// ``Credit``, a stream gap). The bridge's `[<code>] <class>: <slug>` message
-/// carries neither a retry policy nor a detail, so an error the mapper built
-/// has `retry == nil` and `detail == nil`.
+/// carries no retry policy, detail, source chain, pad nonce or registration
+/// event id, so an error the mapper built reports each as `nil`.
 ///
 /// ``message``, ``description`` and the reflection mirror print the message
 /// after ``OutletError/redact(_:)`` replaced every email address and every DID
-/// with `[redacted]`.
+/// with `[redacted]`. No public member returns the message unredacted.
 public nonisolated struct OutletErrorInfo: Sendable, Hashable {
     /// The `SCP-OUTLET-NNNN` code.
     public let code: String
@@ -239,14 +269,16 @@ public nonisolated struct OutletErrorInfo: Sendable, Hashable {
     public let retry: RetryPolicy?
     /// The per-class detail, or `nil` when the error carries none.
     public let detail: OutletErrorDetail?
-    /// The cross-context hops, outermost first; empty for a same-context error.
-    public let sourceChain: [ContextHop]
+    /// The cross-context hops, outermost first, or `nil` when the source of
+    /// the error did not carry a chain (a bridge error, an error the SDK
+    /// raised itself).
+    public let sourceChain: [ContextHop]?
     /// The 16-byte envelope pad nonce (tag 11), when the source carried one.
     public let padNonce: [UInt8]?
     /// The 32-byte registration event id (tag 12), when the source carried one.
     public let registrationEventId: [UInt8]?
-    /// The message as the source delivered it. ``OutletError/descriptor()``
-    /// writes it back unchanged; every developer-facing form redacts it.
+    /// The message as the source delivered it. Only the SDK's internal
+    /// descriptor writer reads it; every public form redacts it.
     let unredactedMessage: String
 
     init(
@@ -255,7 +287,7 @@ public nonisolated struct OutletErrorInfo: Sendable, Hashable {
         class errorClass: OutletErrorClass,
         retry: RetryPolicy?,
         detail: OutletErrorDetail?,
-        sourceChain: [ContextHop] = [],
+        sourceChain: [ContextHop]? = nil,
         padNonce: [UInt8]? = nil,
         registrationEventId: [UInt8]? = nil,
         message: String
@@ -288,7 +320,7 @@ extension OutletErrorInfo: CustomStringConvertible, CustomDebugStringConvertible
                 "class": self.class.rawValue,
                 "retry": retry as Any,
                 "detail": detail as Any,
-                "sourceChain": sourceChain,
+                "sourceChain": sourceChain as Any,
                 "message": message
             ],
             displayStyle: .struct
@@ -316,9 +348,14 @@ extension OutletErrorInfo: CustomStringConvertible, CustomDebugStringConvertible
 ///
 /// The outlet namespaces (``OutletNamespace``, ``InvocationHandle``,
 /// ``StreamingSagaHandle``) throw an ``OutletError`` for every bridge
-/// ``ScpError/Outlet(msg:code:)`` whose code lies in `SCP-OUTLET-6100..6179` and
-/// whose message names the code's class and a valid slug. Every other bridge
-/// error reaches the caller unchanged.
+/// ``ScpError/Outlet(msg:code:)`` whose whole message is
+/// `[<code>] <class>: <slug>` for an allocated code (see
+/// ``fromBridge(_:)``). Every other ``ScpError/Outlet(msg:code:)`` and every
+/// saga terminal (``ScpError/SagaAborted(msg:code:retryAfterMs:)``,
+/// ``ScpError/SagaNeedsRepair(msg:code:sagaId:)``,
+/// ``ScpError/SagaBusy(msg:code:contendedContext:)``) reaches the caller as
+/// the same generated case with its message redacted by ``redact(_:)``; any
+/// other bridge error reaches the caller unchanged.
 public nonisolated enum OutletError: Error, Sendable, Hashable {
     /// Protocol class, `SCP-OUTLET-6100..6109`.
     case outletProtocolError(OutletErrorInfo)
@@ -378,8 +415,9 @@ public nonisolated enum OutletError: Error, Sendable, Hashable {
         info.detail
     }
 
-    /// The cross-context hops, outermost first.
-    public var sourceChain: [ContextHop] {
+    /// The cross-context hops, outermost first, or `nil` when the source did
+    /// not carry a chain.
+    public var sourceChain: [ContextHop]? {
         info.sourceChain
     }
 
@@ -506,29 +544,49 @@ extension OutletError {
 
 // MARK: - Bridge error mapper
 
+/// The fifteen allocated `SCP-OUTLET-6100..6199` codes of the §5.4.4 registry (Rust
+/// `ALL_CODES` in `crates/scp-protocol/src/context/outlets/error_codes.rs`).
+/// The fixture file carries one fixture per allocated code, and
+/// `OutletErrorConformanceTests` compares the two sets.
+let allocatedOutletCodes: Set<String> = [
+    "SCP-OUTLET-6100", "SCP-OUTLET-6101",
+    "SCP-OUTLET-6110", "SCP-OUTLET-6114", "SCP-OUTLET-6115",
+    "SCP-OUTLET-6120",
+    "SCP-OUTLET-6130", "SCP-OUTLET-6131", "SCP-OUTLET-6132", "SCP-OUTLET-6133", "SCP-OUTLET-6135",
+    "SCP-OUTLET-6140",
+    "SCP-OUTLET-6150",
+    "SCP-OUTLET-6160",
+    "SCP-OUTLET-6170"
+]
+
 public extension OutletError {
     /// The ``OutletError`` a bridge outlet error stands for, or `nil`.
     ///
     /// The bridges render an outlet taxonomy error as
-    /// ``ScpError/Outlet(msg:code:)`` with a code in `SCP-OUTLET-6100..6179` and the message
-    /// `[<code>] <class>: <slug>` (the Rust `ContextError::Outlet`
-    /// display). This returns the case of the class whose sub-range holds the
-    /// code, with the code and the slug the message names.
+    /// ``ScpError/Outlet(msg:code:)`` whose message is
+    /// `[<code>] <class>: <slug>` (the Rust `ContextError::Outlet` display).
+    /// This returns the case of `<class>`, with the code and the slug, only
+    /// when the whole message has that form: `<code>` is the error's code and
+    /// one of the fifteen allocated codes, `<class>` is the wire name of the
+    /// class whose ten-code range holds the code, and `<slug>` matches the
+    /// §5.4.4 slug regex up to the end of the message. The bridge text carries
+    /// no retry policy, detail, source chain, pad nonce or registration event
+    /// id, so each is `nil`.
     ///
-    /// Returns `nil`, so the caller keeps the original ``ScpError``, when the
-    /// error is not ``ScpError/Outlet(msg:code:)``, when the code lies outside
-    /// `SCP-OUTLET-6100..6179`, or when the message does not name the code, the
-    /// code's class and a slug that passes the §5.4.4 slug regex.
+    /// Returns `nil` for every other error, so the caller keeps the generated
+    /// ``ScpError`` (`.docs/standards/sdk-common.md`, outlet error contract).
     static func fromBridge(_ error: ScpError) -> OutletError? {
-        guard case let .Outlet(msg, code) = error, let errorClass = OutletErrorClass(owningCode: code) else {
+        guard case let .Outlet(msg, code) = error,
+              allocatedOutletCodes.contains(code),
+              let errorClass = OutletErrorClass(owningCode: code)
+        else {
             return nil
         }
         let prefix = "[\(code)] \(errorClass.rawValue): "
-        guard msg.hasPrefix(prefix) else {
+        guard msg.utf8.starts(with: prefix.utf8) else {
             return nil
         }
-        let slug = String(msg.dropFirst(prefix.count))
-        guard isValidCatalogKey(slug) else {
+        guard let slug = String(msg.utf8.dropFirst(prefix.utf8.count)), isValidCatalogKey(slug) else {
             return nil
         }
         return make(OutletErrorInfo(
@@ -542,18 +600,37 @@ public extension OutletError {
     }
 }
 
-/// Runs `body` and rethrows a bridge ``ScpError/Outlet(msg:code:)`` as the
-/// ``OutletError`` ``OutletError/fromBridge(_:)`` builds for it. Every other
-/// error, and an outlet error the mapper returns `nil` for, propagates
+/// The error the SDK throws for a bridge error: the ``OutletError``
+/// ``OutletError/fromBridge(_:)`` builds; else, for an
+/// ``ScpError/Outlet(msg:code:)`` or a saga terminal, the same generated case
+/// rebuilt with its message redacted by ``OutletError/redact(_:)``; else
+/// `error` itself.
+func outletBridgeError(_ error: ScpError) -> any Error {
+    if let mapped = OutletError.fromBridge(error) {
+        return mapped
+    }
+    switch error {
+    case let .Outlet(msg, code):
+        return ScpError.Outlet(msg: OutletError.redact(msg), code: code)
+    case let .SagaAborted(msg, code, retryAfterMs):
+        return ScpError.SagaAborted(msg: OutletError.redact(msg), code: code, retryAfterMs: retryAfterMs)
+    case let .SagaNeedsRepair(msg, code, sagaId):
+        return ScpError.SagaNeedsRepair(msg: OutletError.redact(msg), code: code, sagaId: sagaId)
+    case let .SagaBusy(msg, code, contendedContext):
+        return ScpError.SagaBusy(msg: OutletError.redact(msg), code: code, contendedContext: contendedContext)
+    default:
+        return error
+    }
+}
+
+/// Runs `body` and rethrows a bridge ``ScpError`` as
+/// `outletBridgeError(_:)` translates it. Every other error propagates
 /// unchanged.
 func translatingOutletErrors<T>(_ body: () async throws -> T) async throws -> T {
     do {
         return try await body()
     } catch let error as ScpError {
-        if let mapped = OutletError.fromBridge(error) {
-            throw mapped
-        }
-        throw error
+        throw outletBridgeError(error)
     }
 }
 
@@ -581,7 +658,9 @@ public extension OutletError {
 
 // MARK: - Descriptor reader and writer
 
-/// Why ``OutletError/fromDescriptor(_:)`` refused a descriptor.
+/// Why ``OutletError/fromDescriptor(_:)`` refused a descriptor. Every case
+/// carries the validation code ``code``, `SCP-VALID-7005`
+/// (`.docs/standards/sdk-common.md`, outlet error contract).
 public nonisolated enum OutletErrorDescriptorError: Error, Sendable, Hashable {
     /// `field` is absent, has the wrong JSON type, or holds a value outside
     /// its domain; `reason` says which.
@@ -591,6 +670,27 @@ public nonisolated enum OutletErrorDescriptorError: Error, Sendable, Hashable {
     /// The descriptor's `detail.shape` is a §5.4.4 shape that `class` does not
     /// allow.
     case detailShapeMismatch(class: OutletErrorClass, shape: String)
+
+    /// The validation code of every descriptor refusal.
+    public static let validationCode = "SCP-VALID-7005"
+
+    /// The validation code of this refusal, ``validationCode``.
+    public var code: String {
+        Self.validationCode
+    }
+}
+
+extension OutletErrorDescriptorError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case let .malformedField(field, reason):
+            return "[\(code)] \(field) \(reason)"
+        case let .classDoesNotOwnCode(errorClass, outletCode):
+            return "[\(code)] class \(errorClass.rawValue) does not own \(outletCode)"
+        case let .detailShapeMismatch(errorClass, shape):
+            return "[\(code)] class \(errorClass.rawValue) does not allow detail shape \(shape)"
+        }
+    }
 }
 
 /// The descriptor keys ``OutletError/fromDescriptor(_:)`` reads.
@@ -619,13 +719,21 @@ public extension OutletError {
     /// duration is `{"secs": u64, "nanos": u32}`. The marker keys `name`,
     /// `malformed` and `supplementary` are ignored.
     ///
-    /// - Throws: ``OutletErrorDescriptorError/classDoesNotOwnCode(class:code:)``
+    /// The reader enforces the caps of the outlet error contract
+    /// (`.docs/standards/sdk-common.md`): at most 16 hops in the source chain,
+    /// each `hop_index` equal to its slot, each `wrapped_code` an
+    /// `SCP-OUTLET-6100..6199` code, each `context_id` 64 lowercase hex characters,
+    /// a message of at most 1024 UTF-8 bytes, each detail string at most 1024
+    /// UTF-8 bytes, and a backoff `min` at most its `max`.
+    ///
+    /// - Throws: an ``OutletErrorDescriptorError`` (code `SCP-VALID-7005`):
+    ///   ``OutletErrorDescriptorError/classDoesNotOwnCode(class:code:)``
     ///   when `class` does not own `code`'s sub-range;
     ///   ``OutletErrorDescriptorError/detailShapeMismatch(class:shape:)`` when
     ///   `detail.shape` is not a shape the class allows; and
     ///   ``OutletErrorDescriptorError/malformedField(field:reason:)`` for an
-    ///   unknown key, an absent required key, a wrong JSON type, or a value
-    ///   outside its domain.
+    ///   unknown key, an absent required key, a wrong JSON type, a value
+    ///   outside its domain, or a broken cap.
     static func fromDescriptor(_ descriptor: JSONValue) throws -> OutletError {
         guard case let .object(fields) = descriptor else {
             throw malformed("descriptor", "must be a JSON object")
@@ -664,15 +772,18 @@ public extension OutletError {
             message: message
         ))
     }
+}
 
+extension OutletError {
     /// Writes this error back as a descriptor that ``fromDescriptor(_:)``
     /// reads.
     ///
     /// The descriptor carries the message as the source delivered it, without
-    /// redaction, so a descriptor round trip preserves every field. Log
-    /// ``message`` or ``description``, never this descriptor. A key whose
-    /// value is absent (`retry`, `detail`, `pad_nonce`, `registration_event_id`)
-    /// or empty (`source_chain`) is omitted.
+    /// redaction, so a descriptor round trip preserves every field. It is
+    /// internal to the SDK and its tests, because no public API returns the
+    /// unredacted message (`.docs/standards/sdk-common.md`, outlet error
+    /// contract). A key whose value is absent (`retry`, `detail`,
+    /// `source_chain`, `pad_nonce`, `registration_event_id`) is omitted.
     func descriptor() -> JSONValue {
         let info = self.info
         var out: [String: JSONValue] = [
@@ -687,8 +798,8 @@ public extension OutletError {
         if let detail = info.detail {
             out["detail"] = detailDescriptor(detail)
         }
-        if !info.sourceChain.isEmpty {
-            out["source_chain"] = .array(info.sourceChain.map { hop -> JSONValue in
+        if let sourceChain = info.sourceChain {
+            out["source_chain"] = .array(sourceChain.map { hop -> JSONValue in
                 .object([
                     "context_id": .string(hop.contextId),
                     "hop_index": jsonInteger(UInt64(hop.hopIndex)),
@@ -812,8 +923,16 @@ private func requireDetailKeys(_ fields: [String: JSONValue], _ names: Set<Strin
     try requireExactKeys(fields, names.union(["shape"]), path: "detail")
 }
 
+/// The upper bound on each detail string (`.docs/standards/sdk-common.md`,
+/// outlet error contract).
+private let detailStringMaxBytes = 1024
+
 private func detailString(_ fields: [String: JSONValue], _ key: String) throws -> String {
-    try requiredString(fields, key, path: "detail.\(key)")
+    let value = try requiredString(fields, key, path: "detail.\(key)")
+    guard value.utf8.count <= detailStringMaxBytes else {
+        throw malformed("detail.\(key)", "exceeds \(detailStringMaxBytes) bytes")
+    }
+    return value
 }
 
 /// Reads a detail whose fields are all strings, or returns `nil` for any
@@ -887,10 +1006,10 @@ private func parsePanicLocationHash(_ value: JSONValue?) throws -> [UInt8] {
     }
 }
 
-private func parseSourceChain(_ value: JSONValue?) throws -> [ContextHop] {
+private func parseSourceChain(_ value: JSONValue?) throws -> [ContextHop]? {
     switch value {
     case nil:
-        return []
+        return nil
     case let .array(entries)?:
         guard entries.count <= descriptorSourceChainMaxHops else {
             throw malformed("source_chain", "holds more than \(descriptorSourceChainMaxHops) hops")
@@ -902,15 +1021,18 @@ private func parseSourceChain(_ value: JSONValue?) throws -> [ContextHop] {
             }
             try requireExactKeys(fields, ["context_id", "hop_index", "wrapped_code"], path: path)
             let wrappedCode = try requiredString(fields, "wrapped_code", path: "\(path).wrapped_code")
-            guard outletCodeNumber(wrappedCode) != nil else {
-                throw malformed("\(path).wrapped_code", "must be an SCP-OUTLET-NNNN code")
+            guard isChainWrappedCode(wrappedCode) else {
+                throw malformed("\(path).wrapped_code", wrappedCodeReason)
             }
             let hopIndex = try requiredUnsigned(fields, "hop_index", path: "\(path).hop_index", max: UInt64(UInt16.max))
-            return try ContextHop(
-                contextId: requiredString(fields, "context_id", path: "\(path).context_id"),
-                hopIndex: UInt16(hopIndex),
-                wrappedCode: wrappedCode
-            )
+            guard hopIndex == UInt64(index) else {
+                throw malformed("\(path).hop_index", "must equal its slot \(index)")
+            }
+            let contextId = try requiredString(fields, "context_id", path: "\(path).context_id")
+            guard isContextIdHex(contextId) else {
+                throw malformed("\(path).context_id", contextIdReason)
+            }
+            return try ContextHop(contextId: contextId, hopIndex: UInt16(hopIndex), wrappedCode: wrappedCode)
         }
     default:
         throw malformed("source_chain", "must be a JSON array")

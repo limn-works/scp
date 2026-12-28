@@ -130,9 +130,8 @@ export class TransportError extends ScpError {
  * The eight root classes of an outlet error (spec 05 §5.4.4, "Error
  * classes"). Each member's name and string value are the spec's own
  * spelling (`.docs/standards/typescript.md`, "Enum members of a name-bound
- * enumeration"); {@link OutletError.fromDescriptor} and
- * {@link OutletError.toDescriptor} translate to the lowercase wire spelling
- * (`"protocol"`, `"authorization"`, ...).
+ * enumeration"); {@link OutletError.fromDescriptor} translates from the
+ * lowercase wire spelling (`"protocol"`, `"authorization"`, ...).
  */
 export enum OutletErrorClass {
   Protocol = "Protocol",
@@ -201,7 +200,8 @@ export type OutletErrorDetail =
 /**
  * One entry of an outlet error's cross-context source chain (spec 05 §5.4.4,
  * "Cross-context wrapping"). `hopIndex` is the entry's slot in the chain:
- * slot `0` is the outermost caller's own context.
+ * slot `0` is the outermost caller's own context. `contextId` is 64 lowercase
+ * hex characters, and `wrappedCode` has the form `SCP-OUTLET-6100..6199`.
  */
 export interface ContextHop {
   readonly contextId: string;
@@ -223,10 +223,8 @@ export interface OutletRetryDurationDescriptor {
  * of `tests/conformance/vectors/outlet_error_fixtures.json`, which is the
  * serde form of the Rust `class`, `retry`, `detail` and `ContextHop` types.
  * `message` is the developer-facing message, not the on-wire HMAC (spec 05
- * §5.4.4, "Envelope wire form"). A descriptor omits `detail` when the error
- * has none, omits `source_chain` when the chain is empty, and omits
- * `pad_nonce` and `registration_event_id` when the error came from a bridge
- * error, which carries neither.
+ * §5.4.4, "Envelope wire form"). `detail`, `source_chain`, `pad_nonce` and
+ * `registration_event_id` are omitted when the error carries none.
  */
 export interface OutletErrorDescriptor {
   readonly code: string;
@@ -243,11 +241,15 @@ export interface OutletErrorDescriptor {
 /**
  * The fields every classified outlet error carries. The constructor of each
  * of the eight class types takes this object and refuses, with a
- * {@link ValidationError} `SCP-VALID-7001`, a `code` its class does not own
+ * {@link ValidationError} `SCP-VALID-7005`, a `code` its class does not own
  * (spec 05 §5.4.4 code ranges), a `slug` the §5.4.4 slug regex rejects, a
- * `detail` whose shape the class does not declare, a source chain whose
- * `hopIndex` values are not `0, 1, 2, ...`, and a `padNonce` or
- * `registrationEventId` of the wrong length.
+ * `message` over 1024 UTF-8 bytes, a malformed retry policy or a backoff
+ * whose `min` exceeds its `max`, a `detail` whose shape the class does not
+ * declare or whose string exceeds 1024 UTF-8 bytes, a source chain of more
+ * than 16 hops or with a hop whose `hopIndex` is not its slot, whose
+ * `wrappedCode` is not `SCP-OUTLET-6100..6199` or whose `contextId` is not 64
+ * lowercase hex characters, and a `padNonce` or `registrationEventId` of the
+ * wrong length (`.docs/standards/sdk-common.md`, outlet error contract).
  */
 export interface OutletErrorInit {
   /** The developer-facing message. The error's `message` is its PII-redacted form. */
@@ -289,6 +291,14 @@ const SLUG_MAX_BYTES = 256;
 const OUTLET_CODE_PATTERN = /^SCP-OUTLET-(61\d\d)$/;
 /** The byte cap Rust `MESSAGE_MAX_BYTES` sets on a developer-facing message. */
 const MESSAGE_MAX_BYTES = 1024;
+/** The byte cap on each detail string (`.docs/standards/sdk-common.md`, outlet error contract). */
+const DETAIL_STRING_MAX_BYTES = 1024;
+/** The most hops a source chain holds (Rust `MAX_TRAIL_PAD_DEPTH`). */
+const SOURCE_CHAIN_MAX_HOPS = 16;
+/** A hop's `context_id`: a 32-byte context id in lowercase hex. */
+const CONTEXT_ID_PATTERN = /^[0-9a-f]{64}$/;
+/** The validation code every outlet error descriptor refusal carries. */
+const DESCRIPTOR_REFUSAL_CODE = "SCP-VALID-7005";
 const PAD_NONCE_LEN = 16;
 const REGISTRATION_EVENT_ID_LEN = 32;
 const PANIC_LOCATION_HASH_LEN = 32;
@@ -332,36 +342,30 @@ const SHAPES_BY_CLASS: Readonly<Record<OutletErrorClass, readonly OutletErrorDet
   [OutletErrorClass.Governance]: ["Governance"],
 };
 
-// Frozen, because every error built with a default policy shares the object.
+// Frozen, because every error built with one of these policies shares the object.
 const RETRY_NEVER: RetryPolicy = Object.freeze({ policy: "Never" });
 const RETRY_IMMEDIATE: RetryPolicy = Object.freeze({ policy: "Immediate" });
-const RETRY_BACKOFF_1S_30S: RetryPolicy = Object.freeze({
-  policy: "WithBackoff",
-  min: Object.freeze({ secs: 1n, nanos: 0 }),
-  max: Object.freeze({ secs: 30n, nanos: 0 }),
-});
 
 /**
- * The default retry policy of every code the Rust registry allocates
- * (`crates/scp-protocol/src/context/outlets/error_codes.rs` `ALL_CODES` and
- * `error_code_to_retry_policy`). A code absent here is unallocated.
+ * Every code the Rust registry allocates
+ * (`crates/scp-protocol/src/context/outlets/error_codes.rs` `ALL_CODES`).
  */
-const DEFAULT_RETRY_BY_CODE: ReadonlyMap<string, RetryPolicy> = new Map<string, RetryPolicy>([
-  ["SCP-OUTLET-6100", RETRY_NEVER],
-  ["SCP-OUTLET-6101", RETRY_NEVER],
-  ["SCP-OUTLET-6110", RETRY_NEVER],
-  ["SCP-OUTLET-6114", RETRY_NEVER],
-  ["SCP-OUTLET-6115", RETRY_NEVER],
-  ["SCP-OUTLET-6120", RETRY_NEVER],
-  ["SCP-OUTLET-6130", RETRY_NEVER],
-  ["SCP-OUTLET-6131", RETRY_IMMEDIATE],
-  ["SCP-OUTLET-6132", RETRY_BACKOFF_1S_30S],
-  ["SCP-OUTLET-6133", RETRY_BACKOFF_1S_30S],
-  ["SCP-OUTLET-6135", RETRY_NEVER],
-  ["SCP-OUTLET-6140", RETRY_NEVER],
-  ["SCP-OUTLET-6150", RETRY_NEVER],
-  ["SCP-OUTLET-6160", RETRY_BACKOFF_1S_30S],
-  ["SCP-OUTLET-6170", RETRY_NEVER],
+const ALLOCATED_CODES: ReadonlySet<string> = new Set([
+  "SCP-OUTLET-6100",
+  "SCP-OUTLET-6101",
+  "SCP-OUTLET-6110",
+  "SCP-OUTLET-6114",
+  "SCP-OUTLET-6115",
+  "SCP-OUTLET-6120",
+  "SCP-OUTLET-6130",
+  "SCP-OUTLET-6131",
+  "SCP-OUTLET-6132",
+  "SCP-OUTLET-6133",
+  "SCP-OUTLET-6135",
+  "SCP-OUTLET-6140",
+  "SCP-OUTLET-6150",
+  "SCP-OUTLET-6160",
+  "SCP-OUTLET-6170",
 ]);
 
 /** Returns the class whose §5.4.4 range holds `code`, or `null` outside `6100..=6179`. */
@@ -374,22 +378,32 @@ function classOwningCode(code: string): OutletErrorClass | null {
 }
 
 function refuse(reason: string): ValidationError {
-  return new ValidationError(`malformed outlet error: ${reason}`, "SCP-VALID-7001");
+  return new ValidationError(`malformed outlet error: ${reason}`, DESCRIPTOR_REFUSAL_CODE);
 }
 
 function isSlug(slug: string): boolean {
   return slug.length <= SLUG_MAX_BYTES && SLUG_PATTERN.test(slug);
 }
 
-/** The validated fields an outlet error stores. */
+function utf8Length(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/**
+ * The validated fields an outlet error stores. A field the producer did not
+ * send is `undefined`: a bridge error carries no retry, detail, chain, pad
+ * nonce or registration event id.
+ */
 interface OutletEnvelope {
+  readonly message: string;
+  readonly code: string;
   readonly class: OutletErrorClass;
   readonly slug: string;
-  readonly retry: RetryPolicy;
-  readonly detail: OutletErrorDetail | null;
-  readonly sourceChain: readonly ContextHop[];
-  readonly padNonce: Uint8Array | null;
-  readonly registrationEventId: Uint8Array | null;
+  readonly retry: RetryPolicy | undefined;
+  readonly detail: OutletErrorDetail | undefined;
+  readonly sourceChain: readonly ContextHop[] | undefined;
+  readonly padNonce: Uint8Array | undefined;
+  readonly registrationEventId: Uint8Array | undefined;
 }
 
 /**
@@ -401,6 +415,28 @@ const ENVELOPE: unique symbol = Symbol("OutletEnvelope");
 interface EnvelopeToken {
   readonly [ENVELOPE]: OutletEnvelope;
 }
+
+/** Returns `arg` when it is an envelope this module built for `cls`, else builds one from it. */
+function envelopeFor(cls: OutletErrorClass, arg: OutletErrorInit | EnvelopeToken): EnvelopeToken {
+  if (ENVELOPE in arg) {
+    if (arg[ENVELOPE].class !== cls) {
+      throw refuse(
+        `an envelope of class ${CLASS_TO_WIRE[arg[ENVELOPE].class]} reached class ${CLASS_TO_WIRE[cls]}`,
+      );
+    }
+    return arg;
+  }
+  return buildEnvelope(cls, arg);
+}
+
+/**
+ * The key of the method that writes an error back as a descriptor, and the
+ * second key that method requires. Neither symbol is exported, and the second
+ * is no property key anywhere, so no code outside this module can call the
+ * method, even by reflection: the method writes the unredacted message.
+ */
+const DESCRIBE: unique symbol = Symbol("OutletErrorDescribe");
+const DESCRIBE_KEY: unique symbol = Symbol("OutletErrorDescribeKey");
 
 function checkDuration(d: OutletRetryDuration, what: string): void {
   if (typeof d.secs !== "bigint" || d.secs < 0n || d.secs > U64_MAX) {
@@ -422,6 +458,12 @@ function checkRetry(retry: RetryPolicy): void {
     case "WithBackoff":
       checkDuration(retry.min, "retry.min");
       checkDuration(retry.max, "retry.max");
+      if (
+        retry.min.secs > retry.max.secs ||
+        (retry.min.secs === retry.max.secs && retry.min.nanos > retry.max.nanos)
+      ) {
+        throw refuse("retry.min exceeds retry.max");
+      }
       return;
     default:
       throw refuse("retry.policy is not a RetryPolicy variant");
@@ -432,16 +474,21 @@ function isU64(v: unknown): boolean {
   return typeof v === "bigint" && v >= 0n && v <= U64_MAX;
 }
 
-/** Checks a detail's field types; the shape-to-class rule is checked by the caller. */
+/** A detail string: a string of at most {@link DETAIL_STRING_MAX_BYTES} UTF-8 bytes. */
+function isDetailString(v: unknown): boolean {
+  return typeof v === "string" && utf8Length(v) <= DETAIL_STRING_MAX_BYTES;
+}
+
+/** Checks a detail's field types and caps; the shape-to-class rule is checked by the caller. */
 function checkDetailFields(detail: OutletErrorDetail): void {
   const ok = ((): boolean => {
     switch (detail.shape) {
       case "Protocol":
-        return typeof detail.rule === "string";
+        return isDetailString(detail.rule);
       case "Authorization":
-        return typeof detail.capability === "string";
+        return isDetailString(detail.capability);
       case "FieldViolation":
-        return typeof detail.fieldPath === "string" && typeof detail.violation === "string";
+        return isDetailString(detail.fieldPath) && isDetailString(detail.violation);
       case "ExecutionTimeout":
         return isU64(detail.elapsedMs);
       case "ExecutionPanic":
@@ -450,9 +497,9 @@ function checkDetailFields(detail: OutletErrorDetail): void {
           detail.panicLocationHash.length === PANIC_LOCATION_HASH_LEN
         );
       case "EconomicInsufficient":
-        return isU64(detail.needed) && typeof detail.currency === "string";
+        return isU64(detail.needed) && isDetailString(detail.currency);
       case "EconomicAdapter":
-        return typeof detail.adapterId === "string";
+        return isDetailString(detail.adapterId);
       case "TransportRateLimit":
         return (
           Number.isInteger(detail.retryAfterSecs) &&
@@ -462,7 +509,7 @@ function checkDetailFields(detail: OutletErrorDetail): void {
       case "TransportRelay":
         return Object.values(RelayUrlKind).includes(detail.relayUrlKind);
       case "Governance":
-        return typeof detail.action === "string";
+        return isDetailString(detail.action);
       default:
         return false;
     }
@@ -473,22 +520,29 @@ function checkDetailFields(detail: OutletErrorDetail): void {
 }
 
 function checkSourceChain(chain: readonly ContextHop[]): void {
+  if (chain.length > SOURCE_CHAIN_MAX_HOPS) {
+    throw refuse(`source_chain holds ${chain.length} hops, more than ${SOURCE_CHAIN_MAX_HOPS}`);
+  }
   chain.forEach((hop, slot) => {
-    if (typeof hop.contextId !== "string" || hop.contextId.length === 0) {
-      throw refuse(`source_chain[${slot}].context_id must be a non-empty string`);
+    if (typeof hop.contextId !== "string" || !CONTEXT_ID_PATTERN.test(hop.contextId)) {
+      throw refuse(`source_chain[${slot}].context_id must be 64 lowercase hex characters`);
     }
-    if (hop.hopIndex !== slot || slot > U16_MAX) {
+    if (hop.hopIndex !== slot) {
       throw refuse(`source_chain[${slot}].hop_index must be its slot ${slot}`);
     }
-    if (classOwningCode(hop.wrappedCode) === null) {
-      throw refuse(`source_chain[${slot}].wrapped_code ${hop.wrappedCode} is not a §5.4.4 code`);
+    if (typeof hop.wrappedCode !== "string" || !OUTLET_CODE_PATTERN.test(hop.wrappedCode)) {
+      throw refuse(`source_chain[${slot}].wrapped_code must have the form SCP-OUTLET-6100..6199`);
     }
   });
 }
 
-function checkBytes(bytes: Uint8Array | undefined, len: number, what: string): Uint8Array | null {
+function checkBytes(
+  bytes: Uint8Array | undefined,
+  len: number,
+  what: string,
+): Uint8Array | undefined {
   if (bytes === undefined) {
-    return null;
+    return undefined;
   }
   if (!(bytes instanceof Uint8Array) || bytes.length !== len) {
     throw refuse(`${what} must be ${len} bytes`);
@@ -507,18 +561,26 @@ function buildEnvelope(cls: OutletErrorClass, init: OutletErrorInit): EnvelopeTo
   if (typeof init.message !== "string") {
     throw refuse("message must be a string");
   }
+  if (utf8Length(init.message) > MESSAGE_MAX_BYTES) {
+    throw refuse(`message exceeds ${MESSAGE_MAX_BYTES} bytes`);
+  }
   checkRetry(init.retry);
-  const detail = init.detail ?? null;
-  if (detail !== null) {
+  const detail = init.detail;
+  if (detail !== undefined) {
     if (!SHAPES_BY_CLASS[cls].includes(detail.shape)) {
       throw refuse(`class ${CLASS_TO_WIRE[cls]} does not take a ${detail.shape} detail`);
     }
     checkDetailFields(detail);
   }
-  const sourceChain = [...(init.sourceChain ?? [])];
-  checkSourceChain(sourceChain);
+  const sourceChain =
+    init.sourceChain === undefined ? undefined : init.sourceChain.map((hop) => ({ ...hop }));
+  if (sourceChain !== undefined) {
+    checkSourceChain(sourceChain);
+  }
   return {
     [ENVELOPE]: {
+      message: init.message,
+      code: init.code,
       class: cls,
       slug: init.slug,
       retry: init.retry,
@@ -713,11 +775,11 @@ function readHash(v: unknown): Uint8Array {
 }
 
 function readSourceChain(v: unknown): ContextHop[] {
-  if (v === undefined) {
-    return [];
-  }
   if (!Array.isArray(v)) {
     throw refuse("source_chain must be an array");
+  }
+  if (v.length > SOURCE_CHAIN_MAX_HOPS) {
+    throw refuse(`source_chain holds ${v.length} hops, more than ${SOURCE_CHAIN_MAX_HOPS}`);
   }
   return v.map((entry: unknown, slot) => {
     const what = `source_chain[${slot}]`;
@@ -803,65 +865,74 @@ function toHex(bytes: Uint8Array): string {
  * Every outlet error, the base of the outlet error family.
  *
  * An error whose code falls in a spec 05 §5.4.4 class range
- * (`SCP-OUTLET-6100..=6179`) is an instance of exactly one of the eight class
- * types ({@link OutletProtocolError}, {@link OutletAuthorizationError},
+ * (`SCP-OUTLET-6100..=6179`) and whose producer named its class and slug is
+ * an instance of exactly one of the eight class types
+ * ({@link OutletProtocolError}, {@link OutletAuthorizationError},
  * {@link OutletInputError}, {@link OutletExecutionError},
  * {@link OutletOutputError}, {@link OutletEconomicError},
  * {@link OutletTransportError}, {@link OutletGovernanceError}), and its
- * `class`, `slug` and `retry` are set. An `OutletError` built directly carries
- * an outlet-family code outside those ranges (`SCP-OUTLET-6000..=6099`, or an
- * `SCP-SAGA-` code on a saga error), which §5.4.4 assigns no class, slug or
- * retry policy, so its `class`, `slug` and `retry` are `null`.
+ * `class` and `slug` are set. An `OutletError` built directly is the generic
+ * outlet error: an outlet-family code outside those ranges
+ * (`SCP-OUTLET-6000..=6099`), an `SCP-SAGA-` code on a saga error, or a bridge
+ * message that is not exactly an outlet surface. Its `class`, `slug`,
+ * `retry`, `detail`, `sourceChain`, `padNonce` and `registrationEventId` are
+ * `undefined`.
  *
- * The `message` is the PII-redacted form of the message the error was built
- * with ({@link redactPii}).
+ * A field the producer did not send is `undefined`, never a default: an error
+ * built from a bridge message carries a class and slug but no retry, detail,
+ * chain, pad nonce or registration event id (`.docs/standards/sdk-common.md`,
+ * outlet error contract).
+ *
+ * The constructor stores only the PII-redacted form of the message
+ * ({@link redactPii}) in `message`, for every outlet error and saga terminal.
+ * No public property or method returns the unredacted message.
  *
  * `OutletError.isOutletProtocolError(err)` and its seven siblings check the
  * `class` tag, not the prototype, so they also hold for an error built by a
  * second copy of this module.
  */
 export class OutletError extends ScpError {
-  /** The §5.4.4 class, or `null` for a code outside the class ranges. */
-  readonly class: OutletErrorClass | null;
-  /** The §5.4.4 slug, or `null` for a code outside the class ranges. */
-  readonly slug: string | null;
-  /** The retry guidance, or `null` for a code outside the class ranges. */
-  readonly retry: RetryPolicy | null;
-  /** The typed per-class detail, or `null` when the error carries none. */
-  readonly detail: OutletErrorDetail | null;
-  /** The cross-context hop trail, outermost caller first; empty when the error crossed no context. */
-  readonly sourceChain: readonly ContextHop[];
-  /** The 16-byte per-envelope nonce, or `null` when the error came from a bridge error. */
-  readonly padNonce: Uint8Array | null;
-  /** The 32-byte registration event id, or `null` when the error came from a bridge error. */
-  readonly registrationEventId: Uint8Array | null;
-  /** The unredacted message, which only {@link toDescriptor} writes out. */
+  /** The §5.4.4 class, or `undefined` for the generic outlet error. */
+  readonly class: OutletErrorClass | undefined;
+  /** The §5.4.4 slug, or `undefined` for the generic outlet error. */
+  readonly slug: string | undefined;
+  /** The retry guidance, or `undefined` when the producer sent none (every bridge error). */
+  readonly retry: RetryPolicy | undefined;
+  /** The typed per-class detail, or `undefined` when the error carries none. */
+  readonly detail: OutletErrorDetail | undefined;
+  /** The cross-context hop trail, outermost caller first, or `undefined` when the producer sent none. */
+  readonly sourceChain: readonly ContextHop[] | undefined;
+  /** The 16-byte per-envelope nonce, or `undefined` when the producer sent none. */
+  readonly padNonce: Uint8Array | undefined;
+  /** The 32-byte registration event id, or `undefined` when the producer sent none. */
+  readonly registrationEventId: Uint8Array | undefined;
+  /** The unredacted message, which only the module-internal descriptor export writes out. */
   readonly #unredactedMessage: string;
 
   constructor(message: string, code: string, envelope?: EnvelopeToken) {
     super(redactPii(message), code);
     this.name = "OutletError";
     this.#unredactedMessage = message;
-    const env = envelope?.[ENVELOPE] ?? null;
-    this.class = env?.class ?? null;
-    this.slug = env?.slug ?? null;
-    this.retry = env?.retry ?? null;
-    this.detail = env?.detail ?? null;
-    this.sourceChain = env?.sourceChain ?? [];
-    this.padNonce = env?.padNonce ?? null;
-    this.registrationEventId = env?.registrationEventId ?? null;
+    const env = envelope?.[ENVELOPE];
+    this.class = env?.class;
+    this.slug = env?.slug;
+    this.retry = env?.retry;
+    this.detail = env?.detail;
+    this.sourceChain = env?.sourceChain;
+    this.padNonce = env?.padNonce;
+    this.registrationEventId = env?.registrationEventId;
   }
 
   /**
    * Builds the classified outlet error one descriptor describes.
    *
-   * @throws {ValidationError} `SCP-VALID-7001` for a descriptor that is not
+   * @throws {ValidationError} `SCP-VALID-7005` for a descriptor that is not
    *   an object, carries a field {@link OutletErrorDescriptor} does not name,
    *   names an unknown class, a code its class does not own, a malformed slug,
    *   a malformed retry policy, a detail whose shape its class does not
-   *   declare, a `u64` given as a `number` that is not a safe integer, or a
+   *   declare, a `u64` given as a `number` that is not a safe integer, a
    *   `pad_nonce` or `registration_event_id` that is not lowercase hex of 16
-   *   or 32 bytes.
+   *   or 32 bytes, or breaks a cap {@link OutletErrorInit} names.
    */
   static fromDescriptor(descriptor: unknown): ClassifiedOutletError {
     const rec = asRecord(descriptor, "descriptor");
@@ -871,16 +942,12 @@ export class OutletError extends ScpError {
     if (cls === undefined) {
       throw refuse(`class ${wireClass} is not an OutletErrorClass`);
     }
-    const message = str(rec, "message", "descriptor");
-    if (new TextEncoder().encode(message).length > MESSAGE_MAX_BYTES) {
-      throw refuse(`message exceeds ${MESSAGE_MAX_BYTES} bytes`);
-    }
     const init: OutletErrorInit = {
-      message,
+      message: str(rec, "message", "descriptor"),
       code: str(rec, "code", "descriptor"),
       slug: str(rec, "slug", "descriptor"),
       retry: readRetry(rec.retry),
-      sourceChain: readSourceChain(rec.source_chain),
+      ...(rec.source_chain === undefined ? {} : { sourceChain: readSourceChain(rec.source_chain) }),
       ...(rec.detail === undefined
         ? {}
         : { detail: readDetailBody(asRecord(rec.detail, "detail")) }),
@@ -901,37 +968,36 @@ export class OutletError extends ScpError {
   }
 
   /**
-   * Writes this error back as a descriptor. For an error built by
-   * {@link fromDescriptor}, the result equals the input field for field.
-   *
-   * @throws {ValidationError} `SCP-VALID-7001` for an error that carries no
-   *   §5.4.4 class (the `this` type already refuses one at compile time).
+   * Writes this error back as a descriptor, with the unredacted message. Only
+   * {@link outletErrorDescriptor} calls it, with the module-private key.
    */
-  toDescriptor(this: ClassifiedOutletError): OutletErrorDescriptor {
-    const self = this as OutletError;
-    if (self.class === null || self.slug === null || self.retry === null) {
-      throw refuse(`${self.code} carries no §5.4.4 class`);
+  [DESCRIBE](key: typeof DESCRIBE_KEY): OutletErrorDescriptor {
+    if (key !== DESCRIBE_KEY) {
+      throw refuse("descriptor export is internal to the SDK");
+    }
+    if (this.class === undefined || this.slug === undefined || this.retry === undefined) {
+      throw refuse(`${this.code} carries no §5.4.4 class, slug and retry to describe`);
     }
     return {
-      code: self.code,
-      slug: self.slug,
-      class: CLASS_TO_WIRE[self.class],
-      message: self.#unredactedMessage,
-      retry: writeRetry(self.retry),
-      ...(self.detail === null ? {} : { detail: writeDetail(self.detail) }),
-      ...(self.sourceChain.length === 0
+      code: this.code,
+      slug: this.slug,
+      class: CLASS_TO_WIRE[this.class],
+      message: this.#unredactedMessage,
+      retry: writeRetry(this.retry),
+      ...(this.detail === undefined ? {} : { detail: writeDetail(this.detail) }),
+      ...(this.sourceChain === undefined
         ? {}
         : {
-            source_chain: self.sourceChain.map((h) => ({
+            source_chain: this.sourceChain.map((h) => ({
               context_id: h.contextId,
               hop_index: h.hopIndex,
               wrapped_code: h.wrappedCode,
             })),
           }),
-      ...(self.padNonce === null ? {} : { pad_nonce: toHex(self.padNonce) }),
-      ...(self.registrationEventId === null
+      ...(this.padNonce === undefined ? {} : { pad_nonce: toHex(this.padNonce) }),
+      ...(this.registrationEventId === undefined
         ? {}
-        : { registration_event_id: toHex(self.registrationEventId) }),
+        : { registration_event_id: toHex(this.registrationEventId) }),
     };
   }
 
@@ -969,6 +1035,24 @@ export class OutletError extends ScpError {
 }
 
 /**
+ * Writes `err` back as a descriptor, with its unredacted message. For an
+ * error built by {@link OutletError.fromDescriptor}, the result equals the
+ * input field for field.
+ *
+ * Internal to the SDK and its tests: `src/index.ts` does not export it,
+ * because it returns the text the redactor removes from `message`
+ * (`.docs/standards/sdk-common.md`, outlet error contract).
+ *
+ * @internal
+ * @throws {ValidationError} `SCP-VALID-7005` for an error that carries no
+ *   §5.4.4 class, slug or retry policy, which includes every error built from
+ *   a bridge message.
+ */
+export function outletErrorDescriptor(err: OutletError): OutletErrorDescriptor {
+  return err[DESCRIBE](DESCRIBE_KEY);
+}
+
+/**
  * Checks the class tag and that the code lies in that class's range, which a
  * second copy of this module's classes also satisfies.
  */
@@ -985,10 +1069,10 @@ export class OutletProtocolError extends OutletError {
   static readonly code: string = "SCP-OUTLET-6100";
   declare readonly class: OutletErrorClass.Protocol;
   declare readonly slug: string;
-  declare readonly retry: RetryPolicy;
 
-  constructor(init: OutletErrorInit) {
-    super(init.message, init.code, buildEnvelope(OutletErrorClass.Protocol, init));
+  constructor(init: OutletErrorInit | EnvelopeToken) {
+    const env = envelopeFor(OutletErrorClass.Protocol, init);
+    super(env[ENVELOPE].message, env[ENVELOPE].code, env);
     this.name = "OutletProtocolError";
   }
 }
@@ -998,10 +1082,10 @@ export class OutletAuthorizationError extends OutletError {
   static readonly code: string = "SCP-OUTLET-6110";
   declare readonly class: OutletErrorClass.Authorization;
   declare readonly slug: string;
-  declare readonly retry: RetryPolicy;
 
-  constructor(init: OutletErrorInit) {
-    super(init.message, init.code, buildEnvelope(OutletErrorClass.Authorization, init));
+  constructor(init: OutletErrorInit | EnvelopeToken) {
+    const env = envelopeFor(OutletErrorClass.Authorization, init);
+    super(env[ENVELOPE].message, env[ENVELOPE].code, env);
     this.name = "OutletAuthorizationError";
   }
 }
@@ -1011,10 +1095,10 @@ export class OutletInputError extends OutletError {
   static readonly code: string = "SCP-OUTLET-6120";
   declare readonly class: OutletErrorClass.Input;
   declare readonly slug: string;
-  declare readonly retry: RetryPolicy;
 
-  constructor(init: OutletErrorInit) {
-    super(init.message, init.code, buildEnvelope(OutletErrorClass.Input, init));
+  constructor(init: OutletErrorInit | EnvelopeToken) {
+    const env = envelopeFor(OutletErrorClass.Input, init);
+    super(env[ENVELOPE].message, env[ENVELOPE].code, env);
     this.name = "OutletInputError";
   }
 }
@@ -1024,10 +1108,10 @@ export class OutletExecutionError extends OutletError {
   static readonly code: string = "SCP-OUTLET-6130";
   declare readonly class: OutletErrorClass.Execution;
   declare readonly slug: string;
-  declare readonly retry: RetryPolicy;
 
-  constructor(init: OutletErrorInit) {
-    super(init.message, init.code, buildEnvelope(OutletErrorClass.Execution, init));
+  constructor(init: OutletErrorInit | EnvelopeToken) {
+    const env = envelopeFor(OutletErrorClass.Execution, init);
+    super(env[ENVELOPE].message, env[ENVELOPE].code, env);
     this.name = "OutletExecutionError";
   }
 }
@@ -1037,10 +1121,10 @@ export class OutletOutputError extends OutletError {
   static readonly code: string = "SCP-OUTLET-6140";
   declare readonly class: OutletErrorClass.Output;
   declare readonly slug: string;
-  declare readonly retry: RetryPolicy;
 
-  constructor(init: OutletErrorInit) {
-    super(init.message, init.code, buildEnvelope(OutletErrorClass.Output, init));
+  constructor(init: OutletErrorInit | EnvelopeToken) {
+    const env = envelopeFor(OutletErrorClass.Output, init);
+    super(env[ENVELOPE].message, env[ENVELOPE].code, env);
     this.name = "OutletOutputError";
   }
 }
@@ -1050,10 +1134,10 @@ export class OutletEconomicError extends OutletError {
   static readonly code: string = "SCP-OUTLET-6150";
   declare readonly class: OutletErrorClass.Economic;
   declare readonly slug: string;
-  declare readonly retry: RetryPolicy;
 
-  constructor(init: OutletErrorInit) {
-    super(init.message, init.code, buildEnvelope(OutletErrorClass.Economic, init));
+  constructor(init: OutletErrorInit | EnvelopeToken) {
+    const env = envelopeFor(OutletErrorClass.Economic, init);
+    super(env[ENVELOPE].message, env[ENVELOPE].code, env);
     this.name = "OutletEconomicError";
   }
 }
@@ -1063,10 +1147,10 @@ export class OutletTransportError extends OutletError {
   static readonly code: string = "SCP-OUTLET-6160";
   declare readonly class: OutletErrorClass.Transport;
   declare readonly slug: string;
-  declare readonly retry: RetryPolicy;
 
-  constructor(init: OutletErrorInit) {
-    super(init.message, init.code, buildEnvelope(OutletErrorClass.Transport, init));
+  constructor(init: OutletErrorInit | EnvelopeToken) {
+    const env = envelopeFor(OutletErrorClass.Transport, init);
+    super(env[ENVELOPE].message, env[ENVELOPE].code, env);
     this.name = "OutletTransportError";
   }
 }
@@ -1076,10 +1160,10 @@ export class OutletGovernanceError extends OutletError {
   static readonly code: string = "SCP-OUTLET-6170";
   declare readonly class: OutletErrorClass.Governance;
   declare readonly slug: string;
-  declare readonly retry: RetryPolicy;
 
-  constructor(init: OutletErrorInit) {
-    super(init.message, init.code, buildEnvelope(OutletErrorClass.Governance, init));
+  constructor(init: OutletErrorInit | EnvelopeToken) {
+    const env = envelopeFor(OutletErrorClass.Governance, init);
+    super(env[ENVELOPE].message, env[ENVELOPE].code, env);
     this.name = "OutletGovernanceError";
   }
 }
@@ -1095,7 +1179,10 @@ export type ClassifiedOutletError =
   | OutletTransportError
   | OutletGovernanceError;
 
-function constructClassified(cls: OutletErrorClass, init: OutletErrorInit): ClassifiedOutletError {
+function constructClassified(
+  cls: OutletErrorClass,
+  init: OutletErrorInit | EnvelopeToken,
+): ClassifiedOutletError {
   switch (cls) {
     case OutletErrorClass.Protocol:
       return new OutletProtocolError(init);
@@ -1117,41 +1204,59 @@ function constructClassified(cls: OutletErrorClass, init: OutletErrorInit): Clas
 }
 
 /**
- * The outlet surface at the end of a bridge error message, in either form the
- * napi-rs bridge renders: the Rust `ContextError::Outlet` display
- * `[SCP-OUTLET-6110] authorization: authorization.denied`, and the stream-open
- * rejection `outlet stream open rejected (SCP-OUTLET-6110): authorization.denied`.
+ * The whole outlet surface a bridge reports for an outlet error: the Rust
+ * `ContextError::Outlet` display `[<code>] <class>: <slug>`. The slug is
+ * checked by {@link isSlug} after the match.
  */
-const BRIDGE_OUTLET_SURFACE =
-  /(?:\[(SCP-OUTLET-\d{4})\] ([a-z]+)|\((SCP-OUTLET-\d{4})\)): ([a-z][a-z0-9.-]*)\s*$/;
+const BRIDGE_OUTLET_SURFACE = /^\[(SCP-OUTLET-\d{4})\] ([a-z]+): (\S+)$/;
 
 /**
- * Builds the outlet error a bridge error carrying an `SCP-OUTLET-` code
- * reports.
+ * Builds the outlet error a napi-rs bridge error carrying an `SCP-OUTLET-`
+ * code reports.
  *
- * A code in a §5.4.4 class range whose registry entry exists, in a message
- * that ends with that code's outlet surface, yields the class type that owns
- * the code, with the slug the message names and the code's §5.4.4 default
- * retry policy, because a bridge message carries no retry policy. Every other
- * outlet code, an unallocated code inside a class range, and a message whose
- * surface is absent or names another code or class yield a generic
- * {@link OutletError}: such a message names no slug, and the SDK reports no
- * slug it did not read.
+ * The napi-rs bridge raises `ScpNapiError::Outlet` as
+ * `[<code>] outlet error: <text>`. The error is one of the eight class types
+ * only when the whole `<text>` is the outlet surface `[<code>] <class>: <slug>`
+ * of the same code: the code is allocated, `<class>` is the wire name of the
+ * class whose range holds the code, and `<slug>` matches the §5.4.4 slug
+ * regex. The class type carries that class and slug and nothing else, because
+ * the bridge text carries no retry, detail, chain, pad nonce or registration
+ * event id. Every other text yields the generic {@link OutletError}, with the
+ * code and the redacted message (`.docs/standards/sdk-common.md`, outlet
+ * error contract). The stream-open rejection text
+ * `outlet stream open rejected (<code>): <slug>`, which each bridge's
+ * `open_rejection_to_err` renders, is not the outlet surface, so it yields
+ * the generic error.
  */
 function outletErrorFromBridge(message: string, code: string): OutletError {
+  const prefix = `[${code}] outlet error: `;
   const cls = classOwningCode(code);
-  const retry = DEFAULT_RETRY_BY_CODE.get(code);
-  const surface = BRIDGE_OUTLET_SURFACE.exec(message);
-  if (cls === null || retry === undefined || surface === null) {
+  if (cls === null || !ALLOCATED_CODES.has(code) || !message.startsWith(prefix)) {
     return new OutletError(message, code);
   }
-  const [, bracketCode, wireClass, parenCode, slug] = surface;
-  const surfaceCode = bracketCode ?? parenCode;
-  const classMatches = wireClass === undefined || wireClass === CLASS_TO_WIRE[cls];
-  if (surfaceCode !== code || !classMatches || slug === undefined || !isSlug(slug)) {
+  const surface = BRIDGE_OUTLET_SURFACE.exec(message.slice(prefix.length));
+  const [, surfaceCode, wireClass, slug] = surface ?? [];
+  if (
+    surfaceCode !== code ||
+    wireClass !== CLASS_TO_WIRE[cls] ||
+    slug === undefined ||
+    !isSlug(slug)
+  ) {
     return new OutletError(message, code);
   }
-  return constructClassified(cls, { message, code, slug, retry });
+  return constructClassified(cls, {
+    [ENVELOPE]: {
+      message,
+      code,
+      class: cls,
+      slug,
+      retry: undefined,
+      detail: undefined,
+      sourceChain: undefined,
+      padNonce: undefined,
+      registrationEventId: undefined,
+    },
+  });
 }
 
 /**
@@ -1340,13 +1445,13 @@ export class SagaAbortedError extends OutletError {
  * commit requiring operator repair).
  */
 export class SagaNeedsRepairError extends OutletError {
-  /** The durable operator-repair handle for the diverged saga. */
+  /** The durable operator-repair handle for the diverged saga, PII-redacted like `message`. */
   readonly sagaId: string;
 
   constructor(message: string, code = "SCP-SAGA-13065", sagaId = "") {
     super(message, code);
     this.name = "SagaNeedsRepairError";
-    this.sagaId = sagaId;
+    this.sagaId = redactPii(sagaId);
   }
 }
 
@@ -1355,13 +1460,13 @@ export class SagaNeedsRepairError extends OutletError {
  * (per-participant-context-set gating, §5.15.4).
  */
 export class SagaBusyError extends OutletError {
-  /** The shared context id that overlapped an in-flight saga. */
+  /** The shared context id that overlapped an in-flight saga, PII-redacted like `message`. */
   readonly contendedContext: string;
 
   constructor(message: string, code = "SCP-SAGA-13066", contendedContext = "") {
     super(message, code);
     this.name = "SagaBusyError";
-    this.contendedContext = contendedContext;
+    this.contendedContext = redactPii(contendedContext);
   }
 }
 

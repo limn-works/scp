@@ -73,7 +73,7 @@ internal fun decodeOutletErrorDescriptor(descriptor: JsonObject): OutletError {
             slug = descriptor.string("slug", "slug"),
             retry = decodeRetry(descriptor.required("retry", "retry").asObject("retry")),
             detail = detail,
-            sourceChain = descriptor["source_chain"]?.let(::decodeSourceChain) ?: emptyList(),
+            sourceChain = descriptor["source_chain"]?.let(::decodeSourceChain),
             unredactedMessage = descriptor.string("message", "message"),
             envelope =
                 OutletEnvelopeIds(
@@ -174,8 +174,17 @@ private fun decodeRelay(detail: JsonObject): OutletErrorDetail.TransportRelay {
     return OutletErrorDetail.TransportRelay(kind)
 }
 
+/**
+ * Reads `source_chain`. Each [OutletContextHop] checks its `context_id` and
+ * `wrapped_code`, and [OutletErrorFields] checks the hop cap and that each
+ * `hop_index` is its slot.
+ */
 private fun decodeSourceChain(chain: JsonElement): List<OutletContextHop> {
     val hops = chain as? JsonArray ?: rejectOutletErrorField("source_chain", "expected an array")
+    if (hops.size > OUTLET_SOURCE_CHAIN_MAX_HOPS) {
+        // Refused before any hop is built, so an oversized chain costs no allocation per hop.
+        rejectOutletErrorField("source_chain", "expected at most $OUTLET_SOURCE_CHAIN_MAX_HOPS hops, got ${hops.size}")
+    }
     return hops.mapIndexed { index, element ->
         val path = "source_chain[$index]"
         val hop = element.asObject(path).exactly(path, HOP_KEYS)
@@ -253,9 +262,7 @@ internal fun encodeOutletErrorDescriptor(error: OutletError): JsonObject {
         put("message", fields.unredactedMessage)
         fields.retry?.let { put("retry", encodeRetry(it)) }
         fields.detail?.let { put("detail", encodeDetail(it)) }
-        if (fields.sourceChain.isNotEmpty()) {
-            put("source_chain", JsonArray(fields.sourceChain.map(::encodeHop)))
-        }
+        fields.sourceChain?.let { put("source_chain", JsonArray(it.map(::encodeHop))) }
         fields.envelope?.let {
             put("pad_nonce", it.padNonce)
             put("registration_event_id", it.registrationEventId)
