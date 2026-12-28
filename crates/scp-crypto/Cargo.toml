@@ -1,7 +1,7 @@
 [package]
 name = "scp-crypto"
 version = "0.1.0-beta.2"
-description = "Low-level cryptographic anchor (Ed25519 verification, P-256 primitives, P-384, the ML-DSA-87 and P-384 composite signature, the MLKEM1024-P384 KEM, and ML-KEM-768) for SCP (Shared Context Protocol)"
+description = "Low-level cryptographic anchor (Ed25519 verification, P-256 primitives, P-384, the ML-DSA-87 and P-384 composite signature, SLH-DSA-SHA2-192s, the MLKEM1024-P384 KEM, and ML-KEM-768) for SCP (Shared Context Protocol)"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -13,7 +13,9 @@ categories = ["cryptography"]
 [features]
 # Test support only: `p256::sign_prehash_rfc6979_unnormalized`, the raw RFC 6979
 # signature before low-s normalisation, for tests that pin a high-s input, and
-# `p384::{P384SecretKey, sign_prehash_der}`, which issue test certificate chains.
+# `p384::{P384SecretKey, sign_prehash_der}`, which issue test certificate chains,
+# and `composite::verify_with_context_bytes`, which verifies a published vector
+# under a context string §9.5 does not register.
 # Enabled only from dev-dependencies, so no shipped build resolves it.
 testing = []
 
@@ -38,6 +40,9 @@ p256 = { workspace = true }
 p384 = { workspace = true }
 # ML-DSA-87, the post-quantum part of the composite signature (§9.5, `composite`).
 ml-dsa = { workspace = true }
+# SLH-DSA-SHA2-192s, the recovery-key signature (§9.5 "Recovery signature",
+# `slh_dsa`).
+slh-dsa = { workspace = true }
 # ML-KEM-1024, the post-quantum part of the MLKEM1024-P384 KEM (§9.5,
 # `mlkem1024p384`), and ML-KEM-768, the post-quantum half of the TLS key
 # exchange X25519MLKEM768 (`mlkem768`, 09-security-model.md §9.13).
@@ -78,6 +83,10 @@ getrandom = { version = "0.2", features = ["js"] }
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
+# The crate itself under `testing`, so the integration tests reach
+# `composite::verify_with_context_bytes`, which a published vector's own
+# context string needs.
+scp-crypto = { path = ".", features = ["testing"] }
 rand = { workspace = true }
 hex = { workspace = true }
 proptest = "1"

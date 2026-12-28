@@ -15,11 +15,23 @@
 //! `(r, n − s)`; `LOW_S_DER_WITH_CONTEXT` and `LOW_S_DER` are those
 //! replacements. A wrong replacement could not verify, so the passing check
 //! confirms them.
+//!
+//! Spec 25 §25.44 Vectors 158 to 161: a composite key and a recovery key
+//! derived from a 32-byte seed (§9.5 "Keys from seeds"), the `key_id` of each
+//! (§9.5 "`key_id`"), and the signature field holding Vector 153's low-`s`
+//! signature (§9.5 "The signature field"). Vector 157, NIST's ACVP
+//! SLH-DSA-SHA2-192s vector, is tested in `src/slh_dsa/tests.rs`, because its
+//! signing case needs the crate-private signer that takes `addrnd`.
 
+use scp_crypto::SignatureContext;
 use scp_crypto::composite::{
     CompositeError, CompositePublicKey, CompositeSigningKey, MLDSA87_SEED_LEN,
-    MLDSA87_SIGNATURE_LEN, P384_SCALAR_LEN, verify,
+    MLDSA87_SIGNATURE_LEN, P384_SCALAR_LEN, verify, verify_with_context_bytes,
 };
+use scp_crypto::key_id::{SigningAlgorithm, SigningPublicKey};
+use scp_crypto::seed::{CompositeSeed, RecoverySeed, SEED_LEN};
+use scp_crypto::signature_field::{SCP_SIGNATURE_BYTES, ScpSignature};
+use scp_crypto::slh_dsa::SlhDsaPublicKey;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -117,11 +129,11 @@ fn vector_153_rfc10073_mldsa87_p384() -> TestResult {
     let published = unhex(SIG)?;
     assert_eq!(published_with_context.len(), 4730);
     assert_eq!(
-        verify(&public, M, CTX, &published_with_context),
+        verify_with_context_bytes(&public, M, CTX, &published_with_context),
         Err(CompositeError::HighS)
     );
     assert_eq!(
-        verify(&public, M, EMPTY_CONTEXT, &published),
+        verify_with_context_bytes(&public, M, EMPTY_CONTEXT, &published),
         Err(CompositeError::HighS)
     );
 
@@ -133,20 +145,21 @@ fn vector_153_rfc10073_mldsa87_p384() -> TestResult {
         LOW_S_WITH_CONTEXT_SHA256
     );
     assert_eq!(hex::encode(Sha256::digest(&low)), LOW_S_SHA256);
-    verify(&public, M, CTX, &low_with_context)?;
-    verify(&public, M, EMPTY_CONTEXT, &low)?;
+    verify_with_context_bytes(&public, M, CTX, &low_with_context)?;
+    verify_with_context_bytes(&public, M, EMPTY_CONTEXT, &low)?;
     assert_eq!(
-        verify(&public, M, EMPTY_CONTEXT, &low_with_context),
+        verify_with_context_bytes(&public, M, EMPTY_CONTEXT, &low_with_context),
         Err(CompositeError::MlDsaRejected)
     );
     assert_eq!(
-        verify(&public, M, CTX, &low),
+        verify_with_context_bytes(&public, M, CTX, &low),
         Err(CompositeError::MlDsaRejected)
     );
 
-    // The vector's key signs and verifies through the production signer.
-    let fresh = key.sign(M, CTX)?;
-    verify(&public, M, CTX, fresh.as_bytes())?;
+    // The vector's key signs and verifies through the production signer and
+    // verifier, under a registered context.
+    let fresh = key.sign(M, SignatureContext::Root)?;
+    verify(&public, M, SignatureContext::Root, fresh.as_bytes())?;
     Ok(())
 }
 
@@ -157,5 +170,103 @@ fn vector_153_rfc10073_mldsa87_p384() -> TestResult {
 fn public_key_debug_is_the_compile_fail_control() -> TestResult {
     let public = CompositePublicKey::from_bytes(&unhex(PK)?)?;
     assert!(format!("{public:?}").starts_with("CompositePublicKey("));
+    Ok(())
+}
+
+/// Spec 25 §25.44 Vector 158's seed: the bytes `00` to `1f`.
+const VECTOR_158_SEED: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+/// Vector 158's composite public key, 2,689 bytes.
+const VECTOR_158_PUBLIC_KEY: &str = "d16dd03c04709d74562e7932d6099e90f06d9a9ce28a0b78f7a92c52416ab9517542019dc693c05880e4a687ef60f92b69f4823b47970fccf60f567f0fb2536b3b8960d80c41fc2dc0ca0fd749f6b3e9e9176e8eb40eb406497fab933d5cfce406a33cd42877957dfe3ec8deeaaf5b4d54d9af7aa7d1dcaed95c37f50ee13a21410a4bc9cb99af02897567e1d09bd5f225ccc483f9f678e5d93ceee33e04db35994329fd4deb3e765779381a3ac976301e7527b2a2ced2fa0c2679466750e48a37e749295e0085fc478875ca6d4de215ef378d31ffde9616dfc80ea5c872fdf297b96a028dfd58b393638efd45ad62f6e3ddbc76725d56189a1a1c9a6474994179f2d8a3f8cfae909145c0dc18d343e46f4ebc565aa5dd3357694eaa128cf7745053e3244fd1e1bcfa67d497f34ef66c8e27f2062b91cee59599eebae022b84e26e287ceefea6fc278e6dee9693a84566658f0ef4a57d2f89abd875513c956c323474b6ff36ad007806a2f08d92519f5ffd9c17a202b4d3361bc58e8fd7efe343bc01b95045a8b70757b377d4a849dbd40fba983d9904d9bf451872813811a03a3f046489f875708923a6ed80b6dc45581cef5375258a1d0ec39a57142980735a4ea5bc88be063037d16dc1a0fb10c2c40a6cae0b06c8f419bd8d428bffd0071af7bd0b122bf0468995c223336d05d46fef96c12063f6160000b7396fb8fc7a8bba6f28fcd220392bf52787a46629acce64648c44bea1e8587684d5e53ebd7f8fe51812852c1720e80ea97d75b21c3819f15c54b0587e24d62fca350204e24226f45a174b81776d43e9a3ebc2ed2b0222764a8120caebf0370106018dae8cd2e1e8f832e1bc8ef2f69ad564d4de997faa060c66f6e1f612be7e7cb7312c9e1d1f8f17df40a77006b4d84d193ebd82bd1a4d634ccaa258f765174550ba68773ede3352a499dd688f8f61270f04e19c339e26522b4e81069747bc4cca869cfe64ad038bf40687de00c4b7d3815cc441702fce9d1d61aba81927a9492155e886131ab4e659eb8e11c764d42d9b1430d08d57fceed40a928405a45a199c80f60bf59fade0d849e01aa4b4bab68ba4abef4273f19b9e9822e18831ad6b1e050bb23065976bafe14ba7d8b83b53e59eaf91f92349025747728c89cc30d9e54481741c31cfd6e669e875db7e6a433766e47ff0fea8f71f40d4ac8e97b46990890a50500bf5ebdc1f87bf364a80a3ad84cf0117d24dfc59a61db43de9a99ff337b987ee553b4a1e81dab05b7648a433f93491e7ef88c5602efca9d79cb665a407d9f9c1fc7d05aafcd531fc6e67ed2d402f059b7f36c632987645a5adedcedfcd2e15faf101d75e54e8c901ce03523471284d8aaa6a8df6811e039aa88c95d07cf6ed94b3b351da7b1641a6b70ab41c5219a51fbdc1ea33f8272427f667259c2e8261a4e5920333c40f7e4896644a3dca48c03e97889494974ef128ad1761b37aed20778225a25865dcb90447265cca521fae8ec60de8276c966607658296ef20c3d4da78650333c3ebbacbd825882320527f1e294a2845e89b53c6f1f8136aeead76f1e12021d61dc0bbc84709952828ab36115621a14184bce498477daa5e0eaa9fac583299625df7cce5fc91dab4428f705570656efd03cfccc602a60ec2efad2fd9924c47c0622d160766d69b6f2450b2cbe444653bb9385072d6c714e9b9434a2b506e5c29635d8a545b48758db5867c7961aac74455681057b1e93c85858cabbb22cbfc7012e05b0d99a23fd7bcbfbfcf865ca519870bdbb1dffb9060c0efcdd679ed8a0e600882ba7a5242497c6c0c3b4fe8a429c4cf4e44356e222fab542a1496c9daf128e7ca1a814616f91bb8505a19304c0add43c94a5917f897d3a075bb430be17266b59e34db20d20865fadb35162a4faa0e5b40e03d3145354f284448b13e0cbaf7427a0a319624ce1f87a2a9471a47c3eced45aa0b7285b1d4c62d697153ebbf3387d25c015392e17708fb9b7e5414fb35496ed699ea1c7a40507842e1450db18b3d31374441334ebe9aac3eea6fc2a9ed433de1fc5f4020bbbfdd86185ddf28f476e499d72f12801c9424c3c014f0c91d6f9a6c02adac694561715f35e5a777d93da918727641b2ca89170777f4da16b6efea9874e76fe6f3b19abbe312771c436b45139ca7e7ab31bfdad9a009e85eda7e0ebe57807db301838405cb745b6813427c22686fb5f97a416714275d7388bcfb00556211b34ca3416035bf362043b36f54c8660f86bab262e7938dc06488ec3469261f15ddbde0a0f84e549ec18e21ac41db934ee36ede3ae30a08a2dac73428c1602864f5d074c23a3e12e1bcbc36d7dfd9a6a8f5c1884476c2b94348d0442c2c3c948e50d7c873b55d31322078132a38606d0cfee895adb90a8ed7430d0000e3d789b933a87ca19cb727ff78ed9de0651bbf0dd0edf48ce3dc30092ed869475f73d4d6ed81f4cc31bfa3693e64408c5a30c85e194b8c059e933f9a87d9d6917d563d2451829ea114bcdf1f6538f9bedde862cadc40bfe532ac16a7c9045112e7c5771fb3894dc4b136026316b78baeb8004d759a86c4838b29148f1875cf3e9688192130d830b29631777059492d62952277b994eaf4b04b7659bca884cbfc00a8233986c8765ebc8e8598c214c7bdbcd3179ba374d3fef6123057a1bd953dffaa979ac6d4d7cd5e4f2d0d2a8412fff49139f85f2ab7f89aa96e0adaef6571d6a39b515d8f33dbed2a6c6552e8fa580334e96adc09d9f6b794454a16198e8b2d535e28355d4ad458d2ad11aa846ff2b77ac8126abcd2699e37c9a96689429a0a1976ad80d0f3b5d5ca2632c4046e95db5635923bbf865c308e6e3ebd6357f279b9c6d883fa92d7f28eeea9d26c7b93dfc825907d8ef05da9197741f93c7a0e1f4320a77316e07f087caa9eea4724586209de72aadb619b2ee812ea661184c210bfbe669c53f9294c9d24a443b623e25bbc7f0edb3db873f775f083fd16222c82ed2f3188cc3c24a17e7c4615bb79946ad9d9c620c1f24609cfb8503dff82671fd5163675a5edb24800e77098069275249e60287fe5e434bc2f0ab90baeb2227c66d96d34cae217d228b942406b546cc120bbd49daa62298551f7ccc60aba15bea0588cb08cb65d406e1bae5841d58a244dee631e141071c7034767f5530d24948c1ed6dcae0498ee6e849e768fd17a2fadd4395e1e6142cb22f7cd4732835c65cffb767c6ec8370c8eed48d4bf774061257ac1390175efb2ff32c2d2ba92100bad088f196f223444bd8877774267f53b8e493b8228cf9af565b3424a9733f9e35e487c1a95aff33b48b2b48c1b63893d32bd20977527e6e3f3f37e5f39d2753ea8f74b6d71d5e97e65ff423f210504b5344ca31f1f19b016959e7810a2c1f8c8da9a352ff413328a5f44ac65f7d16aaacc9a53e0a6b3a5fe25d7fa798c1908045fe9fd44c80bb0cc27e1ef6aa5f71ef1454ba000b896e9f148af87a5ed1b5e0b3b6cd4c9993b5d63695edf39b18fc23f45b3b5852c352f1d007489a7c5309bffae001913598341e3efeb45dd13e81e69dcb8323ec2e15dff318826d4d01f59f9136fbb184eaa0c707500fa9e160ab0abc1b02a8333a202d79723cf58f189515b40bfc958dbf389403d4046693ef2bde156eb5b5aa63a91f279530c984cdbd05f3f522a491d47f47f3d8a2d4b372a8188650daf873de75696bdba81abac222dd99e6a240813ed7e944c693bca28c8796a63ed8b11fa832d2ea6efce1355db26dfc9d13c830191a3523127e";
+/// Vector 159's seed: the bytes `20` to `3f`.
+const VECTOR_159_SEED: &str = "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f";
+/// Vector 159's SLH-DSA-SHA2-192s public key.
+const VECTOR_159_PUBLIC_KEY: &str = "18a41c4291f79e019fa673d465081f0588cfd147c95192b7a7727efede6c3eb5acd386fce4c6b921f9de61d7bf36e0c4";
+/// Vector 160: the `key_id` of Vector 158's key.
+const VECTOR_160_COMPOSITE_KEY_ID: &str =
+    "f770420af86cdefff4ca18d65e9b2b31dfbc9e57ad5f54ec3446df8f117b80bd";
+/// Vector 160: the `key_id` of Vector 159's key.
+const VECTOR_160_RECOVERY_KEY_ID: &str =
+    "c919937b7a0a482ed1d4ce2039eda2f9ba48ca6365a9d1f2016caa9f4ccf0a08";
+/// Vector 161: the SHA-256 of the signature field holding `sWithContext` in
+/// its low-`s` form.
+const VECTOR_161_FIELD_SHA256: &str =
+    "f84482a4bb2ade15c76038750b154ea74cc85f41448aa7bbf3309a81d75e8339";
+
+fn seed(text: &str) -> Result<Zeroizing<[u8; SEED_LEN]>, BoxError> {
+    Ok(Zeroizing::new(unhex(text)?.as_slice().try_into()?))
+}
+
+/// PQ-010 criterion 3: Vector 158's seed derives Vector 158's composite key
+/// under the labels of §9.5 "Keys from seeds", and the key signs and
+/// verifies.
+#[test]
+fn vector_158_composite_key_from_seed() -> TestResult {
+    let key = CompositeSeed::from_bytes(&seed(VECTOR_158_SEED)?)?.signing_key()?;
+    let public = key.public_key();
+    assert_eq!(hex::encode(public.as_bytes()), VECTOR_158_PUBLIC_KEY);
+    let signature = key.sign(M, SignatureContext::Active)?;
+    verify(&public, M, SignatureContext::Active, signature.as_bytes())?;
+    Ok(())
+}
+
+/// PQ-010 criterion 3: Vector 159's seed derives Vector 159's recovery key.
+#[test]
+fn vector_159_recovery_key_from_seed() -> TestResult {
+    let key = RecoverySeed::from_bytes(&seed(VECTOR_159_SEED)?)?.signing_key();
+    assert_eq!(
+        hex::encode(key.public_key().as_bytes()),
+        VECTOR_159_PUBLIC_KEY
+    );
+    Ok(())
+}
+
+/// PQ-010 criterion 4: `key_id` is
+/// `SHA-256("SCP-KEY-ID-V1:" ‖ BE8(key_algorithm) ‖ public_key)` for each
+/// algorithm, through the typed keys and through `SigningPublicKey`.
+#[test]
+fn vector_160_key_ids() -> TestResult {
+    let composite = CompositePublicKey::from_bytes(&unhex(VECTOR_158_PUBLIC_KEY)?)?;
+    let recovery = SlhDsaPublicKey::from_bytes(&unhex(VECTOR_159_PUBLIC_KEY)?)?;
+    assert_eq!(
+        hex::encode(composite.key_id().as_bytes()),
+        VECTOR_160_COMPOSITE_KEY_ID
+    );
+    assert_eq!(
+        hex::encode(recovery.key_id().as_bytes()),
+        VECTOR_160_RECOVERY_KEY_ID
+    );
+    for (algorithm, bytes, expected) in [
+        (
+            SigningAlgorithm::MlDsa87EcdsaP384Sha512,
+            unhex(VECTOR_158_PUBLIC_KEY)?,
+            VECTOR_160_COMPOSITE_KEY_ID,
+        ),
+        (
+            SigningAlgorithm::SlhDsaSha2_192s,
+            unhex(VECTOR_159_PUBLIC_KEY)?,
+            VECTOR_160_RECOVERY_KEY_ID,
+        ),
+    ] {
+        let key = SigningPublicKey::from_bytes(algorithm, &bytes)?;
+        assert_eq!(key.algorithm(), algorithm);
+        assert_eq!(hex::encode(key.key_id().as_bytes()), expected);
+    }
+    Ok(())
+}
+
+/// PQ-010 criterion 5: the field holding `sWithContext`'s low-`s` form is
+/// `BE16(4729) ‖ signature ‖ one zero byte`, decodes, and yields the
+/// signature, which verifies under the vector's context.
+#[test]
+fn vector_161_signature_field() -> TestResult {
+    let public = CompositePublicKey::from_bytes(&unhex(PK)?)?;
+    let low = with_der(&unhex(SIG_WITH_CONTEXT)?, &unhex(LOW_S_DER_WITH_CONTEXT)?)?;
+    let len = u16::try_from(low.len())?;
+    let field = [len.to_be_bytes().as_slice(), &low, &[0x00]].concat();
+    assert_eq!(field.len(), SCP_SIGNATURE_BYTES);
+    assert_eq!(hex::encode(Sha256::digest(&field)), VECTOR_161_FIELD_SHA256);
+    let decoded = ScpSignature::decode(&field)?;
+    assert_eq!(decoded.signature(), low.as_slice());
+    verify_with_context_bytes(&public, M, CTX, decoded.signature())?;
     Ok(())
 }

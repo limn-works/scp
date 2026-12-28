@@ -213,6 +213,14 @@ p384 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh"
 # scp-crypto by deny.toml. `zeroize` wipes the signing keys on drop; `rand_core`
 # gives the hedged `sign_randomized` its operating-system randomness.
 ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "zeroize", "rand_core"] }
+# SLH-DSA-SHA2-192s (FIPS 205), the recovery-key signature (§9.5 "Recovery
+# signature", ADR-073 decision 2), confined to scp-crypto by deny.toml. `zeroize`
+# wipes a signing key's `SK.seed` and `SK.prf` on drop. The default features are
+# off: they are `alloc` and `pkcs8/alloc`, which compile the PKCS#8 key encoders
+# and heap signature helpers SCP never calls. pkcs8 stays in the graph, because
+# slh-dsa depends on it unconditionally. Every dependency it takes but the crate
+# itself is already in the graph through ml-dsa and sha2 0.11.
+slh-dsa = { version = "0.2.0", default-features = false, features = ["zeroize"] }
 # ML-KEM-1024 (FIPS 203), the post-quantum part of the MLKEM1024-P384 HPKE KEM
 # (§9.5, ADR-073 decision 3), and ML-KEM-768, the post-quantum half of the TLS
 # key exchange X25519MLKEM768 (09-security-model.md §9.13), both confined to
