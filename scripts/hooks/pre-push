@@ -73,7 +73,7 @@ if [ ! -s "$CHANGED" ]; then exit 0; fi
 # which compiles only with `allow_unencrypted_storage`, and `scp-node/testing` turns that
 # on. A `--workspace` lint takes `CLIPPY_FEATURES` alone: there scp-testing's dev-dependency
 # on scp-node already turns that feature on, as in CI's workspace clippy.
-CLIPPY_FEATURES=scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime-types/testing,scp-runtime-core/testing,scp-runtime-core/saga-witness-test-mint,scp-runtime-broadcast/testing,scp-runtime-economy/testing,scp-runtime-governance/testing,scp-runtime-lifecycle/testing,scp-runtime-lifecycle-control/testing,scp-runtime-messaging/testing,scp-runtime-outlets/testing,scp-runtime-push/testing,scp-runtime-queries/testing,scp-runtime-saga/testing,scp-runtime-standing/testing,scp-runtime-trust-recovery/testing,scp-runtime-ttl-close/testing
+CLIPPY_FEATURES=scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-core/testing,scp-runtime/testing,scp-runtime-types/testing,scp-runtime-core/testing,scp-runtime-core/saga-witness-test-mint,scp-runtime-broadcast/testing,scp-runtime-economy/testing,scp-runtime-governance/testing,scp-runtime-lifecycle/testing,scp-runtime-lifecycle-control/testing,scp-runtime-messaging/testing,scp-runtime-outlets/testing,scp-runtime-push/testing,scp-runtime-queries/testing,scp-runtime-saga/testing,scp-runtime-standing/testing,scp-runtime-trust-recovery/testing,scp-runtime-ttl-close/testing
 SCOPED_FEATURES=scp-node/testing
 
 clippy_scope() {
