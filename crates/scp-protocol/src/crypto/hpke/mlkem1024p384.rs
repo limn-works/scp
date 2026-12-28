@@ -17,7 +17,9 @@
 //! a P-384 point").
 //!
 //! The KEM defines no authenticated encapsulation, so this module has no Auth
-//! mode (§9.5 "Every seal uses Base mode"), and it exports no secret:
+//! mode (§9.5 "Every seal uses Base mode"). Its exporter (RFC 9180 §5.3) is
+//! Base mode too, through [`setup_sender_and_export`] and
+//! [`setup_receiver_and_export`]:
 //!
 //! ```compile_fail,E0432
 //! use scp_protocol::crypto::hpke::mlkem1024p384::auth;
@@ -536,6 +538,49 @@ mod tests {
     /// `enc`, `info` and exporter context; another exporter context, another
     /// `info` or another recipient gives another secret; a length past
     /// `255 · 48` is refused.
+    /// A.6.1's five exports (`25-test-vectors.md` Vector 154): from the
+    /// published `shared_secret`, and through the receiver's setup on the
+    /// published `enc` under `skRm`. A swapped `exp`/`sec` label, another
+    /// `Nh` or another key-schedule context gives other bytes.
+    #[test]
+    fn a61_exports() -> TestResult {
+        const EXPORTS: [(&str, &str); 5] = [
+            (
+                "70736575646f72616e646f6d30",
+                "29c8d4342d91ac6b7be5167cd58db0d6f0db21356c4dda73964e0d1bcca575fb",
+            ),
+            (
+                "70736575646f72616e646f6d31",
+                "8218e9f4d94056911a6e0b46446ea36b02f16ed7b8f2d7333a153dd7d914c422",
+            ),
+            (
+                "70736575646f72616e646f6d32",
+                "9470d784dddfa4c994942dbbc6466d7bf557253f1055018a7c0e7c11d1f91b19",
+            ),
+            (
+                "70736575646f72616e646f6d33",
+                "d3e89c0a3ae9836c5de623e4470de1cafab694f2fa17ebb144aa2f93d9ad7491",
+            ),
+            (
+                "70736575646f72616e646f6d34",
+                "1909e2bc8d6d98ca41f88f000c0cb0722160a4263cee5e1bd5817f276248db54",
+            ),
+        ];
+        let info = hex_bytes(a61::INFO)?;
+        let shared = KemSharedSecret::from_bytes(Zeroizing::new(hex_array(a61::SHARED_SECRET)?));
+        let enc = hex_bytes(a61::ENC)?;
+        let recipient = recipient()?;
+        for (index, (context, value)) in EXPORTS.iter().enumerate() {
+            let context = hex_bytes(context)?;
+            let value = hex_bytes(value)?;
+            let direct = export(&shared, &info, &context, 32)?;
+            assert!(same(&direct, &value), "export {index} differs");
+            let received = setup_receiver_and_export(&recipient, &enc, &info, &context, 32)?;
+            assert!(same(&received, &value), "receiver export {index} differs");
+        }
+        Ok(())
+    }
+
     #[test]
     fn sender_and_receiver_export_one_secret() -> TestResult {
         let recipient = recipient()?;

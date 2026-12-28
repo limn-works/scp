@@ -14,7 +14,7 @@ SHA-256 of the upstream files this copy changes:
 
 | File | Upstream SHA-256 | Copy SHA-256 |
 |------|------------------|--------------|
-| `Cargo.toml` | `6309594dd440188db1624fee289f7232f0136aad91e8c5c94a1e26b88cb3c785` | `408097411b7d82924ba5621f490acc67e536cbe97f9fc588811ec76586bcb9b0` |
+| `Cargo.toml` | `6309594dd440188db1624fee289f7232f0136aad91e8c5c94a1e26b88cb3c785` | `3631eb7179a55c25fd6e26ecb36139f1edc4c2ce62912ab070d1fde905cca366` |
 | `src/types.rs` | `343e5c1a0215e6f0299a40292049bf57254f4ba2a8f209af475e191ef76d5d38` | `ea644e3dd256441b94017dac72126fa4b9cd6a96c7bb5d621b26701b5ee66f4d` |
 
 `LICENSE` is upstream's root `LICENSE`, which the crate's `license = "MIT"` names. Every other file is byte-identical to upstream.
@@ -26,7 +26,7 @@ SHA-256 of every file of the copy but this one. `scripts/check-vendor-copy.py` f
 | File | SHA-256 |
 |------|---------|
 | `CHANGELOG.md` | `cc1a311d83c9bd3da394a9eac43e070f965dcc84b0913ee32f2c47183ec4ce53` |
-| `Cargo.toml` | `408097411b7d82924ba5621f490acc67e536cbe97f9fc588811ec76586bcb9b0` |
+| `Cargo.toml` | `3631eb7179a55c25fd6e26ecb36139f1edc4c2ce62912ab070d1fde905cca366` |
 | `LICENSE` | `43e5e3c4b5cca67f9ea912f7e1929702a848aa765d3b3e14f25d3838a5a5565d` |
 | `README.md` | `b31ddda54f76bbb22c2a63900b8b1496192663706b55d1cdd992810e16f8861b` |
 | `src/crypto.rs` | `4e7c601b3de8685752f17efb7f761a15ad52c0b4da32216472f0c9486b34eb30` |
@@ -40,7 +40,7 @@ SHA-256 of every file of the copy but this one. `scripts/check-vendor-copy.py` f
 
 ## The whole difference
 
-`Cargo.toml` writes out the four values upstream inherits from the OpenMLS workspace (`rust-version`, `serde`, `tls_codec`, `maybe-async`), because the copy sits outside that workspace, and adds a header comment.
+`Cargo.toml` writes out the four values upstream inherits from the OpenMLS workspace (`rust-version`, `serde`, `tls_codec`, `maybe-async`), because the copy sits outside that workspace, and adds a header comment. It also removes upstream's `default = []`, an empty default feature list; removed so that the shipped-feature-graph gate has no `openmls_traits/default` feature to classify.
 
 `src/types.rs` adds the signature scheme `MLDSA87_ECDSA_P384` (`0xFE14`, RFC 8446 §4.2.3 private-use range) and its decoding, removes the `draft-ietf-mls-pq-ciphersuites` gate from the `MlKem1024P384` (`0x0051`) HPKE KEM, adds the suite `0xF014` with its decoding and algorithm row, and raises the count in upstream's decoding test by one.
 
@@ -69,7 +69,15 @@ SHA-256 of every file of the copy but this one. `scripts/check-vendor-copy.py` f
  description = "Traits used by OpenMLS"
  license = "MIT"
  documentation = "https://docs.rs/openmls_traits"
-@@ -25,6 +36,6 @@
+@@ -14,7 +25,6 @@
+ path = "src/traits.rs"
+ 
+ [features]
+-default = []
+ # The storage traits are sync by default. `async` switches them to async.
+ async = []
+ test-utils = []
+@@ -25,6 +35,6 @@
  targeted-messages-draft = []
  
  [dependencies]

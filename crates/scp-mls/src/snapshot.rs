@@ -85,9 +85,8 @@ struct ProviderSignerDump {
     /// `(key_bytes, value_bytes)`. Includes MLS epoch secrets, HPKE private keys,
     /// and the key schedule; the signer travels only in `signer_bytes`.
     mls_storage_entries: ProviderStorageEntries,
-    /// The MLS signer (`LeafSigner`) serialized to bytes via serde.
-    /// `LeafSigner` does not derive `Clone` without the `clonable`
-    /// feature, so it is serialized separately and stored here.
+    /// The MLS signer (`LeafSigner`) in its stored form. The provider storage
+    /// holds no signer (`SignerStorageForbidden`), so it travels here.
     signer_bytes: Zeroizing<Vec<u8>>,
     /// The group's pending leaf signers (`17-persistence-and-storage.md`
     /// §17.9.1), each encoded as `signer_bytes` is. Absent from the encoding
@@ -272,9 +271,7 @@ pub fn capture_signer_and_storage(
     provider: &InMemoryMlsProvider,
     signer: &LeafSigner,
 ) -> Result<(Zeroizing<Vec<u8>>, ProviderStorageEntries), MlsError> {
-    let signer_bytes = rmp_serde::to_vec_named(signer)
-        .map(Zeroizing::new)
-        .map_err(|e| MlsError::Snapshot(format!("signer serialization: {e}")))?;
+    let signer_bytes = signer.encode()?;
     let values = provider
         .storage()
         .values()
@@ -336,9 +333,8 @@ impl ScpMlsGroup {
         let mut pending_signer_bytes =
             Zeroizing::new(Vec::with_capacity(self.pending_signers.as_slice().len()));
         for pending_signer in self.pending_signers.as_slice() {
-            let bytes = rmp_serde::to_vec_named(pending_signer)
-                .map_err(|e| MlsError::Snapshot(format!("pending signer serialization: {e}")))?;
-            pending_signer_bytes.push(bytes);
+            let mut encoded = pending_signer.encode()?;
+            pending_signer_bytes.push(std::mem::take(&mut *encoded));
         }
         Ok(CapturedGroupSigners {
             signer_bytes,
@@ -849,7 +845,19 @@ mod tests {
             .ciphersuite(cs1)
             .use_ratchet_tree_extension(true)
             .build();
-        assert!(MlsGroup::new(&provider, &signer, &config, credential_with_key).is_err());
+        assert!(matches!(
+            MlsGroup::new(&provider, &signer, &config, credential_with_key),
+            Err(openmls::group::NewGroupError::UnsupportedCiphersuite(_))
+        ));
+        // A group persisted under that suite fails restore with the typed
+        // error naming both code points.
+        assert!(matches!(
+            crate::group::require_scp_ciphersuite(cs1),
+            Err(MlsError::UnsupportedCiphersuite {
+                expected: 0xF014,
+                got: 0x0001
+            })
+        ));
     }
 
     /// The stored form of a leaf signer whose public key is a valid composite

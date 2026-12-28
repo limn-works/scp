@@ -32,6 +32,7 @@
 
 pub mod composite;
 pub mod custody;
+pub mod kdf;
 pub mod key_id;
 pub mod mlkem1024p384;
 pub mod mlkem768;

@@ -136,3 +136,51 @@ fn aead_and_hash() -> TestResult {
     assert!(ScpMlsCrypto.hash(HashType::Sha2_256, b"").is_err());
     Ok(())
 }
+
+/// HKDF-SHA384 extract and expand and HMAC-SHA384 give the bytes `hkdf` 0.12
+/// and `hmac` 0.12 give, at every block boundary, with an empty and a long
+/// salt and a key longer than the block; a short PRK and an output past
+/// `255 · Nh` are refused.
+#[test]
+fn hkdf_and_hmac_match_rfc_5869_and_2104() -> TestResult {
+    use hmac::Mac as _;
+    let ikm = [0x0b_u8; 22];
+    for salt in [&[][..], &[0x5a; 13][..], &[0x77; 200][..]] {
+        let prk = ScpMlsCrypto.hkdf_extract(HashType::Sha2_384, salt, &ikm)?;
+        let (expected, hk) = hkdf::Hkdf::<sha2::Sha384>::extract(Some(salt), &ikm);
+        assert!(prk.as_slice() == expected.as_slice(), "extract differs");
+        for len in [0, 1, 32, 47, 48, 49, 96, 100, 255 * 48] {
+            let okm = ScpMlsCrypto.hkdf_expand(HashType::Sha2_384, prk.as_slice(), b"info", len)?;
+            let mut reference = vec![0u8; len];
+            hk.expand(b"info", &mut reference)
+                .map_err(|_| "reference expand refused")?;
+            assert!(
+                okm.as_slice() == reference.as_slice(),
+                "expand differs at {len}"
+            );
+        }
+        assert!(
+            ScpMlsCrypto
+                .hkdf_expand(HashType::Sha2_384, prk.as_slice(), b"info", 255 * 48 + 1)
+                .is_err()
+        );
+        let tag = ScpMlsCrypto.hmac(HashType::Sha2_384, salt, b"message")?;
+        let mut mac = <hmac::Hmac<sha2::Sha384> as hmac::Mac>::new_from_slice(salt)?;
+        mac.update(b"message");
+        assert!(
+            tag.as_slice() == mac.finalize().into_bytes().as_slice(),
+            "hmac differs"
+        );
+    }
+    assert!(
+        ScpMlsCrypto
+            .hkdf_expand(HashType::Sha2_384, &[1; 47], b"info", 32)
+            .is_err()
+    );
+    assert!(
+        ScpMlsCrypto
+            .hkdf_extract(HashType::Sha2_256, b"", &ikm)
+            .is_err()
+    );
+    Ok(())
+}

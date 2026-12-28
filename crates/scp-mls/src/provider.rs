@@ -917,9 +917,9 @@ mod tests {
         assert_ne!(v, vec![0u8; 48]);
     }
 
-    /// `signature_key_gen` returns a composite leaf key: the 32-byte seed and
-    /// the 2,689-byte public key. SCP creates leaf keys through
-    /// `LeafSigner::generate`, so the call stays banned.
+    /// `signature_key_gen` refuses with `UnsupportedSignatureScheme`, the
+    /// typed error `ScpMlsCrypto` returns for every scheme: SCP creates leaf
+    /// keys through `LeafSigner::generate`, so the call stays banned.
     ///
     /// The `expect` is the control for the `signature_key_gen` entry in the
     /// workspace `.clippy.toml`: it is unfulfilled, and the CI clippy run
@@ -934,12 +934,13 @@ mod tests {
             clippy::disallowed_methods,
             reason = "control for the lint: generates a signer through the provider on purpose"
         )]
-        let (private, public) = provider
+        let generated = provider
             .crypto()
-            .signature_key_gen(SignatureScheme::MLDSA87_ECDSA_P384)
-            .unwrap();
-        assert_eq!(public.len(), 2689);
-        assert_eq!(private.len(), 32);
+            .signature_key_gen(SignatureScheme::MLDSA87_ECDSA_P384);
+        assert!(matches!(
+            generated,
+            Err(openmls_traits::types::CryptoError::UnsupportedSignatureScheme)
+        ));
     }
 
     fn signer() -> openmls_basic_credential::SignatureKeyPair {

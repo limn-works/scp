@@ -2633,6 +2633,61 @@ struct WorkspaceMetadata {
 
 /// Reads [`WorkspaceMetadata`] from `cargo metadata`. A permitted crate with
 /// no library or binary target fails.
+/// The packages of the root's full graph that resolve from a local path and
+/// are not workspace members: each has no `source`.
+fn local_path_packages() -> Result<Vec<serde_json::Value>, String> {
+    let out = Command::new(env!("CARGO"))
+        .args(["metadata", "--format-version", "1", "--manifest-path"])
+        .arg(workspace_root()?.join("Cargo.toml"))
+        .output()
+        .map_err(|err| format!("cannot run cargo metadata: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|err| format!("cargo metadata wrote invalid JSON: {err}"))?;
+    let members: BTreeSet<&str> = metadata["workspace_members"]
+        .as_array()
+        .ok_or("cargo metadata wrote no `workspace_members` array")?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    Ok(metadata["packages"]
+        .as_array()
+        .ok_or("cargo metadata wrote no `packages` array")?
+        .iter()
+        .filter(|p| {
+            p["source"].is_null() && !p["id"].as_str().is_some_and(|id| members.contains(id))
+        })
+        .cloned()
+        .collect())
+}
+
+/// Adds to `foreign` each crate name `packages` depend on that `own` lacks,
+/// under its `rename` when it has one.
+fn insert_dependencies(
+    foreign: &mut BTreeSet<String>,
+    own: &BTreeSet<String>,
+    packages: &[serde_json::Value],
+) {
+    for dependency in packages
+        .iter()
+        .flat_map(|p| p["dependencies"].as_array().into_iter().flatten())
+    {
+        if let Some(name) = dependency["rename"]
+            .as_str()
+            .or_else(|| dependency["name"].as_str())
+            .map(|name| name.replace('-', "_"))
+            && !own.contains(&name)
+        {
+            foreign.insert(name);
+        }
+    }
+}
+
 fn workspace_metadata(crates: &[String]) -> Result<WorkspaceMetadata, String> {
     const ROOT_KINDS: &[&str] = &[
         "lib",
@@ -2690,25 +2745,29 @@ fn workspace_metadata(crates: &[String]) -> Result<WorkspaceMetadata, String> {
         .into_iter()
         .map(ToOwned::to_owned)
         .collect();
-    for dependency in packages
-        .iter()
-        .flat_map(|p| p["dependencies"].as_array().into_iter().flatten())
-    {
-        let name = dependency["rename"]
-            .as_str()
-            .or_else(|| dependency["name"].as_str());
-        if let Some(name) = name.map(crate_ident)
-            && !own.contains(&name)
-        {
-            foreign.insert(name);
-        }
-    }
+    insert_dependencies(&mut foreign, &own, packages);
+    // A permitted crate outside the workspace is a local-path copy every Cargo
+    // root patches in (`vendor/openmls_traits`, ADR-073 decision 10): the full
+    // graph's package with no `source` and that name.
+    let path_packages = if crates.iter().all(|name| {
+        packages
+            .iter()
+            .any(|p| p["name"].as_str() == Some(name.as_str()))
+    }) {
+        Vec::new()
+    } else {
+        local_path_packages()?
+    };
+    insert_dependencies(&mut foreign, &own, &path_packages);
     let mut roots = Vec::new();
     for name in crates {
         let package = packages
             .iter()
+            .chain(path_packages.iter())
             .find(|p| p["name"].as_str() == Some(name.as_str()))
-            .ok_or_else(|| format!("permitted crate `{name}` is not a workspace package"))?;
+            .ok_or_else(|| {
+                format!("permitted crate `{name}` is neither a workspace package nor a local-path package")
+            })?;
         let before = roots.len();
         for target in package["targets"].as_array().into_iter().flatten() {
             let is_root = target["kind"]

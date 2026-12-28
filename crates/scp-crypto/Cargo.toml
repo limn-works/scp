@@ -21,14 +21,14 @@ testing = []
 
 [dependencies]
 ed25519-dalek = { workspace = true }
-# Pseudonym derivation (§9.10.4.A): HKDF-SHA-256 pseudonym secret + HMAC-SHA-256
-# per-context seed, and the §9.10.4 seed-to-scalar HKDF-Expand. Pure RustCrypto
-# crates already in the wasm tree, so `scp-crypto` stays wasm-safe. These are the
-# workspace's one hash-crate generation; their HMAC and HKDF state is not wiped,
-# so wiping secret intermediates is best effort: scp-crypto wipes the buffers it
-# owns (`Zeroizing`), not the crates' internal state or compiler-made copies.
-hkdf = { workspace = true }
-hmac = { workspace = true }
+# HMAC and HKDF over SHA-256 and SHA-384 (`kdf`), for the pseudonym, seed,
+# P-256 seed-to-scalar and WebPush derivations and for every other crate:
+# `hmac` 0.13 and `sha2` 0.11, whose `zeroize` features wipe the HMAC inner and
+# outer hash states, the block buffer and the finalized tag on drop; `hmac`
+# 0.12 and `hkdf` 0.12 wipe none of them. Both packages are already in
+# `Cargo.lock` and are wasm-safe.
+hmac-zeroize = { package = "hmac", version = "0.13", features = ["zeroize"] }
+sha2-zeroize = { package = "sha2", version = "0.11", default-features = false, features = ["zeroize"] }
 sha2 = { workspace = true }
 zeroize = { workspace = true }
 # P-256 primitives (§9.5, §9.10.4): signing, strict/lenient verification, ECDH,

@@ -18,11 +18,13 @@
 //!
 //! Every random value comes from the operating system for the call that uses
 //! it; the provider holds no state.
+//!
+//! HKDF-SHA384 (RFC 5869) and HMAC-SHA384 come from `scp_crypto::kdf`, whose
+//! HMAC states, each keyed here by an MLS epoch, path or PRK secret, wipe on
+//! drop; that module names the stack copies it cannot reach.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::types::{
     AeadType, Ciphersuite, CryptoError, ExporterSecret, HashType, HpkeCiphertext, HpkeConfig,
@@ -32,7 +34,7 @@ use scp_crypto::mlkem1024p384::{self as kem, MlKem1024P384PrivateKey, MlKem1024P
 use scp_protocol::crypto::hpke::mlkem1024p384 as hpke;
 use sha2::{Digest as _, Sha384};
 use tls_codec::SecretVLBytes;
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::leaf_key::{LEAF_SIGNATURE_SCHEME, sign_with_seed, verify_leaf_signature};
 
@@ -97,6 +99,16 @@ fn leaf_seed(key: &[u8]) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
     Ok(Zeroizing::new(seed))
 }
 
+/// The KDF's refusal as the provider's error.
+const fn kdf_error(error: scp_crypto::kdf::KdfError) -> CryptoError {
+    match error {
+        scp_crypto::kdf::KdfError::InvalidKey => CryptoError::InvalidLength,
+        scp_crypto::kdf::KdfError::PrkTooShort | scp_crypto::kdf::KdfError::OutputTooLong => {
+            CryptoError::HkdfOutputLengthInvalid
+        }
+    }
+}
+
 /// Wraps a wiped buffer in openmls's secret type.
 fn secret(bytes: &[u8]) -> SecretVLBytes {
     SecretVLBytes::new(bytes.to_vec())
@@ -122,10 +134,10 @@ impl OpenMlsCrypto for ScpMlsCrypto {
         ikm: &[u8],
     ) -> Result<SecretVLBytes, CryptoError> {
         check_hash(hash_type)?;
-        let (mut prk, _) = Hkdf::<Sha384>::extract(Some(salt), ikm);
-        let out = secret(prk.as_slice());
-        prk.as_mut_slice().zeroize();
-        Ok(out)
+        // RFC 5869 §2.2: PRK = HMAC-Hash(salt, IKM). An empty salt is the
+        // `Nh` zero bytes, which HMAC's zero padding makes the same key.
+        let prk = scp_crypto::kdf::hkdf_sha384_extract(salt, ikm).map_err(kdf_error)?;
+        Ok(secret(prk.as_slice()))
     }
 
     fn hmac(
@@ -135,13 +147,8 @@ impl OpenMlsCrypto for ScpMlsCrypto {
         message: &[u8],
     ) -> Result<SecretVLBytes, CryptoError> {
         check_hash(hash_type)?;
-        let mut mac =
-            <Hmac<Sha384> as Mac>::new_from_slice(key).map_err(|_| CryptoError::InvalidLength)?;
-        mac.update(message);
-        let mut tag = mac.finalize().into_bytes();
-        let out = secret(tag.as_slice());
-        tag.as_mut_slice().zeroize();
-        Ok(out)
+        let tag = scp_crypto::kdf::hmac_sha384(key, &[message]).map_err(kdf_error)?;
+        Ok(secret(tag.as_slice()))
     }
 
     fn hkdf_expand(
@@ -152,10 +159,8 @@ impl OpenMlsCrypto for ScpMlsCrypto {
         okm_len: usize,
     ) -> Result<SecretVLBytes, CryptoError> {
         check_hash(hash_type)?;
-        let hk = Hkdf::<Sha384>::from_prk(prk).map_err(|_| CryptoError::HkdfOutputLengthInvalid)?;
         let mut okm = Zeroizing::new(vec![0u8; okm_len]);
-        hk.expand(info, okm.as_mut_slice())
-            .map_err(|_| CryptoError::HkdfOutputLengthInvalid)?;
+        scp_crypto::kdf::hkdf_sha384_expand(prk, &[info], okm.as_mut_slice()).map_err(kdf_error)?;
         Ok(secret(&okm))
     }
 

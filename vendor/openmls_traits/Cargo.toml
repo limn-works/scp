@@ -25,7 +25,6 @@ readme = "README.md"
 path = "src/traits.rs"
 
 [features]
-default = []
 # The storage traits are sync by default. `async` switches them to async.
 async = []
 test-utils = []

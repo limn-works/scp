@@ -5,8 +5,10 @@
 //! A [`LeafSigner`] holds the 32-byte seed the key derives from (§9.5 "Keys
 //! from seeds") and the 2,689-byte public key. It derives the composite key
 //! for each signature and drops it after, so the expanded key exists only while
-//! it signs. The seed is the private key the provider's `signature_key_gen`
-//! returns and `sign` takes ([`crate::crypto_provider::ScpMlsCrypto`]).
+//! it signs. The seed is the private key the provider's `sign` takes
+//! ([`crate::crypto_provider::ScpMlsCrypto`]); the provider's
+//! `signature_key_gen` refuses every scheme, so [`LeafSigner::generate`] is
+//! the one way to make a leaf key.
 //!
 //! An MLS signature signs the RFC 9420 `SignContent` bytes with an empty
 //! context string ([`SignatureContext::MlsSignContent`]), so a leaf key's MLS
@@ -211,6 +213,41 @@ struct LeafSignerForm {
 }
 
 impl LeafSigner {
+    /// The `MessagePack` form a snapshot stores, written into a buffer sized
+    /// to it first, so no reallocation frees a buffer that holds the seed
+    /// unwiped.
+    ///
+    /// # Errors
+    ///
+    /// [`MlsError::Snapshot`] when the form cannot be written or outgrows the
+    /// buffer.
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, MlsError> {
+        /// Counts the bytes written and keeps none.
+        struct Count(usize);
+        impl std::io::Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let encoding =
+            |e: rmp_serde::encode::Error| MlsError::Snapshot(format!("leaf signer encoding: {e}"));
+        let mut count = Count(0);
+        rmp_serde::encode::write_named(&mut count, self).map_err(encoding)?;
+        let mut out = Zeroizing::new(Vec::with_capacity(count.0));
+        let capacity = out.capacity();
+        rmp_serde::encode::write_named(&mut *out, self).map_err(encoding)?;
+        if out.capacity() != capacity || out.len() != count.0 {
+            return Err(MlsError::Snapshot(
+                "leaf signer encoding outgrew its buffer".to_string(),
+            ));
+        }
+        Ok(out)
+    }
+
     /// Decodes the `MessagePack` form a snapshot stored, keeping the typed
     /// [`MlsError::InvalidSigner`] of a pair whose seed does not derive its
     /// public key.

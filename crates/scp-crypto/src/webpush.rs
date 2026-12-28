@@ -21,15 +21,12 @@
 //!
 //! Each step is one HMAC block, because every HKDF-Expand here asks for at
 //! most 32 bytes. Every secret intermediate this module owns sits in a
-//! `Zeroizing` buffer. The HMAC and AES states inside `hmac`, `sha2` and
-//! `aes` are wiped only where those crates wipe them, so wiping is best
-//! effort, as for the other derivations in this crate.
+//! `Zeroizing` buffer, and the HMAC states wipe on drop ([`crate::kdf`]). The
+//! AES state inside `aes` is wiped only where that crate wipes it.
 
 use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::p256::{P256PublicKey, P256SecretKey, UNCOMPRESSED_POINT_LEN, ecdh_p256};
 
@@ -241,15 +238,9 @@ fn derive(
 
 /// `HMAC-SHA256(key, parts[0] || parts[1] || …)` into a wiping buffer.
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
-    let Ok(mut mac) = <Hmac<Sha256> as Mac>::new_from_slice(key) else {
+    let Ok(out) = crate::kdf::hmac_sha256(key, parts) else {
         unreachable!("HMAC-SHA256 accepts keys of any length")
     };
-    for part in parts {
-        mac.update(part);
-    }
-    let mut bytes: [u8; 32] = mac.finalize().into_bytes().into();
-    let out = Zeroizing::new(bytes);
-    bytes.zeroize();
     out
 }
 

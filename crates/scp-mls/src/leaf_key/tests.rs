@@ -11,6 +11,16 @@ fn seed_rebuilds_the_key_and_the_form_round_trips() -> TestResult {
     let again = LeafSigner::from_seed(signer.seed())?;
     assert_eq!(again.public(), signer.public());
     let bytes = rmp_serde::to_vec_named(&signer)?;
+    let encoded = signer.encode()?;
+    assert!(
+        encoded.as_slice() == bytes.as_slice(),
+        "encode differs from the serde form"
+    );
+    assert_eq!(
+        encoded.capacity(),
+        encoded.len(),
+        "the buffer was not sized to the form"
+    );
     assert_eq!(LeafSigner::decode(&bytes)?.public(), signer.public());
     let decoded: LeafSigner = rmp_serde::from_slice(&bytes)?;
     assert_eq!(decoded.public(), signer.public());

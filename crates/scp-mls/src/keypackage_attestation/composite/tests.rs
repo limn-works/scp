@@ -7,6 +7,13 @@ use super::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// The `Lifetime` of the fixture's `key_package` leaf, which every
+/// attestation here signs as its window.
+const LIFETIME: LeafLifetime = LeafLifetime {
+    not_before: 1_700_000_000,
+    not_after: 1_700_086_400,
+};
+
 /// The fixed keys of one attested leaf, and the identity key that signs.
 struct Fixture {
     identity: CompositeSigningKey,
@@ -56,9 +63,10 @@ impl Fixture {
             init_key_binding: binding,
             signature: ScpSignature::decode(&[0; SCP_SIGNATURE_BYTES])?,
         };
-        let signature = self
-            .identity
-            .sign(&attestation.signing_hash(&self.leaf()), role_context(role))?;
+        let signature = self.identity.sign(
+            &attestation.signing_preimage(&self.leaf()),
+            role_context(role),
+        )?;
         attestation.signature = ScpSignature::from_composite(&signature)?;
         Ok(attestation)
     }
@@ -123,9 +131,13 @@ fn signed_attestation_verifies() -> TestResult {
         &f.leaf(),
         LeafSource::KeyPackageAdd {
             init_key: &f.init_key,
+            lifetime: LIFETIME,
         },
     )?;
-    kp.verify(&f.leaf(), LeafSource::KeyPackageInTree)?;
+    kp.verify(
+        &f.leaf(),
+        LeafSource::KeyPackageInTree { lifetime: LIFETIME },
+    )?;
     let host = f.signed(LeafRole::Host, InitKeyBinding::LeafOnly)?;
     host.verify(&f.leaf(), LeafSource::UpdateOrCommit)?;
     Ok(())
@@ -144,13 +156,19 @@ fn substitution_and_binding_mismatch_are_refused() -> TestResult {
         ..f.leaf()
     };
     assert_eq!(
-        kp.verify(&swapped, LeafSource::KeyPackageInTree),
+        kp.verify(
+            &swapped,
+            LeafSource::KeyPackageInTree { lifetime: LIFETIME }
+        ),
         Err(E::SignatureInvalid)
     );
     let mut as_host = kp.clone();
     as_host.role = LeafRole::Host;
     assert_eq!(
-        as_host.verify(&f.leaf(), LeafSource::KeyPackageInTree),
+        as_host.verify(
+            &f.leaf(),
+            LeafSource::KeyPackageInTree { lifetime: LIFETIME }
+        ),
         Err(E::SignatureInvalid)
     );
     assert_eq!(
@@ -159,7 +177,10 @@ fn substitution_and_binding_mismatch_are_refused() -> TestResult {
     );
     let update = f.signed(LeafRole::Active, InitKeyBinding::LeafOnly)?;
     assert_eq!(
-        update.verify(&f.leaf(), LeafSource::KeyPackageInTree),
+        update.verify(
+            &f.leaf(),
+            LeafSource::KeyPackageInTree { lifetime: LIFETIME }
+        ),
         Err(E::BindingMismatch)
     );
     Ok(())
@@ -174,7 +195,13 @@ fn add_time_checks_7_and_8() -> TestResult {
     let kp = f.signed(LeafRole::Active, f.key_package_binding())?;
     let other = hpke_public(0x66)?;
     assert_eq!(
-        kp.verify(&f.leaf(), LeafSource::KeyPackageAdd { init_key: &other }),
+        kp.verify(
+            &f.leaf(),
+            LeafSource::KeyPackageAdd {
+                init_key: &other,
+                lifetime: LIFETIME,
+            }
+        ),
         Err(E::InitKeyMismatch)
     );
     let same = f.signed(
@@ -187,7 +214,8 @@ fn add_time_checks_7_and_8() -> TestResult {
         same.verify(
             &f.leaf(),
             LeafSource::KeyPackageAdd {
-                init_key: &f.leaf_encryption_key
+                init_key: &f.leaf_encryption_key,
+                lifetime: LIFETIME,
             }
         ),
         Err(E::InitKeyEqualsEncryptionKey)
@@ -305,7 +333,7 @@ fn vector_37_preimage_and_body_match_spec_25() -> TestResult {
         sha256_hex(&preimage),
         "2a8fae23a2c4a50615925f1f069bf8695080fe6e02faf772b5f7d6aaea9c9c53"
     );
-    let signature = active.sign(&attestation.signing_hash(&leaf), SignatureContext::Active)?;
+    let signature = active.sign(&preimage, SignatureContext::Active)?;
     attestation.signature = ScpSignature::from_composite(&signature)?;
     let body = attestation.to_body();
     assert_eq!(body.len(), 7_482);
@@ -325,7 +353,75 @@ fn vector_37_preimage_and_body_match_spec_25() -> TestResult {
         &leaf,
         LeafSource::KeyPackageAdd {
             init_key: &init_key,
+            lifetime: LIFETIME,
         },
     )?;
+    Ok(())
+}
+
+/// A signature over SHA-256 of the preimage, not the preimage itself, is
+/// refused (§9.5: a §9.5.1 structure signs its whole preimage).
+#[test]
+fn a_signature_over_the_preimage_hash_is_refused() -> TestResult {
+    let f = fixture()?;
+    let mut attestation = f.signed(LeafRole::Active, f.key_package_binding())?;
+    let digest = Sha256::digest(attestation.signing_preimage(&f.leaf()));
+    let signature = f.identity.sign(&digest, SignatureContext::Active)?;
+    attestation.signature = ScpSignature::from_composite(&signature)?;
+    assert_eq!(
+        attestation.verify(
+            &f.leaf(),
+            LeafSource::KeyPackageInTree { lifetime: LIFETIME }
+        ),
+        Err(CompositeAttestationVerifyError::SignatureInvalid)
+    );
+    Ok(())
+}
+
+/// Check 11 refuses a `key_package` attestation whose window is not the
+/// leaf's `Lifetime`, and check 12 one whose window exceeds the maximum or
+/// runs backwards.
+#[test]
+fn checks_11_and_12_bind_the_window() -> TestResult {
+    use CompositeAttestationVerifyError as E;
+    let f = fixture()?;
+    let kp = f.signed(LeafRole::Active, f.key_package_binding())?;
+    for lifetime in [
+        LeafLifetime {
+            not_before: LIFETIME.not_before - 3_600,
+            ..LIFETIME
+        },
+        LeafLifetime {
+            not_after: LIFETIME.not_after + 1,
+            ..LIFETIME
+        },
+    ] {
+        assert_eq!(
+            kp.verify(&f.leaf(), LeafSource::KeyPackageInTree { lifetime }),
+            Err(E::LifetimeMismatch)
+        );
+        assert_eq!(
+            kp.verify(
+                &f.leaf(),
+                LeafSource::KeyPackageAdd {
+                    init_key: &f.init_key,
+                    lifetime,
+                }
+            ),
+            Err(E::LifetimeMismatch)
+        );
+    }
+    let mut long = kp.clone();
+    long.expires_at = long.issued_at + MAX_KEYPACKAGE_ATTESTATION_LIFETIME + 1;
+    assert_eq!(
+        long.verify(&f.leaf(), LeafSource::UpdateOrCommit),
+        Err(E::LifetimeTooLong)
+    );
+    let mut backwards = kp;
+    backwards.expires_at = backwards.issued_at - 1;
+    assert_eq!(
+        backwards.verify(&f.leaf(), LeafSource::UpdateOrCommit),
+        Err(E::LifetimeTooLong)
+    );
     Ok(())
 }

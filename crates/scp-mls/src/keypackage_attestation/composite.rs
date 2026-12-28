@@ -10,6 +10,10 @@
 //! ([`AttestedLeaf`]), so the body repeats no key the leaf carries. Field 4
 //! of the preimage is `SHA-256(init_key)`.
 //!
+//! The signature covers the whole preimage, with no SHA-256 step
+//! (§9.5 "a signature over a §9.5.1 structure signs the whole preimage";
+//! ADR-073 decision 12), so this module computes no digest of it.
+//!
 //! This module is the codec and the verifier. The runtime still mints the
 //! P-256 form of [`crate::leaf_attestation`] under a P-256 `#active` key.
 // Stub — see PQ-014: the runtime mints this body under the composite
@@ -23,7 +27,7 @@ use scp_protocol::context::key_positions::LeafRole;
 use scp_protocol::crypto::hpke::mlkem1024p384::PUBLIC_KEY_LEN as HPKE_PUBLIC_KEY_LEN;
 use sha2::{Digest as _, Sha256};
 
-use super::SCP_KEYPACKAGE_ATTESTATION_DOMAIN;
+use super::{MAX_KEYPACKAGE_ATTESTATION_LIFETIME, SCP_KEYPACKAGE_ATTESTATION_DOMAIN};
 use crate::leaf_attestation::{role_from_text, role_text};
 
 /// Bytes of `init_key_hash`, and of preimage field 4.
@@ -76,18 +80,34 @@ pub enum InitKeyBinding {
     LeafOnly,
 }
 
+/// A `key_package` leaf's `Lifetime` (RFC 9420 §7.2), which fields 9 and
+/// 10 must equal (§9.7.1 check 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeafLifetime {
+    /// `Lifetime.not_before`, Unix seconds.
+    pub not_before: u64,
+    /// `Lifetime.not_after`, Unix seconds.
+    pub not_after: u64,
+}
+
 /// The leaf's `leaf_node_source`, which the binding byte must match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeafSource<'a> {
     /// A leaf introduced by a `KeyPackage` in an Add or Welcome, with that
-    /// `KeyPackage`'s `init_key`: checks 7 and 8 run.
+    /// `KeyPackage`'s `init_key`: checks 7, 8 and 11 run.
     KeyPackageAdd {
         /// The `KeyPackage`'s own `init_key`.
         init_key: &'a [u8; HPKE_PUBLIC_KEY_LEN],
+        /// The leaf's `Lifetime`.
+        lifetime: LeafLifetime,
     },
     /// A `key_package` leaf read from the tree after the join: the member
-    /// no longer holds the `KeyPackage`, so checks 7 and 8 do not run.
-    KeyPackageInTree,
+    /// no longer holds the `KeyPackage`, so checks 7 and 8 do not run;
+    /// check 11 does.
+    KeyPackageInTree {
+        /// The leaf's `Lifetime`.
+        lifetime: LeafLifetime,
+    },
     /// An `update` or `commit` leaf.
     UpdateOrCommit,
 }
@@ -105,7 +125,7 @@ pub struct CompositeAttestation {
     pub expires_at: u64,
     /// What field 4 holds.
     pub init_key_binding: InitKeyBinding,
-    /// The signature field over [`signing_hash`](Self::signing_hash).
+    /// The signature field over [`signing_preimage`](Self::signing_preimage).
     pub signature: ScpSignature,
 }
 
@@ -182,8 +202,17 @@ pub enum CompositeAttestationVerifyError {
     /// `encryption_key`.
     #[error("the KeyPackage init_key equals the leaf encryption_key")]
     InitKeyEqualsEncryptionKey,
+    /// Check 11: on a `key_package` leaf, `issued_at` or `expires_at` is
+    /// not the leaf's `Lifetime.not_before` or `Lifetime.not_after`.
+    #[error("the attestation window is not the leaf's Lifetime")]
+    LifetimeMismatch,
+    /// Check 12: `expires_at - issued_at` exceeds
+    /// `MAX_KEYPACKAGE_ATTESTATION_LIFETIME`, or `expires_at` precedes
+    /// `issued_at`.
+    #[error("the attestation window exceeds the protocol maximum")]
+    LifetimeTooLong,
     /// Check 3: the signature does not verify under `active_key` over the
-    /// signing hash this leaf's fields give.
+    /// preimage this leaf's fields give.
     #[error("the attestation signature does not verify under its active_key")]
     SignatureInvalid,
 }
@@ -243,12 +272,6 @@ impl CompositeAttestation {
         out.extend_from_slice(&self.issued_at.to_be_bytes());
         out.extend_from_slice(&self.expires_at.to_be_bytes());
         out
-    }
-
-    /// `SHA-256(signing_preimage)`, the message the signature covers.
-    #[must_use]
-    pub fn signing_hash(&self, leaf: &AttestedLeaf<'_>) -> [u8; 32] {
-        Sha256::digest(self.signing_preimage(leaf)).into()
     }
 
     /// The `0xFF03` body (§9.5.2): 7,482 bytes for a `#active`
@@ -330,7 +353,8 @@ impl CompositeAttestation {
     }
 
     /// Verifies the body for `leaf` (§9.7.1): the binding byte against the
-    /// leaf's source, checks 7 and 8 on an Add, then the signature under
+    /// leaf's source, checks 7 and 8 on an Add, checks 11 and 12, then the
+    /// signature over the whole preimage under
     /// `active_key` in its role's context (check 3). Whether `active_key` is
     /// current at the identity's key position is the key-position checks'
     /// decision.
@@ -345,9 +369,19 @@ impl CompositeAttestation {
         source: LeafSource<'_>,
     ) -> Result<(), CompositeAttestationVerifyError> {
         use CompositeAttestationVerifyError as E;
+        match self.expires_at.checked_sub(self.issued_at) {
+            Some(window) if window <= MAX_KEYPACKAGE_ATTESTATION_LIFETIME => {}
+            _ => return Err(E::LifetimeTooLong),
+        }
+        if let LeafSource::KeyPackageAdd { lifetime, .. }
+        | LeafSource::KeyPackageInTree { lifetime } = source
+            && (lifetime.not_before != self.issued_at || lifetime.not_after != self.expires_at)
+        {
+            return Err(E::LifetimeMismatch);
+        }
         match (source, self.init_key_binding) {
             (
-                LeafSource::KeyPackageAdd { init_key },
+                LeafSource::KeyPackageAdd { init_key, .. },
                 InitKeyBinding::KeyPackage { init_key_hash },
             ) => {
                 let hash: [u8; INIT_KEY_HASH_LEN] = Sha256::digest(init_key).into();
@@ -358,10 +392,10 @@ impl CompositeAttestation {
                     return Err(E::InitKeyEqualsEncryptionKey);
                 }
             }
-            (LeafSource::KeyPackageInTree, InitKeyBinding::KeyPackage { .. })
+            (LeafSource::KeyPackageInTree { .. }, InitKeyBinding::KeyPackage { .. })
             | (LeafSource::UpdateOrCommit, InitKeyBinding::LeafOnly) => {}
             (
-                LeafSource::KeyPackageAdd { .. } | LeafSource::KeyPackageInTree,
+                LeafSource::KeyPackageAdd { .. } | LeafSource::KeyPackageInTree { .. },
                 InitKeyBinding::LeafOnly,
             )
             | (LeafSource::UpdateOrCommit, InitKeyBinding::KeyPackage { .. }) => {
@@ -370,7 +404,7 @@ impl CompositeAttestation {
         }
         composite::verify(
             &self.active_key,
-            &self.signing_hash(leaf),
+            &self.signing_preimage(leaf),
             role_context(self.role),
             self.signature.signature(),
         )
